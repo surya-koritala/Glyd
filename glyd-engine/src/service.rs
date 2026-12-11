@@ -5903,6 +5903,19 @@ pub(crate) mod tests {
     #[cfg(windows)]
     #[test]
     fn the_windows_task_is_made_found_and_removed() {
+        // (said on the console itself, which libtest does not keep for a test that passes: the account and whether it is elevated, `whoami /groups`'
+        // integrity level, high S-1-16-12288 or system S-1-16-16384 where it is, medium for a standard user or an administrator's unelevated window)
+        use std::io::Write;
+        let groups = std::process::Command::new("whoami").arg("/groups").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let elevated = groups.contains("S-1-16-12288") || groups.contains("S-1-16-16384");
+        let level =
+            ["S-1-16-4096", "S-1-16-8192", "S-1-16-8448", "S-1-16-12288", "S-1-16-16384"].into_iter().find(|l| groups.contains(*l)).unwrap_or("unknown");
+        let _ = writeln!(
+            std::io::stderr(),
+            "\nservice::tests::the_windows_task_is_made_found_and_removed: as {} ({}, integrity level {level})",
+            this_user(),
+            if elevated { "elevated" } else { "not elevated" }
+        );
         let name = format!("GlydServiceTest{}", std::process::id());
         let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
         let flags = ["--port".to_string(), "11999".to_string(), "--chat-template-kwargs".to_string(), r#"{"enable_thinking": false}"#.to_string()];
