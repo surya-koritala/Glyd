@@ -624,6 +624,14 @@ fn access_check(a: &Args) -> std::result::Result<(), Refusal> {
     Ok(())
 }
 
+/// TLS on the server's listeners (`--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-client-auth`): the files read and checked before the model loads,
+/// set for every listener of the process, and watched for renewals. The refusal where they cannot be served (an expired certificate, a key of another).
+fn tls_check(a: &Args) -> std::result::Result<(), Refusal> {
+    server::tls::configure(&|k| a.flag(k).map(str::to_string), "glyd")
+        .map(|_| ())
+        .map_err(|e| Refusal::new(e, "Give a certificate and its key as PEM files: --tls-cert FILE --tls-key FILE (docs/serve-api.md)"))
+}
+
 /// The server of a model on --port (8000 where none is given, else the first free one after it), or where no --port is given the port after `after` (the first model's of
 /// `serve --with`).
 fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, after: Option<u16>) -> Done<std::net::SocketAddr> {
@@ -660,7 +668,7 @@ fn also_on_ollamas_port(a: &Args, host: &str, name: &str, window: usize, local_o
         return;
     };
     match server::listen(&format!("{host}:{port}"), name, window, api_key(a), local_only, tx.clone()) {
-        Ok(addr) => eprintln!("glyd: Ollama's API is also at http://{addr}"),
+        Ok(addr) => eprintln!("glyd: Ollama's API is also at {}://{addr}", if server::tls::current().is_some() { "https" } else { "http" }),
         Err(e) => eprintln!("glyd: --ollama-port {port}: {}: Ollama's API stays at the server's own port", e.msg),
     }
 }
@@ -674,7 +682,8 @@ fn served_line(name: &str, addr: &str, embedding: Option<bool>) -> String {
         Some(false) => "the API at /v1 (OpenAI-compatible: POST /v1/embeddings; it writes no text, so no chat page)",
         Some(true) => "the API at /v1 (POST /v1/rerank, /v1/score; it writes no text, so no chat page)",
     };
-    format!("{name} is served at http://{addr}: {what}. Ctrl-C stops it.")
+    let scheme = if server::tls::current().is_some() { "https" } else { "http" };
+    format!("{name} is served at {scheme}://{addr}: {what}. Ctrl-C stops it.")
 }
 
 /// What the address and the key leave open, said where the server starts: an address that is not this computer's own opens the model to the network, and the origins the user let in are named.
@@ -682,7 +691,12 @@ fn access_notes(ui: &RefCell<Ui>, a: &Args) {
     let key = api_key(a).is_some();
     if let Some(h) = a.flag("host").filter(|h| !server::is_loopback_addr(h)) {
         ui.borrow_mut().note(&format!(
-            "listening on {h}: anyone who can reach this computer's network address can send the model prompts, and the traffic is plain HTTP, not encrypted (use a VPN or an SSH tunnel). {} The chat page, /health and /stats stay open without a key.",
+            "listening on {h}: anyone who can reach this computer's network address can send the model prompts{} {} The chat page, /health and /stats stay open without a key.",
+            if server::tls::current().is_some() {
+                ", over TLS (--tls-cert)."
+            } else {
+                ", and the traffic is plain HTTP, not encrypted (serve TLS with --tls-cert and --tls-key, or use a VPN or an SSH tunnel)."
+            },
             if key { "The API key guards /v1 only." } else { "There is NO API key (--insecure-no-auth): set one with  GLYD_API_KEY=KEY glyd serve ...  (the key goes in the environment, not on the command line, where ps and a log show it)." }
         ));
     }
@@ -1370,8 +1384,8 @@ pub fn serve(a: &Args) -> i32 {
     }
     let ui = RefCell::new(Ui::new());
     status_file(a);
-    // (before the GPU is looked at and the model is read: an address that may not be served is refused first)
-    if let Err(r) = access_check(a) {
+    // (before the GPU is looked at and the model is read: an address that may not be served is refused first, and TLS's files that cannot be served)
+    if let Err(r) = access_check(a).and_then(|_| tls_check(a)) {
         return fail(&ui, &r);
     }
     // (and a chat template file that does not parse, or a default for it that is not one)
@@ -1435,7 +1449,7 @@ impl Pair {
 fn serve_two(a: &Args, with: String) -> i32 {
     let ui = RefCell::new(Ui::new());
     status_file(a);
-    if let Err(r) = access_check(a) {
+    if let Err(r) = access_check(a).and_then(|_| tls_check(a)) {
         return fail(&ui, &r);
     }
     if let Err(r) = template_check(a) {

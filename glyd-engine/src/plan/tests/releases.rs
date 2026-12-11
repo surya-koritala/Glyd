@@ -22,9 +22,9 @@ use super::*;
 /// model; `fit` plans its penguin on the dynamic route, one GPU, over 32,768 tokens on the 16 and 24 GB cards, an L4 and a laptop's RTX 4060 (its
 /// matrices in the 12-bit layout, 1.49 GB) and an H100 (1.61 GB), its keys and values 422 MB. MiniCPM-V 4.7 35B-A3B: 70.4 GB of files, 69.3 GB of bf16;
 /// penguin on one H100 or A100 of 80 GB (68.3 GB), on one GPU of a machine of eight H100s, and on an RTX 4080 SUPER with its 40 layers of 256 experts
-/// in the computer's memory and 38 places a layer on the GPU; wren on an RTX 4090 (21.1 GB) over 13,722 tokens. Its tower of slices takes the room of
-/// an image of the most pixels (its thumbnail and its slices) while it reads one, which the executor keeps free beside its pools (#996): 44 places and
-/// 32,768 tokens before that room was planned.
+/// in the computer's memory and 46 places a layer on the GPU (38 before the route's work was the executor's measured one, #1081); wren on an RTX 4090
+/// (21.1 GB) over 13,722 tokens. Its tower of slices takes the room of an image of the most pixels (its thumbnail and its slices) while it reads one,
+/// which the executor keeps free beside its pools (#996): 44 places and 32,768 tokens before that room was planned.
 #[test]
 fn minicpm_v_is_planned_as_its_text_model() {
     type Got = (&'static str, usize, u64, Option<(usize, usize, usize, u64)>, Vec<i32>);
@@ -64,7 +64,7 @@ fn minicpm_v_is_planned_as_its_text_model() {
             whole(0),
             whole(0),
             whole(0),
-            ("penguin", 32_768, 56_842_705_236, Some((40, 256, 38, 46_385_646_760)), vec![0]),
+            ("penguin", 32_768, 58_292_256_596, Some((40, 256, 46, 46_385_646_760)), vec![0]),
             ("wren", 13_722, 21_120_913_574, None, Vec::new())
         ]
     );

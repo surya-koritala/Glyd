@@ -4,12 +4,36 @@
 use super::*;
 
 /// The rows a step's draws see fit the dynamic route's work many times over at the most users a step takes and the largest vocabulary of the dynamic route's families
-/// (Gemma 4's 262,144): 64 MiB of the 3 GiB the work holds before the GPU's share.
+/// (Gemma 4's 262,144): 64 MiB of the 1.5 GiB the work holds.
 #[test]
 fn the_draws_rows_are_a_part_of_the_work() {
     let most = draw_rows_bytes(262_144, crate::sched::MAX_USERS);
     assert_eq!(most, 64 << 20);
     assert!(most * 16 <= dynamic_work_of(0), "{most} of {}", dynamic_work_of(0));
+}
+
+/// #1081: the dynamic route's work is what the executor took at its peak (`dynamic_work_for`), not a share of the GPU's free memory: on an L4,
+/// MiniCPM-V-4.7-1B at penguin held 451,931,420 bytes of it for 4 users of 32,768 tokens, 496,246,044 for 4 of 262,144 and 774,772,204 for 16 of
+/// 262,144, the same after its users' prompts at once (an image took the tower's room, which the plan holds apart); the most of any model,
+/// 1,423,060,216 for 4 users. Each is within the rule's figure for its users and context. Its plan on the L4's preset for 4 users holds the rule's figure
+/// beside its tower's room (1,082,232,320 bytes), where it held 3 GiB less the reserve and a twentieth of the free memory (4,679,267,430 bytes with the room).
+#[test]
+fn the_dynamic_routes_work_is_the_executors_measured_peak() {
+    assert!([0u64, 16 << 30, 80 << 30].iter().all(|&f| dynamic_work_of(f) == dynamic_work_for(1, 0)));
+    for (users, ctx, held) in [(4usize, 32768usize, 451_931_420u64), (4, 262_144, 496_246_044), (16, 262_144, 774_772_204), (4, 32768, 1_423_060_216)] {
+        assert!(dynamic_work_for(users, ctx) >= held, "{users} users of {ctx}: {} for {held}", dynamic_work_for(users, ctx));
+    }
+    let (config, table) = recorded_release("MiniCPM-V-4.7-1B");
+    let c = mc(&config);
+    let room = crate::runtime::describe::describe_config(&c).map_or(0, |d| sizing::tower_room(&d, &c));
+    assert_eq!(room, 1_082_232_320);
+    let dir = model_dir("minicpm-work", "MiniCPM-V-4.7-1B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let f = fit_report(&args(&["fit", &format!("{}:penguin", dir.display()), "--machine", "l4", "--users", "4"])).unwrap_or_else(|r| panic!("{}", r.what));
+    let ctx = f.json["context"].as_u64().unwrap() as usize;
+    assert_eq!((f.json["level"].as_str(), f.json["work_bytes"].as_u64()), (Some("penguin"), Some(dynamic_work_for(4, ctx) + room)), "{}", f.text);
+    assert!(f.json["work_bytes"].as_u64().unwrap() < 4_679_267_430, "{}", f.text);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
 /// The planner's keys and values a token (`Shape::kv_full`, `kv_sliding`) against what the executor's pools take a token (each ring's `token_bytes`, bf16), for a random case of each

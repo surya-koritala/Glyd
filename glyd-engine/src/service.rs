@@ -1541,6 +1541,90 @@ fn no_prompt(path: &str, body: &[u8]) -> bool {
 
 // ---- HTTP --------------------------------------------------------------------------------------------------------------------------------------------------------
 
+/// A connection the service answers: its socket, or the TLS stream over it where the service serves TLS (`--tls-cert`; the handshake is made as the
+/// request is first read, within the time of its head).
+pub(crate) enum Stream {
+    Plain(TcpStream),
+    #[cfg(not(target_arch = "wasm32"))]
+    Tls(Box<crate::server::tls::Blocking>),
+}
+
+impl Stream {
+    /// The socket under it.
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Stream::Plain(s) => s,
+            #[cfg(not(target_arch = "wasm32"))]
+            Stream::Tls(t) => t.sock(),
+        }
+    }
+
+    fn peer_addr(&self) -> std::io::Result<SocketAddr> {
+        self.tcp().peer_addr()
+    }
+
+    fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        self.tcp().set_write_timeout(d)
+    }
+
+    /// Whether it came over TLS (the page's own origin is then `https://`).
+    fn is_tls(&self) -> bool {
+        !matches!(self, Stream::Plain(_))
+    }
+
+    fn set_nodelay(&self, on: bool) -> std::io::Result<()> {
+        self.tcp().set_nodelay(on)
+    }
+
+    /// A read within `until`, the whole of it: one socket read given what is left (`server::read_until_deadline`), or over TLS each of the socket's reads the
+    /// read makes given what is left then (`tls::Blocking::read_until`), so that a client that spaces its bytes cannot hold the connection past `until`.
+    fn read_until(&mut self, until: Instant, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(s) => crate::server::read_until_deadline(s, until, buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            Stream::Tls(t) => t.read_until(Some(until), buf),
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.read(buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            Stream::Tls(t) => t.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.write(buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            Stream::Tls(t) => t.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Stream::Plain(s) => s.flush(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Stream::Tls(t) => t.flush(),
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // (TLS's close goes out before the socket's: a client reads the end of an answer that has no length as an end, not as a cut)
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Stream::Tls(t) = self {
+            t.close();
+        }
+    }
+}
+
 struct Request {
     method: String,
     path: String,
@@ -1555,10 +1639,11 @@ impl Request {
 }
 
 /// A request read from `s`: its head (capped), and its body by Content-Length (capped; a chunked body is refused).
-fn read_request(s: &mut TcpStream) -> Result<Request, (u16, String)> {
-    // (the head within HEAD_TIMEOUT and the body within BODY_TIMEOUT of it, whole: a client that sends a byte a minute does not hold the connection; a write waits WRITE_TIMEOUT)
+fn read_request(s: &mut Stream, times: &crate::server::Times) -> Result<Request, (u16, String)> {
+    // (the head within its time (HEAD_TIMEOUT) and the body within its time (BODY_TIMEOUT) after it, each the whole: a client that sends a byte a minute, in plain or
+    // over TLS, does not hold the connection; a write waits WRITE_TIMEOUT)
     s.set_write_timeout(Some(crate::server::WRITE_TIMEOUT)).ok();
-    let head_until = std::time::Instant::now() + crate::server::HEAD_TIMEOUT;
+    let head_until = std::time::Instant::now() + times.head;
     let mut buf = Vec::new();
     let mut byte = [0u8; 4096];
     let end = loop {
@@ -1568,7 +1653,7 @@ fn read_request(s: &mut TcpStream) -> Result<Request, (u16, String)> {
         if buf.len() > MAX_HEAD {
             return Err((431, "the request's head is too long".into()));
         }
-        match crate::server::read_until_deadline(s, head_until, &mut byte) {
+        match s.read_until(head_until, &mut byte) {
             Ok(0) => return Err((400, "the connection closed before the request was whole".into())),
             Ok(n) => buf.extend_from_slice(&byte[..n]),
             Err(e) => return Err(crate::server::read_failure(&e)),
@@ -1595,9 +1680,9 @@ fn read_request(s: &mut TcpStream) -> Result<Request, (u16, String)> {
         return Err((413, format!("the request body is over {} MB", MAX_BODY >> 20)));
     }
     let mut body = buf[end + 4..].to_vec();
-    let body_until = std::time::Instant::now() + crate::server::BODY_TIMEOUT;
+    let body_until = std::time::Instant::now() + times.body;
     while body.len() < len {
-        let n = crate::server::read_until_deadline(s, body_until, &mut byte).map_err(|e| crate::server::read_failure(&e))?;
+        let n = s.read_until(body_until, &mut byte).map_err(|e| crate::server::read_failure(&e))?;
         if n == 0 {
             return Err((400, "the connection closed before the body was whole".into()));
         }
@@ -1631,12 +1716,12 @@ fn reason(code: u16) -> &'static str {
 }
 
 /// An error as Ollama's API says one (`{"error": "..."}`): the answer to its own routes (`error_for`).
-fn ollama_error(s: &mut TcpStream, code: u16, why: &str) {
+fn ollama_error(s: &mut Stream, code: u16, why: &str) {
     respond(s, code, "application/json; charset=utf-8", &serde_json::json!({ "error": why }).to_string());
 }
 
 /// An error in the shape of the API `path` is: Ollama's `{"error": "..."}` for its own routes (`/api/...`), which its clients read, OpenAI's for the rest.
-fn error_for(s: &mut TcpStream, path: &str, code: u16, why: &str) {
+fn error_for(s: &mut Stream, path: &str, code: u16, why: &str) {
     if path.starts_with("/api/") {
         ollama_error(s, code, why);
     } else {
@@ -1644,7 +1729,7 @@ fn error_for(s: &mut TcpStream, path: &str, code: u16, why: &str) {
     }
 }
 
-fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) {
+fn respond(s: &mut Stream, code: u16, ctype: &str, body: &str) {
     // (a 503 is the service's refusal of a request it has no room for now: a client and a load balancer try again, #578)
     let retry = if code == 503 { "Retry-After: 1\r\n" } else { "" };
     let head = format!(
@@ -1657,7 +1742,7 @@ fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) {
 }
 
 /// An OpenAI-style error answer.
-fn error(s: &mut TcpStream, code: u16, why: &str) {
+fn error(s: &mut Stream, code: u16, why: &str) {
     let kind = match code {
         401 => "authentication_error",
         404 => "invalid_request_error",
@@ -1824,6 +1909,8 @@ struct Server {
     admin: Admin,
     /// The repos a pull or a delete works on now: another pull or delete of one is refused while it runs.
     busy: Mutex<HashSet<String>>,
+    /// The times a connection is given: its TLS handshake, its request's head and body (`server::Times`; a test's are short).
+    times: crate::server::Times,
 }
 
 /// Whether a request is one that manages the models or the service (#563): a pull, a delete, a load, an unload, a pin, a stop. It carries the account's secret, and
@@ -1896,15 +1983,27 @@ pub fn hub_model(name: &str, manifest: &Manifest) -> Result<(String, Option<Stri
 
 /// Whether the client on `s` has closed the connection: a look at what it sent past its request, which finds its end where it left and nothing yet where it
 /// waits (a request that came after the pull's, on the same connection, is not read: the service closes each connection after its answer).
-fn client_left(s: &TcpStream) -> bool {
-    if s.set_nonblocking(true).is_err() {
+fn client_left(s: &mut Stream) -> bool {
+    let tcp = s.tcp();
+    if tcp.set_nonblocking(true).is_err() {
         return false;
     }
-    let left = match s.peek(&mut [0u8; 1]) {
-        Ok(n) => n == 0,
+    let left = match tcp.peek(&mut [0u8; 1]) {
+        Ok(0) => true,
+        // (over TLS what came may be the client's close_notify: TLS reads it, and a close is an end)
+        #[cfg(not(target_arch = "wasm32"))]
+        Ok(_) if matches!(s, Stream::Tls(_)) => {
+            let mut one = [0u8; 1];
+            match s.read(&mut one) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+            }
+        }
+        Ok(_) => false,
         Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
     };
-    let _ = s.set_nonblocking(false);
+    let _ = s.tcp().set_nonblocking(false);
     left
 }
 
@@ -2079,7 +2178,7 @@ impl Server {
 
     /// `POST /api/create` (`{"model": NAME, "from": BASE, "system", "template", "parameters", "messages", "license"}`, or an older client's `modelfile`): the
     /// variant NAME kept, over a model that is downloaded. A field Glyd does not take is named in the refusal.
-    fn create(&self, s: &mut TcpStream, req: &Request) {
+    fn create(&self, s: &mut Stream, req: &Request) {
         let Some(dir) = self.models.variants.clone() else { return ollama_error(s, 501, "this service keeps no variants") };
         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
         let name = asked_name(&req.body);
@@ -2106,7 +2205,7 @@ impl Server {
     }
 
     /// `POST /api/copy` (`{"source": A, "destination": B}`): `variant::copy_in`, a copy of a variant or a variant over a model with nothing of its own.
-    fn copy(&self, s: &mut TcpStream, req: &Request) {
+    fn copy(&self, s: &mut Stream, req: &Request) {
         let Some(dir) = self.models.variants.clone() else { return ollama_error(s, 501, "this service keeps no variants") };
         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
         let (Some(src), Some(dst)) = (v["source"].as_str(), v["destination"].as_str()) else {
@@ -2131,7 +2230,7 @@ impl Server {
 
     /// `POST /api/show` of a variant: its base's answer (loaded for it, as any `/api/show` through the service is), with the variant's Modelfile, its
     /// parameters, its system prompt and its base as `parent_model`.
-    fn show_variant(&self, s: &mut TcpStream, spec: &Spec, v: &crate::variant::Variant, autoload: Option<bool>) {
+    fn show_variant(&self, s: &mut Stream, spec: &Spec, v: &crate::variant::Variant, autoload: Option<bool>) {
         let lease = match self.pool.acquire_asked(spec, autoload) {
             Ok(l) => l,
             Err((code, why)) => return ollama_error(s, code, &why),
@@ -2176,11 +2275,11 @@ impl Server {
 
     /// `GET /v1/glyd/events`: the service's state as it is now (event `status`: what `/v1/glyd/service` says), then each event as it happens (`Events`), as
     /// server-sent events (`data: {...}`), until the watcher leaves; a comment line every `WATCH_BEAT` finds one that left.
-    fn watch(&self, s: &mut TcpStream) {
+    fn watch(&self, s: &mut Stream) {
         let Some(rx) = self.pool.events.watch() else { return error(s, 503, &format!("{MAX_WATCHERS} watchers follow the events already")) };
         let mut now: serde_json::Value = serde_json::from_str(&self.pool.status_json(self.port)).unwrap_or_default();
         now["event"] = "status".into();
-        let send = |s: &mut TcpStream, t: &str| s.write_all(t.as_bytes()).and_then(|_| s.flush()).is_ok();
+        let send = |s: &mut Stream, t: &str| s.write_all(t.as_bytes()).and_then(|_| s.flush()).is_ok();
         let head =
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
         if !send(s, head) || !send(s, &format!("data: {now}\n\n")) {
@@ -2203,8 +2302,8 @@ impl Server {
     /// `{"status": "success"}` or `{"error": ...}` (one object where `stream` is false). A file that is here already is not fetched again, and one that a pull
     /// that was cut off left in part goes on from where it stopped. A client that leaves stops the pull, as Ollama's does (an `ollama pull` stopped with Ctrl-C):
     /// what it fetched stays for the next. The events say it too (`pulling`, `pulled`, `pull_failed`, `pull_cancelled`).
-    fn pull(&self, s: &mut TcpStream, req: &Request, ollama: bool) {
-        let fail = |s: &mut TcpStream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
+    fn pull(&self, s: &mut Stream, req: &Request, ollama: bool) {
+        let fail = |s: &mut Stream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
         let name = asked_name(&req.body);
         let stream = v.get("stream").and_then(|x| x.as_bool()) != Some(false);
@@ -2226,7 +2325,7 @@ impl Server {
         // (a client that left stops the pull, as Ollama's does: seen as each line of progress is said, by the write where the pull streams and by the
         // connection's end where it does not; what it fetched is kept, and the next pull goes on from it)
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(!alive));
-        let mut say = |s: &mut TcpStream, line: serde_json::Value| {
+        let mut say = |s: &mut Stream, line: serde_json::Value| {
             if stream && alive {
                 alive = s.write_all(format!("{line}\n").as_bytes()).and_then(|_| s.flush()).is_ok();
             }
@@ -2347,8 +2446,8 @@ impl Server {
     /// `DELETE /api/delete` and `POST /v1/glyd/delete` (`{"model": NAME}`): the model's files taken out of the store (`models::remove_in`: the Hub cache's
     /// directories of its repos and their packed copies, by the names the store knows them by, never a path the request gives). A model that is loaded and idle is
     /// unloaded first; one that is in use, being loaded, pulled or deleted is not removed (409), and none of its copies is loaded while its files go.
-    fn delete(&self, s: &mut TcpStream, req: &Request, ollama: bool) {
-        let fail = |s: &mut TcpStream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
+    fn delete(&self, s: &mut Stream, req: &Request, ollama: bool) {
+        let fail = |s: &mut Stream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
         let name = asked_name(&req.body);
         // (a variant holds no weights: its file goes, and its base stays; a server of its own that is idle goes with it)
         if let Some(dir) = &self.models.variants {
@@ -2395,7 +2494,7 @@ impl Server {
 
     /// `POST /abort_request` passed to every loaded model, and the requests they asked to end added up. An abort of every request (`all`) passed the service's
     /// checks of a request that manages it; each model is sent it with the account's secret for its own port, as `glyd serve` holds such a request.
-    fn abort(&self, s: &mut TcpStream, req: &Request, all: bool) {
+    fn abort(&self, s: &mut Stream, req: &Request, all: bool) {
         let body = String::from_utf8_lossy(&req.body).into_owned();
         let mut n = 0;
         for name in self.pool.loaded() {
@@ -2413,16 +2512,16 @@ impl Server {
         respond(s, 200, "application/json", &serde_json::json!({"aborted": n}).to_string());
     }
 
-    fn handle(&self, mut s: TcpStream) {
+    fn handle(&self, mut s: Stream) {
         let peer = s.peer_addr().ok().map(|a| a.ip());
-        let req = match read_request(&mut s) {
+        let req = match read_request(&mut s, &self.times) {
             Ok(r) => r,
             Err((code, why)) => return error(&mut s, code, &why),
         };
         let (path, query) = req.path.split_once('?').map_or((req.path.as_str(), ""), |(p, q)| (p, q));
         let path = path.to_string();
         // a name that DNS points at this computer, and another web page's script, are refused as `glyd serve` refuses them (an address the user chose with --host turns this off)
-        if let Some((code, why)) = crate::server::refusal(req.header("host").unwrap_or(""), req.header("origin").unwrap_or(""), self.local_only) {
+        if let Some((code, why)) = crate::server::refusal(req.header("host").unwrap_or(""), req.header("origin").unwrap_or(""), self.local_only, s.is_tls()) {
             return error_for(&mut s, &path, code, &why);
         }
         // (the token endpoints under other servers' names are a model's own, as /v1's are: behind the key, and passed to the model the body names)
@@ -2444,7 +2543,7 @@ impl Server {
         let abort_all = (req.method.as_str(), path.as_str()) == ("POST", "/abort_request") && crate::server::abort_of(&req.body).is_ok_and(|r| r.is_none());
         if manage_route(&req.method, &path) || abort_all {
             let ollama = path.starts_with("/api/");
-            let say = |s: &mut TcpStream, why: &str| if ollama { ollama_error(s, 403, why) } else { error(s, 403, why) };
+            let say = |s: &mut Stream, why: &str| if ollama { ollama_error(s, 403, why) } else { error(s, 403, why) };
             if let Some(why) = manage_refusal(peer, self.admin.remote) {
                 return say(&mut s, &why);
             }
@@ -2662,7 +2761,7 @@ fn autoload_of(query: &str) -> Option<bool> {
 }
 
 /// The request passed to the worker on `port` and its answer streamed back to the end (the connection is closed after it on both sides, so a server-sent stream is passed as it comes).
-fn forward(client: &mut TcpStream, req: &Request, port: u16) {
+fn forward(client: &mut Stream, req: &Request, port: u16) {
     let Ok(mut up) = TcpStream::connect(("127.0.0.1", port)) else { return error(client, 503, "the model's program is not answering") };
     let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n", req.method, req.path);
     for (k, v) in &req.headers {
@@ -2694,7 +2793,42 @@ fn forward(client: &mut TcpStream, req: &Request, port: u16) {
     let _ = up.shutdown(Shutdown::Both);
 }
 
-/// Starts the service on `addr`: returns the address it listens on and the flag that stops it. The threads run until the flag is set.
+/// A connection as the service serves it: TLS where it serves TLS and the client's first byte begins a TLS handshake (a record of type 22). With TLS on,
+/// plain HTTP is still taken from this computer's own address, for this computer's commands (`glyd ps`, `stop`, `pin`, `run`), except where client
+/// certificates are required: there every connection shows one. A plain request from another address is answered 400 with the address to use. None:
+/// the connection is let go.
+fn tls_or_plain(s: TcpStream, tls: Option<&crate::server::tls::Tls>, times: &crate::server::Times) -> Option<Stream> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(t) = tls {
+        // (the first byte and the whole handshake within the handshake's time)
+        let until = Instant::now() + times.handshake;
+        s.set_read_timeout(Some(times.handshake)).ok()?;
+        s.set_write_timeout(Some(crate::server::WRITE_TIMEOUT)).ok()?;
+        let mut first = [0u8; 1];
+        if s.peek(&mut first).ok()? == 0 {
+            return None;
+        }
+        if first[0] == 0x16 {
+            return t.blocking(s, until).ok().map(|t| Stream::Tls(Box::new(t)));
+        }
+        let local = s.peer_addr().is_ok_and(|p| p.ip().is_loopback());
+        if !local || t.files().client_auth == crate::server::tls::ClientAuth::Required {
+            let mut s = Stream::Plain(s);
+            let port = s.tcp().local_addr().map_or(0, |a| a.port());
+            // (the request read first: an answer to a client that is still writing may be lost to the reset of its connection)
+            let _ = read_request(&mut s, times);
+            error(&mut s, 400, &format!("this port serves HTTPS: https://HOST:{port}/ (a plain request is taken from this computer's own address only, and not where client certificates are required)"));
+            return None;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (tls, times);
+    Some(Stream::Plain(s))
+}
+
+/// Starts the service on `addr` (the tests' service: no TLS): returns the address it listens on and the flag that stops it. The threads run until the flag is set.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn serve(
     addr: &str,
     pool: Pool,
@@ -2705,6 +2839,24 @@ fn serve(
     local_only: bool,
     models: Models,
     admin: Admin,
+) -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicBool>, Arc<Server>), std::io::Error> {
+    serve_with(addr, pool, manifest, local, key, secret, local_only, models, admin, None, crate::server::Times::default())
+}
+
+/// `serve` with the TLS its connections are served with, where it is on.
+#[allow(clippy::too_many_arguments)]
+fn serve_with(
+    addr: &str,
+    pool: Pool,
+    manifest: Manifest,
+    local: Box<dyn Fn() -> Vec<models::Local> + Send + Sync>,
+    key: Option<String>,
+    secret: String,
+    local_only: bool,
+    models: Models,
+    admin: Admin,
+    tls: Option<Arc<crate::server::tls::Tls>>,
+    times: crate::server::Times,
 ) -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicBool>, Arc<Server>), std::io::Error> {
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
@@ -2722,6 +2874,7 @@ fn serve(
         life: Arc::default(),
         admin,
         busy: Mutex::default(),
+        times,
     });
     // (the models the config file says are loaded at the start, one after another on a thread of their own: llama.cpp's `load-on-startup`; each is then a model
     // like any other, unloaded when idle unless pinned)
@@ -2736,11 +2889,17 @@ fn serve(
         }
     });
     let accept = sv.clone();
+    // (TLS where the service serves it: each connection takes the certificate in use as it comes, and the handshake is made within the time of the
+    // request's head as it is first read)
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(s) = conn else { continue };
             let sv = accept.clone();
-            std::thread::spawn(move || sv.handle(s));
+            let tls = tls.clone();
+            std::thread::spawn(move || {
+                let Some(s) = tls_or_plain(s, tls.as_deref(), &sv.times) else { return };
+                sv.handle(s)
+            });
         }
     });
     let reaper = sv.clone();
@@ -2833,6 +2992,15 @@ pub fn run(a: &Args) -> i32 {
             return 1;
         }
     }
+    // (TLS on the service's own listener: the files checked here, before anything loads; renewed files are loaded on SIGHUP and when they change)
+    let tls = match crate::server::tls::configure(&|k| a.flag(k).map(str::to_string), "glyd service") {
+        Ok(on) => on,
+        Err(e) => {
+            eprintln!("glyd service: {e}");
+            return 1;
+        }
+    };
+    let scheme = if tls { "https" } else { "http" };
     // (what every model's server would refuse at its start is refused here, once: a chat template file that does not parse, a default for it that is not one)
     if let Err(r) = crate::cli::template_check(a) {
         eprintln!("glyd service: {}{}", r.what, if r.fix.is_empty() { String::new() } else { format!(". {}", r.fix) });
@@ -2886,7 +3054,19 @@ pub fn run(a: &Args) -> i32 {
     let admin =
         Admin { store: Store::of_env(), allow_pull: a.has("allow-pull"), remote: a.has("allow-remote-manage"), unsigned_local: a.has("allow-unsigned-local") };
     let (allow_pull, remote, unsigned_local) = (admin.allow_pull, admin.remote, admin.unsigned_local);
-    let (bound, stop, sv) = match serve(&format!("{host}:{port}"), pool, manifest, local, key.clone(), secret, local_only, models, admin) {
+    let (bound, stop, sv) = match serve_with(
+        &format!("{host}:{port}"),
+        pool,
+        manifest,
+        local,
+        key.clone(),
+        secret,
+        local_only,
+        models,
+        admin,
+        crate::server::tls::current(),
+        crate::server::Times::default(),
+    ) {
         Ok(x) => x,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
             let who = port_owner(port).map_or("another program".to_string(), |w| w);
@@ -2900,12 +3080,21 @@ pub fn run(a: &Args) -> i32 {
     };
     if let Some(h) = a.flag("host").filter(|h| !local_only && !h.is_empty()) {
         eprintln!(
-            "glyd service: listening on {h}: anyone who can reach this computer's network address can send the models prompts, and the traffic is plain HTTP, not encrypted (use a VPN or an SSH tunnel). {}",
-            if key.is_some() { "The API key guards /v1 only." } else { "There is NO API key (--insecure-no-auth): set one with GLYD_API_KEY=KEY (in the environment, not on the command line)." }
+            "glyd service: listening on {h}: anyone who can reach this computer's network address can send the models prompts{} {}",
+            if tls {
+                ", over TLS (--tls-cert)."
+            } else {
+                ", and the traffic is plain HTTP, not encrypted (serve TLS with --tls-cert and --tls-key, or use a VPN or an SSH tunnel)."
+            },
+            if key.is_some() {
+                "The API key guards /v1 only."
+            } else {
+                "There is NO API key (--insecure-no-auth): set one with GLYD_API_KEY=KEY (in the environment, not on the command line)."
+            }
         );
     }
     eprintln!(
-        "glyd service: listening on http://{bound} (models load on request, unload after {} idle, up to {max_loaded} held; log of each: {})",
+        "glyd service: listening on {scheme}://{bound} (models load on request, unload after {} idle, up to {max_loaded} held; log of each: {})",
         keep_alive.map_or("never".to_string(), human),
         crate::os::tilde(&log_dir())
     );
@@ -3897,8 +4086,9 @@ pub(crate) mod tests {
                     if !u2.load(Ordering::SeqCst) {
                         break;
                     }
-                    let Ok(mut s) = conn else { continue };
-                    let req = read_request(&mut s);
+                    let Ok(s) = conn else { continue };
+                    let mut s = Stream::Plain(s);
+                    let req = read_request(&mut s, &crate::server::Times::default());
                     match req {
                         Ok(r) if r.path == "/health" => respond(&mut s, 200, "application/json", "{\"status\":\"ok\"}"),
                         // (an abort: one request asked to end where it carries the account's secret for this port)
@@ -4500,6 +4690,19 @@ pub(crate) mod tests {
 
     /// `live_service` with what it serves its models with (`models`: the config file's sections, the variants).
     fn live_with(f: &Arc<Fakes>, keep: Option<Duration>, key: Option<&str>, local_only: bool, models: Models) -> (SocketAddr, Arc<Server>) {
+        live_tls(f, keep, key, local_only, models, None, crate::server::Times::default())
+    }
+
+    /// `live_with` serving `tls` where it is given.
+    fn live_tls(
+        f: &Arc<Fakes>,
+        keep: Option<Duration>,
+        key: Option<&str>,
+        local_only: bool,
+        models: Models,
+        tls: Option<Arc<crate::server::tls::Tls>>,
+        times: crate::server::Times,
+    ) -> (SocketAddr, Arc<Server>) {
         let have = || {
             ["a/x", "a/y", "a/z"].iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }).collect()
         };
@@ -4510,10 +4713,67 @@ pub(crate) mod tests {
             fit: Box::new(made_up_fit),
         };
         let admin = Admin { store: none, allow_pull: false, remote: false, unsigned_local: false };
-        let (addr, _stop, sv) =
-            serve("127.0.0.1:0", pool(f, keep, 2), Manifest::load(), Box::new(have), key.map(str::to_string), SECRET.to_string(), local_only, models, admin)
-                .unwrap();
+        let (addr, _stop, sv) = serve_with(
+            "127.0.0.1:0",
+            pool(f, keep, 2),
+            Manifest::load(),
+            Box::new(have),
+            key.map(str::to_string),
+            SECRET.to_string(),
+            local_only,
+            models,
+            admin,
+            tls,
+            times,
+        )
+        .unwrap();
         (addr, sv)
+    }
+
+    /// The service serves TLS on its own listener: a request over HTTPS is answered (the model list, a reply passed from its model's worker, /health); plain
+    /// HTTP is still taken from this computer's own address (its commands': `glyd ps`, `stop`) where client certificates are not required. Where they are,
+    /// a client without one is refused at the handshake, and a plain request is answered 400 with the address to use.
+    #[test]
+    fn the_service_serves_tls_and_plain_only_from_this_computer() {
+        use crate::server::tls::{tests as t, ClientAuth, Tls};
+        let ca = t::Authority::new("Test CA");
+        let clients = t::Authority::new("Clients CA");
+        let leaf = ca.leaf(&["localhost"], 2020, 2099, false);
+        let mine = clients.leaf(&["client-a"], 2020, 2099, true);
+        let dir = t::Dir::new("service");
+        let f = Fakes::new();
+        let tls = Arc::new(Tls::new(t::files(&dir, &leaf, None, ClientAuth::Off)).unwrap());
+        let (addr, sv) = live_tls(&f, None, None, true, Models::default(), Some(tls), crate::server::Times::default());
+        let c = t::client(&ca, None);
+        let (code, list) = t::https(addr, &c, "GET", "/v1/models", "").unwrap();
+        assert!(code == 200 && list.contains("a/x"), "{list}");
+        let (code, reply) = t::https(addr, &c, "POST", "/v1/chat/completions", r#"{"model":"a/x","messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        assert!(code == 200 && reply.contains("data: [DONE]"), "{reply}");
+        assert_eq!(t::https(addr, &c, "GET", "/health", "").unwrap().0, 200);
+        assert_eq!(http(addr, "GET", "/health", &[], "").0, 200, "plain from this computer's own address");
+        sv.pool.shutdown();
+        let tls = Arc::new(Tls::new(t::files(&dir, &leaf, Some(&clients), ClientAuth::Required)).unwrap());
+        let (addr, sv) = live_tls(&f, None, None, true, Models::default(), Some(tls), crate::server::Times::default());
+        assert!(t::https(addr, &c, "GET", "/health", "").is_err(), "no client certificate");
+        assert_eq!(t::https(addr, &t::client(&ca, Some(&mine)), "GET", "/health", "").unwrap().0, 200);
+        let (code, said) = http(addr, "GET", "/health", &[], "");
+        assert!(code == 400 && said.contains("serves HTTPS"), "{code} {said}");
+        sv.pool.shutdown();
+    }
+
+    /// The service's slow TLS peers (`tls::tests::slow_peers_are_let_go_at_their_time`): a handshake that stalls or drips is let go at the handshake's time, a
+    /// request dripped inside one TLS record at the head's (each read of the socket is given what is left of the time, not the whole of it again), and a slow
+    /// honest client is answered.
+    #[test]
+    fn the_service_lets_slow_tls_peers_go_at_their_time() {
+        use crate::server::tls::{tests as t, ClientAuth, Tls};
+        let ca = t::Authority::new("Test CA");
+        let leaf = ca.leaf(&["localhost"], 2020, 2099, false);
+        let dir = t::Dir::new("service-slow");
+        let tls = Arc::new(Tls::new(t::files(&dir, &leaf, None, ClientAuth::Off)).unwrap());
+        let (addr, sv) = live_tls(&Fakes::new(), None, None, true, Models::default(), Some(tls), t::short_times());
+        t::slow_peers_are_let_go_at_their_time(addr, &ca);
+        sv.pool.shutdown();
     }
 
     /// Every request that writes or removes something in the store of variants (a create, a copy, a delete) is refused without the account's secret, or with a
@@ -4688,8 +4948,8 @@ pub(crate) mod tests {
         let sp = squat.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for c in squat.incoming().flatten() {
-                let mut c = c;
-                let _ = read_request(&mut c);
+                let mut c = Stream::Plain(c);
+                let _ = read_request(&mut c, &crate::server::Times::default());
                 respond(&mut c, 200, "application/json", "{\"status\":\"ok\",\"service\":\"glyd\",\"proof\":\"0000\"}");
             }
         });
