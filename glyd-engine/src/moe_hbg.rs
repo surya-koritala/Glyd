@@ -668,7 +668,7 @@ pub(crate) mod testing {
         for &b in bits {
             let gate_up: Vec<f32> = (0..u * width).map(|_| rng.bf(0.05)).collect();
             let down: Vec<f32> = (0..width * inter).map(|_| rng.bf(0.05)).collect();
-            let (e, _) = code_expert(&gate_up, &down, width, inter, &s, rot, b, None).unwrap();
+            let (e, _) = code_expert(&gate_up, &down, width, inter, &s, rot, b, &crate::hb_codec::Rounding::default()).unwrap();
             experts.push(e);
             release.push((gate_up, down));
         }

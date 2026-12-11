@@ -425,6 +425,101 @@ fn a_served_lossy_levels_pools_hold_a_compressed_rings_context() {
     }
 }
 
+/// The pools a served plan's keys, values and states make by the executor's rule (src/dynamic/rows.rs `page`: the plan's bytes less every user's states and
+/// their copies, `SeqRoom::pool_budget`, then `rows::pool_blocks`), as the loader lowers the model for the context (`qwen4x::stage_held`): whether they hold
+/// one sequence's `ctx` tokens in every group. None where a ring has a window of its own (the case below has none).
+fn pools_hold(
+    lows: &mut std::collections::HashMap<usize, crate::dynamic::ModelDesc>,
+    c: &ModelConfig,
+    users: usize,
+    kv: u64,
+    ctx: usize,
+    chunk: usize,
+) -> Option<bool> {
+    let low = lows.entry(ctx + chunk + 16).or_insert_with(|| crate::dynamic::split::lowered_of(c, ctx + chunk + 16).unwrap());
+    if low.rings.iter().any(|r| r.window > 0) {
+        return None;
+    }
+    let sr = crate::dynamic::SeqRoom::of(low, ctx, chunk);
+    let keep = vec![None; sr.per.len()];
+    let most: Vec<usize> = sr.least.iter().map(|l| l * users).collect();
+    let blocks = crate::dynamic::pool_blocks(sr.pool_budget(users, kv, 0), &sr.per, &sr.covers, &keep, &most, &sr.least);
+    Some(blocks.iter().zip(&sr.covers).all(|(&b, &c)| b >= ctx.div_ceil(c)))
+}
+
+/// #1076: a server's users share pools of one context (`Needs::fewer`), and the engine holds every user's states beside them. Qwen4's release on an L4
+/// (23,511,367,680 bytes free) at wren, every expert on the GPU, for 4 users at 4,096 tokens was planned at one user's states and a context, 1,049.6 MiB:
+/// less the four users' states its pools held 178 of a context's 256 blocks, and `serve` refused after an 11-minute load. The one-GPU rule's least is
+/// now every user's states and one context (`Needs::kv_shared`): at every level from the L4's free memory to a 24 GB card's, for 1 to 8 users, at the
+/// context asked or the one the plan takes, a plan's pools hold its context by the executor's rule, or the rule refuses it (`Short`) before any load.
+/// `fit` on the L4's preset plans 4 users at 4,096 tokens and refuses 8, saying the users.
+#[test]
+fn a_served_plans_pools_hold_a_context_beside_every_users_states() {
+    use crate::weights::Layout;
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let c = mc(&config);
+    let mut lows = std::collections::HashMap::new();
+    let (mut held, mut short) = (0, 0);
+    for layout in [Layout::Int6, Layout::Int5, Layout::Int4] {
+        for users in [1usize, 2, 4, 8] {
+            for asked in [None, Some(4096usize), Some(8192)] {
+                let (u, at) = (users.to_string(), asked.map(|x| x.to_string()));
+                let mut words = vec!["serve", "Qwen/Qwen4-35B-A3B", "--users", &u];
+                if let Some(x) = &at {
+                    words.extend(["--context", x]);
+                }
+                let a = args(&words);
+                let lv = sizing::level_of(&a, "Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B", layout, &c, None, None, asked).unwrap_or_else(|r| panic!("{}", r.what));
+                let n = lv.needs(layout, users, false, true, 0);
+                // (the GPU's free memory from what holds the weights and the work alone to a 24 GB card's, in steps of 32 MiB)
+                let floor = n.weights + n.chunks[0].1 + reserve_of(0);
+                for free in (floor..(24u64 << 30)).step_by(32 << 20).chain([23_511_367_680]) {
+                    let what = format!("{layout:?}, {users} users, context {asked:?}, {free} bytes free");
+                    match sizing::one_gpu(&n, free, asked, "g") {
+                        Ok(p) => {
+                            assert!(pools_hold(&mut lows, &c, p.users, p.kv, p.context, p.chunk).expect("no window"), "{what}: {p:?}");
+                            assert!(p.gpu_total() <= free, "{what}: {p:?}");
+                            held += 1;
+                        }
+                        Err(s) => {
+                            // (refused: what it needs is more than the GPU has)
+                            assert!(s.need > free, "{what}: {s:?}");
+                            short += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(held > 100 && short > 100, "{held} plans, {short} refused");
+    // (the issue's case: on the L4 that refused it, wren for 4 users at 4,096 tokens holds its pools, or is refused before the load)
+    let a = args(&["serve", "Qwen/Qwen4-35B-A3B", "--context", "4096", "--users", "4"]);
+    let n =
+        sizing::level_of(&a, "Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B", Layout::Int4, &c, None, None, Some(4096)).unwrap().needs(Layout::Int4, 4, false, true, 0);
+    if let Ok(p) = sizing::one_gpu(&n, 23_511_367_680, Some(4096), "NVIDIA L4") {
+        assert_eq!(pools_hold(&mut lows, &c, p.users, p.kv, p.context, p.chunk), Some(true), "{p:?}");
+    }
+    // (`fit` on the L4's preset: 4 users at 4,096 tokens at wren, every expert on the GPU; 8 refused, the refusal saying them)
+    let dir = model_dir("qwen4-users", "Qwen4-35B-A3B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let fit = |users: &str| {
+        let words = ["fit", &format!("{}:wren", dir.to_str().unwrap()), "--machine", "l4", "--users", users, "--context", "4096"].map(String::from);
+        fit_report(&crate::args::Args::from(words))
+    };
+    let f = fit("4").unwrap_or_else(|r| panic!("{}", r.what));
+    let j = &f.json;
+    assert!(f.refusal.is_none() && j["experts"].is_null(), "{}", f.text);
+    let at = |k: &str| j[k].as_u64().unwrap_or_else(|| panic!("{k}: {}", f.text));
+    assert_eq!(at("users"), 4, "{}", f.text);
+    assert_eq!(pools_hold(&mut lows, &c, 4, at("kv_bytes"), at("context") as usize, at("chunk") as usize), Some(true), "{}", f.text);
+    let said = match fit("8") {
+        Ok(f) => f.refusal.map(|r| r.what).unwrap_or_else(|| panic!("8 users planned: {}", f.text)),
+        Err(r) => r.what,
+    };
+    assert!(said.contains("for 8 users at 4096 tokens of context"), "{said}");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
 /// The 12-bit pages by kind on the dynamic route, at the releases' shapes (#332: Qwen3.8-27B's heads of 256, Kimi-K3's latents of 512 + 64, GLM-5.3-Flash's
 /// latents): every ring the pages take is fewer bytes a token in them than in bf16 (`SeqRoom::pages`; the latent's 576 values as 5 heads of 128, one stream),
 /// so 32 users at 8,192 tokens each reserve less in them than in bf16 (`SeqRoom::most_bytes`, the rule's figure), and one user at the context more (what the

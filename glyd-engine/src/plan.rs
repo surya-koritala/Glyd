@@ -2922,8 +2922,11 @@ pub fn ladder(
     want_ctx: usize,
     size: &dyn Fn(&'static str, usize) -> Result<Option<LoadPlan>, crate::ui::Refusal>,
 ) -> Ladder {
-    // (a dense model's hummingbird is taken where it is named alone, `sizing::dense_hb_by_name`: no step down to it, nor a lower level told of it)
-    let by_name = asked != "hummingbird" && sizing::dense_hb_by_name(model, fam);
+    // (a dense model's hummingbird is taken where it is named alone, `sizing::dense_hb_by_name`, and a release's whose directory its first run makes and has
+    // not made, `sizing::hb_unmade` (`run` with no level named does not start that pass of its own accord, and `fit` chooses it only where named): no step
+    // down to it, nor a lower level told of it. On an 8 GB card with no other level loading, the ladder said Qwen4 loaded at hummingbird after a yes, where
+    // `fit`'s plan said none fits and `run` refused)
+    let by_name = asked != "hummingbird" && (sizing::dense_hb_by_name(model, fam) || sizing::hb_unmade(model, fam));
     let levels: Vec<&'static str> = fam.levels_now(model).into_iter().filter(|l| *l != "hummingbird" || !by_name).collect();
     let from = levels.iter().position(|l| *l == asked).unwrap_or(0);
     let main = (0..m.devices.len()).min_by_key(|&i| (std::cmp::Reverse(m.devices[i].free), i)).unwrap_or(0);
@@ -3555,8 +3558,16 @@ pub fn fit_cmd(a: &crate::args::Args) -> i32 {
 pub(crate) fn sizing_inputs(machine: &Machine, probed: bool) -> Option<(usize, Target, Vec<Target>, Box<dyn Fn(&[i32]) -> bool>)> {
     let main = (0..machine.devices.len()).min_by_key(|&i| (std::cmp::Reverse(machine.devices[i].free), i))?;
     let target = Target::of(&machine.devices[main], main as i32, Some(machine.ram_free));
-    let devs: Vec<Target> =
-        machine.devices.iter().enumerate().filter(|(_, d)| d.cc.0 >= 8).map(|(i, d)| Target::of(d, i as i32, Some(machine.ram_free))).collect();
+    // (the dynamic route's GPUs: NVIDIA's of Ampere or newer, and a planned backend's (AMD's, Apple's), planned as the lossy route plans them on `target`.
+    // An Apple GPU's compute capability is none (0.0): left out, the route counted no GPU of an Apple machine, and said penguin's "0 GPUs here have
+    // 0.0 GiB free" and hummingbird's "0.0 GiB of memory is free" under a header listing the GPU and its free memory)
+    let devs: Vec<Target> = machine
+        .devices
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.cc.0 >= 8 || d.vendor != Vendor::Nvidia)
+        .map(|(i, d)| Target::of(d, i as i32, Some(machine.ram_free)))
+        .collect();
     let linked = machine.peer;
     Some((main, target, devs, Box::new(move |g: &[i32]| if probed { crate::dynamic::tp::reach(g) } else { linked })))
 }
@@ -3584,7 +3595,19 @@ pub(crate) fn exact_options(
     };
     let (mut refusals, mut options, mut sized) = (Vec::new(), Vec::new(), false);
     for l in tries {
-        match sizing::size(a, model, config, l, &devs, &target, &reach, users) {
+        // (the hummingbird level of a release whose directory its first run makes, not made yet: where that run cannot make it here (no level of the release
+        // loads for the pass that counts its experts' use: `sizing::hb_make`), the level does not load here, and is said so, not planned from the directory
+        // it would make)
+        let unmakeable = || {
+            (l == "hummingbird" && sizing::hb_unmade(model, fam))
+                .then(|| sizing::hb_make(model, config, &devs, &target, &reach, machine.cores).err())
+                .flatten()
+                .map(|r| crate::ui::Refusal { what: format!("its first run at this level makes its hummingbird directory here, and cannot: {}", r.what), ..r })
+        };
+        match sizing::size(a, model, config, l, &devs, &target, &reach, users).and_then(|p| match (p, unmakeable()) {
+            (Some(_), Some(r)) => Err(r),
+            (p, _) => Ok(p),
+        }) {
             Ok(Some(lp)) => {
                 sized = true;
                 // (a level the model is not had at sizes as the one it is: a local release asked for at hummingbird is its own penguin, listed once)
@@ -4035,6 +4058,10 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let packed = packed.and(level);
     if let Some(l) = packed {
         p.notes.insert(0, format!("{model} {PACK_NOTE} {l} level: this is the plan of that level alone, the one `glyd run {model}` loads"));
+    }
+    // (a hummingbird directory given by its path: which rounding made its experts, src/hb_pack.rs `HbDir::rounding`)
+    if let Some(hb) = crate::hb_pack::HbDir::open(std::path::Path::new(levels::split_tag(model).0)).ok().flatten() {
+        p.notes.push(crate::hb_pack::rounding_words(&hb.rounding).to_string());
     }
     drop(margin_for);
     let recognised = config.recognised();
@@ -5134,6 +5161,9 @@ pub mod sizing {
         /// A sequence's bytes besides its tokens' (recurrent states, sliding layers' rings), and a token's keys and values in one sequence.
         pub per_seq: u64,
         pub per_token: u64,
+        /// What every user's sequence holds where they share pools of one context (`fewer`), whatever its tokens: its recurrent states and their copy at its
+        /// mark (src/dynamic/rows.rs `SeqRoom::fixed`), of `per_seq`.
+        pub per_user: u64,
         /// What the keys and values take once whatever the users, at the context (the 12-bit pages' pools': `kv12::once_bytes`; nothing for bf16 rings).
         pub once: Once,
         pub users: usize,
@@ -5168,17 +5198,20 @@ pub mod sizing {
         let reserve = reserve_of(free);
         let fixed = n.weights + n.draft + n.chunks.last().map_or(0, |c| c.1) + reserve;
         let kv = |seqs: u64, ctx: usize| n.kv(seqs, ctx);
-        // (the tokens each of `seqs` sequences has room for beside `fixed`; where something is once and grows with the context, the most that fits, found by halves
-        // below the bound without it)
-        let most = |seqs: u64| -> usize {
-            let top = (free.saturating_sub(fixed + n.per_seq * seqs + n.once.fixed) / (per * seqs)) as usize;
+        // (the keys, values and states a plan holds at the least: every user's context, or where the users share pools of blocks, every user's states and one
+        // context, as the engine sizes its pools (src/dynamic/rows.rs `page`: the plan's bytes less every user's states, then one sequence's context in every group))
+        let least = |ctx: usize| if n.fewer { n.kv_shared(users, ctx) } else { kv(users, ctx) };
+        // (the tokens of context `need` has room for beside `fixed`, `seqs` sequences holding them; where something is once and grows with the context, the most
+        // that fits, found by halves below the bound without it)
+        let most = |seqs: u64, need: &dyn Fn(usize) -> u64| -> usize {
+            let top = (free.saturating_sub(fixed + need(0)) / (per * seqs)) as usize;
             if n.once.rings.is_empty() {
                 return top;
             }
             let (mut lo, mut hi) = (0usize, top);
             while lo < hi {
                 let mid = lo + (hi - lo).div_ceil(2);
-                if fixed + kv(seqs, mid) <= free {
+                if fixed + need(mid) <= free {
                     lo = mid;
                 } else {
                     hi = mid - 1;
@@ -5186,8 +5219,8 @@ pub mod sizing {
             }
             lo
         };
-        // (the tokens each sequence has room for where all `users` hold the context, and where one does)
-        let (all, one) = (most(users), most(1));
+        // (the tokens each sequence has room for where all `users` hold the context, and where they share one's)
+        let (all, one) = (most(users, &|c| kv(users, c)), most(1, &least));
         let room = if n.fewer { one } else { all };
         let want = n.want.min(n.cap);
         let ctx = match asked {
@@ -5202,17 +5235,18 @@ pub mod sizing {
         if asked.is_some_and(|a| a > n.cap) || ctx < at.min(n.least) || ctx > room {
             let at = if asked.is_some() { at } else { ctx.max(n.least) };
             let most = (room.min(n.cap) / n.page * n.page).min(asked.unwrap_or(usize::MAX));
-            // (a scheduler of rooms is refused where one sequence does not fit: its need is one's)
-            let seqs = if n.fewer { 1 } else { users };
-            return Err(Short { need: fixed + kv(seqs, at), at, most });
+            // (a scheduler of rooms is refused where its users' states and one context do not fit)
+            return Err(Short { need: fixed + least(at), at, most });
         }
         let left = free.saturating_sub(n.weights + n.draft + reserve + kv(users, ctx));
         let chunk = n.chunks.iter().copied().find(|c| c.1 <= left).or(n.chunks.last().copied()).unwrap_or((512, 0));
         let mut p = n.plan_at(ctx, chunk, free, gpu);
         if n.fewer {
-            // (a scheduler of rooms in pools of blocks holds what the GPU has left, at most every user's context, at least one's: src/dynamic/rows.rs `page`.
-            // On an A10 (23 GB) a dense model of 36 layers of 4,096 for 8 users at 16,384 tokens was planned at 31,867 MiB, the context of all eight; the server took 21,889)
-            p.kv = p.kv.min(free.saturating_sub(p.weights + p.draft + p.work + p.reserve)).max(kv(1, ctx));
+            // (a scheduler of rooms in pools of blocks holds what the GPU has left, at most every user's context, at least every user's states and one context:
+            // src/dynamic/rows.rs `page`. On an A10 (23 GB) a dense model of 36 layers of 4,096 for 8 users at 16,384 tokens was planned at 31,867 MiB, the
+            // context of all eight; the server took 21,889. On an L4, Qwen4 at wren for 4 users at 4,096 tokens was planned at one user's states and the rest:
+            // the pools held 178 of the 256 blocks of one context beside the four users' states, refused after an 11-minute load, #1076)
+            p.kv = p.kv.min(free.saturating_sub(p.weights + p.draft + p.work + p.reserve)).max(least(ctx));
         }
         Ok(p)
     }
@@ -5240,6 +5274,12 @@ pub mod sizing {
         /// The keys and values of `seqs` sequences at `ctx` tokens: each one's, and what the 12-bit pages take once whatever the sequences (`Once`).
         pub(crate) fn kv(&self, seqs: u64, ctx: usize) -> u64 {
             seqs * (self.per_seq + ctx as u64 * self.per_token.max(1)) + self.once.at(ctx)
+        }
+
+        /// The keys, values and states of `seqs` sequences that share pools of one sequence's `ctx` tokens (`fewer`): one sequence's, and every other one's
+        /// states (`per_user`), which the engine holds for each user whatever the pools hold (src/dynamic/rows.rs `SeqRoom::least_bytes`).
+        pub(crate) fn kv_shared(&self, seqs: u64, ctx: usize) -> u64 {
+            self.kv(1, ctx) + seqs.saturating_sub(1) * self.per_user
         }
 
         /// Whether the keys and values are in the executor's 12-bit pages (a ring of them takes the pages: what they spend once is counted).
@@ -5318,6 +5358,7 @@ pub mod sizing {
             bf16: cfg.matrix_bytes(),
             per_seq: 0,
             per_token: kv_per_token(cfg, twelve),
+            per_user: 0,
             once: Once { rings: dense_rings(cfg, twelve), chunk: first, fixed: pools_of(0, &[kv_per_token(cfg, false)], served).1 },
             users: users.max(1),
             fewer: true,
@@ -5765,6 +5806,9 @@ pub mod sizing {
         pub max_pos: usize,
         pub chunk: usize,
         pub page: usize,
+        /// The tokens a block of its coarsest pool covers (src/dynamic/rows.rs `ring_groups`: 16 a block, a compressed ring's entries `ratio` tokens each):
+        /// a server's context is cut to whole blocks of it, as the pools hold a context (`Dyn::page`).
+        pub cover: usize,
         pub draft: Option<u64>,
         pub smaller: Option<Smaller>,
         pub experts: Option<Result<CacheOf, String>>,
@@ -5813,6 +5857,7 @@ pub mod sizing {
                 bf16: self.bf16,
                 per_seq: state + self.rings[t],
                 per_token: self.per[t].max(1),
+                per_user: state,
                 once: Once { rings: if twelve { self.rings12.clone() } else { Vec::new() }, chunk: self.chunk, fixed },
                 users,
                 fewer: true,
@@ -5823,9 +5868,21 @@ pub mod sizing {
                 least: LOSSY_MIN_CTX,
                 cap: self.max_pos.max(LOSSY_MIN_CTX),
                 grain: 1,
-                page: self.page,
+                // (a server's pools hold its context in whole blocks of every group (src/dynamic/rows.rs `page`: the engine's context rounded up to 16, then
+                // its blocks a group): its context is cut to whole blocks of the coarsest, so the plan's bytes a token hold it. Cut to single tokens, Qwen4's
+                // context of 5,319 tokens left its pools a block short in both groups)
+                page: if served { lcm(self.page.max(1), self.cover.max(1)) } else { self.page },
             }
         }
+    }
+
+    /// The least common multiple of two counts of tokens.
+    fn lcm(a: usize, b: usize) -> usize {
+        let (mut x, mut y) = (a, b);
+        while y > 0 {
+            (x, y) = (y, x % y);
+        }
+        a / x.max(1) * b
     }
 
     /// The weights of packs `packs` (each at the layout `own` gives its key) and tensors `kept` as they are, as a lossy level holds them, each with its bytes
@@ -6075,6 +6132,7 @@ pub mod sizing {
             max_pos: low.max_pos,
             chunk: lossy.chunk,
             page: lossy.page,
+            cover: low.rings.iter().map(|r| crate::dynamic::pages::BLOCK * r.ratio.max(1)).max().unwrap_or(crate::dynamic::pages::BLOCK),
             draft,
             smaller,
             experts,
@@ -6345,8 +6403,8 @@ pub mod sizing {
                 (need <= free)
                     .then(|| format!("glyd run {} fits: the {} level, about {} at {LOSSY_MIN_CTX} tokens of context ({})", d.repo, d.level, gib(need), d.what))
             });
-            // (the need is one sequence's: the scheduler takes fewer users where the room holds fewer, `Needs::fewer`)
-            let mut r = too_big(&name, tag, gpu, free, 1, &s, asked, draft > 0, alt);
+            // (the need is one sequence's context and, where the users have states, every user's states: the scheduler shares one context's pools, `Needs::fewer`)
+            let mut r = too_big(&name, tag, gpu, free, if n.per_user > 0 { n.users } else { 1 }, &s, asked, draft > 0, alt);
             if !also.is_empty() {
                 r.what += &also;
                 r.fix = "Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory".into();
@@ -6407,9 +6465,9 @@ pub mod sizing {
             let (all, slot) = moved(k);
             n.weights.saturating_sub(all) + slot
         };
-        // (a server's pools hold every user's states and one user's context at the least (src/dynamic/rows.rs `page`), where the one-GPU rule takes one
-        // user's where the room holds no more: as few layers there as leave the room for that. On the RTX 4080 SUPER, Qwen3.8-27B served to 4 at wren with
-        // the fewest layers the rule took was refused at its pools, 0 MiB of them beside the states)
+        // (a server's pools hold every user's states and one user's context at the least (src/dynamic/rows.rs `page`; the one-GPU rule's least too,
+        // `Needs::kv_shared`), here every other user's sliding rings too (`per_seq`): as few layers there as leave the room for that. On the RTX 4080 SUPER,
+        // Qwen3.8-27B served to 4 at wren with the fewest layers the rule took was refused at its pools, 0 MiB of them beside the states)
         let at = |k: usize| {
             let with = |x: &Needs| Needs { weights: on_gpu(k), draft: 0, ..x.clone() };
             one_gpu_pages(&with(n), pages.map(with).as_ref(), free.saturating_sub(keep), asked, gpu).and_then(|p| {
@@ -8747,6 +8805,7 @@ pub mod sizing {
                 bf16: 0,
                 per_seq: 100,
                 per_token: 10,
+                per_user: 0,
                 once: Once::default(),
                 users,
                 fewer,
@@ -9206,7 +9265,8 @@ mod tests {
     /// Intern-S2-Mobius (its banks), from their recorded headers (Intern-S2-Mobius's table of tensors too, its penguin the dynamic route's); and (2026-12-07)
     /// DeepSeek-V4's DSpark releases, DeepSeek-V4-Flash-DSpark and DeepSeek-V4-Pro-DSpark, the model with its drafter, from their recorded headers.
     /// Written anew 2026-12-10 for Intern-S2-Mobius's plans alone: its banks of experts in the expert cache, each once, where the GPU does not hold them;
-    /// and 2026-12-11 for granite-swash-3b-a600m's hummingbird plans alone (#429: its experts' level, refused before as the dense level's).
+    /// and 2026-12-11 for granite-swash-3b-a600m's hummingbird plans alone (#429: its experts' level, refused before as the dense level's); and
+    /// (2026-12-11) Qwen4-35B-A3B on the L4 at its block levels, served to 4 and to 8 at 4,096 tokens (#1076: the case `serve` refused after its load).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {
@@ -9230,6 +9290,7 @@ mod tests {
             ("Intern-S2-Mobius", recorded_release("Intern-S2-Mobius").0),
             ("DeepSeek-V4-Flash-DSpark", recorded_release("DeepSeek-V4-Flash-DSpark").0),
             ("DeepSeek-V4-Pro-DSpark", recorded_release("DeepSeek-V4-Pro-DSpark").0),
+            ("Qwen4-35B-A3B", recorded_release("Qwen4-35B-A3B").0),
         ];
         let mut got = serde_json::Map::new();
         for (name, text) in &configs {
@@ -9254,7 +9315,8 @@ mod tests {
                 | "DeepSeek-V4.1-Flash-1017"
                 | "Intern-S2-Mobius"
                 | "DeepSeek-V4-Flash-DSpark"
-                | "DeepSeek-V4-Pro-DSpark" => recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS)),
+                | "DeepSeek-V4-Pro-DSpark"
+                | "Qwen4-35B-A3B" => recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS)),
                 _ => {}
             }
             let model = dir.to_str().unwrap();
@@ -9267,9 +9329,15 @@ mod tests {
                 "GLM-5.3" | "Qwen3.8-2.4T-A95B" | "Kimi-K3.1-Pro" | "DeepSeek-V4.1-Flash-1017" | "DeepSeek-V4-Flash-DSpark" | "DeepSeek-V4-Pro-DSpark"
             );
             let variants: Vec<Vec<&str>> = if big { variants.into_iter().take(2).collect() } else { variants };
-            for preset in Machine::PRESETS.into_iter().filter(|p| !big || ["rtx4080s", "l4", "h100", "8xh100"].contains(p)) {
+            // (#1076: Qwen4's release on the L4 at its block levels, served to 4 and to 8 at 4,096 tokens: every user's states beside one context; its
+            // penguin and hummingbird, the dynamic route's, are the releases' above)
+            let qwen4 = *name == "Qwen4-35B-A3B";
+            let variants: Vec<Vec<&str>> =
+                if qwen4 { vec![vec!["--users", "4", "--context", "4096"], vec!["--users", "8", "--context", "4096"]] } else { variants };
+            let presets = Machine::PRESETS.into_iter().filter(|p| if qwen4 { *p == "l4" } else { !big || ["rtx4080s", "l4", "h100", "8xh100"].contains(p) });
+            for preset in presets {
                 let nvidia = Machine::preset(preset).unwrap().devices.iter().all(|d| d.vendor == Vendor::Nvidia);
-                for level in crate::levels::names_now() {
+                for level in crate::levels::names_now().into_iter().filter(|l| !qwen4 || ["kestrel", "linnet", "wren"].contains(l)) {
                     for v in variants.iter().filter(|v| v.is_empty() || nvidia) {
                         let tag = format!("{model}:{level}");
                         let mut words = vec!["fit", tag.as_str(), "--machine", preset];

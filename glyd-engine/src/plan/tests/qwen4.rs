@@ -123,3 +123,33 @@ fn a_qwen4_release_at_hummingbird_is_planned_by_the_directory_its_first_run_make
     assert_eq!(un.plan.chosen.as_ref().map(|c| c.level), Some("kestrel"), "{:?}", un.plan.options.iter().map(|o| o.level).collect::<Vec<_>>());
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
+
+/// #1009: the lines `fit` prints of Qwen4's release agree with its plan. On the 8 GB laptop (rtx4060-laptop) no level loads: its hummingbird directory is
+/// made by a first run that counts its experts' use at a level that loads, and none does there, so the header's "Plan: none fits", the hummingbird row
+/// and the ladder say so alike, with the level named or not. Before, the row was a plan of 53.9 GiB, and the ladder said it loaded at hummingbird after a
+/// yes, a step `run` never takes for a directory not made (`fit` chooses it only where it is named). On the Apple preset (m4max-64g, a planned backend's
+/// GPU, as an AMD preset's is) the dynamic route's levels are planned on its GPU as the lossy route's are: before, that route counted no GPU of it and said
+/// "the 0 GPUs here have 0.0 GiB free" (penguin) and "0.0 GiB of memory is free" (hummingbird) under a header listing the GPU with 44.0 GiB free and 12.0
+/// GiB of memory.
+#[test]
+fn qwen4s_lines_agree_with_its_plan_on_the_laptop_and_the_apple_preset() {
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let dir = model_dir("qwen4-lines", "Qwen4-35B-A3B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let fit = |m: &str, level: Option<&str>| {
+        let model = level.map_or_else(|| dir.display().to_string(), |l| format!("{}:{l}", dir.display()));
+        fit_report(&args(&["fit", &model, "--machine", m])).unwrap_or_else(|r| panic!("{m} {level:?}: {}", r.what))
+    };
+    for level in [None, Some("hummingbird")] {
+        let f = fit("rtx4060-laptop", level);
+        let row = f.text.lines().find(|l| l.trim_start().starts_with("hummingbird ") && l.contains(" GiB ")).unwrap_or_else(|| panic!("{}", f.text));
+        assert!(f.text.contains("Plan: none fits"), "{level:?}: {}", f.text);
+        assert!(row.contains("does not fit: its first run at this level makes its hummingbird directory here, and cannot:"), "{level:?}: {row}");
+        assert!(!f.text.contains("it loads at the hummingbird level") && !f.text.contains("lower level: hummingbird"), "{level:?}: {}", f.text);
+    }
+    let f = fit("m4max-64g", None);
+    assert!(!f.text.contains("0 GPUs here") && !f.text.contains("0.0 GiB of memory is free"), "{}", f.text);
+    let penguin = f.text.lines().find(|l| l.trim_start().starts_with("penguin ")).unwrap_or_else(|| panic!("{}", f.text));
+    assert!(penguin.contains("the GPU here has 44.0 GiB free"), "{penguin}");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
