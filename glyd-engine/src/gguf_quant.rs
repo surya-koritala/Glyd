@@ -760,7 +760,9 @@ mod tests {
             let want: Vec<f32> = (0..256)
                 .map(|i| {
                     let (r, g, j) = (i / 32, i % 32 / 8, i % 8);
-                    h(d) * (1 + 2 * scale[r]) as f32 * point(&grids::IQ3S, &grids::IQ3S_LEVELS, index[8 * r + 2 * g + j / 4], j % 4) * minus(sign_bytes[4 * r + g], j)
+                    h(d) * (1 + 2 * scale[r]) as f32
+                        * point(&grids::IQ3S, &grids::IQ3S_LEVELS, index[8 * r + 2 * g + j / 4], j % 4)
+                        * minus(sign_bytes[4 * r + g], j)
                 })
                 .collect();
             same(&decoded(IQ3_S, &b), &want, &format!("IQ3_S block {round}"));
@@ -869,7 +871,9 @@ mod tests {
             let (index, scale, neg) = (s.codes(32, 2048), s.codes(8, 8), s.codes(8, 2));
             let mut b = d.to_le_bytes().to_vec();
             b.extend(index.iter().map(|&x| x as u8));
-            b.extend((0..8).flat_map(|r| (((0..4).map(|g| (index[4 * r + g] >> 8) << (3 * g)).sum::<u32>() | scale[r] << 12 | neg[r] << 15) as u16).to_le_bytes()));
+            b.extend(
+                (0..8).flat_map(|r| (((0..4).map(|g| (index[4 * r + g] >> 8) << (3 * g)).sum::<u32>() | scale[r] << 12 | neg[r] << 15) as u16).to_le_bytes()),
+            );
             assert_eq!(b.len(), 50);
             let want: Vec<f32> = (0..256)
                 .map(|i| {
@@ -917,7 +921,10 @@ mod tests {
             same(&decoded(ty, &bytes("blocks")), &want, &format!("{} of {}, {} from value {}", text("type"), text("file"), text("tensor"), v["first"]));
             seen.push(text("type"));
         }
-        for ty in ["Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS", "IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ1_S", "IQ1_M"] {
+        for ty in [
+            "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS", "IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS",
+            "IQ2_S", "IQ1_S", "IQ1_M",
+        ] {
             assert!(seen.iter().any(|s| s == ty), "no block of {ty}");
         }
     }
