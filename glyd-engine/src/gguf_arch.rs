@@ -1414,8 +1414,8 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
         &["ernie5_5"],
         "ERNIE 5.5",
         "its GGUF form is not mapped yet: no row reads its names (residual streams, a compressor of the keys, an indexer, sinks, the output \
-         product in two), and the files on the Hub hold the routed experts as MXFP4 or IQ blocks, which the engine does not decode, or as Q2_K and \
-         Q3_K blocks",
+         product in two), and the files on the Hub hold the routed experts as MXFP4 blocks, which the engine does not decode from GGUF, or as IQ, \
+         Q2_K and Q3_K blocks",
     ),
     (
         &["aliceai"],
