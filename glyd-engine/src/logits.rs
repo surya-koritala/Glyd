@@ -12477,7 +12477,11 @@ fn replies_digest(tokens: &[Vec<u32>], logits: &[Vec<u32>]) -> String {
 ///
 /// With a page budget too small for all of them at once (GLYD_ENGINE_PAGES, R4d) the prompts are run at once three more times: sequences sent back for room swapped to the host wherever they can be,
 /// swapped where that costs less than their recompute (the default), and run again from their tokens only; each run's replies against the references, its sequences sent back and swapped, and each
-/// request's first token and the mean time between its tokens. Swapped sequences go on with the cache they had, bit for bit: with prompts one a pass their replies must be the references.
+/// request's first token and the mean time between its tokens. Swapped sequences go on with the cache they had, bit for bit, and with prompts one a pass those run again from their tokens read
+/// what they wrote a step each, as it was first made (`ModelStep::replays`): with prompts one a pass every reply in all three runs must be the reference. With prompts together a sequence run
+/// again reads what it wrote in its prompt pass, whose kernels round otherwise, and its reply may part from the reference at a near tie (#1075): counted. So with a development build's
+/// GLYD_ENGINE_RESIZE=A,B (the KV cache made a quarter at round A and whole at round B, every sequence that runs sent back and run again from its tokens): a reply alone that was sent back
+/// must be the reference with prompts one a pass, and is counted with prompts together.
 ///
 /// With `--draft K` (the draft heads' cases: qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41): `users_drafted`. With `--ref --dir DIR`: the rows held to
 /// the CPU reference, `users_ref`.
@@ -12704,6 +12708,8 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     let places_made = e.expert_cache_bytes();
     let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let chunk = crate::sched::ModelStep::chunk(step);
+    // (whether a sequence sent back and run again from its tokens reads what it wrote a step each, as it was first made: with prompts one a pass, #1075)
+    let again_by_steps = crate::sched::ModelStep::replays(step);
     // (--ctx plan: the GPU memory the load and the step's sequences took, against the plan's (its weights, sequences and work: `planned_gpu_used_bytes`), and the users it holds)
     let held_to_plan = |when: &str| -> Result<bool> {
         let (Some(lp), Some(before)) = (&plan, free_before) else { return Ok(true) };
@@ -12838,16 +12844,35 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     let mut alone_logits = Vec::new();
     let mut alone_rows: Vec<Seen> = Vec::new();
     for (i, p) in prompts.iter().enumerate() {
+        let back = s.stats.preempted;
         let got = ask(&mut s, std::slice::from_ref(p), 0)?.remove(0);
         alone_logits.push(seen(&s).pop().unwrap_or_default());
         alone_rows.push((got.clone(), seen_rows(&s).pop().unwrap_or_default()));
         let same = got == reference[i];
-        fails += !same as usize;
+        // (sent back and run again from its tokens (GLYD_ENGINE_RESIZE) where it does not read what it wrote a step each: what it wrote ran again in its prompt
+        // pass, whose kernels round otherwise, so its reply may part from the reference at a near tie (#1075): counted, not refused)
+        let counted = !same && !again_by_steps && s.stats.preempted > back;
+        fails += !(same || counted) as usize;
         println!(
             "{} alone {i} ({} prompt tokens): {}",
-            if same { "PASS" } else { "FAIL" },
+            if same {
+                "PASS"
+            } else if counted {
+                "    "
+            } else {
+                "FAIL"
+            },
             p.len(),
-            if same { "the reply alone, token for token".into() } else { format!("{got:?} against {:?}", reference[i]) }
+            match (same, counted) {
+                (true, _) => "the reply alone, token for token".into(),
+                (false, true) => format!(
+                    "sent back and run again from its tokens, what it wrote read in its prompt pass (prompts together: counted, not refused): parts from the reply \
+                     alone at its token {} of {}",
+                    got.iter().zip(&reference[i]).take_while(|(a, b)| a == b).count(),
+                    got.len()
+                ),
+                (false, false) => format!("{got:?} against {:?}", reference[i]),
+            }
         );
     }
     let together = ask(&mut s, &prompts, 0)?;
@@ -12966,7 +12991,9 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                 println!("FAIL swap always: no sequence was swapped");
                 fails += 1;
             }
-            // (swapped, a sequence goes on from the cache it had; recomputed, its generated tokens run again as a prompt, whose kernels round them otherwise)
+            // (swapped, a sequence goes on from the cache it had; run again from its tokens with prompts one a pass, it reads what it wrote a step each, as it was
+            // first made (`ModelStep::replays`, #1075): with prompts one a pass every reply is the reference either way. With prompts together what it wrote runs
+            // again in its prompt pass, whose kernels round it otherwise: counted)
             if mode == SwapMode::Always
                 && one_a_pass
                 && host
@@ -12974,8 +13001,8 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
             {
                 fails += 1;
             }
-            if mode == SwapMode::Always && one_a_pass && !host && same < prompts.len() {
-                println!("FAIL swap always: replies differ from alone with prompts one a pass");
+            if one_a_pass && !host && same < prompts.len() {
+                println!("FAIL {name}: replies differ from alone with prompts one a pass");
                 fails += 1;
             }
             times.push((name, mean(&first), mean(&gap), wall));
