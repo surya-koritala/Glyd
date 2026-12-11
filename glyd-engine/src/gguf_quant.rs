@@ -59,7 +59,8 @@ pub const IQ1_M: u32 = 29;
 /// The names of the types decoded, as a refusal lists them.
 pub const NAMES: &str = "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S and IQ1_M";
 
-/// The 16 levels an IQ4_NL or IQ4_XS code stands for (the format's, the same in every file), each times the block's or the run's scale.
+/// The 16 levels an IQ4_NL or IQ4_XS code stands for, each times the block's or the run's scale: the format's, the same in every file (llama.cpp's
+/// `kvalues_iq4nl`, ggml/src/ggml-common.h).
 const LEVELS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 /// The values and the bytes of a block of type `ty`, where it is one decoded here.
