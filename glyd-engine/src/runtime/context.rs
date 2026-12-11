@@ -53,6 +53,8 @@ pub struct Context {
     /// What the model is as an embedding model (src/embed.rs: its pooling, as its release says), set where it loads; unset: a model that writes text. An
     /// embedding model answers `/v1/embeddings` and Ollama's `/api/embed` and refuses a request for text; a model that writes text the reverse.
     pub embedding: OnceLock<crate::embed::Spec>,
+    /// The step watchdog's timer on the scheduler's rounds, and the deep probe's kept answer (src/server/watchdog.rs).
+    pub watch: crate::server::watchdog::Watch,
 }
 
 /// The prompt tokens the server's own passes must have read before their rate is the one a first-token target is read at (`Context::prefill_rate`).
@@ -268,6 +270,7 @@ impl Context {
             recorded_prefill: OnceLock::new(),
             adapters: OnceLock::new(),
             embedding: OnceLock::new(),
+            watch: Default::default(),
         })
     }
 

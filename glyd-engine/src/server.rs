@@ -49,6 +49,8 @@ pub(crate) mod stored;
 /// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
+/// The step watchdog: a timer on the scheduler's rounds, and the deep probe's kept answer (src/server/watchdog.rs).
+pub mod watchdog;
 /// (WebAssembly, the guide's calculator: no server listens there, so none serves TLS)
 #[cfg(target_arch = "wasm32")]
 pub mod tls {
@@ -3510,6 +3512,19 @@ fn health_generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     if let Some((_, e)) = sh.rt.failed.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return unhealthy(s, &format!("the engine has failed: {e}"));
     }
+    // (a round that has run longer than the probe would wait is a stuck engine, said at once with how long, before the watchdog's bound ends the server)
+    if let Some(ran) = sh.rt.watch.running(watchdog::now()).filter(|ran| *ran >= HEALTH_GENERATE) {
+        return unhealthy(s, &watchdog::stuck_words(ran, sh.rt.watch.bound()));
+    }
+    // (one probe runs at a time and its answer is kept a few seconds: probes that come meanwhile are given it, and add no work)
+    match sh.rt.watch.probe_with(&watchdog::now, || generate_one(sh, tx)) {
+        Ok(()) => respond_with(s, 200, "application/json", &req.cors, b"{\"status\":\"ok\"}"),
+        Err(why) => unhealthy(s, &why),
+    }
+}
+
+/// The deep probe's token: Ok once it comes, or once the engine has stepped while it waited; Err says why not.
+fn generate_one(sh: &Shared, tx: &Sender<Job>) -> std::result::Result<(), String> {
     let steps = || sh.rt.sched[3].load(Ordering::Relaxed) + sh.rt.sched[27].load(Ordering::Relaxed);
     let before = steps();
     let one = Reply {
@@ -3521,10 +3536,7 @@ fn health_generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
         progress: false,
         adapter: 0,
     };
-    let h = match (Remote { tx: tx.clone(), window: sh.window }).start(&[0], &one) {
-        Ok(h) => h,
-        Err(e) => return unhealthy(s, &e.to_string()),
-    };
+    let h = (Remote { tx: tx.clone(), window: sh.window }).start(&[0], &one).map_err(|e| e.to_string())?;
     let until = std::time::Instant::now() + HEALTH_GENERATE;
     let verdict = loop {
         match h.events.recv_timeout(Duration::from_millis(100)) {
@@ -3541,10 +3553,7 @@ fn health_generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     };
     // (the sequence is ended where it has not: its events are no longer read, and the engine lets it go at its next round)
     h.abort.store(true, Ordering::Relaxed);
-    match verdict {
-        Ok(()) => respond_with(s, 200, "application/json", &req.cors, b"{\"status\":\"ok\"}"),
-        Err(why) => unhealthy(s, &why),
-    }
+    verdict
 }
 
 /// What a `POST /abort_request` body asks to end: the requests its `rid` names (a request's id, or a list of them), or every request (None: no `rid`, an empty one,
@@ -4321,10 +4330,12 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         // (ready: the model is loaded and the server is not draining; `/health` says only that the process is up)
         ("GET" | "HEAD", "/ready") if loading.load(Ordering::Relaxed) => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}"),
         ("GET" | "HEAD", "/ready") if life.draining() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"draining\"}"),
+        // (the step watchdog fired: the server is ending, for its supervisor to start it again)
+        ("GET" | "HEAD", "/ready") if ctx.rt.watch.fired() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"stuck\"}"),
         ("GET" | "HEAD", "/ready") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ready\"}"),
         // (KServe's v2 protocol, as TGI's kserve build has it: the server live, and ready (a false is 400, as the protocol has it; the body empty), and its metadata)
         ("GET", "/v2/health/live") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
-        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.draining() => {
+        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.draining() || ctx.rt.watch.fired() => {
             respond_with(&mut *s, 400, "text/plain; charset=utf-8", &cors, b"")
         }
         ("GET", "/v2/health/ready") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
@@ -5187,6 +5198,18 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
     // SAFETY: a Receiver may move to another thread (its jobs are Send); only the thread given this reads it while the scope runs, and the scope ends before `rx` is used again.
     unsafe impl Send for OnlyReader<'_> {}
     let reader = OnlyReader(rx);
+    // (the step watchdog: a thread that watches this engine's rounds for as long as it runs, and ends the process where one passes its bound)
+    struct Alive(Arc<AtomicBool>);
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+    let alive = Alive(Arc::new(AtomicBool::new(true)));
+    // (its bound sized from the longest pass one round may hold: a prompt chunk, or an embedding's input, neither past the context)
+    rt.watch.set_longest_pass(shared.window);
+    rt.watch.resize(rt.prefill_rate());
+    watchdog::watch(rt.clone(), alive.0.clone());
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let reader = reader;
@@ -5231,12 +5254,40 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                         return;
                     }
                     Job::Seq(sub) => sched.submit(sub),
-                    Job::Embed(e) => sched.embed(e),
+                    // (an embedding request's inputs, each its own pass and its own round of the watchdog: a request of many inputs is many rounds, none
+                    // longer than one input's pass, which the context bounds)
+                    Job::Embed(e) => {
+                        let mut rows = Vec::with_capacity(e.inputs.len());
+                        let mut failed = None;
+                        for input in e.inputs {
+                            let (one, back) = std::sync::mpsc::channel();
+                            {
+                                let _timed = rt.watch.round();
+                                sched.embed(crate::sched::Embed { inputs: vec![input], both_ways: e.both_ways, out: one });
+                            }
+                            match back.recv() {
+                                Ok(Ok(mut r)) => rows.append(&mut r),
+                                Ok(Err(err)) => {
+                                    failed = Some(err);
+                                    break;
+                                }
+                                Err(_) => {
+                                    failed = Some(crate::ffi::Error("the engine dropped the input".into()));
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = e.out.send(failed.map_or(Ok(rows), Err));
+                    }
                     _ => {} // (the requests' own jobs went to their threads at the dispatcher)
                 }
                 next = wrx.try_recv().ok();
             }
-            if let Err(err) = sched.tick() {
+            let round = {
+                let _timed = rt.watch.round();
+                sched.tick()
+            };
+            if let Err(err) = round {
                 if err.out_of_memory() && !err.sticky() {
                     // (GPU memory another program took: the sequences wait for it and run again, the server goes on and is not failed; `Sched::squeeze`)
                     sched.squeeze(&err);

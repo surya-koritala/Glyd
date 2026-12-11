@@ -110,6 +110,8 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `long_prefill_token_threshold` | `--long-prefill-token-threshold N` | `GLYD_LONG_PREFILL_TOKEN_THRESHOLD` | an integer | 0 (none) | The most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none |
 | `long_prefill_token_threshold_adaptive` | `--long-prefill-token-threshold-adaptive` | `GLYD_LONG_PREFILL_TOKEN_THRESHOLD_ADAPTIVE` | true or false | off | With --long-prefill-token-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag) |
 | `max_body_bytes` | `--max-body-bytes N` | `GLYD_MAX_BODY_BYTES` | an integer | 16777216 (16 MiB) | The most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413 |
+| `max_client_batch_size` | `--max-client-batch-size N` | `GLYD_MAX_CLIENT_BATCH_SIZE` | an integer | 2048 (OpenAI's embeddings API's) | The most inputs one embedding, rerank, score or classify request may ask for (TGI's flag): past it 413 |
+| `max_client_batch_tokens` | `--max-client-batch-tokens N` | `GLYD_MAX_CLIENT_BATCH_TOKENS` | an integer | 300000 (OpenAI's embeddings API's) | The most tokens of one embedding, rerank, score or classify request's inputs together: past it 413 |
 | `max_concurrent_requests` | `--max-concurrent-requests N` | `GLYD_MAX_CONCURRENT_REQUESTS` | an integer | none (TGI's is 128) | The most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits |
 | `max_image_fetch_size` | `--max-image-fetch-size N` | `GLYD_MAX_IMAGE_FETCH_SIZE` | an integer | 67108864 (64 MiB) | The most bytes an image may be, fetched or in a data: URL (TGI's flag) |
 | `max_in_flight` | `--max-in-flight N` | `GLYD_MAX_IN_FLIGHT` | an integer | 8192 | The most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After |
@@ -157,6 +159,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `users` | `--users N` | `GLYD_USERS` | an integer | 4 | How many users the server holds at once |
 | `wait_cap` | `--wait-cap SECS` | `GLYD_WAIT_CAP` | an integer | none | A request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s) |
 | `waiting_timeout` | `--waiting-timeout SECS` | `GLYD_WAITING_TIMEOUT` | an integer | 0 (none) | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
+| `watchdog_timeout` | `--watchdog-timeout SECS` | `GLYD_WATCHDOG_TIMEOUT` | an integer | 300, or 20 times the plan's predicted step where that is longer | A step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off |
 | `yes` | `--yes` | `GLYD_YES` | true or false | off | Take the steps a level that does not load as asked needs, without asking |
 | `update_check` | none | none | true or false | true | False stops glyd run and glyd serve from looking for a newer release when they start (at most once a day, one line where one is out; GLYD_NO_UPDATE_CHECK=1 stops it too, and it is never made offline or where CI is set) |
 
@@ -192,6 +195,8 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `long_prefill_token_threshold` | an integer | The most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none |
 | `long_prefill_token_threshold_adaptive` | true or false | With --long-prefill-token-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag) |
 | `max_body_bytes` | an integer | The most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413 |
+| `max_client_batch_size` | an integer | The most inputs one embedding, rerank, score or classify request may ask for (TGI's flag): past it 413 |
+| `max_client_batch_tokens` | an integer | The most tokens of one embedding, rerank, score or classify request's inputs together: past it 413 |
 | `max_concurrent_requests` | an integer | The most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits |
 | `max_image_fetch_size` | an integer | The most bytes an image may be, fetched or in a data: URL (TGI's flag) |
 | `max_in_flight` | an integer | The most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After |
@@ -226,6 +231,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `users` | an integer | How many users the server holds at once |
 | `wait_cap` | an integer | A request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s) |
 | `waiting_timeout` | an integer | A sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none |
+| `watchdog_timeout` | an integer | A step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off |
 
 ## Flags that the file does not set
 

@@ -1162,7 +1162,20 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
     admission_of(a)?;
     responses_of(a)?;
     knobs_of(a)?;
+    watchdog_of(a)?;
     operator_of(a).map(|_| ())
+}
+
+/// The operator's bound of the step watchdog (`--watchdog-timeout SECS`, SGLang's flag; 0: off), None where not given (the bound is then sized from the plan's
+/// step: `server::watchdog::bound_of`). A value that is not a number of seconds is a refusal, before the model loads.
+pub(crate) fn watchdog_of(a: &Args) -> Done<Option<std::time::Duration>> {
+    let Some(t) = a.flag("watchdog-timeout") else { return Ok(None) };
+    t.trim().parse::<u64>().map(|n| Some(std::time::Duration::from_secs(n))).map_err(|_| {
+        Refusal::new(
+            format!("--watchdog-timeout {t}: not a number of seconds"),
+            "Give the seconds a step may run before the server ends (0: the watchdog off), or leave the flag out for 300 (docs/serve-api.md)",
+        )
+    })
 }
 
 /// The operator's settings of the scheduler (`sched::Knobs`): vLLM's `--max-num-active-seqs N`, `--long-prefill-token-threshold N` (0: none) and
@@ -1223,6 +1236,12 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     b.max_queued_tokens = count(&["max-queued-tokens", "max-num-queued-tokens"], "prompt tokens waiting")?;
     b.waiting_timeout = secs("waiting-timeout")?;
     b.running_timeout = secs("running-timeout")?;
+    if let Some(n) = count(&["max-client-batch-size"], "inputs of a request")? {
+        b.max_inputs = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = count(&["max-client-batch-tokens"], "tokens of a request's inputs")? {
+        b.max_input_tokens = usize::try_from(n).unwrap_or(usize::MAX);
+    }
     if let Some(n) = count(&["max-body-bytes", "payload-limit"], "bytes of a request's body")? {
         b.max_body = usize::try_from(n).unwrap_or(usize::MAX);
     }
@@ -1677,6 +1696,8 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             let asked = crate::kv_host::asked(a).unwrap_or(None);
             // (and the operator's settings of the scheduler, checked before the load)
             let knobs = knobs_of(a).unwrap_or_default();
+            // (the step watchdog's bound: the operator's, else sized where the engine runs from the longest pass a round may hold)
+            crate::runtime::context::Context::current().watch.set_operator(watchdog_of(a).unwrap_or(None));
             let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
             if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
                 ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));

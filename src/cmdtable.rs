@@ -228,6 +228,8 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("lora", "NAME=PATH", "a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)").on(&["serve"]),
     Flag::new("machine", "NAME|FILE", "plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on").on(&["fit", "doctor", "bench"]),
     Flag::new("max-body-bytes", "N", "the most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413").also(&["payload-limit"]).model("16777216 (16 MiB)").on(&["serve", "service"]),
+    Flag::new("max-client-batch-size", "N", "the most inputs one embedding, rerank, score or classify request may ask for (TGI's flag): past it 413").model("2048 (OpenAI's embeddings API's)").on(&["serve", "service"]),
+    Flag::new("max-client-batch-tokens", "N", "the most tokens of one embedding, rerank, score or classify request's inputs together: past it 413").model("300000 (OpenAI's embeddings API's)").on(&["serve", "service"]),
     Flag::new("max-concurrent-requests", "N", "the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits").model("none (TGI's is 128)").on(&["serve", "service"]),
     Flag::new("max-image-fetch-size", "N", "the most bytes an image may be, fetched or in a data: URL (TGI's flag)").model("67108864 (64 MiB)").on(&["serve", "service"]),
     Flag::new("max-in-flight", "N", "the most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After").model("8192").on(&["serve", "service"]),
@@ -276,6 +278,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("users", "N", "how many users the server holds at once").model("4").on(&["serve", "service", "fit", "bench"]),
     Flag::new("wait-cap", "SECS", "a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s)").model("none").on(&["serve", "service"]),
     Flag::new("waiting-timeout", "SECS", "a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none").model("0 (none)").on(&["serve", "service"]),
+    Flag::new("watchdog-timeout", "SECS", "a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off").model("300, or 20 times the plan's predicted step where that is longer").on(&["serve", "service"]),
     Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off").on(&["run", "serve", "prepare"]),
 ];
 

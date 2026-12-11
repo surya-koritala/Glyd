@@ -172,6 +172,10 @@ Flags:
 .br
 \-\-max\-body\-bytes N
 .br
+\-\-max\-client\-batch\-size N
+.br
+\-\-max\-client\-batch\-tokens N
+.br
 \-\-max\-concurrent\-requests N
 .br
 \-\-max\-image\-fetch\-size N
@@ -257,6 +261,8 @@ Flags:
 \-\-wait\-cap SECS
 .br
 \-\-waiting\-timeout SECS
+.br
+\-\-watchdog\-timeout SECS
 .br
 \-\-yes
 .br
@@ -443,6 +449,10 @@ Flags:
 .br
 \-\-max\-body\-bytes N
 .br
+\-\-max\-client\-batch\-size N
+.br
+\-\-max\-client\-batch\-tokens N
+.br
 \-\-max\-concurrent\-requests N
 .br
 \-\-max\-image\-fetch\-size N
@@ -534,6 +544,8 @@ Flags:
 \-\-wait\-cap SECS
 .br
 \-\-waiting\-timeout SECS
+.br
+\-\-watchdog\-timeout SECS
 .br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
 .br
@@ -1060,6 +1072,12 @@ plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not th
 .B \-\-max\-body\-bytes N
 the most bytes a request's body may be, as it comes and once inflated (TGI's \-\-payload\-limit): past it 413
 .TP
+.B \-\-max\-client\-batch\-size N
+the most inputs one embedding, rerank, score or classify request may ask for (TGI's flag): past it 413
+.TP
+.B \-\-max\-client\-batch\-tokens N
+the most tokens of one embedding, rerank, score or classify request's inputs together: past it 413
+.TP
 .B \-\-max\-concurrent\-requests N
 the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits
 .TP
@@ -1203,6 +1221,9 @@ a request that has waited this long is let in next, before every request that ha
 .TP
 .B \-\-waiting\-timeout SECS
 a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none
+.TP
+.B \-\-watchdog\-timeout SECS
+a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off
 .TP
 .B \-\-yes
 take the steps a level that does not load as asked needs, without asking

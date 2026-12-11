@@ -132,7 +132,7 @@ fn pair_scores(
         Some(rank) => {
             let inputs: Vec<Vec<u32>> = pairs.iter().map(|(q, d)| pair_tokens(sh, spec, q, d, truncate)).collect::<std::result::Result<_, _>>()?;
             let used = inputs.iter().map(Vec::len).sum();
-            let scores = vectors(tx, spec, inputs)?
+            let scores = vectors(sh, tx, spec, inputs)?
                 .into_iter()
                 .map(|mut s| {
                     if activate {
@@ -155,7 +155,7 @@ fn pair_scores(
             }
             let inputs: Vec<Vec<u32>> = texts.iter().map(|t| text_tokens(sh, spec, t, truncate)).collect::<std::result::Result<_, _>>()?;
             let used = inputs.iter().map(Vec::len).sum();
-            let v = vectors(tx, spec, inputs)?;
+            let v = vectors(sh, tx, spec, inputs)?;
             let at = |t: &str| texts.iter().position(|x| *x == t).unwrap_or(0);
             Ok((pairs.iter().map(|(q, d)| cosine(&v[at(q)], &v[at(d)])).collect(), used))
         }
@@ -347,7 +347,7 @@ fn classify(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<Str
     };
     let used: usize = inputs.iter().map(Vec::len).sum();
     let activate = activation(&v)?;
-    let data: Vec<String> = vectors(tx, spec, inputs)?
+    let data: Vec<String> = vectors(sh, tx, spec, inputs)?
         .into_iter()
         .enumerate()
         .map(|(i, mut s)| {
