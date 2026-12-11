@@ -15,9 +15,12 @@
 //! | Q4_K | 144 | f16 `d`, f16 `dmin`, 12 bytes of eight 6-bit scales and eight 6-bit offsets (one a 32 values), 128 bytes | `(d * scale) * c - dmin * offset` |
 //! | Q5_K | 176 | as Q4_K, with 32 bytes of fifth bits before the 128 | the same, c of 5 bits |
 //! | Q6_K | 210 | 128 bytes of low 4 bits, 64 bytes of high 2 bits, 16 signed scales (one a 16 values), f16 `d` | `(d * scale) * (c - 32)` |
+//! | IQ4_NL | 18 | f16 `d`, 16 bytes of codes | `d * LEVELS[c]` |
+//! | IQ4_XS | 136 | f16 `d`, 2 bytes of high scale bits, 4 bytes of low ones (eight 6-bit scales, one a 32 values), 128 bytes of codes | `(d * (scale - 32)) * LEVELS[c]` |
 //!
-//! In the 32-value types byte `j`'s low four bits are value `j` and its high four value `j + 16`. Where a k-quant's codes lie is said at each type's
-//! function below.
+//! In the 32-value types byte `j`'s low four bits are value `j` and its high four value `j + 16`; IQ4_XS's codes are eight such runs of 16 bytes. Where a
+//! k-quant's codes lie is said at each type's function below. The two IQ4 types' four-bit codes are not a level each but an index into the format's 16
+//! levels (`LEVELS`), spaced more closely near zero; the other IQ types index tables of points of eight values, which are not decoded here.
 
 use crate::gguf::f16_to_f32;
 
@@ -32,9 +35,15 @@ pub const Q3_K: u32 = 11;
 pub const Q4_K: u32 = 12;
 pub const Q5_K: u32 = 13;
 pub const Q6_K: u32 = 14;
+pub const IQ4_NL: u32 = 20;
+pub const IQ4_XS: u32 = 23;
 
 /// The names of the types decoded, as a refusal lists them.
-pub const NAMES: &str = "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K";
+pub const NAMES: &str = "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS";
+
+/// The 16 levels an IQ4_NL or IQ4_XS code stands for, each times the block's or the run's scale: the format's, the same in every file (llama.cpp's
+/// `kvalues_iq4nl`, ggml/src/ggml-common.h).
+const LEVELS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 /// The values and the bytes of a block of type `ty`, where it is one decoded here.
 pub fn block(ty: u32) -> Option<(usize, usize)> {
@@ -49,6 +58,8 @@ pub fn block(ty: u32) -> Option<(usize, usize)> {
         Q4_K => (256, 144),
         Q5_K => (256, 176),
         Q6_K => (256, 210),
+        IQ4_NL => (32, 18),
+        IQ4_XS => (256, 136),
         _ => return None,
     })
 }
@@ -193,6 +204,29 @@ fn q6_k(b: &[u8], out: &mut [f32]) {
     }
 }
 
+fn iq4_nl(b: &[u8], out: &mut [f32]) {
+    let d = half(b, 0);
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = d * LEVELS[nibble(&b[2..], i) as usize] as f32;
+    }
+}
+
+/// IQ4_XS: the 6-bit scale of the 32 values `j` (of eight) has its low four bits in the low (even `j`) or high half of byte `j / 2` of the four after
+/// the two bytes of high bits, and its high two at bits `2 * j` of those two (little-endian); the 32 values' codes are the 16 bytes from `8 + 16 * j`, as a
+/// 32-value block's.
+fn iq4_xs(b: &[u8], out: &mut [f32]) {
+    let d = half(b, 0);
+    let high = u16::from_le_bytes([b[2], b[3]]);
+    for (j, run) in out.chunks_exact_mut(32).enumerate() {
+        let low = (b[4 + j / 2] >> (4 * (j % 2))) & 15;
+        let scale = (low as u16 | ((high >> (2 * j)) & 3) << 4) as i32 - 32;
+        let dl = d * scale as f32;
+        for (i, o) in run.iter_mut().enumerate() {
+            *o = dl * LEVELS[nibble(&b[8 + 16 * j..], i) as usize] as f32;
+        }
+    }
+}
+
 /// The values of the whole blocks `bytes` of type `ty`, added to `out`. False (and nothing added) for a type not decoded here or bytes that are not
 /// whole blocks.
 pub fn dequantize(ty: u32, bytes: &[u8], out: &mut Vec<f32>) -> bool {
@@ -210,7 +244,9 @@ pub fn dequantize(ty: u32, bytes: &[u8], out: &mut Vec<f32>) -> bool {
         Q3_K => q3_k,
         Q4_K => q4_k,
         Q5_K => q5_k,
-        _ => q6_k,
+        Q6_K => q6_k,
+        IQ4_NL => iq4_nl,
+        _ => iq4_xs,
     };
     let start = out.len();
     out.resize(start + bytes.len() / size * values, 0.0);
@@ -422,9 +458,59 @@ mod tests {
         }
     }
 
+    /// One block of each IQ4 type worked by hand: the values written out, not computed by the test.
+    #[test]
+    fn iq4_blocks_worked_by_hand() {
+        // IQ4_NL: d = 0.5 (f16 0x3800); byte 0 = 0x80 (value 0 code 0: -127, value 16 code 8: 1), byte 1 = 0xf7 (value 1 code 7: -10, value 17 code 15:
+        // 113), the other bytes 0 (code 0 for both of their values)
+        let mut b = vec![0x00, 0x38, 0x80, 0xf7];
+        b.resize(18, 0);
+        let v = decoded(IQ4_NL, &b);
+        assert_eq!((v[0], v[16], v[1], v[17], v[2], v[31]), (-63.5, 0.5, -5.0, 56.5, -63.5, -63.5));
+        // IQ4_XS: d = 0.25 (0x3400); run 0's scale 33 (low four bits 1 in byte 4's low half, high two 0b10 in bits 0..2 of the two high bytes) stands
+        // for 1, run 1's 31 (low 15 in byte 4's high half, high 0b01 at bits 2..4) for -1, the other runs' 0 for -32
+        let mut b = vec![0x00, 0x34, 0x06, 0x00, 0xf1, 0x00, 0x00, 0x00];
+        b.resize(136, 0);
+        b[8] = 0x8f; // run 0: value 0 code 15 (113), value 16 code 8 (1)
+        b[8 + 16] = 0x09; // run 1: value 32 code 9 (13), value 48 code 0 (-127)
+        let v = decoded(IQ4_XS, &b);
+        assert_eq!((v[0], v[16], v[1], v[32], v[48], v[33], v[64], v[255]), (28.25, 0.25, -31.75, -3.25, 31.75, 31.75, 1016.0, 1016.0));
+    }
+
+    /// IQ4_NL and IQ4_XS: codes and scales packed by the format's definition, and the values the definition gives them (a code a level of the 16; an
+    /// IQ4_XS run's 6-bit scale standing for -32..32).
+    #[test]
+    fn iq4_nl_and_iq4_xs_decode_to_their_definition() {
+        let mut s = Seq(5);
+        let level = |c: u32| LEVELS[c as usize] as f32;
+        for round in 0..64 {
+            let d = s.half();
+            let c = s.codes(32, 16);
+            let b = [d.to_le_bytes().to_vec(), nibbles(&c)].concat();
+            assert_eq!(b.len(), 18);
+            let want: Vec<f32> = c.iter().map(|&c| h(d) * level(c)).collect();
+            same(&decoded(IQ4_NL, &b), &want, &format!("IQ4_NL block {round}"));
+            // IQ4_XS: eight runs of 32 values, each its 6-bit scale: the high two bits of all eight in two bytes, the low four two a byte in four
+            let (scale, c) = (s.codes(8, 64), s.codes(256, 16));
+            let mut b = d.to_le_bytes().to_vec();
+            let high: u32 = scale.iter().enumerate().map(|(j, x)| (x >> 4) << (2 * j)).sum();
+            b.extend((high as u16).to_le_bytes());
+            b.extend((0..4).map(|k| (scale[2 * k] & 15) as u8 | ((scale[2 * k + 1] & 15) as u8) << 4));
+            for run in c.chunks(32) {
+                b.extend(nibbles(run));
+            }
+            assert_eq!(b.len(), 136);
+            let want: Vec<f32> = c.iter().enumerate().map(|(i, &c)| (h(d) * (scale[i / 32] as i32 - 32) as f32) * level(c)).collect();
+            same(&decoded(IQ4_XS, &b), &want, &format!("IQ4_XS block {round}"));
+        }
+        // (the levels: 16 distinct, rising, none zero)
+        assert!(LEVELS.windows(2).all(|w| w[0] < w[1]) && !LEVELS.contains(&0));
+    }
+
     /// Blocks cut from the middle of tensors of released quantized files (LFM3-1.7B's Q4_K_M, Q5_K_M, Q8_0 and Q4_0 files; Granite 4.2 3B's Q2_K, Q3_K_M,
-    /// Q4_1, Q5_0 and Q5_1 files), each with the values llama.cpp's own dequantization gave it (the same file rewritten in F32 by llama-quantize;
-    /// benchmarks/gpu/rtx4080s-gguf-quantized-2026-12-06 and benchmarks/gpu/m3-verification-2026-12-10/gguf): the same bits, for every type decoded.
+    /// Q4_1, Q5_0 and Q5_1 files; A.X-K2's IQ4_XS file, its IQ4_XS and IQ4_NL tensors), each with the values llama.cpp's own dequantization gave it (the
+    /// same file rewritten in F32 by llama-quantize, benchmarks/gpu/rtx4080s-gguf-quantized-2026-12-06 and benchmarks/gpu/m3-verification-2026-12-10/gguf;
+    /// for the IQ types ggml's `dequantize_row_*` of the tensor's bytes, read whole): the same bits, for every type decoded.
     #[test]
     fn blocks_of_released_files_decode_to_llama_cpps_values() {
         let mut seen: Vec<String> = Vec::new();
@@ -433,13 +519,13 @@ mod tests {
             let text = |k: &str| v[k].as_str().unwrap().to_string();
             let bytes =
                 |k: &str| -> Vec<u8> { text(k).as_bytes().chunks_exact(2).map(|x| u8::from_str_radix(std::str::from_utf8(x).unwrap(), 16).unwrap()).collect() };
-            let ty = (0..16).find(|&t| crate::gguf::type_info(t).is_some_and(|i| i.0 == text("type"))).unwrap();
+            let ty = (0..40).find(|&t| crate::gguf::type_info(t).is_some_and(|i| i.0 == text("type"))).unwrap();
             let want: Vec<f32> = bytes("values").chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
             assert!(want.iter().any(|x| *x != 0.0), "{line}");
             same(&decoded(ty, &bytes("blocks")), &want, &format!("{} of {}, {} from value {}", text("type"), text("file"), text("tensor"), v["first"]));
             seen.push(text("type"));
         }
-        for ty in ["Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"] {
+        for ty in ["Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS"] {
             assert!(seen.iter().any(|s| s == ty), "no block of {ty}");
         }
     }
@@ -447,11 +533,13 @@ mod tests {
     #[test]
     fn what_is_not_whole_blocks_or_not_a_type_decoded_is_left() {
         let mut v = vec![1.0];
-        assert!(!dequantize(Q4_K, &[0; 143], &mut v) && !dequantize(16, &[0; 66], &mut v) && !dequantize(0, &[0; 4], &mut v));
+        assert!(
+            !dequantize(Q4_K, &[0; 143], &mut v) && !dequantize(16, &[0; 66], &mut v) && !dequantize(39, &[0; 17], &mut v) && !dequantize(0, &[0; 4], &mut v)
+        );
         assert_eq!(v, [1.0]);
         assert!(dequantize(Q8_0, &[], &mut v) && v == [1.0]);
         // every type's block is the table's (src/gguf.rs)
-        for ty in [Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K] {
+        for ty in [Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS] {
             let (values, size) = block(ty).unwrap();
             let (name, v, s) = crate::gguf::type_info(ty).unwrap();
             assert_eq!((values as u64, size as u64), (v, s), "{name}");
