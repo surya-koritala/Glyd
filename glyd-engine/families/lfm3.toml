@@ -1,0 +1,19 @@
+# LFM3 (its text model, alone or under its vision-language wrapper): what its files do not settle.
+
+model_types = ["lfm3"]
+
+[final_norm]
+is = "embedding_norm"
+source = "transformers src/transformers/models/lfm3/modeling_lfm3.py:515,582 (embedding_norm is the norm after the last layer)"
+
+[attention_gate]
+is = "sigmoid_a_head"
+source = "vllm vllm/model_executor/models/lfm3.py:156-162,193-196 (gate_proj gives a value a head of the layer's normed input; each head's output times its sigmoid)"
+
+[activation]
+is = "silu"
+source = "transformers src/transformers/models/lfm3/modeling_lfm3.py:135 (w2 of the SiLU of w1 times w3)"
+
+[rotary]
+is = { turns = "proportional" }
+source = "vllm vllm/model_executor/models/lfm3.py:63-73 (a partial rotary is the proportional one: the first share of the head turned at exponents over the whole head)"
