@@ -31,7 +31,9 @@ this branch, built in the GPU job's image.
    Each matrix's error at 2 and at 3 bits on 256 of its rows, weighed by its input (597 s, most of it reading the release from the
    network disk), then each decoder layer's 4 matrices coded (17 s a layer), then 131 other tensors copied: 1,940 s in all. 96 matrices at
    3 bits and 160 at 2, 40% of the coded weights at 3: the queries, keys and values of 56 layers, the gate and up of 36 (the later ones),
-   the output projection and the down projection of the last two layers; every other at 2 bits (`glyd.json`).
+   the output projection and the down projection of the last two layers; every other at 2 bits (the directory's `glyd.json`, kept in parts in
+   `glyd-json/`: `scripts/glyd_json.py > glyd.json` writes it back byte for byte, sha256 a9cd575285f4c6c73ad0ae7387b1318630ac6da9bfbb02b201ffea258cf1e51f;
+   one file of 61,837 bytes before 2026-12-11, split as it neared the tree's 64 KB for a data file).
 4. On the PC: the directory copied (12 GB), `fit DIR`, then `glyd-engine serve DIR --yes` three times (`scripts/serve.sh`,
    `serve-1.txt` to `serve-3.txt`), each timed from the command to the API answering, and three requests (greedy; `replies/` holds the
    third start's, with room for the thinking the release does before it answers). `scripts/speed.sh`: two replies of 512 tokens.
