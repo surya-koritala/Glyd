@@ -46,6 +46,8 @@ pub struct Media {
     pub per_prompt: usize,
     /// The most clips of audio a prompt may carry (`--limit-mm-per-prompt '{"audio": N}'`).
     pub per_prompt_audio: usize,
+    /// The most bytes the server's decoding of media holds at once (`--media-memory`; src/server/media.rs); None: its default.
+    pub memory: Option<usize>,
 }
 
 impl Default for Media {
@@ -57,6 +59,7 @@ impl Default for Media {
             max_bytes: MAX_BYTES,
             per_prompt: 16,
             per_prompt_audio: 16,
+            memory: None,
         }
     }
 }

@@ -28,6 +28,8 @@ mod anthropic;
 mod embeddings;
 #[cfg(not(target_arch = "wasm32"))]
 mod frontend;
+/// A request's images and clips read within the server's budget of memory for decoding them (src/server/media.rs).
+pub(crate) mod media;
 /// (WebAssembly, the guide's calculator: no server listens there)
 #[cfg(target_arch = "wasm32")]
 mod frontend {
@@ -723,6 +725,7 @@ fn error_body(msg: &str, code: u16) -> String {
 pub(crate) fn failure_status(e: &Error) -> u16 {
     match e.kind {
         crate::ffi::Kind::Request => 400,
+        crate::ffi::Kind::Refused(code) => code,
         // (and one the GPU had no memory for: another program took it, and it may be free again soon)
         crate::ffi::Kind::Busy | crate::ffi::Kind::OutOfMemory => 503,
         _ => 500,
@@ -2012,7 +2015,8 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
             Some(ids) => ids,
             None => sh.tok.encode_with(&text, api.add_special.unwrap_or(false))?,
         };
-        // (the images and clips read here, on the request's thread: each one's place made as long as its tokens; the media in the order of their places)
+        // (the images and clips read here, on the request's thread, each within the budget of memory for decoding media (`media::read`): each one's place
+        // made as long as its tokens; the media in the order of their places)
         let mut images = Vec::new();
         if !urls.images.is_empty() || !urls.clips.is_empty() {
             // (as many as the operator lets a prompt carry, `--limit-mm-per-prompt`, fetched as it lets them be)
@@ -2021,18 +2025,14 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
             let pictures = match prep {
                 Some(prep) if !urls.images.is_empty() => {
                     crate::vision::within(urls.images.len(), &media)?;
-                    urls.images.iter().map(|u| prep.image(&crate::vision::fetch_with(u, &media)?).map(Arc::new)).collect::<Result<Vec<_>>>()?
+                    urls.images.iter().map(|u| media::image(prep, u, &media)).collect::<Result<Vec<_>>>()?
                 }
                 _ => Vec::new(),
             };
             let clips = match hearing {
                 Some(h) if !urls.clips.is_empty() => {
                     crate::vision::within_clips(urls.clips.len(), &media)?;
-                    let bytes = |s: &tools::Sound| match s {
-                        tools::Sound::Data(b) => crate::vision::base64_within(b, crate::audio::MAX_BYTES, "a clip"),
-                        tools::Sound::Url(u) => crate::vision::fetch_clip(u, &media),
-                    };
-                    urls.clips.iter().map(|s| h.clip(&bytes(s)?).map(Arc::new)).collect::<Result<Vec<_>>>()?
+                    urls.clips.iter().map(|s| media::clip(h, s, &media)).collect::<Result<Vec<_>>>()?
                 }
                 _ => Vec::new(),
             };
@@ -2813,8 +2813,8 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
     if api.n > 1 {
         return Err(bad("n must be 1: this API makes one choice".to_string()));
     }
-    let prompts = prompts_of(sh, o, chat, &api, &r).map_err(|e| bad(e.to_string()))?;
-    let (mut prompts, truncated) = overflow::fitted(sh, o, chat, &api, &r, prompts, window).map_err(|e| bad(e.to_string()))?;
+    let prompts = prompts_of(sh, o, chat, &api, &r).map_err(|e| (prompt_status(&e), e.to_string()))?;
+    let (mut prompts, truncated) = overflow::fitted(sh, o, chat, &api, &r, prompts, window).map_err(|e| (prompt_status(&e), e.to_string()))?;
     let pr = prompts.remove(0);
     if pr.ids.len() + 1 > window && window < sh.window {
         return Err(bad(format!(
@@ -2909,6 +2909,21 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
     Ok(Started { h: told(sh, salt, h), cfg, prompt_tokens: pr.ids.len(), api, truncated, again, window })
 }
 
+/// The status a request's prompt is refused with where it cannot be made: a bound's own (`Kind::Refused`: the media budget's 413 and 429), else 400.
+fn prompt_status(e: &Error) -> u16 {
+    match e.kind {
+        crate::ffi::Kind::Refused(code) => code,
+        _ => 400,
+    }
+}
+
+/// A completion's refusal where its prompt cannot be made (`prompt_status`), with `Retry-After` where it is a share of a bound that others hold (429).
+fn refuse_prompt(s: &mut dyn Conn, req: &Req, e: &Error) {
+    let code = prompt_status(e);
+    let extra = if code == 429 { format!("{}Retry-After: 1\r\n", req.cors) } else { req.cors.clone() };
+    respond_with(s, code, "application/json", &extra, error_body(&e.to_string(), code).as_bytes())
+}
+
 /// One completions request on `s`: chat (messages) or plain (a prompt); or, at /v1/glyd/tokenize (`counts`), its prompt's tokens alone, counted and, where asked for, listed (a chat's where it has
 /// messages), made as its reply's would be.
 fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, chat: bool, id: u64) {
@@ -2961,7 +2976,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     }
     let prompts = match prompts_of(sh, &v, chat, &api, &r) {
         Ok(p) => p,
-        Err(e) => return bad(s, &e.to_string()),
+        Err(e) => return refuse_prompt(s, req, &e),
     };
     if count {
         // (a prompt's tokens are counted and listed past the context, up to vLLM's bound: `max_tokenize_tokens`)
@@ -2988,7 +3003,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     // (a prompt too long for the context is cut where the request asks for it: else it is refused below)
     let (prompts, truncated) = match overflow::fitted(sh, &v, chat, &api, &r, prompts, sh.window) {
         Ok(x) => x,
-        Err(e) => return bad(s, &e.to_string()),
+        Err(e) => return refuse_prompt(s, req, &e),
     };
     if let Some(p) = prompts.iter().find(|p| p.ids.len() + 1 > sh.window) {
         return bad(
@@ -5171,14 +5186,21 @@ impl Gen for Remote {
 /// A request's thread or the terminal's reply, started for `job` (the engine's thread never waits on a connection); any other job is not one.
 /// A request's handler on a thread of its own, for as long as the request is answered (it waits for the engine's events). Where the system will not give another thread, the client is told so
 /// (503, `Retry-After`) and the engine's own thread goes on: a refused spawn must not take the server down with it.
-fn spawn_handler(s: Box<dyn Conn>, run: impl FnOnce(&mut dyn Conn) + Send + 'static) {
+/// The caller a request's media are read as (`media::client_of`): the address its connection came from, never what its headers say.
+fn media_client(req: &Req) -> u128 {
+    media::client_of(req.peer)
+}
+
+/// `client`: the caller the request's media are read as (`media_client`), its connection's flag of a client that went with it (`media::within`).
+fn spawn_handler(s: Box<dyn Conn>, client: u128, run: impl FnOnce(&mut dyn Conn) + Send + 'static) {
     let cell = Arc::new(std::sync::Mutex::new(Some(s)));
     let inner = cell.clone();
     let spawned = std::thread::Builder::new().name("glyd-request".into()).spawn(move || {
         let taken = inner.lock().ok().and_then(|mut g| g.take());
         if let Some(mut s) = taken {
             if !s.gone() {
-                run(&mut *s);
+                let gone = s.watch();
+                media::within(client, gone, || run(&mut *s));
             }
         }
     });
@@ -5199,7 +5221,7 @@ fn spawn_handler(s: Box<dyn Conn>, run: impl FnOnce(&mut dyn Conn) + Send + 'sta
 pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
     let (sh, tx) = (shared.clone(), tx.clone());
     match job {
-        Job::Http { s, req, chat, id } => spawn_handler(s, move |s| {
+        Job::Http { s, req, chat, id } => spawn_handler(s, media_client(&req), move |s| {
             crate::otel::with_caller(Some(traced(&req, id)), || {
                 as_caller(req.auth.as_deref(), || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
@@ -5218,10 +5240,10 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 })
             })
         }),
-        Job::Messages { s, req, count, id } => spawn_handler(s, move |s| {
+        Job::Messages { s, req, count, id } => spawn_handler(s, media_client(&req), move |s| {
             crate::otel::with_caller(Some(traced(&req, id)), || as_caller(req.auth.as_deref(), || anthropic::handle(&sh, &tx, s, &req, count, id)))
         }),
-        Job::Api { s, req, kind, id } => spawn_handler(s, move |s| {
+        Job::Api { s, req, kind, id } => spawn_handler(s, media_client(&req), move |s| {
             crate::otel::with_caller(Some(traced(&req, id)), || {
                 as_caller(req.auth.as_deref(), || match kind {
                     Endpoint::Responses => responses::handle(&sh, &tx, s, &req),

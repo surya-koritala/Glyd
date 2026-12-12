@@ -30,3 +30,4 @@ skip kimi_tokens_are_tiktokens because it needs the Kimi-K3 tokenizer files (KIM
 skip fp4_expert_time because it is a timing (cargo test --release -- --ignored fp4_expert_time --nocapture), no check
 skip fp4r_pack_time because it is a timing (cargo test --release -- --ignored fp4r_pack_time --nocapture), no check
 skip write_pack_sources because it writes the pack fixtures and their sources (GLYD_PACK_SRC), a tool and no check
+skip the_issues_png_many_at_once_measured because it decodes 120 PNGs of 50 M pixels each and holds up to 4 GiB: a measurement run by hand (--ignored --nocapture), not a check
