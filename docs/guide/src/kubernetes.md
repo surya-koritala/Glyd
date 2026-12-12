@@ -71,7 +71,17 @@ in the computer's memory: a model refused for memory says so in its log, with wh
   grace period is the sum and 15 s more.
 - An upgrade (a new `image.tag`, or any change of the values) replaces the pods one at a time: a new pod is ready before an old one drains
   (`updateStrategy` maxSurge 1, maxUnavailable 0). That needs room for one more pod, a spare GPU; with none, set maxSurge 0 and maxUnavailable 1, and
-  one replica is down while it is replaced.
+  one replica is down while it is replaced. `deploy/replace_check.sh` replaces every replica of a release under a steady load and fails on any
+  request that is not answered whole.
+- Two releases side by side: while the pods are replaced, replicas of the release before and of the new one answer the same Service. They may
+  when both say the same contract (`api` in `/version` and `/v1/glyd/info`, `glyd-serve/1`): the same request is answered in the same shape by
+  both, every metric family of the older is in the newer, and the cache's events name the same blocks alike. Each release's CI run serves the
+  release before it beside the new one and checks the contract, the metric families, the fields of `/v1/glyd/info` and the answers' keys (not
+  the cache's events). A release whose contract changes says so in its notes; replace all of its replicas at
+  once (a second release and a switch of the Service). A `glyd cluster` or Starlings group runs one release: upgrade it whole.
+- A client that keeps its connection open: once a pod drains, a request sent on a connection to it is answered 503 with `Retry-After: 1`, as a
+  new one is. The OpenAI and Anthropic libraries retry a 503 (twice by default); a client that does not retry sees it. (Read in the server's
+  code, not run here.)
 
 ## HTTPS
 
