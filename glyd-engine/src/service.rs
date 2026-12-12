@@ -1935,6 +1935,8 @@ struct Server {
     busy: Mutex<HashSet<String>>,
     /// The times a connection is given: its TLS handshake, its request's head and body (`server::Times`; a test's are short).
     times: crate::server::Times,
+    /// The connections answered at once, each on a thread, with a share for one address (`server::conns`).
+    conns: Arc<crate::server::conns::Conns>,
 }
 
 /// Whether a request is one that manages the models or the service (#563): a pull, a delete, a load, an unload, a pin, a stop. It carries the account's secret, and
@@ -2608,7 +2610,15 @@ impl Server {
                     .find_map(|kv| kv.strip_prefix("challenge="))
                     .filter(|c| !c.is_empty() && c.len() <= 128)
                     .map(|c| proof(&self.secret, self.port, c));
-                respond(&mut s, 200, "application/json", &serde_json::json!({"status": "ok", "service": "glyd", "proof": proof}).to_string());
+                // (its connections: `full` where this one took the last place; past it a connection is answered 503 `too many connections`)
+                let (open, most) = (self.conns.open(), self.conns.limits().open);
+                let conns = serde_json::json!({"open": open, "most": most, "full": open >= most});
+                respond(
+                    &mut s,
+                    200,
+                    "application/json",
+                    &serde_json::json!({"status": "ok", "service": "glyd", "proof": proof, "connections": conns}).to_string(),
+                );
             }
             // (SageMaker's health check: the service is up, as /health says)
             ("GET" | "POST", "/ping") => respond(&mut s, 200, "application/json", "{\"status\":\"ok\",\"service\":\"glyd\"}"),
@@ -2863,6 +2873,34 @@ fn tls_or_plain(s: TcpStream, tls: Option<&crate::server::tls::Tls>, times: &cra
     Some(Stream::Plain(s))
 }
 
+/// A connection's thread started (`std::thread::Builder`: a thread the system refuses is an error here, never a panic of the accept loop). A test may say
+/// that the next few cannot be started (`FAIL_THREADS`).
+fn spawn_connection(port: u16, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        let mut fail = FAIL_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = fail.get_mut(&port).filter(|n| **n > 0) {
+            *n -= 1;
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "Resource temporarily unavailable (a test's)"));
+        }
+    }
+    let _ = port;
+    std::thread::Builder::new().name("glyd-service-conn".into()).spawn(f).map(|_| ())
+}
+
+/// The threads a test's service cannot start, by its port: the next so many connections find none.
+#[cfg(test)]
+static FAIL_THREADS: std::sync::LazyLock<Mutex<std::collections::HashMap<u16, usize>>> = std::sync::LazyLock::new(Mutex::default);
+
+/// A connection the service does not take: 503 with `Retry-After`, written only as far as the socket takes it at once (never a wait of the accept loop's),
+/// and let go. Over TLS nothing is written: a client that speaks TLS cannot read a plain answer.
+fn turn_away(s: TcpStream, tls: bool, why: &str, reason: &'static str) {
+    crate::ops::refused_for(503, reason);
+    if !tls && s.set_nonblocking(true).is_ok() {
+        error(&mut Stream::Plain(s), 503, why);
+    }
+}
+
 /// Starts the service on `addr` (the tests' service: no TLS): returns the address it listens on and the flag that stops it. The threads run until the flag is set.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -2877,7 +2915,7 @@ fn serve(
     models: Models,
     admin: Admin,
 ) -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicBool>, Arc<Server>), std::io::Error> {
-    serve_with(addr, pool, manifest, local, key, secret, local_only, models, admin, None, crate::server::Times::default())
+    serve_with(addr, pool, manifest, local, key, secret, local_only, models, admin, None, crate::server::Times::default(), crate::server::conns::unshared())
 }
 
 /// `serve` with the TLS its connections are served with, where it is on.
@@ -2894,6 +2932,7 @@ fn serve_with(
     admin: Admin,
     tls: Option<Arc<crate::server::tls::Tls>>,
     times: crate::server::Times,
+    conns: Arc<crate::server::conns::Conns>,
 ) -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicBool>, Arc<Server>), std::io::Error> {
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
@@ -2912,6 +2951,7 @@ fn serve_with(
         admin,
         busy: Mutex::default(),
         times,
+        conns,
     });
     // (the models the config file says are loaded at the start, one after another on a thread of their own: llama.cpp's `load-on-startup`; each is then a model
     // like any other, unloaded when idle unless pinned)
@@ -2930,13 +2970,42 @@ fn serve_with(
     // request's head as it is first read)
     std::thread::spawn(move || {
         for conn in listener.incoming() {
-            let Ok(s) = conn else { continue };
+            let s = match conn {
+                Ok(s) => s,
+                // (out of files, or a connection reset before it was taken: the next is tried after a moment, never in a loop that spins)
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            };
+            // (a place among the service's connections and its address's share: past either, 503 at once and the connection let go)
+            let slot = match accept.conns.admit(s.peer_addr().ok().map(|a| a.ip())) {
+                Ok(slot) => slot,
+                Err(why) => {
+                    turn_away(s, tls.is_some(), why.words(), why.reason());
+                    continue;
+                }
+            };
             let sv = accept.clone();
-            let tls = tls.clone();
-            std::thread::spawn(move || {
-                let Some(s) = tls_or_plain(s, tls.as_deref(), &sv.times) else { return };
-                sv.handle(s)
+            let theirs_tls = tls.clone();
+            // (the socket goes to the thread through a cell, so that where no thread can be started it is still here to be answered; the place is given
+            // back after the socket has closed)
+            let cell = Arc::new(Mutex::new(Some(s)));
+            let theirs = cell.clone();
+            let started = spawn_connection(sv.port, move || {
+                let s = theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(s) = s.and_then(|s| tls_or_plain(s, theirs_tls.as_deref(), &sv.times)) {
+                    sv.handle(s);
+                }
+                drop(slot);
             });
+            // (the system gave no thread: the connection is refused, and the loop goes on)
+            if let Err(e) = started {
+                if let Some(s) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    turn_away(s, tls.is_some(), "the service has no thread to answer on now: try again", "threads");
+                }
+                eprintln!("glyd service: no thread for a connection ({e}): it was answered 503");
+            }
         }
     });
     let reaper = sv.clone();
@@ -3085,6 +3154,22 @@ pub fn run(a: &Args) -> i32 {
             return 1;
         }
     };
+    // (one address's share of the connections, where the operator gives one: --max-connections-per-address)
+    match a.flag("max-connections-per-address").map(|_| a.num::<usize>("max-connections-per-address", 0)).transpose() {
+        Ok(per) => crate::server::conns::set_shares(per, None),
+        Err(e) => {
+            eprintln!("glyd service: {e}");
+            return 1;
+        }
+    }
+    // (one client address as the shares count it: an IPv6 client by its prefix)
+    match crate::cli::v6_prefix_of(a) {
+        Ok(bits) => crate::server::conns::set_v6_prefix(bits),
+        Err(r) => {
+            eprintln!("glyd service: {}", r.what);
+            return 1;
+        }
+    }
     let manifest = Manifest::load();
     let scan_with = manifest.clone();
     let local = Box::new(move || models::scan(&crate::hub::hub_cache(), &scan_with));
@@ -3103,6 +3188,7 @@ pub fn run(a: &Args) -> i32 {
         admin,
         crate::server::tls::current(),
         crate::server::Times::default(),
+        crate::server::conns::Conns::new(crate::server::conns::service_limits("glyd service")),
     ) {
         Ok(x) => x,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -3165,14 +3251,6 @@ pub fn run(a: &Args) -> i32 {
         }
     };
     let held = sv.clone();
-    // (one client address as the TLS handshakes' share counts it: an IPv6 client by its prefix)
-    match crate::cli::v6_prefix_of(a) {
-        Ok(bits) => crate::server::conns::set_v6_prefix(bits),
-        Err(r) => {
-            eprintln!("glyd service: {}", r.what);
-            return 1;
-        }
-    }
     let drain_delay = match a.num("drain-delay", 0u64) {
         Ok(n) => Duration::from_secs(n),
         Err(e) => {
@@ -4958,6 +5036,21 @@ pub(crate) mod tests {
         tls: Option<Arc<crate::server::tls::Tls>>,
         times: crate::server::Times,
     ) -> (SocketAddr, Arc<Server>) {
+        live_in(f, keep, key, local_only, models, tls, times, crate::server::conns::unshared())
+    }
+
+    /// `live_tls` with its connections held to `conns`.
+    #[allow(clippy::too_many_arguments)]
+    fn live_in(
+        f: &Arc<Fakes>,
+        keep: Option<Duration>,
+        key: Option<&str>,
+        local_only: bool,
+        models: Models,
+        tls: Option<Arc<crate::server::tls::Tls>>,
+        times: crate::server::Times,
+        conns: Arc<crate::server::conns::Conns>,
+    ) -> (SocketAddr, Arc<Server>) {
         let have = || {
             ["a/x", "a/y", "a/z"].iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }).collect()
         };
@@ -4980,9 +5073,100 @@ pub(crate) mod tests {
             admin,
             tls,
             times,
+            conns,
         )
         .unwrap();
         (addr, sv)
+    }
+
+    /// A service whose connections are held to `limits`, with fake workers.
+    fn bounded(limits: crate::server::conns::Limits) -> (SocketAddr, Arc<Server>) {
+        live_in(&Fakes::new(), None, None, true, Models::default(), None, crate::server::Times::default(), crate::server::conns::Conns::new(limits))
+    }
+
+    /// What the service answered on `s` (a request written to it, or none): its status and all it sent, read to its end.
+    fn answered(s: &mut TcpStream) -> (u16, String) {
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        (out.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0), out)
+    }
+
+    /// Waits up to 20 s for `what` to hold.
+    fn until(what: impl Fn() -> bool, why: &str) {
+        let t = Instant::now();
+        while !what() {
+            assert!(t.elapsed() < Duration::from_secs(20), "{why}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A burst of connections past the service's bound (#1115): those past it are answered 503 at once and let go, the accept loop goes on, and when the
+    /// burst ends the service answers as before; its health says how many connections it holds, and `full` where the last place is taken.
+    #[test]
+    fn a_burst_past_the_bound_is_refused_and_the_service_goes_on() {
+        let (addr, sv) = bounded(crate::server::conns::Limits { open: 4, per_address: 0, body_per_address: 0 });
+        // (three that send nothing hold their threads, waiting for a request)
+        let idle: Vec<TcpStream> = (0..3).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        until(|| sv.conns.open() == 3, "the three taken");
+        // (the fourth place: the health says it is the last)
+        let (st, body) = http(addr, "GET", "/health", &[], "");
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (v["connections"]["open"].as_u64(), v["connections"]["most"].as_u64(), v["connections"]["full"].as_bool()),
+            (Some(4), Some(4), Some(true)),
+            "{body}"
+        );
+        until(|| sv.conns.open() == 3, "the health's place given back");
+        let mut last = TcpStream::connect(addr).unwrap();
+        until(|| sv.conns.open() == 4, "the fourth taken");
+        // (a burst past the bound: each answered 503 at once)
+        for _ in 0..20 {
+            let mut over = TcpStream::connect(addr).unwrap();
+            let (st, out) = answered(&mut over);
+            assert!(st == 503 && out.contains("too many connections") && out.contains("Retry-After: 1"), "{out}");
+        }
+        last.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        assert_eq!(answered(&mut last).0, 200, "the connections taken are answered");
+        drop(idle);
+        until(|| sv.conns.open() == 0, "the places given back as the connections close");
+        let (st, body) = http(addr, "GET", "/health", &[], "");
+        assert!(st == 200 && body.contains("\"full\":false"), "{body}");
+    }
+
+    /// A connection's thread that the system will not start (#1115): the connection is answered 503 and the accept loop goes on; the next is served.
+    #[test]
+    fn a_thread_that_cannot_be_started_is_refused_and_the_loop_goes_on() {
+        let (addr, sv) = bounded(crate::server::conns::Limits { open: 64, per_address: 0, body_per_address: 0 });
+        FAIL_THREADS.lock().unwrap().insert(addr.port(), 3);
+        for _ in 0..3 {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let (st, out) = answered(&mut c);
+            assert!(st == 503 && out.contains("no thread to answer on"), "{out}");
+        }
+        assert_eq!(http(addr, "GET", "/health", &[], "").0, 200, "the accept loop went on");
+        until(|| sv.conns.open() == 0, "the refused gave their places back");
+    }
+
+    /// One address holds its share of the service's connections (#1115): past it, 503 at once, while another address is served.
+    #[test]
+    fn one_address_holds_its_share_of_the_service() {
+        let (addr, sv) = bounded(crate::server::conns::Limits { open: 64, per_address: 2, body_per_address: 0 });
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let held: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        until(|| sv.conns.of(lo) == 2, "the two taken");
+        let mut over = TcpStream::connect(addr).unwrap();
+        let (st, out) = answered(&mut over);
+        assert!(st == 503 && out.contains("from this address"), "{out}");
+        #[cfg(unix)]
+        if let Some(mut other) = crate::server::tls::tests::connect_from(std::net::Ipv4Addr::new(127, 0, 0, 2), addr) {
+            other.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            assert_eq!(answered(&mut other).0, 200, "another address is served");
+        }
+        drop(held);
+        until(|| sv.conns.of(lo) == 0, "the places given back");
+        assert_eq!(http(addr, "GET", "/health", &[], "").0, 200);
     }
 
     /// The service serves TLS on its own listener: a request over HTTPS is answered (the model list, a reply passed from its model's worker, /health); plain
