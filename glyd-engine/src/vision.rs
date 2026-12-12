@@ -946,8 +946,11 @@ fn fetch_kind(url: &str, m: &Media, route: &dyn Fn(&str) -> std::result::Result<
     // (`PublicOnly`) is of a direct connection alone, and through a proxy the check is `public_host`'s, before the request: the name is looked up here, every
     // address must be public, and a name this computer cannot look up is refused unless the operator's list of hosts names it. What stays open through a
     // proxy: the proxy looks the name up again, and a DNS that answers it otherwise than it answered here is not seen)
-    let agent_to = |via: Option<&crate::net::Via>| -> ureq::Agent {
-        let config = crate::net::base(via).timeout_global(Some(m.timeout)).max_redirects(0).build();
+    // (one deadline for the whole of the fetch, every hop and the body: `m.timeout` from now, or what is left of the time its request's media have
+    // together where that is less, `server::media::fetch_until`; each hop's call is given what is left of it)
+    let until = crate::server::media::fetch_until(m.timeout);
+    let agent_to = |via: Option<&crate::net::Via>, left: std::time::Duration| -> ureq::Agent {
+        let config = crate::net::base(via).timeout_global(Some(left)).max_redirects(0).build();
         let connector = ureq::unversioned::transport::DefaultConnector::new();
         let resolver = ureq::unversioned::resolver::DefaultResolver::default();
         if m.allow_private || via.is_some() {
@@ -956,8 +959,23 @@ fn fetch_kind(url: &str, m: &Media, route: &dyn Fn(&str) -> std::result::Result<
             ureq::Agent::with_parts(config, connector, PublicOnly(resolver))
         }
     };
+    let late = || {
+        Error(format!(
+            "the {what} at {}: not fetched within its time ({} s for a URL, its redirects and its body with it; a request's media together have twice that)",
+            url.chars().take(80).collect::<String>(),
+            m.timeout.as_secs()
+        ))
+    };
     let mut at = url.to_string();
-    for _ in 0..6 {
+    for _ in 0..=MAX_REDIRECTS {
+        // (a request given up, its client gone, fetches no further)
+        if crate::server::media::stop_asked() {
+            return err(crate::server::media::GONE);
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(late());
+        }
         let via = route(&at).map_err(Error)?;
         let host = host_of(&at)?.0.to_ascii_lowercase();
         // (vLLM's allow-list of hosts, in its words: each hop's, so that a redirect does not leave it)
@@ -967,8 +985,9 @@ fn fetch_kind(url: &str, m: &Media, route: &dyn Fn(&str) -> std::result::Result<
         if !m.allow_private {
             public_host(&at, via.is_some(), !m.domains.is_empty())?;
         }
-        let agent = agent_to(via.as_ref());
-        let mut r = agent.get(&at).call().map_err(|e| Error(format!("the {what} at {at}: {e}")))?;
+        let agent = agent_to(via.as_ref(), left);
+        let timed_out = |e: &ureq::Error| matches!(e, ureq::Error::Timeout(_));
+        let mut r = agent.get(&at).call().map_err(|e| if timed_out(&e) { late() } else { Error(format!("the {what} at {at}: {e}")) })?;
         if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             let to = r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
             if !(to.starts_with("http://") || to.starts_with("https://")) {
@@ -977,15 +996,31 @@ fn fetch_kind(url: &str, m: &Media, route: &dyn Fn(&str) -> std::result::Result<
             at = to.to_string();
             continue;
         }
-        // (one byte past the bound read, so that an image past it is said as such)
-        let b = r.body_mut().with_config().limit(m.max_bytes as u64 + 1).read_to_vec().map_err(|e| Error(format!("the {what} at {at}: {e}")))?;
+        // (one byte past the bound read, so that an image past it is said as such; a piece at a time, so that a request given up stops here too)
+        let (mut b, mut piece) = (Vec::new(), vec![0u8; 64 << 10]);
+        let mut body = r.body_mut().with_config().limit((m.max_bytes + piece.len()) as u64 + 1).reader();
+        while b.len() <= m.max_bytes {
+            if crate::server::media::stop_asked() {
+                return err(crate::server::media::GONE);
+            }
+            match std::io::Read::read(&mut body, &mut piece) {
+                Ok(0) => break,
+                Ok(n) => b.extend_from_slice(&piece[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if std::time::Instant::now() >= until || e.kind() == std::io::ErrorKind::TimedOut => return Err(late()),
+                Err(e) => return err(format!("the {what} at {at}: {e}")),
+            }
+        }
         if b.len() > m.max_bytes {
             return err(format!("the {what} at {at}: {size} exceeds maximum allowed size of {} bytes", m.max_bytes));
         }
         return Ok(b);
     }
-    err(format!("the {what} at {url}: more than 5 redirects"))
+    err(format!("the {what} at {url}: more than {MAX_REDIRECTS} redirects"))
 }
+
+/// The redirects a media URL's fetch follows, each hop's host checked (curl's and requests' are 50 and 30; vLLM's client, aiohttp's, 10).
+pub const MAX_REDIRECTS: usize = 5;
 
 /// A resolver that answers with the addresses of `R` only where all of them are public (`public_ip`): the connection goes to an address that was checked, since the connection takes its address from here.
 #[derive(Debug)]
@@ -2122,6 +2157,89 @@ mod tests {
         assert!(e.contains("The URL must be from one of the allowed domains: [\"images.example.org\"]. Input URL domain: example.com"), "{e}");
         assert!(fetch_with("data:image/png;base64,aGVsbG8=", &small).unwrap_err().to_string().contains("exceeds maximum allowed size of 2 bytes"));
         assert!(within(16, &m).is_ok() && within(17, &m).unwrap_err().to_string().contains("At most 16 image(s) may be provided in one prompt."));
+    }
+
+    /// A made-up slow server on this computer's own address: `/rN` waits `delay` and redirects to `/r(N+1)` until N is `hops`, which answers `body`, a
+    /// byte every `trickle` where that is not zero. The URL of its first hop.
+    fn slow_redirects(hops: usize, delay: std::time::Duration, body: &'static [u8], trickle: std::time::Duration) -> String {
+        use std::io::{Read as _, Write as _};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match c.read(&mut b) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&b[..n]),
+                        }
+                    }
+                    let path = String::from_utf8_lossy(&head).split(' ').nth(1).unwrap_or("").to_string();
+                    let n: usize = path.trim_start_matches("/r").parse().unwrap_or(0);
+                    std::thread::sleep(delay);
+                    if n < hops {
+                        let to = format!("http://127.0.0.1:{port}/r{}", n + 1);
+                        let _ = c.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+                        return;
+                    }
+                    let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                    for piece in body.chunks(if trickle.is_zero() { body.len().max(1) } else { 1 }) {
+                        if c.write_all(piece).and_then(|_| c.flush()).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(trickle);
+                    }
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}/r0")
+    }
+
+    /// The time a media URL has is the whole fetch's, its redirects and its body with it (five slow redirects took 10.8 s of a 2 s limit before); a
+    /// request's fetches together have twice it; a request whose client went fetches no further; the redirects a fetch follows are `MAX_REDIRECTS`.
+    #[test]
+    fn a_fetch_has_one_deadline_across_its_redirects_and_its_request() {
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        let m = Media { allow_private: true, timeout: Duration::from_secs(2), ..Media::default() };
+        // five redirects of 0.8 s each and the file: 4.8 s, cut at the 2 s of the whole
+        let t = Instant::now();
+        let e = fetch_with(&slow_redirects(5, ms(800), b"ok", Duration::ZERO), &m).unwrap_err().to_string();
+        assert!(e.contains("not fetched within its time (2 s"), "{e}");
+        assert!(t.elapsed() >= ms(1900) && t.elapsed() < ms(3000), "{:?}", t.elapsed());
+        // a body sent a byte every 0.25 s for 5 s: cut at the 2 s too
+        let t = Instant::now();
+        let e = fetch_clip(&slow_redirects(0, Duration::ZERO, b"RIFF....WAVEfmt data", ms(250)), &m).unwrap_err().to_string();
+        assert!(e.contains("not fetched within its time"), "{e}");
+        assert!(t.elapsed() < ms(3000), "{:?}", t.elapsed());
+        // quick hops are followed to the file, five of them and no more
+        assert_eq!(fetch_with(&slow_redirects(MAX_REDIRECTS, Duration::ZERO, b"ok", Duration::ZERO), &m).unwrap(), b"ok");
+        let e = fetch_with(&slow_redirects(MAX_REDIRECTS + 1, Duration::ZERO, b"ok", Duration::ZERO), &m).unwrap_err().to_string();
+        assert!(e.contains("more than 5 redirects"), "{e}");
+        // a request's URLs, each 1.2 s (three hops of 0.4 s): within the 4 s its fetches have together the first ones are fetched, and the one that
+        // would pass it is cut there; five of them took 6 s before
+        let t = Instant::now();
+        let got: Vec<std::result::Result<Vec<u8>, String>> = crate::server::media::within(1, None, || {
+            (0..5).map(|_| fetch_with(&slow_redirects(2, ms(400), b"ok", Duration::ZERO), &m).map_err(|e| e.to_string())).collect()
+        });
+        assert!(t.elapsed() < ms(4800), "{:?}", t.elapsed());
+        assert_eq!(got[0].as_deref(), Ok(&b"ok"[..]));
+        assert!(got[4].as_ref().is_err_and(|e| e.contains("not fetched within its time")), "{:?}", got[4]);
+        // the client gone: the fetch ends at its next hop, not after six of 0.5 s
+        let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let g = gone.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(ms(600));
+            g.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let slow = Media { timeout: Duration::from_secs(30), ..m.clone() };
+        let t = Instant::now();
+        let e = crate::server::media::within(1, Some(gone), || fetch_with(&slow_redirects(5, ms(500), b"ok", Duration::ZERO), &slow)).unwrap_err();
+        assert_eq!(e.msg, crate::server::media::GONE);
+        assert!(t.elapsed() < ms(2200), "{:?}", t.elapsed());
     }
 
     /// Behind a proxy an image URL is fetched only from a host that was checked here: one that names this computer or its network, or that this computer cannot

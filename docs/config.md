@@ -102,7 +102,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `host` | `--host ADDRESS` | `GLYD_HOST` | a string | 127.0.0.1 | The address to listen on (127.0.0.1 unless said; another address opens it to the network) |
 | `host_margin` | `--host-margin GIB` | `GLYD_HOST_MARGIN` | a number | 6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB | The computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things |
 | `host_memory` | `--host-memory GIB` | `GLYD_HOST_MEMORY` | a number | what the plan finds free | The computer's memory a mixture of experts may use for its experts |
-| `image_fetch_timeout` | `--image-fetch-timeout SECS` | `GLYD_IMAGE_FETCH_TIMEOUT` | an integer | 30 | The most seconds an image URL's fetch may take, its redirects with it |
+| `image_fetch_timeout` | `--image-fetch-timeout SECS` | `GLYD_IMAGE_FETCH_TIMEOUT` | an integer | 30 | The most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it |
 | `insecure_no_auth` | `--insecure-no-auth` | `GLYD_INSECURE_NO_AUTH` | true or false | off | Serve an address that is not this computer's own with no API key |
 | `ipv6_share_prefix` | `--ipv6-share-prefix BITS` | `GLYD_IPV6_SHARE_PREFIX` | a string | 64 | The IPv6 prefix that is one client address for the shares of one address (connections, request bodies, TLS handshakes): one IPv6 client is normally given a whole /64; 56 or 48 counts a site as one; an IPv4 address mapped into IPv6 is its IPv4 address |
 | `keep_alive` | `--keep-alive TIME` | `GLYD_KEEP_ALIVE` | a string (`"5m"`), or seconds | 5m | How long an idle model stays loaded: 90s, 5m, 2h, 0, never |
@@ -193,7 +193,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `fingerprint_value` | a string | The system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag) |
 | `first_token_target` | a number | A time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with --max-queued-tokens the lower; past it 503 |
 | `frequency_penalty` | a number | The default frequency_penalty of a request that names none |
-| `image_fetch_timeout` | an integer | The most seconds an image URL's fetch may take, its redirects with it |
+| `image_fetch_timeout` | an integer | The most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it |
 | `keep_alive` | a string (`"5m"`), or seconds | How long an idle model stays loaded: 90s, 5m, 2h, 0, never |
 | `key_policy` | a table (or its JSON as a string) | Rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY \| sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin |
 | `kv_free_floor` | a number | A share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry-After |
