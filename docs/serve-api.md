@@ -1293,8 +1293,9 @@ of audio in a user's message; the server says so at its start (`audio: clips of 
   release's feature extractor and model do. The template writes the part as `<|audio|>`, and the prompt has `<|soft_audio_start|>`, that many
   `<|audio|>` tokens and `<|soft_audio_end|>` there, as the release's processor puts them. The tower's rows are written over those tokens'
   embeddings at their places in the sequence when the prompt is read.
-- Bounds: a clip of at most 60 seconds and 25 MB (vLLM's bound of an uploaded clip); at most 16 clips a prompt unless
-  `--limit-mm-per-prompt '{"audio": N}'` says another (`At most N audio(s) may be provided in one prompt.`). Past them, 400 in words. The audio
+- Bounds: a clip of at most 60 seconds and 25 MB (vLLM's bound of an uploaded clip) and of at most 512 M multiplications of resampling, read from
+  its header before it is decoded; at most 16 clips a prompt unless `--limit-mm-per-prompt '{"audio": N}'` says another (`At most N audio(s) may be
+  provided in one prompt.`). Past them, 400 in words. Its decoding takes its share of the server's memory for media (`--media-memory`, Limits). The audio
   tower's room on the GPU for a clip of 60 seconds is kept beside the sequences' memory from the start.
 - A model that reads no audio refuses an `input_audio` or `audio_url` part, 400 (`a message part of type "input_audio": this model reads text only`,
   or `... text and image_url parts` for a model that reads images).
@@ -1900,6 +1901,17 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   fetches none: an `image_url` part and Ollama's `images` are refused (400, `a message part of type "image_url": this model reads text only`), and an
   Anthropic `image` block too (400, `a content block of type "image": this model reads text only`).
 - The clips of a model that reads audio: at most 60 seconds and 25 MB a clip, 16 a prompt unless `--limit-mm-per-prompt` says another (Audio in a chat, above).
+- Decoding media. An image is at most 50 M pixels (a phone's 48 M; PIL warns past 89 M and refuses past twice that; llama.cpp's reader bounds each side
+  at 16,777,216 and not the whole), a clip at most 60 s by the samples it has and at most 512 M multiplications of resampling (a minute at the usual
+  rates takes at most 341 M). Both are read from the file's header before anything is decoded, and refused 400 in words past them. Each item then takes
+  its share of one budget of the server's memory for decoding media, `--media-memory BYTES` (a quarter of the computer's memory, at most 4 GiB, vLLM's
+  processor cache's default size), before it is decoded: what its header says its decoding holds at its peak (a PNG's scanlines inflated whole and its
+  RGB rows; a JPEG's coefficients, planes and RGB rows; a clip's samples as floats, the resampler's table and its output), the resize's copies and the
+  most patches the model's processor makes. A caller (the address it connects from, an IPv6 one by its /64; never its token, which a server with no key takes whatever it is, so a new one with each request would be a new share; behind a proxy every request is one caller) holds at most a quarter of the budget, and
+  half of the decodes that run at once (half the computer's cores, 1 to 8). An item that with its request's others is past a caller's share is refused
+  413 at once; one that finds no room within 10 s is refused 429 with `Retry-After: 1` (the OpenAI API's `rate_limit_error`). Once decoded, an item
+  holds what it keeps (its patches, its samples) until its request has been answered, and a prompt made again to fit the context (its oldest turns
+  dropped) reads each item once. A client that disconnects ends its request's media where they are: a fetch, a wait for room, a decode.
 
 ## Differences from Glyd-Compute's service adapter
 

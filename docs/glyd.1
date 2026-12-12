@@ -200,6 +200,8 @@ Flags:
 .br
 \-\-media\-allow\-private\-urls
 .br
+\-\-media\-memory N
+.br
 \-\-min\-p X
 .br
 \-\-no\-think
@@ -480,6 +482,8 @@ Flags:
 \-\-max\-queued\-tokens N
 .br
 \-\-media\-allow\-private\-urls
+.br
+\-\-media\-memory N
 .br
 \-\-min\-p X
 .br
@@ -1125,6 +1129,9 @@ the most prompt tokens waiting to run before their first tokens (vLLM's flag, a 
 .TP
 .B \-\-media\-allow\-private\-urls
 fetch image URLs whose host is this computer or its network (llama.cpp's flag): any client of the API then reaches them through the server
+.TP
+.B \-\-media\-memory N
+the most bytes decoding a request's images and clips of audio may hold at once, all requests together (each item takes what its header says its decoding holds before it is decoded; a caller, by the address it connects from, a quarter of it): an item past a caller's share 413, one that finds no room in 10 s 429
 .TP
 .B \-\-min\-p X
 the default min_p of a request that names none
