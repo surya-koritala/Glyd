@@ -638,6 +638,15 @@ fn access_check(a: &Args) -> std::result::Result<(), Refusal> {
     Ok(())
 }
 
+/// The address the first server of this process listens on, set once it does. `glyd batch` starts its server on port 0 (the system's choice, bound once by
+/// the server itself) and learns the port here, in this process: never a port bound and let go of first, which another program could take (src/batch.rs).
+static LISTENING: std::sync::OnceLock<std::net::SocketAddr> = std::sync::OnceLock::new();
+
+/// `LISTENING`: None until this process's first server listens.
+pub(crate) fn listening() -> Option<std::net::SocketAddr> {
+    LISTENING.get().copied()
+}
+
 /// TLS on the server's listeners (`--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-client-auth`): the files read and checked before the model loads,
 /// set for every listener of the process, and watched for renewals. The refusal where they cannot be served (an expired certificate, a key of another).
 fn tls_check(a: &Args) -> std::result::Result<(), Refusal> {
@@ -660,6 +669,7 @@ fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, afte
     for p in port..=port.saturating_add(if explicit { 0 } else { 20 }) {
         match server::listen(&format!("{host}:{p}"), name, window, api_key(a), local_only, tx.clone()) {
             Ok(addr) => {
+                let _ = LISTENING.set(addr);
                 also_on_ollamas_port(a, &host, name, window, local_only, &tx);
                 return Ok(addr);
             }
