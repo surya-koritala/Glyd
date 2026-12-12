@@ -41,7 +41,7 @@ pub use rows::size_by_free_memory;
 pub(crate) use rows::Hold;
 #[cfg(test)]
 pub(crate) use rows::BATCH_PREFILL_ASKED;
-pub use rows::{exact_way_taken, ExactWay};
+pub use rows::{exact_way_taken, media_off_note, ExactWay};
 pub(crate) use rows::{free_sized, layer_rooms, marks_kept, one_sequence_op, stage_holds, twelve_bit_rings, unplanned, SeqRoom};
 pub mod lower;
 pub mod lower_comp;
@@ -3032,6 +3032,13 @@ impl Dyn {
     /// for text, the reason said.
     fn see_with(&mut self, dir: &Path, m: &ModelConfig) -> Result<()> {
         match images::Images::open(dir, m, &self.big.d, self.chunk.max(VERIFY_ROWS), &self.dev, self.stage.first) {
+            // (exact replies: a prompt's image and clip rows are not held to the bit beside other requests', so the towers are left off and the model is
+            // served for text, exactly; a request with an image or a clip is refused 400 in words, `rows::media_off_note`)
+            Ok(Some(v)) if rows::exact() => {
+                drop(v);
+                rows::set_media_off();
+                eprintln!("images: off with --exact-replies (a prompt's image and audio rows are not held to the bit): text is served, a request with an image or a clip is refused");
+            }
             Ok(Some(v)) => {
                 match (&v.prep.tiles, &v.prep.slices) {
                     (Some((t, _)), _) => {

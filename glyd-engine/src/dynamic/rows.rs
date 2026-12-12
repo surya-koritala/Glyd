@@ -605,6 +605,24 @@ pub fn set_exact(on: bool) {
     EXACT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether this process's model has towers it left off for exact replies (`Dyn::see_with`): it is served for text, and a request with an image or a clip
+/// is refused with `media_off_note` after the text-only words.
+static MEDIA_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn set_media_off() {
+    MEDIA_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What a refusal of an image or a clip adds where the model's towers were left off for exact replies (`set_media_off`): why it reads text only. Empty
+/// elsewhere.
+pub fn media_off_note() -> &'static str {
+    if MEDIA_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        " (exact replies, --exact-replies: images and clips are not held to the bit, so this server reads text alone)"
+    } else {
+        ""
+    }
+}
+
 /// The two ways exact replies (`exact`) are held on a model (`Dyn::exact_way`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExactWay {
@@ -638,7 +656,8 @@ impl Dyn {
     /// verify several tokens in one pass, and a sequence sent back runs again a step each), a model over more than one GPU (never shown to the bit there), an expert
     /// cache that has the computer compute some pairs (the host sums a pair in another order than the GPU, and which pairs it takes turns on the copies' timing:
     /// `logits::host_experts`), layers in the computer's memory, 12-bit pages (a step they cannot store is taken back and run again another way, by what else is in
-    /// the pools), and images (a prompt's image rows were never held to the bit beside other requests').
+    /// the pools), and a vision tower made (a prompt's image rows were never held to the bit beside other requests'; with the mode on at load the towers are
+    /// left off and the model is served for text, `Dyn::see_with`, so this is said only of a tower made another way).
     pub(crate) fn exact_refusal(&self) -> Option<String> {
         if self.draft.is_some() {
             return Some("it runs with a draft model, whose rounds verify several tokens in one pass (--no-draft serves it without)".into());
