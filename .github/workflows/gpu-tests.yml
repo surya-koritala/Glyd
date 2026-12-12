@@ -252,6 +252,8 @@ jobs:
           kill "$server" 2> /dev/null || true
           wait "$server" 2> /dev/null || true
           [ "$status" = 0 ] || tail -40 /tmp/tiny-serve.log
+          # (glyd batch on the same model: a file in and its answers out, a run killed part way and started again, the API's answers; scripts/ci_batch.sh)
+          bash scripts/ci_batch.sh "$E" /tmp/tiny-qwen || status=1
           exit "$status"
       - name: Embeddings on a small random model made here (the plain dense kind with sentence-transformers' files; OpenAI's and Ollama's clients, the first token's row read in order and both ways; scripts/ci_serve_embed.sh, tests/clients/embed_check.py)
         if: matrix.part == 2

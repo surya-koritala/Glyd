@@ -3209,6 +3209,13 @@ impl ModelStep for Dyn {
     fn expert_cache_size(&self) -> Option<(u64, u64)> {
         self.expert_cache_bytes()
     }
+    /// The pools' room for more sequences of `tokens` tokens (`Pages::room_for`, grown a chunk a pass), the blocks the slots `giving` alone hold counted as had;
+    /// None where the cache is not paged (a slot holds a whole sequence). Where keys and values are in 12-bit pages the blocks are counted, not the slabs that
+    /// hold them compressed.
+    fn room_for(&self, tokens: usize, giving: &[i32]) -> Option<usize> {
+        let giving: Vec<usize> = giving.iter().filter_map(|&s| usize::try_from(s).ok()).collect();
+        self.paged.as_ref().and_then(|p| p.pages.room_for(tokens.min(self.ctx), self.chunk, &giving))
+    }
     fn resize_experts(&mut self, share: f64) -> Result<u64> {
         self.resize_experts_of(share)
     }
