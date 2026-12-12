@@ -24,9 +24,31 @@
 //! has run it: the tests send the requests as each platform's documents and SDKs shape them.
 
 use super::*;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Mutex;
 
 /// The most instances of a Vertex prediction, and texts of a KServe inference, one request runs.
 pub const MOST: usize = 64;
+
+/// The most choices (`n`, `best_of`) one instance may ask for on these routes, and in all the instances of one request (what one API request may make:
+/// `server::MAX_CHOICES`).
+pub const CHOICES_AN_INSTANCE: usize = 4;
+
+/// The most bytes one request's answers may hold (`--platform-answer-bytes`; 32 MiB where not given): the bytes the instances make are counted as each
+/// piece is made (each token's text, its log-probabilities and ids, as the handler writes them) and as each answer is written (`Spend`), and the request is
+/// stopped where they pass it. Before any instance runs, a request whose answers could pass it (`answer_bound`, an estimate) is refused at once.
+pub const ANSWER_BYTES: usize = 32 << 20;
+
+/// The bytes of answers one client's platform requests may hold at once, and all of them: so many requests' budgets.
+pub const CLIENT_BUDGETS: usize = 4;
+pub const ALL_BUDGETS: usize = 16;
+
+/// What `answer_bound` counts: an answer's own fields (its id, its usage...), a choice's, a token's text, and each log-probability listed for a token.
+const ANSWER_ENVELOPE: usize = 1024;
+const CHOICE_ENVELOPE: usize = 256;
+const TOKEN_BYTES: usize = 32;
+const LOGPROB_BYTES: usize = 96;
 
 /// Which platforms' routes are on beyond the ones always on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -35,6 +57,141 @@ pub struct Platforms {
     pub vertex: Option<(String, String)>,
     /// KServe v2's model routes.
     pub kserve: bool,
+    /// The most bytes one request's answers may hold (`--platform-answer-bytes`): `ANSWER_BYTES` where None.
+    pub answer_bytes: Option<usize>,
+    /// A test's word that the early estimate is not made (`answer_bound`), so that what stops a request is the count of the bytes made alone.
+    #[cfg(test)]
+    pub no_estimate: bool,
+}
+
+impl Platforms {
+    /// The most bytes one request's answers may hold.
+    pub fn answer_budget(&self) -> usize {
+        self.answer_bytes.unwrap_or(ANSWER_BYTES)
+    }
+}
+
+/// The bytes of answers the platforms' requests hold now: in all, and by client (its address, an IPv6 one by its /64: `client_of`).
+#[derive(Debug, Default)]
+pub struct Held(Mutex<(usize, HashMap<IpAddr, usize>)>);
+
+/// A client as the share of answer bytes counts it: its address, an IPv4-mapped IPv6 one by its IPv4 form and an IPv6 one by its /64 (one host has a /64
+/// to choose from). The server's one key, where it has one, is every caller's, so its share is the whole: the address is the share that tells callers
+/// apart. (The listener's share of connections reads an address so; its helper is not on main yet, and this is the same function.)
+fn client_of(peer: Option<IpAddr>) -> IpAddr {
+    match peer.map(|ip| ip.to_canonical()) {
+        Some(IpAddr::V6(v6)) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        Some(v4) => v4,
+        None => IpAddr::from([0, 0, 0, 0]),
+    }
+}
+
+/// What one platform request's answers hold, counted as they are made: against its budget, its client's share (`CLIENT_BUDGETS` budgets) and all
+/// requests' (`ALL_BUDGETS`), the bytes given back when it ends. Past one of them it is `over`: the status and why, and the request is stopped.
+struct Spend<'a> {
+    held: &'a Held,
+    budget: usize,
+    client: IpAddr,
+    used: usize,
+    over: Option<(u16, String)>,
+    /// (a test's record of it: the most it held, the bytes it was asked to take, the largest piece, the pieces; and the tokens the test's model had made
+    /// when it was refused)
+    #[cfg(test)]
+    seen: (usize, usize, usize, usize),
+    #[cfg(test)]
+    made_at_refusal: Option<usize>,
+}
+
+impl<'a> Spend<'a> {
+    fn new(held: &'a Held, budget: usize, peer: Option<IpAddr>) -> Spend<'a> {
+        Spend {
+            held,
+            budget,
+            client: client_of(peer),
+            used: 0,
+            over: None,
+            #[cfg(test)]
+            seen: (0, 0, 0, 0),
+            #[cfg(test)]
+            made_at_refusal: None,
+        }
+    }
+
+    /// `n` more bytes held: false, and `over` said, where they would pass the request's budget, its client's share or all requests'.
+    fn take(&mut self, n: usize) -> bool {
+        #[cfg(test)]
+        {
+            self.seen = (self.seen.0, self.seen.1 + n, self.seen.2.max(n), self.seen.3 + 1);
+        }
+        if self.over.is_some() {
+            return false;
+        }
+        let budget = self.budget;
+        let mut h = self.held.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = h.1.get(&self.client).copied().unwrap_or(0);
+        self.over = if self.used.saturating_add(n) > budget {
+            Some((
+                400,
+                format!("the answers passed {budget} bytes, the most one request's may hold (--platform-answer-bytes): ask for fewer instances, choices, tokens or log-probabilities"),
+            ))
+        } else if mine.saturating_add(n) > CLIENT_BUDGETS.saturating_mul(budget) {
+            Some((429, format!("this client's requests hold {mine} bytes of answers, its share of {} (--platform-answer-bytes times {CLIENT_BUDGETS}): wait for one to end", CLIENT_BUDGETS.saturating_mul(budget))))
+        } else if h.0.saturating_add(n) > ALL_BUDGETS.saturating_mul(budget) {
+            Some((503, format!("the platforms' requests hold {} bytes of answers, all the server holds for them: try again when one has ended", h.0)))
+        } else {
+            None
+        };
+        if self.over.is_some() {
+            #[cfg(test)]
+            {
+                let rid = SEEN_AS.with(|n| n.borrow().clone());
+                self.made_at_refusal =
+                    rid.and_then(|rid| tests::MADE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|x| x.0 == rid).map(|x| x.1.load(Ordering::Relaxed)));
+            }
+            return false;
+        }
+        self.used += n;
+        h.0 += n;
+        *h.1.entry(self.client).or_insert(0) += n;
+        #[cfg(test)]
+        {
+            self.seen.0 = self.seen.0.max(self.used);
+        }
+        true
+    }
+
+    /// `n` of the bytes held given back.
+    fn give(&mut self, n: usize) {
+        let n = n.min(self.used);
+        self.used -= n;
+        let mut h = self.held.0.lock().unwrap_or_else(|e| e.into_inner());
+        h.0 = h.0.saturating_sub(n);
+        if let Some(m) = h.1.get_mut(&self.client) {
+            *m = m.saturating_sub(n);
+            if *m == 0 {
+                h.1.remove(&self.client);
+            }
+        }
+    }
+}
+
+impl Drop for Spend<'_> {
+    fn drop(&mut self) {
+        self.give(self.used);
+        #[cfg(test)]
+        if let Some(name) = SEEN_AS.with(|n| n.borrow_mut().take()) {
+            tests::SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((name, self.budget, self.seen, self.over.clone(), self.made_at_refusal));
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (a test's name for the request whose `Spend` this thread records: its X-Request-Id)
+    static SEEN_AS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A route of a platform a request asks for.
@@ -153,17 +310,27 @@ pub(super) fn kserve_error(why: &str) -> String {
     format!("{{\"error\":{}}}", jstr(why))
 }
 
-/// What a handler writes, kept: the answer of one instance's request; and the platform's client, whose leaving is the instance's (`gone`), so that the
-/// instance that runs is cancelled as any request whose client goes is.
-struct Captured<'a> {
+/// What a handler writes, kept: the answer of one instance's request, its bytes counted against the request's budget (`Spend`) as each piece of it is made
+/// (`take`: before it is written, so that a request is stopped within a token of passing it) and as it is written; and the platform's client, whose
+/// leaving is the instance's (`gone`). A request past its budget is `gone` too: its instance is cancelled as any request whose client goes is, and writes
+/// nothing more.
+struct Captured<'a, 'b> {
     out: Vec<u8>,
     client: &'a mut dyn Conn,
+    spend: &'a mut Spend<'b>,
+    /// The bytes taken for pieces not yet written: given back as the answer is written, its own bytes counted then.
+    making: usize,
 }
 
-impl std::io::Write for Captured<'_> {
+impl std::io::Write for Captured<'_, '_> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         if self.client.gone() {
             return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        let made = std::mem::take(&mut self.making);
+        self.spend.give(made);
+        if !self.spend.take(b.len()) {
+            return Err(std::io::Error::other("past the answer's budget"));
         }
         self.out.extend_from_slice(b);
         Ok(b.len())
@@ -173,9 +340,26 @@ impl std::io::Write for Captured<'_> {
     }
 }
 
-impl crate::conn::Conn for Captured<'_> {
+impl crate::conn::Conn for Captured<'_, '_> {
     fn gone(&self) -> bool {
-        self.client.gone()
+        self.spend.over.is_some() || self.client.gone()
+    }
+    fn counts(&self) -> bool {
+        true
+    }
+    fn take(&mut self, n: usize) -> bool {
+        let ok = self.spend.take(n);
+        if ok {
+            self.making += n;
+        }
+        ok
+    }
+    fn why_gone(&self) -> &'static str {
+        if self.spend.over.is_some() {
+            "answer budget"
+        } else {
+            "client gone"
+        }
     }
 }
 
@@ -204,7 +388,8 @@ fn may_run(sh: &Shared, s: &dyn Conn, req: &Req) -> Option<Stop> {
 
 /// `body` run as a request of its own on `path` (`/v1/chat/completions` or `/v1/completions`), answered by that route's handler, with the caller's key, its
 /// trace and its bounds, as the request `name` (its `request_id`): its status and its body. The client's leaving cancels it (`Captured`).
-fn run_one(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, path: &str, body: Value, name: &str, id: u64) -> (u16, Value) {
+#[allow(clippy::too_many_arguments)]
+fn run_one(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, spend: &mut Spend, req: &Req, path: &str, body: Value, name: &str, id: u64) -> (u16, String) {
     let body = match body {
         Value::Object(mut f) => {
             f.retain(|(k, _)| k != "request_id");
@@ -213,37 +398,95 @@ fn run_one(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, path: &st
         }
         other => other,
     };
-    let one = Req {
+    // (made as a request read from a connection is, so that whatever a request carries beside these, it carries here as a read one would)
+    let body = json::to_compact(&body).into_bytes();
+    let head = Head {
         method: "POST".into(),
         path: path.into(),
-        body: json::to_compact(&body).into_bytes(),
+        len: body.len(),
+        expect: false,
         auth: req.auth.clone(),
+        x_api_key: None,
         host: req.host.clone(),
         origin: req.origin.clone(),
-        preflight: None,
-        cors: String::new(),
-        inflight: None,
+        ask_method: None,
+        ask_headers: None,
         ctype: "application/json".into(),
         coding: String::new(),
-        received: req.received,
-        peer: req.peer,
         control: None,
         trace: req.trace,
         tracestate: req.tracestate.clone(),
         request_id: None,
-        most: req.most,
     };
-    let mut out = Captured { out: Vec::new(), client: s };
+    let mut one = req_of(head, body);
+    (one.received, one.peer, one.most) = (req.received, req.peer, req.most);
+    let mut out = Captured { out: Vec::new(), client: s, spend, making: 0 };
     handle_completion(sh, tx, &mut out, &one, path == "/v1/chat/completions", id);
-    let text = String::from_utf8_lossy(&out.out);
-    let (head, rest) = text.split_once("\r\n\r\n").unwrap_or(("", ""));
-    let status = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(500);
-    (status, json::parse(rest).unwrap_or(Value::Null))
+    let made = std::mem::take(&mut out.making);
+    out.spend.give(made);
+    // (the answer kept as the bytes the handler wrote, not read into values and not copied: what a prediction holds of each instance until the last has
+    // run; its head given back)
+    let mut text = String::from_utf8(std::mem::take(&mut out.out)).unwrap_or_default();
+    let Some(at) = text.find("\r\n\r\n") else {
+        out.spend.give(text.len());
+        return (500, String::new());
+    };
+    let status = text[..at].split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(500);
+    text.drain(..at + 4);
+    out.spend.give(at + 4);
+    (status, text)
 }
 
-/// The name of instance `k` of request `id` of `platform` (`vertex`, `kserve`): the request's own X-Request-Id where it sent one, else the server's number.
-fn instance_name(platform: &str, req: &Req, id: u64, k: usize) -> String {
-    format!("{platform}-{}-{k}", req.request_id.clone().unwrap_or_else(|| id.to_string()))
+/// What one instance's answers may come to at most, in bytes (`ANSWER_BYTES`), and its choices, read from the request as the route's handler reads it
+/// (`handle_completion`: the same checks, `request_with`, `api_of` and `prompts_of`, so that what is bounded is what runs; a field it would refuse, a
+/// float, a string or a negative where it takes none, is refused here, never taken for a default): each prompt (a list of prompts is that many) times its
+/// choices (`n`) times, for each, its own fields and its most tokens (`max_tokens`; the route's default where it says none: 16 for a completion, the
+/// context for a chat) at `TOKEN_BYTES` and `LOGPROB_BYTES` more for each log-probability listed (`logprobs`, `top_logprobs`, and the tokens
+/// `logprob_token_ids` names), and the answer's own fields once; the prompt's text where it
+/// is echoed, and its tokens' log-probabilities where they are asked (`prompt_logprobs`, or `echo` with `logprobs`). Saturating: a product past `usize`
+/// is past the bound. Err: what the handler would refuse, or more choices than `CHOICES_AN_INSTANCE`.
+fn answer_bound(sh: &Shared, path: &str, body: &Value) -> std::result::Result<(usize, usize), String> {
+    let chat = path == "/v1/chat/completions";
+    if let Some(why) = unsupported(body).or_else(|| invalid(body, chat, sh.vocab)) {
+        return Err(why);
+    }
+    let mut r = request_with(body, sh.window, &sh.defaults, &sh.operator.for_template(sh.chat.as_ref()));
+    if !chat && int_field(body, "max_tokens").ok().flatten().is_none() {
+        r.max_new = 16;
+    }
+    let api = api_of(body, chat, sh.vocab)?;
+    // (the prompt's log-probabilities are made one prompt token a step and held where the handler does not see them come: not counted as they are made,
+    // so not answered here)
+    if api.prompt_logprobs.is_some() {
+        return Err("prompt_logprobs (and echo with logprobs) are not answered on the managed platforms' routes: ask the API's own route for them".into());
+    }
+    let prompts = prompts_of(sh, body, chat, &api, &r).map_err(|e| e.to_string())?;
+    let choices = prompts.len().saturating_mul(api.n);
+    if choices > CHOICES_AN_INSTANCE {
+        return Err(format!("{choices} choices (its prompts times n), more than the {CHOICES_AN_INSTANCE} an instance may ask for on this route"));
+    }
+    let listed = |k: usize| TOKEN_BYTES.saturating_add(LOGPROB_BYTES.saturating_mul(k));
+    let per_token = api.logprobs.map_or(TOKEN_BYTES, |k| listed(k.saturating_add(1).saturating_add(api.logprob_ids.len())));
+    let mut bytes = ANSWER_ENVELOPE;
+    for p in &prompts {
+        let mut one = CHOICE_ENVELOPE.saturating_add(r.max_new.min(sh.window).saturating_mul(per_token));
+        if api.echo {
+            one = one.saturating_add(p.text.len());
+        }
+        bytes = bytes.saturating_add(one.saturating_mul(api.n));
+    }
+    Ok((choices, bytes))
+}
+
+/// The base of the names of a request's instances: its own X-Request-Id where it sent one (a client's own name), else 128 random bits, which no other
+/// client can know before the request runs (the server's count of requests is no part of it).
+fn instance_base(req: &Req) -> String {
+    req.request_id.clone().unwrap_or_else(|| crate::service::random_hex(16))
+}
+
+/// The name of instance `k` of a request of `platform` (`vertex`, `kserve`) whose instances' base is `base` (`instance_base`).
+fn instance_name(platform: &str, base: &str, k: usize) -> String {
+    format!("{platform}-{base}-{k}")
 }
 
 /// `v` with the fields of `more` it does not set itself.
@@ -308,31 +551,81 @@ pub(super) fn vertex_predict(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, re
         return fail(s, 400, &format!("{} instances, more than the {MOST} one prediction runs", list.len()));
     }
     let parameters = v.get("parameters").filter(|p| matches!(p, Value::Object(_)));
-    let mut predictions = Vec::with_capacity(list.len());
+    let mut predictions: Vec<String> = Vec::with_capacity(list.len());
     let mut bodies = Vec::with_capacity(list.len());
+    // (what the answers may come to, counted before any instance runs: refused at the start where it could pass the bound)
+    let (mut choices, mut bytes) = (0usize, 0usize);
     for (k, i) in list.iter().enumerate() {
-        match instance(i, parameters) {
-            Ok(x) => bodies.push(x),
+        match instance(i, parameters).and_then(|(path, body)| answer_bound(sh, path, &body).map(|b| (path, body, b))) {
+            Ok((path, body, (c, b))) => {
+                (choices, bytes) = (choices + c, bytes.saturating_add(b));
+                bodies.push((path, body));
+            }
             Err(why) => return fail(s, 400, &format!("instance {k}: {why}")),
         }
     }
+    if choices > MAX_CHOICES {
+        return fail(s, 400, &format!("{choices} choices in all, more than the {MAX_CHOICES} one request may make"));
+    }
+    let (budget, estimate) = platform_budget(sh);
+    if estimate && bytes > budget {
+        return fail(
+            s,
+            400,
+            &format!("the answers could come to {bytes} bytes (each instance's choices times its most tokens), more than the {budget} one request's may hold (--platform-answer-bytes): ask for fewer instances, choices, tokens or log-probabilities"),
+        );
+    }
+    // (the bytes the answers hold, counted as they are made, against the request's budget and its client's share: past either, it stops and answers
+    // nothing of them; a prediction is one object of every instance's answer, so they are held until the last has run, and the budget bounds them)
+    #[cfg(test)]
+    SEEN_AS.with(|n| *n.borrow_mut() = req.request_id.clone());
+    let mut spend = Spend::new(&sh.rt.platform_held, budget, req.peer);
+    let base = instance_base(req);
     for (k, (path, body)) in bodies.into_iter().enumerate() {
         match may_run(sh, s, req) {
             Some(Stop::Gone) => return,
             Some(Stop::Refused(code, why)) => return fail(s, code, &why),
             None => {}
         }
-        let (status, answer) = run_one(sh, tx, s, req, path, body, &instance_name("vertex", req, id, k), id);
+        let (status, answer) = run_one(sh, tx, s, &mut spend, req, path, body, &instance_name("vertex", &base, k), id);
+        if let Some((code, why)) = spend.over.clone() {
+            drop((predictions, answer));
+            return fail(s, code, &why);
+        }
         if s.gone() {
             return;
         }
         if status != 200 {
-            return respond_with(s, status, "application/json", cors, json::to_compact(&answer).as_bytes());
+            return respond_with(s, status, "application/json", cors, answer.as_bytes());
         }
         predictions.push(answer);
     }
-    let body = Value::Object(vec![("predictions".into(), Value::Array(predictions))]);
-    respond_with(s, 200, "application/json", cors, json::to_compact(&body).as_bytes())
+    // (the answers joined as the bytes they are, each let go of as it is put in; what the answer adds of its own counted before it is built)
+    if !spend.take(predictions.len() + 16) {
+        let (code, why) = spend.over.clone().unwrap_or_default();
+        drop(predictions);
+        return fail(s, code, &why);
+    }
+    let mut body = String::with_capacity(predictions.iter().map(String::len).sum::<usize>() + predictions.len() + 16);
+    body.push_str("{\"predictions\":[");
+    for (k, p) in predictions.drain(..).enumerate() {
+        if k > 0 {
+            body.push(',');
+        }
+        body.push_str(&p);
+    }
+    body.push_str("]}");
+    respond_with(s, 200, "application/json", cors, body.as_bytes())
+}
+
+/// The budget of a platform request's answers (`Platforms::answer_budget`), and whether the early estimate is made (always, but where a test turns it off).
+fn platform_budget(sh: &Shared) -> (usize, bool) {
+    let p = sh.rt.platforms.get();
+    let budget = p.map_or(ANSWER_BYTES, Platforms::answer_budget);
+    #[cfg(test)]
+    return (budget, !p.is_some_and(|p| p.no_estimate));
+    #[cfg(not(test))]
+    (budget, true)
 }
 
 /// A KServe input's values as JSON (`data`, flat or nested as its shape is: the JSON reader's bound of nesting bounds the walk), no more than `MOST` + 1 of
@@ -402,6 +695,29 @@ pub(super) fn kserve_infer(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req:
         fields.retain(|(k, _)| k != field);
         fields.push((field.to_string(), x));
     }
+    // (what the texts written may come to, counted before any runs, as a prediction's are)
+    let mut all = 0usize;
+    for t in &texts {
+        let mut body = fields.clone();
+        body.push(("prompt".into(), t.clone()));
+        match answer_bound(sh, "/v1/completions", &Value::Object(body)) {
+            Ok((_, b)) => all = all.saturating_add(b),
+            Err(why) => return fail(s, 400, &why),
+        }
+    }
+    let (budget, estimate) = platform_budget(sh);
+    if estimate && all > budget {
+        return fail(
+            s,
+            400,
+            &format!("the texts written could come to {all} bytes, more than the {budget} one request's may hold (--platform-answer-bytes): ask for fewer texts or tokens"),
+        );
+    }
+    // (the bytes held counted as they are made, as a prediction's are; of each completion only its text is kept, the rest given back)
+    #[cfg(test)]
+    SEEN_AS.with(|n| *n.borrow_mut() = req.request_id.clone());
+    let mut spend = Spend::new(&sh.rt.platform_held, budget, req.peer);
+    let base = instance_base(req);
     let mut out = Vec::with_capacity(texts.len());
     for (k, t) in texts.iter().enumerate() {
         match may_run(sh, s, req) {
@@ -411,7 +727,11 @@ pub(super) fn kserve_infer(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req:
         }
         let mut body = fields.clone();
         body.push(("prompt".into(), t.clone()));
-        let (status, answer) = run_one(sh, tx, s, req, "/v1/completions", Value::Object(body), &instance_name("kserve", req, id, k), id);
+        let (status, written) = run_one(sh, tx, s, &mut spend, req, "/v1/completions", Value::Object(body), &instance_name("kserve", &base, k), id);
+        if let Some((code, why)) = spend.over.clone() {
+            return fail(s, code, &why);
+        }
+        let answer = json::parse(&written).unwrap_or(Value::Null);
         if s.gone() {
             return;
         }
@@ -419,27 +739,46 @@ pub(super) fn kserve_infer(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req:
             let why = answer.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("the completion failed");
             return fail(s, status, why);
         }
-        out.push(answer.get("choices").and_then(Value::as_array).and_then(|c| c.first()).and_then(|c| c.get("text")).cloned().unwrap_or(Value::from("")));
+        // (of each completion, its text as the answer writes it: the escaped string, one copy at its own size, the rest of what was written given back)
+        let text = answer
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+            .map_or_else(|| "\"\"".to_string(), jstr);
+        drop(answer);
+        spend.give(written.len().saturating_sub(text.len()));
+        drop(written);
+        out.push(text);
     }
     let output =
         v.get("outputs").and_then(Value::as_array).and_then(|o| o.first()).and_then(|o| o.get("name")).and_then(Value::as_str).unwrap_or("text_output");
-    let n = out.len() as u64;
-    let body = Value::Object(vec![
-        ("model_name".into(), Value::from(name)),
-        ("model_version".into(), version.map_or(Value::Null, Value::from)),
-        ("id".into(), v.get("id").cloned().unwrap_or_else(|| Value::String(format!("{id}")))),
-        ("parameters".into(), Value::Object(vec![])),
-        (
-            "outputs".into(),
-            Value::Array(vec![Value::Object(vec![
-                ("name".into(), Value::from(output)),
-                ("datatype".into(), Value::from("BYTES")),
-                ("shape".into(), Value::Array(vec![Value::from(n)])),
-                ("data".into(), Value::Array(out)),
-            ])]),
-        ),
-    ]);
-    respond_with(s, 200, "application/json", cors, json::to_compact(&body).as_bytes())
+    let n = out.len();
+    let head = format!(
+        "{{\"model_name\":{},\"model_version\":{},\"id\":{},\"parameters\":{{}},\"outputs\":[{{\"name\":{},\"datatype\":\"BYTES\",\"shape\":[{n}],\"data\":[",
+        jstr(name),
+        version.map_or("null".to_string(), jstr),
+        v.get("id").map_or_else(|| jstr(&id.to_string()), json::to_compact),
+        jstr(output)
+    );
+    let tail = "]}]}";
+    // (what the answer adds of its own counted before it is built; the texts moved into it, each let go of as it is put in)
+    if !spend.take(head.len() + n + tail.len()) {
+        let (code, why) = spend.over.clone().unwrap_or_default();
+        drop(out);
+        return fail(s, code, &why);
+    }
+    let mut body = String::with_capacity(head.len() + out.iter().map(String::len).sum::<usize>() + n + tail.len());
+    body.push_str(&head);
+    for (k, t) in out.drain(..).enumerate() {
+        if k > 0 {
+            body.push(',');
+        }
+        body.push_str(&t);
+    }
+    body.push_str(tail);
+    respond_with(s, 200, "application/json", cors, body.as_bytes())
 }
 
 #[cfg(test)]
@@ -639,6 +978,34 @@ mod tests {
         panic!("{what}: not within thirty seconds");
     }
 
+    /// `serve_with` with its own count of the requests in flight (`ops::Life`), which no other test's server shares: what its requests hold of it is read
+    /// apart from the tests that run beside it.
+    fn serve_with_life(p: Platforms, delay: u64) -> (std::net::SocketAddr, Arc<crate::ops::Life>) {
+        let rt = crate::runtime::context::Context::new();
+        let _ = rt.platforms.set(p);
+        let life = Arc::new(crate::ops::Life::default());
+        let mut f = crate::sched::tests::Fake::new(64, 32);
+        f.decode_delay = std::time::Duration::from_millis(delay);
+        let window = f.store.len() * crate::kv::PAGE;
+        let words: Vec<String> = (1..=1100).map(|i| format!(" w{i}")).collect();
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        let shared = Arc::new(Shared {
+            tok: crate::tok::tests::toy(&refs),
+            chat: Some(Chat::from_template(&crate::server::tests::qwen3_template()).unwrap()),
+            name: "fake".to_string(),
+            defaults: Params { temperature: 1.0, ..Params::default() },
+            window,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: rt.clone(),
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let addr = listen_in("127.0.0.1:0", "fake", window, None, false, tx.clone(), Arc::new(AtomicBool::new(false)), life.clone(), rt).unwrap();
+        std::thread::spawn(move || work_with(&mut crate::sched::Sched::new(f, 2), shared, &rx, &tx));
+        (addr, life)
+    }
+
     /// A server of the fake model, its decode steps `delay` ms apart, with `p`'s routes on and the operator's bounds `bounds`.
     fn serve_with(p: Platforms, delay: u64, bounds: Option<crate::ops::Admission>) -> std::net::SocketAddr {
         let rt = crate::runtime::context::Context::new();
@@ -703,7 +1070,7 @@ mod tests {
     /// scheduler's steps stop, and its place among the requests in flight is given back. A cancel by an instance's request id reaches it.
     #[test]
     fn a_platform_request_stops_when_its_client_leaves_and_an_instance_is_cancelled_by_its_id() {
-        let addr = serve_with(Platforms::of(Some("vertex,kserve"), &env(&[])).unwrap(), 20, None);
+        let (addr, life) = serve_with_life(Platforms::of(Some("vertex,kserve"), &env(&[])).unwrap(), 20);
         let state = |id: &str| -> Option<Value> {
             let (st, b) = get(addr, &format!("/v1/glyd/requests/{id}"));
             (st == 200).then(|| parse(&b))
@@ -711,7 +1078,8 @@ mod tests {
         let how = |id: &str| state(id).and_then(|s| s.get("how").and_then(Value::as_str).map(str::to_string));
         let running = |id: &str| state(id).is_some_and(|s| s.get("state").and_then(Value::as_str) == Some("running"));
         let steps = || parse(&get(addr, "/stats").1).get("steps").and_then(Value::as_u64).unwrap_or(0);
-        let in_flight = || get(addr, "/metrics").1.contains("\nglyd_requests_in_flight 1\n");
+        // (this server's own count: the process's is every test server's)
+        let in_flight = || life.inflight() > 0;
         // (what it rests on: a reply that is not streamed, whose client goes while its tokens come, is cancelled)
         send_and_leave(addr, "/v1/completions", r#"{"prompt": "w1", "max_tokens": 300, "request_id": "plain"}"#, "p0", || {
             until("the reply runs", || running("cmpl-plain"))
@@ -747,5 +1115,287 @@ mod tests {
         assert_eq!(st, 200);
         let (st, b) = asked.join().unwrap();
         assert_eq!((st, how("cmpl-vertex-p3-0").as_deref(), how("cmpl-vertex-p3-1").as_deref()), (200, Some("cancelled"), Some("finished")), "{b}");
+    }
+
+    /// What a prediction's answers may come to is counted before any instance runs, and one that could pass the bound is refused at its start: 64 chats of
+    /// 1,000 tokens with 20 log-probabilities each (some 87 MB of answers), more than 4 choices an instance, more than 64 choices in all, and KServe's texts
+    /// the same. Before, each ran to its end and every answer was held, read into values, until the last.
+    #[test]
+    fn a_prediction_whose_answers_could_pass_the_bound_is_refused_before_it_runs() {
+        let addr = serve(Platforms::of(Some("vertex,kserve"), &env(&[])).unwrap());
+        let chat = r#"{"messages": [{"role": "user", "content": "w1"}], "max_tokens": 1000, "logprobs": true, "top_logprobs": 20}"#;
+        let many = format!(r#"{{"instances": [{}]}}"#, vec![chat; MOST].join(","));
+        let t = std::time::Instant::now();
+        let (st, b) = call(addr, "/predict", &many);
+        assert!(st == 400 && b.contains("could come to") && t.elapsed() < std::time::Duration::from_secs(5), "{st} {b}");
+        let (st, b) = call(addr, "/predict", r#"{"instances": [{"prompt": "w1", "n": 8, "max_tokens": 2}]}"#);
+        assert!(st == 400 && b.contains("more than the 4 an instance"), "{st} {b}");
+        let four = r#"{"prompt": "w1", "n": 4, "max_tokens": 1}"#;
+        let (st, b) = call(addr, "/predict", &format!(r#"{{"instances": [{}]}}"#, vec![four; 17].join(",")));
+        assert!(st == 400 && b.contains("68 choices in all"), "{st} {b}");
+        // KServe's texts: each text is a completion of the fields its route reads (not `logprobs`), counted as one; at this context (1,024 tokens) 64 texts
+        // of 1,000 tokens are within the bound, and what they write is no more than it
+        let texts = format!(
+            r#"{{"inputs": [{{"name": "text_input", "datatype": "BYTES", "shape": [{MOST}], "data": [{}]}}], "parameters": {{"max_tokens": 1000, "logprobs": 20}}}}"#,
+            vec![r#""w1""#; MOST].join(",")
+        );
+        let sh = shared();
+        let one = parse(r#"{"prompt": "w1", "max_tokens": 1000}"#);
+        let bound = MOST * answer_bound(&sh, "/v1/completions", &one).unwrap().1;
+        let (st, b) = call(addr, "/v2/models/fake/infer", &texts);
+        assert!(st == 200 && b.len() <= bound, "{st}: {} bytes written, {bound} bounded", b.len());
+        // (within the bound: answered)
+        assert_eq!(call(addr, "/predict", r#"{"instances": [{"prompt": "w1", "n": 2, "max_tokens": 2}]}"#).0, 200);
+    }
+
+    /// The names a request's instances run under are its own X-Request-Id, or 128 random bits: never the server's count of requests, which a client can
+    /// read from its own replies and take first.
+    #[test]
+    fn an_instance_is_named_by_no_number_a_client_can_know() {
+        let req = |rid: Option<&str>| {
+            let head = Head {
+                method: "POST".into(),
+                path: "/predict".into(),
+                len: 0,
+                expect: false,
+                auth: None,
+                x_api_key: None,
+                host: String::new(),
+                origin: String::new(),
+                ask_method: None,
+                ask_headers: None,
+                ctype: String::new(),
+                coding: String::new(),
+                control: None,
+                trace: None,
+                tracestate: None,
+                request_id: rid.map(str::to_string),
+            };
+            req_of(head, Vec::new())
+        };
+        let (a, b) = (instance_base(&req(None)), instance_base(&req(None)));
+        assert!(a != b && a.len() == 32 && a.bytes().all(|c| c.is_ascii_hexdigit()), "{a} {b}");
+        assert_eq!((instance_base(&req(Some("mine"))), instance_name("vertex", "mine", 2)), ("mine".to_string(), "vertex-mine-2".to_string()));
+    }
+
+    /// The server's model as the test servers have it (`serve_fake_as`): the same tokenizer, template, context and defaults.
+    fn shared() -> Shared {
+        let words: Vec<String> = (1..=1100).map(|i| format!(" w{i}")).collect();
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        Shared {
+            tok: crate::tok::tests::toy(&refs),
+            chat: Some(Chat::from_template(&crate::server::tests::qwen3_template()).unwrap()),
+            name: "fake".into(),
+            defaults: Params { temperature: 1.0, ..Params::default() },
+            window: 64 * crate::kv::PAGE,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: crate::runtime::context::Context::new(),
+        }
+    }
+
+    /// The bound and the handler read a request the same: every number that multiplies an answer (`n`, `max_tokens`, `logprobs`, `top_logprobs`,
+    /// `prompt_logprobs`) as an integer, a float, a string, a negative and a huge one, a list of prompts, an echo, and `logprob_token_ids`: where the bound
+    /// refuses an instance the prediction is 400, and where it takes it the prediction makes as many choices as it counted and no more bytes than it
+    /// bounded. (Before, the bound read `n: 2.0` as 1 and the handler made 2.)
+    #[test]
+    fn the_answer_bound_reads_a_request_as_its_handler_does() {
+        let addr = serve(Platforms::of(Some("vertex"), &env(&[])).unwrap());
+        let sh = shared();
+        let mut cases: Vec<(&str, String)> = Vec::new();
+        for x in ["2", "2.0", "\"2\"", "-1", "1e30"] {
+            cases.push(("/v1/completions", format!(r#"{{"prompt": "w1 w2", "n": {x}, "max_tokens": 3}}"#)));
+            cases.push(("/v1/completions", format!(r#"{{"prompt": "w1", "max_tokens": {x}}}"#)));
+            cases.push(("/v1/completions", format!(r#"{{"prompt": "w1", "max_tokens": 3, "logprobs": {x}}}"#)));
+            cases.push(("/v1/completions", format!(r#"{{"prompt": "w1 w2", "max_tokens": 2, "prompt_logprobs": {x}}}"#)));
+            cases.push((
+                "/v1/chat/completions",
+                format!(r#"{{"messages": [{{"role": "user", "content": "w1"}}], "max_tokens": 2, "logprobs": true, "top_logprobs": {x}}}"#),
+            ));
+            cases.push(("/v1/chat/completions", format!(r#"{{"messages": [{{"role": "user", "content": "w1"}}], "max_tokens": 2, "n": {x}}}"#)));
+        }
+        cases.push(("/v1/completions", r#"{"prompt": ["w1", "w2"], "max_tokens": 2}"#.into()));
+        cases.push(("/v1/completions", r#"{"prompt": ["w1", "w2", "w3", "w4", "w5"], "max_tokens": 2}"#.into()));
+        cases.push(("/v1/completions", r#"{"prompt": "w1 w2 w3 w4 w5 w6", "max_tokens": 2, "echo": true, "logprobs": 2}"#.into()));
+        cases.push(("/v1/completions", r#"{"prompt": "w1", "max_tokens": 3, "logprobs": 0, "logprob_token_ids": [5, 6, 7, 8]}"#.into()));
+        let (mut refused, mut taken) = (0, 0);
+        for (path, body) in &cases {
+            let v = parse(body);
+            let bound = answer_bound(&sh, path, &v);
+            let (st, b) = call(addr, "/predict", &format!(r#"{{"instances": [{body}]}}"#));
+            match bound {
+                Err(why) => {
+                    assert_eq!(st, 400, "{body}: the bound refused it ({why}) and the prediction answered: {b}");
+                    refused += 1;
+                }
+                Ok((choices, bytes)) => {
+                    assert_eq!(st, 200, "{body}: the bound took it, the prediction refused it: {b}");
+                    let made = parse(&b).get("predictions").and_then(Value::as_array).and_then(|p| p.first()).cloned().unwrap();
+                    let n = made.get("choices").and_then(Value::as_array).map_or(0, <[Value]>::len);
+                    let len = json::to_compact(&made).len();
+                    assert!(n == choices && len <= bytes, "{body}: {n} choices made of {choices} counted, {len} bytes of {bytes} bounded");
+                    taken += 1;
+                }
+            }
+        }
+        assert!(refused >= 10 && taken >= 10, "{refused} refused, {taken} taken");
+        // large through one field alone: refused before anything runs
+        let big = |one: &str| format!(r#"{{"instances": [{}]}}"#, vec![one; MOST].join(","));
+        let words: String = (1..=900).map(|i| format!("w{i} ")).collect();
+        for one in [
+            format!(r#"{{"prompt": "{words}", "max_tokens": 1, "echo": true, "prompt_logprobs": 20}}"#),
+            r#"{"prompt": "w1", "max_tokens": 1000, "logprobs": 0, "logprob_token_ids": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]}"#.to_string(),
+            r#"{"prompt": ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8"], "max_tokens": 1}"#.to_string(),
+        ] {
+            let (st, b) = call(addr, "/predict", &big(&one));
+            assert!(st == 400 && (b.contains("could come to") || b.contains("choices") || b.contains("prompt_logprobs")), "{one}: {st} {b}");
+        }
+    }
+
+    /// What each platform request's `Spend` held, by its X-Request-Id: its budget, (the most it held, the bytes it was asked to take, the largest piece, the
+    /// pieces), and why it stopped.
+    #[allow(clippy::type_complexity)]
+    pub(super) static SEEN: Mutex<Vec<(String, usize, (usize, usize, usize, usize), Option<(u16, String)>, Option<usize>)>> = Mutex::new(Vec::new());
+
+    /// The made-up model's count of the tokens its steps have made, by the X-Request-Id of the request a test sends it: what a `Spend` reads as it refuses.
+    pub(super) static MADE: Mutex<Vec<(String, Arc<std::sync::atomic::AtomicUsize>)>> = Mutex::new(Vec::new());
+
+    fn seen(name: &str) -> (usize, (usize, usize, usize, usize), Option<(u16, String)>) {
+        let all = SEEN.lock().unwrap();
+        let x = all.iter().rev().find(|x| x.0 == name).unwrap_or_else(|| panic!("no record of {name}"));
+        (x.1, x.2, x.3.clone())
+    }
+
+    /// The tokens the made-up model had made when request `name`'s `Spend` refused.
+    fn made_at_refusal(name: &str) -> Option<usize> {
+        SEEN.lock().unwrap().iter().rev().find(|x| x.0 == name).and_then(|x| x.4)
+    }
+
+    /// The share of answer bytes: one client's requests hold at most 4 budgets in all, its IPv6 /64 one client and a mapped IPv4 address its IPv4 one; all
+    /// clients' at most 16; what a request holds is given back as it ends.
+    #[test]
+    fn a_clients_requests_hold_at_most_its_share_of_answer_bytes() {
+        let held = Held::default();
+        let at = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let mut mine: Vec<Spend> = (0..CLIENT_BUDGETS).map(|k| Spend::new(&held, 100, at(&format!("2001:db8:0:1::{}", k + 1)))).collect();
+        for s in &mut mine {
+            assert!(s.take(100));
+        }
+        let mut more = Spend::new(&held, 100, at("2001:db8:0:1::99"));
+        assert!(!more.take(1) && more.over.as_ref().unwrap().0 == 429, "{:?}", more.over);
+        let mut mapped = Spend::new(&held, 100, at("::ffff:192.0.2.7"));
+        assert!(mapped.take(100));
+        assert_eq!(client_of(at("::ffff:192.0.2.7")), "192.0.2.7".parse::<IpAddr>().unwrap());
+        let mut own = Spend::new(&held, 100, at("192.0.2.8"));
+        assert!(!own.take(101) && own.over.as_ref().unwrap().0 == 400, "past its own budget");
+        let mut others: Vec<Spend> = (0..ALL_BUDGETS).map(|k| Spend::new(&held, 100, at(&format!("198.51.100.{k}")))).collect();
+        let took = others.iter_mut().filter_map(|s| s.take(100).then_some(())).count();
+        assert_eq!(took, ALL_BUDGETS - CLIENT_BUDGETS - 1, "all clients' 16 budgets");
+        assert_eq!(others.last().unwrap().over.as_ref().unwrap().0, 503);
+        drop(mine);
+        assert!(Spend::new(&held, 100, at("2001:db8:0:1::5")).take(100), "given back as they end");
+        drop((others, mapped));
+        assert_eq!(held.0.lock().unwrap().0, 0);
+    }
+
+    /// The bytes a request's answers hold are counted as they are made, and the request stops where they pass its budget: a request made large through
+    /// each of `n`, `best_of`, a list of prompts, `echo`, `logprobs` of tokens whose JSON is six times their text, a chat's log-probabilities with their
+    /// `bytes`, `logprob_token_ids` and `return_token_ids`, each alone and together, with the early estimate off, is refused (400, the budget named) having
+    /// held no more than its budget, all it was asked to take but the last piece within it, and the engine made no more than a step of each sequence after
+    /// it was refused. `prompt_logprobs` is refused before it runs. Before, the answers were counted only by the estimate, which a float, an escape or a
+    /// field it did not know passed.
+    #[test]
+    fn a_requests_answers_are_counted_as_they_are_made_and_stopped_at_the_budget() {
+        const BUDGET: usize = 3000;
+        let serve_counted = || {
+            let rt = crate::runtime::context::Context::new();
+            let mut p = Platforms::of(Some("vertex,kserve"), &env(&[])).unwrap();
+            (p.answer_bytes, p.no_estimate) = (Some(BUDGET), true);
+            let _ = rt.platforms.set(p);
+            // (the model's words: a thousand whose JSON is six times their text, control characters, and a hundred for prompts)
+            let mut words: Vec<String> = (1..=1000).map(|i| format!("\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}{i}")).collect();
+            words.extend((1..=100).map(|i| format!("w{i}")));
+            let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+            let mut f = crate::sched::tests::Fake::new(64, 32);
+            f.decode_delay = std::time::Duration::from_millis(1);
+            let decoded = f.decoded.clone();
+            let chat = Some(Chat::from_template(&crate::server::tests::qwen3_template()).unwrap());
+            let addr = crate::server::tests::serve_fake_tok(f, crate::tok::tests::toy(&refs), chat, Operator::default(), 4, false, None, &[], rt);
+            (addr, decoded)
+        };
+        let long: String = (0..900).map(|i| format!("w{} ", i % 100 + 1)).collect();
+        let ids: String = (1..=20).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let chat = |more: &str| format!(r#"{{"messages": [{{"role": "user", "content": "w1"}}], "max_tokens": 40{more}}}"#);
+        let cases: Vec<(&str, String)> = vec![
+            ("n", r#"{"prompt": "w1", "n": 4, "max_tokens": 40}"#.into()),
+            ("best_of", r#"{"prompt": "w1", "n": 4, "best_of": 4, "max_tokens": 40}"#.into()),
+            ("prompts", r#"{"prompt": ["w1", "w2", "w3", "w4"], "max_tokens": 40}"#.into()),
+            ("echo", format!(r#"{{"prompt": "{long}", "echo": true, "max_tokens": 1}}"#)),
+            ("logprobs", r#"{"prompt": "w1", "max_tokens": 40, "logprobs": 5}"#.into()),
+            ("chat-bytes", chat(r#", "logprobs": true, "top_logprobs": 5"#)),
+            ("logprob_token_ids", format!(r#"{{"prompt": "w1", "max_tokens": 40, "logprobs": 0, "logprob_token_ids": [{ids}]}}"#)),
+            ("return_token_ids", format!(r#"{{"prompt": "{long}", "return_token_ids": true, "max_tokens": 1}}"#)),
+            (
+                "together",
+                r#"{"prompt": ["w1", "w2"], "n": 2, "max_tokens": 40, "logprobs": 3, "logprob_token_ids": [1,2,3], "return_token_ids": true}"#.to_string(),
+            ),
+        ];
+        let post_as = |addr, path: &str, rid: &str, body: &str| {
+            let len = body.len().to_string();
+            send(addr, "POST", path, &[("Host", "x"), ("X-Request-Id", rid), ("Content-Type", "application/json"), ("Content-Length", &len)], body)
+        };
+        for (name, one) in &cases {
+            let (addr, decoded) = serve_counted();
+            let rid = format!("budget-{name}");
+            MADE.lock().unwrap().push((rid.clone(), decoded.clone()));
+            let (st, b) = post_as(addr, "/predict", &rid, &format!(r#"{{"instances": [{one}]}}"#));
+            assert!(st == 400 && b.contains("--platform-answer-bytes"), "{name}: {st} {b}");
+            let (budget, (most, asked, piece, pieces), over) = seen(&rid);
+            assert_eq!((budget, over.map(|o| o.0)), (BUDGET, Some(400)), "{name}");
+            assert!(most <= BUDGET && asked - piece <= BUDGET, "{name}: held {most}, asked {asked}, the largest piece {piece}");
+            // (the steps after the refusal: at most one more of each sequence; what the steps made before the count saw it, queued between the engine and
+            // the handler, is told apart)
+            let (made, at) = (decoded.load(Ordering::Relaxed), made_at_refusal(&rid).unwrap_or(0));
+            eprintln!("{name}: held at most {most} of {BUDGET}, asked {asked} in {pieces} pieces (the largest {piece}); {at} tokens made at the refusal, {made} in all");
+            assert!(made <= at + CHOICES_AN_INSTANCE, "{name}: {made} tokens made by the steps, {at} when it was refused");
+        }
+        // KServe's texts the same
+        let (addr, _) = serve_counted();
+        let texts =
+            r#"{"inputs": [{"name": "text_input", "datatype": "BYTES", "shape": [4], "data": ["w1", "w2", "w3", "w4"]}], "parameters": {"max_tokens": 40}}"#;
+        let (st, b) = post_as(addr, "/v2/models/fake/infer", "budget-kserve", texts);
+        assert!(st == 400 && b.contains("--platform-answer-bytes"), "{st} {b}");
+        assert!(seen("budget-kserve").1 .0 <= BUDGET);
+        // KServe's texts all of characters that escape: what is kept of each is its text as the answer writes it, six times its raw length, and the answer is
+        // counted as it is built: refused where the texts written would pass the budget (before, each text was counted at its raw length and the answer
+        // not at all: 3 KB of budget held about 1 KB, and the answer emitted was about 4 KB), answered within it where they would not
+        let ten = r#"{"inputs": [{"name": "text_input", "datatype": "BYTES", "shape": [10], "data": ["w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10"]}], "parameters": {"max_tokens": 12}}"#;
+        let (addr, _) = serve_counted();
+        let (st, b) = post_as(addr, "/v2/models/fake/infer", "budget-escaped", ten);
+        let (_, (most, _, _, _), over) = seen("budget-escaped");
+        eprintln!("escaped texts: {st}, held at most {most} of {BUDGET}, {} bytes answered", b.len());
+        assert!(most <= BUDGET && b.len() <= BUDGET + 64 && (st == 200 || (st == 400 && over.is_some())), "{st} {} {b}", b.len());
+        assert_eq!(st, 400, "ten texts of 12 escaping tokens pass 3,000 bytes");
+        let two = ten.replace(r#""shape": [10]"#, r#""shape": [2]"#).replace(r#", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10""#, "");
+        let (st, b) = post_as(addr, "/v2/models/fake/infer", "budget-escaped-2", &two);
+        assert!(st == 200 && b.len() <= BUDGET && seen("budget-escaped-2").1 .0 <= BUDGET, "{st} {} {b}", b.len());
+        assert!(b.contains("\\u0001"), "the texts are of escaping characters: {b}");
+        // prompt_logprobs, alone and with the rest: refused before anything runs
+        for one in [
+            r#"{"prompt": "w1 w2", "max_tokens": 2, "prompt_logprobs": 5}"#,
+            r#"{"prompt": ["w1", "w2"], "n": 2, "echo": true, "logprobs": 3, "max_tokens": 40}"#,
+        ] {
+            let (addr, decoded) = serve_counted();
+            let (st, b) = call(addr, "/predict", &format!(r#"{{"instances": [{one}]}}"#));
+            assert!(st == 400 && b.contains("prompt_logprobs"), "{one}: {st} {b}");
+            assert_eq!(decoded.load(Ordering::Relaxed), 0);
+        }
+        // within the budget: answered whole
+        let (addr, _) = serve_counted();
+        let (st, b) = post_as(addr, "/predict", "budget-within", r#"{"instances": [{"prompt": "w1", "max_tokens": 10}]}"#);
+        assert_eq!(st, 200, "{b}");
+        let (_, (most, _, _, _), over) = seen("budget-within");
+        assert!(over.is_none() && most <= BUDGET && b.len() <= BUDGET + 64, "{most} {}", b.len());
     }
 }

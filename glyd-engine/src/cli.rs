@@ -1554,7 +1554,21 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     }
     // (and the managed platforms' routes it serves, #593)
     match crate::server::platforms::Platforms::of(a.flag("platform-routes"), &|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
-        Ok(p) => {
+        Ok(mut p) => {
+            if let Some(t) = a.flag("platform-answer-bytes") {
+                match t.trim().parse::<usize>().ok().filter(|&n| n >= 1024) {
+                    Some(n) => p.answer_bytes = Some(n),
+                    None => {
+                        return fail(
+                            ui,
+                            &Refusal::new(
+                                format!("--platform-answer-bytes {t}: not a number of bytes of 1024 or more"),
+                                "Give a number of bytes, as 33554432 for 32 MiB",
+                            ),
+                        )
+                    }
+                }
+            }
             let _ = crate::runtime::context::Context::current().platforms.set(p);
         }
         Err(why) => {

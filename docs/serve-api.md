@@ -403,11 +403,24 @@ SDKs shape them (`glyd-engine/src/server/platforms.rs`), and no deploy (SageMake
   "text_output" (or the one output the request names), "datatype": "BYTES", "shape": [N], "data": [texts]}]}`. Each also with `/versions/V` before its
   last part. Another model's name is 404, an input it does not read 400, in KServe's error body (`{"error": "..."}`). `/v2/health/live`,
   `/v2/health/ready` and `/v2` are as above.
+- The bytes a prediction's or an inference's answers hold are counted as they are made: each token's text, its log-probabilities (with their `bytes`)
+  and its ids, as the answer writes them, before they are held, and each instance's answer as it is written; a prompt's echo and its ids before it
+  runs. One request's answers may hold `--platform-answer-bytes` (32 MiB where not given); one client's requests (its address, an IPv6 one by its /64)
+  4 times that at once, all of them 16 times. Past its own budget the request stops within a token: its instance is cancelled as one whose client
+  went (`cancelled`, `answer budget`), what was made is let go, and the answer is 400 naming the budget, nothing of it partial; past its client's share
+  429, past all 503. A prediction is one object of every instance's answer, so its answers are held until the last has run, which the budget bounds; of
+  a KServe text only its text is held.
+- Before any instance runs, each is read as its route's handler reads it (a number it would refuse, a float or a string where it takes an integer, a
+  negative, is refused here too) and an estimate of what its answers may come to is made (its prompts times `n` times its most tokens, the
+  log-probabilities listed, an echo): a request whose estimate passes the budget is refused at once (400). The estimate is a cheap early refusal, not the
+  limit. An instance may ask for at most 4 choices, a request for at most 64 in all; `prompt_logprobs` (and `echo` with `logprobs`, which asks for
+  them) is not answered on these routes (400): they are made one prompt token a step where the count does not see them come.
 - A prediction or an inference is a request for a reply as the API's are: the bounds of the queue and of concurrent requests
   (`--max-concurrent-requests`, `--max-queued-requests`, `--max-queued-tokens`, `--kv-free-floor`) hold it, it counts as one request in flight, and an
   embedding model refuses it. Its instances (or texts) run one after another, at most 64, and before each the bounds are read again (a request of many
   instances is held to them as that many requests one after another are) and the drain is looked at (503 once the server drains). Each instance runs
-  as the request `vertex-RID-K` or `kserve-RID-K` (RID the request's `X-Request-Id`, or the server's number for it; K the instance's place), which
+  as the request `vertex-RID-K` or `kserve-RID-K` (RID the request's `X-Request-Id`, or 128 random bits, never the server's count of requests, which a
+  client could read and take first; K the instance's place), which
   `/v1/glyd/requests/cmpl-vertex-RID-K/cancel` (`chatcmpl-` for a chat) and the cancel of every request reach. A client that leaves stops it: the
   instance that runs is cancelled as any request whose client goes is, and no later one runs.
 

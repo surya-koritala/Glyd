@@ -3019,6 +3019,13 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     if api.token_ids {
         api.prompt_ids = (0..api.total).map(|i| prompts[i / api.n].ids.clone()).collect();
     }
+    // (an answer counted as it is made, a managed platform's instance's: what of it comes of the prompt, its echo and its ids, counted before it runs)
+    if s.counts() {
+        let fixed = api.echo_texts.iter().map(|t| jstr(t).len()).sum::<usize>() + api.prompt_ids.iter().map(|p| ids_json(p).len()).sum::<usize>();
+        if !s.take(fixed) {
+            return;
+        }
+    }
     let prompt_tokens: usize = prompts.iter().map(|p| p.ids.len()).sum();
     let remote = Remote { tx: tx.clone(), window: sh.window };
     let ident = format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, api.request_id.clone().unwrap_or_else(|| id.to_string()));
@@ -3207,6 +3214,11 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 }
                 Out::Delta(i, d) => {
                     if !api.stream {
+                        // (an answer counted as it is made: each token's piece, as the reply will write it, before it is held; past its budget the request
+                        // stops as one whose client went)
+                        if s.counts() && !s.take(piece_bytes(tok, chat, &api, &d)) {
+                            gone = true;
+                        }
                         acc[i].lps.extend(d.lps.iter().cloned());
                         acc[i].ids.extend_from_slice(&d.ids);
                     }
@@ -3220,6 +3232,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     ended += 1;
                     completion_tokens += done.tokens;
                     if !api.stream {
+                        if s.counts() && !s.take(piece_bytes(tok, chat, &api, &last)) {
+                            gone = true;
+                        }
                         acc[i].lps.extend(last.lps.iter().cloned());
                         acc[i].ids.extend_from_slice(&last.ids);
                     }
@@ -3253,7 +3268,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             }
         }
         if gone {
-            track_cancel(&sh.rt, &ident, "client gone");
+            track_cancel(&sh.rt, &ident, s.why_gone());
         }
         if gone || failure.is_some() {
             for a in &aborts {
@@ -3845,6 +3860,18 @@ fn sse_comment(s: &mut dyn Conn) -> bool {
 /// Whether the client of a connection has closed it (a request that waited in line for a reply nobody reads).
 fn client_gone(s: &dyn Conn) -> bool {
     s.gone()
+}
+
+/// The bytes one piece of a reply that is not streamed comes to as its answer writes it: its text, thinking and calls (as a delta's fields are written),
+/// its log-probabilities (as the choice's are), its ids. What an answer counted as it is made counts (`Conn::take`).
+fn piece_bytes(tok: &Tok, chat: bool, api: &Api, d: &Delta) -> usize {
+    let lps = match (api.logprobs, d.lps.is_empty()) {
+        (Some(_), false) if chat => wire::chat_logprobs(tok, &d.lps, api.as_ids).len(),
+        (Some(_), false) => wire::text_logprobs(tok, &d.lps, api.as_ids, &mut 0).len(),
+        _ => 0,
+    };
+    let ids = if d.ids.is_empty() { 0 } else { ids_json(&d.ids).len() };
+    delta_fields(d).len() + lps + ids
 }
 
 /// A list of token ids as JSON.
