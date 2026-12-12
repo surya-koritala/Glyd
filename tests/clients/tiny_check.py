@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import traceback
 
 import anthropic
@@ -281,6 +282,32 @@ def main():
         with c.responses.stream(model=model, input="Hi", max_output_tokens=16, reasoning={"effort": "none"}) as s:
             kinds = [e.type for e in s]
         assert kinds[0] == "response.created" and kinds[-1] in ("response.completed", "response.incomplete"), kinds
+
+    @check
+    def responses_stored_continued_background_and_cancelled():
+        # the store through the SDK: retrieve, go on from, run in the background and read until it ends, cancel one that runs; another key finds none
+        r = c.responses.create(model=model, input="Hi", max_output_tokens=16, reasoning={"effort": "none"})
+        assert c.responses.retrieve(r.id).id == r.id and r.store is True
+        r2 = c.responses.create(model=model, input="Again", previous_response_id=r.id, max_output_tokens=16, reasoning={"effort": "none"})
+        assert r2.previous_response_id == r.id and r2.usage.input_tokens > r.usage.input_tokens, (r.usage, r2.usage)
+        b = c.responses.create(model=model, input="Hi", max_output_tokens=16, background=True, reasoning={"effort": "none"})
+        assert b.status == "queued" and b.background is True, b
+        for _ in range(600):
+            b = c.responses.retrieve(b.id)
+            if b.status not in ("queued", "in_progress"):
+                break
+            time.sleep(0.1)
+        assert b.status in ("completed", "incomplete") and b.output, b.status
+        long = c.responses.create(model=model, input="Count", max_output_tokens=3000, background=True, reasoning={"effort": "none"})
+        assert c.responses.cancel(long.id).status == "cancelled" and c.responses.retrieve(long.id).status == "cancelled"
+        other = OpenAI(base_url=base + "/v1", api_key="another-key", max_retries=0, timeout=60)
+        for f in (lambda: other.responses.retrieve(r.id), lambda: other.responses.cancel(long.id), lambda: other.responses.delete(r.id)):
+            try:
+                f()
+                raise AssertionError("another key found a response")
+            except openai.NotFoundError:
+                pass
+        assert c.responses.retrieve(r.id).id == r.id
 
     @check
     def openai_errors():
