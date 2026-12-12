@@ -235,7 +235,7 @@ SIGTERM drains: the server stops taking requests (every new one for an API is `5
 
 Traces: with `OTEL_EXPORTER_OTLP_ENDPOINT` (a base URL; `/v1/traces` is added) or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (the whole URL) set, every sequence sends a span `glyd.request` (attributes `gen_ai.request.model`, `glyd.prompt_tokens`, `glyd.generated_tokens`, `glyd.finish_reason`; status error where it ended in an error) with the children `glyd.queue` (waiting for room), `glyd.prefill` (the prompt, to the first token) and `glyd.decode` (first token to the end), as OTLP over HTTP with JSON, batched by a thread of their own (up to 100 spans or a second). `OTEL_EXPORTER_OTLP_HEADERS` (`k=v,k2=v2`) carries a collector's key, `OTEL_SERVICE_NAME` (default `glyd`) names the service, `OTEL_SDK_DISABLED=true` turns it off. Off with no endpoint: nothing is sent. A collector that is down is said on stderr at most every 30 s, the spans are dropped and counted (`glyd_trace_spans_dropped_total`, `glyd_trace_spans_exported_total`), and no request is slowed. Only `http/json` is sent (the protocol variable is read and said where it asks for another). A request that carries W3C's `traceparent` header (`00-TRACE-SPAN-FLAGS`, lower-case hexadecimal, the ids not all zeros) has its sequences' spans in that trace, its `glyd.request` span the child of the caller's span, so a gateway's trace goes on into the engine; a header that is not well formed is not taken, and the request is a trace of its own. Its `tracestate` (W3C's rules: up to 32 `key=value` members, 512 characters) is the spans' `traceState`; one that breaks the rules, or comes without a `traceparent`, is not passed on. `glyd.request` carries the request's id as `gen_ai.request.id` (vLLM's attribute): the id its answer's `X-Request-Id` and its access line say. `glyd service` passes `traceparent` and `tracestate` to the model's server as the client sent them. (A context shift's re-read sequence, Ollama's `shift`, is not under it.)
 
-Every answer says its request's id in `X-Request-Id`: the client's own where its request sent one of 1 to 128 ASCII letters, digits and `-_.:` (another is not echoed: a line break or a quote could forge a header or a log line), else the server's number for the request, the one a reply's `id` carries where the request gave no `request_id` (`chatcmpl-17`'s 17). A request refused before it reached the routes (408, 413, 431, 503 for too many connections or bodies) carries one too. `glyd service` gives the model's server the same id (the client's, else its own `svc-N`), which that server echoes, and every answer of the service's own carries it.
+Every answer says its request's id in `X-Request-Id`: the client's own where its request sent one of 1 to 128 ASCII letters, digits and `-_.:` (another is not echoed: a line break or a quote could forge a header or a log line), else the server's number for the request (a reply's `id` is not it: see Requests by id). A request refused before it reached the routes (408, 413, 431, 503 for too many connections or bodies) carries one too. `glyd service` gives the model's server the same id (the client's, else its own `svc-N`), which that server echoes, and every answer of the service's own carries it.
 
 `--access-log` (`GLYD_ACCESS_LOG=1`, `access_log = true` in the config file's `[global]`) writes a line on the standard error for each request, when its answer ends: `glyd: access 127.0.0.1 "POST /v1/chat/completions" 200 1.523s id=17 tokens=412/96` (the address it came from, the method and the path without the query, the status, `-` where the client went before the answer began, the time from the request read to its answer's end, the id, and the tokens: the prompt's and the generated, its sequences' together, `-` where it ran none). A request refused before it is read whole (408, 413, 431) has a line too, `-` for what of it was not read. No query, header or body is written: no prompt text, no reply text, no key.
 
@@ -1608,11 +1608,18 @@ refusals), and `benchmarks/gpu/rtx4080s-exact-replies-2026-12-06` has the measur
 
 ## A request by its id: status and cancel
 
-A reply's `id` is `chatcmpl-` (a chat) or `cmpl-` (a plain completion) and the request's `request_id`, or a number the
-process counts where it gave none. A request whose id is running refuses a second one with it (400). The other APIs' requests are found the same way: an
-Anthropic request by its message's `id` (`msg_...`, in `message_start` and the reply), a Responses request by its response's `id` (`resp_...`, in
-`response.created` and the reply), and an Ollama request (`/api/chat`, `/api/generate`, whose replies carry no id) by `ollama-` and the `request_id` it
-sends (not Ollama's field; one that sends none has a number of its own, not told). `POST /v1/glyd/requests/cancel` cancels every request that runs, as
+A reply's `id` is `chatcmpl-` (a chat) or `cmpl-` (a plain completion) and the request's `request_id`, or 32 hex digits, 128 random bits, where it gave
+none. The other APIs' requests are found the same way: an Anthropic request by its message's `id` (`msg_` and 128 random bits, in `message_start` and the
+reply), a Responses request by its response's `id` (`resp_` and 128 random bits, in `response.created` and the reply), and an Ollama request
+(`/api/chat`, `/api/generate`, whose replies carry no id) by `ollama-` and the `request_id` it sends (not Ollama's field; one that sends none has 128
+random bits of its own, not told).
+
+A request is found by its id under the key it was made with alone: the SHA-256 of its bearer token (`Authorization: Bearer`, or `x-api-key`), the scope
+stored responses have. Its status, its cancel and SGLang's `/abort_request` by its id answer that key; to any other key, and to a request that sends
+none, the id is not there: 404, the answer of an id no request has (`/abort_request`: `{"aborted":0}`), so a caller can neither end another's request
+nor learn that its id runs. This matters where keys tell callers apart: a server with no `--api-key` behind a proxy that gives each caller its own key
+(`--key-policy`). A server with an `--api-key` has one caller as far as it can tell, every request the same scope; and requests that send no key are
+one scope among themselves, as before. A request whose id is running under its key refuses a second one with it (400); two keys may name the same id. `POST /v1/glyd/requests/cancel` cancels every request that runs, as
 each one's cancel does, and answers `{"cancelled":[...]}` with the status of each it asked; it is held as an abort of all is (below: this computer's own
 address and `X-Glyd-Auth` for that path). A request refused before it ran is ended, `failed: ` and why.
 
@@ -1640,10 +1647,11 @@ curl -s -X POST -H "Authorization: Bearer $GLYD_API_KEY" http://127.0.0.1:8238/v
   The status says `cancelled`.
 - `ended` is said once every choice's thread has seen its sequence's end from the engine, before the reply's last bytes go
   out. Nothing is freed then: the KV and the state are made at load and the next request uses them (what a finished request leaves is kept for its conversation's next turn).
-- The last 64 ended requests are kept; an id given again names the new request. Ids are matched as the path has them (no
+- The last 64 ended requests are kept; an id given again under the same key names the new request. Ids are matched as the path has them (no
   percent-decoding): give `request_id`s of letters, digits, `-` and `_`.
 - SGLang's `POST /abort_request` asks by body: `{"rid": "chatcmpl-rec-1"}` (the reply's id, or the `request_id` it was given: `{"rid": "rec-1"}`, or a list of
-  them) is a cancel of each, and answers `{"aborted": N}`, the requests it asked to end (0 where no running request has the id: still 200, as SGLang's is).
+  them) is a cancel of each of the caller's key, and answers `{"aborted": N}`, the requests it asked to end (0 where no running request of that key has
+  the id: still 200, as SGLang's is).
 - `{"abort_all": true}`, or a body with no `rid`, asks every running request to end. That is a request that manages the server, held as `glyd stop` holds one
   (docs/service.md, Managing models over HTTP): beside the key it comes from this computer's own address (`glyd serve` has no `--allow-remote-manage`), and it
   carries `X-Glyd-Auth: TS.MAC`, the HMAC-SHA256 of this account's secret over the server's port, the method, the path, the time and the body's SHA-256, good for a

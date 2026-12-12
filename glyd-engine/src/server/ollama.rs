@@ -611,11 +611,11 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
         m.push(("stream".to_string(), Value::Bool(live)));
     }
     let begun = std::time::Instant::now();
-    // (the request named for its status and its cancel, `/v1/glyd/requests/ID`: `ollama-` and its `request_id`, which is not Ollama's field, else a
-    // number of its own; Ollama's replies carry no id)
+    // (the request named for its status and its cancel, `/v1/glyd/requests/ID`: `ollama-` and its `request_id`, which is not Ollama's field, else 128
+    // random bits of its own; Ollama's replies carry no id. Either is found by its own key alone: `Track`)
     let rid = match v.get("request_id").and_then(Value::as_str).filter(|r| !r.is_empty()) {
         Some(r) => format!("ollama-{r}"),
-        None => format!("ollama-{:016x}", fresh_seed()),
+        None => format!("ollama-{}", crate::service::random_hex(16)),
     };
     let Some(tracked) = super::Tracked::begin(&sh.rt, &rid) else { return fail(s, cors, 400, &format!("a request with the id {rid} is running")) };
     let Started { h, cfg, prompt_tokens, api, truncated, again, window } = match start_as(sh, tx, &o, as_chat, false) {
