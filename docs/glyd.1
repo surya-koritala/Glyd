@@ -160,6 +160,8 @@ Flags:
 .br
 \-\-insecure\-no\-auth
 .br
+\-\-ipv6\-share\-prefix BITS
+.br
 \-\-key\-policy JSON
 .br
 \-\-kv\-free\-floor X
@@ -178,11 +180,15 @@ Flags:
 .br
 \-\-max\-body\-bytes N
 .br
+\-\-max\-body\-bytes\-per\-address N
+.br
 \-\-max\-client\-batch\-size N
 .br
 \-\-max\-client\-batch\-tokens N
 .br
 \-\-max\-concurrent\-requests N
+.br
+\-\-max\-connections\-per\-address N
 .br
 \-\-max\-image\-fetch\-size N
 .br
@@ -438,6 +444,8 @@ Flags:
 \-\-image\-fetch\-timeout SECS
 .br
 \-\-insecure\-no\-auth
+.br
+\-\-ipv6\-share\-prefix BITS
 .br
 \-\-json
 .br
@@ -1139,6 +1147,9 @@ the most seconds an image URL's fetch may take, its redirects with it
 .B \-\-insecure\-no\-auth
 serve an address that is not this computer's own with no API key
 .TP
+.B \-\-ipv6\-share\-prefix BITS
+the IPv6 prefix that is one client address for the shares of one address (connections, request bodies, TLS handshakes): one IPv6 client is normally given a whole /64; 56 or 48 counts a site as one; an IPv4 address mapped into IPv6 is its IPv4 address
+.TP
 .B \-\-json
 the answer as JSON on the standard output, for a program to read
 .TP
@@ -1178,6 +1189,9 @@ plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not th
 .B \-\-max\-body\-bytes N
 the most bytes a request's body may be, as it comes and once inflated (TGI's \-\-payload\-limit): past it 413
 .TP
+.B \-\-max\-body\-bytes\-per\-address N
+the most bytes of request bodies one client address may hold at once while they are read (the server holds 1 GiB in all): past it 503; 0: no share, for a proxy that is every client's one address
+.TP
 .B \-\-max\-client\-batch\-size N
 the most inputs one embedding, rerank, score or classify request may ask for (TGI's flag): past it 413
 .TP
@@ -1186,6 +1200,9 @@ the most tokens of one embedding, rerank, score or classify request's inputs tog
 .TP
 .B \-\-max\-concurrent\-requests N
 the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits
+.TP
+.B \-\-max\-connections\-per\-address N
+the most connections one client address may hold open at once: past it 503 while other addresses are served; 0: no share, for a proxy or load balancer that is every client's one address
 .TP
 .B \-\-max\-image\-fetch\-size N
 the most bytes an image may be, fetched or in a data: URL (TGI's flag)
