@@ -3165,6 +3165,14 @@ pub fn run(a: &Args) -> i32 {
         }
     };
     let held = sv.clone();
+    // (one client address as the TLS handshakes' share counts it: an IPv6 client by its prefix)
+    match crate::cli::v6_prefix_of(a) {
+        Ok(bits) => crate::server::conns::set_v6_prefix(bits),
+        Err(r) => {
+            eprintln!("glyd service: {}", r.what);
+            return 1;
+        }
+    }
     let drain_delay = match a.num("drain-delay", 0u64) {
         Ok(n) => Duration::from_secs(n),
         Err(e) => {
