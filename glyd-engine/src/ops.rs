@@ -15,24 +15,41 @@ use std::time::{Duration, Instant};
 const FIRST_TOKEN: &[f64] = &[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
 const BETWEEN_TOKENS: &[f64] = &[0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0];
 const WHOLE: &[f64] = &[0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0];
+/// Buckets (seconds) of one scheduler step, a model pass of rows that decode and prompt chunks (#589): from a small model's decode step to a long prompt's pass.
+const STEP: &[f64] = &[0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
+/// Buckets of a step's tokens, its prompt tokens and its rows that decode (vLLM's `iteration_tokens_total`'s).
+const STEP_TOKENS: &[f64] = &[1.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0];
 
-/// A histogram of seconds: the count of observations in each bucket (not cumulative; `render` adds them up), their number and their sum.
+/// A histogram of seconds (or, `counts`, of a number of things): the count of observations in each bucket (not cumulative; `render` adds them up), their number
+/// and their sum (in nanoseconds, or in the things).
 pub struct Histogram {
     bounds: &'static [f64],
     /// One count for each bound and one past the last.
     counts: [AtomicU64; 16],
     sum_ns: AtomicU64,
+    /// What the sum keeps of an observation: 1e9 of a second, 1 of a thing.
+    scale: f64,
 }
 
 impl Histogram {
     pub const fn new(bounds: &'static [f64]) -> Histogram {
-        Histogram { bounds, counts: [const { AtomicU64::new(0) }; 16], sum_ns: AtomicU64::new(0) }
+        Histogram { bounds, counts: [const { AtomicU64::new(0) }; 16], sum_ns: AtomicU64::new(0), scale: 1e9 }
+    }
+
+    /// A histogram of a number of things (a step's tokens), not of seconds.
+    pub const fn counts(bounds: &'static [f64]) -> Histogram {
+        Histogram { bounds, counts: [const { AtomicU64::new(0) }; 16], sum_ns: AtomicU64::new(0), scale: 1.0 }
     }
 
     pub fn observe(&self, secs: f64) {
         let i = self.bounds.iter().position(|&b| secs <= b).unwrap_or(self.bounds.len());
         self.counts[i].fetch_add(1, Relaxed);
-        self.sum_ns.fetch_add((secs.max(0.0) * 1e9) as u64, Relaxed);
+        self.sum_ns.fetch_add((secs.max(0.0) * self.scale) as u64, Relaxed);
+    }
+
+    /// The observations' sum (seconds, or things).
+    pub fn sum(&self) -> f64 {
+        self.sum_ns.load(Relaxed) as f64 / self.scale
     }
 
     pub fn count(&self) -> u64 {
@@ -47,7 +64,134 @@ impl Histogram {
             let _ = writeln!(out, "{name}_bucket{{le=\"{b}\"}} {cum}");
         }
         cum += self.counts[self.bounds.len()].load(Relaxed);
-        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {cum}\n{name}_sum {}\n{name}_count {cum}", self.sum_ns.load(Relaxed) as f64 / 1e9);
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {cum}\n{name}_sum {}\n{name}_count {cum}", self.sum());
+    }
+}
+
+// ---- the scheduler's steps (#589) ------------------------------------------------------------------------------------------------------------------
+
+/// What each step of the scheduler did (#589): a step is one model pass, its rows that decode (a token of a sequence each; a drafting round is one row) and
+/// its prompt chunks. What a fleet planner reads to fit a model of a step's time to its load (Dynamo's planner: a step's wall time, its prompt tokens and
+/// the KV tokens its rows that decode read), and what adds up, over a run, to the requests' own figures: the steps' prompt tokens to the prompt tokens run
+/// (`glyd_prompt_tokens_total` less those the cache held), their rows to the tokens written less each sequence's first. Atomics added to as a step lands:
+/// no lock on a step.
+pub struct Steps {
+    /// Each step's time, from its launch to its results read (glyd_step_duration_seconds; its count is the steps), and its tokens (vLLM's iteration_tokens_total).
+    pub time: Histogram,
+    pub tokens: Histogram,
+    prefill_tokens: AtomicU64,
+    decode_rows: AtomicU64,
+    decode_kv_tokens: AtomicU64,
+    /// The last step's: its time (ns), its prompt tokens, its rows that decode, their tokens in the KV cache, and the sequences waiting and their prompt
+    /// tokens the cache does not hold as it ended.
+    last: [AtomicU64; 6],
+}
+
+/// One step's figures (`Steps::step`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Step {
+    pub ns: u64,
+    pub prefill_tokens: u64,
+    pub decode_rows: u64,
+    pub decode_kv_tokens: u64,
+    pub queued: u64,
+    pub queued_uncached: u64,
+}
+
+impl Steps {
+    pub const fn new() -> Steps {
+        Steps {
+            time: Histogram::new(STEP),
+            tokens: Histogram::counts(STEP_TOKENS),
+            prefill_tokens: AtomicU64::new(0),
+            decode_rows: AtomicU64::new(0),
+            decode_kv_tokens: AtomicU64::new(0),
+            last: [const { AtomicU64::new(0) }; 6],
+        }
+    }
+
+    /// A step landed.
+    pub fn step(&self, s: Step) {
+        self.time.observe(s.ns as f64 / 1e9);
+        self.tokens.observe((s.prefill_tokens + s.decode_rows) as f64);
+        self.prefill_tokens.fetch_add(s.prefill_tokens, Relaxed);
+        self.decode_rows.fetch_add(s.decode_rows, Relaxed);
+        self.decode_kv_tokens.fetch_add(s.decode_kv_tokens, Relaxed);
+        for (a, v) in self.last.iter().zip([s.ns, s.prefill_tokens, s.decode_rows, s.decode_kv_tokens, s.queued, s.queued_uncached]) {
+            a.store(v, Relaxed);
+        }
+    }
+
+    /// The steps so far, their time (s), prompt tokens, rows that decode and those rows' KV tokens.
+    pub fn totals(&self) -> (u64, f64, u64, u64, u64) {
+        (self.time.count(), self.time.sum(), self.prefill_tokens.load(Relaxed), self.decode_rows.load(Relaxed), self.decode_kv_tokens.load(Relaxed))
+    }
+
+    /// The last step's figures.
+    pub fn last(&self) -> Step {
+        let v: Vec<u64> = self.last.iter().map(|a| a.load(Relaxed)).collect();
+        Step { ns: v[0], prefill_tokens: v[1], decode_rows: v[2], decode_kv_tokens: v[3], queued: v[4], queued_uncached: v[5] }
+    }
+}
+
+impl Default for Steps {
+    fn default() -> Steps {
+        Steps::new()
+    }
+}
+
+/// Why a sequence was sent back to wait (`glyd_sequences_sent_back_total{reason}`): for room in the KV cache, for a request of a higher priority, for the GPU's
+/// memory (another program took it, or the cache was made smaller for it), and its step's blocks of 12-bit pages not stored exactly.
+pub const SENT_BACK: [&str; 4] = ["room", "priority", "memory", "taken_back"];
+
+/// The answer a planner reads of how many more sequences fit now (#589): for a few lengths of a sequence (its prompt and reply, up to the longest one holds),
+/// the more sequences of that length the KV cache and the scheduler's free places hold beside those running, as the scheduler's last round left them.
+/// Waiting sequences take that room first. Set each round.
+pub struct Capacity {
+    /// (tokens, sequences) for up to `CAPACITY_LENGTHS` lengths, longest first; a length of 0 is no entry.
+    pub by_length: [[AtomicU64; 2]; CAPACITY_LENGTHS],
+    /// The sequences the scheduler runs at most, and the KV cache's bytes now and as its plan made it (a cache made smaller while another program wants the
+    /// memory holds fewer); the expert cache's GPU places' bytes now and as loaded (0: none).
+    pub users: AtomicU64,
+    pub kv_bytes: AtomicU64,
+    pub kv_planned_bytes: AtomicU64,
+    pub expert_bytes: AtomicU64,
+    pub expert_planned_bytes: AtomicU64,
+}
+
+/// How many lengths of a sequence the capacity answer is given for (`Capacity::by_length`).
+pub const CAPACITY_LENGTHS: usize = 4;
+
+impl Capacity {
+    pub const fn new() -> Capacity {
+        Capacity {
+            by_length: [const { [AtomicU64::new(0), AtomicU64::new(0)] }; CAPACITY_LENGTHS],
+            users: AtomicU64::new(0),
+            kv_bytes: AtomicU64::new(0),
+            kv_planned_bytes: AtomicU64::new(0),
+            expert_bytes: AtomicU64::new(0),
+            expert_planned_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// (tokens, sequences) of each length given, longest first.
+    pub fn lengths(&self) -> Vec<(u64, u64)> {
+        self.by_length.iter().map(|[t, n]| (t.load(Relaxed), n.load(Relaxed))).filter(|&(t, _)| t > 0).collect()
+    }
+
+    /// The lengths' answers set (`(tokens, sequences)`, longest first; the rest cleared).
+    pub fn set_lengths(&self, of: &[(u64, u64)]) {
+        for (i, [t, n]) in self.by_length.iter().enumerate() {
+            let (a, b) = of.get(i).copied().unwrap_or((0, 0));
+            t.store(a, Relaxed);
+            n.store(b, Relaxed);
+        }
+    }
+}
+
+impl Default for Capacity {
+    fn default() -> Capacity {
+        Capacity::new()
     }
 }
 
@@ -61,6 +205,17 @@ pub struct Figures {
     pub ttft: Histogram,
     pub token_gap: Histogram,
     pub request_time: Histogram,
+    /// A sequence's time by phase, as vLLM splits it (#589): waiting to be let in, from then to its first token, from its first token to its end, and from
+    /// being let in to its end. Observed as it ends, where it reached the phase.
+    pub queue_time: Histogram,
+    pub prefill_time: Histogram,
+    pub decode_time: Histogram,
+    pub inference_time: Histogram,
+    /// The scheduler's steps (#589), and how many more sequences fit now.
+    pub steps: Steps,
+    pub capacity: Capacity,
+    /// Sequences sent back to wait, by why (`SENT_BACK`): set by the scheduler each round.
+    pub sent_back: [AtomicU64; 4],
     /// Tokens written to replies, sequences ended by how they ended (stop, length, stopped by the client or a cancel, error).
     tokens_out: AtomicU64,
     ended: [AtomicU64; 4],
@@ -96,6 +251,13 @@ impl Figures {
             ttft: Histogram::new(FIRST_TOKEN),
             token_gap: Histogram::new(BETWEEN_TOKENS),
             request_time: Histogram::new(WHOLE),
+            queue_time: Histogram::new(FIRST_TOKEN),
+            prefill_time: Histogram::new(FIRST_TOKEN),
+            decode_time: Histogram::new(WHOLE),
+            inference_time: Histogram::new(WHOLE),
+            steps: Steps::new(),
+            capacity: Capacity::new(),
+            sent_back: [const { AtomicU64::new(0) }; 4],
             tokens_out: AtomicU64::new(0),
             ended: [const { AtomicU64::new(0) }; 4],
             requests: [const { AtomicU64::new(0) }; 6],
@@ -180,9 +342,19 @@ impl Figures {
         self.request_time.observe(began.elapsed().as_secs_f64());
     }
 
-    /// A sequence ended: counted (`ended`) and, where traces are on, its spans sent (`otel::record`).
+    /// A sequence ended: counted (`ended`), its phases' times observed (`queue_time` ...), and, where traces are on, its spans sent (`otel::record`).
     pub fn finished(&self, how: &str, began: Instant, clock: &crate::otel::Clock, generated: usize) {
         self.ended(how, began);
+        let (_, admitted, first) = clock.marks();
+        let now = Instant::now();
+        if let Some(a) = admitted {
+            self.queue_time.observe(a.duration_since(began).as_secs_f64());
+            self.inference_time.observe(now.duration_since(a).as_secs_f64());
+            if let Some(f) = first {
+                self.prefill_time.observe(f.saturating_duration_since(a).as_secs_f64());
+                self.decode_time.observe(now.duration_since(f).as_secs_f64());
+            }
+        }
         crate::otel::record(clock, how, generated, self.model.get().map_or("", String::as_str));
     }
 }
@@ -820,6 +992,39 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
     );
     f.token_gap.render(&mut o, "glyd_time_per_output_token_seconds", "Seconds between two tokens of one reply.");
     f.request_time.render(&mut o, "glyd_request_duration_seconds", "Seconds from a sequence being sent to the scheduler to its end.");
+    // (a sequence's time by phase, as vLLM names them; and each step of the scheduler, what a fleet planner fits its model of a step's time to: #589)
+    f.queue_time.render(&mut o, "glyd_request_queue_time_seconds", "Seconds a sequence waited for room in the scheduler before it was first let in to run.");
+    f.prefill_time.render(&mut o, "glyd_request_prefill_time_seconds", "Seconds from a sequence being first let in to run to its first token.");
+    f.decode_time.render(&mut o, "glyd_request_decode_time_seconds", "Seconds from a sequence's first token to its end.");
+    f.inference_time.render(&mut o, "glyd_request_inference_time_seconds", "Seconds from a sequence being first let in to run to its end.");
+    f.steps.time.render(
+        &mut o,
+        "glyd_step_duration_seconds",
+        "Seconds of each scheduler step (a model pass of rows that decode and prompt chunks), from its launch to its results read; its count is the steps.",
+    );
+    f.steps.tokens.render(&mut o, "glyd_iteration_tokens_total", "Tokens of each scheduler step: its prompt tokens and its rows that decode.");
+    let (_, _, prefill, rows, kv) = f.steps.totals();
+    family(
+        &mut o,
+        "glyd_step_prefill_tokens_total",
+        "counter",
+        "Prompt tokens the scheduler's steps ran (a sequence run again from its tokens runs them again).",
+        &one(prefill),
+    );
+    family(
+        &mut o,
+        "glyd_step_decode_rows_total",
+        "counter",
+        "Rows that decode in the scheduler's steps: a token of a sequence each (a drafting round is one).",
+        &one(rows),
+    );
+    family(
+        &mut o,
+        "glyd_step_decode_kv_tokens_total",
+        "counter",
+        "Tokens in the KV cache that the scheduler's rows that decode read: each row's sequence's length at its step, summed.",
+        &one(kv),
+    );
     family(&mut o, "glyd_queue_depth", "gauge", "Sequences waiting for room in the scheduler.", &one(v[6]));
     family(&mut o, "glyd_sequences_running", "gauge", "Sequences the scheduler is running.", &one(v[5]));
     // (what a router compares engines by: the prompt work still waiting, and the time it would take at the rate prompts have run at)
@@ -853,6 +1058,14 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         "counter",
         "Of the sequences sent back for room, those whose cache was swapped to the host and copied back.",
         &one(v[29]),
+    );
+    let why: Vec<_> = SENT_BACK.iter().zip(&f.sent_back).map(|(r, c)| (format!("{{reason=\"{r}\"}}"), c.load(Relaxed).to_string())).collect();
+    family(
+        &mut o,
+        "glyd_sequences_sent_back_total",
+        "counter",
+        "Sequences sent back to wait, by why: room (the KV cache), priority (a request of a higher one), memory (another program took the GPU's, or the cache was made smaller for it), taken_back (12-bit pages not stored exactly).",
+        &why,
     );
     // (by a request's class, where the scheduler has let one in: its priority and its key's label, each a bounded set; and the tokens the fairness among keys
     // charged each key)
@@ -888,6 +1101,36 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         family(&mut o, "glyd_kv_cache_pages", "gauge", "Pages of the KV cache.", &one(pages));
         family(&mut o, "glyd_kv_cache_pages_used", "gauge", "Pages of the KV cache that running sequences hold.", &one(held));
         family(&mut o, "glyd_kv_cache_usage_ratio", "gauge", "Used pages of the KV cache over all of them (0 to 1).", &one(held as f64 / pages as f64));
+    }
+    // (the caches' sizes, where the step says them, and how many more sequences fit now: #589)
+    let c = &f.capacity;
+    let (kv_bytes, kv_planned) = (c.kv_bytes.load(Relaxed), c.kv_planned_bytes.load(Relaxed));
+    if kv_planned > 0 {
+        family(&mut o, "glyd_kv_cache_bytes", "gauge", "Bytes of the KV cache's pools now.", &one(kv_bytes));
+        family(
+            &mut o,
+            "glyd_kv_cache_planned_bytes",
+            "gauge",
+            "Bytes of the KV cache's pools as the plan made them (more than now while another program wants the GPU's memory).",
+            &one(kv_planned),
+        );
+    }
+    let (ex_bytes, ex_planned) = (c.expert_bytes.load(Relaxed), c.expert_planned_bytes.load(Relaxed));
+    if ex_planned > 0 {
+        family(&mut o, "glyd_expert_cache_bytes", "gauge", "Bytes of the expert cache's places on the GPU now.", &one(ex_bytes));
+        family(&mut o, "glyd_expert_cache_planned_bytes", "gauge", "Bytes of the expert cache's places on the GPU as loaded.", &one(ex_planned));
+    }
+    let lengths = c.lengths();
+    if !lengths.is_empty() {
+        family(&mut o, "glyd_sequences_most", "gauge", "Sequences the scheduler runs at once at most.", &one(c.users.load(Relaxed)));
+        let by: Vec<_> = lengths.iter().map(|(t, n)| (format!("{{tokens=\"{t}\"}}"), n.to_string())).collect();
+        family(
+            &mut o,
+            "glyd_capacity_sequences",
+            "gauge",
+            "More sequences of this many tokens (prompt and reply) that the KV cache and the scheduler's free places hold now beside the running ones; waiting sequences take that room first.",
+            &by,
+        );
     }
     // (the host tier of KV pages, where it is on: src/kv_host.rs)
     let h = &f.kv_host;
@@ -1037,6 +1280,16 @@ mod tests {
             "glyd_sequences_swapped_total",
             "glyd_kv_cache_pages_used",
             "glyd_kv_cache_usage_ratio",
+            "glyd_request_queue_time_seconds",
+            "glyd_request_prefill_time_seconds",
+            "glyd_request_decode_time_seconds",
+            "glyd_request_inference_time_seconds",
+            "glyd_step_duration_seconds",
+            "glyd_iteration_tokens_total",
+            "glyd_step_prefill_tokens_total",
+            "glyd_step_decode_rows_total",
+            "glyd_step_decode_kv_tokens_total",
+            "glyd_sequences_sent_back_total",
         ] {
             assert!(text.contains(&format!("# TYPE {name} ")) && text.contains(&format!("# HELP {name} ")), "{name} in {text}");
         }

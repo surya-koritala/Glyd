@@ -638,6 +638,15 @@ fn access_check(a: &Args) -> std::result::Result<(), Refusal> {
     Ok(())
 }
 
+/// The address the first server of this process listens on, set once it does. `glyd batch` starts its server on port 0 (the system's choice, bound once by
+/// the server itself) and learns the port here, in this process: never a port bound and let go of first, which another program could take (src/batch.rs).
+static LISTENING: std::sync::OnceLock<std::net::SocketAddr> = std::sync::OnceLock::new();
+
+/// `LISTENING`: None until this process's first server listens.
+pub(crate) fn listening() -> Option<std::net::SocketAddr> {
+    LISTENING.get().copied()
+}
+
 /// TLS on the server's listeners (`--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-client-auth`): the files read and checked before the model loads,
 /// set for every listener of the process, and watched for renewals. The refusal where they cannot be served (an expired certificate, a key of another).
 fn tls_check(a: &Args) -> std::result::Result<(), Refusal> {
@@ -660,6 +669,7 @@ fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, afte
     for p in port..=port.saturating_add(if explicit { 0 } else { 20 }) {
         match server::listen(&format!("{host}:{p}"), name, window, api_key(a), local_only, tx.clone()) {
             Ok(addr) => {
+                let _ = LISTENING.set(addr);
                 also_on_ollamas_port(a, &host, name, window, local_only, &tx);
                 return Ok(addr);
             }
@@ -1393,9 +1403,10 @@ pub(crate) fn media_of(a: &Args) -> Done<crate::vision::Media> {
     Ok(m)
 }
 
-/// What a server started with `--exact-replies` says of itself.
+/// What a server started with `--exact-replies` says of itself: held the batched way, and one a pass (`dynamic::ExactWay`).
 const EXACT_ON: &str =
     "Exact replies: a request's reply is the same bits alone, beside other requests and going on from the cache (prompts are read slower: docs/serve-api.md).";
+const EXACT_ONE_A_PASS: &str = "Exact replies, one a pass: a request's reply is the same bits alone and beside other requests; prompts run one a pass and nothing is kept for a next turn (docs/serve-api.md).";
 
 pub fn serve(a: &Args) -> i32 {
     // (log-probabilities name their tokens by id where a request does not say, and list at most so many at a place: the operator's word)
@@ -1650,7 +1661,10 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             ui.borrow_mut().line(&format!("A request holds up to {window} tokens of the {} of context: the GPU's memory holds no more for one.", e.capacity()));
         }
         if crate::dynamic::exact() {
-            ui.borrow_mut().line(EXACT_ON);
+            ui.borrow_mut().line(match crate::dynamic::exact_way_taken() {
+                Some(crate::dynamic::ExactWay::OneAPass) => EXACT_ONE_A_PASS,
+                _ => EXACT_ON,
+            });
         }
         if let Some(i) = &mut info {
             (i.concurrency, i.refused, i.held, i.window) = (k, &[], e.held(), window);

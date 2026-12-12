@@ -176,6 +176,13 @@ glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem -
 | `glyd_sequences_admitted_total{priority,key}`, `glyd_queue_depth_by_class{priority,key}` | counter, gauge | sequences let in to run, and those waiting, by their request's priority (`0` unless served by priority; the first 16 values seen, then `other`) and key (`--key-policy`'s label of its key, `other` for one it does not name, `none` for a request with no key) |
 | `glyd_key_tokens_total{key}` | counter | with `--key-policy`: what each key's requests cost in the fairness among keys, their prompt tokens not found in the cache and their tokens made (The scheduler) |
 | `glyd_sequences_preempted_total`, `glyd_sequences_swapped_total` | counter | sequences sent back to wait for room (their tokens run again, or their cache swapped to the host), and of them the swapped ones (`/stats`' `preemptions` and `swapped`) |
+| `glyd_sequences_sent_back_total{reason}` | counter | the same sequences sent back by why: `room` (the KV cache ran out), `priority` (a request of a higher priority, `--priority-scheduling-preemption-threshold`), `memory` (another program took the GPU's memory, or the KV cache was made smaller for it), `taken_back` (12-bit pages a step could not store exactly); they add up to `glyd_sequences_preempted_total` (`/stats`' `sent_back`) |
+| `glyd_request_queue_time_seconds`, `glyd_request_prefill_time_seconds`, `glyd_request_decode_time_seconds`, `glyd_request_inference_time_seconds` | histogram | a sequence's time by phase, as vLLM names them: waiting before it was first let in to run, from then to its first token, from its first token to its end, and from being let in to its end (observed as it ends) |
+| `glyd_step_duration_seconds` | histogram | each scheduler step (one model pass of rows that decode and prompt chunks), from its launch to its results read; its `_count` is the steps |
+| `glyd_iteration_tokens_total` | histogram | each step's tokens: its prompt tokens and its rows that decode (vLLM's name) |
+| `glyd_step_prefill_tokens_total`, `glyd_step_decode_rows_total`, `glyd_step_decode_kv_tokens_total` | counter | over the steps: the prompt tokens run, the rows that decode (a token of a sequence each; a drafting round is one row), and the tokens in the KV cache those rows read (each row's sequence's length at its step) |
+| `glyd_kv_cache_bytes`, `glyd_kv_cache_planned_bytes`, `glyd_expert_cache_bytes`, `glyd_expert_cache_planned_bytes` | gauge | the KV cache's pools now and as planned (smaller while another program wants the GPU's memory), the expert cache's places on the GPU now and as loaded (where a model has them) |
+| `glyd_sequences_most`, `glyd_capacity_sequences{tokens}` | gauge | the sequences the scheduler runs at once at most, and how many more sequences of `tokens` tokens fit now (Capacity, below) |
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
 | `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` | gauge | the host tier of KV pages: its bound, the bytes and blocks it holds (where it is on: The host tier of KV pages, below) |
 | `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` | counter | blocks kept on the host as they left the GPU, copied back for a prompt, and let go for room |
@@ -200,6 +207,31 @@ each a round of their own (and at most `--max-client-batch-size` of them, 2,048,
 neither a chunk nor an input is longer than the context. The timer runs only around the scheduler's rounds, which begin after the load and the graphs its
 start captures: neither is timed. Each round of a model split across GPUs in one process is timed whole, every stage in it; a model's ranges served by
 processes of their own (`rangeworker`) are not watched. Not run yet: an hour of long prompts on a large node with no watchdog exit.
+
+Steps. Each step of the scheduler is one model pass: the rows that decode (a token of a sequence each) and the prompt chunks that run with them. Its
+figures are what a fleet planner fits a model of a step's time to (Dynamo's planner reads the same of each step: its time, its prompt tokens and the
+KV tokens its rows read), and they add up, over a run, to the requests' own: the steps' prompt tokens to the prompt tokens run (`glyd_prompt_tokens_total`
+less what the cache held; a sequence sent back and run again from its tokens runs them again), their rows to the tokens written less each sequence's first
+(its prompt's pass writes it). They are atomics added to as a step lands, with no lock on the step. `/stats` has them as `step`: `count`, `ms` (their time
+in all), `prefill_tokens`, `decode_rows`, `decode_kv_tokens`, and `last`, the last step's own (`ms`, `prefill_tokens`, `decode_rows`, `decode_kv_tokens`,
+and the sequences `queued` and their `queued_uncached_tokens` as it ended); and `sent_back` by why.
+
+Capacity. `GET /v1/glyd/status` (with the key) has `capacity`, how many more sequences fit now, as the scheduler's last round left it (said once the
+server has set its scheduler to work, before any request):
+
+```json
+{"sequences_most": 8, "running": 3, "waiting": 0,
+ "by_length": [{"tokens": 32768, "more_sequences": 1}, {"tokens": 8192, "more_sequences": 5}, {"tokens": 2048, "more_sequences": 5}],
+ "kv_cache": {"bytes": 2147483648, "planned_bytes": 2147483648}, "expert_cache": null}
+```
+
+`by_length` is for the longest sequence one holds (`limits.context_tokens`, or less where the GPU's memory holds less for one), then 32,768, 8,192
+and 2,048 tokens below it: the more sequences of that many tokens, prompt and reply, that the KV cache holds beside the running ones (the blocks free, kept
+by name and held by no sequence, or held only by a finished sequence kept for a next turn, which gives them up when room is wanted; in every group of the
+cache, a sliding window's group for its window and a chunk) and the scheduler's places allow (`--users` less those running). Waiting sequences take that
+room first. A sliding window's count is a floor, never more than can run. `/metrics` says the
+same as `glyd_capacity_sequences{tokens}`. Not here yet: the prefill rate and the decode step's time by rows and context as a profile of this machine and
+model (the step figures above are the raw input for one), a self-benchmark run on request, and the token-level API's registration with capacity (#260).
 
 SIGTERM drains: the server stops taking requests (every new one for an API is `503` with `Retry-After: 1`, `/ready` is `503 draining`; `/health`, the model list and `/metrics` still answer), lets the requests in flight end, and exits 0 when the last has ended, or 1 when `--drain-timeout SECS` (default 30) passes with some still running (they end with the process). A second SIGTERM exits at once (143). Ctrl-C is not a drain. `glyd service` drains the same way and then unloads its models. Not done yet: the experts' cache usage.
 
@@ -245,9 +277,9 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /props` | yes | the same properties in the shape llama.cpp's clients read (see /v1/glyd/info) |
 | `GET /v1/glyd/requests/ID` | yes | how a request stands |
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
-| `GET /v1/glyd/status` | yes | the chat pages' live numbers: what the engine is doing, the requests running and waiting, the tokens written a second, the GPU, CPU and RAM (see The chat page) |
+| `GET /v1/glyd/status` | yes | the chat pages' live numbers: what the engine is doing, the requests running and waiting, the tokens written a second, the GPU, CPU and RAM (see The chat page); and `capacity`, how many more sequences fit now (see Operations) |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
-| `GET /stats` | no | the scheduler's counts |
+| `GET /stats` | no | the scheduler's counts, its steps' figures (`step`) and the sequences sent back by why (`sent_back`): see Operations |
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
 | `GET /v2` | no | KServe's server metadata: `{"name": "glyd", "version", "extensions": []}` (none of the protocol's extensions) |
 | `GET`, `POST /ping` | no | SageMaker's health check (vLLM's, SGLang's and TGI's route): what `/health` answers |
@@ -339,7 +371,7 @@ the address stays this computer's own. A server on another interface (`--host 0.
 
 The GPU job runs the clients against a random model made there (`glyd-engine logitsmodel qwen35 DIR --servable`: Qwen3.8's layout, a character-level tokenizer and Qwen3.8's chat template; `tests/clients/tiny_check.py`): the weights write random characters, so it checks what a client can rely on whatever they write (the shape of every reply, stream and count, and, where a grammar holds the reply, a JSON schema's document and a forced tool call's arguments being valid) through the OpenAI SDK (chat and Responses), the Anthropic SDK, the `ollama` library and LangChain, and through two agent frameworks that each take a forced call to its end (the call, the tool run with its arguments, the result sent back, the model's reply): the OpenAI Agents SDK (on chat completions and on Responses) and LlamaIndex's FunctionAgent (streamed and not), and LlamaIndex's streamed call read from chunks of 64 tokens (`stream_interval`), whose first chunk holds the call's start and its arguments. The tool each is given is the schema the check holds the call to, which it reads off the request the framework sent. Open WebUI and Continue against a real model are run in the testing phase.
 
-It sends images too, to small random models that read them (`logitsmodel lfm3-vl DIR --servable`, `granite-vision`, `minicpm-v`, `north` and `muse`: each family's own chat template and a small vision tower of its kind; `scripts/ci_serve_images.sh`, `tests/clients/image_check.py`): an image's place in the prompt is as many tokens as its size and the model's settings make it, worked out by the check apart from the engine; the same request twice is the same reply; two images, an image in a later turn and a stream are answered; an Anthropic `image` block and Ollama's `images` reach the same prompt as the `image_url` part; `--exact-replies` is refused at the start; and a model that reads text alone refuses an image in words. The pictures are made by the check and sent as data: URLs. The `muse` model reads clips of audio too (a small audio tower of the release's kind): a clip's place is its tokens between its two marks, as many as the processor's arithmetic says (one at 16 kHz and one at 44.1 kHz in two channels resampled first); the same clip twice is the same reply and another clip of the same length another; two clips and an image in one message, an `audio_url` part, a stream and Ollama's `images` carrying a clip are answered; MP3, bytes that are no WAV file, a clip past 60 seconds and a system message's clip are refused in words; and a model that reads text alone refuses an `input_audio` part.
+It sends images too, to small random models that read them (`logitsmodel lfm3-vl DIR --servable`, `granite-vision`, `minicpm-v`, `north` and `muse`: each family's own chat template and a small vision tower of its kind; `scripts/ci_serve_images.sh`, `tests/clients/image_check.py`): an image's place in the prompt is as many tokens as its size and the model's settings make it, worked out by the check apart from the engine; the same request twice is the same reply; two images, an image in a later turn and a stream are answered; an Anthropic `image` block and Ollama's `images` reach the same prompt as the `image_url` part; with `--exact-replies` the towers are left off, the text is served and an image or a clip is refused 400 in words that name the flag; and a model that reads text alone refuses an image in words. The pictures are made by the check and sent as data: URLs. The `muse` model reads clips of audio too (a small audio tower of the release's kind): a clip's place is its tokens between its two marks, as many as the processor's arithmetic says (one at 16 kHz and one at 44.1 kHz in two channels resampled first); the same clip twice is the same reply and another clip of the same length another; two clips and an image in one message, an `audio_url` part, a stream and Ollama's `images` carrying a clip are answered; MP3, bytes that are no WAV file, a clip past 60 seconds and a system message's clip are refused in words; and a model that reads text alone refuses an `input_audio` part.
 
 The clients are checked in `tests/clients/`: `run.sh URL [KEY]` runs the OpenAI, Anthropic, Ollama, LangChain and Open Responses checks (the HTTP tests of the Open Responses compliance suite, with every response and stream event checked against the specification's schema in `tests/clients/openresponses/`), each with the newest release of its library, against a running server; `openwebui_check.py`
 checks an Open WebUI container. Claude Code and Open WebUI were run against Qwen3-8B on an RTX 4080 SUPER for v0.34.0 (the numbers are in the pull request).
@@ -1004,8 +1036,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   inside the thinking is held there, as vLLM holds it (its thinking is then not followed: no budget, no count of it). They do nothing to a regular
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
-  (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets, with
-  requests still batched and kept prompts still gone on from, for the models it is held for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` does it another way, for every model on one GPU: prompts run one a pass, a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
+  (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
+  bit for bit, whatever else runs, for every model on one GPU it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
   experts' products differ in the last bits at several rows), and a request sent back to wait (for room, or for the KV cache made smaller while another
   program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
   some misses in its own order (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's release-format experts beside a GPU whose tensor
@@ -1544,10 +1576,11 @@ is computed by kernels of its own after the product, a pass's rows of all its ad
 ## Exact replies
 
 `glyd serve MODEL --exact-replies` makes a request's reply the same bits whatever the server is doing: its tokens and every log-probability
-are the same whether the request runs alone, beside other requests, arrives while others decode, is asked a second time, or is a
-conversation's next turn that goes on from what the server kept of the turn before. Requests are still batched, a round is still one pass
-for the rows that decode and the prompts that come in, and a kept prompt is still gone on from. It is off by default, and a server without
-it runs as it did.
+are the same whether the request runs alone, beside other requests, arrives while others decode, is asked a second time, is a
+conversation's next turn, or is sent back to wait and run again (for room in the KV cache, for a request of a higher priority, or for the
+KV cache made smaller while another program wants the GPU's memory). It is one mode for every model on one GPU, taken one of two ways by
+what the model is, and refused in words for the models neither way holds (below). It is off by default, and a server without it runs as
+it did.
 
 Who reads what: `serve` and `service` take the flag, the variable `GLYD_EXACT_REPLIES` (1, true, yes or on) and the config file's
 `exact_replies = true`, in `[global]` or a model's section, a flag over the variable and the variable over the file, as every setting
@@ -1559,21 +1592,39 @@ What is the same: a request with the same prompt tokens, the same sampling field
 and GPU model (two replies with the same `system_fingerprint`, which has the mode in it). A request drawn with no `seed` draws its own.
 Another GPU model, another driver's kernels or another build may round differently: the fingerprint says when.
 
-How it holds. By default a row's products are computed by the kernel that is fastest for the pass's row count, and two kernels differ in
-their sums' last bits. With exact replies a row is computed by what it is:
+Why a mode is needed. By default a row's products are computed by the kernel that is fastest for the pass's row count, two kernels differ
+in their sums' last bits, and where two tokens are near level a last bit picks the other: the reply then parts from the reply alone. The
+mode holds every row to what it is, one of two ways. The server says which at its start (`Exact replies:` or `Exact replies, one a pass:`).
+
+**Batched**, for the plain dense family (a decoder of dense attention over every key and gated MLPs, its matrices packed: every level but
+hummingbird). Requests are still batched, a round is still one pass for the rows that decode and the prompts that come in, and a kept
+prompt is still gone on from. A row is computed by what it is:
 
 - a row that decodes takes the step product in launches of at most 16 rows, whose bits are the row's own at 1 to 16 rows;
 - a prompt's row takes one tile of the prompt kernel a launch (128 rows at most), whose blocks and split of the sum are the matrix's and
   the GPU's alone; the attention's prompt kernel whatever the chunk's length, where a short chunk took the decode kernel;
 - the keys and values of a token are then one thing as a prompt's row and another as a decode step's. So the cache is gone on from where
   it holds prompts alone: a finished request's sequence is kept cut back to its prompt, blocks are found by name within prompts, and a
-  conversation's next turn finds the turn before's prompt and reads that turn's reply again, as the same conversation sent whole does. A
-  request sent back for room and run again reads its prompt as a prompt and each token it wrote a step, as it first ran.
+  conversation's next turn finds the turn before's prompt and reads that turn's reply again, as the same conversation sent whole does.
 
-At its start the server runs about a dozen passes that compare a row's logits across these cases on the GPU it is on, and refuses the
-mode in words if one bit differs, so a GPU whose kernels do not hold it is told and not served.
+**One a pass**, for every other model on one GPU: experts, recurrent layers, latent and compressed attention, sliding windows, picked keys,
+matrices held as released in FP8, the hummingbird level. The server runs it as `GLYD_ENGINE_BATCH_PREFILL=0` runs any model: each prompt
+in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16 (the bits of 1 to 16 rows are each row's
+own), a model with experts one sequence a step (a product over the experts groups a pass's rows by expert, and its sums turn on that);
+nothing kept, so a reply asked again and a next turn read their whole prompt again.
 
-What it costs, measured on one release (Granite 4.2 3B at the lossless level, an RTX 4080 SUPER, 16 users; medians of five):
+Both ways, a request sent back to wait and run again from its tokens reads its prompt as a prompt and each token it wrote a step, as it
+first ran (by default the tokens it wrote are read in one prompt pass, whose kernels can round otherwise); one swapped to the computer's
+memory and copied back goes on from its cache as it was.
+
+At its start the server runs a few passes that compare a row's logits on the GPU it is on, and refuses the mode in words if one bit
+differs, so a GPU whose kernels do not hold it is told and not served: batched, about a dozen (a prompt whole and in chunks, its last
+token from the kept prompt, a row beside 1 and 16 others and beside a prompt's chunk); one a pass, a row beside 1 and 16 others.
+
+What it costs. One a pass: prompts go one a pass. Requests that arrive together wait for each other's prompts, a next turn reads its whole
+conversation again, and a model with experts decodes one user a step, so it serves fewer tokens a second under load than without the mode;
+one user alone runs as without it. Batched, measured on one release (Granite 4.2 3B at the lossless level, an RTX 4080 SUPER, 16 users;
+medians of five):
 
 | | default | `--exact-replies` |
 | :--- | ---: | ---: |
@@ -1592,19 +1643,36 @@ Decoding costs nothing: a row that decodes takes the kernel it took. Prompts cos
 later), and a first token under load comes 39% (median) to 48% (95th percentile) later, for 2% of the tokens a second. A conversation's
 next turn reads the last reply again as part of its prompt (a reply of 500 tokens: about 60 ms here), where the default goes on from it.
 
-What it is refused for, at the start and in words: a model with experts (a product over the experts groups a pass's rows by expert), with
-recurrent layers, latent or compressed attention, a sliding window, images, or a matrix held as released in FP8; a draft model
-(`--no-draft` serves without it); a model on more than one GPU or with layers in the computer's memory; keys and values in 12-bit pages
-(`GLYD_KV=lossless`). For those, `GLYD_ENGINE_BATCH_PREFILL=0` holds every reply to the reply alone another way (Requests, above), with
-prompts one a pass, nothing kept, and a request sent back run again as it first ran. With neither, a request sent back to wait and run again from
-its tokens reads the tokens it wrote in one prompt pass, whose kernels can round their sums otherwise than its decode steps did (those of the Qwen3.5
-layout and of latent attention do); every token after it can then differ in its last bits, and the reply part from the reply alone where two tokens
-are near level. Held today: the plain dense family (a decoder of dense attention over every key and gated MLPs)
-at every level.
+What it is refused for, at the start and in words (`exact replies (--exact-replies) are not held for this model: ...`), by neither way:
 
-`glyd-engine roundcheck CASE --exact` and `usercheck CASE --exact` hold it on every pull request (a random plain dense model at each
-level: every logit of a row at every row count, chunking and cache state; whole replies through the scheduler, greedy and drawn; the
-refusals), and `benchmarks/gpu/rtx4080s-exact-replies-2026-12-06` has the measurement on a release.
+- a draft model (`--no-draft` serves it without): its rounds verify several tokens in one pass, and a request sent back would run again
+  a step each;
+- a model on more than one GPU, its layers cut over GPUs or its matrices sliced across them: never held to the bit there;
+- a model whose expert cache has the computer compute some experts' products (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's
+  release-format experts beside a GPU whose tensor cores do not add as an A10's and an L4's do, compute capability 8.6 and 8.9, which a
+  probe at load finds): the host sums a pair in another order than the GPU, and which pairs it takes turns on when copies land
+  (docs/design/runtime.md, the expert cache's "Run to run");
+- layers kept in the computer's memory;
+- keys and values in 12-bit pages (`GLYD_KV=lossless`): a step they cannot store is taken back and run again another way, by what else
+  the pools hold;
+- LoRA adapters (`--lora`): the adapters' kernels have not been held to the bit.
+
+A model that reads images or clips (its vision or audio tower) is served for its text alone with the mode: the towers are left off (the server says
+`images: off with --exact-replies` at its start), its text takes the way its layers take, and a request with an image or a clip is refused 400 on every API,
+in the words a model that reads text alone gives with the reason after them (`... this model reads text only (exact replies, --exact-replies: images and
+clips are not held to the bit, so this server reads text alone)`): a prompt's image and audio rows have not been held to the bit beside other requests'.
+
+Without the mode, a request sent back to wait and run again from its tokens reads the tokens it wrote in one prompt pass, whose kernels can
+round their sums otherwise than its decode steps did (those of the Qwen3.5 layout and of latent attention do); every token after it can
+then differ in its last bits, and the reply part from the reply alone where two tokens are near level.
+
+`glyd-engine roundcheck CASE --exact` (the batched way: every logit of a row at every row count, chunking and cache state) and `usercheck
+CASE --exact` (either way: whole replies through the scheduler, greedy and drawn with a seed, at once, arriving rounds apart, asked again,
+a next turn against the conversation sent whole, with the pools too small for all at once so that requests are sent back, run again and
+swapped, and with the KV cache made a quarter of its size and whole again) hold it on every GPU job: a random plain dense model at each
+level (batched), random models of the sliding-window, recurrent, expert, latent-attention, picked-key and FP8 kinds (one a pass), and
+the refusals. `benchmarks/gpu/rtx4080s-exact-replies-2026-12-06` has the batched way's measurement on a release. Not run: more than one GPU
+(refused), a GPU class other than an RTX 4080 SUPER's and an L4's.
 
 ## A request by its id: status and cancel
 

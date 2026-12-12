@@ -15,6 +15,7 @@ URL, so nothing is fetched.
                                     reply and another clip another, two clips and an image in one message, `audio_url`, a stream, Ollama's `images`
                                     carrying a clip, and what is not read (MP3, bytes that are no WAV, a clip past 60 s, a system message's) refused in words
     image_check.py text URL         a served model that reads text alone: an image and a clip are refused in words on every API
+    image_check.py text URL exact   a model that reads images served with --exact-replies, its towers left off: the same, and the refusal says why
 
 The standard library alone. Every check prints PASS or FAIL; the exit status is the number of failures.
 """
@@ -547,8 +548,19 @@ def hear(url, directory):
         assert ask(one)["usage"]["prompt_tokens"] == len(prompt_of(one))
 
 
-def text(url):
+def text(url, exact=False):
     plain = [{"role": "user", "content": "abc abc"}]
+
+    if exact:
+        @check
+        def the_refusal_says_exact_replies_read_text_alone():
+            # (docs/serve-api.md, Exact replies: a model with an image tower served with --exact-replies reads text alone, and says why)
+            for path, body in [
+                ("/v1/chat/completions", chat([{"role": "user", "content": [text_part("abc abc"), image_part("wide")]}])),
+                ("/v1/chat/completions", chat([{"role": "user", "content": [text_part("abc abc"), {"type": "input_audio", "input_audio": {"data": wav_b64("low"), "format": "wav"}}]}])),
+            ]:
+                status, d = post(url, path, body)
+                assert status == 400 and "--exact-replies" in d["error"]["message"], (path, status, d)
 
     def ask(messages):
         status, d = post(url, "/v1/chat/completions", chat(messages))
@@ -630,8 +642,8 @@ def main():
         # (a model whose family reads audio too: its clips)
         if json.load(open(f"{args[1]}/config.json")).get("audio_config"):
             hear(args[0].rstrip("/"), args[1])
-    elif mode == "text" and len(args) == 1:
-        text(args[0].rstrip("/"))
+    elif mode == "text" and len(args) in (1, 2) and args[1:] in ([], ["exact"]):
+        text(args[0].rstrip("/"), exact=args[1:] == ["exact"])
     else:
         print(__doc__)
         return 2
