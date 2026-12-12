@@ -687,7 +687,12 @@ pub fn http(snap: &Path, pack: &Path, a: &crate::args::Args) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     // (/health says "loading" until the model can serve: a script that waits for it does not send its first request into the load)
     let loading = Arc::new(AtomicBool::new(true));
-    crate::ops::drain_on_sigterm(crate::ops::Life::global(), std::time::Duration::from_secs(a.num("drain-timeout", crate::ops::DRAIN_SECONDS)?), |_| {});
+    crate::ops::drain_on_sigterm(
+        crate::ops::Life::global(),
+        std::time::Duration::from_secs(a.num("drain-delay", 0u64)?),
+        std::time::Duration::from_secs(a.num("drain-timeout", crate::ops::DRAIN_SECONDS)?),
+        |_| {},
+    );
     let addr = server::listen_loading(&format!("{host}:{port}"), &name, ctx - 2, key, server::is_loopback_addr(host), tx.clone(), loading.clone())?;
     println!("Qwen3.8-Flash-Next on Glyd: the chat at http://{addr}/, the API at http://{addr}/v1 (OpenAI and Anthropic). Loading the model...");
     let sp = plan.spread.clone().ok_or_else(|| crate::ffi::Error(format!("{FAMILY}: a codes pack's plan spreads the model")))?;

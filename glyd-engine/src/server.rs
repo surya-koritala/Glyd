@@ -4079,6 +4079,15 @@ pub(crate) fn not_here(path: &str) -> Option<&'static str> {
 }
 
 /// Whether `path` asks for a prompt's tokens and runs nothing: the count, the ids and the rendered prompt (`tokenized`), and TGI's chat rendered with its tokens.
+/// Whether a request is counted as in flight (`ops::Life`, `glyd_requests_in_flight`, `--max-in-flight`) and refused while the server drains: a request for an
+/// API that goes to the engine. The deep probe is not one.
+fn counted(method: &str, path: &str) -> bool {
+    (method == "POST"
+        && (matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/embeddings")
+            || RANK_PATHS.contains(&path)))
+        || path.starts_with("/api/")
+}
+
 fn counts(path: &str) -> bool {
     matches!(path, "/v1/glyd/tokenize" | "/tokenize" | "/apply-template" | "/chat_tokenize")
 }
@@ -4212,15 +4221,14 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         req.body = v.apply(&path, &req.body);
     }
     // a request for an API that goes to the engine is counted as in flight until its answer ends, and is not taken while the server drains (a 503 that says so: the load balancer's next try goes elsewhere)
-    let to_engine = (req.method == "POST"
-        && matches!(
-            path.as_str(),
-            "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/embeddings"
-        )
-        || (req.method == "POST" && RANK_PATHS.contains(&path.as_str())))
-        || path.starts_with("/api/")
-        || (req.method == "GET" && path == "/health_generate");
-    if to_engine {
+    // (the deep probe, `/health_generate`, is no user's request: it is left out of the count, so that an autoscaler's in-flight signal reads 0 on an idle
+    // server that is probed, and it is never refused for the count's bound, which would fail a liveness check under load; while draining it answers 503)
+    if req.method == "GET" && path == "/health_generate" && life.draining() {
+        ctx.rt.figures.refused_for(503, "draining");
+        let body = error_body("the server is shutting down: it takes no new requests", 503);
+        return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), body.as_bytes());
+    }
+    if counted(&req.method, &path) {
         ctx.rt.figures.request(&path);
         let bounds = ctx.rt.admission();
         // (requests being answered are bounded as the connections are: each holds a thread of its own while the engine makes its reply; `--max-in-flight`)
@@ -4355,13 +4363,13 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         }
         // (ready: the model is loaded and the server is not draining; `/health` says only that the process is up)
         ("GET" | "HEAD", "/ready") if loading.load(Ordering::Relaxed) => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}"),
-        ("GET" | "HEAD", "/ready") if life.draining() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"draining\"}"),
+        ("GET" | "HEAD", "/ready") if life.leaving() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"draining\"}"),
         // (the step watchdog fired: the server is ending, for its supervisor to start it again)
         ("GET" | "HEAD", "/ready") if ctx.rt.watch.fired() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"stuck\"}"),
         ("GET" | "HEAD", "/ready") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ready\"}"),
         // (KServe's v2 protocol, as TGI's kserve build has it: the server live, and ready (a false is 400, as the protocol has it; the body empty), and its metadata)
         ("GET", "/v2/health/live") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
-        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.draining() || ctx.rt.watch.fired() => {
+        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.leaving() || ctx.rt.watch.fired() => {
             respond_with(&mut *s, 400, "text/plain; charset=utf-8", &cors, b"")
         }
         ("GET", "/v2/health/ready") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
@@ -7572,6 +7580,143 @@ pub(crate) mod tests {
         drop(rx);
         assert_eq!(life.wait_idle(Duration::from_secs(5)), 0);
         drop(c);
+    }
+
+    /// A request written to `addr` on a connection of its own, and the head and body of its answer, read by its length (the connection left open where the
+    /// answer keeps it).
+    fn kept(c: &mut TcpStream, path: &str) -> (String, String) {
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n").as_bytes()).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut got = Vec::new();
+        let mut byte = [0u8; 1];
+        while !got.ends_with(b"\r\n\r\n") {
+            assert_eq!(c.read(&mut byte).unwrap(), 1, "the answer's head ended early: {}", String::from_utf8_lossy(&got));
+            got.push(byte[0]);
+        }
+        let head = String::from_utf8(got).unwrap();
+        let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.trim().parse().unwrap())).unwrap();
+        let mut body = vec![0u8; len];
+        c.read_exact(&mut body).unwrap();
+        (head, String::from_utf8(body).unwrap())
+    }
+
+    /// Whether the server closed `c` (the next read finds its end) within 20 s.
+    fn closed(c: &mut TcpStream) -> bool {
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        matches!(c.read(&mut [0u8; 1]), Ok(0) | Err(_))
+    }
+
+    /// A drain closes the kept connections that wait for their next request (their clients open the next one to a ready replica, not to this server that
+    /// answers 503), and every answer while the server leaves says `Connection: close`.
+    #[test]
+    fn a_drain_closes_kept_connections() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let life = Arc::new(crate::ops::Life::default());
+        let addr = listen_with_life("127.0.0.1:0", "m", 4096, None, true, tx, Arc::new(AtomicBool::new(false)), life.clone()).unwrap();
+        let mut idle = TcpStream::connect(addr).unwrap();
+        let (head, _) = kept(&mut idle, "/health");
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("Connection: keep-alive"), "{head}");
+        let mut later = TcpStream::connect(addr).unwrap();
+        assert!(kept(&mut later, "/health").0.contains("Connection: keep-alive"));
+        life.begin_drain();
+        let t = std::time::Instant::now();
+        assert!(closed(&mut idle), "the kept connection was not closed");
+        assert!(t.elapsed() < Duration::from_secs(10), "closed at the drain, not at the idle time: {:?}", t.elapsed());
+        // (a kept connection that asks again before it is closed, or a new one, is answered once and closed)
+        let mut new = TcpStream::connect(addr).unwrap();
+        let (head, _) = kept(&mut new, "/health");
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("Connection: close") && !head.contains("keep-alive"), "{head}");
+        assert!(closed(&mut new));
+        drop(later);
+    }
+
+    /// The drain delay (`--drain-delay`), step by step: while it lasts `/ready` answers 503 and a request for the engine is still taken, and an answer says
+    /// `Connection: close`; when it ends the drain begins and a new request is refused 503.
+    #[test]
+    fn the_drain_delay_answers_ready_503_while_requests_are_still_served() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let life = Arc::new(crate::ops::Life::default());
+        let addr = listen_with_life("127.0.0.1:0", "m", 4096, None, true, tx, Arc::new(AtomicBool::new(false)), life.clone()).unwrap();
+        let (end_delay, delay_ends) = std::sync::mpsc::channel::<()>();
+        let leaving = life.clone();
+        let drain = std::thread::spawn(move || {
+            crate::ops::leave(
+                &leaving,
+                move || {
+                    let _ = delay_ends.recv();
+                },
+                Duration::from_secs(10),
+            )
+        });
+        let t = std::time::Instant::now();
+        while !life.leaving() {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        let (st, _, b) = ask(addr, "GET", "/ready", &[]);
+        assert_eq!((st, b.as_str()), (503, "{\"status\":\"draining\"}"));
+        assert_eq!(ask(addr, "GET", "/v2/health/ready", &[]).0, 400);
+        assert!(ask(addr, "GET", "/metrics", &[]).2.contains("glyd_ready 0\n"));
+        // (a request for the engine is taken: it reaches the engine's queue)
+        let body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(
+            format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                .as_bytes(),
+        )
+        .unwrap();
+        let taken = rx.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(taken, Ok(Job::Http { .. })), "taken during the delay");
+        assert_eq!(life.inflight(), 1);
+        let mut k = TcpStream::connect(addr).unwrap();
+        assert!(kept(&mut k, "/health").0.contains("Connection: close"));
+        assert!(!life.draining());
+        end_delay.send(()).unwrap();
+        let t = std::time::Instant::now();
+        while !life.draining() {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        let (st, _, b) = ask(addr, "POST", "/v1/chat/completions", &[("Content-Length", "0")]);
+        assert!(st == 503 && b.contains("shutting down"), "{st} {b}");
+        assert_eq!(life.inflight(), 1, "the request taken during the delay is still in flight");
+        drop((c, taken, rx));
+        assert_eq!(drain.join().unwrap(), 0, "the request taken during the delay ended: the drain is done");
+    }
+
+    /// The deep probe is no user's request: it is not counted in flight (an autoscaler's in-flight signal reads 0 on an idle server that is probed) and is
+    /// not refused for the count's bound; while the server drains it answers 503.
+    #[test]
+    fn the_deep_probe_is_not_counted_in_flight() {
+        assert!(!counted("GET", "/health_generate"));
+        assert!(counted("POST", "/v1/chat/completions") && counted("POST", "/v1/embeddings") && counted("GET", "/api/tags"));
+        let rt = crate::runtime::context::Context::new();
+        rt.admission.set(crate::ops::Admission { max_in_flight: 1, ..Default::default() }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let life = Arc::new(crate::ops::Life::default());
+        let addr = listen_in("127.0.0.1:0", "m", 4096, None, true, tx, Arc::new(AtomicBool::new(false)), life.clone(), rt).unwrap();
+        // (one request for the engine in flight, at the bound of one)
+        let body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(
+            format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                .as_bytes(),
+        )
+        .unwrap();
+        // (the request held here, as the engine would hold it: its place in the count goes with it)
+        let chat = rx.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(chat, Ok(Job::Http { .. })));
+        assert_eq!(life.inflight(), 1);
+        // (the probe: passed on to the engine, neither counted nor refused at the bound)
+        let mut p = TcpStream::connect(addr).unwrap();
+        p.write_all(b"GET /health_generate HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let probe = rx.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(&probe, Ok(Job::Http { req, .. }) if req.path == "/health_generate"), "the probe did not reach the engine");
+        assert_eq!(life.inflight(), 1, "the probe is not counted");
+        drop(probe);
+        life.begin_drain();
+        assert_eq!(ask(addr, "GET", "/health_generate", &[]).0, 503);
+        drop((c, chat));
     }
 
     /// The operator's bounds of the requests (`ops::Admission`), each refused before any work in the status and words of the server whose flag it is, with

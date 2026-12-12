@@ -89,6 +89,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `chat_template_kwargs` | `--chat-template-kwargs JSON` | `GLYD_CHAT_TEMPLATE_KWARGS` | a table (or its JSON as a string) | none | Default arguments for the chat template, a JSON object ({"enable_thinking": false}); a request's chat_template_kwargs go over them key by key |
 | `context` | `--context N` | `GLYD_CONTEXT` | an integer | what fits the GPU's memory | The context window in tokens |
 | `devices` | `--devices LIST` | `GLYD_DEVICES` | a string, or a list | the GPU with the most free memory | The GPUs to use, as the driver numbers them (0,1) |
+| `drain_delay` | `--drain-delay SECS` | `GLYD_DRAIN_DELAY` | an integer | 0 | On SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins |
 | `drain_timeout` | `--drain-timeout SECS` | `GLYD_DRAIN_TIMEOUT` | an integer | 30 | How long a SIGTERM waits for the requests in flight |
 | `enable_force_include_usage` | `--enable-force-include-usage` | `GLYD_ENABLE_FORCE_INCLUDE_USAGE` | true or false | off | Every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag) |
 | `enable_log_outputs` | `--enable-log-outputs` | `GLYD_ENABLE_LOG_OUTPUTS` | true or false | off | A line on the standard error with each answer's body (the users' text: replies, tool calls), its first --max-log-len characters (vLLM's flag) |

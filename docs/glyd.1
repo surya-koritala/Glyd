@@ -130,6 +130,8 @@ Flags:
 .br
 \-\-devices LIST
 .br
+\-\-drain\-delay SECS
+.br
 \-\-drain\-timeout SECS
 .br
 \-\-enable\-force\-include\-usage
@@ -412,6 +414,8 @@ Flags:
 \-\-config FILE
 .br
 \-\-context N
+.br
+\-\-drain\-delay SECS
 .br
 \-\-drain\-timeout SECS
 .br
@@ -1089,6 +1093,9 @@ where the model runs: gpu, or cpu (the CPU backend: the release's weights as sto
 .TP
 .B \-\-devices LIST
 the GPUs to use, as the driver numbers them (0,1)
+.TP
+.B \-\-drain\-delay SECS
+on SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins
 .TP
 .B \-\-drain\-timeout SECS
 how long a SIGTERM waits for the requests in flight
