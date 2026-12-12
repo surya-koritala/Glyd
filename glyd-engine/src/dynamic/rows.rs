@@ -563,8 +563,8 @@ pub(crate) fn marks_kept() -> bool {
 
 /// Whether the prompts of sequences that arrive together run in one pass (a step of their rows: by default), or each prompt in a pass of its own, the rows
 /// that decode in passes of at most `EXACT_ROWS`, and no finished sequence kept (`marks_kept`), so that every reply is the reply alone, bit for bit: the
-/// product's GLYD_ENGINE_BATCH_PREFILL=0 (docs/serve-api.md). The one reader of it: the engine's steps, the plan's sequences and the checks that hold
-/// replies to the bit.
+/// product's GLYD_ENGINE_BATCH_PREFILL=0 (docs/serve-api.md). The one reader of it: the engine's steps (through `Dyn::prompts_together`, which exact replies
+/// held one a pass turn off on their engine too: `ExactWay::OneAPass`), the plan's sequences and the checks that hold replies to the bit.
 pub(crate) fn batch_prefill() -> bool {
     #[cfg(test)]
     if let Some(on) = BATCH_PREFILL_ASKED.with(std::cell::Cell::get) {
@@ -580,15 +580,20 @@ thread_local! {
     pub(crate) static BATCH_PREFILL_ASKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether this process serves exact replies (`--exact-replies`, `set_exact`): a request's reply is the same bits whether it runs alone, beside other requests or goes on
-/// from what the cache kept, with batching and the kept prompts left on. What holds it, each read from here:
+/// Whether this process serves exact replies (`--exact-replies`, `set_exact`): a request's reply is the same bits whether it runs alone, beside other requests, goes on
+/// from what the cache kept, or is sent back and run again (for room, or for the KV cache made another size). A model takes it one of two ways (`ExactWay`, said at
+/// its start by `Dyn::exact_way`); a model neither way holds is refused at the start, in words (`Dyn::exact_refusal`).
+///
+/// Batched (`ExactWay::Batched`), with batching and the kept prompts left on. What holds it, each read from here through `Dyn::exact_rows`:
 ///   - a row's products are computed by what the row is, never by the pass's rows (`Dyn::lin`): a row that decodes in launches of at most `EXACT_ROWS` rows of the step
 ///     product, a prompt's row in tiles of the prompt kernel (`fold::TILE` rows a launch, whose plan no row count changes);
 ///   - a prompt's rows take the attention's prompt kernel whatever the chunk's length, a row that decodes the decode kernel (`Dyn::attn_read`);
 ///   - a pass runs eager or as a graph of its rows that decode, never in pieces captured for another pass's split of rows;
 ///   - the scheduler keeps, names and shares a sequence's prompt alone, never the keys and values of a token it wrote in a decode step (`Sched::exact`).
 ///
-/// A description the mode does not hold for is refused at the start, in words (`Dyn::exact_refusal`).
+/// One a pass (`ExactWay::OneAPass`), as GLYD_ENGINE_BATCH_PREFILL=0 runs every model (`Dyn::prompts_together`): each prompt in a pass of its own, chunked as it is
+/// alone; rows that decode in passes of at most `EXACT_ROWS`, a model with experts one sequence a step (`rows_exact`); nothing kept, so nothing is gone on from.
+/// In both, a sequence run again from its tokens reads its prompt as a prompt and what it wrote a step each (`ModelStep::replays`).
 pub(crate) fn exact() -> bool {
     EXACT.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -600,30 +605,71 @@ pub fn set_exact(on: bool) {
     EXACT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether this process's model has towers it left off for exact replies (`Dyn::see_with`): it is served for text, and a request with an image or a clip
+/// is refused with `media_off_note` after the text-only words.
+static MEDIA_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn set_media_off() {
+    MEDIA_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What a refusal of an image or a clip adds where the model's towers were left off for exact replies (`set_media_off`): why it reads text only. Empty
+/// elsewhere.
+pub fn media_off_note() -> &'static str {
+    if MEDIA_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        " (exact replies, --exact-replies: images and clips are not held to the bit, so this server reads text alone)"
+    } else {
+        ""
+    }
+}
+
+/// The two ways exact replies (`exact`) are held on a model (`Dyn::exact_way`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExactWay {
+    /// Requests batched and kept prompts gone on from, every row computed by what it is (`Dyn::batched_refusal` says None).
+    Batched,
+    /// Prompts one a pass and nothing kept, as GLYD_ENGINE_BATCH_PREFILL=0 runs: the way of a model the batched way does not hold.
+    OneAPass,
+}
+
+/// The way the last model this process made ready with exact replies holds them (`ExactWay`; None: none has been), for what a server says of itself at its start.
+pub fn exact_way_taken() -> Option<ExactWay> {
+    match EXACT_WAY.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(ExactWay::Batched),
+        2 => Some(ExactWay::OneAPass),
+        _ => None,
+    }
+}
+
+static EXACT_WAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// The refusal of a matrix sliced across GPUs where replies are exact.
 pub(super) const EXACT_ONE_GPU: &str = "exact replies: a model on one GPU (a product sliced across GPUs is not held to the bit)";
 
 /// What `--exact-replies` is refused with: the model's name is the caller's to say, `why` what of it the mode does not hold.
 pub(crate) fn exact_refused(why: &str) -> String {
-    format!("exact replies (--exact-replies) are not held for this model: {why}. Without the flag it is served as before; GLYD_ENGINE_BATCH_PREFILL=0 holds every reply to the reply alone another way, with prompts one a pass and nothing kept (docs/serve-api.md)")
+    format!("exact replies (--exact-replies) are not held for this model: {why}. Without the flag it is served as before, a reply then able to differ in its last bits by what runs beside it (docs/serve-api.md, Exact replies)")
 }
 
 impl Dyn {
-    /// Why this model's replies cannot be held exact (`exact`), in words; None where they are. Held: a model whole on one GPU with no draft model, whose layers are
-    /// products of packed matrices, norms, activations and sums that act on each row alone and dense attention that reads every key (no window, no picked or
-    /// masked keys), its keys and values in bf16 pages. Everything else is refused until it is shown to hold: experts (a product over the experts groups the pass's
-    /// rows by expert), recurrent layers, latent and compressed attention, sliding windows, matrices held as released in FP8 or dense, layers in the computer's
-    /// memory, 12-bit pages (a step they cannot store is taken back and run again another way).
+    /// Why exact replies (`exact`) are held for this model by neither way (`ExactWay`), in words; None where one way holds them. Refused: a draft model (its rounds
+    /// verify several tokens in one pass, and a sequence sent back runs again a step each), a model over more than one GPU (never shown to the bit there), an expert
+    /// cache that has the computer compute some pairs (the host sums a pair in another order than the GPU, and which pairs it takes turns on the copies' timing:
+    /// `logits::host_experts`), layers in the computer's memory, 12-bit pages (a step they cannot store is taken back and run again another way, by what else is in
+    /// the pools), and a vision tower made (a prompt's image rows were never held to the bit beside other requests'; with the mode on at load the towers are
+    /// left off and the model is served for text, `Dyn::see_with`, so this is said only of a tower made another way).
     pub(crate) fn exact_refusal(&self) -> Option<String> {
-        let d = &self.big.d;
         if self.draft.is_some() {
             return Some("it runs with a draft model, whose rounds verify several tokens in one pass (--no-draft serves it without)".into());
         }
         if !self.stage.first || !self.stage.last || super::tp::comm().is_some() {
             return Some("it is spread over more than one GPU".into());
         }
-        if !self.big.moe.is_empty() || d.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_) | Op::MoeEarly { .. })) {
-            return Some("it has experts, whose products group a pass's rows by expert".into());
+        if self.stores().iter().any(|s| s.wants_cpu()) {
+            return Some(
+                "its expert cache has the computer compute some experts' products, in another order than the GPU's, and which ones it computes turns on when copies land"
+                    .into(),
+            );
         }
         if self.big.ram.is_some() {
             return Some("some of its layers are kept in the computer's memory".into());
@@ -633,6 +679,56 @@ impl Dyn {
         }
         if self.vis.is_some() {
             return Some("it reads images".into());
+        }
+        None
+    }
+
+    /// The way exact replies are held for this model (`ExactWay`): batched where `batched_refusal` says None, else one a pass; refused in words (`exact_refusal`)
+    /// where neither holds.
+    pub(crate) fn exact_way(&self) -> std::result::Result<ExactWay, String> {
+        if let Some(why) = self.exact_refusal() {
+            return Err(why);
+        }
+        Ok(if self.batched_refusal().is_none() { ExactWay::Batched } else { ExactWay::OneAPass })
+    }
+
+    /// With exact replies on (`exact`), this model's way said and taken before its first pass (`serve_rows`, `Gen::reply`): refused in words where no way holds.
+    pub(super) fn take_exact_way(&mut self) -> Result<()> {
+        if !exact() {
+            return Ok(());
+        }
+        let way = match self.exact_way() {
+            Ok(w) => w,
+            Err(why) => return err(exact_refused(&why)),
+        };
+        self.exact_one = way == ExactWay::OneAPass;
+        EXACT_WAY.store(if self.exact_one { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether this engine's passes take the batched way's kernels (`exact`, `ExactWay::Batched`): a row's products, attention and pieces by what the row is.
+    pub(crate) fn exact_rows(&self) -> bool {
+        exact() && !self.exact_one
+    }
+
+    /// Whether prompts that arrive together run in one pass and finished sequences are kept (`batch_prefill`): not with GLYD_ENGINE_BATCH_PREFILL=0, nor where
+    /// exact replies are held one a pass on this engine (`ExactWay::OneAPass`).
+    pub(crate) fn prompts_together(&self) -> bool {
+        batch_prefill() && !self.exact_one
+    }
+
+    /// Why this model's replies cannot be held exact the batched way (`ExactWay::Batched`), in words; None where they can. Held: a model whole on one GPU with no
+    /// draft model, whose layers are products of packed matrices, norms, activations and sums that act on each row alone and dense attention that reads every key
+    /// (no window, no picked or masked keys), its keys and values in bf16 pages. Everything else takes the one-a-pass way (or is refused, `exact_refusal`) until it
+    /// is shown to hold batched: experts (a product over the experts groups the pass's rows by expert), recurrent layers, latent and compressed attention, sliding
+    /// windows, matrices held as released in FP8 or dense.
+    pub(crate) fn batched_refusal(&self) -> Option<String> {
+        let d = &self.big.d;
+        if let Some(why) = self.exact_refusal() {
+            return Some(why);
+        }
+        if !self.big.moe.is_empty() || d.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_) | Op::MoeEarly { .. })) {
+            return Some("it has experts, whose products group a pass's rows by expert".into());
         }
         if !self.states.is_empty() {
             return Some("it has recurrent layers".into());
@@ -673,7 +769,7 @@ impl Dyn {
     /// other bits by the rows launched with it would break the promise unseen, so a few passes are compared here, bit for bit, and a difference refuses the mode in
     /// words. A prompt of 40 tokens whole, in chunks of 17 and 23, and its last token again from the kept prompt; the step after it alone, with another
     /// sequence's row (16 more where the step holds 17), and with another sequence's prompt chunk of up to 200 rows in the pass. About a dozen passes; every slot is
-    /// left empty.
+    /// left empty. Held one a pass (`ExactWay::OneAPass`), where a prompt runs as it does alone and nothing is kept, the step alone and beside other rows only.
     pub(super) fn exact_self_check(&mut self, k: usize) -> Result<()> {
         let (vocab, chunk, window) = (self.big.d.vocab as u32, self.chunk, ModelStep::window(self));
         if window < 64 || chunk < 2 {
@@ -728,12 +824,12 @@ impl Dyn {
         let whole = fill(self, 0, 0, &p, chunk.min(p.len()))?;
         let alone = step(self, &[], None)?;
         ModelStep::release(self, &[0])?;
-        if chunk >= 23 {
+        if chunk >= 23 && !self.exact_one {
             same("a prompt in chunks of 17 and 23 tokens against the prompt whole", &whole, &fill(self, 0, 0, &p, 17.min(chunk))?)?;
             ModelStep::release(self, &[0])?;
         }
         fill(self, 0, 0, &p, chunk.min(p.len()))?;
-        if ModelStep::resume(self, 0, p.len() - 1)? == p.len() - 1 {
+        if !self.exact_one && ModelStep::resume(self, 0, p.len() - 1)? == p.len() - 1 {
             same("a prompt's last token run again from the kept prompt", &whole, &fill(self, 0, p.len() - 1, &p[p.len() - 1..], 1)?)?;
         }
         ModelStep::release(self, &[0])?;
@@ -1768,7 +1864,7 @@ impl Dyn {
         // (the leading rows that decode, a token of a sequence each: their attention one launch, or one call of the library's decode, a layer, each row through its own table
         // (`RowTabs`); a step of nothing else, padded to a graph's rows, that graph's replay (`rows_bucket`): its padding rows at position -1, which write and read no key)
         let room = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
-        let exact = exact();
+        let exact = self.exact_rows();
         let lead = if exact { decoding.min(room) } else { jobs.iter().take_while(|j| j.1.len() == 1).count().min(room) };
         let decode = if exact { decoding == jobs.len() && lead == decoding } else { lead == jobs.len() && asked == lead };
         let graph = if decode { self.rows_bucket(n) } else { None };
@@ -1980,10 +2076,8 @@ impl Dyn {
     /// Ready to be a scheduler's step for up to `users` sequences: the head's room for a row each, and as many more sequences as the GPU's free memory holds (the first is this one's). None where this
     /// engine runs one sequence only (a draft model, a stage of a split model, a description `add_seqs` refuses).
     pub fn serve_rows(&mut self, users: usize) -> Result<Option<usize>> {
-        // (exact replies: a model they are not held for is refused here, before it takes a request)
-        if let Some(why) = self.exact_refusal().filter(|_| exact()) {
-            return err(exact_refused(&why));
-        }
+        // (exact replies: a model they are not held for is refused here, before it takes a request, and the way they are held taken: `ExactWay`)
+        self.take_exact_way()?;
         // (the pools are made on this engine's GPU, whatever looked at another one on this thread since the load)
         self.dev.make_current()?;
         if self.draft.is_some() && self.stage.first && self.stage.last {
@@ -2888,7 +2982,7 @@ impl Dyn {
         if rows.len() > self.head_room() {
             return err(format!("a step of {} rows, where the head holds {}", rows.len(), self.head_room()));
         }
-        if rows.len() == 1 || !self.batchable() || (!batch_prefill() && !self.rows_exact()) {
+        if rows.len() == 1 || !self.batchable() || (!self.prompts_together() && !self.rows_exact()) {
             // (one sequence's step as a reply alone takes it, its graph where it has one, on the blocks the scheduler's growth took; several one after another, the last
             // first, each one's head row (logits, token, largest) moved to its place in the head's rows before the next step writes its own over the first)
             let mut out = vec![None; rows.len()];
@@ -2903,7 +2997,7 @@ impl Dyn {
         }
         let jobs: Vec<(usize, [u32; 1])> = rows.iter().map(|r| (r.pages[0] as usize, [r.token])).collect();
         let jobs: Vec<(usize, &[u32], bool)> = jobs.iter().map(|(s, t)| (*s, &t[..], true)).collect();
-        if !batch_prefill() && rows.len() > EXACT_ROWS {
+        if !self.prompts_together() && rows.len() > EXACT_ROWS {
             // (GLYD_ENGINE_BATCH_PREFILL=0, where every reply is to be the reply alone bit for bit: passes of at most EXACT_ROWS rows, the last first, each one's logits rows moved to
             // their place in the head's rows before the next writes its own over the first)
             let mut out = vec![None; rows.len()];
@@ -2923,10 +3017,11 @@ impl Dyn {
 }
 
 impl ModelStep for Dyn {
+    /// The batched way of exact replies (`ExactWay::Batched`): the scheduler keeps and names prompts alone. Held one a pass, nothing is kept (`keeps`).
     fn exact(&self) -> bool {
-        exact()
+        self.exact_rows()
     }
-    /// With exact replies, and with prompts one a pass (GLYD_ENGINE_BATCH_PREFILL=0, `batch_prefill`), where every reply is the reply alone too: a sequence
+    /// With exact replies (either way), and with prompts one a pass (GLYD_ENGINE_BATCH_PREFILL=0, `batch_prefill`), where every reply is the reply alone too: a sequence
     /// sent back and run again reads what it wrote a step each, its keys and values (and a recurrent layer's states) as its decode steps first made them.
     /// Read in its prompt pass they are summed by the prompt's kernels, whose last bits differ, every token after differs in its last bits, and the reply
     /// parts from the reply alone where two tokens are near level (#1075: random models of the Qwen3.5 layout with experts, Kimi-K3, GLM-5.3-Flash and Muse
@@ -3004,7 +3099,7 @@ impl ModelStep for Dyn {
         Ok(r)
     }
     fn prefill_rows(&self) -> usize {
-        if self.batchable() && batch_prefill() {
+        if self.batchable() && self.prompts_together() {
             self.seqs.len().min(self.head_room())
         } else {
             1
@@ -3040,7 +3135,7 @@ impl ModelStep for Dyn {
         Ok(r)
     }
     fn one_step(&self) -> bool {
-        Self::one_step_asked() && self.batchable() && batch_prefill()
+        Self::one_step_asked() && self.batchable() && self.prompts_together()
     }
     fn prompt_budget(&self, rows: usize) -> usize {
         Self::step_tokens().unwrap_or(self.chunk).saturating_sub(rows).max(STEP_LEAST).min(self.chunk.saturating_sub(rows))
@@ -3282,12 +3377,12 @@ impl ModelStep for Dyn {
         Ok(())
     }
     /// A finished sequence stays in its slot for the conversation's next turn. Not with GLYD_ENGINE_KEEP=0 (its slot is emptied at once, as before), nor with
-    /// GLYD_ENGINE_BATCH_PREFILL=0, where every reply is to be the reply alone bit for bit: a turn that goes on in a kept slot runs the rest of its prompt in a pass of fewer rows
-    /// than the whole prompt's, which is another kernel's (the module's note).
+    /// GLYD_ENGINE_BATCH_PREFILL=0 or exact replies held one a pass (`ExactWay::OneAPass`), where every reply is to be the reply alone bit for bit: a turn that goes on
+    /// in a kept slot runs the rest of its prompt in a pass of fewer rows than the whole prompt's, which is another kernel's (the module's note).
     /// Nor a model whose attention's window keeps the prompt (`kinds::Attn::PROMPT_KEPT_NOT_KEPT`): the keys and values of a token it wrote are not those of
     /// the same token in a later request's prompt.
     fn keeps(&self) -> bool {
-        marks_kept() && self.draft.is_none() && !super::keeps_prompt(&self.big.d)
+        marks_kept() && !self.exact_one && self.draft.is_none() && !super::keeps_prompt(&self.big.d)
     }
     /// A drafted model's decode of its one sequence: a drafting round (`spec_round`), as a reply alone runs it.
     fn draft(&mut self, row: &Row, sampler: Option<&mut crate::sampler::Sampler>) -> Result<Option<Vec<u32>>> {

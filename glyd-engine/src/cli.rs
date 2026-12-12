@@ -1403,9 +1403,10 @@ pub(crate) fn media_of(a: &Args) -> Done<crate::vision::Media> {
     Ok(m)
 }
 
-/// What a server started with `--exact-replies` says of itself.
+/// What a server started with `--exact-replies` says of itself: held the batched way, and one a pass (`dynamic::ExactWay`).
 const EXACT_ON: &str =
     "Exact replies: a request's reply is the same bits alone, beside other requests and going on from the cache (prompts are read slower: docs/serve-api.md).";
+const EXACT_ONE_A_PASS: &str = "Exact replies, one a pass: a request's reply is the same bits alone and beside other requests; prompts run one a pass and nothing is kept for a next turn (docs/serve-api.md).";
 
 pub fn serve(a: &Args) -> i32 {
     // (log-probabilities name their tokens by id where a request does not say, and list at most so many at a place: the operator's word)
@@ -1660,7 +1661,10 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             ui.borrow_mut().line(&format!("A request holds up to {window} tokens of the {} of context: the GPU's memory holds no more for one.", e.capacity()));
         }
         if crate::dynamic::exact() {
-            ui.borrow_mut().line(EXACT_ON);
+            ui.borrow_mut().line(match crate::dynamic::exact_way_taken() {
+                Some(crate::dynamic::ExactWay::OneAPass) => EXACT_ONE_A_PASS,
+                _ => EXACT_ON,
+            });
         }
         if let Some(i) = &mut info {
             (i.concurrency, i.refused, i.held, i.window) = (k, &[], e.held(), window);
