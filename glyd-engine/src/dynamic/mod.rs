@@ -41,6 +41,7 @@ pub use rows::size_by_free_memory;
 pub(crate) use rows::Hold;
 #[cfg(test)]
 pub(crate) use rows::BATCH_PREFILL_ASKED;
+pub use rows::{exact_way_taken, ExactWay};
 pub(crate) use rows::{free_sized, layer_rooms, marks_kept, one_sequence_op, stage_holds, twelve_bit_rings, unplanned, SeqRoom};
 pub mod lower;
 pub mod lower_comp;
@@ -2353,6 +2354,9 @@ pub struct Dyn {
     pub(super) dec: std::cell::Cell<usize>,
     /// Exact replies: `exact_self_check` has passed on this engine.
     exact_checked: bool,
+    /// Exact replies held one a pass on this engine (`rows::ExactWay::OneAPass`, said by `Dyn::take_exact_way`): its passes take the kernels they take without the
+    /// mode, its prompts one a pass and nothing kept (`Dyn::prompts_together`); false where the mode is off or held the batched way (`Dyn::exact_rows`).
+    exact_one: bool,
     /// The CUDA graphs of steps of rows that decode, one for each padded row count met so far (`rows::Dyn::rows_replay`), whether such graphs may be captured (graphs on, and
     /// no block of experts that reads the host), the last one replayed (for `prof_take`), the replays, the captures made in a request's step rather than before the first,
     /// and the steps of several rows that decode that ran eager (`usercheck` counts them).
@@ -3496,6 +3500,7 @@ impl Dyn {
             lead: std::cell::Cell::new(0),
             dec: std::cell::Cell::new(usize::MAX),
             exact_checked: false,
+            exact_one: false,
             rgraphs: Vec::new(),
             rgraph_on: false,
             rplayed: std::cell::Cell::new(None),
@@ -3727,7 +3732,7 @@ impl Dyn {
             Mat::F8(f) => return f.linear(&self.lib, x, m, y, self.ws.ptr, self.ws.bytes, self.done.ptr, s),
             Mat::Hb(h) => return self.hb_lin(h, x, m, y),
         };
-        if rows::exact() {
+        if self.exact_rows() {
             return self.lin_exact(p, x, m, y);
         }
         // (this GPU's slice of the rows: its product, then every GPU's slices gathered into y: src/dynamic/tp.rs)
@@ -3746,7 +3751,7 @@ impl Dyn {
     unsafe fn hb_lin(&self, h: &crate::hbd_mat::HbMat, x: u64, m: usize, y: u64) -> Result<()> {
         let k = self.hbd.as_ref().ok_or_else(|| Error("a matrix of codebook rows, and no kernels made for it".into()))?;
         let s = self.dev.stream;
-        if !rows::exact() && k.decoded_takes(h, m) {
+        if !self.exact_rows() && k.decoded_takes(h, m) {
             let gemm = |x16: u64, w16: u64, out: u64, m: usize, n: usize, kk: usize| self.kern.gemm_fill(s, x16, w16, out, m as i32, n as i32, kk as i32);
             return k.decoded(s, h, x, m, y, &gemm);
         }
@@ -3829,7 +3834,7 @@ impl Dyn {
     /// Whether a product of `m` rows decodes the matrix and multiplies dense (ModelDesc::decoded, where the model has that way: `decodes`), as Qwen3.5's engine.
     fn decoded_way(&self, p: &PackBuf, m: usize) -> Result<bool> {
         // (exact replies: never, the dense product's tile is picked by the pass's rows)
-        if (self.blas.is_none() && !self.own) || rows::exact() {
+        if (self.blas.is_none() && !self.own) || self.exact_rows() {
             return Ok(false);
         }
         Dyn::decodes(&self.lib, self.gpu_code, self.decode_from, p, m)
@@ -5785,10 +5790,8 @@ impl crate::conv::Gen for Dyn {
         if prompt.is_empty() || prompt.len() + 1 > self.ctx {
             return err(format!("{} prompt tokens, where the context holds {}", prompt.len(), self.ctx));
         }
-        // (exact replies: a model they are not held for is refused in words, as `serve_rows` refuses it)
-        if let Some(why) = self.exact_refusal().filter(|_| rows::exact()) {
-            return err(rows::exact_refused(&why));
-        }
+        // (exact replies: a model they are not held for is refused in words, and the way they are held taken, as `serve_rows` does)
+        self.take_exact_way()?;
         self.reset()?;
         // (the prompt's images, where `see` gave them for this reply: none for a reply it did not)
         if let Some(v) = self.vis.as_mut() {
