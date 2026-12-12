@@ -354,8 +354,10 @@ of `message`, `function_call`, `function_call_output` items; `reasoning` items a
 `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`, `.done`, `response.reasoning_text.delta`, `.done`, `response.function_call_arguments.delta`, `.done`,
 `response.output_item.done`, then `response.completed` (or `response.incomplete`, `response.failed`), each numbered by `sequence_number`.
 
-The server keeps its finished responses, as OpenAI's does where `store` is true, its default (vLLM and SGLang keep them only where their operator turns
-their store on: `VLLM_ENABLE_RESPONSES_API_STORE`, `--enable-response-store`):
+The server keeps its finished responses where the operator turns its store on: `--responses-store N` (off where it is not given, as vLLM's and
+SGLang's are: `VLLM_ENABLE_RESPONSES_API_STORE`, `--enable-response-store`; keeping users' conversations is the operator's choice). With it off, every
+response says `store: false`, its id finds nothing, `previous_response_id` is 404 and `background` 400, each saying `--responses-store 0`. With it on, as
+OpenAI's does where `store` is true, its default:
 
 - A response that completed (or was cut at its length) is kept under its `id` (`resp_` and 32 hex digits: 128 random bits from the system's source) unless
   the request says `store: false`; the response says `store: true` where it is kept. A response that failed, or whose client went, is not.
@@ -370,9 +372,11 @@ their store on: `VLLM_ENABLE_RESPONSES_API_STORE`, `--enable-response-store`):
   /v1/responses/ID` reads it as it stands (`queued`, `in_progress` from its first token, then `completed`, `incomplete`, `failed` with its `error`, or
   `cancelled`), and `POST /v1/responses/ID/cancel` stops it and answers it `cancelled` (vLLM's answer: the output made until then is not kept). It needs the
   response to be kept (`store: false`, or a server that keeps none, is 400), and is not streamed (`background` with `stream` is 400: read it by its id). At
-  most 256 run at once (503 past it), 64 from one client's address and 64 under one key (429 past either): each holds a thread and a sequence until it
-  ends, with no connection to bound it. Its bytes (its response object and its input items as it stands, and the request it came in, counted twice:
-  its bytes and what was read from them, which its run holds once its client has its answer and the connection is let go) count toward
+  most 256 run at once (503 past it), 64 under one key the server verified (its `--api-key`, matched) and 16 from one client's address (429 past
+  either): a key a client chose on a server with none is no key, its caller is its address; an IPv6 address is counted by its /64 and an IPv4-mapped
+  one by its IPv4 form. Each holds a thread and a sequence until it ends, with no connection to bound it. Its bytes (its response object and its input items as it stands, the request it came in counted twice, the turns it goes on from, and its
+  prompt's tokens: what its run holds once its client has its answer and the connection is let go; the request read and the chat request made of it are
+  let go once the prompt is made) count toward
   `--responses-store-bytes` from its start: the finished responses used longest ago go for its room, and where the running ones' bytes alone would pass
   the bound it is 503 (and a finished response is not kept while they hold the room); its end, its cancel (by its id here, or of its request by
   `/v1/glyd/requests/ID/cancel`), its delete each give them back. A bound never lets go of one that runs. A response in the background is a request in
@@ -390,7 +394,12 @@ their store on: `VLLM_ENABLE_RESPONSES_API_STORE`, `--enable-response-store`):
   are a scope of their own), as a block of the KV cache is found only in its `cache_salt`'s scope: a server with a key takes that key alone, so its callers
   are one scope and the id is what finds it; a server with none answers any key, and each key finds its own. Another key's response is 404 to `GET`,
   `input_items`, `DELETE`, the cancel and `previous_response_id`, as one that is not kept, and nothing of it changes. `cache_salt` does not scope the store.
-- Bounded, in memory only (a restart forgets every one, and nothing of it is written to a disk): `--responses-store N` responses (1,024 where not set; 0
+- `previous_response_id` goes on from at most 32 bytes of turns a token of the context (at least 64 KiB; 128 KiB at 4,096 tokens): a response whose
+  turns are longer is refused as one to go on from (400, the bytes said) before they are read, so that no request holds megabytes of turns its prompt
+  cannot take. The turns are the store's own text, shared, not copied, and the turns a response keeps are made by joining text, not by reading them again.
+- Where the server cannot make the thread that reads a response's tokens, the request ends: 503, or for one in the background `failed`, its place given
+  back.
+- Bounded, in memory only (a restart forgets every one, and nothing of it is written to a disk): `--responses-store N` responses (0, none, where not set;
   keeps none, and every response says `store: false`), `--responses-store-bytes N` of their text (the response objects, their input items and their turns;
   256 MiB) and `--responses-store-ttl TIME` since one was last stored or read (30m; `never`: until the other bounds push it out), each a flag, its `GLYD_`
   variable and its config key (`glyd service` passes them to each model, and sends a request by id to the model `?model=NAME` names, else the one used
@@ -679,8 +688,8 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 - The queue's further bounds and orders (version 20; Limits and The scheduler, below): `limits.first_token_target_seconds`, `kv_free_floor`,
   `wait_cap_seconds`, `priority_preemption_threshold` and `key_rules` (the number of keys `--key-policy` names), each null where it is not set;
   `admission_order` (`fcfs` unless `--admission-order` says) and `admission_aging_seconds` (10 unless `--admission-aging` says).
-- The Responses API's store of finished responses (version 12; /v1/responses, above): `limits.stored_responses` (1,024 unless `--responses-store` says;
-  0: none kept), `stored_response_bytes` (256 MiB unless `--responses-store-bytes` says) and `stored_response_idle_seconds` (1,800 unless
+- The Responses API's store of finished responses (version 12; /v1/responses, above): `limits.stored_responses` (0, none kept, unless
+  `--responses-store` says), `stored_response_bytes` (256 MiB unless `--responses-store-bytes` says) and `stored_response_idle_seconds` (1,800 unless
   `--responses-store-ttl` says; null: no time).
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (a release's build, release.yml, gives the tag's); null where it was given none.
 - `model.id` is the name the model is served by, the one every answer's `model` and `/v1/models` give: as it was given, a GGUF repo's file

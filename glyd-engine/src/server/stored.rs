@@ -35,17 +35,38 @@ pub struct Bounds {
     pub idle: Option<Duration>,
 }
 
-/// The defaults: 1,024 responses (a response is one turn of a conversation: mistral.rs's 128 conversations of eight turns), 256 MiB of their text, 30 minutes
-/// since one was last used (mistral.rs's idle limit of a session).
-pub const COUNT: usize = 1024;
+/// The defaults: none kept (keeping users' conversations is the operator's choice: `--responses-store N` turns it on, and 1,024, a response a turn of
+/// mistral.rs's 128 conversations of eight turns, is the count the docs give for it), 256 MiB of their text, 30 minutes since one was last used
+/// (mistral.rs's idle limit of a session).
+pub const COUNT: usize = 0;
 pub const BYTES: usize = 256 << 20;
 pub const IDLE: Duration = Duration::from_secs(30 * 60);
 
-/// The most responses running in the background at once (each holds a thread and a sequence until it ends, with no connection that bounds it), and the most
-/// of them from one client's address and under one key: one address, or one key, cannot take every place.
+/// The most responses running in the background at once (each holds a thread and a sequence until it ends, with no connection that bounds it), the most of
+/// them under one key the server verified (its `--api-key`, matched), and the most from one client's address (`client_address`), fewer than a key's: one
+/// address cannot take a key's places, nor one key all of them. A key the client chose (on a server with none) is no key: its caller is its address.
 pub const BACKGROUND: usize = 256;
-pub const BACKGROUND_PER_ADDRESS: usize = 64;
 pub const BACKGROUND_PER_KEY: usize = 64;
+pub const BACKGROUND_PER_ADDRESS: usize = 16;
+
+/// Who a running response's places are counted for: the key the server verified, where it has one, and the client's address (`client_address`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Client {
+    pub key: Option<[u8; 32]>,
+    pub address: Option<IpAddr>,
+}
+
+/// A client's address as a share counts it: an IPv4-mapped IPv6 address by its IPv4 form, an IPv6 address by its /64 (one host has a /64 to choose
+/// from), an IPv4 address whole. (The listener's share of connections reads an address so: its helper is not on main yet, and this is the same function.)
+pub fn client_address(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
+}
 
 impl Default for Bounds {
     fn default() -> Bounds {
@@ -55,11 +76,12 @@ impl Default for Bounds {
 
 /// A response as it is kept: the scope it is found in, the response object as it was answered, its input items (a JSON array, each with its `id`), and the
 /// turns a request that goes on from it begins with (a JSON array of input items; empty for one that cannot be gone on from: running, cancelled or failed).
+/// Each is shared, not copied: a read of a kept response, and a request that goes on from it, hold the text the store holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
-    pub body: String,
-    pub input: String,
-    pub turns: String,
+    pub body: Arc<str>,
+    pub input: Arc<str>,
+    pub turns: Arc<str>,
 }
 
 /// Why an id that was kept is not any more, where a bound let it go (one deleted, or never kept, has no why).
@@ -111,7 +133,7 @@ impl Entry {
 /// A response that runs in the background: its scope, its client's address, its sequence's stop flag, and the response as it stands.
 struct Run {
     scope: [u8; 32],
-    peer: Option<IpAddr>,
+    client: Client,
     abort: Arc<AtomicBool>,
     kept: Kept,
     /// The bytes its run's thread holds beside what is kept (the request it came in, as it was read): counted with it until it leaves.
@@ -195,6 +217,37 @@ impl Store {
         }
     }
 
+    /// Whether a response of `size` bytes in all may begin to run for `client`: under `BACKGROUND` running, `BACKGROUND_PER_KEY` under its verified key,
+    /// `BACKGROUND_PER_ADDRESS` from its address, and with room for its bytes beside the running ones' (refused before any finished one is let go for it).
+    fn may_begin(&self, client: Client, size: usize) -> Result<(), (u16, String)> {
+        if self.running.len() >= BACKGROUND {
+            return Err((
+                503,
+                format!("{BACKGROUND} responses are running in the background, the most this server runs at once: try again when one has ended"),
+            ));
+        }
+        if client.key.is_some() && self.running.values().filter(|r| r.client.key == client.key).count() >= BACKGROUND_PER_KEY {
+            return Err((
+                429,
+                format!("{BACKGROUND_PER_KEY} responses are running in the background for this key, the most one key runs: wait for one to end or cancel one"),
+            ));
+        }
+        if self.running.values().filter(|r| r.client.address == client.address).count() >= BACKGROUND_PER_ADDRESS {
+            return Err((
+                429,
+                format!("{BACKGROUND_PER_ADDRESS} responses are running in the background for this address, the most one address runs: wait for one to end or cancel one"),
+            ));
+        }
+        if self.running_bytes + size > self.bounds.bytes {
+            let (held, most) = (self.running_bytes, self.bounds.bytes);
+            return Err((
+                503,
+                format!("the responses running in the background hold {held} bytes of the store's {most} (--responses-store-bytes), with no room for this one's {size}: try again when one has ended"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Running response `id` taken out of the running ones, its bytes given back: every way out of them goes through here.
     fn leave(&mut self, id: &str) -> Option<Run> {
         let r = self.running.remove(id)?;
@@ -227,11 +280,16 @@ impl Store {
 }
 
 /// A model's store of responses (`runtime::context::Context::responses`).
-pub struct Responses(Mutex<Store>);
+pub struct Responses {
+    s: Mutex<Store>,
+    /// A test's word that the next run's thread is not to be made, as where the system refuses a thread.
+    #[cfg(test)]
+    pub fail_spawn: AtomicBool,
+}
 
 impl Default for Responses {
     fn default() -> Responses {
-        Responses(Mutex::new(Store {
+        Responses::with(Store {
             bounds: Bounds::default(),
             by_id: HashMap::new(),
             order: BTreeMap::new(),
@@ -242,13 +300,29 @@ impl Default for Responses {
             gone: HashMap::new(),
             gone_order: VecDeque::new(),
             let_go: [0; 2],
-        }))
+        })
     }
 }
 
 impl Responses {
+    fn with(s: Store) -> Responses {
+        Responses {
+            s: Mutex::new(s),
+            #[cfg(test)]
+            fail_spawn: AtomicBool::new(false),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.s.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the next run's thread is not to be made (a test's injected refusal; never outside tests).
+    pub fn refuse_spawn(&self) -> bool {
+        #[cfg(test)]
+        return self.fail_spawn.swap(false, Ordering::Relaxed);
+        #[cfg(not(test))]
+        false
     }
 
     /// The operator's bounds (set where the server starts); what is held past them goes, the one used longest ago first.
@@ -310,43 +384,24 @@ impl Responses {
     }
 
     /// A response that runs in the background begun: `kept` as it stands (`queued`), its stop flag, and `held`, the bytes its run holds beside it (the request
-    /// it came in); all its bytes counted toward the bound of bytes until it leaves the running ones, the finished responses used longest ago let go for its room. Refused where `BACKGROUND` run, `BACKGROUND_PER_ADDRESS` from `peer` or `BACKGROUND_PER_KEY` in
-    /// `scope`, or where the running ones' bytes and its own would pass the bound: the status and why.
-    pub fn begin(&self, id: &str, scope: [u8; 32], peer: Option<IpAddr>, abort: Arc<AtomicBool>, kept: Kept, held: usize) -> Result<(), (u16, String)> {
+    /// it came in, the turns it goes on from, its prompt); all its bytes counted toward the bound of bytes until it leaves the running ones, the finished
+    /// responses used longest ago let go for its room. Refused where it may not (`may_begin`): the status and why.
+    pub fn begin(&self, id: &str, scope: [u8; 32], client: Client, abort: Arc<AtomicBool>, kept: Kept, held: usize) -> Result<(), (u16, String)> {
         let now = Instant::now();
         let mut s = self.lock();
-        if s.running.len() >= BACKGROUND {
-            return Err((
-                503,
-                format!("{BACKGROUND} responses are running in the background, the most this server runs at once: try again when one has ended"),
-            ));
-        }
-        if s.running.values().filter(|r| r.peer == peer).count() >= BACKGROUND_PER_ADDRESS {
-            return Err((
-                429,
-                format!("{BACKGROUND_PER_ADDRESS} responses are running in the background for this address, the most one address runs: wait for one to end or cancel one"),
-            ));
-        }
-        if s.running.values().filter(|r| r.scope == scope).count() >= BACKGROUND_PER_KEY {
-            return Err((
-                429,
-                format!("{BACKGROUND_PER_KEY} responses are running in the background for this key, the most one key runs: wait for one to end or cancel one"),
-            ));
-        }
         let size = size_of(id, &kept) + held;
-        // (refused before any finished one is let go for it, where the running ones leave it no room whatever goes)
-        if s.running_bytes + size > s.bounds.bytes {
-            let (held, most) = (s.running_bytes, s.bounds.bytes);
-            return Err((
-                503,
-                format!("the responses running in the background hold {held} bytes of the store's {most} (--responses-store-bytes), with no room for this one's {size}: try again when one has ended"),
-            ));
-        }
+        s.may_begin(client, size)?;
         s.expire(now);
         while s.held + s.running_bytes + size > s.bounds.bytes && s.evict_oldest() {}
         s.running_bytes += size;
-        s.running.insert(id.to_string(), Run { scope, peer, abort, kept, held });
+        s.running.insert(id.to_string(), Run { scope, client, abort, kept, held });
         Ok(())
+    }
+
+    /// Whether a response of `size` bytes in all may begin to run in the background for `client` now: what a request is refused with before anything is
+    /// run for it (`begin` asks again as it begins it).
+    pub fn may_begin(&self, client: Client, size: usize) -> Result<(), (u16, String)> {
+        self.lock().may_begin(client, size)
     }
 
     /// The response object of one that runs in the background, as it stands now (`in_progress`).
@@ -355,7 +410,7 @@ impl Responses {
         let Some(r) = s.running.get_mut(id) else { return };
         let was = r.kept.body.len();
         let new = body.len();
-        r.kept.body = body;
+        r.kept.body = body.into();
         s.running_bytes = s.running_bytes - was + new;
     }
 
@@ -386,8 +441,8 @@ impl Responses {
         if s.running.get(id).is_some_and(|r| r.scope == *scope) {
             let Some(mut r) = s.leave(id) else { return Cancel::Missing };
             r.abort.store(true, Ordering::Relaxed);
-            r.kept.body = cancelled(&r.kept.body);
-            let body = r.kept.body.clone();
+            r.kept.body = cancelled(&r.kept.body).into();
+            let body = r.kept.body.to_string();
             s.insert(id, r.scope, r.kept, now);
             return Cancel::Cancelled(body);
         }
@@ -420,7 +475,7 @@ mod tests {
     use super::*;
 
     fn kept(n: usize) -> Kept {
-        Kept { body: "b".repeat(n), input: "[]".into(), turns: "[]".into() }
+        Kept { body: "b".repeat(n).into(), input: "[]".into(), turns: "[]".into() }
     }
 
     /// The store's bounds: a response is found in its own scope alone; the one used longest ago goes first for the room of a new one, by count and by bytes;
@@ -462,41 +517,51 @@ mod tests {
     fn a_background_response_is_found_cancelled_and_bounded_in_its_scope() {
         let (a, b) = ([1u8; 32], [2u8; 32]);
         let r = Responses::default();
+        assert!(!r.on(), "off where the operator does not turn it on");
+        r.set_bounds(Bounds { count: 1024, ..Bounds::default() });
         let stop = Arc::new(AtomicBool::new(false));
-        let queued = Kept { body: "queued".into(), input: "[]".into(), turns: String::new() };
-        r.begin("resp_1", a, None, stop.clone(), queued.clone(), 0).unwrap();
+        let queued = Kept { body: "queued".into(), input: "[]".into(), turns: "".into() };
+        r.begin("resp_1", a, Client::default(), stop.clone(), queued.clone(), 0).unwrap();
         r.update("resp_1", "in_progress".into());
-        assert_eq!((r.get("resp_1", &a).map(|k| k.body), r.get("resp_1", &b)), (Some("in_progress".to_string()), None));
+        assert_eq!((r.get("resp_1", &a).map(|k| k.body), r.get("resp_1", &b)), (Some("in_progress".into()), None));
         assert_eq!(r.cancel("resp_1", &b, |_| unreachable!()), Cancel::Missing, "another key cannot cancel it");
         assert!(!r.remove("resp_1", &b) && !stop.load(Ordering::Relaxed));
         assert_eq!(r.cancel("resp_1", &a, |was| format!("{was} cancelled")), Cancel::Cancelled("in_progress cancelled".into()));
         assert!(stop.load(Ordering::Relaxed));
         assert!(!r.finish("resp_1", kept(5)), "the run's end does not overwrite the cancel");
-        assert_eq!(r.get("resp_1", &a).map(|k| k.body), Some("in_progress cancelled".to_string()));
+        assert_eq!(r.get("resp_1", &a).map(|k| k.body), Some("in_progress cancelled".into()));
         assert_eq!(r.cancel("resp_1", &a, |_| unreachable!()), Cancel::NotRunning);
         // one that ends is kept as it ended
-        r.begin("resp_2", a, None, Arc::new(AtomicBool::new(false)), queued.clone(), 0).unwrap();
+        r.begin("resp_2", a, Client::default(), Arc::new(AtomicBool::new(false)), queued.clone(), 0).unwrap();
         assert!(r.finish("resp_2", kept(5)) && r.get("resp_2", &a) == Some(kept(5)));
         // deleted while it runs: stopped, and its end keeps nothing
         let stop3 = Arc::new(AtomicBool::new(false));
-        r.begin("resp_3", a, None, stop3.clone(), queued.clone(), 0).unwrap();
+        r.begin("resp_3", a, Client::default(), stop3.clone(), queued.clone(), 0).unwrap();
         assert!(r.remove("resp_3", &a) && stop3.load(Ordering::Relaxed) && !r.finish("resp_3", kept(5)) && r.get("resp_3", &a).is_none());
-        // an address's share of the places
-        let peer = Some(IpAddr::from([10, 0, 0, 1]));
+        // the shares: an address's (16) under a key's (64): one address takes 16 of a key's places, others the rest; a key the server did not verify is
+        // no key (its caller is its address); an IPv6 client's /64 is one address, an IPv4-mapped one its IPv4 address
+        let key = Some([9u8; 32]);
+        let at = |a: [u8; 4]| Client { key, address: Some(client_address(IpAddr::from(a))) };
+        let stop = || Arc::new(AtomicBool::new(false));
         for i in 0..BACKGROUND_PER_ADDRESS {
-            r.begin(&format!("resp_p{i}"), a, peer, Arc::new(AtomicBool::new(false)), queued.clone(), 0).unwrap();
+            r.begin(&format!("resp_p{i}"), a, at([10, 0, 0, 1]), stop(), queued.clone(), 0).unwrap();
         }
-        let refused = r.begin("resp_px", a, peer, Arc::new(AtomicBool::new(false)), queued.clone(), 0).unwrap_err();
-        assert_eq!(refused.0, 429, "{refused:?}");
-        r.begin("resp_q", b, Some(IpAddr::from([10, 0, 0, 2])), Arc::new(AtomicBool::new(false)), queued.clone(), 0).unwrap();
-        assert_eq!(r.figures().running, BACKGROUND_PER_ADDRESS + 1);
-        // a key's share: as many from other addresses under one key are refused past it
-        let c = [3u8; 32];
-        for i in 0..BACKGROUND_PER_KEY {
-            r.begin(&format!("resp_k{i}"), c, Some(IpAddr::from([10, 0, 1, i as u8])), Arc::new(AtomicBool::new(false)), queued.clone(), 0).unwrap();
+        let refused = r.begin("resp_px", a, at([10, 0, 0, 1]), stop(), queued.clone(), 0).unwrap_err();
+        assert!(refused.0 == 429 && refused.1.contains("for this address"), "{refused:?}");
+        for i in 0..BACKGROUND_PER_KEY - BACKGROUND_PER_ADDRESS {
+            r.begin(&format!("resp_k{i}"), a, at([10, 0, 1, i as u8]), stop(), queued.clone(), 0).unwrap();
         }
-        let refused = r.begin("resp_kx", c, Some(IpAddr::from([10, 0, 2, 1])), Arc::new(AtomicBool::new(false)), queued, 0).unwrap_err();
+        let refused = r.begin("resp_kx", a, at([10, 0, 2, 1]), stop(), queued.clone(), 0).unwrap_err();
         assert!(refused.0 == 429 && refused.1.contains("for this key"), "{refused:?}");
+        // (no verified key: the address alone; the same /64 is one address, and a mapped IPv4 address its IPv4 one)
+        let v6 = |last: u16| Client { key: None, address: Some(client_address(IpAddr::from([0x2001, 0xdb8, 0, 1, 0, 0, 0, last]))) };
+        for i in 0..BACKGROUND_PER_ADDRESS {
+            r.begin(&format!("resp_v{i}"), b, v6(i as u16 + 1), stop(), queued.clone(), 0).unwrap();
+        }
+        assert_eq!(r.begin("resp_vx", b, v6(999), stop(), queued.clone(), 0).unwrap_err().0, 429, "another address of the same /64");
+        let mapped = Client { key: None, address: Some(client_address(IpAddr::from([0, 0, 0, 0, 0, 0xffff, 0x0a00, 0x0001]))) };
+        assert_eq!(mapped.address, Some(IpAddr::from([10, 0, 0, 1])));
+        assert_eq!(r.begin("resp_m", b, mapped, stop(), queued, 0).unwrap_err().0, 429, "10.0.0.1 has its 16 already");
     }
 
     /// The bytes of a response that runs count toward the bound of bytes from its start: a finished one gives its room, and where the running ones alone
@@ -508,15 +573,15 @@ mod tests {
         let (a, b) = ([1u8; 32], [2u8; 32]);
         let r = Responses::default();
         r.set_bounds(Bounds { count: 8, bytes: 1000, idle: None });
-        let run = |n: usize| Kept { body: "q".repeat(n), input: "[]".into(), turns: String::new() };
+        let run = |n: usize| Kept { body: "q".repeat(n).into(), input: "[]".into(), turns: "".into() };
         let stop = || Arc::new(AtomicBool::new(false));
         // (sizes: a finished response of `kept(300)` 310 bytes with its id, a running one of `run(300)` 308)
         assert!(r.put("resp_f", a, kept(300)));
-        r.begin("resp_1", a, None, stop(), run(300), 0).unwrap();
-        r.begin("resp_2", a, None, stop(), run(300), 0).unwrap();
-        r.begin("resp_3", a, None, stop(), run(300), 0).unwrap();
+        r.begin("resp_1", a, Client::default(), stop(), run(300), 0).unwrap();
+        r.begin("resp_2", a, Client::default(), stop(), run(300), 0).unwrap();
+        r.begin("resp_3", a, Client::default(), stop(), run(300), 0).unwrap();
         assert_eq!((r.why_gone("resp_f", &a), r.figures().bytes), (Some(Gone::Room), 3 * 308), "the finished one gave its room");
-        let refused = r.begin("resp_4", b, None, stop(), run(300), 0).unwrap_err();
+        let refused = r.begin("resp_4", b, Client::default(), stop(), run(300), 0).unwrap_err();
         assert!(refused.0 == 503 && refused.1.contains("--responses-store-bytes"), "{refused:?}");
         assert!(!r.put("resp_g", a, kept(200)), "no room for a finished one either");
         assert_eq!(r.figures().bytes, 3 * 308);
@@ -529,15 +594,15 @@ mod tests {
         assert!(r.remove("resp_3", &a));
         assert_eq!((r.figures().bytes, r.figures().running), (110 + 308, 0), "the running ones' bytes all given back");
         // (a run whose thread unwound: taken out, its bytes given back, nothing kept; and after an end, abandoning is nothing)
-        r.begin("resp_5", a, None, stop(), run(300), 200).unwrap();
+        r.begin("resp_5", a, Client::default(), stop(), run(300), 200).unwrap();
         assert_eq!(r.figures().bytes, 110 + 308 + 308 + 200, "what its run holds beside it counts too");
-        assert_eq!(r.begin("resp_6", a, None, stop(), run(10), 2000).unwrap_err().0, 503, "a request whose run would hold past the bound");
+        assert_eq!(r.begin("resp_6", a, Client::default(), stop(), run(10), 2000).unwrap_err().0, 503, "a request whose run would hold past the bound");
         assert!(!r.put("resp_h", a, kept(600)), "nor a finished one the running ones leave no room for");
         assert_eq!(r.figures().kept, 2, "and nothing was let go for either");
         r.abandon("resp_5");
         r.abandon("resp_1");
         assert_eq!((r.figures().bytes, r.figures().running, r.get("resp_5", &a)), (110 + 308, 0, None));
-        r.begin("resp_4", b, None, stop(), run(300), 0).unwrap();
+        r.begin("resp_4", b, Client::default(), stop(), run(300), 0).unwrap();
         r.set_bounds(Bounds { count: 1, bytes: 1000, idle: Some(Duration::ZERO) });
         assert!(r.get("resp_4", &b).is_some() && r.figures().kept == 0, "the finished ones go, the running one stays");
         assert!(r.finish("resp_4", kept(50)));

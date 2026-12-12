@@ -715,17 +715,26 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     if background && v.get("stream").and_then(Value::as_bool) == Some(true) {
         return fail(s, cors, 400, "background with stream is not supported: send it without stream, and read the response by its id (GET /v1/responses/ID)");
     }
-    let before: Vec<Value> = match v.get("previous_response_id") {
-        None | Some(Value::Null) => Vec::new(),
+    // (the turns it goes on from: the stored text itself, shared with the store, not a copy; a chain past what this server goes on from is refused before
+    // it is read)
+    let prior: Arc<str> = match v.get("previous_response_id") {
+        None | Some(Value::Null) => Arc::from("[]"),
         Some(Value::String(p)) => match store.get(p, &scope) {
-            Some(k) => match json::parse(&k.turns) {
-                Ok(Value::Array(turns)) => turns,
-                // (one that runs in the background, or ended cancelled or failed, has no turns to go on from)
-                _ => {
-                    let status = json::parse(&k.body).ok().and_then(|b| b.get("status").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
-                    return fail(s, cors, 400, &format!("Previous response with id '{p}' cannot be continued: its status is {status}"));
-                }
-            },
+            // (one that runs in the background, or ended cancelled or failed, has no turns to go on from)
+            Some(k) if k.turns.is_empty() => {
+                let status = json::parse(&k.body).ok().and_then(|b| b.get("status").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+                return fail(s, cors, 400, &format!("Previous response with id '{p}' cannot be continued: its status is {status}"));
+            }
+            Some(k) if k.turns.len() > chain_bytes(sh.window) => {
+                let (has, most) = (k.turns.len(), chain_bytes(sh.window));
+                return fail(
+                    s,
+                    cors,
+                    400,
+                    &format!("Previous response with id '{p}' holds {has} bytes of turns, more than the {most} this server goes on from ({CHAIN_BYTES_PER_TOKEN} a token of its context): send the turns that matter as input"),
+                );
+            }
+            Some(k) => k.turns,
             None => {
                 let off = if store.on() { why_gone(store, p, &scope) } else { " (this server keeps no responses: --responses-store 0)".to_string() };
                 return fail(s, cors, 404, &format!("Previous response with id '{p}' not found.{off}"));
@@ -733,19 +742,41 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         },
         Some(_) => return fail(s, cors, 400, "previous_response_id must be a string"),
     };
-    let input = input_items(&v);
-    // (the stored turns, then this input: the chat request of the whole conversation)
-    let whole = if before.is_empty() { v.clone() } else { with(&v, "input", Value::Array(before.iter().chain(&input).cloned().collect())) };
-    let o = match chat_of(&whole) {
-        Ok(o) => super::with_model(o, &v),
-        Err(m) => return fail(s, cors, 400, &m),
+    let input_json = json::to_compact(&Value::Array(input_items(&v)));
+    // (who a response in the background is counted for: the key the server verified, where it has one, and the client's address; and what its run holds
+    // besides what is kept: the request as it came and as it was read, and the turns it goes on from, which is refused here, before anything is read or
+    // run for it, where the running ones leave it no room)
+    let client = super::stored::Client { key: req.key_verified.then_some(scope), address: req.peer.map(super::stored::client_address) };
+    let held_before_prompt = 2 * req.body.len().max(body.len()) + prior.len() + input_json.len();
+    if background {
+        if let Err((code, why)) = store.may_begin(client, held_before_prompt) {
+            return fail(s, cors, code, &why);
+        }
+    }
+    // (the stored turns, then this input: the chat request of the whole conversation, read once to make the prompt and let go of once it is made)
+    let o = {
+        let before: Vec<Value> = match json::parse(&prior) {
+            Ok(Value::Array(turns)) => turns,
+            _ => Vec::new(),
+        };
+        let whole = if before.is_empty() {
+            v.clone()
+        } else {
+            let mut items = before;
+            items.extend(input_items(&v));
+            with(&v, "input", Value::Array(items))
+        };
+        match chat_of(&whole) {
+            Ok(o) => super::with_model(o, &v),
+            Err(m) => return fail(s, cors, 400, &m),
+        }
     };
-    let input_json = json::to_compact(&Value::Array(input.clone()));
-    // what is kept of a finished response: the response object, its input, and the turns a request that goes on from it begins with
-    let kept_of = |body: &str, output: &[String]| {
-        let out = output.iter().filter_map(|i| json::parse(i).ok());
-        let turns = Value::Array(before.iter().chain(&input).cloned().chain(out).collect());
-        super::stored::Kept { body: body.to_string(), input: input_json.clone(), turns: json::to_compact(&turns) }
+    // what is kept of a finished response: the response object, its input, and the turns a request that goes on from it begins with (the turns it went on
+    // from, its input and its output, joined as text: nothing of them is read again)
+    let kept_of = |body: &str, output: &[String]| super::stored::Kept {
+        body: body.into(),
+        input: input_json.as_str().into(),
+        turns: concat_arrays(&[&prior, &input_json, &format!("[{}]", output.join(","))]).into(),
     };
     let put = |id: &str, body: &str, output: &[String]| {
         if keep {
@@ -756,7 +787,10 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     // (the response names the adapter it ran with as its model, as chat's reply does: `reply_name`)
     let mut ctx = Ctx::new(&v, super::reply_name(sh, &v), super::fingerprint_json(sh), keep, background);
     let Some(tracked) = super::Tracked::begin(&sh.rt, &ctx.id) else { return fail(s, cors, 400, &format!("a request with the id {} is running", ctx.id)) };
-    let Started { h, cfg, prompt_tokens, api, truncated, .. } = match start_chat(sh, tx, &o, false) {
+    let started = start_chat(sh, tx, &o, false);
+    // (the request read and its chat request: let go of now that the prompt is made, so a run holds none of them)
+    drop((o, v));
+    let Started { h, cfg, prompt_tokens, api, truncated, .. } = match started {
         Ok(st) => st,
         Err((code, m)) => {
             tracked.failed(&m);
@@ -772,17 +806,27 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     if let Some(t) = truncated.filter(|t| *t != super::overflow::Truncated::default()) {
         ctx.echo.push(("truncated", obj(vec![("messages", Value::from(t.messages as u64)), ("tokens", Value::from(t.tokens as u64))])));
     }
+    // (however the run's thread leaves, a response in the background leaves the running ones: `finish` below, or this guard, made as it begins, where the
+    // run's thread is not made or unwinds)
+    struct Running<'a>(&'a super::stored::Responses, String);
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.0.abandon(&self.1);
+        }
+    }
+    let mut _running = None;
     if background {
         // (kept as it stands before it is answered, with its stop flag: a cancel that comes as the client reads the answer finds it)
         let queued = ctx.response("queued", None, &[], None, None);
-        let at_start = super::stored::Kept { body: queued.clone(), input: input_json.clone(), turns: String::new() };
-        // (what the run's thread holds beside what is kept: the request as it came and as it was read, counted twice, until it ends)
-        let held = 2 * req.body.len().max(body.len());
-        if let Err((code, why)) = store.begin(&ctx.id, scope, req.peer, abort.clone(), at_start, held) {
+        let at_start = super::stored::Kept { body: queued.as_str().into(), input: input_json.as_str().into(), turns: "".into() };
+        // (what the run holds beside what is kept: the request as it came and as it was read, the turns it goes on from, its prompt's tokens)
+        let held = held_before_prompt + 4 * prompt_tokens;
+        if let Err((code, why)) = store.begin(&ctx.id, scope, client, abort.clone(), at_start, held) {
             abort.store(true, Ordering::Relaxed);
             tracked.failed(&why);
             return fail(s, cors, code, &why);
         }
+        _running = Some(Running(store, ctx.id.clone()));
         respond_with(s, 200, "application/json", cors, queued.as_bytes());
         // (the client has its answer: the connection is let go, a client that reads to its end too, and the run goes on with none)
         s.end();
@@ -793,16 +837,24 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     std::thread::scope(|sc| {
         let (tok, pace) = (&sh.tok, api.pace());
         let first = background.then_some(first_tx);
-        sc.spawn(move || drive(0, h, Choice::new(cfg), tok, pace, out_tx, first));
-        if background {
-            // (however the run's thread leaves, the response leaves the running ones: `finish` below, or this where it unwinds)
-            struct Running<'a>(&'a super::stored::Responses, &'a str);
-            impl Drop for Running<'_> {
-                fn drop(&mut self) {
-                    self.0.abandon(self.1);
-                }
+        // (the thread that reads the engine's events: where the system will not make it, the request ends failed, and a response in the background is kept
+        // `failed` and leaves the running ones)
+        let made = if store.refuse_spawn() {
+            Err(std::io::Error::other("no thread"))
+        } else {
+            std::thread::Builder::new().name("glyd-reply".into()).spawn_scoped(sc, move || drive(0, h, Choice::new(cfg), tok, pace, out_tx, first))
+        };
+        if let Err(e) = made {
+            let why = format!("the server cannot start another thread for this request ({e}): try again");
+            abort.store(true, Ordering::Relaxed);
+            tracked.failed(&why);
+            if background {
+                store.finish(&ctx.id, super::stored::Kept { turns: "".into(), ..kept_of(&ctx.response("failed", None, &[], None, Some(&why)), &[]) });
+                return;
             }
-            let _running = Running(store, &ctx.id);
+            return respond_with(s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), error_body(&why, 503).as_bytes());
+        }
+        if background {
             // the run with no client: it stands `in_progress` from its first token, and is kept as it ends, `cancelled` where its stop flag was set (a
             // cancel by its id, or by /v1/glyd/requests/ID/cancel); a cancel or a delete that came first keeps what it made of it (`stored::finish`)
             let mut begun = false;
@@ -817,28 +869,22 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
                         let (output, status, reason) = whole_output(&done, thinking, api.hide_reasoning);
                         let usage = Some((prompt_tokens, done.tokens, found.load(Ordering::Relaxed) as usize, thought()));
                         if abort.load(Ordering::Relaxed) {
-                            break super::stored::Kept {
-                                turns: String::new(),
-                                ..kept_of(&cancelled(&ctx.response(status, reason, &output, usage, None)), &[])
-                            };
+                            break super::stored::Kept { turns: "".into(), ..kept_of(&cancelled(&ctx.response(status, reason, &output, usage, None)), &[]) };
                         }
                         let body = ctx.response(status, reason, &output, usage, None);
                         break kept_of(&body, &output);
                     }
                     // (stopped by its flag: cancelled, whatever the engine said of it)
                     Ok(Out::Failed(..)) if abort.load(Ordering::Relaxed) => {
-                        break super::stored::Kept { turns: String::new(), ..kept_of(&cancelled(&ctx.response("in_progress", None, &[], None, None)), &[]) };
+                        break super::stored::Kept { turns: "".into(), ..kept_of(&cancelled(&ctx.response("in_progress", None, &[], None, None)), &[]) };
                     }
                     Ok(Out::Failed(e, _)) => {
                         tracked.failed(&e);
-                        break super::stored::Kept { turns: String::new(), ..kept_of(&ctx.response("failed", None, &[], None, Some(&e)), &[]) };
+                        break super::stored::Kept { turns: "".into(), ..kept_of(&ctx.response("failed", None, &[], None, Some(&e)), &[]) };
                     }
                     Err(RecvTimeoutError::Disconnected) => {
                         tracked.failed("the engine stopped");
-                        break super::stored::Kept {
-                            turns: String::new(),
-                            ..kept_of(&ctx.response("failed", None, &[], None, Some("the engine stopped")), &[])
-                        };
+                        break super::stored::Kept { turns: "".into(), ..kept_of(&ctx.response("failed", None, &[], None, Some("the engine stopped")), &[]) };
                     }
                 }
             };
@@ -920,6 +966,33 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
             }
         }
     });
+}
+
+/// The bytes of turns a request may go on from (`previous_response_id`): `CHAIN_BYTES_PER_TOKEN` a token of the context, and never under 64 KiB. A chain
+/// longer than the context can hold is cut to fit anyway (`truncation: "auto"`) or refused; past this it is refused before it is read, so that no
+/// request (and no run in the background) holds megabytes of turns its prompt cannot take.
+pub(super) const CHAIN_BYTES_PER_TOKEN: usize = 32;
+
+fn chain_bytes(window: usize) -> usize {
+    (window * CHAIN_BYTES_PER_TOKEN).max(64 << 10)
+}
+
+/// JSON arrays (each `[...]`, compact) as one: their items in order, joined as text.
+fn concat_arrays(parts: &[&str]) -> String {
+    let mut o = String::with_capacity(parts.iter().map(|p| p.len()).sum::<usize>() + 2);
+    o.push('[');
+    for p in parts {
+        let inner = p.trim().strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or("").trim();
+        if inner.is_empty() {
+            continue;
+        }
+        if o.len() > 1 {
+            o.push(',');
+        }
+        o.push_str(inner);
+    }
+    o.push(']');
+    o
 }
 
 /// The output items of a reply that came whole (its thinking, unless it is hidden; its message, where it has text or no call; its calls), its status and why
@@ -1065,6 +1138,7 @@ mod tests {
     #[test]
     fn a_stored_response_goes_on_and_is_read_and_deleted_by_its_id() {
         let rt = crate::runtime::context::Context::new();
+        rt.responses.set_bounds(super::super::stored::Bounds { count: 1024, ..Default::default() });
         let template = crate::server::tests::qwen3_template();
         let addr = crate::server::tests::serve_fake_in(crate::sched::tests::Fake::new(64, 32), Some(&template), 2, false, None, &[], rt);
         let post = |key: &str, body: &str| {
@@ -1131,6 +1205,7 @@ mod tests {
     /// A server of the fake model on its own runtime context, its decode steps `delay` apart.
     fn fake_server(delay: u64) -> (std::net::SocketAddr, Arc<crate::runtime::context::Context>) {
         let rt = crate::runtime::context::Context::new();
+        rt.responses.set_bounds(super::super::stored::Bounds { count: 1024, ..Default::default() });
         let mut f = crate::sched::tests::Fake::new(64, 32);
         f.decode_delay = std::time::Duration::from_millis(delay);
         let template = crate::server::tests::qwen3_template();
@@ -1140,6 +1215,7 @@ mod tests {
     /// A server of the fake model with its own runtime context and its own life (what a drain stops and counts in flight), its decode steps `delay` apart.
     fn fake_server_life(delay: u64) -> (std::net::SocketAddr, Arc<crate::runtime::context::Context>, Arc<crate::ops::Life>) {
         let rt = crate::runtime::context::Context::new();
+        rt.responses.set_bounds(super::super::stored::Bounds { count: 1024, ..Default::default() });
         let life = Arc::new(crate::ops::Life::default());
         let mut f = crate::sched::tests::Fake::new(64, 32);
         f.decode_delay = std::time::Duration::from_millis(delay);
@@ -1219,6 +1295,132 @@ mod tests {
         assert_eq!(life.wait_idle(std::time::Duration::from_secs(30)), 0, "the drain waits for the one that runs");
         assert_eq!(running(), 0);
         assert_eq!(at(&parse(&send(addr, "GET", &format!("/v1/responses/{fid}"), None, "").1), &["status"]).as_str(), Some("incomplete"));
+    }
+
+    /// The store is off unless the operator turns it on: a response says `store: false`, its id finds nothing, and `background` is refused, each saying so.
+    #[test]
+    fn the_store_is_off_unless_the_operator_turns_it_on() {
+        let addr = crate::server::tests::serve_fake_in(
+            crate::sched::tests::Fake::new(64, 32),
+            Some(&crate::server::tests::qwen3_template()),
+            1,
+            false,
+            None,
+            &[],
+            crate::runtime::context::Context::new(),
+        );
+        let (st, b) = send(addr, "POST", "/v1/responses", None, r#"{"input":"w1","max_output_tokens":2}"#);
+        let d = parse(&b);
+        assert_eq!((st, at(&d, &["store"]).as_bool()), (200, Some(false)), "{b}");
+        let id = at(&d, &["id"]).as_str().unwrap();
+        assert_eq!(send(addr, "GET", &format!("/v1/responses/{id}"), None, "").0, 404);
+        let (st, b) = send(addr, "POST", "/v1/responses", None, &format!(r#"{{"input":"w2","previous_response_id":"{id}"}}"#));
+        assert!(st == 404 && b.contains("--responses-store 0"), "{st} {b}");
+        let (st, b) = send(addr, "POST", "/v1/responses", None, r#"{"input":"w1","background":true}"#);
+        assert!(st == 400 && b.contains("--responses-store 0"), "{st} {b}");
+    }
+
+    /// A response in the background that goes on from a stored one holds the turns it goes on from, and they are counted with it toward
+    /// `--responses-store-bytes` from before it is run: three continuations of a response of some 50 KB of turns count three times those turns beside the
+    /// stored response (before, a run counted only its own request, a few hundred bytes); a request is refused (503) where the running ones would pass the
+    /// bound with it (`stored` holds that refusal). A chain longer than the server goes on from (32 bytes a token of its context, at least 64 KiB) is
+    /// refused before it is read (400).
+    #[test]
+    fn a_continuation_counts_the_turns_it_goes_on_from_and_a_long_chain_is_refused() {
+        let (addr, rt) = fake_server(50);
+        let post = |body: String| {
+            let (st, b) = send(addr, "POST", "/v1/responses", None, &body);
+            (st, parse(&b))
+        };
+        // (turns of 100 words, a user's and an assistant's in turn, the last a user's: an input the context holds the end of, its oldest turns cut)
+        let turns = |n: usize| -> String {
+            let items: Vec<String> = (0..n)
+                .map(|k| {
+                    let words: String = (0..100).map(|i| format!("w{} ", (k * 100 + i) % 1000 + 1)).collect();
+                    format!(r#"{{"role":"{}","content":"{words}"}}"#, if k % 2 == 0 { "user" } else { "assistant" })
+                })
+                .collect();
+            format!("[{}]", items.join(","))
+        };
+        let words = turns(101);
+        let (st, first) = post(format!(r#"{{"input":{words},"truncation":"auto","max_output_tokens":2}}"#));
+        assert_eq!(st, 200, "{first:?}");
+        let id = at(&first, &["id"]).as_str().unwrap().to_string();
+        let (stored, chain) = (rt.responses.figures().bytes, words.len());
+        let mut runs = Vec::new();
+        for _ in 0..3 {
+            let (st, d) = post(format!(r#"{{"input":"w1","previous_response_id":"{id}","truncation":"auto","max_output_tokens":400,"background":true}}"#));
+            assert_eq!(st, 200, "{d:?}");
+            runs.push(at(&d, &["id"]).as_str().unwrap().to_string());
+        }
+        let held = rt.responses.figures().bytes;
+        assert!(held >= stored + 3 * chain, "three runs count the turns they go on from: {held} bytes, {stored} stored, {chain} of turns");
+        for r in &runs {
+            assert_eq!(send(addr, "POST", &format!("/v1/responses/{r}/cancel"), None, "").0, 200);
+        }
+        assert!(rt.responses.figures().bytes < stored + 3 * chain, "given back");
+        // a chain past 64 KiB (this server's context is 1,024 tokens): refused before it is read
+        let long = turns(161);
+        let (st, d) = post(format!(r#"{{"input":{long},"truncation":"auto","max_output_tokens":2}}"#));
+        assert_eq!(st, 200, "{d:?}");
+        let lid = at(&d, &["id"]).as_str().unwrap().to_string();
+        let (st, d) = post(format!(r#"{{"input":"w1","previous_response_id":"{lid}","truncation":"auto","max_output_tokens":2}}"#));
+        assert!(st == 400 && json::to_compact(&d).contains("more than the 65536 this server goes on from"), "{st} {d:?}");
+    }
+
+    /// The shares of the places in the background are keyed by what the server verified: on a server with a key, one address takes 16 of the key's 64 and
+    /// another address gets its own; on a server with none, a token the client chose is no key, and its caller is its address, which takes 16 whatever
+    /// tokens it sends.
+    #[test]
+    fn the_shares_of_background_places_are_keyed_by_what_the_server_verified() {
+        let start = |addr: std::net::SocketAddr, key: &str| {
+            send(addr, "POST", "/v1/responses", Some(key), r#"{"input":"w1","max_output_tokens":400,"background":true}"#)
+        };
+        // (no key on the server: every token a client sends is its own choice)
+        let (open, _rt) = fake_server(50);
+        for i in 0..super::super::stored::BACKGROUND_PER_ADDRESS {
+            assert_eq!(start(open, &format!("chosen-{i}")).0, 200, "{i}");
+        }
+        let (st, b) = start(open, "chosen-new");
+        assert!(st == 429 && b.contains("for this address"), "a new token is no new share: {st} {b}");
+        // (a key on the server: the address's 16 of the key's places)
+        let rt = crate::runtime::context::Context::new();
+        rt.responses.set_bounds(super::super::stored::Bounds { count: 1024, ..Default::default() });
+        let mut f = crate::sched::tests::Fake::new(64, 32);
+        f.decode_delay = std::time::Duration::from_millis(50);
+        let keyed = crate::server::tests::serve_fake_in(f, Some(&crate::server::tests::qwen3_template()), 2, false, Some("k"), &[], rt.clone());
+        for _ in 0..super::super::stored::BACKGROUND_PER_ADDRESS {
+            assert_eq!(start(keyed, "k").0, 200);
+        }
+        let (st, b) = start(keyed, "k");
+        assert!(st == 429 && b.contains("for this address"), "{st} {b}");
+        assert_eq!(rt.responses.figures().running, super::super::stored::BACKGROUND_PER_ADDRESS);
+    }
+
+    /// Where the thread that reads the engine's events cannot be made, the request ends failed and its place is given back: a response in the background is
+    /// kept `failed` and leaves the running ones; one answered whole is 503.
+    #[test]
+    fn a_run_whose_thread_cannot_be_made_gives_its_place_back() {
+        let (addr, rt) = fake_server(0);
+        rt.responses.fail_spawn.store(true, Ordering::Relaxed);
+        let (st, b) = send(addr, "POST", "/v1/responses", None, r#"{"input":"w1","max_output_tokens":4,"background":true}"#);
+        assert_eq!(st, 200, "{b}");
+        let id = at(&parse(&b), &["id"]).as_str().unwrap().to_string();
+        // (answered `queued` before its run's thread is asked for: read until it has ended)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let b = loop {
+            let (_, b) = send(addr, "GET", &format!("/v1/responses/{id}"), None, "");
+            if at(&parse(&b), &["status"]).as_str() != Some("queued") || std::time::Instant::now() > until {
+                break b;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(at(&parse(&b), &["status"]).as_str() == Some("failed") && b.contains("cannot start another thread"), "{b}");
+        assert_eq!((rt.responses.figures().running, rt.responses.figures().bytes > 0), (0, true), "its place given back, the failed one kept");
+        rt.responses.fail_spawn.store(true, Ordering::Relaxed);
+        let (st, b) = send(addr, "POST", "/v1/responses", None, r#"{"input":"w1","max_output_tokens":4}"#);
+        assert!(st == 503 && b.contains("cannot start another thread"), "{st} {b}");
+        assert_eq!(send(addr, "POST", "/v1/responses", None, r#"{"input":"w1","max_output_tokens":4}"#).0, 200, "the next is answered");
     }
 
     /// One key never reads, lists, cancels, deletes or goes on from another key's response, nor one of no key's (and no key, one of a key's): each is 404 in
@@ -1372,7 +1574,9 @@ mod tests {
     /// (its whole blocks) and is told so in its usage.
     #[test]
     fn a_continued_response_finds_the_earlier_turns_in_the_prefix_cache() {
-        let addr = serve_script("the answer");
+        let rt = crate::runtime::context::Context::new();
+        rt.responses.set_bounds(super::super::stored::Bounds { count: 1024, ..Default::default() });
+        let addr = crate::server::tests::serve_script_in("the answer", rt);
         let long = "the quick brown fox jumps over the lazy dog and keeps on running through the field until the sun goes down behind the hills ".repeat(3);
         let (st, b) = call(addr, "/v1/responses", &format!(r#"{{"input":"{long}","max_output_tokens":20,"temperature":0,"cache_salt":"s"}}"#));
         assert_eq!(st, 200, "{b}");
@@ -1436,7 +1640,7 @@ mod tests {
         );
         assert_eq!(
             (at(&d, &["store"]).as_bool(), at(&d, &["parallel_tool_calls"]).as_bool(), at(&d, &["error"]), at(&d, &["incomplete_details"])),
-            (Some(true), Some(true), &Value::Null, &Value::Null)
+            (Some(false), Some(true), &Value::Null, &Value::Null)
         );
         assert_eq!(at(&d, &["text", "format", "type"]).as_str(), Some("text"));
         // cut at the length asked for: incomplete, and why

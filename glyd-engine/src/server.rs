@@ -99,6 +99,9 @@ pub struct Req {
     request_id: Option<String>,
     /// The most bytes its body may be once inflated: the operator's bound of a body (`ops::Admission::max_body`).
     most: usize,
+    /// Whether its bearer key is one the server verified (it has `--api-key`, and the key matched): what a share per key may be keyed by. A key a client
+    /// chose on a server with none is not.
+    key_verified: bool,
 }
 
 /// What the engine's thread is asked to do.
@@ -357,6 +360,7 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
         tracestate: h.tracestate,
         request_id: h.request_id,
         most: crate::ops::MAX_BODY,
+        key_verified: false,
     }
 }
 
@@ -4192,6 +4196,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ctx.rt.figures.refused(401);
         return respond_with(&mut *s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), body.as_bytes());
     }
+    // (past the check, a key the server has was matched: the one key a share per key may be keyed by)
+    req.key_verified = key.is_some() && guarded(&path) && req.method != "OPTIONS";
     // SageMaker's one route: answered as the route its body stands for (a chat or a plain completion), from here on that route's request
     if req.method == "POST" && path == "/invocations" {
         // (the body as it inflates, where it came compressed: `body_of`)
@@ -8484,6 +8490,15 @@ pub(crate) mod tests {
 
     /// `serve_script_marked` for the model of the name `name` (a Hub id, `ORG/NAME`, where a test makes a variant over it).
     pub(crate) fn serve_script_named(reply: &str, template: &str, mark: &str, name: &str) -> std::net::SocketAddr {
+        serve_script_full(reply, template, mark, name, crate::runtime::context::Context::process().clone())
+    }
+
+    /// `serve_script` on the runtime context `rt` (its own store of responses, its own figures).
+    pub(crate) fn serve_script_in(reply: &str, rt: Arc<crate::runtime::context::Context>) -> std::net::SocketAddr {
+        serve_script_full(reply, &qwen3_template(), "<|im_end|>", "fake", rt)
+    }
+
+    fn serve_script_full(reply: &str, template: &str, mark: &str, name: &str, rt: Arc<crate::runtime::context::Context>) -> std::net::SocketAddr {
         // (a special token of the reply is a piece of its own)
         let mut pieces: Vec<String> = Vec::new();
         for (k, part) in reply.split(mark).enumerate() {
@@ -8514,10 +8529,10 @@ pub(crate) mod tests {
             vocab: 2048,
             operator: Operator::default(),
             refused: &[],
-            rt: crate::runtime::context::Context::process().clone(),
+            rt: rt.clone(),
         });
         let (tx, rx) = std::sync::mpsc::channel();
-        let addr = listen("127.0.0.1:0", name, window, None, false, tx.clone()).unwrap();
+        let addr = listen_in("127.0.0.1:0", name, window, None, false, tx.clone(), Arc::new(AtomicBool::new(false)), crate::ops::Life::global(), rt).unwrap();
         std::thread::spawn(move || work_with(&mut Sched::new(f, 4), shared, &rx, &tx));
         addr
     }
@@ -10100,7 +10115,10 @@ pub(crate) mod tests {
     fn the_other_apis_requests_by_their_id_and_a_cancel_of_all() {
         let mut f = Fake::new(64, 32);
         f.decode_delay = std::time::Duration::from_millis(20);
-        let addr = serve_fake(f, None, 4);
+        // (the Responses API's store on: its response is kept, and its cancel is the store's)
+        let rt = crate::runtime::context::Context::new();
+        rt.responses.set_bounds(stored::Bounds { count: 1024, ..Default::default() });
+        let addr = serve_fake_in(f, None, 4, false, None, &[], rt);
         let state = |id: &str| -> Option<Value> {
             let (st, _, body) = ask(addr, "GET", &format!("/v1/glyd/requests/{id}"), &[("Host", "x")]);
             (st == 200).then(|| json::parse(&body).unwrap())

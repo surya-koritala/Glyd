@@ -1308,7 +1308,7 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     Ok(b)
 }
 
-/// The bounds of the Responses API's store of finished responses (`server::stored::Bounds`): `--responses-store N` (1,024 where not given; 0 keeps none),
+/// The bounds of the Responses API's store of finished responses (`server::stored::Bounds`): `--responses-store N` (0, none kept, where not given),
 /// `--responses-store-bytes N` (256 MiB) and `--responses-store-ttl TIME` (30m; `never`: none). A value that is not one of its kind is a refusal, before the
 /// model loads.
 pub(crate) fn responses_of(a: &Args) -> Done<crate::server::stored::Bounds> {
