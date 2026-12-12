@@ -590,6 +590,43 @@ impl Seeds {
 
     /// Clips of audio as a request sends them: each format and size the reader takes, other rates, channels, the extensible format, an odd chunk
     /// before the data, a data chunk that says more than the file holds, and an MP3's first bytes.
+    /// KV files as `glyd serve`'s save writes them, without their closing checksum (the target puts one on: glyd-engine/src/server/kvfile.rs): a header,
+    /// tokens and blocks of two and of none, and one whose block has states.
+    fn kv_file(&self) -> Res<()> {
+        // (a block: its name, its bytes, its states where it has them)
+        type Block<'a> = (u128, &'a [u8], Option<&'a [u8]>);
+        let file = |tokens: &[u32], blocks: &[Block]| {
+            let header = r#"{"model":"m","revision":"0","level":"bf16","engine":"bytes-64","form":"bf16","block_tokens":2,"scope":"00000000000000000000000000000007","saved_at":1}"#;
+            let mut o = cat(&[b"GLYDKV\r\n", &u32le(1), &u32le(header.len() as u32), header.as_bytes(), &u32le(tokens.len() as u32)]);
+            for t in tokens {
+                o.extend_from_slice(&u32le(*t));
+            }
+            o.extend_from_slice(&u32le(blocks.len() as u32));
+            for (key, bytes, states) in blocks {
+                o.extend_from_slice(&key.to_le_bytes());
+                o.extend_from_slice(&u32le(bytes.len() as u32));
+                o.extend_from_slice(bytes);
+                match states {
+                    Some(s) => {
+                        o.extend_from_slice(&u32le(s.len() as u32));
+                        o.extend_from_slice(s);
+                    }
+                    None => o.extend_from_slice(&u32le(u32::MAX)),
+                }
+            }
+            o
+        };
+        let seeds: [(&str, Vec<u8>); 3] = [
+            ("two-blocks", file(&[1, 2, 3, 4], &[(9, &[1, 2, 3], None), (10, &[], Some(&[5; 7]))])),
+            ("empty", file(&[], &[])),
+            ("one-block", file(&[7, 8], &[(11, &[0; 64], None)])),
+        ];
+        for (name, data) in seeds {
+            self.put("kv_file", name, &data)?;
+        }
+        Ok(())
+    }
+
     fn wav(&self) -> Res<()> {
         let tone: Vec<i16> = (0..480).map(|i| ((i as f64 * 0.2).sin() * 12_000.0) as i16).collect();
         let pcm16: Vec<u8> = tone.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -708,7 +745,7 @@ pub fn run(root: &Path, want: &[String]) -> Res<String> {
     let want: BTreeSet<&str> = want.iter().map(String::as_str).collect();
     // (a target whose seeds another's make: constraint's with the requests, checkpoint_index's with safetensors, machine's with the configs, strftime's with the templates)
     type Make = fn(&Seeds) -> Res<()>;
-    let makers: [(&str, Option<&str>, Make); 11] = [
+    let makers: [(&str, Option<&str>, Make); 12] = [
         ("json", None, Seeds::json),
         ("gguf", None, Seeds::gguf),
         ("safetensors_header", Some("checkpoint_index"), Seeds::safetensors),
@@ -720,6 +757,7 @@ pub fn run(root: &Path, want: &[String]) -> Res<String> {
         ("tool_calls", None, Seeds::tool_calls),
         ("pack_dir", None, Seeds::pack_dir),
         ("wav", None, Seeds::wav),
+        ("kv_file", None, Seeds::kv_file),
     ];
     for (name, also, make) in makers {
         if want.is_empty() || want.contains(name) || also.is_some_and(|a| want.contains(a)) {

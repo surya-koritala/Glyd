@@ -3596,6 +3596,9 @@ impl ModelStep for Dyn {
     fn host_form(&self) -> Option<String> {
         self.host_form_of()
     }
+    fn host_check(&self, key: u128, block: &crate::kv_host::HostBlock) -> std::result::Result<(), String> {
+        self.host_check_of(key, block)
+    }
     fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
         self.host_reach_of(keys, host)
     }

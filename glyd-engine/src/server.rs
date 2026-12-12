@@ -12025,4 +12025,12 @@ pub mod fuzzing {
     pub fn kv_file(bytes: &[u8]) -> Result<(usize, usize), String> {
         super::kvfile::read(bytes).map(|f| (f.tokens.len(), f.blocks.len()))
     }
+
+    /// `kv_file` of `body` with the SHA-256 that closes a file put on it: the header, the tokens and the blocks read past the checksum.
+    pub fn kv_file_framed(body: &[u8]) -> Result<(usize, usize), String> {
+        use sha2::{Digest, Sha256};
+        let mut b = body.to_vec();
+        b.extend_from_slice(&Sha256::digest(body));
+        kv_file(&b)
+    }
 }

@@ -749,6 +749,12 @@ impl Dyn {
         self.host_copy(Which::Keys(keys)).map(|_| ())
     }
 
+    /// `ModelStep::host_check`: `block` read whole against this engine's shape (`decode`), where the tier is on.
+    pub(super) fn host_check_of(&self, key: u128, block: &HostBlock) -> std::result::Result<(), String> {
+        let Some(hx) = &self.host_kv else { return Err("the host tier of KV pages is off".into()) };
+        decode(&hx.shape, key, block).map(|_| ())
+    }
+
     /// `ModelStep::host_form`: the fingerprint this engine's host blocks begin with (`Shape::fingerprint`), 32 hex digits, where the tier is on.
     pub(super) fn host_form_of(&self) -> Option<String> {
         self.host_kv.as_ref().map(|h| h.shape.fingerprint.iter().map(|b| format!("{b:02x}")).collect())

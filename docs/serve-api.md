@@ -1743,8 +1743,8 @@ file that later runs load. Here a conversation's blocks are saved by its tokens,
 that tier, so that a request that begins with them after a restart has them copied back instead of run again.
 
 - `glyd serve MODEL --kv-file-dir DIR` turns the routes on (off where it is not given: 404): the files are `DIR/NAME.glydkv`, and nothing else is read or
-  written. A name is 1 to 64 letters, digits, `.`, `_` and `-`, beginning with a letter or a digit: no separator, no `..`, no leading dot, so no request
-  names a path outside the directory. The host tier must be on (`--kv-host-memory`, on by default: 409 where it is off).
+  written. A name is 1 to 64 letters, digits, `.`, `_` and `-`, beginning with a letter or a digit, and none of Windows' device names (`NUL`, `CON`,
+  `COM1`, ...): no separator, no `..`, no leading dot, so no request names a path outside the directory. The host tier must be on (`--kv-host-memory`, on by default: 409 where it is off).
 - The routes are the account's own, as the cancel of every request is: from this computer's own address, with the account's secret in `X-Glyd-Auth`
   (`service::control_auth`'s MAC of the request; docs/service.md), else 403; the server's key too where it has one.
 - `POST /v1/glyd/kv/save {"name", "messages" | "prompt", "cache_salt"}`: the conversation's tokens are the request's prompt as the chat route (`messages`,
@@ -1752,7 +1752,12 @@ that tier, so that a request that begins with them after a restart has them copi
   holds the longest start of them the server holds by name in the request's `cache_salt`'s scope (whole blocks of 16 tokens: on the GPU, where each is
   copied to the host tier for it and stays on the GPU, or in the host tier), with those tokens' ids. Answer: `{"name", "tokens", "of_tokens", "blocks",
   "bytes", "form"}`; 404 where it holds none of them (run the conversation first).
-- `POST /v1/glyd/kv/restore {"name"}`: the file's blocks put in the host tier under their names, the least recently used of the tier's going for their
+- What a file holds is as private as the conversation: its token ids are its text (with the model's tokenizer), beside its keys and values. Keep the
+  directory the account's alone. A restore trusts the file's author with the replies to every request that begins with its tokens in its scope: its
+  SHA-256 is a check against damage, not a signature; restore only files this account wrote.
+- `POST /v1/glyd/kv/restore {"name"}`: every block of the file is read against the engine (its layout, its name, the engine's fingerprint) before any
+  enters the host tier, and a file with one this engine cannot read is refused whole (400) with nothing kept; then its blocks are put in the host tier
+  under their names, the least recently used of the tier's going for their
   room. Answer: `{"name", "tokens", "blocks"}`. A request that begins with those tokens, in the same `cache_salt`'s scope, then has them copied back (the
   usage counts them as cached tokens by the usual rule: Endpoints, above). Refused: a file that is not there (404); a file of another model, revision or
   level, said by name (`the KV file NAME holds org/m (revision R) at level L; this server serves ...`, 409); blocks of another engine's form (its

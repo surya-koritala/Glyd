@@ -365,6 +365,15 @@ pub trait ModelStep {
     fn host_save(&mut self, _keys: &[u128]) -> Result<()> {
         Ok(())
     }
+    /// Whether `block`, named `key`, is one this step can copy back: its whole layout read against the step's shape (a length, a layout, a name or a
+    /// fingerprint not its own is refused, in words). Every block of a file is checked so before any enters the host tier (`Sched::kv_restore`), and a block
+    /// the tier holds before it is copied back (`Sched::adopt_named`).
+    fn host_check(&self, _key: u128, block: &crate::kv_host::HostBlock) -> std::result::Result<(), String> {
+        match self.host_block_bytes() {
+            Some(b) if block.bytes.len() != b => Err(format!("a block of {} bytes, where this engine's are {b}", block.bytes.len())),
+            _ => Ok(()),
+        }
+    }
     /// What the step's host blocks are, said so that a file of them is restored only by a step whose blocks are the same: its fingerprint of their form (its
     /// description, its rings' groups and forms, its 12-bit tables, its states' sizes) where it makes one, else their size. None: it makes none.
     fn host_form(&self) -> Option<String> {
@@ -891,6 +900,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn host_form(&self) -> Option<String> {
         (**self).host_form()
+    }
+    fn host_check(&self, key: u128, block: &crate::kv_host::HostBlock) -> std::result::Result<(), String> {
+        (**self).host_check(key, block)
     }
     fn host_copies(&self) -> Option<crate::kv_host::Copies> {
         (**self).host_copies()
@@ -2151,15 +2163,22 @@ impl<B: ModelStep> Sched<B> {
     }
 
     /// #594: the blocks of a file (`kv_save`'s, in order, each after the one before it) put in the host tier under their names, so that a request that begins
-    /// with their tokens has them copied back; `form` must be this step's (`ModelStep::host_form`). How many it holds of them now (a store too small for the
-    /// rest keeps the first ones).
-    pub fn kv_restore(&mut self, form: &str, blocks: Vec<(u128, crate::kv_host::HostBlock)>) -> Result<usize> {
+    /// with their tokens has them copied back; `form` must be this step's (`ModelStep::host_form`), and every block is read against the step's shape
+    /// (`ModelStep::host_check`) before any enters the tier: a file with one this engine cannot read is refused whole, and nothing of it is kept. How many it
+    /// holds of them now (a store too small for the rest keeps the first ones). Err: the status and why (409 another engine's form or the tier off, 400 a
+    /// block that is not this engine's).
+    pub fn kv_restore(&mut self, form: &str, blocks: Vec<(u128, crate::kv_host::HostBlock)>) -> std::result::Result<usize, (u16, String)> {
         if self.host.is_none() {
-            return Err(Error("KV blocks are restored into the host tier of KV pages, which is off (--kv-host-memory)".into()));
+            return Err((409, "KV blocks are restored into the host tier of KV pages, which is off (--kv-host-memory)".into()));
         }
         let ours = self.be.host_form().unwrap_or_default();
         if ours != form {
-            return Err(Error(format!("the file's blocks are of another engine's form ({form}; this one's is {ours}): another model, level or KV form")));
+            return Err((409, format!("the file's blocks are of another engine's form ({form}; this one's is {ours}): another model, level or KV form")));
+        }
+        for (i, (k, b)) in blocks.iter().enumerate() {
+            if let Err(why) = self.be.host_check(*k, b) {
+                return Err((400, format!("block {i} of the file is not one this engine reads: {why}; nothing of the file is kept")));
+            }
         }
         let (mut parent, mut n) = (None, 0);
         for (k, b) in blocks {
@@ -3435,6 +3454,16 @@ impl<B: ModelStep> Sched<B> {
             return self.be.adopt(slot, keys);
         }
         let blocks: Vec<(u128, Arc<crate::kv_host::HostBlock>)> = names.iter().copied().zip(got).collect();
+        // (a block this engine cannot read is let go from the tier and the prompt runs as with the tier off: it fails no request, and no round)
+        let bad: Vec<u128> = blocks.iter().filter(|(k, b)| self.be.host_check(*k, b).is_err()).map(|(k, _)| *k).collect();
+        if !bad.is_empty() {
+            eprintln!("glyd: {} KV blocks of the host tier this engine cannot read: let go, and their tokens run again", bad.len());
+            for k in &bad {
+                self.store.remove(*k);
+            }
+            self.store.unreturned(blocks.len());
+            return self.be.adopt(slot, keys);
+        }
         let held = loop {
             match self.be.adopt_host(slot, keys, &blocks)? {
                 Some(held) => break held,
@@ -3477,6 +3506,14 @@ impl<B: ModelStep> Sched<B> {
         let mut loaded = 0;
         for (j, b) in blocks.iter().enumerate() {
             let k = have + j;
+            // (a block this engine cannot read is let go from the tier, and its tokens run again: it fails no request)
+            if self.be.host_check(names[k], b).is_err() {
+                eprintln!("glyd: a KV block of the host tier this engine cannot read: let go, and its tokens run again");
+                for gone in &names[k..have + n] {
+                    self.store.remove(*gone);
+                }
+                break;
+            }
             let Some((p, spill)) = self.pager.alloc_spill() else { break };
             if let Some(sp) = spill {
                 self.spill(p, sp)?;
@@ -8959,7 +8996,14 @@ pub(crate) mod tests {
         let ran = t.be.prefilled.load(Relaxed);
         assert_eq!(ask_in(&mut t, &next, 12, 0), (reference(&next, 12), 5 * PAGE as u32));
         assert_eq!((t.be.prefilled.load(Relaxed) - ran, t.store.stats.returned), (next.len() - 5 * PAGE, 5));
-        assert!(t.kv_restore("bytes-1", blocks.clone()).unwrap_err().to_string().contains("another engine's form"));
+        assert!(t.kv_restore("bytes-1", blocks.clone()).unwrap_err().1.contains("another engine's form"));
+        // a file with one block this engine cannot read: refused whole (400), nothing of it kept
+        let mut u = Sched::new(Fake::new(64, 32), 1).host_tier(1 << 20);
+        let mut bad = blocks.clone();
+        bad[3].1.bytes.pop();
+        let refused = u.kv_restore(&form, bad).unwrap_err();
+        assert!(refused.0 == 400 && refused.1.contains("block 3"), "{refused:?}");
+        assert_eq!(u.store.blocks(), 0);
         let mut off = Sched::new(Fake::new(64, 32), 1);
         assert!(off.kv_save(&conv, 0).is_err() && off.kv_restore(&form, blocks).is_err());
     }
@@ -9024,6 +9068,31 @@ pub(crate) mod tests {
     /// long given to another, finds them there: copied back (the step holds them by name again), it goes on with the same tokens as the turn whose blocks never left,
     /// and runs only the tokens after them. Another scope finds none of them. The cache's events say each block went from the GPU to the host, with its parent and
     /// its tokens; /stats says the tier is on, with the blocks returned. A slot step that finds no block by name has the tier off, and says why.
+    /// #594: a block in the host tier this engine cannot read (one a file brought, made by another build) is let go when a prompt meets it, and the
+    /// prompt runs as with the tier off: it fails no request and no round (before, the step's error failed every sequence and the server for good, and the
+    /// block stayed to fail the next).
+    #[test]
+    fn a_host_block_the_engine_cannot_read_is_let_go_and_fails_nothing() {
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.name_cap) = (true, Some(8));
+        let mut s = Sched::new(f, 2).host_tier(1 << 20);
+        let p = prompt(1, 64);
+        let names = crate::kv::block_names(crate::kv::block_root(0), &p);
+        let bad = crate::kv_host::HostBlock { form: crate::kv_host::Form::Bf16, bytes: vec![0; 7], states: None };
+        s.store.put(names[0], None, crate::kv_host::Part::Prompt, bad).unwrap();
+        (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+        assert_eq!(ask_in(&mut s, &p, 8, 0).0, reference(&p, 8));
+        assert!(!s.store.contains(names[0]), "let go");
+        let q = prompt(2, 40);
+        assert_eq!(ask_in(&mut s, &q, 8, 0).0, reference(&q, 8), "the next request is served");
+        // (a step on shared pages: the same)
+        let mut t = Sched::new(Fake::new(64, 32), 1).host_tier(1 << 20);
+        let bad = crate::kv_host::HostBlock { form: crate::kv_host::Form::Bf16, bytes: vec![0; 7], states: None };
+        t.store.put(names[0], None, crate::kv_host::Part::Prompt, bad).unwrap();
+        assert_eq!(ask_in(&mut t, &p, 8, 0).0, reference(&p, 8));
+        assert!(!t.store.contains(names[0]), "let go on shared pages too");
+    }
+
     #[test]
     fn a_slot_steps_named_blocks_that_left_come_back_from_the_host() {
         use crate::kv_events::{Event, Medium};

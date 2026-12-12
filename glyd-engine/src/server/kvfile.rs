@@ -206,13 +206,18 @@ pub fn read(bytes: &[u8]) -> Result<KvFile, String> {
 }
 
 /// Whether `name` may name a saved file: 1 to 64 letters, digits, `.`, `_` and `-`, beginning with a letter or a digit. A name is a file's name in the
-/// directory the operator gave and nothing else: no separator, no `..`, no leading dot, so no request's name reaches outside it.
+/// directory the operator gave and nothing else: no separator, no `..`, no leading dot, so no request's name reaches outside it; and none of Windows'
+/// device names (`CON`, `NUL`, `AUX`, `PRN`, `COM1`..`COM9`, `LPT1`..`LPT9`, before a dot or not, any case), which name a device there and no file.
 pub fn valid_name(name: &str) -> bool {
     let b = name.as_bytes();
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
     (1..=64).contains(&b.len())
         && b[0].is_ascii_alphanumeric()
         && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
         && !name.contains("..")
+        && !device
 }
 
 /// The path of save `name` in `dir`.
@@ -275,7 +280,7 @@ pub enum KvJob {
     /// The longest start of `tokens` in the scope `salt` that the engine holds by name, as the host tier holds it: its form and its blocks.
     Save { tokens: Vec<u32>, salt: u64, out: std::sync::mpsc::Sender<crate::ffi::Result<(String, Vec<(u128, crate::kv_host::HostBlock)>)>> },
     /// A file's blocks put in the host tier: how many it holds.
-    Restore { form: String, blocks: Vec<(u128, crate::kv_host::HostBlock)>, out: std::sync::mpsc::Sender<crate::ffi::Result<usize>> },
+    Restore { form: String, blocks: Vec<(u128, crate::kv_host::HostBlock)>, out: std::sync::mpsc::Sender<std::result::Result<usize, (u16, String)>> },
 }
 
 /// The model, its revision and its level as /v1/glyd/info says them (the server's name, and nothing, where it has no description).
@@ -418,11 +423,12 @@ pub(super) fn handle(sh: &super::Shared, tx: &std::sync::mpsc::Sender<super::Job
     let blocks = f.blocks.into_iter().map(|b| (b.key, crate::kv_host::HostBlock { form, bytes: b.bytes, states: b.states })).collect();
     let (out, back) = std::sync::mpsc::channel();
     let restored = engine(super::Job::Kv(KvJob::Restore { form: h.engine.clone(), blocks, out }))
-        .and_then(|()| back.recv().map_err(|_| "the engine stopped".to_string()))
-        .and_then(|r| r.map_err(|e| e.to_string()));
+        .map_err(|why| (503, why))
+        .and_then(|()| back.recv().map_err(|_| (503, "the engine stopped".to_string())))
+        .and_then(|r| r);
     match restored {
         Ok(n) => answer(s, 200, format!("{{\"name\":{},\"tokens\":{},\"blocks\":{n}}}", super::jstr(name), n * crate::kv::PAGE)),
-        Err(why) => fail(s, 409, &why),
+        Err((code, why)) => fail(s, code, &format!("the KV file {name} is not restored: {why}")),
     }
 }
 
@@ -474,7 +480,7 @@ mod tests {
         for good in ["conv1", "a.b_c-d", "0"] {
             assert!(valid_name(good), "{good}");
         }
-        for bad in ["", "../x", "a/b", "a\\b", ".hidden", "a..b", "x\0", &"a".repeat(65), "é"] {
+        for bad in ["", "../x", "a/b", "a\\b", ".hidden", "a..b", "x\0", &"a".repeat(65), "é", "NUL", "con", "Com1", "lpt9.x", "aux.glydkv"] {
             assert!(!valid_name(bad), "{bad:?}");
         }
         assert_eq!(path_of(std::path::Path::new("/d"), "c1"), Some(std::path::PathBuf::from("/d/c1.glydkv")));
@@ -613,6 +619,12 @@ mod tests {
         write_file(&dir.join("other.glydkv"), &write_bytes(&f)).unwrap();
         let (st, b) = post(second, "/v1/glyd/kv/restore", r#"{"name":"other"}"#, true);
         assert!(st == 409 && b.contains("holds org/other at level linnet; this server serves fake at level (none said)"), "{st} {b}");
+        // a file whose checksum holds but one of whose blocks this engine cannot read: refused whole, nothing kept
+        let mut g = read(&std::fs::read(&path).unwrap()).unwrap();
+        g.blocks[1].bytes.pop();
+        write_file(&dir.join("badblock.glydkv"), &write_bytes(&g)).unwrap();
+        let (st, b) = post(second, "/v1/glyd/kv/restore", r#"{"name":"badblock"}"#, true);
+        assert!(st == 400 && b.contains("block 1 of the file is not one this engine reads"), "{st} {b}");
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[40] ^= 1;
         write_file(&dir.join("bad.glydkv"), &bytes).unwrap();
@@ -621,7 +633,7 @@ mod tests {
         // (what the directory holds: the three files written, nothing else)
         let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         names.sort();
-        assert_eq!(names, ["bad.glydkv", "conv-1.glydkv", "other.glydkv"]);
+        assert_eq!(names, ["bad.glydkv", "badblock.glydkv", "conv-1.glydkv", "other.glydkv"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
