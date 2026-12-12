@@ -213,7 +213,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1").on(&["run", "serve", "service", "connect"]),
     Flag::new("host-margin", "GIB", "the computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things").global("6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB").on(&["run", "serve", "service", "fit", "preflight", "prepare"]),
     Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free").on(&["run", "serve", "fit", "preflight", "prepare", "bench"]),
-    Flag::new("image-fetch-timeout", "SECS", "the most seconds an image URL's fetch may take, its redirects with it").model("30").on(&["serve", "service"]),
+    Flag::new("image-fetch-timeout", "SECS", "the most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it").model("30").on(&["serve", "service"]),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off").on(&["serve", "service"]),
     Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "names", "supports", "preflight", "bench"]),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m").on(&["service"]),
