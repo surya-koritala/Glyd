@@ -1425,6 +1425,14 @@ pub(crate) fn media_of(a: &Args) -> Done<crate::vision::Media> {
             Refusal::new(format!("--max-image-fetch-size {t}: not a number of bytes"), "Give the most bytes an image may be, 1 or more (64 MiB by default)")
         })?;
     }
+    if let Some(t) = a.flag("media-memory") {
+        m.memory = Some(t.trim().parse::<usize>().ok().filter(|&n| n >= 1 << 20).ok_or_else(|| {
+            Refusal::new(
+                format!("--media-memory {t}: not a number of bytes, 1 MiB or more"),
+                "Give the most bytes decoding images and audio may hold at once, 1048576 or more (a quarter of the computer's memory, at most 4 GiB, by default)",
+            )
+        })?);
+    }
     Ok(m)
 }
 
@@ -3850,18 +3858,21 @@ mod tests {
             "5",
             "--max-image-fetch-size",
             "1000",
+            "--media-memory",
+            "1073741824",
         ]))
         .ok()
         .unwrap();
         assert_eq!(
-            (m.domains, m.allow_private, m.per_prompt, m.per_prompt_audio, m.timeout.as_secs(), m.max_bytes),
-            (vec!["images.example.org".to_string(), "cdn.example.org".to_string()], true, 3, 2, 5, 1000)
+            (m.domains, m.allow_private, m.per_prompt, m.per_prompt_audio, m.timeout.as_secs(), m.max_bytes, m.memory),
+            (vec!["images.example.org".to_string(), "cdn.example.org".to_string()], true, 3, 2, 5, 1000, Some(1 << 30))
         );
         for (words, said) in [
             (["--limit-mm-per-prompt", r#"{"video": 1}"#], "video is not read"),
             (["--limit-mm-per-prompt", "4"], "not a JSON object"),
             (["--image-fetch-timeout", "0"], "not a number of seconds"),
             (["--max-image-fetch-size", "big"], "not a number of bytes"),
+            (["--media-memory", "1000"], "1 MiB or more"),
         ] {
             assert!(media_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
         }
