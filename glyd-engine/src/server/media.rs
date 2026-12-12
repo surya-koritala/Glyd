@@ -173,6 +173,8 @@ static BUDGET: LazyLock<Arc<Budget>> = LazyLock::new(|| Arc::new(Budget::new(cra
 struct Scope {
     client: u128,
     gone: Option<Arc<AtomicBool>>,
+    /// When the request's fetches of media end, all of them together (`fetch_until`): set by its first.
+    fetches_end: Option<Instant>,
     held: Vec<Permit>,
     read: HashMap<[u8; 32], Arc<Image>>,
 }
@@ -216,9 +218,20 @@ pub(crate) fn within<T>(client: u128, gone: Option<Arc<AtomicBool>>, f: impl FnO
             let _mine = SCOPE.with(|s| s.replace(before));
         }
     }
-    let before = SCOPE.with(|s| s.replace(Some(Scope { client, gone, held: Vec::new(), read: HashMap::new() })));
+    let before = SCOPE.with(|s| s.replace(Some(Scope { client, gone, fetches_end: None, held: Vec::new(), read: HashMap::new() })));
     let _restore = Restore(before);
     f()
+}
+
+/// When the fetch of a media URL that starts now ends, every redirect and the body with it: `timeout` from now, and no later than the end of the time
+/// the request's fetches have together, twice `timeout` from its first (so a prompt of 32 URLs that each take just under `timeout` is cut there, and
+/// a URL that redirects again and again too). Outside a request, `timeout` from now.
+pub(crate) fn fetch_until(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    SCOPE.with(|s| match s.borrow_mut().as_mut() {
+        Some(s) => (*s.fetches_end.get_or_insert(now + 2 * timeout)).min(now + timeout),
+        None => now + timeout,
+    })
 }
 
 /// Whether the request this thread answers has been given up: its client went.

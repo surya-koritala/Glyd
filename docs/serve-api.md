@@ -1941,7 +1941,10 @@ past them); the request's head is read within 30 s and its body within 120 s. No
 - A request for a prompt's tokens (`/tokenize`, `/v1/glyd/tokenize`, `/apply-template`) or for their text (`/detokenize`) takes at most twice the context,
   and at least 131,072 tokens (vLLM's `max_tokenize_tokens` where it is not set); more is refused in words. A prompt for a reply is held to the context.
 - The images of a model that reads them (an `image_url` part, an Anthropic `image` block, Ollama's `images`): an http(s) URL is fetched within 30 s and 64
-  MiB, its redirects one at a time, each hop's host checked; a host on this computer or its network is never fetched, nor a file; a prompt carries at most 16.
+  MiB, the 30 s the whole fetch's (every redirect and the body, one deadline, not each hop's), at most 5 redirects followed one at a time, each hop's
+  host checked; a request's URLs together, fetched one after another, within twice the time (60 s from its first); a client that disconnects stops its
+  request's fetches at the next hop or piece of a body; a host on this computer or its network is never fetched, nor a file; a prompt carries at
+  most 16. A clip's URL is fetched the same way.
   The operator sets them (each a flag, its `GLYD_` variable and its config key, as the table has them): `--allowed-media-domains a.org,b.org` (vLLM's:
   only these hosts, else `The URL must be from one of the allowed domains: [...]. Input URL domain: ...`), `--media-allow-private-urls` (llama.cpp's: hosts
   on this computer or its network too), `--limit-mm-per-prompt '{"image": 4, "audio": 2}'` (vLLM's: `At most 4 image(s) may be provided in one prompt.`;
