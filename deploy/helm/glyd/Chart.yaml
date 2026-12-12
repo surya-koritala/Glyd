@@ -1,0 +1,17 @@
+apiVersion: v2
+name: glyd
+description: One model served by `glyd serve` on Kubernetes - its pods, service, cache volume and disruption budget, with optional monitoring and dashboards.
+type: application
+# The chart's own version; appVersion is the Glyd release whose image it runs by default (image.tag says another).
+version: 0.1.0
+appVersion: "0.40.0"
+# (1.30: the preStop sleep action, on by default)
+kubeVersion: ">=1.30.0-0"
+home: https://getglyd.com
+sources:
+  - https://github.com/surya-koritala/Glyd
+keywords:
+  - llm
+  - inference
+  - openai
+  - gpu
