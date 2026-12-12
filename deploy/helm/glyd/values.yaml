@@ -1,0 +1,258 @@
+# One model service: `glyd serve MODEL` in a pod on a GPU node, behind a Service. Install the chart once for each model.
+# No secret is ever a value here: the API key, a Hub token and TLS files are named by the Secret that holds them.
+# The guide's page "Kubernetes: the Helm chart" (docs/guide/src/kubernetes.md) says what each setting does and what was run.
+
+model:
+  # What `glyd serve` serves (required): a catalog name (granite4.2:3b), a Hub name with its level (ORG/NAME:linnet), or a directory under the
+  # cache volume (/home/glyd/.cache/...). The first start downloads it into the cache volume; a later start reads it from there.
+  name: ""
+  # --ctx: the context window in tokens (0: what fits the GPU, the server's own choice)
+  context: 0
+  # --users: requests that run at once (0: the server's default, 4)
+  users: 0
+  # --yes: take the steps a level that does not load as asked needs (a lower level, or one that costs more than 30% of the speed), without asking.
+  # Left false, such a start is refused (exit 3) and the pod says why in its log.
+  acceptSteps: false
+
+image:
+  # The engine's image (docker/Dockerfile, target gpu), built from each release's signed files for linux/amd64 and linux/arm64. It runs on a GPU node
+  # and, with gpu.count 0, on the CPU backend. The `-cpu` tags are the compression program alone and cannot serve.
+  repository: ghcr.io/surya-koritala/glyd
+  # Default: the chart's appVersion. A digest pins it: tag "0.40.0@sha256:..."
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# The API key that guards the API and /metrics: the Secret that holds it and its key in it (kubectl create secret generic glyd-key --from-literal=key=...).
+# The server listens on 0.0.0.0 in the pod, which needs a key: with no secretName the chart refuses, unless insecureNoAuth says an open server is meant.
+apiKey:
+  secretName: ""
+  secretKey: key
+insecureNoAuth: false
+
+# A Hub token for gated models (HF_TOKEN in the pod), by the Secret that holds it.
+hubToken:
+  secretName: ""
+  secretKey: token
+
+# The replicas (with autoscaling on: only the first count)
+replicas: 1
+
+# How a replica is replaced (an upgrade, a change of these values). A new pod is made ready before an old one drains: that needs room for one more pod
+# (a spare GPU). With no spare GPU, set maxSurge 0 and maxUnavailable 1: one replica is down while it is replaced.
+updateStrategy:
+  maxSurge: 1
+  maxUnavailable: 0
+
+server:
+  port: 8000
+  # --drain-timeout: how long SIGTERM waits for the requests in flight (the pod's grace period is this, preStopSleepSeconds and 15 s more)
+  drainTimeoutSeconds: 30
+  # How long a pod that is being removed keeps serving before its drain begins, so that the Service stops sending it requests first
+  preStopSleepSeconds: 10
+  # --access-log: a line on the standard error for each request answered (no query, header or body)
+  accessLog: false
+  # --host-margin: GiB of the pod's memory limit the server keeps for anything but the model. The server reads the limit as the computer's memory and
+  # by default keeps 6 GiB of it (or a tenth) for "the system", which in a pod is outside the limit. Given only where resources.limits.memory is set; with
+  # no limit the server sees the node's memory and keeps its own default. null: the server's default in every case.
+  hostMarginGiB: 1
+  # More `glyd serve` flags, as written: ["--max-queued-requests", "256", "--kv-free-floor", "0.05"]
+  extraArgs: []
+  # More environment variables (a list of EnvVar objects, valueFrom included)
+  extraEnv: []
+
+# HTTPS on the server's own port (glyd serve --tls-cert/--tls-key): a Secret of type kubernetes.io/tls (tls.crt, tls.key), as cert-manager writes one.
+# The server reads the files again when they change, so a renewed Secret is taken without a restart.
+tls:
+  secretName: ""
+  # Client certificates (--tls-client-ca, --tls-client-auth): the Secret with the authority that signs them and its key in it.
+  clientCA:
+    secretName: ""
+    key: ca.crt
+  # off, optional or required. Under required the kubelet's HTTP probes (which present no certificate) cannot be answered: the probes are then
+  # TCP checks, which see that the server listens (loaded) but not that it drains.
+  clientAuth: required
+
+# Where the downloads and the packed copies are kept (the image's /home/glyd/.cache).
+cache:
+  # persistentVolumeClaim (made by the chart), existingClaim, hostPath (a directory of the node) or emptyDir (gone with the pod)
+  type: persistentVolumeClaim
+  size: 200Gi
+  storageClassName: ""
+  # ReadWriteOnce holds one node's pods; replicas on several nodes need ReadWriteMany, a claim of each node's (hostPath), or emptyDir
+  accessModes:
+    - ReadWriteOnce
+  existingClaim: ""
+  hostPath: ""
+  # The claim stays when the release is uninstalled (helm.sh/resource-policy: keep), so a model is not downloaded again
+  keep: true
+
+gpu:
+  # GPUs a pod asks for (its resource below). 0 runs the model on the CPU backend (--device cpu): correct and slow, for a check with no GPU.
+  count: 1
+  resourceName: nvidia.com/gpu
+  # The node's runtime class for NVIDIA's container runtime where the cluster names one ("nvidia")
+  runtimeClassName: ""
+
+resources:
+  requests:
+    cpu: "4"
+    memory: 32Gi
+  limits:
+    memory: 64Gi
+
+nodeSelector: {}
+# NVIDIA's GPU nodes are often tainted so that only pods that ask for GPUs land on them
+tolerations:
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+
+podAnnotations: {}
+podLabels: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+probes:
+  # Until the model is loaded the port is not bound: the startup probe waits for /health for up to periodSeconds x failureThreshold (an hour), the
+  # first download included
+  startup:
+    periodSeconds: 10
+    failureThreshold: 360
+  # /ready: 503 while the server drains (and, where the release has the step watchdog, once a step hangs)
+  readiness:
+    periodSeconds: 5
+    failureThreshold: 2
+  # /health: the process is up
+  liveness:
+    periodSeconds: 10
+    failureThreshold: 3
+  # The deep probe: GET /health_generate runs one token through the model (an answer is kept 5 s), so a wedged engine fails liveness. An exec probe in
+  # the pod over plain HTTP on loopback, with the key from the environment; not with TLS on.
+  deep:
+    enabled: false
+    periodSeconds: 60
+    timeoutSeconds: 30
+    failureThreshold: 3
+
+service:
+  type: ClusterIP
+  port: 8000
+  annotations: {}
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+# The pods as a LeaderWorkerSet (leaderworkerset.x-k8s.io/v1; its controller installed) in place of a Deployment: one group a replica.
+# A group is one pod today: Glyd runs a model instance in one process on one node. A group of several nodes waits for glyd cluster (M4).
+leaderWorkerSet:
+  enabled: false
+  size: 1
+
+# The replicas set by load, from the server's own signals (the guide's Kubernetes page, Autoscaling). replicas above is then only the first count.
+autoscaling:
+  enabled: false
+  # keda: a ScaledObject whose Prometheus triggers read the signals (KEDA installed; it makes the HPA). hpa: a plain HPA over the same signals as pods
+  # metrics, served by a metrics adapter (prometheus-adapter) under the same names.
+  engine: keda
+  # The floor and the ceiling (with scaleToZero the floor is 0)
+  minReplicas: 1
+  maxReplicas: 4
+  # A replica's share of each signal (an AverageValue: the replicas wanted are the service's sum over this). The largest count any signal wants wins.
+  # null leaves a signal out.
+  targets:
+    # sequences waiting for room in the scheduler (glyd_queue_depth)
+    queuedRequests: 4
+    # prompt tokens waiting that the prefix cache does not hold (glyd_queue_uncached_prompt_tokens)
+    queuedUncachedPromptTokens: 16384
+    # the KV cache's pages in use, 0 to 1 a replica (glyd_kv_cache_usage_ratio)
+    kvCacheUsage: 0.8
+    # requests taken and not yet answered (glyd_requests_in_flight)
+    requestsInFlight: null
+    # the time to a first token, p90 over 2 minutes, of the whole service, in seconds: a Value target (replicas x p90 / this). KEDA only.
+    ttftP90Seconds: null
+  # How the count moves, as the HPA's behavior: up fast (2 pods or double each minute, after a minute's look so that a replica still loading is not
+  # counted twice), down slow (one pod each 5 minutes, after 10 minutes below). Set scaleUp's window near a replica's cold start.
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      selectPolicy: Max
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+        - type: Percent
+          value: 100
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 600
+      selectPolicy: Min
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 300
+  # The band: the count changes only where wanted / current is outside 1 +- tolerance. null: the HPA's own (0.1). A value needs Kubernetes with the
+  # HPA's configurable tolerance (the HPAConfigurableTolerance feature).
+  tolerance: null
+  keda:
+    # The Prometheus that scrapes the server (the ServiceMonitor above, or your own)
+    prometheus: http://prometheus-operated.monitoring.svc:9090
+    # A TriggerAuthentication's name, where that Prometheus needs one
+    authenticationRef: ""
+    # The labels that pick this release's series in Prometheus (default: the Prometheus Operator's, namespace and service)
+    metricSelector: ""
+    pollingInterval: 15
+    # Seconds with every signal idle before the last replica goes (scaleToZero only)
+    cooldownPeriod: 300
+  # Scale to zero (KEDA and its HTTP add-on): the floor is 0, and clients send requests to the add-on's interceptor (its proxy service) with one of
+  # these Host names; it holds them while a replica starts, up to coldStartTimeout, and then refuses it. The cold start is a pod's scheduling, its
+  # image and the model's load: the guide has the numbers recorded so far.
+  scaleToZero:
+    enabled: false
+    hosts: []
+    coldStartTimeout: 10m
+    # how long the interceptor waits for a reply's headers once a request is passed on (a reply that does not stream sends them at its end)
+    responseHeaderTimeout: 10m
+    # the interceptor's own scaling signal (requests it holds or passes) for each replica; Glyd's signals above do the rest
+    concurrencyTarget: 100
+    interceptorScaler: keda-add-ons-http-external-scaler.keda:9090
+
+metrics:
+  # A ServiceMonitor (Prometheus Operator) that scrapes /metrics with the API key from apiKey's Secret
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    labels: {}
+    # With TLS on: how Prometheus checks the server's certificate, as the ServiceMonitor's tlsConfig takes it
+    # ({ca: {secret: {name: glyd-ca, key: ca.crt}}, serverName: NAME}; a client certificate too where tls.clientAuth is required)
+    tlsConfig: {}
+  # Alerts (a PrometheusRule): each one's meaning and what to do are in the guide's runbook
+  prometheusRule:
+    enabled: false
+    labels: {}
+    # a replica's time to first token, p95 over 5 minutes, past this for 10 minutes
+    ttftP95Seconds: 10
+    # a replica's KV cache this full for 10 minutes
+    kvCacheUsage: 0.95
+    # requests waiting for room in a replica for 10 minutes
+    queueDepth: 16
+  # The Grafana dashboard as a ConfigMap, labelled for Grafana's sidecar to load it
+  dashboard:
+    enabled: false
+    labels:
+      grafana_dashboard: "1"
+    annotations: {}

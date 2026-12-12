@@ -1,0 +1,90 @@
+{{- if .Values.metrics.prometheusRule.enabled }}
+{{- $sel := printf "namespace=%q,service=%q" .Release.Namespace (include "glyd.fullname" .) }}
+{{- $p := .Values.metrics.prometheusRule }}
+# Alerts on the release's replicas, from the metrics /metrics answers today. What each means and what to do: the guide's runbook (Kubernetes page).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "glyd.fullname" . }}
+  labels:
+    {{- include "glyd.labels" . | nindent 4 }}
+    {{- with $p.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: {{ include "glyd.fullname" . }}.rules
+      rules:
+        - alert: GlydReplicaNotAnswering
+          expr: up{ {{- $sel -}} } == 0
+          for: 30m
+          labels:
+            severity: critical
+          annotations:
+            summary: "A replica of {{ include "glyd.fullname" . }} has not answered /metrics for 30 minutes"
+            description: "{{`{{ $labels.pod }}`}}: the port is bound only once the model is loaded, so this is a load longer than 30 minutes (a first download of a large model) or a process that is not running. See its log."
+        - alert: GlydReplicaNotReady
+          expr: (glyd_ready{ {{- $sel -}} } == 0) unless on (namespace, pod) (glyd_draining{ {{- $sel -}} } == 1)
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "A replica of {{ include "glyd.fullname" . }} answers but is not ready, and is not draining"
+            description: "{{`{{ $labels.pod }}`}}: /ready says why (loading, or stuck where the release has the step watchdog). /v1/glyd/info says the engine's state and its first failure."
+        - alert: GlydDrainingTooLong
+          expr: glyd_draining{ {{- $sel -}} } == 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "A replica of {{ include "glyd.fullname" . }} has drained for 10 minutes"
+            description: "{{`{{ $labels.pod }}`}}: a drain ends within --drain-timeout ({{ .Values.server.drainTimeoutSeconds }} s) and the kubelet ends the pod after its grace period; a pod still draining was signalled outside Kubernetes, or its grace period is longer than the chart sets."
+        - alert: GlydRefusingRequests
+          expr: sum by (namespace, service, code, reason) (rate(glyd_requests_refused_total{ {{- $sel -}} ,code=~"429|503",reason!="draining"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ include "glyd.fullname" . }} refuses requests for want of room ({{`{{ $labels.reason }}`}})"
+            description: "Requests are answered {{`{{ $labels.code }}`}} by an operator's bound or a full server (reason {{`{{ $labels.reason }}`}}): more replicas, or a higher bound where the GPU has room."
+        - alert: GlydSequencesFailing
+          expr: sum by (namespace, service) (rate(glyd_sequences_finished_total{ {{- $sel -}} ,reason="error"}[5m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Sequences of {{ include "glyd.fullname" . }} end in an error"
+            description: "The engine ends sequences with an error: the replicas' logs and /v1/glyd/info (state, error) say which and why."
+        - alert: GlydSlowFirstToken
+          expr: histogram_quantile(0.95, sum by (namespace, service, le) (rate(glyd_time_to_first_token_seconds_bucket{ {{- $sel -}} }[5m]))) > {{ $p.ttftP95Seconds }}
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ include "glyd.fullname" . }}: the 95th percentile of the time to a first token is over {{ $p.ttftP95Seconds }} s"
+            description: "The time to a first token includes the wait for room: see the queue and the KV cache's use on the dashboard. More replicas, or fewer users a replica."
+        - alert: GlydKVCacheFull
+          expr: max by (namespace, pod) (glyd_kv_cache_usage_ratio{ {{- $sel -}} }) > {{ $p.kvCacheUsage }}
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "The KV cache of a replica of {{ include "glyd.fullname" . }} is over {{ $p.kvCacheUsage }} full"
+            description: "{{`{{ $labels.pod }}`}}: sequences wait for pages or are sent back (preempted). More replicas, a shorter context, or the host tier of KV pages."
+        - alert: GlydQueueBacklog
+          expr: max by (namespace, pod) (glyd_queue_depth{ {{- $sel -}} }) > {{ $p.queueDepth }}
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "More than {{ $p.queueDepth }} sequences wait for room in a replica of {{ include "glyd.fullname" . }}"
+            description: "{{`{{ $labels.pod }}`}}: the replicas take less than comes. More replicas (the autoscaling recipes), or --max-queued-requests to refuse early."
+        - alert: GlydPreempting
+          expr: sum by (namespace, pod) (rate(glyd_sequences_preempted_total{ {{- $sel -}} }[5m])) > 0.1
+          for: 10m
+          labels:
+            severity: info
+          annotations:
+            summary: "A replica of {{ include "glyd.fullname" . }} sends sequences back for room"
+            description: "{{`{{ $labels.pod }}`}}: its sequences do not fit the KV cache together and are run again or swapped (glyd_sequences_swapped_total): fewer users a replica, or more replicas."
+{{- end }}

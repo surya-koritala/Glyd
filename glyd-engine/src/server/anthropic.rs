@@ -79,7 +79,7 @@ pub fn openai_of_with(v: &Value, images: bool) -> std::result::Result<Value, Str
                 }
                 // (a text model's server refuses an image in words, as the chat, Responses and Ollama routes do: left out, the model answered
                 // about a picture it was never given)
-                Some("image") if !images => return Err(TEXT_ONLY.to_string()),
+                Some("image") if !images => return Err(format!("{TEXT_ONLY}{}", crate::dynamic::media_off_note())),
                 Some("image") => {
                     let src = b.get("source");
                     let field = |k: &str| src.and_then(|s| s.get(k)).and_then(Value::as_str).unwrap_or("");

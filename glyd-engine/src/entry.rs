@@ -4,7 +4,7 @@
 use crate::args::Args;
 use crate::ffi::{err, Result};
 
-pub const USAGE: &str = "usage: glyd-engine run MODEL[:LEVEL] [--prompt TEXT] [--host-memory GIB] | serve MODEL [--port N] [--host-memory GIB] | connect [TOOL] | doctor [--json | --bundle [FILE] | --report [MODEL ...]] [--no-logs] | login | supports MODEL | preflight [MODEL[:LEVEL]] | fetch MODEL | prepare MODEL | verify MODEL | costs MODEL[:LEVEL] [--predict] | rates [--dir DIR] | fit MODEL[:LEVEL] [--machine NAME|FILE] | rangeworker --model MODEL[:LEVEL] --layers A..B | --version\n  LEVEL: penguin (lossless; with no level named, the first that loads on this computer), kestrel (about 6.5 bits per weight; --lossy is the same), linnet (about 5.5), wren (about 4.5) or hummingbird (a mixture of experts' routed experts at about 3)";
+pub const USAGE: &str = "usage: glyd-engine run MODEL[:LEVEL] [--prompt TEXT] [--host-memory GIB] | serve MODEL [--port N] [--host-memory GIB] | batch MODEL IN OUT [--errors FILE] | connect [TOOL] | doctor [--json | --bundle [FILE] | --report [MODEL ...]] [--no-logs] | login | supports MODEL | preflight [MODEL[:LEVEL]] | fetch MODEL | prepare MODEL | verify MODEL | costs MODEL[:LEVEL] [--predict] | rates [--dir DIR] | fit MODEL[:LEVEL] [--machine NAME|FILE] | rangeworker --model MODEL[:LEVEL] --layers A..B | --version\n  LEVEL: penguin (lossless; with no level named, the first that loads on this computer), kestrel (about 6.5 bits per weight; --lossy is the same), linnet (about 5.5), wren (about 4.5) or hummingbird (a mixture of experts' routed experts at about 3)";
 
 /// The commands of the engine that `glyd` takes as its own where the engine is linked (the same words as `glyd-engine`'s): what a model is run, served, fetched, packed-for-this-GPU, checked or costed with.
 pub const COMMANDS: &[&str] = &[
@@ -26,6 +26,7 @@ pub const COMMANDS: &[&str] = &[
     "ps",
     "stop",
     "bench",
+    "batch",
     "names",
     "verify",
     "prepare",
@@ -206,6 +207,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         Some("verify") => std::process::exit(crate::cli::verify(&a)),
         // one benchmark harness over HTTP, its regression gate and the speed bar (docs/bench.md)
         Some("bench") => std::process::exit(crate::bench::cmd(&a)),
+        // a file of requests in OpenAI's batch format through a model loaded here (or a server's), its answers to a file by custom_id (src/batch.rs)
+        Some("batch") => std::process::exit(crate::batch::cmd(&a)),
         // the quality suite of a server, a lossy pack's card against the lossless level, the cards side by side (src/quality.rs, docs/quality.md)
         Some("quality") => std::process::exit(crate::quality::cmd(&a)),
         Some("prepare") => std::process::exit(crate::cli::prepare_cmd(&a)),

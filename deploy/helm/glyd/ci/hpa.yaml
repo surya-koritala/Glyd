@@ -1,0 +1,12 @@
+# Autoscaling by a plain HPA over pods metrics (a metrics adapter serves them), the pods as a LeaderWorkerSet.
+model:
+  name: granite4.2:3b
+apiKey:
+  secretName: glyd-key
+leaderWorkerSet:
+  enabled: true
+autoscaling:
+  enabled: true
+  engine: hpa
+  minReplicas: 2
+  maxReplicas: 8

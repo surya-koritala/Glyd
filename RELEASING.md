@@ -49,6 +49,30 @@ as a dry run that checks its inputs and prints what it would do. It publishes no
 pull request or site deploy. What it cannot try: PyPI's trusted publishing, the release page, the push to ghcr.io, the tap and the site
 deploy.
 
+## Two releases side by side
+
+A rolling upgrade (the Helm chart's, or any load balancer's) has replicas of the release before and of the new one answering the same clients for a
+while. The rule of what may serve side by side:
+
+- **Behind one gateway or Service**: two releases with the same HTTP contract, the `api` that `/version` and `/v1/glyd/info` say (`glyd-serve/1`).
+  Within one contract a request either release takes, both answer in the same shape: a later release adds, it does not take away or change a
+  field's kind; what `/v1/glyd/info` gained is counted by its `info_version` and a client reads the keys it knows. A release that changes `api` is
+  not rolled beside the one before it: its replicas take over at once (a second release and a switch of the Service), and its notes say so.
+- **Metrics**: every family `/metrics` of the release before exports, the new one exports, by the same name and kind; a family may be added. During
+  a roll a dashboard, an alert or an autoscaler built on the new release reads the older replicas without the families they lack.
+- **The cache's events** (`/v1/glyd/kv/events`): the same tokens name the same blocks in both (`kv::block_hash`); a change of the naming is a
+  change of `api`, so a router reading both never takes one block for another.
+- **Packs and the cache volume**: a release reads every pack format the releases before it wrote (`packcheck`, and the codec's formats in
+  `tests/format_compat.rs`); the release before need not read a format the new one writes. Replicas of two releases that share one cache volume
+  (ReadWriteMany) are safe where the new release's notes name no new pack format; otherwise give the new release its own volume for the roll.
+- **One `glyd cluster` or Starlings group, and range workers**: one release across the group. Nothing refuses a pair of releases there yet (the
+  handshake that names both versions is open work): upgrade a group whole.
+
+Each release's full CI run (the one `release_ready.sh` requires on its commit) serves the latest published release beside the commit's engine on a
+small random model on the CPU, one after the other, and fails on a broken rule (`scripts/release_skew_check.sh OLDER NEWER`): `api` the same, every
+metric family of the older in the newer, every field of the older's `/v1/glyd/info` to its second level in the newer with the same kind, and the
+same completion, chat and streamed requests answered 200 by both with the older's keys.
+
 ## Before the release
 
 - [ ] Numbers in the notes match their records (benchmarks/, research/*/results/: no number without a results file).
