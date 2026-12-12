@@ -58,6 +58,33 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- if and .Values.metrics.serviceMonitor.enabled .Values.tls.secretName (not .Values.metrics.serviceMonitor.tlsConfig) -}}
 {{- fail "metrics.serviceMonitor.tlsConfig: with TLS on, say how Prometheus checks the server's certificate (ca from a Secret, serverName; a client certificate where tls.clientAuth is required); the chart weakens no check" -}}
 {{- end -}}
+{{- with .Values.autoscaling -}}
+{{- if .enabled -}}
+{{- if not (has .engine (list "keda" "hpa")) -}}
+{{- fail "autoscaling.engine: keda or hpa" -}}
+{{- end -}}
+{{- if and .scaleToZero.enabled (ne .engine "keda") -}}
+{{- fail "autoscaling.scaleToZero: scale to zero needs KEDA and its HTTP add-on (engine keda); an HPA keeps one replica at least" -}}
+{{- end -}}
+{{- if and .scaleToZero.enabled (not .scaleToZero.hosts) -}}
+{{- fail "autoscaling.scaleToZero.hosts: name the Host names clients send through the add-on's interceptor" -}}
+{{- end -}}
+{{- if and (not .scaleToZero.enabled) (lt (int .minReplicas) 1) -}}
+{{- fail "autoscaling.minReplicas: 1 at least (scaleToZero.enabled makes the floor 0)" -}}
+{{- end -}}
+{{- if lt (int .maxReplicas) (max 1 (int .minReplicas)) -}}
+{{- fail "autoscaling.maxReplicas: at least minReplicas, and 1" -}}
+{{- end -}}
+{{- if and (eq .engine "hpa") (not (kindIs "invalid" .targets.ttftP90Seconds)) -}}
+{{- fail "autoscaling.targets.ttftP90Seconds: a quantile of the service is not a pod's metric: KEDA only (engine keda)" -}}
+{{- end -}}
+{{- $any := false -}}
+{{- range $k, $v := .targets -}}{{- if not (kindIs "invalid" $v) -}}{{- $any = true -}}{{- end -}}{{- end -}}
+{{- if not $any -}}
+{{- fail "autoscaling.targets: give one signal at least" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/* A probe's handler: HTTP GET of PATH (HTTPS with TLS on), or a TCP check where client certificates are required. */}}
