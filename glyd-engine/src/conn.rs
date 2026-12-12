@@ -11,6 +11,20 @@ use tokio::sync::mpsc::Sender;
 pub trait Conn: Write + Send {
     /// Whether the client has closed its end (a request that waited in line for a reply nobody reads).
     fn gone(&self) -> bool;
+    /// Whether the bytes of an answer are counted against a budget as they are made (`take`), before any is written: a managed platform's instance
+    /// (`server::platforms`). A connection to a client is not.
+    fn counts(&self) -> bool {
+        false
+    }
+    /// `n` more bytes of an answer made and held for this connection's request before they are written: false where they pass its budget, and from then
+    /// on `gone` is true, so that the request is stopped as one whose client went.
+    fn take(&mut self, _n: usize) -> bool {
+        true
+    }
+    /// Why `gone` is true, as a request stopped for it says (`track_cancel`).
+    fn why_gone(&self) -> &'static str {
+        "client gone"
+    }
 }
 
 impl Conn for std::net::TcpStream {

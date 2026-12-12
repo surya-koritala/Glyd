@@ -4631,6 +4631,8 @@ pub(crate) mod tests {
         pub procs: Vec<Option<crate::sampler::Proc>>,
         /// The prompt tokens the model has run (a prompt that finds its blocks in the cache runs fewer).
         pub prefilled: Arc<std::sync::atomic::AtomicUsize>,
+        /// The tokens its decode steps have made, a row a token (a test reads it after the fake has moved into its server's thread).
+        pub decoded: Arc<std::sync::atomic::AtomicUsize>,
         /// A model that says these tokens after any prompt (then the end token 0), for the tests of what is made of a reply's text; `script_from` is the length of the prompt it was begun after.
         pub script: Option<Vec<u32>>,
         pub script_from: usize,
@@ -4714,6 +4716,7 @@ pub(crate) mod tests {
                 queries: 0,
                 procs: Vec::new(),
                 prefilled: Default::default(),
+                decoded: Default::default(),
                 script: None,
                 script_from: 0,
                 answer: None,
@@ -4862,6 +4865,7 @@ pub(crate) mod tests {
         fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
             std::thread::sleep(self.decode_delay);
             self.steps += 1;
+            self.decoded.fetch_add(rows.len(), Relaxed);
             if let Some((_, status)) = self.fault.filter(|f| f.0 == self.steps) {
                 return Err(crate::ffi::Error::of(
                     crate::ffi::Kind::of_status(status),

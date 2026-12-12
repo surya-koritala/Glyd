@@ -660,8 +660,13 @@ fn tls_check(a: &Args) -> std::result::Result<(), Refusal> {
 fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, after: Option<u16>) -> Done<std::net::SocketAddr> {
     access_check(a)?;
     let host = a.flag("host").unwrap_or("127.0.0.1").to_string();
-    let port: u16 = a.num("port", after.map_or(8000u16, |p| p.saturating_add(1)))?;
-    let explicit = a.has("port");
+    // (Vertex's port, where its routes are on and no --port is given: the platform sends its requests there)
+    let platform = crate::runtime::context::Context::current().platforms.get().and_then(|p| p.port(&|k| std::env::var(k).ok())).filter(|_| !a.has("port"));
+    let port: u16 = match platform {
+        Some(p) => p,
+        None => a.num("port", after.map_or(8000u16, |p| p.saturating_add(1)))?,
+    };
+    let explicit = a.has("port") || platform.is_some();
     // SIGTERM stops the server taking requests and lets those in flight end (up to --drain-timeout seconds), then ends the process
     crate::ops::drain_on_sigterm(crate::ops::Life::global(), std::time::Duration::from_secs(a.num("drain-timeout", crate::ops::DRAIN_SECONDS)?), |_| {});
     // the checks of the Host and the Origin are on for every address of this computer's own, a loopback one the user names included; an address that is not is open to the network, with the key (or the user's word) it was let start with
@@ -1557,6 +1562,29 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             let _ = crate::runtime::context::Context::current().admission.set(b);
         }
         Err(r) => return fail(ui, &r),
+    }
+    // (and the managed platforms' routes it serves, #593)
+    match crate::server::platforms::Platforms::of(a.flag("platform-routes"), &|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
+        Ok(mut p) => {
+            if let Some(t) = a.flag("platform-answer-bytes") {
+                match t.trim().parse::<usize>().ok().filter(|&n| n >= 1024) {
+                    Some(n) => p.answer_bytes = Some(n),
+                    None => {
+                        return fail(
+                            ui,
+                            &Refusal::new(
+                                format!("--platform-answer-bytes {t}: not a number of bytes of 1024 or more"),
+                                "Give a number of bytes, as 33554432 for 32 MiB",
+                            ),
+                        )
+                    }
+                }
+            }
+            let _ = crate::runtime::context::Context::current().platforms.set(p);
+        }
+        Err(why) => {
+            return fail(ui, &Refusal::new(format!("--platform-routes: {why}"), "Name vertex, kserve or sagemaker, between commas (docs/serve-api.md)"))
+        }
     }
     // (and of its Responses API's store of finished responses)
     match responses_of(a) {
