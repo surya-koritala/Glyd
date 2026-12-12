@@ -62,7 +62,12 @@ then the run says it stopped and ends with status 1. To send the failed lines ag
 ## Against a server that is running
 
 `glyd batch --against http://HOST:PORT requests.jsonl answers.jsonl` sends the file to a server that is already running, any
-OpenAI-compatible one, in place of loading a model. Its key is read from `GLYD_API_KEY`, `VLLM_API_KEY` or `OPENAI_API_KEY`.
+OpenAI-compatible one, in place of loading a model. A key is sent only where you say which: `--api-key-env NAME` sends the key the
+environment variable `NAME` holds (`GLYD_API_KEY=... glyd batch --against https://... --api-key-env GLYD_API_KEY ...`), and
+`OPENAI_API_KEY` is read for OpenAI's own API alone (`https://api.openai.com`). A key kept for one server is not sent to another
+unasked. The key goes over `https://`, or over `http://` to this computer (`localhost`, `127.0.0.1`, `::1`); to send it over plain
+`http://` to another computer, where anyone on the way can read it, add `--send-key-over-http`. The key is never written to the output
+file, the errors file or a line on the standard error.
 `--in-flight N` sets how many requests are sent at once: by default twice what the server says it runs at once (a Glyd server says it
 in `/v1/glyd/info`), else 16.
 

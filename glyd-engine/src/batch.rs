@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 pub const URLS: &[&str] = &["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/embeddings", "/v1/rerank", "/v1/score"];
 
 /// The flags that are the runner's own: what is left is the model's, given to `serve` as they are.
-const OWN: &[&str] = &["against", "by-prefix", "errors", "hf-token", "in-flight"];
+const OWN: &[&str] = &["against", "api-key-env", "by-prefix", "errors", "hf-token", "in-flight", "send-key-over-http"];
 
 /// Set where SIGTERM stops a run whose model is loaded here: no line is sent after it.
 static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -521,9 +521,50 @@ pub fn ask_server(client: &crate::net::Client, base: &str, key: Option<&str>, li
     }
 }
 
-/// The key to send a server: the one its run was given (`GLYD_API_KEY`, `VLLM_API_KEY`), else an OpenAI key, as the SDKs read it.
-fn key_from_env() -> Option<String> {
-    ["GLYD_API_KEY", "VLLM_API_KEY", "OPENAI_API_KEY"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+/// The variables a key is often kept in, which `--against` reads for no server but as `key_for` says.
+const KEY_VARIABLES: [&str; 3] = ["GLYD_API_KEY", "VLLM_API_KEY", "OPENAI_API_KEY"];
+
+/// The key `--against URL` sends, where it sends one: the variable `--api-key-env NAME` names, the user's choice of a key for that server; else
+/// `OPENAI_API_KEY` where the URL is OpenAI's own API over https (`https://api.openai.com`, the server the OpenAI SDKs pair that variable with); else
+/// none. A key kept in the environment for one server is never sent to another unasked. It goes over https, or over http to this computer
+/// (`localhost`, 127.0.0.0/8, `::1`); over plain http to another computer, where anyone on the way can read it, only with `--send-key-over-http`.
+/// Refused in words that never hold the key. `env`: the environment's variables (`std::env::var`'s; a test's own).
+fn key_for(url: &str, a: &Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<String>, String> {
+    let host = host_of(url);
+    let key = match a.flag("api-key-env") {
+        Some(name) => Some(env(name).filter(|v| !v.is_empty()).ok_or_else(|| format!("--api-key-env {name}: {name} is not set, or is empty"))?),
+        None if url.starts_with("https://") && host.eq_ignore_ascii_case("api.openai.com") => env("OPENAI_API_KEY").filter(|v| !v.is_empty()),
+        None => None,
+    };
+    if key.is_some() && url.starts_with("http://") && !loopback(host) && !a.has("send-key-over-http") {
+        return Err(format!(
+            "--against {}: the key would cross the network in plain http, where anyone on the way can read it: give the server's https:// address, \
+             or --send-key-over-http to send it so anyway",
+            crate::net::shown(url)
+        ));
+    }
+    Ok(key)
+}
+
+/// The host of an http(s) URL: no user, no port, an IPv6 address without its brackets.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = hostport.rsplit_once('@').map_or(hostport, |(_, h)| h);
+    match hostport.strip_prefix('[') {
+        Some(h) => h.split(']').next().unwrap_or(""),
+        None => hostport.rsplit_once(':').map_or(hostport, |(h, _)| h),
+    }
+}
+
+/// Whether a host is this computer: `localhost`, or a loopback address (an IPv4-mapped one too).
+fn loopback(host: &str) -> bool {
+    use std::net::IpAddr;
+    host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| match ip {
+            IpAddr::V6(v) => v.is_loopback() || v.to_ipv4_mapped().is_some_and(|x| x.is_loopback()),
+            v4 => v4.is_loopback(),
+        })
 }
 
 /// The errors file where none is named: OUT's name with `.errors.jsonl` in place of its `.jsonl` (out.jsonl: out.errors.jsonl), beside it.
@@ -627,7 +668,7 @@ fn concurrency_of(c: &crate::net::Client, base: &str, key: Option<&str>) -> Opti
 
 /// `glyd batch`: see the top of this file. The exit status.
 pub fn cmd(a: &Args) -> i32 {
-    match go(a) {
+    match go_with(a, &|k| std::env::var(k).ok()) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("glyd batch: {e}");
@@ -636,20 +677,34 @@ pub fn cmd(a: &Args) -> i32 {
     }
 }
 
+#[cfg(test)]
 fn go(a: &Args) -> Result<i32, String> {
+    go_with(a, &|_| None)
+}
+
+/// `cmd`'s run, `env` the environment's variables (`key_for`).
+fn go_with(a: &Args, env: &dyn Fn(&str) -> Option<String>) -> Result<i32, String> {
     let against = a.flag("against").map(|u| u.trim_end_matches('/').to_string());
     let (model, input, output) = match (&against, a.pos.as_slice()) {
         (Some(_), [_, i, o]) => (None, i, o),
         (None, [_, m, i, o]) => (Some(m.as_str()), i, o),
         _ => return Err(USAGE.to_string()),
     };
+    let mut against_key = None;
     if let Some(u) = &against {
         if !u.starts_with("http://") && !u.starts_with("https://") {
             return Err(format!("--against {}: a server's address, as http://127.0.0.1:8000", crate::net::shown(u)));
         }
+        // (the key it sends, and where it may: `key_for`, before anything is read or written)
+        against_key = key_for(u, a, env)?;
         // (the model's flags are the server's own there: one given here would do nothing)
         if let Some((f, _)) = a.flags.iter().find(|(k, _)| !OWN.contains(&k.as_str())) {
             return Err(format!("--{f} is a flag of the model loaded here, and --against's server has its own settings: leave it out"));
+        }
+    }
+    if against.is_none() {
+        if let Some(f) = ["api-key-env", "send-key-over-http"].into_iter().find(|f| a.flag(f).is_some() || a.has(f)) {
+            return Err(format!("--{f} goes with --against: a model loaded here is sent its lines under a key only the run has"));
         }
     }
     let (input, output) = (Path::new(input), Path::new(output));
@@ -709,7 +764,17 @@ fn go(a: &Args) -> Result<i32, String> {
         return Ok(status(failed_before));
     }
     let (base, key) = match (&against, model) {
-        (Some(u), _) => (u.clone(), key_from_env()),
+        (Some(u), _) => {
+            let key = against_key;
+            if key.is_none() && KEY_VARIABLES.iter().any(|k| env(k).is_some_and(|v| !v.is_empty())) {
+                eprintln!(
+                    "glyd batch: no key is sent to {} ({} are sent to no server unasked): --api-key-env NAME sends the key NAME holds",
+                    crate::net::shown(u),
+                    KEY_VARIABLES.join(", ")
+                );
+            }
+            (u.clone(), key)
+        }
         (None, Some(m)) => serve_here(a, m)?,
         (None, None) => return Err(USAGE.to_string()),
     };
@@ -1065,6 +1130,88 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), format!("{whole}\n{}\n", result_line("batch_req_3", "b", 200, "r", "{}")));
         // (and another user's file, or a directory, is not one to write: a directory here)
         assert!(Results::open(&d).err().unwrap().contains(&d.display().to_string()));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// The key `--against` sends: only the variable `--api-key-env` names, or OPENAI_API_KEY to OpenAI's own API over https; never one kept for
+    /// another server unasked; over https or to this computer, over plain http to another computer only with `--send-key-over-http`; refused in
+    /// words that do not hold it.
+    #[test]
+    fn the_key_goes_where_it_is_asked_to_and_not_in_clear_text() {
+        let env = |k: &str| match k {
+            "OPENAI_API_KEY" => Some("sk-openai-secret".to_string()),
+            "GLYD_API_KEY" => Some("glyd-secret".to_string()),
+            "MINE" => Some("mine-secret".to_string()),
+            "EMPTY" => Some(String::new()),
+            _ => None,
+        };
+        let key = |url: &str, extra: &[&str]| {
+            let mut w = vec!["batch", "--against", url];
+            w.extend_from_slice(extra);
+            w.extend_from_slice(&["in", "out"]);
+            key_for(url, &Args::from(w.iter().map(|s| s.to_string())), &env)
+        };
+        // the environment's keys go nowhere unasked: OPENAI_API_KEY to OpenAI's API over https alone
+        for url in ["http://10.0.0.5:8000", "https://example.com", "http://127.0.0.1:8000", "http://api.openai.com"] {
+            assert_eq!(key(url, &[]), Ok(None), "{url}");
+        }
+        assert_eq!(key("https://api.openai.com/v1", &[]).unwrap().as_deref(), Some("sk-openai-secret"));
+        assert_eq!(key("https://API.OpenAI.com", &[]).unwrap().as_deref(), Some("sk-openai-secret"));
+        // the one named: over https anywhere, over http to this computer
+        for url in ["https://example.com", "https://10.0.0.5:8443", "http://127.0.0.1:8000", "http://localhost:9", "http://[::1]:9", "http://127.9.9.9"] {
+            assert_eq!(key(url, &["--api-key-env", "MINE"]).unwrap().as_deref(), Some("mine-secret"), "{url}");
+        }
+        // over plain http to another computer: refused, in words that do not hold the key, unless asked for in words
+        for url in ["http://10.0.0.5:8000", "http://example.com", "http://[2001:db8::1]:80", "http://user:pw@example.com", "http://localhost.example.com"] {
+            let e = key(url, &["--api-key-env", "MINE"]).unwrap_err();
+            assert!(e.contains("plain http") && e.contains("--send-key-over-http") && !e.contains("mine-secret") && !e.contains("pw@"), "{url}: {e}");
+            assert_eq!(key(url, &["--api-key-env", "MINE", "--send-key-over-http"]).unwrap().as_deref(), Some("mine-secret"), "{url}");
+        }
+        // a name that holds nothing
+        for name in ["NOPE", "EMPTY"] {
+            let e = key("https://example.com", &["--api-key-env", name]).unwrap_err();
+            assert!(e.contains(&format!("--api-key-env {name}: {name} is not set")), "{e}");
+        }
+        // the key's flags with no --against
+        let refused = |w: &[&str]| go(&Args::from(w.iter().map(|s| s.to_string()))).unwrap_err();
+        assert!(refused(&["batch", "--api-key-env", "MINE", "m", "in", "out"]).contains("--api-key-env goes with --against"));
+        assert!(refused(&["batch", "--send-key-over-http", "m", "in", "out"]).contains("--send-key-over-http goes with --against"));
+    }
+
+    /// Against a server with a key: with only OPENAI_API_KEY (the server's key) in the environment no key is sent (each line is refused 401 into the
+    /// errors file); with `--api-key-env` naming it every line is answered. The key is in neither file, nor in a refusal.
+    #[test]
+    fn a_key_kept_for_another_server_is_not_sent_and_is_never_written() {
+        let secret = "k-batch-secret-7f3a";
+        let addr = crate::server::tests::serve_fake_with(crate::sched::tests::Fake::new(64, 32), None, 2, false, Some(secret), &[]);
+        let base = format!("http://{addr}");
+        let d = dir();
+        let (input, out, errs) = (d.join("in.jsonl"), d.join("out.jsonl"), d.join("out.errors.jsonl"));
+        let text: Vec<String> = (0..4)
+            .map(|i| format!(r#"{{"custom_id":"q{i}","method":"POST","url":"/v1/completions","body":{{"prompt":"a b {i}","max_tokens":3,"temperature":0}}}}"#))
+            .collect();
+        std::fs::write(&input, text.join("\n") + "\n").unwrap();
+        let args = |extra: &[&str]| {
+            let mut w = vec!["batch", "--against", &base];
+            w.extend_from_slice(extra);
+            w.extend_from_slice(&[input.to_str().unwrap(), out.to_str().unwrap()]);
+            Args::from(w.iter().map(|s| s.to_string()))
+        };
+        let env = |k: &str| (k == "OPENAI_API_KEY" || k == "MY_SERVER_KEY").then(|| secret.to_string());
+        assert_eq!(go_with(&args(&[]), &env), Ok(2));
+        assert_eq!((lines_of(&out).len(), lines_of(&errs).len()), (0, 4));
+        assert!(lines_of(&errs).iter().all(|l| l.get("response").and_then(|r| r.get("status_code")).and_then(Value::as_u64) == Some(401)));
+        std::fs::remove_file(&errs).unwrap();
+        std::fs::remove_file(&out).unwrap();
+        assert_eq!(go_with(&args(&["--api-key-env", "MY_SERVER_KEY"]), &env), Ok(0));
+        assert_eq!(lines_of(&out).len(), 4);
+        for f in [&out, &errs] {
+            assert!(!std::fs::read_to_string(f).unwrap_or_default().contains(secret), "{}", f.display());
+        }
+        // a refusal says the address and the flag, not the key
+        let far = Args::from(["batch", "--against", "http://192.0.2.1:8000", "--api-key-env", "MY_SERVER_KEY", "in", "out"].map(String::from));
+        let e = go_with(&far, &env).unwrap_err();
+        assert!(e.contains("plain http") && !e.contains(secret), "{e}");
         std::fs::remove_dir_all(d).unwrap();
     }
 
