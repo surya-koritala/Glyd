@@ -1,0 +1,13 @@
+{{ include "glyd.fullname" . }} serves {{ .Values.model.name }} on {{ ternary "https" "http" (not (empty .Values.tls.secretName)) }}://{{ include "glyd.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }} (OpenAI's /v1, Anthropic's /v1/messages, Ollama's /api).
+
+The first start downloads the model into the cache volume; a pod is ready once the model is loaded:
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }} -w
+  kubectl -n {{ .Release.Namespace }} logs -f -l app.kubernetes.io/instance={{ .Release.Name }}
+
+From this computer:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "glyd.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+  curl {{ if .Values.tls.secretName }}--cacert CA.pem https{{ else }}http{{ end }}://localhost:{{ .Values.service.port }}/v1/models{{ if .Values.apiKey.secretName }} -H "Authorization: Bearer $KEY"{{ end }}
+{{- if not .Values.tls.secretName }}
+
+helm test {{ .Release.Name }} -n {{ .Release.Namespace }} asks it for a short completion.
+{{- end }}
