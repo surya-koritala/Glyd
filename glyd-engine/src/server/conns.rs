@@ -140,6 +140,25 @@ pub fn process_limits(most: usize, who: &str) -> Limits {
     with_shares(open, files, who, true)
 }
 
+/// The connections `glyd service` answers at once, each on a thread of its own, where the open-file limit allows them.
+pub const SERVICE_MOST: usize = 1024;
+
+/// The bounds of `glyd service`'s listener: its connections, each on a thread and holding two files while it is passed to a model's server (its client's
+/// socket and the server's), sized from the open-file limit (raised to the hard limit where it may be), at most `SERVICE_MOST`; and the operator's share of
+/// one address, else a quarter. Said on the standard error with `who` first.
+pub fn service_limits(who: &str) -> Limits {
+    let files = files_limit();
+    let open = files.map_or(SERVICE_MOST, |(now, _)| service_open_of(now));
+    // (the service holds no budget of bodies of its own: each is read on its connection's thread, within --max-body-bytes)
+    with_shares(open, files, who, false)
+}
+
+/// The connections the service answers at once where its open-file limit is `files`: half of what is left after `KEPT_FILES` (two files a connection), at
+/// most `SERVICE_MOST`, at least 16.
+pub fn service_open_of(files: u64) -> usize {
+    ((files.saturating_sub(KEPT_FILES) / 2) as usize).clamp(16, SERVICE_MOST)
+}
+
 /// `open` connections with the operator's shares, else the defaults (a share of the bodies where `bodies`), said once.
 fn with_shares(open: usize, files: Option<(u64, u64)>, who: &str, bodies: bool) -> Limits {
     let (per, body) = *SHARES.lock().unwrap_or_else(|e| e.into_inner());
@@ -641,6 +660,7 @@ mod tests {
         assert_eq!(open_of(1_048_576, MAX_OPEN), MAX_OPEN);
         assert_eq!(open_of(100, MAX_OPEN), 16);
         assert_eq!((default_per_address(768), default_per_address(20)), (192, 16));
+        assert_eq!((service_open_of(1024), service_open_of(1_048_576), service_open_of(100)), (384, SERVICE_MOST, 16));
         if let Some((now, was)) = files_limit() {
             assert!(now >= was, "the limit is only raised: {now} from {was}");
         }
