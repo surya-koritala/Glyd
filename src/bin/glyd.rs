@@ -166,7 +166,22 @@ fn is_model_command(cmd: &str) -> bool {
 fn is_engine_command(cmd: &str) -> bool {
     matches!(
         cmd,
-        "fit" | "pull" | "ls" | "rm" | "create" | "cp" | "show" | "service" | "ps" | "stop" | "connect" | "bench" | "names" | "rangeworker" | "config"
+        "fit"
+            | "pull"
+            | "ls"
+            | "rm"
+            | "create"
+            | "cp"
+            | "show"
+            | "service"
+            | "ps"
+            | "stop"
+            | "connect"
+            | "bench"
+            | "batch"
+            | "names"
+            | "rangeworker"
+            | "config"
     )
 }
 
@@ -1007,7 +1022,7 @@ mod tests {
 
     #[test]
     fn fit_pull_and_rangeworker_are_the_engines() {
-        for cmd in ["fit", "pull", "ls", "rm", "service", "ps", "stop", "connect", "bench", "names", "rangeworker"] {
+        for cmd in ["fit", "pull", "ls", "rm", "service", "ps", "stop", "connect", "bench", "batch", "names", "rangeworker"] {
             assert!(is_engine_command(cmd));
             let mut f = bare();
             f.external = engine_program();
