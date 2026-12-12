@@ -2476,6 +2476,8 @@ fn priority_in(sh: &Shared, v: &Value, key: u64) -> std::result::Result<i32, Str
 thread_local! {
     /// The key of the request this thread answers (`caller_of`; 0: none): the sequences it sends carry it (`Remote::start_in`), and its priority is held to it.
     static CALLER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The scope of the request this thread answers (`key_scope` of its key): the requests it begins are found by their id under it alone (`Track`).
+    static SCOPE: std::cell::Cell<[u8; 32]> = const { std::cell::Cell::new([0; 32]) };
 }
 
 /// A request's key as the scheduler tells keys apart (`ops::key_id`): of its bearer token (`Authorization`, or Anthropic's `x-api-key`, which the head reads as
@@ -2490,9 +2492,16 @@ pub(crate) fn caller_of(auth: Option<&str>) -> u64 {
 /// `f` run as the request whose `Authorization` is `auth`, on its own thread: what it sends the scheduler carries its key (`CALLER`).
 fn as_caller<T>(auth: Option<&str>, f: impl FnOnce() -> T) -> T {
     let before = CALLER.with(|c| c.replace(caller_of(auth)));
+    let scope = SCOPE.with(|c| c.replace(key_scope(auth)));
     let r = f();
     CALLER.with(|c| c.set(before));
+    SCOPE.with(|c| c.set(scope));
     r
+}
+
+/// The key scope of the request this thread answers (`as_caller`).
+fn scope() -> [u8; 32] {
+    SCOPE.with(|c| c.get())
 }
 
 /// The key of the request this thread answers (`as_caller`).
@@ -2926,7 +2935,7 @@ fn refuse_prompt(s: &mut dyn Conn, req: &Req, e: &Error) {
 
 /// One completions request on `s`: chat (messages) or plain (a prompt); or, at /v1/glyd/tokenize (`counts`), its prompt's tokens alone, counted and, where asked for, listed (a chat's where it has
 /// messages), made as its reply's would be.
-fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, chat: bool, id: u64) {
+fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, chat: bool) {
     let bad = |s: &mut dyn Conn, msg: &str| respond_with(s, 400, "application/json", &req.cors, error_body(msg, 400).as_bytes());
     let body = match json_body(req) {
         Ok(b) => b,
@@ -3037,8 +3046,10 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     }
     let prompt_tokens: usize = prompts.iter().map(|p| p.ids.len()).sum();
     let remote = Remote { tx: tx.clone(), window: sh.window };
-    let ident = format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, api.request_id.clone().unwrap_or_else(|| id.to_string()));
-    if !track_begin(&sh.rt, &ident) {
+    // (the reply's id: the request's own `request_id` where it gave one, else 128 random bits, which no other caller can tell from its own ids)
+    let ident = format!("{}-{}", if chat { "chatcmpl" } else { "cmpl" }, api.request_id.clone().unwrap_or_else(|| crate::service::random_hex(16)));
+    let scope = key_scope(req.auth.as_deref());
+    if !track_begin(&sh.rt, &ident, &scope) {
         return bad(s, &format!("a request with the id {ident} is running: an id names one request at a time"));
     }
     let created = now();
@@ -3152,7 +3163,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 if i == 0 {
                     found.push(h.cached.clone());
                 }
-                track_seq(&sh.rt, &ident, &h.abort);
+                track_seq(&sh.rt, &ident, &scope, &h.abort);
                 let (c, o, pace) = (Choice::new(cfg.clone()), out_tx.clone(), api.pace());
                 let announce = (i == 0 && api.n > 1).then(|| first_tx.clone());
                 sc.spawn(move || drive(idx, h, c, tok, pace, o, announce));
@@ -3259,7 +3270,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             }
         }
         if gone {
-            track_cancel(&sh.rt, &ident, "client gone");
+            track_cancel(&sh.rt, &ident, &scope, "client gone");
         }
         if gone || failure.is_some() {
             for a in &aborts {
@@ -3269,7 +3280,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         drop(out_rx);
     });
     // (each choice's thread has seen its sequence end: the engine has let go of them all)
-    track_end(&sh.rt, &ident, failure.as_deref());
+    track_end(&sh.rt, &ident, &scope, failure.as_deref());
     if let Some(msg) = failure {
         eprintln!("glyd: a request failed: {msg}");
         return if started {
@@ -3633,7 +3644,7 @@ fn abort_request(s: &mut dyn Conn, req: &Req, ctx: &Ctx) {
             }
             track_cancel_all(&ctx.rt, "asked").len()
         }
-        Ok(Some(rids)) => rids.iter().map(|r| track_cancel_named(&ctx.rt, r, "asked")).sum(),
+        Ok(Some(rids)) => rids.iter().map(|r| track_cancel_named(&ctx.rt, r, &key_scope(req.auth.as_deref()), "asked")).sum(),
     };
     respond_with(s, 200, "application/json", &req.cors, format!("{{\"aborted\":{n}}}").as_bytes());
 }
@@ -4362,8 +4373,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                     }
                     Some(format!("{{\"cancelled\":[{}]}}", track_cancel_all(&ctx.rt, "asked").join(",")))
                 }
-                ("POST", Some(id)) => track_cancel(&ctx.rt, id, "asked"),
-                ("GET", None) => track_status(&ctx.rt, rest),
+                // (a request of the caller's own key alone: another key's is not there, as an id no request has)
+                ("POST", Some(id)) => track_cancel(&ctx.rt, id, &key_scope(req.auth.as_deref()), "asked"),
+                ("GET", None) => track_status(&ctx.rt, rest, &key_scope(req.auth.as_deref())),
                 _ => return respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
             };
             match answer {
@@ -5236,12 +5248,12 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                             Err(why) => respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
                         }
                     }
-                    _ => handle_completion(&sh, &tx, s, &req, chat, id),
+                    _ => handle_completion(&sh, &tx, s, &req, chat),
                 })
             })
         }),
         Job::Messages { s, req, count, id } => spawn_handler(s, media_client(&req), move |s| {
-            crate::otel::with_caller(Some(traced(&req, id)), || as_caller(req.auth.as_deref(), || anthropic::handle(&sh, &tx, s, &req, count, id)))
+            crate::otel::with_caller(Some(traced(&req, id)), || as_caller(req.auth.as_deref(), || anthropic::handle(&sh, &tx, s, &req, count)))
         }),
         Job::Api { s, req, kind, id } => spawn_handler(s, media_client(&req), move |s| {
             crate::otel::with_caller(Some(traced(&req, id)), || {
@@ -5391,9 +5403,11 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
 // ---- a request by its id: how it stands, and a cancel ---------------------------------------------------------------------------------------------------
 
 /// A completions request by the id its reply carries: its sequences' stop flags, why it was asked to end before its time (a cancel, its client gone), when it began, and when the engine had let go of every
-/// sequence of it and how it ended.
+/// sequence of it and how it ended. And the scope of the key it was made with (`key_scope`): its status and its cancel by id answer that key alone, and
+/// to any other the id is not there (404, as an id no request has), so one caller can neither end another's request nor learn that its id runs.
 pub(crate) struct Track {
     id: String,
+    scope: [u8; 32],
     aborts: Vec<Arc<AtomicBool>>,
     cancel: Option<&'static str>,
     began: f64,
@@ -5407,24 +5421,25 @@ fn tracks(rt: &crate::runtime::context::Context) -> std::sync::MutexGuard<'_, st
     rt.tracks.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A request begun under `id`; false where one of that id runs (an id names one request at a time). One that ended under it is forgotten.
-fn track_begin(rt: &crate::runtime::context::Context, id: &str) -> bool {
+/// A request begun under `id` by the key of `scope`; false where one of that id runs under it (an id names one request of a key at a time). One that
+/// ended under it is forgotten.
+fn track_begin(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32]) -> bool {
     let mut t = tracks(rt);
-    if t.iter().any(|x| x.id == id && x.ended.is_none()) {
+    if t.iter().any(|x| x.id == id && x.scope == *scope && x.ended.is_none()) {
         return false;
     }
-    t.retain(|x| x.id != id);
+    t.retain(|x| x.id != id || x.scope != *scope);
     while t.iter().filter(|x| x.ended.is_some()).count() >= KEPT {
         let first = t.iter().position(|x| x.ended.is_some()).expect("an ended request");
         t.remove(first);
     }
-    t.push_back(Track { id: id.to_string(), aborts: Vec::new(), cancel: None, began: crate::monitor::clock(), ended: None });
+    t.push_back(Track { id: id.to_string(), scope: *scope, aborts: Vec::new(), cancel: None, began: crate::monitor::clock(), ended: None });
     true
 }
 
-/// A sequence of request `id` begun: its stop flag, set at once where the request is asked to end already.
-fn track_seq(rt: &crate::runtime::context::Context, id: &str, abort: &Arc<AtomicBool>) {
-    if let Some(x) = tracks(rt).iter_mut().find(|x| x.id == id && x.ended.is_none()) {
+/// A sequence of request `id` (of `scope`'s key) begun: its stop flag, set at once where the request is asked to end already.
+fn track_seq(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32], abort: &Arc<AtomicBool>) {
+    if let Some(x) = tracks(rt).iter_mut().find(|x| x.id == id && x.scope == *scope && x.ended.is_none()) {
         if x.cancel.is_some() {
             abort.store(true, Ordering::Relaxed);
         }
@@ -5432,10 +5447,11 @@ fn track_seq(rt: &crate::runtime::context::Context, id: &str, abort: &Arc<Atomic
     }
 }
 
-/// Request `id` asked to end before its time, `why`: every sequence of it stops at its next step (or is skipped where its turn has not come). Its status, or None where no request has the id.
-fn track_cancel(rt: &crate::runtime::context::Context, id: &str, why: &'static str) -> Option<String> {
+/// Request `id` of `scope`'s key asked to end before its time, `why`: every sequence of it stops at its next step (or is skipped where its turn has not
+/// come). Its status, or None where no request of that key has the id.
+fn track_cancel(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32], why: &'static str) -> Option<String> {
     let mut t = tracks(rt);
-    let x = t.iter_mut().find(|x| x.id == id)?;
+    let x = t.iter_mut().find(|x| x.id == id && x.scope == *scope)?;
     if x.ended.is_none() {
         x.cancel = x.cancel.or(Some(why));
         for a in &x.aborts {
@@ -5445,10 +5461,10 @@ fn track_cancel(rt: &crate::runtime::context::Context, id: &str, why: &'static s
     Some(track_json(x))
 }
 
-/// A request that runs asked to end, `why`, by `rid`: its id as its reply has it, or as its `request_id` gave it (`chatcmpl-` or `cmpl-` before it, or an
-/// Ollama request's `ollama-`). How many were.
-fn track_cancel_named(rt: &crate::runtime::context::Context, rid: &str, why: &'static str) -> usize {
-    let named = |id: &str| id == rid || ["chatcmpl-", "cmpl-", "ollama-"].iter().any(|p| id.strip_prefix(p) == Some(rid));
+/// A request of `scope`'s key that runs asked to end, `why`, by `rid`: its id as its reply has it, or as its `request_id` gave it (`chatcmpl-` or `cmpl-`
+/// before it, or an Ollama request's `ollama-`). How many were.
+fn track_cancel_named(rt: &crate::runtime::context::Context, rid: &str, scope: &[u8; 32], why: &'static str) -> usize {
+    let named = |x: &Track| x.scope == *scope && (x.id == rid || ["chatcmpl-", "cmpl-", "ollama-"].iter().any(|p| x.id.strip_prefix(p) == Some(rid)));
     cancel_where(rt, why, named).len()
 }
 
@@ -5458,10 +5474,10 @@ fn track_cancel_all(rt: &crate::runtime::context::Context, why: &'static str) ->
     cancel_where(rt, why, |_| true)
 }
 
-/// The requests that run and that `pick` takes by their id asked to end, `why`: each one's status.
-fn cancel_where(rt: &crate::runtime::context::Context, why: &'static str, pick: impl Fn(&str) -> bool) -> Vec<String> {
+/// The requests that run and that `pick` takes asked to end, `why`: each one's status.
+fn cancel_where(rt: &crate::runtime::context::Context, why: &'static str, pick: impl Fn(&Track) -> bool) -> Vec<String> {
     let mut said = Vec::new();
-    for x in tracks(rt).iter_mut().filter(|x| x.ended.is_none() && pick(&x.id)) {
+    for x in tracks(rt).iter_mut().filter(|x| x.ended.is_none() && pick(x)) {
         x.cancel = x.cancel.or(Some(why));
         for a in &x.aborts {
             a.store(true, Ordering::Relaxed);
@@ -5471,9 +5487,9 @@ fn cancel_where(rt: &crate::runtime::context::Context, why: &'static str, pick: 
     said
 }
 
-/// Request `id` over: the engine has let go of every sequence of it (each choice's thread has seen its end), so what they held is the engine's to use again. `failure`: the error it ended with.
-fn track_end(rt: &crate::runtime::context::Context, id: &str, failure: Option<&str>) {
-    if let Some(x) = tracks(rt).iter_mut().find(|x| x.id == id && x.ended.is_none()) {
+/// Request `id` (of `scope`'s key) over: the engine has let go of every sequence of it (each choice's thread has seen its end), so what they held is the engine's to use again. `failure`: the error it ended with.
+fn track_end(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32], failure: Option<&str>) {
+    if let Some(x) = tracks(rt).iter_mut().find(|x| x.id == id && x.scope == *scope && x.ended.is_none()) {
         let how = match (failure, x.cancel) {
             (Some(e), _) => format!("failed: {e}"),
             (None, Some(_)) => "cancelled".to_string(),
@@ -5489,18 +5505,21 @@ fn track_end(rt: &crate::runtime::context::Context, id: &str, failure: Option<&s
 pub(crate) struct Tracked<'a> {
     rt: &'a crate::runtime::context::Context,
     id: String,
+    scope: [u8; 32],
     failure: std::cell::RefCell<Option<String>>,
 }
 
 impl<'a> Tracked<'a> {
-    /// Request `id` begun: None where a request with the id runs (an id names one request at a time).
+    /// Request `id` begun by the key of the request this thread answers (`scope`): None where a request of that key with the id runs (an id names one
+    /// request of a key at a time).
     fn begin(rt: &'a crate::runtime::context::Context, id: &str) -> Option<Tracked<'a>> {
-        track_begin(rt, id).then(|| Tracked { rt, id: id.to_string(), failure: Default::default() })
+        let scope = scope();
+        track_begin(rt, id, &scope).then(|| Tracked { rt, id: id.to_string(), scope, failure: Default::default() })
     }
 
     /// The request's sequence begun: its stop flag, which a cancel by id sets.
     fn seq(&self, abort: &Arc<AtomicBool>) {
-        track_seq(self.rt, &self.id, abort);
+        track_seq(self.rt, &self.id, &self.scope, abort);
     }
 
     fn failed(&self, why: &str) {
@@ -5509,19 +5528,19 @@ impl<'a> Tracked<'a> {
 
     /// The client went away: the request is said to end for it, and ends.
     fn gone(&self) {
-        track_cancel(self.rt, &self.id, "client gone");
+        track_cancel(self.rt, &self.id, &self.scope, "client gone");
     }
 }
 
 impl Drop for Tracked<'_> {
     fn drop(&mut self) {
-        track_end(self.rt, &self.id, self.failure.borrow().as_deref());
+        track_end(self.rt, &self.id, &self.scope, self.failure.borrow().as_deref());
     }
 }
 
-/// How request `id` stands, or None where no request has the id.
-fn track_status(rt: &crate::runtime::context::Context, id: &str) -> Option<String> {
-    tracks(rt).iter().find(|x| x.id == id).map(track_json)
+/// How request `id` of `scope`'s key stands, or None where no request of that key has the id.
+fn track_status(rt: &crate::runtime::context::Context, id: &str, scope: &[u8; 32]) -> Option<String> {
+    tracks(rt).iter().find(|x| x.id == id && x.scope == *scope).map(track_json)
 }
 
 /// (running, asked to end and not ended yet) of the requests.
@@ -10476,9 +10495,15 @@ pub(crate) mod tests {
 
     /// A streamed request written, and its answer read up to its first event: the reader, kept open, and the reply's id.
     fn first_event(addr: std::net::SocketAddr, body: &str) -> (BufReader<TcpStream>, String) {
+        first_event_as(addr, body, None)
+    }
+
+    /// `first_event` of a request with the `Authorization` header `auth` where it has one.
+    fn first_event_as(addr: std::net::SocketAddr, body: &str, auth: Option<&str>) -> (BufReader<TcpStream>, String) {
         let mut c = TcpStream::connect(addr).unwrap();
+        let key = auth.map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
         c.write_all(
-            format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+            format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n{key}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
                 .as_bytes(),
         )
         .unwrap();
@@ -10491,6 +10516,71 @@ pub(crate) mod tests {
             line.clear();
         }
         panic!("the stream ended before its first event");
+    }
+
+    /// A request's status and its cancel by id answer the key it was made with alone: to another key, and to a request with none, its id is not there
+    /// (404, what an id no request has is answered), SGLang's `/abort_request` by its id ends nothing, and its stream runs on; its id is 128 random bits
+    /// (a caller learns nothing of another's from its own); an id a request names itself is its key's own, so two keys may name the same one at once.
+    #[test]
+    fn a_request_by_its_id_answers_its_own_key_alone() {
+        let mut f = Fake::new(64, 32);
+        f.decode_delay = std::time::Duration::from_millis(20);
+        let addr = serve_fake(f, None, 4);
+        let (a, b) = ("Bearer tenant-a-key", "Bearer tenant-b-key");
+        let as_key = |method: &str, path: &str, key: Option<&str>| {
+            let mut h = vec![("Host", "x"), ("Content-Length", "0")];
+            if let Some(k) = key {
+                h.push(("Authorization", k));
+            }
+            ask(addr, method, path, &h)
+        };
+        let abort = |rid: &str, key: &str| {
+            let body = format!("{{\"rid\":\"{rid}\"}}");
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(
+                format!("POST /abort_request HTTP/1.1\r\nHost: x\r\nAuthorization: {key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    .as_bytes(),
+            )
+            .unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out.split_once("\r\n\r\n").unwrap().1.to_string()
+        };
+        let body = r#"{"messages":[{"role":"user","content":"tell me a story"}],"max_tokens":400,"temperature":0,"stream":true}"#;
+        let (mut ra, id) = first_event_as(addr, body, Some(a));
+        let (rb, other) = first_event_as(addr, body, Some(b));
+        for i in [&id, &other] {
+            let hex = i.strip_prefix("chatcmpl-").unwrap_or("");
+            assert!(hex.len() == 32 && hex.bytes().all(|c| c.is_ascii_hexdigit()), "{i}");
+        }
+        assert_ne!(id, other);
+        drop(rb);
+        // another key, and no key: not there
+        for key in [Some(b), None] {
+            assert_eq!(as_key("GET", &format!("/v1/glyd/requests/{id}"), key).0, 404, "{key:?}");
+            let (st, _, msg) = as_key("POST", &format!("/v1/glyd/requests/{id}/cancel"), key);
+            assert!(st == 404 && msg.contains("no request has this id"), "{key:?}: {st} {msg}");
+        }
+        assert_eq!(abort(&id, b), "{\"aborted\":0}");
+        // its own key: running, then cancelled by it
+        let (st, _, s) = as_key("GET", &format!("/v1/glyd/requests/{id}"), Some(a));
+        assert!(st == 200 && s.contains("\"state\":\"running\""), "{st} {s}");
+        let mut line = String::new();
+        assert!(ra.read_line(&mut line).unwrap() > 0, "A's stream runs on");
+        assert_eq!(abort(&id, a), "{\"aborted\":1}");
+        let mut rest = String::new();
+        ra.read_to_string(&mut rest).unwrap();
+        assert!(rest.contains("data: [DONE]"), "{rest}");
+        // an id each request names itself, the same for both keys, at once
+        let named = body.replace("\"stream\":true", "\"stream\":true,\"request_id\":\"job-1\"");
+        let (r1, i1) = first_event_as(addr, &named, Some(a));
+        let (r2, i2) = first_event_as(addr, &named, Some(b));
+        assert_eq!((i1.as_str(), i2.as_str()), ("chatcmpl-job-1", "chatcmpl-job-1"));
+        for key in [a, b] {
+            let (st, _, s) = as_key("POST", "/v1/glyd/requests/chatcmpl-job-1/cancel", Some(key));
+            assert!(st == 200 && s.contains("\"cancel\":\"asked\""), "{key}: {st} {s}");
+        }
+        drop((r1, r2));
     }
 
     /// A request by the id its reply carries: running while it runs; a cancel (POST /v1/glyd/requests/ID/cancel) makes it cancelling, then ended, cancelled, once the engine has let go of its sequences, its stream
@@ -10826,7 +10916,7 @@ pub(crate) mod tests {
             let own = rid(&[("X-Request-Id", bad)]);
             assert!(!own.is_empty() && own.bytes().all(|b| b.is_ascii_digit()), "{bad:?}: {own}");
         }
-        // (with none, the server's number: the one a reply's id has)
+        // (with none, the server's number for the request)
         let mut c = TcpStream::connect(addr).unwrap();
         let body = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#;
         c.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
@@ -10834,7 +10924,9 @@ pub(crate) mod tests {
         c.read_to_string(&mut raw).unwrap();
         let (head, b) = raw.split_once("\r\n\r\n").unwrap();
         let n = head.split("\r\nX-Request-Id: ").nth(1).and_then(|t| t.split("\r\n").next()).unwrap();
-        assert_eq!(at(&json::parse(b).unwrap(), &["id"]).as_str(), Some(format!("chatcmpl-{n}").as_str()));
+        // (the reply's id is not the number: it is 128 random bits, which no caller can tell from its own)
+        let reply = at(&json::parse(b).unwrap(), &["id"]).as_str().unwrap().to_string();
+        assert!(n.bytes().all(|c| c.is_ascii_digit()) && reply.strip_prefix("chatcmpl-").is_some_and(|h| h.len() == 32 && h != n), "{n} {reply}");
         let line =
             access_line(Some("127.0.0.1".parse().unwrap()), "POST", "/v1/chat/completions", Some(200), Duration::from_millis(1500), "job-7", Some((12, 40)));
         assert_eq!(line, "glyd: access 127.0.0.1 \"POST /v1/chat/completions\" 200 1.500s id=job-7 tokens=12/40");

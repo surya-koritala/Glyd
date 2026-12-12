@@ -682,11 +682,13 @@ pub const CMDS: &[Cmd] = &[
                  OUT's name with .errors.jsonl), and the run goes on. A run that was stopped (Ctrl-C, a kill, a server gone) and is started again with the \
                  same files sends only the lines neither file answers, so no custom_id is written twice. A line on the standard error says how far it is. \
                  Exit status 0: every line answered; 2: every line has a line, some in the errors file; 1: the run did not finish. --against URL sends the \
-                 file to a server that is running, any OpenAI-compatible one (its key from GLYD_API_KEY, VLLM_API_KEY or OPENAI_API_KEY), in place of \
-                 loading MODEL: glyd batch --against URL IN OUT.",
+                 file to a server that is running, any OpenAI-compatible one, in place of loading MODEL: glyd batch --against URL IN OUT. A key goes to \
+                 it only from the variable --api-key-env names (OPENAI_API_KEY is read for https://api.openai.com alone), over https or to this \
+                 computer; over plain http to another computer only with --send-key-over-http.",
         flags: &[],
         own: &[
             Flag::new("against", "URL", "send the file to a server that is running (http://HOST:PORT), in place of a model loaded here"),
+            Flag::new("api-key-env", "NAME", "the environment variable that holds the key --against's server takes: none is sent unless named (OPENAI_API_KEY is read for https://api.openai.com alone)"),
             Flag::new(
                 "by-prefix",
                 "",
@@ -703,6 +705,7 @@ pub const CMDS: &[Cmd] = &[
             LOSSY,
             NO_DRAFT,
             PACK,
+            Flag::new("send-key-over-http", "", "send --against's key over plain http to a server that is not on this computer, where anyone on the way can read it"),
             SPLIT,
         ],
     },
