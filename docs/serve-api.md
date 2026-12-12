@@ -161,7 +161,7 @@ glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem -
 | metric | kind | what |
 |---|---|---|
 | `glyd_requests_total{api}` | counter | requests taken for `chat_completions`, `completions`, `messages`, `responses`, `ollama` |
-| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests, or `--max-in-flight`), `connections` (50,000), `bodies` (the bodies' 1 GiB), `threads` (no thread to answer on), `queue_full` (`--max-queued-requests`), `queued_tokens` (`--max-queued-tokens`, `--first-token-target`), `kv_floor` (`--kv-free-floor`); `concurrency` (429: `--max-concurrent-requests`); and the sequences an operator's bound ended, 503: `waiting_timeout`, `running_timeout` (a request of `n` choices counts each); and those GPU memory another program took ended, 503: `gpu_memory` (The scheduler) |
+| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests, or `--max-in-flight`), `connections` (the listener's bound: 50,000, or fewer where the open-file limit is lower), `address` (one address's share of the connections, `--max-connections-per-address`), `bodies` (the bodies' 1 GiB), `address_bodies` (one address's share of the bodies, `--max-body-bytes-per-address`), `threads` (no thread to answer on), `queue_full` (`--max-queued-requests`), `queued_tokens` (`--max-queued-tokens`, `--first-token-target`), `kv_floor` (`--kv-free-floor`); `concurrency` (429: `--max-concurrent-requests`); and the sequences an operator's bound ended, 503: `waiting_timeout`, `running_timeout` (a request of `n` choices counts each); and those GPU memory another program took ended, 503: `gpu_memory` (The scheduler) |
 | `glyd_requests_in_flight` | gauge | requests taken and not yet answered to their end |
 | `glyd_prompt_tokens_total`, `glyd_prefix_cache_hit_tokens_total`, `glyd_generated_tokens_total` | counter | prompt tokens run or found in the prefix cache, those found, tokens written |
 | `glyd_sequences_finished_total{reason}` | counter | `stop`, `length`, `stopped` (the client left or cancelled), `error` |
@@ -231,7 +231,7 @@ room first. A sliding window's count is a floor, never more than can run. `/metr
 same as `glyd_capacity_sequences{tokens}`. Not here yet: the prefill rate and the decode step's time by rows and context as a profile of this machine and
 model (the step figures above are the raw input for one), a self-benchmark run on request, and the token-level API's registration with capacity (#260).
 
-SIGTERM drains: the server stops taking requests (every new one for an API is `503` with `Retry-After: 1`, `/ready` is `503 draining`; `/health`, the model list and `/metrics` still answer), lets the requests in flight end, and exits 0 when the last has ended, or 1 when `--drain-timeout SECS` (default 30) passes with some still running (they end with the process). A second SIGTERM exits at once (143). Ctrl-C is not a drain. `glyd service` drains the same way and then unloads its models. Not done yet: the experts' cache usage.
+SIGTERM drains: with `--drain-delay SECS` (0 by default; Dynamo's front end waits 5 s), `/ready` first answers `503 draining` for SECS while every request is still served, so that a load balancer that polls it stops sending before any request is refused (a Kubernetes chart's preStop wait does the same before the kubelet's SIGTERM). Then the server stops taking requests (every new one for an API is `503` with `Retry-After: 1`; `/health`, the model list and `/metrics` still answer), lets the requests in flight end, and exits 0 when the last has ended, or 1 when `--drain-timeout SECS` (default 30) passes with some still running (they end with the process). From the delay on, every answer says `Connection: close`, and when the drain begins the kept connections that wait for their next request are closed (as Go's `Server.Shutdown` closes idle ones): a client opens its next connection to a ready replica instead of meeting 503 on one it kept. A second SIGTERM exits at once (143). Ctrl-C is not a drain. `glyd service` drains the same way and then unloads its models. Not done yet: the experts' cache usage.
 
 Traces: with `OTEL_EXPORTER_OTLP_ENDPOINT` (a base URL; `/v1/traces` is added) or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (the whole URL) set, every sequence sends a span `glyd.request` (attributes `gen_ai.request.model`, `glyd.prompt_tokens`, `glyd.generated_tokens`, `glyd.finish_reason`; status error where it ended in an error) with the children `glyd.queue` (waiting for room), `glyd.prefill` (the prompt, to the first token) and `glyd.decode` (first token to the end), as OTLP over HTTP with JSON, batched by a thread of their own (up to 100 spans or a second). `OTEL_EXPORTER_OTLP_HEADERS` (`k=v,k2=v2`) carries a collector's key, `OTEL_SERVICE_NAME` (default `glyd`) names the service, `OTEL_SDK_DISABLED=true` turns it off. Off with no endpoint: nothing is sent. A collector that is down is said on stderr at most every 30 s, the spans are dropped and counted (`glyd_trace_spans_dropped_total`, `glyd_trace_spans_exported_total`), and no request is slowed. Only `http/json` is sent (the protocol variable is read and said where it asks for another). A request that carries W3C's `traceparent` header (`00-TRACE-SPAN-FLAGS`, lower-case hexadecimal, the ids not all zeros) has its sequences' spans in that trace, its `glyd.request` span the child of the caller's span, so a gateway's trace goes on into the engine; a header that is not well formed is not taken, and the request is a trace of its own. Its `tracestate` (W3C's rules: up to 32 `key=value` members, 512 characters) is the spans' `traceState`; one that breaks the rules, or comes without a `traceparent`, is not passed on. `glyd.request` carries the request's id as `gen_ai.request.id` (vLLM's attribute): the id its answer's `X-Request-Id` and its access line say. `glyd service` passes `traceparent` and `tracestate` to the model's server as the client sent them. (A context shift's re-read sequence, Ollama's `shift`, is not under it.)
 
@@ -243,7 +243,19 @@ Every answer says its request's id in `X-Request-Id`: the client's own where its
 
 ## Connections
 
-The connections are tasks of an async front end (tokio; `glyd-engine/src/server/frontend.rs`), not threads: up to 50,000 are open at once (`MAX_OPEN`), and a connection that waits for its request, for its reply or for a slow client to read costs a task. What the client sends is read within bounds (the head within 30 s of the first byte, in 64 KiB and 256 headers; the body within 120 s; an answer's write within 60 s), and a connection that sends nothing is answered 408 and closed by its time. A client that sends `Connection: keep-alive` and gets an answer with a `Content-Length` keeps the connection for its next request (60 s idle); an answer that streams (server-sent events, Ollama's lines) ends its connection, and a client that sends no word of it is answered and closed, as before. What a client sends while it is answered is held to 64 KiB (past it the connection is let go); the bodies of requests share 1 GiB; there are at most 50,000 open connections and 8,192 requests in flight, and the next is answered 503 with `Retry-After`. A request with a repeated or non-numeric `Content-Length`, or with a `Transfer-Encoding`, is refused 400. A client that disconnects while its reply is being made ends the sequence: the engine does not go on generating for nobody. A client that reads slowly holds back the thread that writes its answer (a pipe of 64 chunks sits between them), not memory.
+The connections are tasks of an async front end (tokio; `glyd-engine/src/server/frontend.rs`), not threads: up to 50,000 are open at once (`MAX_OPEN`), or fewer where the process's open-file limit is lower, and a connection that waits for its request, for its reply or for a slow client to read costs a task. What the client sends is read within bounds (the head within 30 s of the first byte, in 64 KiB and 256 headers; the body within 120 s; an answer's write within 60 s), and a connection that sends nothing is answered 408 and closed by its time. A client that sends `Connection: keep-alive` and gets an answer with a `Content-Length` keeps the connection for its next request (60 s idle); an answer that streams (server-sent events, Ollama's lines) ends its connection, and a client that sends no word of it is answered and closed, as before. What a client sends while it is answered is held to 64 KiB (past it the connection is let go); the bodies of requests share 1 GiB; there are at most 50,000 open connections and 8,192 requests in flight, and the next is answered 503 with `Retry-After`.
+
+Each client address has a share of what the server holds, so that one cannot take it from the rest (src/server/conns.rs):
+
+| Bound | Default | Past it |
+|---|---|---|
+| connections open at once, every listener of the process together | the process's open-file limit less 256 it keeps for itself, at most 50,000. At the start the soft limit is raised to the hard one where the system lets it (on macOS to at most 10,240), and the start says the number and where it comes from (`glyd: connections: up to N at once (from the open-file limit, raised from 1024 to 524288), ...`) | the kept connection that has waited longest for its next request is told to give way, and the new one waits for its place, at most 1 s; the connection told keeps its place until it has closed (so the sockets open never pass the bound) and is closed by the listener 1 s after the word whatever it is doing; where none waits, or none closes in time, 503 `connections` |
+| connections of one address (`--max-connections-per-address N`) | a quarter of the connections, at least 16 | 503 `address` at once, while other addresses are served |
+| bytes of request bodies one address holds while they are read (`--max-body-bytes-per-address N`) | 256 MiB of the 1 GiB | 503 `address_bodies`, the rest of the budget left to other addresses |
+| a kept connection's wait for its next request | 60 s | closed |
+| one client address (`--ipv6-share-prefix BITS`) | an IPv4 address; an IPv6 /64 (one IPv6 client is normally given a whole /64); an IPv4 address mapped into IPv6 (`::ffff:a.b.c.d`) is its IPv4 address. The TLS handshakes' share counts addresses the same way | 56 or 48 counts a site as one client |
+
+Behind a proxy or load balancer that is every client's one address (a reverse proxy on the same computer is 127.0.0.1), give `--max-connections-per-address 0 --max-body-bytes-per-address 0`: no share, the proxy's own limits stand for its clients. A request to a route that needs the key, without it, is answered 401 before its body is read, and one with another Host or Origin is refused before its body too: neither holds any of the budget. A request with a repeated or non-numeric `Content-Length`, or with a `Transfer-Encoding`, is refused 400. A client that disconnects while its reply is being made ends the sequence: the engine does not go on generating for nobody. A client that reads slowly holds back the thread that writes its answer (a pipe of 64 chunks sits between them), not memory.
 
 Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Responses, Ollama's) sends its sequences to the scheduler through `server::Remote`; `glyd-engine/src/engine_api.rs` names that as one request-level interface (`submit` a request, read its `Stream`, `cancel` it, `stats`), which no handler calls yet. The load test (`a_thousand_streaming_connections_all_end_without_an_error`) holds 1,000 streaming connections at once on a scheduler over a CPU fake model: all are answered 200 with their events and their `[DONE]`.
 
@@ -283,7 +295,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET`, `POST /ping` | no | SageMaker's health check (vLLM's, SGLang's and TGI's route): what `/health` answers |
 | `POST /invocations` | yes | SageMaker's one route, by the body's keys as vLLM and SGLang read them: a body with `messages` is answered as `/v1/chat/completions` (streamed or not), one with `prompt` as `/v1/completions`, one with `input` as `/v1/embeddings`; one with none of them 400 |
 | `GET /load` | yes | vLLM's count of the requests being answered: `{"server_load": N}`, what `glyd_requests_in_flight` says |
-| `GET /health_generate` | yes | SGLang's check that runs the model: one token from a prompt of token 0, greedily. 200 `{"status":"ok"}` once it comes, or once the engine has stepped while it waited (a busy engine is alive); 503 where the engine has failed, or it did neither in 20 s, or a step in flight has run 20 s or more (said at once, with how long, against the step watchdog's bound), or the model is loading or the server drains. One probe runs at a time and its answer is kept 5 s: probes that come meanwhile are given it and add no work. Its sequence counts in the scheduler's figures as any does (one at most every 5 s) |
+| `GET /health_generate` | yes | SGLang's check that runs the model: one token from a prompt of token 0, greedily. 200 `{"status":"ok"}` once it comes, or once the engine has stepped while it waited (a busy engine is alive); 503 where the engine has failed, or it did neither in 20 s, or a step in flight has run 20 s or more (said at once, with how long, against the step watchdog's bound), or the model is loading or the server drains. One probe runs at a time and its answer is kept 5 s: probes that come meanwhile are given it and add no work. Its sequence counts in the scheduler's figures as any does (one at most every 5 s), but the probe is not a request in flight (`glyd_requests_in_flight`, `--max-in-flight`): an autoscaler's in-flight signal reads 0 on an idle server that is probed, and a probe is never refused for the bound |
 | `GET /tokenizer_info` | yes | vLLM's description of the tokenizer: the special tokens tokenizer_config.json sets (`bos_token`, `eos_token`, `pad_token`, `unk_token`), the context as `model_max_length`, the tokens added to the vocabulary by id (`added_tokens_decoder`: `content`, `special`) and the chat template's text (`chat_template`). It has no `tokenizer_class`: Glyd's tokenizer is no Python class |
 | `POST /chat_tokenize` | yes | TGI's: a chat request's prompt as the template wrote it (`templated_text`) and its tokens (`tokenize_response`: each one's `id`, its `text` and the bytes of `templated_text` it stands for, `start` and `stop`; a prompt with images has each token's `text` empty and its range 0, as TGI's are where it has none) |
 | `POST /parse_function_call` | yes | SGLang's: `text`, a reply as the model would write it, read for its tool calls as the server reads the model's replies (its tokens, its family's reader, its row of the table of parsers; Tool calls and thinking by family). `normal_text` is the text the calls leave, `calls` each call's `tool_index` (its tool's place in `tools`, -1 where the request lists none of its name), `name` and `parameters` (its arguments as JSON text). The model's own row reads it: a `tool_call_parser` named is not looked up |
@@ -369,7 +381,7 @@ the address stays this computer's own. A server on another interface (`--host 0.
 
 The GPU job runs the clients against a random model made there (`glyd-engine logitsmodel qwen35 DIR --servable`: Qwen3.8's layout, a character-level tokenizer and Qwen3.8's chat template; `tests/clients/tiny_check.py`): the weights write random characters, so it checks what a client can rely on whatever they write (the shape of every reply, stream and count, and, where a grammar holds the reply, a JSON schema's document and a forced tool call's arguments being valid) through the OpenAI SDK (chat and Responses), the Anthropic SDK, the `ollama` library and LangChain, and through two agent frameworks that each take a forced call to its end (the call, the tool run with its arguments, the result sent back, the model's reply): the OpenAI Agents SDK (on chat completions and on Responses) and LlamaIndex's FunctionAgent (streamed and not), and LlamaIndex's streamed call read from chunks of 64 tokens (`stream_interval`), whose first chunk holds the call's start and its arguments. The tool each is given is the schema the check holds the call to, which it reads off the request the framework sent. Open WebUI and Continue against a real model are run in the testing phase.
 
-It sends images too, to small random models that read them (`logitsmodel lfm3-vl DIR --servable`, `granite-vision`, `minicpm-v`, `north` and `muse`: each family's own chat template and a small vision tower of its kind; `scripts/ci_serve_images.sh`, `tests/clients/image_check.py`): an image's place in the prompt is as many tokens as its size and the model's settings make it, worked out by the check apart from the engine; the same request twice is the same reply; two images, an image in a later turn and a stream are answered; an Anthropic `image` block and Ollama's `images` reach the same prompt as the `image_url` part; `--exact-replies` is refused at the start; and a model that reads text alone refuses an image in words. The pictures are made by the check and sent as data: URLs. The `muse` model reads clips of audio too (a small audio tower of the release's kind): a clip's place is its tokens between its two marks, as many as the processor's arithmetic says (one at 16 kHz and one at 44.1 kHz in two channels resampled first); the same clip twice is the same reply and another clip of the same length another; two clips and an image in one message, an `audio_url` part, a stream and Ollama's `images` carrying a clip are answered; MP3, bytes that are no WAV file, a clip past 60 seconds and a system message's clip are refused in words; and a model that reads text alone refuses an `input_audio` part.
+It sends images too, to small random models that read them (`logitsmodel lfm3-vl DIR --servable`, `granite-vision`, `minicpm-v`, `north` and `muse`: each family's own chat template and a small vision tower of its kind; `scripts/ci_serve_images.sh`, `tests/clients/image_check.py`): an image's place in the prompt is as many tokens as its size and the model's settings make it, worked out by the check apart from the engine; the same request twice is the same reply; two images, an image in a later turn and a stream are answered; an Anthropic `image` block and Ollama's `images` reach the same prompt as the `image_url` part; with `--exact-replies` the towers are left off, the text is served and an image or a clip is refused 400 in words that name the flag; and a model that reads text alone refuses an image in words. The pictures are made by the check and sent as data: URLs. The `muse` model reads clips of audio too (a small audio tower of the release's kind): a clip's place is its tokens between its two marks, as many as the processor's arithmetic says (one at 16 kHz and one at 44.1 kHz in two channels resampled first); the same clip twice is the same reply and another clip of the same length another; two clips and an image in one message, an `audio_url` part, a stream and Ollama's `images` carrying a clip are answered; MP3, bytes that are no WAV file, a clip past 60 seconds and a system message's clip are refused in words; and a model that reads text alone refuses an `input_audio` part.
 
 The clients are checked in `tests/clients/`: `run.sh URL [KEY]` runs the OpenAI, Anthropic, Ollama, LangChain and Open Responses checks (the HTTP tests of the Open Responses compliance suite, with every response and stream event checked against the specification's schema in `tests/clients/openresponses/`), each with the newest release of its library, against a running server; `openwebui_check.py`
 checks an Open WebUI container. Claude Code and Open WebUI were run against Qwen3-8B on an RTX 4080 SUPER for v0.34.0 (the numbers are in the pull request).
@@ -680,7 +692,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 - `instance_id` (added after the record): a random UUID (version 4) made once a process, the same in every answer until the process ends (SGLang's server info
   has one): a client or a router that sees another knows the server started again rather than that it reconnected to the same one.
 - `limits.max_output_tokens` (added after the record): the most a reply may be, the context but the one token a prompt is at least.
-- `limits.max_connections` is 50,000, the front end's cap on open connections (Connections, below); the record's null is of a build that said it had none.
+- `limits.max_connections` is the connections the process's listeners hold at once: 50,000, or fewer where the open-file limit is lower (Connections, below); the record's null is of a build that said it had none.
 - `limits.max_body_bytes` is the body's bound, the operator's where `--max-body-bytes` sets it.
 - The operator's bounds of the requests (version 10; Limits, below): `limits.max_in_flight` (8,192 unless `--max-in-flight` says), `max_concurrent_requests`,
   `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds` and `running_timeout_seconds`, each null where there is none (the default).
@@ -1004,8 +1016,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   inside the thinking is held there, as vLLM holds it (its thinking is then not followed: no budget, no count of it). They do nothing to a regular
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
-  (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets, with
-  requests still batched and kept prompts still gone on from, for the models it is held for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` does it another way, for every model on one GPU: prompts run one a pass, a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
+  (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
+  bit for bit, whatever else runs, for every model on one GPU it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
   experts' products differ in the last bits at several rows), and a request sent back to wait (for room, or for the KV cache made smaller while another
   program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
   some misses in its own order (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's release-format experts beside a GPU whose tensor
@@ -1293,8 +1305,9 @@ of audio in a user's message; the server says so at its start (`audio: clips of 
   release's feature extractor and model do. The template writes the part as `<|audio|>`, and the prompt has `<|soft_audio_start|>`, that many
   `<|audio|>` tokens and `<|soft_audio_end|>` there, as the release's processor puts them. The tower's rows are written over those tokens'
   embeddings at their places in the sequence when the prompt is read.
-- Bounds: a clip of at most 60 seconds and 25 MB (vLLM's bound of an uploaded clip); at most 16 clips a prompt unless
-  `--limit-mm-per-prompt '{"audio": N}'` says another (`At most N audio(s) may be provided in one prompt.`). Past them, 400 in words. The audio
+- Bounds: a clip of at most 60 seconds and 25 MB (vLLM's bound of an uploaded clip) and of at most 512 M multiplications of resampling, read from
+  its header before it is decoded; at most 16 clips a prompt unless `--limit-mm-per-prompt '{"audio": N}'` says another (`At most N audio(s) may be
+  provided in one prompt.`). Past them, 400 in words. Its decoding takes its share of the server's memory for media (`--media-memory`, Limits). The audio
   tower's room on the GPU for a clip of 60 seconds is kept beside the sequences' memory from the start.
 - A model that reads no audio refuses an `input_audio` or `audio_url` part, 400 (`a message part of type "input_audio": this model reads text only`,
   or `... text and image_url parts` for a model that reads images).
@@ -1544,10 +1557,11 @@ is computed by kernels of its own after the product, a pass's rows of all its ad
 ## Exact replies
 
 `glyd serve MODEL --exact-replies` makes a request's reply the same bits whatever the server is doing: its tokens and every log-probability
-are the same whether the request runs alone, beside other requests, arrives while others decode, is asked a second time, or is a
-conversation's next turn that goes on from what the server kept of the turn before. Requests are still batched, a round is still one pass
-for the rows that decode and the prompts that come in, and a kept prompt is still gone on from. It is off by default, and a server without
-it runs as it did.
+are the same whether the request runs alone, beside other requests, arrives while others decode, is asked a second time, is a
+conversation's next turn, or is sent back to wait and run again (for room in the KV cache, for a request of a higher priority, or for the
+KV cache made smaller while another program wants the GPU's memory). It is one mode for every model on one GPU, taken one of two ways by
+what the model is, and refused in words for the models neither way holds (below). It is off by default, and a server without it runs as
+it did.
 
 Who reads what: `serve` and `service` take the flag, the variable `GLYD_EXACT_REPLIES` (1, true, yes or on) and the config file's
 `exact_replies = true`, in `[global]` or a model's section, a flag over the variable and the variable over the file, as every setting
@@ -1559,21 +1573,39 @@ What is the same: a request with the same prompt tokens, the same sampling field
 and GPU model (two replies with the same `system_fingerprint`, which has the mode in it). A request drawn with no `seed` draws its own.
 Another GPU model, another driver's kernels or another build may round differently: the fingerprint says when.
 
-How it holds. By default a row's products are computed by the kernel that is fastest for the pass's row count, and two kernels differ in
-their sums' last bits. With exact replies a row is computed by what it is:
+Why a mode is needed. By default a row's products are computed by the kernel that is fastest for the pass's row count, two kernels differ
+in their sums' last bits, and where two tokens are near level a last bit picks the other: the reply then parts from the reply alone. The
+mode holds every row to what it is, one of two ways. The server says which at its start (`Exact replies:` or `Exact replies, one a pass:`).
+
+**Batched**, for the plain dense family (a decoder of dense attention over every key and gated MLPs, its matrices packed: every level but
+hummingbird). Requests are still batched, a round is still one pass for the rows that decode and the prompts that come in, and a kept
+prompt is still gone on from. A row is computed by what it is:
 
 - a row that decodes takes the step product in launches of at most 16 rows, whose bits are the row's own at 1 to 16 rows;
 - a prompt's row takes one tile of the prompt kernel a launch (128 rows at most), whose blocks and split of the sum are the matrix's and
   the GPU's alone; the attention's prompt kernel whatever the chunk's length, where a short chunk took the decode kernel;
 - the keys and values of a token are then one thing as a prompt's row and another as a decode step's. So the cache is gone on from where
   it holds prompts alone: a finished request's sequence is kept cut back to its prompt, blocks are found by name within prompts, and a
-  conversation's next turn finds the turn before's prompt and reads that turn's reply again, as the same conversation sent whole does. A
-  request sent back for room and run again reads its prompt as a prompt and each token it wrote a step, as it first ran.
+  conversation's next turn finds the turn before's prompt and reads that turn's reply again, as the same conversation sent whole does.
 
-At its start the server runs about a dozen passes that compare a row's logits across these cases on the GPU it is on, and refuses the
-mode in words if one bit differs, so a GPU whose kernels do not hold it is told and not served.
+**One a pass**, for every other model on one GPU: experts, recurrent layers, latent and compressed attention, sliding windows, picked keys,
+matrices held as released in FP8, the hummingbird level. The server runs it as `GLYD_ENGINE_BATCH_PREFILL=0` runs any model: each prompt
+in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16 (the bits of 1 to 16 rows are each row's
+own), a model with experts one sequence a step (a product over the experts groups a pass's rows by expert, and its sums turn on that);
+nothing kept, so a reply asked again and a next turn read their whole prompt again.
 
-What it costs, measured on one release (Granite 4.2 3B at the lossless level, an RTX 4080 SUPER, 16 users; medians of five):
+Both ways, a request sent back to wait and run again from its tokens reads its prompt as a prompt and each token it wrote a step, as it
+first ran (by default the tokens it wrote are read in one prompt pass, whose kernels can round otherwise); one swapped to the computer's
+memory and copied back goes on from its cache as it was.
+
+At its start the server runs a few passes that compare a row's logits on the GPU it is on, and refuses the mode in words if one bit
+differs, so a GPU whose kernels do not hold it is told and not served: batched, about a dozen (a prompt whole and in chunks, its last
+token from the kept prompt, a row beside 1 and 16 others and beside a prompt's chunk); one a pass, a row beside 1 and 16 others.
+
+What it costs. One a pass: prompts go one a pass. Requests that arrive together wait for each other's prompts, a next turn reads its whole
+conversation again, and a model with experts decodes one user a step, so it serves fewer tokens a second under load than without the mode;
+one user alone runs as without it. Batched, measured on one release (Granite 4.2 3B at the lossless level, an RTX 4080 SUPER, 16 users;
+medians of five):
 
 | | default | `--exact-replies` |
 | :--- | ---: | ---: |
@@ -1592,19 +1624,36 @@ Decoding costs nothing: a row that decodes takes the kernel it took. Prompts cos
 later), and a first token under load comes 39% (median) to 48% (95th percentile) later, for 2% of the tokens a second. A conversation's
 next turn reads the last reply again as part of its prompt (a reply of 500 tokens: about 60 ms here), where the default goes on from it.
 
-What it is refused for, at the start and in words: a model with experts (a product over the experts groups a pass's rows by expert), with
-recurrent layers, latent or compressed attention, a sliding window, images, or a matrix held as released in FP8; a draft model
-(`--no-draft` serves without it); a model on more than one GPU or with layers in the computer's memory; keys and values in 12-bit pages
-(`GLYD_KV=lossless`). For those, `GLYD_ENGINE_BATCH_PREFILL=0` holds every reply to the reply alone another way (Requests, above), with
-prompts one a pass, nothing kept, and a request sent back run again as it first ran. With neither, a request sent back to wait and run again from
-its tokens reads the tokens it wrote in one prompt pass, whose kernels can round their sums otherwise than its decode steps did (those of the Qwen3.5
-layout and of latent attention do); every token after it can then differ in its last bits, and the reply part from the reply alone where two tokens
-are near level. Held today: the plain dense family (a decoder of dense attention over every key and gated MLPs)
-at every level.
+What it is refused for, at the start and in words (`exact replies (--exact-replies) are not held for this model: ...`), by neither way:
 
-`glyd-engine roundcheck CASE --exact` and `usercheck CASE --exact` hold it on every pull request (a random plain dense model at each
-level: every logit of a row at every row count, chunking and cache state; whole replies through the scheduler, greedy and drawn; the
-refusals), and `benchmarks/gpu/rtx4080s-exact-replies-2026-12-06` has the measurement on a release.
+- a draft model (`--no-draft` serves it without): its rounds verify several tokens in one pass, and a request sent back would run again
+  a step each;
+- a model on more than one GPU, its layers cut over GPUs or its matrices sliced across them: never held to the bit there;
+- a model whose expert cache has the computer compute some experts' products (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's
+  release-format experts beside a GPU whose tensor cores do not add as an A10's and an L4's do, compute capability 8.6 and 8.9, which a
+  probe at load finds): the host sums a pair in another order than the GPU, and which pairs it takes turns on when copies land
+  (docs/design/runtime.md, the expert cache's "Run to run");
+- layers kept in the computer's memory;
+- keys and values in 12-bit pages (`GLYD_KV=lossless`): a step they cannot store is taken back and run again another way, by what else
+  the pools hold;
+- LoRA adapters (`--lora`): the adapters' kernels have not been held to the bit.
+
+A model that reads images or clips (its vision or audio tower) is served for its text alone with the mode: the towers are left off (the server says
+`images: off with --exact-replies` at its start), its text takes the way its layers take, and a request with an image or a clip is refused 400 on every API,
+in the words a model that reads text alone gives with the reason after them (`... this model reads text only (exact replies, --exact-replies: images and
+clips are not held to the bit, so this server reads text alone)`): a prompt's image and audio rows have not been held to the bit beside other requests'.
+
+Without the mode, a request sent back to wait and run again from its tokens reads the tokens it wrote in one prompt pass, whose kernels can
+round their sums otherwise than its decode steps did (those of the Qwen3.5 layout and of latent attention do); every token after it can
+then differ in its last bits, and the reply part from the reply alone where two tokens are near level.
+
+`glyd-engine roundcheck CASE --exact` (the batched way: every logit of a row at every row count, chunking and cache state) and `usercheck
+CASE --exact` (either way: whole replies through the scheduler, greedy and drawn with a seed, at once, arriving rounds apart, asked again,
+a next turn against the conversation sent whole, with the pools too small for all at once so that requests are sent back, run again and
+swapped, and with the KV cache made a quarter of its size and whole again) hold it on every GPU job: a random plain dense model at each
+level (batched), random models of the sliding-window, recurrent, expert, latent-attention, picked-key and FP8 kinds (one a pass), and
+the refusals. `benchmarks/gpu/rtx4080s-exact-replies-2026-12-06` has the batched way's measurement on a release. Not run: more than one GPU
+(refused), a GPU class other than an RTX 4080 SUPER's and an L4's.
 
 ## A request by its id: status and cancel
 
@@ -1892,7 +1941,10 @@ past them); the request's head is read within 30 s and its body within 120 s. No
 - A request for a prompt's tokens (`/tokenize`, `/v1/glyd/tokenize`, `/apply-template`) or for their text (`/detokenize`) takes at most twice the context,
   and at least 131,072 tokens (vLLM's `max_tokenize_tokens` where it is not set); more is refused in words. A prompt for a reply is held to the context.
 - The images of a model that reads them (an `image_url` part, an Anthropic `image` block, Ollama's `images`): an http(s) URL is fetched within 30 s and 64
-  MiB, its redirects one at a time, each hop's host checked; a host on this computer or its network is never fetched, nor a file; a prompt carries at most 16.
+  MiB, the 30 s the whole fetch's (every redirect and the body, one deadline, not each hop's), at most 5 redirects followed one at a time, each hop's
+  host checked; a request's URLs together, fetched one after another, within twice the time (60 s from its first); a client that disconnects stops its
+  request's fetches at the next hop or piece of a body; a host on this computer or its network is never fetched, nor a file; a prompt carries at
+  most 16. A clip's URL is fetched the same way.
   The operator sets them (each a flag, its `GLYD_` variable and its config key, as the table has them): `--allowed-media-domains a.org,b.org` (vLLM's:
   only these hosts, else `The URL must be from one of the allowed domains: [...]. Input URL domain: ...`), `--media-allow-private-urls` (llama.cpp's: hosts
   on this computer or its network too), `--limit-mm-per-prompt '{"image": 4, "audio": 2}'` (vLLM's: `At most 4 image(s) may be provided in one prompt.`;
@@ -1900,6 +1952,17 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   fetches none: an `image_url` part and Ollama's `images` are refused (400, `a message part of type "image_url": this model reads text only`), and an
   Anthropic `image` block too (400, `a content block of type "image": this model reads text only`).
 - The clips of a model that reads audio: at most 60 seconds and 25 MB a clip, 16 a prompt unless `--limit-mm-per-prompt` says another (Audio in a chat, above).
+- Decoding media. An image is at most 50 M pixels (a phone's 48 M; PIL warns past 89 M and refuses past twice that; llama.cpp's reader bounds each side
+  at 16,777,216 and not the whole), a clip at most 60 s by the samples it has and at most 512 M multiplications of resampling (a minute at the usual
+  rates takes at most 341 M). Both are read from the file's header before anything is decoded, and refused 400 in words past them. Each item then takes
+  its share of one budget of the server's memory for decoding media, `--media-memory BYTES` (a quarter of the computer's memory, at most 4 GiB, vLLM's
+  processor cache's default size), before it is decoded: what its header says its decoding holds at its peak (a PNG's scanlines inflated whole and its
+  RGB rows; a JPEG's coefficients, planes and RGB rows; a clip's samples as floats, the resampler's table and its output), the resize's copies and the
+  most patches the model's processor makes. A caller (the address it connects from, an IPv6 one by its /64; never its token, which a server with no key takes whatever it is, so a new one with each request would be a new share; behind a proxy every request is one caller) holds at most a quarter of the budget, and
+  half of the decodes that run at once (half the computer's cores, 1 to 8). An item that with its request's others is past a caller's share is refused
+  413 at once; one that finds no room within 10 s is refused 429 with `Retry-After: 1` (the OpenAI API's `rate_limit_error`). Once decoded, an item
+  holds what it keeps (its patches, its samples) until its request has been answered, and a prompt made again to fit the context (its oldest turns
+  dropped) reads each item once. A client that disconnects ends its request's media where they are: a fetch, a wait for room, a decode.
 
 ## Differences from Glyd-Compute's service adapter
 

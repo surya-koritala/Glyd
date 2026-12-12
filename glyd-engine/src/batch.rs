@@ -114,9 +114,12 @@ pub fn read_lines(text: &str) -> Result<Vec<Line>, String> {
 /// added go through that one handle, never through the path again, so a name swapped for a link after the open changes nothing this run writes.
 ///
 /// The open does not follow a link at the name (O_NOFOLLOW on Unix: another user of a shared directory could put one there, to have the lines written into
-/// a file of this user's; on Windows the reparse point itself is opened, and refused). Through the handle it must be a regular file and, on Unix, this
-/// user's own. One that is not there is made by an exclusive create, owner-only (0600). It is written in place, a line at a time (one write of a whole line,
-/// in append mode), not made aside and renamed at the end: a run that is stopped must leave every answer it had where the next run finds it.
+/// a file of this user's; on Windows FILE_FLAG_OPEN_REPARSE_POINT, so that a link or any other reparse point is opened as itself, and refused through the
+/// handle by its attributes). Through the handle it must be a regular file and, on Unix, this user's own. One that is not there is made by an exclusive
+/// create, owner-only on Unix (0600; on Windows it takes its directory's permissions). It is opened for reading and writing, not for appending: Windows
+/// opens an appending handle without the right to write the file's data, and cutting a half-written line (`set_len`) then is refused ("Access is denied").
+/// Each line is written at the end, a seek and one write of the whole line under the runner's lock. It is written in place, not made aside and renamed at
+/// the end: a run that is stopped must leave every answer it had where the next run finds it.
 pub struct Results {
     file: std::fs::File,
     path: PathBuf,
@@ -136,7 +139,7 @@ impl Results {
         let link = || format!("{}: a symbolic link; give the file itself, or a new name", path.display());
         let options = |new: bool| {
             let mut o = std::fs::OpenOptions::new();
-            o.read(true).append(true);
+            o.read(true).write(true);
             if new {
                 o.create_new(true);
             }
@@ -164,6 +167,11 @@ impl Results {
         let meta = file.metadata().map_err(said)?;
         if meta.file_type().is_symlink() {
             return Err(link());
+        }
+        // (any reparse point, a link, a junction or another, as the handle's attributes say: FILE_ATTRIBUTE_REPARSE_POINT)
+        #[cfg(windows)]
+        if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
+            return Err(format!("{}: a symbolic link or another reparse point; give the file itself, or a new name", path.display()));
         }
         if !meta.is_file() {
             return Err(format!("{}: not a regular file", path.display()));
@@ -214,9 +222,11 @@ impl Results {
         Ok(true)
     }
 
-    /// A whole line added, in one write, through the handle.
+    /// A whole line added at the end, in one write, through the handle (the caller holds the runner's lock: one line at a time).
     fn add(&self, line: &str) -> std::io::Result<()> {
+        use std::io::Seek;
         let mut f = &self.file;
+        f.seek(std::io::SeekFrom::End(0))?;
         f.write_all(format!("{line}\n").as_bytes())?;
         f.flush()
     }
@@ -625,7 +635,7 @@ fn serve_here(a: &Args, model: &str) -> Result<(String, Option<String>), String>
     eprintln!("glyd batch: {model} is loaded as glyd serve loads it, on a port of 127.0.0.1 that the system gives it, under a key made for this run");
     // SIGTERM ends the run as it ends a server (the first of the process's drains is the one that counts): the requests in flight are answered and their
     // lines written, no line is sent after it, and the run says that it stopped, with status 1
-    crate::ops::drain_on_sigterm(crate::ops::Life::global(), Duration::from_secs(crate::ops::DRAIN_SECONDS), |_| {
+    crate::ops::drain_on_sigterm(crate::ops::Life::global(), Duration::ZERO, Duration::from_secs(crate::ops::DRAIN_SECONDS), |_| {
         STOPPING.store(true, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(500));
         eprintln!("glyd batch: stopped by SIGTERM: the lines answered so far are written; run the same command again to go on from there");
@@ -1202,6 +1212,67 @@ mod tests {
         let far = Args::from(["batch", "--against", "http://192.0.2.1:8000", "--api-key-env", "MY_SERVER_KEY", "in", "out"].map(String::from));
         let e = go_with(&far, &env).unwrap_err();
         assert!(e.contains("plain http") && !e.contains(secret), "{e}");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// On every system, a name swapped for another file after the open changes nothing this run writes: the cut of the half-written line and the next line
+    /// go through the handle, to the file that was opened, and the file now at the name is left as it was. (On Windows the cut is what failed with an
+    /// appending handle, "Access is denied".)
+    #[test]
+    fn a_name_swapped_after_the_open_changes_nothing() {
+        let d = dir();
+        let (half, kept, decoy) = (d.join("half.jsonl"), d.join("kept.jsonl"), d.join("decoy"));
+        let whole = result_line("batch_req_1", "a", 200, "r", "{}");
+        std::fs::write(&half, format!("{whole}\n{{\"id\":\"batch_req_2\",\"cus")).unwrap();
+        std::fs::write(&decoy, "mine\n").unwrap();
+        let mut r = Results::open(&half).unwrap();
+        assert_eq!(r.ids, HashSet::from(["a".to_string()]));
+        std::fs::rename(&half, &kept).unwrap();
+        std::fs::rename(&decoy, &half).unwrap();
+        assert!(r.trim().unwrap());
+        r.add(&result_line("batch_req_3", "b", 200, "r", "{}")).unwrap();
+        r.add(&result_line("batch_req_4", "c", 200, "r", "{}")).unwrap();
+        assert_eq!(std::fs::read_to_string(&half).unwrap(), "mine\n", "the file now at the name is left as it was");
+        let lines = [whole, result_line("batch_req_3", "b", 200, "r", "{}"), result_line("batch_req_4", "c", 200, "r", "{}")];
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), lines.join("\n") + "\n");
+        drop(r);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// On Windows, a link at a results file's name is refused through the open handle (opened as itself, FILE_FLAG_OPEN_REPARSE_POINT, and its attributes
+    /// say it is a reparse point), its target left as it was. A file symbolic link where this account may make one (Developer Mode, or the privilege);
+    /// else a directory junction, which any account may make (`mklink /J`): the name is refused either way. Which ran is said on the console.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_at_a_results_name_is_refused_on_windows() {
+        use std::io::Write;
+        let d = dir();
+        let (victim, out) = (d.join("victim"), d.join("out.jsonl"));
+        std::fs::write(&victim, "mine\n").unwrap();
+        let said = match std::os::windows::fs::symlink_file(&victim, &out) {
+            Ok(()) => {
+                let e = Results::open(&out).err().unwrap();
+                assert!(e.contains("a symbolic link"), "{e}");
+                let input = d.join("in.jsonl");
+                std::fs::write(&input, chat("a", "x") + "\n").unwrap();
+                let a = Args::from(["batch", "--against", "http://127.0.0.1:9", input.to_str().unwrap(), out.to_str().unwrap()].map(String::from))
+                    .with(&["errors"], d.join("e.jsonl").to_string_lossy().into());
+                assert!(go(&a).unwrap_err().contains("a symbolic link"));
+                "a file symbolic link"
+            }
+            Err(_) => {
+                let (target, junction) = (d.join("target"), d.join("out-junction.jsonl"));
+                std::fs::create_dir(&target).unwrap();
+                let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&target).output().unwrap();
+                assert!(made.status.success(), "mklink /J: {}", String::from_utf8_lossy(&made.stderr));
+                assert!(Results::open(&junction).is_err(), "a junction at the name is refused");
+                assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0, "nothing was written through the junction");
+                std::fs::remove_dir(&junction).unwrap();
+                "a directory junction (this account may not make a file symbolic link)"
+            }
+        };
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine\n");
+        let _ = writeln!(std::io::stderr(), "\nbatch::tests::a_link_at_a_results_name_is_refused_on_windows: {said} refused");
         std::fs::remove_dir_all(d).unwrap();
     }
 

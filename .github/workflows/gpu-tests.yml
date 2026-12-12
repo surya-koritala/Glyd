@@ -362,28 +362,33 @@ jobs:
             rm -rf "$RUNNER_TEMP/tp-$c"
           done
           [ -z "$failed" ] || { echo "every layer across two places differs from one GPU for:$failed"; exit 1; }
-      - name: Exact replies (--exact-replies; random plain dense models at every level, logits/exact.rs) every logit of a row the same at every row count, chunking and cache state; whole replies through the scheduler the replies alone; the families the mode does not hold refused in words
+      - name: Exact replies (--exact-replies, logits/exact.rs; random plain dense models at every level batched, every logit of a row the same at every row count, chunking and cache state; a random model of each other kind one a pass) whole replies through the scheduler the replies alone, with requests sent back for room and for the KV cache made another size; the models the mode does not hold refused in words
         if: matrix.part == 2
         run: |
           # (a row's logits to the bit: decode steps of 2 to 64 rows, passes of rows that decode and a prompt's chunk up to 512 rows, a prompt in chunks of 1 to 255 tokens,
           # prompts together, a prompt's last token again from the kept prompt, a next turn from the kept prompt against the conversation whole)
           "$E" roundcheck dense --exact --users 64 --chunk 512 --ctx 2048
-          # (whole replies, greedy and drawn with a seed: at once, arriving rounds apart, asked again from the cache, a conversation's next turn; 4 users, then 20:
-          # more rows that decode than the 16 of one launch of the step product)
+          # (whole replies, greedy and drawn with a seed: at once, arriving rounds apart, asked again from the cache, a conversation's next turn, and at once with the
+          # KV cache made a quarter and whole again as another program's memory makes it (every sequence that runs sent back and run again as it first ran);
+          # 4 users, then 20: more rows that decode than the 16 of one launch of the step product)
           "$E" usercheck dense --exact --users 4
           "$E" usercheck dense --exact --users 20 --tokens 12
           # (the pools too small for 8 at once: sequences sent back run again as they first ran, the prompt as a prompt and what they wrote a step each)
           GLYD_ENGINE_PAGES=24 "$E" usercheck dense --exact --users 8
-          # (the KV cache made a quarter at round 12 and whole at round 40, as another program's memory makes it: every sequence that runs sent back and run again
-          # as it first ran)
-          GLYD_ENGINE_RESIZE=12,40 "$E" usercheck dense --exact --users 4
           # (the lossy levels' layouts)
           for l in kestrel linnet wren; do
             "$E" roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level "$l"
             "$E" usercheck dense --exact --users 4 --level "$l"
           done
-          # (refused at the start, in words: experts, recurrent layers, latent attention, sliding windows)
-          for c in muse qwen35 gemma4 kimi glm; do "$E" usercheck "$c" --exact --refuse; done
+          # (every other kind one a pass, #206: sliding windows, recurrent layers, experts, latent attention, picked keys, FP8 as released, compressed attention,
+          # state-space layers, looped depth. The same replies, nothing kept to go on from, each the reply alone to the bit; then more users than 16 rows, and
+          # pools too small for 8 at once: sent back, run again and swapped)
+          for c in gemma4 qwen35 qwen35moe muse kimi glm-dsa glm-dsa-f8 deepseek-v4 granite nemotron glm-looped; do "$E" usercheck "$c" --exact --users 4; done
+          for c in gemma4 kimi; do "$E" usercheck "$c" --exact --users 20 --tokens 12; done
+          for c in gemma4 qwen35moe kimi; do GLYD_ENGINE_PAGES=24 "$E" usercheck "$c" --exact --users 8; done
+          # (refused at the start, in words: an expert cache that has the computer compute some experts (an Ibis codes pack); a model that reads images is
+          # refused at serve's start, scripts/ci_serve_images.sh)
+          "$E" usercheck qwen4x-cb --exact --refuse
       - name: Requests of every sampling at once through the scheduler, the rows their draws see made on the GPU (random Gemma 4, Qwen3.5-layout and plain dense models; logits.rs samplecheck, #138)
         if: matrix.part == 2
         run: |
