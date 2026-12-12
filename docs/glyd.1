@@ -176,6 +176,12 @@ Flags:
 .br
 \-\-lora NAME=PATH
 .br
+\-\-max\-body\-bytes\-per\-address N
+.br
+\-\-ipv6\-share\-prefix BITS
+.br
+\-\-max\-connections\-per\-address N
+.br
 \-\-max\-body\-bytes N
 .br
 \-\-max\-client\-batch\-size N
@@ -456,6 +462,8 @@ Flags:
 \-\-long\-prefill\-token\-threshold N
 .br
 \-\-long\-prefill\-token\-threshold\-adaptive
+.br
+\-\-ipv6\-share\-prefix BITS
 .br
 \-\-max\-body\-bytes N
 .br
@@ -1174,6 +1182,15 @@ a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id
 .TP
 .B \-\-machine NAME|FILE
 plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on
+.TP
+.B \-\-max\-body\-bytes\-per\-address N
+the most bytes of request bodies one client address may hold at once while they are read (the server holds 1 GiB in all): past it 503; 0: no share, for a proxy that is every client's one address
+.TP
+.B \-\-ipv6\-share\-prefix BITS
+the IPv6 prefix that is one client address for the shares of one address (connections, request bodies, TLS handshakes): one IPv6 client is normally given a whole /64; 56 or 48 counts a site as one; an IPv4 address mapped into IPv6 is its IPv4 address
+.TP
+.B \-\-max\-connections\-per\-address N
+the most connections one client address may hold open at once: past it 503 while other addresses are served; 0: no share, for a proxy or load balancer that is every client's one address
 .TP
 .B \-\-max\-body\-bytes N
 the most bytes a request's body may be, as it comes and once inflated (TGI's \-\-payload\-limit): past it 413

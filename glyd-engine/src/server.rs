@@ -43,6 +43,8 @@ mod rerank;
 pub(crate) use ollama::version_json as ollama_version_json;
 /// The reranking, scoring and classification routes (src/server/rerank.rs), which the service passes to the model named as it passes /v1's.
 pub(crate) use rerank::PATHS as RANK_PATHS;
+/// A listener's bounds on connections and on the bodies one address holds (src/server/conns.rs).
+pub mod conns;
 /// What the server says of each request on the standard error: the access log, and the requests' and answers' bodies where turned on (src/server/logs.rs).
 pub mod logs;
 mod overflow;
@@ -3904,7 +3906,9 @@ pub fn listen_in(
     // (the connections are the front end's: tasks of its own runtime, up to MAX_OPEN at once; what answers a request runs on threads, as before)
     // (TLS where the process serves it: `tls::configure` set it before the server listens)
     let tls = tls::current();
-    let bound = frontend::serve(addr, move |port| Ctx { name, window, key, local_only, port, tx, loading, life, times: Times::default(), rt, tls })
+    // (its connections bounded with the process's other listeners, with a share for one address: src/server/conns.rs)
+    let conns = conns::process();
+    let bound = frontend::serve(addr, move |port| Ctx { name, window, key, local_only, port, tx, loading, life, times: Times::default(), rt, tls, conns })
         .map_err(|e| Error(format!("{addr}: {e}")))?;
     Ok(bound)
 }
@@ -3932,6 +3936,8 @@ pub(crate) struct Ctx {
     pub rt: Arc<crate::runtime::context::Context>,
     /// The TLS the connections are served with, where it is on (each takes the certificate in use when it comes: `tls::Tls::accept`).
     pub tls: Option<Arc<tls::Tls>>,
+    /// The listener's connections, held to its bounds and to the share of one address (`conns::Conns`).
+    pub conns: Arc<conns::Conns>,
 }
 
 /// The times the front end (and the service) gives a connection, each of the whole and not of each read: for its TLS handshake where it serves TLS, for the head of
@@ -4172,6 +4178,35 @@ fn send_job(tx: &Sender<Job>, job: Job) -> std::result::Result<(), Box<dyn Conn>
     })
 }
 
+/// The 401 of a request with no key, or the wrong one, in the form its API's clients read: Anthropic's for the Messages API (its SDKs and Claude Code read
+/// `invalid x-api-key`; the key is `x-api-key` or a bearer token), Ollama's for its routes, OpenAI's for the rest.
+fn unauthorized_body(path: &str) -> String {
+    if path.starts_with("/v1/messages") {
+        anthropic::anthropic_body(401, "invalid x-api-key: the server's key is needed as `x-api-key: <key>` or `Authorization: Bearer <key>`")
+    } else if path.starts_with("/api/") {
+        "{\"error\":\"unauthorized: the server's key is needed as `Authorization: Bearer <key>`\"}".to_string()
+    } else {
+        error_body("Incorrect API key provided: the server's key is needed as `Authorization: Bearer <key>`.", 401)
+    }
+}
+
+/// What refuses a request whatever its body says, checked by the front end before the body is read, so that a request that is refused holds none of the
+/// bodies' budget: its Host and Origin (as `dispatch` checks them first), and the key where its route needs one. (status, header lines, body) of the answer;
+/// None: the body is read and the request answered as before.
+pub(crate) fn before_the_body(h: &Head, ctx: &Ctx) -> Option<(u16, String, String)> {
+    let tls = ctx.tls.is_some();
+    if let Some((code, why)) = refusal(&h.host, &h.origin, ctx.local_only, tls) {
+        return Some((code, String::new(), forbidden_body(&why, code)));
+    }
+    let path = h.path.split('?').next().unwrap_or("");
+    let auth = h.auth.clone().or_else(|| h.x_api_key.as_ref().map(|k| format!("Bearer {k}")));
+    if guarded(path) && h.method != "OPTIONS" && ctx.key.as_ref().as_ref().is_some_and(|k| !key_matches(k, auth.as_deref())) {
+        let cors = cors_headers(ctx.local_only, ctx.port, &h.origin, tls);
+        return Some((401, format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(path)));
+    }
+    None
+}
+
 /// A request that was read, answered: the checks come in the order of the Python server's layers (the Host and the Origin where the server is on this computer's own address, everything is
 /// refused for them, a preflight too; the key for the API), then the request is answered here (the page, the health checks, the model list) or sent to the engine's thread with its connection.
 pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
@@ -4190,16 +4225,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     let cors = req.cors.clone();
     // the API wants the key where there is one (the page and the health check do not; nor does an OPTIONS)
     if guarded(&path) && req.method != "OPTIONS" && key.as_ref().is_some_and(|k| !key_matches(k, req.auth.as_deref())) {
-        // (the Messages API's clients, the Anthropic SDKs and Claude Code, read Anthropic's error: it says `invalid x-api-key`, and the key is `x-api-key` or a bearer token)
-        let body = if path.starts_with("/v1/messages") {
-            anthropic::anthropic_body(401, "invalid x-api-key: the server's key is needed as `x-api-key: <key>` or `Authorization: Bearer <key>`")
-        } else if path.starts_with("/api/") {
-            "{\"error\":\"unauthorized: the server's key is needed as `Authorization: Bearer <key>`\"}".to_string()
-        } else {
-            error_body("Incorrect API key provided: the server's key is needed as `Authorization: Bearer <key>`.", 401)
-        };
         ctx.rt.figures.refused(401);
-        return respond_with(&mut *s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), body.as_bytes());
+        return respond_with(&mut *s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(&path).as_bytes());
     }
     // SageMaker's one route: answered as the route its body stands for (a chat or a plain completion), from here on that route's request
     if req.method == "POST" && path == "/invocations" {
@@ -4941,7 +4968,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("max_header_bytes", num(MAX_HEAD)),
             ("max_headers", num(MAX_HEADERS)),
             // (the front end's tasks, up to its cap)
-            ("max_connections", num(MAX_OPEN)),
+            ("max_connections", num(conns::process_open())),
             ("read_timeout_seconds", num(30)),
             // (the operator's bounds of the requests: null where there is none)
             ("max_in_flight", num(bounds.max_in_flight)),
@@ -7009,8 +7036,262 @@ pub(crate) mod tests {
             times,
             rt: crate::runtime::context::Context::new(),
             tls: None,
+            conns: conns::unshared(),
         })
         .unwrap()
+    }
+
+    /// A listener with its own bounds of connections (`conns`) and key, and long times (the tests end their connections themselves), and its engine's queue.
+    fn listen_bounded(conns: Arc<conns::Conns>, key: Option<&str>) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Job>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let long = Duration::from_secs(600);
+        let key = Arc::new(key.map(key_digest));
+        let addr = frontend::serve("127.0.0.1:0", move |port| Ctx {
+            name: Arc::new("m".into()),
+            window: 4096,
+            key,
+            local_only: true,
+            port,
+            tx,
+            loading: Arc::new(AtomicBool::new(false)),
+            life: Arc::default(),
+            times: Times { handshake: HANDSHAKE_TIMEOUT, head: long, body: long, idle: long },
+            rt: crate::runtime::context::Context::new(),
+            tls: None,
+            conns,
+        })
+        .unwrap();
+        (addr, rx)
+    }
+
+    /// Waits up to 20 s for `what` to hold (a count the server's tasks change as they go).
+    fn until(what: impl Fn() -> bool, why: &str) {
+        let t = std::time::Instant::now();
+        while !what() {
+            assert!(t.elapsed() < Duration::from_secs(20), "{why}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A request from another loopback address (127.0.0.2, where this computer has one to send from: Linux), and its status.
+    fn from_another(addr: std::net::SocketAddr, request: &[u8]) -> Option<u16> {
+        #[cfg(unix)]
+        {
+            let mut c = tls::tests::connect_from(std::net::Ipv4Addr::new(127, 0, 0, 2), addr)?;
+            c.write_all(request).unwrap();
+            Some(raw_status(&mut c).0)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (addr, request);
+            None
+        }
+    }
+
+    /// One address holds its share of the connections and no more (#1114): its next is answered 503 at once while another address is served, and a place
+    /// it gives back is its own again.
+    #[test]
+    fn one_address_holds_its_share_of_the_connections() {
+        let c = conns::Conns::new(conns::Limits { open: 64, per_address: 8, body_per_address: 0 });
+        let (addr, _rx) = listen_bounded(c.clone(), None);
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let mut held: Vec<TcpStream> = (0..8)
+            .map(|_| {
+                let mut k = TcpStream::connect(addr).unwrap();
+                assert!(kept(&mut k, "/health").0.starts_with("HTTP/1.1 200"));
+                k
+            })
+            .collect();
+        assert_eq!(c.of(lo), 8);
+        let mut over = TcpStream::connect(addr).unwrap();
+        let (st, out) = raw_status(&mut over);
+        assert!(st == 503 && out.contains("from this address") && out.contains("Retry-After: 1"), "{out}");
+        if let Some(st) = from_another(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") {
+            assert_eq!(st, 200, "another address is served beside the share that is full");
+        }
+        drop(held.pop());
+        until(|| c.of(lo) == 7, "the place given back");
+        let mut again = TcpStream::connect(addr).unwrap();
+        assert!(kept(&mut again, "/health").0.starts_with("HTTP/1.1 200"));
+    }
+
+    /// Where the listener is full, the kept connection that has waited longest for its next request gives way to the one that comes (#1114), and the others
+    /// stay.
+    #[test]
+    fn at_the_bound_the_kept_connection_that_waited_longest_gives_way() {
+        let c = conns::Conns::new(conns::Limits { open: 4, per_address: 0, body_per_address: 0 });
+        let (addr, _rx) = listen_bounded(c.clone(), None);
+        let mut held = Vec::new();
+        for n in 1..=4 {
+            let mut k = TcpStream::connect(addr).unwrap();
+            assert!(kept(&mut k, "/health").0.starts_with("HTTP/1.1 200"));
+            held.push(k);
+            until(|| c.waiting() == n, "the kept connection waits for its next request");
+        }
+        // (the told connection's client never reads again: the server closes it all the same, within the bound)
+        let t = std::time::Instant::now();
+        let mut new = TcpStream::connect(addr).unwrap();
+        new.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        assert_eq!(raw_status(&mut new).0, 200, "the newcomer is served");
+        assert!(closed(&mut held[0]), "the oldest kept connection gave way");
+        assert!(t.elapsed() < conns::GIVE_WAY + Duration::from_secs(2), "closed within the bound: {:?}", t.elapsed());
+        for k in &mut held[1..] {
+            assert!(kept(k, "/health").0.starts_with("HTTP/1.1 200"), "the others stay");
+        }
+    }
+
+    /// The test process's sockets (Linux: /proc), or the child's of `pid`.
+    #[cfg(target_os = "linux")]
+    fn sockets_of(pid: u32) -> usize {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .map(|d| d.filter_map(|e| std::fs::read_link(e.ok()?.path()).ok()).filter(|l| l.to_string_lossy().starts_with("socket:")).count())
+            .unwrap_or(0)
+    }
+
+    /// Under a flood of connections, the sockets the server holds never pass its bound (#1114): counted as the system counts them, in a process of the
+    /// server's own, while clients take places, keep them, send nothing, and come again where the listener is full. Its bound and the listener, and the
+    /// one connection the accept loop holds while it makes room or turns it away, are all it ever has.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn under_a_flood_the_sockets_open_never_pass_the_bound() {
+        const CHILD: &str = "GLYD_CONNS_FLOOD_CHILD";
+        const BOUND: usize = 32;
+        if std::env::var_os(CHILD).is_some() {
+            raise_fd_limit(4096);
+            let (addr, _rx) = listen_bounded(conns::Conns::new(conns::Limits { open: BOUND, per_address: 0, body_per_address: 0 }), None);
+            println!("\nPORT {}", addr.port());
+            std::io::stdout().flush().unwrap();
+            std::thread::sleep(Duration::from_secs(120));
+            return;
+        }
+        raise_fd_limit(8192);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["server::tests::under_a_flood_the_sockets_open_never_pass_the_bound", "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        let port = loop {
+            line.clear();
+            assert!(std::io::BufRead::read_line(&mut out, &mut line).unwrap() > 0, "the child said no port");
+            // (the test harness says the test's name first, on the same line)
+            if let Some(p) = line.split("PORT ").nth(1) {
+                break p.trim().parse::<u16>().unwrap();
+            }
+        };
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+        let pid = child.id();
+        let before = sockets_of(pid);
+        let stop = Arc::new(AtomicBool::new(false));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sampler = {
+            let (stop, most) = (stop.clone(), most.clone());
+            std::thread::spawn(move || {
+                let mut looks = 0;
+                while !stop.load(Ordering::SeqCst) {
+                    most.fetch_max(sockets_of(pid), Ordering::SeqCst);
+                    looks += 1;
+                }
+                looks
+            })
+        };
+        // (eight clients: each takes places and keeps them, some with a request answered (they wait for their next), some sending nothing, and lets one
+        // go now and then)
+        let clients: Vec<_> = (0..8)
+            .map(|n| {
+                std::thread::spawn(move || {
+                    let mut held = Vec::new();
+                    let (mut served, mut refused) = (0, 0);
+                    let end = std::time::Instant::now() + Duration::from_secs(4);
+                    let mut i = 0usize;
+                    while std::time::Instant::now() < end {
+                        i += 1;
+                        let Ok(mut c) = TcpStream::connect(addr) else { continue };
+                        let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                        if (i + n) % 3 == 0 {
+                            held.push(c);
+                        } else if c.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n").is_ok() {
+                            let mut got = [0u8; 512];
+                            match c.read(&mut got) {
+                                Ok(n) if got[..n].starts_with(b"HTTP/1.1 200") => served += 1,
+                                Ok(n) if got[..n].starts_with(b"HTTP/1.1 503") => refused += 1,
+                                _ => {}
+                            }
+                            held.push(c);
+                        }
+                        if held.len() > 12 {
+                            held.remove(0);
+                        }
+                    }
+                    (served, refused)
+                })
+            })
+            .collect();
+        let (mut served, mut refused) = (0, 0);
+        for c in clients {
+            let (s, r) = c.join().unwrap();
+            (served, refused) = (served + s, refused + r);
+        }
+        stop.store(true, Ordering::SeqCst);
+        let looks = sampler.join().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let most = most.load(Ordering::SeqCst);
+        assert!(served > BOUND && looks > 100, "a flood was made and watched: {served} served, {refused} refused, {looks} looks");
+        assert!(
+            most <= before + BOUND + 1,
+            "the server held {most} sockets, {before} before the flood, a bound of {BOUND} ({served} served, {refused} refused)"
+        );
+    }
+
+    /// One address holds its share of the bytes of request bodies (#1114): past it its next body is refused 503 while another address's is read, and what a
+    /// request held comes back when it goes.
+    #[test]
+    fn one_address_holds_its_share_of_the_bodies() {
+        let c = conns::Conns::new(conns::Limits { open: 64, per_address: 0, body_per_address: 1000 });
+        let (addr, _rx) = listen_bounded(c.clone(), None);
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.write_all(b"POST /nothing HTTP/1.1\r\nHost: localhost\r\nContent-Length: 900\r\n\r\n").unwrap();
+        slow.write_all(&[b'a'; 800]).unwrap();
+        until(|| c.bodies_of(lo) == 800, "the body held as it came");
+        let mut next = TcpStream::connect(addr).unwrap();
+        next.write_all(b"POST /nothing HTTP/1.1\r\nHost: localhost\r\nContent-Length: 300\r\n\r\n").unwrap();
+        next.write_all(&[b'b'; 300]).unwrap();
+        let (st, out) = raw_status(&mut next);
+        assert!(st == 503 && out.contains("this address holds as many request bodies"), "{out}");
+        let whole = [&b"POST /nothing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 300\r\n\r\n"[..], &[b'c'; 300]].concat();
+        if let Some(st) = from_another(addr, &whole) {
+            assert_ne!(st, 503, "another address's body is read");
+        }
+        drop(slow);
+        until(|| c.bodies_of(lo) == 0, "the slow request's share given back");
+        let mut after = TcpStream::connect(addr).unwrap();
+        after.write_all(&whole).unwrap();
+        assert_ne!(raw_status(&mut after).0, 503);
+    }
+
+    /// A request to a route that needs the key, sent without it, is refused before its body is read (#1114): it holds none of the bodies' budget, and its
+    /// client is answered 401 at once, not after the body's time. With the key its body is read.
+    #[test]
+    fn a_request_without_the_key_is_refused_before_its_body_is_read() {
+        let (addr, _rx) = listen_bounded(conns::unshared(), Some("sesame"));
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16000000\r\n\r\n").unwrap();
+        let (st, out) = raw_status(&mut c);
+        assert!(st == 401 && out.contains("WWW-Authenticate: Bearer"), "{out}");
+        // (another Host is refused before the body too, as `dispatch` refuses it first)
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer sesame\r\nContent-Length: 16000000\r\n\r\n").unwrap();
+        assert_eq!(raw_status(&mut c).0, 421);
+        // (with the key the body is read and the request answered: here a route there is not, 404)
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(b"POST /v1/nothing HTTP/1.1\r\nHost: localhost\r\nx-api-key: sesame\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc").unwrap();
+        let (st, out) = raw_status(&mut c);
+        assert_eq!(st, 404, "{out}");
     }
 
     /// What a server answers a request written to it in pieces: (the status, the whole of what it sent), read to its end.
@@ -7600,10 +7881,13 @@ pub(crate) mod tests {
         (head, String::from_utf8(body).unwrap())
     }
 
-    /// Whether the server closed `c` (the next read finds its end) within 20 s.
+    /// Whether the server closed `c` (the next read finds its end, or a reset) within 20 s; a read that times out is not a close.
     fn closed(c: &mut TcpStream) -> bool {
         c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        matches!(c.read(&mut [0u8; 1]), Ok(0) | Err(_))
+        match c.read(&mut [0u8; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe),
+        }
     }
 
     /// A drain closes the kept connections that wait for their next request (their clients open the next one to a ready replica, not to this server that

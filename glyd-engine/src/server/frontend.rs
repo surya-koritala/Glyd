@@ -27,8 +27,6 @@ static REQUESTS: AtomicU64 = AtomicU64::new(0);
 const BODY_BUDGET_BYTES: usize = 1 << 30;
 static BODY_BUDGET: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(BODY_BUDGET_BYTES)));
 
-static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// How much a client may send while its answer is made (the beginning of its next request): past it the connection is let go.
 const PIPELINE_CAP: usize = MAX_HEAD;
 
@@ -54,41 +52,57 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
         rt.block_on(async move {
             loop {
                 match listener.accept().await {
-                    Ok((mut sock, _)) => {
-                        if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_OPEN {
-                            OPEN.fetch_sub(1, Ordering::SeqCst);
-                            crate::ops::refused_for(503, "connections");
-                            let extra = format!("Retry-After: 1\r\nX-Request-Id: {}\r\n", next_id());
-                            let out = response_bytes(503, "application/json", &extra, error_body("too many connections", 503).as_bytes());
-                            let _ = timeout(Duration::from_secs(1), sock.write_all(&out)).await;
-                            continue;
-                        }
+                    Ok((sock, from)) => {
+                        // (a place among the listener's connections and its address's share: where the listener is full the kept connection that has
+                        // waited longest is told to give way and this one waits for its place, a moment at most; past the share, or full with none
+                        // giving way, 503 at once, written only as far as the socket takes it without a wait, and the connection let go)
+                        let peer = Some(from.ip());
+                        let slot = match ctx.conns.admit_within(peer, super::conns::GIVE_WAY).await {
+                            Ok(slot) => slot,
+                            Err(why) => {
+                                crate::ops::refused_for(503, why.reason());
+                                let extra = format!("Retry-After: 1\r\nX-Request-Id: {}\r\n", next_id());
+                                let out = response_bytes(503, "application/json", &extra, error_body(why.words(), 503).as_bytes());
+                                let _ = sock.try_write(&out);
+                                continue;
+                            }
+                        };
                         let ctx = ctx.clone();
                         tokio::spawn(async move {
                             let _ = sock.set_nodelay(true);
-                            let peer = sock.peer_addr().ok().map(|a| a.ip());
-                            match ctx.tls.clone() {
-                                // (TLS: the whole handshake within its time, in one of the process's places for handshakes, with the certificate in use as
-                                // the connection comes; a client the handshake refuses, one with no certificate where one is required among them, is let go
-                                // with TLS's alert)
-                                Some(tls) => match tls.accept(sock, ctx.times.handshake).await {
-                                    Ok(s) => {
-                                        let (rd, wr) = tokio::io::split(s);
-                                        connection(rd, wr, peer, ctx).await;
-                                    }
-                                    Err(e) => {
-                                        if super::logs::of(&ctx.rt).access {
-                                            let who = peer.map_or("?".to_string(), |p| p.to_string());
-                                            super::logs::say(&ctx.rt, &format!("glyd: {who}: TLS handshake refused: {e}"));
+                            // (a connection told to give way that has not closed `GIVE_WAY` after is ended here, its socket with it; the place is given
+                            // back only after the socket has closed, so that the sockets open never pass the bound)
+                            let tell = slot.tell();
+                            let mut slot = slot;
+                            let place = &mut slot;
+                            let work = async move {
+                                match ctx.tls.clone() {
+                                    // (TLS: the whole handshake within its time, in one of the process's places for handshakes, with the certificate in use
+                                    // as the connection comes; a client the handshake refuses, one with no certificate where one is required among them, is
+                                    // let go with TLS's alert)
+                                    Some(tls) => match tls.accept(sock, ctx.times.handshake).await {
+                                        Ok(s) => {
+                                            let (rd, wr) = tokio::io::split(s);
+                                            connection(rd, wr, peer, ctx, place).await;
                                         }
+                                        Err(e) => {
+                                            if super::logs::of(&ctx.rt).access {
+                                                let who = peer.map_or("?".to_string(), |p| p.to_string());
+                                                super::logs::say(&ctx.rt, &format!("glyd: {who}: TLS handshake refused: {e}"));
+                                            }
+                                        }
+                                    },
+                                    None => {
+                                        let (rd, wr) = sock.into_split();
+                                        connection(rd, wr, peer, ctx, place).await;
                                     }
-                                },
-                                None => {
-                                    let (rd, wr) = sock.into_split();
-                                    connection(rd, wr, peer, ctx).await;
                                 }
+                            };
+                            tokio::select! {
+                                _ = work => {}
+                                _ = tell.closed_after() => {}
                             }
-                            OPEN.fetch_sub(1, Ordering::SeqCst);
+                            drop(slot);
                         });
                     }
                     // (out of file descriptors, or a connection reset before it was taken: the next one is tried after a moment)
@@ -133,6 +147,17 @@ struct Refused<'a> {
 }
 
 impl Refused<'_> {
+    /// A refusal of a request whose head was read, its answer `body` with `extra` header lines, written whole with its id, and said in the access log.
+    async fn answer<W: AsyncWrite + Unpin>(&self, wr: &mut W, code: u16, extra: &str, body: &str, head: &Head) {
+        let rid = answer_id(head.request_id.as_deref(), next_id());
+        let out = response_bytes(code, "application/json", &format!("{extra}X-Request-Id: {rid}\r\n"), body.as_bytes());
+        let _ = timeout(WRITE_TIMEOUT, wr.write_all(&out)).await;
+        if super::logs::of(&self.ctx.rt).access {
+            let path = head.path.split('?').next().unwrap_or("");
+            super::logs::say(&self.ctx.rt, &access_line(self.peer, &head.method, path, Some(code), self.began.elapsed(), &rid, None));
+        }
+    }
+
     /// The refusal written whole with its id, and said in the access log where it is on.
     async fn say<W: AsyncWrite + Unpin>(&self, wr: &mut W, code: u16, why: &str, head: Option<&Head>) {
         let rid = answer_id(head.and_then(|h| h.request_id.as_deref()), next_id());
@@ -187,7 +212,13 @@ fn framing(head: &[u8], keep: bool, head_request: bool) -> Framing {
 }
 
 /// One connection, for as many requests as it keeps: its socket's halves (or its TLS stream's), and the address it came from.
-async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut wr: W, peer: Option<std::net::IpAddr>, ctx: Ctx) {
+async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut rd: R,
+    mut wr: W,
+    peer: Option<std::net::IpAddr>,
+    ctx: Ctx,
+    slot: &mut super::conns::Slot,
+) {
     let mut buf: Vec<u8> = Vec::new();
     let mut first = true;
     loop {
@@ -205,13 +236,24 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
                 refused.say(&mut wr, 431, &format!("the request's header block is over {} KiB", MAX_HEAD >> 10), None).await;
                 return drain(&mut rd, &mut wr).await;
             }
-            // (a kept connection that waits for its next request is closed when the drain begins: its client opens its next one to a ready replica)
+            // (a kept connection that waits for its next request is closed when the drain begins, its client opening its next one to a ready replica,
+            // and where the listener is full and it has waited longest it gives way to a new one)
             let more = if started {
                 read_more(&mut rd, &mut buf, until).await
             } else {
-                tokio::select! {
-                    r = read_more(&mut rd, &mut buf, until) => r,
+                let idle = slot.idle();
+                let r = tokio::select! {
+                    r = read_more(&mut rd, &mut buf, until) => Some(r),
                     _ = ctx.life.drain_begun() => return,
+                    _ = idle.told() => None,
+                };
+                // (told to give way, even in the moment its next request came: it closes, and its client sends that request on a new connection)
+                if idle.leave() {
+                    return;
+                }
+                match r {
+                    Some(r) => r,
+                    None => return,
                 }
             };
             match more {
@@ -248,6 +290,13 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
             refused.say(&mut wr, 413, &format!("the request's body is over {}", body_bound(most)), Some(&h)).await;
             return drain(&mut rd, &mut wr).await;
         }
+        // (what refuses the request whatever its body says, before the body is read: its Host and Origin, and the key where its route needs one; a request
+        // so refused holds none of the bodies' budget)
+        if let Some((code, extra, body)) = before_the_body(&h, &ctx) {
+            ctx.rt.figures.refused(code);
+            refused.answer(&mut wr, code, &extra, &body, &h).await;
+            return drain(&mut rd, &mut wr).await;
+        }
         let lower = String::from_utf8_lossy(&head_bytes).to_ascii_lowercase();
         // (a connection is kept only for a client that asks for it, as the browsers, requests, httpx and the OpenAI SDKs do: a client that sends no word of it may read to the end of the connection
         // for its answer, as the server this replaces let every client do)
@@ -262,6 +311,19 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
         let mut held = 0usize;
         loop {
             let have = buf.len().min(h.len);
+            // (the address's share of the bodies first: past it, 503 at once, the rest of the budget left to other clients)
+            if have > held && !slot.hold_body(have - held) {
+                crate::ops::refused_for(503, "address_bodies");
+                let rid = answer_id(h.request_id.as_deref(), next_id());
+                let out = response_bytes(
+                    503,
+                    "application/json",
+                    &format!("Retry-After: 1\r\nX-Request-Id: {rid}\r\n"),
+                    error_body("this address holds as many request bodies as the server takes from one: try again", 503).as_bytes(),
+                );
+                let _ = timeout(WRITE_TIMEOUT, wr.write_all(&out)).await;
+                return drain(&mut rd, &mut wr).await;
+            }
             if have > held {
                 match tokio::time::timeout_at(until, BODY_BUDGET.clone().acquire_many_owned((have - held) as u32)).await {
                     Ok(Ok(p)) => match share.as_mut() {
@@ -406,6 +468,8 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
             let _ = wr.shutdown().await;
             return;
         }
+        // (the request's answer has ended: what its body held of its address's share is given back)
+        slot.release_body();
         first = false;
     }
 }

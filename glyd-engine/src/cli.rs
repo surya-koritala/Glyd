@@ -655,10 +655,29 @@ fn tls_check(a: &Args) -> std::result::Result<(), Refusal> {
         .map_err(|e| Refusal::new(e, "Give a certificate and its key as PEM files: --tls-cert FILE --tls-key FILE (docs/serve-api.md)"))
 }
 
+/// `--ipv6-share-prefix BITS`: the IPv6 prefix that is one client address for the shares (1 to 128; a /64 where it is not given).
+pub(crate) fn v6_prefix_of(a: &Args) -> Done<u8> {
+    let bits: u8 = a
+        .num("ipv6-share-prefix", server::conns::V6_PREFIX_DEFAULT)
+        .map_err(|e| Refusal::new(e.msg, "Give the prefix's bits, 1 to 128: --ipv6-share-prefix 64"))?;
+    if bits == 0 || bits > 128 {
+        return Err(Refusal::new(
+            format!("--ipv6-share-prefix {bits}: a prefix is 1 to 128 bits"),
+            "--ipv6-share-prefix 64 counts one /64 as one client (the default)",
+        ));
+    }
+    Ok(bits)
+}
+
 /// The server of a model on --port (8000 where none is given, else the first free one after it), or where no --port is given the port after `after` (the first model's of
 /// `serve --with`).
 fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, after: Option<u16>) -> Done<std::net::SocketAddr> {
     access_check(a)?;
+    // (the share of one client address of the connections and of the bodies: src/server/conns.rs)
+    let per = a.flag("max-connections-per-address").map(|_| a.num::<usize>("max-connections-per-address", 0)).transpose()?;
+    let body = a.flag("max-body-bytes-per-address").map(|_| a.num::<usize>("max-body-bytes-per-address", 0)).transpose()?;
+    server::conns::set_shares(per, body);
+    server::conns::set_v6_prefix(v6_prefix_of(a)?);
     let host = a.flag("host").unwrap_or("127.0.0.1").to_string();
     let port: u16 = a.num("port", after.map_or(8000u16, |p| p.saturating_add(1)))?;
     let explicit = a.has("port");
