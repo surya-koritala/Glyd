@@ -594,7 +594,7 @@ fn serve_here(a: &Args, model: &str) -> Result<(String, Option<String>), String>
     eprintln!("glyd batch: {model} is loaded as glyd serve loads it, on a port of 127.0.0.1 that the system gives it, under a key made for this run");
     // SIGTERM ends the run as it ends a server (the first of the process's drains is the one that counts): the requests in flight are answered and their
     // lines written, no line is sent after it, and the run says that it stopped, with status 1
-    crate::ops::drain_on_sigterm(crate::ops::Life::global(), Duration::from_secs(crate::ops::DRAIN_SECONDS), |_| {
+    crate::ops::drain_on_sigterm(crate::ops::Life::global(), Duration::ZERO, Duration::from_secs(crate::ops::DRAIN_SECONDS), |_| {
         STOPPING.store(true, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(500));
         eprintln!("glyd batch: stopped by SIGTERM: the lines answered so far are written; run the same command again to go on from there");
