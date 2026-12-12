@@ -130,6 +130,8 @@ Flags:
 .br
 \-\-devices LIST
 .br
+\-\-drain\-delay SECS
+.br
 \-\-drain\-timeout SECS
 .br
 \-\-enable\-force\-include\-usage
@@ -158,6 +160,8 @@ Flags:
 .br
 \-\-insecure\-no\-auth
 .br
+\-\-ipv6\-share\-prefix BITS
+.br
 \-\-key\-policy JSON
 .br
 \-\-kv\-free\-floor X
@@ -176,11 +180,15 @@ Flags:
 .br
 \-\-max\-body\-bytes N
 .br
+\-\-max\-body\-bytes\-per\-address N
+.br
 \-\-max\-client\-batch\-size N
 .br
 \-\-max\-client\-batch\-tokens N
 .br
 \-\-max\-concurrent\-requests N
+.br
+\-\-max\-connections\-per\-address N
 .br
 \-\-max\-image\-fetch\-size N
 .br
@@ -199,6 +207,8 @@ Flags:
 \-\-max\-queued\-tokens N
 .br
 \-\-media\-allow\-private\-urls
+.br
+\-\-media\-memory N
 .br
 \-\-min\-p X
 .br
@@ -413,6 +423,8 @@ Flags:
 .br
 \-\-context N
 .br
+\-\-drain\-delay SECS
+.br
 \-\-drain\-timeout SECS
 .br
 \-\-enable\-force\-include\-usage
@@ -434,6 +446,8 @@ Flags:
 \-\-image\-fetch\-timeout SECS
 .br
 \-\-insecure\-no\-auth
+.br
+\-\-ipv6\-share\-prefix BITS
 .br
 \-\-json
 .br
@@ -461,6 +475,8 @@ Flags:
 .br
 \-\-max\-concurrent\-requests N
 .br
+\-\-max\-connections\-per\-address N
+.br
 \-\-max\-image\-fetch\-size N
 .br
 \-\-max\-in\-flight N
@@ -480,6 +496,8 @@ Flags:
 \-\-max\-queued\-tokens N
 .br
 \-\-media\-allow\-private\-urls
+.br
+\-\-media\-memory N
 .br
 \-\-min\-p X
 .br
@@ -1090,6 +1108,9 @@ where the model runs: gpu, or cpu (the CPU backend: the release's weights as sto
 .B \-\-devices LIST
 the GPUs to use, as the driver numbers them (0,1)
 .TP
+.B \-\-drain\-delay SECS
+on SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins
+.TP
 .B \-\-drain\-timeout SECS
 how long a SIGTERM waits for the requests in flight
 .TP
@@ -1127,10 +1148,13 @@ the computer's memory a plan keeps free for the system and other programs when i
 the computer's memory a mixture of experts may use for its experts
 .TP
 .B \-\-image\-fetch\-timeout SECS
-the most seconds an image URL's fetch may take, its redirects with it
+the most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it
 .TP
 .B \-\-insecure\-no\-auth
 serve an address that is not this computer's own with no API key
+.TP
+.B \-\-ipv6\-share\-prefix BITS
+the IPv6 prefix that is one client address for the shares of one address (connections, request bodies, TLS handshakes): one IPv6 client is normally given a whole /64; 56 or 48 counts a site as one; an IPv4 address mapped into IPv6 is its IPv4 address
 .TP
 .B \-\-json
 the answer as JSON on the standard output, for a program to read
@@ -1171,6 +1195,9 @@ plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not th
 .B \-\-max\-body\-bytes N
 the most bytes a request's body may be, as it comes and once inflated (TGI's \-\-payload\-limit): past it 413
 .TP
+.B \-\-max\-body\-bytes\-per\-address N
+the most bytes of request bodies one client address may hold at once while they are read (the server holds 1 GiB in all): past it 503; 0: no share, for a proxy that is every client's one address
+.TP
 .B \-\-max\-client\-batch\-size N
 the most inputs one embedding, rerank, score or classify request may ask for (TGI's flag): past it 413
 .TP
@@ -1179,6 +1206,9 @@ the most tokens of one embedding, rerank, score or classify request's inputs tog
 .TP
 .B \-\-max\-concurrent\-requests N
 the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits
+.TP
+.B \-\-max\-connections\-per\-address N
+the most connections one client address may hold open at once: past it 503 while other addresses are served; 0: no share, for a proxy or load balancer that is every client's one address
 .TP
 .B \-\-max\-image\-fetch\-size N
 the most bytes an image may be, fetched or in a data: URL (TGI's flag)
@@ -1212,6 +1242,9 @@ the most prompt tokens waiting to run before their first tokens (vLLM's flag, a 
 .TP
 .B \-\-media\-allow\-private\-urls
 fetch image URLs whose host is this computer or its network (llama.cpp's flag): any client of the API then reaches them through the server
+.TP
+.B \-\-media\-memory N
+the most bytes decoding a request's images and clips of audio may hold at once, all requests together (each item takes what its header says its decoding holds before it is decoded; a caller, by the address it connects from, a quarter of it): an item past a caller's share 413, one that finds no room in 10 s 429
 .TP
 .B \-\-min\-p X
 the default min_p of a request that names none

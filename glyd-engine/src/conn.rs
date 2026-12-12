@@ -11,6 +11,12 @@ use tokio::sync::mpsc::Sender;
 pub trait Conn: Write + Send {
     /// Whether the client has closed its end (a request that waited in line for a reply nobody reads).
     fn gone(&self) -> bool;
+
+    /// The flag that says the client has gone, where the connection has one another thread may read while the answer is made (the request's media read
+    /// stop on it: src/server/media.rs); None where it has not.
+    fn watch(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 }
 
 impl Conn for std::net::TcpStream {
@@ -70,6 +76,10 @@ impl Write for Piped {
 impl Conn for Piped {
     fn gone(&self) -> bool {
         self.gone.load(Ordering::Relaxed) || self.tx.is_closed()
+    }
+
+    fn watch(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.gone.clone())
     }
 }
 
