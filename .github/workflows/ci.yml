@@ -626,6 +626,19 @@ jobs:
         if: matrix.part == 'ignored'
         timeout-minutes: 20
         run: bash scripts/test_ignored.sh
+      # (the skew rule of RELEASING.md, Two releases side by side: the latest published release beside this commit's engine, each serving a small random
+      # model on the CPU in turn; the full run's, so every release's commit has passed it before its tag: the contract's `api`, every metric family and every
+      # /v1/glyd/info field of the older in the newer, the same requests answered with the older's keys)
+      - name: The latest release beside this build (the skew rule)
+        if: matrix.part == 'ignored' && needs.changes.outputs.full == 'true'
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/release_skew_check.sh --selftest
+          cargo build --profile ci -p glyd-engine
+          latest=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          bash scripts/release_skew_check.sh "${latest#v}" target/ci/glyd-engine
       # (R10: each saved checkpoint of tests/data/packs, every pack format Glyd has written, read as its readers read it and run on the CPU reference of the layer kinds, its
       # logits against the digest recorded for it in glyd-engine/tests/packs; the unit test above holds the same, this prints a line for each format)
       - name: Every pack format loads to its recorded logits on the CPU (src/packcheck.rs)
