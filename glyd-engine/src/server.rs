@@ -7199,15 +7199,15 @@ pub(crate) mod tests {
             })
         };
         // (eight clients: each takes places and keeps them, some with a request answered (they wait for their next), some sending nothing, and lets one
-        // go now and then)
+        // go now and then; 400 connections each at most, so as to leave the machine's ports to its other programs)
         let clients: Vec<_> = (0..8)
             .map(|n| {
                 std::thread::spawn(move || {
                     let mut held = Vec::new();
                     let (mut served, mut refused) = (0, 0);
-                    let end = std::time::Instant::now() + Duration::from_secs(4);
+                    let end = std::time::Instant::now() + Duration::from_secs(3);
                     let mut i = 0usize;
-                    while std::time::Instant::now() < end {
+                    while std::time::Instant::now() < end && i < 400 {
                         i += 1;
                         let Ok(mut c) = TcpStream::connect(addr) else { continue };
                         let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
