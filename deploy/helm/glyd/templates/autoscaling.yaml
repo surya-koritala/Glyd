@@ -1,0 +1,185 @@
+{{- $a := .Values.autoscaling }}
+{{- if $a.enabled }}
+{{- $name := include "glyd.fullname" . }}
+{{- $kind := ternary "LeaderWorkerSet" "Deployment" .Values.leaderWorkerSet.enabled }}
+{{- $api := ternary "leaderworkerset.x-k8s.io/v1" "apps/v1" .Values.leaderWorkerSet.enabled }}
+{{- $sel := default (printf "namespace=%q,service=%q" .Release.Namespace $name) $a.keda.metricSelector }}
+{{- $t := $a.targets }}
+{{- $behavior := deepCopy $a.behavior }}
+{{- if not (kindIs "invalid" $a.tolerance) }}
+{{- $_ := set $behavior.scaleUp "tolerance" (toString $a.tolerance) }}
+{{- $_ := set $behavior.scaleDown "tolerance" (toString $a.tolerance) }}
+{{- end }}
+{{- if eq $a.engine "keda" }}
+# Replicas set by the server's own load signals (KEDA's Prometheus scaler; KEDA makes the HPA from this). Each AverageValue target is a replica's share:
+# the replicas wanted are the signal's sum over the service divided by it; the most any signal wants wins, within minReplicas..maxReplicas.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "glyd.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: {{ $api }}
+    kind: {{ $kind }}
+    name: {{ $name }}
+  minReplicaCount: {{ ternary 0 $a.minReplicas $a.scaleToZero.enabled }}
+  maxReplicaCount: {{ $a.maxReplicas }}
+  pollingInterval: {{ $a.keda.pollingInterval }}
+  {{- if $a.scaleToZero.enabled }}
+  # (seconds with every signal idle before the last replica goes)
+  cooldownPeriod: {{ $a.keda.cooldownPeriod }}
+  {{- end }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        {{- toYaml $behavior | nindent 8 }}
+  triggers:
+    {{- with $t.queuedRequests }}
+    # sequences waiting for room in the scheduler
+    - type: prometheus
+      name: queued-requests
+      metricType: AverageValue
+      metadata:
+        serverAddress: {{ $a.keda.prometheus | quote }}
+        query: sum(glyd_queue_depth{ {{- $sel -}} })
+        threshold: {{ . | quote }}
+        ignoreNullValues: "true"
+      {{- with $a.keda.authenticationRef }}
+      authenticationRef:
+        name: {{ . }}
+      {{- end }}
+    {{- end }}
+    {{- with $t.queuedUncachedPromptTokens }}
+    # prompt tokens waiting before their first tokens that the prefix cache does not hold: the prompt work queued
+    - type: prometheus
+      name: queued-uncached-prompt-tokens
+      metricType: AverageValue
+      metadata:
+        serverAddress: {{ $a.keda.prometheus | quote }}
+        query: sum(glyd_queue_uncached_prompt_tokens{ {{- $sel -}} })
+        threshold: {{ . | quote }}
+        ignoreNullValues: "true"
+      {{- with $a.keda.authenticationRef }}
+      authenticationRef:
+        name: {{ . }}
+      {{- end }}
+    {{- end }}
+    {{- with $t.kvCacheUsage }}
+    # the KV cache's pages in use, a replica's share of the sum (0 to 1 each)
+    - type: prometheus
+      name: kv-cache-usage
+      metricType: AverageValue
+      metadata:
+        serverAddress: {{ $a.keda.prometheus | quote }}
+        query: sum(glyd_kv_cache_usage_ratio{ {{- $sel -}} })
+        threshold: {{ . | quote }}
+        ignoreNullValues: "true"
+      {{- with $a.keda.authenticationRef }}
+      authenticationRef:
+        name: {{ . }}
+      {{- end }}
+    {{- end }}
+    {{- with $t.requestsInFlight }}
+    # requests taken and not yet answered (concurrency)
+    - type: prometheus
+      name: requests-in-flight
+      metricType: AverageValue
+      metadata:
+        serverAddress: {{ $a.keda.prometheus | quote }}
+        query: sum(glyd_requests_in_flight{ {{- $sel -}} })
+        threshold: {{ . | quote }}
+        ignoreNullValues: "true"
+      {{- with $a.keda.authenticationRef }}
+      authenticationRef:
+        name: {{ . }}
+      {{- end }}
+    {{- end }}
+    {{- with $t.ttftP90Seconds }}
+    # the time to a first token, p90 over 2 minutes, of the whole service: a Value target (the replicas now x p90 / the target)
+    - type: prometheus
+      name: ttft-p90
+      metricType: Value
+      metadata:
+        serverAddress: {{ $a.keda.prometheus | quote }}
+        # (with no request in the window the quantile is NaN: read as 0)
+        query: (histogram_quantile(0.9, sum by (le) (rate(glyd_time_to_first_token_seconds_bucket{ {{- $sel -}} }[2m]))) > 0) or vector(0)
+        threshold: {{ . | quote }}
+        ignoreNullValues: "true"
+      {{- with $a.keda.authenticationRef }}
+      authenticationRef:
+        name: {{ . }}
+      {{- end }}
+    {{- end }}
+    {{- if $a.scaleToZero.enabled }}
+    # requests the HTTP add-on's interceptor holds for the service: what brings the first replica back from zero
+    - type: external-push
+      name: waiting-at-the-gateway
+      metadata:
+        httpScaledObject: {{ $name }}
+        scalerAddress: {{ $a.scaleToZero.interceptorScaler | quote }}
+    {{- end }}
+{{- else }}
+# Replicas set by the server's own load signals, read per pod through a metrics adapter that serves them as pods metrics under the same names
+# (prometheus-adapter: the guide's Autoscaling section has its rules). Each target is a pod's average.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "glyd.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: {{ $api }}
+    kind: {{ $kind }}
+    name: {{ $name }}
+  minReplicas: {{ $a.minReplicas }}
+  maxReplicas: {{ $a.maxReplicas }}
+  behavior:
+    {{- toYaml $behavior | nindent 4 }}
+  metrics:
+    {{- range $metric, $target := dict "glyd_queue_depth" $t.queuedRequests "glyd_queue_uncached_prompt_tokens" $t.queuedUncachedPromptTokens "glyd_kv_cache_usage_ratio" $t.kvCacheUsage "glyd_requests_in_flight" $t.requestsInFlight }}
+    {{- if not (kindIs "invalid" $target) }}
+    - type: Pods
+      pods:
+        metric:
+          name: {{ $metric }}
+        target:
+          type: AverageValue
+          averageValue: {{ $target | quote }}
+    {{- end }}
+    {{- end }}
+{{- end }}
+{{- if $a.scaleToZero.enabled }}
+---
+# The waiting room: requests sent to the HTTP add-on's interceptor (its proxy service) with one of these Host names are held while no replica is ready,
+# up to coldStartTimeout, then passed to the Service. The ScaledObject above scales (the add-on makes none of its own).
+apiVersion: http.keda.sh/v1alpha1
+kind: HTTPScaledObject
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "glyd.labels" . | nindent 4 }}
+  annotations:
+    httpscaledobject.keda.sh/skip-scaledobject-creation: "true"
+spec:
+  hosts:
+    {{- toYaml $a.scaleToZero.hosts | nindent 4 }}
+  scaleTargetRef:
+    apiVersion: {{ $api }}
+    kind: {{ $kind }}
+    name: {{ $name }}
+    service: {{ $name }}
+    port: {{ .Values.service.port }}
+  replicas:
+    min: 0
+    max: {{ $a.maxReplicas }}
+  scalingMetric:
+    concurrency:
+      targetValue: {{ $a.scaleToZero.concurrencyTarget }}
+  timeouts:
+    conditionWait: {{ $a.scaleToZero.coldStartTimeout }}
+    responseHeader: {{ $a.scaleToZero.responseHeaderTimeout }}
+{{- end }}
+{{- end }}

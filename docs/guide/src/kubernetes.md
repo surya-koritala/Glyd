@@ -93,6 +93,55 @@ it and the alerts name is checked against a server's `/metrics` by the engine's 
 Not there yet: each engine step's time (prompt and decode apart), its prompt tokens, decode rows and KV tokens, and a replica's capacity. They come with
 the per-step metrics.
 
+## Autoscaling
+
+`autoscaling.enabled` sets the replicas by load, from the server's own signals: a replica's share of the waiting sequences (`glyd_queue_depth`), of
+the waiting prompt tokens the prefix cache does not hold (`glyd_queue_uncached_prompt_tokens`), of the KV cache in use (`glyd_kv_cache_usage_ratio`)
+and of the requests in flight (`glyd_requests_in_flight`), and the service's time to a first token (p90 over 2 minutes). Each signal with a target
+wants `ceil(sum / target)` replicas (the time to a first token: `ceil(replicas x p90 / target)`); the largest count wins, between
+`minReplicas` and `maxReplicas`. GPU utilisation is no signal: a GPU decoding for one user and one decoding for sixty both look busy.
+
+```bash
+helm upgrade granite deploy/helm/glyd -n llm --reuse-values \
+  --set autoscaling.enabled=true --set autoscaling.maxReplicas=4 \
+  --set autoscaling.keda.prometheus=http://prometheus-operated.monitoring.svc:9090
+```
+
+- `engine: keda` (the default) makes a KEDA ScaledObject whose Prometheus triggers read the signals (KEDA makes the HPA from it). `engine: hpa`
+  makes a plain HPA over the same signals as pods metrics, for a cluster whose metrics adapter serves them under the same names (prometheus-adapter:
+  a rule of `seriesQuery: '{__name__=~"glyd_(queue_depth|queue_uncached_prompt_tokens|kv_cache_usage_ratio|requests_in_flight)",namespace!="",pod!=""}'`
+  with `metricsQuery: 'sum(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'`); it has no time-to-first-token signal and no scale to zero.
+- How the count moves (`autoscaling.behavior`, the HPA's): up fast, 2 pods or twice the count a minute after a minute's look; down slow, one pod each
+  5 minutes after 10 minutes below. A replica that is still loading serves nothing, so the look up should be near a replica's cold start (below), or
+  each poll asks for another. `autoscaling.tolerance` is the band inside which the count does not move (the HPA's 10% where it is not set; a value
+  needs Kubernetes with the HPA's configurable tolerance).
+- The targets are a replica's load you will carry before adding one; they depend on the model and the GPU: raise the load on one replica and read the
+  dashboard's queue and time to a first token to find where a replica stops keeping up.
+
+### Scale to zero
+
+`autoscaling.scaleToZero.enabled` (KEDA's HTTP add-on installed) lets the count reach 0 after `keda.cooldownPeriod` seconds with no load. Clients then
+send their requests to the add-on's interceptor (the service `keda-add-ons-http-interceptor-proxy` in KEDA's namespace) with one of
+`scaleToZero.hosts` as the Host: it passes them to the Service, and while no replica is ready it holds them and brings one up, for up to
+`coldStartTimeout` (10 minutes), then refuses them. A reply that does not stream sends its headers at its end: `responseHeaderTimeout` (10 minutes)
+bounds that wait.
+
+The wait for a first request from zero is a cold start: the pod scheduled on a node with a free GPU (a new node, where the cluster adds one, takes
+minutes more), the image pulled where the node has none (808 MB compressed for 0.40.0's), and the model loaded from the cache volume. What the
+repository has recorded for the last part (start to ready, the model already downloaded):
+
+| Model, level | GPU | Ready in | Record |
+| :--- | :--- | :--- | :--- |
+| granite-4.2-3b, kestrel / wren | RTX 4080 SUPER | 14 s / 22 s (the level packed at that start) | benchmarks/gpu/rtx4080s-ci-models-2026-12-07 |
+| Qwen3-8B, penguin | RTX 4080 SUPER | 45 s (the level packed in 12 s, the KV tables 31 s) | benchmarks/gpu/rtx4080s-qwen3-8b-engine-2026-11-20 |
+| Qwen4-35B-A3B, linnet / wren | L4 | 33 s / 41 s (its experts saved in the cache by an earlier start); 13 min 39 s for the start that saves them | benchmarks/gpu/m3-verification-2026-12-10 |
+| Mellum 2.1, hummingbird | L4 | 5 min 32 s, the start that made the level (its experts' use counted 3 min 21 s, packed 2 min 4 s); a later start was not recorded | benchmarks/gpu/l4-mellum-2.1-hummingbird-2026-12-11 |
+| granite-4.2-3b on the CPU backend | none | 11 to 15 s | benchmarks/gpu/rtx4080s-audit-2026-12-09 |
+
+A first download is longer still (Qwen4-35B-A3B's 113.7 GB took 17 minutes there): keep the cache volume (`cache.keep`, the default) so that only
+the first start of a model downloads it. Faster cold starts (weights streamed from a replica that has them, and a sleep to host memory in place of
+zero) are planned; until then a floor of one replica (`minReplicas: 1`, the default) has no cold start at all.
+
 ## Runbook
 
 | Alert | What it means | What to do |
