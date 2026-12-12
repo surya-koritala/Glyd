@@ -276,6 +276,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /v1/glyd/requests/ID` | yes | how a request stands |
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
 | `GET /v1/glyd/status` | yes | the chat pages' live numbers: what the engine is doing, the requests running and waiting, the tokens written a second, the GPU, CPU and RAM (see The chat page); and `capacity`, how many more sequences fit now (see Operations) |
+| `POST /v1/glyd/kv/save`, `/v1/glyd/kv/restore` | yes | a conversation's KV blocks saved to a file and restored from one; the account's own (this computer's address and its secret in X-Glyd-Auth; see A conversation's KV blocks in a file) |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
 | `GET /stats` | no | the scheduler's counts, its steps' figures (`step`) and the sequences sent back by why (`sent_back`): see Operations |
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
@@ -1770,6 +1771,44 @@ counts those found on the GPU, and tells them by the same rule (a request with a
 - Measured on an RTX 4080 SUPER with gemma-4-12B (benchmarks/gpu/rtx4080s-kv-host-tier-2026-12-02 as it first was, and
   benchmarks/gpu/rtx4080s-kv-host-tier-after-fix-2026-12-03 with the copies made as above).
 - Still to come (#569): preemption by swap (#328) keeping its pages in the same store.
+
+## A conversation's KV blocks in a file
+
+llama.cpp saves a slot's cache to a file and restores it (`--slot-save-path`, `POST /slots/ID?action=save|restore`), and mlx-lm saves a prompt cache to a
+file that later runs load. Here a conversation's blocks are saved by its tokens, in the form the host tier of KV pages holds them (above), and restored into
+that tier, so that a request that begins with them after a restart has them copied back instead of run again.
+
+- `glyd serve MODEL --kv-file-dir DIR` turns the routes on (off where it is not given: 404): the files are `DIR/NAME.glydkv`, and nothing else is read or
+  written. A name is 1 to 64 letters, digits, `.`, `_` and `-`, beginning with a letter or a digit, and none of Windows' device names (`NUL`, `CON`,
+  `COM1`, ...): no separator, no `..`, no leading dot, so no request names a path outside the directory. The host tier must be on (`--kv-host-memory`, on by default: 409 where it is off).
+- The routes are the account's own, as the cancel of every request is: from this computer's own address, with the account's secret in `X-Glyd-Auth`
+  (`service::control_auth`'s MAC of the request; docs/service.md), else 403; the server's key too where it has one.
+- `POST /v1/glyd/kv/save {"name", "messages" | "prompt", "cache_salt"}`: the conversation's tokens are the request's prompt as the chat route (`messages`,
+  its template, the next turn opened) or the completions route (`prompt`, text or token ids) would run it, within the context and with no image; the file
+  holds the longest start of them the server holds by name in the request's `cache_salt`'s scope (whole blocks of 16 tokens: on the GPU, where each is
+  copied to the host tier for it and stays on the GPU, or in the host tier), with those tokens' ids. Answer: `{"name", "tokens", "of_tokens", "blocks",
+  "bytes", "form"}`; 404 where it holds none of them (run the conversation first).
+- What a file holds is as private as the conversation: its token ids are its text (with the model's tokenizer), beside its keys and values. Keep the
+  directory the account's alone. A restore trusts the file's author with the replies to every request that begins with its tokens in its scope: its
+  SHA-256 is a check against damage, not a signature; restore only files this account wrote.
+- `POST /v1/glyd/kv/restore {"name"}`: every block of the file is read against the engine (its layout, its name, the engine's fingerprint) before any
+  enters the host tier, and a file with one this engine cannot read is refused whole (400) with nothing kept; then its blocks are put in the host tier
+  under their names, the least recently used of the tier's going for their
+  room. Answer: `{"name", "tokens", "blocks"}`. A request that begins with those tokens, in the same `cache_salt`'s scope, then has them copied back (the
+  usage counts them as cached tokens by the usual rule: Endpoints, above). Refused: a file that is not there (404); a file of another model, revision or
+  level, said by name (`the KV file NAME holds org/m (revision R) at level L; this server serves ...`, 409); blocks of another engine's form (its
+  fingerprint: the model's description, its rings' groups and forms, its 12-bit tables, its states' sizes; 409); a file that is damaged, cut short or not
+  of this format (400).
+- The file (version 1, every number little-endian): `GLYDKV\r\n`, the version, a JSON header (`model`, `revision`, `level`, `engine`, `form`: `bf16` or
+  `lossless12`, `block_tokens`: 16, `scope`: the chain's root, not the salt, `saved_at`), the token ids, the blocks (each its name, its bytes as the host
+  tier holds them: bf16 pages as their bytes, 12-bit pages as they are, and a recurrent model's states at its end where they are kept), and the SHA-256 of
+  all before it. A file is written readable by the account alone and whole: a new file of a random name in the directory, synced, then renamed over the
+  name (a link at the name is replaced, not followed); a file is read only where its name is a plain file (a link is refused), at most the host tier's
+  bytes and its tokens. Its reader is a fuzz target (`fuzz/fuzz_targets/kv_file.rs`).
+- Held by: `a_conversation_saved_and_restored_goes_on_as_one_never_stopped` (the scheduler: saved from the GPU, restored into a new scheduler's tier, the
+  next turn the same tokens with its start copied back, not run), `a_saved_conversation_is_restored_by_a_new_server_and_goes_on_the_same` (the routes:
+  a new server, the same reply, the refusals), and on a GPU a small random model saved, the server stopped and started again, restored, and the same
+  request's reply token for token the first's, its start found.
 
 ## The scheduler
 

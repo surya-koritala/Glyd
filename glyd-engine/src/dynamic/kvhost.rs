@@ -719,6 +719,47 @@ impl Dyn {
         Ok(())
     }
 
+    /// `ModelStep::host_save` (#594: a conversation's blocks saved to a file): the blocks named among `keys` that the pools hold by name copied to the host now,
+    /// as a block that leaves is (each group's block that holds the name, a recurrent model's states where the pool keeps them at its end), and left in the
+    /// pools, named: `host_made` gives them. The steps queued are waited for first (a block the last of them wrote is read as it wrote it).
+    pub(super) fn host_save_of(&mut self, keys: &[u128]) -> Result<()> {
+        if self.host_kv.is_none() {
+            return Ok(());
+        }
+        self.host_note()?;
+        let held: Vec<Leaving> = {
+            let (Some(pg), Some(hx)) = (&self.paged, &self.host_kv) else { return Ok(()) };
+            let owed: Vec<u128> = hx.q.borrow().owed.iter().map(|o| o.key).collect();
+            keys.iter()
+                .filter(|k| !owed.contains(k))
+                .filter_map(|&key| {
+                    let blocks: Vec<(usize, u32)> = (0..pg.pages.groups()).filter_map(|g| pg.pages.named(g, key).map(|b| (g, b))).collect();
+                    (!blocks.is_empty()).then_some(Leaving { key, blocks, at: 0 })
+                })
+                .collect()
+        };
+        self.dev.sync()?;
+        if !held.is_empty() {
+            if self.host_twelve() {
+                self.host_twelve_out(&held)?;
+            } else {
+                self.host_owe(held)?;
+            }
+        }
+        self.host_copy(Which::Keys(keys)).map(|_| ())
+    }
+
+    /// `ModelStep::host_check`: `block` read whole against this engine's shape (`decode`), where the tier is on.
+    pub(super) fn host_check_of(&self, key: u128, block: &HostBlock) -> std::result::Result<(), String> {
+        let Some(hx) = &self.host_kv else { return Err("the host tier of KV pages is off".into()) };
+        decode(&hx.shape, key, block).map(|_| ())
+    }
+
+    /// `ModelStep::host_form`: the fingerprint this engine's host blocks begin with (`Shape::fingerprint`), 32 hex digits, where the tier is on.
+    pub(super) fn host_form_of(&self) -> Option<String> {
+        self.host_kv.as_ref().map(|h| h.shape.fingerprint.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
     /// `ModelStep::host_spilled`: the blocks copied to the host since the last call.
     pub(super) fn host_made(&mut self) -> Vec<(u128, HostBlock)> {
         self.host_finish();
