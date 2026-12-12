@@ -12,6 +12,7 @@
 - [Sharing the GPU with another program](sharing-a-gpu.md)
 - [Connecting tools](tools.md)
 - [Several GPUs and Starlings](multi-gpu.md)
+- [Kubernetes: the Helm chart](kubernetes.md)
 - [Ibis: a big MoE on one GPU](ibis.md)
 - [Proxies, company certificates and no network](corporate-networks.md)
 - [Troubleshooting](troubleshooting.md)
