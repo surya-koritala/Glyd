@@ -638,6 +638,15 @@ fn access_check(a: &Args) -> std::result::Result<(), Refusal> {
     Ok(())
 }
 
+/// The address the first server of this process listens on, set once it does. `glyd batch` starts its server on port 0 (the system's choice, bound once by
+/// the server itself) and learns the port here, in this process: never a port bound and let go of first, which another program could take (src/batch.rs).
+static LISTENING: std::sync::OnceLock<std::net::SocketAddr> = std::sync::OnceLock::new();
+
+/// `LISTENING`: None until this process's first server listens.
+pub(crate) fn listening() -> Option<std::net::SocketAddr> {
+    LISTENING.get().copied()
+}
+
 /// TLS on the server's listeners (`--tls-cert`, `--tls-key`, `--tls-client-ca`, `--tls-client-auth`): the files read and checked before the model loads,
 /// set for every listener of the process, and watched for renewals. The refusal where they cannot be served (an expired certificate, a key of another).
 fn tls_check(a: &Args) -> std::result::Result<(), Refusal> {
@@ -646,10 +655,29 @@ fn tls_check(a: &Args) -> std::result::Result<(), Refusal> {
         .map_err(|e| Refusal::new(e, "Give a certificate and its key as PEM files: --tls-cert FILE --tls-key FILE (docs/serve-api.md)"))
 }
 
+/// `--ipv6-share-prefix BITS`: the IPv6 prefix that is one client address for the shares (1 to 128; a /64 where it is not given).
+pub(crate) fn v6_prefix_of(a: &Args) -> Done<u8> {
+    let bits: u8 = a
+        .num("ipv6-share-prefix", server::conns::V6_PREFIX_DEFAULT)
+        .map_err(|e| Refusal::new(e.msg, "Give the prefix's bits, 1 to 128: --ipv6-share-prefix 64"))?;
+    if bits == 0 || bits > 128 {
+        return Err(Refusal::new(
+            format!("--ipv6-share-prefix {bits}: a prefix is 1 to 128 bits"),
+            "--ipv6-share-prefix 64 counts one /64 as one client (the default)",
+        ));
+    }
+    Ok(bits)
+}
+
 /// The server of a model on --port (8000 where none is given, else the first free one after it), or where no --port is given the port after `after` (the first model's of
 /// `serve --with`).
 fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, after: Option<u16>) -> Done<std::net::SocketAddr> {
     access_check(a)?;
+    // (the share of one client address of the connections and of the bodies: src/server/conns.rs)
+    let per = a.flag("max-connections-per-address").map(|_| a.num::<usize>("max-connections-per-address", 0)).transpose()?;
+    let body = a.flag("max-body-bytes-per-address").map(|_| a.num::<usize>("max-body-bytes-per-address", 0)).transpose()?;
+    server::conns::set_shares(per, body);
+    server::conns::set_v6_prefix(v6_prefix_of(a)?);
     let host = a.flag("host").unwrap_or("127.0.0.1").to_string();
     // (Vertex's port, where its routes are on and no --port is given: the platform sends its requests there)
     let platform = crate::runtime::context::Context::current().platforms.get().and_then(|p| p.port(&|k| std::env::var(k).ok())).filter(|_| !a.has("port"));
@@ -658,13 +686,20 @@ fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, afte
         None => a.num("port", after.map_or(8000u16, |p| p.saturating_add(1)))?,
     };
     let explicit = a.has("port") || platform.is_some();
-    // SIGTERM stops the server taking requests and lets those in flight end (up to --drain-timeout seconds), then ends the process
-    crate::ops::drain_on_sigterm(crate::ops::Life::global(), std::time::Duration::from_secs(a.num("drain-timeout", crate::ops::DRAIN_SECONDS)?), |_| {});
+    // SIGTERM: /ready answers 503 for --drain-delay seconds while requests are still served, then the server stops taking requests and lets those in flight end
+    // (up to --drain-timeout seconds), then ends the process
+    crate::ops::drain_on_sigterm(
+        crate::ops::Life::global(),
+        std::time::Duration::from_secs(a.num("drain-delay", 0u64)?),
+        std::time::Duration::from_secs(a.num("drain-timeout", crate::ops::DRAIN_SECONDS)?),
+        |_| {},
+    );
     // the checks of the Host and the Origin are on for every address of this computer's own, a loopback one the user names included; an address that is not is open to the network, with the key (or the user's word) it was let start with
     let local_only = server::is_loopback_addr(&host);
     for p in port..=port.saturating_add(if explicit { 0 } else { 20 }) {
         match server::listen(&format!("{host}:{p}"), name, window, api_key(a), local_only, tx.clone()) {
             Ok(addr) => {
+                let _ = LISTENING.set(addr);
                 also_on_ollamas_port(a, &host, name, window, local_only, &tx);
                 return Ok(addr);
             }
@@ -1395,12 +1430,21 @@ pub(crate) fn media_of(a: &Args) -> Done<crate::vision::Media> {
             Refusal::new(format!("--max-image-fetch-size {t}: not a number of bytes"), "Give the most bytes an image may be, 1 or more (64 MiB by default)")
         })?;
     }
+    if let Some(t) = a.flag("media-memory") {
+        m.memory = Some(t.trim().parse::<usize>().ok().filter(|&n| n >= 1 << 20).ok_or_else(|| {
+            Refusal::new(
+                format!("--media-memory {t}: not a number of bytes, 1 MiB or more"),
+                "Give the most bytes decoding images and audio may hold at once, 1048576 or more (a quarter of the computer's memory, at most 4 GiB, by default)",
+            )
+        })?);
+    }
     Ok(m)
 }
 
-/// What a server started with `--exact-replies` says of itself.
+/// What a server started with `--exact-replies` says of itself: held the batched way, and one a pass (`dynamic::ExactWay`).
 const EXACT_ON: &str =
     "Exact replies: a request's reply is the same bits alone, beside other requests and going on from the cache (prompts are read slower: docs/serve-api.md).";
+const EXACT_ONE_A_PASS: &str = "Exact replies, one a pass: a request's reply is the same bits alone and beside other requests; prompts run one a pass and nothing is kept for a next turn (docs/serve-api.md).";
 
 pub fn serve(a: &Args) -> i32 {
     // (log-probabilities name their tokens by id where a request does not say, and list at most so many at a place: the operator's word)
@@ -1678,7 +1722,10 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             ui.borrow_mut().line(&format!("A request holds up to {window} tokens of the {} of context: the GPU's memory holds no more for one.", e.capacity()));
         }
         if crate::dynamic::exact() {
-            ui.borrow_mut().line(EXACT_ON);
+            ui.borrow_mut().line(match crate::dynamic::exact_way_taken() {
+                Some(crate::dynamic::ExactWay::OneAPass) => EXACT_ONE_A_PASS,
+                _ => EXACT_ON,
+            });
         }
         if let Some(i) = &mut info {
             (i.concurrency, i.refused, i.held, i.window) = (k, &[], e.held(), window);
@@ -3839,18 +3886,21 @@ mod tests {
             "5",
             "--max-image-fetch-size",
             "1000",
+            "--media-memory",
+            "1073741824",
         ]))
         .ok()
         .unwrap();
         assert_eq!(
-            (m.domains, m.allow_private, m.per_prompt, m.per_prompt_audio, m.timeout.as_secs(), m.max_bytes),
-            (vec!["images.example.org".to_string(), "cdn.example.org".to_string()], true, 3, 2, 5, 1000)
+            (m.domains, m.allow_private, m.per_prompt, m.per_prompt_audio, m.timeout.as_secs(), m.max_bytes, m.memory),
+            (vec!["images.example.org".to_string(), "cdn.example.org".to_string()], true, 3, 2, 5, 1000, Some(1 << 30))
         );
         for (words, said) in [
             (["--limit-mm-per-prompt", r#"{"video": 1}"#], "video is not read"),
             (["--limit-mm-per-prompt", "4"], "not a JSON object"),
             (["--image-fetch-timeout", "0"], "not a number of seconds"),
             (["--max-image-fetch-size", "big"], "not a number of bytes"),
+            (["--media-memory", "1000"], "1 MiB or more"),
         ] {
             assert!(media_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
         }

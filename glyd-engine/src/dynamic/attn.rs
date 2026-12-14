@@ -1372,7 +1372,7 @@ impl Dyn {
         }
         // (exact replies: the kernel by what the rows are, a prompt's the prompt kernel's whatever the chunk's length and a row that decodes the decode kernel's, so
         // that a prompt's last token run again from the cache, or a chunk cut elsewhere, is the same sums)
-        let short = if super::rows::exact() && std::ptr::eq(p, &self.big) { self.decodes_here() } else { n <= self.split_rows };
+        let short = if self.exact_rows() && std::ptr::eq(p, &self.big) { self.decodes_here() } else { n <= self.split_rows };
         // (a pass whose rows read every key of their input, those after them too (`Dyn::both`: an embedding model whose attention is not causal, each row's
         // last key the input's last): the warp kernels below, which bound a row's keys by that alone; the library's prompt and decode attention bound them by
         // the rows' positions)

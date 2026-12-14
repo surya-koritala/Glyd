@@ -75,18 +75,11 @@ impl Platforms {
 #[derive(Debug, Default)]
 pub struct Held(Mutex<(usize, HashMap<IpAddr, usize>)>);
 
-/// A client as the share of answer bytes counts it: its address, an IPv4-mapped IPv6 one by its IPv4 form and an IPv6 one by its /64 (one host has a /64
-/// to choose from). The server's one key, where it has one, is every caller's, so its share is the whole: the address is the share that tells callers
-/// apart. (The listener's share of connections reads an address so; its helper is not on main yet, and this is the same function.)
+/// A client as the share of answer bytes counts it: its address as the listener's shares read it (`conns::address_of`: an IPv4-mapped IPv6 address by its
+/// IPv4 form, an IPv6 one by the operator's prefix, a /64 unless said). The server's one key, where it has one, is every caller's, so its share is the
+/// whole: the address is the share that tells callers apart.
 fn client_of(peer: Option<IpAddr>) -> IpAddr {
-    match peer.map(|ip| ip.to_canonical()) {
-        Some(IpAddr::V6(v6)) => {
-            let s = v6.segments();
-            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-        }
-        Some(v4) => v4,
-        None => IpAddr::from([0, 0, 0, 0]),
-    }
+    peer.map_or(IpAddr::from([0, 0, 0, 0]), super::conns::address_of)
 }
 
 /// What one platform request's answers hold, counted as they are made: against its budget, its client's share (`CLIENT_BUDGETS` budgets) and all
@@ -161,6 +154,17 @@ impl<'a> Spend<'a> {
             self.seen.0 = self.seen.0.max(self.used);
         }
         true
+    }
+
+    /// The bytes it may still take: what is left of its budget, of its client's share and of all requests'.
+    fn left(&self) -> usize {
+        let h = self.held.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = h.1.get(&self.client).copied().unwrap_or(0);
+        let budget = self.budget;
+        budget
+            .saturating_sub(self.used)
+            .min(CLIENT_BUDGETS.saturating_mul(budget).saturating_sub(mine))
+            .min(ALL_BUDGETS.saturating_mul(budget).saturating_sub(h.0))
     }
 
     /// `n` of the bytes held given back.
@@ -354,6 +358,9 @@ impl crate::conn::Conn for Captured<'_, '_> {
         }
         ok
     }
+    fn left(&self) -> Option<usize> {
+        Some(if self.spend.over.is_some() { 0 } else { self.spend.left() })
+    }
     fn why_gone(&self) -> &'static str {
         if self.spend.over.is_some() {
             "answer budget"
@@ -389,7 +396,7 @@ fn may_run(sh: &Shared, s: &dyn Conn, req: &Req) -> Option<Stop> {
 /// `body` run as a request of its own on `path` (`/v1/chat/completions` or `/v1/completions`), answered by that route's handler, with the caller's key, its
 /// trace and its bounds, as the request `name` (its `request_id`): its status and its body. The client's leaving cancels it (`Captured`).
 #[allow(clippy::too_many_arguments)]
-fn run_one(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, spend: &mut Spend, req: &Req, path: &str, body: Value, name: &str, id: u64) -> (u16, String) {
+fn run_one(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, spend: &mut Spend, req: &Req, path: &str, body: Value, name: &str) -> (u16, String) {
     let body = match body {
         Value::Object(mut f) => {
             f.retain(|(k, _)| k != "request_id");
@@ -421,7 +428,7 @@ fn run_one(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, spend: &mut Spend, r
     let mut one = req_of(head, body);
     (one.received, one.peer, one.most) = (req.received, req.peer, req.most);
     let mut out = Captured { out: Vec::new(), client: s, spend, making: 0 };
-    handle_completion(sh, tx, &mut out, &one, path == "/v1/chat/completions", id);
+    handle_completion(sh, tx, &mut out, &one, path == "/v1/chat/completions");
     let made = std::mem::take(&mut out.making);
     out.spend.give(made);
     // (the answer kept as the bytes the handler wrote, not read into values and not copied: what a prediction holds of each instance until the last has
@@ -536,7 +543,7 @@ fn instance(i: &Value, parameters: Option<&Value>) -> std::result::Result<(&'sta
 
 /// Vertex AI's prediction: `{"instances": [...], "parameters": {...}}`, each instance run (`instance`), and `{"predictions": [...]}` the answers in order; the
 /// first that fails is the answer, with its status.
-pub(super) fn vertex_predict(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, id: u64) {
+pub(super) fn vertex_predict(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     let cors = req.cors.as_str();
     let fail = |s: &mut dyn Conn, code: u16, why: &str| respond_with(s, code, "application/json", cors, error_body(why, code).as_bytes());
     let v = match json_body(req).map(|b| std::str::from_utf8(&b).ok().and_then(|t| json::parse(t).ok())) {
@@ -587,7 +594,7 @@ pub(super) fn vertex_predict(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, re
             Some(Stop::Refused(code, why)) => return fail(s, code, &why),
             None => {}
         }
-        let (status, answer) = run_one(sh, tx, s, &mut spend, req, path, body, &instance_name("vertex", &base, k), id);
+        let (status, answer) = run_one(sh, tx, s, &mut spend, req, path, body, &instance_name("vertex", &base, k));
         if let Some((code, why)) = spend.over.clone() {
             drop((predictions, answer));
             return fail(s, code, &why);
@@ -727,7 +734,7 @@ pub(super) fn kserve_infer(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req:
         }
         let mut body = fields.clone();
         body.push(("prompt".into(), t.clone()));
-        let (status, written) = run_one(sh, tx, s, &mut spend, req, "/v1/completions", Value::Object(body), &instance_name("kserve", &base, k), id);
+        let (status, written) = run_one(sh, tx, s, &mut spend, req, "/v1/completions", Value::Object(body), &instance_name("kserve", &base, k));
         if let Some((code, why)) = spend.over.clone() {
             return fail(s, code, &why);
         }
@@ -1359,6 +1366,8 @@ mod tests {
             let (made, at) = (decoded.load(Ordering::Relaxed), made_at_refusal(&rid).unwrap_or(0));
             eprintln!("{name}: held at most {most} of {BUDGET}, asked {asked} in {pieces} pieces (the largest {piece}); {at} tokens made at the refusal, {made} in all");
             assert!(made <= at + CHOICES_AN_INSTANCE, "{name}: {made} tokens made by the steps, {at} when it was refused");
+            // (and what was made counted where it was made: no more tokens than the pieces the count took, but a step of each sequence)
+            assert!(made <= pieces + CHOICES_AN_INSTANCE, "{name}: {made} tokens made by the steps, {pieces} pieces counted");
         }
         // KServe's texts the same
         let (addr, _) = serve_counted();

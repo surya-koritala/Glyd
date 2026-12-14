@@ -25,7 +25,145 @@ fn size_ok(w: usize, h: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// What decoding an image will hold, read from its header alone (nothing inflated, no buffer made): its width and height, and the bytes `rgb` holds at
+/// its peak beside the file (a PNG: its compressed data, its scanlines inflated whole and the RGB rows; a JPEG: every component's coefficients, a
+/// component's samples, the components brought to the image's size and the RGB rows). The same refusals as `rgb`'s where the header alone shows them
+/// (not PNG nor JPEG, past `MAX_PIXELS`, a kind or depth it does not read).
+pub fn cost(b: &[u8]) -> Result<(usize, usize, usize), String> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        png_cost(b)
+    } else if b.starts_with(&[0xFF, 0xD8]) {
+        jpeg_cost(b)
+    } else {
+        Err("an image that is neither PNG nor JPEG".into())
+    }
+}
+
+fn png_cost(b: &[u8]) -> Result<(usize, usize, usize), String> {
+    let bad = || "a PNG that could not be read".to_string();
+    let be = |p: &[u8]| u32::from_be_bytes([p[0], p[1], p[2], p[3]]) as usize;
+    let (mut head, mut z) = (None, 0usize);
+    let mut at = 8;
+    // (the chunks as `png` walks them: their lengths alone read)
+    while at + 12 <= b.len() {
+        let len = be(&b[at..]);
+        let data = b.get(at + 8..at + 8 + len).ok_or_else(bad)?;
+        match &b[at + 4..at + 8] {
+            b"IHDR" if len >= 13 => head = Some(data),
+            b"IDAT" => z += len,
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    let h0 = head.ok_or_else(bad)?;
+    let (w, h, depth, color, interlace) = (be(h0), be(&h0[4..]), h0[8] as usize, h0[9], h0[12]);
+    size_ok(w, h)?;
+    let chans = match (color, depth) {
+        (0, 1 | 2 | 4 | 8 | 16) | (3, 1 | 2 | 4 | 8) => 1,
+        (2, 8 | 16) => 3,
+        (4, 8 | 16) => 2,
+        (6, 8 | 16) => 4,
+        _ => return Err(format!("a PNG of color type {color} at depth {depth}")),
+    };
+    if interlace > 1 {
+        return Err(bad());
+    }
+    // (the inflated scanlines as `png` sizes them, each pass's lines with their filter bytes, and a line and the one above it as it unfilters them)
+    let stride = (w * chans * depth).div_ceil(8);
+    Ok((w, h, z + png_want(w, h, chans * depth, interlace) + w * h * 3 + 2 * stride))
+}
+
+fn jpeg_cost(b: &[u8]) -> Result<(usize, usize, usize), String> {
+    let bad = || "a JPEG that could not be read".to_string();
+    let mut at = 2;
+    loop {
+        while b.get(at).is_some_and(|&x| x != 0xFF) {
+            at += 1;
+        }
+        while b.get(at) == Some(&0xFF) {
+            at += 1;
+        }
+        let m = *b.get(at).ok_or_else(bad)?;
+        at += 1;
+        match m {
+            0xD8 | 0x01 | 0xD0..=0xD7 => continue,
+            0xD9 | 0xDA => return Err(bad()),
+            _ => {}
+        }
+        let len = ((*b.get(at).ok_or_else(bad)? as usize) << 8) | *b.get(at + 1).ok_or_else(bad)? as usize;
+        let seg = b.get(at + 2..at + len).ok_or_else(bad)?;
+        at += len;
+        match m {
+            0xC0..=0xC2 => {
+                if seg.len() < 6 || seg[0] != 8 {
+                    return Err("a JPEG whose samples are not 8 bits deep".into());
+                }
+                let (h, w) = ((seg[1] as usize) << 8 | seg[2] as usize, (seg[3] as usize) << 8 | seg[4] as usize);
+                size_ok(w, h)?;
+                let n = seg[5] as usize;
+                if n != 1 && n != 3 {
+                    return Err(format!("a JPEG of {n} components: send an RGB or gray one"));
+                }
+                let mut f = Vec::with_capacity(n);
+                for i in 0..n {
+                    let c = seg.get(6 + 3 * i..9 + 3 * i).ok_or_else(bad)?;
+                    let (hs, vs) = ((c[1] >> 4) as usize, (c[1] & 15) as usize);
+                    if !(1..=4).contains(&hs) || !(1..=4).contains(&vs) {
+                        return Err(bad());
+                    }
+                    f.push((hs, vs));
+                }
+                let (hmax, vmax) = (f.iter().map(|x| x.0).max().unwrap_or(1), f.iter().map(|x| x.1).max().unwrap_or(1));
+                let (mcux, mcuy) = (w.div_ceil(8 * hmax), h.div_ceil(8 * vmax));
+                // (each component's blocks: 64 coefficients of 2 bytes, and 64 samples where it is turned back; then the planes and the RGB rows)
+                let blocks: Vec<usize> = f.iter().map(|&(hs, vs)| mcux * hs * mcuy * vs).collect();
+                let coef: usize = blocks.iter().map(|k| k * 128).sum();
+                let one = blocks.iter().max().copied().unwrap_or(0) * 64;
+                return Ok((w, h, coef + one + n * w * h + w * h * 3));
+            }
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                return Err("a JPEG of a kind this engine does not read (lossless, hierarchical or arithmetic-coded)".into())
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the request this decoding is for has been given up (its client went): the long loops of the decoders look every so many rows, and end with
+/// this error where it has.
+fn given_up() -> Result<(), String> {
+    if crate::server::media::stop_asked() {
+        return Err(crate::server::media::GONE.to_string());
+    }
+    Ok(())
+}
+
 // ---- PNG -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+/// The passes of a PNG's scanlines (x0, y0, dx, dy): Adam7's seven where it is interlaced, else the one.
+fn png_passes(interlace: u8) -> &'static [(usize, usize, usize, usize)] {
+    if interlace == 1 {
+        &[(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+    } else {
+        &[(0, 0, 1, 1)]
+    }
+}
+
+/// The bytes of a PNG's inflated scanlines, each pass's lines with their filter bytes, `bits` a pixel.
+fn png_want(w: usize, h: usize, bits: usize, interlace: u8) -> usize {
+    png_passes(interlace)
+        .iter()
+        .map(|&(x0, y0, dx, dy)| {
+            let (pw, ph) = (w.saturating_sub(x0).div_ceil(dx), h.saturating_sub(y0).div_ceil(dy));
+            if pw == 0 {
+                0
+            } else {
+                ph * (1 + (pw * bits).div_ceil(8))
+            }
+        })
+        .sum()
+}
 
 fn png(b: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     let bad = || "a PNG that could not be read".to_string();
@@ -60,21 +198,17 @@ fn png(b: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     }
     let bits = chans * depth;
     let bpp = (bits / 8).max(1);
-    let passes: &[(usize, usize, usize, usize)] =
-        if interlace == 1 { &[(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] } else { &[(0, 0, 1, 1)] };
-    let want: usize = passes
-        .iter()
-        .map(|&(x0, y0, dx, dy)| {
-            let (pw, ph) = (w.saturating_sub(x0).div_ceil(dx), h.saturating_sub(y0).div_ceil(dy));
-            if pw == 0 {
-                0
-            } else {
-                ph * (1 + (pw * bits).div_ceil(8))
-            }
-        })
-        .sum();
+    let passes = png_passes(interlace);
+    let want = png_want(w, h, bits, interlace);
     let mut raw = Vec::with_capacity(want);
-    flate2::read::ZlibDecoder::new(&z[..]).take(want as u64).read_to_end(&mut raw).map_err(|_| bad())?;
+    // (inflated a piece at a time, so that a request given up stops here too)
+    let mut inflate = flate2::read::ZlibDecoder::new(&z[..]).take(want as u64);
+    loop {
+        given_up()?;
+        if inflate.by_ref().take(4 << 20).read_to_end(&mut raw).map_err(|_| bad())? == 0 {
+            break;
+        }
+    }
     if raw.len() < want {
         return Err(bad());
     }
@@ -97,6 +231,9 @@ fn png(b: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
         let stride = (pw * bits).div_ceil(8);
         let mut prev = vec![0u8; stride];
         for py in 0..ph {
+            if py % 64 == 0 {
+                given_up()?;
+            }
             let f = raw[pos];
             let mut line = raw[pos + 1..pos + 1 + stride].to_vec();
             pos += 1 + stride;
@@ -513,6 +650,9 @@ fn scan(
     };
     let total = units_x * units_y;
     for u in 0..total {
+        if u % (units_x * 8) == 0 {
+            given_up()?;
+        }
         if restart > 0 && u > 0 && u % restart == 0 {
             bits.restart();
             eobrun = 0;

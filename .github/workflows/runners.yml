@@ -31,6 +31,9 @@ name: Runners
 # AWS_CI_CPU_TYPE (the PC's overflow pool's instance type: c7i.2xlarge), AWS_MARKETS ("spot on-demand", or "on-demand": no spot machine); secret
 # GH_RUNNER_TOKEN (Administration and Variables, read and write, on this repository: it registers and removes the runners, reads the ledger and writes AWS_CI,
 # AWS_CI_LEDGER, MACOS_FALLBACK and the image variables).
+# AWS_CI=off (set by hand: `gh variable set AWS_CI --body off`) switches all three off: no scaler, no loop, no image; ci.yml then sends no job to an AWS
+# label (.github/scripts/route.sh), and a scaler still running leaves the variable as it is and ends at its next pass. Back on: `gh variable set AWS_CI --body
+# on`, then start the loop (gh workflow run runners.yml -f job=scaler); the scaler keeps AWS_CI from then on, as before.
 # (each run says what it is: the scaler's loop "Runners", the image "Runners (the image)", the timer's look at the loop "Runners (is the scaler on)")
 run-name: ${{ (github.event.schedule == '23 2 * * *' || inputs.job == 'image') && 'Runners (the image)' || github.event_name == 'schedule' && 'Runners (is the scaler on)' || 'Runners' }}
 on:
@@ -70,7 +73,7 @@ concurrency:
 jobs:
   scale:
     name: Scale the AWS runner pools
-    if: vars.AWS_SCALER == 'on' && github.event_name == 'workflow_dispatch' && inputs.job == 'scaler'
+    if: vars.AWS_SCALER == 'on' && vars.AWS_CI != 'off' && github.event_name == 'workflow_dispatch' && inputs.job == 'scaler'
     runs-on: ${{ vars.SCALER_RUNNER && fromJSON(vars.SCALER_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 35
     permissions:
@@ -132,7 +135,7 @@ jobs:
   # none, it starts one. When the runs cannot be read it starts one too: one that comes while the loop runs waits, and the loop's own next replaces it.
   loop:
     name: The scaler's loop is on (started where it stopped)
-    if: vars.AWS_SCALER == 'on' && github.event.schedule == '13,43 * * * *'
+    if: vars.AWS_SCALER == 'on' && vars.AWS_CI != 'off' && github.event.schedule == '13,43 * * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -150,7 +153,7 @@ jobs:
   image:
     name: Linux ${{ matrix.arch }} image
     if: >-
-      vars.AWS_IMAGE_NIGHTLY == 'on' && vars.AWS_CI != 'capped' && github.ref == 'refs/heads/main'
+      vars.AWS_IMAGE_NIGHTLY == 'on' && vars.AWS_CI != 'capped' && vars.AWS_CI != 'off' && github.ref == 'refs/heads/main'
       && (github.event.schedule == '23 2 * * *' || (github.event_name == 'workflow_dispatch' && inputs.job == 'image'))
     runs-on: ubuntu-latest
     timeout-minutes: 200

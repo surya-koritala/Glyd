@@ -1,0 +1,25 @@
+{{- if .Values.leaderWorkerSet.enabled }}
+# One group a replica, of one pod: its leader serves. A group of several nodes (workers that hold a part of the model) waits for glyd cluster (M4).
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: {{ include "glyd.fullname" . }}
+  labels:
+    {{- include "glyd.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicas }}
+  {{- end }}
+  startupPolicy: LeaderCreated
+  rolloutStrategy:
+    type: RollingUpdate
+    rollingUpdateConfiguration:
+      maxSurge: {{ .Values.updateStrategy.maxSurge }}
+      maxUnavailable: {{ .Values.updateStrategy.maxUnavailable }}
+  leaderWorkerTemplate:
+    size: {{ .Values.leaderWorkerSet.size }}
+    # (a pod of a group that fails restarts its whole group: a model split over a group cannot lose a part)
+    restartPolicy: RecreateGroupOnPodRestart
+    workerTemplate:
+      {{- include "glyd.podTemplate" . | nindent 6 }}
+{{- end }}

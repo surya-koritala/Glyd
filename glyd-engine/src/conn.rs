@@ -21,9 +21,20 @@ pub trait Conn: Write + Send {
     fn take(&mut self, _n: usize) -> bool {
         true
     }
+    /// The bytes of an answer it may still take (`take`), where it counts them: what a request's sequences may make before they are stopped where the
+    /// text is made (`server::Meter`). None where it counts nothing.
+    fn left(&self) -> Option<usize> {
+        None
+    }
     /// Why `gone` is true, as a request stopped for it says (`track_cancel`).
     fn why_gone(&self) -> &'static str {
         "client gone"
+    }
+
+    /// The flag that says the client has gone, where the connection has one another thread may read while the answer is made (the request's media read
+    /// stop on it: src/server/media.rs); None where it has not.
+    fn watch(&self) -> Option<Arc<AtomicBool>> {
+        None
     }
 }
 
@@ -84,6 +95,10 @@ impl Write for Piped {
 impl Conn for Piped {
     fn gone(&self) -> bool {
         self.gone.load(Ordering::Relaxed) || self.tx.is_closed()
+    }
+
+    fn watch(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.gone.clone())
     }
 }
 

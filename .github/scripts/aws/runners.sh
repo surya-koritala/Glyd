@@ -526,6 +526,8 @@ launch() { # pool -> instance id on stdout; 1 when no subnet would take it; 2 wh
 
 tick() {
   local L="$work/ledger.json" I="$work/inst.json" sp a ci cid state why
+  # (AWS_CI=off is the owner's: no AWS machine for CI. The scaler leaves it so, starts nothing more and ends: runners.yml runs no scaler while it is off)
+  if [ "$(getvar AWS_CI 2> /dev/null)" = off ]; then say "AWS_CI is off: left off, nothing started; the scaler ends"; OFF=1; return 0; fi
   # (the ledger is read once a run, and again before each write; a pass that cannot read it does nothing: next pass, again)
   if [ ! -s "$L" ]; then
     if ! load_ledger "$L"; then say "without the ledger, nothing is started, ended or written this pass"; return 1; fi
@@ -683,13 +685,14 @@ case "${1:-tick}" in
     end=$((NOW + ${2:-540}))
     while :; do
       FINAL=0 tick || true
+      [ "${OFF:-0}" = 0 ] || break
       [ "${AWS_LOOP_IDLE:-0}" = 1 ] || [ "$(cat "$work/active" 2> /dev/null || echo 0)" -gt 0 ] || break
       [ $(($(date +%s) + 60)) -lt "$end" ] || break
       sleep 60
       NOW=$(date +%s)
     done
     # (the last write: only a ledger that was read, merged with the variable as it is now)
-    if [ -s "$work/ledger.json" ] && write_ledger "$work/ledger.json"; then
+    if [ "${OFF:-0}" = 0 ] && [ -s "$work/ledger.json" ] && write_ledger "$work/ledger.json"; then
       [ "$LEDGER_VAR" != AWS_CI_LEDGER ] || setvar AWS_CI "$(jq -r '.state // "on"' "$work/ledger.json")"
     fi ;;
   launch)

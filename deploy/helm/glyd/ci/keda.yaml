@@ -1,0 +1,18 @@
+# Autoscaling by KEDA on every signal, with scale to zero behind the HTTP add-on's interceptor and a band of 5%.
+model:
+  name: granite4.2:3b
+apiKey:
+  secretName: glyd-key
+autoscaling:
+  enabled: true
+  maxReplicas: 6
+  tolerance: 0.05
+  targets:
+    requestsInFlight: 8
+    ttftP90Seconds: 4
+  keda:
+    authenticationRef: prometheus-auth
+  scaleToZero:
+    enabled: true
+    hosts:
+      - granite.llm.example.internal

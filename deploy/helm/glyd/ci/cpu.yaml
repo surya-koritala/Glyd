@@ -1,0 +1,20 @@
+# A cluster with no GPU (the CPU backend), no key, nothing kept: the shape of the throwaway cluster's install.
+model:
+  name: /home/glyd/.cache/tiny
+  context: 1024
+  users: 2
+insecureNoAuth: true
+gpu:
+  count: 0
+cache:
+  type: emptyDir
+resources:
+  requests:
+    cpu: "1"
+    memory: 1Gi
+  limits:
+    memory: 4Gi
+podDisruptionBudget:
+  enabled: false
+server:
+  preStopSleepSeconds: 0
