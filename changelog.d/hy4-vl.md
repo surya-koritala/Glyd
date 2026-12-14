@@ -1,0 +1,1 @@
+- Hy4's vision-language release (`tencent/Hy4`, `hy_v4_vl`) is described: its text model is read as Hy4's first release is, and its vision tower and drafter are left by name. It was refused because its config repeats its text model's keys at the top.
