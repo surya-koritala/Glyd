@@ -7,6 +7,9 @@
 //! One client address is an IPv4 address, or an IPv6 prefix (a /64 by default, `--ipv6-share-prefix`): one IPv6 client is normally given a whole /64, and
 //! would take a fresh share with each of its addresses. An IPv4 address mapped into IPv6 (`::ffff:a.b.c.d`) is its IPv4 address. The TLS handshakes' share
 //! (`tls::Handshakes`) keys its addresses the same way (`address_of`).
+//!
+//! A request `glyd service` passes on comes from this computer's own address; where it carries the caller the service verified, signed with this account's
+//! secret (`service::caller_check`, #1130), its connection and its body are counted in that caller's share (`Slot::rekey`), not in the service's address's.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -445,6 +448,35 @@ impl Slot {
         Idle { slot: self, key }
     }
 
+    /// The connection's request is from `caller` (`address_of`), where it is another client than the one the connection was counted as: the request
+    /// `glyd service` passes on for a caller it has verified (#1130) is counted as that caller's, and the next request of the connection as its own again.
+    /// Its place moves to `caller`'s share, Err(Address) where that share is full (the place stays where it was). Called between requests, when the
+    /// connection holds none of the bodies' share.
+    pub fn rekey(&mut self, caller: Option<IpAddr>) -> Result<(), Refused> {
+        let key = caller.map(address_of);
+        if key == self.key {
+            return Ok(());
+        }
+        self.release_body();
+        let mut s = self.conns.state();
+        if let Some(k) = key {
+            if self.conns.limits.per_address > 0 && s.by_address.get(&k).copied().unwrap_or(0) >= self.conns.limits.per_address {
+                return Err(Refused::Address);
+            }
+            *s.by_address.entry(k).or_insert(0) += 1;
+        }
+        if let Some(old) = self.key {
+            if let Some(n) = s.by_address.get_mut(&old) {
+                *n -= 1;
+                if *n == 0 {
+                    s.by_address.remove(&old);
+                }
+            }
+        }
+        self.key = key;
+        Ok(())
+    }
+
     /// `n` more bytes of a request's body held, where its address's share has room for them: false where it has not (the request is refused).
     pub fn hold_body(&mut self, n: usize) -> bool {
         let share = self.conns.limits.body_per_address;
@@ -695,6 +727,31 @@ mod tests {
         assert!(a2.hold_body(800), "given back");
         let unshared = Conns::new(Limits { open: 10, per_address: 0, body_per_address: 0 });
         assert!(unshared.admit(ip("10.0.0.1")).unwrap().hold_body(usize::MAX / 2));
+    }
+
+    /// A connection whose request is a verified caller's (#1130) moves its place and its bodies to that caller's share, is refused where that share is full
+    /// (its place staying where it was), and moves back for a request of its own; the counts come back whole when it goes.
+    #[test]
+    fn a_connection_moves_to_its_callers_share() {
+        let c = Conns::new(Limits { open: 8, per_address: 2, body_per_address: 1000 });
+        let lo = ip("127.0.0.1");
+        let mut a = c.admit(lo).unwrap();
+        let mut b = c.admit(lo).unwrap();
+        assert_eq!(c.admit(lo).err(), Some(Refused::Address), "the loopback share is full");
+        a.rekey(ip("203.0.113.7")).unwrap();
+        b.rekey(ip("::ffff:203.0.113.7")).unwrap();
+        assert_eq!((c.of(lo.unwrap()), c.of("203.0.113.7".parse().unwrap()), c.open()), (0, 2, 2));
+        let mut third = c.admit(lo).unwrap();
+        assert_eq!(third.rekey(ip("203.0.113.7")).err(), Some(Refused::Address), "the caller's share is full");
+        assert_eq!(c.of(lo.unwrap()), 1, "the refused one keeps its place where it was");
+        third.rekey(ip("203.0.113.8")).unwrap();
+        assert!(a.hold_body(900) && !b.hold_body(200), "the bodies' share is the caller's");
+        assert!(third.hold_body(900), "another caller has its own");
+        a.release_body();
+        a.rekey(lo).unwrap();
+        assert_eq!((c.of(lo.unwrap()), c.of("203.0.113.7".parse().unwrap())), (1, 1));
+        drop((a, b, third));
+        assert_eq!((c.open(), c.of(lo.unwrap()), c.of("203.0.113.7".parse().unwrap()), c.bodies_of("203.0.113.8".parse().unwrap())), (0, 0, 0, 0));
     }
 
     /// The listener's connections from the open-file limit: what is left after the process's own files, at most the cap; the share a quarter of it.

@@ -297,6 +297,15 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             refused.answer(&mut wr, code, &extra, &body, &h).await;
             return drain(&mut rd, &mut wr).await;
         }
+        // (the client the request is counted as: the caller `glyd service` verified for a request it passes on, from this computer's own address with this
+        // account's secret (#1130), else the connection's own address; the connection's place and the body's bytes go to that client's share, past it 503)
+        let auth = h.auth.clone().or_else(|| h.x_api_key.as_ref().map(|k| format!("Bearer {k}")));
+        let client = crate::service::caller_check(peer, ctx.port, h.caller.as_deref(), h.request_id.as_deref(), auth.as_deref());
+        if let Err(why) = slot.rekey(client.or(peer)) {
+            crate::ops::refused_for(503, why.reason());
+            refused.answer(&mut wr, 503, "Retry-After: 1\r\n", &error_body(why.words(), 503), &h).await;
+            return drain(&mut rd, &mut wr).await;
+        }
         let lower = String::from_utf8_lossy(&head_bytes).to_ascii_lowercase();
         // (a connection is kept only for a client that asks for it, as the browsers, requests, httpx and the OpenAI SDKs do: a client that sends no word of it may read to the end of the connection
         // for its answer, as the server this replaces let every client do)
@@ -364,6 +373,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let mut req = req_of(h, body);
         req.most = most;
         req.peer = peer;
+        req.client = client;
         let id = next_id();
         // (the id its answer carries: the client's X-Request-Id where it is one to echo, else the server's own number for it, which a reply's id has; its
         // spans and its log lines say it too)
@@ -453,7 +463,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         // (the access line, with the tokens the request's sequences counted; and the answer's body where the operator turned that on)
         if logs.access {
             let tokens = super::logs::take(id);
-            super::logs::say(&ctx.rt, &access_line(peer, &method, &path, status, received.elapsed(), &rid, tokens));
+            super::logs::say(&ctx.rt, &access_line(client.or(peer), &method, &path, status, received.elapsed(), &rid, tokens));
         }
         if logs.outputs {
             let text = if out_chunked { super::logs::dechunk(&out_body) } else { out_body };
