@@ -2382,7 +2382,9 @@ fn load_lossy(
             let nl = c.layers().unwrap_or(0);
             let b: Vec<usize> = std::iter::once(0).chain(sp.cuts.iter().copied()).chain(std::iter::once(nl)).collect();
             let stages: Vec<String> = sp.devices.iter().zip(b.windows(2)).map(|(d, w)| format!("layers {}..{} on GPU {d}", w[0], w[1])).collect();
-            ui.borrow_mut().line(&format!("Its layers in stages, one sequence at a time: {}.", stages.join(", ")));
+            // (the stages hold the plan's users, each a sequence of its own, or one sequence at a time)
+            let seqs = if plan.users > 1 { format!("{} users' sequences at once", plan.users) } else { "one sequence at a time".to_string() };
+            ui.borrow_mut().line(&format!("Its layers in stages, {seqs}: {}.", stages.join(", ")));
         }
         None => {}
     }

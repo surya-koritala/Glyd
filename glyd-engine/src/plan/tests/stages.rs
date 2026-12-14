@@ -136,6 +136,45 @@ fn a_lossy_level_is_cut_into_stages_where_one_gpu_does_not_hold_it() {
     assert!(r.what.contains("loads on one GPU at kestrel"), "{r}");
 }
 
+/// #614: a lossy level in stages holds a server's users as penguin's stages do, each user's keys, values and states of a stage's layers on its GPU
+/// (`Dyn::add_seqs`): Qwen3.5-35B-A3B at kestrel on two GPUs of 20 GiB serves 4 users at 4,096 tokens, four times one user's bytes, each GPU within its room;
+/// at the context where they do not fit beside the stages, one sequence, which `fit` says; a cut given by hand holds them too; `run` holds one.
+#[test]
+fn a_lossy_level_in_stages_holds_a_servers_users() {
+    let q = json::parse(&fixture("qwen35_configs.json")).unwrap();
+    let c = mc(&json::to_compact(q.get("Qwen/Qwen3.5-35B-A3B").unwrap()));
+    let t =
+        |i: i32| Target { ordinal: i, name: "NVIDIA GeForce RTX 4070".into(), cc: (8, 9), total: 21 << 30, free: 20 << 30, host: Some(64 << 30), cublas: None };
+    let two = [t(0), t(1)];
+    let plan = |w: &[&str]| {
+        sizing::lossy_plan_over(&args(w), "q", crate::weights::Layout::Int6, &c, None, 20 << 30, &two[0].name, None, Some(64 << 30), &two)
+            .unwrap_or_else(|r| panic!("{w:?}: {r}"))
+    };
+    let within = |lp: &LoadPlan| {
+        let sp = lp.spread.as_ref().expect("in stages");
+        assert!(sp.experts_per_layer == 0 && sp.places.is_empty() && sp.cuts.len() == 1 && sp.devices == [0, 1], "{}", lp.text());
+        assert_eq!(sp.stage_bytes.iter().sum::<u64>(), lp.weights + lp.kv, "{}", lp.text());
+        for b in &sp.stage_bytes {
+            assert!(*b <= (20 << 30) - LOSSY_WORK - reserve_of(20 << 30), "{}", lp.text());
+        }
+    };
+    let one = plan(&["serve", "q", "--users", "1", "--context", "4096"]);
+    let four = plan(&["serve", "q", "--users", "4", "--context", "4096"]);
+    within(&one);
+    within(&four);
+    assert_eq!((one.users, four.users, four.kv, four.context), (1, 4, 4 * one.kv, 4096), "{}", four.text());
+    assert_eq!(super::users_note(4, &four), None);
+    // (64 users at 32,768 tokens each: not beside the stages; one sequence, and `fit` says so)
+    let many = plan(&["serve", "q", "--users", "64", "--context", "32768"]);
+    assert_eq!(many.users, 1, "{}", many.text());
+    assert!(super::users_note(64, &many).is_some());
+    // (a cut given by hand: the users where each GPU holds its stages with them)
+    let hand = plan(&["serve", "q", "--users", "4", "--context", "4096", "--split", "20", "--devices", "0,1"]);
+    assert_eq!((hand.users, hand.kv), (4, four.kv), "{}", hand.text());
+    // (a run answers one prompt at a time)
+    assert_eq!(plan(&["run", "q", "--context", "4096"]).users, 1);
+}
+
 /// Each stage's share of what the computer's memory holds goes by its layers' bytes there and adds up to all of it exactly, the rounding the last stage's; none
 /// where nothing is there, all on the first where no layer holds any.
 #[test]
