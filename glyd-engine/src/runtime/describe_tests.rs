@@ -9271,6 +9271,38 @@ fn unlimited_ocr_refuses_what_it_does_not_take_by_name() {
     assert!(describe(&nested).unwrap_err().msg.contains("language_config and at the top"));
 }
 
+/// Unlimited OCR re-saved by transformers' own class (`JW-Hubs/Unlimited-OCR-W4A16-GPTQ`, 2026-10-20: its text model `unlimited_ocr_text` in `text_config`,
+/// its matrices GPTQ INT4 in groups of 32, decoded to 16 bits at load) describes as the original release does, its layers and names the same: the
+/// keys transformers' class writes (`head_dim`, `mlp_bias`, `rope_parameters`, `layer_types`, `mlp_layer_types`) are read and held to the rest (#549).
+/// It was refused for keeping its text model in `text_config`.
+#[test]
+fn unlimited_ocr_as_transformers_class_saves_it_describes_as_the_release() {
+    let quantized = fixture("headers/Unlimited-OCR-W4A16-GPTQ.json");
+    let stored: crate::quantized::Tensors =
+        header_tensors(&quantized).into_iter().map(|(n, (d, shape, _))| (n, (d, shape.iter().map(|x| *x as u64).collect()))).collect();
+    let (cfg, t) = crate::quantized::decoded_record(&quantized, &stored).expect("a GPTQ checkpoint the engine decodes");
+    let have: BTreeSet<String> = t.into_keys().collect();
+    let d = super::describe::describe_held(&cfg, &have).unwrap_or_else(|e| panic!("{}", e.msg));
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let release = fixture("headers/Unlimited-OCR.json");
+    let r = describe(&serde_json::from_str(release["config"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!((format!("{:?}", d.desc), d.names()), (format!("{:?}", r.desc), r.names()));
+    // (a key of the class that says another model than the keys around it is refused by name)
+    let text: serde_json::Value = serde_json::from_str(quantized["config"].as_str().unwrap()).unwrap();
+    for (key, v, words) in [
+        ("layer_types", serde_json::json!(vec!["full_attention"; 12]), "layer_types"),
+        ("mlp_layer_types", serde_json::json!(vec!["sparse"; 12]), "mlp_layer_types"),
+        ("head_dim", serde_json::json!(64), "head_dim 64"),
+        ("mlp_bias", serde_json::json!(true), "mlp_bias"),
+    ] {
+        let mut c = text.clone();
+        c["text_config"][key] = v;
+        c.as_object_mut().unwrap().remove("quantization_config");
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{key}: {e}");
+    }
+}
+
 /// Unlimited OCR's second release: baidu/Unlimited-OCR-2 (its recorded header, type `unlimited-ocr`) describes as the first's 12 layers under the
 /// same names, each attention DASH sparse attention: 10 heads of 128 over 10 key heads, the scores x 1 / sqrt(128), the window that keeps the prompt
 /// the local one (4 blocks of 32 positions: 128, which `sliding_window_size` and `_ring_window` say too); the rotary DASH's own at page 0, 63 of a
@@ -9828,10 +9860,11 @@ fn step5s_settings_are_its_readers() {
     refused(step5_tiny(j(serde_json::json!({"tie_word_embeddings": true})), none(), none()), "tie_word_embeddings = true is not supported");
 }
 
-/// Alpamayo 2 (its two releases' recorded headers) describes the text model of its vision-language model alone, under `vlm.model.language_model.` with its
+/// Alpamayo 2 (its three releases' recorded headers) describes the text model of its vision-language model alone, under `vlm.model.language_model.` with its
 /// head at `vlm.lm_head` (`names::ALPAMAYO`):
 ///  - Edge's, Cosmos3-Edge's: 28 layers of 2,048, an attention of 16 query heads over 8 of 128 with no biases and no q or k norm, the rotary M-RoPE of
 ///    sections 24, 20 and 20 over the whole head at base 1e8, the MLP fc1, relu(x)^2, fc2 with no gate, 9,216 wide;
+///  - Edge for Robotics' (`alpamayo2_edge_robotics`, 2026-11-30), the same text model under the same names, beside an action expert of its own (#549);
 ///  - Super's, Qwen3-VL's: 64 layers of 5,120, 64 query heads over 8 of 128 with their q and k norms, its M-RoPE of the same sections at base 5e6, a gated
 ///    SiLU MLP of 25,600.
 /// Each tensor it reads is at the checkpoint's shape, and the checkpoint is read whole but the parts left by name: the vision tower and its projector, and the
@@ -9839,9 +9872,11 @@ fn step5s_settings_are_its_readers() {
 #[test]
 fn alpamayo2_describes_its_text_model_and_leaves_its_tower_and_expert() {
     use super::kinds::{Act, Body, Ffn, Mixer, Rope};
-    for (name, layers, hidden, heads, theta, read, total) in
-        [("Alpamayo2-Edge", 28, 2048, 16, 1e8, 227, 907), ("Alpamayo2-Super", 64, 5120, 64, 5e6, 707, 1775)]
-    {
+    for (name, layers, hidden, heads, theta, read, total) in [
+        ("Alpamayo2-Edge", 28, 2048, 16, 1e8, 227, 907),
+        ("Alpamayo2-Edge-Robotics", 28, 2048, 16, 1e8, 227, 916),
+        ("Alpamayo2-Super", 64, 5120, 64, 5e6, 707, 1775),
+    ] {
         let h = fixture(&format!("headers/{name}.json"));
         let text = h["config"].as_str().unwrap();
         let cfg: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -9854,7 +9889,7 @@ fn alpamayo2_describes_its_text_model_and_leaves_its_tower_and_expert() {
         );
         assert!(d.desc.vision.is_none() && d.vision.is_none() && d.desc.mtp.is_empty() && d.scales.is_empty(), "{name}");
         let rope = Rope { mrope: Some([24, 20, 20]), ..Rope::plain(theta, 128) };
-        let edge = name.ends_with("Edge");
+        let edge = name.contains("Edge");
         for (i, b) in d.desc.blocks.iter().enumerate() {
             match &b.body {
                 Body::Mixer(Mixer::Attention(a)) => {

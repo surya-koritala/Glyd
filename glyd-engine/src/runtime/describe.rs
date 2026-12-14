@@ -803,6 +803,7 @@ pub const LAYERS: &[&str] = &[
     "dory",
     "inkling_mm_model",
     "alpamayo2_edge",
+    "alpamayo2_edge_robotics",
     "alpamayo2_super",
     "ergo",
     "unlimited_ocr",
@@ -2099,7 +2100,11 @@ fn unlimited_ocr_dash(o: &Map<String, Value>, mt: &str, layers: usize, hd: usize
 /// Unlimited OCR's text model (`unlimited_ocr`, UnlimitedOCRForCausalLM: baidu/Unlimited-OCR), as vLLM's and SGLang's readers compute it (their
 /// DeepSeek-V2 decoder with plain multi-head attention under the release's wrapper; the release's config class is DeepSeek-V2's, whose defaults these
 /// are). The text model's keys are read from `language_config`, as those readers read them, and where the release repeats one at the top the two must
-/// say the same; a config with no `language_config` holds them at the top.
+/// say the same; a config with no `language_config` holds them at the top. A config re-saved by transformers' own class (`UnlimitedOcrConfig`, its
+/// text model `unlimited_ocr_text` in `text_config`: JW-Hubs/Unlimited-OCR-W4A16-GPTQ's) is read the same way from `text_config`, with the keys that
+/// class writes: `head_dim` (hidden_size / num_attention_heads, as the class sets it), `mlp_bias` (false), `rope_parameters` (the rotary's, read as
+/// transformers reads it), `layer_types` (every layer "reference_sliding_attention", the window that keeps the prompt: the class's only kind with a
+/// window) and `mlp_layer_types` ("dense" or "sparse" a layer, which must be what `first_k_dense_replace` and `moe_layer_freq` say).
 ///  - every layer an attention, then a feed-forward, each on an RMS norm times its weight (`rms_norm_eps`, 1e-6) and added;
 ///  - the attention: plain multi-head (`use_mla` false, `qk_nope_head_dim` and `qk_rope_head_dim` 0: the readers take it by the two widths),
 ///    `num_attention_heads` query heads over `num_key_value_heads`, heads of hidden_size / num_attention_heads, no biases, the rotary over the whole
@@ -2124,8 +2129,14 @@ fn unlimited_ocr_dash(o: &Map<String, Value>, mt: &str, layers: usize, hd: usize
 /// indexer (`self_attn.indexer.`), which both readers drop where the router is there: left by name.
 fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
     let mt = c.model_type.as_str();
-    if c.nested {
-        return err(format!("{mt}: a text model in text_config, where the release keeps its text model's keys in language_config and at the top"));
+    // (transformers' class keeps the text model in `text_config`, of its own type; a text model of another type is another wrapper's)
+    let inner = if c.nested { "text_config" } else { "language_config" };
+    if c.nested && (c.text_type != "unlimited_ocr_text" || c.top.contains_key("language_config")) {
+        return err(format!(
+            "{mt}: a text model {:?} in text_config, where the release keeps its text model's keys in language_config and at the top (transformers' \
+             class: an unlimited_ocr_text model in text_config, with no language_config)",
+            c.text_type
+        ));
     }
     let sparse = match c.top.get("sparse_attention_config").filter(|v| !v.is_null()) {
         None if mt == "unlimited-ocr" => {
@@ -2139,13 +2150,13 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
     // the model's shape, which name the two classes)
     let mut tc = c.top.clone();
     tc.remove("sparse_attention_config");
-    match tc.remove("language_config") {
+    match tc.remove(inner) {
         None | Some(Value::Null) => {}
         Some(Value::Object(lc)) => {
             for (key, v) in lc {
                 match c.top.get(&key).filter(|t| !t.is_null()) {
                     Some(t) if *t != v && !inert(&key) => {
-                        return err(format!("{mt}: {key} is {t} at the top and {v} in language_config, where the release says the same in both"));
+                        return err(format!("{mt}: {key} is {t} at the top and {v} in {inner}, where the release says the same in both"));
                     }
                     Some(_) => {}
                     None => {
@@ -2154,7 +2165,7 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
                 }
             }
         }
-        Some(v) => return err(format!("{mt}: language_config = {v} is not a config")),
+        Some(v) => return err(format!("{mt}: {inner} = {v} is not a config")),
     }
     let k = Keys::new(&tc, mt);
     for key in ["vision_config", "projector_config", "tile_tag", "global_view_pos", "candidate_resolutions"] {
@@ -2186,6 +2197,19 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
         return err(format!("{mt}: {heads} heads over {kv} key heads of a hidden size of {d} are not whole heads"));
     }
     let hd = d / heads;
+    // (transformers' class: the head's width it sets, and no bias in the MLPs)
+    if let Some(h) = k.opt_usize("head_dim")?.filter(|&h| h != hd) {
+        return err(format!("{mt}: head_dim {h}, where the class's heads are hidden_size / num_attention_heads = {hd} wide"));
+    }
+    k.expect("mlp_bias", &Value::Bool(false))?;
+    if let Some(t) = k.raw("layer_types") {
+        let kinds: Vec<Option<&str>> = t.as_array().map(|a| a.iter().map(Value::as_str).collect()).unwrap_or_default();
+        if kinds.len() != layers || kinds.iter().any(|&t| t != Some("reference_sliding_attention")) {
+            return err(format!(
+                "{mt}: layer_types {t}, where every one of the {layers} layers is \"reference_sliding_attention\" (the window that keeps the prompt)"
+            ));
+        }
+    }
     let max_pos = k.opt_usize("max_position_embeddings")?;
     // (DASH: the rotary and a router a layer are its own; the config's rotary keys are then read by no attention)
     let dash = match sparse {
@@ -2199,6 +2223,8 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
     };
     let rp = match &dash {
         Some((rp, _, _)) => rp.clone(),
+        // (transformers' class writes the rotary as `rope_parameters`)
+        None if tc.get("rope_parameters").is_some_and(|v| !v.is_null()) => standard_rope_of(&k, hd, max_pos, None)?,
         None => legacy_rope(&k, hd, max_pos)?,
     };
     // (the window: every key that says it, the same; the second release says its ring's too)
@@ -2288,6 +2314,14 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
         (Some(ne), top_k) => return err(format!("{mt}: num_experts_per_tok = {top_k:?} of {ne} experts")),
     };
     let shared_inter = moe_inter * n_shared;
+    // (transformers' class says each layer's feed-forward: it must be the one the keys above choose)
+    let sparse_at = |l: usize| moe.is_some() && l >= first_dense && l % freq == 0;
+    if let Some(t) = k.raw("mlp_layer_types") {
+        let want: Vec<&str> = (0..layers).map(|l| if sparse_at(l) { "sparse" } else { "dense" }).collect();
+        if t.as_array().map(|a| a.iter().map(Value::as_str).collect::<Vec<_>>()) != Some(want.iter().map(|&w| Some(w)).collect()) {
+            return err(format!("{mt}: mlp_layer_types {t}, where first_k_dense_replace and moe_layer_freq say {want:?}"));
+        }
+    }
     let n = Norm::rms(eps);
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     let cv = if dash.is_some() { &names::UNLIMITED_OCR_2 } else { &names::UNLIMITED_OCR };
@@ -2352,7 +2386,7 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
         blocks.push(Block { norm_in: n, body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Add });
         roles.push(ar);
         let (fr, body) = match &moe {
-            Some(m) if l >= first_dense && l % freq == 0 => {
+            Some(m) if sparse_at(l) => {
                 let mut fr = names::roles(part::NORM_POST, &p, 0, all);
                 fr.extend(names::roles(part::MOE, &p, m.experts, |r| r != "choice_bias" && (n_shared > 0 || !r.starts_with("shared_"))));
                 shape_roles(
@@ -7033,9 +7067,10 @@ fn cosmos3_edge_text(
     Ok(out)
 }
 
-/// Alpamayo 2's model types (NVIDIA's driving policies): Alpamayo 2 Edge (`alpamayo2_edge`, its vision-language model Cosmos3-Edge's) and Alpamayo 2
-/// Super (`alpamayo2_super`, its vision-language model Qwen3-VL's).
-pub const ALPAMAYO2: &[&str] = &["alpamayo2_edge", "alpamayo2_super"];
+/// Alpamayo 2's model types (NVIDIA's driving policies): Alpamayo 2 Edge (`alpamayo2_edge`, its vision-language model Cosmos3-Edge's), Alpamayo 2 Edge
+/// for Robotics (`alpamayo2_edge_robotics`, the same vision-language model under the same names beside its own action expert) and Alpamayo 2 Super
+/// (`alpamayo2_super`, its vision-language model Qwen3-VL's).
+pub const ALPAMAYO2: &[&str] = &["alpamayo2_edge", "alpamayo2_edge_robotics", "alpamayo2_super"];
 
 /// Alpamayo 2 (`ALPAMAYO2`), the text model of its vision-language model alone (`vlm_config`'s `text_config`), which writes every text the policy writes:
 /// its answers, its reasoning and the trajectory tokens of its plan. vLLM's `alpamayo2_super.py` serves Super's as Qwen3-VL's, its checkpoint's
@@ -7052,9 +7087,14 @@ pub const ALPAMAYO2: &[&str] = &["alpamayo2_edge", "alpamayo2_super"];
 /// `traj_ids`'s `history_id0` and `future_id0`) are a prompt's alone: vLLM's reader masks their logits so that a reply never samples one, and so does
 /// the description (`Head::masked`); a config that gives no such ids masks nothing, as that reader. Edge's are left as the model makes them: no reader
 /// of it says which it masks.
+///  - Alpamayo 2 Edge for Robotics (`alpamayo2_edge_robotics`) is Edge's vision-language model (its text model read as Edge's, under the same names) beside
+///    a navigation policy's action expert: `expert_config` (a `cosmos3_edge_text` model of its own), the waypoints' horizon, statistics and embodiments
+///    (`action_*`, `pose_history_horizon`, `embodiment_names`), the flow's steps (`num_inference_steps`) and the processor's `model_max_length`, all the
+///    expert's or the processor's and left unread. Its vocabulary holds no trajectory tokens (`traj_ids` unsaid), so nothing is masked.
 fn alpamayo2(c: &ModelConfig) -> Result<Described> {
     let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
-    let (vlm_type, text_type) = if top == "alpamayo2_edge" { ("cosmos3_edge", "cosmos3_edge_text") } else { ("qwen3_vl", "qwen3_vl_text") };
+    let edge = top != "alpamayo2_super";
+    let (vlm_type, text_type) = if edge { ("cosmos3_edge", "cosmos3_edge_text") } else { ("qwen3_vl", "qwen3_vl_text") };
     let vlm = c.top.get("vlm_config").and_then(Value::as_object).ok_or_else(|| Error(format!("{top}: no vlm_config")))?;
     let vt = vlm.get("model_type").and_then(Value::as_str).unwrap_or("");
     if !c.nested || vt != vlm_type || mt != text_type {
@@ -7087,11 +7127,22 @@ fn alpamayo2(c: &ModelConfig) -> Result<Described> {
         "vlm_class",
         "vlm_name_or_path",
     ];
-    let known: Vec<&str> = ["vlm_config"].into_iter().chain(EXPERT).chain(TRAJ).chain(FRAMES).collect();
+    const ROBOTICS: [&str; 8] = [
+        "action_horizon",
+        "action_interval_s",
+        "action_mean",
+        "action_std",
+        "embodiment_names",
+        "pose_history_horizon",
+        "num_inference_steps",
+        "model_max_length",
+    ];
+    let robotics = if top == "alpamayo2_edge_robotics" { &ROBOTICS[..] } else { &[] };
+    let known: Vec<&str> = ["vlm_config"].into_iter().chain(EXPERT).chain(TRAJ).chain(FRAMES).chain(robotics.iter().copied()).collect();
     top_keys(&c.top, top, &known)?;
     top_keys(vlm, &format!("{top}: vlm_config"), &["text_config", "vision_config", "projector_hidden_size", "tie_word_embeddings"])?;
     let tied_top = vlm.get("tie_word_embeddings").and_then(Value::as_bool);
-    if top == "alpamayo2_edge" {
+    if edge {
         return cosmos3_edge_text(&c.text, mt, tied_top, &names::ALPAMAYO, c.prefix(), (part::ATTN, part::FC_MLP));
     }
     let mut out = llama_in(&c.text, c.prefix(), mt, tied_top, &names::ALPAMAYO)?;
