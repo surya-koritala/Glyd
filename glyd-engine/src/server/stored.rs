@@ -43,29 +43,18 @@ pub const BYTES: usize = 256 << 20;
 pub const IDLE: Duration = Duration::from_secs(30 * 60);
 
 /// The most responses running in the background at once (each holds a thread and a sequence until it ends, with no connection that bounds it), the most of
-/// them under one key the server verified (its `--api-key`, matched), and the most from one client's address (`client_address`), fewer than a key's: one
-/// address cannot take a key's places, nor one key all of them. A key the client chose (on a server with none) is no key: its caller is its address.
+/// them under one key the server verified (its `--api-key`, matched), and the most from one client's address (`conns::address_of`), fewer than a key's: one
+/// address cannot take a key's places, nor one key all of them. A key the client chose (on a server with none) is no key: its caller is its address, as the listener's shares read it
+/// (`server::conns::address_of`: an IPv6 address by the operator's prefix, a /64 unless said; an IPv4-mapped one by its IPv4 form).
 pub const BACKGROUND: usize = 256;
 pub const BACKGROUND_PER_KEY: usize = 64;
 pub const BACKGROUND_PER_ADDRESS: usize = 16;
 
-/// Who a running response's places are counted for: the key the server verified, where it has one, and the client's address (`client_address`).
+/// Who a running response's places are counted for: the key the server verified, where it has one, and the client's address (`conns::address_of`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Client {
     pub key: Option<[u8; 32]>,
     pub address: Option<IpAddr>,
-}
-
-/// A client's address as a share counts it: an IPv4-mapped IPv6 address by its IPv4 form, an IPv6 address by its /64 (one host has a /64 to choose
-/// from), an IPv4 address whole. (The listener's share of connections reads an address so: its helper is not on main yet, and this is the same function.)
-pub fn client_address(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-        }
-        v4 => v4,
-    }
 }
 
 impl Default for Bounds {
@@ -473,6 +462,11 @@ impl Responses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An address as the shares read it, with the default IPv6 prefix (the operator's may differ in another test).
+    fn client_address(ip: IpAddr) -> IpAddr {
+        crate::server::conns::key_of(ip, crate::server::conns::V6_PREFIX_DEFAULT)
+    }
 
     fn kept(n: usize) -> Kept {
         Kept { body: "b".repeat(n).into(), input: "[]".into(), turns: "[]".into() }

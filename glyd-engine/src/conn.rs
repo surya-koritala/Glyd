@@ -14,6 +14,12 @@ pub trait Conn: Write + Send {
     /// The answer is whole: the client has all of it now (a client that reads to the end of the connection is let go), though the handler goes on (a
     /// response run in the background). Nothing more is written.
     fn end(&mut self) {}
+
+    /// The flag that says the client has gone, where the connection has one another thread may read while the answer is made (the request's media read
+    /// stop on it: src/server/media.rs); None where it has not.
+    fn watch(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 }
 
 impl Conn for std::net::TcpStream {
@@ -83,6 +89,10 @@ impl Conn for Piped {
 
     fn end(&mut self) {
         self.tx = None;
+    }
+
+    fn watch(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.gone.clone())
     }
 }
 

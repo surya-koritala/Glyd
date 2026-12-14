@@ -244,6 +244,9 @@ pub const MAX_BYTES: usize = 25 << 20;
 /// The most a clip's rate and the tower's, each over their greatest common divisor, may multiply to: the resampler's table of taps is about that many
 /// values, and its work on a clip of the most seconds a few seconds of a core at the worst (every usual rate is far below: 44,100 to 24,000 is 147 x 80).
 const MOST_PHASES: usize = 1 << 16;
+/// The most multiplications a clip's resampling may take (its output samples times its taps a phase): about 1.3 s of a core. A minute at the usual rates
+/// takes at most 341 M (176,400 a second to 24,000); a 25 MB file at a rate whose ratio is of large numbers took 1,400 M and 3.5 s before this bound.
+pub const MOST_RESAMPLE_WORK: usize = 1 << 29;
 /// The zero crossings of the resampler's sinc a side of its centre (torchaudio's `lowpass_filter_width`).
 const CROSSINGS: f64 = 6.0;
 /// The resampler's cut-off as a share of the lower rate's half (torchaudio's `rolloff`).
@@ -276,6 +279,79 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 /// frames (what a writer that streams leaves). Refused in words: another format or size, no fmt or data chunk, no channels or rate, a sample that is not
 /// a finite number.
 pub fn wav(bytes: &[u8]) -> Result<Wave> {
+    let Head { format, channels, rate, width, data } = head(bytes)?;
+    let sample = |c: &[u8]| -> f32 {
+        match (format, width) {
+            (1, 1) => (c[0] as f32 - 128.0) / 128.0,
+            (1, 2) => i16::from_le_bytes([c[0], c[1]]) as f32 / 32_768.0,
+            (1, 3) => (i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8) as f32 / 8_388_608.0,
+            (1, _) => i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0,
+            (_, 4) => f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+            _ => f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32,
+        }
+    };
+    let frame = width * channels;
+    let mut samples = Vec::with_capacity(data.len() / frame);
+    for f in data.chunks_exact(frame) {
+        if samples.len() % (1 << 20) == 0 && crate::server::media::stop_asked() {
+            return err(crate::server::media::GONE);
+        }
+        let v = f.chunks_exact(width).map(sample).sum::<f32>() / channels as f32;
+        if !v.is_finite() {
+            return err(format!("a WAV file whose sample {} is not a finite number", samples.len()));
+        }
+        samples.push(v);
+    }
+    Ok(Wave { rate, channels, samples })
+}
+
+/// A WAV file's format as its header says it (`wav`): its format's code (1 PCM, 3 float), its channels, its rate, a sample's bytes, and its data as far
+/// as the file has it.
+struct Head<'a> {
+    format: u16,
+    channels: usize,
+    rate: usize,
+    width: usize,
+    data: &'a [u8],
+}
+
+/// What decoding a clip of `bytes` for a tower at `to` samples a second holds, from its header alone (`Hearing::clip` takes it before it decodes): the
+/// bytes at the peak (the samples as floats, the resampler's table of taps and its output, the output as bf16 padded to whole tokens of `per_token`) and
+/// the bytes the clip keeps once read (the last). Refused in words, as `Hearing::clip` would refuse it, but before any decoding: what `wav` refuses by
+/// its header, a clip past `MAX_SECONDS` by the samples it has, a resampling of more work than `MOST_RESAMPLE_WORK`.
+pub fn cost(bytes: &[u8], to: usize, per_token: usize) -> Result<(usize, usize)> {
+    let h = head(bytes)?;
+    let frames = h.data.len() / (h.width * h.channels);
+    if frames == 0 {
+        return err("a clip with no samples");
+    }
+    let seconds = frames as f64 / h.rate as f64;
+    if seconds > MAX_SECONDS as f64 {
+        return err(format!("a clip of {seconds:.1} seconds: a clip may be {MAX_SECONDS} seconds at most"));
+    }
+    let (out, table) = if h.rate == to {
+        (frames, 0)
+    } else {
+        let (o, n, taps) = taps_of(h.rate, to)?;
+        let out = (n * frames).div_ceil(o);
+        let work = out.saturating_mul(taps);
+        if work > MOST_RESAMPLE_WORK {
+            return err(format!(
+                "a clip at {} samples a second: resampling its {seconds:.1} seconds to {to} would take {}M multiplications, more than the {}M a clip may take \
+                 (8,000, 16,000, 22,050, 24,000, 44,100 and 48,000 a second take far fewer): resample it before sending it",
+                h.rate,
+                work >> 20,
+                MOST_RESAMPLE_WORK >> 20
+            ));
+        }
+        (out, n * taps * 4)
+    };
+    let kept = out.div_ceil(per_token.max(1)) * per_token.max(1) * 2;
+    Ok((frames * 4 + table + out * 4 + kept, kept))
+}
+
+/// The header of a WAV file (`wav`'s refusals of it in its words).
+fn head(bytes: &[u8]) -> Result<Head<'_>> {
     let u16le = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
     let u32le = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
     if sniff(bytes) != Some("wav") {
@@ -318,26 +394,7 @@ pub fn wav(bytes: &[u8]) -> Result<Wave> {
             ))
         }
     };
-    let sample = |c: &[u8]| -> f32 {
-        match (format, width) {
-            (1, 1) => (c[0] as f32 - 128.0) / 128.0,
-            (1, 2) => i16::from_le_bytes([c[0], c[1]]) as f32 / 32_768.0,
-            (1, 3) => (i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8) as f32 / 8_388_608.0,
-            (1, _) => i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0,
-            (_, 4) => f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
-            _ => f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32,
-        }
-    };
-    let frame = width * channels;
-    let mut samples = Vec::with_capacity(data.len() / frame);
-    for f in data.chunks_exact(frame) {
-        let v = f.chunks_exact(width).map(sample).sum::<f32>() / channels as f32;
-        if !v.is_finite() {
-            return err(format!("a WAV file whose sample {} is not a finite number", samples.len()));
-        }
-        samples.push(v);
-    }
-    Ok(Wave { rate, channels, samples })
+    Ok(Head { format, channels, rate, width, data })
 }
 
 /// The samples of a WAV file (`wav`) at `rate` samples a second, resampled where the file's rate is another (`resample`).
@@ -354,6 +411,21 @@ fn gcd(a: usize, b: usize) -> usize {
     }
 }
 
+/// The resampler's shape from `from` to `to` samples a second (`resample`): the rates over their greatest common divisor (`o` in, `n` out) and its taps
+/// a phase. Refused in words: rates whose reduced product is past `MOST_PHASES`.
+fn taps_of(from: usize, to: usize) -> Result<(usize, usize, usize)> {
+    let g = gcd(from, to);
+    let (o, n) = (from / g, to / g);
+    if o.saturating_mul(n) > MOST_PHASES {
+        return err(format!(
+            "a clip at {from} samples a second: the engine resamples to {to} from a rate whose ratio to it is of small numbers ({o} to {n} here; 8,000, 16,000, 22,050, 44,100 and 48,000 are), else it is refused"
+        ));
+    }
+    let base = o.min(n) as f64 * ROLLOFF;
+    let w = (CROSSINGS * o as f64 / base).ceil() as usize;
+    Ok((o, n, 2 * w + o))
+}
+
 /// `x` at `from` samples a second resampled to `to`: band-limited interpolation by a windowed sinc (a Hann window over 6 zero crossings a side, the
 /// cut-off at 0.99 of the lower rate's half), the rates over their greatest common divisor (`o` in, `n` out); output sample `k n + j` is the sum of
 /// phase j's 2 w + o taps over the input from `k o - w` (zeros outside the clip), and there are `ceil(len n / o)` of them. This is torchaudio's
@@ -367,16 +439,16 @@ pub fn resample(x: &[f32], from: usize, to: usize) -> Result<Vec<f32>> {
     if from == to {
         return Ok(x.to_vec());
     }
-    let g = gcd(from, to);
-    let (o, n) = (from / g, to / g);
-    if o.saturating_mul(n) > MOST_PHASES {
+    let (o, n, taps) = taps_of(from, to)?;
+    if (n * x.len()).div_ceil(o).saturating_mul(taps) > MOST_RESAMPLE_WORK {
         return err(format!(
-            "a clip at {from} samples a second: the engine resamples to {to} from a rate whose ratio to it is of small numbers ({o} to {n} here; 8,000, 16,000, 22,050, 44,100 and 48,000 are), else it is refused"
+            "a clip at {from} samples a second: resampling it to {to} would take more than the {}M multiplications a clip may take",
+            MOST_RESAMPLE_WORK >> 20
         ));
     }
     let base = o.min(n) as f64 * ROLLOFF;
-    let w = (CROSSINGS * o as f64 / base).ceil() as usize;
-    let (taps, scale) = (2 * w + o, base / o as f64);
+    let w = (taps - o) / 2;
+    let scale = base / o as f64;
     let mut k = vec![0f32; n * taps];
     for j in 0..n {
         // (the phase's time, -j / n, rounded to f32 as torchaudio's table has it)
@@ -393,6 +465,9 @@ pub fn resample(x: &[f32], from: usize, to: usize) -> Result<Vec<f32>> {
     let total = (n * len).div_ceil(o);
     let mut out = Vec::with_capacity(total);
     for q in 0..total {
+        if q % (1 << 16) == 0 && crate::server::media::stop_asked() {
+            return err(crate::server::media::GONE);
+        }
         let (j, first) = (q % n, (q / n) * o);
         let row = &k[j * taps..(j + 1) * taps];
         // (the taps over input samples first + i - w that are in the clip; the rest read zeros)
@@ -483,6 +558,8 @@ impl Hearing {
             Some(k) => return err(format!("a clip of {k}: this server reads WAV files alone (PCM or float), so convert it to WAV")),
             None => return err("a clip that is not a WAV file (RIFF WAVE): send a WAV file, in base64"),
         }
+        // (its length and its resampling's work bounded by its header, before anything is decoded)
+        cost(bytes, self.rate, self.per_token)?;
         let w = wav(bytes)?;
         let seconds = w.samples.len() as f64 / w.rate as f64;
         if w.samples.is_empty() {

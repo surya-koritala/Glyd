@@ -389,6 +389,8 @@ impl Handshakes {
     /// A place for a handshake from `peer`, None where `peer` has `per_address` in flight already. At `most` in flight, the oldest is stopped and let go, and
     /// its place is this one's. `sock`: the service's socket, which a stop shuts.
     pub fn place(&self, peer: Option<std::net::IpAddr>, sock: Option<std::net::TcpStream>) -> Option<Place<'_>> {
+        // (one client address as every share counts it: an IPv6 client by its /64, an IPv4 address mapped into IPv6 as that address)
+        let peer = peer.map(super::conns::address_of);
         let mut v = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = peer {
             if self.per_address > 0 && v.iter().filter(|x| x.1 == Some(p)).count() >= self.per_address {
@@ -1060,6 +1062,16 @@ pub(crate) mod tests {
         let (n, took) = reader.join().unwrap().unwrap();
         assert!(n == 0 && took < S(5), "{n} {took:?}");
         drop(c);
+        // (an IPv6 client is its /64, and an IPv4 address mapped into IPv6 is that address: they share one bound)
+        let six = Handshakes::new(16, 2);
+        let s1 = six.place(ip("2001:db8:7:7::1"), None).unwrap();
+        let s2 = six.place(ip("2001:db8:7:7:ffff::2"), None).unwrap();
+        assert!(six.place(ip("2001:db8:7:7:1:2:3:4"), None).is_none(), "a third address of the /64");
+        let s3 = six.place(ip("2001:db8:7:8::1"), None).unwrap();
+        let m1 = six.place(ip("192.0.2.1"), None).unwrap();
+        let m2 = six.place(ip("::ffff:192.0.2.1"), None).unwrap();
+        assert!(six.place(ip("192.0.2.1"), None).is_none(), "an IPv4 address and its mapped form are one");
+        drop((s1, s2, s3, m1, m2));
     }
 
     /// The front end's slow peers: a handshake that stalls, or drips, is let go at the handshake's time; a request dripped inside one TLS record at the head's;
@@ -1083,6 +1095,7 @@ pub(crate) mod tests {
             times: short_times(),
             rt: crate::runtime::context::Context::new(),
             tls: Some(tls),
+            conns: super::super::conns::unshared(),
         })
         .unwrap();
         slow_peers_are_let_go_at_their_time(addr, &ca);
@@ -1105,6 +1118,7 @@ pub(crate) mod tests {
             times: crate::server::Times { handshake: S(5), ..crate::server::Times::default() },
             rt: crate::runtime::context::Context::new(),
             tls: Some(tls),
+            conns: super::super::conns::unshared(),
         })
         .unwrap()
     }
@@ -1112,7 +1126,7 @@ pub(crate) mod tests {
     /// A TCP connection to `to` sent from the address `from` (a socket bound to it before it connects: Unix), None where this computer has no such address to
     /// send from.
     #[cfg(unix)]
-    fn connect_from(from: std::net::Ipv4Addr, to: std::net::SocketAddr) -> Option<std::net::TcpStream> {
+    pub(crate) fn connect_from(from: std::net::Ipv4Addr, to: std::net::SocketAddr) -> Option<std::net::TcpStream> {
         use std::os::fd::FromRawFd;
         extern "C" {
             fn socket(domain: i32, ty: i32, proto: i32) -> i32;
@@ -1151,7 +1165,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(unix))]
-    fn connect_from(_from: std::net::Ipv4Addr, _to: std::net::SocketAddr) -> Option<std::net::TcpStream> {
+    pub(crate) fn connect_from(_from: std::net::Ipv4Addr, _to: std::net::SocketAddr) -> Option<std::net::TcpStream> {
         None
     }
 

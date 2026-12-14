@@ -13,6 +13,29 @@
       }
     },
     "seconds": { "type": "integer", "minimum": 0 },
+    "target": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+    "duration": { "type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ms|s|m|h))+$" },
+    "scalingRules": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stabilizationWindowSeconds": { "type": "integer", "minimum": 0, "maximum": 3600 },
+        "selectPolicy": { "enum": ["Max", "Min", "Disabled"] },
+        "policies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "value", "periodSeconds"],
+            "properties": {
+              "type": { "enum": ["Pods", "Percent"] },
+              "value": { "type": "integer", "minimum": 1 },
+              "periodSeconds": { "type": "integer", "minimum": 1, "maximum": 1800 }
+            }
+          }
+        }
+      }
+    },
     "free": { "type": "object" },
     "probe": {
       "type": "object",
@@ -160,6 +183,59 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "size": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "autoscaling": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "engine": { "enum": ["keda", "hpa"] },
+        "minReplicas": { "type": "integer", "minimum": 0 },
+        "maxReplicas": { "type": "integer", "minimum": 1 },
+        "targets": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "queuedRequests": { "$ref": "#/definitions/target" },
+            "queuedUncachedPromptTokens": { "$ref": "#/definitions/target" },
+            "kvCacheUsage": { "$ref": "#/definitions/target" },
+            "requestsInFlight": { "$ref": "#/definitions/target" },
+            "ttftP90Seconds": { "$ref": "#/definitions/target" }
+          }
+        },
+        "behavior": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "scaleUp": { "$ref": "#/definitions/scalingRules" },
+            "scaleDown": { "$ref": "#/definitions/scalingRules" }
+          }
+        },
+        "tolerance": { "type": ["number", "null"], "minimum": 0, "exclusiveMaximum": 1 },
+        "keda": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "prometheus": { "type": "string", "minLength": 1 },
+            "authenticationRef": { "type": "string" },
+            "metricSelector": { "type": "string" },
+            "pollingInterval": { "type": "integer", "minimum": 1 },
+            "cooldownPeriod": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "scaleToZero": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "hosts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "coldStartTimeout": { "$ref": "#/definitions/duration" },
+            "responseHeaderTimeout": { "$ref": "#/definitions/duration" },
+            "concurrencyTarget": { "type": "integer", "minimum": 1 },
+            "interceptorScaler": { "type": "string", "minLength": 1 }
+          }
+        }
       }
     },
     "metrics": {

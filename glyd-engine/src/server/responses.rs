@@ -592,12 +592,12 @@ pub(super) fn by_id(s: &mut dyn Conn, req: &Req, rt: &crate::runtime::context::C
                 return missing(s);
             }
             // (one that ran in the background: its request said to end, as /v1/glyd/requests/ID says it)
-            super::track_cancel(rt, id, "asked");
+            super::track_cancel(rt, id, &scope, "asked");
             respond_with(s, 200, "application/json", cors, format!("{{\"id\":{},\"object\":\"response\",\"deleted\":true}}", jstr(id)).as_bytes())
         }
         ("POST", "cancel") => match store.cancel(id, &scope, cancelled) {
             super::stored::Cancel::Cancelled(body) => {
-                super::track_cancel(rt, id, "asked");
+                super::track_cancel(rt, id, &scope, "asked");
                 respond_with(s, 200, "application/json", cors, body.as_bytes())
             }
             super::stored::Cancel::NotRunning => fail(s, cors, 400, "Cannot cancel a synchronous response."),
@@ -746,7 +746,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     // (who a response in the background is counted for: the key the server verified, where it has one, and the client's address; and what its run holds
     // besides what is kept: the request as it came and as it was read, and the turns it goes on from, which is refused here, before anything is read or
     // run for it, where the running ones leave it no room)
-    let client = super::stored::Client { key: req.key_verified.then_some(scope), address: req.peer.map(super::stored::client_address) };
+    let client = super::stored::Client { key: req.key_verified.then_some(scope), address: req.peer.map(super::conns::address_of) };
     let held_before_prompt = 2 * req.body.len().max(body.len()) + prior.len() + input_json.len();
     if background {
         if let Err((code, why)) = store.may_begin(client, held_before_prompt) {
@@ -890,7 +890,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
             };
             // (stopped by its flag: its request is said to end cancelled, whoever set it, before its end is told)
             if abort.load(Ordering::Relaxed) {
-                super::track_cancel(&sh.rt, &ctx.id, "asked");
+                super::track_cancel(&sh.rt, &ctx.id, &scope, "asked");
             }
             store.finish(&ctx.id, ended);
             return;

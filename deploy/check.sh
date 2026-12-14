@@ -35,6 +35,13 @@ grep -q 'nvidia.com/gpu: 1' "$tmp/gpu.yaml" && grep -q '^kind: ServiceMonitor$' 
   && grep -q 'glyd-dashboard.json' "$tmp/gpu.yaml" || fail "gpu.yaml: a GPU, the ServiceMonitor, the rules and the dashboard"
 grep -q 'tcpSocket' "$tmp/tls.yaml" && grep -q -- '--tls-client-auth' "$tmp/tls.yaml" || fail "tls.yaml: TCP probes where client certificates are required"
 grep -q 'scheme: HTTPS' "$tmp/lws.yaml" || fail "lws.yaml: HTTPS probes with TLS on"
+grep -q '^kind: ScaledObject$' "$tmp/keda.yaml" && grep -q '^kind: HTTPScaledObject$' "$tmp/keda.yaml" && grep -q 'minReplicaCount: 0' "$tmp/keda.yaml" \
+  && grep -q 'type: external-push' "$tmp/keda.yaml" && grep -q 'tolerance: "0.05"' "$tmp/keda.yaml" && [ "$(grep -c 'type: prometheus' "$tmp/keda.yaml")" = 5 ] \
+  || fail "keda.yaml: a ScaledObject of five signals and the interceptor's, from zero, with the band; the HTTPScaledObject"
+grep -q '^kind: HorizontalPodAutoscaler$' "$tmp/hpa.yaml" && grep -q 'kind: LeaderWorkerSet' "$tmp/hpa.yaml" && [ "$(grep -c 'type: Pods$' "$tmp/hpa.yaml")" -ge 3 ] \
+  || fail "hpa.yaml: an HPA of the LeaderWorkerSet over three signals"
+# (a workload whose replicas an autoscaler sets says none of its own, so an upgrade does not reset them)
+! sed -n '/^kind: Deployment$/,/^---/p' "$tmp/keda.yaml" | grep -q '^  replicas:' || fail "keda.yaml: the Deployment says its replicas"
 # no secret's value in what the chart writes: the key, the Hub token and the TLS files are named by their Secrets
 ! grep -Eq 'GLYD_API_KEY=|--api-key|HF_TOKEN=' "$tmp"/*.yaml || fail "a secret's value in the manifests"
 
@@ -52,6 +59,13 @@ refused 'probes.deep.enabled' --set model.name=m --set insecureNoAuth=true --set
 refused 'client certificates need the server' --set model.name=m --set insecureNoAuth=true --set tls.clientCA.secretName=ca
 refused 'cache.existingClaim: name the claim' --set model.name=m --set insecureNoAuth=true --set cache.type=existingClaim
 refused 'metrics.serviceMonitor.tlsConfig' --set model.name=m --set insecureNoAuth=true --set tls.secretName=t --set metrics.serviceMonitor.enabled=true
+refused 'scale to zero needs KEDA' --set model.name=m --set insecureNoAuth=true --set autoscaling.enabled=true --set autoscaling.engine=hpa --set autoscaling.scaleToZero.enabled=true
+refused 'autoscaling.scaleToZero.hosts' --set model.name=m --set insecureNoAuth=true --set autoscaling.enabled=true --set autoscaling.scaleToZero.enabled=true
+refused 'autoscaling.minReplicas: 1 at least' --set model.name=m --set insecureNoAuth=true --set autoscaling.enabled=true --set autoscaling.minReplicas=0
+refused 'autoscaling.maxReplicas' --set model.name=m --set insecureNoAuth=true --set autoscaling.enabled=true --set autoscaling.minReplicas=3 --set autoscaling.maxReplicas=2
+refused 'KEDA only' --set model.name=m --set insecureNoAuth=true --set autoscaling.enabled=true --set autoscaling.engine=hpa --set autoscaling.targets.ttftP90Seconds=3
+refused 'give one signal at least' --set model.name=m --set insecureNoAuth=true --set autoscaling.enabled=true --set autoscaling.targets.queuedRequests=null \
+  --set autoscaling.targets.queuedUncachedPromptTokens=null --set autoscaling.targets.kvCacheUsage=null
 # (the values' schema: an unknown key, such as a key's value pasted into values, is refused)
 refused 'additional properties' --set model.name=m --set apiKey.value=secret
 echo "deploy check: the chart lints, renders, meets the schemas and refuses what it should"
