@@ -5,9 +5,10 @@
 #   cpu    the builds and tests: CI_RUNNER's runners (the PC's CPU runners) when at least $MIN_IDLE of them are online and idle; ubuntu-latest otherwise
 #          (a PC that is off, in Windows, or busy with another run's builds: a wave behind another run costs about what GitHub's runners do)
 # Each is a runs-on as JSON (`["self-hosted","ci-light"]`, `"ubuntu-latest"`). A fork's pull request, an unset CI_RUNNER, no token that may list the
-# runners, or a list that cannot be read: GitHub's for both. While AWS_CI is `on` the jobs keep their AWS routes and this is not read.
-#   route.sh decide     env FORK, CI_RUNNER, GH_TOKEN (GH_RUNNER_TOKEN: Administration read), GITHUB_API_URL, GITHUB_REPOSITORY; RUNNERS=<file> for a
-#                       list read already. Prints `light=...` and `cpu=...` (for $GITHUB_OUTPUT) and a line on stderr that says why. Never fails.
+# runners (an empty list), or a list that cannot be read: GitHub's for both. While AWS_CI is `on` the jobs keep their AWS routes and this is not read.
+#   route.sh decide     env FORK, CI_RUNNER, RUNNERS=<file>: the runners as GitHub's API lists them, read by the workflow before its checkout (this file
+#                       is the pull request's own and never runs with a token). Prints `light=...` and `cpu=...` (for $GITHUB_OUTPUT) and a line on
+#                       stderr that says why. Never fails.
 #   route.sh selftest   made-up runner lists; and ci.yml's every AWS label (aws-*, ci-cpu) is behind `vars.AWS_CI == 'on' &&`, so that AWS_CI=off
 #                       queues no job for a label only an AWS machine has. Run by ci.yml's Checks job.
 set -uo pipefail
@@ -22,12 +23,7 @@ decide() {
   elif ! want=$(jq -ce 'select(type == "array" and length > 0 and all(.[]; type == "string")) | map(ascii_downcase)' <<< "$CI_RUNNER" 2> /dev/null); then
     why="CI_RUNNER is not a list of labels: GitHub's"
   else
-    if [ -n "${RUNNERS:-}" ]; then list=$(cat "$RUNNERS" 2> /dev/null) || list=""
-    elif [ -n "${GH_TOKEN:-}" ]; then
-      list=$(curl -fsS --max-time 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-        "${GITHUB_API_URL:-https://api.github.com}/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100") || list=""
-    else list=""
-    fi
+    list=""; [ -z "${RUNNERS:-}" ] || list=$(cat "$RUNNERS" 2> /dev/null) || list=""
     if [ -z "$list" ] || ! jq -e '.runners | type == "array"' <<< "$list" > /dev/null 2>&1; then
       why="the runners could not be listed: GitHub's"
     else
@@ -68,7 +64,8 @@ selftest() {
   check "the PC off" FORK=false CI_RUNNER="$pc" RUNNERS="$t/off" "$GH" "$GH"
   check "no light runner" FORK=false CI_RUNNER="$pc" RUNNERS="$t/nolight" "$GH" "$pc"
   check "the list refused" FORK=false CI_RUNNER="$pc" RUNNERS="$t/refused" "$GH" "$GH"
-  check "no list, no token" FORK=false CI_RUNNER="$pc" GH_TOKEN= "$GH" "$GH"
+  check "no list" FORK=false CI_RUNNER="$pc" RUNNERS= "$GH" "$GH"
+  : > "$t/empty"; check "an empty list (no token)" FORK=false CI_RUNNER="$pc" RUNNERS="$t/empty" "$GH" "$GH"
   check "a fork" FORK=true CI_RUNNER="$pc" RUNNERS="$t/free" "$GH" "$GH"
   check "CI_RUNNER unset" FORK=false CI_RUNNER= RUNNERS="$t/free" "$GH" "$GH"
   check "CI_RUNNER not a list" FORK=false CI_RUNNER=glyd-pc RUNNERS="$t/free" "$GH" "$GH"

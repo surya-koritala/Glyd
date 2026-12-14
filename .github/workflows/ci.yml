@@ -153,6 +153,16 @@ jobs:
       light: ${{ steps.route.outputs.light }}
       cpu: ${{ steps.route.outputs.cpu }}
     steps:
+      # (the runners online, for the route below: listed with GH_RUNNER_TOKEN, as mac-route lists them, before the checkout and by curl alone: no file of
+      # the tree runs while the token is in a step's environment (.github/scripts/check-runs-on.sh holds it). A fork's run gets no secret, and none is asked
+      # for: GitHub's runners. Never fails: an empty list routes to GitHub's.)
+      - name: The runners online
+        env:
+          GH_TOKEN: ${{ vars.CI_RUNNER && vars.AWS_CI != 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.GH_RUNNER_TOKEN || '' }}
+        run: |
+          : > "$RUNNER_TEMP/runners.json"
+          [ -z "$GH_TOKEN" ] || curl -fsS --max-time 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" -o "$RUNNER_TEMP/runners.json" || : > "$RUNNER_TEMP/runners.json"
       # (every job checks out the commit a run by hand names, `commit`, or the event's own where it names none)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -161,13 +171,12 @@ jobs:
           fetch-depth: 2
       # The PC when it is on and free, else GitHub's runners, decided now from the runners online (.github/scripts/route.sh; never fails): the light
       # jobs on its light runners where one is online, the builds on CI_RUNNER's where two of them are idle. While AWS_CI is `on` the jobs keep their AWS
-      # routes. (The runners are listed with GH_RUNNER_TOKEN, as mac-route lists them.)
+      # routes. route.sh, from the checked-out tree (a pull request's own), reads the list and never sees the token.
       - id: route
         env:
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           CI_RUNNER: ${{ vars.CI_RUNNER }}
-          GH_TOKEN: ${{ vars.CI_RUNNER && vars.AWS_CI != 'on' && secrets.GH_RUNNER_TOKEN || '' }}
-        run: bash .github/scripts/route.sh decide >> "$GITHUB_OUTPUT"
+        run: RUNNERS="$RUNNER_TEMP/runners.json" bash .github/scripts/route.sh decide >> "$GITHUB_OUTPUT"
       - id: diff
         env:
           QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
@@ -478,6 +487,7 @@ jobs:
         run: |
           bash .github/scripts/check-one-ci.sh
           bash .github/scripts/check-runs-on.sh
+          bash .github/scripts/check-runs-on.sh --selftest
           bash .github/scripts/gpu-parts.sh
           bash .github/scripts/route.sh selftest
           bash .github/scripts/aws/runners.sh selftest
