@@ -51,6 +51,7 @@ mod kvfile;
 /// What the server says of each request on the standard error: the access log, and the requests' and answers' bodies where turned on (src/server/logs.rs).
 pub mod logs;
 mod overflow;
+pub(crate) mod platforms;
 mod responses;
 pub(crate) mod stored;
 /// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
@@ -2664,6 +2665,10 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<
             Ok(Ev::Progress(_)) => Ok(None),
             Ok(Ev::Token(t)) => match c.token(tok, t) {
                 Ok(d) => {
+                    // (an answer counted as it is made: the piece taken where it is made, the request's sequences stopped where it passes the budget)
+                    if let Some(m) = &h.meter {
+                        m.take(tok, &d);
+                    }
                     for d in held.token(d) {
                         if out.send(Out::Delta(i, d)).is_err() {
                             return settle(&h);
@@ -3048,6 +3053,14 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     if api.token_ids {
         api.prompt_ids = (0..api.total).map(|i| prompts[i / api.n].ids.clone()).collect();
     }
+    // (an answer counted as it is made, a managed platform's instance's: what of it comes of the prompt, its echo and its ids, counted before it runs)
+    if s.counts() {
+        let fixed = api.echo_texts.iter().map(|t| jstr(t).len()).sum::<usize>() + api.prompt_ids.iter().map(|p| ids_json(p).len()).sum::<usize>();
+        if !s.take(fixed) {
+            return;
+        }
+    }
+    let meter = s.left().map(|left| Arc::new(Meter::new(left, chat, &api)));
     let prompt_tokens: usize = prompts.iter().map(|p| p.ids.len()).sum();
     let remote = Remote { tx: tx.clone(), window: sh.window };
     // (the reply's id: the request's own `request_id` where it gave one, else 128 random bits, which no other caller can tell from its own ids)
@@ -3153,7 +3166,13 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 // (the token that ends the reply, where its ids are asked for: each choice its own)
                 reply.params.end_token = api.token_ids.then(|| Arc::new(AtomicU32::new(u32::MAX)));
                 let h = match remote.start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(&v), priority)) {
-                    Ok(h) => told(sh, salt, h),
+                    Ok(mut h) => {
+                        if let Some(m) = &meter {
+                            m.stops(h.abort.clone());
+                            h.meter = Some(m.clone());
+                        }
+                        told(sh, salt, h)
+                    }
                     Err(e) => {
                         failure = Some(e.to_string());
                         break 'prompts;
@@ -3186,10 +3205,20 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             Some(n) => Some(Duration::from_secs(n)),
         };
         let mut quiet = std::time::Instant::now();
+        // (a reply that is not streamed writes nothing until its end, so its client's going is looked at as its events come too, once a tick: else a
+        // reply whose tokens come faster than a tick ran to its end for a client that had gone)
+        let mut looked = std::time::Instant::now();
         while ended < aborts.len() && failure.is_none() {
             let out = match out_rx.recv_timeout(WAIT_TICK) {
                 Ok(out) => {
                     quiet = std::time::Instant::now();
+                    if looked.elapsed() >= WAIT_TICK {
+                        looked = std::time::Instant::now();
+                        if client_gone(s) {
+                            gone = true;
+                            break;
+                        }
+                    }
                     out
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -3228,6 +3257,11 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 }
                 Out::Delta(i, d) => {
                     if !api.stream {
+                        // (an answer counted as it is made: each token's piece, as the reply will write it, before it is held; past its budget the request
+                        // stops as one whose client went)
+                        if s.counts() && !s.take(piece_bytes(tok, chat, &api, &d)) {
+                            gone = true;
+                        }
                         acc[i].lps.extend(d.lps.iter().cloned());
                         acc[i].ids.extend_from_slice(&d.ids);
                     }
@@ -3241,6 +3275,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     ended += 1;
                     completion_tokens += done.tokens;
                     if !api.stream {
+                        if s.counts() && !s.take(piece_bytes(tok, chat, &api, &last)) {
+                            gone = true;
+                        }
                         acc[i].lps.extend(last.lps.iter().cloned());
                         acc[i].ids.extend_from_slice(&last.ids);
                     }
@@ -3274,7 +3311,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             }
         }
         if gone {
-            track_cancel(&sh.rt, &ident, &scope, "client gone");
+            track_cancel(&sh.rt, &ident, &scope, s.why_gone());
         }
         if gone || failure.is_some() {
             for a in &aborts {
@@ -3868,6 +3905,23 @@ fn client_gone(s: &dyn Conn) -> bool {
     s.gone()
 }
 
+/// The bytes one piece of a reply that is not streamed comes to as its answer writes it: its text, thinking and calls (as a delta's fields are written),
+/// its log-probabilities (as the choice's are), its ids. What an answer counted as it is made counts (`Conn::take`).
+fn piece_bytes(tok: &Tok, chat: bool, api: &Api, d: &Delta) -> usize {
+    piece_bytes_of(tok, chat, api.logprobs, api.as_ids, d)
+}
+
+/// `piece_bytes` of a request that asks for `logprobs`, named by id where `as_ids`.
+fn piece_bytes_of(tok: &Tok, chat: bool, logprobs: Option<usize>, as_ids: bool, d: &Delta) -> usize {
+    let lps = match (logprobs, d.lps.is_empty()) {
+        (Some(_), false) if chat => wire::chat_logprobs(tok, &d.lps, as_ids).len(),
+        (Some(_), false) => wire::text_logprobs(tok, &d.lps, as_ids, &mut 0).len(),
+        _ => 0,
+    };
+    let ids = if d.ids.is_empty() { 0 } else { ids_json(&d.ids).len() };
+    delta_fields(d).len() + lps + ids
+}
+
 /// A list of token ids as JSON.
 fn ids_json(ids: &[u32]) -> String {
     format!("[{}]", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","))
@@ -4154,10 +4208,13 @@ fn decodes(path: &str) -> bool {
     matches!(path, "/v1/glyd/detokenize" | "/detokenize")
 }
 
-/// Whether a request asks for a reply (a sequence of the scheduler's): what the operator's bounds of the queue and of concurrent requests hold (`over_bounds`); a
-/// count of a prompt's tokens, Ollama's list of models and the like do not.
-fn generates(method: &str, path: &str) -> bool {
-    method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate")
+/// Whether a request asks for a reply (a sequence of the scheduler's): what the operator's bounds of the queue and of concurrent requests hold (`over_bounds`),
+/// what is counted as in flight and what an embedding model refuses, the one test each of them reads (`dispatch`); a managed platform's routes that run such
+/// requests (`platform`: Vertex's prediction, KServe's inference) are among them, and each of their instances is held to the same bounds as it runs
+/// (`platforms::run_one`). A count of a prompt's tokens, Ollama's list of models and the like do not.
+fn generates(method: &str, path: &str, platform: Option<&platforms::Route>) -> bool {
+    platform.is_some_and(platforms::Route::generates)
+        || method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate")
 }
 
 /// The bound a request for a reply is past (`ops::Admission`), where it is: (status, the refusal's reason, its words). `inflight`: the requests in flight, this one
@@ -4166,13 +4223,12 @@ fn generates(method: &str, path: &str) -> bool {
 /// target (the prompt tokens still to run), and the floor of the cache's free pages while requests wait. Here, before the prompt is made, a bound that is reached
 /// refuses; the scheduler holds each exactly once the prompt is counted (`sched::Sched::submit`).
 fn over_bounds(
-    method: &str,
-    path: &str,
+    generating: bool,
     bounds: &crate::ops::Admission,
     inflight: usize,
     rt: &crate::runtime::context::Context,
 ) -> Option<(u16, &'static str, &'static str)> {
-    if !generates(method, path) {
+    if !generating {
         return None;
     }
     if bounds.max_concurrent.is_some_and(|n| inflight > n) {
@@ -4253,8 +4309,10 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     req.cors = cors_headers(local_only, port, &req.origin, tls);
     let mut path = req.path.split('?').next().unwrap_or("").to_string();
     let cors = req.cors.clone();
+    // (a managed platform's route, where the operator or the platform's environment turned it on: `platforms`; guarded by the key as the API is)
+    let platform = ctx.rt.platforms.get().and_then(|p| p.route(&req.method, &path));
     // the API wants the key where there is one (the page and the health check do not; nor does an OPTIONS)
-    if guarded(&path) && req.method != "OPTIONS" && key.as_ref().is_some_and(|k| !key_matches(k, req.auth.as_deref())) {
+    if (guarded(&path) || platform.is_some()) && req.method != "OPTIONS" && key.as_ref().is_some_and(|k| !key_matches(k, req.auth.as_deref())) {
         ctx.rt.figures.refused(401);
         return respond_with(&mut *s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(&path).as_bytes());
     }
@@ -4277,6 +4335,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         }
         req.body = v.apply(&path, &req.body);
     }
+    // (whether it asks for a reply: the one test the bounds of the queue and of what is in flight, the count of requests for the engine and an embedding
+    // model's refusal all read, a managed platform's routes among them: `generates`)
+    let generating = generates(&req.method, &path, platform.as_ref());
     // a request for an API that goes to the engine is counted as in flight until its answer ends, and is not taken while the server drains (a 503 that says so: the load balancer's next try goes elsewhere)
     // (the deep probe, `/health_generate`, is no user's request: it is left out of the count, so that an autoscaler's in-flight signal reads 0 on an idle
     // server that is probed, and it is never refused for the count's bound, which would fail a liveness check under load; while draining it answers 503)
@@ -4285,7 +4346,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         let body = error_body("the server is shutting down: it takes no new requests", 503);
         return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), body.as_bytes());
     }
-    if counted(&req.method, &path) {
+    if counted(&req.method, &path) || generating {
         ctx.rt.figures.request(&path);
         let bounds = ctx.rt.admission();
         // (requests being answered are bounded as the connections are: each holds a thread of its own while the engine makes its reply; `--max-in-flight`)
@@ -4303,13 +4364,13 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             }
         }
         // (a request for a reply past the operator's bounds: refused before any work, in the words and status the reference servers' clients read)
-        if let Some((code, reason, why)) = over_bounds(&req.method, &path, bounds, life.inflight(), &ctx.rt) {
+        if let Some((code, reason, why)) = over_bounds(generating, bounds, life.inflight(), &ctx.rt) {
             ctx.rt.figures.refused_for(code, reason);
             return respond_with(&mut *s, code, "application/json", &format!("{cors}Retry-After: 1\r\n"), refusal_body(&path, code, why).as_bytes());
         }
     }
     // (an embedding model writes no text: a request for a reply is refused in words, in its API's own form, before anything runs)
-    if ctx.rt.embedding.get().is_some() && generates(&req.method, &path) {
+    if ctx.rt.embedding.get().is_some() && generating {
         let why = embeddings::not_text(name, ctx.rt.embedding.get().is_some_and(|e| e.rank.is_some()));
         ctx.rt.figures.refused(400);
         let body = if path.starts_with("/v1/messages") {
@@ -4320,6 +4381,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             error_body(&why, 400)
         };
         return respond_with(&mut *s, 400, "application/json", &cors, body.as_bytes());
+    }
+    if let Some(route) = platform {
+        return platform_route(s, req, ctx, route, id);
     }
     match (req.method.as_str(), path.as_str()) {
         ("GET" | "HEAD", "/") | ("GET" | "HEAD", "/index.html") => {
@@ -4787,6 +4851,38 @@ fn props_json(sh: &Shared) -> String {
     ]))
 }
 
+/// A managed platform's route (`platforms`): Vertex's health as `/ready`; KServe's model routes of the model served (another's name is 404 in KServe's error
+/// body): its metadata, its readiness (200, or 400 while it loads or drains or the watchdog fired, the body empty), and an inference; Vertex's prediction and
+/// KServe's inference go to a thread of their own, as a completion does.
+fn platform_route(mut s: Box<dyn Conn>, req: Req, ctx: &Ctx, route: platforms::Route, id: u64) {
+    let cors = req.cors.clone();
+    let not_ready = ctx.loading.load(Ordering::Relaxed) || ctx.life.draining() || ctx.rt.watch.fired();
+    let to_thread = |s: Box<dyn Conn>, req: Req| {
+        if let Err(mut s) = send_job(&ctx.tx, Job::Http { s, req, chat: false, id }) {
+            respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+        }
+    };
+    match route {
+        platforms::Route::VertexHealth if not_ready => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"not ready\"}"),
+        platforms::Route::VertexHealth => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ready\"}"),
+        platforms::Route::VertexPredict => to_thread(s, req),
+        platforms::Route::Kserve { name, .. } if name != *ctx.name => respond_with(
+            &mut *s,
+            404,
+            "application/json",
+            &cors,
+            platforms::kserve_error(&format!("Model {name} not found: this server serves {}", ctx.name)).as_bytes(),
+        ),
+        platforms::Route::Kserve { what: platforms::Kserve::Metadata, name, .. } => {
+            respond_with(&mut *s, 200, "application/json", &cors, platforms::kserve_model(&name).as_bytes())
+        }
+        platforms::Route::Kserve { what: platforms::Kserve::Ready, .. } => {
+            respond_with(&mut *s, if not_ready { 400 } else { 200 }, "text/plain; charset=utf-8", &cors, b"")
+        }
+        platforms::Route::Kserve { what: platforms::Kserve::Infer, .. } => to_thread(s, req),
+    }
+}
+
 /// `GET /v2`'s answer, KServe's server metadata: the server's name and version, and the protocol's extensions it has (none).
 pub(crate) fn kserve_metadata() -> String {
     format!("{{\"name\":\"glyd\",\"version\":\"{}\",\"extensions\":[]}}", env!("CARGO_PKG_VERSION"))
@@ -5128,6 +5224,45 @@ pub struct Handle {
     pub prompt_lps: Option<(usize, Arc<std::sync::Mutex<Vec<Lp>>>)>,
     /// The end-of-sequence or stop token that ended the reply, where the request asks for its token ids (`sampler::Params::end_token`; u32::MAX: none yet).
     pub end_token: Option<Arc<AtomicU32>>,
+    /// Where the request's answer is counted against a budget as it is made (`Conn::counts`): the meter each piece of its text is taken from where it is
+    /// made (`drive`), before it is sent on, so that the sequence stops within a token of the budget whatever the handler has yet to read.
+    pub meter: Option<Arc<Meter>>,
+}
+
+/// The bytes an answer may still come to, counted where each sequence's text is made (`drive`): each piece as the reply writes it (`piece_bytes`), taken
+/// from what the connection had left as the request began (`Conn::left`); the piece that passes it sets every sequence's stop flag of the request at once.
+/// The handler counts the same pieces again as it reads them (`Conn::take`), which is the limit the request is answered by; this stops the engine
+/// before the handler has read what it made.
+pub struct Meter {
+    left: usize,
+    made: std::sync::atomic::AtomicUsize,
+    stops: std::sync::Mutex<Vec<Arc<AtomicBool>>>,
+    chat: bool,
+    logprobs: Option<usize>,
+    as_ids: bool,
+}
+
+impl Meter {
+    fn new(left: usize, chat: bool, api: &Api) -> Meter {
+        Meter { left, made: Default::default(), stops: Default::default(), chat, logprobs: api.logprobs, as_ids: api.as_ids }
+    }
+
+    /// The stop flag of a sequence of the request.
+    fn stops(&self, abort: Arc<AtomicBool>) {
+        self.stops.lock().unwrap_or_else(|e| e.into_inner()).push(abort);
+    }
+
+    /// Piece `d` made: false, and every sequence of the request told to stop, where the answer has passed what it had left.
+    fn take(&self, tok: &Tok, d: &Delta) -> bool {
+        let n = piece_bytes_of(tok, self.chat, self.logprobs, self.as_ids, d);
+        if self.made.fetch_add(n, Ordering::Relaxed).saturating_add(n) <= self.left {
+            return true;
+        }
+        for a in self.stops.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            a.store(true, Ordering::Relaxed);
+        }
+        false
+    }
 }
 
 impl Remote {
@@ -5181,6 +5316,7 @@ impl Remote {
             thought: o.params.thinking.as_ref().map(|t| t.count.clone()),
             prompt_lps,
             end_token: o.params.end_token.clone(),
+            meter: None,
         })
     }
 }
@@ -5259,6 +5395,11 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
                     Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
                     Some(p) if RANK_PATHS.contains(&p) => rerank::handle(&sh, &tx, s, &req, p),
+                    Some(p) if sh.rt.platforms.get().and_then(|x| x.route("POST", p)).is_some() => match sh.rt.platforms.get().and_then(|x| x.route("POST", p))
+                    {
+                        Some(platforms::Route::Kserve { name, version, .. }) => platforms::kserve_infer(&sh, &tx, s, &req, &name, version.as_deref(), id),
+                        _ => platforms::vertex_predict(&sh, &tx, s, &req),
+                    },
                     Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
                     Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
                     Some("/health_generate") => health_generate(&sh, &tx, s, &req),
