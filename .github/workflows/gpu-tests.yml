@@ -193,7 +193,8 @@ jobs:
         if: matrix.part == 2
         run: |
           python3 -m venv /tmp/clients && /tmp/clients/bin/pip install -q openai anthropic ollama requests jsonschema
-          "$E" serve "${{ inputs.client_model }}" --port 8350 --ctx 8192 > /tmp/serve.log 2>&1 &
+          # (the Responses API's store on: the checks read responses back by their id and go on from them; it is off where not given)
+          "$E" serve "${{ inputs.client_model }}" --port 8350 --ctx 8192 --responses-store 1024 > /tmp/serve.log 2>&1 &
           server=$!
           for _ in $(seq 1 900); do
             curl -sf http://127.0.0.1:8350/v1/models > /dev/null && break
@@ -244,7 +245,7 @@ jobs:
           /tmp/clients/bin/pip install -q openai anthropic ollama requests jsonschema langchain-openai langchain-anthropic langchain-ollama openai-agents llama-index-llms-openai-like
           "$E" logitsmodel qwen35 /tmp/tiny-qwen --servable
           # (untagged: penguin, the Qwen3.5 layout on the dynamic route, lossless)
-          "$E" serve /tmp/tiny-qwen --port 8351 --ctx 4096 > /tmp/tiny-serve.log 2>&1 &
+          "$E" serve /tmp/tiny-qwen --port 8351 --ctx 4096 --responses-store 1024 > /tmp/tiny-serve.log 2>&1 &
           server=$!
           for _ in $(seq 1 300); do
             curl -sf http://127.0.0.1:8351/v1/models > /dev/null && break
@@ -256,6 +257,17 @@ jobs:
           kill "$server" 2> /dev/null || true
           wait "$server" 2> /dev/null || true
           [ "$status" = 0 ] || tail -40 /tmp/tiny-serve.log
+          # (the same model with the store as it is by default, off: tests/clients/store_off_check.py)
+          "$E" serve /tmp/tiny-qwen --port 8352 --ctx 4096 > /tmp/tiny-off.log 2>&1 &
+          server=$!
+          for _ in $(seq 1 300); do
+            curl -sf http://127.0.0.1:8352/v1/models > /dev/null && break
+            kill -0 "$server" 2> /dev/null || { cat /tmp/tiny-off.log; exit 1; }
+            sleep 2
+          done
+          /tmp/clients/bin/python tests/clients/store_off_check.py http://127.0.0.1:8352 || { status=1; tail -40 /tmp/tiny-off.log; }
+          kill "$server" 2> /dev/null || true
+          wait "$server" 2> /dev/null || true
           # (glyd batch on the same model: a file in and its answers out, a run killed part way and started again, the API's answers; scripts/ci_batch.sh)
           bash scripts/ci_batch.sh "$E" /tmp/tiny-qwen || status=1
           exit "$status"
