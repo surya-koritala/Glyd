@@ -1011,8 +1011,6 @@ enum Derived {
     /// A family whose turns its reader reads: the row derived from its template is its calls' markup as the model writes them (`Row::raw`: a call's name before its
     /// block and again in it), what a forced call's opening and the call's grammar are made from (Inkling's).
     Raw,
-    /// No row reads its calls: the derivation refuses it, and a request with tools is refused for it, both in a sentence that holds these words.
-    Unread(&'static str),
 }
 
 /// Every family with a template fixture (each `tests/fixtures/chat_*` file, and the two the engine writes itself, Kimi-K3's and DeepSeek-V4's): a row derived from its
@@ -1136,10 +1134,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         let written = chat.row();
         guide.push(guide_line(family, &chat, &want));
         assert_eq!(written.derived, matches!(want, Only | Same(_)), "{family}: the derived row serves it, or a written one where it says more");
-        match want {
-            Unread(words) => assert!(chat.tools_refused().is_some_and(|why| why.contains(words)), "{family}: {:?}", chat.tools_refused()),
-            _ => assert_eq!(chat.tools_refused(), None, "{family}: every family's template but the listed ones is served tool calls"),
-        }
+        assert_eq!(chat.tools_refused(), None, "{family}: every family's template is served tool calls");
         let think = Some(("<think>".to_string(), "</think>".to_string()));
         match (chat.derive_row(), &want) {
             (Ok(d), Only) => assert_eq!((&d.call, &d.sep, &d.gap), (&written.call, &written.sep, &written.gap), "{family}"),
@@ -1161,7 +1156,7 @@ fn every_template_is_derived_or_its_difference_listed() {
                 assert_eq!((&raw.call, &raw.sep, &raw.gap, written.forces()), (&d.call, &d.sep, &d.gap, None), "{family}");
                 assert!(matches!(&d.call, tools::Shape::Json { head, compact: true, .. } if !head.is_empty()), "{family}: {d:?}");
             }
-            (Err(why), Refused(words) | Unread(words)) => assert!(why.contains(words), "{family}: {why}"),
+            (Err(why), Refused(words)) => assert!(why.contains(words), "{family}: {why}"),
             (got, _) => panic!("{family}: {got:?}"),
         }
         assert_eq!(chat.derive_tool_result(), pair(result), "{family}: a tool's answer");
@@ -1348,17 +1343,12 @@ fn guide_line(family: &str, chat: &Chat, want: &Derived) -> String {
         tools::Shape::Tagged(t) => t.wrap.as_ref().map_or(String::new(), |(a, b)| format!("; a text between {} and {}", code(a), code(b))),
         _ => String::new(),
     };
-    let calls = match want {
-        Derived::Unread(_) => "not read: a request with tools is refused".to_string(),
-        _ if row.forces().is_some() => "its blocks (a turn markup)".to_string(),
-        _ => format!("{calls}{wrap}"),
-    };
+    let calls = if row.forces().is_some() { "its blocks (a turn markup)".to_string() } else { format!("{calls}{wrap}") };
     let thinking = row.reasoning.as_ref().map_or("none".to_string(), |(o, c)| format!("{} ... {}", code(o), code(c)));
-    let name = match (row.derived, row.turn, want) {
-        (_, _, Derived::Unread(_)) => "none".to_string(),
-        (true, _, _) => "derived".to_string(),
-        (false, Some(_), _) => format!("`{}` (turn markup)", row.name),
-        (false, None, _) => format!("`{}`", row.name),
+    let name = match (row.derived, row.turn) {
+        (true, _) => "derived".to_string(),
+        (false, Some(_)) => format!("`{}` (turn markup)", row.name),
+        (false, None) => format!("`{}`", row.name),
     };
     let derived = match want {
         Derived::Same(w) => format!("serves it, the `{}` row", w().name),
@@ -1366,7 +1356,6 @@ fn guide_line(family: &str, chat: &Chat, want: &Derived) -> String {
         Derived::Refused(_) => "none".to_string(),
         Derived::Only => "serves it".to_string(),
         Derived::Raw => "its calls' markup (`raw`)".to_string(),
-        Derived::Unread(_) => "none".to_string(),
     };
     format!("| {family} | {name} | {calls} | {thinking} | {derived} |")
 }
