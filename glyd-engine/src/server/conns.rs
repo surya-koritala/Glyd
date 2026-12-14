@@ -477,6 +477,45 @@ impl Slot {
     }
 }
 
+/// Bytes a request holds besides its body as it comes (what its handler makes of it while it is answered: its parsed form, the requests made of it),
+/// counted in its address's share of bodies with them (`Conns::hold`), given back when it is dropped.
+pub struct Held {
+    conns: Arc<Conns>,
+    key: Option<IpAddr>,
+    n: usize,
+}
+
+impl Conns {
+    /// `n` bytes held for a request from `peer` beside its body, where its address's share of bodies (`--max-body-bytes-per-address`) has room for them:
+    /// None where it has not. Nothing is counted where there is no share.
+    pub fn hold(self: &Arc<Self>, peer: Option<IpAddr>, n: usize) -> Option<Held> {
+        let share = self.limits.body_per_address;
+        let key = peer.map(address_of).filter(|_| share > 0);
+        if let Some(k) = key {
+            let mut s = self.state();
+            let held = s.body_by_address.entry(k).or_insert(0);
+            if held.saturating_add(n) > share {
+                return None;
+            }
+            *held += n;
+        }
+        Some(Held { conns: self.clone(), key, n })
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let Some(k) = self.key else { return };
+        let mut s = self.conns.state();
+        if let Some(h) = s.body_by_address.get_mut(&k) {
+            *h = h.saturating_sub(self.n);
+            if *h == 0 {
+                s.body_by_address.remove(&k);
+            }
+        }
+    }
+}
+
 impl Idle<'_> {
     /// Waits until the connection is told to give way.
     pub async fn told(&self) {
@@ -649,6 +688,11 @@ mod tests {
         assert!(b.hold_body(900), "another address has its own");
         a.release_body();
         assert!(a2.hold_body(200));
+        // what a handler holds beside a body is counted in the same share, and given back as it is dropped
+        let held = c.hold(ip("10.0.0.1"), 800).expect("room for 800 beside 200");
+        assert!(c.hold(ip("10.0.0.1"), 1).is_none() && !a2.hold_body(1), "the share is full");
+        drop(held);
+        assert!(a2.hold_body(800), "given back");
         let unshared = Conns::new(Limits { open: 10, per_address: 0, body_per_address: 0 });
         assert!(unshared.admit(ip("10.0.0.1")).unwrap().hold_body(usize::MAX / 2));
     }
