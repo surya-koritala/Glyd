@@ -1,0 +1,2 @@
+- Beam's replies: its analysis channel is the reply's thinking (`reasoning_content`), no longer part of the answer, and the answer is its final channel's text.
+- AliceAI's replies: its thinking (`[COT_START]` ... `[COT_END]`) is split from the answer, and its tool calls are read, so a request with tools is served (with `tool_choice` "auto"; a required or named call is refused in words, as no grammar is made of its calls).
