@@ -319,6 +319,10 @@ pub struct Route {
     /// (src/dense_ram.rs: a caching of those layers alone, `HbCaching::dense_only`), at every level it loads on one GPU: the ladder's step for a dense
     /// model its GPU does not hold (`plan::sizing::dense_in_ram`).
     pub dense_in_ram: bool,
+    /// Its penguin is planned and loaded as its lossy levels are, on the one-GPU route (`plan::sizing::lossy_plan_over`): on one GPU by its loader, and in
+    /// stages over several (`lossy_stages`) at the levels its row cuts (`Support::split_levels`) where one GPU does not hold it; not the dynamic route's
+    /// penguin (`size_local_dynamic`), which a row that cuts its penguin otherwise takes.
+    pub penguin_one_gpu: bool,
 }
 
 /// Which sizing `plan::sizing::size` gives a family.
@@ -376,6 +380,7 @@ const ONE_GPU: Route = Route {
     expert_cache: ExpertCache::None,
     ram_linears: RamLinears::None,
     dense_in_ram: false,
+    penguin_one_gpu: false,
 };
 
 /// The most context the lossy paths take where none is asked (one constant: the planner's, src/plan.rs).
@@ -490,6 +495,7 @@ pub static TABLE: [Support; 18] = [
             expert_cache: ExpertCache::Packed(FP4_PACKS),
             ram_linears: RamLinears::Products,
             dense_in_ram: false,
+            penguin_one_gpu: false,
         },
         saves: None,
         lossy: None,
@@ -634,13 +640,17 @@ pub static TABLE: [Support; 18] = [
         hummingbird_packed_only: false,
         default_ctx: None,
         max_ctx: None,
-        split_levels: NONE,
+        // (a model's layers without experts in stages over several GPUs where one does not hold it, at every level but hummingbird: the dense lowering loads a
+        // stage of its layers (src/dynamic/dense.rs `load_part`), and the stages give the one-GPU run's bits at each of these levels (`splitcheck CASE --level L
+        // --users 4` of its cases); a model with experts is not cut (`Support::cuts_at`))
+        split_levels: PENGUIN_LOSSY,
         // (the dense loader's expert cache, where its GPU does not hold every expert: lossless at penguin, at the level's layout below it, a hummingbird
         // directory's codes at hummingbird, those the computer's memory does not hold read from its expert files)
         experts_in_ram_levels: PENGUIN_LOSSY_HB,
         drafts: false,
         // (the dense loader's, which keeps a dense model's last layers' matrices in the computer's memory: src/dynamic/dense.rs `load_cached`)
-        route: Route { dense_in_ram: true, ..ONE_GPU },
+        // (its penguin the one-GPU route's, as before its layers were cut: its plan on one GPU is the same)
+        route: Route { dense_in_ram: true, penguin_one_gpu: true, ..ONE_GPU },
         saves: Some(Saves { plain: true, ..SAVED }),
         // (nothing of its own: the description and the dense lowering are the whole reading, the dense loader the engine)
         lossy: Some(Lossy { kind: Kind::Qwen3, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: described, lossless_experts: true }),
@@ -861,6 +871,20 @@ impl Support {
     /// computer's memory (the dense loader's, `Route::dense_in_ram`) and whose hummingbird is not the dynamic route's.
     pub fn hummingbird_dense(&self) -> bool {
         self.lossy.is_some() && self.route.dense_in_ram && self.allows("hummingbird") && !self.hummingbird_dynamic()
+    }
+
+    /// Whether its layers are cut into stages over several GPUs at `level` for a model with experts (`experts`) or without: a level of its `split_levels`; a row
+    /// whose penguin stays the one-GPU route's (`Route::penguin_one_gpu`, the dense lowering's loader) cuts only a model without experts, whose stages give
+    /// the one-GPU run's bits (`splitcheck`); the stages of its models with experts stop with a stage's thread ended (Granite Swash with experts, Mellum 2,
+    /// Flint: not run).
+    pub fn cuts_at(&self, level: &str, experts: bool) -> bool {
+        self.split_levels.contains(&level) && !(experts && self.route.penguin_one_gpu)
+    }
+
+    /// Whether its penguin is the dynamic route's (`plan::sizing::size_local_dynamic`): a row sized on one GPU at its lossy levels that cuts its penguin over
+    /// GPUs, unless its penguin stays the one-GPU route's (`Route::penguin_one_gpu`).
+    pub fn penguin_dynamic(&self) -> bool {
+        self.route.sizing == Sizing::OneGpu && self.split_levels.contains(&"penguin") && !self.route.penguin_one_gpu
     }
 
     /// Whether a row of the lossy levels on one GPU (`Sizing::OneGpu`) runs its hummingbird level on the dynamic route instead: a hummingbird directory of
