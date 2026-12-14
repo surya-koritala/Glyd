@@ -198,4 +198,4 @@ dynamic route's families:
 - **Refused in words:** experts every token takes beside the routed ones (Inkling's), experts normed by their own weights (Ergo's), banks of
   experts other layers read, layers whose experts differ, and a width not in runs of 128.
 
-`levelcheck` holds the row's random models with experts at this level (Flint, Mellum, Command A+, Kolibri, Beam, MiMo, MiniMax).
+`levelcheck` holds the row's random models with experts at this level (Flint, Mellum, Command A+, Bienenelfe, Beam, MiMo, MiniMax).
