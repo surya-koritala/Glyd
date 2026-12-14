@@ -215,6 +215,14 @@
     "plan": "90e2270abeab6872",
     "family": "Ling"
   },
+  "headers/Alpamayo2-Edge-Robotics.json": {
+    "blocks": 56,
+    "tensors": 227,
+    "kinds": "b2de212f88d2a58c",
+    "weights": "7625b5aee4f35253",
+    "plan": "fc863f8cd4c5979e",
+    "family": "Layers"
+  },
   "headers/Alpamayo2-Edge.json": {
     "blocks": 56,
     "tensors": 227,

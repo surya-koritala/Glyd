@@ -1,0 +1,1 @@
+- Alpamayo 2 Edge for Robotics (`alpamayo2_edge_robotics`) is described: the text model of its vision-language model runs as Alpamayo 2 Edge's, so it answers questions about its prompt in text. Its vision tower and its action expert (the waypoints) are left by name.
