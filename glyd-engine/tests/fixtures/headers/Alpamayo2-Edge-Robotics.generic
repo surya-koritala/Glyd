@@ -1,0 +1,2 @@
+outcome: refused: tie_word_embeddings is false and the checkpoint holds no lm_h
+why: the head under the policy's own name (vlm.lm_head)

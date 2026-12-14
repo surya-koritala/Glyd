@@ -60,6 +60,8 @@ fuzz_target!(|data: &[u8]| {
         (ReaderKind::Muse { in_think: false, in_answer: true }, Row::atem()),
         (ReaderKind::Inkling { in_answer: false }, Row::hermes()),
         (ReaderKind::Inkling { in_answer: true }, Row::hermes()),
+        (ReaderKind::Alice { in_think: false }, Row::hermes()),
+        (ReaderKind::Alice { in_think: true }, Row::hermes()),
     ];
     for (i, (kind, row)) in kinds.into_iter().enumerate() {
         let mut whole = kind.build();
