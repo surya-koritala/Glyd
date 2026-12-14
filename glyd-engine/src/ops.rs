@@ -1012,6 +1012,22 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         "Requests refused before any work, by status and why: key, origin, host, secret, timeout, body_size, header_size, malformed, draining, in_flight, connections, bodies, threads, unavailable, concurrency, queue_full, queued_tokens, kv_floor; and sequences an operator's bound ended: waiting_timeout, running_timeout.",
         &refused,
     );
+    let lines = &crate::server::conns::CALLER_LINES;
+    let lines: Vec<_> = ["read", "not_read"].iter().zip(lines).map(|(r, c)| (format!("{{outcome=\"{r}\"}}"), c.load(Relaxed).to_string())).collect();
+    family(
+        &mut o,
+        "glyd_caller_lines_total",
+        "counter",
+        "glyd service's signed caller lines (X-Glyd-Caller) this server was sent: read (the request counted as that caller's) or not_read (counted as its own address's).",
+        &lines,
+    );
+    family(
+        &mut o,
+        "glyd_client_addresses",
+        "gauge",
+        "Client addresses that hold a connection now, each with its own share (a caller glyd service verified is its own).",
+        &one(crate::server::conns::process_addresses()),
+    );
     let ends: Vec<_> = ENDS.iter().zip(&f.ended).map(|(r, c)| (format!("{{reason=\"{r}\"}}"), c.load(Relaxed).to_string())).collect();
     family(
         &mut o,

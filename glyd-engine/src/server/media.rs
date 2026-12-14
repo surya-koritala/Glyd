@@ -183,27 +183,17 @@ thread_local! {
     static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
 }
 
-/// A caller as the budget tells callers apart: the address its connection came from, which the server has seen (an IPv6 one by its /64, which one
-/// machine is given whole; an IPv4 one mapped into IPv6 as the IPv4 one), and nothing the request says. Not its bearer token: where the server has no
-/// key that token is whatever the client writes, and a new one with each request would be a new share each time; where it has one, every caller
-/// sends the same, so it tells none apart. Behind a proxy every request is the proxy's address, one share (`--media-memory` sizes it). 0: no address
-/// (a test's connection). (The same reading of an address as the listener's shares of connections; the two are to be one function.)
+/// A caller as the budget tells callers apart: the address its connection came from, which the server has seen, or the caller `glyd service` verified
+/// for a request it passed on (`Req::caller`, #1130), read as the listener's shares read an address (`conns::address_of`: an IPv6 one by the operator's
+/// prefix, a /64 unless said; an IPv4 one mapped into IPv6 as the IPv4 one), and nothing the request says. Not its bearer token: where the server has
+/// no key that token is whatever the client writes, and a new one with each request would be a new share each time; where it has one, every caller
+/// sends the same, so it tells none apart. Behind another proxy every request is the proxy's address, one share (`--media-memory` sizes it). 0: no
+/// address (a test's connection).
 pub(crate) fn client_of(peer: Option<std::net::IpAddr>) -> u128 {
-    match peer.map(peer_key) {
+    match peer.map(super::conns::address_of) {
         Some(std::net::IpAddr::V6(v)) => u128::from(v),
         Some(std::net::IpAddr::V4(v)) => u128::from(v.to_ipv6_mapped()),
         None => 0,
-    }
-}
-
-/// An address as a share of the server's is counted by: an IPv4-mapped IPv6 address as its IPv4 address, another IPv6 address by its /64 prefix.
-pub(crate) fn peer_key(ip: std::net::IpAddr) -> std::net::IpAddr {
-    match ip {
-        std::net::IpAddr::V6(v) => match v.to_ipv4_mapped() {
-            Some(v4) => std::net::IpAddr::V4(v4),
-            None => std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v) & !((1u128 << 64) - 1))),
-        },
-        v4 => v4,
     }
 }
 

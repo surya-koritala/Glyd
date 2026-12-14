@@ -310,6 +310,73 @@ pub(crate) fn manage_check_of(
     Ok(())
 }
 
+/// The header in which the service tells a model's server who the caller of a request it passes on is (#1130): the caller's address as the shares count it
+/// (`conns::address_of`), the key it matched (`ops::key_id`, `-` for none), a time, and the MAC of this account's secret over them, the model's port and the
+/// request's id. A model's server reads it only from this computer's own address and with a good MAC (`caller_check`); the service drops any its own callers
+/// send (`forward`).
+pub(crate) const CALLER_HEADER: &str = "X-Glyd-Caller";
+
+/// The longest `CALLER_HEADER` value a model's server reads: an IPv6 address, a key, a time and a MAC fit in well under it.
+const CALLER_MOST: usize = 256;
+
+/// The MAC of a caller's line (`CALLER_HEADER`), under a key of its own derived from the account's secret (an HMAC of a fixed label), never the secret itself.
+fn caller_mac(secret: &str, port: u16, addr: &str, key: &str, rid: &str, ts: &str) -> String {
+    let derived = hmac_sha256(secret.as_bytes(), b"glyd-caller-key");
+    hex(&hmac_sha256(&derived, format!("glyd-caller\0{port}\0{addr}\0{key}\0{rid}\0{ts}").as_bytes()))
+}
+
+/// The value of `CALLER_HEADER` for a request passed on to the model's server on `port`: from `addr` (as the shares count it), with the key it matched, and
+/// the id it carries (`X-Request-Id`), at `ts`.
+pub(crate) fn caller_value(secret: &str, port: u16, addr: std::net::IpAddr, key: Option<u64>, rid: &str, ts: u64) -> String {
+    let addr = crate::server::conns::address_of(addr).to_string();
+    let key = key.map_or("-".to_string(), |k| format!("{k:016x}"));
+    let ts = ts.to_string();
+    let mac = caller_mac(secret, port, &addr, &key, rid, &ts);
+    format!("{addr} {key} {ts} {mac}")
+}
+
+/// The caller of a request to a model's server on `port`, as `glyd service` verified it (#1130): the address in its `CALLER_HEADER` (`value`), where the
+/// request came from this computer's own address (`peer`), the header's MAC is this account's secret's for this port, the request's id (`rid`), and a time
+/// within a minute, and the key it names, where it names one, is the one the request carries (`auth`). None otherwise: the request is its connection's, as
+/// any other (a forged or replayed header, one from another address, or one sent by a program on this computer that has not the secret, changes nothing).
+pub(crate) fn caller_check(peer: Option<std::net::IpAddr>, port: u16, value: Option<&str>, rid: Option<&str>, auth: Option<&str>) -> Option<std::net::IpAddr> {
+    let value = value.filter(|v| v.len() <= CALLER_MOST)?;
+    if !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
+        return None;
+    }
+    let mut parts = value.split(' ');
+    let (addr, key, ts, mac) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || mac.len() != 64 {
+        return None;
+    }
+    let ip: std::net::IpAddr = addr.parse().ok()?;
+    let t: u64 = ts.parse().ok()?;
+    if now_secs().abs_diff(t) > 60 {
+        return None;
+    }
+    if key != "-" && u64::from_str_radix(key, 16).ok()? != crate::server::caller_of(auth) {
+        return None;
+    }
+    let want = caller_mac(&caller_secret()?, port, addr, key, rid.unwrap_or("-"), ts);
+    (mac.bytes().zip(want.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0).then_some(ip)
+}
+
+/// This account's secret as a model's server reads it for `caller_check`: read once it is there (the service makes it before it starts a model).
+#[cfg(not(test))]
+fn caller_secret() -> Option<String> {
+    static KEPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(s) = KEPT.get() {
+        return Some(s.clone());
+    }
+    let s = read_secret()?;
+    Some(KEPT.get_or_init(|| s).clone())
+}
+
+#[cfg(test)]
+fn caller_secret() -> Option<String> {
+    account_secret()
+}
+
 /// Whether what answers on `addr` is the service of the account that has `secret`: it is asked for the proof of a challenge made now.
 fn verified_with(addr: (&str, u16), secret: &str) -> bool {
     let challenge = random_hex(16);
@@ -1638,6 +1705,26 @@ impl Request {
     }
 }
 
+/// Whether a request's head (without its blank line) is lines ended by CRLF, none holding another CR, LF or NUL, and no header line folded onto the last
+/// (beginning with a space or a tab).
+fn head_ok(head: &[u8]) -> bool {
+    let (mut rest, mut first) = (head, true);
+    loop {
+        let (line, next) = match rest.windows(2).position(|w| w == b"\r\n") {
+            Some(p) => (&rest[..p], Some(&rest[p + 2..])),
+            None => (rest, None),
+        };
+        if line.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) || (!first && matches!(line.first(), Some(b' ' | b'\t'))) {
+            return false;
+        }
+        first = false;
+        match next {
+            Some(n) => rest = n,
+            None => return true,
+        }
+    }
+}
+
 /// A request read from `s`: its head (capped), and its body by Content-Length (capped; a chunked body is refused).
 fn read_request(s: &mut Stream, times: &crate::server::Times) -> Result<Request, (u16, String)> {
     // (the head within its time (HEAD_TIMEOUT) and the body within its time (BODY_TIMEOUT) after it, each the whole: a client that sends a byte a minute, in plain or
@@ -1659,6 +1746,11 @@ fn read_request(s: &mut Stream, times: &crate::server::Times) -> Result<Request,
             Err(e) => return Err(crate::server::read_failure(&e)),
         }
     };
+    // (a CR, LF or NUL inside the request line or a header line, or a line folded onto the last, is refused: passed on, a bare LF would be a header line of
+    // its own at the model's server, one the service drops or sets itself, #1130)
+    if !head_ok(&buf[..end]) {
+        return Err((400, "a CR, LF or NUL inside the request line or a header, or a header line folded onto the last, is not taken".into()));
+    }
     let head = String::from_utf8_lossy(&buf[..end]).into_owned();
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or("").split(' ');
@@ -1735,15 +1827,15 @@ thread_local! {
 }
 
 /// The id the request this thread answers is known by (`X-Request-Id`): the client's where it is one to echo (`server::request_id_of`), else the service's own,
-/// `svc-N`; the same is passed to the model's server, which echoes it, and every answer of the service's own carries it.
+/// `svc-` and 128 random bits (#1130: the model's server names the request's reply after it, `chatcmpl-svc-...`, and a reply's id is not to be guessed by
+/// another caller); the same is passed to the model's server, which echoes it, and every answer of the service's own carries it.
 fn answer_id(client: Option<&str>) -> String {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     ANSWER_ID.with(|a| {
         let mut a = a.borrow_mut();
         if let Some(id) = client.and_then(crate::server::request_id_of) {
             *a = Some(id);
         }
-        a.get_or_insert_with(|| format!("svc-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)).clone()
+        a.get_or_insert_with(|| format!("svc-{}", random_hex(16))).clone()
     })
 }
 
@@ -2547,6 +2639,15 @@ impl Server {
         respond(s, 200, "application/json", &serde_json::json!({"aborted": n}).to_string());
     }
 
+    /// `req` passed to the model's server on `port` (`forward`), with the caller the service verified: the client's address (an IPv6 one by its prefix, as the
+    /// shares count it) and the key it matched, signed with this account's secret for that port and this request's id (`caller_value`), so that the model's
+    /// server keeps its shares for each caller and not one for all (#1130).
+    fn pass(&self, s: &mut Stream, req: &Request, port: u16) {
+        let key = self.key.as_ref().filter(|_| key_ok(&self.key, req.header("authorization"))).map(|k| crate::ops::key_id(k));
+        let caller = s.peer_addr().ok().map(|a| caller_value(&self.secret, port, a.ip(), key, &answer_id(None), now_secs()));
+        forward(s, req, port, caller.as_deref());
+    }
+
     fn handle(&self, mut s: Stream) {
         let peer = s.peer_addr().ok().map(|a| a.ip());
         let req = match read_request(&mut s, &self.times) {
@@ -2751,8 +2852,8 @@ impl Server {
                 match self.pool.acquire_asked(&spec, autoload_of(query)) {
                     Ok(lease) => {
                         match &spec.variant {
-                            Some(v) => forward(&mut s, &with_body(&req, v.apply(p, &req.body)), lease.port),
-                            None => forward(&mut s, &req, lease.port),
+                            Some(v) => self.pass(&mut s, &with_body(&req, v.apply(p, &req.body)), lease.port),
+                            None => self.pass(&mut s, &req, lease.port),
                         }
                         self.pool.release_with(lease, keep);
                     }
@@ -2775,7 +2876,7 @@ impl Server {
                         .and_then(|sp| self.pool.acquire_asked(&sp, autoload_of(query)))
                     {
                         Ok(lease) => {
-                            forward(&mut s, &req, lease.port);
+                            self.pass(&mut s, &req, lease.port);
                             self.pool.release(lease);
                         }
                         Err((code, why)) => error(&mut s, code, &why),
@@ -2786,7 +2887,7 @@ impl Server {
                         let local = (self.local)();
                         match spec_of(&name, &self.manifest, &local).ok().and_then(|sp| self.pool.acquire(&sp).ok()) {
                             Some(lease) => {
-                                forward(&mut s, &req, lease.port);
+                                self.pass(&mut s, &req, lease.port);
                                 self.pool.release(lease);
                             }
                             None => error(&mut s, 404, "no model is loaded"),
@@ -2806,15 +2907,33 @@ fn autoload_of(query: &str) -> Option<bool> {
 }
 
 /// The request passed to the worker on `port` and its answer streamed back to the end (the connection is closed after it on both sides, so a server-sent stream is passed as it comes).
-fn forward(client: &mut Stream, req: &Request, port: u16) {
+/// `caller`: the value of `CALLER_HEADER` that tells the worker who the client is (`caller_value`), where the service knows it.
+fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) {
     let Ok(mut up) = TcpStream::connect(("127.0.0.1", port)) else { return error(client, 503, "the model's program is not answering") };
     // (the request's id, the client's or the service's own, which the model's server echoes; the caller's trace context, traceparent and tracestate, passes as
     // the client sent it, so that the model's spans are the caller's span's children)
     let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{}", req.method, req.path, id_line());
+    if let Some(c) = caller {
+        head.push_str(&format!("{CALLER_HEADER}: {c}\r\n"));
+    }
     for (k, v) in &req.headers {
-        // (the worker is on this computer's own address: it takes the service's checks as done; hop-by-hop headers and the length, which is set below, are not passed)
-        if ["host", "origin", "connection", "content-length", "transfer-encoding", "keep-alive", "te", "upgrade", "proxy-connection", "expect", "x-request-id"]
-            .contains(&k.to_ascii_lowercase().as_str())
+        // (the worker is on this computer's own address: it takes the service's checks as done; hop-by-hop headers and the length, which is set below, are not passed;
+        // nor a caller's line a client sent: the worker is told the caller by the service alone)
+        if [
+            "host",
+            "origin",
+            "connection",
+            "content-length",
+            "transfer-encoding",
+            "keep-alive",
+            "te",
+            "upgrade",
+            "proxy-connection",
+            "expect",
+            "x-request-id",
+            "x-glyd-caller",
+        ]
+        .contains(&k.to_ascii_lowercase().as_str())
         {
             continue;
         }
@@ -4433,10 +4552,13 @@ pub(crate) mod tests {
                                 "traceparent": r.header("traceparent"),
                                 "tracestate": r.header("tracestate"),
                             });
+                            // (every caller's line it was given: the service's own alone)
+                            let callers: Vec<&str> = r.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(CALLER_HEADER)).map(|(_, v)| v.as_str()).collect();
+                            let callers = serde_json::json!(callers);
                             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
                             for piece in [
                                 format!(
-                                    "data: {{\"id\":\"{name}\",\"host\":\"{host}\",\"origin\":{origin},\"passed\":{passed},\"body\":{}}}\n\n",
+                                    "data: {{\"id\":\"{name}\",\"host\":\"{host}\",\"origin\":{origin},\"passed\":{passed},\"callers\":{callers},\"body\":{}}}\n\n",
                                     serde_json::Value::String(String::from_utf8_lossy(&r.body).into_owned())
                                 ),
                                 "data: [DONE]\n\n".to_string(),
@@ -5219,7 +5341,12 @@ pub(crate) mod tests {
             out.split("\r\nX-Request-Id: ").nth(1).and_then(|t| t.split("\r\n").next()).unwrap_or("").to_string()
         };
         assert_eq!(head_id(&[("X-Request-Id", "job-9")], "/health"), "job-9");
-        assert!(head_id(&[], "/health").starts_with("svc-"));
+        // (the service's own id is 128 random bits, never a count another caller could guess the next of, #1130)
+        let (one, two) = (head_id(&[], "/health"), head_id(&[], "/health"));
+        for id in [&one, &two] {
+            assert!(id.len() == 36 && id.starts_with("svc-") && id[4..].bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        }
+        assert_ne!(one, two);
         assert!(head_id(&[("X-Request-Id", "a b")], "/v1/models").starts_with("svc-"), "an id that is not one to echo");
         assert!(head_id(&[], "/no-such-route").starts_with("svc-"), "an error carries one too");
         let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
@@ -5238,6 +5365,194 @@ pub(crate) mod tests {
         // (with no id of the client's, the model's server is given the service's own)
         let (_, b) = http(addr, "POST", "/v1/chat/completions", &[("Content-Type", "application/json")], r#"{"model":"a/x","stream":true}"#);
         assert!(b.contains("\"rid\":\"svc-"), "{b}");
+        sv.pool.shutdown();
+    }
+
+    /// The caller's line (#1130): read only from this computer's own address, with this account's secret's MAC for this port, this request's id and a time
+    /// within a minute, and with the key it names being the request's; anything else is no caller (a forged, replayed, moved, stale, doubled or oversized
+    /// line, or one from another address, changes nothing).
+    #[test]
+    fn a_callers_line_is_read_from_this_computer_with_the_secret_alone() {
+        let (lo, far, now) = (Some("127.0.0.1".parse().unwrap()), "203.0.113.7".parse::<std::net::IpAddr>().unwrap(), now_secs());
+        let good = caller_value(SECRET, 8001, far, None, "r1", now);
+        assert_eq!(caller_check(lo, 8001, Some(&good), Some("r1"), None), Some(far));
+        assert_eq!(caller_check(Some("::1".parse().unwrap()), 8001, Some(&good), Some("r1"), None), Some(far), "IPv6's loopback");
+        assert_eq!(caller_check(Some("::ffff:127.0.0.1".parse().unwrap()), 8001, Some(&good), Some("r1"), None), Some(far), "mapped loopback");
+        // (from another address, with the very same line)
+        for other in ["192.168.1.20", "203.0.113.7", "::ffff:10.0.0.1", "2001:db8::1"] {
+            assert_eq!(caller_check(Some(other.parse().unwrap()), 8001, Some(&good), Some("r1"), None), None, "{other}");
+        }
+        assert_eq!(caller_check(None, 8001, Some(&good), Some("r1"), None), None);
+        // (another port, another request's id, no id, another secret, a stale or future time, a changed address, extra words, doubled, oversized)
+        assert_eq!(caller_check(lo, 8002, Some(&good), Some("r1"), None), None);
+        assert_eq!(caller_check(lo, 8001, Some(&good), Some("r2"), None), None);
+        assert_eq!(caller_check(lo, 8001, Some(&good), None, None), None);
+        assert_eq!(caller_check(lo, 8001, Some(&caller_value("not-the-secret-not-the-secret-xx", 8001, far, None, "r1", now)), Some("r1"), None), None);
+        for t in [now - 120, now + 120] {
+            assert_eq!(caller_check(lo, 8001, Some(&caller_value(SECRET, 8001, far, None, "r1", t)), Some("r1"), None), None, "{t}");
+        }
+        assert_eq!(caller_check(lo, 8001, Some(&good.replacen("203.0.113.7", "203.0.113.8", 1)), Some("r1"), None), None);
+        assert_eq!(caller_check(lo, 8001, Some(&format!("{good} x")), Some("r1"), None), None);
+        assert_eq!(caller_check(lo, 8001, Some(""), Some("r1"), None), None, "a line sent twice is read as empty");
+        assert_eq!(caller_check(lo, 8001, Some(&format!("{good}{}", " ".repeat(300))), Some("r1"), None), None);
+        assert_eq!(caller_check(lo, 8001, None, Some("r1"), None), None);
+        // (the key it names is the request's own, or the line is not read)
+        let k = crate::ops::key_id("sesame");
+        let keyed = caller_value(SECRET, 8001, far, Some(k), "r1", now);
+        assert_eq!(caller_check(lo, 8001, Some(&keyed), Some("r1"), Some("Bearer sesame")), Some(far));
+        assert_eq!(caller_check(lo, 8001, Some(&keyed), Some("r1"), Some("Bearer other")), None);
+        assert_eq!(caller_check(lo, 8001, Some(&keyed), Some("r1"), None), None);
+        // (an IPv6 caller is said by its prefix, as the shares count it)
+        let v6 = caller_value(SECRET, 8001, "2001:db8:1:2:3:4:5:6".parse().unwrap(), None, "r1", now);
+        assert!(v6.starts_with("2001:db8:1:2:: - "), "{v6}");
+        assert_eq!(caller_check(lo, 8001, Some(&v6), Some("r1"), None), Some("2001:db8:1:2::".parse().unwrap()));
+        // (no secret, no key, no line in the words a log or an error could show: the MAC alone)
+        assert!(!good.contains(SECRET));
+    }
+
+    /// The service passes its own caller's line, and drops one its client sent (#1130).
+    #[test]
+    fn the_service_drops_a_callers_line_its_client_sends_and_passes_its_own() {
+        let f = Fakes::new();
+        let (addr, sv) = live_service(&f, None, None, true);
+        let (c, b) = http(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("Content-Type", "application/json"), ("X-Glyd-Caller", "203.0.113.9 - 1 00"), ("x-glyd-caller", "203.0.113.10 - 1 00")],
+            r#"{"model":"a/x","stream":true}"#,
+        );
+        assert_eq!(c, 200, "{b}");
+        let line = b.lines().find(|l| l.contains("\"callers\"")).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_str(line.trim_start_matches("data: ")).unwrap();
+        let callers = v["callers"].as_array().unwrap();
+        assert_eq!(callers.len(), 1, "{line}");
+        assert!(callers[0].as_str().unwrap().starts_with("127.0.0.1 - "), "{line}");
+        sv.pool.shutdown();
+    }
+
+    /// A CR, LF or NUL inside a header or the request line, or a folded header line, is refused 400 by the service (#1130): passed on, a bare LF would make
+    /// a header line of its own at the model's server (another request id, Host or caller line); nothing of such a request reaches the model's server.
+    #[test]
+    fn the_service_refuses_a_bare_line_break_or_nul_in_a_head() {
+        for (h, ok) in [
+            (&b"GET / HTTP/1.1\r\nHost: x\r\nX-A: b"[..], true),
+            (b"GET / HTTP/1.1\r\nX-Foo: a\nX-Request-Id: injected\r\nHost: x", false),
+            (b"GET / HTTP/1.1\r\nX-Foo: a\rX-Request-Id: injected", false),
+            (b"GET / HTTP/1.1\r\nX-Foo: a\0b", false),
+            (b"GET /\n HTTP/1.1\r\nHost: x", false),
+            (b"GET / HTTP/1.1\r\nX-Foo: a\r\n X-Request-Id: folded", false),
+            (b"GET / HTTP/1.1\r\nX-Foo: a\r\n\tfolded", false),
+        ] {
+            assert_eq!(head_ok(h), ok, "{}", String::from_utf8_lossy(h));
+        }
+        let f = Fakes::new();
+        let (addr, sv) = live_service(&f, None, None, true);
+        let starts = f.starts.load(Ordering::SeqCst);
+        for inject in ["X-Foo: a\nX-Request-Id: injected-zzz", "X-Foo: a\nHost: evil.example", "X-Foo: a\nX-Glyd-Caller: junk", "X-Foo: a\0b"] {
+            let body = r#"{"model":"a/x","stream":true}"#;
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(
+                format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\n{inject}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                    .as_bytes(),
+            )
+            .unwrap();
+            let (st, out) = answered(&mut c);
+            assert!(st == 400 && !out.contains("X-Request-Id: injected"), "{inject:?}: {out}");
+        }
+        assert_eq!(f.starts.load(Ordering::SeqCst), starts, "no model was loaded for them");
+        sv.pool.shutdown();
+    }
+
+    /// Model servers that are real front ends (`server::frontend`) on this computer, each held to `conns`; their engines' queues are kept and never read, so
+    /// a completion waits, holding its connection.
+    struct Fronts {
+        conns: Arc<crate::server::conns::Conns>,
+        queues: Mutex<Vec<std::sync::mpsc::Receiver<crate::server::Job>>>,
+    }
+
+    struct Front(u16);
+
+    impl Handle for Front {
+        fn port(&self) -> u16 {
+            self.0
+        }
+        fn alive(&mut self) -> bool {
+            true
+        }
+        fn stop(&mut self) {}
+    }
+
+    impl Launcher for Arc<Fronts> {
+        fn start(&self, _spec: &Spec) -> Result<Box<dyn Handle>, String> {
+            let (addr, rx) = crate::server::tests::listen_bounded(self.conns.clone(), None);
+            self.queues.lock().unwrap().push(rx);
+            Ok(Box::new(Front(addr.port())))
+        }
+    }
+
+    /// Two callers through the service (#1130): one fills its share of the model's server's connections, and the other is still served; the model's server
+    /// counts each by the address the service saw, not the service's own. A program on this computer that reaches the model's server without the service is
+    /// one client, as before (`server::tests::a_callers_line_counts_only_from_this_computer_with_the_secret`). (Where this computer has no second loopback address to send from, as macOS has not by default, it is not run.)
+    #[test]
+    fn two_callers_through_the_service_each_have_their_own_share_at_the_model() {
+        use crate::server::tls::tests::connect_from;
+        let (a, b) = (std::net::Ipv4Addr::new(127, 0, 0, 2), std::net::Ipv4Addr::new(127, 0, 0, 3));
+        let conns = crate::server::conns::Conns::new(crate::server::conns::Limits { open: 64, per_address: 2, body_per_address: 0 });
+        let fronts = Arc::new(Fronts { conns: conns.clone(), queues: Mutex::default() });
+        let have = || vec![models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }];
+        let none = Store {
+            cache: PathBuf::from("no-cache"),
+            packed: PathBuf::from("no-packed"),
+            hub: Box::new(|| Err("no Hub in this test".to_string())),
+            fit: Box::new(made_up_fit),
+        };
+        let admin = Admin { store: none, allow_pull: false, remote: false, unsigned_local: false };
+        let config = Config { keep_alive: None, max_loaded: 2, margin: 0, wait_for_room: Duration::ZERO, autoload: true, max_queue: None, busy_timeout: None };
+        let (addr, _stop, sv) = serve_with(
+            "127.0.0.1:0",
+            Pool::new(Box::new(fronts.clone()), Box::new(NoProbe), config),
+            Manifest::load(),
+            Box::new(have),
+            None,
+            SECRET.to_string(),
+            true,
+            Models::default(),
+            admin,
+            None,
+            crate::server::Times::default(),
+            crate::server::conns::unshared(),
+        )
+        .unwrap();
+        let ask = |from: std::net::Ipv4Addr, request: &str| -> Option<TcpStream> {
+            let mut c = connect_from(from, addr)?;
+            c.write_all(request.as_bytes()).unwrap();
+            Some(c)
+        };
+        let chat = |from| {
+            let body = r#"{"model":"a/x","messages":[{"role":"user","content":"hi"}]}"#;
+            ask(
+                from,
+                &format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+        let info = |from| ask(from, "GET /v1/glyd/info?model=a/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let read_before = crate::server::conns::CALLER_LINES[0].load(Ordering::SeqCst);
+        let Some(first) = chat(a) else { return sv.pool.shutdown() };
+        let second = chat(a).unwrap();
+        until(|| conns.of(a.into()) == 2, "the first caller's two completions held at the model's server, as that caller's");
+        assert_eq!(conns.of("127.0.0.1".parse().unwrap()), 0, "none counted as the service's own address");
+        let (st, out) = answered(&mut info(a).unwrap());
+        assert!(st == 503 && out.contains("from this address"), "the first caller is held to its share: {out}");
+        // (the test's model server has no description to give: its 404 is its answer, past the shares)
+        let (st, out) = answered(&mut info(b).unwrap());
+        assert!(st == 404 && !out.contains("from this address"), "the other caller is served: {out}");
+        assert_eq!(fronts.queues.lock().unwrap().len(), 1, "one model's server");
+        assert!(crate::server::conns::CALLER_LINES[0].load(Ordering::SeqCst) >= read_before + 4, "the lines read are counted (glyd_caller_lines_total)");
+        drop((first, second));
         sv.pool.shutdown();
     }
 
