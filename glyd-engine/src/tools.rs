@@ -940,7 +940,7 @@ fn parts_text(parts: &[Value], mut media: Option<&mut Media>) -> Result<String, 
                         Some((false, true)) => " and input_audio parts",
                         _ => " only",
                     };
-                    return Err(format!("a message part of type {ty:?}: this model reads text{reads}"));
+                    return Err(format!("a message part of type {ty:?}: this model reads text{reads}{}", crate::dynamic::media_off_note()));
                 }
                 texts.push(p.get("text").and_then(Value::as_str).ok_or("a text part with no text")?);
             }

@@ -1,0 +1,23 @@
+{{- include "glyd.check" . -}}
+{{- if not .Values.leaderWorkerSet.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "glyd.fullname" . }}
+  labels:
+    {{- include "glyd.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "glyd.selectorLabels" . | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: {{ .Values.updateStrategy.maxSurge }}
+      maxUnavailable: {{ .Values.updateStrategy.maxUnavailable }}
+  template:
+    {{- include "glyd.podTemplate" . | nindent 4 }}
+{{- end }}

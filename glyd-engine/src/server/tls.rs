@@ -389,6 +389,8 @@ impl Handshakes {
     /// A place for a handshake from `peer`, None where `peer` has `per_address` in flight already. At `most` in flight, the oldest is stopped and let go, and
     /// its place is this one's. `sock`: the service's socket, which a stop shuts.
     pub fn place(&self, peer: Option<std::net::IpAddr>, sock: Option<std::net::TcpStream>) -> Option<Place<'_>> {
+        // (one client address as every share counts it: an IPv6 client by its /64, an IPv4 address mapped into IPv6 as that address)
+        let peer = peer.map(super::conns::address_of);
         let mut v = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = peer {
             if self.per_address > 0 && v.iter().filter(|x| x.1 == Some(p)).count() >= self.per_address {
@@ -1060,6 +1062,16 @@ pub(crate) mod tests {
         let (n, took) = reader.join().unwrap().unwrap();
         assert!(n == 0 && took < S(5), "{n} {took:?}");
         drop(c);
+        // (an IPv6 client is its /64, and an IPv4 address mapped into IPv6 is that address: they share one bound)
+        let six = Handshakes::new(16, 2);
+        let s1 = six.place(ip("2001:db8:7:7::1"), None).unwrap();
+        let s2 = six.place(ip("2001:db8:7:7:ffff::2"), None).unwrap();
+        assert!(six.place(ip("2001:db8:7:7:1:2:3:4"), None).is_none(), "a third address of the /64");
+        let s3 = six.place(ip("2001:db8:7:8::1"), None).unwrap();
+        let m1 = six.place(ip("192.0.2.1"), None).unwrap();
+        let m2 = six.place(ip("::ffff:192.0.2.1"), None).unwrap();
+        assert!(six.place(ip("192.0.2.1"), None).is_none(), "an IPv4 address and its mapped form are one");
+        drop((s1, s2, s3, m1, m2));
     }
 
     /// The front end's slow peers: a handshake that stalls, or drips, is let go at the handshake's time; a request dripped inside one TLS record at the head's;
@@ -1083,6 +1095,7 @@ pub(crate) mod tests {
             times: short_times(),
             rt: crate::runtime::context::Context::new(),
             tls: Some(tls),
+            conns: super::super::conns::unshared(),
         })
         .unwrap();
         slow_peers_are_let_go_at_their_time(addr, &ca);
@@ -1105,6 +1118,7 @@ pub(crate) mod tests {
             times: crate::server::Times { handshake: S(5), ..crate::server::Times::default() },
             rt: crate::runtime::context::Context::new(),
             tls: Some(tls),
+            conns: super::super::conns::unshared(),
         })
         .unwrap()
     }
@@ -1112,7 +1126,7 @@ pub(crate) mod tests {
     /// A TCP connection to `to` sent from the address `from` (a socket bound to it before it connects: Unix), None where this computer has no such address to
     /// send from.
     #[cfg(unix)]
-    fn connect_from(from: std::net::Ipv4Addr, to: std::net::SocketAddr) -> Option<std::net::TcpStream> {
+    pub(crate) fn connect_from(from: std::net::Ipv4Addr, to: std::net::SocketAddr) -> Option<std::net::TcpStream> {
         use std::os::fd::FromRawFd;
         extern "C" {
             fn socket(domain: i32, ty: i32, proto: i32) -> i32;
@@ -1151,7 +1165,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(unix))]
-    fn connect_from(_from: std::net::Ipv4Addr, _to: std::net::SocketAddr) -> Option<std::net::TcpStream> {
+    pub(crate) fn connect_from(_from: std::net::Ipv4Addr, _to: std::net::SocketAddr) -> Option<std::net::TcpStream> {
         None
     }
 
@@ -1269,10 +1283,8 @@ pub(crate) mod tests {
         let good = clients.leaf(&["client-a"], 2020, 2099, true);
         let bad = stranger.leaf(&["client-b"], 2020, 2099, true);
         let addr = serve_tls(Arc::new(Tls::new(files(&dir, &leaf, Some(&clients), ClientAuth::Required)).unwrap()), Duration::ZERO);
-        let e = https(addr, &client(&ca, None), "GET", "/health", "").err().unwrap();
-        assert!(e.to_string().contains("CertificateRequired"), "{e}");
-        let e = https(addr, &client(&ca, Some(&bad)), "GET", "/health", "").err().unwrap();
-        assert!(e.to_string().contains("UnknownCA") || e.to_string().contains("BadCertificate"), "{e}");
+        refused(https(addr, &client(&ca, None), "GET", "/health", ""), &["CertificateRequired"]).unwrap();
+        refused(https(addr, &client(&ca, Some(&bad)), "GET", "/health", ""), &["UnknownCA", "BadCertificate"]).unwrap();
         assert_eq!(https(addr, &client(&ca, Some(&good)), "GET", "/health", "").unwrap().0, 200);
         let (code, text) = https(addr, &client(&ca, Some(&good)), "POST", "/v1/completions", r#"{"prompt":"hi","max_tokens":2}"#).unwrap();
         assert!(code == 200 && text.contains("\"choices\""), "{text}");
@@ -1280,7 +1292,39 @@ pub(crate) mod tests {
         let addr = serve_tls(Arc::new(Tls::new(files(&dir, &leaf, Some(&clients), ClientAuth::Optional)).unwrap()), Duration::ZERO);
         assert_eq!(https(addr, &client(&ca, None), "GET", "/health", "").unwrap().0, 200);
         assert_eq!(https(addr, &client(&ca, Some(&good)), "GET", "/health", "").unwrap().0, 200);
-        assert!(https(addr, &client(&ca, Some(&bad)), "GET", "/health", "").is_err());
+        refused(https(addr, &client(&ca, Some(&bad)), "GET", "/health", ""), &["UnknownCA", "BadCertificate"]).unwrap();
+    }
+
+    /// Whether a client's request was refused at the handshake: TLS's alert read back naming one of `alerts`, or a write or read of the request that fails
+    /// because the server closed the connection after refusing it (in TLS 1.3 the client's side of the handshake ends before the server has checked its
+    /// certificate, so the client may write its request before the alert comes, and whether it then sees the alert or the closed connection is which side
+    /// moved first). Err says what was seen instead: an answer (served), or another error.
+    pub(crate) fn refused(r: io::Result<(u16, String)>, alerts: &[&str]) -> Result<(), String> {
+        let e = match r {
+            Ok((code, text)) => return Err(format!("served, {code}: {text}")),
+            Err(e) => e,
+        };
+        let said = e.to_string();
+        let closed =
+            matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::UnexpectedEof);
+        if alerts.iter().any(|a| said.contains(a)) || closed {
+            Ok(())
+        } else {
+            Err(format!("not a refusal: {said} ({:?})", e.kind()))
+        }
+    }
+
+    /// The refusals the test above reads: an alert or a connection the server closed; an answer, or another error, is not one.
+    #[test]
+    fn a_refusal_is_an_alert_or_a_closed_connection_and_nothing_else() {
+        let e = |k: io::ErrorKind, t: &str| Err(io::Error::new(k, t.to_string()));
+        assert!(refused(e(io::ErrorKind::InvalidData, "received fatal alert: CertificateRequired"), &["CertificateRequired"]).is_ok());
+        for k in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset, io::ErrorKind::ConnectionAborted, io::ErrorKind::UnexpectedEof] {
+            assert!(refused(e(k, "closed"), &["CertificateRequired"]).is_ok(), "{k:?}");
+        }
+        assert!(refused(Ok((200, "{}".into())), &["CertificateRequired"]).unwrap_err().starts_with("served, 200"));
+        assert!(refused(e(io::ErrorKind::InvalidData, "received fatal alert: HandshakeFailure"), &["CertificateRequired"]).is_err());
+        assert!(refused(e(io::ErrorKind::TimedOut, "timed out"), &["CertificateRequired"]).is_err());
     }
 
     /// A certificate renewed while a reply streams: the stream goes on to its end on the certificate it began with, and a connection that comes after the

@@ -1,0 +1,36 @@
+# HTTPS with client certificates required (TCP probes), a Hub token, an existing claim, and a scrape that checks the server's certificate.
+model:
+  name: ORG/NAME:linnet
+  acceptSteps: true
+apiKey:
+  secretName: glyd-key
+  secretKey: api-key
+hubToken:
+  secretName: hub-token
+tls:
+  secretName: glyd-tls
+  clientCA:
+    secretName: glyd-client-ca
+  clientAuth: required
+cache:
+  type: existingClaim
+  existingClaim: models
+metrics:
+  serviceMonitor:
+    enabled: true
+    tlsConfig:
+      serverName: glyd.example.internal
+      ca:
+        secret:
+          name: glyd-ca
+          key: ca.crt
+      cert:
+        secret:
+          name: prometheus-client
+          key: tls.crt
+      keySecret:
+        name: prometheus-client
+        key: tls.key
+updateStrategy:
+  maxSurge: 0
+  maxUnavailable: 1

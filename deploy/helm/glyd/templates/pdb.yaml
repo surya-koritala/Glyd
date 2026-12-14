@@ -1,0 +1,14 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+# A node drained for maintenance takes at most this many replicas at once; each drains its requests (SIGTERM) before it goes.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "glyd.fullname" . }}
+  labels:
+    {{- include "glyd.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "glyd.selectorLabels" . | nindent 6 }}
+{{- end }}

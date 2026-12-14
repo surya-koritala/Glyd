@@ -1,0 +1,2 @@
+# The values files of the chart's own checks (deploy/check.sh) are not part of the package.
+ci/

@@ -10,7 +10,7 @@
 # model's settings, the same request twice, a large image, two images, an image in a later turn, a stream, the Anthropic image block and
 # Ollama's `images`; for Muse Spark's, clips of audio too (its audio tower on two clips, one resampled from 16 kHz; then `input_audio` and
 # `audio_url` parts and Ollama's `images` carrying a clip, a clip's tokens between its marks, MP3 and a clip past its bound refused); and
-# `serve --exact-replies`, which a model that reads images is refused at the start. Then a model that reads text alone (the `granite`
+# `serve --exact-replies`, which leaves a model's towers off and serves its text, an image or a clip refused in words. Then a model that reads text alone (the `granite`
 # case): an image is refused in words. No release is downloaded and no picture fetched: the pictures are made by the check and sent as
 # data: URLs.
 # usage: ci_serve_images.sh ENGINE     env PORT (8354)
@@ -29,7 +29,9 @@ python3 "$here/tests/clients/image_check.py" make "$tmp/img"
 served() {
     local c=$1 mode=$2 log="$tmp/serve-$1.log" server up=0 status=0
     shift 2
-    "$E" serve "$tmp/$c:penguin" --port "$PORT" --ctx 2048 --users 2 > "$log" 2>&1 &
+    # (SERVE_FLAGS: more flags of serve, --exact-replies)
+    # shellcheck disable=SC2086
+    "$E" serve "$tmp/$c:penguin" --port "$PORT" --ctx 2048 --users 2 ${SERVE_FLAGS:-} > "$log" 2>&1 &
     server=$!
     for _ in $(seq 1 150); do
         if curl -sf "http://127.0.0.1:$PORT/v1/models" > /dev/null; then up=1; break; fi
@@ -65,17 +67,12 @@ for c in lfm3-vl granite-vision minicpm-v north muse; do
     if [ "$c" = muse ]; then
         grep -q "^audio: " "$tmp/serve-$c.log" || { echo "$c: the server did not say it reads audio"; tail -40 "$tmp/serve-$c.log"; exit 1; }
     fi
-    # (exact replies are not held for a model that reads images: `serve --exact-replies` ends at its start and says so)
-    if timeout 120 "$E" serve "$tmp/$c:penguin" --port "$PORT" --ctx 2048 --users 2 --exact-replies > "$tmp/exact-$c.log" 2>&1; then
-        echo "$c: serve --exact-replies did not end with an error"
-        exit 1
-    fi
-    # (Muse Spark's model has experts, which the flag refuses first)
-    why="it reads images"
-    [ "$c" = muse ] && why="it has experts"
-    grep -q "exact replies (--exact-replies) are not held for this model: $why" "$tmp/exact-$c.log" \
-        || { echo "$c: serve --exact-replies did not say why it is refused"; tail -20 "$tmp/exact-$c.log"; exit 1; }
-    echo "ok   $c with --exact-replies: refused at the start, in words"
+    # (exact replies: a prompt's image and clip rows are not held to the bit, so `serve --exact-replies` leaves the towers off, says so at its start and
+    # serves text exactly: an image and a clip are refused 400 on every API, in words that name the flag, and a text request is answered)
+    SERVE_FLAGS=--exact-replies served "$c" text exact
+    grep -q "^images: off with --exact-replies" "$tmp/serve-$c.log" && grep -q "^Exact replies" "$tmp/serve-$c.log" \
+        || { echo "$c: serve --exact-replies did not say the towers are off and the mode is on"; tail -20 "$tmp/serve-$c.log"; exit 1; }
+    echo "ok   $c with --exact-replies: text served exactly, images and clips refused in words"
 done
 echo "== granite (text alone)"
 "$E" logitsmodel granite "$tmp/granite" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }

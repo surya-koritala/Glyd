@@ -486,11 +486,15 @@ pub fn parse_smi(text: &str) -> Vec<(u32, u64, u64)> {
 
 // ---- readiness and drain -------------------------------------------------------------------------------------------------------------------------
 
-/// What a listener knows of its own life: whether it is draining (it takes no new request) and how many requests are in flight (taken, not yet answered to their end).
+/// What a listener knows of its own life: whether it is leaving (`/ready` answers 503 so that load balancers send no more: the drain delay, then the drain),
+/// whether it is draining (it takes no new request), how many requests are in flight (taken, not yet answered to their end), and the wake-up of the kept
+/// connections that wait for a next request when the drain begins (they are closed: a client opens its next connection to a ready replica).
 #[derive(Default)]
 pub struct Life {
+    leaving: AtomicBool,
     draining: AtomicBool,
     inflight: AtomicUsize,
+    drained: tokio::sync::Notify,
 }
 
 /// One request in flight: it counts for as long as this is held (it goes with the request to the thread that answers it).
@@ -523,13 +527,37 @@ impl Life {
         self.draining.load(Relaxed)
     }
 
+    /// Whether `/ready` answers 503: the server is leaving (`--drain-delay`) or draining. Requests are still taken while it is leaving and not draining.
+    pub fn leaving(&self) -> bool {
+        self.leaving.load(Relaxed) || self.draining()
+    }
+
+    /// `/ready` answers 503 from now on; requests are still taken (the drain delay, before the drain).
+    pub fn announce(&self) {
+        self.leaving.store(true, Relaxed);
+    }
+
+    /// Waits until the drain begins (at once where it has): a kept connection waiting for its next request ends there.
+    pub async fn drain_begun(&self) {
+        let woken = self.drained.notified();
+        tokio::pin!(woken);
+        // (registered before the look, so that a drain that begins between the two wakes it)
+        woken.as_mut().enable();
+        if self.draining() {
+            return;
+        }
+        woken.await
+    }
+
     pub fn inflight(&self) -> usize {
         self.inflight.load(Relaxed)
     }
 
     /// Stops taking requests: `/ready` says 503 and every new request for an API is answered 503.
     pub fn begin_drain(&self) {
+        self.leaving.store(true, Relaxed);
         self.draining.store(true, Relaxed);
+        self.drained.notify_waiters();
     }
 
     /// Waits for the requests in flight to end, up to `bound`: how many are left (0: all ended).
@@ -858,9 +886,21 @@ mod sig {
     }
 }
 
-/// SIGTERM drains the process: a thread waits for it, stops the listeners taking requests (`life`), waits up to `bound` for the requests in flight, says what it did and ends the process with `then` (0 where every request
-/// ended, 1 where some were still running at the bound). `then` is where the caller closes what it holds first (a service stops its models) before the process ends.
-pub fn drain_on_sigterm(life: Arc<Life>, bound: Duration, then: impl Fn(usize) + Send + 'static) {
+/// What a SIGTERM starts, step by step: `/ready` answers 503 while requests are still served, until `delay` returns (the drain delay: a load balancer that
+/// polls `/ready` stops sending meanwhile); then the drain (no new request, the kept connections closed) and the wait of up to `bound` for the requests in
+/// flight. Returns how many were still running at the bound.
+pub fn leave(life: &Life, delay: impl FnOnce(), bound: Duration) -> usize {
+    life.announce();
+    delay();
+    life.begin_drain();
+    life.wait_idle(bound)
+}
+
+/// SIGTERM drains the process: a thread waits for it, answers `/ready` 503 for `delay` (`--drain-delay`) while it still serves, then stops the listeners
+/// taking requests (`life`), waits up to `bound` for the requests in flight, says what it did and ends the process with `then` (0 where every request ended,
+/// 1 where some were still running at the bound). `then` is where the caller closes what it holds first (a service stops its models) before the process ends.
+/// A second SIGTERM ends the process at once, the delay too.
+pub fn drain_on_sigterm(life: Arc<Life>, delay: Duration, bound: Duration, then: impl Fn(usize) + Send + 'static) {
     // (once for the process: the first listener's is the one that counts)
     static ONCE: std::sync::Once = std::sync::Once::new();
     let mut first = false;
@@ -873,9 +913,17 @@ pub fn drain_on_sigterm(life: Arc<Life>, bound: Duration, then: impl Fn(usize) +
         while SIGNALS.load(Relaxed) == 0 {
             std::thread::sleep(Duration::from_millis(50));
         }
-        life.begin_drain();
-        eprintln!("glyd: SIGTERM: not taking requests; {} in flight, waited for up to {}s", life.inflight(), bound.as_secs());
-        let left = life.wait_idle(bound);
+        if !delay.is_zero() {
+            eprintln!("glyd: SIGTERM: /ready answers 503 for {}s (--drain-delay) while requests are still served, then the drain", delay.as_secs());
+        }
+        let left = leave(
+            &life,
+            || {
+                std::thread::sleep(delay);
+                eprintln!("glyd: SIGTERM: not taking requests; {} in flight, waited for up to {}s", life.inflight(), bound.as_secs());
+            },
+            bound,
+        );
         if left == 0 {
             eprintln!("glyd: drained: every request ended");
         } else {
@@ -936,7 +984,7 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         "glyd_ready",
         "gauge",
         "1 where the model is loaded and the server takes requests (what /ready says), else 0.",
-        &one(u8::from(s.ready && !s.life.draining())),
+        &one(u8::from(s.ready && !s.life.leaving())),
     );
     family(
         &mut o,

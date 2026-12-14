@@ -1046,6 +1046,7 @@ version = "0.40.0"
 dependencies = [
  "flate2",
  "glyd-gpu",
+ "libc",
  "libm",
  "llguidance",
  "minijinja",

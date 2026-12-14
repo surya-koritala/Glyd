@@ -1,0 +1,30 @@
+# A GPU node's install with everything optional on: the key by its Secret, monitoring, alerts, the dashboard and the deep probe.
+model:
+  name: granite4.2:3b
+  context: 8192
+  users: 8
+apiKey:
+  secretName: glyd-key
+replicas: 2
+nodeSelector:
+  nvidia.com/gpu.present: "true"
+gpu:
+  runtimeClassName: nvidia
+probes:
+  deep:
+    enabled: true
+metrics:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+  prometheusRule:
+    enabled: true
+  dashboard:
+    enabled: true
+server:
+  accessLog: true
+  extraArgs: ["--max-queued-requests", "256"]
+  extraEnv:
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: http://otel-collector.monitoring:4318

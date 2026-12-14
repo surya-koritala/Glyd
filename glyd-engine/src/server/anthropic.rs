@@ -79,7 +79,7 @@ pub fn openai_of_with(v: &Value, images: bool) -> std::result::Result<Value, Str
                 }
                 // (a text model's server refuses an image in words, as the chat, Responses and Ollama routes do: left out, the model answered
                 // about a picture it was never given)
-                Some("image") if !images => return Err(TEXT_ONLY.to_string()),
+                Some("image") if !images => return Err(format!("{TEXT_ONLY}{}", crate::dynamic::media_off_note())),
                 Some("image") => {
                     let src = b.get("source");
                     let field = |k: &str| src.and_then(|s| s.get(k)).and_then(Value::as_str).unwrap_or("");
@@ -331,7 +331,7 @@ fn max_tokens_ok(v: &Value) -> std::result::Result<(), String> {
 }
 
 /// One Messages request on `s`: the request read as the OpenAI one it is the same as, one choice made as a chat completion's, the reply in Anthropic's form.
-pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, count: bool, id: u64) {
+pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, count: bool) {
     let cors = req.cors.as_str();
     let body = match super::json_body(req) {
         Ok(b) => b,
@@ -354,8 +354,9 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             Err((code, m)) => fail(s, cors, code, &m),
         };
     }
-    // (the message's id names the request for its status and its cancel, as a completion's does: `/v1/glyd/requests/ID`)
-    let mid = format!("msg_{:016x}{id:08x}", fresh_seed());
+    // (the message's id names the request for its status and its cancel, as a completion's does: `/v1/glyd/requests/ID`; 128 random bits, found by
+    // its own key alone: `Track`)
+    let mid = format!("msg_{}", crate::service::random_hex(16));
     let Some(tracked) = super::Tracked::begin(&sh.rt, &mid) else { return fail(s, cors, 400, &format!("a request with the id {mid} is running")) };
     let Started { h, cfg, prompt_tokens, api, truncated, .. } = match start_chat(sh, tx, &o, !thinking) {
         Ok(st) => st,

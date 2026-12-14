@@ -1,6 +1,7 @@
 //! The checks of exact replies (`--exact-replies`, src/dynamic/rows.rs `exact`): `roundcheck CASE --exact` holds a row's logits to the bit at every row count,
-//! chunking and cache state the step can give it, and `usercheck CASE --exact` holds whole replies through the scheduler: alone, beside others, asked again, and a
-//! conversation's next turn against the same conversation sent whole. Nothing here is counted: a logit that differs fails the check.
+//! chunking and cache state the step can give it (the batched way, `ExactWay::Batched`), and `usercheck CASE --exact` holds whole replies through the scheduler
+//! (either way): alone, beside others, asked again, a conversation's next turn against the same conversation sent whole, sent back for room and for the KV cache
+//! made another size. Nothing here is counted: a logit that differs fails the check.
 
 use super::{fill, fill_from, level_layout, load_dyn, random_dyn_with, room, user_prompt, DynOpts};
 use crate::dynamic::Dyn;
@@ -34,12 +35,6 @@ fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
         Ok(e) => e,
         Err(x) => return refused(&x.msg),
     };
-    let (tiles, steps) = e.exact_forms();
-    println!(
-        "{case} at {level}: layout {:?}, exact replies; a prompt's rows take the prompt kernel's tile in {tiles} of its {} matrices and the step product in {steps}",
-        e.layout,
-        tiles + steps
-    );
     use crate::conv::Gen;
     match e.as_step(users) {
         Err(x) => return refused(&x.msg),
@@ -48,6 +43,24 @@ fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
     }
     if a.has("refuse") {
         return err(format!("{case} at {level}: expected to be refused with exact replies, and it was taken"));
+    }
+    match e.exact_way() {
+        Ok(crate::dynamic::ExactWay::Batched) => {
+            let (tiles, steps) = e.exact_forms();
+            println!(
+                "{case} at {level}: layout {:?}, exact replies batched; a prompt's rows take the prompt kernel's tile in {tiles} of its {} matrices and the step product in {steps}",
+                e.layout,
+                tiles + steps
+            );
+        }
+        Ok(crate::dynamic::ExactWay::OneAPass) => println!(
+            "{case} at {level}: layout {:?}, exact replies one a pass (the batched way is not held: {}); rows that decode in passes of at most {}{}",
+            e.layout,
+            e.batched_refusal().unwrap_or_default(),
+            crate::dynamic::EXACT_ROWS,
+            if e.rows_exact() { "" } else { ", a sequence a step (experts)" }
+        ),
+        Err(why) => return err(format!("{case} at {level}: taken with exact replies, and its way says it is refused: {why}")),
     }
     Ok(Some(e))
 }
@@ -84,6 +97,13 @@ pub fn rows(a: &crate::args::Args) -> Result<()> {
     let case = a.need(1, "CASE")?;
     let steps: usize = a.num("tokens", 4usize)?;
     let Some(mut e) = open(a, "exactrows", a.num("users", 64usize)?)? else { return Ok(()) };
+    // (a row at every row count, chunking and cache state is the batched way's promise; one a pass a prompt runs as it does alone and nothing is kept: `usercheck --exact`)
+    if e.exact_way() == Ok(crate::dynamic::ExactWay::OneAPass) {
+        return err(format!(
+            "roundcheck {case} --exact: this model's exact replies are held one a pass, not batched ({}); usercheck {case} --exact holds its replies",
+            e.batched_refusal().unwrap_or_default()
+        ));
+    }
     let vocab = e.desc().vocab as u32;
     let text: Option<Vec<u32>> = match a.flag("dir") {
         Some(dir) => Some(crate::tok::Tok::load(Path::new(dir))?.encode(crate::bench::PASSAGE)?),
@@ -322,7 +342,11 @@ struct Got {
 ///   - asked a second time on the same scheduler, at once and one at a time: the kept prompts are gone on from, which the count of prompt tokens found shows;
 ///   - a conversation's next turn (the first prompt, its reply and more) going on from what the first turn left, against the same conversation sent whole to an
 ///     empty cache; one at a time and all at once;
-///   - where GLYD_ENGINE_PAGES makes the pools too small for all at once (a development build's): sequences sent back and run again from their tokens.
+///   - where GLYD_ENGINE_PAGES makes the pools too small for all at once (a development build's): sequences sent back and run again from their tokens;
+///   - at once with the KV cache made a quarter of its size and whole again, as another program's memory makes it (`Sched::resize_in`): every sequence that
+///     runs then sent back and run again from its tokens.
+/// Held one a pass (`ExactWay::OneAPass`: a model the batched way does not hold), no step holds a prompt's chunk beside rows that decode and nothing is kept, so
+/// a reply asked again and a next turn find nothing in the cache; the replies are held to the replies alone all the same.
 /// `--refuse`: the case is one exact replies are not held for, and the check passes where the engine refuses it in words.
 pub fn users(a: &crate::args::Args) -> Result<()> {
     use crate::conv::Gen;
@@ -334,6 +358,9 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
     let tokens: usize = a.num("tokens", 24usize)?;
     let Some(mut e) = open(a, "exactusers", users)? else { return Ok(()) };
     let vocab = e.desc().vocab as u32;
+    // (held one a pass: no step holds a prompt's chunk beside rows that decode, a model with experts decodes a sequence a step, and nothing is kept to go on from)
+    let one = e.exact_way() == Ok(crate::dynamic::ExactWay::OneAPass);
+    let several_rows = !one || (e.rows_exact() && e.batchable());
     let text: Option<Vec<u32>> = match a.flag("dir") {
         Some(dir) => Some(crate::tok::Tok::load(Path::new(dir))?.encode(crate::bench::PASSAGE)?),
         None => None,
@@ -343,6 +370,8 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
         return err(format!("{case}: the step runs {k} sequences, {users} asked"));
     }
     let (chunk, window) = (step.chunk(), step.window());
+    // (whether the step's KV cache is made another size where another program wants the GPU's memory: then once more at once, with the cache made a quarter and whole)
+    let resizes = step.cache_size().is_some();
     // (a next turn is the prompt, the reply and 21 tokens more, with a reply of its own: every prompt leaves room for it)
     let most = window.saturating_sub(2 * tokens + 40);
     let lens = [9usize, 70, 23, 130, 41, 200, 33, 64, 65, 300, 16, 100, 450, 7, 128, 257];
@@ -474,7 +503,11 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
             fails += held(&format!("{how}, arriving {gap} rounds apart"), &alone, &ask(&mut s, &prompts, gap, base + 2 + gap as u64, drawn)?, Some(false));
         }
         let (rows1, mixed1, back1) = ((20..27).map(|i| stat(&s, i)).sum::<u64>(), stat(&s, 28), stat(&s, 2));
-        if users > 1 && (rows1 == rows0 || mixed1 == mixed0) {
+        if one && mixed1 > mixed0 {
+            println!("FAIL {how}: {} steps of rows that decode and a prompt's chunk, where exact replies are held one a pass", mixed1 - mixed0);
+            fails += 1;
+        }
+        if users > 1 && ((several_rows && rows1 == rows0) || (!one && mixed1 == mixed0)) {
             println!(
                 "FAIL {how}: {} decode steps of several rows and {} steps of rows and a prompt's chunk, where both were to happen",
                 rows1 - rows0,
@@ -493,14 +526,16 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
             println!("FAIL a page budget of GLYD_ENGINE_PAGES sent no sequence back");
             fails += 1;
         }
-        // asked again in a scope that holds them: the kept prompts are gone on from (where a prompt is long enough to be kept)
-        let keeps = prompts.iter().any(|p| p.len() > 48) && !squeezed;
-        fails += held(&format!("{how}, at once a second time"), &alone, &ask(&mut s, &prompts, 0, base + 2, drawn)?, keeps.then_some(true));
+        // asked again in a scope that holds them: the kept prompts are gone on from (where a prompt is long enough to be kept, and the batched way keeps them);
+        // held one a pass nothing is kept, and nothing is found
+        let keeps = prompts.iter().any(|p| p.len() > 48) && !squeezed && !one;
+        let found = |keeps: bool| if one { Some(false) } else { keeps.then_some(true) };
+        fails += held(&format!("{how}, at once a second time"), &alone, &ask(&mut s, &prompts, 0, base + 2, drawn)?, found(keeps));
         let mut again = Vec::new();
         for p in &prompts {
             again.push(ask(&mut s, std::slice::from_ref(p), 0, base + 2, drawn)?.remove(0));
         }
-        fails += held(&format!("{how}, one at a time a third time"), &alone, &again, keeps.then_some(true));
+        fails += held(&format!("{how}, one at a time a third time"), &alone, &again, found(keeps));
         // a conversation's next turn: the prompt, its reply and more, going on from what the first turn left, against the same sent whole
         let next: Vec<Vec<u32>> =
             prompts.iter().zip(&alone).enumerate().map(|(i, (p, g))| p.iter().chain(&g.tokens).copied().chain(toks(21, 900 + i)).collect()).collect();
@@ -517,14 +552,14 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
             &format!("{how}, a next turn going on from the first, one conversation at a time, against the conversation whole"),
             &fresh,
             &turns,
-            keeps.then_some(true),
+            found(keeps),
         );
         ask(&mut s, &prompts, 0, base + 22, drawn)?;
         fails += held(
             &format!("{how}, the next turns of {users} conversations at once, against each whole"),
             &fresh,
             &ask(&mut s, &next, 1, base + 22, drawn)?,
-            keeps.then_some(true),
+            found(keeps),
         );
         if squeezed && !drawn {
             // (sequences sent back for room run again from their tokens, never swapped: the prompt as a prompt, what they wrote a step each)
@@ -561,6 +596,25 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
                 fails += 1;
             }
             s.set_swapping(SwapMode::ByCost);
+        }
+        if resizes {
+            // (at once, the KV cache made a quarter of its size 3 rounds in and whole again 12 rounds later, as another program's memory makes it
+            // (`Sched::resize_in`): every sequence that runs then is sent back and run again from its tokens, the prompt as a prompt and what it wrote a step each)
+            let before = s.stats.preempted;
+            s.resize_in(3, 15);
+            fails += held(
+                &format!("{how}, at once with the KV cache made a quarter of its size and whole again"),
+                &alone,
+                &ask(&mut s, &prompts, 0, base + 40, drawn)?,
+                Some(false),
+            );
+            match s.stats.preempted - before {
+                0 => {
+                    println!("FAIL the KV cache made a quarter of its size sent no sequence back");
+                    fails += 1;
+                }
+                n => println!("     {n} sequences sent back for the KV cache made another size, each run again from its tokens"),
+            }
         }
     }
     drop(s);

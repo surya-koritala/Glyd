@@ -1,0 +1,16 @@
+# The pods as a LeaderWorkerSet of groups of one, a model directory of each node's (hostPath), HTTPS with optional client certificates.
+model:
+  name: granite4.2:3b
+apiKey:
+  secretName: glyd-key
+replicas: 2
+leaderWorkerSet:
+  enabled: true
+cache:
+  type: hostPath
+  hostPath: /var/lib/glyd-models
+tls:
+  secretName: glyd-tls
+  clientCA:
+    secretName: glyd-client-ca
+  clientAuth: optional

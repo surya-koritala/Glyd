@@ -1,0 +1,53 @@
+{{- if not .Values.tls.secretName }}
+# `helm test RELEASE`: a pod of the same image asks the Service for a completion of 4 tokens (plain HTTP, the key from its Secret) and passes on a 200 that
+# counts them. (The image has bash and no HTTP client; with TLS on there is no test.)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "glyd.fullname" . }}-test
+  # (not the Service's selector labels: the Service, the disruption budget and the scrape must not take this pod for a replica)
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}-test
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  containers:
+    - name: request
+      image: "{{ .Values.image.repository }}:{{ include "glyd.tag" . }}"
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+      {{- if .Values.apiKey.secretName }}
+      env:
+        - name: GLYD_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.apiKey.secretName }}
+              key: {{ .Values.apiKey.secretKey }}
+      {{- end }}
+      command:
+        - bash
+        - -c
+        - |
+          set -eu
+          body='{"prompt":"Hello","max_tokens":4,"temperature":0}'
+          a="X-Glyd-Test: 1"; [ -z "${GLYD_API_KEY:-}" ] || a="Authorization: Bearer $GLYD_API_KEY"
+          exec 3<>/dev/tcp/{{ include "glyd.fullname" . }}/{{ .Values.service.port }}
+          printf 'POST /v1/completions HTTP/1.1\r\nHost: {{ include "glyd.fullname" . }}\r\n%s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "$a" "${#body}" "$body" >&3
+          reply=$(cat <&3)
+          printf '%s\n' "$reply" | head -n 1
+          printf '%s\n' "$reply" | head -n 1 | grep -q ' 200 '
+          printf '%s\n' "$reply" | grep -q '"completion_tokens":'
+          echo "a completion from {{ include "glyd.fullname" . }}: ok"
+{{- end }}
