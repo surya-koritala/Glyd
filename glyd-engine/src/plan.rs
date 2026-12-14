@@ -8582,7 +8582,19 @@ pub mod sizing {
             ));
         }
         // (stages that hold every user's sequence: what their cut was given, `staged_users`, where it is the plan's cut)
-        let staged_users = staged_users && cache.is_none() && !across && !chosen && !whole;
+        // (a cut given by hand, --split and --devices, holds them as the plan's own does where each of its GPUs holds its stages with every user's share:
+        // before, a hand-made cut served one user at a time whatever --users said, seen on four A10Gs)
+        let chosen_holds = chosen && {
+            let mut on: Vec<(i32, u64)> = Vec::new();
+            for (d, b) in devices.iter().zip(crate::plan::stage_bytes_of(&per, base, &cuts, devices.len())) {
+                match on.iter_mut().find(|o| o.0 == *d) {
+                    Some(o) => o.1 += b,
+                    None => on.push((*d, b)),
+                }
+            }
+            on.iter().all(|&(d, b)| room.iter().any(|r| r.0 == d && b <= r.1))
+        };
+        let staged_users = staged_users && cache.is_none() && !across && (!chosen || chosen_holds) && !whole;
         let (users, kv) = if staged_users {
             (users, kv_layers.iter().sum::<u64>())
         } else if let Some(seq) = seq.as_ref().filter(|_| whole && served) {

@@ -1,0 +1,1 @@
+- `serve --split CUTS --devices GPUS` holds `--users` as the planner's own cut does: where each GPU holds its stages with every user's keys and values, several users run at once. Before, a cut given by hand served one user at a time whatever `--users` said.
