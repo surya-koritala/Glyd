@@ -1807,8 +1807,12 @@ pub const CPU_UNMODELLED: &str = "the CPU backend's speed is not predicted: it i
 pub const CPU_SPEED_WORDS: &str =
     "no GPU: the CPU backend runs the model, correct and slow; it is the engine's reference arithmetic and nothing on it is tuned, so no speed is predicted";
 
-/// The level the CPU backend runs, the lossless one: the release's weights as stored (a lossy level's packs are made for the GPU's kernels).
+/// The level the CPU backend runs first, the lossless one: the release's weights as stored (a lossy level's packs it decodes to bf16: `cpu_fit_at`).
 pub const CPU_LEVEL: &str = "penguin";
+
+/// Why the CPU backend does not run the hummingbird level: its experts' codebook rows are decoded by the GPU's kernels alone.
+pub const CPU_NO_HUMMINGBIRD: &str =
+    "the CPU backend runs penguin, kestrel, linnet and wren: hummingbird's experts in codebook rows are read by the GPU's kernels alone";
 
 /// What the CPU backend holds of the computer's memory for the model `sh` at `ctx` tokens: its weights as the reference holds them (two bytes a
 /// parameter, bf16 as most releases store them and as an FP8 or FP4 matrix decodes to; four for a release stored in f32), and its sequence's keys,
@@ -1829,17 +1833,23 @@ pub struct CpuFit {
     pub kv: u64,
     pub own: u64,
     pub margin: u64,
+    /// A lossy level's: the decoded tensors held beside the reference's copy of them while the model loads (`CpuModel::load_saved`); 0 at penguin.
+    pub decoding: u64,
 }
 
 impl CpuFit {
     /// The memory it needs free.
     pub fn need(&self) -> u64 {
-        self.weights + self.kv + self.own + self.margin
+        self.weights + self.kv + self.own + self.margin + self.decoding
     }
 
     pub fn text(&self) -> String {
+        let decoding = match self.decoding {
+            0 => String::new(),
+            d => format!(" (and {} more while its packs are decoded, as it loads)", crate::ui::gib(d)),
+        };
         format!(
-            "{} of weights and {} of keys and values for {} tokens in the computer's memory, {} the server's own besides, {} kept for the system (--host-margin GIB sets it)",
+            "{} of weights{decoding} and {} of keys and values for {} tokens in the computer's memory, {} the server's own besides, {} kept for the system (--host-margin GIB sets it)",
             crate::ui::gib(self.weights),
             crate::ui::gib(self.kv),
             self.context,
@@ -1852,9 +1862,16 @@ impl CpuFit {
 /// The CPU backend's plan of `sh` in `free` bytes of the computer's memory: the context asked (`asked`, at most the model's `most`), else the largest of
 /// `CPU_CTX` (src/runtime/cpu.rs) and the shorter ones down to 2,048 that fits; or why none does, in words.
 pub fn cpu_fit(sh: &Shape, free: u64, asked: Option<usize>, most: usize) -> Result<CpuFit, String> {
+    cpu_fit_at(sh, free, asked, most, false)
+}
+
+/// `cpu_fit` at a level: `lossy`, a lossy level's (kestrel, linnet, wren), whose packs are decoded to bf16 as the model loads, two bytes a parameter
+/// whatever the release's own type, and held twice while they load (`CpuFit::decoding`).
+pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, lossy: bool) -> Result<CpuFit, String> {
     let at = |context: usize| {
         let (weights, kv) = cpu_bytes(sh, context);
-        CpuFit { context, weights, kv, own: host_own(weights), margin: host_margin() }
+        let weights = if lossy { ((sh.embed + sh.head + sh.dense + sh.routed) * 2.0) as u64 } else { weights };
+        CpuFit { context, weights, kv, own: host_own(weights), margin: host_margin(), decoding: if lossy { weights } else { 0 } }
     };
     let want = asked.unwrap_or(crate::runtime::cpu::CPU_CTX).min(most.max(1));
     let tries: Vec<usize> = match asked {
@@ -1906,15 +1923,10 @@ fn cpu_plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
     let options: Vec<Candidate> = levels
         .iter()
         .map(|&level| {
-            if level != CPU_LEVEL {
-                return Candidate {
-                    why: Some(format!(
-                        "the CPU backend runs the {CPU_LEVEL} level alone (the release's weights as stored): a lossy level's packs are the GPU's"
-                    )),
-                    ..blank(level)
-                };
+            if level == "hummingbird" {
+                return Candidate { why: Some(CPU_NO_HUMMINGBIRD.to_string()), ..blank(level) };
             }
-            match cpu_fit(sh, m.ram_free, ask.context, most) {
+            match cpu_fit_at(sh, m.ram_free, ask.context, most, level != CPU_LEVEL) {
                 Ok(f) => Candidate { placement: Some(Placement::Cpu), context: f.context, weights: f.weights, kv: f.kv, ..blank(level) },
                 Err(why) => Candidate { why: Some(why), ..blank(level) },
             }

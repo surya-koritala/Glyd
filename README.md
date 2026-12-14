@@ -83,6 +83,7 @@ one with a tag: `glyd run granite4.2:3b:wren`. The KV cache is bf16 pages; `GLYD
 
 NVIDIA GPUs need driver R535 or newer (R570 for Blackwell). The AMD build is made from source with `GLYD_HIP=1`. Where no GPU is found, or
 with `--device cpu`, a model runs on the CPU backend: the engine's reference arithmetic, correct and slow, at the lossless level
+and at kestrel, linnet and wren
 ([Install](docs/guide/src/install.md#no-gpu-the-cpu-backend)). `glyd doctor` checks a machine and says what to fix.
 
 | Setup | What runs | Status |
