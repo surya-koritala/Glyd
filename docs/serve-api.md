@@ -422,6 +422,10 @@ SDKs shape them (`glyd-engine/src/server/platforms.rs`), and no deploy (SageMake
   went (`cancelled`, `answer budget`), what was made is let go, and the answer is 400 naming the budget, nothing of it partial; past its client's share
   429, past all 503. A prediction is one object of every instance's answer, so its answers are held until the last has run, which the budget bounds; of
   a KServe text only its text is held.
+- A prediction's `parameters` (and an inference's fields beside its texts) may be at most 64 KiB of JSON (413 past it), and are kept once: each instance's
+  request is made of them as it is about to run and let go of once it has. What a platform request holds beside its body as it came (its parsed form,
+  KServe's texts, the request of the instance that runs) is counted in its address's share of bodies with the body (`--max-body-bytes-per-address`):
+  429 where the share has no room.
 - Before any instance runs, each is read as its route's handler reads it (a number it would refuse, a float or a string where it takes an integer, a
   negative, is refused here too) and an estimate of what its answers may come to is made (its prompts times `n` times its most tokens, the
   log-probabilities listed, an echo): a request whose estimate passes the budget is refused at once (400). The estimate is a cheap early refusal, not the

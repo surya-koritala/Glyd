@@ -40,6 +40,71 @@ pub const CHOICES_AN_INSTANCE: usize = 4;
 /// stopped where they pass it. Before any instance runs, a request whose answers could pass it (`answer_bound`, an estimate) is refused at once.
 pub const ANSWER_BYTES: usize = 32 << 20;
 
+/// The most bytes a Vertex prediction's `parameters`, or a KServe inference's fields beside its texts, may be as JSON (413 past it): they go into every
+/// instance's request, one at a time.
+pub const PARAMETERS_BYTES: usize = 64 << 10;
+
+/// The bytes a JSON value holds in memory, as the reader makes it: each value's own place, and each string's, list's and object's storage.
+fn heap_of(v: &Value) -> usize {
+    let own = std::mem::size_of::<Value>();
+    own + match v {
+        Value::String(s) => s.capacity(),
+        Value::Array(l) => l.capacity() * own + l.iter().map(|x| heap_of(x) - own).sum::<usize>(),
+        Value::Object(f) => f.capacity() * std::mem::size_of::<(String, Value)>() + f.iter().map(|(k, x)| k.capacity() + heap_of(x) - own).sum::<usize>(),
+        _ => 0,
+    }
+}
+
+/// What a platform request holds beside its body as it came (its parsed form, the request it makes of the instance that runs), counted in its address's
+/// share of bodies, the one `--max-body-bytes-per-address` bounds (`conns::Conns::hold`): 429 where the share has no room.
+fn hold(req: &Req, n: usize) -> std::result::Result<Holding, (u16, String)> {
+    let held = super::conns::process().hold(req.peer, n).ok_or_else(|| {
+        (429, "this address's requests hold their share of bodies (--max-body-bytes-per-address): wait for one to end, or send a smaller one".to_string())
+    })?;
+    #[cfg(test)]
+    HELD_NOW.with(|h| {
+        let mut h = h.borrow_mut();
+        h.0 += n;
+        h.1 = h.1.max(h.0);
+    });
+    Ok(Holding { _held: held, n })
+}
+
+/// Bytes `hold` counted, given back as it is dropped.
+struct Holding {
+    _held: super::conns::Held,
+    #[cfg_attr(not(test), allow(dead_code))]
+    n: usize,
+}
+
+#[cfg(test)]
+impl Drop for Holding {
+    fn drop(&mut self) {
+        HELD_NOW.with(|h| h.borrow_mut().0 -= self.n);
+    }
+}
+
+/// (a test's record of a prediction, by its X-Request-Id, as it ends: the most its instances' requests made at once, and the most it held beside its body)
+#[cfg(test)]
+struct Record(Option<String>);
+
+#[cfg(test)]
+impl Drop for Record {
+    fn drop(&mut self) {
+        if let Some(rid) = self.0.take() {
+            let (built, held) = (BUILT_NOW.with(|b| b.borrow().1), HELD_NOW.with(|h| h.borrow().1));
+            tests::BUILT.lock().unwrap_or_else(|e| e.into_inner()).push((rid, built, held));
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (a test's record of what this thread's platform request holds beside its body: now, and the most; and the instances' requests made at once: now, the most)
+    static HELD_NOW: std::cell::RefCell<(usize, usize)> = const { std::cell::RefCell::new((0, 0)) };
+    static BUILT_NOW: std::cell::RefCell<(usize, usize)> = const { std::cell::RefCell::new((0, 0)) };
+}
+
 /// The bytes of answers one client's platform requests may hold at once, and all of them: so many requests' budgets.
 pub const CLIENT_BUDGETS: usize = 4;
 pub const ALL_BUDGETS: usize = 16;
@@ -551,23 +616,35 @@ pub(super) fn vertex_predict(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, re
         Ok(_) => return fail(s, 400, "the body is not a JSON object"),
         Err((code, why)) => return fail(s, code, &why),
     };
+    #[cfg(test)]
+    let _record = {
+        HELD_NOW.with(|h| *h.borrow_mut() = (0, 0));
+        BUILT_NOW.with(|h| *h.borrow_mut() = (0, 0));
+        Record(req.request_id.clone())
+    };
+    // (the request as read, held until it has been answered: counted in its address's share of bodies with the body it came as)
+    let _read = match hold(req, heap_of(&v)) {
+        Ok(h) => h,
+        Err((code, why)) => return fail(s, code, &why),
+    };
     let Some(list) = v.get("instances").and_then(Value::as_array).filter(|l| !l.is_empty()) else {
         return fail(s, 400, "instances: a list of one or more instances is required");
     };
     if list.len() > MOST {
         return fail(s, 400, &format!("{} instances, more than the {MOST} one prediction runs", list.len()));
     }
+    // (the parameters, bounded, and kept once: each instance's request is made of them as it is about to run, and let go of once it has)
     let parameters = v.get("parameters").filter(|p| matches!(p, Value::Object(_)));
+    if let Some(n) = parameters.map(|p| json::to_compact(p).len()).filter(|&n| n > PARAMETERS_BYTES) {
+        return fail(s, 413, &format!("parameters: {n} bytes, more than the {PARAMETERS_BYTES} a prediction's parameters may be"));
+    }
     let mut predictions: Vec<String> = Vec::with_capacity(list.len());
-    let mut bodies = Vec::with_capacity(list.len());
-    // (what the answers may come to, counted before any instance runs: refused at the start where it could pass the bound)
+    // (what the answers may come to, counted before any instance runs, each instance's request made, read and let go of in turn: refused at the start where
+    // it could pass the bound)
     let (mut choices, mut bytes) = (0usize, 0usize);
     for (k, i) in list.iter().enumerate() {
-        match instance(i, parameters).and_then(|(path, body)| answer_bound(sh, path, &body).map(|b| (path, body, b))) {
-            Ok((path, body, (c, b))) => {
-                (choices, bytes) = (choices + c, bytes.saturating_add(b));
-                bodies.push((path, body));
-            }
+        match instance(i, parameters).and_then(|(path, body)| answer_bound(sh, path, &body)) {
+            Ok((c, b)) => (choices, bytes) = (choices + c, bytes.saturating_add(b)),
             Err(why) => return fail(s, 400, &format!("instance {k}: {why}")),
         }
     }
@@ -588,13 +665,28 @@ pub(super) fn vertex_predict(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, re
     SEEN_AS.with(|n| *n.borrow_mut() = req.request_id.clone());
     let mut spend = Spend::new(&sh.rt.platform_held, budget, req.peer);
     let base = instance_base(req);
-    for (k, (path, body)) in bodies.into_iter().enumerate() {
+    for (k, i) in list.iter().enumerate() {
         match may_run(sh, s, req) {
             Some(Stop::Gone) => return,
             Some(Stop::Refused(code, why)) => return fail(s, code, &why),
             None => {}
         }
+        // (this instance's request, made now: what it holds while it runs, as a value and as the request it is sent as and read from, counted)
+        let Ok((path, body)) = instance(i, parameters) else { return fail(s, 400, &format!("instance {k}: not an instance")) };
+        let made = match hold(req, 2 * heap_of(&body) + json::to_compact(&body).len()) {
+            Ok(h) => h,
+            Err((code, why)) => return fail(s, code, &why),
+        };
+        #[cfg(test)]
+        BUILT_NOW.with(|b| {
+            let mut b = b.borrow_mut();
+            b.0 += 1;
+            b.1 = b.1.max(b.0);
+        });
         let (status, answer) = run_one(sh, tx, s, &mut spend, req, path, body, &instance_name("vertex", &base, k));
+        drop(made);
+        #[cfg(test)]
+        BUILT_NOW.with(|b| b.borrow_mut().0 -= 1);
         if let Some((code, why)) = spend.over.clone() {
             drop((predictions, answer));
             return fail(s, code, &why);
@@ -702,6 +794,16 @@ pub(super) fn kserve_infer(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req:
         fields.retain(|(k, _)| k != field);
         fields.push((field.to_string(), x));
     }
+    // (the request as read and its texts, held until it has been answered: counted in its address's share of bodies; the fields beside the texts,
+    // bounded, go into each text's request as it is about to run)
+    let _read = match hold(req, heap_of(&v) + texts.iter().map(heap_of).sum::<usize>()) {
+        Ok(h) => h,
+        Err((code, why)) => return fail(s, code, &why),
+    };
+    let n = json::to_compact(&Value::Object(fields.clone())).len();
+    if n > PARAMETERS_BYTES {
+        return fail(s, 413, &format!("the fields beside the texts: {n} bytes, more than the {PARAMETERS_BYTES} an inference's may be"));
+    }
     // (what the texts written may come to, counted before any runs, as a prediction's are)
     let mut all = 0usize;
     for t in &texts {
@@ -734,7 +836,13 @@ pub(super) fn kserve_infer(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req:
         }
         let mut body = fields.clone();
         body.push(("prompt".into(), t.clone()));
-        let (status, written) = run_one(sh, tx, s, &mut spend, req, "/v1/completions", Value::Object(body), &instance_name("kserve", &base, k));
+        let body = Value::Object(body);
+        let made = match hold(req, 2 * heap_of(&body) + json::to_compact(&body).len()) {
+            Ok(h) => h,
+            Err((code, why)) => return fail(s, code, &why),
+        };
+        let (status, written) = run_one(sh, tx, s, &mut spend, req, "/v1/completions", body, &instance_name("kserve", &base, k));
+        drop(made);
         if let Some((code, why)) = spend.over.clone() {
             return fail(s, code, &why);
         }
@@ -1407,5 +1515,33 @@ mod tests {
         assert_eq!(st, 200, "{b}");
         let (_, (most, _, _, _), over) = seen("budget-within");
         assert!(over.is_none() && most <= BUDGET && b.len() <= BUDGET + 64, "{most} {}", b.len());
+    }
+
+    /// What each prediction made at once and held, by its X-Request-Id (`Record`).
+    pub(super) static BUILT: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+
+    /// A prediction's `parameters` are bounded (413 past 64 KiB) and kept once: each instance's request is made as it is about to run and let go of once
+    /// it has, and what the request holds beside its body (its parsed form, the instance's request that runs) is counted in its address's share of bodies.
+    /// 64 instances with 60 KiB of parameters made one request at a time and held some 0.3 MB beside the body at most; before, all 64 requests (4 MB of
+    /// copies) were made up front and held to the end, none of them counted.
+    #[test]
+    fn a_predictions_parameters_are_bounded_and_each_instance_is_made_as_it_runs() {
+        let addr = serve(Platforms::of(Some("vertex"), &env(&[])).unwrap());
+        let post = |rid: &str, body: &str| {
+            let len = body.len().to_string();
+            send(addr, "POST", "/predict", &[("Host", "x"), ("X-Request-Id", rid), ("Content-Type", "application/json"), ("Content-Length", &len)], body)
+        };
+        let big = "x".repeat(PARAMETERS_BYTES);
+        let (st, b) = post("params-big", &format!(r#"{{"instances": ["w1"], "parameters": {{"user": "{big}"}}}}"#));
+        assert!(st == 413 && b.contains("parameters"), "{st} {b}");
+        let p = "x".repeat(60 << 10);
+        let body = format!(r#"{{"instances": [{}], "parameters": {{"user": "{p}", "max_tokens": 1}}}}"#, vec![r#""w1""#; MOST].join(","));
+        let (st, b) = post("params-64", &body);
+        assert_eq!(st, 200, "{b}");
+        assert_eq!(parse(&b).get("predictions").and_then(Value::as_array).map(<[Value]>::len), Some(MOST));
+        let (_, built, held) = BUILT.lock().unwrap().iter().rev().find(|x| x.0 == "params-64").cloned().expect("recorded");
+        eprintln!("64 instances with 60 KiB of parameters: {built} made at once, {held} bytes held beside the body at most");
+        assert_eq!(built, 1, "one instance's request at a time");
+        assert!(held >= p.len() && held < 8 * p.len(), "{held} bytes counted: the parsed request and one instance's, not 64 copies");
     }
 }

@@ -7,3 +7,5 @@
   log-probabilities and ids are made: past it the request stops within a token and answers 400 naming the budget; one client's requests hold at most
   4 budgets, all of them 16. Its instances run under its X-Request-Id or 128 random bits, never the server's count of requests. `prompt_logprobs` is
   not answered on these routes.
+- A prediction's `parameters` (and an inference's fields beside its texts) are at most 64 KiB (413 past it) and kept once, each instance's request made
+  as it is about to run; what a platform request holds beside its body is counted in its address's share of bodies.
