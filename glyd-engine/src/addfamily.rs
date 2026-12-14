@@ -133,7 +133,7 @@ pub const HOLDS_MORE: &[(&str, &str)] = &[
 
 /// The README's families whose word is in none of their releases' model types or architectures, with the word that is.
 #[cfg(feature = "dev")]
-const README_WORDS: &[(&str, &str)] = &[("Hunyuan", "hyv4")];
+const README_WORDS: &[(&str, &str)] = &[("Hunyuan", "hyv4"), ("Bienenelfe", "kolibri1")];
 
 /// The fixtures of tests/logits against the cases (`cases`: each id, and whether it wants a reference fixture: a random model with a CPU reference): a
 /// case that wants one and has none, and a fixture of no case.

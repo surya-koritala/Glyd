@@ -1446,7 +1446,8 @@ fn calls_of(sh: &Shared, api: &Api) -> std::result::Result<Option<Arc<crate::con
     let (muse, kimi, gemma) = (whole.turn == Some(tools::Turn::Muse), whole.turn == Some(tools::Turn::Kimi), whole.turn == Some(tools::Turn::Gemma));
     // (Inkling's calls have a grammar where its template's markup of them was derived, `tools::Row::of`: a call's name before its block and again in it)
     let inkling = whole.turn == Some(tools::Turn::Inkling);
-    if inkling && whole.raw.is_none() {
+    // (AliceAI's calls have no row of their markup to make a grammar from: `tools::Row::forces`)
+    if (inkling && whole.raw.is_none()) || whole.turn == Some(tools::Turn::Alice) {
         return Ok(None);
     }
     // (the markup as the model writes it: Kimi-K3's tags, Gemma 4's calls and Inkling's blocks, which their readers pass on as hermes calls; a mark that is a special

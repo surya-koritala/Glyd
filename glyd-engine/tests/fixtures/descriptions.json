@@ -215,6 +215,14 @@
     "plan": "90e2270abeab6872",
     "family": "Ling"
   },
+  "headers/Alpamayo2-Edge-Robotics.json": {
+    "blocks": 56,
+    "tensors": 227,
+    "kinds": "b2de212f88d2a58c",
+    "weights": "7625b5aee4f35253",
+    "plan": "fc863f8cd4c5979e",
+    "family": "Layers"
+  },
   "headers/Alpamayo2-Edge.json": {
     "blocks": 56,
     "tensors": 227,
@@ -365,6 +373,14 @@
     "kinds": "15d7f9384c5f37dc",
     "weights": "260adccd189c3103",
     "plan": "911494b05753b217",
+    "family": "Hunyuan"
+  },
+  "headers/Hy4.json": {
+    "blocks": 156,
+    "tensors": 1979,
+    "kinds": "dd022c4aa315dc60",
+    "weights": "260adccd189c3103",
+    "plan": "b9b535d79ac9c1b9",
     "family": "Hunyuan"
   },
   "headers/Inkling-2-Mini.json": {
@@ -717,6 +733,14 @@
     "kinds": "b75aed19e29d2bb6",
     "weights": "e41b28b97142ca09",
     "plan": "d7c707b222b840d0",
+    "family": "Layers"
+  },
+  "headers/Unlimited-OCR-W4A16-GPTQ.json": {
+    "blocks": 24,
+    "tensors": 2234,
+    "kinds": "dd8fd0ef0352f1f1",
+    "weights": "7b0d083e83d428b0",
+    "plan": "f64b0cadabb03220",
     "family": "Layers"
   },
   "headers/Unlimited-OCR.json": {

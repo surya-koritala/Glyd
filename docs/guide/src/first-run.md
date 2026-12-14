@@ -45,7 +45,7 @@ The model can be the file, any part of a split file, a directory of GGUF files o
 else F32, F16, then the quantized one nearest the release (Q8_0, Q6_K, Q5_K_M, Q4_K_M ...); `MODEL:Q4_K_M` names one by its quantization, as
 llama.cpp and Ollama do. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
 layout, dense and with experts), Llama and Mistral's dense decoders, Gemma 4, Granite, Domyn Edge, Mellum, Aion, Dory, Nanbeige, Ricursive, Beam,
-Flint, Kolibri, LFM, Cohere (its mixture of experts), MiniMax, Muse Glimmer, GLM-5.3, GLM-5.3-Flash, Ling, Nemotron 3 (its mixture of experts),
+Flint, Bienenelfe, LFM, Cohere (its mixture of experts), MiniMax, Muse Glimmer, GLM-5.3, GLM-5.3-Flash, Ling, Nemotron 3 (its mixture of experts),
 Qwen 4 (Qwen3.8-Flash-Next and Qwen4), Inkling 2 (both sizes, Inkling 2 Loop's looped layers included) and AliceAI. The
 file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's converter changed undone
 (a latent attention's product it stores as two tensors is joined back), so the engine describes and runs the file as it does the release. Where
@@ -97,7 +97,7 @@ form mapped (such a file is refused as an architecture of no family).
 | Flint | read: `flint` |
 | Cosmos | no GGUF form mapped |
 | Cohere | read: `cohere2moe` |
-| Kolibri | read: `kolibri1` |
+| Bienenelfe | read: `kolibri1` |
 | Beam | read: `beam` |
 | A.X | read: `axk2` |
 | AliceAI | read: `alice_ai`; refused: `aliceai` |
