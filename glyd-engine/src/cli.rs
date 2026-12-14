@@ -2601,7 +2601,8 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
             Some(d) => d,
             None => {
                 let src = release(ui)?;
-                let s = Source::find(&src.to_string_lossy()).map_err(cannot)?;
+                // (by its Hub name where it has one, as a GPU's first run names its pack in the cache)
+                let s = Source::find(&base).or_else(|_| Source::find(&src.to_string_lossy())).map_err(cannot)?;
                 let cfg = crate::runtime::config::ModelConfig::load(&s.dir).map_err(cannot)?;
                 store::pack(&s, &base, &cfg, layout, fit.weights, ui)?
             }

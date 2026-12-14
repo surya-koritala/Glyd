@@ -440,7 +440,7 @@ fn pack_in(
             crate::os::tilde(&dir)
         ));
     } else {
-        ui.borrow_mut().line(&format!("Packing {name} for this GPU ({}), once: {}", layout.name(), crate::os::tilde(&dir)));
+        ui.borrow_mut().line(&format!("Packing {name} ({}), once: {}", layout.name(), crate::os::tilde(&dir)));
     }
     remove_stale(root, ".packing-");
     let tmp = root.join(format!(".packing-{}", std::process::id()));
