@@ -229,6 +229,26 @@ jobs:
             wait "$server" 2> /dev/null || true
             [ "$status" = 0 ] || { tail -40 /tmp/serve4.log; exit 1; }
           done
+      - name: Four users at once on a random model at a lossy level cut into stages on two places of this GPU (#614; plan.rs lossy_chosen, each reply the reply alone)
+        if: matrix.part == 2
+        run: |
+          # (a lossy level's stages hold a server's users as penguin's do: each user a sequence of its own in every stage; prompts one a pass, so every reply at once
+          # is the reply alone, token for token, and the decode steps have more than one row. Held on one GPU's two places; real GPUs are the next real-GPU session's)
+          "$E" logitsmodel qwen35 "$RUNNER_TEMP/staged-users" --servable
+          GLYD_ENGINE_BATCH_PREFILL=0 "$E" serve "$RUNNER_TEMP/staged-users:wren" --split 2 --devices 0,0 --users 4 --ctx 2048 --port 8352 > /tmp/staged-users.log 2>&1 &
+          server=$!
+          for _ in $(seq 1 300); do
+            curl -sf http://127.0.0.1:8352/v1/models > /dev/null && break
+            kill -0 "$server" 2> /dev/null || { cat /tmp/staged-users.log; exit 1; }
+            sleep 2
+          done
+          grep -q "for each of 4 users" /tmp/staged-users.log || { cat /tmp/staged-users.log; echo "the plan does not hold the 4 users"; exit 1; }
+          status=0
+          "$E" concurrentcheck http://127.0.0.1:8352 --users 4 --same || status=1
+          kill "$server" 2> /dev/null || true
+          wait "$server" 2> /dev/null || true
+          rm -rf "$RUNNER_TEMP/staged-users"
+          [ "$status" = 0 ] || { tail -40 /tmp/staged-users.log; exit 1; }
       - name: Health, readiness, metrics and a graceful drain on a served ${{ inputs.client_model }} (/metrics scraped after real requests; SIGTERM with a reply streaming; glyd-engine opscheck)
         if: matrix.part == 2
         run: |
