@@ -9840,9 +9840,11 @@ fn step5s_settings_are_its_readers() {
 #[test]
 fn alpamayo2_describes_its_text_model_and_leaves_its_tower_and_expert() {
     use super::kinds::{Act, Body, Ffn, Mixer, Rope};
-    for (name, layers, hidden, heads, theta, read, total) in
-        [("Alpamayo2-Edge", 28, 2048, 16, 1e8, 227, 907), ("Alpamayo2-Edge-Robotics", 28, 2048, 16, 1e8, 227, 916), ("Alpamayo2-Super", 64, 5120, 64, 5e6, 707, 1775)]
-    {
+    for (name, layers, hidden, heads, theta, read, total) in [
+        ("Alpamayo2-Edge", 28, 2048, 16, 1e8, 227, 907),
+        ("Alpamayo2-Edge-Robotics", 28, 2048, 16, 1e8, 227, 916),
+        ("Alpamayo2-Super", 64, 5120, 64, 5e6, 707, 1775),
+    ] {
         let h = fixture(&format!("headers/{name}.json"));
         let text = h["config"].as_str().unwrap();
         let cfg: serde_json::Value = serde_json::from_str(text).unwrap();
