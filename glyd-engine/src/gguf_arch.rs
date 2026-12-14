@@ -820,12 +820,12 @@ pub const ROWS: &[Row] = &[
         refuse: &[],
         ints: &[],
     },
-    // Kolibri: a norm after each part besides the one before it, sliding layers, its experts (stacked) with a shared expert, sigmoid-routed with a choice
-    // bias.
+    // Bienenelfe (its maker's name since December 2026; the architecture is still `kolibri1`): a norm after each part besides the one before it,
+    // sliding layers, its experts (stacked) with a shared expert, sigmoid-routed with a choice bias.
     Row {
         archs: &["kolibri1"],
         when: None,
-        family: "Kolibri",
+        family: "Bienenelfe",
         architecture: "Kolibri1ForCausalLM",
         model_type: "kolibri1",
         keys: &[&[
@@ -4367,6 +4367,14 @@ mod tests {
     #[test]
     fn a_kolibri_gguf_is_its_release() {
         round_trip("kolibri1", manifest("kolibri"), &[], &[], false);
+    }
+
+    /// The family's maker renamed it Bienenelfe (#944): the words a user reads name it so, while the architecture, model type and class stay the
+    /// Hub's and llama.cpp's own.
+    #[test]
+    fn the_kolibri1_row_is_said_as_bienenelfe() {
+        let r = row("kolibri1").unwrap();
+        assert_eq!((family_of(r, "kolibri1"), r.architecture, r.model_type), ("Bienenelfe", "Kolibri1ForCausalLM", "kolibri1"));
     }
 
     #[test]

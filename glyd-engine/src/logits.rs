@@ -6026,7 +6026,7 @@ fn hummingbird_dir(dir: &Path, out: &Path) -> Result<()> {
 /// same tokens as its R7 fixture, and the KL of the lossy level's rows from penguin's against the level's threshold: Qwen3.5, Gemma 4, the
 /// state-space case and the families of experts stacked a layer (Granite Swash, Ergo, Inkling, Intern-S2: `LEVEL_BLOCK_CASES`) at kestrel,
 /// linnet and wren (`LEVEL_KL`, `LEVEL_KL_GEMMA4` for Gemma 4, `LEVEL_KL_PUZZLE` for the puzzle Nemotron-H); DeepSeek-V4, Muse Spark, Kimi-K3 and
-/// GLM-5.3-Flash and Qwen4 at hummingbird, the described layers' families with experts (Flint, Mellum, Command A+, Kolibri, Beam, MiMo, MiniMax) at their
+/// GLM-5.3-Flash and Qwen4 at hummingbird, the described layers' families with experts (Flint, Mellum, Command A+, Bienenelfe, Beam, MiMo, MiniMax) at their
 /// experts' hummingbird (Granite Swash's too, beside its block levels), and Granite's dense model at its dense hummingbird (`LEVEL_KL_HB`, the directory made here). Exit 1 where one is past its threshold, or does not load: a
 /// level that does not run is not one within its threshold. A family of `LEVEL_HB_OPEN` (none now) is printed as not held, with what
 /// stops it, and fails the day it runs without a threshold.

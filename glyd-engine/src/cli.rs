@@ -4583,7 +4583,7 @@ mod tests {
     /// from its own tensors alone (`dynamic::experts`), so a save of them, which the packer does make where an expert is a tensor of its own
     /// (Unlimited OCR's two releases, Mellum's, Cohere's with experts), ended a run at the first expert asked for, while the checks that load the
     /// release's directory themselves passed. Every random case of the logits checks' table of this row with experts was swept so once: 17 cases, of
-    /// which the packer planned such a save for six (these four, Flint's and Kolibri's); the others' experts are stacked or stored in a form it does
+    /// which the packer planned such a save for six (these four, Flint's and Bienenelfe's); the others' experts are stacked or stored in a form it does
     /// not save, and were read as stored already (Granite Swash's with experts here).
     #[cfg(feature = "dev")]
     #[test]
