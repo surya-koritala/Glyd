@@ -58,7 +58,7 @@ fn heap_of(v: &Value) -> usize {
 /// What a platform request holds beside its body as it came (its parsed form, the request it makes of the instance that runs), counted in its address's
 /// share of bodies, the one `--max-body-bytes-per-address` bounds (`conns::Conns::hold`): 429 where the share has no room.
 fn hold(req: &Req, n: usize) -> std::result::Result<Holding, (u16, String)> {
-    let held = super::conns::process().hold(req.peer, n).ok_or_else(|| {
+    let held = super::conns::process().hold(req.caller(), n).ok_or_else(|| {
         (429, "this address's requests hold their share of bodies (--max-body-bytes-per-address): wait for one to end, or send a smaller one".to_string())
     })?;
     #[cfg(test)]
@@ -489,9 +489,10 @@ fn run_one(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, spend: &mut Spend, r
         trace: req.trace,
         tracestate: req.tracestate.clone(),
         request_id: None,
+        caller: None,
     };
     let mut one = req_of(head, body);
-    (one.received, one.peer, one.most) = (req.received, req.peer, req.most);
+    (one.received, one.peer, one.client, one.most) = (req.received, req.peer, req.client, req.most);
     let mut out = Captured { out: Vec::new(), client: s, spend, making: 0 };
     handle_completion(sh, tx, &mut out, &one, path == "/v1/chat/completions");
     let made = std::mem::take(&mut out.making);
@@ -663,7 +664,7 @@ pub(super) fn vertex_predict(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, re
     // nothing of them; a prediction is one object of every instance's answer, so they are held until the last has run, and the budget bounds them)
     #[cfg(test)]
     SEEN_AS.with(|n| *n.borrow_mut() = req.request_id.clone());
-    let mut spend = Spend::new(&sh.rt.platform_held, budget, req.peer);
+    let mut spend = Spend::new(&sh.rt.platform_held, budget, req.caller());
     let base = instance_base(req);
     for (k, i) in list.iter().enumerate() {
         match may_run(sh, s, req) {
@@ -825,7 +826,7 @@ pub(super) fn kserve_infer(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req:
     // (the bytes held counted as they are made, as a prediction's are; of each completion only its text is kept, the rest given back)
     #[cfg(test)]
     SEEN_AS.with(|n| *n.borrow_mut() = req.request_id.clone());
-    let mut spend = Spend::new(&sh.rt.platform_held, budget, req.peer);
+    let mut spend = Spend::new(&sh.rt.platform_held, budget, req.caller());
     let base = instance_base(req);
     let mut out = Vec::with_capacity(texts.len());
     for (k, t) in texts.iter().enumerate() {
@@ -1285,6 +1286,7 @@ mod tests {
                 trace: None,
                 tracestate: None,
                 request_id: rid.map(str::to_string),
+                caller: None,
             };
             req_of(head, Vec::new())
         };

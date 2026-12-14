@@ -96,6 +96,10 @@ pub struct Req {
     received: std::time::Instant,
     /// The address the request came from, where the connection has one (a request that manages the server is taken from this computer's own address alone).
     peer: Option<std::net::IpAddr>,
+    /// The client the request is counted as in the shares of one client (media decoding, a platform request's bytes; the connection's and the body's are
+    /// the front end's): the caller `glyd service` verified and said in its `X-Glyd-Caller` (`service::caller_check`, #1130), else None (the request's
+    /// own address, `peer`). Never what a client says of itself.
+    client: Option<std::net::IpAddr>,
     /// The `X-Glyd-Auth` header: what a request that manages the server carries of this account's secret (`service::manage_check`).
     control: Option<String>,
     /// The caller's span it came under (`traceparent`): its sequences' spans are its children; and the trace's state (`tracestate`), as it came.
@@ -108,6 +112,14 @@ pub struct Req {
     /// Whether its bearer key is one the server verified (it has `--api-key`, and the key matched): what a share per key may be keyed by. A key a client
     /// chose on a server with none is not.
     key_verified: bool,
+}
+
+impl Req {
+    /// The client the request is counted as in the shares of one client: the caller `glyd service` verified for it (#1130), else the address its connection
+    /// came from.
+    pub(crate) fn caller(&self) -> Option<std::net::IpAddr> {
+        self.client.or(self.peer)
+    }
 }
 
 /// What the engine's thread is asked to do.
@@ -175,6 +187,8 @@ pub struct Head {
     tracestate: Option<String>,
     /// The client's `X-Request-Id`, where it is one the server echoes (`request_id_of`).
     request_id: Option<String>,
+    /// `glyd service`'s `X-Glyd-Caller` (`service::caller_check`), as it came; empty where the header came more than once (none of them is read then).
+    caller: Option<String>,
 }
 
 /// One line of the header block read into `buf` within what is left of `budget` (a line past it is refused where it is, never read to its end); false at the end of the input.
@@ -188,12 +202,22 @@ fn head_line(r: &mut impl BufRead, budget: &mut usize, buf: &mut Vec<u8>) -> std
     Ok(n > 0)
 }
 
+/// A line of the head as it is taken: ended by CRLF, with no other CR, LF or NUL in it (#1130: a bare LF would be a header line here that what is in front,
+/// `glyd service` among them, read as part of another's value). Content-Length repeated and Transfer-Encoding are refused where they are read.
+fn strict_line(buf: &[u8]) -> std::result::Result<(), Rejected> {
+    match buf.strip_suffix(b"\r\n") {
+        Some(l) if !l.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) => Ok(()),
+        _ => Err((400, "a line of the request's head that does not end in CRLF, or holds a CR, LF or NUL, is not taken".to_string())),
+    }
+}
+
 /// The request line and the headers from `r`, within MAX_HEAD bytes and MAX_HEADERS headers; None where the input ends before a request.
 pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Rejected> {
     let (mut budget, mut buf) = (MAX_HEAD, Vec::new());
     if !head_line(r, &mut budget, &mut buf)? {
         return Ok(None);
     }
+    strict_line(&buf)?;
     let line = String::from_utf8_lossy(&buf).into_owned();
     let mut it = line.split_whitespace();
     let mut h = Head {
@@ -213,9 +237,15 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
         trace: None,
         tracestate: None,
         request_id: None,
+        caller: None,
     };
     let (mut headers, mut length_seen) = (0, false);
-    while head_line(r, &mut budget, &mut buf)? && buf != b"\r\n" && buf != b"\n" {
+    while head_line(r, &mut budget, &mut buf)? && buf != b"\r\n" {
+        strict_line(&buf)?;
+        // (a line folded onto the last, obs-fold, is refused: it would be read as one header here and as two, or another, by what is in front)
+        if buf[0] == b' ' || buf[0] == b'\t' {
+            return Err((400, "a header line folded onto the last is not taken".to_string()));
+        }
         headers += 1;
         if headers > MAX_HEADERS {
             return Err((431, format!("the request has more than {MAX_HEADERS} headers")));
@@ -261,6 +291,8 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
             });
         } else if low.starts_with("x-request-id:") {
             h.request_id = request_id_of(&value);
+        } else if low.starts_with("x-glyd-caller:") {
+            h.caller = Some(if h.caller.is_some() { String::new() } else { value });
         } else if low.starts_with("expect:") && low.contains("100-continue") {
             h.expect = true;
         }
@@ -363,6 +395,7 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
         coding: h.coding,
         received: std::time::Instant::now(),
         peer: None,
+        client: None,
         control: h.control,
         trace: h.trace,
         tracestate: h.tracestate,
@@ -5360,9 +5393,10 @@ impl Gen for Remote {
 /// A request's thread or the terminal's reply, started for `job` (the engine's thread never waits on a connection); any other job is not one.
 /// A request's handler on a thread of its own, for as long as the request is answered (it waits for the engine's events). Where the system will not give another thread, the client is told so
 /// (503, `Retry-After`) and the engine's own thread goes on: a refused spawn must not take the server down with it.
-/// The caller a request's media are read as (`media::client_of`): the address its connection came from, never what its headers say.
+/// The caller a request's media are read as (`media::client_of`): the address its connection came from, or the caller `glyd service` verified for it
+/// (`Req::caller`), never what a client says of itself.
 fn media_client(req: &Req) -> u128 {
-    media::client_of(req.peer)
+    media::client_of(req.caller())
 }
 
 /// `client`: the caller the request's media are read as (`media_client`), its connection's flag of a client that went with it (`media::within`).
@@ -7264,11 +7298,16 @@ pub(crate) mod tests {
     }
 
     /// A listener with its own bounds of connections (`conns`) and key, and long times (the tests end their connections themselves), and its engine's queue.
-    fn listen_bounded(conns: Arc<conns::Conns>, key: Option<&str>) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Job>) {
+    pub(crate) fn listen_bounded(conns: Arc<conns::Conns>, key: Option<&str>) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Job>) {
+        listen_bounded_on("127.0.0.1:0", conns, key)
+    }
+
+    /// `listen_bounded` on `at` (host:port).
+    fn listen_bounded_on(at: &str, conns: Arc<conns::Conns>, key: Option<&str>) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Job>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let long = Duration::from_secs(600);
         let key = Arc::new(key.map(key_digest));
-        let addr = frontend::serve("127.0.0.1:0", move |port| Ctx {
+        let addr = frontend::serve(at, move |port| Ctx {
             name: Arc::new("m".into()),
             window: 4096,
             key,
@@ -7494,6 +7533,92 @@ pub(crate) mod tests {
         let mut after = TcpStream::connect(addr).unwrap();
         after.write_all(&whole).unwrap();
         assert_ne!(raw_status(&mut after).0, 503);
+    }
+
+    /// The caller's line of `glyd service` (#1130): a request that carries a good one, from this computer's own address, holds its connection's place and its
+    /// body's bytes in the caller's share; one with a line forged, replayed for another request, stale, doubled or naming another key holds them in its own
+    /// address's, as any request does (a program on this computer without the account's secret is one client, as before); and so does a good line from
+    /// another address (where this computer has one to send from).
+    #[test]
+    fn a_callers_line_counts_only_from_this_computer_with_the_secret() {
+        use crate::service::{caller_value, now_secs, tests::SECRET};
+        let c = conns::Conns::new(conns::Limits { open: 64, per_address: 0, body_per_address: 1000 });
+        let (addr, _rx) = listen_bounded(c.clone(), None);
+        let (lo, far): (std::net::IpAddr, std::net::IpAddr) = ("127.0.0.1".parse().unwrap(), "203.0.113.7".parse().unwrap());
+        // (a body of 900 of which 800 are sent: the request holds them while it waits for the rest)
+        let held = |to: std::net::SocketAddr, lines: &str| {
+            let mut s = TcpStream::connect(to).unwrap();
+            s.write_all(format!("POST /nothing HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: r1\r\n{lines}Content-Length: 900\r\n\r\n").as_bytes()).unwrap();
+            s.write_all(&[b'a'; 800]).unwrap();
+            s
+        };
+        let line = |port: u16, key: Option<u64>, rid: &str, ts: u64| format!("X-Glyd-Caller: {}\r\n", caller_value(SECRET, port, far, key, rid, ts));
+        let now = now_secs();
+        let s = held(addr, &line(addr.port(), None, "r1", now));
+        until(|| c.bodies_of(far) == 800 && c.of(far) == 1, "the caller's share holds the request");
+        assert_eq!((c.of(lo), c.bodies_of(lo)), (0, 0));
+        drop(s);
+        until(|| c.of(far) == 0 && c.bodies_of(far) == 0, "given back");
+        // (the key the line names is the request's own)
+        let k = crate::ops::key_id("sesame");
+        let s = held(addr, &format!("{}Authorization: Bearer sesame\r\n", line(addr.port(), Some(k), "r1", now)));
+        until(|| c.bodies_of(far) == 800, "a keyed caller's line");
+        drop(s);
+        until(|| c.of(far) == 0 && c.bodies_of(far) == 0, "given back");
+        let forged = [
+            format!("X-Glyd-Caller: {}\r\n", caller_value("not-the-secret-not-the-secret-xx", addr.port(), far, None, "r1", now)),
+            line(addr.port() ^ 1, None, "r1", now),
+            line(addr.port(), None, "r2", now),
+            line(addr.port(), None, "r1", now - 300),
+            format!("{0}{0}", line(addr.port(), None, "r1", now)),
+            format!("{}Authorization: Bearer other\r\n", line(addr.port(), Some(k), "r1", now)),
+            "X-Glyd-Caller: 203.0.113.7 - 1 0000000000000000000000000000000000000000000000000000000000000000\r\n".to_string(),
+        ];
+        for f in &forged {
+            let s = held(addr, f);
+            until(|| c.bodies_of(lo) == 800 && c.of(lo) == 1, "a forged line: the request is its own address's");
+            assert_eq!((c.of(far), c.bodies_of(far)), (0, 0), "{f}");
+            drop(s);
+            until(|| c.of(lo) == 0 && c.bodies_of(lo) == 0, "given back");
+        }
+        // (a good line from another address of this computer, not its loopback: the request is that address's)
+        let here = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|u| u.connect("192.0.2.1:9").and(u.local_addr())).map(|a| a.ip());
+        if let Some(ip) = here.ok().filter(|ip| !ip.is_loopback() && !ip.is_unspecified()) {
+            let (any, _rx2) = listen_bounded_on("0.0.0.0:0", c.clone(), None);
+            let to = std::net::SocketAddr::new(ip, any.port());
+            let s = held(to, &line(any.port(), None, "r1", now));
+            until(|| c.bodies_of(ip) == 800 && c.of(ip) == 1, "from another address the line is not read");
+            assert_eq!((c.of(far), c.bodies_of(far)), (0, 0));
+            drop(s);
+        }
+    }
+
+    /// The model's server takes a head of lines ended by CRLF alone (#1130): a bare LF or CR inside a line, a NUL, a line ended by LF alone, or a folded
+    /// line is refused 400, so that no header can reach it inside another's value past what is in front of it (`glyd service`). A repeated Content-Length
+    /// and a Transfer-Encoding stay refused, never one of them picked.
+    #[test]
+    fn a_head_line_not_ended_by_crlf_or_holding_a_line_break_is_refused() {
+        let (addr, _rx) = listen_bounded(conns::unshared(), None);
+        let send = |head: &[u8]| {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(head).unwrap();
+            raw_status(&mut c)
+        };
+        let (st, out) = send(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(st, 200, "{out}");
+        for bad in [
+            &b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Foo: a\nX-Request-Id: injected-zzz\r\nConnection: close\r\n\r\n"[..],
+            b"GET /health HTTP/1.1\r\nX-Foo: a\nHost: evil.example\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Foo: a\rb\r\nConnection: close\r\n\r\n",
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Foo: a\0b\r\nConnection: close\r\n\r\n",
+            b"GET /health HTTP/1.1\nHost: localhost\r\nConnection: close\r\n\r\n",
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Foo: a\r\n X-Request-Id: folded\r\nConnection: close\r\n\r\n",
+            b"POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+            b"POST /health HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+        ] {
+            let (st, out) = send(bad);
+            assert!(st == 400 && !out.contains("X-Request-Id: injected") && !out.contains("X-Request-Id: folded"), "{}: {out}", String::from_utf8_lossy(bad));
+        }
     }
 
     /// A request to a route that needs the key, sent without it, is refused before its body is read (#1114): it holds none of the bodies' budget, and its
@@ -8494,12 +8619,8 @@ pub(crate) mod tests {
         for byte in *b"a\n" {
             let mut r = BufReader::new(Endless(0, byte));
             let e = read_head(&mut r);
-            // (a stream of newlines is blank lines: the first one ends the block with no request; a stream of letters is a line with no end)
-            if byte == b'a' {
-                assert_eq!(e.err().map(|e| e.0), Some(431));
-            } else {
-                assert!(matches!(e, Ok(Some(_)) | Ok(None)));
-            }
+            // (a stream of newlines is lines ended by LF alone, refused at the first (#1130); a stream of letters is a line with no end)
+            assert_eq!(e.err().map(|e| e.0), Some(if byte == b'a' { 431 } else { 400 }));
             assert!(r.get_ref().0 <= MAX_HEAD + (16 << 10), "read {} bytes", r.get_ref().0);
         }
         // the lines that fit are read as they were: the fields the server uses

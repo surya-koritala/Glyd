@@ -743,10 +743,11 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         Some(_) => return fail(s, cors, 400, "previous_response_id must be a string"),
     };
     let input_json = json::to_compact(&Value::Array(input_items(&v)));
-    // (who a response in the background is counted for: the key the server verified, where it has one, and the client's address; and what its run holds
+    // (who a response in the background is counted for: the key the server verified, where it has one, and the client's address (the caller `glyd service`
+    // verified, where it passed the request on: `Req::caller`); and what its run holds
     // besides what is kept: the request as it came and as it was read, and the turns it goes on from, which is refused here, before anything is read or
     // run for it, where the running ones leave it no room)
-    let client = super::stored::Client { key: req.key_verified.then_some(scope), address: req.peer.map(super::conns::address_of) };
+    let client = super::stored::Client { key: req.key_verified.then_some(scope), address: req.caller().map(super::conns::address_of) };
     let held_before_prompt = 2 * req.body.len().max(body.len()) + prior.len() + input_json.len();
     if background {
         if let Err((code, why)) = store.may_begin(client, held_before_prompt) {
