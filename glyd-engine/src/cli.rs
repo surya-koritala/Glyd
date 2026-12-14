@@ -679,8 +679,13 @@ fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, afte
     server::conns::set_shares(per, body);
     server::conns::set_v6_prefix(v6_prefix_of(a)?);
     let host = a.flag("host").unwrap_or("127.0.0.1").to_string();
-    let port: u16 = a.num("port", after.map_or(8000u16, |p| p.saturating_add(1)))?;
-    let explicit = a.has("port");
+    // (Vertex's port, where its routes are on and no --port is given: the platform sends its requests there)
+    let platform = crate::runtime::context::Context::current().platforms.get().and_then(|p| p.port(&|k| std::env::var(k).ok())).filter(|_| !a.has("port"));
+    let port: u16 = match platform {
+        Some(p) => p,
+        None => a.num("port", after.map_or(8000u16, |p| p.saturating_add(1)))?,
+    };
+    let explicit = a.has("port") || platform.is_some();
     // SIGTERM: /ready answers 503 for --drain-delay seconds while requests are still served, then the server stops taking requests and lets those in flight end
     // (up to --drain-timeout seconds), then ends the process
     crate::ops::drain_on_sigterm(
@@ -1591,10 +1596,42 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         }
         Err(r) => return fail(ui, &r),
     }
+    // (and the managed platforms' routes it serves, #593)
+    match crate::server::platforms::Platforms::of(a.flag("platform-routes"), &|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
+        Ok(mut p) => {
+            if let Some(t) = a.flag("platform-answer-bytes") {
+                match t.trim().parse::<usize>().ok().filter(|&n| n >= 1024) {
+                    Some(n) => p.answer_bytes = Some(n),
+                    None => {
+                        return fail(
+                            ui,
+                            &Refusal::new(
+                                format!("--platform-answer-bytes {t}: not a number of bytes of 1024 or more"),
+                                "Give a number of bytes, as 33554432 for 32 MiB",
+                            ),
+                        )
+                    }
+                }
+            }
+            let _ = crate::runtime::context::Context::current().platforms.set(p);
+        }
+        Err(why) => {
+            return fail(ui, &Refusal::new(format!("--platform-routes: {why}"), "Name vertex, kserve or sagemaker, between commas (docs/serve-api.md)"))
+        }
+    }
     // (and of its Responses API's store of finished responses)
     match responses_of(a) {
         Ok(b) => crate::runtime::context::Context::current().responses.set_bounds(b),
         Err(r) => return fail(ui, &r),
+    }
+    // (and the directory of its KV files, #594)
+    if let Some(d) = a.flag("kv-file-dir") {
+        match crate::server::kv_file_dir(d) {
+            Ok(p) => {
+                let _ = crate::runtime::context::Context::current().kv_files.set(p);
+            }
+            Err(why) => return fail(ui, &Refusal::new(format!("--kv-file-dir {d}: {why}"), "Give a directory that exists, for this account's KV files")),
+        }
     }
     let (mut e, tok, chat, defaults, vocab, line, mut info) = match load_lossy(a, layout, &name, ui) {
         Ok(x) => x,

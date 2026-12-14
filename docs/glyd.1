@@ -164,6 +164,8 @@ Flags:
 .br
 \-\-key\-policy JSON
 .br
+\-\-kv\-file\-dir DIR
+.br
 \-\-kv\-free\-floor X
 .br
 \-\-kv\-host\-memory GIB
@@ -217,6 +219,10 @@ Flags:
 \-\-offline
 .br
 \-\-ollama\-port N
+.br
+\-\-platform\-answer\-bytes N
+.br
+\-\-platform\-routes LIST
 .br
 \-\-port N
 .br
@@ -1169,6 +1175,9 @@ how long an idle model stays loaded: 90s, 5m, 2h, 0, never
 .B \-\-key\-policy JSON
 rules of the API keys, each named by 16 or more hex digits of its SHA\-256 (printf %s KEY | sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin
 .TP
+.B \-\-kv\-file\-dir DIR
+the directory a conversation's KV blocks are saved to and restored from (POST /v1/glyd/kv/save and /restore, the account's own); none: off
+.TP
 .B \-\-kv\-free\-floor X
 a share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry\-After
 .TP
@@ -1267,6 +1276,12 @@ ask nothing of the network: a model that is on this computer runs, one that is n
 .TP
 .B \-\-ollama\-port N
 also listen on this port, where it is free (Ollama's own is 11434)
+.TP
+.B \-\-platform\-answer\-bytes N
+the most bytes one request on a managed platform's route (a Vertex prediction, a KServe inference) may hold of its answers, counted as they are made: past it 400, and a client's requests hold at most 4 times it, all of them 16 times
+.TP
+.B \-\-platform\-routes LIST
+a managed platform's routes beside the API, between commas: vertex (its prediction and health routes, and its port: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on
 .TP
 .B \-\-port N
 the port (a port in use is an error, not a move, where it is the service's)

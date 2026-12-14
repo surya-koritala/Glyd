@@ -290,11 +290,13 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /v1/glyd/requests/ID` | yes | how a request stands |
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
 | `GET /v1/glyd/status` | yes | the chat pages' live numbers: what the engine is doing, the requests running and waiting, the tokens written a second, the GPU, CPU and RAM (see The chat page); and `capacity`, how many more sequences fit now (see Operations) |
+| `POST /v1/glyd/kv/save`, `/v1/glyd/kv/restore` | yes | a conversation's KV blocks saved to a file and restored from one; the account's own (this computer's address and its secret in X-Glyd-Auth; see A conversation's KV blocks in a file) |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
 | `GET /stats` | no | the scheduler's counts, its steps' figures (`step`) and the sequences sent back by why (`sent_back`): see Operations |
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
 | `GET /v2` | no | KServe's server metadata: `{"name": "glyd", "version", "extensions": []}` (none of the protocol's extensions) |
 | `GET`, `POST /ping` | no | SageMaker's health check (vLLM's, SGLang's and TGI's route): what `/health` answers |
+| Vertex's prediction and health routes; `GET /v2/models/NAME`, `/v2/models/NAME/ready`, `POST /v2/models/NAME/infer` | yes | a managed platform's routes, on only where `--platform-routes` names it or (Vertex) its environment says it runs there: see Managed platforms |
 | `POST /invocations` | yes | SageMaker's one route, by the body's keys as vLLM and SGLang read them: a body with `messages` is answered as `/v1/chat/completions` (streamed or not), one with `prompt` as `/v1/completions`, one with `input` as `/v1/embeddings`; one with none of them 400 |
 | `GET /load` | yes | vLLM's count of the requests being answered: `{"server_load": N}`, what `glyd_requests_in_flight` says |
 | `GET /health_generate` | yes | SGLang's check that runs the model: one token from a prompt of token 0, greedily. 200 `{"status":"ok"}` once it comes, or once the engine has stepped while it waited (a busy engine is alive); 503 where the engine has failed, or it did neither in 20 s, or a step in flight has run 20 s or more (said at once, with how long, against the step watchdog's bound), or the model is loading or the server drains. One probe runs at a time and its answer is kept 5 s: probes that come meanwhile are given it and add no work. Its sequence counts in the scheduler's figures as any does (one at most every 5 s), but the probe is not a request in flight (`glyd_requests_in_flight`, `--max-in-flight`): an autoscaler's in-flight signal reads 0 on an idle server that is probed, and a probe is never refused for the bound |
@@ -314,9 +316,9 @@ loaded or unloaded while the server runs (they are given as it starts: see LoRA 
 `/is_sleeping`, `/release_memory...`, `/resume_memory...`, `/checkpoint/...`); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
 `/reset_encoder_cache`, `/flush_cache`); sessions (`/open_session`, `/close_session`); pausing (`/pause_generation`, `/continue_generation`, `/pause`,
 `/resume`); profiling (`/start_profile`, `/stop_profile`); render (`/v1/chat/completions/render`, `/v1/completions/render`, `/v1/messages/render`,
-`/v1/responses/render`); native generate routes (`/generate`, `/generate_stream`, `/inference/v1/generate`); Vertex AI (`/vertex`, `/vertex_generate`);
-Cohere (`/cohere/...`); batches (`/v1/messages/batches`, `/v1/batches`, `/v1/chat/completions/batch`); KServe's tensor routes (`/v2/models/...`,
-`/v2/repository/...`); and TensorRT-LLM's, vLLM's and SGLang's own (`/kv_cache_events`, `/kv_event_sources`, `/energy_metrics`, `/_internal/tokenize`,
+`/v1/responses/render`); native generate routes (`/generate`, `/generate_stream`, `/inference/v1/generate`); Vertex AI (`/vertex`, `/vertex_generate`), unless its routes are on (Managed platforms, below);
+Cohere (`/cohere/...`); batches (`/v1/messages/batches`, `/v1/batches`, `/v1/chat/completions/batch`); KServe's tensor routes (`/v2/models/...` unless its
+routes are on, below; `/v2/repository/...`); and TensorRT-LLM's, vLLM's and SGLang's own (`/kv_cache_events`, `/kv_event_sources`, `/energy_metrics`, `/_internal/tokenize`,
 `/scale_elastic_ep`, `/collective_rpc`, `/set_internal_state`, `/set_trace_level`, `/configure_logging`).
 
 Every error is OpenAI's: `{"error": {"message", "type", "param", "code"}}` with the status a client keys on. `type` is `invalid_request_error` (400, 404, 405, 413),
@@ -387,6 +389,59 @@ It sends images too, to small random models that read them (`logitsmodel lfm3-vl
 
 The clients are checked in `tests/clients/`: `run.sh URL [KEY]` runs the OpenAI, Anthropic, Ollama, LangChain and Open Responses checks (the HTTP tests of the Open Responses compliance suite, with every response and stream event checked against the specification's schema in `tests/clients/openresponses/`), each with the newest release of its library, against a running server; `openwebui_check.py`
 checks an Open WebUI container. Claude Code and Open WebUI were run against Qwen3-8B on an RTX 4080 SUPER for v0.34.0 (the numbers are in the pull request).
+
+## Managed platforms: SageMaker, Vertex AI, KServe
+
+The routes these platforms call, beside the API. SageMaker's and KServe's health routes are on always (as before); Vertex's routes and KServe's model
+routes are on only where `--platform-routes LIST` names the platform (`vertex`, `kserve`, `sagemaker`, between commas; `GLYD_PLATFORM_ROUTES`), or, for
+Vertex, where its environment says the server runs there (`AIP_PREDICT_ROUTE` set): with neither, the route table is as it was. Each is guarded by the
+server's key as the API is, where it has one. None of the three platforms has run it: the tests send each platform's requests as its documents and its
+SDKs shape them (`glyd-engine/src/server/platforms.rs`), and no deploy (SageMaker, Vertex, a KServe InferenceService through the Helm chart) has been made.
+
+- SageMaker (vLLM's, SGLang's and TGI's routes): `POST /invocations` with a chat (`messages`), a completion (`prompt`) or an embedding (`input`) body,
+  answered as that route (streamed where it asks), and `GET`, `POST /ping` as `/health`. SageMaker sends to port 8080: `glyd serve MODEL --host 0.0.0.0
+  --port 8080` (the container's entry point does not yet start a model by itself).
+- Vertex AI (a custom container; TGI's and SGLang's shapes): `POST` at `AIP_PREDICT_ROUTE` (`/predict` where the flag alone turns it on; `/vertex` and
+  `/vertex_generate` too) takes `{"instances": [...], "parameters": {...}}` and answers `{"predictions": [...]}` in order: an instance with `messages` is a
+  chat and its prediction the `chat.completion` object; with `prompt`, or TGI's `inputs` with its `parameters` (`max_new_tokens` and the sampling ones),
+  or a string, a completion and its prediction the `text_completion` object. The request's `parameters` go beside each instance's own fields (its own
+  win); none is streamed. At most 64 instances (400 past it), run one after another; the first that fails is the answer, with its status and error.
+  `GET` at `AIP_HEALTH_ROUTE` answers as `/ready` does (200, or 503 while the model loads or the server drains); where it is not set `/health` is the
+  health route. The server listens on `AIP_HTTP_PORT` where no `--port` is given. Vertex's own defaults (`/v1/endpoints/ENDPOINT/deployedModels/MODEL:predict`
+  and the same without `:predict`) are taken; a route that is one of the server's own, or not a path, is refused at the start.
+- KServe v2 (the Open Inference Protocol, as Triton and KServe's runtimes serve it), for the model served (its name as `glyd serve` was given it,
+  `%2F` for a `/`): `GET /v2/models/NAME` its metadata (`{"name", "versions": [], "platform": "glyd", "inputs": [text_input, BYTES], "outputs":
+  [text_output, BYTES]}`), `GET /v2/models/NAME/ready` 200, or 400 while it loads or drains (the body empty, as the protocol has it), and `POST
+  /v2/models/NAME/infer`: the strings of its `BYTES` input (`text_input`, or its one input of that type; at most 64) each a completion, its inputs of one
+  value (`max_tokens`, `temperature`, `top_p`, `top_k`, `seed` or `random_seed`, `stop` or `stop_words`, the penalties: Triton's TensorRT-LLM backend's
+  names) and its `parameters` that completion's fields; the answer is `{"model_name", "model_version", "id", "parameters", "outputs": [{"name":
+  "text_output" (or the one output the request names), "datatype": "BYTES", "shape": [N], "data": [texts]}]}`. Each also with `/versions/V` before its
+  last part. Another model's name is 404, an input it does not read 400, in KServe's error body (`{"error": "..."}`). `/v2/health/live`,
+  `/v2/health/ready` and `/v2` are as above.
+- The bytes a prediction's or an inference's answers hold are counted as they are made: each token's text, its log-probabilities (with their `bytes`)
+  and its ids, as the answer writes them, before they are held, and each instance's answer as it is written; a prompt's echo and its ids before it
+  runs. One request's answers may hold `--platform-answer-bytes` (32 MiB where not given); one client's requests (its address, an IPv6 one by its /64)
+  4 times that at once, all of them 16 times. Past its own budget the request stops within a token: its instance is cancelled as one whose client
+  went (`cancelled`, `answer budget`), what was made is let go, and the answer is 400 naming the budget, nothing of it partial; past its client's share
+  429, past all 503. A prediction is one object of every instance's answer, so its answers are held until the last has run, which the budget bounds; of
+  a KServe text only its text is held.
+- A prediction's `parameters` (and an inference's fields beside its texts) may be at most 64 KiB of JSON (413 past it), and are kept once: each instance's
+  request is made of them as it is about to run and let go of once it has. What a platform request holds beside its body as it came (its parsed form,
+  KServe's texts, the request of the instance that runs) is counted in its address's share of bodies with the body (`--max-body-bytes-per-address`):
+  429 where the share has no room.
+- Before any instance runs, each is read as its route's handler reads it (a number it would refuse, a float or a string where it takes an integer, a
+  negative, is refused here too) and an estimate of what its answers may come to is made (its prompts times `n` times its most tokens, the
+  log-probabilities listed, an echo): a request whose estimate passes the budget is refused at once (400). The estimate is a cheap early refusal, not the
+  limit. An instance may ask for at most 4 choices, a request for at most 64 in all; `prompt_logprobs` (and `echo` with `logprobs`, which asks for
+  them) is not answered on these routes (400): they are made one prompt token a step where the count does not see them come.
+- A prediction or an inference is a request for a reply as the API's are: the bounds of the queue and of concurrent requests
+  (`--max-concurrent-requests`, `--max-queued-requests`, `--max-queued-tokens`, `--kv-free-floor`) hold it, it counts as one request in flight, and an
+  embedding model refuses it. Its instances (or texts) run one after another, at most 64, and before each the bounds are read again (a request of many
+  instances is held to them as that many requests one after another are) and the drain is looked at (503 once the server drains). Each instance runs
+  as the request `vertex-RID-K` or `kserve-RID-K` (RID the request's `X-Request-Id`, or 128 random bits, never the server's count of requests, which a
+  client could read and take first; K the instance's place), which
+  `/v1/glyd/requests/cmpl-vertex-RID-K/cancel` (`chatcmpl-` for a chat) and the cancel of every request reach. A client that leaves stops it: the
+  instance that runs is cancelled as any request whose client goes is, and no later one runs.
 
 ## /v1/responses
 
@@ -1823,6 +1878,44 @@ counts those found on the GPU, and tells them by the same rule (a request with a
 - Measured on an RTX 4080 SUPER with gemma-4-12B (benchmarks/gpu/rtx4080s-kv-host-tier-2026-12-02 as it first was, and
   benchmarks/gpu/rtx4080s-kv-host-tier-after-fix-2026-12-03 with the copies made as above).
 - Still to come (#569): preemption by swap (#328) keeping its pages in the same store.
+
+## A conversation's KV blocks in a file
+
+llama.cpp saves a slot's cache to a file and restores it (`--slot-save-path`, `POST /slots/ID?action=save|restore`), and mlx-lm saves a prompt cache to a
+file that later runs load. Here a conversation's blocks are saved by its tokens, in the form the host tier of KV pages holds them (above), and restored into
+that tier, so that a request that begins with them after a restart has them copied back instead of run again.
+
+- `glyd serve MODEL --kv-file-dir DIR` turns the routes on (off where it is not given: 404): the files are `DIR/NAME.glydkv`, and nothing else is read or
+  written. A name is 1 to 64 letters, digits, `.`, `_` and `-`, beginning with a letter or a digit, and none of Windows' device names (`NUL`, `CON`,
+  `COM1`, ...): no separator, no `..`, no leading dot, so no request names a path outside the directory. The host tier must be on (`--kv-host-memory`, on by default: 409 where it is off).
+- The routes are the account's own, as the cancel of every request is: from this computer's own address, with the account's secret in `X-Glyd-Auth`
+  (`service::control_auth`'s MAC of the request; docs/service.md), else 403; the server's key too where it has one.
+- `POST /v1/glyd/kv/save {"name", "messages" | "prompt", "cache_salt"}`: the conversation's tokens are the request's prompt as the chat route (`messages`,
+  its template, the next turn opened) or the completions route (`prompt`, text or token ids) would run it, within the context and with no image; the file
+  holds the longest start of them the server holds by name in the request's `cache_salt`'s scope (whole blocks of 16 tokens: on the GPU, where each is
+  copied to the host tier for it and stays on the GPU, or in the host tier), with those tokens' ids. Answer: `{"name", "tokens", "of_tokens", "blocks",
+  "bytes", "form"}`; 404 where it holds none of them (run the conversation first).
+- What a file holds is as private as the conversation: its token ids are its text (with the model's tokenizer), beside its keys and values. Keep the
+  directory the account's alone. A restore trusts the file's author with the replies to every request that begins with its tokens in its scope: its
+  SHA-256 is a check against damage, not a signature; restore only files this account wrote.
+- `POST /v1/glyd/kv/restore {"name"}`: every block of the file is read against the engine (its layout, its name, the engine's fingerprint) before any
+  enters the host tier, and a file with one this engine cannot read is refused whole (400) with nothing kept; then its blocks are put in the host tier
+  under their names, the least recently used of the tier's going for their
+  room. Answer: `{"name", "tokens", "blocks"}`. A request that begins with those tokens, in the same `cache_salt`'s scope, then has them copied back (the
+  usage counts them as cached tokens by the usual rule: Endpoints, above). Refused: a file that is not there (404); a file of another model, revision or
+  level, said by name (`the KV file NAME holds org/m (revision R) at level L; this server serves ...`, 409); blocks of another engine's form (its
+  fingerprint: the model's description, its rings' groups and forms, its 12-bit tables, its states' sizes; 409); a file that is damaged, cut short or not
+  of this format (400).
+- The file (version 1, every number little-endian): `GLYDKV\r\n`, the version, a JSON header (`model`, `revision`, `level`, `engine`, `form`: `bf16` or
+  `lossless12`, `block_tokens`: 16, `scope`: the chain's root, not the salt, `saved_at`), the token ids, the blocks (each its name, its bytes as the host
+  tier holds them: bf16 pages as their bytes, 12-bit pages as they are, and a recurrent model's states at its end where they are kept), and the SHA-256 of
+  all before it. A file is written readable by the account alone and whole: a new file of a random name in the directory, synced, then renamed over the
+  name (a link at the name is replaced, not followed); a file is read only where its name is a plain file (a link is refused), at most the host tier's
+  bytes and its tokens. Its reader is a fuzz target (`fuzz/fuzz_targets/kv_file.rs`).
+- Held by: `a_conversation_saved_and_restored_goes_on_as_one_never_stopped` (the scheduler: saved from the GPU, restored into a new scheduler's tier, the
+  next turn the same tokens with its start copied back, not run), `a_saved_conversation_is_restored_by_a_new_server_and_goes_on_the_same` (the routes:
+  a new server, the same reply, the refusals), and on a GPU a small random model saved, the server stopped and started again, restored, and the same
+  request's reply token for token the first's, its start found.
 
 ## The scheduler
 
