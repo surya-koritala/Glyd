@@ -1981,12 +1981,43 @@ fn hashes_match(name: &str, e: &Value, rows: usize, cols: usize, w: &[u16]) -> i
 /// or I64). The weights a reader of the save multiplies by: what a CPU reference runs a saved model on. Tensors of another type (a Hummingbird layer's I8 signs) are
 /// left out.
 pub fn decoded(dir: &Path, threads: usize, decoder: &Decoder) -> io::Result<Vec<(String, Vec<u64>, Vec<f32>)>> {
+    let mut out = Vec::new();
+    decoded_each(dir, threads, decoder, &mut |name, shape, v| out.push((name, shape, v.f32s())))?;
+    Ok(out)
+}
+
+/// A tensor's values as [`decoded_each`] gives them: a pack's, and a saved BF16 tensor's, as bf16 bits (every value a pack decodes to is a bf16: a scale times
+/// a code, rounded once); an F32 or I64 tensor's as f32.
+pub enum Values {
+    Bf16(Vec<u16>),
+    F32(Vec<f32>),
+}
+
+impl Values {
+    /// The values as f32 (a bf16's bits widened: exact).
+    pub fn f32s(&self) -> Vec<f32> {
+        match self {
+            Values::Bf16(w) => w.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect(),
+            Values::F32(v) => v.clone(),
+        }
+    }
+
+    /// The bytes they hold.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Values::Bf16(w) => 2 * w.len(),
+            Values::F32(v) => 4 * v.len(),
+        }
+    }
+}
+
+/// [`decoded`], each tensor handed to `each` as it is cut (its name, its shape, its values, bf16 where they are: half the bytes of f32), so a reader holds no
+/// more than it keeps: the CPU backend's load of a saved directory at a lossy level.
+pub fn decoded_each(dir: &Path, threads: usize, decoder: &Decoder, each: &mut dyn FnMut(String, Vec<u64>, Values)) -> io::Result<()> {
     verify(dir, threads, decoder)?;
     let m = json::parse(&std::fs::read_to_string(dir.join("glyd.json"))?).map_err(bad)?;
     let old = OLD_FORMATS.contains(&m.get("format").and_then(Value::as_str).unwrap_or(""));
     let saved = Checkpoint::open(dir)?;
-    let f32_of = |w: &[u16]| w.iter().map(|&x| f32::from_bits((x as u32) << 16)).collect::<Vec<f32>>();
-    let mut out = Vec::new();
     let mut buffers = HashSet::new();
     for (name, e) in m.get("packs").and_then(Value::as_object).unwrap_or(&[]) {
         let layout =
@@ -1995,20 +2026,22 @@ pub fn decoded(dir: &Path, threads: usize, decoder: &Decoder) -> io::Result<Vec<
         buffers.extend(layout.buffers().0.iter().map(|(b, _)| format!("{key}{b}")));
         let on = if is_rows(e) { &Decoder::Cpu } else { decoder };
         let (rows, cols, w) = decode(&saved, name, e, old, on)?;
-        out.extend(held(name, e, rows, cols, &w)?.into_iter().map(|t| (t.name.to_string(), t.shape, f32_of(&t.w))));
+        for t in held(name, e, rows, cols, &w)? {
+            each(t.name.to_string(), t.shape, Values::Bf16(t.w.into_owned()));
+        }
     }
     for name in saved.names().filter(|n| !buffers.contains(*n)) {
         let (f, t) = saved.get(name).ok_or_else(|| bad(format!("{name}: not in the safetensors")))?;
         let b = f.read(t)?;
-        let v: Vec<f32> = match t.dtype.as_str() {
-            "BF16" => b.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
-            "F32" => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
-            "I64" => b.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap_or_default()) as f32).collect(),
+        let v = match t.dtype.as_str() {
+            "BF16" => Values::Bf16(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()),
+            "F32" => Values::F32(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
+            "I64" => Values::F32(b.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap_or_default()) as f32).collect()),
             _ => continue,
         };
-        out.push((name.to_string(), t.shape.clone(), v));
+        each(name.to_string(), t.shape.clone(), v);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// What a verify found.

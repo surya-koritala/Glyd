@@ -2529,21 +2529,20 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let model = a.need(1, "MODEL")?.to_string();
     let name = said_name(&model);
     let base = levels::split_tag(&model).0.to_string();
-    if layout != Layout::Tiered {
+    // (a saved directory, glyd-v7: at its own level, or the one asked if it is the same; its packs are decoded on the CPU, as a lossy level's are)
+    let saved = v7_layout(&model)?;
+    let layout = match saved {
+        Some(have) => v7_level(&model, Some(have), Some(layout).filter(|&l| l != Layout::Tiered))?.unwrap_or(have),
+        None => layout,
+    };
+    if layout == Layout::Hummingbird {
         return Err(Refusal::unsupported(
-            format!(
-                "{name} at the {} level on the CPU: the CPU backend runs the penguin level alone (the release's weights as stored); a lossy level's packs are made for the GPU",
-                level_name(layout)
-            ),
-            format!("Run it as released on the CPU: glyd run {base} --device cpu; :{} runs on an NVIDIA GPU", level_name(layout)),
+            format!("{name} at the hummingbird level on the CPU: {}", crate::plan::CPU_NO_HUMMINGBIRD),
+            format!("Run it at another level on the CPU: glyd run {base}:wren --device cpu; :hummingbird runs on an NVIDIA GPU"),
         ));
     }
-    if v7_layout(&model)?.is_some() {
-        return Err(Refusal::unsupported(
-            format!("{name} is a directory of packs made for the GPU's kernels: the CPU backend reads a release's own files"),
-            "Give the model's Hub name, or its own directory (config.json and its safetensors), with --device cpu",
-        ));
-    }
+    // (a lossy level, or a saved directory at penguin: its packs, made here or taken from the cache or the Hub, decoded to bf16 as the model loads)
+    let packed = saved.is_some() || layout != Layout::Tiered;
     // (--cpu-threads: the most threads a product takes, the computer's cores where it is not given; no bit of a reply depends on it)
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = match a.flag("cpu-threads") {
@@ -2568,24 +2567,45 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     crate::support::context_check(&name, fam, sh.max_ctx, asked)?;
     let most = sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX));
     let free = crate::offload::host_memory().unwrap_or(8 << 30);
-    let fit = crate::plan::cpu_fit(&sh, free, asked, most).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+    let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, packed).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
     let why = if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) { "--device cpu" } else { "no GPU was found" };
     ui.borrow_mut().line(&format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS));
     // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
-    ui.borrow_mut().line(&cpu_plan_line(crate::quantized::lossy_source(&base).as_ref(), &fit.text()));
+    let line = match packed {
+        true => cpu_level_line(level_name(layout), &fit.text()),
+        // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
+        false => cpu_plan_line(crate::quantized::lossy_source(&base).as_ref(), &fit.text()),
+    };
+    ui.borrow_mut().line(&line);
     // (the release's own directory: here, in the cache, else downloaded, the disks checked first)
-    let dir = if Path::new(&model).join("config.json").exists() {
-        PathBuf::from(&model)
-    } else {
-        match Source::find(&model) {
-            Ok(s) => s.dir,
+    let release = |ui: &RefCell<Ui>| -> Done<PathBuf> {
+        if Path::new(&base).join("config.json").exists() {
+            return Ok(PathBuf::from(&base));
+        }
+        match Source::find(&base) {
+            Ok(s) => Ok(s.dir),
             Err(_) => {
-                let (hub, remote, wanted) = store::hub_plan_as(&model, ui, true)?;
+                let (hub, remote, wanted) = store::hub_plan_as(&base, ui, true)?;
                 first_run_checks(&name, 0, Layout::Tiered, None, hub.missing(&remote, &wanted))?;
-                store::download(&hub, &remote, &wanted, &model, ui)?;
-                Source::find(&model).map_err(cannot)?.dir
+                store::download(&hub, &remote, &wanted, &base, ui)?;
+                Ok(Source::find(&base).map_err(cannot)?.dir)
             }
         }
+    };
+    let dir = match (saved, packed) {
+        (Some(_), _) => PathBuf::from(&model),
+        (None, false) => release(ui)?,
+        // (a lossy level: the pack in the cache or the Hub's pre-packed repo, else packed here from the release's files, once, into the cache, as a GPU's
+        // first run packs it)
+        (None, true) => match pre_packed(&base, layout, ui)? {
+            Some(d) => d,
+            None => {
+                let src = release(ui)?;
+                let s = Source::find(&src.to_string_lossy()).map_err(cannot)?;
+                let cfg = crate::runtime::config::ModelConfig::load(&s.dir).map_err(cannot)?;
+                store::pack(&s, &base, &cfg, layout, fit.weights, ui)?
+            }
+        },
     };
     // (an embedding model's vectors are the GPU's path alone: src/embed.rs)
     if crate::embed::Spec::read(&dir).map_err(cannot)?.is_some() {
@@ -2597,8 +2617,11 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let cd = dir_config(&dir, &name)?;
     ui.borrow_mut().status(&loading_status(&name, false));
     crate::runtime::reference::set_threads(threads);
-    let e = crate::runtime::cpu::CpuModel::load(&dir, &cd, fit.context)
-        .map_err(|e| Refusal::unsupported(format!("{name} on the CPU backend: {}", e.msg), ANOTHER_ON_CPU))?;
+    let e = match packed {
+        true => crate::runtime::cpu::CpuModel::load_saved(&dir, &cd, fit.context, threads),
+        false => crate::runtime::cpu::CpuModel::load(&dir, &cd, fit.context),
+    }
+    .map_err(|e| Refusal::unsupported(format!("{name} on the CPU backend: {}", e.msg), ANOTHER_ON_CPU))?;
     let (bytes, vocab) = (e.weights_bytes(), e.vocab());
     let tok = Tok::load_with(&dir, &cd).map_err(cannot)?;
     let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
@@ -2612,8 +2635,12 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     );
     let info = (!served.is_empty()).then(|| {
         let held = e.held();
-        let weights = "penguin level: the release's weights as stored (lossless), on the CPU backend";
-        let about = about(served, &dir, requested(served, a.has("lossy")), "penguin", true, weights, held.as_ref(), None);
+        let level = level_name(layout);
+        let weights = match packed {
+            false => "penguin level: the release's weights as stored (lossless), on the CPU backend".to_string(),
+            true => format!("{level} level: its packs decoded to bf16, on the CPU backend"),
+        };
+        let about = about(served, &dir, requested(served, a.has("lossy")), level, layout == Layout::Tiered, &weights, held.as_ref(), None);
         server::Info { about, gpu: None, held, concurrency: 1, window: fit.context, refused: &[], started }
     });
     Ok((Box::new(e), tok, chat, defaults, vocab, line, info))
@@ -2629,6 +2656,12 @@ fn cpu_plan_line(source: Option<&(String, &'static str)>, fit: &str) -> String {
             format!("Plan: penguin on the CPU, the quantized {kind}'s weights ({q}) decoded, as lossy as the {what}: {fit}.")
         }
     }
+}
+
+/// The CPU backend's plan line at `level` from a save's packs (a lossy level's, or a saved directory's at penguin): the packs decoded to bf16, the level's
+/// values with the reference's arithmetic.
+fn cpu_level_line(level: &str, fit: &str) -> String {
+    format!("Plan: {level} on the CPU, its packs decoded to bf16 (the level's values; held as bf16, so no smaller than penguin's): {fit}.")
 }
 
 /// What a refusal of a model on the CPU backend says to do instead.

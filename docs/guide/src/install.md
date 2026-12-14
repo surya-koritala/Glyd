@@ -7,7 +7,7 @@
 | Linux x86_64, NVIDIA Ampere or newer, driver 535 or newer (570 for Blackwell; 580 for a build with CUDA 13 kernels alone) | The engine: `run`, `serve`, `fit`, `doctor`. |
 | Linux x86_64, NVIDIA older than Ampere (Turing and before) | Refused: "older than the engine runs on". |
 | Linux aarch64 (Grace, Jetson, DGX Spark) | The engine, planned as on x86_64 and built and unit-tested for aarch64 (CI, no GPU); it has not run a model on one yet. |
-| macOS, Apple silicon | The engine on the CPU backend: `run`, `serve`, `fit`, `doctor`, at the lossless level, correct and slow (below). The Metal backend is planned ([#186](https://github.com/surya-koritala/Glyd/issues/186)). From the release after v0.37.0, the Mac's tarball holds `glyd` with the engine linked. |
+| macOS, Apple silicon | The engine on the CPU backend: `run`, `serve`, `fit`, `doctor`, at the lossless level and at kestrel, linnet and wren, correct and slow (below). The Metal backend is planned ([#186](https://github.com/surya-koritala/Glyd/issues/186)). From the release after v0.37.0, the Mac's tarball holds `glyd` with the engine linked. |
 | Windows x86_64, NVIDIA Ampere or newer, driver 535 or newer | From v0.34.0 a zip with `glyd.exe` (the engine linked in; its kernels are in the program, so no GPU library), and `install.ps1` (below). The release workflow builds it and installs it on a runner with no GPU; a first chat on a Windows GPU is still to be shown ([#159](https://github.com/surya-koritala/Glyd/issues/159)). [Ibis](ibis.md) has PowerShell scripts for its own model. |
 | AMD (RDNA 3 and 4) | A development build: `GLYD_HIP=1 cargo build --release -p glyd --features engine`. Not in releases. |
 | No GPU (Linux x86_64 or aarch64) | The engine on the CPU backend, as on a Mac (below): the engine's bundle, `--engine=cpu` with the release script. |
@@ -47,8 +47,10 @@ Where no GPU is found (a Mac, a machine without one), `glyd run` and `glyd serve
 line; `--device cpu` asks for it on a machine with a GPU, `--device gpu` refuses to fall back. What it is and what it is not:
 
 - It runs a model of every family the engine describes (the families of [Models](models.md); a family whose description it cannot run is
-  refused in words) at the lossless level alone: the release's own weights, as stored. A lossy level (`:kestrel`, `:linnet`, `:wren`) is made
-  for the GPU's kernels and is refused on the CPU, naming the run that loads the model. A quantized GGUF file or checkpoint runs, decoded as on a GPU.
+  refused in words) at the lossless level: the release's own weights, as stored. A lossy level (`:kestrel`, `:linnet`, `:wren`) runs too: the
+  model is packed at the level as for a GPU (or the pack is taken from the cache or the Hub), and its packs are decoded to bf16 as it loads, so
+  the replies are the level's. Its memory is not smaller than penguin's: the decoded weights are two bytes a parameter, and twice that while
+  they load. `:hummingbird` is the GPU's. A quantized GGUF file or checkpoint runs, decoded as on a GPU.
 - It is the engine's reference arithmetic of the layer kinds, the one every GPU kernel is checked against: correct (its logits are the reference's,
   bit for bit), and slow. Nothing on it is tuned yet: expect a few tokens a second for a model of 1B parameters, fewer for a larger one, and a
   prompt read at about the same rate (LFM3-1.7B on an Apple M1 Max: about 8 tokens a second written, 7 read). One request at a time; a server

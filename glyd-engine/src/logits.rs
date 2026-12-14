@@ -930,19 +930,29 @@ pub const KINDS_REF: &str = "the model's description (src/runtime/describe.rs) o
 pub struct CpuBackend {
     dir: PathBuf,
     chunk: usize,
+    /// Whether `dir` is a save (glyd-v7) whose packs the backend decodes (`CpuModel::load_saved`).
+    saved: bool,
     m: Option<crate::runtime::cpu::CpuModel>,
     last: Vec<f32>,
 }
 
 impl CpuBackend {
     pub fn new(dir: &Path, chunk: usize) -> CpuBackend {
-        CpuBackend { dir: dir.to_path_buf(), chunk, m: None, last: Vec::new() }
+        CpuBackend { dir: dir.to_path_buf(), chunk, saved: false, m: None, last: Vec::new() }
+    }
+
+    /// The CPU backend on the save `dir` (a level's packs, decoded as it loads).
+    pub fn saved(dir: &Path, chunk: usize) -> CpuBackend {
+        CpuBackend { saved: true, ..CpuBackend::new(dir, chunk) }
     }
 
     fn model(&mut self) -> Result<&mut crate::runtime::cpu::CpuModel> {
         if self.m.is_none() {
             let c = crate::runtime::config::ModelConfig::load(&self.dir)?;
-            let mut m = crate::runtime::cpu::CpuModel::load(&self.dir, &c, 1024)?;
+            let mut m = match self.saved {
+                true => crate::runtime::cpu::CpuModel::load_saved(&self.dir, &c, 1024, 2)?,
+                false => crate::runtime::cpu::CpuModel::load(&self.dir, &c, 1024)?,
+            };
             m.set_chunk(self.chunk);
             self.m = Some(m);
         }
@@ -1023,6 +1033,32 @@ pub fn cpu_backend_held(id: &str, dir: &Path, fx: &Fixture, chunk: usize) -> Res
             v.identical,
             v.mean_kl,
             v.max_kl,
+            t0.elapsed().as_secs_f64()
+        ),
+    ))
+}
+
+/// The CPU backend at a lossy `level` (kestrel, linnet or wren) on a case's random model in `dir`: the model packed at the level by the packer that makes
+/// the GPU's packs (`pack::run_with`, into `dir`'s `packed-LEVEL`), its packs decoded as the backend loads them, its rows held to the case's penguin
+/// fixture `fx` within the level's own bound from the lossless level (`level_bound`: the bound the GPU's rows at that level are held to). Whether it
+/// holds, and its line.
+pub fn cpu_backend_level(id: &str, dir: &Path, fx: &Fixture, level: &str, chunk: usize) -> Result<(bool, String)> {
+    let layout = crate::levels::layout_of(level).ok_or_else(|| Error(format!("{level}: not a level")))?;
+    let bound = level_bound(id, level)?;
+    let t0 = std::time::Instant::now();
+    let out = dir.join(format!("packed-{level}"));
+    crate::pack::run_with(&dir.to_string_lossy(), &out, 2, layout, true)?;
+    let got = drive(&mut CpuBackend::saved(&out, chunk), &fx.prompt, &fx.decode, &fx.long)?;
+    let v = compare(fx, &bound, &got);
+    Ok((
+        v.ok,
+        format!(
+            "{} {id:12} {level:8} {} rows against the penguin fixture: KL mean {:.2e} max {:.2e} [{}] ({:.1} s)",
+            if v.ok { "PASS" } else { "FAIL" },
+            v.rows,
+            v.mean_kl,
+            v.max_kl,
+            bound_words(&bound),
             t0.elapsed().as_secs_f64()
         ),
     ))
@@ -9100,6 +9136,43 @@ mod tests {
         assert_eq!(lines.iter().filter(|(_, l)| l.contains("bits-equal 14") && l.contains("every one to the bit")).count(), 4, "{lines:#?}");
         // (the dense kind's fixture is transformers': the backend is held to the kinds' reference run beside it, every row to the bit)
         assert!(lines.iter().any(|(_, l)| l.contains("dense") && l.contains("14 of 14 rows to the bit") && l.contains("within its bound")), "{lines:#?}");
+    }
+
+    /// The CPU backend at the lossy levels (kestrel, linnet, wren): three cases' random models (the plain dense kind, LFM's short convolutions, Gemma 4's
+    /// windows and soft-capped head) packed at each level by the packer the GPU's packs come from, the packs decoded as the backend loads them, every row
+    /// within the level's bound from the penguin fixture (`level_bound`, the bound the GPU's rows at the level are held to), and a level's rows not the
+    /// penguin fixture's to the bit (the packs were decoded, not the release read).
+    #[test]
+    fn the_cpu_backend_runs_the_lossy_levels() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
+        let ids = ["dense", "lfm3", "gemma4"];
+        let lines: Vec<(bool, String)> = std::thread::scope(|s| {
+            let jobs: Vec<_> = cases()
+                .into_iter()
+                .filter(|c| ids.contains(&c.id))
+                .map(|c| {
+                    let fixtures = &fixtures;
+                    s.spawn(move || -> Vec<(bool, String)> {
+                        let Weights::Random(make) = &c.weights else { return vec![(false, format!("FAIL {}: not a random model", c.id))] };
+                        let dir = std::env::temp_dir().join(format!("glyd-cpulevels-{}-{}", c.id, std::process::id()));
+                        let out = (|| -> Result<Vec<(bool, String)>> {
+                            make(&dir)?;
+                            let fx = Fixture::read(&fixtures.join(fixture_name(c.id, None, "penguin")))?;
+                            ["kestrel", "linnet", "wren"].iter().map(|l| cpu_backend_level(c.id, &dir, &fx, l, 64)).collect()
+                        })();
+                        let _ = std::fs::remove_dir_all(&dir);
+                        out.unwrap_or_else(|e| vec![(false, format!("FAIL {:12} {}", c.id, e.msg))])
+                    })
+                })
+                .collect();
+            jobs.into_iter().flat_map(|j| j.join().expect("a case's thread")).collect()
+        });
+        lines.iter().for_each(|(_, l)| println!("{l}"));
+        assert_eq!(lines.len(), 9, "{lines:#?}");
+        let bad: Vec<&String> = lines.iter().filter(|(ok, _)| !ok).map(|(_, l)| l).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+        // (each level moved the rows: its packs, not the release's weights)
+        assert!(lines.iter().all(|(_, l)| !l.contains("KL mean 0.00e0 max 0.00e0")), "{lines:#?}");
     }
 
     /// Every case with a random model on the CPU backend through its step, against its reference fixture: the layer kinds' reference's own rows to the bit, a
