@@ -192,11 +192,23 @@ pub fn limits_words(l: &Limits, files: Option<(u64, u64)>) -> String {
     format!("connections: up to {} at once{from}, {per} (--max-connections-per-address), {body} (--max-body-bytes-per-address), an IPv6 /{v6} one address (--ipv6-share-prefix)", l.open)
 }
 
+/// The connections of the process's listeners (`process`), once sized.
+static PROCESS: std::sync::OnceLock<Arc<Conns>> = std::sync::OnceLock::new();
+
 /// The connections of the process's listeners, held to one bound and one share for all (the open files are the process's): sized at the first call.
 pub fn process() -> Arc<Conns> {
-    static P: std::sync::OnceLock<Arc<Conns>> = std::sync::OnceLock::new();
-    P.get_or_init(|| Conns::new(process_limits(MAX_OPEN, "glyd"))).clone()
+    PROCESS.get_or_init(|| Conns::new(process_limits(MAX_OPEN, "glyd"))).clone()
 }
+
+/// The client addresses that hold a connection of the process's listeners now (0 before any listener): `glyd_client_addresses`, which shows the requests
+/// `glyd service` passes on counted for each caller (#1130) and not as one.
+pub fn process_addresses() -> usize {
+    PROCESS.get().map_or(0, |c| c.state().by_address.len())
+}
+
+/// `glyd service`'s caller lines (#1130) a model's server was sent: read (a caller verified), and not read (a line from another address, without the
+/// secret, stale, doubled or for another request): `glyd_caller_lines_total{outcome}`.
+pub static CALLER_LINES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// A listener's connections bounded only by `MAX_OPEN`, with no share of an address's: a test's own listener.
 #[cfg(test)]

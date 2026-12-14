@@ -319,9 +319,10 @@ pub(crate) const CALLER_HEADER: &str = "X-Glyd-Caller";
 /// The longest `CALLER_HEADER` value a model's server reads: an IPv6 address, a key, a time and a MAC fit in well under it.
 const CALLER_MOST: usize = 256;
 
-/// The MAC of a caller's line (`CALLER_HEADER`).
+/// The MAC of a caller's line (`CALLER_HEADER`), under a key of its own derived from the account's secret (an HMAC of a fixed label), never the secret itself.
 fn caller_mac(secret: &str, port: u16, addr: &str, key: &str, rid: &str, ts: &str) -> String {
-    hex(&hmac_sha256(secret.as_bytes(), format!("glyd-caller\0{port}\0{addr}\0{key}\0{rid}\0{ts}").as_bytes()))
+    let derived = hmac_sha256(secret.as_bytes(), b"glyd-caller-key");
+    hex(&hmac_sha256(&derived, format!("glyd-caller\0{port}\0{addr}\0{key}\0{rid}\0{ts}").as_bytes()))
 }
 
 /// The value of `CALLER_HEADER` for a request passed on to the model's server on `port`: from `addr` (as the shares count it), with the key it matched, and
@@ -1704,6 +1705,26 @@ impl Request {
     }
 }
 
+/// Whether a request's head (without its blank line) is lines ended by CRLF, none holding another CR, LF or NUL, and no header line folded onto the last
+/// (beginning with a space or a tab).
+fn head_ok(head: &[u8]) -> bool {
+    let (mut rest, mut first) = (head, true);
+    loop {
+        let (line, next) = match rest.windows(2).position(|w| w == b"\r\n") {
+            Some(p) => (&rest[..p], Some(&rest[p + 2..])),
+            None => (rest, None),
+        };
+        if line.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) || (!first && matches!(line.first(), Some(b' ' | b'\t'))) {
+            return false;
+        }
+        first = false;
+        match next {
+            Some(n) => rest = n,
+            None => return true,
+        }
+    }
+}
+
 /// A request read from `s`: its head (capped), and its body by Content-Length (capped; a chunked body is refused).
 fn read_request(s: &mut Stream, times: &crate::server::Times) -> Result<Request, (u16, String)> {
     // (the head within its time (HEAD_TIMEOUT) and the body within its time (BODY_TIMEOUT) after it, each the whole: a client that sends a byte a minute, in plain or
@@ -1725,6 +1746,11 @@ fn read_request(s: &mut Stream, times: &crate::server::Times) -> Result<Request,
             Err(e) => return Err(crate::server::read_failure(&e)),
         }
     };
+    // (a CR, LF or NUL inside the request line or a header line, or a line folded onto the last, is refused: passed on, a bare LF would be a header line of
+    // its own at the model's server, one the service drops or sets itself, #1130)
+    if !head_ok(&buf[..end]) {
+        return Err((400, "a CR, LF or NUL inside the request line or a header, or a header line folded onto the last, is not taken".into()));
+    }
     let head = String::from_utf8_lossy(&buf[..end]).into_owned();
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or("").split(' ');
@@ -5405,6 +5431,39 @@ pub(crate) mod tests {
         sv.pool.shutdown();
     }
 
+    /// A CR, LF or NUL inside a header or the request line, or a folded header line, is refused 400 by the service (#1130): passed on, a bare LF would make
+    /// a header line of its own at the model's server (another request id, Host or caller line); nothing of such a request reaches the model's server.
+    #[test]
+    fn the_service_refuses_a_bare_line_break_or_nul_in_a_head() {
+        for (h, ok) in [
+            (&b"GET / HTTP/1.1\r\nHost: x\r\nX-A: b"[..], true),
+            (b"GET / HTTP/1.1\r\nX-Foo: a\nX-Request-Id: injected\r\nHost: x", false),
+            (b"GET / HTTP/1.1\r\nX-Foo: a\rX-Request-Id: injected", false),
+            (b"GET / HTTP/1.1\r\nX-Foo: a\0b", false),
+            (b"GET /\n HTTP/1.1\r\nHost: x", false),
+            (b"GET / HTTP/1.1\r\nX-Foo: a\r\n X-Request-Id: folded", false),
+            (b"GET / HTTP/1.1\r\nX-Foo: a\r\n\tfolded", false),
+        ] {
+            assert_eq!(head_ok(h), ok, "{}", String::from_utf8_lossy(h));
+        }
+        let f = Fakes::new();
+        let (addr, sv) = live_service(&f, None, None, true);
+        let starts = f.starts.load(Ordering::SeqCst);
+        for inject in ["X-Foo: a\nX-Request-Id: injected-zzz", "X-Foo: a\nHost: evil.example", "X-Foo: a\nX-Glyd-Caller: junk", "X-Foo: a\0b"] {
+            let body = r#"{"model":"a/x","stream":true}"#;
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(
+                format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\n{inject}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                    .as_bytes(),
+            )
+            .unwrap();
+            let (st, out) = answered(&mut c);
+            assert!(st == 400 && !out.contains("X-Request-Id: injected"), "{inject:?}: {out}");
+        }
+        assert_eq!(f.starts.load(Ordering::SeqCst), starts, "no model was loaded for them");
+        sv.pool.shutdown();
+    }
+
     /// Model servers that are real front ends (`server::frontend`) on this computer, each held to `conns`; their engines' queues are kept and never read, so
     /// a completion waits, holding its connection.
     struct Fronts {
@@ -5481,6 +5540,7 @@ pub(crate) mod tests {
             )
         };
         let info = |from| ask(from, "GET /v1/glyd/info?model=a/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let read_before = crate::server::conns::CALLER_LINES[0].load(Ordering::SeqCst);
         let Some(first) = chat(a) else { return sv.pool.shutdown() };
         let second = chat(a).unwrap();
         until(|| conns.of(a.into()) == 2, "the first caller's two completions held at the model's server, as that caller's");
@@ -5491,6 +5551,7 @@ pub(crate) mod tests {
         let (st, out) = answered(&mut info(b).unwrap());
         assert!(st == 404 && !out.contains("from this address"), "the other caller is served: {out}");
         assert_eq!(fronts.queues.lock().unwrap().len(), 1, "one model's server");
+        assert!(crate::server::conns::CALLER_LINES[0].load(Ordering::SeqCst) >= read_before + 4, "the lines read are counted (glyd_caller_lines_total)");
         drop((first, second));
         sv.pool.shutdown();
     }

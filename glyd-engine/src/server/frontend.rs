@@ -301,6 +301,9 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         // account's secret (#1130), else the connection's own address; the connection's place and the body's bytes go to that client's share, past it 503)
         let auth = h.auth.clone().or_else(|| h.x_api_key.as_ref().map(|k| format!("Bearer {k}")));
         let client = crate::service::caller_check(peer, ctx.port, h.caller.as_deref(), h.request_id.as_deref(), auth.as_deref());
+        if h.caller.is_some() {
+            super::conns::CALLER_LINES[usize::from(client.is_none())].fetch_add(1, Ordering::Relaxed);
+        }
         if let Err(why) = slot.rekey(client.or(peer)) {
             crate::ops::refused_for(503, why.reason());
             refused.answer(&mut wr, 503, "Retry-After: 1\r\n", &error_body(why.words(), 503), &h).await;

@@ -202,12 +202,22 @@ fn head_line(r: &mut impl BufRead, budget: &mut usize, buf: &mut Vec<u8>) -> std
     Ok(n > 0)
 }
 
+/// A line of the head as it is taken: ended by CRLF, with no other CR, LF or NUL in it (#1130: a bare LF would be a header line here that what is in front,
+/// `glyd service` among them, read as part of another's value). Content-Length repeated and Transfer-Encoding are refused where they are read.
+fn strict_line(buf: &[u8]) -> std::result::Result<(), Rejected> {
+    match buf.strip_suffix(b"\r\n") {
+        Some(l) if !l.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) => Ok(()),
+        _ => Err((400, "a line of the request's head that does not end in CRLF, or holds a CR, LF or NUL, is not taken".to_string())),
+    }
+}
+
 /// The request line and the headers from `r`, within MAX_HEAD bytes and MAX_HEADERS headers; None where the input ends before a request.
 pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Rejected> {
     let (mut budget, mut buf) = (MAX_HEAD, Vec::new());
     if !head_line(r, &mut budget, &mut buf)? {
         return Ok(None);
     }
+    strict_line(&buf)?;
     let line = String::from_utf8_lossy(&buf).into_owned();
     let mut it = line.split_whitespace();
     let mut h = Head {
@@ -230,7 +240,12 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
         caller: None,
     };
     let (mut headers, mut length_seen) = (0, false);
-    while head_line(r, &mut budget, &mut buf)? && buf != b"\r\n" && buf != b"\n" {
+    while head_line(r, &mut budget, &mut buf)? && buf != b"\r\n" {
+        strict_line(&buf)?;
+        // (a line folded onto the last, obs-fold, is refused: it would be read as one header here and as two, or another, by what is in front)
+        if buf[0] == b' ' || buf[0] == b'\t' {
+            return Err((400, "a header line folded onto the last is not taken".to_string()));
+        }
         headers += 1;
         if headers > MAX_HEADERS {
             return Err((431, format!("the request has more than {MAX_HEADERS} headers")));
@@ -7578,6 +7593,34 @@ pub(crate) mod tests {
         }
     }
 
+    /// The model's server takes a head of lines ended by CRLF alone (#1130): a bare LF or CR inside a line, a NUL, a line ended by LF alone, or a folded
+    /// line is refused 400, so that no header can reach it inside another's value past what is in front of it (`glyd service`). A repeated Content-Length
+    /// and a Transfer-Encoding stay refused, never one of them picked.
+    #[test]
+    fn a_head_line_not_ended_by_crlf_or_holding_a_line_break_is_refused() {
+        let (addr, _rx) = listen_bounded(conns::unshared(), None);
+        let send = |head: &[u8]| {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(head).unwrap();
+            raw_status(&mut c)
+        };
+        let (st, out) = send(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert_eq!(st, 200, "{out}");
+        for bad in [
+            &b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Foo: a\nX-Request-Id: injected-zzz\r\nConnection: close\r\n\r\n"[..],
+            b"GET /health HTTP/1.1\r\nX-Foo: a\nHost: evil.example\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Foo: a\rb\r\nConnection: close\r\n\r\n",
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Foo: a\0b\r\nConnection: close\r\n\r\n",
+            b"GET /health HTTP/1.1\nHost: localhost\r\nConnection: close\r\n\r\n",
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Foo: a\r\n X-Request-Id: folded\r\nConnection: close\r\n\r\n",
+            b"POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+            b"POST /health HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+        ] {
+            let (st, out) = send(bad);
+            assert!(st == 400 && !out.contains("X-Request-Id: injected") && !out.contains("X-Request-Id: folded"), "{}: {out}", String::from_utf8_lossy(bad));
+        }
+    }
+
     /// A request to a route that needs the key, sent without it, is refused before its body is read (#1114): it holds none of the bodies' budget, and its
     /// client is answered 401 at once, not after the body's time. With the key its body is read.
     #[test]
@@ -8576,12 +8619,8 @@ pub(crate) mod tests {
         for byte in *b"a\n" {
             let mut r = BufReader::new(Endless(0, byte));
             let e = read_head(&mut r);
-            // (a stream of newlines is blank lines: the first one ends the block with no request; a stream of letters is a line with no end)
-            if byte == b'a' {
-                assert_eq!(e.err().map(|e| e.0), Some(431));
-            } else {
-                assert!(matches!(e, Ok(Some(_)) | Ok(None)));
-            }
+            // (a stream of newlines is lines ended by LF alone, refused at the first (#1130); a stream of letters is a line with no end)
+            assert_eq!(e.err().map(|e| e.0), Some(if byte == b'a' { 431 } else { 400 }));
             assert!(r.get_ref().0 <= MAX_HEAD + (16 << 10), "read {} bytes", r.get_ref().0);
         }
         // the lines that fit are read as they were: the fields the server uses
