@@ -9271,6 +9271,38 @@ fn unlimited_ocr_refuses_what_it_does_not_take_by_name() {
     assert!(describe(&nested).unwrap_err().msg.contains("language_config and at the top"));
 }
 
+/// Unlimited OCR re-saved by transformers' own class (`JW-Hubs/Unlimited-OCR-W4A16-GPTQ`, 2026-10-20: its text model `unlimited_ocr_text` in `text_config`,
+/// its matrices GPTQ INT4 in groups of 32, decoded to 16 bits at load) describes as the original release does, its layers and names the same: the
+/// keys transformers' class writes (`head_dim`, `mlp_bias`, `rope_parameters`, `layer_types`, `mlp_layer_types`) are read and held to the rest (#549).
+/// It was refused for keeping its text model in `text_config`.
+#[test]
+fn unlimited_ocr_as_transformers_class_saves_it_describes_as_the_release() {
+    let quantized = fixture("headers/Unlimited-OCR-W4A16-GPTQ.json");
+    let stored: crate::quantized::Tensors =
+        header_tensors(&quantized).into_iter().map(|(n, (d, shape, _))| (n, (d, shape.iter().map(|x| *x as u64).collect()))).collect();
+    let (cfg, t) = crate::quantized::decoded_record(&quantized, &stored).expect("a GPTQ checkpoint the engine decodes");
+    let have: BTreeSet<String> = t.into_keys().collect();
+    let d = super::describe::describe_held(&cfg, &have).unwrap_or_else(|e| panic!("{}", e.msg));
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let release = fixture("headers/Unlimited-OCR.json");
+    let r = describe(&serde_json::from_str(release["config"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!((format!("{:?}", d.desc), d.names()), (format!("{:?}", r.desc), r.names()));
+    // (a key of the class that says another model than the keys around it is refused by name)
+    let text: serde_json::Value = serde_json::from_str(quantized["config"].as_str().unwrap()).unwrap();
+    for (key, v, words) in [
+        ("layer_types", serde_json::json!(vec!["full_attention"; 12]), "layer_types"),
+        ("mlp_layer_types", serde_json::json!(vec!["sparse"; 12]), "mlp_layer_types"),
+        ("head_dim", serde_json::json!(64), "head_dim 64"),
+        ("mlp_bias", serde_json::json!(true), "mlp_bias"),
+    ] {
+        let mut c = text.clone();
+        c["text_config"][key] = v;
+        c.as_object_mut().unwrap().remove("quantization_config");
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{key}: {e}");
+    }
+}
+
 /// Unlimited OCR's second release: baidu/Unlimited-OCR-2 (its recorded header, type `unlimited-ocr`) describes as the first's 12 layers under the
 /// same names, each attention DASH sparse attention: 10 heads of 128 over 10 key heads, the scores x 1 / sqrt(128), the window that keeps the prompt
 /// the local one (4 blocks of 32 positions: 128, which `sliding_window_size` and `_ring_window` say too); the rotary DASH's own at page 0, 63 of a
