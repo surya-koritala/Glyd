@@ -3025,6 +3025,34 @@ fn dots3_note_describes_its_two_sorts_of_latent_attention() {
     }
 }
 
+/// Hy4's vision-language release by its recorded header (tencent/Hy4, 2026-10-29: the wrapper `hy_v4_vl` over a `hy_v4` text model in `text_config`,
+/// its top level repeating 44 of the text model's keys and holding its drafter's `dfly_*` keys) describes as its text model: the first release's 78
+/// layers, 1,979 tensors read at the checkpoint's shapes, its vision tower (`vit.`) and drafter (`model.dfly_layers.`) left by name. It was refused
+/// on the repeated keys (#557). A repeated key that says another value than `text_config`'s is refused by name.
+#[test]
+fn hy4s_vision_language_release_describes_its_text_model() {
+    let h = fixture("headers/Hy4.json");
+    let text = h["config"].as_str().unwrap();
+    let c: serde_json::Value = serde_json::from_str(text).unwrap();
+    let d = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.embed.streams, d.names().len()), (156, 4, 1979));
+    let have = header_names(&h);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    for n in d.names() {
+        let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
+        assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    let left: Vec<&String> = have.iter().filter(|n| !d.names().contains(*n)).collect();
+    assert!(left.iter().all(|n| n.starts_with("vit.") || n.starts_with("model.dfly_layers.")), "{left:?}");
+    assert_eq!(left.len(), 2710 - 1979);
+    assert_eq!(crate::support::family(text, "Hy4").unwrap(), crate::support::Family::Hunyuan);
+    let mut other = c.clone();
+    other["hidden_size"] = 4096.into();
+    let e = describe(&other).map(|_| ()).unwrap_err().msg;
+    assert!(e.contains("hidden_size is 4096 at the top and 6144 in text_config"), "{e}");
+}
+
 /// Hy4's first release by its recorded header (tencent/Hy4-preview, `hy_v4`): 78 layers of the latent attention and a feed-forward on four streams that
 /// do not mix, no norm after a block, a dense MLP in layer 0 and experts with no latent in the others; the indexer a key a token whose trailing
 /// channels turn, on the layers `indexer_types` calls full, the others taking the picks of the last one before them and holding no indexer tensor; the
