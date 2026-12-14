@@ -282,6 +282,17 @@ fn stages_hold_every_users_sequence_where_they_fit() {
     assert_eq!(super::users_note(4, &four), None);
     assert_eq!(many.users, 1);
     assert!(super::users_note(64, &many).is_some_and(|n| n.contains("its layers in stages over GPUs hold one sequence here")));
+    // (the same cut given by hand, --split and --devices, holds them too; where every user's share does not fit beside its stages, one)
+    let cut = four.spread.as_ref().unwrap().cuts[0].to_string();
+    let (model, mach) = (format!("{}:penguin", dir.to_str().unwrap()), machine.to_str().unwrap());
+    let by_hand = |users: &str| -> LoadPlan {
+        let words = ["fit", &model, "--machine", mach, "--context", "8192", "--users", users, "--split", &cut, "--devices", "0,1"];
+        let f = planned(&args(&words)).unwrap();
+        f.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{users} users at {cut}: {:?}", f.refusal))
+    };
+    let hand = by_hand("4");
+    assert_eq!((hand.users, hand.kv), (4, four.kv), "{hand:?}");
+    assert_eq!(by_hand("64").users, 1);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
