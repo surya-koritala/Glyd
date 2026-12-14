@@ -146,6 +146,7 @@ jobs:
       starlings: ${{ steps.diff.outputs.starlings }}
       gpu: ${{ steps.diff.outputs.gpu }}
       gpubench: ${{ steps.diff.outputs.gpubench }}
+      gpulogits: ${{ steps.diff.outputs.gpulogits }}
       platforms: ${{ steps.diff.outputs.platforms }}
       full: ${{ steps.diff.outputs.full }}
       nightly: ${{ steps.diff.outputs.nightly }}
@@ -159,7 +160,7 @@ jobs:
       # for: GitHub's runners. Never fails: an empty list routes to GitHub's.)
       - name: The runners online
         env:
-          GH_TOKEN: ${{ vars.CI_RUNNER && vars.AWS_CI != 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.GH_RUNNER_TOKEN || '' }}
+          GH_TOKEN: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.GH_RUNNER_TOKEN || '' }}
         run: |
           : > "$RUNNER_TEMP/runners.json"
           [ -z "$GH_TOKEN" ] || curl -fsS --max-time 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
@@ -200,6 +201,7 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
           # (the GPU machines and the site's deploy, as the repository is set up)
           GPU_ON: ${{ vars.GPU_RUNNER != '' }}
+          GPU_LABELS: ${{ vars.GPU_TEST_RUNNER || vars.GPU_RUNNER }}
           PAGES: ${{ vars.PAGES_FROM_ACTIONS == 'true' }}
           TASK: ${{ inputs.task }}
           COMMIT: ${{ inputs.commit }}
@@ -223,10 +225,10 @@ jobs:
               fuzz) [[ "$SECONDS_EACH" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::task=fuzz: seconds is a whole number from 1 to 9999"; exit 1; } ;;
               site) [ "$GITHUB_REF" = refs/heads/main ] || echo "::notice::task=site on $GITHUB_REF: the site is built, and deployed only from main" ;;
             esac
-            for k in checks code tests versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpubench platforms full nightly; do
+            for k in checks code tests versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpulogits gpubench platforms full nightly; do
               v=false
               case "$task/$k" in
-                site/site | gpu/gpu | gpu-bench/gpubench | cpu-pack/cpupack | fuzz/fuzz) v=true ;;
+                site/site | gpu/gpu | gpu/gpulogits | gpu-bench/gpubench | cpu-pack/cpupack | fuzz/fuzz) v=true ;;
                 site/deploy) [ "$GITHUB_REF" = refs/heads/main ] && [ "$PAGES" = true ] && v=true ;;
               esac
               echo "$k=$v" >> "$GITHUB_OUTPUT"; echo "$k=$v"
@@ -253,12 +255,12 @@ jobs:
           case "$GITHUB_EVENT_NAME" in
             pull_request)
               if [ "$FORK" != true ] && [ "$FULL_LABEL" != true ] && [[ "$HEAD_REF" != land/* ]]; then
-                batched="tests plans kernels site ibis starlings docker cpupack fuzz gpu platforms"
+                batched="tests plans kernels site ibis starlings docker cpupack fuzz gpu platforms gpulogits"
                 echo "::notice::a pull request outside a landing batch: the checks that read the tree; its builds and tests run on its batch"
               fi ;;
             push)
               if git log -1 --format=%s HEAD | grep -Eq '^Merge pull request #[0-9]+ from [^ ]+/land/'; then
-                batched="tests plans kernels ibis starlings gpu"
+                batched="tests plans kernels ibis starlings gpu gpulogits"
                 echo "::notice::a landing batch's merge: its builds and tests ran on the batch"
               fi ;;
           esac
@@ -304,8 +306,20 @@ jobs:
           if [ "$diff" = false ]; then
             # (a full run: everything but the checks of files that only a pull request changes; a timer's run with nothing new: nothing)
             for k in code tests versions workflows chart installers plans kernels site sign ibis; do out "$k" "$full"; done
-            for k in deploy docker cpupack winget starlings gpu; do out "$k" false; done
+            for k in deploy docker cpupack winget starlings; do out "$k" false; done
             out fuzz "$nightly"; out platforms "$full"
+            # The GPU job, every family's logits among it, in every full run (two-hourly where main changed, nightly, by hand): a landing batch runs it by its
+            # paths and the logits by theirs (below), so nothing on main goes more than two hours unchecked on a GPU. Only where a machine of the GPU pool is
+            # online at the start (the runner list of the first step; none read: it runs), so that a run never waits on a GPU that is off; skipped by design
+            # otherwise, said here.
+            gpu=false
+            if [ "$full" = true ] && [ "$GPU_ON" = true ]; then
+              gpu=true
+              if [ -s "$RUNNER_TEMP/runners.json" ] && up=$(jq -r --argjson want "${GPU_LABELS:-[]}" '[.runners[] | select(.status == "online" and (($want | map(ascii_downcase)) - [.labels[].name | ascii_downcase] | length) == 0)] | length' "$RUNNER_TEMP/runners.json" 2> /dev/null); then
+                [ "$up" -gt 0 ] || { gpu=false; echo "::notice::no machine of the GPU pool ($GPU_LABELS) is online: this full run has no GPU job"; }
+              fi
+            fi
+            out gpu "$gpu"; out gpulogits "$gpu"
             exit 0
           fi
           case "$GITHUB_EVENT_NAME" in
@@ -369,15 +383,24 @@ jobs:
           # one 13 to 18 minute job each on one GPU.)
           # A landing batch (a same-repository branch `land/...`) runs them as a push to main did before the batches, by its paths, label or not: the
           # lander's label `gpu` is added after the pull request is opened, and the run of 2026-12-10 23:32 for #1044 was started without it.
+          # A batch's GPU job by its paths alone: the lander's label `gpu` no longer adds it (it is on every batch, and every batch ran the GPU job by it,
+          # 1129, 1131 and 1082 with none of these paths among them). Inside the job, every family's logits (about 254 s) only where the batch changes a
+          # family's description or lowering, the reference, a kernel, the logits check or its fixtures (`gpulogits`); the full runs always run them.
           gpu=false; gpu_paths='^(glyd-engine/|gpu/|glyd-gpu/|Cargo\.lock$|scripts/ci_gpu_build\.sh$|xtask/src/ci_[^/]*\.rs$|\.github/workflows/gpu-tests\.yml$|tests/clients/)'
+          logits_paths='^(glyd-engine/(kernels/|build\.rs$|src/runtime/|src/dynamic/|src/logits(\.rs$|/)|tests/logits/)|gpu/|Cargo\.lock$|\.github/workflows/gpu-tests\.yml$)'
           case "$GITHUB_EVENT_NAME" in
             pull_request)
-              gpu=$GPU_LABEL
-              if [ "$FORK" != true ] && [[ "$HEAD_REF" == land/* ]] && has "$gpu_paths"; then gpu=true; fi ;;
+              if [ "$FORK" != true ] && [[ "$HEAD_REF" == land/* ]]; then
+                if has "$gpu_paths"; then gpu=true; fi
+              else
+                gpu=$GPU_LABEL
+              fi ;;
             push) if has "$gpu_paths"; then gpu=true; fi ;;
           esac
           [ "$GPU_ON" = true ] || gpu=false
           out gpu "$gpu"
+          # (a pull request labeled `gpu` outside a batch runs them all, as by hand)
+          if [ "$gpu" = true ] && { has "$logits_paths" || [[ "$HEAD_REF" != land/* ]]; }; then out gpulogits true; else out gpulogits false; fi
           # (the three systems' job without the rest of the full run: a pull request labeled `platforms`)
           if [ "$full" = true ] || [ "$PLATFORMS_LABEL" = true ]; then out platforms true; else out platforms false; fi
 
@@ -1430,6 +1453,7 @@ jobs:
       runner: ${{ vars.GPU_TEST_RUNNER || vars.GPU_RUNNER }}
       archs: '89'
       model: ${{ inputs.task == 'gpu' && inputs.model || 'ibm-granite/granite-4.2-3b:wren' }}
+      logits: ${{ needs.changes.outputs.gpulogits == 'true' }}
 
   # The speed of the engine on the project's GPU machine (GPU_RUNNER), held to main's last result on the same GPU: `glyd-engine bench` (glyd-engine/src/bench.rs,
   # docs/bench.md) puts the gate's loads on `glyd-engine serve`, and `bench --compare` fails the run where a metric is worse than the noise band (the measured
@@ -1927,7 +1951,7 @@ jobs:
   main-gpu:
     name: Main's GPU job passed (the rolling issue)
     needs: [gate, gpu]
-    if: ${{ !cancelled() && needs.gpu.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.task == 'gpu')) }}
+    if: ${{ !cancelled() && needs.gpu.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.task == 'gpu')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
