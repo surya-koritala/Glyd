@@ -1343,7 +1343,13 @@ fn guide_line(family: &str, chat: &Chat, want: &Derived) -> String {
         tools::Shape::Tagged(t) => t.wrap.as_ref().map_or(String::new(), |(a, b)| format!("; a text between {} and {}", code(a), code(b))),
         _ => String::new(),
     };
-    let calls = if row.forces().is_some() { "its blocks (a turn markup)".to_string() } else { format!("{calls}{wrap}") };
+    let args = row.turn.and_then(tools::Turn::markup).filter(|t| matches!(t.body, tools::Body::Args { .. }));
+    let calls = match args.and_then(|t| t.opens.into_iter().find(|o| o.1 == tools::Part::Call)) {
+        // (a reader's own markup of a call, its name then its arguments' JSON: AliceAI's)
+        Some((mark, _)) => format!("{} NAME, a new line and the arguments' JSON (no closing mark)", code(&mark)),
+        None if row.forces().is_some() => "its blocks (a turn markup)".to_string(),
+        None => format!("{calls}{wrap}"),
+    };
     let thinking = row.reasoning.as_ref().map_or("none".to_string(), |(o, c)| format!("{} ... {}", code(o), code(c)));
     let name = match (row.derived, row.turn) {
         (true, _) => "derived".to_string(),

@@ -308,9 +308,9 @@ fn s(t: &str) -> String {
     t.to_string()
 }
 
-/// What Beam's reader writes back before a call's header: the lead of a message to a tool as the model writes it, which the row derived from its
-/// template opens a call with.
-pub const BEAM_LEAD: &str = "<|start|>assistant";
+/// What Beam's reader writes back before a call's header: the lead of a message to a tool, as the row derived from its template opens a call (`assistant to=`;
+/// the `<|start|>` before it is the markup's, dropped).
+pub const BEAM_LEAD: &str = "assistant";
 
 impl Shape {
     /// The text that opens a block of calls.
