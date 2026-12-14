@@ -14212,6 +14212,11 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     // (every key of the text model and of the top level is read: one that is not is named, with all of them)
     let unread = |x: &Keys| -> Vec<String> { x.m.keys().filter(|key| !x.used.borrow().contains(*key) && !inert(key)).cloned().collect() };
     let mut left = if c.nested { unread(&top) } else { Vec::new() };
+    // (the vision-language wrapper's top level repeats its text model's keys (tencent/Hy4's 44): each must say what text_config says, and is read there)
+    if let Some((key, v)) = left.iter().filter_map(|key| tc.get(key).map(|v| (key, v))).find(|&(key, v)| c.top.get(key) != Some(v)) {
+        return err(format!("{mt}: {key} is {} at the top and {v} in text_config, where the release says the same in both", c.top[key]));
+    }
+    left.retain(|key| !tc.contains_key(key));
     left.extend(unread(&k));
     not_understood(mt, left.iter())?;
     // (what is left of the checkpoint, by name: the drafter's tensors and the tower's; `names::HUNYUAN`)
@@ -14425,8 +14430,11 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     shapes.insert(out.final_norm.clone(), vec![d]);
     out.shapes = shapes;
     if preview {
-        // (the first release has no drafter of Flash's; its draft layer is the one part left beside a wrapper's tower)
-        out.unread.retain(|p| !p.contains("dfly_layers"));
+        // (Hy4-preview has no drafter of Flash's, its draft layer the one part left beside a wrapper's tower; tencent/Hy4 has the drafter
+        // (`dfly_num_hidden_layers`), left by name as Flash's is)
+        if drafts == 0 {
+            out.unread.retain(|p| !p.contains("dfly_layers"));
+        }
         out.unread.push("model.mtp_layers.".to_string());
     }
     Ok(out)
