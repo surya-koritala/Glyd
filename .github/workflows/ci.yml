@@ -152,6 +152,7 @@ jobs:
       # (where the light jobs and the builds go while AWS_CI is not `on`: .github/scripts/route.sh)
       light: ${{ steps.route.outputs.light }}
       cpu: ${{ steps.route.outputs.cpu }}
+      parts: ${{ steps.parts.outputs.parts }}
     steps:
       # (the runners online, for the route below: listed with GH_RUNNER_TOKEN, as mac-route lists them, before the checkout and by curl alone: no file of
       # the tree runs while the token is in a step's environment (.github/scripts/check-runs-on.sh holds it). A fork's run gets no secret, and none is asked
@@ -177,6 +178,17 @@ jobs:
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           CI_RUNNER: ${{ vars.CI_RUNNER }}
         run: RUNNERS="$RUNNER_TEMP/runners.json" bash .github/scripts/route.sh decide >> "$GITHUB_OUTPUT"
+      # (the engine job's parts: three on the PC's runners (8 cores each) and on AWS's, six on GitHub's 4-core runners; the engine job says what each runs)
+      - id: parts
+        env:
+          GITHUB_HOSTED: ${{ !(vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) || vars.AWS_CI != 'on' && steps.route.outputs.cpu == '"ubuntu-latest"' }}
+        run: |
+          if [ "$GITHUB_HOSTED" = true ]; then
+            parts='[{"part":"logits","lib":"logits::"},{"part":"plan-fit","lib":"plan::tests::fit::"},{"part":"plan","lib":"plan:: runtime:: costs::","skip":"plan::tests::fit::"},{"part":"rest","rest":true},{"part":"glyd","glyd":true,"skew":true},{"part":"ignored","ignored":true}]'
+          else
+            parts='[{"part":"tests-a","lib":"plan:: logits:: runtime:: costs::"},{"part":"tests-b","rest":true,"glyd":true},{"part":"ignored","ignored":true,"skew":true}]'
+          fi
+          echo "parts=$parts" >> "$GITHUB_OUTPUT"; echo "the engine's parts: $parts"
       - id: diff
         env:
           QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
@@ -588,25 +600,28 @@ jobs:
   engine:
     # glyd-engine (glyd-engine/) as a development build (the default features; the release build is the next job): its host-side tests, with no nvcc (the crate
     # is built without its kernels); and the Rust glyd's routing of glyd run and glyd serve to the engine.
-    name: The Rust engine (tests, the Rust glyd's routing)
+    name: The Rust engine (tests, the Rust glyd's routing) (${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.tests == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
     timeout-minutes: 45
-    # Three jobs side by side, each test run once: `tests-a` the tests whose names hold one of SHARD_A's words, `tests-b` every other test of every target of
-    # the crate (SHARD_A's words as --skip), the pack check, the routing and the glyd with the engine linked in, `ignored` the ignored tests that hold a rule.
-    # The one test of minutes, plan::tests::the_plans_are_the_recorded_ones, is the plans job's. A filter and the same words as --skip are each other's
-    # complement: tests-a, tests-b and plans together list the names one `cargo test -p glyd-engine` does (cargo test -- --list), and no name twice. The Fast
-    # gate waits for the three through this job. With Build & Test they are the gate's four builds: the PC's four CPU runners take them at once.
+    # Jobs side by side, each test run once; the parts are `changes`' output `parts` (three on the PC's runners, six on GitHub's 4-core runners, below).
+    # A part runs the library's tests whose names hold one of its words (`lib`, less its `skip`), or the rest (`rest`: every other test of every target, the
+    # words of SHARD_A as --skip in the library), or the glyd with the engine (`glyd`: the pack check, the routing, the glyd with the engine linked in), or
+    # the ignored tests that hold a rule (`ignored`), and in a full run the skew rule where `skew`. SHARD_A is every part's words together: the parts and the
+    # plans job list the names one `cargo test -p glyd-engine` does, and no name twice. The Fast gate waits for the parts through this job.
+    # The six on GitHub's runners, balanced by the measured times of ten green runs there (2026-12-12/13, 4 threads; test-seconds): the old tests-a
+    # (1,231 s at most) is logits:: (971 s, of which one test 485 s), plan::tests::fit:: (566 s, its longest 221 s) and the rest of plan::, runtime:: and
+    # costs:: (1,170 s); the old tests-b (975 s at most) is the rest (1,067 s and the other targets) and the glyd (the routing 63 s, the linked glyd 182 s with
+    # its build); `ignored` (443 s, its longest 432 s) stays whole. The library-only parts build the library's tests alone (4.7 minutes on GitHub's runner,
+    # where every target is 6.5). Each part builds the crate (rust-cache restores the dependencies alone: a workspace crate is never in it); one build shared
+    # by artifact would add its upload and download to the same build, and the parts would wait for it.
     env:
-      # (the names that hold one of these words, the plan, devplan, logits, runtime and costs modules' tests: 588 of the 2,047 names and 1,036 of the
-      # 2,051 test-seconds of the library's tests measured 2026-12-08; on the PC's runners the two jobs took 6.8 and 4.2 minutes with their builds, where
-      # the one `tests` job took 9.3. A new test of these modules is tests-a's, any other tests-b's)
       SHARD_A: "plan:: logits:: runtime:: costs::"
     strategy:
       fail-fast: false
       matrix:
-        part: [tests-a, tests-b, ignored]
+        include: ${{ fromJSON(needs.changes.outputs.parts) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -630,33 +645,53 @@ jobs:
       # small model, every recorded release planned), and past the runner's memory the kernel ends the job, which reads "The runner has received a shutdown
       # signal". 6 on the PC's runners (12 GiB and 8 cores each; 4 when they had 9 GiB), 8 on an AWS machine (16 GiB), 4 on GitHub's (4 cores). Where the
       # longest tests set the time, more at once does not shorten it: tests-a's 201 s at 4 and at 6.)
-      - name: The engine's tests, part a (the development build)
-        if: matrix.part == 'tests-a'
+      - name: The engine's library tests of this part's words (the development build)
+        if: matrix.lib
         timeout-minutes: 30
         env:
           THREADS: ${{ steps.job.outputs.threads || '4' }}
-        # (SHARD_A unquoted: each word a filter of its own)
-        run: cargo test --profile ci -p glyd-engine -- --test-threads="$THREADS" --skip plan::tests::the_plans_are_the_recorded_ones $SHARD_A
-      - name: The engine's tests, part b (the development build)
-        if: matrix.part == 'tests-b'
+          WORDS: ${{ matrix.lib }}
+          SKIP: ${{ matrix.skip }}
+        run: |
+          skip=()
+          for word in $SKIP; do skip+=(--skip "$word"); done
+          # (WORDS unquoted: each word a filter of its own)
+          cargo test --profile ci -p glyd-engine --lib -- --test-threads="$THREADS" --skip plan::tests::the_plans_are_the_recorded_ones "${skip[@]}" $WORDS
+      - name: The engine's other tests (the development build)
+        if: matrix.rest
         timeout-minutes: 30
         env:
           THREADS: ${{ steps.job.outputs.threads || '4' }}
         run: |
           skip=()
           for word in $SHARD_A; do skip+=(--skip "$word"); done
-          cargo test --profile ci -p glyd-engine -- --test-threads="$THREADS" --skip plan::tests::the_plans_are_the_recorded_ones "${skip[@]}"
+          cargo test --profile ci -p glyd-engine --lib -- --test-threads="$THREADS" --skip plan::tests::the_plans_are_the_recorded_ones "${skip[@]}"
+          cargo test --profile ci -p glyd-engine --bins --test '*' -- --test-threads="$THREADS"
+          cargo test --profile ci -p glyd-engine --doc
       # (the tests #[ignore]d for their minutes that hold a rule, a random test model's noise floor at most a tenth of the kind's bound and the two references' agreement: the `run` lines of
       # glyd-engine/tests/ignored-in-gate.txt, the one list; scripts/check_tree.sh fails on an ignored test that is on neither list)
       - name: The engine's ignored tests that hold a rule (the noise floors, the references' agreement)
-        if: matrix.part == 'ignored'
+        if: matrix.ignored
         timeout-minutes: 20
         run: bash scripts/test_ignored.sh
+      # (R10: each saved checkpoint of tests/data/packs, every pack format Glyd has written, read as its readers read it and run on the CPU reference of the layer kinds, its
+      # logits against the digest recorded for it in glyd-engine/tests/packs; the unit test above holds the same, this prints a line for each format)
+      - name: Every pack format loads to its recorded logits on the CPU (src/packcheck.rs)
+        if: matrix.glyd
+        run: cargo run --profile ci -q -p glyd-engine -- packcheck
+      - name: The Rust glyd's routing of the model commands to the engine
+        if: matrix.glyd
+        run: cargo test --profile ci -p glyd --test cli_engine_program
+      # (the glyd the release ships, the engine linked into it: help, the manual page, the refusals of flags and the names, as the program says them. The file needs `--features engine`,
+      # which no other job builds, so it is a second build of glyd-engine: about a minute on a PC runner)
+      - name: The glyd with the engine linked in (its help, manual page, flag refusals and names)
+        if: matrix.glyd
+        run: cargo test --profile ci -p glyd --features engine --test cli_linked_engine
       # (the skew rule of RELEASING.md, Two releases side by side: the latest published release beside this commit's engine, each serving a small random
       # model on the CPU in turn; the full run's, so every release's commit has passed it before its tag: the contract's `api`, every metric family and every
       # /v1/glyd/info field of the older in the newer, the same requests answered with the older's keys)
       - name: The latest release beside this build (the skew rule)
-        if: matrix.part == 'ignored' && needs.changes.outputs.full == 'true'
+        if: matrix.skew && needs.changes.outputs.full == 'true'
         timeout-minutes: 15
         env:
           GH_TOKEN: ${{ github.token }}
@@ -665,21 +700,6 @@ jobs:
           cargo build --profile ci -p glyd-engine
           latest=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           bash scripts/release_skew_check.sh "${latest#v}" target/ci/glyd-engine
-      # (R10: each saved checkpoint of tests/data/packs, every pack format Glyd has written, read as its readers read it and run on the CPU reference of the layer kinds, its
-      # logits against the digest recorded for it in glyd-engine/tests/packs; the unit test above holds the same, this prints a line for each format)
-      - name: Every pack format loads to its recorded logits on the CPU (src/packcheck.rs)
-        if: matrix.part == 'tests-b'
-        run: cargo run --profile ci -q -p glyd-engine -- packcheck
-      - name: The Rust glyd's routing of the model commands to the engine
-        if: matrix.part == 'tests-b'
-        run: cargo test --profile ci -p glyd --test cli_engine_program
-      # (the glyd the release ships, the engine linked into it: help, the manual page, the refusals of flags and the names, as the program says them. The file needs `--features engine`,
-      # which no other job builds, so it is a second build of glyd-engine: about a minute on a PC runner. In tests-b, whose tests take the least: on the PC's runners (the first run
-      # of #910, 2026-12-09, 6 at once, the four builds and Checks side by side) tests-a ran 201 s of tests, tests-b 136 s and this step 57 s, `ignored` 165 s, each after 1.4 to
-      # 2.5 minutes of build; the three jobs took 5.0, 6.4 and 5.5 minutes and `CI result` passed at 6.7)
-      - name: The glyd with the engine linked in (its help, manual page, flag refusals and names)
-        if: matrix.part == 'tests-b'
-        run: cargo test --profile ci -p glyd --features engine --test cli_linked_engine
 
   # The engine's one test of minutes, alone: plan::tests::the_plans_are_the_recorded_ones (every recorded release planned on the machines that bound it, against
   # glyd-engine/tests/fixtures/plans_p2a.json). The full run's, and the gate's where a change touches the planner, its sizing or the fixtures the test reads
