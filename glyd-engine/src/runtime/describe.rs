@@ -14379,8 +14379,11 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     shapes.insert(out.final_norm.clone(), vec![d]);
     out.shapes = shapes;
     if preview {
-        // (the first release has no drafter of Flash's; its draft layer is the one part left beside a wrapper's tower)
-        out.unread.retain(|p| !p.contains("dfly_layers"));
+        // (Hy4-preview has no drafter of Flash's, its draft layer the one part left beside a wrapper's tower; tencent/Hy4 has the drafter
+        // (`dfly_num_hidden_layers`), left by name as Flash's is)
+        if drafts == 0 {
+            out.unread.retain(|p| !p.contains("dfly_layers"));
+        }
         out.unread.push("model.mtp_layers.".to_string());
     }
     Ok(out)
