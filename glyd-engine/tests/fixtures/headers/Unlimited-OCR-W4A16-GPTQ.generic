@@ -1,2 +1,2 @@
-outcome: refused: config keys candidate_resolutions, global_view_pos
-why: the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take
+outcome: refused: config keys kv_lora_rank, lm_head, n_group
+why: the release's DeepSeek-V2 class keys (the latent attention's widths, its routing groups, its window), which the class does not take

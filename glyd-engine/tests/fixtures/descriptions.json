@@ -719,6 +719,14 @@
     "plan": "d7c707b222b840d0",
     "family": "Layers"
   },
+  "headers/Unlimited-OCR-W4A16-GPTQ.json": {
+    "blocks": 24,
+    "tensors": 2234,
+    "kinds": "dd8fd0ef0352f1f1",
+    "weights": "7b0d083e83d428b0",
+    "plan": "f64b0cadabb03220",
+    "family": "Layers"
+  },
   "headers/Unlimited-OCR.json": {
     "blocks": 24,
     "tensors": 2234,
