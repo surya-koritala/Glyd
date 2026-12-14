@@ -41,6 +41,9 @@ pub struct Context {
     /// The Responses API's finished responses, kept for `previous_response_id` and `GET /v1/responses/ID` (`server::stored`): each model's own, bounded
     /// by what the operator set where its server starts (`--responses-store` ...), the defaults where it is not.
     pub responses: crate::server::stored::Responses,
+    /// The directory a conversation's KV blocks are saved to and restored from (`--kv-file-dir`, made absolute where its server starts; #594,
+    /// `server::kvfile`): none, the routes are off.
+    pub kv_files: std::sync::OnceLock<std::path::PathBuf>,
     /// GPU memory other programs took while the model is served, and what the scheduler did when a step found none (#247): the scheduler's thread writes it,
     /// `/v1/glyd/info` and `/v1/glyd/status` read it.
     pub pressure: Mutex<Pressure>,
@@ -266,6 +269,7 @@ impl Context {
             tracks: Mutex::new(std::collections::VecDeque::new()),
             admission: OnceLock::new(),
             responses: Default::default(),
+            kv_files: Default::default(),
             pressure: Mutex::new(Pressure::default()),
             recorded_prefill: OnceLock::new(),
             adapters: OnceLock::new(),

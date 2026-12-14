@@ -7,6 +7,7 @@
 |gguf: 7 seeds
 |http_head: 4 seeds
 |json: 16 seeds
+|kv_file: 3 seeds
 |machine: 2 seeds
 |pack_dir: 4 seeds
 |safetensors_header: 4 seeds
@@ -101,6 +102,9 @@
 |json/inline8 2 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
 |json/qwen35_configs.json 1927 6ebf942f2f7b1865a1a66bb4e70c384f1452df0e591b34ce2b7e2efdbdbde2ed
 |json/x_generation_config.json 19 4e0f410bf04fadb10b0bd8e5e6b101f9cd09ce6deab90df9ae84f2324f6be817
+|kv_file/empty 174 13abe3d7dfe7c44fb85d3aec7c67dd0b2ef2fbfcc1668b0405950eed5dcf5fea
+|kv_file/one-block 270 fb054618aa600a9261562dcf4330466692e5a480090cc93d29530cfc14d9caae
+|kv_file/two-blocks 248 82990857f641231737a7e5430f59699160b32be327718a54641b746c6bcfb5da
 |machine/empty 12 daa6d39146d1ea255157dccf7a39737f20e5246138fa1c95d485004f0a139cad
 |machine/spark 237 1551fd95ae206547f10bf638d823fd022b144b2716f7e8665b3f4992893a6ac9
 |pack_dir/cb 38 a83e224cb7058b9e9722126bd2b9004fd28e37012a624e5e682d0112423ef1b4
