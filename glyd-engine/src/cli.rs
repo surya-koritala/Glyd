@@ -2544,6 +2544,17 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
             "Give the model's Hub name, or its own directory (config.json and its safetensors), with --device cpu",
         ));
     }
+    // (--cpu-threads: the most threads a product takes, the computer's cores where it is not given; no bit of a reply depends on it)
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = match a.flag("cpu-threads") {
+        None => cores,
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| Refusal::new(format!("--cpu-threads {v}: not a number of threads"), format!("--cpu-threads {cores} (this computer's cores)")))?,
+    };
     let c = model_config(&model)?;
     // (the reference runs a description: a model of no described family is refused before anything is downloaded)
     crate::runtime::describe::describe_config(&c)
@@ -2585,6 +2596,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     }
     let cd = dir_config(&dir, &name)?;
     ui.borrow_mut().status(&loading_status(&name, false));
+    crate::runtime::reference::set_threads(threads);
     let e = crate::runtime::cpu::CpuModel::load(&dir, &cd, fit.context)
         .map_err(|e| Refusal::unsupported(format!("{name} on the CPU backend: {}", e.msg), ANOTHER_ON_CPU))?;
     let (bytes, vocab) = (e.weights_bytes(), e.vocab());
@@ -2592,7 +2604,6 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let line = format!(
         "Ready in {}: {name} on the CPU ({threads} threads), {} of weights in the computer's memory, {} tokens of context, one user at a time.",
         fmt_time(t0.elapsed().as_secs_f64()),
@@ -4694,6 +4705,19 @@ mod tests {
         // (without --lora the same arguments reach the model, which is not there)
         let r = load_cpu(&args(&["serve", "/nonexistent/model", "--device", "cpu"]), Layout::Tiered, "m", &ui).err().expect("no model");
         assert!(r.what != CPU_NO_ADAPTERS, "{r}");
+    }
+
+    /// `--cpu-threads N` is the CPU backend's thread count: a count that is no number of threads (0, a word) is refused in words before the model is
+    /// read; a number reaches the model. Before, the flag was taken and left unread there.
+    #[test]
+    fn the_cpu_backend_reads_cpu_threads() {
+        let ui = RefCell::new(Ui::silent());
+        for bad in ["0", "many", "-2"] {
+            let r = load_cpu(&args(&["run", "/nonexistent/model", "--device", "cpu", "--cpu-threads", bad]), Layout::Tiered, "m", &ui).err().expect("refused");
+            assert!(r.what == format!("--cpu-threads {bad}: not a number of threads"), "{r}");
+        }
+        let r = load_cpu(&args(&["run", "/nonexistent/model", "--device", "cpu", "--cpu-threads", "3"]), Layout::Tiered, "m", &ui).err().expect("no model");
+        assert!(!r.what.contains("--cpu-threads"), "{r}");
     }
 
     /// A level is the tag after the model's last ':' when that is all ASCII letters, in any case, and it comes off; --lossy is kestrel; a name that is no level, and --lossy with another level, are

@@ -67,7 +67,7 @@ Flags:
 .br
 \-\-chat: a chat where the standard input is not a terminal: its lines are the turns, not one prompt
 .br
-\-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two)
+\-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two); on the CPU backend, the threads of every product (its cores)
 .br
 \-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
 .br
@@ -288,7 +288,7 @@ Flags:
 .br
 \-\-yes
 .br
-\-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two)
+\-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two); on the CPU backend, the threads of every product (its cores)
 .br
 \-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
 .br
@@ -1003,7 +1003,7 @@ Flags:
 .br
 \-\-by\-prefix: send the lines in the order of their prompts' text, so that lines that begin alike run together and reuse what the cache keeps
 .br
-\-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two)
+\-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two); on the CPU backend, the threads of every product (its cores)
 .br
 \-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
 .br
