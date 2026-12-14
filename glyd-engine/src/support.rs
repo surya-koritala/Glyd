@@ -149,7 +149,7 @@ pub enum Family {
     /// stored, read an expert's rows at a time, beside a shared MLP whose gate's and up's rows are one stored matrix, read whole as the shared expert's
     /// first product. At the lossy levels a save holds its experts a pack an expert, each expert's rows cut from the stacks (`pack::walk`, read back as
     /// `Described::as_saved` names them).
-    /// Alpamayo 2 is one, by its policy's model type (`alpamayo2_edge`, `alpamayo2_super`), the text model of its vision-language model alone: Edge's
+    /// Alpamayo 2 is one, by its policy's model type (`alpamayo2_edge`, `alpamayo2_edge_robotics`, `alpamayo2_super`), the text model of its vision-language model alone: Edge's
     /// Cosmos3-Edge's (relu(x)^2 with no gate), Super's Qwen3-VL's (Qwen3's layers with their q and k norms), each M-RoPE the plain rotary at a text
     /// token's one position. Its vision tower and its action expert are left by name: it reads no images and writes no trajectory but as tokens.
     /// Granite, dense, is one (`granite`: Granite 4.2): Llama's layers with Granite's four multipliers (the embedding's, each part's output's, the scores'

@@ -803,6 +803,7 @@ pub const LAYERS: &[&str] = &[
     "dory",
     "inkling_mm_model",
     "alpamayo2_edge",
+    "alpamayo2_edge_robotics",
     "alpamayo2_super",
     "ergo",
     "unlimited_ocr",
@@ -7033,9 +7034,10 @@ fn cosmos3_edge_text(
     Ok(out)
 }
 
-/// Alpamayo 2's model types (NVIDIA's driving policies): Alpamayo 2 Edge (`alpamayo2_edge`, its vision-language model Cosmos3-Edge's) and Alpamayo 2
-/// Super (`alpamayo2_super`, its vision-language model Qwen3-VL's).
-pub const ALPAMAYO2: &[&str] = &["alpamayo2_edge", "alpamayo2_super"];
+/// Alpamayo 2's model types (NVIDIA's driving policies): Alpamayo 2 Edge (`alpamayo2_edge`, its vision-language model Cosmos3-Edge's), Alpamayo 2 Edge
+/// for Robotics (`alpamayo2_edge_robotics`, the same vision-language model under the same names beside its own action expert) and Alpamayo 2 Super
+/// (`alpamayo2_super`, its vision-language model Qwen3-VL's).
+pub const ALPAMAYO2: &[&str] = &["alpamayo2_edge", "alpamayo2_edge_robotics", "alpamayo2_super"];
 
 /// Alpamayo 2 (`ALPAMAYO2`), the text model of its vision-language model alone (`vlm_config`'s `text_config`), which writes every text the policy writes:
 /// its answers, its reasoning and the trajectory tokens of its plan. vLLM's `alpamayo2_super.py` serves Super's as Qwen3-VL's, its checkpoint's
@@ -7052,9 +7054,14 @@ pub const ALPAMAYO2: &[&str] = &["alpamayo2_edge", "alpamayo2_super"];
 /// `traj_ids`'s `history_id0` and `future_id0`) are a prompt's alone: vLLM's reader masks their logits so that a reply never samples one, and so does
 /// the description (`Head::masked`); a config that gives no such ids masks nothing, as that reader. Edge's are left as the model makes them: no reader
 /// of it says which it masks.
+///  - Alpamayo 2 Edge for Robotics (`alpamayo2_edge_robotics`) is Edge's vision-language model (its text model read as Edge's, under the same names) beside
+///    a navigation policy's action expert: `expert_config` (a `cosmos3_edge_text` model of its own), the waypoints' horizon, statistics and embodiments
+///    (`action_*`, `pose_history_horizon`, `embodiment_names`), the flow's steps (`num_inference_steps`) and the processor's `model_max_length`, all the
+///    expert's or the processor's and left unread. Its vocabulary holds no trajectory tokens (`traj_ids` unsaid), so nothing is masked.
 fn alpamayo2(c: &ModelConfig) -> Result<Described> {
     let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
-    let (vlm_type, text_type) = if top == "alpamayo2_edge" { ("cosmos3_edge", "cosmos3_edge_text") } else { ("qwen3_vl", "qwen3_vl_text") };
+    let edge = top != "alpamayo2_super";
+    let (vlm_type, text_type) = if edge { ("cosmos3_edge", "cosmos3_edge_text") } else { ("qwen3_vl", "qwen3_vl_text") };
     let vlm = c.top.get("vlm_config").and_then(Value::as_object).ok_or_else(|| Error(format!("{top}: no vlm_config")))?;
     let vt = vlm.get("model_type").and_then(Value::as_str).unwrap_or("");
     if !c.nested || vt != vlm_type || mt != text_type {
@@ -7087,11 +7094,22 @@ fn alpamayo2(c: &ModelConfig) -> Result<Described> {
         "vlm_class",
         "vlm_name_or_path",
     ];
-    let known: Vec<&str> = ["vlm_config"].into_iter().chain(EXPERT).chain(TRAJ).chain(FRAMES).collect();
+    const ROBOTICS: [&str; 8] = [
+        "action_horizon",
+        "action_interval_s",
+        "action_mean",
+        "action_std",
+        "embodiment_names",
+        "pose_history_horizon",
+        "num_inference_steps",
+        "model_max_length",
+    ];
+    let robotics = if top == "alpamayo2_edge_robotics" { &ROBOTICS[..] } else { &[] };
+    let known: Vec<&str> = ["vlm_config"].into_iter().chain(EXPERT).chain(TRAJ).chain(FRAMES).chain(robotics.iter().copied()).collect();
     top_keys(&c.top, top, &known)?;
     top_keys(vlm, &format!("{top}: vlm_config"), &["text_config", "vision_config", "projector_hidden_size", "tie_word_embeddings"])?;
     let tied_top = vlm.get("tie_word_embeddings").and_then(Value::as_bool);
-    if top == "alpamayo2_edge" {
+    if edge {
         return cosmos3_edge_text(&c.text, mt, tied_top, &names::ALPAMAYO, c.prefix(), (part::ATTN, part::FC_MLP));
     }
     let mut out = llama_in(&c.text, c.prefix(), mt, tied_top, &names::ALPAMAYO)?;
