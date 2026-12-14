@@ -656,6 +656,18 @@ impl Chat {
         self.mentions("<|message_model|>") && self.mentions("<|content_invoke_tool_json|>") && self.mentions("<|end_message|>")
     }
 
+    /// Whether the template writes Beam's channels (its replies are read through the turn reader of `tools::Turns::beam`): the analysis and final channels,
+    /// and its calls as messages to a tool in the XML of `<|constrain|>xml`.
+    pub fn is_beam(&self) -> bool {
+        self.mentions("<|channel|>analysis<|message|>") && self.mentions("<|channel|>final<|message|>") && self.mentions("<|constrain|>xml")
+    }
+
+    /// Whether the template writes AliceAI's marks (its replies are read through the turn reader of `tools::Turns::alice`): `[COT_START]` ... `[COT_END]`
+    /// around its thinking, `[TOOL_CALL_START]` before each call.
+    pub fn is_alice(&self) -> bool {
+        self.mentions("[TOOL_CALL_START]") && self.mentions("[COT_START]") && self.mentions("[COT_END]")
+    }
+
     /// The special tokens (`bos_token` ...) the template may name.
     pub fn with_tokens(mut self, tokens: Vec<(&'static str, String)>) -> Chat {
         self.tokens = tokens;

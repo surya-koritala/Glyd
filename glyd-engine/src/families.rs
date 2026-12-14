@@ -1036,10 +1036,11 @@ enum Derived {
 ///   Domyn Edge's and Step's the XML of Qwen3.5 (`Row::xml`); Flint's GLM's pairs with no new lines, its thinking `<think>` ... `</think>` with no mark of the
 ///   generation prompt to derive it from, which the served row reads (`Only`); Cosmos3's and Alpamayo 2's (one template) the XML with a new line before the
 ///   call (a gap, `Only`); Beam's a message to the function, `<|start|>assistant to=NAME<|channel|>analysis <|constrain|>xml<|message|>`, its parameters
-///   `<rfl:parameter name="KEY">` ... `</rfl:parameter>`, ended by `<|call|>`, which the derived row reads (`Only`; its thinking, the analysis channel, is not
-///   split); Mellum 2's hermes JSON, its template writing no thinking, which the hermes row reads where a reply has it (`Differs` in reasoning); Muse Glimmer's
-///   ATEM, as Muse's. AliceAI's (the template its base release ships for fine-tuning) are `[TOOL_CALL_START]NAME`, a new line and the arguments' JSON with no
-///   mark after them, which no row reads (`Unread`): a request with tools is refused for it in words.
+///   `<rfl:parameter name="KEY">` ... `</rfl:parameter>`, ended by `<|call|>`, which the derived row reads (`Only`) behind Beam's turn reader, which splits
+///   its analysis channel as the thinking (`tools::Turns::beam`); Mellum 2's hermes JSON, its template writing no thinking, which the hermes row reads where a
+///   reply has it (`Differs` in reasoning); Muse Glimmer's ATEM, as Muse's. AliceAI's (the template its base release ships for fine-tuning) are
+///   `[TOOL_CALL_START]NAME`, a new line and the arguments' JSON with no mark after them, from which no row is derived (`Refused`): its turn reader reads
+///   them and its thinking, `[COT_START]` ... `[COT_END]` (`tools::Turns::alice`), and passes each call on as a hermes one.
 /// - A tool's answer between marks of no one name is given by the nearest marks (Ergo's, Nemotron 3's, Inkling's, Kimi-K3's, Beam's; Qwen4's, a turn of the
 ///   tool's own with no `<tool_response>` in it); a list of tools with no marks of one name around a tool has none (DeepSeek-V4's and V4.1's, in the system
 ///   prompt's text; Muse's and Muse Glimmer's, a list of recipients; Inkling's, a block of JSON; Beam's, TypeScript declarations; AliceAI's, a line each).
@@ -1108,7 +1109,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         ("Flint", "chat_flint.jinja", file("chat_flint.jinja"), Only, tr, tools),
         ("Beam", "chat_beam.jinja", file("chat_beam.jinja"), Only, Some(("<|message|>", "<|end|>")), None),
         ("Domyn Edge", "chat_domyn_edge.jinja", file("chat_domyn_edge.jinja"), Same(Row::xml), tr, tools),
-        ("AliceAI", "chat_aliceai.jinja", file("chat_aliceai.jinja"), Unread("ends a call's last value in another way"), None, None),
+        ("AliceAI", "chat_aliceai.jinja", file("chat_aliceai.jinja"), Refused("ends a call's last value in another way"), None, None),
         (
             "Muse Glimmer",
             "chat_muse_glimmer.jinja",
@@ -1166,8 +1167,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         assert_eq!(chat.derive_tool_result(), pair(result), "{family}: a tool's answer");
         assert_eq!(chat.derive_tool_list(), pair(list), "{family}: the list of tools");
         // (a family whose turns are a row of the turn markups: the marks around a tool's answer are the row's, which it drops or reads)
-        if let Some(t) = written.turn.and_then(tools::Turn::markup) {
-            let (open, close) = chat.derive_tool_result().unwrap();
+        if let (Some(t), Some((open, close))) = (written.turn.and_then(tools::Turn::markup), chat.derive_tool_result()) {
             let known: Vec<&String> = t.opens.iter().map(|o| &o.0).chain(&t.closes).chain(&t.dropped).collect();
             assert!(t.body == tools::Body::AsIs || (known.contains(&&open) && known.contains(&&close)), "{family}: {open} {close} {t:?}");
         }
@@ -1250,8 +1250,10 @@ fn the_releases_templates_render_as_transformers_renders_them() {
 /// The calls and the thinking of the families of #549, as their releases' templates write them (`the_releases_templates_render_as_transformers_renders_them`):
 /// each call is cut from the conversation the template renders and read back by the row the template is served, whole and in pieces of several sizes, and
 /// the thinking is split as the row splits it. Ling 3's and Flint's calls are GLM's pairs, Domyn Edge's, Cosmos3's (Alpamayo 2's) and Step's the XML of
-/// Qwen3.5, Mellum 2's hermes JSON (its template writes no thinking), Beam's a message to the function with `rfl:parameter` blocks (its analysis channel is not
-/// split as thinking), Muse Glimmer's ATEM through Muse's reader. AliceAI's are read by no row: a request with tools is refused for its template.
+/// Qwen3.5, Mellum 2's hermes JSON (its template writes no thinking), Muse Glimmer's ATEM through Muse's reader. Beam's and AliceAI's go through their turn
+/// readers (#549): Beam's analysis channel is its thinking and a call, a message to the function with `rfl:parameter` blocks, is read by the row derived from
+/// its template; AliceAI's thinking is `[COT_START]` ... `[COT_END]` and a call, `[TOOL_CALL_START]NAME`, a new line and the arguments' JSON, is passed on as a
+/// hermes one.
 #[test]
 fn the_releases_calls_and_thinking_read_back() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures");
@@ -1265,7 +1267,6 @@ fn the_releases_calls_and_thinking_read_back() {
         ("Cosmos3, Alpamayo 2", "chat_cosmos3.jinja", "<tool_call>", "</tool_call>", think),
         ("Step", "chat_step5.jinja", "<tool_call>", "</tool_call>", think),
         ("Mellum 2", "chat_mellum2.jinja", "<tool_call>", "</tool_call>", None),
-        ("Beam", "chat_beam.jinja", "assistant to=", "<|call|>", None),
     ] {
         let src = file(fixture);
         let chat = Chat::from_template(&src).unwrap();
@@ -1292,11 +1293,32 @@ fn the_releases_calls_and_thinking_read_back() {
         round_trip(&read, chat.row());
     }
     reasoning(cut(&t, "<|start|>assistant to=self<|message|>", "<|eom|>"), Some(|| Box::new(Turned::new(Turns::muse(), false, false))), false);
-    // (AliceAI: the call its template writes, which no row reads)
-    let src = file("chat_aliceai.jinja");
-    let t = rendered(&src, vec![]);
-    assert!(t.contains("[TOOL_CALL_START]plan_trip\n{\"city\":\"Zürich\""), "{t}");
-    assert!(Chat::from_template(&src).unwrap().tools_refused().is_some_and(|why| why.contains("cannot be read")));
+    // (Beam and AliceAI: the reply after the generation prompt, its thinking and its call, read through the family's turn reader in pieces of several sizes;
+    // the thinking split, and the call read back by the family's row)
+    let think_beam: fn() -> Box<dyn Reader> = || Box::new(Turned::new(Turns::beam(), false, false));
+    let think_alice: fn() -> Box<dyn Reader> = || Box::new(Turned::new(Turns::alice(), false, false));
+    for (family, fixture, turn, reader, (from, to), (o, c)) in [
+        ("Beam", "chat_beam.jinja", tools::Turn::Beam, think_beam, (crate::reader::BEAM_THINK, "<|call|>"), (crate::reader::BEAM_THINK, "<|end|>")),
+        ("AliceAI", "chat_aliceai.jinja", tools::Turn::Alice, think_alice, ("[COT_START]", "\"museums\":2}}"), ("[COT_START]", "[COT_END]")),
+    ] {
+        let src = file(fixture);
+        let chat = Chat::from_template(&src).unwrap();
+        assert_eq!((chat.row().turn, chat.tools_refused()), (Some(turn), None), "{family}");
+        assert_eq!(chat.row().reasoning, Some((o.to_string(), c.to_string())), "{family}");
+        let t = rendered(&src, vec![]);
+        let reply = cut(&t, from, to);
+        for n in [1, 3, 8, 1000] {
+            let mut r = reader();
+            let chars: Vec<char> = reply.chars().collect();
+            let mut read: String = chars.chunks(n).map(|c| r.feed(&c.iter().collect::<String>())).collect();
+            read.push_str(&r.finish());
+            assert!(read.starts_with(&format!("<think>{THOUGHT}</think>")), "{family}, pieces of {n}: {read:?}");
+            round_trip(&read, chat.row());
+        }
+        reasoning(cut(&t, o, c), Some(reader), false);
+    }
+    // (AliceAI's calls cannot be required: no row is made of their markup)
+    assert!(Chat::from_template(&file("chat_aliceai.jinja")).unwrap().row().forces().is_some());
 }
 
 /// The marks the guide's generated table of rows stands between.

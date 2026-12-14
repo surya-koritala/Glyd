@@ -47,6 +47,10 @@ pub enum Turn {
     Muse,
     /// Inkling's and Inkling 2's blocks (`Turns::inkling`).
     Inkling,
+    /// Beam's channels (`Turns::beam`).
+    Beam,
+    /// AliceAI's thinking and calls (`Turns::alice`).
+    Alice,
 }
 
 impl Turn {
@@ -60,6 +64,8 @@ impl Turn {
             Turn::Gemma => Some(Turns::gemma()),
             Turn::Muse => Some(Turns::muse()),
             Turn::Inkling => Some(Turns::inkling()),
+            Turn::Beam => Some(Turns::beam()),
+            Turn::Alice => Some(Turns::alice()),
         }
     }
 }
@@ -82,6 +88,8 @@ pub struct Turns {
     /// Where a part is named by its header (`Part::Named`): the key whose value names it, the value that names the thinking, and those that name the answer
     /// (a header without the key names the answer); any other value names a tool, and the part is a call.
     pub named: Option<(String, String, Vec<String>)>,
+    /// Where a header has no key of `named`: the part a mark it holds names (Beam's `<|channel|>analysis` the thinking), the answer where none does.
+    pub channels: Vec<(String, Part)>,
     /// What a header may begin with that is dropped (Muse's `<|start|>assistant`), the first that fits.
     pub header_leads: Vec<String>,
     /// A closing mark and the word after it that is dropped with it (Muse's `<|start|>` and `assistant`).
@@ -125,6 +133,13 @@ pub enum Body {
     /// A function in the syntax of a `Shape::Func` row (`lead` before its name, `quote` around a text), its arguments ended by their closing brace, written as
     /// a hermes call as they come (Gemma 4's).
     Func { lead: String, quote: String },
+    /// A call's name up to `name_end`, then its arguments, a JSON object written as they come and ended by their closing brace, written as a hermes call
+    /// (AliceAI's `[TOOL_CALL_START]NAME` and a new line before the object, with no mark after it).
+    Args { name_end: String },
+    /// As the model wrote it, its header with the header's lead before its mark (`lead`, the lead the reader dropped), and `close` after the body: the
+    /// family's row, derived from its template, reads it (Beam's `<|start|>assistant to=NAME<|channel|>analysis <|constrain|>xml<|message|>` ...
+    /// `<|call|>`).
+    Header { lead: String, close: String },
 }
 
 impl Turns {
@@ -140,6 +155,7 @@ impl Turns {
             dropped: vec![s("<|tool_response>"), s("<tool_response|>"), s("<turn|>"), s("<|turn>"), close],
             think_word: s("thought"),
             named: None,
+            channels: Vec::new(),
             header_leads: Vec::new(),
             close_word: None,
             stop: None,
@@ -158,11 +174,51 @@ impl Turns {
             dropped: Vec::new(),
             think_word: String::new(),
             named: Some((s("to="), s("self"), vec![String::new(), s("user")])),
+            channels: Vec::new(),
             header_leads: vec![s("<|start|>assistant"), s("<|start|>")],
             close_word: Some((s("<|start|>"), s("assistant"))),
             stop: None,
             header: None,
             body: Body::AsIs,
+        }
+    }
+
+    /// Beam's channels: messages `<|start|>assistant[ to=RECIPIENT]<|channel|>CHANNEL[ <|constrain|>xml]<|message|>BODY`, each ended by `<|end|>`, `<|call|>` or
+    /// `<|return|>`; its generation prompt opens the first (`<|start|>assistant`). The `analysis` channel with no recipient is the thinking, `final` the
+    /// answer, and a message to a tool a call, passed on as the model wrote it (`Body::Header`) for the row derived from its template.
+    pub fn beam() -> Turns {
+        Turns {
+            between: Between::Header,
+            opens: vec![(s("<|message|>"), Part::Named)],
+            closes: vec![s("<|end|>"), s("<|call|>"), s("<|return|>"), s("<|start|>")],
+            dropped: Vec::new(),
+            think_word: String::new(),
+            named: Some((s("to="), String::new(), Vec::new())),
+            channels: vec![(s("<|channel|>analysis"), Part::Think), (s("<|channel|>final"), Part::Text)],
+            header_leads: vec![s("<|start|>assistant"), s("<|start|>")],
+            close_word: Some((s("<|start|>"), s("assistant"))),
+            stop: None,
+            header: None,
+            body: Body::Header { lead: s(BEAM_LEAD), close: s("<|call|>") },
+        }
+    }
+
+    /// AliceAI's: its answer is text, its thinking `[COT_START]` ... `[COT_END]`, and each call `[TOOL_CALL_START]NAME`, a new line and the arguments' JSON
+    /// object, with no mark after it (the next call's mark, or the turn's end, follows).
+    pub fn alice() -> Turns {
+        Turns {
+            between: Between::Text,
+            opens: vec![(s("[COT_START]"), Part::Think), (s("[TOOL_CALL_START]"), Part::Call)],
+            closes: vec![s("[COT_END]")],
+            dropped: Vec::new(),
+            think_word: String::new(),
+            named: None,
+            channels: Vec::new(),
+            header_leads: Vec::new(),
+            close_word: None,
+            stop: None,
+            header: None,
+            body: Body::Args { name_end: s("\n") },
         }
     }
 
@@ -184,6 +240,7 @@ impl Turns {
             dropped: Vec::new(),
             think_word: String::new(),
             named: None,
+            channels: Vec::new(),
             header_leads: Vec::new(),
             close_word: None,
             stop: Some(s(INK_STOP)),
@@ -250,6 +307,10 @@ pub enum Typing {
 fn s(t: &str) -> String {
     t.to_string()
 }
+
+/// What Beam's reader writes back before a call's header: the lead of a message to a tool as the model writes it, which the row derived from its
+/// template opens a call with.
+pub const BEAM_LEAD: &str = "<|start|>assistant";
 
 impl Shape {
     /// The text that opens a block of calls.
@@ -475,14 +536,20 @@ impl Row {
             Some(Turn::Muse)
         } else if template.is_inkling() {
             Some(Turn::Inkling)
+        } else if template.is_beam() {
+            Some(Turn::Beam)
+        } else if template.is_alice() {
+            Some(Turn::Alice)
         } else {
             None
         };
         let written = match turn {
-            Some(Turn::Kimi | Turn::Gemma | Turn::Inkling) => Some(Row::hermes()),
+            Some(Turn::Kimi | Turn::Gemma | Turn::Inkling | Turn::Alice) => Some(Row::hermes()),
+            // (Beam's calls are the row derived from its template, behind its reader)
+            Some(Turn::Beam) => None,
             _ => Row::table().into_iter().find(|(marks, _)| marks.iter().all(|m| template.mentions(m))).map(|(_, r)| r),
         };
-        let reads = turn.is_none() && template.mentions("tools");
+        let reads = matches!(turn, None | Some(Turn::Beam)) && template.mentions("tools");
         let (mut row, refused) = match (written, reads.then(|| template.derive_row())) {
             // (a family whose turns are read by its reader: its row is the reader's; Muse's ATEM; a template that takes no tools)
             (Some(w), None) => (w, None),
@@ -512,6 +579,8 @@ impl Row {
                 row.name = s("gemma");
                 row.raw = Some(Box::new(Row::gemma_calls()));
             }
+            // (AliceAI's reader passes its calls on as hermes ones; no row is made of its markup, so a call cannot be required of it: `Row::forces`)
+            Some(Turn::Alice) => row.name = s("aliceai"),
             // (Inkling's reader passes its calls on as hermes ones; its markup as the model writes it, a call's name before its block and again inside it, is the
             // row derived from its template, where it is one of that form: the call's grammar and a forced call's opening are made from it, `Row::forces`)
             Some(Turn::Inkling) => {
@@ -525,7 +594,7 @@ impl Row {
             _ => {}
         }
         row.turn = turn;
-        if !row.derived || row.reasoning.is_none() {
+        if !row.derived || row.reasoning.is_none() || turn == Some(Turn::Beam) {
             row.reasoning = reasoning_of(template, turn);
         }
         (row, refused)
@@ -573,6 +642,8 @@ impl Row {
         match (self.turn, &self.reasoning) {
             (Some(Turn::Gemma), _) => Some(crate::reader::GEMMA_THINK),
             (Some(Turn::Muse), _) => Some(crate::reader::MUSE_THINK),
+            (Some(Turn::Beam), _) => Some(crate::reader::BEAM_THINK),
+            (Some(Turn::Alice), _) => Some("[COT_START]"),
             (None, Some((open, _))) if open == "<think>" => Some("<think>\n"),
             _ => None,
         }
@@ -592,14 +663,20 @@ impl Row {
             Some(Turn::Kimi) => "<|open|>response<|sep|>",
             Some(Turn::Muse) => "<|start|>assistant to=user<|message|>",
             Some(Turn::Inkling) => "<|message_model|><|content_text|>",
+            Some(Turn::Beam) => "<|start|>assistant<|channel|>final<|message|>",
             _ => "",
         }
     }
 
     /// Why a call cannot be required of the family, None where one can: an Inkling template from which no row of its calls' markup is derived (a call's name before
-    /// its block and again inside it, `Row::of`), so that no forced call's opening or call's grammar is made. Its calls are read where the model makes them of its own
-    /// accord.
+    /// its block and again inside it, `Row::of`), and AliceAI's (a name, a new line and the arguments' JSON, with no closing mark), so that no forced call's opening
+    /// or call's grammar is made. Their calls are read where the model makes them of its own accord.
     pub fn forces(&self) -> Option<&'static str> {
+        if self.turn == Some(Turn::Alice) {
+            return Some(
+                "this model's chat template writes its calls in a form the server makes no call's grammar from: tool_choice \"auto\" is served, a required or a named call is not",
+            );
+        }
         (self.turn == Some(Turn::Inkling) && self.raw.is_none())
             .then_some("this model's chat template writes its calls in a form the server does not derive a forced call's opening from: tool_choice \"auto\" is served, a required or a named call is not")
     }
@@ -765,6 +842,8 @@ fn reasoning_of(chat: &Chat, turn: Option<Turn>) -> Option<(String, String)> {
         Some(Turn::Gemma) => pair("<|channel>", "<channel|>"),
         Some(Turn::Muse) => pair("self<|message|>", "<|eom|>"),
         Some(Turn::Inkling) => pair(crate::reader::INK_THINK, crate::reader::INK_END),
+        Some(Turn::Beam) => pair(crate::reader::BEAM_THINK, "<|end|>"),
+        Some(Turn::Alice) => pair("[COT_START]", "[COT_END]"),
         // (Ergo's control tokens around its thinking, which its template opens after the assistant's label)
         None if chat.mentions("<ctrl1>") && chat.mentions("<ctrl2>") => pair("<ctrl1>", "<ctrl2>"),
         None if chat.mentions("enable_thinking") || chat.mentions("<think>") || chat.mentions("</think>") => pair("<think>", "</think>"),
