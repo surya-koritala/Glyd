@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The HTTP tests of the Open Responses compliance suite (openresponses/openresponses, bin/compliance-test.ts: basic-response, system-prompt, tool-calling, multi-turn, streaming-response, and image-input where the
 model reads images), run in Python against a running `glyd serve`: each response, and each event of a stream, is checked against the specification's OpenAPI schema (tests/clients/openresponses/openapi.json, release 2026-04-24).
-Beside them, a stored response read back by its id (`GET /v1/responses/ID`) is checked against the same schema.
+Beside them, a stored response read back by its id (`GET /v1/responses/ID`), one gone on from (`previous_response_id`), one run in the background
+(`background: true`) and read by its id until it ends, and one cancelled as it runs, are checked against the same schema; another key finds none of them.
 The suite's WebSocket and compaction tests are not run.
 
     pip install requests jsonschema
@@ -13,6 +14,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import traceback
 
 import requests
@@ -103,6 +105,56 @@ def main():
         e = errors(resource, r.json())
         assert not e, e
         assert r.json() == d
+
+    def get(path, key=None):
+        return requests.get(f"{url}/{path}", headers={"Authorization": f"Bearer {key or a.key}"}, timeout=60)
+
+    @check
+    def continued_response():
+        # (not the suite's: previous_response_id goes on from a kept response; the second turn's prompt holds the first's, its input items are its own)
+        first = post({**NOTHINK, "max_output_tokens": 64, "input": [msg("user", "Remember the word banana. Reply OK.")]})
+        second = post({**NOTHINK, "max_output_tokens": 64, "previous_response_id": first["id"], "input": [msg("user", "Which word?")]})
+        for d in (first, second):
+            e = errors(resource, d)
+            assert not e, e
+        assert second["previous_response_id"] == first["id"] and second["usage"]["input_tokens"] > first["usage"]["input_tokens"], second["usage"]
+        items = get(f"{second['id']}/input_items").json()
+        said = [i["content"] if isinstance(i["content"], str) else i["content"][0]["text"] for i in items["data"]]
+        assert items["object"] == "list" and said == ["Which word?"], items
+
+    @check
+    def another_key_finds_nothing():
+        # (not the suite's: a response is found by the key that made it alone; a server with a key of its own refuses another key first, 401)
+        d = post({**NOTHINK, "max_output_tokens": 16, "input": [msg("user", "Say hello.")]})
+        other = a.key + "-other"
+        for r in (get(d["id"], other), get(f"{d['id']}/input_items", other),
+                  requests.post(f"{url}/{d['id']}/cancel", headers={"Authorization": f"Bearer {other}"}, timeout=60),
+                  requests.delete(f"{url}/{d['id']}", headers={"Authorization": f"Bearer {other}"}, timeout=60),
+                  requests.post(url, json={"model": "m", "previous_response_id": d["id"], "input": "Again."}, headers={"Authorization": f"Bearer {other}"}, timeout=60)):
+            assert r.status_code in (401, 404), (r.status_code, r.text)
+        r = get(d["id"])
+        assert r.status_code == 200 and r.json() == d, r.text
+
+    @check
+    def background_response_and_cancel():
+        # (not the suite's: `background: true` is answered queued and read by its id until it ends; a long one is cancelled; every object holds to the schema)
+        d = post({**NOTHINK, "max_output_tokens": 16, "background": True, "input": [msg("user", "Say hello.")]})
+        assert d["status"] == "queued" and d["background"] is True, d
+        for _ in range(600):
+            d = get(d["id"]).json()
+            if d["status"] not in ("queued", "in_progress"):
+                break
+            time.sleep(0.1)
+        e = errors(resource, d)
+        assert not e and d["status"] in ("completed", "incomplete") and d["output"], (e, d["status"])
+        long = post({**NOTHINK, "max_output_tokens": 3000, "background": True, "input": [msg("user", "Count from 1 to 10000, one number a line.")]})
+        r = requests.post(f"{url}/{long['id']}/cancel", headers=h, timeout=60)
+        assert r.status_code == 200 and r.json()["status"] == "cancelled", r.text
+        e = errors(resource, r.json())
+        assert not e, e
+        assert get(long["id"]).json()["status"] == "cancelled"
+        r = requests.post(f"{url}/{long['id']}/cancel", headers=h, timeout=60)
+        assert r.status_code == 400, r.text
 
     @check
     def streaming_response():
