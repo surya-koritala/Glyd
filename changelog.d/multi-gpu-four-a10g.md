@@ -1,0 +1,1 @@
+- The multi-GPU guide says what has now run on four real GPUs (four A10Gs with no peer access): a model cut into stages serving four users at once, and which families' layers put across the GPUs give the one-GPU answer to the bit.
