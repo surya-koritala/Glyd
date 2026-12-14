@@ -883,9 +883,9 @@ fn product(w: &[f32], bias: Option<&[f32]>, x: &[f32], r: Rounding) -> Vec<f32> 
     }
 }
 
-/// `f` of each of `n` rows, on the computer's cores.
+/// `f` of each of `n` rows, on the computer's cores (at most `super::threads()`).
 fn rows<F: Fn(usize) -> Vec<f32> + Sync>(n: usize, f: F) -> Vec<Vec<f32>> {
-    let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).min(n.max(1));
+    let threads = super::threads().min(n.max(1));
     let step = n.div_ceil(threads).max(1);
     let mut out: Vec<Vec<f32>> = vec![Vec::new(); n];
     std::thread::scope(|s| {
