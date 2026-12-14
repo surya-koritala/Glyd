@@ -14161,6 +14161,11 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
     // (every key of the text model and of the top level is read: one that is not is named, with all of them)
     let unread = |x: &Keys| -> Vec<String> { x.m.keys().filter(|key| !x.used.borrow().contains(*key) && !inert(key)).cloned().collect() };
     let mut left = if c.nested { unread(&top) } else { Vec::new() };
+    // (the vision-language wrapper's top level repeats its text model's keys (tencent/Hy4's 44): each must say what text_config says, and is read there)
+    if let Some((key, v)) = left.iter().filter_map(|key| tc.get(key).map(|v| (key, v))).find(|&(key, v)| c.top.get(key) != Some(v)) {
+        return err(format!("{mt}: {key} is {} at the top and {v} in text_config, where the release says the same in both", c.top[key]));
+    }
+    left.retain(|key| !tc.contains_key(key));
     left.extend(unread(&k));
     not_understood(mt, left.iter())?;
     // (what is left of the checkpoint, by name: the drafter's tensors and the tower's; `names::HUNYUAN`)
