@@ -50,6 +50,14 @@ pub enum ReaderKind {
     Inkling {
         in_answer: bool,
     },
+    /// Beam's channels; `in_think`: the prompt ended inside its analysis channel.
+    Beam {
+        in_think: bool,
+    },
+    /// AliceAI's thinking and calls; `in_think`: the prompt ended inside its thinking.
+    Alice {
+        in_think: bool,
+    },
 }
 
 impl ReaderKind {
@@ -62,6 +70,8 @@ impl ReaderKind {
             Turn::Muse => ReaderKind::Muse { in_think: prompt.ends_with(MUSE_THINK.trim_start()), in_answer: prompt.ends_with(MUSE_ANSWER.trim_start()) },
             // (inside a text block: the last text mark of the prompt is of a block it did not close, `inkling_answer`)
             Turn::Inkling => ReaderKind::Inkling { in_answer: prompt.rsplit_once(INK_TEXT).is_some_and(|(_, after)| !after.contains(INK_END)) },
+            Turn::Beam => ReaderKind::Beam { in_think: prompt.ends_with(BEAM_THINK) },
+            Turn::Alice => ReaderKind::Alice { in_think: prompt.ends_with("[COT_START]") },
         })
     }
 
@@ -72,6 +82,8 @@ impl ReaderKind {
             ReaderKind::Gemma { in_think } => Box::new(Turned::new(Turns::gemma(), in_think, false)),
             ReaderKind::Muse { in_think, in_answer } => Box::new(Turned::new(Turns::muse(), in_think, in_answer)),
             ReaderKind::Inkling { in_answer } => Box::new(Turned::new(Turns::inkling(), false, in_answer)),
+            ReaderKind::Beam { in_think } => Box::new(Turned::new(Turns::beam(), in_think, false)),
+            ReaderKind::Alice { in_think } => Box::new(Turned::new(Turns::alice(), in_think, false)),
         }
     }
 }
@@ -84,6 +96,10 @@ pub const MUSE_THINK: &str = " to=self<|message|>";
 /// What a Muse reply begins its answer with, after the generation prompt: the head of a message to the user. A prompt that ends with it leaves the reply inside
 /// its answer (one held to a grammar from its first token: the grammar would not let the model write the head).
 pub const MUSE_ANSWER: &str = " to=user<|message|>";
+
+/// What a Beam reply begins its thinking with, after the generation prompt (`<|start|>assistant`): its analysis channel opened. A prompt that ends with it
+/// leaves the reply inside its thinking.
+pub const BEAM_THINK: &str = "<|channel|>analysis<|message|>";
 
 /// What heads every block of an Inkling reply: the model's turn.
 pub const INK_HEADER: &str = "<|message_model|>";
@@ -144,6 +160,8 @@ struct Func {
     stack: Vec<char>,
     expect: Expect,
     in_str: bool,
+    /// Inside a string, after its escape character (`Body::Args`: the arguments are JSON).
+    esc: bool,
     str_is_key: bool,
     /// A bare key or value is being written (a key's quote is open until its colon).
     bare: Option<Expect>,
@@ -151,7 +169,7 @@ struct Func {
 
 impl Func {
     fn new() -> Func {
-        Func { in_args: false, stack: Vec::new(), expect: Expect::Key, in_str: false, str_is_key: false, bare: None }
+        Func { in_args: false, stack: Vec::new(), expect: Expect::Key, in_str: false, esc: false, str_is_key: false, bare: None }
     }
 
     /// A bare value (a number, `true`) ends where the next mark begins; a bare key's quote is closed by its colon.
@@ -222,7 +240,8 @@ impl Turned {
         let (Part::Named, Some((key, think, text))) = (part, &self.t.named) else { return part };
         let to = header.split(key.as_str()).nth(1).map(|t| t.split_whitespace().next().unwrap_or(""));
         match to {
-            None => Part::Text,
+            // (no recipient: the part the header's channel names, else the answer)
+            None => self.t.channels.iter().find(|(m, _)| header.contains(m.as_str())).map_or(Part::Text, |(_, p)| *p),
             Some(n) if n == think => Part::Think,
             Some(n) if text.iter().any(|t| t == n) => Part::Text,
             Some(_) => Part::Call,
@@ -273,7 +292,7 @@ impl Turned {
                 if thinking {
                     out.push_str("</think>");
                 }
-                if matches!(self.t.body, Body::Func { .. }) {
+                if matches!(self.t.body, Body::Func { .. } | Body::Args { .. }) {
                     self.part = Some(Part::Call);
                     self.func = Some(Func::new());
                 } else {
@@ -297,8 +316,15 @@ impl Turned {
         true
     }
 
-    /// `LEAD NAME{`: a call's opening, as a hermes one up to its arguments.
+    /// `LEAD NAME{`: a call's opening, as a hermes one up to its arguments (`Body::Args`: `NAME` and its end, the arguments' JSON then written as it is).
     fn func_name(&mut self, out: &mut String) -> bool {
+        if let Body::Args { name_end } = &self.t.body {
+            let Some(i) = self.buf.find(name_end.as_str()) else { return false };
+            let header: String = self.buf.drain(..i + name_end.len()).collect();
+            out.push_str(&format!("<tool_call>\n{{\"name\": {}, \"arguments\": ", crate::server::jstr(header[..i].trim())));
+            self.func = Some(Func { in_args: true, expect: Expect::Next, ..Func::new() });
+            return true;
+        }
         let Body::Func { lead, .. } = &self.t.body else { return false };
         let Some(i) = self.buf.find('{') else { return false };
         let header: String = self.buf.drain(..=i).collect();
@@ -308,8 +334,57 @@ impl Turned {
         true
     }
 
+    /// A call's arguments as JSON (`Body::Args`), a character at a time as they come, up to the brace that closes the object; space before it dropped.
+    fn json_args(&mut self, out: &mut String) -> bool {
+        let Some(f) = self.func.as_mut() else { return false };
+        let mut pos = 0;
+        for c in self.buf.chars() {
+            pos += c.len_utf8();
+            if f.in_str {
+                out.push(c);
+                if f.esc {
+                    f.esc = false;
+                } else if c == '\\' {
+                    f.esc = true;
+                } else if c == '"' {
+                    f.in_str = false;
+                }
+                continue;
+            }
+            match c {
+                c if c.is_whitespace() && f.stack.is_empty() => {}
+                '"' => {
+                    f.in_str = true;
+                    out.push(c);
+                }
+                '{' | '[' => {
+                    f.stack.push(c);
+                    out.push(c);
+                }
+                '}' | ']' => {
+                    f.stack.pop();
+                    out.push(c);
+                    if f.stack.is_empty() {
+                        // (the arguments are closed: the call's object, and its block)
+                        out.push_str("}\n</tool_call>");
+                        self.buf.drain(..pos);
+                        self.func = None;
+                        self.part = None;
+                        return true;
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        self.buf.drain(..pos);
+        false
+    }
+
     /// A call's arguments, a character at a time: written as JSON until the `}` that closes them.
     fn func_args(&mut self, out: &mut String) -> bool {
+        if matches!(self.t.body, Body::Args { .. }) {
+            return self.json_args(out);
+        }
         let (Body::Func { quote, .. }, Some(f)) = (&self.t.body, self.func.as_mut()) else { return false };
         let quote = quote.as_str();
         let mut pos = 0;
@@ -481,6 +556,13 @@ impl Turned {
         out.push_str("\n</tool_call>");
     }
 
+    /// What follows a call's body where it is passed on as the model wrote it (`Body::Header`): the mark its row closes it with, whichever mark ended it.
+    fn call_close(&self, out: &mut String) {
+        if let Body::Header { close, .. } = &self.t.body {
+            out.push_str(close);
+        }
+    }
+
     /// Whether a call's part is held until it closes (a JSON object written whole), not passed on as it comes.
     fn held_whole(&self, part: Part) -> bool {
         part == Part::Call && matches!(self.t.body, Body::Json { .. })
@@ -497,8 +579,8 @@ impl Turned {
                     self.buf.drain(..s + n);
                     return true;
                 };
-                let header: String = self.buf.drain(..i + len).collect();
-                let header = &header[..i];
+                let whole: String = self.buf.drain(..i + len).collect();
+                let header = &whole[..i];
                 let part = self.part_of(header, part);
                 self.name = match &self.t.header {
                     Some(h) => header.rsplit(h.as_str()).next().unwrap_or(""),
@@ -512,6 +594,11 @@ impl Turned {
                 if part == Part::Think && !self.think_open {
                     out.push_str("<think>");
                     self.think_open = true;
+                }
+                // (a call passed on as the model wrote it: its header first, with the lead it was read without)
+                if let (Part::Call, Body::Header { lead, .. }) = (part, &self.t.body) {
+                    out.push_str(lead);
+                    out.push_str(self.t.header_leads.iter().find_map(|l| whole.strip_prefix(l.as_str())).unwrap_or(&whole));
                 }
                 self.part = Some(part);
                 true
@@ -529,7 +616,10 @@ impl Turned {
                 };
                 let t: String = self.buf.drain(..at + len).collect();
                 match part {
-                    Part::Call => self.call(&t[..at], out),
+                    Part::Call => {
+                        self.call(&t[..at], out);
+                        self.call_close(out);
+                    }
                     _ => out.push_str(&t[..at]),
                 }
                 self.part = None;
@@ -594,7 +684,10 @@ impl Reader for Turned {
                 }
             },
             // (a call the reply ended inside: what there is of it, for the tool parser)
-            (Between::Header, Some(Part::Call)) => self.call(&rest, &mut out),
+            (Between::Header, Some(Part::Call)) => {
+                self.call(&rest, &mut out);
+                self.call_close(&mut out);
+            }
             (Between::Header, Some(_)) => out.push_str(&rest),
             // (text no part holds: the answer's, a header's own mark dropped, where the row says so)
             (Between::Header, None) => {
