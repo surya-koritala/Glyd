@@ -53,8 +53,9 @@ line; `--device cpu` asks for it on a machine with a GPU, `--device gpu` refuses
   they load. `:hummingbird` is the GPU's. A quantized GGUF file or checkpoint runs, decoded as on a GPU.
 - It is the engine's reference arithmetic of the layer kinds, the one every GPU kernel is checked against: correct (its logits are the reference's,
   bit for bit), and slow. Nothing on it is tuned yet: expect a few tokens a second for a model of 1B parameters, fewer for a larger one, and a
-  prompt read at about the same rate (LFM3-1.7B on an Apple M1 Max: about 8 tokens a second written, 7 read). One request at a time; a server
-  queues the others.
+  prompt read at about the same rate (LFM3-1.7B on an Apple M1 Max: about 8 tokens a second written, 7 read). `glyd serve --users N`
+  holds N conversations at once (4 by default), each its own keys and values; a step runs their tokens one after another, so each reply is
+  what it would be alone, and the speed is shared.
 - It needs the computer's memory for the weights (two bytes a parameter), the keys and values (in f32) and what is kept for the system
   (`--host-margin`). `glyd fit MODEL` (or `glyd fit MODEL --device cpu` beside a GPU) prints that plan before anything is downloaded; the
   context is 8,192 tokens unless `--context` asks for another. Images are not read on the CPU yet.

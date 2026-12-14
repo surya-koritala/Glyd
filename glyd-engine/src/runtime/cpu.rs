@@ -6,9 +6,10 @@
 //! A sequence's keys, values and recurrent states stay between steps (the reference's caches by slot), so a decode step runs the one new token and
 //! reads the positions before it from them, never running them again.
 //!
-//! It is a scheduler's step of one sequence at a time (`ModelStep` in slot mode, one slot) and the `Gen` of `run`'s one answer and chat. `glyd run` and
-//! `glyd serve` load it with `--device cpu`, and where no GPU is found (src/cli.rs `load_cpu`). What it refuses, in words: a model whose description
-//! the reference does not run (its loader's refusal, named), a prompt with images, a prompt longer than its context.
+//! It is a scheduler's step of a sequence a slot (`ModelStep` in slot mode; `serve --users N`: N slots, each row of a step run alone, one after another)
+//! and the `Gen` of `run`'s one answer and chat. `glyd run` and `glyd serve` load it with `--device cpu`, and where no GPU is found (src/cli.rs
+//! `load_cpu`). What it refuses, in words: a model whose description the reference does not run (its loader's refusal, named), a prompt with images, a
+//! prompt longer than its context.
 //!
 //! At a lossy level (kestrel, linnet, wren) and from a saved directory it runs the save's packs decoded on the CPU (`load_saved`): the level's own values,
 //! the reference's arithmetic. Hummingbird is the GPU's (`plan::CPU_NO_HUMMINGBIRD`).
@@ -34,7 +35,7 @@ pub const SLOW_WORDS: &str = "the CPU backend: the engine's reference arithmetic
 /// What the CPU backend says of a prompt with images: its model's vision tower is not run on the CPU yet.
 pub const NO_IMAGES: &str = "the CPU backend reads text alone: a model's vision tower does not run on the CPU yet";
 
-/// A model on the CPU backend, its one sequence's place, and the last step's logits.
+/// A model on the CPU backend, its sequences' places (a slot each), and the last step's logits.
 pub struct CpuModel {
     m: RefModel,
     eos: Vec<i64>,
@@ -42,14 +43,21 @@ pub struct CpuModel {
     ctx: usize,
     /// The most prompt tokens a pass takes (`CHUNK`, at most the context).
     chunk: usize,
+    /// Each slot's sequence (`set_users`: one where none is asked).
+    seqs: Vec<Seq>,
+    /// The last pass's logits, a row each (a decode step's rows in order; a prompt chunk's last token).
+    rows: Vec<Vec<f32>>,
+}
+
+/// A slot's sequence: its next position, and its prompt's end.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seq {
     /// The tokens the sequence holds (its next position).
     held: usize,
     /// The sequence's prompt's length (`ModelStep::prompt_len`), which an attention whose window keeps the prompt reads: told to the model before the first
     /// token after the prompt, as the reference's own runs tell it (`RefModel::prompt_is`).
     prompt: Option<usize>,
     told: bool,
-    /// The last pass's logits, a row each (a decode step's rows in order; a prompt chunk's last token).
-    rows: Vec<Vec<f32>>,
 }
 
 /// Engram's compressed vocabulary (the directory's map, else its tokenizer's: src/tok.rs `engram_map`) into the reference's Engram blocks (role
@@ -117,7 +125,7 @@ impl CpuModel {
             eos = eos_ids(&c.top, generation.as_deref());
         }
         let vocab = m.desc.vocab;
-        Ok(CpuModel { m, eos, vocab, ctx, chunk: CHUNK.min(ctx), held: 0, prompt: None, told: false, rows: Vec::new() })
+        Ok(CpuModel { m, eos, vocab, ctx, chunk: CHUNK.min(ctx), seqs: vec![Seq::default()], rows: Vec::new() })
     }
 
     /// The bytes the weights hold in the computer's memory (`RefModel::bytes`).
@@ -129,10 +137,21 @@ impl CpuModel {
         self.vocab
     }
 
-    /// The tokens the sequence holds: its next position.
+    /// The tokens slot 0's sequence holds: its next position.
     #[cfg(any(test, feature = "dev"))]
     pub fn held_tokens(&self) -> usize {
-        self.held
+        self.seqs[0].held
+    }
+
+    /// Room for `n` sequences at once (at least one), a slot each, every one empty: a server's users (`serve --users N`). Each sequence's keys, values and
+    /// states are its own (`RefModel::use_slot`); a step runs its rows one after another, so a reply is the bits it is alone.
+    pub fn set_users(&mut self, n: usize) {
+        self.reset();
+        self.seqs = vec![Seq::default(); n.max(1)];
+    }
+
+    pub fn users(&self) -> usize {
+        self.seqs.len()
     }
 
     /// Prompts in passes of at most `n` tokens (a check's: the scheduler's chunks of a long prompt, which change no bit of what the passes compute).
@@ -141,19 +160,20 @@ impl CpuModel {
         self.chunk = n.clamp(1, self.ctx);
     }
 
-    /// The sequence emptied: every cache and state let go, its next position 0.
+    /// Every sequence emptied: every cache and state let go, each next position 0, slot 0 the one in use.
     fn reset(&mut self) {
         self.m.clear();
+        self.m.use_slot(0);
         self.m.prompt_is(None);
-        (self.held, self.prompt, self.told) = (0, None, false);
+        self.seqs.iter_mut().for_each(|s| *s = Seq::default());
         self.rows.clear();
     }
 
     /// The one slot of a step's `pages`, or the refusal of another.
-    fn slot(pages: &[i32]) -> Result<()> {
+    fn slot(&self, pages: &[i32]) -> Result<usize> {
         match pages {
-            [0] => Ok(()),
-            _ => err(format!("the CPU backend runs one sequence, in slot 0, not {pages:?}")),
+            [s] if *s >= 0 && (*s as usize) < self.seqs.len() => Ok(*s as usize),
+            _ => err(format!("the CPU backend has {} slots, a sequence in one of them, not {pages:?}", self.seqs.len())),
         }
     }
 
@@ -180,26 +200,27 @@ impl ModelStep for CpuModel {
         0
     }
     fn slots(&self) -> Option<usize> {
-        Some(1)
+        Some(self.seqs.len())
     }
     fn eos(&self) -> Vec<i64> {
         self.eos.clone()
     }
     fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
-        Self::slot(&[slot])?;
-        self.prompt = Some(n);
+        let s = self.slot(&[slot])?;
+        self.seqs[s].prompt = Some(n);
         Ok(())
     }
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
-        Self::slot(pages)?;
-        if start != self.held {
-            return err(format!("a prompt chunk at position {start}, where the sequence holds {} tokens", self.held));
+        let s = self.slot(pages)?;
+        if start != self.seqs[s].held {
+            return err(format!("a prompt chunk at position {start}, where the sequence holds {} tokens", self.seqs[s].held));
         }
         if tokens.is_empty() || start + tokens.len() > self.ctx {
             return err(format!("{} prompt tokens after {start}, where the context holds {}", tokens.len(), self.ctx));
         }
+        self.m.use_slot(s as u32);
         let row = self.m.forward_last(tokens, start as u32)?;
-        self.held += tokens.len();
+        self.seqs[s].held += tokens.len();
         let s = largest(&row);
         self.rows = vec![row];
         Ok(last.then_some(s))
@@ -207,21 +228,24 @@ impl ModelStep for CpuModel {
     fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
         self.rows.clear();
         let mut out = Vec::with_capacity(rows.len());
+        // (each row a sequence of its own slot, run one after another: a reply is the bits it is alone)
         for r in rows {
-            Self::slot(r.pages)?;
+            let s = self.slot(r.pages)?;
             if r.after.is_some() {
                 return err("the CPU backend's steps run to their end: a row's token is the host's");
             }
-            if r.pos != self.held || r.pos >= self.ctx {
-                return err(format!("a decode row at position {}, where the sequence holds {} tokens of a context of {}", r.pos, self.held, self.ctx));
+            let q = self.seqs[s];
+            if r.pos != q.held || r.pos >= self.ctx {
+                return err(format!("a decode row at position {}, where the sequence holds {} tokens of a context of {}", r.pos, q.held, self.ctx));
             }
+            self.m.use_slot(s as u32);
             // (the prompt's end, told before the first token after it)
-            if !self.told {
-                self.m.prompt_is(Some(self.prompt.unwrap_or(self.held) as u32));
-                self.told = true;
+            if !q.told {
+                self.m.prompt_is(Some(q.prompt.unwrap_or(q.held) as u32));
+                self.seqs[s].told = true;
             }
             let l = self.m.forward_last(&[r.token], r.pos as u32)?;
-            self.held += 1;
+            self.seqs[s].held += 1;
             out.push(largest(&l));
             self.rows.push(l);
         }
@@ -237,8 +261,10 @@ impl ModelStep for CpuModel {
         self.rows.get(row).cloned().ok_or_else(|| Error(format!("no row {row} in the last step's {}", self.rows.len())))
     }
     fn release(&mut self, pages: &[i32]) -> Result<()> {
-        if pages.contains(&0) {
-            self.reset();
+        for &p in pages {
+            let s = self.slot(&[p])?;
+            self.m.release_slot(s as u32);
+            self.seqs[s] = Seq::default();
         }
         Ok(())
     }
@@ -253,8 +279,8 @@ impl crate::conv::Gen for CpuModel {
         Some(crate::dev::Held { weights: self.m.bytes() as u64, kv: self.cache_bytes(), state: 0, kv_type: "f32", state_type: "f32" })
     }
 
-    fn as_step(&mut self, _users: usize) -> Result<Option<(usize, &mut dyn ModelStep)>> {
-        Ok(Some((1, self as &mut dyn ModelStep)))
+    fn as_step(&mut self, users: usize) -> Result<Option<(usize, &mut dyn ModelStep)>> {
+        Ok(Some((users.clamp(1, self.seqs.len()), self as &mut dyn ModelStep)))
     }
 
     fn see(&mut self, images: Vec<std::sync::Arc<crate::vision::Image>>) -> Result<()> {
@@ -274,7 +300,7 @@ impl crate::conv::Gen for CpuModel {
             return err(format!("{} prompt tokens, where the context holds {}", prompt.len(), self.ctx));
         }
         self.reset();
-        self.prompt = Some(prompt.len());
+        self.seqs[0].prompt = Some(prompt.len());
         let greedy = o.params.greedy();
         let mut sampler = crate::sampler::Sampler::new(o.params.clone(), prompt);
         let mut s = None;
@@ -293,10 +319,10 @@ impl crate::conv::Gen for CpuModel {
             if !each(tok) {
                 return Ok((out, Finish::Stopped));
             }
-            if out.len() >= o.max_new || self.held + 1 > self.ctx {
+            if out.len() >= o.max_new || self.seqs[0].held + 1 > self.ctx {
                 return Ok((out, Finish::Length));
             }
-            s = self.decode(&[Row::new(tok, self.held, &[0])])?[0];
+            s = self.decode(&[Row::new(tok, self.seqs[0].held, &[0])])?[0];
         }
     }
 }

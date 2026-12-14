@@ -64,11 +64,13 @@ fn the_cpu_backend_plans_in_the_computers_memory() {
     let f = cpu_fit(&sh, 64 * gib, None, 32768).unwrap();
     assert_eq!((f.context, f.weights, f.kv, f.own, f.margin), (8192, 2_000_000_000, 2 * 1000 * 8192, host_own(f.weights), host_margin()));
     // (a lossy level: its packs decoded to bf16, two bytes a parameter even of a release in f32, and held twice while they load)
-    let l = cpu_fit_at(&sh, 64 * gib, None, 32768, true).unwrap();
+    let l = cpu_fit_at(&sh, 64 * gib, None, 32768, true, 1).unwrap();
     assert_eq!((l.weights, l.decoding, l.need()), (2_000_000_000, 2_000_000_000, f.need() + 2_000_000_000));
     assert!(l.text().contains("more while its packs are decoded"), "{}", l.text());
-    assert_eq!(cpu_fit_at(&Shape { release_bits: 32.0, ..sh.clone() }, 64 * gib, None, 32768, true).unwrap().weights, 2_000_000_000);
+    assert_eq!(cpu_fit_at(&Shape { release_bits: 32.0, ..sh.clone() }, 64 * gib, None, 32768, true, 1).unwrap().weights, 2_000_000_000);
     assert_eq!(f.decoding, 0);
+    // (four users: four sequences' keys and values)
+    assert_eq!(cpu_fit_at(&sh, 64 * gib, None, 32768, false, 4).unwrap().kv, 4 * f.kv);
     // (room for 4,096 tokens and not 8,192: the shorter context; asked for 8,192: refused)
     let tight = f.need() - f.kv + cpu_bytes(&sh, 4096).1;
     assert_eq!(cpu_fit(&sh, tight, None, 32768).unwrap().context, 4096);

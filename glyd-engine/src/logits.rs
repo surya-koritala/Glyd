@@ -9138,6 +9138,98 @@ mod tests {
         assert!(lines.iter().any(|(_, l)| l.contains("dense") && l.contains("14 of 14 rows to the bit") && l.contains("within its bound")), "{lines:#?}");
     }
 
+    /// The CPU backend's users (`serve --users N`): on four cases' random models (the plain dense kind, LFM's short convolutions, the Qwen3.5 layout's
+    /// Gated DeltaNet, Gemma 4's windows), four sequences of four prompts in four slots, their prompts and decode steps interleaved in one step's rows,
+    /// one slot let go and taken again by a fifth prompt halfway: every sequence's logits the bits of the same prompt run alone in slot 0.
+    #[test]
+    fn the_cpu_backends_users_are_each_alone() {
+        use crate::sched::{ModelStep, Row};
+        let run = |id: &str| -> Result<()> {
+            let c = cases().into_iter().find(|c| c.id == id).ok_or_else(|| Error(format!("{id}: no case")))?;
+            let Weights::Random(make) = &c.weights else { return err(format!("{id}: not a random model")) };
+            let dir = std::env::temp_dir().join(format!("glyd-cpuusers-{id}-{}", std::process::id()));
+            let out = (|| -> Result<()> {
+                make(&dir)?;
+                let cfg = crate::runtime::config::ModelConfig::load(&dir)?;
+                let mut m = crate::runtime::cpu::CpuModel::load(&dir, &cfg, 256)?;
+                let v = m.vocab() as u32;
+                let prompts: Vec<Vec<u32>> = (0..5u32).map(|i| (0..7 + 3 * i).map(|t| (t * 7 + i * 13 + 1) % v).collect()).collect();
+                const STEPS: usize = 6;
+                // (each prompt alone in slot 0: its prompt's last logits, then a row a decode step, its tokens the greedy ones)
+                let alone = |m: &mut crate::runtime::cpu::CpuModel, p: &[u32]| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
+                    m.release(&[0])?;
+                    m.prompt_len(0, p.len())?;
+                    let mut s = m.prefill(&[0], 0, p, true)?.ok_or_else(|| Error("no sample".into()))?;
+                    let (mut rows, mut toks) = (vec![m.logits(0)?], Vec::new());
+                    for k in 0..STEPS {
+                        toks.push(s.token);
+                        s = m.decode(&[Row::new(s.token, p.len() + k, &[0])])?[0];
+                        rows.push(m.logits(0)?);
+                    }
+                    Ok((rows, toks))
+                };
+                m.set_users(1);
+                let want: Vec<(Vec<Vec<f32>>, Vec<u32>)> = prompts.iter().map(|p| alone(&mut m, p)).collect::<Result<_>>()?;
+                m.set_users(4);
+                // (slots 0 to 3 take prompts 0 to 3; after the third step slot 2 is let go and prompt 4 takes it)
+                let mut at: Vec<usize> = vec![0, 1, 2, 3];
+                let mut got: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 5];
+                let mut next: Vec<u32> = vec![0; 4];
+                let mut steps: Vec<usize> = vec![0; 4];
+                let start = |m: &mut crate::runtime::cpu::CpuModel, slot: usize, p: usize, got: &mut Vec<Vec<Vec<f32>>>| -> Result<u32> {
+                    let pages = [slot as i32];
+                    m.prompt_len(slot as i32, prompts[p].len())?;
+                    let s = m.prefill(&pages, 0, &prompts[p], true)?.ok_or_else(|| Error("no sample".into()))?;
+                    got[p].push(m.logits(0)?);
+                    Ok(s.token)
+                };
+                for slot in 0..4 {
+                    next[slot] = start(&mut m, slot, at[slot], &mut got)?;
+                }
+                for round in 0..2 * STEPS {
+                    if round == 3 {
+                        m.release(&[2])?;
+                        at[2] = 4;
+                        steps[2] = 0;
+                        next[2] = start(&mut m, 2, 4, &mut got)?;
+                    }
+                    let live: Vec<usize> = (0..4).filter(|&s| steps[s] < STEPS).collect();
+                    if live.is_empty() {
+                        break;
+                    }
+                    let pages: Vec<[i32; 1]> = live.iter().map(|&s| [s as i32]).collect();
+                    let rows: Vec<Row> = live.iter().zip(&pages).map(|(&s, pg)| Row::new(next[s], prompts[at[s]].len() + steps[s], pg)).collect();
+                    let samples = m.decode(&rows)?;
+                    for (i, &s) in live.iter().enumerate() {
+                        got[at[s]].push(m.logits(i)?);
+                        next[s] = samples[i].token;
+                        steps[s] += 1;
+                    }
+                }
+                // (prompt 2 was cut off after three steps: its rows so far)
+                for (p, (w, _)) in want.iter().enumerate() {
+                    let g = &got[p];
+                    if g.is_empty() || g.len() > w.len() {
+                        return err(format!("{id}: prompt {p}: {} rows of {}", g.len(), w.len()));
+                    }
+                    for (k, (a, b)) in g.iter().zip(w).enumerate() {
+                        if a.iter().map(|x| x.to_bits()).ne(b.iter().map(|x| x.to_bits())) {
+                            return err(format!("{id}: prompt {p}, row {k}: not the bits of the prompt alone"));
+                        }
+                    }
+                }
+                if got.iter().map(Vec::len).collect::<Vec<_>>() != [STEPS + 1, STEPS + 1, 4, STEPS + 1, STEPS + 1] {
+                    return err(format!("{id}: rows {:?}", got.iter().map(Vec::len).collect::<Vec<_>>()));
+                }
+                Ok(())
+            })();
+            let _ = std::fs::remove_dir_all(&dir);
+            out
+        };
+        let bad: Vec<String> = ["dense", "lfm3", "qwen35", "gemma4"].iter().filter_map(|id| run(id).err().map(|e| e.msg)).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
     /// The CPU backend at the lossy levels (kestrel, linnet, wren): three cases' random models (the plain dense kind, LFM's short convolutions, Gemma 4's
     /// windows and soft-capped head) packed at each level by the packer the GPU's packs come from, the packs decoded as the backend loads them, every row
     /// within the level's bound from the penguin fixture (`level_bound`, the bound the GPU's rows at the level are held to), and a level's rows not the
