@@ -78,9 +78,9 @@ one. The table is made from the rows by a test and checked against them, so it c
 | North | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | none | none |
 | Ling 3 | derived | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | serves it, the `glm` row |
 | Flint | derived | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | serves it |
-| Beam | derived | `assistant to=` NAME`<\|channel\|>analysis <\|constrain\|>xml<\|message\|>` ... `<\|call\|>` (no block around it) | none | serves it |
+| Beam | derived | `assistant to=` NAME`<\|channel\|>analysis <\|constrain\|>xml<\|message\|>` ... `<\|call\|>` (no block around it) | `<\|channel\|>analysis<\|message\|>` ... `<\|end\|>` | serves it |
 | Domyn Edge | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
-| AliceAI | none | not read: a request with tools is refused | none | none |
+| AliceAI | `aliceai` (turn markup) | `[TOOL_CALL_START]` NAME, a new line and the arguments' JSON (no closing mark) | `[COT_START]` ... `[COT_END]` | none |
 | Muse Glimmer | `atem` (turn markup) | `<atem:function_calls>` `<atem:invoke name="` NAME`">` ... `</atem:invoke>` `</atem:function_calls>` | `self<\|message\|>` ... `<\|eom\|>` | none |
 | Cosmos3, Alpamayo 2 | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it |
 | Step | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
