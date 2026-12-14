@@ -1,0 +1,1 @@
+- `--cpu-threads N` sets the threads of the CPU backend (`--device cpu`, or a computer with no GPU): every product of a step is split over at most N threads; with none given, the computer's cores, as before. The replies are the same bits whatever the count. Before, the flag was taken and left unread on the CPU backend.

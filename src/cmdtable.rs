@@ -304,7 +304,11 @@ const DRAFT_TOKENS: Flag = Flag::new("draft-tokens", "N", "the tokens the draft 
 const NO_DRAFT: Flag = Flag::new("no-draft", "", "no speculative decoding where the model has a draft model");
 const EXPERT_CACHE: Flag =
     Flag::new("expert-cache", "GIB", "the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds");
-const CPU_THREADS: Flag = Flag::new("cpu-threads", "N", "the threads that compute the experts the computer's memory holds (its cores less two)");
+const CPU_THREADS: Flag = Flag::new(
+    "cpu-threads",
+    "N",
+    "the threads that compute the experts the computer's memory holds (its cores less two); on the CPU backend, the threads of every product (its cores)",
+);
 const IMAGE_PIXELS: Flag = Flag::new("image-pixels", "N", "the most pixels an image is resized to, for a model that reads images");
 const HF_TOKEN: Flag = Flag::new(
     "hf-token",

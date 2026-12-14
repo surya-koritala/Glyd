@@ -235,9 +235,25 @@ pub fn erf(x: f64) -> f64 {
 /// The weights may be held as bf16 (`Wt`): each is widened to the f32 it stands for where the sum reads it, so a product of a bf16 matrix is the bits of the
 /// same matrix held in f32.
 pub fn matvec<T: Wt>(w: &[T], cols: usize, x: &[f32]) -> Vec<f32> {
+    matvec_on(w, cols, x, threads().min(w.len() >> 18))
+}
+
+/// The threads asked for (`set_threads`); 0: the computer's cores.
+static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The most threads a product (`matvec`) or a tower's rows take from now on: `n`, at least one; 0 gives the computer's cores back. The CPU backend
+/// sets it from `--cpu-threads`. No bit of any result depends on it (`tests::a_product_over_threads_is_the_same_bits`).
+pub fn set_threads(n: usize) {
+    THREADS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The most threads a product or a tower's rows take: those `set_threads` asked for, else the computer's cores.
+pub fn threads() -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    matvec_on(w, cols, x, cores.min(w.len() >> 18))
+    match THREADS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get())),
+        n => n,
+    }
 }
 
 /// A weight as a product reads it: an f32, or a bf16's bits (the f32 whose low half is zero: exact).
