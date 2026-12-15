@@ -547,6 +547,27 @@ impl Conns {
     }
 }
 
+impl Held {
+    /// The bytes counted, made `n` where that is fewer (what was counted at most, before the bytes were made, brought down to what they came to).
+    pub fn shrink(&mut self, n: usize) {
+        if n >= self.n {
+            return;
+        }
+        if let Some(k) = self.key {
+            let mut s = self.conns.state();
+            if let Some(h) = s.body_by_address.get_mut(&k) {
+                *h = h.saturating_sub(self.n - n);
+            }
+        }
+        self.n = n;
+    }
+
+    /// The bytes counted now.
+    pub fn bytes(&self) -> usize {
+        self.n
+    }
+}
+
 impl Drop for Held {
     fn drop(&mut self) {
         let Some(k) = self.key else { return };

@@ -621,15 +621,25 @@ pub fn normalize(v: &mut [f32]) {
 /// A vector as a JSON list of numbers, each the shortest decimal that reads back as the same f32.
 pub fn json_floats(v: &[f32]) -> String {
     let mut s = String::with_capacity(v.len() * 12 + 2);
+    push_floats(&mut s, v);
+    s
+}
+
+/// The most bytes one number of `json_floats` takes, with the comma after it: f32's shortest form that reads back the same, in exponent form below 1e-4
+/// and from 1e16 (Rust's `{:?}`), at most 19 characters (`-1234567900000000.0`, `-1.1754942e-38`).
+pub const FLOAT_BYTES: usize = 20;
+
+/// `json_floats` written at the end of `s`.
+pub fn push_floats(s: &mut String, v: &[f32]) {
+    use std::fmt::Write;
     s.push('[');
     for (i, x) in v.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&x.to_string());
+        let _ = write!(s, "{x:?}");
     }
     s.push(']');
-    s
 }
 
 /// A vector as OpenAI's `encoding_format: "base64"` has it: its f32 values' little-endian bytes in standard base64 with padding.
@@ -656,6 +666,23 @@ pub(crate) mod tests {
 
     fn close(a: &[f32], b: &[f32]) {
         assert!(a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-6 * y.abs().max(1.0)), "{a:?} against {b:?}");
+    }
+
+    /// No number of a vector as JSON passes `FLOAT_BYTES` with its comma: every exponent and the longest digits, both signs, and a sweep of the bit patterns.
+    #[test]
+    fn a_number_of_a_vector_is_at_most_float_bytes() {
+        let longest = |x: f32| json_floats(&[x]).len() - 2 + 1;
+        for x in [f32::MAX, f32::MIN, f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 1.234_567_9e15, -1.234_567_9e15, -9.999_999e15, -1.234_567_9e-5, 1e-45, -1e-45] {
+            assert!(longest(x) <= FLOAT_BYTES, "{x:?}: {}", longest(x));
+        }
+        let mut worst = 0;
+        for bits in (0..=u32::MAX).step_by(9_973) {
+            let x = f32::from_bits(bits);
+            if x.is_finite() {
+                worst = worst.max(longest(x));
+            }
+        }
+        assert!(worst <= FLOAT_BYTES, "{worst}");
     }
 
     /// Each mode against the vector worked out by hand on three rows.
@@ -729,7 +756,7 @@ pub(crate) mod tests {
         assert_eq!(base64(&[1.0]), "AACAPw==");
         assert_eq!(base64(&[1.0, -2.0]), "AACAPwAAAMA=");
         assert_eq!(base64(&[1.0, -2.0, 0.5]), "AACAPwAAAMAAAAA/");
-        assert_eq!(json_floats(&[0.6, -0.8, 1e-7]), "[0.6,-0.8,0.0000001]");
+        assert_eq!(json_floats(&[0.6, -0.8, 1e-7, 1.0]), "[0.6,-0.8,1e-7,1.0]");
         let v = [0.123_456_79f32, -3.3e-5, 1.0];
         let back: Vec<f32> = json_floats(&v).trim_matches(['[', ']']).split(',').map(|x| x.parse().unwrap()).collect();
         assert_eq!(back, v);

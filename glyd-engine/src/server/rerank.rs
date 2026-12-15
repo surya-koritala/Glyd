@@ -15,8 +15,9 @@
 //! `use_activation: false`, TEI's `raw_scores: true`). An embedding model scores a pair by the cosine of the two inputs' vectors, as vLLM's bi-encoder
 //! scoring does; it has no labels to classify by. A model that writes text is refused in words.
 
-use super::embeddings::{openai_inputs, vectors, Input};
+use super::embeddings::{count_answer, openai_inputs, send_counted, vectors, Counted, Input, ITEM};
 use super::*;
+use crate::embed::FLOAT_BYTES;
 use crate::embed::{PairForm, Spec as Pooled};
 
 /// The routes of this file, by path.
@@ -196,7 +197,8 @@ fn flag(v: &Value, k: &str, default: bool) -> std::result::Result<bool, (u16, St
 /// The scores as JSON numbers (the shortest decimal that reads back as the same f32).
 fn num(x: f32) -> String {
     if x.is_finite() {
-        x.to_string()
+        // (the shortest form that reads back the same, at most FLOAT_BYTES)
+        format!("{x:?}")
     } else {
         "null".to_string()
     }
@@ -211,7 +213,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         _ => rerank(sh, tx, req),
     };
     match answer {
-        Ok(body) => respond_with(s, 200, "application/json", cors, body.as_bytes()),
+        Ok((body, c)) => send_counted(s, 200, "application/json", cors, body, c),
         Err((code, msg)) => respond_with(s, code, "application/json", &retry_headers(cors, code, &msg), error_body(&msg, code).as_bytes()),
     }
 }
@@ -225,7 +227,7 @@ fn body_and_spec<'a>(sh: &'a Shared, req: &Req) -> std::result::Result<(Value, &
 }
 
 /// `/rerank` and its other names: Jina's shape where the documents are `documents`, TEI's where they are `texts` (llama.cpp's rule).
-fn rerank(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<String, (u16, String)> {
+fn rerank(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(String, Counted), (u16, String)> {
     let (v, spec) = body_and_spec(sh, req)?;
     let tei = v.get("texts").is_some() && v.get("documents").is_none();
     let query = text_of(v.get("query").ok_or((400, "\"query\" must be provided".to_string()))?, "query").map_err(|m| (400, m))?;
@@ -237,6 +239,13 @@ fn rerank(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<Strin
         Some(0) | None => docs.len(),
         Some(n) => (n as usize).min(docs.len()),
     };
+    let (tei_text, with_docs) = (flag(&v, "return_text", false)?, flag(&v, "return_documents", true)?);
+    // (each result's fields and score, and the documents as they are echoed, at their longest)
+    let echo = if (tei && tei_text) || (!tei && with_docs) { docs.iter().map(|d| jstr(d).len()).sum() } else { 0 };
+    let model = jstr(v.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or(&sh.name));
+    // (an embedding model's scores are the cosines of its vectors, held as f32s while they are made)
+    let beside = if spec.rank.is_none() { (docs.len() + 1).saturating_mul(spec.dims() * 4) } else { 0 };
+    let c = count_answer(sh, req, docs.len().saturating_mul(ITEM + FLOAT_BYTES).saturating_add(echo).saturating_add(model.len()), beside)?;
     let pairs: Vec<(&str, &str)> = docs.iter().map(|d| (query.as_str(), d.as_str())).collect();
     let (scores, used) = pair_scores(sh, tx, spec, &pairs, activation(&v)?, flag(&v, "truncate", false)?)?;
     let mut order: Vec<usize> = (0..docs.len()).collect();
@@ -244,7 +253,7 @@ fn rerank(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<Strin
     order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
     order.truncate(top);
     if tei {
-        let text = flag(&v, "return_text", false)?;
+        let text = tei_text;
         let list: Vec<String> = order
             .iter()
             .map(|&i| {
@@ -252,9 +261,8 @@ fn rerank(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<Strin
                 format!("{{\"index\":{i},\"score\":{}{t}}}", num(scores[i]))
             })
             .collect();
-        return Ok(format!("[{}]", list.join(",")));
+        return Ok((format!("[{}]", list.join(",")), c));
     }
-    let with_docs = flag(&v, "return_documents", true)?;
     let results: Vec<String> = order
         .iter()
         .map(|&i| {
@@ -262,17 +270,18 @@ fn rerank(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<Strin
             format!("{{\"index\":{i}{d},\"relevance_score\":{}}}", num(scores[i]))
         })
         .collect();
-    let model = v.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or(&sh.name);
-    Ok(format!(
-        "{{\"id\":{},\"object\":\"list\",\"model\":{},\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used}}},\"results\":[{}]}}",
-        jstr(&next_id("rerank")),
-        jstr(model),
-        results.join(",")
+    Ok((
+        format!(
+            "{{\"id\":{},\"object\":\"list\",\"model\":{model},\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used}}},\"results\":[{}]}}",
+            jstr(&next_id("rerank")),
+            results.join(",")
+        ),
+        c,
     ))
 }
 
 /// vLLM's `/score`: pairs of the two sides (one against each of the other, or each with its own), each pair's score in order.
-fn score(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<String, (u16, String)> {
+fn score(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(String, Counted), (u16, String)> {
     let (v, spec) = body_and_spec(sh, req)?;
     if v.get("label_token_ids").is_some() {
         return Err((
@@ -295,20 +304,25 @@ fn score(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<String
         (n, m) if n == m => one.iter().zip(&two).map(|(q, d)| (q.as_str(), d.as_str())).collect(),
         (n, m) => return Err((400, format!("{a} has {n} texts and {b} {m}: one against many, or as many on each side"))),
     };
+    let beside = if spec.rank.is_none() { pairs.len().saturating_mul(2 * spec.dims() * 4) } else { 0 };
+    let c = count_answer(sh, req, pairs.len().saturating_mul(ITEM + FLOAT_BYTES), beside)?;
     let (scores, used) = pair_scores(sh, tx, spec, &pairs, activation(&v)?, false)?;
     let data: Vec<String> = scores.iter().enumerate().map(|(i, s)| format!("{{\"index\":{i},\"object\":\"score\",\"score\":{}}}", num(*s))).collect();
-    Ok(format!(
-        "{{\"id\":{},\"object\":\"list\",\"created\":{},\"model\":{},\"data\":[{}],\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used},\"completion_tokens\":0}}}}",
-        jstr(&next_id("score")),
-        now(),
-        jstr(&sh.name),
-        data.join(",")
+    Ok((
+        format!(
+            "{{\"id\":{},\"object\":\"list\",\"created\":{},\"model\":{},\"data\":[{}],\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used},\"completion_tokens\":0}}}}",
+            jstr(&next_id("score")),
+            now(),
+            jstr(&sh.name),
+            data.join(",")
+        ),
+        c,
     ))
 }
 
 /// vLLM's and SGLang's `/classify`: each input's scores, one a label, the best label named. The inputs: `input` (texts, token ids; the tokenizer's
 /// special tokens added to a text unless `add_special_tokens` is false) or `messages` (one chat, rendered by the template; none added unless asked).
-fn classify(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<String, (u16, String)> {
+fn classify(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(String, Counted), (u16, String)> {
     let (v, spec) = body_and_spec(sh, req)?;
     let Some(rank) = &spec.rank else {
         return Err((
@@ -347,6 +361,10 @@ fn classify(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<Str
     };
     let used: usize = inputs.iter().map(Vec::len).sum();
     let activate = activation(&v)?;
+    // (each input's scores, one a label, and the longest label's name)
+    let label = rank.labels.iter().map(|l| jstr(l).len()).max().unwrap_or(0);
+    let each = ITEM + label + rank.labels.len() * FLOAT_BYTES;
+    let c = count_answer(sh, req, inputs.len().saturating_mul(each), inputs.len().saturating_mul(rank.labels.len() * 4))?;
     let data: Vec<String> = vectors(sh, tx, spec, inputs)?
         .into_iter()
         .enumerate()
@@ -359,12 +377,15 @@ fn classify(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<Str
             format!("{{\"index\":{i},\"label\":{},\"probs\":[{}],\"num_classes\":{}}}", jstr(&rank.labels[best]), probs.join(","), rank.labels.len())
         })
         .collect();
-    Ok(format!(
-        "{{\"id\":{},\"object\":\"list\",\"created\":{},\"model\":{},\"data\":[{}],\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used},\"completion_tokens\":0}}}}",
-        jstr(&next_id("classify")),
-        now(),
-        jstr(&sh.name),
-        data.join(",")
+    Ok((
+        format!(
+            "{{\"id\":{},\"object\":\"list\",\"created\":{},\"model\":{},\"data\":[{}],\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used},\"completion_tokens\":0}}}}",
+            jstr(&next_id("classify")),
+            now(),
+            jstr(&sh.name),
+            data.join(",")
+        ),
+        c,
     ))
 }
 
@@ -627,5 +648,59 @@ mod tests {
         let bare = serve_reranker(None, 32, None);
         let (st, b) = call(bare, "/v1/rerank", r#"{"query":"w3","documents":["w7"]}"#);
         assert!(st == 500 && b.contains("has no chat template"), "{st} {b}");
+    }
+
+    /// The made-up model as an embedding model 1,024 wide (a mean, a Dense module from its 4 values to 1,024, normalised): the reviewer's width.
+    fn serve_wide() -> std::net::SocketAddr {
+        const WIDE: usize = 1024;
+        let files = [
+            ("config.json", format!("{{\"hidden_size\":{FAKE_WIDTH}}}")),
+            (
+                "modules.json",
+                r#"[{"path":"","type":"sentence_transformers.models.Transformer"},{"path":"1_Pooling","type":"sentence_transformers.models.Pooling"},{"path":"2_Dense","type":"sentence_transformers.models.Dense"},{"path":"3_Normalize","type":"sentence_transformers.models.Normalize"}]"#.to_string(),
+            ),
+            ("1_Pooling/config.json", format!("{{\"embedding_dimension\":{FAKE_WIDTH},\"pooling_mode\":\"mean\"}}")),
+            ("2_Dense/config.json", format!("{{\"in_features\":{FAKE_WIDTH},\"out_features\":{WIDE},\"bias\":false,\"activation_function\":\"torch.nn.modules.linear.Identity\"}}")),
+        ];
+        let w: Vec<f32> = (0..WIDE * FAKE_WIDTH).map(|i| (i % 13) as f32 * 0.37 - 2.1).collect();
+        let dense = crate::embed::tests::safetensors(&[("linear.weight", &[WIDE as u64, FAKE_WIDTH as u64], &w)]);
+        serve_release(&files, &[("2_Dense/model.safetensors", dense)], 64, None)
+    }
+
+    /// The reviewer's first case on `path`: one request of 2,048 short texts (`body`) to a client that reads nothing. While it does not read, its address's
+    /// share of bodies holds at least the answer the server made; once read, that is no less than its bytes, no more than three times them, and given back.
+    fn an_unread_answer_is_counted(path: &str, body: &str) {
+        use std::io::{Read, Write};
+        let addr = serve_wide();
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let conns = crate::server::conns::process();
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        c.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+            .unwrap();
+        // (the answer is made and counted, and its writer waits for the client)
+        crate::server::embeddings::tests::wait_for(|| conns.bodies_of(lo) > 32 << 20, "the answer's bytes counted while it is not read");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let while_unread = conns.bodies_of(lo);
+        let mut raw = Vec::new();
+        c.read_to_end(&mut raw).unwrap();
+        let sent =
+            crate::server::embeddings::tests::SENT.lock().unwrap().iter().copied().filter(|s| s.0 + 256 >= raw.len() && s.0 <= raw.len()).max_by_key(|s| s.0);
+        let (made, counted) = sent.expect("the answer was written counted");
+        assert!(raw.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&raw[..200.min(raw.len())]));
+        assert!(counted >= made && while_unread >= counted, "made {made}, counted {counted}, held while unread {while_unread}");
+        assert!(counted <= 3 * made, "made {made}, counted {counted}");
+        crate::server::embeddings::tests::wait_for(|| conns.bodies_of(lo) < counted, "given back once it is written");
+    }
+
+    #[test]
+    fn an_unread_v1_embeddings_answer_is_counted_in_its_address_share() {
+        let texts = vec!["\"w1\""; 2048].join(",");
+        an_unread_answer_is_counted("/v1/embeddings", &format!("{{\"input\":[{texts}],\"encoding_format\":\"float\"}}"));
+    }
+
+    #[test]
+    fn an_unread_v2_embed_answer_is_counted_in_its_address_share() {
+        let texts = vec!["\"w1\""; 2048].join(",");
+        an_unread_answer_is_counted("/v2/embed", &format!("{{\"texts\":[{texts}],\"embedding_types\":[\"float\",\"base64\",\"binary\",\"ubinary\"]}}"));
     }
 }
