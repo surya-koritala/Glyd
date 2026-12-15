@@ -281,7 +281,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /v1/responses/ID/input_items` | yes | its own input items, OpenAI's list (`limit`, `order`, `after`) |
 | `POST /v1/responses/ID/cancel` | yes | stops one that runs in the background and answers it `cancelled`; 400 `Cannot cancel a synchronous response.` for one that does not run (vLLM's answer); any running request is cancelled at `/v1/glyd/requests/ID/cancel` too |
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/create` and `/api/copy` make a variant over the model served, with the account's secret (below); `/api/push` answers 501 |
-| `POST /v1/embeddings`, `/api/embed`, `/api/embeddings` | yes | an embedding model's vectors: OpenAI's and Ollama's forms (see Embeddings); a model that writes text refuses them, 400 in words |
+| `POST /v1/embeddings`, `/v2/embed`, `/api/embed`, `/api/embeddings` | yes | an embedding model's vectors: OpenAI's, Cohere's (as vLLM serves it) and Ollama's forms (see Embeddings); a model that writes text refuses them, 400 in words |
 | `POST /v1/rerank`, `/rerank`, `/v2/rerank`, `/reranking`, `/v1/reranking` | yes | a reranker's scores of documents against a query, highest first: Jina's and Cohere's form (`documents`) or TEI's (`texts`), as llama.cpp tells them apart (see Rerankers); an embedding model's are the cosines of its vectors |
 | `POST /score`, `/v1/score`, `/classify`, `/v1/classify` | yes | vLLM's scores of text pairs, and vLLM's and SGLang's scores of inputs by label (see Rerankers) |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
@@ -313,8 +313,8 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 A method an API path does not take is 405 (the health, readiness, metrics, stats and events paths answer 404 to it), a path there is not 404.
 
 A route another server has and Glyd will not is 501, behind the key as the API is, with one sentence of why and what to use instead (`NOT_HERE` in
-`glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): raw pooling, Cohere's embed and generative scoring
-(`/embeddings`, `/v2/embed`, `/pooling`, `/encode`, `/generative_scoring`, `/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters
+`glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): raw pooling and generative scoring
+(`/embeddings`, `/pooling`, `/encode`, `/generative_scoring`, `/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters
 loaded or unloaded while the server runs (they are given as it starts: see LoRA adapters), weight updates, sleep and memory release (vLLM's and SGLang's
 `load_lora_adapter` and `unload_lora_adapter`, `/update_weights...`, `/sleep`, `/wake_up`,
 `/is_sleeping`, `/release_memory...`, `/resume_memory...`, `/checkpoint/...`); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
@@ -583,6 +583,15 @@ encoders (BERT-style models).
   before each text in place of the default (`passage` is taken for `document` where the release names no `passage`, as NVIDIA's embedding API calls it);
   a name the release does not give is 400 with the names it does. The answer is OpenAI's (`object` `list`, `data` with each `embedding` and its `index`,
   `model`, `usage` with `prompt_tokens` and `total_tokens`). An input past what the model takes is 400 with the count.
+- `/v2/embed` (Cohere's form, as vLLM serves it): `texts` (a list of strings) or `inputs` (a list of `{"content": [{"type": "text", "text": ...}, ...]}`,
+  at most 64 parts an input, rendered by the model's chat template as a user message, with a system message of the named prompt); `images` and image
+  parts are 400 (no embedding model here reads images). `input_type` names one of the release's prompts as above: with `texts`, a named prompt is a system
+  message where the model has a chat template, typed before the text otherwise, as vLLM does. `embedding_types`, at most four of `float` (the default),
+  `base64`, `binary` and `ubinary` (one bit a dimension, 1 where the value is not negative, eight to a byte from the highest bit; `binary` each byte less
+  128; the width a multiple of 8); `output_dimension` as `dimensions` above; `truncate` `END` (the default: the first tokens kept), `START` (the last kept)
+  or `NONE` (400 past what the model takes, or past `max_tokens`); `max_tokens` the most tokens kept. The answer is `{"id", "embeddings": {TYPE: [...]},
+  "texts" (with `texts`), "meta": {"api_version": {"version": "2"}, "billed_units": {"input_tokens", "image_tokens": 0}}, "response_type":
+  "embeddings_by_type"}`. The inputs of a request are bounded as `/v1/embeddings`' are (413).
 - `/api/embed`: `input` a string or a list; `truncate` (true unless set: an input past what the model takes is cut to it, else 400); `dimensions`. Every vector
   is normalised, as Ollama's are. The answer has `model`, `embeddings`, `total_duration`, `load_duration` and `prompt_eval_count`.
 - `/api/embeddings` (Ollama's older route): `prompt`, one vector, the model's own, as `{"embedding": [...]}`.

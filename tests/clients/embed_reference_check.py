@@ -8,6 +8,7 @@ f16, base64). Checked here, through glyd's routes:
   - each input alone on /v1/embeddings (input_type as the fixture says): cosine to the reference at least the bound, the same token count;
   - the inputs of each input_type in one request: each vector the one it had alone (a batch changes nothing);
   - an input with no input_type through Ollama's /api/embed: the same vector;
+  - each input through Cohere's /v2/embed (where the server has it): the same vector and token count;
   - the vector's width the reference's, and a request for text refused in words.
 Prints each input's cosine and the lowest; exits 1 past the bound.
 """
@@ -82,6 +83,20 @@ def main():
             if c < 1 - 1e-6:
                 bad += 1
                 print(f"  {i} through /api/embed: cosine {c} to /v1/embeddings'  FAIL")
+    # (Cohere's /v2/embed, where the server has it: texts of one input_type, the named prompt rendered by the model's template; the same vectors)
+    st, _ = post(url, "/v2/embed", {"model": "m", "texts": ["x"]})
+    if st != 501:
+        for i, x in enumerate(fx["inputs"]):
+            body = {"model": "m", "texts": [x["text"]], "embedding_types": ["float"]}
+            if x["input_type"] is not None:
+                body["input_type"] = x["input_type"]
+            st, b = post(url, "/v2/embed", body)
+            assert st == 200, b
+            c = cosine(b["embeddings"]["float"][0], alone[i])
+            used = b["meta"]["billed_units"]["input_tokens"]
+            if c < 1 - 1e-6 or used != x["tokens"]:
+                bad += 1
+                print(f"  {i} through /v2/embed: cosine {c} to /v1/embeddings', {used} tokens  FAIL")
     st, b = post(url, "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
     if not (st == 400 and "embedding model" in json.dumps(b)):
         bad += 1

@@ -1,6 +1,7 @@
 //! The embedding routes (#175): OpenAI's `POST /v1/embeddings` (`input` a string, a list of strings, a list of token ids or a list of such lists;
 //! `encoding_format` float or base64; `dimensions` where the release says its vector may be cut; vLLM's `add_special_tokens`; `input_type`, the name of
-//! one of the release's prompts put before each text, as vLLM's and Cohere's embedding requests name it), Ollama's `POST /api/embed`
+//! one of the release's prompts put before each text, as vLLM's and Cohere's embedding requests name it), Cohere's `POST /v2/embed` as vLLM serves it
+//! (`texts` or `inputs` of text parts, `input_type`, `embedding_types` float, base64, binary and ubinary, `output_dimension`, `truncate` and `max_tokens`), Ollama's `POST /api/embed`
 //! (`input` a string or a list; `truncate`, `dimensions`; every vector normalised, as Ollama's are) and its older `POST /api/embeddings` (`prompt`: one
 //! vector, the model's own). The inputs are tokenized here (the tokenizer's special tokens added, as sentence-transformers' tokenizer call adds them, the
 //! release's default prompt before the text), run on the engine's thread (`Job::Embed`: each input's final hidden states, `sched::ModelStep::hidden`) and
@@ -192,6 +193,218 @@ fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
     ))
 }
 
+/// Cohere's `POST /v2/embed` as vLLM serves it (#1089).
+pub(super) fn cohere(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
+    let cors = req.cors.as_str();
+    match cohere_answer(sh, tx, req) {
+        Ok(body) => respond_with(s, 200, "application/json", cors, body.as_bytes()),
+        Err((code, msg)) => respond_with(s, code, "application/json", &retry_headers(cors, code, &msg), error_body(&msg, code).as_bytes()),
+    }
+}
+
+/// The most content parts one input of `/v2/embed`'s `inputs` may have (a bound on a loop over what a client sends; Cohere's inputs have a text and an
+/// image or two).
+pub(super) const MOST_PARTS: usize = 64;
+
+/// The forms of a vector Cohere's `embedding_types` asks for, as vLLM gives them: `float`, `base64` (little-endian f32 bytes), `binary` and `ubinary` (one
+/// bit a dimension, 1 where it is not negative, eight to a byte from the highest bit; `binary` each byte less 128).
+const TYPES: [&str; 4] = ["float", "base64", "binary", "ubinary"];
+
+/// A vector's dimensions as bits, eight to a byte from the highest: 1 where the value is not negative. `signed`: each byte less 128 (Cohere's `binary`).
+pub(crate) fn packed_bits(v: &[f32], signed: bool) -> String {
+    let bytes: Vec<String> = v
+        .chunks(8)
+        .map(|c| {
+            let b = c.iter().enumerate().fold(0u32, |b, (i, &x)| b | ((x >= 0.0) as u32) << (7 - i));
+            if signed {
+                (b as i32 - 128).to_string()
+            } else {
+                b.to_string()
+            }
+        })
+        .collect();
+    format!("[{}]", bytes.join(","))
+}
+
+/// One input's text parts of `inputs` (Cohere's `{"content": [{"type": "text", "text": ...}, ...]}`) as a chat's user content; an image is refused.
+fn content_of(x: &Value, i: usize) -> std::result::Result<Value, String> {
+    let parts = x.get("content").and_then(Value::as_array).filter(|a| !a.is_empty());
+    let parts = parts.ok_or_else(|| format!("inputs[{i}]: \"content\" must be a non-empty list of parts"))?;
+    if parts.len() > MOST_PARTS {
+        return Err(format!("inputs[{i}]: {} parts, where the server takes {MOST_PARTS} an input", parts.len()));
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for (j, p) in parts.iter().enumerate() {
+        match (p.get("type").and_then(Value::as_str), p.get("text")) {
+            (Some("text"), Some(Value::String(t))) => out.push(json::parse(&format!("{{\"type\":\"text\",\"text\":{}}}", jstr(t))).map_err(|e| e.to_string())?),
+            (Some("text"), _) => return Err(format!("inputs[{i}].content[{j}]: a text part needs \"text\", a string")),
+            (Some("image_url"), _) => return Err(format!("inputs[{i}].content[{j}]: an image: this server's embedding models read text alone")),
+            _ => return Err(format!("inputs[{i}].content[{j}]: \"type\" must be \"text\" (or \"image_url\", which is not read here)")),
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+/// The tokens of one input of `/v2/embed`: `user` (a chat's user content) after a system message of `prompt` where one is named, rendered by the model's
+/// chat template and tokenized with no special tokens added, as vLLM renders Cohere's inputs.
+fn chat_tokens(sh: &Shared, prompt: Option<&str>, user: Value) -> std::result::Result<Vec<u32>, (u16, String)> {
+    let chat = sh.chat.as_ref().ok_or((400, format!("{} has no chat template to render an input's parts by: send \"texts\"", sh.name)))?;
+    let mut m = Vec::with_capacity(2);
+    if let Some(p) = prompt {
+        m.push(format!("{{\"role\":\"system\",\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}", jstr(p)));
+    }
+    m.push(format!("{{\"role\":\"user\",\"content\":{}}}", json::to_compact(&user)));
+    let m = json::parse(&format!("[{}]", m.join(","))).map_err(|e| (500, e.to_string()))?;
+    let text = chat.render_json(&m, &crate::chat::Options::new(false)).map_err(|e| (400, e.msg))?;
+    sh.tok.encode_with(&text, false).map_err(|e| (400, e.msg))
+}
+
+fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<String, (u16, String)> {
+    let spec = embedding_spec(sh)?;
+    let body = json_body(req)?;
+    let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_)));
+    let v = v.ok_or((400, "the body is not a JSON object".to_string()))?;
+    let given: Vec<&str> = ["texts", "images", "inputs"].into_iter().filter(|k| v.get(k).is_some_and(|x| !matches!(x, Value::Null))).collect();
+    let list = match given[..] {
+        [k] => v.get(k).and_then(Value::as_array).filter(|a| !a.is_empty()).map(|a| (k, a)),
+        _ => None,
+    };
+    let (kind, list) = list.ok_or((400, "Exactly one of texts, images, or inputs must be provided, and it must be a non-empty list".to_string()))?;
+    if kind == "images" {
+        return Err((400, "images: this server's embedding models read text alone".to_string()));
+    }
+    // (the bound on inputs before any is read: the same as the tokens' bound below, --max-client-batch-size)
+    let a = sh.rt.admission();
+    if list.len() > a.max_inputs {
+        return Err((
+            413,
+            format!("{} inputs in one request, where the server takes {} (--max-client-batch-size): send them in several requests", list.len(), a.max_inputs),
+        ));
+    }
+    let named = match v.get("input_type") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(n)) => Some(n.as_str()),
+        Some(_) => return Err((400, "input_type must be a string: the name of one of the model's prompts".to_string())),
+    };
+    let prompt = spec.prompt_named(named).map_err(|m| (400, m))?;
+    // (vLLM's: a named prompt is a system message where the model has a template, else typed before the text; no prompt named: the text alone, with the
+    // tokenizer's special tokens, or the release's default prompt)
+    let named_prompt = named.map(|_| prompt).filter(|p| !p.is_empty());
+    let truncate = match v.get("truncate") {
+        None | Some(Value::Null) => "END",
+        Some(Value::String(t)) if matches!(t.as_str(), "NONE" | "START" | "END") => t.as_str(),
+        Some(t) => return Err((400, format!("truncate {}: \"NONE\", \"START\" or \"END\"", json::to_compact(t)))),
+    };
+    let max_tokens = match v.get("max_tokens") {
+        None | Some(Value::Null) => None,
+        Some(m) => Some(m.as_u64().filter(|&m| m > 0).ok_or((400, "max_tokens must be a positive integer".to_string()))? as usize),
+    };
+    let dims = match v.get("output_dimension") {
+        None | Some(Value::Null) => None,
+        Some(d) => Some(spec.cut_check(d.as_i64().ok_or((400, "output_dimension must be an integer".to_string()))?, &sh.name).map_err(|m| (400, m))?),
+    };
+    let types: Vec<&str> = match v.get("embedding_types") {
+        None | Some(Value::Null) => vec!["float"],
+        Some(Value::Array(t)) if t.is_empty() => vec!["float"],
+        Some(Value::Array(t)) if t.len() <= TYPES.len() => {
+            let mut out = Vec::with_capacity(t.len());
+            for x in t {
+                let n = x
+                    .as_str()
+                    .and_then(|n| TYPES.iter().find(|&&k| k == n))
+                    .ok_or_else(|| (400, format!("embedding_types: {} is none of \"float\", \"base64\", \"binary\" and \"ubinary\"", json::to_compact(x))))?;
+                if !out.contains(n) {
+                    out.push(*n);
+                }
+            }
+            out
+        }
+        Some(_) => return Err((400, "embedding_types must be a list of at most four of \"float\", \"base64\", \"binary\" and \"ubinary\"".to_string())),
+    };
+    let width = dims.unwrap_or_else(|| spec.dims());
+    if types.iter().any(|t| t.ends_with("binary")) && width % 8 != 0 {
+        return Err((400, format!("Embedding dimension must be a multiple of 8 for binary embedding types, but got {width}.")));
+    }
+    let mut tokens = Vec::with_capacity(list.len());
+    let mut texts = Vec::new();
+    for (i, x) in list.iter().enumerate() {
+        let t = match kind {
+            "texts" => {
+                let text = x.as_str().ok_or((400, format!("texts[{i}] must be a string")))?;
+                texts.push(jstr(text));
+                match (named_prompt, &sh.chat) {
+                    (Some(p), Some(_)) => {
+                        let part = json::parse(&format!("[{{\"type\":\"text\",\"text\":{}}}]", jstr(text))).map_err(|e| (500, e.to_string()))?;
+                        chat_tokens(sh, Some(p), part)?
+                    }
+                    _ => sh.tok.encode_with(&format!("{prompt}{text}"), true).map_err(|e| (400, e.msg))?,
+                }
+            }
+            _ => chat_tokens(sh, named_prompt, content_of(x, i).map_err(|m| (400, m))?)?,
+        };
+        tokens.push(t);
+    }
+    let most = spec.most();
+    for t in tokens.iter_mut() {
+        if t.is_empty() {
+            return Err((400, "an input of no tokens".to_string()));
+        }
+        let n = t.len();
+        match (truncate, max_tokens) {
+            ("NONE", m) if n > m.unwrap_or(most).min(most) => {
+                return Err((
+                    400,
+                    match m {
+                        Some(m) if n > m => format!(
+                            "Input of {n} tokens exceeds max_tokens={m} with truncate=NONE. Set truncate to END or START to allow truncation."
+                        ),
+                        _ => format!("This model's maximum context length is {most} tokens. However, you requested {n} tokens in the input for embedding generation. Please reduce the length of the input."),
+                    },
+                ))
+            }
+            ("NONE", _) => {}
+            (side, m) => {
+                let keep = m.unwrap_or(most).min(most);
+                if n > keep {
+                    match side {
+                        "START" => drop(t.drain(..n - keep)),
+                        _ => t.truncate(keep),
+                    }
+                }
+            }
+        }
+    }
+    let used: usize = tokens.iter().map(Vec::len).sum();
+    let found: Vec<Vec<f32>> = vectors(sh, tx, spec, tokens)?.into_iter().map(|e| dims.map_or(e.clone(), |d| spec.cut(e, d))).collect();
+    let by_type: Vec<String> = types
+        .iter()
+        .map(|t| {
+            let each: Vec<String> = found
+                .iter()
+                .map(|e| match *t {
+                    "float" => json_floats(e),
+                    "base64" => jstr(&base64(e)),
+                    "binary" => packed_bits(e, true),
+                    _ => packed_bits(e, false),
+                })
+                .collect();
+            format!("{}:[{}]", jstr(t), each.join(","))
+        })
+        .collect();
+    let echo = if kind == "texts" { format!(",\"texts\":[{}]", texts.join(",")) } else { String::new() };
+    Ok(format!(
+        "{{\"id\":{},\"embeddings\":{{{}}}{echo},\"meta\":{{\"api_version\":{{\"version\":\"2\"}},\"billed_units\":{{\"input_tokens\":{used},\"image_tokens\":0}}}},\"response_type\":\"embeddings_by_type\"}}",
+        jstr(&next_embed_id()),
+        by_type.join(",")
+    ))
+}
+
+/// The ids of `/v2/embed`'s answers: `embd-N`, N counting them.
+fn next_embed_id() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("embd-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+}
+
 /// `{"error": "..."}`, as Ollama says what went wrong.
 fn ollama_fail(s: &mut dyn Conn, cors: &str, code: u16, msg: &str) {
     respond_with(s, code, "application/json; charset=utf-8", &retry_headers(cors, code, msg), format!("{{\"error\":{}}}", jstr(msg)).as_bytes());
@@ -288,6 +501,21 @@ pub(super) mod tests {
         rt: std::sync::Arc<crate::runtime::context::Context>,
         fake: Fake,
     ) -> std::net::SocketAddr {
+        serve_embedding_chat(pooling, normalize, both_ways, matryoshka, most, rt, fake, None)
+    }
+
+    /// `serve_embedding_in` with the chat template `template`.
+    #[allow(clippy::too_many_arguments)]
+    fn serve_embedding_chat(
+        pooling: Pooling,
+        normalize: bool,
+        both_ways: bool,
+        matryoshka: Option<Vec<usize>>,
+        most: usize,
+        rt: std::sync::Arc<crate::runtime::context::Context>,
+        fake: Fake,
+        template: Option<&str>,
+    ) -> std::net::SocketAddr {
         let dir = std::env::temp_dir().join(format!("glyd-embed-serve-{}-{}", std::process::id(), rand_tag()));
         let _ = std::fs::create_dir_all(dir.join("1_Pooling"));
         let modules = if normalize {
@@ -304,7 +532,7 @@ pub(super) mod tests {
         let spec = Spec::read(&dir).unwrap().unwrap();
         spec.set_most(most);
         let _ = rt.embedding.set(spec);
-        serve_fake_in(fake, None, 2, false, None, &[], rt)
+        serve_fake_in(fake, template, 2, false, None, &[], rt)
     }
 
     /// One request of eight inputs, each pass 0.1 s, against a step watchdog of 0.3 s: each input is a round of its own (the longest 0.1 s and some), so the
@@ -423,6 +651,95 @@ pub(super) mod tests {
             let (st, b) = call(addr, "/v1/embeddings", body);
             let m = at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().unwrap_or("").to_string();
             assert!(st == 400 && m.contains(said), "{body}: {st} {b}");
+        }
+    }
+
+    /// The bits of Cohere's binary forms: 1 where a value is not negative, eight to a byte from the highest; `binary` each byte less 128.
+    #[test]
+    fn binary_forms_pack_a_vector_s_signs() {
+        let v = [1.0f32, -1.0, 0.0, -0.5, 2.0, 2.0, -3.0, 0.1, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0];
+        // (1010 1101 = 173, 0000 0001 = 1)
+        assert_eq!(packed_bits(&v, false), "[173,1]");
+        assert_eq!(packed_bits(&v, true), "[45,-127]");
+    }
+
+    /// Cohere's `/v2/embed` on the made-up model: `texts` (echoed), each vector the pooling of the text's tokens; `input_type` the named prompt typed
+    /// before the text where the model has no template; base64 the same f32s; the tokens counted in `meta`; `truncate` END, START and NONE with
+    /// `max_tokens`; and what it refuses, in words.
+    #[test]
+    fn cohere_v2_embed_on_the_made_up_model() {
+        let addr = serve_embedding(Pooling::Mean, true, false, None, 3);
+        let (st, b) = call(addr, "/v2/embed", r#"{"model":"fake","texts":["w3 w5"," w2"],"embedding_types":["float","base64"]}"#);
+        assert_eq!(st, 200, "{b}");
+        let v = json::parse(&b).unwrap();
+        let first = floats(at(&v, &["embeddings", "float", "0"]));
+        assert_eq!(first, expected(Pooling::Mean, &toks("w3 w5"), false, true));
+        assert_eq!(floats(at(&v, &["embeddings", "float", "1"])), expected(Pooling::Mean, &toks(" w2"), false, true));
+        assert_eq!(at(&v, &["embeddings", "base64", "0"]).as_str(), Some(base64(&first).as_str()));
+        assert_eq!((at(&v, &["texts", "1"]).as_str(), at(&v, &["response_type"]).as_str()), (Some(" w2"), Some("embeddings_by_type")));
+        assert_eq!(at(&v, &["meta", "api_version", "version"]).as_str(), Some("2"));
+        assert_eq!((f64_of(at(&v, &["meta", "billed_units", "input_tokens"])), f64_of(at(&v, &["meta", "billed_units", "image_tokens"]))), (3.0, 0.0));
+        assert!(at(&v, &["id"]).as_str().is_some_and(|i| i.starts_with("embd-")));
+        // (no embedding_types: float alone)
+        let (_, b) = call(addr, "/v2/embed", r#"{"texts":[" w3"],"input_type":"query"}"#);
+        let v = json::parse(&b).unwrap();
+        assert_eq!(floats(at(&v, &["embeddings", "float", "0"])), expected(Pooling::Mean, &toks(" w7 w3"), false, true));
+        assert!(at(&v, &["embeddings"]).get("base64").is_none(), "{b}");
+        // (truncate: END keeps the first tokens, START the last, NONE refuses; max_tokens keeps fewer)
+        let one = |body: &str| floats(at(&json::parse(&call(addr, "/v2/embed", body).1).unwrap(), &["embeddings", "float", "0"]));
+        assert_eq!(one(r#"{"texts":[" w1 w2 w3 w4"]}"#), expected(Pooling::Mean, &toks(" w1 w2 w3"), false, true));
+        assert_eq!(one(r#"{"texts":[" w1 w2 w3 w4"],"truncate":"START"}"#), expected(Pooling::Mean, &toks(" w2 w3 w4"), false, true));
+        assert_eq!(one(r#"{"texts":[" w1 w2 w3 w4"],"max_tokens":2}"#), expected(Pooling::Mean, &toks(" w1 w2"), false, true));
+        assert_eq!(one(r#"{"texts":[" w1 w2"],"truncate":"NONE","max_tokens":2}"#), expected(Pooling::Mean, &toks(" w1 w2"), false, true));
+        for (body, code, said) in [
+            (r#"{"texts":[" w1 w2 w3 w4"],"truncate":"NONE"}"#, 400, "maximum context length is 3 tokens"),
+            (r#"{"texts":[" w1 w2 w3"],"truncate":"NONE","max_tokens":2}"#, 400, "exceeds max_tokens=2 with truncate=NONE"),
+            (r#"{"texts":["w1"],"truncate":"MIDDLE"}"#, 400, "\"NONE\", \"START\" or \"END\""),
+            (r#"{"texts":["w1"],"max_tokens":0}"#, 400, "max_tokens must be a positive integer"),
+            (r#"{"texts":[]}"#, 400, "Exactly one of texts, images, or inputs"),
+            (r#"{"texts":["w1"],"inputs":[{"content":[{"type":"text","text":"w1"}]}]}"#, 400, "Exactly one of texts, images, or inputs"),
+            (r#"{"images":["data:image/png;base64,AA=="]}"#, 400, "read text alone"),
+            (r#"{"texts":[1]}"#, 400, "texts[0] must be a string"),
+            (r#"{"texts":["w1"],"embedding_types":["int8"]}"#, 400, "is none of"),
+            (r#"{"texts":["w1"],"embedding_types":["binary"]}"#, 400, "multiple of 8 for binary embedding types, but got 4"),
+            (r#"{"texts":["w1"],"input_type":"search"}"#, 400, "Supported values: document, query"),
+            (r#"{"texts":["w1"],"output_dimension":2}"#, 400, "does not support Matryoshka"),
+            (r#"{"inputs":[{"content":[{"type":"text","text":"w1"}]}]}"#, 400, "has no chat template"),
+        ] {
+            let (st, b) = call(addr, "/v2/embed", body);
+            let m = at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().unwrap_or("").to_string();
+            assert!(st == code && m.contains(said), "{body}: {st} {b}");
+        }
+    }
+
+    /// `inputs` through the model's chat template: a system message of the named prompt and the user's text parts, rendered and tokenized with no special
+    /// tokens added (vLLM's); `texts` with a prompt named the same where the model has a template. An image part, and more parts than the bound, are
+    /// refused in words; so are more inputs than the server takes.
+    #[test]
+    fn cohere_v2_embed_renders_inputs_by_the_template() {
+        let template = "{% for m in messages %}{% if m.role == 'system' %}{{ m.content[0].text }}{% else %}{% for p in m.content %} {{ p.text }}{% endfor %}{% endif %}{% endfor %}";
+        let rt = crate::runtime::context::Context::new();
+        rt.admission.set(crate::ops::Admission { max_inputs: 2, max_input_tokens: 100, ..Default::default() }).unwrap();
+        let addr = serve_embedding_chat(Pooling::Mean, true, false, None, 32, rt, Fake::new(64, 32), Some(template));
+        let vector = |body: &str| {
+            let (st, b) = call(addr, "/v2/embed", body);
+            assert_eq!(st, 200, "{body}: {b}");
+            floats(at(&json::parse(&b).unwrap(), &["embeddings", "float", "0"]))
+        };
+        let want = expected(Pooling::Mean, &toks(" w7 w3 w5"), false, true);
+        assert_eq!(vector(r#"{"input_type":"query","inputs":[{"content":[{"type":"text","text":"w3"},{"type":"text","text":"w5"}]}]}"#), want);
+        assert_eq!(vector(r#"{"input_type":"query","texts":["w3 w5"]}"#), want);
+        assert_eq!(vector(r#"{"inputs":[{"content":[{"type":"text","text":"w3"}]}]}"#), expected(Pooling::Mean, &toks(" w3"), false, true));
+        let many: Vec<String> = (0..=MOST_PARTS).map(|_| r#"{"type":"text","text":"w1"}"#.to_string()).collect();
+        for (body, code, said) in [
+            (r#"{"inputs":[{"content":[{"type":"image_url","image_url":{"url":"x"}}]}]}"#.to_string(), 400, "read text alone".to_string()),
+            (r#"{"inputs":[{"content":[]}]}"#.to_string(), 400, "non-empty list of parts".to_string()),
+            (format!(r#"{{"inputs":[{{"content":[{}]}}]}}"#, many.join(",")), 400, format!("where the server takes {MOST_PARTS} an input")),
+            (r#"{"texts":["w1","w2","w3"]}"#.to_string(), 413, "3 inputs in one request, where the server takes 2".to_string()),
+        ] {
+            let (st, b) = call(addr, "/v2/embed", &body);
+            let m = at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().unwrap_or("").to_string();
+            assert!(st == code && m.contains(&said), "{body}: {st} {b}");
         }
     }
 
