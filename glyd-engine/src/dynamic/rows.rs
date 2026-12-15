@@ -3073,8 +3073,10 @@ impl ModelStep for Dyn {
     }
     /// The slot's rows run with adapter `k` from now on (src/dynamic/adapters.rs: every pass writes its rows' adapters as it begins).
     fn adapter(&mut self, slot: i32, k: u32) -> Result<()> {
+        let dev = &self.dev;
         match (self.lora.as_mut(), usize::try_from(slot)) {
-            (Some(lo), Ok(t)) => lo.set_slot(t, k),
+            // (an adapter in no GPU slot is copied into one: the GPU idle first, a pass before may read that slot)
+            (Some(lo), Ok(t)) => lo.set_slot(t, k, &|| dev.sync()),
             (_, _) if k == 0 => Ok(()),
             (Some(_), Err(_)) => err("an adapter for a sequence in no slot"),
             (None, _) => Err(crate::ffi::Error::of(
@@ -3082,6 +3084,21 @@ impl ModelStep for Dyn {
                 "this model serves no LoRA adapters (glyd serve MODEL --lora NAME=PATH serves one)".to_string(),
             )),
         }
+    }
+    /// The adapters' slots on the GPU (`lora::Pool`): a pass runs rows of at most that many adapters.
+    fn adapter_slots(&self) -> Option<usize> {
+        self.lora.as_ref().map(|lo| lo.gpu_slots())
+    }
+    fn adapter_ready(&self, k: u32) -> bool {
+        self.lora.as_ref().is_none_or(|lo| lo.ready(k))
+    }
+    fn adapter_poll(&mut self) {
+        if let Some(lo) = self.lora.as_mut() {
+            lo.poll();
+        }
+    }
+    fn adapter_resident(&self, k: u32) -> bool {
+        self.lora.as_ref().is_none_or(|lo| lo.resident(k))
     }
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
         let slot = pages[0] as usize;
@@ -3355,7 +3372,7 @@ impl ModelStep for Dyn {
             // (what this step's growths promised it of the 12-bit pools goes with it; its adapter, the base's until it is taken again)
             self.kv12_unpromise(p as usize);
             if let Some(lo) = self.lora.as_mut() {
-                lo.set_slot(p as usize, 0)?;
+                lo.set_slot(p as usize, 0, &|| Ok(()))?;
             }
             if let Some(pg) = &mut self.paged {
                 // (its 12-bit pages that no one reads again cleared: their chunks and slabs back to the pools, for the sequences that go on)

@@ -1652,7 +1652,19 @@ adapter yet. A GGUF adapter (llama.cpp's form) is not read.
 a variant's adapter that every request runs with); empty where none is served. Adapters are given as the server starts: vLLM's and SGLang's
 routes that load and unload one while it runs answer 501.
 
-What is not done yet: adapters loaded or unloaded at run time, a pool of adapter slots with adapters kept in the computer's memory, GGUF adapters, the
+How many are on the GPU: every adapter given, unless `--max-loras N` says fewer (vLLM's flag). The GPU then has N slots for adapters, and the rows
+of one pass run with at most N of them. An adapter is copied into a slot when a request that runs with it begins: an empty slot, else the slot of the
+adapter used longest ago that no running request uses. A request whose adapter is in no slot while every slot's adapter is in use waits, and the
+requests behind it whose adapters are in the slots already (or that name none) go first; it runs when one of those adapters is no longer used.
+`--max-cpu-loras M` (vLLM's flag; never fewer than N) keeps M adapters in the computer's memory, ready for a slot, and only M: the others' weights
+are let go as the server starts, once each is read and checked. One that is not kept is read again from its directory when a request asks for it, on a
+thread of its own, while the requests running go on; the request waits until it is ready. Its files are read once, hashed, and held to what was served:
+the same files, the same bytes, the same shapes; otherwise the request is refused (503) with the adapter's name, and the server's log says why. An
+adapter stays in its slot `--lora-min-slot-ms` at least once copied there (500 ms where not set), so the slots change at most N times in that time
+whatever the requests ask; with per-key fairness (`--key-policy`), a request that makes a copy into a slot is charged 2,048 prompt tokens for it.
+`--max-loras` and `--max-cpu-loras` are every adapter given where they are not set.
+
+What is not done yet: adapters loaded or unloaded at run time, GGUF adapters, the
 adapters' memory in the plan (`glyd fit` does not count it), metrics of the adapters in use, and a check of exact replies with adapters. The update
 is computed by kernels of its own after the product, a pass's rows of all its adapters at once; they are not tuned for speed.
 

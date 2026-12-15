@@ -260,6 +260,9 @@ These are a command line's or the environment's alone.
 | `--config FILE` | `GLYD_CONFIG` | The config file to read in place of the default one (docs/config.md); none reads no file |
 | `--device WHERE` | `GLYD_DEVICE` | Where the model runs: gpu, or cpu (the CPU backend: the release's weights as stored, correct and slow); not given, a GPU where one is found, else the CPU |
 | `--lora NAME=PATH` | `GLYD_LORA` | A LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter) |
+| `--lora-min-slot-ms MS` | `GLYD_LORA_MIN_SLOT_MS` | With --max-loras below the adapters given, the least time an adapter stays in its GPU slot once copied there, so that the slots change at most --max-loras times in that time whatever the requests ask (500 where it is not set) |
+| `--max-cpu-loras N` | `GLYD_MAX_CPU_LORAS` | The LoRA adapters kept in the computer's memory, ready for the GPU's slots (vLLM's flag): one used longest ago is let go past it and read again from its directory when a request asks for it; never fewer than --max-loras (every adapter given where it is not set) |
+| `--max-loras N` | `GLYD_MAX_LORAS` | The LoRA adapters on the GPU at once (vLLM's flag): the rows of one step run with at most this many, and a request whose adapter would pass them waits while others run (every adapter given where it is not set) |
 | `--status-file FILE` | `GLYD_STATUS_FILE` | A file the start writes its state to: ready, or the reason of a refusal |
 
 ## The schema

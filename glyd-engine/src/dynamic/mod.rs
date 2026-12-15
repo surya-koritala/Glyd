@@ -5754,8 +5754,8 @@ impl crate::conv::Gen for Dyn {
         self.share = part.clamp(0.0, 1.0);
     }
 
-    fn adapt(&mut self, dir: &Path, m: &ModelConfig, set: &[crate::lora::Adapter]) -> Result<()> {
-        Dyn::adapt(self, dir, m, set)
+    fn adapt(&mut self, dir: &Path, m: &ModelConfig, set: &[crate::lora::Adapter], pool: crate::lora::Pool) -> Result<()> {
+        Dyn::adapt(self, dir, m, set, pool)
     }
 
     fn take_plan(&mut self, users: usize, kv: u64) {
