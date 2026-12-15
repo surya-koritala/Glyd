@@ -433,10 +433,15 @@ mod tests {
     use super::*;
 
     fn words(line: &str) -> Vec<String> {
-        glyd_words(&line.split_whitespace().map(OsString::from).collect::<Vec<_>>())
-            .into_iter()
-            .map(|w| w.into_string().unwrap())
-            .collect()
+        glyd_words(
+            &line
+                .split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>(),
+        )
+        .into_iter()
+        .map(|w| w.into_string().unwrap())
+        .collect()
     }
 
     #[test]
@@ -456,14 +461,26 @@ mod tests {
             assert_eq!(words(line).join(" "), line);
         }
         // its `cluster` subcommands are `glyd cluster SUBCOMMAND`
-        assert_eq!(words("init --listen 10.0.0.1:9741").join(" "), "cluster init --listen 10.0.0.1:9741");
-        assert_eq!(words("join /p/invite.json").join(" "), "cluster join /p/invite.json");
+        assert_eq!(
+            words("init --listen 10.0.0.1:9741").join(" "),
+            "cluster init --listen 10.0.0.1:9741"
+        );
+        assert_eq!(
+            words("join /p/invite.json").join(" "),
+            "cluster join /p/invite.json"
+        );
         assert_eq!(words("approve N F").join(" "), "cluster approve N F");
         assert_eq!(words("leave").join(" "), "cluster leave");
         assert_eq!(words("ls").join(" "), "cluster nodes");
         // a state directory first is passed over to find the command
-        assert_eq!(words("--state-dir /s ls").join(" "), "--state-dir /s cluster nodes");
-        assert_eq!(words("--state-dir=/s up --model M").join(" "), "--state-dir=/s up --model M");
+        assert_eq!(
+            words("--state-dir /s ls").join(" "),
+            "--state-dir /s cluster nodes"
+        );
+        assert_eq!(
+            words("--state-dir=/s up --model M").join(" "),
+            "--state-dir=/s up --model M"
+        );
         assert!(words("").is_empty());
     }
 
