@@ -1862,14 +1862,16 @@ impl CpuFit {
 /// The CPU backend's plan of `sh` in `free` bytes of the computer's memory: the context asked (`asked`, at most the model's `most`), else the largest of
 /// `CPU_CTX` (src/runtime/cpu.rs) and the shorter ones down to 2,048 that fits; or why none does, in words.
 pub fn cpu_fit(sh: &Shape, free: u64, asked: Option<usize>, most: usize) -> Result<CpuFit, String> {
-    cpu_fit_at(sh, free, asked, most, false)
+    cpu_fit_at(sh, free, asked, most, false, 1)
 }
 
 /// `cpu_fit` at a level: `lossy`, a lossy level's (kestrel, linnet, wren), whose packs are decoded to bf16 as the model loads, two bytes a parameter
-/// whatever the release's own type, and held twice while they load (`CpuFit::decoding`).
-pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, lossy: bool) -> Result<CpuFit, String> {
+/// whatever the release's own type, and held twice while they load (`CpuFit::decoding`); `users` sequences at once, each its own keys and values for the
+/// context (`serve --users N`).
+pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, lossy: bool, users: usize) -> Result<CpuFit, String> {
     let at = |context: usize| {
         let (weights, kv) = cpu_bytes(sh, context);
+        let kv = kv * users.max(1) as u64;
         let weights = if lossy { ((sh.embed + sh.head + sh.dense + sh.routed) * 2.0) as u64 } else { weights };
         CpuFit { context, weights, kv, own: host_own(weights), margin: host_margin(), decoding: if lossy { weights } else { 0 } }
     };
@@ -1926,7 +1928,7 @@ fn cpu_plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
             if level == "hummingbird" {
                 return Candidate { why: Some(CPU_NO_HUMMINGBIRD.to_string()), ..blank(level) };
             }
-            match cpu_fit_at(sh, m.ram_free, ask.context, most, level != CPU_LEVEL) {
+            match cpu_fit_at(sh, m.ram_free, ask.context, most, level != CPU_LEVEL, 1) {
                 Ok(f) => Candidate { placement: Some(Placement::Cpu), context: f.context, weights: f.weights, kv: f.kv, ..blank(level) },
                 Err(why) => Candidate { why: Some(why), ..blank(level) },
             }

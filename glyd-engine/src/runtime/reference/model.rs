@@ -307,6 +307,15 @@ pub struct RefModel {
     pub order: Vec<(usize, usize)>,
     /// The sequence's last tokens, which an averaged n-gram embedding reads (`kinds::NgramMean`: the last `order` - 1; empty where the model has none).
     pub before: Vec<u32>,
+    /// The sequence the model runs now (`use_slot`) and the others' last tokens: each sequence's caches and states are kept by its slot in every layer.
+    pub slot: Slot,
+}
+
+/// The sequence a `RefModel` runs (slot 0 unless `use_slot` says another), and the n-gram tokens of the sequences it does not run now.
+#[derive(Clone, Debug, Default)]
+pub struct Slot {
+    pub at: u32,
+    others: std::collections::HashMap<u32, Vec<u32>>,
 }
 
 impl RefModel {
@@ -347,7 +356,7 @@ impl RefModel {
             Some(lp) => Self::passes(lp, layers, &desc, &final_norm, &p)?,
             None => layers,
         };
-        Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None, order: d.order(), before: Vec::new() })
+        Ok(RefModel { final_norm, embed, head, layers, desc, p, record: None, order: d.order(), before: Vec::new(), slot: Slot::default() })
     }
 
     /// Each layer's description block and pass (`order`; a model put together by hand: its blocks once, each its own).
@@ -547,10 +556,33 @@ impl RefModel {
         Ok(())
     }
 
-    /// The sequence's (slot 0's) prompt is its first `n` tokens: told to every attention whose window keeps the prompt (`Attn::prompt_kept`,
+    /// The sequence's (the slot in use's, `use_slot`) prompt is its first `n` tokens: told to every attention whose window keeps the prompt (`Attn::prompt_kept`,
     /// `RefLayer::prompt_is`), which a token after them reads; None: the prompt has not ended. A model with no such attention computes what it did.
     pub fn prompt_is(&mut self, n: Option<u32>) {
-        self.layers.iter_mut().for_each(|l| l.prompt_is(0, n));
+        let at = self.slot.at;
+        self.layers.iter_mut().for_each(|l| l.prompt_is(at, n));
+    }
+
+    /// The sequence in `slot` is the one the calls after this run (`forward`, `prompt_is`): its caches and states are its own in every layer, kept by
+    /// slot, and so are its last tokens where an n-gram embedding reads them. The CPU backend's sequences, one slot each (`runtime::cpu`).
+    pub fn use_slot(&mut self, slot: u32) {
+        if slot != self.slot.at {
+            let mine = std::mem::take(&mut self.before);
+            self.slot.others.insert(self.slot.at, mine);
+            self.before = self.slot.others.remove(&slot).unwrap_or_default();
+            self.slot.at = slot;
+        }
+    }
+
+    /// The sequence in `slot` let go: its caches and states in every layer, its prompt's end and its last tokens; the other slots' are as they were.
+    pub fn release_slot(&mut self, slot: u32) {
+        for l in &mut self.layers {
+            l.seqs.remove(&slot);
+        }
+        match slot == self.slot.at {
+            true => self.before.clear(),
+            false => drop(self.slot.others.remove(&slot)),
+        }
     }
 
     /// Every sequence's caches and states let go, and the tokens an averaged n-gram embedding reads: the model as loaded, before any token ran (the CPU
@@ -562,9 +594,10 @@ impl RefModel {
             l.take.clear();
         }
         self.before.clear();
+        self.slot.others.clear();
     }
 
-    /// The tokens of one sequence (slot 0) from position `start`: each token's logits.
+    /// The tokens of one sequence (the slot in use, `use_slot`) from position `start`: each token's logits.
     pub fn forward(&mut self, tokens: &[u32], start: u32) -> Result<Vec<Vec<f32>>> {
         self.forward_seen(tokens, start, &mut |_| {})
     }
@@ -611,7 +644,7 @@ impl RefModel {
             }
         }
         let pos: Vec<u32> = (0..tokens.len() as u32).map(|i| start + i).collect();
-        let seqs = vec![0; tokens.len()];
+        let seqs = vec![self.slot.at; tokens.len()];
         // (the value source of the attentions with a value residual: the embedding's rows, kept where a block has one)
         let x0: Vec<f32> = if self.layers.iter().any(RefLayer::v_res) { x.clone() } else { Vec::new() };
         let ple: Vec<Vec<f32>> = tokens.iter().map(|&t| self.per_layer_input(t)).collect::<Result<_>>()?;
@@ -647,10 +680,10 @@ impl RefModel {
                 }
                 held.insert(b, x.chunks(d).map(|xt| self.layers[b].norm_in(xt)).collect());
             }
-            if let Some(SeqState::Mla(c)) = self.layers[b].seqs.get_mut(&0) {
+            if let Some(SeqState::Mla(c)) = self.layers[b].seqs.get_mut(&self.slot.at) {
                 c.made.clear();
             }
-            self.share_into(b, 0)?;
+            self.share_into(b, self.slot.at)?;
             let (before, rest) = self.layers.split_at_mut(b);
             let l = &mut rest[0];
             // (an attention that shares an earlier block's keys and values reads that block's cache)
@@ -1002,6 +1035,7 @@ mod tests {
             p: Params::new(),
             record: None,
             before: Vec::new(),
+            slot: Slot::default(),
             order: Vec::new(),
         }
     }
@@ -1158,6 +1192,7 @@ mod tests {
             p: Params::new(),
             record: None,
             before: Vec::new(),
+            slot: Slot::default(),
             order: Vec::new(),
         }
     }

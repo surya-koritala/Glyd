@@ -2569,7 +2569,9 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     crate::support::context_check(&name, fam, sh.max_ctx, asked)?;
     let most = sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX));
     let free = crate::offload::host_memory().unwrap_or(8 << 30);
-    let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, packed).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+    // (`serve --users N`: N sequences at once, a slot each, their keys and values each their own; `run` has one)
+    let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
+    let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, packed, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
     let why = if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) { "--device cpu" } else { "no GPU was found" };
     ui.borrow_mut().line(&format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS));
     // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
@@ -2625,16 +2627,22 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
         false => crate::runtime::cpu::CpuModel::load(&dir, &cd, fit.context),
     }
     .map_err(|e| Refusal::unsupported(format!("{name} on the CPU backend: {}", e.msg), ANOTHER_ON_CPU))?;
+    let mut e = e;
+    e.set_users(users);
     let (bytes, vocab) = (e.weights_bytes(), e.vocab());
     let tok = Tok::load_with(&dir, &cd).map_err(cannot)?;
     let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     let line = format!(
-        "Ready in {}: {name} on the CPU ({threads} threads), {} of weights in the computer's memory, {} tokens of context, one user at a time.",
+        "Ready in {}: {name} on the CPU ({threads} threads), {} of weights in the computer's memory, {} tokens of context, {}.",
         fmt_time(t0.elapsed().as_secs_f64()),
         gib(bytes as u64),
-        fit.context
+        fit.context,
+        match users {
+            1 => "one user at a time".to_string(),
+            n => format!("{n} users at once (each step runs their tokens one after another)"),
+        }
     );
     let info = (!served.is_empty()).then(|| {
         let held = e.held();
@@ -2644,7 +2652,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
             true => format!("{level} level: its packs decoded to bf16, on the CPU backend"),
         };
         let about = about(served, &dir, requested(served, a.has("lossy")), level, layout == Layout::Tiered, &weights, held.as_ref(), None);
-        server::Info { about, gpu: None, held, concurrency: 1, window: fit.context, refused: &[], started }
+        server::Info { about, gpu: None, held, concurrency: users, window: fit.context, refused: &[], started }
     });
     Ok((Box::new(e), tok, chat, defaults, vocab, line, info))
 }
