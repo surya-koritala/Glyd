@@ -1208,7 +1208,8 @@ pub fn family_in(c: &crate::runtime::config::ModelConfig) -> Option<&'static str
 
 fn dynamic_row(f: crate::support::Family) -> Option<&'static str> {
     let row = crate::support::row(f);
-    (!row.split_levels.is_empty() || row.route.sizing == crate::support::Sizing::Dynamic).then_some(row.name)
+    // (a row whose penguin stays the one-GPU route's is opened by its own loader, its stages by `open_plan` from its plan)
+    ((!row.split_levels.is_empty() && !row.route.penguin_one_gpu) || row.route.sizing == crate::support::Sizing::Dynamic).then_some(row.name)
 }
 
 /// The model of `dir` as `plan` says it loads (src/plan.rs `size_dynamic`, a lossy level's stages `sizing::lossy_stages`): its layers cut over the plan's GPUs

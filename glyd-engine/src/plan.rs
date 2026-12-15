@@ -2220,7 +2220,7 @@ pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
         }
         // a split over the GPUs of the vendor (where the family's path splits at this level)
         let total_room: f64 = same.iter().map(|&i| room(&m.devices[i]) as f64).sum();
-        if same.len() > 1 && fam.is_none_or(|f| f.split_levels.contains(&level)) {
+        if same.len() > 1 && fam.is_none_or(|f| f.cuts_at(level, sh.moe_layers > 0)) {
             if let Some(ctx) = ctx_in(total_room, weights) {
                 // (one GPU at a time: each reads its share, in proportion to its room)
                 let t: f64 = same.iter().map(|&i| read * room(&m.devices[i]) as f64 / total_room / (m.devices[i].rate() * eff)).sum::<f64>()
@@ -4229,7 +4229,13 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
         let d = &m.devices[p.gpu];
         let what = match &p.holds {
             Holds::Nothing => "nothing".to_string(),
-            Holds::Whole => "the whole model".to_string(),
+            // (a dense model its GPU does not hold: its last layers' matrices are the computer's, each copied in before it runs, so the GPU holds the rest)
+            Holds::Whole => match lp.spread.as_ref().filter(|sp| sp.dense > 0) {
+                Some(sp) => {
+                    format!("every layer but the last {} layers' dense matrices, which are copied in from the computer's memory as each runs", sp.dense)
+                }
+                None => "the whole model".to_string(),
+            },
             Holds::Slice { n } => format!("a slice of every layer (1/{n} of the rows of each large matrix, the rest whole)"),
             Holds::Stages { layers, embedding, head } => {
                 let ls: Vec<String> = layers.iter().map(|&(a, b)| format!("{a}-{}", b.max(a + 1) - 1)).collect();
@@ -5580,7 +5586,7 @@ pub mod sizing {
                 // (penguin of a family with lossy levels on the dynamic route: its layers cut over the GPUs as their room holds them; its row's name is the route's;
                 // its hummingbird level there too where the row says so (`Support::hummingbird_dynamic`: a hummingbird directory, sized as penguin is with its
                 // experts the directory's))
-                if (layout == Layout::Tiered && row.split_levels.contains(&"penguin")) || (layout == Layout::Hummingbird && row.hummingbird_dynamic()) {
+                if (layout == Layout::Tiered && row.penguin_dynamic()) || (layout == Layout::Hummingbird && row.hummingbird_dynamic()) {
                     // (the release at hummingbird: the directory its first run makes, or made, sized as it is (`hb_planned`))
                     if layout == Layout::Hummingbird && hb_release(model, row) {
                         return match hb_planned(model)? {
@@ -5639,7 +5645,7 @@ pub mod sizing {
             }
             Sizing::OneGpu => match levels::layout_of(level) {
                 None => Ok(None),
-                Some(Layout::Tiered) if row.split_levels.contains(&"penguin") => dynamic(),
+                Some(Layout::Tiered) if row.penguin_dynamic() => dynamic(),
                 // (a release loads as the hummingbird directory its first run at that level makes: `Support::hummingbird_made_here`)
                 Some(Layout::Hummingbird) if row.hummingbird_dynamic() && hb_release(model, row) => dynamic().map(|l| l.map(|_| "hummingbird")),
                 Some(Layout::Hummingbird) if row.hummingbird_dynamic() => dynamic(),
@@ -6325,7 +6331,7 @@ pub mod sizing {
         let tag = level_name(layout);
         crate::support::context_check(&name, lv.row, lv.max_pos, asked)?;
         // (its layers in stages at this level: where its row cuts them and its loader loads a stage, `LevelOf::layers`; the GPUs, this one where none are given)
-        let stages = lv.layers.as_ref().filter(|_| lv.row.split_levels.contains(&tag));
+        let stages = lv.layers.as_ref().filter(|_| lv.row.cuts_at(tag, lv.experts.is_some()));
         let one = [Target { ordinal: 0, name: gpu.to_string(), cc: (0, 0), total: free, free, host, cublas: None }];
         let devs = if devs.is_empty() { &one[..] } else { devs };
         if a.flag("split").is_some() {
@@ -6396,7 +6402,9 @@ pub mod sizing {
         // its row's loader keeps them there (`Route::dense_in_ram`; #636), on the GPU the one-GPU rule plans on, the freest: of a machine of one GPU, or of
         // several where its row does not cut its layers over them at this level (stages over several GPUs, each with layers there, are not planned))
         let main = devs.iter().min_by_key(|t| std::cmp::Reverse(t.free));
-        let one_gpu = devs.len() == 1 || stages.is_none();
+        // (a row whose penguin stays the one-GPU route's (`Route::penguin_one_gpu`), where its stages over several do not hold it either: one GPU, with layers
+        // in the computer's memory, as its plan was before its row cut its layers)
+        let one_gpu = devs.len() == 1 || stages.is_none() || lv.row.route.penguin_one_gpu;
         let ram = lv.layers.as_ref().filter(|_| lv.row.route.dense_in_ram && one_gpu);
         if let (Err(_), Some(cut), None, Some(t)) = (&fitted, ram, lv.experts.as_ref(), main) {
             match cut.ram_refused {

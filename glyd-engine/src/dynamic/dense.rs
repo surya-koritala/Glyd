@@ -67,6 +67,9 @@ pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::
     }
     let d = super::lower::dense(&kinds, eos, max_pos).map_err(|e| e.context(&label))?;
     let st = part.unwrap_or_else(|| super::Stage::whole(d.layers.len()));
+    // (its blocks of experts numbered as this stage's loader reads them, the stage's alone (`ModelDesc::staged`): a stage after the first read the whole
+    // model's numbers into its own list of blocks and stopped, out of its bounds)
+    let d = d.staged(&st);
     if super::experts::of_layers(&kinds, (0, d.layers.len()), 2).next().is_none() {
         return match caching {
             // (on a GPU of a group, every layer across them: its slice of each large matrix, src/dynamic/tp.rs)

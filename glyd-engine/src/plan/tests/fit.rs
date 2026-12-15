@@ -246,7 +246,7 @@ fn fit_is_the_plan_run_builds() {
                     }
                     _ => {
                         let layout = crate::levels::layout_for(model, crate::levels::layout_of(level).unwrap());
-                        if layout == crate::weights::Layout::Tiered && row.split_levels.contains(&"penguin") {
+                        if layout == crate::weights::Layout::Tiered && row.penguin_dynamic() {
                             continue; // (the dynamic route's, sized from the files' headers: a directory of a config.json alone has none)
                         }
                         sizing::lossy_plan_with(&args(&["run", model]), model, layout, &mc(text), None, d.free, &d.name, None, Some(m.ram_free))
