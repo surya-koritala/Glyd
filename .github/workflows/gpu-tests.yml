@@ -379,6 +379,11 @@ jobs:
           for c in qwen35 qwen35-wide qwen35moe dense granite granite-moe kimi glm glm-dsa muse alice hunyuan inkling2; do "$E" splitcheck "$c" --users 4 || failed="$failed $c"; done
           # (#194: the described layers' stages at a lossy level too, as the planner now cuts such a model where one GPU does not hold it: Granite 4.2's layout at wren)
           "$E" splitcheck granite --level wren --users 4 || failed="$failed granite(wren)"
+          # (#614: a kestrel save in the form glyd/Qwen3.8-27B-kestrel was published in, the causal model's names beside the config of the release with its vision
+          # tower (logits.rs wrapsave), in stages; such a save loaded neither on one GPU nor in stages before)
+          q="$RUNNER_TEMP/q35-published"
+          { "$E" logitsmodel qwen35 "$q" && "$E" pack "$q" "$q-k" --layout i6 && "$E" wrapsave "$q-k" && "$E" splitcheck qwen35 --dir "$q-k" --level kestrel --users 4; } || failed="$failed qwen35(published save)"
+          rm -rf "$q" "$q-k"
           [ -z "$failed" ] || { echo "stages on this GPU differ from one GPU for:$failed"; exit 1; }
           # (two models in one process, R16: each with its scheduler in a runtime context of its own, a round of one between two rounds of the other; every reply the reply alone, each context's figures its own)
           "$E" twomodels gemma4 qwen35

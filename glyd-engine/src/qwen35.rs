@@ -83,12 +83,7 @@ impl Config35 {
     /// A glyd-v7 directory (and a lossless glyd-v4 save, glyd/NAME-penguin's) holds the text model under the names transformers' causal LM gives it (`model.layers.*`,
     /// `model.embed_tokens`), whatever its copied config.json says of the checkpoint it came from, and no vision tower.
     pub fn as_saved(mut self, dir: &Path) -> Config35 {
-        let m = std::fs::read_to_string(dir.join("glyd.json")).ok().and_then(|t| json::parse(&t).ok());
-        let causal =
-            |k: &str| m.as_ref().and_then(|m| m.get(k)).and_then(Value::as_object).is_some_and(|o| o.iter().any(|(n, _)| n.starts_with("model.layers.")));
-        let saved =
-            matches!(m.as_ref().and_then(|m| m.get("format")).and_then(Value::as_str), Some("glyd-v7" | "glyd-v4")) && (causal("packs") || causal("tensors"));
-        if saved {
+        if saved_causal(dir) {
             (self.prefix, self.vision) = ("model.", false);
         }
         self
@@ -304,6 +299,15 @@ pub struct Tensor35 {
     pub name: String,
     pub dtype: &'static str,
     pub shape: Vec<u64>,
+}
+
+/// Whether `dir` is a save (glyd-v7, or a lossless glyd-v4 one) whose glyd.json names the text model as transformers' causal LM does (`model.layers.*`),
+/// whatever its copied config.json says: the published glyd/NAME-kestrel repos of the Qwen3.5 layout (glyd 0.29's packer, glyd/Qwen3.8-27B-kestrel's) and
+/// glyd/NAME-penguin's lossless saves. The packer now keeps the release's names (`pack::plan`).
+pub fn saved_causal(dir: &Path) -> bool {
+    let m = std::fs::read_to_string(dir.join("glyd.json")).ok().and_then(|t| json::parse(&t).ok());
+    let causal = |k: &str| m.as_ref().and_then(|m| m.get(k)).and_then(Value::as_object).is_some_and(|o| o.iter().any(|(n, _)| n.starts_with("model.layers.")));
+    matches!(m.as_ref().and_then(|m| m.get("format")).and_then(Value::as_str), Some("glyd-v7" | "glyd-v4")) && (causal("packs") || causal("tensors"))
 }
 
 /// The tensors of a checkpoint this engine does not load yet: the vision tower's (MiniCPM-V's and its merger's too) and the MTP head's.
