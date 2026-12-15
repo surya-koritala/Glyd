@@ -39,7 +39,7 @@ fn provider() -> Result<Hub> {
 pub fn run(mut paths: Paths, args: &[OsString]) -> Result<()> {
     match args {
         [command, model] if command == "files-digest" => {
-            let manifest = starlings_cli::model_files::digest(Path::new(model))?;
+            let manifest = crate::model_files::digest(Path::new(model))?;
             return print(&serde_json::json!({"model_files_sha256": manifest,
                 "approval_granted": false}));
         }
@@ -52,11 +52,11 @@ pub fn run(mut paths: Paths, args: &[OsString]) -> Result<()> {
             let (directory, name) = crate::cluster::private_parent(Path::new(file))?;
             let digest = if command == "execution-digest" {
                 starlings_protocol::content_hash(&crate::cluster::read::<
-                    starlings_cli::routes::WorkerRoute,
+                    crate::routes::WorkerRoute,
                 >(&directory, &name)?)
             } else {
                 starlings_protocol::content_hash(&crate::cluster::read::<
-                    starlings_cli::routes::CoordinatorRoute,
+                    crate::routes::CoordinatorRoute,
                 >(&directory, &name)?)
             }
             .map_err(|_| "INVALID_ROUTE")?;
@@ -66,11 +66,11 @@ pub fn run(mut paths: Paths, args: &[OsString]) -> Result<()> {
             let (directory, name) = crate::cluster::private_parent(Path::new(file))?;
             let digest = if command == "stage-digest" {
                 starlings_protocol::content_hash(&crate::cluster::read::<
-                    starlings_cli::routes::StageRoute,
+                    crate::routes::StageRoute,
                 >(&directory, &name)?)
             } else {
                 starlings_protocol::content_hash(&crate::cluster::read::<
-                    starlings_cli::routes::PipelineRoute,
+                    crate::routes::PipelineRoute,
                 >(&directory, &name)?)
             }
             .map_err(|_| "INVALID_ROUTE")?;
@@ -91,10 +91,10 @@ pub fn run(mut paths: Paths, args: &[OsString]) -> Result<()> {
                     })
             };
             let (context, sessions) = (flag("--ctx", 4096)?, flag("--sessions", 1)?);
-            let shape = starlings_cli::split::read(Path::new(model), context, sessions)?;
-            let reserve = starlings_cli::split::RESERVE;
+            let shape = crate::split::read(Path::new(model), context, sessions)?;
+            let reserve = crate::split::RESERVE;
             let free = [gib(free0)?, gib(free1)?];
-            let cut = starlings_cli::split::cut(&shape, free, reserve);
+            let cut = crate::split::cut(&shape, free, reserve);
             let need = |range: std::ops::Range<usize>, extra: u64| {
                 shape.layers[range].iter().sum::<u64>() + extra + reserve
             };

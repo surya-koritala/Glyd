@@ -306,16 +306,34 @@ fn take_secret(args: &mut Vec<String>, names: &[&str]) -> Option<String> {
     found
 }
 
+/// `glyd cluster WORDS`: the cluster tool's commands (starlings-cli's), this program the engine of its stages where the engine is linked in.
+#[cfg(feature = "cluster")]
+fn cluster(words: &[String]) -> ! {
+    use std::process::ExitCode;
+    let code = starlings_cli::app::run(starlings_cli::app::Host::glyd(cfg!(feature = "engine")), words.iter().map(std::ffi::OsString::from).collect());
+    std::process::exit(if code == ExitCode::SUCCESS {
+        0
+    } else if code == ExitCode::from(2) {
+        2
+    } else {
+        1
+    })
+}
+
+/// `glyd cluster` in a build without it (the codec's alone).
+#[cfg(not(feature = "cluster"))]
+fn cluster(_: &[String]) -> ! {
+    eprintln!("glyd cluster: this build of glyd has no cluster commands (the release's has them: install.sh). A file named cluster is compressed as ./cluster.");
+    std::process::exit(3);
+}
+
 /// Runs a route's command: `args` are the words after this program's name. Never returns for a route but Codec.
 fn go(route: Route, args: &[String]) -> ! {
     let cmd = args[0].as_str();
     match route {
         Route::Codec => unreachable!("the compression program's own"),
         Route::GpuTool => gpu_command(args),
-        Route::Cluster => {
-            eprintln!("glyd cluster: one model across computers is not in this program yet (ROADMAP.md, M4). Today it is the starlings program (starlings/README.md). A file named cluster is compressed as ./cluster.");
-            std::process::exit(3);
-        }
+        Route::Cluster => cluster(&args[1..]),
         Route::NoEngine => {
             eprintln!("{}", no_engine(cmd));
             std::process::exit(127);

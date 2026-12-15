@@ -243,11 +243,11 @@ pub enum Command {
         input: PathBuf,
     },
     Route {
-        config: Box<starlings_cli::routes::CoordinatorRoute>,
+        config: Box<crate::routes::CoordinatorRoute>,
         approved: starlings_protocol::Digest,
     },
 }
-pub use starlings_cli::AdminReply as Reply;
+pub use crate::AdminReply as Reply;
 fn node(arg: &OsString) -> Result<NodeId> {
     arg.to_str().ok_or(USAGE)?.parse().map_err(|_| USAGE.into())
 }
@@ -271,7 +271,7 @@ pub fn role_label(role: Role) -> &'static str {
 }
 pub fn run(args: &[OsString]) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        crate::help();
+        crate::app::help();
         return Ok(());
     }
     let mut normalized = Vec::new();
@@ -322,7 +322,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             let listen = listen.parse().map_err(|_| USAGE)?;
             (
                 &args[..i],
-                Some(starlings_cli::ui::Config { listen, client }),
+                Some(crate::ui::Config { listen, client }),
             )
         }
         _ => (args, None),
@@ -363,11 +363,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
             .try_into()
             .map_err(|_| USAGE)?;
         let launch = if flag == "--stage" {
-            let route: starlings_cli::routes::StageRoute = read(&directory, &name)?;
+            let route: crate::routes::StageRoute = read(&directory, &name)?;
             route.validate(&approved).map_err(security)?;
             crate::daemon::Launch::Stage(Box::new(route))
         } else {
-            let route: starlings_cli::routes::PipelineRoute = read(&directory, &name)?;
+            let route: crate::routes::PipelineRoute = read(&directory, &name)?;
             route.validate(&approved).map_err(security)?;
             crate::daemon::Launch::Pipeline(Box::new(route))
         };
@@ -386,11 +386,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
             .try_into()
             .map_err(|_| USAGE)?;
         let launch = if flag == "--execute" {
-            let route: starlings_cli::routes::WorkerRoute = read(&directory, &name)?;
+            let route: crate::routes::WorkerRoute = read(&directory, &name)?;
             route.validate(&approved).map_err(security)?;
             crate::daemon::Launch::Worker(Box::new(route))
         } else {
-            let route: starlings_cli::routes::CoordinatorRoute = read(&directory, &name)?;
+            let route: crate::routes::CoordinatorRoute = read(&directory, &name)?;
             route.validate(&approved).map_err(security)?;
             crate::daemon::Launch::Coordinator(Box::new(route))
         };
@@ -425,8 +425,8 @@ pub fn run(args: &[OsString]) -> Result<()> {
     }
     let command = match rest {
         [cmd] if cmd == "diagnostics" => {
-            let bundle = starlings_cli::diagnostics::collect(&paths.state);
-            return starlings_cli::diagnostics::write(&bundle, std::io::stdout().lock())
+            let bundle = crate::diagnostics::collect(&paths.state);
+            return crate::diagnostics::write(&bundle, std::io::stdout().lock())
                 .map_err(str::to_owned);
         }
         [cmd, flags @ ..] if cmd == "init" => {

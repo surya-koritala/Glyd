@@ -743,9 +743,9 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "cluster",
-        args: "",
-        summary: "one model across computers (not yet: ROADMAP.md, M4)",
-        detail: "Today that is the starlings program.",
+        args: "COMMAND",
+        summary: "one model across computers: up, join, ls, leave and the rest of the cluster tool (glyd cluster --help)",
+        detail: "A machine joins with a one-time invitation and only after the operator approves its key's fingerprint on the coordinator; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up --model M --machines 2 on the first machine, glyd cluster join --model M on the second; glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).",
         flags: &[],
         own: &[],
     },

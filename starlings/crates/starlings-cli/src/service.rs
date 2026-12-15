@@ -34,7 +34,7 @@ pub struct Status {
     #[serde(skip)]
     worker: Option<Arc<starlings_security::EnrolledWorker>>,
     #[serde(skip)]
-    resources: Option<Arc<starlings_cli::contribution::ContributionGate>>,
+    resources: Option<Arc<crate::contribution::ContributionGate>>,
 }
 pub struct Owner {
     stop: Arc<AtomicBool>,
@@ -50,14 +50,14 @@ impl Owner {
         config: ServiceConfig,
         approved: Digest,
         fence: RegistryFence,
-        execution: Option<(starlings_cli::routes::WorkerRoute, PathBuf)>,
+        execution: Option<(crate::routes::WorkerRoute, PathBuf)>,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let resources = execution
             .as_ref()
             .and_then(|(route, _)| {
                 route.contribution.clone().map(|policy| {
-                    starlings_cli::contribution::ContributionGate::new(policy, &route.qualification)
+                    crate::contribution::ContributionGate::new(policy, &route.qualification)
                 })
             })
             .transpose()
@@ -346,7 +346,7 @@ fn supervise(
     cache: PathBuf,
     launch: (ServiceConfig, Digest),
     fence: RegistryFence,
-    execution: Option<(starlings_cli::routes::WorkerRoute, PathBuf)>,
+    execution: Option<(crate::routes::WorkerRoute, PathBuf)>,
     stop: &AtomicBool,
     status: &Mutex<Status>,
     cancellation: &Mutex<Option<Cancellation>>,
@@ -593,7 +593,7 @@ fn require_online(fence: &RegistryFence, status: &Mutex<Status>) -> Result<()> {
 
 fn execute(
     service: &mut Service,
-    route: &starlings_cli::routes::WorkerRoute,
+    route: &crate::routes::WorkerRoute,
     state: &std::path::Path,
     fence: RegistryFence,
     stop: &AtomicBool,
@@ -664,7 +664,7 @@ fn execute(
                     continue;
                 }
                 set_state(status, "serving");
-                let done = match starlings_cli::inference::serve_worker_qualified_guarded(
+                let done = match crate::inference::serve_worker_qualified_guarded(
                     service,
                     &worker,
                     channel,
@@ -734,7 +734,7 @@ fn execute(
 
 pub fn qualify_sample(
     report: &Mutex<Status>,
-    route: &starlings_cli::routes::WorkerRoute,
+    route: &crate::routes::WorkerRoute,
     sample: &mut starlings_protocol::NodeCapabilities,
 ) {
     use starlings_protocol::*;
