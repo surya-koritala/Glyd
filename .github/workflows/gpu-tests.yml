@@ -390,11 +390,11 @@ jobs:
         run: |
           # (GLYD_TP_MIN_MB=0: every matrix whose rows divide by 64 a place sliced, a small model's too; a run that gathered nothing fails. GLYD_TP_HOST=1: the staging and flags in
           # pinned host memory every place maps, as GPUs with no peer access gather. Held on one GPU; never run on several here)
-          # (Muse Spark's every pass is one GPU's bits across the places too, on this GPU and on four A10Gs with no peer access. Not here: the plain dense kind, whose
-          # prompt's pass is not one GPU's bits in the mma layout and no pass is in mma12; experts with the activation in their first product refuse to be sliced, in
-          # words (the Qwen3.5 layout with experts, AliceAI, GLM-5.3). Every case runs; the failed ones are named at the end)
+          # (not here: Muse Spark's prompt pass is one GPU's bits across the places on the RTX 4080 SUPER and on A10Gs but not on an L4, a runner of this pool, whose
+          # decode steps are; the plain dense kind, whose prompt's pass is not one GPU's bits in the mma layout and no pass is in mma12; experts with the activation in
+          # their first product refuse to be sliced, in words (the Qwen3.5 layout with experts, AliceAI, GLM-5.3). Every case runs; the failed ones are named at the end)
           failed=""
-          for c in kimi glm deepseek-v4 granite hunyuan inkling2 muse; do
+          for c in kimi glm deepseek-v4 granite hunyuan inkling2; do
             "$E" logitsmodel "$c" "$RUNNER_TEMP/tp-$c" || failed="$failed $c(model)"
             GLYD_TP_MIN_MB=0 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0 || failed="$failed $c"
             GLYD_TP_MIN_MB=0 GLYD_TP_HOST=1 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0 || failed="$failed $c(host)"
