@@ -820,9 +820,9 @@ impl crate::conv::Gen for Run {
         }
     }
     /// One GPU: the engine's adapters (src/dynamic/adapters.rs); stages and layers across GPUs serve none.
-    fn adapt(&mut self, dir: &std::path::Path, m: &crate::runtime::config::ModelConfig, set: &[crate::lora::Adapter]) -> Result<()> {
+    fn adapt(&mut self, dir: &std::path::Path, m: &crate::runtime::config::ModelConfig, set: &[crate::lora::Adapter], pool: crate::lora::Pool) -> Result<()> {
         match self {
-            Run::One(e) => e.adapt(dir, m, set),
+            Run::One(e) => e.adapt(dir, m, set, pool),
             Run::Split(_) | Run::Tp(_) if set.is_empty() => Ok(()),
             Run::Split(_) | Run::Tp(_) => {
                 err("--lora: adapters are served on a model whole on one GPU, not one whose layers are cut over GPUs or split across a group of them")

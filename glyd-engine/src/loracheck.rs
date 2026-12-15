@@ -355,6 +355,8 @@ fn kl(p: &[f32], q: &[f32]) -> (f64, bool) {
 fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Path) -> Result<bool> {
     const ADAPTERS: usize = 8;
     const REQUESTS: usize = 64;
+    const POOL_GPU: usize = 3;
+    const POOL_HOST: usize = 4;
     let base = dir.join("base");
     crate::logits::random_model(case, &base)?;
     let mods = targets(&base)?;
@@ -382,7 +384,7 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
     let mut s = 0x0179_0000_0000_0064u64;
     let vocab = e.desc().vocab.min(4000) as f32;
     let prompts: Vec<Vec<u32>> = (0..REQUESTS).map(|j| (0..8 + 3 * (j % 5)).map(|_| ((rnd(&mut s) + 1.0) * 0.5 * (vocab - 1.0)) as u32).collect()).collect();
-    e.adapt(&base, &m, &adapters)?;
+    e.adapt(&base, &m, &adapters, lora::Pool::default())?;
     let adapted = serve(&mut e, &prompts, &which, tokens)?;
     drop(e);
     // (each reference alone: the base model, then each adapter's merged model, the same 64 prompts at once)
@@ -399,6 +401,26 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
         refs.push(serve(&mut e, &prompts, &|_| 0, tokens)?);
         if k > 0 {
             let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+    // (the same 64 requests with POOL_GPU of the adapters on the GPU at once and POOL_HOST in host memory (lora::Pool): the scheduler lets in no request
+    // whose adapter would pass the slots, the engine copies an adapter into a slot as a request of it takes its place, the host reads one it let go again
+    // from its directory. The batches are not the first run's, so each request is held to its reference within the bound, the base's too, not to the bit)
+    let mut e = crate::logits::load_dyn(case, &base, &o, level)?;
+    e.adapt(&base, &m, &adapters, lora::Pool { gpu: POOL_GPU, host: POOL_HOST })?;
+    let pooled = serve(&mut e, &prompts, &which, tokens)?;
+    let (loads, reads) = e.adapter_loads();
+    drop(e);
+    let (mut pkl, mut ptop, mut papart) = (Vec::new(), (0usize, 0usize), 0usize);
+    for j in 0..REQUESTS {
+        let (got, want) = (&pooled[j], &refs[which(j) as usize][j]);
+        let same = got.0.iter().zip(&want.0).take_while(|(a, b)| a == b).count();
+        papart += usize::from(same < tokens);
+        for t in 0..(same + 1).min(got.1.len()).min(want.1.len()) {
+            let (d, top) = kl(&want.1[t], &got.1[t]);
+            pkl.push(d);
+            ptop.0 += usize::from(top);
+            ptop.1 += 1;
         }
     }
     // (each request to its own reference, row by row up to the first token they choose apart; and each adapter's merged rows against the base's: its effect)
@@ -436,8 +458,13 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
     // times the case's bound, the best token's share to the case's own. The largest logit difference is said beside it)
     let judged = level == "penguin";
     let kept = mean <= 4.0 * bound_mean && max <= 4.0 * bound_max && top1 >= bound_top;
+    let pmean = pkl.iter().sum::<f64>() / pkl.len().max(1) as f64;
+    let pmax = pkl.iter().fold(0f64, |a, &b| a.max(b));
+    let ptop1 = ptop.0 as f64 / ptop.1.max(1) as f64;
+    // (the pool was used: more copies into the slots than there are slots, and adapters read again from their directories)
+    let pooled_ok = pmean <= 4.0 * bound_mean && pmax <= 4.0 * bound_max && ptop1 >= bound_top && loads > POOL_GPU && reads > 0;
     let visible = effect_mean > 100.0 * mean;
-    let ok = base_moved == 0 && (!judged || (kept && visible));
+    let ok = base_moved == 0 && (!judged || (kept && visible && pooled_ok));
     println!(
         "{} {case} at {level}: {REQUESTS} requests in one batch over {ADAPTERS} adapters and the base ({} modules of the model adapted, ranks 4 to 32): \
          the adapters' rows against their merged models' KL mean {mean:.2e} max {max:.2e}, best token {top1:.3} ({}four times the case's bound of the \
@@ -450,6 +477,13 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
         4.0 * bound_mean,
         4.0 * bound_max,
         if base_moved == 0 { "the base model's to the bit".to_string() } else { format!("{base_moved} not the base model's bits") }
+    );
+    println!(
+        "{} {case} at {level}: the same {REQUESTS} requests with {POOL_GPU} of the {ADAPTERS} adapters on the GPU at once and {POOL_HOST} in host memory: \
+         KL mean {pmean:.2e} max {pmax:.2e}, best token {ptop1:.3} against their references ({}four times the case's bound); {loads} copies into the GPU's \
+         slots, {reads} adapters read again from their directories; {papart} requests chose a token apart from their reference within {tokens}",
+        if pooled_ok || !judged { "PASS" } else { "FAIL" },
+        if judged { "" } else { "not judged at a lossy level; " },
     );
     Ok(ok)
 }

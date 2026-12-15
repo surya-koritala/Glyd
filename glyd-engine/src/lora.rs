@@ -568,8 +568,52 @@ impl Served {
     }
 }
 
+/// How many adapters an engine holds where (vLLM's `--max-loras` and `--max-cpu-loras`): `gpu` of them in the GPU's slots, which every pass's rows read,
+/// and `host` of them in the computer's memory, ready to be copied into a slot; the rest are read again from their directories when a request asks for
+/// one. 0: every adapter served.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pool {
+    pub gpu: usize,
+    pub host: usize,
+}
+
+impl Pool {
+    /// `--max-loras` and `--max-cpu-loras` (0 or absent: every adapter). Err: a value that is not a number, in words.
+    pub fn of(a: &crate::args::Args) -> std::result::Result<Pool, String> {
+        let n = |k: &str| a.num::<usize>(k, 0).map_err(|e| e.to_string());
+        Ok(Pool { gpu: n("max-loras")?, host: n("max-cpu-loras")? })
+    }
+
+    /// The slots on the GPU and the copies in host memory for `n` adapters: each at most `n` and at least 1, and the host holding at least the GPU's slots
+    /// (vLLM's rule: --max-cpu-loras is never fewer than --max-loras).
+    pub fn sized(self, n: usize) -> (usize, usize) {
+        let all = |x: usize| if x == 0 { n } else { x.min(n) }.max(1);
+        let gpu = all(self.gpu);
+        (gpu, all(self.host).max(gpu))
+    }
+}
+
+/// One adapter packed for the GPU's stacks, as the host holds it: for each target (`Lora::order`), its A [rank, cols] and B [rows, rank] at the stack's
+/// rank (zeros past its own) and its scale; None where it does not adapt that target.
+type Packed = Vec<Option<(Vec<u16>, Vec<u16>, f32)>>;
+
+/// What the engine keeps of each adapter it serves to find it again: its name, its source and directory (read again where its host copy was let go),
+/// the matrices of its pairs in order (held to be the same when it is read again), and where each pair lands.
+struct Known {
+    name: String,
+    source: String,
+    dir: PathBuf,
+    matrices: Vec<String>,
+    lands: Vec<Landing>,
+}
+
 /// The adapters on the GPU of an engine (`Dyn::lora`): each adapted product's targets by (layer, operation), the adapter of each sequence's slot, and the
-/// pass's rows' adapters (`ids`, int32 a row: the slot's adapter less one, -1 for the base), which every adapted product of a pass reads.
+/// pass's rows' adapters (`ids`, int32 a row: the GPU slot of the row's adapter, -1 for the base), which every adapted product of a pass reads.
+///
+/// The stacks hold `gpu` adapters, not every adapter served (`Pool`): an adapter is copied into a slot when a sequence that runs with it takes its place
+/// (`set_slot`), into an empty slot or the slot of the adapter used longest ago that no sequence runs with. The host holds `host` adapters packed, the
+/// least recently used let go past that and read again from its directory when it is asked for. The scheduler lets in no sequence whose adapter would
+/// take a pass past the slots (`sched::ModelStep::adapter_slots`).
 pub(crate) struct Lora {
     pub targets: std::collections::HashMap<(usize, usize), Vec<Target>>,
     pub ids: Buf,
@@ -582,69 +626,74 @@ pub(crate) struct Lora {
     pub slots: Vec<u32>,
     pub adapters: usize,
     pub bytes: usize,
+    /// The targets in one order (layer, operation, index in `targets`), with each one's (rows, cols, rank): how a packed adapter's parts are laid.
+    order: Vec<(usize, usize, usize)>,
+    known: Vec<Known>,
+    /// Each GPU slot's adapter (1-based; 0 empty) and when it was last asked for; each adapter's host copy (index k - 1) and when it was last asked for.
+    gpu: Vec<(u32, u64)>,
+    host: Vec<Option<(Packed, u64)>>,
+    host_cap: usize,
+    tick: u64,
+    /// Adapters copied into a GPU slot since the engine began, and read again from their directories.
+    pub loads: usize,
+    pub reads: usize,
 }
 
 impl Lora {
-    /// The adapters `set` on the products of `d` where `land` puts them, for passes of up to `cap` rows. Err: a module that lands nowhere, in words.
+    /// The adapters `set` on the products of `d` where `land` puts them, `pool` of them on the GPU and in host memory (`Pool::sized`), for passes of up
+    /// to `cap` rows. Err: a module that lands nowhere, in words.
     pub(crate) fn new(
         dev: &crate::dev::Dev,
         d: &crate::dynamic::ModelDesc,
         dims: &dyn Fn(&str) -> Option<Vec<usize>>,
         set: &[Adapter],
+        pool: Pool,
         cap: usize,
     ) -> Result<Lora> {
         let n = set.len();
+        let (gpu, host_cap) = pool.sized(n);
         // (each adapter's landings, by (layer, op, column))
-        let mut by: std::collections::BTreeMap<(usize, usize, usize), (usize, usize, Vec<Option<(usize, usize)>>)> = Default::default();
-        for (k, a) in set.iter().enumerate() {
+        let mut by: std::collections::BTreeMap<(usize, usize, usize), (usize, usize, usize)> = Default::default();
+        let mut known = Vec::with_capacity(n);
+        for a in set {
             let lands = land(&d.layers, &d.mats, dims, &a.pairs).map_err(|e| Error(format!("--lora {}: {e}", a.name)))?;
-            for l in lands {
-                let e = by.entry((l.layer, l.op, l.col)).or_insert_with(|| (l.rows, l.cols, vec![None; n]));
+            for l in &lands {
+                let e = by.entry((l.layer, l.op, l.col)).or_insert((l.rows, l.cols, 1));
                 if e.0 != l.rows || e.1 != l.cols {
                     return err(format!("--lora {}: {} lands on rows of another shape than another adapter's there", a.name, a.pairs[l.pair].matrix));
                 }
-                e.2[k] = Some((l.pair, l.first));
+                e.2 = e.2.max(a.pairs[l.pair].rank);
             }
+            known.push(Known {
+                name: a.name.clone(),
+                source: a.source.clone(),
+                dir: a.dir.clone(),
+                matrices: a.pairs.iter().map(|p| p.matrix.clone()).collect(),
+                lands,
+            });
         }
         let mut targets: std::collections::HashMap<(usize, usize), Vec<Target>> = Default::default();
-        let (mut bytes, mut rank_max) = (0usize, 1usize);
-        for ((layer, op, col), (rows, cols, who)) in by {
-            let rank = who.iter().enumerate().filter_map(|(k, x)| x.map(|(p, _)| set[k].pairs[p].rank)).max().unwrap_or(1);
+        let (mut bytes, mut rank_max, mut order) = (0usize, 1usize, Vec::new());
+        for (&(layer, op, col), &(rows, cols, rank)) in &by {
             rank_max = rank_max.max(rank);
-            let (mut a, mut b, mut scale) = (vec![0u16; n * rank * cols], vec![0u16; n * rows * rank], vec![0f32; n]);
-            for (k, x) in who.iter().enumerate() {
-                let Some((p, first)) = *x else { continue };
-                let p = &set[k].pairs[p];
-                for j in 0..p.rank {
-                    a[(k * rank + j) * cols..(k * rank + j + 1) * cols].copy_from_slice(&p.a[j * cols..(j + 1) * cols]);
-                }
-                let bb = b_rows(p, first, rows);
-                for o in 0..rows {
-                    b[(k * rows + o) * rank..(k * rows + o) * rank + p.rank].copy_from_slice(&bb[o * p.rank..(o + 1) * p.rank]);
-                }
-                scale[k] = p.scale;
-            }
-            let up = |w: &[u8]| -> Result<Buf> {
-                let buf = Buf::new(w.len().max(4))?;
-                buf.write(0, w)?;
-                Ok(buf)
-            };
             let t = Target {
                 col,
                 rows,
                 cols,
                 rank,
-                a: up(crate::weights::as_bytes(&a))?,
-                b: up(crate::weights::as_bytes(&b))?,
-                scale: up(crate::weights::as_bytes(&scale))?,
+                a: Buf::zeroed((2 * gpu * rank * cols).max(4))?,
+                b: Buf::zeroed((2 * gpu * rows * rank).max(4))?,
+                scale: Buf::zeroed((4 * gpu).max(4))?,
             };
             bytes += t.a.bytes + t.b.bytes + t.scale.bytes;
-            targets.entry((layer, op)).or_default().push(t);
+            let list = targets.entry((layer, op)).or_default();
+            order.push((layer, op, list.len()));
+            list.push(t);
         }
         let ids = Buf::new(4 * cap.max(1))?;
         ids.write(0, &vec![-1i32; cap.max(1)])?;
         let mid = Buf::zeroed(4 * cap.max(1) * rank_max)?;
-        Ok(Lora {
+        let mut lo = Lora {
             targets,
             ids,
             mid,
@@ -654,7 +703,103 @@ impl Lora {
             slots: Vec::new(),
             adapters: n,
             bytes,
-        })
+            order,
+            known,
+            gpu: vec![(0, 0); gpu],
+            host: (0..n).map(|_| None).collect(),
+            host_cap,
+            tick: 0,
+            loads: 0,
+            reads: 0,
+        };
+        // (the first adapters in the host's memory and the GPU's slots, the rest as they are asked for)
+        for (k, a) in set.iter().enumerate().take(host_cap) {
+            lo.tick += 1;
+            lo.host[k] = Some((lo.pack(k, a), lo.tick));
+        }
+        for g in 0..gpu.min(n) {
+            lo.put(g, g as u32 + 1)?;
+        }
+        lo.loads = 0;
+        Ok(lo)
+    }
+
+    /// Adapter `k` (0-based, read as `a`) packed for the stacks: each target's A and B at the target's rank.
+    fn pack(&self, k: usize, a: &Adapter) -> Packed {
+        let mut out: Packed = vec![None; self.order.len()];
+        for l in &self.known[k].lands {
+            let Some(t) = self.order.iter().position(|&(layer, op, i)| (layer, op) == (l.layer, l.op) && self.targets[&(layer, op)][i].col == l.col) else {
+                continue;
+            };
+            let tg = &self.targets[&(l.layer, l.op)][self.order[t].2];
+            let (rows, cols, rank) = (tg.rows, tg.cols, tg.rank);
+            let p = &a.pairs[l.pair];
+            let mut aa = vec![0u16; rank * cols];
+            aa[..p.rank * cols].copy_from_slice(&p.a[..p.rank * cols]);
+            let bb = b_rows(p, l.first, rows);
+            let mut b = vec![0u16; rows * rank];
+            for o in 0..rows {
+                b[o * rank..o * rank + p.rank].copy_from_slice(&bb[o * p.rank..(o + 1) * p.rank]);
+            }
+            out[t] = Some((aa, b, p.scale));
+        }
+        out
+    }
+
+    /// Adapter `k`'s (1-based) packed copy, read again from its directory where the host let it go (the least recently used copy let go to keep at most
+    /// `host_cap`). Err: its files changed so that it is no longer the adapter served, in words.
+    fn host_copy(&mut self, k: u32) -> Result<&Packed> {
+        let i = k as usize - 1;
+        self.tick += 1;
+        if self.host[i].is_none() {
+            let kn = &self.known[i];
+            let a = read_dir(&kn.name, &kn.source, &kn.dir).map_err(|e| Error(format!("adapter {}: read again: {e}", kn.name)))?;
+            if a.pairs.iter().map(|p| &p.matrix).ne(kn.matrices.iter()) {
+                return err(format!("adapter {}: its files at {} are not the adapter served any more", kn.name, kn.dir.display()));
+            }
+            let packed = self.pack(i, &a);
+            self.reads += 1;
+            while self.host.iter().filter(|h| h.is_some()).count() >= self.host_cap {
+                let Some(old) = (0..self.host.len()).filter(|&j| self.host[j].is_some()).min_by_key(|&j| self.host[j].as_ref().map_or(0, |h| h.1)) else {
+                    break;
+                };
+                self.host[old] = None;
+            }
+            self.host[i] = Some((packed, self.tick));
+        }
+        let h = self.host[i].as_mut().expect("the copy just made");
+        h.1 = self.tick;
+        Ok(&h.0)
+    }
+
+    /// Adapter `k` (1-based) copied into GPU slot `g`: each target's A, B and scale there (zeros where it does not adapt the target). The caller has the
+    /// GPU idle (a pass before may read the slot).
+    fn put(&mut self, g: usize, k: u32) -> Result<()> {
+        let packed = self.host_copy(k)?.clone();
+        for (t, &(layer, op, i)) in self.order.iter().enumerate() {
+            let tg = &self.targets[&(layer, op)][i];
+            let (a, b, s) = match &packed[t] {
+                Some((a, b, s)) => (a.clone(), b.clone(), *s),
+                None => (vec![0u16; tg.rank * tg.cols], vec![0u16; tg.rows * tg.rank], 0.0),
+            };
+            tg.a.write(2 * g * tg.rank * tg.cols, &a)?;
+            tg.b.write(2 * g * tg.rows * tg.rank, &b)?;
+            tg.scale.write(4 * g, &[s])?;
+        }
+        self.tick += 1;
+        self.gpu[g] = (k, self.tick);
+        self.loads += 1;
+        Ok(())
+    }
+
+    /// The GPU's slots for adapters (`Pool::gpu`).
+    pub fn gpu_slots(&self) -> usize {
+        self.gpu.len()
+    }
+
+    /// The GPU slot that holds adapter `k` (1-based), where one does.
+    fn gpu_slot_of(&self, k: u32) -> Option<usize> {
+        (k > 0).then(|| self.gpu.iter().position(|g| g.0 == k)).flatten()
     }
 
     /// The adapter of slot `slot` (1-based; 0: the base).
@@ -662,13 +807,44 @@ impl Lora {
         self.slots.get(slot).copied().unwrap_or(0)
     }
 
-    /// Slot `slot` runs adapter `k` (1-based; 0: the base) from now on. Err: no such adapter.
-    pub fn set_slot(&mut self, slot: usize, k: u32) -> Result<()> {
+    /// The GPU slot of the adapter of slot `slot`, as the kernels read it (`ids`: -1 for the base).
+    pub fn gpu_id(&self, slot: usize) -> i32 {
+        self.gpu_slot_of(self.slot(slot)).map_or(-1, |g| g as i32)
+    }
+
+    /// Slot `slot` runs adapter `k` (1-based; 0: the base) from now on, the adapter copied into a GPU slot where it is in none (`idle` called first, to
+    /// have the GPU idle for the copy): an empty one, else the one used longest ago whose adapter no other sequence runs with. Err: no such adapter, or
+    /// every GPU slot's adapter run by a sequence (the scheduler lets in none that would be: `sched::ModelStep::adapter_slots`).
+    pub fn set_slot(&mut self, slot: usize, k: u32, idle: &dyn Fn() -> Result<()>) -> Result<()> {
         if k as usize > self.adapters {
             return err(format!("adapter {k} of a model served with {}", self.adapters));
         }
         if self.slots.len() <= slot {
             self.slots.resize(slot + 1, 0);
+        }
+        self.slots[slot] = 0;
+        if k > 0 {
+            match self.gpu_slot_of(k) {
+                Some(g) => {
+                    self.tick += 1;
+                    self.gpu[g].1 = self.tick;
+                }
+                None => {
+                    let used: std::collections::HashSet<u32> = self.slots.iter().copied().collect();
+                    let Some(g) = (0..self.gpu.len())
+                        .filter(|&g| !used.contains(&self.gpu[g].0) || self.gpu[g].0 == 0)
+                        .min_by_key(|&g| (self.gpu[g].0 != 0, self.gpu[g].1))
+                    else {
+                        return err(format!(
+                            "adapter {}: the GPU's {} slots for adapters all hold adapters that running sequences use (--max-loras)",
+                            self.known[k as usize - 1].name,
+                            self.gpu.len()
+                        ));
+                    };
+                    idle()?;
+                    self.put(g, k)?;
+                }
+            }
         }
         self.slots[slot] = k;
         Ok(())

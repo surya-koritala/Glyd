@@ -1652,7 +1652,15 @@ adapter yet. A GGUF adapter (llama.cpp's form) is not read.
 a variant's adapter that every request runs with); empty where none is served. Adapters are given as the server starts: vLLM's and SGLang's
 routes that load and unload one while it runs answer 501.
 
-What is not done yet: adapters loaded or unloaded at run time, a pool of adapter slots with adapters kept in the computer's memory, GGUF adapters, the
+How many are on the GPU: every adapter given, unless `--max-loras N` says fewer (vLLM's flag). The GPU then has N slots for adapters, and the rows
+of one pass run with at most N of them. An adapter is copied into a slot when a request that runs with it begins: an empty slot, else the slot of the
+adapter used longest ago that no running request uses. A request whose adapter is in no slot while every slot's adapter is in use waits, and the
+requests behind it whose adapters are in the slots already (or that name none) go first; it runs when one of those adapters is no longer used.
+`--max-cpu-loras M` (vLLM's flag; never fewer than N) keeps M adapters in the computer's memory, ready for a slot; one used longest ago is let go
+past that and read again from its directory when a request asks for it (where its files have changed so that it is no longer the adapter served,
+the request is refused in words). Both are every adapter given where they are not set.
+
+What is not done yet: adapters loaded or unloaded at run time, GGUF adapters, the
 adapters' memory in the plan (`glyd fit` does not count it), metrics of the adapters in use, and a check of exact replies with adapters. The update
 is computed by kernels of its own after the product, a pass's rows of all its adapters at once; they are not tuned for speed.
 
