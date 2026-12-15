@@ -3089,6 +3089,17 @@ impl ModelStep for Dyn {
     fn adapter_slots(&self) -> Option<usize> {
         self.lora.as_ref().map(|lo| lo.gpu_slots())
     }
+    fn adapter_ready(&self, k: u32) -> bool {
+        self.lora.as_ref().is_none_or(|lo| lo.ready(k))
+    }
+    fn adapter_poll(&mut self) {
+        if let Some(lo) = self.lora.as_mut() {
+            lo.poll();
+        }
+    }
+    fn adapter_resident(&self, k: u32) -> bool {
+        self.lora.as_ref().is_none_or(|lo| lo.resident(k))
+    }
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
         let slot = pages[0] as usize;
         if self.seq_n(slot) != start {

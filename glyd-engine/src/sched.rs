@@ -455,6 +455,17 @@ pub trait ModelStep {
     fn adapter_slots(&self) -> Option<usize> {
         None
     }
+    /// Whether a sequence of LoRA adapter `k` may be let in now (src/lora.rs `Lora::ready`): its adapter on the GPU, or its copy made and a slot it may
+    /// take. Where its copy is not made the step has it made off the scheduler's thread; the sequence waits meanwhile and the others step on.
+    fn adapter_ready(&self, _k: u32) -> bool {
+        true
+    }
+    /// The step's adapters' copies made since the last call taken in (`Lora::poll`): called as each admission begins.
+    fn adapter_poll(&mut self) {}
+    /// Whether adapter `k` is on the GPU now: a sequence let in with one that is not costs a copy into a slot, charged to its key (`ADAPTER_SWITCH`).
+    fn adapter_resident(&self, _k: u32) -> bool {
+        true
+    }
     /// Whether the step holds replies exact (`--exact-replies`, src/dynamic/rows.rs `exact`): a token's keys and values are then one thing as a prompt's row and
     /// another as a decode step's, so the scheduler keeps, names and shares a sequence's prompt alone, and a sequence run again reads what it wrote a step each
     /// (`Sched::exact`).
@@ -834,6 +845,15 @@ impl ModelStep for &mut dyn ModelStep {
     fn adapter_slots(&self) -> Option<usize> {
         (**self).adapter_slots()
     }
+    fn adapter_ready(&self, k: u32) -> bool {
+        (**self).adapter_ready(k)
+    }
+    fn adapter_poll(&mut self) {
+        (**self).adapter_poll()
+    }
+    fn adapter_resident(&self, k: u32) -> bool {
+        (**self).adapter_resident(k)
+    }
     fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
         (**self).prompt_len(slot, n)
     }
@@ -1102,6 +1122,10 @@ pub struct Embed {
 pub const AHEAD: usize = 2;
 
 /// Sequence `s` is left out of the next step: its reply is counted, and `AHEAD` of its tokens (with `flying`, its token in the step in flight) are not yet.
+/// What a copy of an adapter into a GPU slot is charged to the key whose request made it (`Sched::charge_switch`), in prompt tokens: a copy of a
+/// rank-512 adapter of a small model took 17 ms on an RTX 4080 SUPER, the time of a prompt of a couple of thousand tokens there.
+const ADAPTER_SWITCH: i64 = 2048;
+
 fn held(s: &Seq, flying: usize) -> bool {
     s.reply.params.counted.as_ref().is_some_and(|c| s.generated + flying >= c.load(std::sync::atomic::Ordering::Acquire) + AHEAD)
 }
@@ -3169,17 +3193,20 @@ impl<B: ModelStep> Sched<B> {
         if self.adapter_full(k) {
             return true;
         }
-        let Some((id, kb, band, aged)) = self.block else { return false };
-        let mine = if self.rt.admission().priority { s.priority } else { 0 };
-        if id == s.id || kb == k || mine < band {
-            return false;
+        if let Some((id, kb, band, aged)) = self.block {
+            let mine = if self.rt.admission().priority { s.priority } else { 0 };
+            if id != s.id && kb != k && mine >= band && (aged || !self.adapters_running().contains(&k)) {
+                return true;
+            }
         }
-        aged || !self.adapters_running().contains(&k)
+        // (last, so that only a sequence that may otherwise go asks for its adapter's copy: the oldest first)
+        !self.be.adapter_ready(k)
     }
 
     /// Waiting sequences taken in, the oldest first (those that are not held back), while there are places and pages for the whole prompt and a page for each running sequence to grow into.
     /// The places are `users`, or the operator's fewer (`Knobs::max_active`); true where the sequences that have not run were held for the batch wait (`Knobs::batch_wait`).
     fn admit(&mut self) -> Result<bool> {
+        self.be.adapter_poll();
         let mut cap = self.knobs.max_active.map_or(self.users, |m| m.clamp(1, self.users));
         if self.memory.unmade.is_some() {
             // (the cache's pools are not made: nothing runs until they are, `remake`)
@@ -3302,6 +3329,18 @@ impl<B: ModelStep> Sched<B> {
         if a.keys.is_some() {
             self.fair.charge(s.key, uncached as i64);
             rt.figures.charged(&k, uncached as u64);
+        }
+    }
+
+    /// A copy of sequence `s`'s adapter into a GPU slot, charged to its key as ADAPTER_SWITCH tokens where the operator shares the turns among keys
+    /// (`Fair`): a key whose requests keep changing the slots waits behind the others for as many turns as that work takes.
+    fn charge_switch(&mut self, s: &Seq) {
+        let rt = self.rt.clone();
+        let a = rt.admission();
+        if a.keys.is_some() {
+            self.fair.charge(s.key, ADAPTER_SWITCH);
+            let (_, k) = a.label_of(s.priority, s.key, &mut self.labels);
+            rt.figures.charged(&k, ADAPTER_SWITCH as u64);
         }
     }
 
@@ -3665,6 +3704,8 @@ impl<B: ModelStep> Sched<B> {
             return Ok(false);
         }
         let mut s = self.waiting.remove(k).expect("a waiting sequence");
+        // (a sequence whose adapter is copied into a GPU slot for it: the copy is charged to its key)
+        let switch = s.reply.adapter > 0 && !self.be.adapter_resident(s.reply.adapter);
         // (its images told to the step: a step that cannot read them ends the request in words, its slot given back)
         if let Err(e) = self
             .be
@@ -3693,6 +3734,9 @@ impl<B: ModelStep> Sched<B> {
         self.stats.hit += held as u64;
         if first {
             self.let_in(&s, s.tokens.len().saturating_sub(held));
+        }
+        if switch {
+            self.charge_switch(&s);
         }
         self.active.push(s);
         self.tell(self.active.len() - 1);
@@ -3740,7 +3784,7 @@ impl<B: ModelStep> Sched<B> {
         self.be.images(slot, &s.tokens[..s.prompt], &s.images)?;
         // (an adapter that cannot be had now, its files changed since the server started: the request ends in words, its slot given back)
         if let Err(e) = self.be.adapter(slot, s.reply.adapter) {
-            if e.kind != Kind::Request {
+            if !matches!(e.kind, Kind::Request | Kind::Refused(_)) {
                 return Err(e);
             }
             self.be.release(&[slot])?;
@@ -5993,6 +6037,39 @@ pub(crate) mod tests {
         }
     }
 
+    /// #179, the review of #1186: a client that cycles through more adapters than the GPU's slots does not hold up another's base model requests. Each
+    /// copy the loader makes takes 10 passes off the step's thread (`Lora::ready`, `poll`): the requests that wait for theirs are held and the sequences
+    /// running step on, so a base sequence waits 3 passes at most between two of its own (the cycling requests' prompt passes between). An adapter stays 20 passes in its slot once
+    /// put there, so the slots change at most twice in 20 passes. Before, the copy was made on the step's thread as the request was let in: the passes
+    /// stood 10 ticks a copy and the base sequences' gaps were 11 and more.
+    #[test]
+    fn a_client_cycling_adapters_does_not_hold_up_the_base_models_requests() {
+        let mut f = SlotFake::new(6, 256, 16);
+        f.batch = 6;
+        (f.adapter_slots, f.load_time, f.hold) = (Some(2), 10, 20);
+        let mut s = Sched::new(f, 6);
+        let base: Vec<_> = (0..2).map(|k| add_reply(&mut s, prompt(k + 1, 6), reply(150))).collect();
+        let mut rx = Vec::new();
+        let mut n = 0u32;
+        for _ in 0..200 {
+            while s.waiting.iter().filter(|w| w.reply.adapter > 0).count() < 3 {
+                n += 1;
+                rx.push(add_reply(&mut s, prompt(100 + n, 4), Reply { adapter: n % 8 + 1, ..reply(2) }));
+            }
+            s.tick().unwrap();
+        }
+        let (gap, clock, switches) = (s.be.base_gap, s.be.clock, s.be.switches);
+        assert!(gap <= 3, "a base sequence waited {gap} passes");
+        assert!(switches as u64 <= 2 + 2 * clock / 20, "{switches} copies into the slots in {clock} passes");
+        assert!(switches >= 4, "the cycling client's requests ran: {switches} copies");
+        // (the fake's loader keeps time by passes, and with nothing running none pass: the rest are let in with their copies made at once and no hold)
+        (s.be.load_time, s.be.hold) = (0, 0);
+        run(&mut s);
+        for r in base.iter().chain(&rx) {
+            assert_eq!(collect(r).1, Finish::Length);
+        }
+    }
+
     /// What the one step is for: while a long prompt comes in, every sequence that is decoding still gets a token every round (the prompt's chunk rides in their step, as many tokens as the
     /// budget beside them), and the prompt takes the rounds its length over that budget asks, with no decode step between its chunks to wait for.
     #[test]
@@ -7904,6 +7981,19 @@ pub(crate) mod tests {
         pub adapter_slots: Option<usize>,
         pub adapter_of: Vec<u32>,
         pub adapters_most: usize,
+        /// The executor's adapter pool as time on a clock of passes (each prompt or decode pass one tick): each GPU slot's adapter and the tick it was
+        /// put there, the ticks an adapter stays (`hold`), the ticks a copy takes the loader (`load_time`; 0: none), the copies asked of the loader (at
+        /// which tick) and made, and the copies into a slot. A copy the scheduler did not wait for is made in `adapter` on the step's thread: the clock
+        /// stands `load_time` ticks while it is made. `base_gap`: the most ticks between two passes of a base model's sequence.
+        pub clock: u64,
+        pub on_gpu: Vec<(u32, u64)>,
+        pub hold: u64,
+        pub load_time: u64,
+        pub load_asked: std::cell::RefCell<std::collections::HashMap<u32, u64>>,
+        pub copies: std::cell::RefCell<std::collections::HashSet<u32>>,
+        pub switches: usize,
+        pub base_last: Vec<u64>,
+        pub base_gap: u64,
     }
 
     impl SlotFake {
@@ -7995,6 +8085,15 @@ pub(crate) mod tests {
                 adapter_slots: None,
                 adapter_of: vec![0; slots],
                 adapters_most: 0,
+                clock: 0,
+                on_gpu: Vec::new(),
+                hold: 0,
+                load_time: 0,
+                load_asked: Default::default(),
+                copies: Default::default(),
+                switches: 0,
+                base_last: vec![0; slots],
+                base_gap: 0,
             }
         }
         /// A step that holds replies exact, or replays (`replays`): the tokens of a prompt pass in `slot` are within the prompt the scheduler told the slot last
@@ -8086,7 +8185,29 @@ pub(crate) mod tests {
             let Some(n) = self.adapter_slots else {
                 return if k == 0 { Ok(()) } else { Err(crate::ffi::Error::of(Kind::Request, "this model serves no LoRA adapters".to_string())) };
             };
-            self.adapter_of[usize::try_from(slot).expect("a slot")] = k;
+            let t = usize::try_from(slot).expect("a slot");
+            self.adapter_of[t] = 0;
+            self.base_last[t] = 0;
+            if k > 0 && !self.on_gpu.iter().any(|g| g.0 == k) {
+                if !self.copies.borrow().contains(&k) {
+                    // (not waited for: read on the step's thread, the clock standing meanwhile)
+                    self.clock += self.load_time;
+                    self.copies.borrow_mut().insert(k);
+                }
+                let used: Vec<u32> = self.adapter_of.clone();
+                let free = |g: &(u32, u64), aged: bool| g.0 == 0 || (!used.contains(&g.0) && (!aged || self.clock >= g.1 + self.hold));
+                let g = match self.on_gpu.iter().position(|g| free(g, true)).or_else(|| self.on_gpu.iter().position(|g| free(g, false))) {
+                    Some(g) => g,
+                    None if self.on_gpu.len() < n => {
+                        self.on_gpu.push((0, 0));
+                        self.on_gpu.len() - 1
+                    }
+                    None => panic!("adapter {k}: every GPU slot's adapter runs"),
+                };
+                self.on_gpu[g] = (k, self.clock);
+                self.switches += 1;
+            }
+            self.adapter_of[t] = k;
             let mut on: Vec<u32> = self.adapter_of.iter().copied().filter(|&a| a > 0).collect();
             on.sort_unstable();
             on.dedup();
@@ -8097,6 +8218,34 @@ pub(crate) mod tests {
         }
         fn adapter_slots(&self) -> Option<usize> {
             self.adapter_slots
+        }
+        fn adapter_ready(&self, k: u32) -> bool {
+            let Some(n) = self.adapter_slots else { return true };
+            if k == 0 || self.on_gpu.iter().any(|g| g.0 == k) {
+                return true;
+            }
+            if self.load_time == 0 {
+                self.copies.borrow_mut().insert(k);
+            }
+            if !self.copies.borrow().contains(&k) {
+                let mut asked = self.load_asked.borrow_mut();
+                if asked.is_empty() {
+                    asked.insert(k, self.clock);
+                }
+                return false;
+            }
+            self.on_gpu.len() < n || self.on_gpu.iter().any(|g| g.0 == 0 || (!self.adapter_of.contains(&g.0) && self.clock >= g.1 + self.hold))
+        }
+        fn adapter_poll(&mut self) {
+            let clock = self.clock;
+            let done: Vec<u32> = self.load_asked.borrow().iter().filter(|(_, &at)| clock >= at + self.load_time).map(|(&k, _)| k).collect();
+            for k in done {
+                self.load_asked.borrow_mut().remove(&k);
+                self.copies.borrow_mut().insert(k);
+            }
+        }
+        fn adapter_resident(&self, k: u32) -> bool {
+            k == 0 || self.on_gpu.iter().any(|g| g.0 == k)
         }
         fn chunk(&self) -> usize {
             self.chunk
@@ -8121,6 +8270,7 @@ pub(crate) mod tests {
             self.exact || self.replays
         }
         fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
+            self.clock += 1;
             self.within_prompt(pages[0], start, tokens.len());
             self.stepping(pages.iter().copied());
             self.ran += tokens.len();
@@ -8142,6 +8292,7 @@ pub(crate) mod tests {
             self.together.map_or(0, |t| t.1)
         }
         fn prefill_many(&mut self, jobs: &[PrefillJob]) -> Result<Vec<Option<Sample>>> {
+            self.clock += 1;
             jobs.iter().for_each(|j| self.within_prompt(j.pages[0], j.start, j.tokens.len()));
             self.stepping(jobs.iter().map(|j| j.pages[0]));
             self.chunks.push(jobs.iter().map(|j| j.tokens.len()).collect());
@@ -8202,6 +8353,18 @@ pub(crate) mod tests {
             Ok((decoded, prompted))
         }
         fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
+            self.clock += 1;
+            if self.adapter_slots.is_some() {
+                for r in rows {
+                    let t = r.pages[0] as usize;
+                    if self.adapter_of[t] == 0 {
+                        if self.base_last[t] > 0 {
+                            self.base_gap = self.base_gap.max(self.clock - self.base_last[t]);
+                        }
+                        self.base_last[t] = self.clock;
+                    }
+                }
+            }
             if self.no_memory.contains(&(self.steps.len() + 1)) {
                 self.steps.push(0);
                 return Err(crate::ffi::Error::of(
@@ -8277,6 +8440,7 @@ pub(crate) mod tests {
             for &p in pages {
                 self.rooms[p as usize].clear();
                 self.adapter_of[p as usize] = 0;
+                self.base_last[p as usize] = 0;
                 self.held[p as usize] = 0;
                 self.marks[p as usize] = 0;
                 assert_eq!(self.copying[p as usize], 0, "slot {p} emptied while its image was being copied back");

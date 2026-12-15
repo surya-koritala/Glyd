@@ -170,7 +170,8 @@ pub fn tensor_of(name: &str) -> std::result::Result<(String, bool), String> {
     Err(format!("{name}: {why}"))
 }
 
-/// One module's update: A [rank, cols] and B [rows, rank], bf16 words, and its scale.
+/// One module's update: A [rank, cols] and B [rows, rank], bf16 words, and its scale. `words`: A's and B's lengths as read, which stay when the words
+/// themselves are let go (`Adapter::shed`).
 #[derive(Clone, Debug)]
 pub struct Pair {
     /// The base checkpoint's matrix it adapts (`MODULE.weight`).
@@ -181,6 +182,7 @@ pub struct Pair {
     pub scale: f32,
     pub a: Vec<u16>,
     pub b: Vec<u16>,
+    pub words: (usize, usize),
 }
 
 /// A PEFT LoRA adapter read from its directory, under the name requests select it by.
@@ -206,50 +208,100 @@ pub struct Seal {
     pub digest: String,
 }
 
-/// The seal of the adapter files in `dir` now. Err: a file that cannot be read, in words.
-fn seal_of(dir: &Path) -> std::result::Result<Seal, String> {
+/// The adapter's two files read whole, once: their bytes, and the seal of those bytes. What is parsed is what was hashed.
+struct Files {
+    seal: Seal,
+    config: Vec<u8>,
+    weights: Vec<u8>,
+}
+
+/// The adapter files in `dir` read whole, each once, and hashed as read. Err: a file that cannot be read, in words.
+fn read_files(dir: &Path) -> std::result::Result<Files, String> {
     use sha2::{Digest, Sha256};
-    use std::io::Read;
     let mut h = Sha256::new();
     let mut files = Vec::new();
+    let mut bytes = Vec::new();
     for name in [CONFIG, WEIGHTS] {
         let path = dir.join(name);
         let real = std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut f = std::fs::File::open(&real).map_err(|e| format!("{}: {e}", real.display()))?;
-        let mut buf = vec![0u8; 1 << 20];
-        loop {
-            let n = f.read(&mut buf).map_err(|e| format!("{}: {e}", real.display()))?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-        }
-        // (the two files apart: the configuration's length said before the weights)
-        h.update(b"\0");
+        let b = std::fs::read(&real).map_err(|e| format!("{}: {e}", real.display()))?;
+        h.update((b.len() as u64).to_le_bytes());
+        h.update(&b);
         files.push(real);
+        bytes.push(b);
     }
-    Ok(Seal { files, digest: h.finalize().iter().map(|b| format!("{b:02x}")).collect() })
+    let weights = bytes.pop().unwrap_or_default();
+    let config = bytes.pop().unwrap_or_default();
+    Ok(Files { seal: Seal { files, digest: h.finalize().iter().map(|b| format!("{b:02x}")).collect() }, config, weights })
 }
 
 impl Adapter {
     /// The adapter's bytes once on the GPU (bf16 A and B).
     pub fn bytes(&self) -> usize {
-        self.pairs.iter().map(|p| 2 * (p.a.len() + p.b.len())).sum()
+        self.pairs.iter().map(|p| 2 * (p.words.0 + p.words.1)).sum()
+    }
+
+    /// Its A and B words let go (its shapes and seal kept): an adapter past the host's copies is read again when asked for.
+    pub fn shed(&mut self) {
+        for p in &mut self.pairs {
+            (p.a, p.b) = (Vec::new(), Vec::new());
+        }
     }
 }
 
-/// A tensor of the adapter's file as bf16 words: BF16 as stored, F16 and F32 each rounded to the nearest bf16 once (an adapter saved in fp32 is
-/// held as vLLM holds it, in the model's bf16). Err: another dtype.
-fn words(file: &glyd_gpu::safetensors::File, name: &str) -> std::result::Result<(Vec<u16>, Vec<usize>), String> {
-    let t = file.get(name).ok_or_else(|| format!("{name}: not in {}", file.path.display()))?;
-    let bytes = file.read(t).map_err(|e| format!("{name}: {e}"))?;
-    let w: Vec<u16> = match t.dtype.as_str() {
+/// A safetensors file's tensors from its bytes `buf`: each one's name, dtype, shape and bytes, checked as `glyd_gpu::safetensors::File::open` checks a
+/// file (the header within the bytes, each tensor's bytes its dtype by its shape, the tensors back to back to the end).
+fn tensors_in(buf: &[u8]) -> std::result::Result<Vec<(String, String, Vec<usize>, std::ops::Range<usize>)>, String> {
+    use glyd_gpu::json::Value;
+    let n = buf.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))).ok_or("not a safetensors file")?;
+    let start = usize::try_from(n).ok().and_then(|n| n.checked_add(8)).filter(|&s| s <= buf.len() && n <= 100 << 20).ok_or("a header past the file")?;
+    let text = std::str::from_utf8(&buf[8..start]).map_err(|_| "a header not UTF-8")?;
+    let header = glyd_gpu::json::parse(text)?;
+    let mut out = Vec::new();
+    for (name, t) in header.as_object().ok_or("a header not an object")? {
+        if name == "__metadata__" {
+            continue;
+        }
+        let dtype = t.get("dtype").and_then(Value::as_str).ok_or_else(|| format!("{name}: no dtype"))?;
+        let shape = t.get("shape").and_then(Value::as_u64s).ok_or_else(|| format!("{name}: no shape"))?;
+        let offs = t.get("data_offsets").and_then(Value::as_u64s).filter(|o| o.len() == 2).ok_or_else(|| format!("{name}: no data_offsets"))?;
+        let width: u64 = match dtype {
+            "BF16" | "F16" => 2,
+            "F32" => 4,
+            d => return Err(format!("{name}: dtype {d}, where an adapter's A and B are BF16, F16 or F32")),
+        };
+        let bytes = shape.iter().try_fold(width, |a, &d| a.checked_mul(d)).ok_or_else(|| format!("{name}: a shape too large"))?;
+        let (a, b) = (offs[0], offs[1]);
+        if a > b || b - a != bytes {
+            return Err(format!("{name}: data_offsets {offs:?} are not its dtype by its shape"));
+        }
+        let range = usize::try_from(a).ok().zip(usize::try_from(b).ok()).and_then(|(a, b)| Some(start.checked_add(a)?..start.checked_add(b)?));
+        let range = range.filter(|r| r.end <= buf.len()).ok_or_else(|| format!("{name}: its bytes past the file"))?;
+        out.push((name.clone(), dtype.to_string(), shape.iter().map(|&d| d as usize).collect(), range));
+    }
+    let mut spans: Vec<_> = out.iter().map(|t| t.3.clone()).collect();
+    spans.sort_by_key(|r| r.start);
+    let mut pos = start;
+    for r in spans {
+        if r.start != pos {
+            return Err("tensors' bytes not back to back".to_string());
+        }
+        pos = r.end;
+    }
+    if pos != buf.len() {
+        return Err(format!("{} bytes past the last tensor", buf.len() - pos));
+    }
+    Ok(out)
+}
+
+/// A tensor's bytes as bf16 words: BF16 as stored, F16 and F32 each rounded to the nearest bf16 once (an adapter saved in fp32 is held as vLLM holds it,
+/// in the model's bf16).
+fn words(dtype: &str, bytes: &[u8]) -> Vec<u16> {
+    match dtype {
         "BF16" => bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect(),
         "F16" => bytes.chunks_exact(2).map(|b| crate::weights::bf16_bits(f16_to_f32(u16::from_le_bytes([b[0], b[1]])))).collect(),
-        "F32" => bytes.chunks_exact(4).map(|b| crate::weights::bf16_bits(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect(),
-        d => return Err(format!("{name}: dtype {d}, where an adapter's A and B are BF16, F16 or F32")),
-    };
-    Ok((w, t.shape.iter().map(|&d| d as usize).collect()))
+        _ => bytes.chunks_exact(4).map(|b| crate::weights::bf16_bits(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect(),
+    }
 }
 
 /// An IEEE half's value.
@@ -275,13 +327,13 @@ fn f16_to_f32(h: u16) -> f32 {
 }
 
 /// The adapter in `dir` under `name` (`source` as it was given): its configuration held to plain LoRA, and each module's A and B, their shapes held to
-/// the module's rank (its pattern's where one names it). Err: what is not so, in words.
+/// the module's rank (its pattern's where one names it). The two files are read whole once, hashed, and parsed from those bytes (`Files`). Err: what is
+/// not so, in words.
 pub fn read_dir(name: &str, source: &str, dir: &Path) -> std::result::Result<Adapter, String> {
-    let cfg_path = dir.join(CONFIG);
-    let text =
-        std::fs::read_to_string(&cfg_path).map_err(|e| format!("{}: {e} (a PEFT adapter's directory holds {CONFIG} and {WEIGHTS})", cfg_path.display()))?;
-    let config = read_config(&text)?;
-    let wpath = dir.join(WEIGHTS);
+    let (cfg_path, wpath) = (dir.join(CONFIG), dir.join(WEIGHTS));
+    if !cfg_path.exists() {
+        return Err(format!("{}: no such file (a PEFT adapter's directory holds {CONFIG} and {WEIGHTS})", cfg_path.display()));
+    }
     if !wpath.exists() {
         let bin = dir.join("adapter_model.bin");
         return Err(if bin.exists() {
@@ -290,13 +342,14 @@ pub fn read_dir(name: &str, source: &str, dir: &Path) -> std::result::Result<Ada
             format!("{}: no such file (a PEFT adapter's directory holds {CONFIG} and {WEIGHTS})", wpath.display())
         });
     }
-    // (sealed before the files are read and again after: a file changed while it was read is refused, not served as a mix of two)
-    let seal = seal_of(dir)?;
-    let file = glyd_gpu::safetensors::File::open(&wpath).map_err(|e| e.to_string())?;
-    let mut halves: std::collections::BTreeMap<String, [Option<String>; 2]> = Default::default();
-    for (t, _) in &file.tensors {
+    let files = read_files(dir)?;
+    let text = std::str::from_utf8(&files.config).map_err(|_| format!("{}: not UTF-8", cfg_path.display()))?;
+    let config = read_config(text)?;
+    let tensors = tensors_in(&files.weights).map_err(|e| format!("{}: {e}", wpath.display()))?;
+    let mut halves: std::collections::BTreeMap<String, [Option<usize>; 2]> = Default::default();
+    for (i, (t, _, _, _)) in tensors.iter().enumerate() {
         let (module, is_a) = tensor_of(t)?;
-        halves.entry(module).or_default()[usize::from(!is_a)] = Some(t.clone());
+        halves.entry(module).or_default()[usize::from(!is_a)] = Some(i);
     }
     if halves.is_empty() {
         return Err(format!("{}: no LoRA tensors", wpath.display()));
@@ -304,15 +357,17 @@ pub fn read_dir(name: &str, source: &str, dir: &Path) -> std::result::Result<Ada
     let mut pairs = Vec::with_capacity(halves.len());
     for (module, [a, b]) in halves {
         let (Some(a), Some(b)) = (a, b) else { return Err(format!("{module}: an A without its B, or a B without its A")) };
-        let ((aw, ash), (bw, bsh)) = (words(&file, &a)?, words(&file, &b)?);
+        let (ta, tb) = (&tensors[a], &tensors[b]);
+        let (aw, ash) = (words(&ta.1, &files.weights[ta.3.clone()]), &ta.2);
+        let (bw, bsh) = (words(&tb.1, &files.weights[tb.3.clone()]), &tb.2);
         let (rank, scale) = config.of(&module);
         let (r, cols) = match ash[..] {
             [r, c] => (r, c),
-            _ => return Err(format!("{a}: shape {ash:?}, where A is [rank, in]")),
+            _ => return Err(format!("{}: shape {ash:?}, where A is [rank, in]", ta.0)),
         };
         let (rows, rb) = match bsh[..] {
             [o, r] => (o, r),
-            _ => return Err(format!("{b}: shape {bsh:?}, where B is [out, rank]")),
+            _ => return Err(format!("{}: shape {bsh:?}, where B is [out, rank]", tb.0)),
         };
         if r != rank || rb != rank {
             return Err(format!("{module}: A is {ash:?} and B {bsh:?}, where the adapter's rank for it is {rank} (r, or its rank_pattern)"));
@@ -320,12 +375,10 @@ pub fn read_dir(name: &str, source: &str, dir: &Path) -> std::result::Result<Ada
         if aw.iter().chain(&bw).any(|&w| (w & 0x7f80) == 0x7f80) {
             return Err(format!("{module}: A or B holds a value that is not a finite number"));
         }
-        pairs.push(Pair { matrix: format!("{module}.weight"), rank, rows, cols, scale, a: aw, b: bw });
+        let words = (aw.len(), bw.len());
+        pairs.push(Pair { matrix: format!("{module}.weight"), rank, rows, cols, scale, a: aw, b: bw, words });
     }
-    if seal_of(dir)? != seal {
-        return Err(format!("{}: its files changed while they were read", dir.display()));
-    }
-    Ok(Adapter { name: name.to_string(), source: source.to_string(), dir: dir.to_path_buf(), config, pairs, seal })
+    Ok(Adapter { name: name.to_string(), source: source.to_string(), dir: dir.to_path_buf(), config, pairs, seal: files.seal })
 }
 
 /// Where `source` is: a directory that holds an adapter, else a Hub id whose adapter files are downloaded (or found in the cache) now. Err: neither, in words.
@@ -387,15 +440,21 @@ fn cached(cache: &Path, repo: &str, rev: &str) -> Option<PathBuf> {
     }
 }
 
-/// The adapters `--lora` asks for, read: each one's directory found (downloaded where it is a Hub id) and held to plain LoRA. Two of one name are refused.
-pub fn read_all(asked: &[Asked]) -> std::result::Result<Vec<Adapter>, String> {
+/// The adapters `--lora` asks for, read one at a time: each one's directory found (downloaded where it is a Hub id) and held to plain LoRA, the words of
+/// the first `keep` kept (the host's copies, `Pool`) and the rest's let go as each is read (`Adapter::shed`), so that the memory held is `keep`
+/// adapters', not every adapter's. Two of one name are refused.
+pub fn read_all(asked: &[Asked], keep: usize) -> std::result::Result<Vec<Adapter>, String> {
     let mut out: Vec<Adapter> = Vec::new();
-    for a in asked {
+    for (i, a) in asked.iter().enumerate() {
         if out.iter().any(|o| o.name == a.name) {
             return Err(format!("--lora {}: two adapters of that name", a.name));
         }
         let dir = find(&a.source).map_err(|e| format!("--lora {}: {e}", a.name))?;
-        out.push(read_dir(&a.name, &a.source, &dir).map_err(|e| format!("--lora {} ({}): {e}", a.name, a.source))?);
+        let mut ad = read_dir(&a.name, &a.source, &dir).map_err(|e| format!("--lora {} ({}): {e}", a.name, a.source))?;
+        if i >= keep {
+            ad.shed();
+        }
+        out.push(ad);
     }
     Ok(out)
 }
@@ -614,19 +673,26 @@ impl Served {
 }
 
 /// How many adapters an engine holds where (vLLM's `--max-loras` and `--max-cpu-loras`): `gpu` of them in the GPU's slots, which every pass's rows read,
-/// and `host` of them in the computer's memory, ready to be copied into a slot; the rest are read again from their directories when a request asks for
-/// one. 0: every adapter served.
+/// and `host` of them in the computer's memory, ready to be copied into a slot; the rest are read again from their directories (off the engine's
+/// thread) when a request asks for one. 0: every adapter served. `hold`: the least time an adapter stays in its GPU slot once copied there
+/// (`--lora-min-slot-ms`), so that the slots change at most `gpu / hold` times a second whatever the requests ask.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pool {
     pub gpu: usize,
     pub host: usize,
+    pub hold: std::time::Duration,
 }
 
+/// `--lora-min-slot-ms` where it is not given.
+pub const HOLD_MS: u64 = 500;
+
 impl Pool {
-    /// `--max-loras` and `--max-cpu-loras` (0 or absent: every adapter). Err: a value that is not a number, in words.
+    /// `--max-loras`, `--max-cpu-loras` (0 or absent: every adapter) and `--lora-min-slot-ms` (HOLD_MS where absent). Err: a value that is not a
+    /// number, in words.
     pub fn of(a: &crate::args::Args) -> std::result::Result<Pool, String> {
         let n = |k: &str| a.num::<usize>(k, 0).map_err(|e| e.to_string());
-        Ok(Pool { gpu: n("max-loras")?, host: n("max-cpu-loras")? })
+        let hold = a.num::<u64>("lora-min-slot-ms", HOLD_MS).map_err(|e| e.to_string())?;
+        Ok(Pool { gpu: n("max-loras")?, host: n("max-cpu-loras")?, hold: std::time::Duration::from_millis(hold) })
     }
 
     /// The slots on the GPU and the copies in host memory for `n` adapters: each at most `n` and at least 1, and the host holding at least the GPU's slots
@@ -638,9 +704,12 @@ impl Pool {
     }
 }
 
-/// One adapter packed for the GPU's stacks, as the host holds it: for each target (`Lora::order`), its A [rank, cols] and B [rows, rank] at the stack's
+/// One adapter packed for the GPU's stacks, as the host holds it: for each target (`Layout`), its A [rank, cols] and B [rows, rank] at the stack's
 /// rank (zeros past its own) and its scale; None where it does not adapt that target.
 type Packed = Vec<Option<(Vec<u16>, Vec<u16>, f32)>>;
+
+/// The targets in their one order, each (layer, operation, column, rows, cols, rank): how a packed adapter's parts are laid.
+type Layout = Vec<(usize, usize, usize, usize, usize, usize)>;
 
 /// What the engine keeps of each adapter it serves to find it again: its name, its source and directory (read again where its host copy was let go),
 /// its files' seal and each pair's matrix and shape (rank, rows, cols, A's and B's words) as it was first read, which a reading again must match, and
@@ -656,23 +725,18 @@ struct Known {
 
 /// Each pair's matrix and shape (rank, rows, cols, A's words, B's words).
 fn shapes(a: &Adapter) -> Vec<(String, usize, usize, usize, usize, usize)> {
-    a.pairs.iter().map(|p| (p.matrix.clone(), p.rank, p.rows, p.cols, p.a.len(), p.b.len())).collect()
+    a.pairs.iter().map(|p| (p.matrix.clone(), p.rank, p.rows, p.cols, p.words.0, p.words.1)).collect()
 }
 
 /// Adapter `kn` read again from its directory, held to what was served: its files where they were (links resolved alike), their bytes the same (the
-/// seal), every pair's matrix and shape the same. Err: any difference, naming the adapter; the adapter is not used then.
+/// seal of the bytes parsed), every pair's matrix and shape the same. Err: any difference, in words for the server's log (they name its directory).
 fn read_again(kn: &Known) -> std::result::Result<Adapter, String> {
-    let changed =
-        |what: &str| format!("adapter {}: {what} since the server started ({}): it is not served until the server starts again", kn.name, kn.dir.display());
-    let now = seal_of(&kn.dir).map_err(|e| format!("adapter {}: read again: {e}", kn.name))?;
-    if now.files != kn.seal.files {
+    let changed = |what: &str| format!("adapter {}: {what} since the server started ({})", kn.name, kn.dir.display());
+    let a = read_dir(&kn.name, &kn.source, &kn.dir).map_err(|e| format!("adapter {}: read again: {e}", kn.name))?;
+    if a.seal.files != kn.seal.files {
         return Err(changed("its files are other files (a link changed)"));
     }
-    if now.digest != kn.seal.digest {
-        return Err(changed("its files changed"));
-    }
-    let a = read_dir(&kn.name, &kn.source, &kn.dir).map_err(|e| format!("adapter {}: read again: {e}", kn.name))?;
-    if a.seal != kn.seal {
+    if a.seal.digest != kn.seal.digest {
         return Err(changed("its files changed"));
     }
     if shapes(&a) != kn.shapes {
@@ -681,13 +745,83 @@ fn read_again(kn: &Known) -> std::result::Result<Adapter, String> {
     Ok(a)
 }
 
+/// What a client is told of an adapter that cannot be read again: its name and that it is not served, never the server's paths (those go to its log).
+fn refusal(name: &str) -> crate::ffi::Error {
+    crate::ffi::Error::of(
+        crate::ffi::Kind::Refused(503),
+        format!("adapter {name}: its files could not be read again as they were when the server started: it is not served until they are (the server's log says why)"),
+    )
+}
+
+/// Adapter `a` packed for the stacks of `layout`, its pairs placed by `lands`: each target's A and B at the target's rank. Err: a pair whose shape is not
+/// what its landing and its target take (a rank past the target's, an A or a B of other lengths), in words: every part is cut with a check.
+fn pack(layout: &Layout, lands: &[Landing], a: &Adapter) -> std::result::Result<Packed, String> {
+    let mut out: Packed = vec![None; layout.len()];
+    for l in lands {
+        let Some(t) = layout.iter().position(|&(layer, op, col, ..)| (layer, op, col) == (l.layer, l.op, l.col)) else { continue };
+        let (_, _, _, rows, cols, rank) = layout[t];
+        let p = a.pairs.get(l.pair).ok_or_else(|| format!("no module {} of {}", l.pair, a.pairs.len()))?;
+        if p.rank > rank || p.cols != cols || p.a.len() != p.rank * cols {
+            return Err(format!(
+                "{}: A of {} words and B of {} at rank {}, where the product takes [{rank}, {cols}] and [{rows}, {rank}]",
+                p.matrix,
+                p.a.len(),
+                p.b.len(),
+                p.rank
+            ));
+        }
+        let mut aa = vec![0u16; rank * cols];
+        aa[..p.rank * cols].copy_from_slice(&p.a);
+        let bb = b_rows(p, l.first, rows)?;
+        let mut b = vec![0u16; rows * rank];
+        for (o, src) in bb.chunks_exact(p.rank.max(1)).enumerate().take(rows) {
+            b[o * rank..o * rank + p.rank].copy_from_slice(&src[..p.rank]);
+        }
+        out[t] = Some((aa, b, p.scale));
+    }
+    Ok(out)
+}
+
+/// Adapter `kn` read again and packed for `layout` (`read_again`, `pack`): the loader thread's work.
+fn load(layout: &Layout, kn: &Known) -> std::result::Result<Packed, String> {
+    let a = read_again(kn)?;
+    pack(layout, &kn.lands, &a).map_err(|e| format!("adapter {}: {e}", kn.name))
+}
+
+/// The loader: a thread of its own that reads an adapter again and packs it (`load`), so that the engine's thread goes on stepping the sequences
+/// running meanwhile. One adapter at a time is asked of it (`Lora::ready`); its answers are taken as each admission begins (`Lora::poll`).
+struct Loader {
+    ask: std::sync::mpsc::Sender<(u32, std::sync::Arc<Known>)>,
+    done: std::sync::mpsc::Receiver<(u32, std::result::Result<Packed, String>)>,
+    asked: std::cell::Cell<Option<u32>>,
+}
+
+impl Loader {
+    fn new(layout: std::sync::Arc<Layout>) -> std::result::Result<Loader, String> {
+        let (ask, todo) = std::sync::mpsc::channel::<(u32, std::sync::Arc<Known>)>();
+        let (tell, done) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("glyd-lora-loader".into())
+            .spawn(move || {
+                for (k, kn) in todo {
+                    if tell.send((k, load(&layout, &kn))).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("the adapters' loader thread: {e}"))?;
+        Ok(Loader { ask, done, asked: std::cell::Cell::new(None) })
+    }
+}
+
 /// The adapters on the GPU of an engine (`Dyn::lora`): each adapted product's targets by (layer, operation), the adapter of each sequence's slot, and the
 /// pass's rows' adapters (`ids`, int32 a row: the GPU slot of the row's adapter, -1 for the base), which every adapted product of a pass reads.
 ///
-/// The stacks hold `gpu` adapters, not every adapter served (`Pool`): an adapter is copied into a slot when a sequence that runs with it takes its place
-/// (`set_slot`), into an empty slot or the slot of the adapter used longest ago that no sequence runs with. The host holds `host` adapters packed, the
-/// least recently used let go past that and read again from its directory when it is asked for. The scheduler lets in no sequence whose adapter would
-/// take a pass past the slots (`sched::ModelStep::adapter_slots`).
+/// The stacks hold `gpu` adapters, not every adapter served (`Pool`). The host holds `host` adapters packed; one it does not hold is read again and
+/// packed on the loader's thread when a waiting request asks for it (`ready`, `poll`), the least recently used copy let go for it. An adapter is copied
+/// into a GPU slot when a sequence that runs with it takes its place (`set_slot`): into an empty slot, or the slot of the adapter used longest ago that no
+/// sequence runs with and that has been there `hold` at least. The scheduler lets in no sequence whose adapter is not `ready` (its host copy made, a slot
+/// it may take now) or would take a pass past the slots (`sched::ModelStep::adapter_slots`).
 pub(crate) struct Lora {
     pub targets: std::collections::HashMap<(usize, usize), Vec<Target>>,
     pub ids: Buf,
@@ -700,13 +834,17 @@ pub(crate) struct Lora {
     pub slots: Vec<u32>,
     pub adapters: usize,
     pub bytes: usize,
-    /// The targets in one order (layer, operation, index in `targets`), with each one's (rows, cols, rank): how a packed adapter's parts are laid.
+    /// The targets in one order (layer, operation, index in `targets`), and their layout for packing.
     order: Vec<(usize, usize, usize)>,
-    known: Vec<Known>,
-    /// Each GPU slot's adapter (1-based; 0 empty) and when it was last asked for; each adapter's host copy (index k - 1) and when it was last asked for.
-    gpu: Vec<(u32, u64)>,
+    known: Vec<std::sync::Arc<Known>>,
+    /// Each GPU slot's adapter (1-based; 0 empty), when it was last asked for, and when it was copied there; each adapter's host copy (index k - 1) and
+    /// when it was last asked for; adapters the loader could not read again, with what a client is told.
+    gpu: Vec<(u32, u64, std::time::Instant)>,
     host: Vec<Option<(Packed, u64)>>,
     host_cap: usize,
+    hold: std::time::Duration,
+    failed: std::collections::HashMap<u32, crate::ffi::Error>,
+    loader: Loader,
     tick: u64,
     /// Adapters copied into a GPU slot since the engine began, and read again from their directories.
     pub loads: usize,
@@ -715,7 +853,8 @@ pub(crate) struct Lora {
 
 impl Lora {
     /// The adapters `set` on the products of `d` where `land` puts them, `pool` of them on the GPU and in host memory (`Pool::sized`), for passes of up
-    /// to `cap` rows. Err: a module that lands nowhere, in words.
+    /// to `cap` rows. The first of them (as many as the host holds) have their words (`read_all`); the rest are read again when asked for. Err: a module
+    /// that lands nowhere, in words.
     pub(crate) fn new(
         dev: &crate::dev::Dev,
         d: &crate::dynamic::ModelDesc,
@@ -738,10 +877,17 @@ impl Lora {
                 }
                 e.2 = e.2.max(a.pairs[l.pair].rank);
             }
-            known.push(Known { name: a.name.clone(), source: a.source.clone(), dir: a.dir.clone(), seal: a.seal.clone(), shapes: shapes(a), lands });
+            known.push(std::sync::Arc::new(Known {
+                name: a.name.clone(),
+                source: a.source.clone(),
+                dir: a.dir.clone(),
+                seal: a.seal.clone(),
+                shapes: shapes(a),
+                lands,
+            }));
         }
         let mut targets: std::collections::HashMap<(usize, usize), Vec<Target>> = Default::default();
-        let (mut bytes, mut rank_max, mut order) = (0usize, 1usize, Vec::new());
+        let (mut bytes, mut rank_max, mut order, mut layout) = (0usize, 1usize, Vec::new(), Layout::new());
         for (&(layer, op, col), &(rows, cols, rank)) in &by {
             rank_max = rank_max.max(rank);
             let t = Target {
@@ -756,8 +902,10 @@ impl Lora {
             bytes += t.a.bytes + t.b.bytes + t.scale.bytes;
             let list = targets.entry((layer, op)).or_default();
             order.push((layer, op, list.len()));
+            layout.push((layer, op, col, rows, cols, rank));
             list.push(t);
         }
+        let layout = std::sync::Arc::new(layout);
         let ids = Buf::new(4 * cap.max(1))?;
         ids.write(0, &vec![-1i32; cap.max(1)])?;
         let mid = Buf::zeroed(4 * cap.max(1) * rank_max)?;
@@ -773,9 +921,12 @@ impl Lora {
             bytes,
             order,
             known,
-            gpu: vec![(0, 0); gpu],
+            gpu: vec![(0, 0, std::time::Instant::now()); gpu],
             host: (0..n).map(|_| None).collect(),
             host_cap,
+            hold: pool.hold,
+            failed: Default::default(),
+            loader: Loader::new(layout.clone()).map_err(Error)?,
             tick: 0,
             loads: 0,
             reads: 0,
@@ -783,90 +934,107 @@ impl Lora {
         // (the first adapters in the host's memory and the GPU's slots, the rest as they are asked for)
         for (k, a) in set.iter().enumerate().take(host_cap) {
             lo.tick += 1;
-            lo.host[k] = Some((lo.pack(k, a).map_err(|e| Error(format!("--lora {}: {e}", a.name)))?, lo.tick));
+            lo.host[k] = Some((pack(&layout, &lo.known[k].lands, a).map_err(|e| Error(format!("--lora {}: {e}", a.name)))?, lo.tick));
         }
         for g in 0..gpu.min(n) {
             lo.put(g, g as u32 + 1)?;
+            // (those first ones may go at once: the hold is for what requests bring in)
+            lo.gpu[g].2 = std::time::Instant::now().checked_sub(lo.hold).unwrap_or_else(std::time::Instant::now);
         }
         lo.loads = 0;
         Ok(lo)
     }
 
-    /// Adapter `k` (0-based, read as `a`) packed for the stacks: each target's A and B at the target's rank. Err: a pair whose shape is not what its
-    /// landing and its target take (a rank past the target's, an A or a B of other lengths), in words: every part is cut with a check.
-    fn pack(&self, k: usize, a: &Adapter) -> std::result::Result<Packed, String> {
-        let mut out: Packed = vec![None; self.order.len()];
-        for l in &self.known[k].lands {
-            let Some(t) = self.order.iter().position(|&(layer, op, i)| (layer, op) == (l.layer, l.op) && self.targets[&(layer, op)][i].col == l.col) else {
-                continue;
-            };
-            let tg = &self.targets[&(l.layer, l.op)][self.order[t].2];
-            let (rows, cols, rank) = (tg.rows, tg.cols, tg.rank);
-            let p = a.pairs.get(l.pair).ok_or_else(|| format!("no module {} of {}", l.pair, a.pairs.len()))?;
-            let bad = || {
-                format!(
-                    "{}: A of {} words and B of {} at rank {}, where the product takes [{rank}, {cols}] and [{rows}, {rank}]",
-                    p.matrix,
-                    p.a.len(),
-                    p.b.len(),
-                    p.rank
-                )
-            };
-            if p.rank > rank || p.cols != cols || p.a.len() != p.rank * cols {
-                return Err(bad());
-            }
-            let mut aa = vec![0u16; rank * cols];
-            aa[..p.rank * cols].copy_from_slice(&p.a);
-            let bb = b_rows(p, l.first, rows)?;
-            let mut b = vec![0u16; rows * rank];
-            for (o, src) in bb.chunks_exact(p.rank.max(1)).enumerate().take(rows) {
-                b[o * rank..o * rank + p.rank].copy_from_slice(&src[..p.rank]);
-            }
-            out[t] = Some((aa, b, p.scale));
-        }
-        Ok(out)
-    }
-
-    /// Adapter `k`'s (1-based) packed copy, read again from its directory where the host let it go (the least recently used copy let go to keep at most
-    /// `host_cap`). Err: its files changed so that it is no longer the adapter served, in words.
-    fn host_copy(&mut self, k: u32) -> Result<&Packed> {
+    /// A packed copy `p` of adapter `k` (1-based) kept in host memory, the least recently used other copy let go to keep at most `host_cap`.
+    fn keep(&mut self, k: u32, p: Packed) {
         let i = k as usize - 1;
-        self.tick += 1;
-        if self.host[i].is_none() {
-            // (a request for an adapter whose files changed is refused in words, the server going on: `Kind::Request`)
-            let refused = |e: String| crate::ffi::Error::of(crate::ffi::Kind::Request, e);
-            let a = read_again(&self.known[i]).map_err(refused)?;
-            let packed = self.pack(i, &a).map_err(|e| refused(format!("adapter {}: {e}", self.known[i].name)))?;
-            self.reads += 1;
-            while self.host.iter().filter(|h| h.is_some()).count() >= self.host_cap {
-                let Some(old) = (0..self.host.len()).filter(|&j| self.host[j].is_some()).min_by_key(|&j| self.host[j].as_ref().map_or(0, |h| h.1)) else {
-                    break;
-                };
-                self.host[old] = None;
-            }
-            self.host[i] = Some((packed, self.tick));
+        self.host[i] = None;
+        while self.host.iter().filter(|h| h.is_some()).count() >= self.host_cap {
+            let Some(old) = (0..self.host.len()).filter(|&j| self.host[j].is_some()).min_by_key(|&j| self.host[j].as_ref().map_or(0, |h| h.1)) else {
+                break;
+            };
+            self.host[old] = None;
         }
-        let h = self.host[i].as_mut().expect("the copy just made");
-        h.1 = self.tick;
-        Ok(&h.0)
+        self.tick += 1;
+        self.host[i] = Some((p, self.tick));
     }
 
-    /// Adapter `k` (1-based) copied into GPU slot `g`: each target's A, B and scale there (zeros where it does not adapt the target). The caller has the
-    /// GPU idle (a pass before may read the slot).
+    /// The loader's answers taken (called as each admission begins, so that no copy is let go between a request's `ready` and its `set_slot`): each
+    /// copy made kept, each failure logged with its reasons and kept for the next request of that adapter, which is refused in words (`refusal`).
+    pub fn poll(&mut self) {
+        while let Ok((k, r)) = self.loader.done.try_recv() {
+            self.loader.asked.set(None);
+            match r {
+                Ok(p) => {
+                    self.reads += 1;
+                    self.keep(k, p);
+                    // (the copy let go and the loader's reading buffers given back: the host holds `host_cap` copies, not every one read)
+                    crate::os::trim_heap();
+                }
+                Err(e) => {
+                    eprintln!("glyd: {e}");
+                    self.failed.insert(k, refusal(&self.known[k as usize - 1].name));
+                }
+            }
+        }
+    }
+
+    /// The GPU slot adapter `k` (1-based) may be copied into now: an empty one, else the one used longest ago whose adapter no sequence runs with and
+    /// that has held it `hold` at least (`force`: whatever its hold). None: there is none.
+    fn free_slot(&self, force: bool) -> Option<usize> {
+        let used: std::collections::HashSet<u32> = self.slots.iter().copied().filter(|&a| a > 0).collect();
+        (0..self.gpu.len())
+            .filter(|&g| self.gpu[g].0 == 0 || (!used.contains(&self.gpu[g].0) && (force || self.gpu[g].2.elapsed() >= self.hold)))
+            .min_by_key(|&g| (self.gpu[g].0 != 0, self.gpu[g].1))
+    }
+
+    /// Whether a sequence of adapter `k` (1-based; 0 the base) may be let in now: its adapter in a GPU slot; or its host copy made and a slot it may take
+    /// (`free_slot`); or its reading failed (it is refused as it is let in). Where its copy is not made, the loader is asked for it, one adapter at a time.
+    pub fn ready(&self, k: u32) -> bool {
+        if k == 0 || self.gpu_slot_of(k).is_some() || self.failed.contains_key(&k) {
+            return true;
+        }
+        let Some(kn) = self.known.get(k as usize - 1) else { return true };
+        if self.host[k as usize - 1].is_some() {
+            return self.free_slot(false).is_some();
+        }
+        if self.loader.asked.get().is_none() && self.loader.ask.send((k, kn.clone())).is_ok() {
+            self.loader.asked.set(Some(k));
+        }
+        false
+    }
+
+    /// Whether adapter `k` (1-based; 0 the base) is in a GPU slot now: a sequence that is let in with one that is not makes a copy into a slot.
+    pub fn resident(&self, k: u32) -> bool {
+        k == 0 || self.gpu_slot_of(k).is_some()
+    }
+
+    /// Adapter `k` (1-based) copied into GPU slot `g` from its host copy: each target's A, B and scale there (zeros where it does not adapt the target).
+    /// The caller has the GPU idle (a pass before may read the slot).
     fn put(&mut self, g: usize, k: u32) -> Result<()> {
-        let packed = self.host_copy(k)?.clone();
-        for (t, &(layer, op, i)) in self.order.iter().enumerate() {
-            let tg = &self.targets[&(layer, op)][i];
-            let (a, b, s) = match &packed[t] {
-                Some((a, b, s)) => (a.clone(), b.clone(), *s),
-                None => (vec![0u16; tg.rank * tg.cols], vec![0u16; tg.rows * tg.rank], 0.0),
-            };
-            tg.a.write(2 * g * tg.rank * tg.cols, &a)?;
-            tg.b.write(2 * g * tg.rows * tg.rank, &b)?;
-            tg.scale.write(4 * g, &[s])?;
+        let i = k as usize - 1;
+        let Some((packed, _)) = &self.host[i] else { return err(format!("adapter {}: no copy in host memory to put on the GPU", self.known[i].name)) };
+        for (t, &(layer, op, j)) in self.order.iter().enumerate() {
+            let tg = &self.targets[&(layer, op)][j];
+            match &packed[t] {
+                Some((a, b, s)) => {
+                    tg.a.write(2 * g * tg.rank * tg.cols, a)?;
+                    tg.b.write(2 * g * tg.rows * tg.rank, b)?;
+                    tg.scale.write(4 * g, &[*s])?;
+                }
+                // (a target it does not adapt: a scale of 0 and zeros, whatever the slot held)
+                None => {
+                    tg.a.write(2 * g * tg.rank * tg.cols, &vec![0u16; tg.rank * tg.cols])?;
+                    tg.b.write(2 * g * tg.rows * tg.rank, &vec![0u16; tg.rows * tg.rank])?;
+                    tg.scale.write(4 * g, &[0f32])?;
+                }
+            }
         }
         self.tick += 1;
-        self.gpu[g] = (k, self.tick);
+        if let Some(h) = self.host[i].as_mut() {
+            h.1 = self.tick;
+        }
+        self.gpu[g] = (k, self.tick, std::time::Instant::now());
         self.loads += 1;
         Ok(())
     }
@@ -892,7 +1060,8 @@ impl Lora {
     }
 
     /// Slot `slot` runs adapter `k` (1-based; 0: the base) from now on, the adapter copied into a GPU slot where it is in none (`idle` called first, to
-    /// have the GPU idle for the copy): an empty one, else the one used longest ago whose adapter no other sequence runs with. Err: no such adapter, or
+    /// have the GPU idle for the copy): `free_slot`'s. Its host copy is the loader's (`ready` says when it is made); a sequence let in without one (one
+    /// that runs alone, which no admission's order holds back) has it read on this thread. Err: no such adapter; one whose reading failed (`refusal`);
     /// every GPU slot's adapter run by a sequence (the scheduler lets in none that would be: `sched::ModelStep::adapter_slots`).
     pub fn set_slot(&mut self, slot: usize, k: u32, idle: &dyn Fn() -> Result<()>) -> Result<()> {
         if k as usize > self.adapters {
@@ -903,30 +1072,53 @@ impl Lora {
         }
         self.slots[slot] = 0;
         if k > 0 {
-            match self.gpu_slot_of(k) {
-                Some(g) => {
-                    self.tick += 1;
-                    self.gpu[g].1 = self.tick;
+            if let Some(g) = self.gpu_slot_of(k) {
+                self.tick += 1;
+                self.gpu[g].1 = self.tick;
+            } else {
+                if let Some(e) = self.failed.remove(&k) {
+                    return Err(e);
                 }
-                None => {
-                    let used: std::collections::HashSet<u32> = self.slots.iter().copied().collect();
-                    let Some(g) = (0..self.gpu.len())
-                        .filter(|&g| !used.contains(&self.gpu[g].0) || self.gpu[g].0 == 0)
-                        .min_by_key(|&g| (self.gpu[g].0 != 0, self.gpu[g].1))
-                    else {
-                        return err(format!(
+                let i = k as usize - 1;
+                if self.host[i].is_none() {
+                    match load(&self.order_layout(), &self.known[i]) {
+                        Ok(p) => {
+                            self.reads += 1;
+                            self.keep(k, p);
+                        }
+                        Err(e) => {
+                            eprintln!("glyd: {e}");
+                            return Err(refusal(&self.known[i].name));
+                        }
+                    }
+                }
+                let Some(g) = self.free_slot(false).or_else(|| self.free_slot(true)) else {
+                    return Err(crate::ffi::Error::of(
+                        crate::ffi::Kind::Refused(503),
+                        format!(
                             "adapter {}: the GPU's {} slots for adapters all hold adapters that running sequences use (--max-loras)",
-                            self.known[k as usize - 1].name,
+                            self.known[i].name,
                             self.gpu.len()
-                        ));
-                    };
-                    idle()?;
-                    self.put(g, k)?;
-                }
+                        ),
+                    ));
+                };
+                idle()?;
+                self.put(g, k)?;
             }
         }
         self.slots[slot] = k;
         Ok(())
+    }
+
+    /// The targets' layout for packing (`Layout`), from the stacks.
+    fn order_layout(&self) -> Layout {
+        self.order
+            .iter()
+            .map(|&(layer, op, j)| {
+                let t = &self.targets[&(layer, op)][j];
+                (layer, op, t.col, t.rows, t.cols, t.rank)
+            })
+            .collect()
     }
 
     /// Whether the rows' adapters `ids` (a row each: -1 for the base) are not what `ids` holds from its first row.
@@ -1158,7 +1350,7 @@ mod tests {
         // (truncated)
         std::fs::write(d.join(WEIGHTS), &bytes[..bytes.len() - 7]).unwrap();
         let e = read_again(&kn).unwrap_err();
-        assert!(e.starts_with("adapter x: ") && e.contains("changed"), "{e}");
+        assert!(e.starts_with("adapter x: "), "{e}");
         // (another rank)
         write(&d, 4, 1.0);
         assert!(read_again(&kn).unwrap_err().contains("changed"));
@@ -1180,6 +1372,13 @@ mod tests {
             std::os::unix::fs::symlink(other.join(WEIGHTS), d.join(WEIGHTS)).unwrap();
             assert!(read_again(&kn).unwrap_err().contains("other files"));
         }
+        // (what a client is told names the adapter, not the server's directory)
+        let told = refusal("x").msg;
+        assert!(told.starts_with("adapter x: ") && !told.contains(&*root.display().to_string()), "{told}");
+        // (the words let go past the host's copies: the shapes and the bytes on the GPU are still said)
+        let mut shed = served.clone();
+        shed.shed();
+        assert!(shed.pairs[0].a.is_empty() && shapes(&shed) == shapes(&served) && shed.bytes() == served.bytes());
         // (the checked cuts: rows past B's are refused, not a panic)
         let p = &served.pairs[0];
         assert!(b_rows(p, 2, 2).is_err());
@@ -1209,7 +1408,8 @@ mod tests {
             "l.0.gate.weight" | "l.0.up.weight" => Some(vec![32, 16]),
             _ => None,
         };
-        let pair = |m: &str, rows| Pair { matrix: m.to_string(), rank: 2, rows, cols: 16, scale: 1.0, a: vec![0; 32], b: vec![0; rows * 2] };
+        let pair =
+            |m: &str, rows| Pair { matrix: m.to_string(), rank: 2, rows, cols: 16, scale: 1.0, a: vec![0; 32], b: vec![0; rows * 2], words: (32, rows * 2) };
         let pairs = [pair("l.0.v.weight", 8), pair("l.0.up.weight", 32), pair("l.0.o.weight", 16)];
         let l = land(&layers, &mats, &dims, &pairs).unwrap();
         let at: Vec<(usize, usize, usize, usize)> = l.iter().map(|x| (x.op, x.col, x.rows, x.stride)).collect();

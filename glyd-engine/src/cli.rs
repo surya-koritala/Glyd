@@ -2447,7 +2447,12 @@ fn lora_asked(a: &Args, served: &str) -> Done<(Vec<crate::lora::Adapter>, crate:
         .map(|(_, v)| crate::lora::parse_asked(v.as_deref().unwrap_or("")))
         .collect::<std::result::Result<Vec<_>, String>>()
         .map_err(|e| Refusal::new(e, "As --lora NAME=PATH (a PEFT adapter's directory) or --lora NAME=ORG/REPO (a Hub id), once an adapter"))?;
-    let pool = crate::lora::Pool::of(a).map_err(|e| Refusal::new(e, "As --max-loras N and --max-cpu-loras N: how many adapters the GPU and the host hold"))?;
+    let pool = crate::lora::Pool::of(a).map_err(|e| {
+        Refusal::new(
+            e,
+            "As --max-loras N, --max-cpu-loras N and --lora-min-slot-ms MS: how many adapters the GPU and the host hold, and how long one stays in its slot",
+        )
+    })?;
     if asked.is_empty() {
         return Ok((Vec::new(), pool));
     }
@@ -2460,7 +2465,7 @@ fn lora_asked(a: &Args, served: &str) -> Done<(Vec<crate::lora::Adapter>, crate:
     if let Some(x) = asked.iter().find(|x| x.name == served && crate::variant::served().is_none_or(|v| v.name != x.name)) {
         return Err(Refusal::new(format!("--lora {}: the model served has that name", x.name), "Give the adapter a name of its own: --lora NAME=PATH"));
     }
-    crate::lora::read_all(&asked)
+    crate::lora::read_all(&asked, pool.sized(asked.len()).1)
         .map(|set| (set, pool))
         .map_err(|e| Refusal::new(e, "--lora takes a PEFT LoRA adapter: a directory of adapter_config.json and adapter_model.safetensors, or its Hub id"))
 }
@@ -2477,11 +2482,15 @@ fn lora_on(e: &mut dyn Gen, dir: &Path, c: &ModelConfig, asked: (Vec<crate::lora
     let (gpu, host) = pool.sized(set.len());
     if gpu < set.len() || host < set.len() {
         ui.borrow_mut().line(&format!(
-            "LoRA adapters: {gpu} of the {} on the GPU at once (--max-loras), {host} in the computer's memory (--max-cpu-loras); a request whose adapter is in no slot waits for one.",
-            set.len()
+            "LoRA adapters: {gpu} of the {} on the GPU at once (--max-loras), each there {} ms at least (--lora-min-slot-ms), {host} in the computer's memory (--max-cpu-loras); a request whose adapter is in no slot waits for one, the others read again on a thread of their own.",
+            set.len(),
+            pool.hold.as_millis()
         ));
     }
     let list: Vec<crate::lora::Served> = set.iter().map(crate::lora::Served::of).collect();
+    // (the adapters as read let go, the host's packed copies kept: the memory freed given back, so that what stays is --max-cpu-loras adapters')
+    drop(set);
+    crate::os::trim_heap();
     let default = crate::variant::served()
         .filter(|v| v.adapter.is_some() && v.name == served)
         .and_then(|v| list.iter().position(|x| x.name == v.name))

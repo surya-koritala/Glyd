@@ -180,6 +180,8 @@ Flags:
 .br
 \-\-lora NAME=PATH
 .br
+\-\-lora\-min\-slot\-ms MS
+.br
 \-\-max\-body\-bytes N
 .br
 \-\-max\-body\-bytes\-per\-address N
@@ -977,6 +979,8 @@ Flags:
 .br
 \-\-lora NAME=PATH
 .br
+\-\-lora\-min\-slot\-ms MS
+.br
 \-\-max\-cpu\-loras N
 .br
 \-\-max\-logprobs N
@@ -1213,6 +1217,9 @@ with \-\-long\-prefill\-token\-threshold, the bound is at least an equal share o
 .TP
 .B \-\-lora NAME=PATH
 a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)
+.TP
+.B \-\-lora\-min\-slot\-ms MS
+with \-\-max\-loras below the adapters given, the least time an adapter stays in its GPU slot once copied there, so that the slots change at most \-\-max\-loras times in that time whatever the requests ask (500 where it is not set)
 .TP
 .B \-\-machine NAME|FILE
 plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on

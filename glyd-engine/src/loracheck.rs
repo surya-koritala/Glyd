@@ -407,7 +407,7 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
     // whose adapter would pass the slots, the engine copies an adapter into a slot as a request of it takes its place, the host reads one it let go again
     // from its directory. The batches are not the first run's, so each request is held to its reference within the bound, the base's too, not to the bit)
     let mut e = crate::logits::load_dyn(case, &base, &o, level)?;
-    e.adapt(&base, &m, &adapters, lora::Pool { gpu: POOL_GPU, host: POOL_HOST })?;
+    e.adapt(&base, &m, &adapters, lora::Pool { gpu: POOL_GPU, host: POOL_HOST, hold: std::time::Duration::ZERO })?;
     let pooled = serve(&mut e, &prompts, &which, tokens)?;
     let (loads, reads) = e.adapter_loads();
     drop(e);
