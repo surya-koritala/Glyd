@@ -642,7 +642,7 @@ pub static TABLE: [Support; 18] = [
         max_ctx: None,
         // (a model's layers without experts in stages over several GPUs where one does not hold it, at every level but hummingbird: the dense lowering loads a
         // stage of its layers (src/dynamic/dense.rs `load_part`), and the stages give the one-GPU run's bits at each of these levels (`splitcheck CASE --level L
-        // --users 4` of its cases); a model with experts is not cut (`Support::cuts_at`))
+        // --users 4` of its cases); a model with experts where the stages hold every expert on the GPUs (`Support::stages_cache_experts`))
         split_levels: PENGUIN_LOSSY,
         // (the dense loader's expert cache, where its GPU does not hold every expert: lossless at penguin, at the level's layout below it, a hummingbird
         // directory's codes at hummingbird, those the computer's memory does not hold read from its expert files)
@@ -873,12 +873,19 @@ impl Support {
         self.lossy.is_some() && self.route.dense_in_ram && self.allows("hummingbird") && !self.hummingbird_dynamic()
     }
 
-    /// Whether its layers are cut into stages over several GPUs at `level` for a model with experts (`experts`) or without: a level of its `split_levels`; a row
-    /// whose penguin stays the one-GPU route's (`Route::penguin_one_gpu`, the dense lowering's loader) cuts only a model without experts. Its models with
-    /// experts give the one-GPU run's bits in stages too (`splitcheck --users 4` of their cases at every level), but the planner does not cut them yet: on one
-    /// GPU they keep their experts in the computer's memory, and stages beside that expert cache are not planned for this loader.
-    pub fn cuts_at(&self, level: &str, experts: bool) -> bool {
-        self.split_levels.contains(&level) && !(experts && self.route.penguin_one_gpu)
+    /// Whether its layers are cut into stages over several GPUs at `level`, where one GPU does not hold the model: a level of its `split_levels`, a model with
+    /// experts as one without. A row whose penguin stays the one-GPU route's (`Route::penguin_one_gpu`, the dense lowering's loader) cuts a model with experts
+    /// only where the stages hold every expert on the GPUs (`stages_cache_experts`): its stages give the one-GPU run's bits (`splitcheck --users 4` of its
+    /// cases at every level), and a stage of it beside an expert cache is not run.
+    pub fn cuts_at(&self, level: &str) -> bool {
+        self.split_levels.contains(&level)
+    }
+
+    /// Whether a model of its row cut into stages may keep its experts in the computer's memory beside them (each stage's places of them in an expert cache):
+    /// not where its penguin stays the one-GPU route's (`Route::penguin_one_gpu`), whose loader keeps an expert cache on one GPU alone; there such a model is
+    /// cut where the GPUs hold every expert, else it stays on one GPU with its experts in the computer's memory.
+    pub fn stages_cache_experts(&self) -> bool {
+        !self.route.penguin_one_gpu
     }
 
     /// Whether its penguin is the dynamic route's (`plan::sizing::size_local_dynamic`): a row sized on one GPU at its lossy levels that cuts its penguin over

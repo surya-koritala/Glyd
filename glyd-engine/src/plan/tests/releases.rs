@@ -564,8 +564,9 @@ fn a_described_family_is_sized_from_its_description() {
         before = lv.weights;
     }
     // (MiMo as released: `fit` plans it where a level's weights have room, its experts in the computer's memory with places on the GPU. On an A100 of
-    // 80 GB with 200 GB of memory, linnet (kestrel's experts are 235 GiB); on a machine of H100s with more memory, penguin (#648), on one of them: the
-    // row cuts no layers over GPUs. Penguin, 391 GiB with every expert on the GPU, fits no GPU whole; an RTX 4080 SUPER and an RTX 4090 hold no level)
+    // 80 GB with 200 GB of memory, linnet (kestrel's experts are 235 GiB). On a machine of eight H100s, penguin cut into eight stages with every expert
+    // on the GPUs (#194; before, on one of them with its experts in the computer's memory). Penguin, 391 GiB with every expert on the GPU, fits no GPU
+    // whole; an RTX 4080 SUPER and an RTX 4090 hold no level)
     let (text, _) = recorded_release("MiMo-V2.6-Flash-RL");
     let dir = model_dir("described", "MiMo-V2.6-Flash-RL", &text);
     // (an A100 with 200 GiB of memory free held its linnet's experts there with 6 GiB kept; with the server's own counted and a tenth of the
@@ -576,7 +577,10 @@ fn a_described_family_is_sized_from_its_description() {
         assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
         let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
         assert_eq!(chosen.map(|p| p.level), want, "{machine}: {chosen:?}");
-        if let Some(p) = chosen {
+        if let Some(p) = chosen.filter(|_| machine == "8xh100") {
+            let sp = p.spread.as_ref().unwrap_or_else(|| panic!("{machine}: not in stages: {p:?}"));
+            assert!(p.experts.is_none() && sp.host_bytes == 0 && sp.devices.len() == 8, "{machine}: {p:?}");
+        } else if let Some(p) = chosen {
             let x = p.experts.as_ref().unwrap_or_else(|| panic!("{machine}: its experts on the GPU: {p:?}"));
             assert!(
                 p.kind == Kind::Qwen3 && p.spread.is_none() && (x.layers, x.experts) == (47, 256) && x.slots >= 16 && x.ram > 150 << 30,
@@ -609,8 +613,8 @@ fn a_described_family_is_sized_from_its_description() {
         .collect();
     assert_eq!((released, sizes), (250_103_411_200, vec![575_534_603_442, 348_207_897_317, 294_969_793_253, 241_731_689_189]));
     // (and `fit` plans it where a level's weights have room with its experts in the computer's memory: on a machine of H100s with 1,800 GiB of it,
-    // penguin on one H100 (#648; kestrel before it, 24 places a layer and 312.6 GiB of experts), its 57 layers of experts there (554.0 GiB, lossless)
-    // with 12 places a layer on the GPU. An A100 or an H100 of 80 GB with 200 GiB of memory holds no level: wren's experts alone are 222.4 GiB; nor do
+    // penguin cut into eight stages with every expert on the GPUs (#194; before, on one H100 (#648), its 57 layers of experts in the computer's memory
+    // (554.0 GiB) with 12 places a layer on the GPU). An A100 or an H100 of 80 GB with 200 GiB of memory holds no level: wren's experts alone are 222.4 GiB; nor do
     // an RTX 4080 SUPER and an RTX 4090. Penguin with every expert on the GPU fits none)
     let (text, _) = recorded_release("MiniMax-M3.1-Flash");
     let dir = model_dir("described", "MiniMax-M3.1-Flash", &text);
@@ -621,8 +625,8 @@ fn a_described_family_is_sized_from_its_description() {
         let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
         assert_eq!(chosen.map(|p| p.level), want, "{machine}: {chosen:?}");
         if let Some(p) = chosen {
-            let x = p.experts.as_ref().unwrap_or_else(|| panic!("{machine}: its experts in the computer's memory: {p:?}"));
-            assert_eq!((p.kind, p.spread.is_none(), x.layers, x.experts, x.slots, x.ram), (Kind::Qwen3, true, 57, 128, 12, 594_895_914_624), "{machine}");
+            assert!(p.kind == Kind::Qwen3 && p.experts.is_none(), "{machine}: {p:?}");
+            assert!(p.spread.as_ref().is_some_and(|sp| sp.host_bytes == 0 && sp.devices.len() == 8), "{machine}: {p:?}");
         }
         let penguin = plan.options.iter().find(|o| o.level == "penguin").unwrap();
         assert!(
@@ -801,7 +805,11 @@ fn ergo_is_sized_and_refused_from_its_releases() {
         dir
     };
     let dir = release(name);
-    for machine in ["rtx4080s", "rtx4090", "l4", "a100-80g", "h100", "8xh100", "dgx-spark"] {
+    // (eight H100s: wren, 584 GiB, cut into eight stages with every expert on the GPUs (#194; before, no plan: its experts do not fit the computer's memory))
+    let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "8xh100"])).unwrap().plan;
+    let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("8xh100: {plan:?}"));
+    assert!(p.level == "wren" && p.experts.is_none() && p.spread.as_ref().is_some_and(|sp| sp.host_bytes == 0 && sp.devices.len() == 8), "{p:?}");
+    for machine in ["rtx4080s", "rtx4090", "l4", "a100-80g", "h100", "dgx-spark"] {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
         assert!(plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none(), "{machine}: {plan:?}");
         let why = plan.options[0].why.clone().unwrap_or_default();
@@ -841,6 +849,12 @@ fn ergo_is_sized_and_refused_from_its_releases() {
     for (form, machine) in [(&fp8, "h100"), (&fp8, "8xh100"), (&fp4, "h100"), (&fp4, "8xh100")] {
         let plan = planned(&args(&["fit", form.to_str().unwrap(), "--machine", machine])).unwrap().plan;
         assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
+        // (eight H100s: wren in eight stages, every expert on the GPUs, as the bf16 release's (#194))
+        if machine == "8xh100" {
+            let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: {plan:?}"));
+            assert!(p.level == "wren" && p.experts.is_none() && p.spread.as_ref().is_some_and(|sp| sp.host_bytes == 0), "{p:?}");
+            continue;
+        }
         // (hummingbird refused in words: its experts' outputs normed by their own weights, which the level's experts are not, #429)
         let (hb, blocks): (Vec<_>, Vec<_>) = plan.options.iter().partition(|o| o.level == "hummingbird");
         assert!(blocks.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
@@ -1260,13 +1274,16 @@ fn beam_is_sized_and_planned_from_its_release() {
     assert_eq!((released, sizes), (1_002_663_700_352, vec![677_817_018_240, 411_173_393_422, 348_727_579_662, 286_281_765_902]));
     let dir = model_dir("described", name, &text);
     for (machine, want) in
-        [("8xh100", Some("penguin")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None), ("l4", None), ("rtx4060-laptop", None)]
+        [("8xh100", Some("kestrel")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None), ("l4", None), ("rtx4060-laptop", None)]
     {
+        // (eight H100s: kestrel cut into eight stages with every expert on the GPUs, the first level the GPUs hold alone (#194; before, penguin on one of
+        // them with its experts in the computer's memory, as the ladder takes a level in GPU memory first: `choose`); no other machine holds a level)
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
         // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
         assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
         let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
-        assert_eq!(p.map(|p| (p.level, p.kind, p.spread.is_none(), p.experts.is_some())), want.map(|w| (w, Kind::Qwen3, true, true)), "{machine}: {p:?}");
+        assert_eq!(p.map(|p| (p.level, p.kind, p.spread.is_some(), p.experts.is_none())), want.map(|w| (w, Kind::Qwen3, true, true)), "{machine}: {p:?}");
+        assert!(p.is_none_or(|p| p.spread.as_ref().is_some_and(|sp| sp.host_bytes == 0 && sp.devices.len() == 8)), "{machine}: {p:?}");
         if let Some(x) = p.and_then(|p| p.experts.as_ref()) {
             assert_eq!((x.layers, x.experts), (49, 256), "{machine}: {p:?}");
         }
@@ -1314,7 +1331,12 @@ fn inkling_is_sized_and_planned_from_its_release() {
         .collect();
     assert_eq!(lossy, [217_962_523_704, 185_296_432_184, 152_630_340_664], "kestrel, linnet and wren");
     let dir = model_dir("described", name, &text);
-    for machine in ["8xh100", "a100-80g", "h100", "rtx4090", "rtx4080s", "l4"] {
+    // (eight H100s: penguin, 333 GiB, cut into stages over seven of them with every expert on the GPUs (#194; before, no plan: its experts every token
+    // takes keep it from the expert cache))
+    let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "8xh100"])).unwrap().plan;
+    let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("8xh100: {plan:?}"));
+    assert!(p.level == "penguin" && p.experts.is_none() && p.spread.as_ref().is_some_and(|sp| sp.host_bytes == 0 && sp.devices.len() == 7), "{p:?}");
+    for machine in ["a100-80g", "h100", "rtx4090", "rtx4080s", "l4"] {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
         assert_eq!((plan.options.len(), plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none()), (5, true), "{machine}: {plan:?}");
         assert!(plan.options[0].why.as_deref().is_some_and(|w| w.contains("at the penguin level takes about 335.4 GiB of GPU memory")), "{machine}: {plan:?}");
