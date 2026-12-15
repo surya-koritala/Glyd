@@ -184,6 +184,8 @@ Flags:
 .br
 \-\-max\-body\-bytes\-per\-address N
 .br
+\-\-max\-client\-answer\-bytes N
+.br
 \-\-max\-client\-batch\-size N
 .br
 \-\-max\-client\-batch\-tokens N
@@ -474,6 +476,8 @@ Flags:
 \-\-long\-prefill\-token\-threshold\-adaptive
 .br
 \-\-max\-body\-bytes N
+.br
+\-\-max\-client\-answer\-bytes N
 .br
 \-\-max\-client\-batch\-size N
 .br
@@ -1210,6 +1214,9 @@ the most bytes a request's body may be, as it comes and once inflated (TGI's \-\
 .TP
 .B \-\-max\-body\-bytes\-per\-address N
 the most bytes of request bodies one client address may hold at once while they are read (the server holds 1 GiB in all): past it 503; 0: no share, for a proxy that is every client's one address
+.TP
+.B \-\-max\-client\-answer\-bytes N
+the most bytes one embedding, rerank, score or classify answer may come to, estimated before it runs (every vector at its longest as JSON): past it 413; what an answer holds counts in its address's share of request bodies (\-\-max\-body\-bytes\-per\-address) until it is written
 .TP
 .B \-\-max\-client\-batch\-size N
 the most inputs one embedding, rerank, score or classify request may ask for (TGI's flag): past it 413

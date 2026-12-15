@@ -2669,6 +2669,7 @@ impl Server {
         // (the routes outside /v1 that other servers' clients call: behind the key, as glyd serve has them)
         let other = crate::server::OTHER_GUARDED.contains(&path.as_str())
             || crate::server::RANK_PATHS.contains(&path.as_str())
+            || path == crate::server::COHERE_EMBED
             || crate::server::not_here(&path).is_some();
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
@@ -2813,6 +2814,7 @@ impl Server {
                     || p.starts_with("/api/")
                     || tokens
                     || crate::server::RANK_PATHS.contains(&p)
+                    || p == crate::server::COHERE_EMBED
                     || matches!(p, "/invocations" | "/chat_tokenize" | "/parse_function_call" | "/separate_reasoning") =>
             {
                 // (a request for a model is in flight until its answer ends, and is not taken while the service drains)

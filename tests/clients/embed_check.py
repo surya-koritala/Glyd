@@ -1,13 +1,16 @@
 """Embeddings through the clients against glyd serve of a small random embedding model (scripts/ci_serve_embed.sh).
 
 usage: embed_check.py MODE URL
-  clients    the mean, normalised: OpenAI's client (its default base64 and float), Ollama's client (embed and the older embeddings),
+  clients    the mean, normalised: OpenAI's client (its default base64 and float), Ollama's client (embed and the older embeddings), Cohere's
+             /v2/embed as vLLM serves it (float and base64),
              a batch against each input alone, the same input twice, a request for text refused in words
   in-order   the first token's row of a model that reads its tokens in order: inputs that begin with the same token have one vector
   both-ways  the first token's row of a model whose config says is_causal false: the tokens after the first change its vector
 """
+import base64
 import json
 import math
+import struct
 import sys
 import urllib.error
 import urllib.request
@@ -58,6 +61,12 @@ def clients(url):
     assert all(close(a, b, 1e-6) for a, b in zip(e.embeddings, floats)) and e.prompt_eval_count > 0, e
     old = o.embeddings(model="m", prompt=texts[0])
     assert close(list(old.embedding), floats[0], 1e-6)
+    # (Cohere's /v2/embed as vLLM serves it: the same vectors, float and base64)
+    st, b = post(url, "/v2/embed", {"model": "m", "texts": texts, "embedding_types": ["float", "base64"]})
+    assert st == 200 and b["response_type"] == "embeddings_by_type" and b["texts"] == texts, b
+    assert all(close(a, v, 1e-6) for a, v in zip(b["embeddings"]["float"], floats)), "/v2/embed's vectors are /v1/embeddings'"
+    raw = base64.b64decode(b["embeddings"]["base64"][0])
+    assert close(list(struct.unpack("<%df" % (len(raw) // 4), raw)), floats[0], 1e-6), "/v2/embed's base64"
     # (a request for text is refused in words)
     st, b = post(url, "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
     assert st == 400 and "embedding model" in b["error"]["message"], b
@@ -65,7 +74,7 @@ def clients(url):
     assert st == 400 and "embedding model" in b["error"], b
     st, b = post(url, "/api/show", {})
     assert st == 200 and b["capabilities"] == ["embedding"], b
-    print(f"ok   clients: {len(texts)} inputs of {width} dimensions through OpenAI's and Ollama's clients")
+    print(f"ok   clients: {len(texts)} inputs of {width} dimensions through OpenAI's and Ollama's clients and /v2/embed")
 
 
 def first_token(url, both):

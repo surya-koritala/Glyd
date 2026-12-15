@@ -1,0 +1,1 @@
+- `POST /v2/embed`, Cohere's embedding route as vLLM serves it: `texts` or `inputs` of text parts, `input_type` (a prompt the model names), `embedding_types` float, base64, binary and ubinary, `output_dimension`, `truncate` and `max_tokens`. It answered 501 before.

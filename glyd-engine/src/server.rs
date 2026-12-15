@@ -484,14 +484,17 @@ fn respond_with(s: &mut dyn Conn, code: u16, ctype: &str, extra: &str, body: &[u
 /// A whole answer: its head (the headers of every answer, `extra` more, each ending in CRLF; `Connection: close` is the handler's word for the front end to make `keep-alive` where it keeps the
 /// connection) and its body.
 fn response_bytes(code: u16, ctype: &str, extra: &str, body: &[u8]) -> Vec<u8> {
-    let mut out = format!(
-        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{extra}Connection: close\r\n\r\n",
-        status_text(code),
-        body.len()
-    )
-    .into_bytes();
+    let mut out = response_head(code, ctype, extra, body.len()).into_bytes();
     out.extend_from_slice(body);
     out
+}
+
+/// The head of a whole answer of `len` bytes (`response_bytes`'s).
+fn response_head(code: u16, ctype: &str, extra: &str, len: usize) -> String {
+    format!(
+        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nCache-Control: no-store\r\n{extra}Connection: close\r\n\r\n",
+        status_text(code)
+    )
 }
 
 /// The names this server answers to where it is on this computer's own address: the Host of a request must be one of them (the name a page whose DNS points at this computer has is not).
@@ -4108,11 +4111,15 @@ fn guarded(path: &str) -> bool {
         || INFO_PATHS.contains(&path)
         || OTHER_GUARDED.contains(&path)
         || RANK_PATHS.contains(&path)
+        || path == COHERE_EMBED
         || not_here(path).is_some()
 }
 
-const POOLING: &str = "Glyd serves an embedding model's vectors at POST /v1/embeddings (and Ollama's /api/embed), and a reranker's scores at POST \
-     /v1/rerank, /score and /classify: it has no raw pooling, Cohere embed or generative scoring route.";
+/// Cohere's embedding route, as vLLM serves it (`embeddings::cohere`).
+pub(crate) const COHERE_EMBED: &str = "/v2/embed";
+
+const POOLING: &str = "Glyd serves an embedding model's vectors at POST /v1/embeddings (and Cohere's /v2/embed and Ollama's /api/embed), and a \
+     reranker's scores at POST /v1/rerank, /score and /classify: it has no raw pooling or generative scoring route.";
 const AUDIO: &str = "Glyd serves text and images in: it has no audio, transcription or realtime API.";
 const PICTURES: &str = "Glyd writes text: it makes no images or videos.";
 const ADAPTERS: &str = "Glyd loads LoRA adapters as it starts (glyd serve MODEL --lora NAME=PATH, or a variant's ADAPTER), not while it runs: start the server again with the adapter.";
@@ -4132,7 +4139,6 @@ const KSERVE: &str =
 /// with it, not 404, so a client of another server learns the route is not here and what to use, not that it mistyped.
 const NOT_HERE: &[(&str, &str)] = &[
     ("/embeddings", POOLING),
-    ("/v2/embed", POOLING),
     ("/pooling", POOLING),
     ("/encode", POOLING),
     ("/generative_scoring", POOLING),
@@ -4216,8 +4222,10 @@ pub(crate) fn not_here(path: &str) -> Option<&'static str> {
 /// API that goes to the engine. The deep probe is not one.
 fn counted(method: &str, path: &str) -> bool {
     (method == "POST"
-        && (matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/embeddings")
-            || RANK_PATHS.contains(&path)))
+        && (matches!(
+            path,
+            "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/embeddings" | COHERE_EMBED
+        ) || RANK_PATHS.contains(&path)))
         || path.starts_with("/api/")
 }
 
@@ -4593,7 +4601,12 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             let body = format!("{{\"object\":\"list\",\"data\":[{data}],\"has_more\":false,\"first_id\":{},\"last_id\":{}}}", jstr(name), jstr(last));
             respond_with(&mut *s, 200, "application/json", &cors, body.as_bytes());
         }
-        ("POST", p) if matches!(p, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings") || counts(p) || decodes(p) || RANK_PATHS.contains(&p) => {
+        ("POST", p)
+            if matches!(p, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | COHERE_EMBED)
+                || counts(p)
+                || decodes(p)
+                || RANK_PATHS.contains(&p) =>
+        {
             let chat = p == "/v1/chat/completions";
             if let Err(mut s) = send_job(tx, Job::Http { s, req, chat, id }) {
                 respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
@@ -4636,7 +4649,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         (_, "/v1/messages" | "/v1/messages/count_tokens") => {
             respond_with(&mut *s, 405, "application/json", &cors, anthropic::anthropic_body(405, "method not allowed").as_bytes())
         }
-        (_, "/v1/chat/completions") | (_, "/v1/completions") | (_, "/v1/models") | (_, "/v1/responses") | (_, "/v1/embeddings") => {
+        (_, "/v1/chat/completions") | (_, "/v1/completions") | (_, "/v1/models") | (_, "/v1/responses") | (_, "/v1/embeddings") | (_, COHERE_EMBED) => {
             respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
         }
         (_, p) if RANK_PATHS.contains(&p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
@@ -5444,6 +5457,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 as_caller(req.auth.as_deref(), || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
                     Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
+                    Some(COHERE_EMBED) => embeddings::cohere(&sh, &tx, s, &req),
                     Some(p) if RANK_PATHS.contains(&p) => rerank::handle(&sh, &tx, s, &req, p),
                     Some(p) if sh.rt.platforms.get().and_then(|x| x.route("POST", p)).is_some() => match sh.rt.platforms.get().and_then(|x| x.route("POST", p))
                     {
