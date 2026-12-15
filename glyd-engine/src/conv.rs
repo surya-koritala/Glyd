@@ -418,9 +418,15 @@ pub trait Gen {
     fn own_speed(&self) -> bool {
         true
     }
-    /// LoRA adapters served on the model (src/lora.rs), which it loaded from `dir` (config `m`): placed on its products before it is served. An engine that
-    /// cannot serve them refuses in words.
-    fn adapt(&mut self, _dir: &std::path::Path, _m: &crate::runtime::config::ModelConfig, set: &[crate::lora::Adapter]) -> Result<()> {
+    /// LoRA adapters served on the model (src/lora.rs), which it loaded from `dir` (config `m`): placed on its products before it is served, `pool` of them
+    /// on the GPU and in host memory. An engine that cannot serve them refuses in words.
+    fn adapt(
+        &mut self,
+        _dir: &std::path::Path,
+        _m: &crate::runtime::config::ModelConfig,
+        set: &[crate::lora::Adapter],
+        _pool: crate::lora::Pool,
+    ) -> Result<()> {
         if set.is_empty() {
             Ok(())
         } else {

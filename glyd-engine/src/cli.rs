@@ -2437,9 +2437,9 @@ fn load_lossy(
 }
 
 /// The LoRA adapters `serve` is asked for (`--lora NAME=PATH_OR_REPO`, given once an adapter; a variant's `ADAPTER` comes as one under the variant's
-/// name: src/variant.rs `serve_args`), each found (a Hub id downloaded) and held to plain LoRA (src/lora.rs), before the model loads. `served`: the name
-/// served (empty: `run`, which takes none). None asked: none.
-fn lora_asked(a: &Args, served: &str) -> Done<Vec<crate::lora::Adapter>> {
+/// name: src/variant.rs `serve_args`), each found (a Hub id downloaded) and held to plain LoRA (src/lora.rs), before the model loads, with how many the
+/// GPU and the host hold (`--max-loras`, `--max-cpu-loras`). `served`: the name served (empty: `run`, which takes none). None asked: none.
+fn lora_asked(a: &Args, served: &str) -> Done<(Vec<crate::lora::Adapter>, crate::lora::Pool)> {
     let asked = a
         .flags
         .iter()
@@ -2447,8 +2447,14 @@ fn lora_asked(a: &Args, served: &str) -> Done<Vec<crate::lora::Adapter>> {
         .map(|(_, v)| crate::lora::parse_asked(v.as_deref().unwrap_or("")))
         .collect::<std::result::Result<Vec<_>, String>>()
         .map_err(|e| Refusal::new(e, "As --lora NAME=PATH (a PEFT adapter's directory) or --lora NAME=ORG/REPO (a Hub id), once an adapter"))?;
+    let pool = crate::lora::Pool::of(a).map_err(|e| {
+        Refusal::new(
+            e,
+            "As --max-loras N, --max-cpu-loras N and --lora-min-slot-ms MS: how many adapters the GPU and the host hold, and how long one stays in its slot",
+        )
+    })?;
     if asked.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), pool));
     }
     if served.is_empty() {
         return Err(Refusal::new("--lora: adapters are served (glyd serve), where a request names one as its model", "glyd serve MODEL --lora NAME=PATH"));
@@ -2459,19 +2465,32 @@ fn lora_asked(a: &Args, served: &str) -> Done<Vec<crate::lora::Adapter>> {
     if let Some(x) = asked.iter().find(|x| x.name == served && crate::variant::served().is_none_or(|v| v.name != x.name)) {
         return Err(Refusal::new(format!("--lora {}: the model served has that name", x.name), "Give the adapter a name of its own: --lora NAME=PATH"));
     }
-    crate::lora::read_all(&asked)
+    crate::lora::read_all(&asked, pool.sized(asked.len()).1)
+        .map(|set| (set, pool))
         .map_err(|e| Refusal::new(e, "--lora takes a PEFT LoRA adapter: a directory of adapter_config.json and adapter_model.safetensors, or its Hub id"))
 }
 
 /// The adapters `lora_asked` read, placed on the engine `e` loaded from `dir` (config `c`), and said to its server (`Context::adapters`: what `/v1/models`
 /// lists beside the model, what a request's `model` selects, what `/v1/glyd/info` names). The default for a request that names none is the base model, or
 /// the variant's own adapter where `glyd serve VARIANT` serves one.
-fn lora_on(e: &mut dyn Gen, dir: &Path, c: &ModelConfig, set: Vec<crate::lora::Adapter>, served: &str, ui: &RefCell<Ui>) -> Done<()> {
+fn lora_on(e: &mut dyn Gen, dir: &Path, c: &ModelConfig, asked: (Vec<crate::lora::Adapter>, crate::lora::Pool), served: &str, ui: &RefCell<Ui>) -> Done<()> {
+    let (set, pool) = asked;
     if set.is_empty() {
         return Ok(());
     }
-    e.adapt(dir, c, &set).map_err(cannot)?;
+    e.adapt(dir, c, &set, pool).map_err(cannot)?;
+    let (gpu, host) = pool.sized(set.len());
+    if gpu < set.len() || host < set.len() {
+        ui.borrow_mut().line(&format!(
+            "LoRA adapters: {gpu} of the {} on the GPU at once (--max-loras), each there {} ms at least (--lora-min-slot-ms), {host} in the computer's memory (--max-cpu-loras); a request whose adapter is in no slot waits for one, the others read again on a thread of their own.",
+            set.len(),
+            pool.hold.as_millis()
+        ));
+    }
     let list: Vec<crate::lora::Served> = set.iter().map(crate::lora::Served::of).collect();
+    // (the adapters as read let go, the host's packed copies kept: the memory freed given back, so that what stays is --max-cpu-loras adapters')
+    drop(set);
+    crate::os::trim_heap();
     let default = crate::variant::served()
         .filter(|v| v.adapter.is_some() && v.name == served)
         .and_then(|v| list.iter().position(|x| x.name == v.name))
