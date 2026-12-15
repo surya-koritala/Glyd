@@ -766,7 +766,13 @@ pub struct Admission {
     /// them together (`--max-client-batch-tokens`): past either, 413.
     pub max_inputs: usize,
     pub max_input_tokens: usize,
+    /// The most bytes one embedding, rerank, score or classify answer may come to (`--max-client-answer-bytes`), estimated before it runs at its widest:
+    /// past it 413. What it holds is counted in its address's share of bodies (`--max-body-bytes-per-address`) until it is written or its client is gone.
+    pub max_answer_bytes: usize,
 }
+
+/// The bytes one such answer may come to where the operator says no other: 2,048 vectors of 2,048 dimensions as JSON numbers at their longest, and room.
+pub const MAX_ANSWER_BYTES: usize = 128 << 20;
 
 /// The inputs one request may ask a pooling pass of (embeddings, rerank, score, classify) where the operator says no other: OpenAI's embeddings API's bound.
 pub const MAX_INPUTS: usize = 2048;
@@ -794,6 +800,7 @@ impl Default for Admission {
             keys: None,
             max_inputs: MAX_INPUTS,
             max_input_tokens: MAX_INPUT_TOKENS,
+            max_answer_bytes: MAX_ANSWER_BYTES,
         }
     }
 }

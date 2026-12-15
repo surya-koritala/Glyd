@@ -484,14 +484,17 @@ fn respond_with(s: &mut dyn Conn, code: u16, ctype: &str, extra: &str, body: &[u
 /// A whole answer: its head (the headers of every answer, `extra` more, each ending in CRLF; `Connection: close` is the handler's word for the front end to make `keep-alive` where it keeps the
 /// connection) and its body.
 fn response_bytes(code: u16, ctype: &str, extra: &str, body: &[u8]) -> Vec<u8> {
-    let mut out = format!(
-        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{extra}Connection: close\r\n\r\n",
-        status_text(code),
-        body.len()
-    )
-    .into_bytes();
+    let mut out = response_head(code, ctype, extra, body.len()).into_bytes();
     out.extend_from_slice(body);
     out
+}
+
+/// The head of a whole answer of `len` bytes (`response_bytes`'s).
+fn response_head(code: u16, ctype: &str, extra: &str, len: usize) -> String {
+    format!(
+        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nCache-Control: no-store\r\n{extra}Connection: close\r\n\r\n",
+        status_text(code)
+    )
 }
 
 /// The names this server answers to where it is on this computer's own address: the Host of a request must be one of them (the name a page whose DNS points at this computer has is not).

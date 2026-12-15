@@ -8,7 +8,7 @@
 //! pooled here as the release says (src/embed.rs). A model that writes text is refused in words: its hidden states are not made into vectors for it.
 
 use super::*;
-use crate::embed::{base64, json_floats, normalize, Spec};
+use crate::embed::{base64, json_floats, normalize, push_floats, Spec, FLOAT_BYTES};
 
 /// Why `name`, a model that writes text, gives no vectors.
 pub(crate) fn not_embedding(name: &str) -> String {
@@ -126,13 +126,101 @@ pub(super) fn held_to(a: &crate::ops::Admission, inputs: &[Vec<u32>]) -> std::re
     Ok(())
 }
 
-/// OpenAI's `POST /v1/embeddings`.
-pub(super) fn openai(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
-    let cors = req.cors.as_str();
-    match openai_answer(sh, tx, req) {
-        Ok(body) => respond_with(s, 200, "application/json", cors, body.as_bytes()),
+/// An answer's own fields beside its vectors or scores (its id, the model's name, usage, the head's headers), at most.
+pub(super) const ENVELOPE: usize = 4096;
+
+/// What one item of a list of answers takes beside its value (`{"object":"embedding","index":2047,"embedding":...}`, a score's fields), at most.
+pub(super) const ITEM: usize = 128;
+
+/// The pieces an answer is written in: a client that reads nothing holds the answer's thread at the pipe's depth of them (`conn::PIPE_DEPTH`).
+const CHUNK: usize = 16 << 10;
+
+/// The most bytes a vector of `width` numbers takes as JSON numbers (`float`) or as base64 of its f32s in quotes.
+pub(super) fn vector_bytes(width: usize, b64: bool) -> usize {
+    if b64 {
+        (width * 4).div_ceil(3) * 4 + 2
+    } else {
+        width * FLOAT_BYTES + 2
+    }
+}
+
+/// What an answer of an embedding, rerank, score or classify route holds, counted in its address's share of request bodies (the share
+/// `--max-body-bytes-per-address` bounds, `conns::Conns::hold`) from before it runs until it is written or its client is gone (`send_counted`).
+pub(super) struct Counted {
+    held: super::conns::Held,
+}
+
+impl Counted {
+    /// The bytes counted now.
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.held.bytes()
+    }
+}
+
+/// An answer that may come to `answer` bytes at most, with `beside` more held while it is made (the vectors as f32s), counted before anything runs:
+/// past the operator's bound of one answer (`--max-client-answer-bytes`), 413; past what its address's share has room for, 429. The count holds the
+/// pipe's pieces too (what a client that reads nothing leaves written and not taken).
+pub(super) fn count_answer(sh: &Shared, req: &Req, answer: usize, beside: usize) -> std::result::Result<Counted, (u16, String)> {
+    count_answer_in(&super::conns::process(), req.caller(), sh.rt.admission().max_answer_bytes, answer, beside)
+}
+
+/// `count_answer` in the share of `caller` (None: an address unknown, held to no share) that `conns` keeps, against `budget`.
+pub(super) fn count_answer_in(
+    conns: &std::sync::Arc<super::conns::Conns>,
+    caller: Option<std::net::IpAddr>,
+    budget: usize,
+    answer: usize,
+    beside: usize,
+) -> std::result::Result<Counted, (u16, String)> {
+    let answer = answer.saturating_add(ENVELOPE);
+    if answer > budget {
+        return Err((
+            413,
+            format!(
+                "the answer could come to {answer} bytes, more than the {budget} one answer may (--max-client-answer-bytes): ask for fewer inputs, encodings \
+                 or dimensions"
+            ),
+        ));
+    }
+    let n = answer.saturating_add(beside).saturating_add(answer.min(crate::conn::PIPE_DEPTH * CHUNK));
+    let held = conns.hold(caller, n).ok_or_else(|| {
+        (429, "this address's requests hold their share of bodies and answers (--max-body-bytes-per-address): wait for one to end, or ask for less".to_string())
+    })?;
+    Ok(Counted { held })
+}
+
+/// `body` written as the whole answer: its count brought down to what it holds (the answer as made, and the pipe's pieces), and written a piece at a
+/// time, so that a client that reads nothing holds the answer's thread and the counted bytes until the front end's write time ends (`WRITE_TIMEOUT`), and
+/// one that reads slowly holds them no longer than that from the first piece. The count is given back when the last piece is taken or the client is gone.
+pub(super) fn send_counted(s: &mut dyn Conn, code: u16, ctype: &str, extra: &str, body: String, mut c: Counted) {
+    let head = response_head(code, ctype, extra, body.len());
+    c.held.shrink(head.len() + body.capacity() + body.len().min(crate::conn::PIPE_DEPTH * CHUNK));
+    #[cfg(test)]
+    tests::SENT.lock().unwrap_or_else(|e| e.into_inner()).push((head.len() + body.len(), c.held.bytes()));
+    let began = std::time::Instant::now();
+    if s.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    for piece in body.as_bytes().chunks(CHUNK) {
+        if began.elapsed() > WRITE_TIMEOUT || s.write_all(piece).is_err() {
+            return;
+        }
+    }
+    drop(c);
+}
+
+/// `count_answer`'s refusal, or the answer, written in vLLM's error form or as `send_counted` writes it.
+fn send_answer(s: &mut dyn Conn, cors: &str, answer: std::result::Result<(String, Counted), (u16, String)>) {
+    match answer {
+        Ok((body, c)) => send_counted(s, 200, "application/json", cors, body, c),
         Err((code, msg)) => respond_with(s, code, "application/json", &retry_headers(cors, code, &msg), error_body(&msg, code).as_bytes()),
     }
+}
+
+/// OpenAI's `POST /v1/embeddings`.
+pub(super) fn openai(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
+    send_answer(s, req.cors.as_str(), openai_answer(sh, tx, req));
 }
 
 /// Why `name`, a reranker, gives no vectors.
@@ -149,7 +237,7 @@ fn embedding_spec(sh: &Shared) -> std::result::Result<&Spec, (u16, String)> {
     }
 }
 
-fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<String, (u16, String)> {
+fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(String, Counted), (u16, String)> {
     let spec = embedding_spec(sh)?;
     let body = json_body(req)?;
     let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_)));
@@ -177,29 +265,32 @@ fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
     let prompt = spec.prompt_named(named).map_err(|m| (400, m))?;
     let tokens = tokens_of(sh, spec, inputs, prompt, special, false)?;
     let used: usize = tokens.iter().map(Vec::len).sum();
-    let data: Vec<String> = vectors(sh, tx, spec, tokens)?
-        .into_iter()
-        .enumerate()
-        .map(|(i, e)| {
-            let e = dims.map_or(e.clone(), |d| spec.cut(e, d));
-            let e = if b64 { jstr(&base64(&e)) } else { json_floats(&e) };
-            format!("{{\"object\":\"embedding\",\"index\":{i},\"embedding\":{e}}}")
-        })
-        .collect();
-    Ok(format!(
-        "{{\"object\":\"list\",\"data\":[{}],\"model\":{},\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used}}}}}",
-        data.join(","),
-        jstr(&sh.name)
-    ))
+    let width = dims.unwrap_or_else(|| spec.dims());
+    let each = ITEM + vector_bytes(width, b64);
+    let c = count_answer(sh, req, tokens.len().saturating_mul(each), tokens.len().saturating_mul(spec.dims() * 4))?;
+    let found = vectors(sh, tx, spec, tokens)?;
+    let mut out = String::with_capacity(found.len() * each + ENVELOPE);
+    out.push_str("{\"object\":\"list\",\"data\":[");
+    for (i, e) in found.into_iter().enumerate() {
+        let e = dims.map_or(e.clone(), |d| spec.cut(e, d));
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("{{\"object\":\"embedding\",\"index\":{i},\"embedding\":"));
+        if b64 {
+            out.push_str(&jstr(&base64(&e)));
+        } else {
+            push_floats(&mut out, &e);
+        }
+        out.push('}');
+    }
+    out.push_str(&format!("],\"model\":{},\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used}}}}}", jstr(&sh.name)));
+    Ok((out, c))
 }
 
 /// Cohere's `POST /v2/embed` as vLLM serves it (#1089).
 pub(super) fn cohere(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
-    let cors = req.cors.as_str();
-    match cohere_answer(sh, tx, req) {
-        Ok(body) => respond_with(s, 200, "application/json", cors, body.as_bytes()),
-        Err((code, msg)) => respond_with(s, code, "application/json", &retry_headers(cors, code, &msg), error_body(&msg, code).as_bytes()),
-    }
+    send_answer(s, req.cors.as_str(), cohere_answer(sh, tx, req));
 }
 
 /// The most content parts one input of `/v2/embed`'s `inputs` may have (a bound on a loop over what a client sends; Cohere's inputs have a text and an
@@ -259,7 +350,7 @@ fn chat_tokens(sh: &Shared, prompt: Option<&str>, user: Value) -> std::result::R
     sh.tok.encode_with(&text, false).map_err(|e| (400, e.msg))
 }
 
-fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<String, (u16, String)> {
+fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(String, Counted), (u16, String)> {
     let spec = embedding_spec(sh)?;
     let body = json_body(req)?;
     let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_)));
@@ -375,28 +466,53 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
         }
     }
     let used: usize = tokens.iter().map(Vec::len).sum();
+    // (each type's form of every vector, at its longest, and the texts as they are echoed; the vectors as f32s beside them while it is made)
+    let each = cohere_each(width, &types);
+    let echoed: usize = texts.iter().map(|t| t.len() + 1).sum();
+    let c = count_answer(sh, req, tokens.len().saturating_mul(each).saturating_add(echoed), tokens.len().saturating_mul(spec.dims() * 4))?;
     let found: Vec<Vec<f32>> = vectors(sh, tx, spec, tokens)?.into_iter().map(|e| dims.map_or(e.clone(), |d| spec.cut(e, d))).collect();
-    let by_type: Vec<String> = types
+    let mut out = String::with_capacity(found.len() * each + echoed + ENVELOPE);
+    out.push_str(&format!("{{\"id\":{},\"embeddings\":{{", jstr(&next_embed_id())));
+    for (k, t) in types.iter().enumerate() {
+        if k > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("{}:[", jstr(t)));
+        for (i, e) in found.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            match *t {
+                "float" => push_floats(&mut out, e),
+                "base64" => out.push_str(&jstr(&base64(e))),
+                "binary" => out.push_str(&packed_bits(e, true)),
+                _ => out.push_str(&packed_bits(e, false)),
+            }
+        }
+        out.push(']');
+    }
+    out.push('}');
+    if kind == "texts" {
+        out.push_str(&format!(",\"texts\":[{}]", texts.join(",")));
+    }
+    out.push_str(&format!(
+        ",\"meta\":{{\"api_version\":{{\"version\":\"2\"}},\"billed_units\":{{\"input_tokens\":{used},\"image_tokens\":0}}}},\"response_type\":\"embeddings_by_type\"}}"
+    ));
+    Ok((out, c))
+}
+
+/// The most bytes one input's vectors take in a `/v2/embed` answer of `types`, each `width` numbers wide, with their commas.
+pub(super) fn cohere_each(width: usize, types: &[&str]) -> usize {
+    types
         .iter()
-        .map(|t| {
-            let each: Vec<String> = found
-                .iter()
-                .map(|e| match *t {
-                    "float" => json_floats(e),
-                    "base64" => jstr(&base64(e)),
-                    "binary" => packed_bits(e, true),
-                    _ => packed_bits(e, false),
-                })
-                .collect();
-            format!("{}:[{}]", jstr(t), each.join(","))
-        })
-        .collect();
-    let echo = if kind == "texts" { format!(",\"texts\":[{}]", texts.join(",")) } else { String::new() };
-    Ok(format!(
-        "{{\"id\":{},\"embeddings\":{{{}}}{echo},\"meta\":{{\"api_version\":{{\"version\":\"2\"}},\"billed_units\":{{\"input_tokens\":{used},\"image_tokens\":0}}}},\"response_type\":\"embeddings_by_type\"}}",
-        jstr(&next_embed_id()),
-        by_type.join(",")
-    ))
+        .map(|t| match *t {
+            "float" => vector_bytes(width, false),
+            "base64" => vector_bytes(width, true),
+            // (`-128,` a byte at most; `255,`)
+            "binary" => width / 8 * 5 + 2,
+            _ => width / 8 * 4 + 2,
+        } + 1)
+        .sum()
 }
 
 /// The ids of `/v2/embed`'s answers: `embd-N`, N counting them.
@@ -415,12 +531,14 @@ fn ollama_fail(s: &mut dyn Conn, cors: &str, code: u16, msg: &str) {
 pub(super) fn ollama(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, legacy: bool) {
     let cors = req.cors.as_str();
     match ollama_answer(sh, tx, req, legacy) {
-        Ok(body) => respond_with(s, 200, "application/json; charset=utf-8", cors, body.as_bytes()),
+        Ok((body, Some(c))) => send_counted(s, 200, "application/json; charset=utf-8", cors, body, c),
+        Ok((body, None)) => respond_with(s, 200, "application/json; charset=utf-8", cors, body.as_bytes()),
         Err((code, msg)) => ollama_fail(s, cors, code, &msg),
     }
 }
 
-fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std::result::Result<String, (u16, String)> {
+/// The answer, and its count where it holds vectors (an empty input's answer holds none).
+fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std::result::Result<(String, Option<Counted>), (u16, String)> {
     let began = std::time::Instant::now();
     let spec = embedding_spec(sh)?;
     let body = body_of(req)?;
@@ -434,11 +552,12 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
         // (an empty prompt loads the model, as Ollama's: no vector)
         let text = v.get("prompt").and_then(Value::as_str).unwrap_or("");
         if text.is_empty() {
-            return Ok("{\"embedding\":[]}".to_string());
+            return Ok(("{\"embedding\":[]}".to_string(), None));
         }
         let tokens = tokens_of(sh, spec, vec![Input::Text(text.to_string())], &spec.prompt, true, true)?;
+        let c = count_answer(sh, req, vector_bytes(spec.dims(), false), spec.dims() * 4)?;
         let e = vectors(sh, tx, spec, tokens)?.pop().unwrap_or_default();
-        return Ok(format!("{{\"embedding\":{}}}", json_floats(&e)));
+        return Ok((format!("{{\"embedding\":{}}}", json_floats(&e)), Some(c)));
     }
     let inputs: Vec<Input> = match v.get("input") {
         None | Some(Value::Null) => Vec::new(),
@@ -457,25 +576,26 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
     let tokens = tokens_of(sh, spec, inputs, &spec.prompt, true, truncate)
         .map_err(|(c, m)| (c, if m.contains("maximum context length") { "the input length exceeds the context length".into() } else { m }))?;
     let used: usize = tokens.iter().map(Vec::len).sum();
+    let each = vector_bytes(dims.unwrap_or_else(|| spec.dims()), false) + 1;
+    let model = jstr(&model);
+    let c = count_answer(sh, req, tokens.len().saturating_mul(each).saturating_add(model.len()), tokens.len().saturating_mul(spec.dims() * 4))?;
     let found = if tokens.is_empty() { Vec::new() } else { vectors(sh, tx, spec, tokens)? };
-    let list: Vec<String> = found
-        .into_iter()
-        .map(|mut e| {
-            // (Ollama normalises every vector of this route, then cuts it and normalises again)
+    let mut out = String::with_capacity(found.len() * each + model.len() + ENVELOPE);
+    out.push_str(&format!("{{\"model\":{model},\"embeddings\":["));
+    for (i, mut e) in found.into_iter().enumerate() {
+        // (Ollama normalises every vector of this route, then cuts it and normalises again)
+        normalize(&mut e);
+        if let Some(d) = dims.filter(|&d| d < e.len()) {
+            e.truncate(d);
             normalize(&mut e);
-            if let Some(d) = dims.filter(|&d| d < e.len()) {
-                e.truncate(d);
-                normalize(&mut e);
-            }
-            json_floats(&e)
-        })
-        .collect();
-    Ok(format!(
-        "{{\"model\":{},\"embeddings\":[{}],\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{used}}}",
-        jstr(&model),
-        list.join(","),
-        began.elapsed().as_nanos()
-    ))
+        }
+        if i > 0 {
+            out.push(',');
+        }
+        push_floats(&mut out, &e);
+    }
+    out.push_str(&format!("],\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{used}}}", began.elapsed().as_nanos()));
+    Ok((out, Some(c)))
 }
 
 #[cfg(test)]
@@ -652,6 +772,72 @@ pub(super) mod tests {
             let m = at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().unwrap_or("").to_string();
             assert!(st == 400 && m.contains(said), "{body}: {st} {b}");
         }
+    }
+
+    /// (each answer `send_counted` wrote: its bytes with its head, and the bytes counted for it as it was written)
+    pub(in crate::server) static SENT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Waits up to 20 s for `what`.
+    pub(in crate::server) fn wait_for(what: impl Fn() -> bool, why: &str) {
+        let t = std::time::Instant::now();
+        while !what() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "{why}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// An answer written to a client that reads nothing: what the process holds of it (the answer as made, and the pieces left in the pipe to the client)
+    /// is never more than its count in the address's share, the writer waits at the pipe's depth, and the count is given back when the client is gone.
+    #[test]
+    fn a_client_that_reads_nothing_holds_no_more_than_the_counted_bytes() {
+        let conns = super::super::conns::Conns::new(super::super::conns::Limits { open: 64, per_address: 0, body_per_address: 64 << 20 });
+        let ip: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        let body = "x".repeat(8 << 20);
+        let (cap, len) = (body.capacity(), body.len());
+        let c = count_answer_in(&conns, Some(ip), 32 << 20, len, 0).unwrap();
+        assert!(conns.bodies_of(ip) >= len);
+        let (mut p, rx, _gone) = crate::conn::Piped::new();
+        let w = std::thread::spawn(move || send_counted(&mut p, 200, "application/json", "", body, c));
+        wait_for(|| rx.len() == crate::conn::PIPE_DEPTH, "the pipe fills and the writer waits");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!w.is_finished(), "a client that reads nothing holds the writer");
+        // (held: the answer as made, the head and the pieces in the pipe, and the piece the writer has copied and waits to put in)
+        let head = response_head(200, "application/json", "", len).len();
+        let held = cap + head + (rx.len() - 1) * CHUNK + CHUNK;
+        assert!(conns.bodies_of(ip) >= held, "counted {} for {held} held", conns.bodies_of(ip));
+        assert!(conns.bodies_of(ip) <= held + CHUNK, "counted {} for {held} held", conns.bodies_of(ip));
+        drop(rx);
+        w.join().unwrap();
+        assert_eq!(conns.bodies_of(ip), 0, "given back when the client is gone");
+    }
+
+    /// The reviewer's second case, as counted: one address's 48 requests of 2,048 short texts in all four forms at width 1,024 hold no more than its share
+    /// of bodies (256 MiB): each is counted before it runs, at most five at once, the rest 429; and one past the operator's bound of an answer is 413.
+    #[test]
+    fn one_addresss_answers_hold_no_more_than_its_share() {
+        let share = 256 << 20;
+        let conns = super::super::conns::Conns::new(super::super::conns::Limits { open: 64, per_address: 0, body_per_address: share });
+        let ip: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+        let answer = 2048 * cohere_each(1024, &["float", "base64", "binary", "ubinary"]) + 2048 * 4;
+        // (a real answer of these, at its longest, is within the count: 2,048 vectors of 1,024 numbers of FLOAT_BYTES)
+        assert!(answer > 2048 * 1024 * FLOAT_BYTES);
+        let mut held = Vec::new();
+        let mut refused = 0;
+        for _ in 0..48 {
+            match count_answer_in(&conns, Some(ip), crate::ops::MAX_ANSWER_BYTES, answer, 2048 * 1024 * 4) {
+                Ok(c) => held.push(c),
+                Err((code, m)) => {
+                    assert!(code == 429 && m.contains("--max-body-bytes-per-address"), "{code} {m}");
+                    refused += 1;
+                }
+            }
+        }
+        assert!(!held.is_empty() && held.len() <= 5 && refused == 48 - held.len(), "{} held", held.len());
+        assert!(conns.bodies_of(ip) <= share && held.iter().map(Counted::bytes).sum::<usize>() == conns.bodies_of(ip));
+        drop(held);
+        assert_eq!(conns.bodies_of(ip), 0);
+        let (code, m) = count_answer_in(&conns, Some(ip), 1 << 20, answer, 0).err().unwrap();
+        assert!(code == 413 && m.contains("--max-client-answer-bytes"), "{code} {m}");
     }
 
     /// The bits of Cohere's binary forms: 1 where a value is not negative, eight to a byte from the highest; `binary` each byte less 128.
