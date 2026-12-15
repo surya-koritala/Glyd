@@ -194,6 +194,8 @@ Flags:
 .br
 \-\-max\-connections\-per\-address N
 .br
+\-\-max\-cpu\-loras N
+.br
 \-\-max\-image\-fetch\-size N
 .br
 \-\-max\-in\-flight N
@@ -203,6 +205,8 @@ Flags:
 \-\-max\-logprobs N
 .br
 \-\-max\-long\-partial\-prefills N
+.br
+\-\-max\-loras N
 .br
 \-\-max\-num\-active\-seqs N
 .br
@@ -973,7 +977,11 @@ Flags:
 .br
 \-\-lora NAME=PATH
 .br
+\-\-max\-cpu\-loras N
+.br
 \-\-max\-logprobs N
+.br
+\-\-max\-loras N
 .br
 \-\-min\-p X
 .br
@@ -1230,6 +1238,9 @@ the most requests for a reply in flight at once (TGI's flag): the next is answer
 .B \-\-max\-connections\-per\-address N
 the most connections one client address may hold open at once: past it 503 while other addresses are served; 0: no share, for a proxy or load balancer that is every client's one address
 .TP
+.B \-\-max\-cpu\-loras N
+the LoRA adapters kept in the computer's memory, ready for the GPU's slots (vLLM's flag): one used longest ago is let go past it and read again from its directory when a request asks for it; never fewer than \-\-max\-loras (every adapter given where it is not set)
+.TP
 .B \-\-max\-image\-fetch\-size N
 the most bytes an image may be, fetched or in a data: URL (TGI's flag)
 .TP
@@ -1247,6 +1258,9 @@ the most likeliest tokens a request's log\-probabilities may list at a place (to
 .TP
 .B \-\-max\-long\-partial\-prefills N
 the most prompts longer than \-\-long\-prefill\-token\-threshold read in one step: a shorter one goes beside them, the next long one waits (vLLM's flag)
+.TP
+.B \-\-max\-loras N
+the LoRA adapters on the GPU at once (vLLM's flag): the rows of one step run with at most this many, and a request whose adapter would pass them waits while others run (every adapter given where it is not set)
 .TP
 .B \-\-max\-num\-active\-seqs N
 the most sequences let in to run at once, below \-\-users, which sizes the step (vLLM's flag): the others wait their turn

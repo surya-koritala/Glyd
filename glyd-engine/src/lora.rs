@@ -662,7 +662,8 @@ fn shapes(a: &Adapter) -> Vec<(String, usize, usize, usize, usize, usize)> {
 /// Adapter `kn` read again from its directory, held to what was served: its files where they were (links resolved alike), their bytes the same (the
 /// seal), every pair's matrix and shape the same. Err: any difference, naming the adapter; the adapter is not used then.
 fn read_again(kn: &Known) -> std::result::Result<Adapter, String> {
-    let changed = |what: &str| format!("adapter {}: {what} since the server started ({}): it is not served until the server starts again", kn.name, kn.dir.display());
+    let changed =
+        |what: &str| format!("adapter {}: {what} since the server started ({}): it is not served until the server starts again", kn.name, kn.dir.display());
     let now = seal_of(&kn.dir).map_err(|e| format!("adapter {}: read again: {e}", kn.name))?;
     if now.files != kn.seal.files {
         return Err(changed("its files are other files (a link changed)"));
@@ -802,7 +803,15 @@ impl Lora {
             let tg = &self.targets[&(l.layer, l.op)][self.order[t].2];
             let (rows, cols, rank) = (tg.rows, tg.cols, tg.rank);
             let p = a.pairs.get(l.pair).ok_or_else(|| format!("no module {} of {}", l.pair, a.pairs.len()))?;
-            let bad = || format!("{}: A of {} words and B of {} at rank {}, where the product takes [{rank}, {cols}] and [{rows}, {rank}]", p.matrix, p.a.len(), p.b.len(), p.rank);
+            let bad = || {
+                format!(
+                    "{}: A of {} words and B of {} at rank {}, where the product takes [{rank}, {cols}] and [{rows}, {rank}]",
+                    p.matrix,
+                    p.a.len(),
+                    p.b.len(),
+                    p.rank
+                )
+            };
             if p.rank > rank || p.cols != cols || p.a.len() != p.rank * cols {
                 return Err(bad());
             }
@@ -1143,14 +1152,7 @@ mod tests {
         };
         write(&d, 2, 1.0);
         let served = read_dir("x", "src", &d).unwrap();
-        let kn = Known {
-            name: "x".into(),
-            source: "src".into(),
-            dir: d.clone(),
-            seal: served.seal.clone(),
-            shapes: shapes(&served),
-            lands: Vec::new(),
-        };
+        let kn = Known { name: "x".into(), source: "src".into(), dir: d.clone(), seal: served.seal.clone(), shapes: shapes(&served), lands: Vec::new() };
         assert_eq!(read_again(&kn).unwrap().pairs[0].a, served.pairs[0].a);
         let bytes = std::fs::read(d.join(WEIGHTS)).unwrap();
         // (truncated)
