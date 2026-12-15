@@ -656,15 +656,35 @@ fn described_layers_are_cut_over_gpus_where_one_does_not_hold_them() {
         "{words}"
     );
     assert!(!words.contains("the whole model"), "{words}");
-    // (a model of the described layers with experts, Mellum 2.1, is not cut: its stages are not run (`Support::cuts_at`); its experts in the computer's memory)
+    // (a model of the described layers with experts, Mellum 2.1, about 15 GiB at penguin: on one 24 GB card whole, as before; on two 12 GB cards, which one
+    // does not hold it, in stages with every expert on the GPUs, not on one of them with its experts in the computer's memory; on two 8 GB cards, whose stages do
+    // not hold every expert, on one of them with its experts there, as before (no stage beside an expert cache: `Support::stages_cache_experts`); on one 12 GB card too)
     let mellum = "Mellum2.1-12B-A2.5B-Instruct";
     let (text, table) = recorded_release(mellum);
     let md = model_dir("described-split", mellum, &text);
     table.write(&md.join(crate::sizes::GGUF_TENSORS));
-    let f = planned(&args(&["fit", &format!("{}:penguin", md.to_str().unwrap()), "--machine", &two])).unwrap();
-    if let Some(lp) = f.plan.chosen.and_then(|c| c.load) {
-        assert!(lp.spread.as_ref().is_none_or(|sp| sp.cuts.is_empty() || sp.host_bytes > 0), "{}", lp.text());
+    let mellum_plan = |machine: &str| -> LoadPlan {
+        let f = planned(&args(&["fit", &format!("{}:penguin", md.to_str().unwrap()), "--machine", machine])).unwrap();
+        let lp = f.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("Mellum on {machine}: {:?}", f.refusal));
+        println!("Mellum penguin on {machine}:\n{}", lp.text());
+        lp
+    };
+    let lp = mellum_plan(&one);
+    assert!(lp.spread.as_ref().is_none_or(|sp| sp.cuts.is_empty()) && lp.experts.is_none(), "{}", lp.text());
+    let lp = mellum_plan(&two);
+    let sp = lp.spread.clone().unwrap_or_else(|| panic!("not in stages: {}", lp.text()));
+    assert!(!sp.cuts.is_empty() && sp.host_bytes == 0 && lp.experts.is_none() && sp.devices == [0, 1], "{}", lp.text());
+    // (cards whose stages do not hold every expert: never stages beside an expert cache; one of them with its experts in the computer's memory)
+    let mut in_ram = 0;
+    for m in [machine("2x9", 9, 2), machine("2x10", 10, 2), machine("1x12", 12, 1)] {
+        let f = planned(&args(&["fit", &format!("{}:penguin", md.to_str().unwrap()), "--machine", &m])).unwrap();
+        let Some(lp) = f.plan.chosen.and_then(|c| c.load) else { continue };
+        println!("Mellum penguin on {m}:\n{}", lp.text());
+        let cut = lp.spread.as_ref().is_some_and(|sp| !sp.cuts.is_empty());
+        assert!(!cut || (lp.experts.is_none() && lp.spread.as_ref().is_some_and(|sp| sp.host_bytes == 0)), "{}", lp.text());
+        in_ram += usize::from(!cut && lp.experts.is_some());
     }
+    assert!(in_ram >= 2, "{in_ram}");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(d.parent().unwrap());
 }
