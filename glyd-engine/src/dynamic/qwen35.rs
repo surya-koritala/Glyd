@@ -380,6 +380,49 @@ mod tests {
         assert!(m.mats.iter().all(|it| it.members.iter().all(|n| !n.contains(".mlp."))));
     }
 
+    /// The published glyd/Qwen3.8-27B-kestrel (#614), from its recorded header cut to its first four layers: glyd 0.29's packer saved the text model under
+    /// the causal model's names (`model.layers.*`, `model.embed_tokens`) beside a config whose wrapper names it `model.language_model.*`. The description
+    /// a stage is lowered from names the save's tensors, as the dense layout's own reader does (`Config35::as_saved`): every matrix and small tensor a stage
+    /// of layers 2 and 3 and the whole model read is the save's, kept or packed. Before, the stages read the config's names and found none of them ("no
+    /// tensor model.language_model.layers.0.linear_attn.in_proj_qkv.weight").
+    #[test]
+    fn a_published_save_of_the_causal_names_is_read_by_its_names() {
+        let f: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/saved_qwen38_27b_kestrel.json")).unwrap();
+        let mut cfg: serde_json::Value = serde_json::from_str(f["config"].as_str().unwrap()).unwrap();
+        let t = cfg["text_config"].as_object_mut().unwrap();
+        t.insert("num_hidden_layers".into(), 4.into());
+        let types: Vec<serde_json::Value> = t["layer_types"].as_array().unwrap()[..4].to_vec();
+        t.insert("layer_types".into(), types.into());
+        let mut glyd = f["glyd"].clone();
+        let names = |k: &str| -> serde_json::Map<String, serde_json::Value> {
+            f[k].as_array().unwrap().iter().map(|n| (n.as_str().unwrap().to_string(), serde_json::json!({}))).collect()
+        };
+        glyd["packs"] = names("packs").into();
+        glyd["tensors"] = names("tensors").into();
+        let dir = std::env::temp_dir().join(format!("glyd-published-kestrel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        std::fs::write(dir.join("glyd.json"), glyd.to_string()).unwrap();
+        let m = crate::runtime::config::ModelConfig::load(&dir).unwrap();
+        let c = crate::qwen35::Config35::load_of(&dir, &m).unwrap();
+        let stages = [Stage::whole(4), Stage { layers: (0, 2), first: true, last: false }, Stage { layers: (2, 4), first: false, last: true }];
+        let lowered: Vec<_> = stages.iter().map(|st| super::lowered_of(&dir, &m, &c, st)).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(c.prefix, "model.");
+        let index: std::collections::BTreeSet<&str> = f["index"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+        let held = |n: &str| index.contains(n) || index.contains(format!("{}.glyd_data", crate::qwen35::Pack35::saved(n)).as_str());
+        for (st, low) in stages.iter().zip(lowered) {
+            let low = low.unwrap_or_else(|e| panic!("{:?}: {}", st.layers, e.msg));
+            let wanted = low.wanted(st);
+            // (a matrix's members fused in one pack are saved under the first's name: q, k, v and the gate; gate and up)
+            let mats = low.mats.iter().zip(&wanted).filter(|(_, &w)| w).map(|(it, _)| &it.members[0]);
+            let read: Vec<&String> = mats.chain(low.small.iter()).collect();
+            assert!(read.iter().any(|n| n.contains("layers.2.linear_attn.in_proj_qkv")) || st.layers.1 == 2);
+            let missing: Vec<&&String> = read.iter().filter(|n| !held(n)).collect();
+            assert!(missing.is_empty(), "{:?}: not in the save: {missing:?}", st.layers);
+        }
+    }
+
     /// A stage of a model split across GPUs counts its blocks of experts from its own first layer, as its loader reads them.
     #[test]
     fn a_stages_blocks_of_experts_count_from_its_first_layer() {
