@@ -607,3 +607,64 @@ fn a_machine_of_several_gpus_is_one_placement() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(model_dir("placement", "x", "{}").parent().unwrap());
 }
+
+/// #194: a model of the described layers (Granite 4.2, whose row's loader is the dense lowering's) that one GPU does not hold is cut into stages over the
+/// GPUs of a machine of several, at penguin and at the lossy levels, as `splitcheck` holds its stages to the one-GPU run's bits; not kept on one GPU with its
+/// last layers in the computer's memory while the others hold nothing (what four A10Gs planned before). On one GPU its plan is that GPU's, as before (its last
+/// layers there); and where the GPUs of a machine of several do not hold its stages either, one of them with its last layers there, which the placement says.
+#[test]
+fn described_layers_are_cut_over_gpus_where_one_does_not_hold_them() {
+    let dir = std::env::temp_dir().join(format!("glyd-plan-described-machines-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let machine = |name: &str, gib: u32, n: usize| -> String {
+        let gpus: Vec<serde_json::Value> = (0..n).map(|_| serde_json::json!({"name": "NVIDIA L4", "cc": [8, 9], "total_gib": gib})).collect();
+        let f = dir.join(format!("{name}.json"));
+        std::fs::write(&f, serde_json::json!({"name": name, "ram_free_gib": 180, "ram_bandwidth": 60, "cores": 16, "gpus": gpus}).to_string()).unwrap();
+        f.to_str().unwrap().to_string()
+    };
+    let name = "granite-4.2-30b";
+    let (text, table) = recorded_release(name);
+    let d = model_dir("described-split", name, &text);
+    table.write(&d.join(crate::sizes::GGUF_TENSORS));
+    let model = d.to_str().unwrap().to_string();
+    let plan = |level: &str, machine: &str| -> (LoadPlan, String) {
+        let f = planned(&args(&["fit", &format!("{model}:{level}"), "--machine", machine])).unwrap();
+        let c = f.plan.chosen.clone().unwrap_or_else(|| panic!("{level} on {machine}: {:?}", f.refusal));
+        let lp = c.load.clone().expect("the loader's plan");
+        let words = placement_text(Some(&c), &f.machine, f.shape.layers);
+        println!("{level} on {}:\n{}{words}", f.machine.name, lp.text());
+        (lp, words)
+    };
+    let staged =
+        |lp: &LoadPlan| lp.spread.as_ref().is_some_and(|sp| !sp.cuts.is_empty() && sp.dense == 0 && !sp.across && sp.devices.windows(2).all(|w| w[0] < w[1]));
+    // (four 24 GB cards: penguin, about 38 GiB, and every lossy level that one card does not hold, in stages; the placement names each GPU's layers)
+    let four = machine("4xl4", 24, 4);
+    let (lp, words) = plan("penguin", &four);
+    assert!(staged(&lp), "{lp:?}");
+    assert!(words.contains(": layers 0-") && words.contains(", the head: ") && !words.contains("the whole model"), "{words}");
+    // (one 24 GB card: its last layers in the computer's memory, as before)
+    let one = machine("1xl4", 24, 1);
+    let (lp, _) = plan("penguin", &one);
+    assert!(lp.spread.as_ref().is_some_and(|sp| sp.dense_only()), "{lp:?}");
+    // (two 12 GB cards, which do not hold its stages: one of them with its last layers in the computer's memory, which the placement says, not "the whole model")
+    let two = machine("2x12", 12, 2);
+    let (lp, words) = plan("penguin", &two);
+    let sp = lp.spread.clone().unwrap();
+    assert!(sp.dense_only() && sp.devices.len() == 1, "{sp:?}");
+    assert!(
+        words.contains(&format!("every layer but the last {} layers' dense matrices", sp.dense)) && words.contains("of the last layers' dense matrices"),
+        "{words}"
+    );
+    assert!(!words.contains("the whole model"), "{words}");
+    // (a model of the described layers with experts, Mellum 2.1, is not cut: its stages are not run (`Support::cuts_at`); its experts in the computer's memory)
+    let mellum = "Mellum2.1-12B-A2.5B-Instruct";
+    let (text, table) = recorded_release(mellum);
+    let md = model_dir("described-split", mellum, &text);
+    table.write(&md.join(crate::sizes::GGUF_TENSORS));
+    let f = planned(&args(&["fit", &format!("{}:penguin", md.to_str().unwrap()), "--machine", &two])).unwrap();
+    if let Some(lp) = f.plan.chosen.and_then(|c| c.load) {
+        assert!(lp.spread.as_ref().is_none_or(|sp| sp.cuts.is_empty() || sp.host_bytes > 0), "{}", lp.text());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(d.parent().unwrap());
+}
