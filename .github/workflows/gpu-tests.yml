@@ -379,6 +379,9 @@ jobs:
           for c in qwen35 qwen35-wide qwen35moe dense granite granite-moe kimi glm glm-dsa muse alice hunyuan inkling2; do "$E" splitcheck "$c" --users 4 || failed="$failed $c"; done
           # (#194: the described layers' stages at a lossy level too, as the planner now cuts such a model where one GPU does not hold it: Granite 4.2's layout at wren)
           "$E" splitcheck granite --level wren --users 4 || failed="$failed granite(wren)"
+          # (#194: the described layers with experts, which the planner now cuts where one GPU does not hold the model and the stages hold every expert)
+          for c in mellum flint cohere2-moe minimax; do "$E" splitcheck "$c" --users 4 || failed="$failed $c"; done
+          "$E" splitcheck granite-moe --level kestrel --users 4 || failed="$failed granite-moe(kestrel)"
           [ -z "$failed" ] || { echo "stages on this GPU differ from one GPU for:$failed"; exit 1; }
           # (two models in one process, R16: each with its scheduler in a runtime context of its own, a round of one between two rounds of the other; every reply the reply alone, each context's figures its own)
           "$E" twomodels gemma4 qwen35
