@@ -788,29 +788,119 @@ fn load(layout: &Layout, kn: &Known) -> std::result::Result<Packed, String> {
     pack(layout, &kn.lands, &a).map_err(|e| format!("adapter {}: {e}", kn.name))
 }
 
-/// The loader: a thread of its own that reads an adapter again and packs it (`load`), so that the engine's thread goes on stepping the sequences
-/// running meanwhile. One adapter at a time is asked of it (`Lora::ready`); its answers are taken as each admission begins (`Lora::poll`).
-struct Loader {
-    ask: std::sync::mpsc::Sender<(u32, std::sync::Arc<Known>)>,
-    done: std::sync::mpsc::Receiver<(u32, std::result::Result<Packed, String>)>,
-    asked: std::cell::Cell<Option<u32>>,
-}
+/// A loader's work on one adapter: its packed copy, or why not in words.
+type Work = std::sync::Arc<dyn Fn(&Known) -> std::result::Result<Packed, String> + Send + Sync>;
+/// The two ends of a loader: where an adapter is asked of it, and where its answers come.
+type Ends = (std::sync::mpsc::Sender<(u32, std::sync::Arc<Known>)>, std::sync::mpsc::Receiver<(u32, std::result::Result<Packed, String>)>);
 
-impl Loader {
-    fn new(layout: std::sync::Arc<Layout>) -> std::result::Result<Loader, String> {
+/// How long one reading again may take before the loader is given up on and started again (a disk that does not answer holds no request for ever).
+const LOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+/// How many times a loader is started again (it stopped, or a reading passed LOAD_DEADLINE) before the adapters not in host memory are refused.
+const LOAD_RESTARTS: u32 = 8;
+
+/// A loader thread doing `work`: each adapter asked of it answered, a panic in the work (a damaged or hostile file) answered as an error naming the
+/// adapter, so that every question has its answer.
+fn worker(work: Work) -> Box<dyn Fn() -> std::result::Result<Ends, String>> {
+    Box::new(move || {
+        let work = work.clone();
         let (ask, todo) = std::sync::mpsc::channel::<(u32, std::sync::Arc<Known>)>();
         let (tell, done) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("glyd-lora-loader".into())
             .spawn(move || {
                 for (k, kn) in todo {
-                    if tell.send((k, load(&layout, &kn))).is_err() {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&kn)))
+                        .unwrap_or_else(|_| Err(format!("adapter {}: reading it again stopped the loader (a panic)", kn.name)));
+                    if tell.send((k, r)).is_err() {
                         break;
                     }
                 }
             })
             .map_err(|e| format!("the adapters' loader thread: {e}"))?;
-        Ok(Loader { ask, done, asked: std::cell::Cell::new(None) })
+        Ok((ask, done))
+    })
+}
+
+/// The loader: a thread of its own that reads an adapter again and packs it (`load`), so that the engine's thread goes on stepping the sequences
+/// running meanwhile. One adapter at a time is asked of it (`ask`, from `Lora::ready`); its answers are taken as each admission begins (`take`, from
+/// `Lora::poll`). A loader that is gone (its channel closed, a question it could not be sent) or that has not answered in LOAD_DEADLINE answers the
+/// question in flight with an error and is started again, LOAD_RESTARTS times at most; then it is `dead` and the adapters not in host memory are refused.
+struct Loader {
+    spawn: Box<dyn Fn() -> std::result::Result<Ends, String>>,
+    ends: Ends,
+    asked: std::cell::Cell<Option<(u32, std::time::Instant)>>,
+    broken: std::cell::Cell<bool>,
+    restarts: u32,
+    dead: bool,
+    deadline: std::time::Duration,
+}
+
+impl Loader {
+    fn new(spawn: Box<dyn Fn() -> std::result::Result<Ends, String>>) -> std::result::Result<Loader, String> {
+        let ends = spawn()?;
+        Ok(Loader { spawn, ends, asked: Default::default(), broken: Default::default(), restarts: 0, dead: false, deadline: LOAD_DEADLINE })
+    }
+
+    /// Adapter `k` (`kn`) asked of the loader, where nothing is asked already. A question that cannot be sent marks the loader broken (`take` answers it).
+    fn ask(&self, k: u32, kn: &std::sync::Arc<Known>) {
+        if self.dead || self.asked.get().is_some() {
+            return;
+        }
+        self.asked.set(Some((k, std::time::Instant::now())));
+        if self.ends.0.send((k, kn.clone())).is_err() {
+            self.broken.set(true);
+        }
+    }
+
+    /// The loader's answers: each one it gave; and where it is gone, broken or past the deadline, the question in flight answered with an error and the
+    /// loader started again (logged).
+    fn take(&mut self) -> Vec<(u32, std::result::Result<Packed, String>)> {
+        use std::sync::mpsc::TryRecvError;
+        let mut out = Vec::new();
+        let mut lost = self.broken.replace(false).then(|| "a question could not be sent to it".to_string());
+        loop {
+            match self.ends.1.try_recv() {
+                Ok(x) => {
+                    if self.asked.get().is_some_and(|a| a.0 == x.0) {
+                        self.asked.set(None);
+                    }
+                    out.push(x);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    lost.get_or_insert_with(|| "it stopped".to_string());
+                    break;
+                }
+            }
+        }
+        if self.asked.get().is_some_and(|a| a.1.elapsed() > self.deadline) {
+            lost.get_or_insert_with(|| format!("a reading passed its deadline of {} s", self.deadline.as_secs()));
+        }
+        if let Some(why) = lost {
+            if let Some((k, _)) = self.asked.take() {
+                out.push((k, Err(format!("adapter {k}: the loader gave no answer: {why}"))));
+            }
+            self.restart(&why);
+        }
+        out
+    }
+
+    /// The loader started again (`why` it is), LOAD_RESTARTS times at most; past that, or where it cannot be started, it is `dead`.
+    fn restart(&mut self, why: &str) {
+        if self.restarts >= LOAD_RESTARTS {
+            eprintln!("glyd: the adapters' loader: {why}; it was started again {LOAD_RESTARTS} times: adapters not in host memory are refused from now on");
+            self.dead = true;
+            return;
+        }
+        self.restarts += 1;
+        eprintln!("glyd: the adapters' loader: {why}: started again ({} of {LOAD_RESTARTS})", self.restarts);
+        match (self.spawn)() {
+            Ok(ends) => self.ends = ends,
+            Err(e) => {
+                eprintln!("glyd: {e}: adapters not in host memory are refused from now on");
+                self.dead = true;
+            }
+        }
     }
 }
 
@@ -926,7 +1016,11 @@ impl Lora {
             host_cap,
             hold: pool.hold,
             failed: Default::default(),
-            loader: Loader::new(layout.clone()).map_err(Error)?,
+            loader: Loader::new(worker({
+                let layout = layout.clone();
+                std::sync::Arc::new(move |kn: &Known| load(&layout, kn))
+            }))
+            .map_err(Error)?,
             tick: 0,
             loads: 0,
             reads: 0,
@@ -962,8 +1056,7 @@ impl Lora {
     /// The loader's answers taken (called as each admission begins, so that no copy is let go between a request's `ready` and its `set_slot`): each
     /// copy made kept, each failure logged with its reasons and kept for the next request of that adapter, which is refused in words (`refusal`).
     pub fn poll(&mut self) {
-        while let Ok((k, r)) = self.loader.done.try_recv() {
-            self.loader.asked.set(None);
+        for (k, r) in self.loader.take() {
             match r {
                 Ok(p) => {
                     self.reads += 1;
@@ -998,9 +1091,11 @@ impl Lora {
         if self.host[k as usize - 1].is_some() {
             return self.free_slot(false).is_some();
         }
-        if self.loader.asked.get().is_none() && self.loader.ask.send((k, kn.clone())).is_ok() {
-            self.loader.asked.set(Some(k));
+        if self.loader.dead {
+            // (refused as it is let in: `set_slot`)
+            return true;
         }
+        self.loader.ask(k, kn);
         false
     }
 
@@ -1080,8 +1175,15 @@ impl Lora {
                     return Err(e);
                 }
                 let i = k as usize - 1;
+                if self.host[i].is_none() && self.loader.dead {
+                    return Err(refusal(&self.known[i].name));
+                }
                 if self.host[i].is_none() {
-                    match load(&self.order_layout(), &self.known[i]) {
+                    let layout = self.order_layout();
+                    let kn = self.known[i].clone();
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&layout, &kn)))
+                        .unwrap_or_else(|_| Err(format!("adapter {}: reading it again stopped (a panic)", kn.name)));
+                    match r {
                         Ok(p) => {
                             self.reads += 1;
                             self.keep(k, p);
@@ -1384,6 +1486,85 @@ mod tests {
         assert!(b_rows(p, 2, 2).is_err());
         assert_eq!(b_rows(p, 1, 2).unwrap().len(), 2 * p.rank);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A known adapter of name `name` for the loader's tests (nothing on disk: the work given is the test's).
+    fn known(name: &str) -> std::sync::Arc<Known> {
+        std::sync::Arc::new(Known {
+            name: name.into(),
+            source: String::new(),
+            dir: PathBuf::new(),
+            seal: Seal::default(),
+            shapes: Vec::new(),
+            lands: Vec::new(),
+        })
+    }
+
+    /// The loader's answers, waited for (10 s at most).
+    fn answers(l: &mut Loader) -> Vec<(u32, std::result::Result<Packed, String>)> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let got = l.take();
+            if !got.is_empty() || std::time::Instant::now() > until {
+                return got;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A loader whose work panics on one adapter (a damaged or hostile file) answers it with an error naming it, and is asked the next adapter: before,
+    /// the panic ended its thread with the question in flight never answered, and every later request for an adapter not in a slot waited for ever.
+    #[test]
+    fn a_loader_that_panics_on_an_adapter_refuses_it_and_serves_the_next() {
+        let work: Work = std::sync::Arc::new(|kn: &Known| if kn.name == "bad" { panic!("a damaged file") } else { Ok(Vec::new()) });
+        let mut l = Loader::new(worker(work)).unwrap();
+        l.ask(1, &known("bad"));
+        let got = answers(&mut l);
+        assert!(matches!(&got[..], [(1, Err(e))] if e.contains("adapter bad")), "{:?}", got.iter().map(|g| g.0).collect::<Vec<_>>());
+        assert!(l.asked.get().is_none() && l.restarts == 0);
+        l.ask(2, &known("good"));
+        assert!(matches!(&answers(&mut l)[..], [(2, Ok(_))]));
+    }
+
+    /// A loader whose thread is gone (its channels closed) answers the question in flight with an error, is started again (bounded, logged), and the
+    /// next adapter is read; one that has not answered past its deadline is given up on and started again alike.
+    #[test]
+    fn a_loader_that_is_gone_is_started_again() {
+        let made = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let m = made.clone();
+        let real = worker(std::sync::Arc::new(|_: &Known| Ok(Vec::new())));
+        let spawn: Box<dyn Fn() -> std::result::Result<Ends, String>> = Box::new(move || {
+            // (the first loader is gone at once: no thread at its ends)
+            if m.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let (ask, _) = std::sync::mpsc::channel();
+                let (_, done) = std::sync::mpsc::channel();
+                return Ok((ask, done));
+            }
+            real()
+        });
+        let mut l = Loader::new(spawn).unwrap();
+        l.ask(1, &known("a"));
+        assert!(matches!(&l.take()[..], [(1, Err(_))]));
+        assert_eq!((l.restarts, l.dead, made.load(std::sync::atomic::Ordering::SeqCst)), (1, false, 2));
+        l.ask(2, &known("b"));
+        assert!(matches!(&answers(&mut l)[..], [(2, Ok(_))]));
+        // (past the deadline: a work that does not answer in time)
+        let slow: Work = std::sync::Arc::new(|_: &Known| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(Vec::new())
+        });
+        let mut l = Loader::new(worker(slow)).unwrap();
+        l.deadline = std::time::Duration::from_millis(50);
+        l.ask(3, &known("c"));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(matches!(&l.take()[..], [(3, Err(e))] if e.contains("deadline")));
+        assert_eq!(l.restarts, 1);
+        // (started again past the bound: dead, and asked nothing more)
+        l.restarts = LOAD_RESTARTS;
+        l.restart("a test");
+        assert!(l.dead);
+        l.ask(4, &known("d"));
+        assert!(l.asked.get().is_none());
     }
 
     /// An adapter's modules land on the description's products by their matrices' names: a module stacked with others (q, k and v in one product) on its own
