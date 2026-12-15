@@ -35,8 +35,9 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
   virtual devices (two places of the group on GPU 0, each its own thread), every logit the one-GPU run's to the bit. On
   four A10Gs (24 GB, no peer access between them, so every gather went through the computer's memory) the same random
   models gave the one-GPU run's bits across two GPUs, and DeepSeek-V4's, the described layers', Inkling 2's and Muse
-  Spark's across four. The plain dense kind's do not: its prompt's pass differs in the last bits in the `mma` layout, and
-  every pass does in the `mma12` layout an A10G's plan picks. Nothing about its speed is tuned.
+  Spark's across four; on four L4s (no peer access either) the same, but Muse Spark's prompt pass differs in the last bits
+  (its decode steps do not). The plain dense kind's do not: its prompt's pass differs in the last bits in the `mma`
+  layout (an L4's), and every pass does in the `mma12` layout an A10G's plan picks. Nothing about its speed is tuned.
 
 ### The placement `fit` prints
 
