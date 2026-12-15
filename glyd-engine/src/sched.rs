@@ -3738,7 +3738,17 @@ impl<B: ModelStep> Sched<B> {
         }
         // (its images told to the step again, in this slot: the rows it has not run yet read them, all turn by their positions)
         self.be.images(slot, &s.tokens[..s.prompt], &s.images)?;
-        self.be.adapter(slot, s.reply.adapter)?;
+        // (an adapter that cannot be had now, its files changed since the server started: the request ends in words, its slot given back)
+        if let Err(e) = self.be.adapter(slot, s.reply.adapter) {
+            if e.kind != Kind::Request {
+                return Err(e);
+            }
+            self.be.release(&[slot])?;
+            self.free.as_mut().expect("a slot step").push(slot);
+            self.rt.figures.finished("error", s.began, &s.trace, s.generated);
+            self.pending.push((s.out.clone(), Ev::End(Err(e))));
+            return Ok(true);
+        }
         self.be.prompt_len(slot, s.asked)?;
         s.trace.admit();
         s.ran.get_or_insert_with(std::time::Instant::now);

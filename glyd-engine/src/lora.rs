@@ -193,6 +193,42 @@ pub struct Adapter {
     pub config: Config,
     /// Its updates, one a module, by the matrix's name.
     pub pairs: Vec<Pair>,
+    /// What its two files were as they were read: each one's path with every link resolved, and a SHA-256 of their bytes (`Seal`). An adapter read
+    /// again (`Lora`'s host copies) is held to it.
+    pub seal: Seal,
+}
+
+/// An adapter's two files as one reading found them: the configuration's and the weights' paths, links resolved (a Hub cache's snapshot links to its
+/// blobs), and a SHA-256 of the configuration's bytes then the weights'.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seal {
+    pub files: Vec<PathBuf>,
+    pub digest: String,
+}
+
+/// The seal of the adapter files in `dir` now. Err: a file that cannot be read, in words.
+fn seal_of(dir: &Path) -> std::result::Result<Seal, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut h = Sha256::new();
+    let mut files = Vec::new();
+    for name in [CONFIG, WEIGHTS] {
+        let path = dir.join(name);
+        let real = std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut f = std::fs::File::open(&real).map_err(|e| format!("{}: {e}", real.display()))?;
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| format!("{}: {e}", real.display()))?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        // (the two files apart: the configuration's length said before the weights)
+        h.update(b"\0");
+        files.push(real);
+    }
+    Ok(Seal { files, digest: h.finalize().iter().map(|b| format!("{b:02x}")).collect() })
 }
 
 impl Adapter {
@@ -254,6 +290,8 @@ pub fn read_dir(name: &str, source: &str, dir: &Path) -> std::result::Result<Ada
             format!("{}: no such file (a PEFT adapter's directory holds {CONFIG} and {WEIGHTS})", wpath.display())
         });
     }
+    // (sealed before the files are read and again after: a file changed while it was read is refused, not served as a mix of two)
+    let seal = seal_of(dir)?;
     let file = glyd_gpu::safetensors::File::open(&wpath).map_err(|e| e.to_string())?;
     let mut halves: std::collections::BTreeMap<String, [Option<String>; 2]> = Default::default();
     for (t, _) in &file.tensors {
@@ -284,7 +322,10 @@ pub fn read_dir(name: &str, source: &str, dir: &Path) -> std::result::Result<Ada
         }
         pairs.push(Pair { matrix: format!("{module}.weight"), rank, rows, cols, scale, a: aw, b: bw });
     }
-    Ok(Adapter { name: name.to_string(), source: source.to_string(), dir: dir.to_path_buf(), config, pairs })
+    if seal_of(dir)? != seal {
+        return Err(format!("{}: its files changed while they were read", dir.display()));
+    }
+    Ok(Adapter { name: name.to_string(), source: source.to_string(), dir: dir.to_path_buf(), config, pairs, seal })
 }
 
 /// Where `source` is: a directory that holds an adapter, else a Hub id whose adapter files are downloaded (or found in the cache) now. Err: neither, in words.
@@ -474,9 +515,13 @@ fn member_of(m: &str, matrix: &str) -> bool {
     m == matrix || crate::weights::member_rows(m).is_some_and(|(n, _, _)| n == matrix)
 }
 
-/// B's rows `first..first + count` ([rows, rank] words), the whole where they are all of it.
-fn b_rows(p: &Pair, first: usize, count: usize) -> Vec<u16> {
-    p.b[first * p.rank..(first + count) * p.rank].to_vec()
+/// B's rows `first..first + count` ([rows, rank] words), the whole where they are all of it. Err: rows past B's, in words.
+fn b_rows(p: &Pair, first: usize, count: usize) -> std::result::Result<Vec<u16>, String> {
+    first
+        .checked_add(count)
+        .and_then(|end| p.b.get(first.checked_mul(p.rank)?..end.checked_mul(p.rank)?))
+        .map(<[u16]>::to_vec)
+        .ok_or_else(|| format!("{}: rows {first} to {} of a B of {} words at rank {}", p.matrix, first + count, p.b.len(), p.rank))
 }
 
 // ---- the CPU reference ------------------------------------------------------------------------------------------------------------------------------------
@@ -598,13 +643,41 @@ impl Pool {
 type Packed = Vec<Option<(Vec<u16>, Vec<u16>, f32)>>;
 
 /// What the engine keeps of each adapter it serves to find it again: its name, its source and directory (read again where its host copy was let go),
-/// the matrices of its pairs in order (held to be the same when it is read again), and where each pair lands.
+/// its files' seal and each pair's matrix and shape (rank, rows, cols, A's and B's words) as it was first read, which a reading again must match, and
+/// where each pair lands.
 struct Known {
     name: String,
     source: String,
     dir: PathBuf,
-    matrices: Vec<String>,
+    seal: Seal,
+    shapes: Vec<(String, usize, usize, usize, usize, usize)>,
     lands: Vec<Landing>,
+}
+
+/// Each pair's matrix and shape (rank, rows, cols, A's words, B's words).
+fn shapes(a: &Adapter) -> Vec<(String, usize, usize, usize, usize, usize)> {
+    a.pairs.iter().map(|p| (p.matrix.clone(), p.rank, p.rows, p.cols, p.a.len(), p.b.len())).collect()
+}
+
+/// Adapter `kn` read again from its directory, held to what was served: its files where they were (links resolved alike), their bytes the same (the
+/// seal), every pair's matrix and shape the same. Err: any difference, naming the adapter; the adapter is not used then.
+fn read_again(kn: &Known) -> std::result::Result<Adapter, String> {
+    let changed = |what: &str| format!("adapter {}: {what} since the server started ({}): it is not served until the server starts again", kn.name, kn.dir.display());
+    let now = seal_of(&kn.dir).map_err(|e| format!("adapter {}: read again: {e}", kn.name))?;
+    if now.files != kn.seal.files {
+        return Err(changed("its files are other files (a link changed)"));
+    }
+    if now.digest != kn.seal.digest {
+        return Err(changed("its files changed"));
+    }
+    let a = read_dir(&kn.name, &kn.source, &kn.dir).map_err(|e| format!("adapter {}: read again: {e}", kn.name))?;
+    if a.seal != kn.seal {
+        return Err(changed("its files changed"));
+    }
+    if shapes(&a) != kn.shapes {
+        return Err(changed("its modules' shapes changed"));
+    }
+    Ok(a)
 }
 
 /// The adapters on the GPU of an engine (`Dyn::lora`): each adapted product's targets by (layer, operation), the adapter of each sequence's slot, and the
@@ -664,13 +737,7 @@ impl Lora {
                 }
                 e.2 = e.2.max(a.pairs[l.pair].rank);
             }
-            known.push(Known {
-                name: a.name.clone(),
-                source: a.source.clone(),
-                dir: a.dir.clone(),
-                matrices: a.pairs.iter().map(|p| p.matrix.clone()).collect(),
-                lands,
-            });
+            known.push(Known { name: a.name.clone(), source: a.source.clone(), dir: a.dir.clone(), seal: a.seal.clone(), shapes: shapes(a), lands });
         }
         let mut targets: std::collections::HashMap<(usize, usize), Vec<Target>> = Default::default();
         let (mut bytes, mut rank_max, mut order) = (0usize, 1usize, Vec::new());
@@ -715,7 +782,7 @@ impl Lora {
         // (the first adapters in the host's memory and the GPU's slots, the rest as they are asked for)
         for (k, a) in set.iter().enumerate().take(host_cap) {
             lo.tick += 1;
-            lo.host[k] = Some((lo.pack(k, a), lo.tick));
+            lo.host[k] = Some((lo.pack(k, a).map_err(|e| Error(format!("--lora {}: {e}", a.name)))?, lo.tick));
         }
         for g in 0..gpu.min(n) {
             lo.put(g, g as u32 + 1)?;
@@ -724,8 +791,9 @@ impl Lora {
         Ok(lo)
     }
 
-    /// Adapter `k` (0-based, read as `a`) packed for the stacks: each target's A and B at the target's rank.
-    fn pack(&self, k: usize, a: &Adapter) -> Packed {
+    /// Adapter `k` (0-based, read as `a`) packed for the stacks: each target's A and B at the target's rank. Err: a pair whose shape is not what its
+    /// landing and its target take (a rank past the target's, an A or a B of other lengths), in words: every part is cut with a check.
+    fn pack(&self, k: usize, a: &Adapter) -> std::result::Result<Packed, String> {
         let mut out: Packed = vec![None; self.order.len()];
         for l in &self.known[k].lands {
             let Some(t) = self.order.iter().position(|&(layer, op, i)| (layer, op) == (l.layer, l.op) && self.targets[&(layer, op)][i].col == l.col) else {
@@ -733,17 +801,21 @@ impl Lora {
             };
             let tg = &self.targets[&(l.layer, l.op)][self.order[t].2];
             let (rows, cols, rank) = (tg.rows, tg.cols, tg.rank);
-            let p = &a.pairs[l.pair];
+            let p = a.pairs.get(l.pair).ok_or_else(|| format!("no module {} of {}", l.pair, a.pairs.len()))?;
+            let bad = || format!("{}: A of {} words and B of {} at rank {}, where the product takes [{rank}, {cols}] and [{rows}, {rank}]", p.matrix, p.a.len(), p.b.len(), p.rank);
+            if p.rank > rank || p.cols != cols || p.a.len() != p.rank * cols {
+                return Err(bad());
+            }
             let mut aa = vec![0u16; rank * cols];
-            aa[..p.rank * cols].copy_from_slice(&p.a[..p.rank * cols]);
-            let bb = b_rows(p, l.first, rows);
+            aa[..p.rank * cols].copy_from_slice(&p.a);
+            let bb = b_rows(p, l.first, rows)?;
             let mut b = vec![0u16; rows * rank];
-            for o in 0..rows {
-                b[o * rank..o * rank + p.rank].copy_from_slice(&bb[o * p.rank..(o + 1) * p.rank]);
+            for (o, src) in bb.chunks_exact(p.rank.max(1)).enumerate().take(rows) {
+                b[o * rank..o * rank + p.rank].copy_from_slice(&src[..p.rank]);
             }
             out[t] = Some((aa, b, p.scale));
         }
-        out
+        Ok(out)
     }
 
     /// Adapter `k`'s (1-based) packed copy, read again from its directory where the host let it go (the least recently used copy let go to keep at most
@@ -752,12 +824,10 @@ impl Lora {
         let i = k as usize - 1;
         self.tick += 1;
         if self.host[i].is_none() {
-            let kn = &self.known[i];
-            let a = read_dir(&kn.name, &kn.source, &kn.dir).map_err(|e| Error(format!("adapter {}: read again: {e}", kn.name)))?;
-            if a.pairs.iter().map(|p| &p.matrix).ne(kn.matrices.iter()) {
-                return err(format!("adapter {}: its files at {} are not the adapter served any more", kn.name, kn.dir.display()));
-            }
-            let packed = self.pack(i, &a);
+            // (a request for an adapter whose files changed is refused in words, the server going on: `Kind::Request`)
+            let refused = |e: String| crate::ffi::Error::of(crate::ffi::Kind::Request, e);
+            let a = read_again(&self.known[i]).map_err(refused)?;
+            let packed = self.pack(i, &a).map_err(|e| refused(format!("adapter {}: {e}", self.known[i].name)))?;
             self.reads += 1;
             while self.host.iter().filter(|h| h.is_some()).count() >= self.host_cap {
                 let Some(old) = (0..self.host.len()).filter(|&j| self.host[j].is_some()).min_by_key(|&j| self.host[j].as_ref().map_or(0, |h| h.1)) else {
@@ -1006,7 +1076,14 @@ mod tests {
             assert!(parse_asked(bad).is_err(), "{bad}");
         }
         let set = Set {
-            list: vec![Served::of(&Adapter { name: "a".into(), source: "s".into(), dir: "d".into(), config: c.clone(), pairs: Vec::new() })],
+            list: vec![Served::of(&Adapter {
+                name: "a".into(),
+                source: "s".into(),
+                dir: "d".into(),
+                config: c.clone(),
+                pairs: Vec::new(),
+                seal: Seal::default(),
+            })],
             default: 0,
         };
         assert_eq!((set.select(Some("a")), set.select(Some("base")), set.select(None), set.name(1), set.name(0)), (1, 0, 0, Some("a"), None));
@@ -1045,6 +1122,67 @@ mod tests {
         assert!(read_dir("x", "src", &d).unwrap_err().contains("pickle"));
         assert!(find(&d.join("nothing").display().to_string()).unwrap_err().contains("no such directory"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An adapter read again from its directory (a host copy let go: `Lora::host_copy`) is held to what was served: its files truncated, rewritten at
+    /// another rank, changed in place to bytes of the same length, or swapped for a link to other files, each is refused in words naming the adapter,
+    /// never a panic; the files as they were are read again. A pair whose shape is not what its landing takes is refused by the checked cuts too.
+    #[test]
+    fn an_adapter_whose_files_changed_is_not_read_again() {
+        let root = std::env::temp_dir().join(format!("glyd-lora-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let d = root.join("a");
+        std::fs::create_dir_all(&d).unwrap();
+        let f32s = |n: usize, v: f32| (0..n).flat_map(|i| (v + i as f32 * 0.25).to_le_bytes()).collect::<Vec<u8>>();
+        let (a, b) = ("base_model.model.l.0.q_proj.lora_A.weight", "base_model.model.l.0.q_proj.lora_B.weight");
+        let write = |dir: &Path, r: u64, v: f32| {
+            std::fs::write(dir.join(CONFIG), format!(r#"{{"peft_type":"LORA","r":{r},"lora_alpha":8}}"#)).unwrap();
+            let t = [(a, "F32", vec![r, 4], f32s(r as usize * 4, v)), (b, "F32", vec![3, r], f32s(3 * r as usize, -v))];
+            let t: Vec<(&str, &str, Vec<u64>, &[u8])> = t.iter().map(|(n, k, sh, x)| (*n, *k, sh.clone(), &x[..])).collect();
+            crate::pack::write_safetensors(&dir.join(WEIGHTS), &[], &t).unwrap();
+        };
+        write(&d, 2, 1.0);
+        let served = read_dir("x", "src", &d).unwrap();
+        let kn = Known {
+            name: "x".into(),
+            source: "src".into(),
+            dir: d.clone(),
+            seal: served.seal.clone(),
+            shapes: shapes(&served),
+            lands: Vec::new(),
+        };
+        assert_eq!(read_again(&kn).unwrap().pairs[0].a, served.pairs[0].a);
+        let bytes = std::fs::read(d.join(WEIGHTS)).unwrap();
+        // (truncated)
+        std::fs::write(d.join(WEIGHTS), &bytes[..bytes.len() - 7]).unwrap();
+        let e = read_again(&kn).unwrap_err();
+        assert!(e.starts_with("adapter x: ") && e.contains("changed"), "{e}");
+        // (another rank)
+        write(&d, 4, 1.0);
+        assert!(read_again(&kn).unwrap_err().contains("changed"));
+        // (the same length, other values)
+        write(&d, 2, 3.0);
+        assert_eq!(std::fs::read(d.join(WEIGHTS)).unwrap().len(), bytes.len());
+        assert!(read_again(&kn).unwrap_err().contains("changed"));
+        // (as it was: read again)
+        std::fs::write(d.join(WEIGHTS), &bytes).unwrap();
+        write(&d, 2, 1.0);
+        assert!(read_again(&kn).is_ok());
+        // (a link to other files with the same bytes)
+        #[cfg(unix)]
+        {
+            let other = root.join("b");
+            std::fs::create_dir_all(&other).unwrap();
+            write(&other, 2, 1.0);
+            std::fs::remove_file(d.join(WEIGHTS)).unwrap();
+            std::os::unix::fs::symlink(other.join(WEIGHTS), d.join(WEIGHTS)).unwrap();
+            assert!(read_again(&kn).unwrap_err().contains("other files"));
+        }
+        // (the checked cuts: rows past B's are refused, not a panic)
+        let p = &served.pairs[0];
+        assert!(b_rows(p, 2, 2).is_err());
+        assert_eq!(b_rows(p, 1, 2).unwrap().len(), 2 * p.rank);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// An adapter's modules land on the description's products by their matrices' names: a module stacked with others (q, k and v in one product) on its own
