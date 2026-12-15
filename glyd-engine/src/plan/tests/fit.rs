@@ -45,7 +45,13 @@ fn the_ladder_picks_lossless_then_lossy_then_experts_in_ram() {
     let p = plan(&q9, &none, Ask::default());
     let c = chosen(&p);
     assert_eq!((c.level, c.placement.clone(), c.context, c.unmodelled), ("penguin", Some(Placement::Cpu), crate::runtime::cpu::CPU_CTX, Some(CPU_UNMODELLED)));
-    assert!(p.options.iter().filter(|o| o.level != "penguin").all(|o| o.why.as_ref().is_some_and(|w| w.contains("CPU backend runs the penguin level alone"))));
+    // (the lossy levels fit too, their packs decoded to bf16, held twice while they load; hummingbird is the GPU's)
+    for o in p.options.iter().filter(|o| o.level != "penguin") {
+        match o.level {
+            "hummingbird" => assert_eq!(o.why.as_deref(), Some(CPU_NO_HUMMINGBIRD)),
+            _ => assert!(o.why.is_none() && o.placement == Some(Placement::Cpu) && o.weights == c.weights, "{o:?}"),
+        }
+    }
 }
 
 /// The CPU backend's plan (`cpu_fit`): its weights two bytes a parameter, its keys and values in f32 for the context, the server's own and the margin
@@ -57,6 +63,12 @@ fn the_cpu_backend_plans_in_the_computers_memory() {
     let gib = 1u64 << 30;
     let f = cpu_fit(&sh, 64 * gib, None, 32768).unwrap();
     assert_eq!((f.context, f.weights, f.kv, f.own, f.margin), (8192, 2_000_000_000, 2 * 1000 * 8192, host_own(f.weights), host_margin()));
+    // (a lossy level: its packs decoded to bf16, two bytes a parameter even of a release in f32, and held twice while they load)
+    let l = cpu_fit_at(&sh, 64 * gib, None, 32768, true).unwrap();
+    assert_eq!((l.weights, l.decoding, l.need()), (2_000_000_000, 2_000_000_000, f.need() + 2_000_000_000));
+    assert!(l.text().contains("more while its packs are decoded"), "{}", l.text());
+    assert_eq!(cpu_fit_at(&Shape { release_bits: 32.0, ..sh.clone() }, 64 * gib, None, 32768, true).unwrap().weights, 2_000_000_000);
+    assert_eq!(f.decoding, 0);
     // (room for 4,096 tokens and not 8,192: the shorter context; asked for 8,192: refused)
     let tight = f.need() - f.kv + cpu_bytes(&sh, 4096).1;
     assert_eq!(cpu_fit(&sh, tight, None, 32768).unwrap().context, 4096);

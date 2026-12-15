@@ -1807,8 +1807,12 @@ pub const CPU_UNMODELLED: &str = "the CPU backend's speed is not predicted: it i
 pub const CPU_SPEED_WORDS: &str =
     "no GPU: the CPU backend runs the model, correct and slow; it is the engine's reference arithmetic and nothing on it is tuned, so no speed is predicted";
 
-/// The level the CPU backend runs, the lossless one: the release's weights as stored (a lossy level's packs are made for the GPU's kernels).
+/// The level the CPU backend runs first, the lossless one: the release's weights as stored (a lossy level's packs it decodes to bf16: `cpu_fit_at`).
 pub const CPU_LEVEL: &str = "penguin";
+
+/// Why the CPU backend does not run the hummingbird level: its experts' codebook rows are decoded by the GPU's kernels alone.
+pub const CPU_NO_HUMMINGBIRD: &str =
+    "the CPU backend runs penguin, kestrel, linnet and wren: hummingbird's experts in codebook rows are read by the GPU's kernels alone";
 
 /// What the CPU backend holds of the computer's memory for the model `sh` at `ctx` tokens: its weights as the reference holds them (two bytes a
 /// parameter, bf16 as most releases store them and as an FP8 or FP4 matrix decodes to; four for a release stored in f32), and its sequence's keys,
@@ -1829,17 +1833,23 @@ pub struct CpuFit {
     pub kv: u64,
     pub own: u64,
     pub margin: u64,
+    /// A lossy level's: the decoded tensors held beside the reference's copy of them while the model loads (`CpuModel::load_saved`); 0 at penguin.
+    pub decoding: u64,
 }
 
 impl CpuFit {
     /// The memory it needs free.
     pub fn need(&self) -> u64 {
-        self.weights + self.kv + self.own + self.margin
+        self.weights + self.kv + self.own + self.margin + self.decoding
     }
 
     pub fn text(&self) -> String {
+        let decoding = match self.decoding {
+            0 => String::new(),
+            d => format!(" (and {} more while its packs are decoded, as it loads)", crate::ui::gib(d)),
+        };
         format!(
-            "{} of weights and {} of keys and values for {} tokens in the computer's memory, {} the server's own besides, {} kept for the system (--host-margin GIB sets it)",
+            "{} of weights{decoding} and {} of keys and values for {} tokens in the computer's memory, {} the server's own besides, {} kept for the system (--host-margin GIB sets it)",
             crate::ui::gib(self.weights),
             crate::ui::gib(self.kv),
             self.context,
@@ -1852,9 +1862,16 @@ impl CpuFit {
 /// The CPU backend's plan of `sh` in `free` bytes of the computer's memory: the context asked (`asked`, at most the model's `most`), else the largest of
 /// `CPU_CTX` (src/runtime/cpu.rs) and the shorter ones down to 2,048 that fits; or why none does, in words.
 pub fn cpu_fit(sh: &Shape, free: u64, asked: Option<usize>, most: usize) -> Result<CpuFit, String> {
+    cpu_fit_at(sh, free, asked, most, false)
+}
+
+/// `cpu_fit` at a level: `lossy`, a lossy level's (kestrel, linnet, wren), whose packs are decoded to bf16 as the model loads, two bytes a parameter
+/// whatever the release's own type, and held twice while they load (`CpuFit::decoding`).
+pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, lossy: bool) -> Result<CpuFit, String> {
     let at = |context: usize| {
         let (weights, kv) = cpu_bytes(sh, context);
-        CpuFit { context, weights, kv, own: host_own(weights), margin: host_margin() }
+        let weights = if lossy { ((sh.embed + sh.head + sh.dense + sh.routed) * 2.0) as u64 } else { weights };
+        CpuFit { context, weights, kv, own: host_own(weights), margin: host_margin(), decoding: if lossy { weights } else { 0 } }
     };
     let want = asked.unwrap_or(crate::runtime::cpu::CPU_CTX).min(most.max(1));
     let tries: Vec<usize> = match asked {
@@ -1906,15 +1923,10 @@ fn cpu_plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
     let options: Vec<Candidate> = levels
         .iter()
         .map(|&level| {
-            if level != CPU_LEVEL {
-                return Candidate {
-                    why: Some(format!(
-                        "the CPU backend runs the {CPU_LEVEL} level alone (the release's weights as stored): a lossy level's packs are the GPU's"
-                    )),
-                    ..blank(level)
-                };
+            if level == "hummingbird" {
+                return Candidate { why: Some(CPU_NO_HUMMINGBIRD.to_string()), ..blank(level) };
             }
-            match cpu_fit(sh, m.ram_free, ask.context, most) {
+            match cpu_fit_at(sh, m.ram_free, ask.context, most, level != CPU_LEVEL) {
                 Ok(f) => Candidate { placement: Some(Placement::Cpu), context: f.context, weights: f.weights, kv: f.kv, ..blank(level) },
                 Err(why) => Candidate { why: Some(why), ..blank(level) },
             }
@@ -6323,7 +6335,7 @@ pub mod sizing {
                     "Leave out --split",
                 ));
             };
-            return lossy_chosen(a, &name, layout, &lv, cut, c, devs, asked);
+            return lossy_chosen(a, &name, layout, &lv, cut, c, devs, asked, staged_seqs(a, &lv, cut)?);
         }
         // (served, the executor gives each of --users a sequence of its own in pools of blocks that hold up to the context of each (src/dynamic/rows.rs `page`): the
         // plan counts them. Measured on an A100: Qwen3.5-0.8B served to 8 took 5,054 MiB, planned for one at 3,037)
@@ -6352,7 +6364,7 @@ pub mod sizing {
         // (a GPU that does not hold it whole, of a machine of several: its layers in stages over them, as the dynamic route cuts them, before its experts go to the
         // computer's memory with places on one GPU; not where --expert-cache asks for one GPU's cache)
         if let (Some(cut), true) = (stages, fitted.is_err() && cache.is_none() && devs.len() > 1) {
-            match lossy_stages(&lv, cut, layout, c, devs, asked, host, host_asked) {
+            match lossy_stages(&lv, cut, layout, c, devs, asked, host, host_asked, staged_seqs(a, &lv, cut)?) {
                 Ok(p) => return Ok(p),
                 Err(why) => also = format!("; in stages over its {} GPUs {why}", devs.len()),
             }
@@ -6520,6 +6532,14 @@ pub mod sizing {
         Ok(p)
     }
 
+    /// The sequences a lossy level's stages hold (`lossy_stages`, `lossy_chosen`): a server's users (`--users`), each one's own in every stage as the
+    /// executor's stages keep them (`Dyn::add_seqs`, #614), where its layers hold several sequences (no operation that keeps a sequence's data outside its rings
+    /// and states: `rows::one_sequence_op`) and its row has no drafting head; else one, as a run's.
+    fn staged_seqs(a: &Args, lv: &LevelOf, cut: &LayerBytes) -> Done<usize> {
+        let users = users_asked(a)?;
+        Ok(if served(a) && users > 1 && !lv.row.drafts && crate::dynamic::one_sequence_op(&cut.low).is_none() { users } else { 1 })
+    }
+
     /// A lossy level's layers cut into stages over the GPUs `devs` by the dynamic route's rule (`size_dynamic_held`'s): each GPU's room its free memory less the
     /// reserve and the lossy engine's work (each stage is one engine); each layer its bytes at the level and its share of one sequence's keys, values and states
     /// at the context (`rows::layer_rooms`: stages hold one sequence, as the dynamic route's do), the rest (the embedding, the head) half with the first stage
@@ -6537,6 +6557,7 @@ pub mod sizing {
         asked: Option<usize>,
         host: Option<u64>,
         asked_host: Option<u64>,
+        seqs: usize,
     ) -> Result<LoadPlan, String> {
         let nl = cut.whole.len();
         // (each GPU's room less its engine's work; and less the vision tower's room, which the GPU of the first stage keeps: any of them may be that one)
@@ -6549,11 +6570,22 @@ pub mod sizing {
         };
         let (free, fixed) = (devs.iter().map(|t| t.free).sum::<u64>(), lv.tower + devs.iter().map(|t| LOSSY_WORK + reserve_of(t.free)).sum::<u64>());
         let mut why = String::new();
+        // (a server's users each a sequence of its own in every stage, each user's keys, values and states of its layers at the context (`Dyn::add_seqs`, #614), as
+        // the dynamic route's stages hold them: at the longest context where they fit so, every expert on the GPUs; else one sequence, as before)
+        if seqs > 1 {
+            for &ctx in &tries {
+                let kv: Vec<u64> = crate::dynamic::layer_rooms(&cut.low, ctx, lv.chunk).iter().map(|k| k * seqs as u64).collect();
+                let per: Vec<u64> = cut.whole.iter().zip(&kv).map(|(w, k)| w + k).collect();
+                if let Some((cuts, devices)) = plan_cuts_at(&per, rest, &room, &starts) {
+                    return Ok(staged(lv, cut, layout, ctx, &kv, devs, cuts, devices, None, seqs));
+                }
+            }
+        }
         for ctx in tries {
             let kv = crate::dynamic::layer_rooms(&cut.low, ctx, lv.chunk);
             let per: Vec<u64> = cut.whole.iter().zip(&kv).map(|(w, k)| w + k).collect();
             if let Some((cuts, devices)) = plan_cuts_at(&per, rest, &room, &starts) {
-                return Ok(staged(lv, cut, layout, ctx, &kv, devs, cuts, devices, None));
+                return Ok(staged(lv, cut, layout, ctx, &kv, devs, cuts, devices, None, 1));
             }
             let seq = kv.iter().sum::<u64>();
             let Some(src) = lv.experts.as_ref() else {
@@ -6564,7 +6596,7 @@ pub mod sizing {
             let least = 2 * src.top_k;
             let ask = CacheAsk { least: Some(least), ram_least: Some(least), host_memory: asked_host };
             match expert_cache_with(src, ask, &room, &kv, host) {
-                Ok(k) => return Ok(staged(lv, cut, layout, ctx, &kv, devs, k.cuts.clone(), k.devices.clone(), Some((src, k)))),
+                Ok(k) => return Ok(staged(lv, cut, layout, ctx, &kv, devs, k.cuts.clone(), k.devices.clone(), Some((src, k)), 1)),
                 Err(CacheShort::Memory { free: h }) => {
                     why =
                         format!("with its experts in the computer's memory it needs {}, and this computer has {} free", super::host_need_words(src.all), gib(h))
@@ -6593,8 +6625,8 @@ pub mod sizing {
     }
 
     /// `--split CUTS [--devices GPUS]` at a lossy level whose layers are cut (`lossy_plan_inner`): the layers before each cut on the GPUs named in order
-    /// (`split::split_args`: GPU 0 for each where none are named; a GPU named twice holds both stages), every expert on them, one sequence at the context asked
-    /// (else LOSSY_CTX, the model's longest where shorter); refused in words where the cuts are not inside the layers in order with one GPU more than cuts, a
+    /// (`split::split_args`: GPU 0 for each where none are named; a GPU named twice holds both stages), every expert on them, `seqs` sequences (a server's
+    /// users, `staged_seqs`) where each GPU holds its stages with them, else one, at the context asked (else LOSSY_CTX, the model's longest where shorter); refused in words where the cuts are not inside the layers in order with one GPU more than cuts, a
     /// stage begins at a layer that takes a part of one before it (`stage_starts`), a GPU is not this machine's, or a GPU's stages take more than its room.
     #[allow(clippy::too_many_arguments)]
     fn lossy_chosen(
@@ -6606,6 +6638,7 @@ pub mod sizing {
         c: &ModelConfig,
         devs: &[Target],
         asked: Option<usize>,
+        seqs: usize,
     ) -> Done<LoadPlan> {
         let (cuts, devices) = crate::dynamic::split::split_args(a).map_err(|e| Refusal::new(e.msg, "--split 31 --devices 0,1"))?;
         let nl = cut.whole.len();
@@ -6629,42 +6662,51 @@ pub mod sizing {
             return Err(Refusal::new(format!("--devices: there is no GPU {d} here"), "Name the GPUs nvidia-smi lists"));
         }
         let ctx = asked.unwrap_or(LOSSY_CTX.min(lv.max_pos.max(LOSSY_MIN_CTX)));
-        let kv = crate::dynamic::layer_rooms(&cut.low, ctx, lv.chunk);
+        let one = crate::dynamic::layer_rooms(&cut.low, ctx, lv.chunk);
         let rest = lv.weights.saturating_sub(cut.whole.iter().sum());
         let bounds: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain(std::iter::once(nl)).collect();
-        // (each GPU's stages: their layers' bytes and their share of the sequence, the rest half with the first and half with the last)
-        for t in devs.iter().filter(|t| devices.contains(&t.ordinal)) {
-            let on = devices.iter().filter(|&&d| d == t.ordinal).count() as u64;
-            let held: u64 = (0..devices.len())
-                .filter(|&k| devices[k] == t.ordinal)
-                .map(|k| {
-                    let (from, to) = (bounds[k], bounds[k + 1]);
-                    (from..to).map(|l| cut.whole[l] + kv[l]).sum::<u64>()
-                        + if k == 0 { rest / 2 } else { 0 }
-                        + if k + 1 == devices.len() { rest - rest / 2 } else { 0 }
-                })
-                .sum();
-            // (each stage its own engine's work: a GPU named twice holds two; the first stage's GPU the vision tower's room too)
-            let tower = if devices.first() == Some(&t.ordinal) { lv.tower } else { 0 };
-            let room = t.free.saturating_sub(on * LOSSY_WORK + tower + reserve_of(t.free));
-            if held > room {
-                return Err(Refusal::unsupported(
-                    format!(
-                        "{name} at the {} level cut before {cuts:?}: GPU {} takes about {} of its stages' weights and sequence at {ctx} tokens of context, and has {} for them",
-                        level_name(layout),
-                        t.ordinal,
-                        gib(held),
-                        gib(room)
-                    ),
-                    "Cut elsewhere, or leave out --split: the plan cuts the layers as the GPUs hold them",
-                ));
-            }
+        // (each GPU's stages: their layers' bytes and their share of the sequences, the rest half with the first and half with the last; the first GPU whose
+        // stages take more than its room, with what they take and what it has)
+        let over = |kv: &[u64]| -> Option<(i32, u64, u64)> {
+            devs.iter().filter(|t| devices.contains(&t.ordinal)).find_map(|t| {
+                let on = devices.iter().filter(|&&d| d == t.ordinal).count() as u64;
+                let held: u64 = (0..devices.len())
+                    .filter(|&k| devices[k] == t.ordinal)
+                    .map(|k| {
+                        let (from, to) = (bounds[k], bounds[k + 1]);
+                        (from..to).map(|l| cut.whole[l] + kv[l]).sum::<u64>()
+                            + if k == 0 { rest / 2 } else { 0 }
+                            + if k + 1 == devices.len() { rest - rest / 2 } else { 0 }
+                    })
+                    .sum();
+                // (each stage its own engine's work: a GPU named twice holds two; the first stage's GPU the vision tower's room too)
+                let tower = if devices.first() == Some(&t.ordinal) { lv.tower } else { 0 };
+                let room = t.free.saturating_sub(on * LOSSY_WORK + tower + reserve_of(t.free));
+                (held > room).then_some((t.ordinal, held, room))
+            })
+        };
+        // (a server's users where every GPU holds its stages with each user's sequence, as the plan's own cut holds them (`lossy_stages`))
+        let many: Vec<u64> = one.iter().map(|k| k * seqs as u64).collect();
+        if seqs > 1 && over(&many).is_none() {
+            return Ok(staged(lv, cut, layout, ctx, &many, devs, cuts, devices, None, seqs));
         }
-        Ok(staged(lv, cut, layout, ctx, &kv, devs, cuts, devices, None))
+        let kv = one;
+        if let Some((gpu, held, room)) = over(&kv) {
+            return Err(Refusal::unsupported(
+                format!(
+                    "{name} at the {} level cut before {cuts:?}: GPU {gpu} takes about {} of its stages' weights and sequence at {ctx} tokens of context, and has {} for them",
+                    level_name(layout),
+                    gib(held),
+                    gib(room)
+                ),
+                "Cut elsewhere, or leave out --split: the plan cuts the layers as the GPUs hold them",
+            ));
+        }
+        Ok(staged(lv, cut, layout, ctx, &kv, devs, cuts, devices, None, 1))
     }
 
-    /// The plan of a lossy level in stages (`lossy_stages`, `lossy_chosen`): stage k the layers from its cut on `devices[k]`, one sequence of `ctx` tokens (`kv`
-    /// each layer's share), each GPU the lossy engine's work and the reserve; every expert on the GPUs, or (`cached`: its source and the rule's plan) in the
+    /// The plan of a lossy level in stages (`lossy_stages`, `lossy_chosen`): stage k the layers from its cut on `devices[k]`, `seqs` sequences of `ctx` tokens
+    /// (`kv` each layer's share of them all), each GPU the lossy engine's work and the reserve; every expert on the GPUs, or (`cached`: its source and the rule's plan) in the
     /// computer's memory and each stage's places of them.
     #[allow(clippy::too_many_arguments)]
     fn staged(
@@ -6677,6 +6719,7 @@ pub mod sizing {
         cuts: Vec<usize>,
         devices: Vec<i32>,
         cached: Option<(&CacheOf, Cached)>,
+        seqs: usize,
     ) -> LoadPlan {
         let used: Vec<&Target> = devs.iter().filter(|t| devices.contains(&t.ordinal)).collect();
         let seq = kv.iter().sum::<u64>();
@@ -6710,7 +6753,7 @@ pub mod sizing {
             level: level_name(layout),
             layout,
             context: ctx,
-            users: 1,
+            users: seqs,
             chunk: lv.chunk,
             weights: lv.weights,
             bf16: lv.bf16,

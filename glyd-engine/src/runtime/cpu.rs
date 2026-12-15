@@ -9,6 +9,9 @@
 //! It is a scheduler's step of one sequence at a time (`ModelStep` in slot mode, one slot) and the `Gen` of `run`'s one answer and chat. `glyd run` and
 //! `glyd serve` load it with `--device cpu`, and where no GPU is found (src/cli.rs `load_cpu`). What it refuses, in words: a model whose description
 //! the reference does not run (its loader's refusal, named), a prompt with images, a prompt longer than its context.
+//!
+//! At a lossy level (kestrel, linnet, wren) and from a saved directory it runs the save's packs decoded on the CPU (`load_saved`): the level's own values,
+//! the reference's arithmetic. Hummingbird is the GPU's (`plan::CPU_NO_HUMMINGBIRD`).
 
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::{eos_ids, ModelConfig};
@@ -82,7 +85,31 @@ impl CpuModel {
     pub fn load(dir: &Path, c: &ModelConfig, ctx: usize) -> Result<CpuModel> {
         let (d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;
         let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
-        let mut m = RefModel::load(&d, &described_source(&ck, &d)).map_err(|e| e.context(&format!("{label}: the CPU backend")))?;
+        let m = RefModel::load(&d, &described_source(&ck, &d)).map_err(|e| e.context(&format!("{label}: the CPU backend")))?;
+        Self::held(m, dir, c, ctx)
+    }
+
+    /// The saved directory `dir` (a glyd-v7 save: a lossy level's packs, kestrel's, linnet's or wren's, or penguin's lossless ones) on the CPU, for sequences
+    /// of up to `ctx` tokens: every pack decoded on the CPU by glyd-gpu's reader (`save::decoded_each`, after `verify` has held each to its digest) into the
+    /// values the level's kernels multiply by, each a bf16, and run by the reference as a release's bf16 weights are. So a level's replies are its weights'
+    /// with the reference's arithmetic; its memory is not the level's: the weights are held decoded, as bf16, and while they load the decoded tensors and the
+    /// reference's copy are both held (`plan::cpu_fit`'s `lossy`).
+    pub fn load_saved(dir: &Path, c: &ModelConfig, ctx: usize, threads: usize) -> Result<CpuModel> {
+        use std::collections::HashMap;
+        let (d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;
+        let mut held: HashMap<String, (Vec<usize>, glyd_gpu::save::Values)> = HashMap::new();
+        glyd_gpu::save::decoded_each(dir, threads.max(1), &glyd_gpu::save::Decoder::Cpu, &mut |n, s, v| {
+            held.insert(n, (s.iter().map(|&x| x as usize).collect(), v));
+        })
+        .map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+        let src = |n: &str| held.get(n).map(|(s, v)| (s.clone(), v.f32s()));
+        let m = RefModel::load(&d, &src).map_err(|e| e.context(&format!("{label}: the CPU backend")))?;
+        drop(held);
+        Self::held(m, dir, c, ctx)
+    }
+
+    /// The model `m` the reference loaded from `dir` (its config.json parsed once: `c`), with its token map, its end tokens and an empty sequence.
+    fn held(mut m: RefModel, dir: &Path, c: &ModelConfig, ctx: usize) -> Result<CpuModel> {
         put_token_map(&mut m, dir)?;
         let generation = std::fs::read_to_string(dir.join("generation_config.json")).ok();
         let mut eos = eos_ids(&c.text, generation.as_deref());
