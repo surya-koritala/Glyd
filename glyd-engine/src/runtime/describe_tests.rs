@@ -10711,6 +10711,17 @@ fn nemotron_3_embed_is_the_dense_kind_read_both_ways_and_alone() {
     for part in ["model.vision_tower.", "model.multi_modal_projector.", "language_model.score."] {
         assert!(d.unread.iter().any(|u| u == part), "{part}: {:?}", d.unread);
     }
+    // (the wrapper's base model saved alone, as Nemotron 3.5 Embed is released: the text model under `language_model.`, the tower and projector with no
+    // `model.` before them)
+    let mut base = wrapped(config());
+    base["architectures"] = serde_json::json!(["Mistral3Model"]);
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let names = d.names();
+    assert!(names.contains("language_model.embed_tokens.weight") && names.contains("language_model.layers.1.mlp.down_proj.weight"), "{names:?}");
+    assert!(d.head.is_none() && names.iter().all(|n| n.starts_with("language_model.")), "{names:?}");
+    for part in ["vision_tower.", "multi_modal_projector."] {
+        assert!(d.unread.iter().any(|u| u == part), "{part}: {:?}", d.unread);
+    }
     refused(wrapped(writes_text()), "as a model that writes text is not read yet");
     let mut other = wrapped(config());
     other["model_type"] = serde_json::json!("pixtral_wrapper");

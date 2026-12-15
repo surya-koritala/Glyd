@@ -103,12 +103,16 @@ pub const ALPAMAYO: Convention =
 pub const GRANITE_SPEECH: Convention =
     Convention { name: "Granite Speech", head: "language_model.lm_head.weight", unread: &["encoder.", "projector.", "weight", "bias"], ..HF };
 
-/// Mistral 3's (its wrapper `mistral3`) as its retrieval releases have it (Nemotron 3.5 Rerank's, whose text model reads both ways): Hugging Face's, the
-/// text model under `model.language_model.`, its head the embedding; the Pixtral vision tower and its projector into the text model's width, which a text
-/// input does not run, and the score head the release's own class keeps beside them (`language_model.score.`), which the engine does not run: the reranker's
-/// scores are its sentence-transformers Dense module's (src/embed.rs), the same matrix.
-pub const MISTRAL3_RETRIEVAL: Convention =
-    Convention { name: "Mistral 3 (retrieval)", unread: &["model.vision_tower.", "model.multi_modal_projector.", "language_model.score."], ..HF };
+/// Mistral 3's (its wrapper `mistral3`) as its retrieval releases have it (Nemotron 3.5 Rerank's and Embed's, whose text model reads both ways): Hugging
+/// Face's, the text model under `model.language_model.` (under `language_model.` where the wrapper's base model is saved alone, `Mistral3Model`: Nemotron
+/// 3.5 Embed's), its head the embedding; the Pixtral vision tower and its projector into the text model's width, under either, which a text input does not
+/// run, and the score head the release's own class keeps beside them (`language_model.score.`), which the engine does not run: the reranker's scores are its
+/// sentence-transformers Dense module's (src/embed.rs), the same matrix.
+pub const MISTRAL3_RETRIEVAL: Convention = Convention {
+    name: "Mistral 3 (retrieval)",
+    unread: &["model.vision_tower.", "model.multi_modal_projector.", "vision_tower.", "multi_modal_projector.", "language_model.score."],
+    ..HF
+};
 
 /// Granite Docling's (its wrapper `granite_docling`): Hugging Face's, the text model under `model.text_model.`, its head `lm_head` (the embedding, as
 /// released); the vision encoder with its connectors (`model.vision_model.`) and the router that picks a page's connector (`model.density_router.`), which

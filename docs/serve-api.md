@@ -579,8 +579,10 @@ encoders (BERT-style models).
 - `/v1/embeddings`: `input` a string, a list of strings, a list of token ids or a list of such lists; `encoding_format` `float` (the default) or `base64`
   (each vector's little-endian f32 bytes); `dimensions` where the release says its vector may be cut (`matryoshka_dimensions` or `is_matryoshka` in
   config.json, as vLLM reads them; the first dimensions, normalised again), refused in vLLM's words otherwise; `add_special_tokens` (vLLM's, true unless
-  set). The answer is OpenAI's (`object` `list`, `data` with each `embedding` and its `index`, `model`, `usage` with `prompt_tokens` and `total_tokens`).
-  An input past what the model takes is 400 with the count.
+  set); `input_type`, the name of one of the release's prompts (`config_sentence_transformers.json`'s `prompts`, as vLLM's `/v2/embed` reads them), put
+  before each text in place of the default (`passage` is taken for `document` where the release names no `passage`, as NVIDIA's embedding API calls it);
+  a name the release does not give is 400 with the names it does. The answer is OpenAI's (`object` `list`, `data` with each `embedding` and its `index`,
+  `model`, `usage` with `prompt_tokens` and `total_tokens`). An input past what the model takes is 400 with the count.
 - `/api/embed`: `input` a string or a list; `truncate` (true unless set: an input past what the model takes is cut to it, else 400); `dimensions`. Every vector
   is normalised, as Ollama's are. The answer has `model`, `embeddings`, `total_duration`, `load_duration` and `prompt_eval_count`.
 - `/api/embeddings` (Ollama's older route): `prompt`, one vector, the model's own, as `{"embedding": [...]}`.

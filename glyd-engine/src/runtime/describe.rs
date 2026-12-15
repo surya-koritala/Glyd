@@ -939,6 +939,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
             return err(format!("{}: Ministral 3 inside a wrapper other than Mistral 3's (mistral3) is not read", c.model_type));
         }
         let tied_top = c.top.get("tie_word_embeddings").and_then(|v| v.as_bool());
+        // (the wrapper's base model saved alone, `Mistral3Model` with no head, as Nemotron 3.5 Embed is released: its names have no `model.` before them)
+        let prefix = if c.arch == "Mistral3Model" { "language_model." } else { prefix };
         return llama_in(tc, prefix, "ministral3", tied_top, &names::MISTRAL3_RETRIEVAL);
     }
     match c.model_type.as_str() {

@@ -1,5 +1,6 @@
 //! The embedding routes (#175): OpenAI's `POST /v1/embeddings` (`input` a string, a list of strings, a list of token ids or a list of such lists;
-//! `encoding_format` float or base64; `dimensions` where the release says its vector may be cut; vLLM's `add_special_tokens`), Ollama's `POST /api/embed`
+//! `encoding_format` float or base64; `dimensions` where the release says its vector may be cut; vLLM's `add_special_tokens`; `input_type`, the name of
+//! one of the release's prompts put before each text, as vLLM's and Cohere's embedding requests name it), Ollama's `POST /api/embed`
 //! (`input` a string or a list; `truncate`, `dimensions`; every vector normalised, as Ollama's are) and its older `POST /api/embeddings` (`prompt`: one
 //! vector, the model's own). The inputs are tokenized here (the tokenizer's special tokens added, as sentence-transformers' tokenizer call adds them, the
 //! release's default prompt before the text), run on the engine's thread (`Job::Embed`: each input's final hidden states, `sched::ModelStep::hidden`) and
@@ -51,15 +52,15 @@ pub(super) fn openai_inputs(v: Option<&Value>) -> std::result::Result<Vec<Input>
     }
 }
 
-/// Each input's tokens: a text's with the tokenizer's special tokens where `special` and the release's prompt before it, ids as they are (within the
-/// vocabulary). Past what an input may have (`Spec::most`): cut to it where `truncate`, else refused (400) in vLLM's words.
-fn tokens_of(sh: &Shared, spec: &Spec, inputs: Vec<Input>, special: bool, truncate: bool) -> std::result::Result<Vec<Vec<u32>>, (u16, String)> {
+/// Each input's tokens: a text's with the tokenizer's special tokens where `special` and `prompt` (the release's default, or the one a request names)
+/// before it, ids as they are (within the vocabulary). Past what an input may have (`Spec::most`): cut to it where `truncate`, else refused (400) in vLLM's words.
+fn tokens_of(sh: &Shared, spec: &Spec, inputs: Vec<Input>, prompt: &str, special: bool, truncate: bool) -> std::result::Result<Vec<Vec<u32>>, (u16, String)> {
     let most = spec.most();
     inputs
         .into_iter()
         .map(|i| {
             let mut t = match i {
-                Input::Text(text) => sh.tok.encode_with(&format!("{}{text}", spec.prompt), special).map_err(|e| (400, e.msg))?,
+                Input::Text(text) => sh.tok.encode_with(&format!("{prompt}{text}"), special).map_err(|e| (400, e.msg))?,
                 Input::Ids(t) => {
                     if let Some(&x) = t.iter().find(|&&x| x as usize >= sh.vocab) {
                         return Err((400, format!("token id {x} is outside the model's vocabulary of {}", sh.vocab)));
@@ -166,7 +167,14 @@ fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
         Some(d) => Some(spec.cut_check(d.as_i64().ok_or((400, "dimensions must be an integer".to_string()))?, &sh.name).map_err(|m| (400, m))?),
     };
     let special = v.get("add_special_tokens").and_then(Value::as_bool).unwrap_or(true);
-    let tokens = tokens_of(sh, spec, inputs, special, false)?;
+    // (vLLM's and Cohere's `input_type`: the release's prompt of that name before each text, in place of its default)
+    let named = match v.get("input_type") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(n)) => Some(n.as_str()),
+        Some(_) => return Err((400, "input_type must be a string: the name of one of the model's prompts".to_string())),
+    };
+    let prompt = spec.prompt_named(named).map_err(|m| (400, m))?;
+    let tokens = tokens_of(sh, spec, inputs, prompt, special, false)?;
     let used: usize = tokens.iter().map(Vec::len).sum();
     let data: Vec<String> = vectors(sh, tx, spec, tokens)?
         .into_iter()
@@ -215,7 +223,7 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
         if text.is_empty() {
             return Ok("{\"embedding\":[]}".to_string());
         }
-        let tokens = tokens_of(sh, spec, vec![Input::Text(text.to_string())], true, true)?;
+        let tokens = tokens_of(sh, spec, vec![Input::Text(text.to_string())], &spec.prompt, true, true)?;
         let e = vectors(sh, tx, spec, tokens)?.pop().unwrap_or_default();
         return Ok(format!("{{\"embedding\":{}}}", json_floats(&e)));
     }
@@ -233,7 +241,7 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
         Some(d) => Some(spec.cut_check(d, &model).map_err(|m| (400, m))?),
     };
     let truncate = v.get("truncate").and_then(Value::as_bool).unwrap_or(true);
-    let tokens = tokens_of(sh, spec, inputs, true, truncate)
+    let tokens = tokens_of(sh, spec, inputs, &spec.prompt, true, truncate)
         .map_err(|(c, m)| (c, if m.contains("maximum context length") { "the input length exceeds the context length".into() } else { m }))?;
     let used: usize = tokens.iter().map(Vec::len).sum();
     let found = if tokens.is_empty() { Vec::new() } else { vectors(sh, tx, spec, tokens)? };
@@ -291,6 +299,8 @@ pub(super) mod tests {
         std::fs::write(dir.join("config.json"), format!("{{\"hidden_size\":{FAKE_WIDTH},\"is_causal\":{}{mat}}}", !both_ways)).unwrap();
         std::fs::write(dir.join("modules.json"), modules).unwrap();
         std::fs::write(dir.join("1_Pooling/config.json"), format!("{{\"embedding_dimension\":{FAKE_WIDTH},\"pooling_mode\":\"{}\"}}", pooling.name())).unwrap();
+        // (two named prompts and no default, as Nemotron 3.5 Embed's files say them)
+        std::fs::write(dir.join("config_sentence_transformers.json"), r#"{"prompts":{"query":" w7","document":" w9"},"default_prompt_name":null}"#).unwrap();
         let spec = Spec::read(&dir).unwrap().unwrap();
         spec.set_most(most);
         let _ = rt.embedding.set(spec);
@@ -386,6 +396,34 @@ pub(super) mod tests {
         let (st, b) = call(addr, "/v1/embeddings", r#"{"input":[3,5,7],"encoding_format":"base64"}"#);
         assert_eq!(st, 200);
         assert_eq!(at(&json::parse(&b).unwrap(), &["data", "0", "embedding"]).as_str(), Some(base64(&three).as_str()));
+    }
+
+    /// `input_type` names one of the release's prompts, put before each text (`query`, `document`, and NVIDIA's `passage` for `document`): the vector is the
+    /// one of the text with that prompt typed before it; with none, the text alone (the release names no default). A name the release does not give, or
+    /// one that is not a string, is refused in vLLM's words; token ids take no prompt.
+    #[test]
+    fn input_type_puts_the_named_prompt_before_each_text() {
+        let addr = serve_embedding(Pooling::Mean, true, false, None, 32);
+        let vector = |body: &str| {
+            let (st, b) = call(addr, "/v1/embeddings", body);
+            assert_eq!(st, 200, "{body}: {b}");
+            let v = json::parse(&b).unwrap();
+            (floats(at(&v, &["data", "0", "embedding"])), f64_of(at(&v, &["usage", "prompt_tokens"])))
+        };
+        assert_eq!(vector(r#"{"input":" w3 w5","input_type":"query"}"#), (expected(Pooling::Mean, &toks(" w7 w3 w5"), false, true), 3.0));
+        assert_eq!(vector(r#"{"input":[" w3 w5"],"input_type":"query"}"#), vector(r#"{"input":" w7 w3 w5"}"#));
+        assert_eq!(vector(r#"{"input":" w3","input_type":"document"}"#).0, expected(Pooling::Mean, &toks(" w9 w3"), false, true));
+        assert_eq!(vector(r#"{"input":" w3","input_type":"passage"}"#), vector(r#"{"input":" w3","input_type":"document"}"#));
+        assert_eq!(vector(r#"{"input":" w3","input_type":null}"#), (expected(Pooling::Mean, &toks(" w3"), false, true), 1.0));
+        assert_eq!(vector(r#"{"input":[3,5],"input_type":"query"}"#).0, expected(Pooling::Mean, &[3, 5], false, true));
+        for (body, said) in [
+            (r#"{"input":"w3","input_type":"search"}"#, "Unsupported input_type \"search\". Supported values: document, query"),
+            (r#"{"input":"w3","input_type":1}"#, "input_type must be a string"),
+        ] {
+            let (st, b) = call(addr, "/v1/embeddings", body);
+            let m = at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().unwrap_or("").to_string();
+            assert!(st == 400 && m.contains(said), "{body}: {st} {b}");
+        }
     }
 
     /// What OpenAI's route refuses, in words: a malformed input, an unknown encoding, a cut the release does not allow, an input past what the model takes;
