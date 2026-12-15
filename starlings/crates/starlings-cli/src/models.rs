@@ -51,9 +51,9 @@ pub fn run(mut paths: Paths, args: &[OsString]) -> Result<()> {
         [command, file] if command == "execution-digest" || command == "route-digest" => {
             let (directory, name) = crate::cluster::private_parent(Path::new(file))?;
             let digest = if command == "execution-digest" {
-                starlings_protocol::content_hash(&crate::cluster::read::<
-                    crate::routes::WorkerRoute,
-                >(&directory, &name)?)
+                starlings_protocol::content_hash(
+                    &crate::cluster::read::<crate::routes::WorkerRoute>(&directory, &name)?,
+                )
             } else {
                 starlings_protocol::content_hash(&crate::cluster::read::<
                     crate::routes::CoordinatorRoute,
@@ -65,9 +65,9 @@ pub fn run(mut paths: Paths, args: &[OsString]) -> Result<()> {
         [command, file] if command == "stage-digest" || command == "pipeline-digest" => {
             let (directory, name) = crate::cluster::private_parent(Path::new(file))?;
             let digest = if command == "stage-digest" {
-                starlings_protocol::content_hash(&crate::cluster::read::<
-                    crate::routes::StageRoute,
-                >(&directory, &name)?)
+                starlings_protocol::content_hash(
+                    &crate::cluster::read::<crate::routes::StageRoute>(&directory, &name)?,
+                )
             } else {
                 starlings_protocol::content_hash(&crate::cluster::read::<
                     crate::routes::PipelineRoute,

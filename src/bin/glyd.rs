@@ -323,7 +323,9 @@ fn cluster(words: &[String]) -> ! {
 /// `glyd cluster` in a build without it (the codec's alone).
 #[cfg(not(feature = "cluster"))]
 fn cluster(_: &[String]) -> ! {
-    eprintln!("glyd cluster: this build of glyd has no cluster commands (the release's has them: install.sh). A file named cluster is compressed as ./cluster.");
+    eprintln!(
+        "glyd cluster: this build of glyd has no cluster commands (the release's has them: install.sh). A file named cluster is compressed as ./cluster."
+    );
     std::process::exit(3);
 }
 

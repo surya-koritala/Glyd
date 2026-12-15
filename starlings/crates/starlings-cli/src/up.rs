@@ -7,12 +7,12 @@
 //! invitation, the model's context and this GPU's free memory) and the approval code (the other
 //! machine's node, fingerprint, address, engine, model and free memory). From the same numbers
 //! both sides plan the same split. Neither machine runs a model before its operator confirms.
-use base64::Engine as _;
-use starlings_adapters::partial::glyd;
 use crate::{
     routes::{PipelineRoute, PipelineStage, StageRoute},
     split::{self, Shape},
 };
+use base64::Engine as _;
+use starlings_adapters::partial::glyd;
 use starlings_protocol::{Digest, Version};
 use starlings_security::{Invitation, PrivateDir};
 use std::{
@@ -315,7 +315,12 @@ fn cli(state: &Path, args: &[&str]) -> Result<String> {
     if out.status.success() {
         Ok(text)
     } else {
-        Err(format!("{} {}: {}", crate::app::host().name, args.join(" "), text.trim()))
+        Err(format!(
+            "{} {}: {}",
+            crate::app::host().name,
+            args.join(" "),
+            text.trim()
+        ))
     }
 }
 fn field(text: &str, name: &str) -> Result<String> {

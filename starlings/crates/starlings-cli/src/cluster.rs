@@ -320,10 +320,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             };
             let listen = args[i + 1].to_str().ok_or(USAGE)?;
             let listen = listen.parse().map_err(|_| USAGE)?;
-            (
-                &args[..i],
-                Some(crate::ui::Config { listen, client }),
-            )
+            (&args[..i], Some(crate::ui::Config { listen, client }))
         }
         _ => (args, None),
     };
