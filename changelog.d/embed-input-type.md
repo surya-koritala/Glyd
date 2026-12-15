@@ -1,0 +1,1 @@
+- `/v1/embeddings` takes `input_type`, the name of one of an embedding model's prompts (for example `query` or `document`; `passage` is taken for `document`), put before each text, as vLLM's `/v2/embed` and NVIDIA's embedding API take it. Nemotron 3.5 Embed is served and its vectors held to its reference implementation's.

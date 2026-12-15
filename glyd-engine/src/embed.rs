@@ -176,6 +176,11 @@ pub struct Spec {
     pub matryoshka: Option<Vec<usize>>,
     /// The text put before every input and pooled with it (config_sentence_transformers.json's prompt named by its `default_prompt_name`); empty: none.
     pub prompt: String,
+    /// The prompts the release names (config_sentence_transformers.json's `prompts`, sorted by name: Nemotron 3.5 Embed's `query` and `document`), one of
+    /// which a request may ask for by name in place of the default (`prompt_named`).
+    pub prompts: Vec<(String, String)>,
+    /// The pooling reads the prompt's tokens too (the Pooling module's `include_prompt`; a release that leaves them out is served without its prompts).
+    pub include_prompt: bool,
     /// Where the pooling was read: `1_Pooling/config.json` (the module's folder) or `config.json`.
     pub from: String,
     /// The most tokens the release's files let an input have (sentence_bert_config.json's `max_seq_length`), where they say.
@@ -267,6 +272,13 @@ impl Spec {
             }
             None => String::new(),
         };
+        // (the prompts a request may name, as vLLM reads them for `input_type`: the string values of `prompts`)
+        let mut prompts: Vec<(String, String)> = match st.as_ref().and_then(|s| s.get("prompts")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Object(o)) => o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect(),
+            Some(_) => return err("config_sentence_transformers.json: prompts is not an object of names and texts"),
+        };
+        prompts.sort();
         if !include_prompt && !prompt.is_empty() {
             return err(format!("{from}: include_prompt false with a default prompt: a pooling that leaves the prompt's tokens out is not read yet"));
         }
@@ -304,7 +316,21 @@ impl Spec {
                 return err(format!("config.json: matryoshka_dimensions past the vector's {w} dimensions (its last Dense module's)"));
             }
         }
-        Ok(Some(Spec { pooling, dense, normalize, both_ways, width, rank, matryoshka, prompt, from, release_most, most: OnceLock::new() }))
+        Ok(Some(Spec {
+            pooling,
+            dense,
+            normalize,
+            both_ways,
+            width,
+            rank,
+            matryoshka,
+            prompt,
+            prompts,
+            include_prompt,
+            from,
+            release_most,
+            most: OnceLock::new(),
+        }))
     }
 
     /// A CrossEncoder's score head (`scores`: its last module's outputs, one a label): the labels from the config's `id2label` (the text model's, else the
@@ -474,6 +500,28 @@ impl Spec {
         Ok(Dense { inputs, outputs, w, b, act })
     }
 
+    /// The prompt a request names (`input_type`, as vLLM's and Cohere's embedding requests and NVIDIA's embedding API name it): the release's prompt of
+    /// that name; None: the default prompt. Err: a name the release does not give, in vLLM's words.
+    pub fn prompt_named(&self, name: Option<&str>) -> std::result::Result<&str, String> {
+        let Some(n) = name else { return Ok(&self.prompt) };
+        if !self.include_prompt {
+            return Err(format!(
+                "input_type {n:?}: this model's pooling leaves a prompt's tokens out (include_prompt false), which is not read yet; send the text alone"
+            ));
+        }
+        if self.prompts.is_empty() {
+            return Err(format!("Unsupported input_type {n:?}. This model does not define any input_type task instructions."));
+        }
+        // (NVIDIA's embedding API names a document `passage`: the release's `document` prompt where it gives none of that name)
+        let find = |k: &str| self.prompts.iter().find(|p| p.0 == k);
+        match find(n).or_else(|| if n == "passage" { find("document") } else { None }) {
+            Some(p) => Ok(&p.1),
+            None => {
+                Err(format!("Unsupported input_type {n:?}. Supported values: {}", self.prompts.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", ")))
+            }
+        }
+    }
+
     /// The most tokens an input may have on the engine that serves the model (`engine`: a pass's rows where the model reads both ways, else its context), and
     /// no more than the release's files say. Set once.
     pub fn set_most(&self, engine: usize) {
@@ -637,6 +685,8 @@ pub(crate) mod tests {
             rank: None,
             matryoshka: None,
             prompt: String::new(),
+            prompts: Vec::new(),
+            include_prompt: true,
             from: "test".into(),
             release_most: None,
             most: OnceLock::new(),
@@ -723,6 +773,11 @@ pub(crate) mod tests {
             (s.pooling, s.normalize, s.both_ways, s.width, s.prompt.as_str(), s.from.as_str(), s.release_most),
             (Pooling::Mean, true, true, 4, "", "1_Pooling/config.json", Some(16384))
         );
+        // (the named prompts, sorted; asked for by name, `passage` for `document`)
+        let named = |n: &str| s.prompts.iter().find(|p| p.0 == n).map(|p| p.1.as_str());
+        assert_eq!((s.prompts.len(), named("document"), named("query")), (2, Some("passage: "), Some("query: ")));
+        assert_eq!((s.prompt_named(None), s.prompt_named(Some("query")), s.prompt_named(Some("passage"))), (Ok(""), Ok("query: "), Ok("passage: ")));
+        assert!(s.prompt_named(Some("search_query")).unwrap_err().contains("Supported values: document, query"));
         s.set_most(512);
         assert_eq!(s.most(), 512);
         // (the later form, no Normalize module, a default prompt, causal)
