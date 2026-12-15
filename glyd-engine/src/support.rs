@@ -874,9 +874,9 @@ impl Support {
     }
 
     /// Whether its layers are cut into stages over several GPUs at `level` for a model with experts (`experts`) or without: a level of its `split_levels`; a row
-    /// whose penguin stays the one-GPU route's (`Route::penguin_one_gpu`, the dense lowering's loader) cuts only a model without experts, whose stages give
-    /// the one-GPU run's bits (`splitcheck`); the stages of its models with experts stop with a stage's thread ended (Granite Swash with experts, Mellum 2,
-    /// Flint: not run).
+    /// whose penguin stays the one-GPU route's (`Route::penguin_one_gpu`, the dense lowering's loader) cuts only a model without experts. Its models with
+    /// experts give the one-GPU run's bits in stages too (`splitcheck --users 4` of their cases at every level), but the planner does not cut them yet: on one
+    /// GPU they keep their experts in the computer's memory, and stages beside that expert cache are not planned for this loader.
     pub fn cuts_at(&self, level: &str, experts: bool) -> bool {
         self.split_levels.contains(&level) && !(experts && self.route.penguin_one_gpu)
     }
