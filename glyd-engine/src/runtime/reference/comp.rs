@@ -477,6 +477,7 @@ mod tests {
             p: Params::new(),
             record: None,
             before: Vec::new(),
+            slot: Default::default(),
             order: Vec::new(),
         };
         let tokens: Vec<u32> = (0..14).map(|t| (t * 7 + 3) % 32).collect();
