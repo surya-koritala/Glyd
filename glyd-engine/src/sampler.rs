@@ -235,6 +235,10 @@ pub struct Params {
     /// Where the request asks for its reply's token ids (vLLM's `return_token_ids`): set by the scheduler to the end-of-sequence or stop token that ended the
     /// reply (a token of the reply that is no token of its text). Not a sampling parameter: what the reply is asked to say, kept with them.
     pub end_token: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    /// Where the reply's answer is counted against a budget as it is made (`server::Meter`): the reply's tokens the request has counted so far. The scheduler
+    /// makes no token of the sequence while `sched::AHEAD` of its tokens are not counted yet, so that a stop the count sets is seen within that many tokens
+    /// however late the request's thread runs. Not a sampling parameter either.
+    pub counted: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     /// The tokens a reply's log-probabilities list at each place in place of the likeliest (vLLM's `logprob_token_ids`), after the chosen token's; empty: the
     /// likeliest. Not a sampling parameter either.
     pub logprob_ids: Vec<u32>,
@@ -246,6 +250,7 @@ impl Default for Params {
             prompt_logprobs: None,
             bad_words: Vec::new(),
             end_token: None,
+            counted: None,
             logprob_ids: Vec::new(),
             temperature: 0.0,
             top_k: 0,

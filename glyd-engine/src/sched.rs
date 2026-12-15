@@ -1088,6 +1088,16 @@ pub struct Embed {
     pub out: Sender<Result<Vec<Vec<f32>>>>,
 }
 
+/// The tokens of a counted reply (`sampler::Params::counted`) the scheduler makes before the request has counted them: the token of the step that runs as
+/// the count passes its budget, and the one already made when it does. A sequence that many ahead of its count is left out of the steps (`held`) until the
+/// count reaches it, so a stop the count sets is seen within this many tokens of the piece that set it, however late the request's thread runs.
+pub const AHEAD: usize = 2;
+
+/// Sequence `s` is left out of the next step: its reply is counted, and `AHEAD` of its tokens (with `flying`, its token in the step in flight) are not yet.
+fn held(s: &Seq, flying: usize) -> bool {
+    s.reply.params.counted.as_ref().is_some_and(|c| s.generated + flying >= c.load(std::sync::atomic::Ordering::Acquire) + AHEAD)
+}
+
 struct Seq {
     id: u64,
     out: Sender<Ev>,
@@ -2528,6 +2538,10 @@ impl<B: ModelStep> Sched<B> {
         if self.active.is_empty() && !self.loading.is_empty() {
             // (nothing else to step: the first copy back is waited for)
             self.join_loaded(true)?;
+        }
+        if self.flight.is_none() && self.loading.is_empty() && !self.active.is_empty() && self.active.iter().all(|s| !s.prefilling && held(s, 0)) {
+            // (every sequence waits for its request to count what it made: the round waits a moment for it, not a spin that takes its thread's time)
+            std::thread::sleep(std::time::Duration::from_micros(100));
         }
         let admitted = self.stats.prompt != came;
         self.stats.admit_ns += ta.elapsed().as_nanos() as u64;
@@ -4416,7 +4430,9 @@ impl<B: ModelStep> Sched<B> {
         // nor anything else, in this step)
         let window = self.be.window();
         let ends = |f: &Option<Flight>, s: &Seq| ahead(f, s.id).1.is_some() && (s.generated + 1 >= s.reply.max_new || s.tokens.len() + 1 > window);
-        let decoding = |f: &Option<Flight>, s: &Seq| (!s.prefilling || ahead(f, s.id).1.is_some()) && !ends(f, s);
+        // (a counted reply that is `AHEAD` of its count, its token in flight with the rest, sits the step out)
+        let decoding =
+            |f: &Option<Flight>, s: &Seq| (!s.prefilling || ahead(f, s.id).1.is_some()) && !ends(f, s) && !held(s, ahead(f, s.id).1.is_some() as usize);
         let prompting = |f: &Option<Flight>, s: &Seq| s.prefilling && ahead(f, s.id).1.is_none();
         let ids: Vec<u64> = self.active.iter().filter(|s| decoding(&self.flight, s)).map(|s| s.id).collect();
         for id in ids {
@@ -4638,13 +4654,14 @@ impl<B: ModelStep> Sched<B> {
     /// One step for every sequence that is decoding (each needs a page for its next token first).
     fn decode_step(&mut self) -> Result<()> {
         let tb = std::time::Instant::now();
-        let ids: Vec<u64> = self.active.iter().filter(|s| !s.prefilling).map(|s| s.id).collect();
+        let ids: Vec<u64> = self.active.iter().filter(|s| !s.prefilling && !held(s, 0)).map(|s| s.id).collect();
         for id in ids {
             let Some(s) = self.active.iter().find(|s| s.id == id) else { continue };
             let upto = s.done + 1;
             self.ensure_pages(id, upto)?;
         }
-        let idx: Vec<usize> = self.active.iter().enumerate().filter(|(_, s)| !s.prefilling).map(|(i, _)| i).collect();
+        // (a counted reply that is `AHEAD` of its count sits the step out)
+        let idx: Vec<usize> = self.active.iter().enumerate().filter(|(_, s)| !s.prefilling && !held(s, 0)).map(|(i, _)| i).collect();
         if idx.is_empty() {
             return Ok(());
         }
@@ -4690,10 +4707,15 @@ impl<B: ModelStep> Sched<B> {
 
     /// The decode step of the one sequence `i` that decodes, where the step drafts (`ModelStep::draft`): the tokens a drafting round gives, each sent and added as a step's
     /// would be, up to the sequence's end. Not for a sequence that asks for log-probabilities or a least length (the round reads no row's whole logits), nor for one
-    /// whose thinking has a budget (the closing mark is put a token a step): its step is the plain one. False: the step does not draft.
+    /// whose thinking has a budget (the closing mark is put a token a step), nor for a counted reply (`AHEAD`: a round makes several tokens at once): its step is
+    /// the plain one. False: the step does not draft.
     fn draft_step(&mut self, i: usize, tb: std::time::Instant) -> Result<bool> {
         let s = &mut self.active[i];
-        if reads_lp(s) || s.reply.params.min_tokens > 0 || s.reply.params.thinking.as_ref().is_some_and(|t| t.budget.is_some()) {
+        if reads_lp(s)
+            || s.reply.params.min_tokens > 0
+            || s.reply.params.counted.is_some()
+            || s.reply.params.thinking.as_ref().is_some_and(|t| t.budget.is_some())
+        {
             return Ok(false);
         }
         let row = Row::new(s.tokens[s.done], s.done, &s.pages);
@@ -5845,6 +5867,57 @@ pub(crate) mod tests {
         assert_eq!(collect(&late), (reference(&prompt(9, 100), 5), Finish::Length));
         for (k, r) in rx.iter().enumerate() {
             assert_eq!(collect(r), (reference(&prompt(k as u32 + 1, 8), 400), Finish::Length));
+        }
+    }
+
+    /// A counted reply (`Params::counted`, a budget's meter) is made no more than `AHEAD` tokens ahead of its count, in the plain decode step and in the
+    /// round as one step, while a reply beside it goes on; it goes on as the count comes, and stops at once where its stop is set while it waits.
+    #[test]
+    fn a_counted_reply_is_made_no_more_than_ahead_of_its_count() {
+        for one_step in [false, true] {
+            let mut f = Fake::new(64, 32);
+            f.one_step = one_step;
+            let mut s = Sched::new(f, 4);
+            let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (tx, rx) = channel();
+            let abort = Arc::new(AtomicBool::new(false));
+            let mut r = reply(400);
+            r.params.counted = Some(counted.clone());
+            s.submit(Submit {
+                prompt: prompt(1, 8),
+                reply: r,
+                out: tx,
+                abort: abort.clone(),
+                resumed: Default::default(),
+                cached: Default::default(),
+                created: Default::default(),
+                salt: 0,
+                pin: 0,
+                priority: 0,
+                key: 0,
+                images: Vec::new(),
+            });
+            let (other, _) = add(&mut s, prompt(2, 8), 400);
+            let made = |s: &Sched<Fake>, k: usize| s.active.iter().map(|q| q.generated).nth(k).unwrap_or(usize::MAX);
+            for _ in 0..20 {
+                s.tick().unwrap();
+            }
+            assert_eq!(made(&s, 0), AHEAD, "one_step {one_step}: made before any is counted");
+            assert!(made(&s, 1) >= 15, "one_step {one_step}: the other goes on: {}", made(&s, 1));
+            counted.store(3, std::sync::atomic::Ordering::Release);
+            for _ in 0..20 {
+                s.tick().unwrap();
+            }
+            assert_eq!(made(&s, 0), 3 + AHEAD, "one_step {one_step}: made as the count comes");
+            abort.store(true, Relaxed);
+            for _ in 0..3 {
+                s.tick().unwrap();
+            }
+            assert_eq!(s.active.len(), 1, "one_step {one_step}: the stopped one ends while it waits");
+            drop(other);
+            run(&mut s);
+            let (tokens, end) = collect(&rx);
+            assert_eq!((tokens, end), (reference(&prompt(1, 8), 3 + AHEAD), Finish::Stopped), "one_step {one_step}");
         }
     }
 

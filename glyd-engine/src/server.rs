@@ -2706,6 +2706,10 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<
                     if let Some(m) = &h.meter {
                         m.take(tok, &d);
                     }
+                    // (and the token counted after its piece, so that the scheduler, which waits for the count, sees the stop the piece set)
+                    if let Some(n) = &h.counted {
+                        n.fetch_add(1, Ordering::Release);
+                    }
                     for d in held.token(d) {
                         if out.send(Out::Delta(i, d)).is_err() {
                             return settle(&h);
@@ -3202,6 +3206,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 reply.params.prompt_logprobs = api.prompt_logprobs.filter(|_| i == 0);
                 // (the token that ends the reply, where its ids are asked for: each choice its own)
                 reply.params.end_token = api.token_ids.then(|| Arc::new(AtomicU32::new(u32::MAX)));
+                // (a counted answer: the scheduler makes no more than `sched::AHEAD` of its tokens before they are counted)
+                reply.params.counted = meter.as_ref().map(|_| Arc::default());
                 let h = match remote.start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(&v), priority)) {
                     Ok(mut h) => {
                         if let Some(m) = &meter {
@@ -5266,6 +5272,9 @@ pub struct Handle {
     /// Where the request's answer is counted against a budget as it is made (`Conn::counts`): the meter each piece of its text is taken from where it is
     /// made (`drive`), before it is sent on, so that the sequence stops within a token of the budget whatever the handler has yet to read.
     pub meter: Option<Arc<Meter>>,
+    /// The reply's tokens the meter has taken (`sampler::Params::counted`), each counted after its piece is taken: the scheduler runs no more than
+    /// `sched::AHEAD` tokens ahead of it.
+    pub counted: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 /// The bytes an answer may still come to, counted where each sequence's text is made (`drive`): each piece as the reply writes it (`piece_bytes`), taken
@@ -5356,6 +5365,7 @@ impl Remote {
             prompt_lps,
             end_token: o.params.end_token.clone(),
             meter: None,
+            counted: o.params.counted.clone(),
         })
     }
 }
