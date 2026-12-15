@@ -2220,7 +2220,7 @@ pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
         }
         // a split over the GPUs of the vendor (where the family's path splits at this level)
         let total_room: f64 = same.iter().map(|&i| room(&m.devices[i]) as f64).sum();
-        if same.len() > 1 && fam.is_none_or(|f| f.cuts_at(level, sh.moe_layers > 0)) {
+        if same.len() > 1 && fam.is_none_or(|f| f.cuts_at(level)) {
             if let Some(ctx) = ctx_in(total_room, weights) {
                 // (one GPU at a time: each reads its share, in proportion to its room)
                 let t: f64 = same.iter().map(|&i| read * room(&m.devices[i]) as f64 / total_room / (m.devices[i].rate() * eff)).sum::<f64>()
@@ -6331,7 +6331,7 @@ pub mod sizing {
         let tag = level_name(layout);
         crate::support::context_check(&name, lv.row, lv.max_pos, asked)?;
         // (its layers in stages at this level: where its row cuts them and its loader loads a stage, `LevelOf::layers`; the GPUs, this one where none are given)
-        let stages = lv.layers.as_ref().filter(|_| lv.row.cuts_at(tag, lv.experts.is_some()));
+        let stages = lv.layers.as_ref().filter(|_| lv.row.cuts_at(tag));
         let one = [Target { ordinal: 0, name: gpu.to_string(), cc: (0, 0), total: free, free, host, cublas: None }];
         let devs = if devs.is_empty() { &one[..] } else { devs };
         if a.flag("split").is_some() {
@@ -6596,7 +6596,8 @@ pub mod sizing {
                 return Ok(staged(lv, cut, layout, ctx, &kv, devs, cuts, devices, None, 1));
             }
             let seq = kv.iter().sum::<u64>();
-            let Some(src) = lv.experts.as_ref() else {
+            // (a row whose stages keep no expert cache (`Support::stages_cache_experts`): every expert on the GPUs, or not in stages)
+            let Some(src) = lv.experts.as_ref().filter(|_| lv.row.stages_cache_experts()) else {
                 why = format!("it needs about {} of GPU memory at {ctx} tokens of context, and they have {} free", gib(lv.weights + seq + fixed), gib(free));
                 continue;
             };
