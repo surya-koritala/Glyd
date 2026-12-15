@@ -10133,6 +10133,35 @@ fn planned_for(case: &str, level: &str, users: usize) -> Result<(crate::plan::Lo
     got
 }
 
+/// `wrapsave DIR` (development, #614): a save of the Qwen3.5 layout's text model (a glyd-v7 directory `pack` made of a random `qwen35` model, its names the
+/// causal model's, `model.layers.*`) given the config of a release with a vision tower, whose wrapper names the text model `model.language_model.*`: the form
+/// glyd 0.29's packer published glyd/Qwen3.8-27B-kestrel in. Its config.json is rewritten in place; the save's tensors are as they were.
+pub fn wrap_save(a: &crate::args::Args) -> Result<()> {
+    let dir = Path::new(a.need(1, "DIR")?);
+    if !crate::qwen35::saved_causal(dir) {
+        return err(format!("{}: not a save whose glyd.json names the causal model's tensors (model.layers.*)", dir.display()));
+    }
+    let path = dir.join("config.json");
+    let mut text: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| Error(format!("{}: {e}", path.display())))?).map_err(|e| Error(e.to_string()))?;
+    let t = text.as_object_mut().ok_or_else(|| Error("config.json: not an object".into()))?;
+    if t.get("model_type").and_then(|v| v.as_str()) != Some("qwen3_5_text") {
+        return err(format!("{}: not the Qwen3.5 layout's text model (model_type qwen3_5_text)", path.display()));
+    }
+    t.remove("architectures");
+    let tie = t.get("tie_word_embeddings").cloned().unwrap_or(false.into());
+    let wrapped = serde_json::json!({
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "text_config": text,
+        "vision_config": {"model_type": "qwen3_5", "depth": 2, "hidden_size": 64},
+        "tie_word_embeddings": tie,
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&wrapped).map_err(|e| Error(e.to_string()))?).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    println!("{}: config.json the release's with its vision tower; the save names the causal model", dir.display());
+    Ok(())
+}
+
 /// `splitcheck CASE [--dir DIR] [--split CUT,..] [--devices GPU,..] [--level L | --layout mma12] [--tokens T] [--mode M] [--tables] [--decoded]` (development): the case's random model
 /// (`--dir`: the model `logitsmodel` made in DIR, kept)
 /// on the dynamic route as `run` opens it (`split::open`: its family's loader, any family of that route; the expert cache's case, `qwen4x-cb`, its pack in an

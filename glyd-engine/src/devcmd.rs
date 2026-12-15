@@ -91,6 +91,7 @@
 //!   glyd-engine twomodels [A B]                               two cases' random models in this process, each with a scheduler and a runtime context of its own: each reply beside the other model against alone
 //!   glyd-engine foldcheck [--only WORD]                   R17: what the engine folded from the GPU library (ways, the GPU's class, KV sizes; the products, the KV cache and the FP8 format by its own kernels) against the library's own (--only: the kernels' checks whose line has WORD)
 //!   glyd-engine splitcheck CASE [--split CUTS --devices GPUS] [--level L] [--tokens T]   a random model of a dynamic-route family (qwen35, qwen35-wide, glm, kimi, muse, nemotron, deepseek-v4, qwen4x, qwen4x-s2; qwen4x-cb with its pack in an expert cache a stage) as `run` opens it, on one GPU and with its layers in stages: every pass's logits the same bits
+//!   glyd-engine wrapsave DIR                                  #614: a glyd-v7 save of a random qwen35 model given the config of a release with a vision tower (its names the causal model's), as glyd/Qwen3.8-27B-kestrel was published
 //!   glyd-engine concurrentcheck URL [--users 4] [--same] [--least 3] [--tokens 48]   several users at once against a served model: each reply at once against the same prompt's alone,
 //!                                                             token for token (--same) or at least --least of them, the server's concurrency and its decode steps of several rows (src/opscheck.rs)
 //!   glyd-engine opscheck MODEL [--port 8351] [--engine PATH]   a `serve` of MODEL started here: /health, /ready, /metrics after real requests, its traces in a local collector, and a graceful drain
@@ -249,6 +250,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "promptlpcheck" => glyd_engine::logits::prompt_lp_check(a),
         "twomodels" => glyd_engine::logits::two_models_check(a),
         "splitcheck" => glyd_engine::logits::split_check(a),
+        "wrapsave" => glyd_engine::logits::wrap_save(a),
         "tablerows" => glyd_engine::dynamic::tables::rows_cmd(a),
         "bufcheck" => glyd_engine::dev::buf_check(),
         "foldcheck" => glyd_engine::fold::check(a.flag("only")),
