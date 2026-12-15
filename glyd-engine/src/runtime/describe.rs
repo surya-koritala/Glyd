@@ -286,6 +286,29 @@ impl Described {
         Ok(out)
     }
 
+    /// The description with every tensor name of the text model that begins with `from` begun with `to` instead (its embedding, final norm, head, blocks',
+    /// own and draft heads' roles, scales and shapes): a save that names the model otherwise than its config does. A tower's names are left as they are.
+    pub fn renamed(&self, from: &str, to: &str) -> Described {
+        let name = |n: &String| n.strip_prefix(from).map_or_else(|| n.clone(), |r| format!("{to}{r}"));
+        let source = |s: &Source| match s {
+            Source::Tensor(n) => Source::Tensor(name(n)),
+            Source::Rows(v) => Source::Rows(v.iter().map(name).collect()),
+            Source::Experts(v) => Source::Experts(v.iter().map(|x| x.iter().map(name).collect()).collect()),
+            Source::RowsOf(n, r) => Source::RowsOf(name(n), r.clone()),
+            Source::Transposed(n) => Source::Transposed(name(n)),
+            Source::Deinterleaved(n) => Source::Deinterleaved(name(n)),
+        };
+        let roles = |v: &Vec<(String, Source)>| v.iter().map(|(r, s)| (r.clone(), source(s))).collect::<Vec<_>>();
+        let mut out = self.clone();
+        (out.embed, out.final_norm, out.head) = (name(&self.embed), name(&self.final_norm), self.head.as_ref().map(name));
+        out.blocks = self.blocks.iter().map(roles).collect();
+        out.extra = roles(&self.extra);
+        out.mtp = self.mtp.iter().map(|(b, own)| (b.iter().map(roles).collect(), roles(own))).collect();
+        out.scales = self.scales.iter().map(|(m, s)| (name(m), name(s))).collect();
+        out.shapes = self.shapes.iter().map(|(n, s)| (name(n), s.clone())).collect();
+        out
+    }
+
     /// The blocks of experts that read another block's router and routed experts (a bank several layers read, `kinds::Moe::experts_from`: Intern-S2-Mobius's),
     /// each with the block that holds the bank, in order: empty where every block of experts holds its own.
     pub fn bank_reads(&self) -> Vec<(usize, usize)> {
@@ -413,6 +436,9 @@ fn stored(have: &BTreeSet<String>, n: &str, all: bool) -> bool {
             && base.is_some_and(|b| have.contains(&format!("{b}.weight")) || have.contains(&format!("{b}.weight_packed")) || have.contains(&format!("{b}.q4"))))
 }
 
+/// The text model's prefix under a multimodal wrapper, which a save of the causal model's names drops (`describe_dir_of`).
+const SAVED_WRAPPER: &str = "model.language_model.";
+
 /// The description of the model in `dir`, from its config.json alone, and the file's path for the words of an error. A directory in the Hub's format (its
 /// safetensors, no glyd.json) is held to its index: a tensor the description reads and the checkpoint lacks is named here, with all of its kind.
 pub fn describe_dir(dir: &std::path::Path) -> Result<(Described, String)> {
@@ -428,6 +454,11 @@ pub fn describe_dir_of(dir: &std::path::Path, c: &ModelConfig) -> Result<(Descri
     let mut d = describe_config_in(c, have.as_ref())?;
     if let Some(have) = &have {
         d.check(have, false).map_err(|e| e.context(&label))?;
+    }
+    // (a save that names the text model as transformers' causal LM does, `model.layers.*`, where the config's wrapper names it `model.language_model.*`:
+    // the published glyd/*-kestrel repos of the Qwen3.5 layout, packed by glyd 0.29, as `qwen35::Config35::as_saved` reads them; #614)
+    if d.embed.starts_with(SAVED_WRAPPER) && crate::qwen35::saved_causal(dir) {
+        d = d.renamed(SAVED_WRAPPER, "model.");
     }
     // (a save of a model whose experts the release stacks a layer holds them a pack an expert: `Described::as_saved`; a hummingbird directory holds the
     // release's tensors by the release's names but its routed experts, which are files of their own: src/hb_pack.rs)
