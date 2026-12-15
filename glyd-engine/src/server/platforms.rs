@@ -1476,9 +1476,10 @@ mod tests {
             let (made, at) = (decoded.load(Ordering::Relaxed), made_at_refusal(&rid).unwrap_or(0));
             eprintln!("{name}: held at most {most} of {BUDGET}, asked {asked} in {pieces} pieces (the largest {piece}); {at} tokens made at the refusal, {made} in all");
             assert!(made <= at + CHOICES_AN_INSTANCE, "{name}: {made} tokens made by the steps, {at} when it was refused");
-            // (and what was made counted where it was made: no more tokens than the pieces the count took, but the step that ran as the budget was passed
-            // and the one that reads the stop flags, a token of each sequence each; before the meter, a handler that read late let the steps run on)
-            assert!(made <= pieces + 2 * CHOICES_AN_INSTANCE, "{name}: {made} tokens made by the steps, {pieces} pieces counted");
+            // (and what was made counted where it was made: no more tokens than the pieces the count took, but `sched::AHEAD` of each sequence, which the
+            // scheduler makes before they are counted, whatever thread runs late; before the meter, a handler that read late let the steps run on, and
+            // before the scheduler waited for the meter's count, a loaded machine that ran the request's threads late let them run on: 75 made of 60)
+            assert!(made <= pieces + crate::sched::AHEAD * CHOICES_AN_INSTANCE, "{name}: {made} tokens made by the steps, {pieces} pieces counted");
         }
         // KServe's texts the same
         let (addr, _) = serve_counted();
