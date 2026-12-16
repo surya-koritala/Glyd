@@ -1720,9 +1720,12 @@ fn nemotron_3_5_lightning_describes_and_leaves_its_draft_head() {
 
 /// Nemotron 3.5 Super-VL's release (the recorded header, tests/fixtures/headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json) describes as its text
 /// model alone under the omni wrapper: the config under `llm_config`, 88 layers (40 Mamba-2, 8 attention, 40 of 512 experts in a latent of 1024, 22 a
-/// token), each tensor under `language_model.` at the header's shape. Left by name: the draft head, the RADIO tower, the norm of its features and the
-/// projector. The description is the one the text model's own config gives but for the names. An audio encoder and a text model of another type are
-/// refused; a wrapper's key nobody knows is named.
+/// token), each tensor under `language_model.` at the header's shape; and its RADIO tower (`describe::radio_tower`): 32 layers of 16 heads over 1,280
+/// with q, k and v one product, a table of 128 x 128 rows, ten rows before the patches, the final LayerNorm (its text model has a draft layer), the
+/// projector of 20,480 into the text's 4,096 with relu2, every tensor at the header's shape. Left by name: the draft head, the tower's video product,
+/// its pixels' normalization and the summary's indices. The description is the one the text model's own config gives but for the names. An audio
+/// encoder, a text model of another type, a tower of SwiGLU MLPs, a layer scale and a pixel shuffle other than v2 are refused; a wrapper's key nobody
+/// knows is named.
 #[test]
 fn nemotron_super_vl_describes_its_text_model_under_the_wrapper() {
     use super::kinds::{Body, Ffn, Mixer};
@@ -1735,15 +1738,36 @@ fn nemotron_super_vl_describes_its_text_model_under_the_wrapper() {
     assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.rope.is_none() && a.heads == 32 && a.kv_heads == 2)), 8);
     let latent = |m: &super::kinds::Moe| m.latent.as_ref().map(|l| l.dim);
     assert_eq!(count(&|b| matches!(b, Body::Ffn(Ffn::Moe(m)) if m.experts == 512 && m.router.top_k == 22 && latent(m) == Some(1024))), 40);
-    assert!(d.desc.vision.is_none(), "it reads no image");
-    let left = ["language_model.mtp.", "vision_model.", "vision_projector.", "mlp1."].map(String::from);
+    assert!(d.desc.vision.is_none(), "its tower is one of stages");
+    let left: Vec<String> = ["language_model.mtp."].into_iter().chain(super::names::part::RADIO_UNREAD.iter().copied()).map(String::from).collect();
     assert_eq!((d.mtp_layers, d.desc.mtp.len(), d.unread.as_slice()), (1, 0, &left[..]));
+    {
+        use super::kinds::{Act, ImagePositions, PatchEmbed, Shuffle, TowerMixer, TowerOut};
+        let t = d.tower.as_ref().expect("its tower is described");
+        assert_eq!((t.hidden, t.layers.len(), t.patches.patch, t.patches.merge, t.patches.dim()), (1280, 32, 16, 2, 768));
+        assert_eq!(t.embed, PatchEmbed::LinearCropTable { side: 128, prefix: 10 });
+        assert!(t
+            .layers
+            .iter()
+            .all(|l| l.mixer == TowerMixer::Windowed { heads: 16, act: Act::Gelu, theta: 0.0, window: 0 } && l.inter == 5120 && l.eps == 1e-6));
+        assert_eq!(t.projector, TowerOut::Shuffle(Shuffle { norm_eps: Some(1e-6), rms_eps: 1e-5, hidden: 20480, act: Act::Relu2, out: 4096 }));
+        assert_eq!(
+            (t.splice.image_token, t.splice.place, t.splice.positions, t.splice.marks),
+            (18, "<image>", ImagePositions::Sequence, Some(["<img>", "</img>"]))
+        );
+        crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+        let roles = d.vision.as_ref().unwrap();
+        assert_eq!(roles.tensor(Some(31), "qkv").unwrap(), "vision_model.radio_model.model.blocks.31.attn.qkv.weight");
+        assert_eq!(roles.own.len() + roles.blocks.iter().map(Vec::len).sum::<usize>(), 8 + 32 * 12);
+    }
     assert_eq!((d.embed.as_str(), d.head.as_deref()), ("language_model.backbone.embeddings.weight", Some("language_model.lm_head.weight")));
     assert_eq!(d.final_norm, "language_model.backbone.norm_f.weight");
     let have = header_names(&h);
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     let parts = |p: &str| have.iter().filter(|n| n.starts_with(p)).count();
     assert_eq!((parts("language_model.mtp."), parts("vision_model."), parts("vision_projector."), parts("mlp1.")), (1040, 391, 2, 3));
+    // (of the tower's 396 tensors, all but the four that compute nothing for an image are read)
+    assert_eq!(have.iter().filter(|n| left[1..].iter().any(|p| n.starts_with(p.as_str()))).count(), 4);
     let named = d.names();
     assert!(have.iter().all(|n| named.contains(n) || left.iter().any(|p| n.starts_with(p.as_str()))));
     let held = header_tensors(&h);
@@ -1770,6 +1794,16 @@ fn nemotron_super_vl_describes_its_text_model_under_the_wrapper() {
     let audio = refused(&|c| c["sound_config"] = serde_json::json!({"model_type": "parakeet_encoder"}));
     assert_eq!(audio, format!("nemotron_h_omni: {}", super::describe::NEMOTRON_OMNI_AUDIO_NOT_READ));
     assert!(refused(&|c| c["image_grid"] = 3.into()).contains("image_grid"));
+    assert!(refused(&|c| c["vision_config"]["use_swiglu_ffn"] = true.into()).contains("use_swiglu_ffn"));
+    assert!(refused(&|c| c["vision_config"]["layerscale_value"] = 0.1.into()).contains("layerscale_value"));
+    assert!(refused(&|c| c["ps_version"] = "v1".into()).contains("ps_version"));
+    assert!(refused(&|c| c["vision_config"]["model_type"] = "siglip".into()).contains("model_type"));
+    assert!(refused(&|c| c["vision_config"]["patch_drop"] = 0.1.into()).contains("patch_drop"));
+    // (a release whose text model has no draft layer and that says no final norm, Bolt's: no LayerNorm before the pixel shuffle)
+    let mut bolt = cfg.clone();
+    bolt["vision_final_layernorm"] = false.into();
+    let t = describe(&bolt).unwrap().tower.unwrap();
+    assert_eq!(t.projector.shuffle().map(|s| s.norm_eps), Some(None));
 }
 
 /// Nemotron 3.5 Bolt's released config (tests/fixtures/nemotron_bolt_config.json: the omni wrapper over a puzzle text model) describes with each
