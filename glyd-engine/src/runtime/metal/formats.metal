@@ -35,6 +35,11 @@ inline uint gq_scale(device const ushort* blocks, ulong step, uint l, uint i) {
 // layout has them (two of six, one of five), then the low four. w: the step's words.
 inline uint gq_code(uint bits, device const uint* w, uint l, uint i) {
     uint pr = i / 2, h = i % 2;
+    if (bits == 3) {
+        // (pack.rs's unpack_int3: the high bit as the five-bit layout's, the low two as the six-bit layout's high two, after 128 bytes)
+        uint hi = w[l], lo = w[32 + 32 * (pr / 8) + l];
+        return ((hi >> (pr + 16 * h)) & 1u) << 2 | ((lo >> (2 * (pr % 8) + 16 * h)) & 3u);
+    }
     uint lo_at = bits == 6 ? 64 : (bits == 5 ? 32 : 0);
     uint q = pr / 4;
     uint lo = w[lo_at + 2 * (l + 32 * (q / 2)) + (q % 2)];
@@ -55,7 +60,7 @@ inline float gq_int4h_scale(uint h, uint base) {
 }
 
 // The formats a kernel takes (`fmt`): the block layouts by their bits, the exact four-bit layout, and penguin's two lossless layouts.
-constant uint GQ_INT6 = 6, GQ_INT5 = 5, GQ_INT4 = 4, GQ_INT4H = 13, GQ_TIERED = 2, GQ_TWELVE = 12;
+constant uint GQ_INT6 = 6, GQ_INT5 = 5, GQ_INT4 = 4, GQ_INT3 = 3, GQ_INT4H = 13, GQ_TIERED = 2, GQ_COMPACT = 14, GQ_TWELVE = 12;
 
 // A pack's buffers and words as a kernel reads them. data: the steps' bytes; aux: a block layout's scales, a tiered pack's blocks, a 12-bit pack's
 // exceptions; base: a tiered pack's block starts, a 12-bit pack's exception runs ([steps + 1]); aux_len: aux's bytes; w0-w3: the tiers (tiered),
@@ -83,8 +88,17 @@ inline uint gq_bits18(device const uchar* b, uint at, uint end) {
 // mantissa from the step's bytes. Every lane of the SIMD group calls it (the escapes are counted across them). The block is read only inside
 // [start, end), held below aux_len, and a block too short for its digits decodes its escapes as tier 1's escape symbol's neighbours do not exist: the
 // host refuses such a pack before any launch, so this path only keeps reads in bounds.
-inline void gq_tiered(GqPack p, ulong step, uint l, thread uint* out) {
-    device const uint* dw = (device const uint*)(p.data + step * 1280);
+// The sign-and-mantissa byte q (0-1023) of a step: as stored (the tiered layout), or from its nibble (the compact layout, pack.rs's expand_compact: two a
+// byte, the even one low, a nibble n standing for the byte ((n & 14) << 4) | (n & 1)).
+inline uint gq_sm(GqPack p, ulong step, bool compact, uint q) {
+    if (!compact) return p.data[step * 1280 + 256 + q];
+    uint nib = p.data[step * 768 + 256 + q / 2];
+    uint n = (q % 2 == 0 ? nib : nib >> 4) & 15u;
+    return ((n & 14u) << 4) | (n & 1u);
+}
+
+inline void gq_tiered(GqPack p, ulong step, uint l, bool compact, thread uint* out) {
+    device const uint* dw = (device const uint*)(p.data + step * (compact ? 768 : 1280));
     uchar sym[10];
     for (uint r = 0; r < 9; r++) sym[r] = uchar(((r / 3 == 0 ? p.w0 : (r / 3 == 1 ? p.w1 : p.w2)) >> (8 * (r % 3))) & 0xFFu);
     sym[9] = uchar(p.w2 >> 24);
@@ -138,10 +152,9 @@ inline void gq_tiered(GqPack p, ulong step, uint l, thread uint* out) {
         uint k = v & 0x3FFu;
         if (k >= k0 && k < k0 + c) e[esc[k - k0]] = uchar(v >> 10);
     }
-    device const uchar* sm = p.data + step * 1280 + 256;
     for (uint i = 0; i < 32; i++) {
         uint half_ = i / 16, at = 512 * half_ + 16 * l;
-        uint byte = sm[at + i % 16], pair = sm[at + (i ^ 1) % 16];
+        uint byte = gq_sm(p, step, compact, at + i % 16), pair = gq_sm(p, step, compact, at + (i ^ 1) % 16);
         out[i] = ((pair & 1u) << 15) | (uint(e[i]) << 7) | (byte >> 1);
     }
 }
@@ -173,13 +186,13 @@ inline void gq_twelve(GqPack p, ulong step, uint l, thread uint* out) {
 
 // Lane l's 32 weights (bf16 words) of step `step` of a pack in format `fmt`.
 inline void gq_step(uint fmt, GqPack p, ulong step, uint l, thread uint* out) {
-    if (fmt == GQ_TIERED) {
-        gq_tiered(p, step, l, out);
+    if (fmt == GQ_TIERED || fmt == GQ_COMPACT) {
+        gq_tiered(p, step, l, fmt == GQ_COMPACT, out);
     } else if (fmt == GQ_TWELVE) {
         gq_twelve(p, step, l, out);
     } else {
-        uint bits = fmt == GQ_INT6 ? 6 : (fmt == GQ_INT5 ? 5 : 4);
-        uint sb = bits == 6 ? 768 : (bits == 5 ? 640 : 512);
+        uint bits = fmt == GQ_INT6 ? 6 : (fmt == GQ_INT5 ? 5 : (fmt == GQ_INT3 ? 3 : 4));
+        uint sb = bits == 6 ? 768 : (bits == 5 ? 640 : (bits == 3 ? 384 : 512));
         device const uint* w = (device const uint*)(p.data + step * sb);
         device const ushort* blocks = (device const ushort*)p.aux;
         for (uint i = 0; i < 32; i++) {
@@ -286,4 +299,82 @@ kernel void gq_gather(device const float* x [[buffer(0)]], device const uchar* d
     }
     yr[l] = acc[0];
     yr[l + 32] = acc[1];
+}
+
+// The row layouts (pack.rs's pack_rows: i6r, i5r, i4r): a pack P [R, C] is a linear's weight turned, one input's weights to every output a row; row r
+// `stride` bytes, run k of its 32 outputs four words of the codes' low four bits at 16 k, then at five and six bits their high bits at 16 runs + (bits -
+// 4) 4 k; its scales bf16 a run, R x runs. The value of P[r, 32 k + i].
+inline uint gq_row_value(device const uchar* data, device const ushort* blocks, uint bits, uint C, uint stride, uint r, uint k, uint i) {
+    uint runs = C / 32, pr = i / 2, h = i % 2;
+    device const uchar* row = data + (ulong)r * stride;
+    uint lo = *(device const uint*)(row + 16 * k + 4 * (pr / 4));
+    uint u = (lo >> (4 * (pr % 4) + 16 * h)) & 15u;
+    uint hb = 4 * (bits - 4);
+    if (bits == 6) u |= ((*(device const uint*)(row + 16 * runs + hb * k + 4 * (pr / 8)) >> (2 * (pr % 8) + 16 * h)) & 3u) << 4;
+    if (bits == 5) u |= ((*(device const uint*)(row + 16 * runs + hb * k) >> (pr + 16 * h)) & 1u) << 4;
+    uint s = blocks[(ulong)r * runs + k];
+    return gq_round(float(int(u) - int(1u << (bits - 1))) * gq_bf(s));
+}
+
+// A row-layout pack P [R, C] decoded to bf16 as stored ([R, C], row-major: pack.rs's unpack_rows). Groups (C / 32, R).
+kernel void gq_rows_unpack(device const uchar* data [[buffer(0)]], device const ushort* blocks [[buffer(1)]], device ushort* out [[buffer(2)]],
+                           constant uint& C [[buffer(3)]], constant uint& bits [[buffer(4)]], constant uint& stride [[buffer(5)]],
+                           uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    out[(ulong)g.y * C + 32 * g.x + l] = ushort(gq_row_value(data, blocks, bits, C, stride, g.y, g.x, l));
+}
+
+// y[t, o] = sum_r x[t, r] P[r, o] for a row-layout pack P [R, C] (the linear W = P turned: y = W x): x [T, R] f32, y [T, C] f32. Groups (C / 32, T):
+// lane l the output 32 g.x + l, summed over r in order (f32, fma).
+kernel void gq_rows_product(device const float* x [[buffer(0)]], device const uchar* data [[buffer(1)]], device const ushort* blocks [[buffer(2)]],
+                            device float* y [[buffer(3)]], constant uint& R [[buffer(4)]], constant uint& C [[buffer(5)]], constant uint& bits [[buffer(6)]],
+                            constant uint& stride [[buffer(7)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    device const float* xr = x + (ulong)g.y * R;
+    float a = 0.0f;
+    for (uint r = 0; r < R; r++) a = fma(xr[r], gq_bf(gq_row_value(data, blocks, bits, C, stride, r, g.x, l)), a);
+    y[(ulong)g.y * C + 32 * g.x + l] = a;
+}
+
+// Hummingbird's codebook row layouts (glyd-gpu/src/codebook.rs: c3r, c2r): a matrix of neuron rows [N, C], row n's codes `bits` (3 or 2) bits each
+// in a little-endian bitstream (cstride = C bits / 8 bytes a row), a bf16 scale a run of 32 (C / 32 a row), and 2^bits bf16 codebook entries of the
+// row's own. Weight (n, j) = scale[n][j / 32] codebook[n][code], the product of two bf16 exact in f32: what the kernels multiply by.
+inline float gq_cb_value(device const uchar* codes, device const ushort* scales, device const ushort* book, uint bits, uint C, uint n, uint j) {
+    device const uchar* row = codes + (ulong)n * (C * bits / 8);
+    uint c;
+    if (bits == 2) {
+        c = (row[j / 4] >> (2 * (j % 4))) & 3u;
+    } else {
+        device const uchar* g3 = row + 3 * (j / 8);
+        uint w = uint(g3[0]) | uint(g3[1]) << 8 | uint(g3[2]) << 16;
+        c = (w >> (3 * (j % 8))) & 7u;
+    }
+    return gq_bf(scales[(ulong)n * (C / 32) + j / 32]) * gq_bf(book[((ulong)n << bits) + c]);
+}
+
+// A codebook row pack decoded to f32 [N, C] (codebook.rs's decode_codebook_rows). Groups (C / 32, N).
+kernel void gq_cb_decode(device const uchar* codes [[buffer(0)]], device const ushort* scales [[buffer(1)]], device const ushort* book [[buffer(2)]],
+                         device float* out [[buffer(3)]], constant uint& C [[buffer(4)]], constant uint& bits [[buffer(5)]],
+                         uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    out[(ulong)g.y * C + 32 * g.x + l] = gq_cb_value(codes, scales, book, bits, C, g.y, 32 * g.x + l);
+}
+
+// y[t, n] = sum_j x[t, j] W[n, j] for a codebook row pack W [N, C] held as the linear (an up matrix): x [T, C], y [T, N]. Groups (N, T): a SIMD group a
+// value, its lanes over j (f32 sums). With `turned`, the pack is the linear turned (an experts' down matrix, held as its neurons' rows): y[t, c] = sum_n
+// x[t, n] W[n, c], x [T, N], y [T, C]; groups (C / 32, T), a lane an output, summed over n in order.
+kernel void gq_cb_product(device const float* x [[buffer(0)]], device const uchar* codes [[buffer(1)]], device const ushort* scales [[buffer(2)]],
+                          device const ushort* book [[buffer(3)]], device float* y [[buffer(4)]], constant uint& N [[buffer(5)]], constant uint& C [[buffer(6)]],
+                          constant uint& bits [[buffer(7)]], constant uint& turned [[buffer(8)]], uint3 g [[threadgroup_position_in_grid]],
+                          uint l [[thread_index_in_simdgroup]]) {
+    if (turned == 0) {
+        device const float* xr = x + (ulong)g.y * C;
+        float s = 0.0f;
+        for (uint j = l; j < C; j += 32) s = fma(xr[j], gq_cb_value(codes, scales, book, bits, C, g.x, j), s);
+        s = simd_sum(s);
+        if (l == 0) y[(ulong)g.y * N + g.x] = s;
+    } else {
+        device const float* xr = x + (ulong)g.y * N;
+        uint c = 32 * g.x + l;
+        float s = 0.0f;
+        for (uint n = 0; n < N; n++) s = fma(xr[n], gq_cb_value(codes, scales, book, bits, C, n, c), s);
+        y[(ulong)g.y * C + c] = s;
+    }
 }

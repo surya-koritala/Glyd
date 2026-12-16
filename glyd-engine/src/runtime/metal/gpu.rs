@@ -31,8 +31,23 @@ unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
 /// The kernels `kernels.metal` defines, by name: every one is made into a pipeline when the GPU is opened, so a kernel that does not compile fails there.
-pub const KERNELS: &[&str] =
-    &["matmul_bf16", "matmul_f32", "rms_norm", "silu_mul", "add_scaled", "rope", "kv_store", "attention", "gq_unpack", "gq_product", "gq_gather"];
+pub const KERNELS: &[&str] = &[
+    "matmul_bf16",
+    "matmul_f32",
+    "rms_norm",
+    "silu_mul",
+    "add_scaled",
+    "rope",
+    "kv_store",
+    "attention",
+    "gq_unpack",
+    "gq_product",
+    "gq_gather",
+    "gq_rows_unpack",
+    "gq_rows_product",
+    "gq_cb_decode",
+    "gq_cb_product",
+];
 
 impl Gpu {
     /// The system's GPU with the engine's kernels compiled; the refusal where Metal names no GPU or a kernel does not compile.
@@ -175,8 +190,8 @@ fn below(pos: &Buf, n: usize, ctx: usize, kernel: &str) -> Result<()> {
     }
 }
 
-/// A pack as the format kernels read it (formats.metal): its three buffers, its format's number (GQ_*: 6, 5, 4 and 13 the block layouts, 2 the
-/// tiered layout, 12 the 12-bit one), its words, and its shape [rows, cols].
+/// A pack as the format kernels read it (formats.metal): its three buffers, its format's number (GQ_*: 6, 5, 4, 3 and 13 the block layouts, 2 the
+/// tiered layout, 14 the compact one, 12 the 12-bit one), its words, and its shape [rows, cols].
 pub struct PackRef<'a> {
     pub data: &'a Buf,
     pub aux: &'a Buf,
@@ -187,15 +202,38 @@ pub struct PackRef<'a> {
     pub cols: usize,
 }
 
+/// A row-layout pack P [r, c] of `bits` (6, 5, 4) as its kernels read it.
+#[derive(Clone, Copy)]
+pub struct RowsRef<'a> {
+    pub data: &'a Buf,
+    pub blocks: &'a Buf,
+    pub bits: u32,
+    pub r: usize,
+    pub c: usize,
+}
+
+/// A codebook row pack W [n, c] of `bits` (3, 2) as its kernels read it.
+#[derive(Clone, Copy)]
+pub struct CbRef<'a> {
+    pub codes: &'a Buf,
+    pub scales: &'a Buf,
+    pub book: &'a Buf,
+    pub bits: u32,
+    pub n: usize,
+    pub c: usize,
+}
+
 /// A pack's steps, each of its buffers held to what its format's kernels reach over them: the steps' bytes in `data`; a block layout's scales (128 bytes
-/// a pair of steps) in `aux`; a tiered or 12-bit pack's starts ([steps + 1] i32) in `base` (its blocks or runs are read only below `aux`'s
+/// a pair of steps) in `aux`; a tiered, compact or 12-bit pack's starts ([steps + 1] i32) in `base` (its blocks or runs are read only below `aux`'s
 /// length, which the kernels are given). Rows of 64, columns of 16 (32 for the block layouts), steps in 32 bits.
 fn pack_reach(kernel: &str, p: &PackRef) -> Result<usize> {
     let (step, blocks) = match p.fmt {
         6 => (768, true),
         5 => (640, true),
         4 | 13 => (512, true),
+        3 => (384, true),
         2 => (1280, false),
+        14 => (768, false),
         12 => (1536, false),
         f => return err(format!("Metal {kernel}: a pack of the format numbered {f}")),
     };
@@ -418,6 +456,53 @@ impl Pass<'_> {
             Arg::U32(p.words[2]),
         ];
         self.run("gq_gather", &a, (o / 64, pairs, 1))
+    }
+
+    /// A row-layout pack P [r, c] (`bits` 6, 5 or 4): y [tokens, c] = x [tokens, r] P (`product`), or P decoded to bf16 into out [r, c].
+    pub fn gq_rows(&mut self, p: &RowsRef, x: Option<(&Buf, &Buf, usize)>, out: Option<&Buf>) -> Result<()> {
+        let RowsRef { data, blocks, bits, r, c } = *p;
+        if !(4..=6).contains(&bits) || c == 0 || c % 32 != 0 {
+            return err(format!("Metal gq_rows: a row layout of {bits} bits and {c} columns"));
+        }
+        let stride = glyd_gpu::pack::rows_stride(bits, c);
+        need("gq_rows", &[(data, 0, sz(&[r, stride]), "rows"), (blocks, 0, sz(&[2, r, c / 32]), "scales")])?;
+        if let Some(out) = out {
+            need("gq_rows_unpack", &[(out, 0, sz(&[2, r, c]), "output")])?;
+            let a = [Arg::B(data), Arg::B(blocks), Arg::B(out), Arg::U32(u(c)?), Arg::U32(bits), Arg::U32(u(stride)?)];
+            self.run("gq_rows_unpack", &a, (c / 32, r, 1))?;
+        }
+        if let Some((x, y, tokens)) = x {
+            need("gq_rows_product", &[(x, 0, sz(&[4, tokens, r]), "input"), (y, 0, sz(&[4, tokens, c]), "output")])?;
+            let a = [Arg::B(x), Arg::B(data), Arg::B(blocks), Arg::B(y), Arg::U32(u(r)?), Arg::U32(u(c)?), Arg::U32(bits), Arg::U32(u(stride)?)];
+            self.run("gq_rows_product", &a, (c / 32, tokens, 1))?;
+        }
+        Ok(())
+    }
+
+    /// A codebook row pack W [n, c] (`bits` 3 or 2): y = x W^T (x [tokens, c], y [tokens, n]), or turned y = x W (x [tokens, n], y [tokens, c]);
+    /// or W decoded to f32 into out [n, c].
+    pub fn gq_cb(&mut self, p: &CbRef, x: Option<(&Buf, &Buf, usize, bool)>, out: Option<&Buf>) -> Result<()> {
+        let CbRef { codes, scales, book, bits, n, c } = *p;
+        if !(2..=3).contains(&bits) || c == 0 || c % 32 != 0 {
+            return err(format!("Metal gq_cb: a codebook layout of {bits} bits and {c} columns"));
+        }
+        need(
+            "gq_cb",
+            &[(codes, 0, sz(&[n, c, bits as usize]) / 8, "codes"), (scales, 0, sz(&[2, n, c / 32]), "scales"), (book, 0, sz(&[2, n, 1 << bits]), "codebooks")],
+        )?;
+        if let Some(out) = out {
+            need("gq_cb_decode", &[(out, 0, sz(&[4, n, c]), "output")])?;
+            let a = [Arg::B(codes), Arg::B(scales), Arg::B(book), Arg::B(out), Arg::U32(u(c)?), Arg::U32(bits)];
+            self.run("gq_cb_decode", &a, (c / 32, n, 1))?;
+        }
+        if let Some((x, y, tokens, turned)) = x {
+            let (i, o) = if turned { (n, c) } else { (c, n) };
+            need("gq_cb_product", &[(x, 0, sz(&[4, tokens, i]), "input"), (y, 0, sz(&[4, tokens, o]), "output")])?;
+            let a =
+                [Arg::B(x), Arg::B(codes), Arg::B(scales), Arg::B(book), Arg::B(y), Arg::U32(u(n)?), Arg::U32(u(c)?), Arg::U32(bits), Arg::U32(turned as u32)];
+            self.run("gq_cb_product", &a, if turned { (c / 32, tokens, 1) } else { (n, tokens, 1) })?;
+        }
+        Ok(())
     }
 
     /// The pass committed and waited for: every kernel's writes are in its buffers when this returns; a kernel the GPU stopped is the error.
