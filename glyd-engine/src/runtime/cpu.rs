@@ -110,7 +110,9 @@ impl CpuModel {
             held.insert(n, (s.iter().map(|&x| x as usize).collect(), v));
         })
         .map_err(|e| Error(format!("{}: {e}", dir.display())))?;
-        let src = |n: &str| held.get(n).map(|(s, v)| (s.clone(), v.f32s()));
+        // (a stack's rows a pack an expert are saved as the module `STACK[r0..r1]`'s weight, `STACK[r0..r1].weight`, which the description names as rows
+        // of the stack, `STACK[r0..r1]`: Granite Swash's experts)
+        let src = |n: &str| held.get(n).or_else(|| held.get(&format!("{n}.weight"))).map(|(s, v)| (s.clone(), v.f32s()));
         let m = RefModel::load(&d, &src).map_err(|e| e.context(&format!("{label}: the CPU backend")))?;
         drop(held);
         Self::held(m, dir, c, ctx)

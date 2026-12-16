@@ -2053,6 +2053,17 @@ step, and its reply is the reply alone. The places are not the cause: they send 
 
 The server's `state` stays `ready` throughout: a step without memory is not a failure of the engine (a lost GPU context still is).
 
+### A lost Apple GPU (the Metal backend)
+
+On a Mac the Metal backend's prompt is cut into chunks sized when the model loads, from its parameters, its attention layers and the context, so
+that one pass is expected to take at most about 10 seconds; each pass is waited for ten times its expected time, and at least 60 seconds. A model
+and context whose one-token pass would take more than a minute are refused at load (`glyd fit` and `glyd run` say so, with a shorter context as
+the fix). A pass that fails, or does not end within its deadline, means the GPU is not answering as it should, and the server treats it as a lost
+GPU, as it treats a lost CUDA context: the requests of that step are answered with a server error that names the Apple GPU (Metal) and what
+happened, the log says `glyd: the GPU cannot be used after this error; the server is stopping (...)` once, `/health_generate` and
+`/v1/glyd/info` say the engine failed, a request that arrives meanwhile is answered 503 with the same words, and the process ends with exit 4
+for its supervisor (`glyd service`) to start the model again.
+
 ## Limits
 
 A body of 16 MiB (`--max-body-bytes N`, TGI's `--payload-limit`, sets another: vLLM's is 32 MiB, TGI's 2 MB); a header block of 64 KiB and 256 headers (431 past them, read no further); 50,000 open connections and 8,192 requests in flight (503

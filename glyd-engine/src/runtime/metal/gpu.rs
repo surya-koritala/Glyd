@@ -11,8 +11,8 @@ use objc2_metal::{
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
-/// The engine's Metal kernels, in the Metal shading language.
-pub const SOURCE: &str = include_str!("kernels.metal");
+/// The engine's Metal kernels, in the Metal shading language: the dense ones, those of Glyd's own weight formats (`quant`) and of a mixture of experts.
+pub const SOURCE: &str = concat!(include_str!("kernels.metal"), "\n", include_str!("formats.metal"), "\n", include_str!("moe.metal"));
 
 /// The kernels' threads in a group: one SIMD group of 32 (each kernel's reductions are a SIMD group's).
 pub const LANES: usize = 32;
@@ -23,6 +23,8 @@ pub struct Gpu {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipes: HashMap<&'static str, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     pub name: String,
+    /// The most any pass is waited for, in microseconds (none where unset: each pass's own deadline; a check sets it to make a pass time out).
+    deadline_us: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: Metal's devices, queues and pipeline states may be used from any thread (Apple's Metal documentation: "thread-safe"); a `Gpu` is used by one
@@ -31,7 +33,27 @@ unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
 /// The kernels `kernels.metal` defines, by name: every one is made into a pipeline when the GPU is opened, so a kernel that does not compile fails there.
-pub const KERNELS: &[&str] = &["matmul_bf16", "matmul_f32", "rms_norm", "silu_mul", "add_scaled", "rope", "kv_store", "attention"];
+pub const KERNELS: &[&str] = &[
+    "matmul_bf16",
+    "matmul_f32",
+    "rms_norm",
+    "silu_mul",
+    "add_scaled",
+    "rope",
+    "kv_store",
+    "attention",
+    "gq_unpack",
+    "gq_product",
+    "gq_gather",
+    "gq_rows_unpack",
+    "gq_rows_product",
+    "gq_cb_decode",
+    "gq_cb_product",
+    "moe_route",
+    "silu_halves",
+    "moe_sum",
+    "attention_ws",
+];
 
 impl Gpu {
     /// The system's GPU with the engine's kernels compiled; the refusal where Metal names no GPU or a kernel does not compile.
@@ -51,7 +73,7 @@ impl Gpu {
             pipes.insert(k, p);
         }
         let name = device.name().to_string();
-        Ok(Gpu { device, queue, pipes, name })
+        Ok(Gpu { device, queue, pipes, name, deadline_us: std::sync::atomic::AtomicU64::new(u64::MAX) })
     }
 
     /// A buffer of `bytes` (zeroed) in the memory the CPU and the GPU share.
@@ -116,7 +138,8 @@ impl Buf {
     /// `v` written at element `at` (counted in `T`s).
     pub fn write<T: Copy>(&mut self, at: usize, v: &[T]) {
         let size = std::mem::size_of::<T>();
-        assert!((at + v.len()) * size <= self.bytes, "a write past a buffer's end");
+        let end = at.checked_add(v.len()).and_then(|n| n.checked_mul(size));
+        assert!(end.is_some_and(|e| e <= self.bytes), "a write past a buffer's end");
         // SAFETY: within the buffer (asserted), which the GPU does not use outside a pass; `&mut self` keeps it the one writer.
         unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), (self.ptr().as_ptr() as *mut T).add(at), v.len()) };
     }
@@ -173,6 +196,72 @@ fn below(pos: &Buf, n: usize, ctx: usize, kernel: &str) -> Result<()> {
     }
 }
 
+/// A pack as the format kernels read it (formats.metal): its three buffers, its format's number (GQ_*: 6, 5, 4, 3 and 13 the block layouts, 2 the
+/// tiered layout, 14 the compact one, 12 the 12-bit one), its words, and its shape [rows, cols].
+pub struct PackRef<'a> {
+    pub data: &'a Buf,
+    pub aux: &'a Buf,
+    pub base: &'a Buf,
+    pub fmt: u32,
+    pub words: [u32; 3],
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// A row-layout pack P [r, c] of `bits` (6, 5, 4) as its kernels read it.
+#[derive(Clone, Copy)]
+pub struct RowsRef<'a> {
+    pub data: &'a Buf,
+    pub blocks: &'a Buf,
+    pub bits: u32,
+    pub r: usize,
+    pub c: usize,
+}
+
+/// A codebook row pack W [n, c] of `bits` (3, 2) as its kernels read it.
+#[derive(Clone, Copy)]
+pub struct CbRef<'a> {
+    pub codes: &'a Buf,
+    pub scales: &'a Buf,
+    pub book: &'a Buf,
+    pub bits: u32,
+    pub n: usize,
+    pub c: usize,
+}
+
+/// The most experts a router's choice takes, and the most it chooses (`moe_route`'s loop: a token's choice is topk x experts x topk steps of one lane).
+pub const MOE_EXPERTS: usize = 1024;
+pub const MOE_TOPK: usize = 32;
+
+/// A pack's steps, each of its buffers held to what its format's kernels reach over them: the steps' bytes in `data`; a block layout's scales (128 bytes
+/// a pair of steps) in `aux`; a tiered, compact or 12-bit pack's starts ([steps + 1] i32) in `base` (its blocks or runs are read only below `aux`'s
+/// length, which the kernels are given). Rows of 64, columns of 16 (32 for the block layouts), steps in 32 bits.
+fn pack_reach(kernel: &str, p: &PackRef) -> Result<usize> {
+    let (step, blocks) = match p.fmt {
+        6 => (768, true),
+        5 => (640, true),
+        4 | 13 => (512, true),
+        3 => (384, true),
+        2 => (1280, false),
+        14 => (768, false),
+        12 => (1536, false),
+        f => return err(format!("Metal {kernel}: a pack of the format numbered {f}")),
+    };
+    if p.rows == 0 || p.rows % 64 != 0 || p.cols == 0 || p.cols % if blocks { 32 } else { 16 } != 0 {
+        return err(format!("Metal {kernel}: a pack of [{}, {}]", p.rows, p.cols));
+    }
+    let steps = sz(&[p.rows / 64, p.cols / 16]);
+    u(steps)?;
+    u(p.cols)?;
+    let mut reach = vec![(p.data, 0, sz(&[steps, step]), "steps")];
+    match blocks {
+        true => reach.push((p.aux, 0, sz(&[steps / 2, 128]), "scales")),
+        false => reach.push((p.base, 0, sz(&[4, steps + 1]), "starts")),
+    }
+    need(kernel, &reach)?;
+    Ok(steps)
+}
+
 /// One command buffer's kernels, encoded in order.
 pub struct Pass<'g> {
     gpu: &'g Gpu,
@@ -184,6 +273,19 @@ pub struct Pass<'g> {
 
 /// The longest a pass is waited for: past it the pass is an error (a kernel that does not end), never a hang.
 pub const DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The Apple GPU's error after which nothing that ran on it is used again: a sticky device error (`ffi::Error::sticky`), which a server takes as a lost
+/// device (it fails its requests, says so, and ends itself for the service to start the model again), as it takes a lost CUDA context.
+pub fn lost(what: impl std::fmt::Display) -> Error {
+    Error::of(crate::ffi::Kind::Device { status: 0, sticky: true }, format!("the Apple GPU (Metal): {what}"))
+}
+
+impl Gpu {
+    /// The most every later pass is waited for, below its own deadline: a check's, to make a pass time out.
+    pub fn set_deadline(&self, d: std::time::Duration) {
+        self.deadline_us.store(d.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 impl Drop for Pass<'_> {
     fn drop(&mut self) {
@@ -301,28 +403,260 @@ impl Pass<'_> {
         self.run("attention", &a, (heads, tokens, 1))
     }
 
-    /// The pass committed and waited for: every kernel's writes are in its buffers when this returns; a kernel the GPU stopped is the error.
-    /// A wait has `DEADLINE`: the status is read until the buffer is done or has failed, and past the deadline the pass is an error.
-    pub fn wait(mut self) -> Result<()> {
+    /// Causal attention as `attention`, a query reading the last `window` positions of the cache (0: all of them) and, where `sinks` is given, a learned
+    /// logit a head (sinks [heads]) in its softmax.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_ws(
+        &mut self,
+        q: &Buf,
+        kc: &Buf,
+        vc: &Buf,
+        out: &Buf,
+        pos: &Buf,
+        shape: AttnShape,
+        tokens: usize,
+        ctx: usize,
+        window: usize,
+        sinks: Option<&Buf>,
+    ) -> Result<()> {
+        let AttnShape { heads, kv, hd, vd, scale } = shape;
+        if heads == 0 || kv == 0 || hd == 0 || vd == 0 || heads % kv != 0 || vd > 256 {
+            return err(format!("Metal attention_ws: {heads} query heads over {kv} key heads of {hd} (values {vd})"));
+        }
+        need(
+            "attention_ws",
+            &[
+                (q, 0, sz(&[4, tokens, heads, hd]), "queries"),
+                (kc, 0, sz(&[4, ctx, kv, hd]), "keys"),
+                (vc, 0, sz(&[4, ctx, kv, vd]), "values"),
+                (out, 0, sz(&[4, tokens, heads, vd]), "output"),
+                (pos, 0, sz(&[4, tokens]), "positions"),
+                (sinks.unwrap_or(pos), 0, if sinks.is_some() { sz(&[4, heads]) } else { 0 }, "sinks"),
+            ],
+        )?;
+        below(pos, tokens, ctx, "attention_ws")?;
+        let a = [
+            Arg::B(q),
+            Arg::B(kc),
+            Arg::B(vc),
+            Arg::B(out),
+            Arg::B(pos),
+            Arg::U32(u(heads)?),
+            Arg::U32(u(kv)?),
+            Arg::U32(u(hd)?),
+            Arg::U32(u(vd)?),
+            Arg::F32(scale),
+            Arg::U32(u(window)?),
+            Arg::B(sinks.unwrap_or(pos)),
+            Arg::U32(sinks.is_some() as u32),
+            Arg::U32(u(ctx)?),
+        ];
+        self.run("attention_ws", &a, (heads, tokens, 1))
+    }
+
+    /// The format kernels' launches (formats.metal): each holds the pack's buffers to the bytes its shape's steps reach (`pack_reach`), the
+    /// activations and the output to the rows, columns and tokens, before the kernel runs. A tiered block or a 12-bit run is read only below the aux
+    /// buffer's own length, which the launch passes (not a number from the file).
+    pub fn gq_product(&mut self, x: &Buf, p: &PackRef, y: &Buf, tokens: usize, row0: usize, n: usize) -> Result<()> {
+        let steps = pack_reach("gq_product", p)?;
+        if row0 % 64 != 0 || n % 64 != 0 || row0.checked_add(n).is_none_or(|e| e > p.rows) {
+            return err(format!("Metal gq_product: rows {row0} to {} of a pack of {}", row0.saturating_add(n), p.rows));
+        }
+        need("gq_product", &[(x, 0, sz(&[4, tokens, p.cols]), "input"), (y, 0, sz(&[4, tokens, n]), "output")])?;
+        let _ = steps;
+        let a = [
+            Arg::B(x),
+            Arg::B(p.data),
+            Arg::B(p.aux),
+            Arg::B(p.base),
+            Arg::B(y),
+            Arg::U32(u(p.cols)?),
+            Arg::U32(u(n)?),
+            Arg::U32(u(tokens)?),
+            Arg::U32(p.fmt),
+            Arg::U32(u(p.aux.bytes)?),
+            Arg::U32(p.words[0]),
+            Arg::U32(p.words[1]),
+            Arg::U32(p.words[2]),
+            Arg::U32(u(row0 / 64)?),
+        ];
+        self.run("gq_product", &a, (n / 64, tokens.div_ceil(8), 1))
+    }
+
+    /// The pack decoded to bf16 into out [rows, cols].
+    pub fn gq_unpack(&mut self, p: &PackRef, out: &Buf) -> Result<()> {
+        let steps = pack_reach("gq_unpack", p)?;
+        need("gq_unpack", &[(out, 0, sz(&[2, p.rows, p.cols]), "output")])?;
+        let a = [
+            Arg::B(p.data),
+            Arg::B(p.aux),
+            Arg::B(p.base),
+            Arg::B(out),
+            Arg::U32(u(p.cols)?),
+            Arg::U32(p.fmt),
+            Arg::U32(u(p.aux.bytes)?),
+            Arg::U32(p.words[0]),
+            Arg::U32(p.words[1]),
+            Arg::U32(p.words[2]),
+        ];
+        self.run("gq_unpack", &a, (steps, 1, 1))
+    }
+
+    /// The experts' gather: `pairs` rows of y [pairs, rows / experts], pair j the row j / topk of x times expert ids[j]'s matrix (an id past the last
+    /// gives zeros).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gq_gather(&mut self, x: &Buf, p: &PackRef, ids: &Buf, y: &Buf, pairs: usize, topk: usize, experts: usize) -> Result<()> {
+        pack_reach("gq_gather", p)?;
+        let o = if experts > 0 && p.rows % experts == 0 { p.rows / experts } else { 0 };
+        if o == 0 || o % 64 != 0 || topk == 0 || pairs % topk != 0 {
+            return err(format!("Metal gq_gather: {pairs} pairs, {topk} a token, over {experts} experts of a pack of {} rows", p.rows));
+        }
+        need("gq_gather", &[(x, 0, sz(&[4, pairs / topk, p.cols]), "input"), (ids, 0, sz(&[4, pairs]), "experts"), (y, 0, sz(&[4, pairs, o]), "output")])?;
+        let a = [
+            Arg::B(x),
+            Arg::B(p.data),
+            Arg::B(p.aux),
+            Arg::B(p.base),
+            Arg::B(y),
+            Arg::B(ids),
+            Arg::U32(u(p.cols)?),
+            Arg::U32(u(o)?),
+            Arg::U32(u(experts)?),
+            Arg::U32(u(topk)?),
+            Arg::U32(p.fmt),
+            Arg::U32(u(p.aux.bytes)?),
+            Arg::U32(p.words[0]),
+            Arg::U32(p.words[1]),
+            Arg::U32(p.words[2]),
+        ];
+        self.run("gq_gather", &a, (o / 64, pairs, 1))
+    }
+
+    /// A row-layout pack P [r, c] (`bits` 6, 5 or 4): y [tokens, c] = x [tokens, r] P (`product`), or P decoded to bf16 into out [r, c].
+    pub fn gq_rows(&mut self, p: &RowsRef, x: Option<(&Buf, &Buf, usize)>, out: Option<&Buf>) -> Result<()> {
+        let RowsRef { data, blocks, bits, r, c } = *p;
+        if !(4..=6).contains(&bits) || c == 0 || c % 32 != 0 {
+            return err(format!("Metal gq_rows: a row layout of {bits} bits and {c} columns"));
+        }
+        let stride = glyd_gpu::pack::rows_stride(bits, c);
+        need("gq_rows", &[(data, 0, sz(&[r, stride]), "rows"), (blocks, 0, sz(&[2, r, c / 32]), "scales")])?;
+        if let Some(out) = out {
+            need("gq_rows_unpack", &[(out, 0, sz(&[2, r, c]), "output")])?;
+            let a = [Arg::B(data), Arg::B(blocks), Arg::B(out), Arg::U32(u(c)?), Arg::U32(bits), Arg::U32(u(stride)?)];
+            self.run("gq_rows_unpack", &a, (c / 32, r, 1))?;
+        }
+        if let Some((x, y, tokens)) = x {
+            need("gq_rows_product", &[(x, 0, sz(&[4, tokens, r]), "input"), (y, 0, sz(&[4, tokens, c]), "output")])?;
+            let a = [Arg::B(x), Arg::B(data), Arg::B(blocks), Arg::B(y), Arg::U32(u(r)?), Arg::U32(u(c)?), Arg::U32(bits), Arg::U32(u(stride)?)];
+            self.run("gq_rows_product", &a, (c / 32, tokens, 1))?;
+        }
+        Ok(())
+    }
+
+    /// A codebook row pack W [n, c] (`bits` 3 or 2): y = x W^T (x [tokens, c], y [tokens, n]), or turned y = x W (x [tokens, n], y [tokens, c]);
+    /// or W decoded to f32 into out [n, c].
+    pub fn gq_cb(&mut self, p: &CbRef, x: Option<(&Buf, &Buf, usize, bool)>, out: Option<&Buf>) -> Result<()> {
+        let CbRef { codes, scales, book, bits, n, c } = *p;
+        if !(2..=3).contains(&bits) || c == 0 || c % 32 != 0 {
+            return err(format!("Metal gq_cb: a codebook layout of {bits} bits and {c} columns"));
+        }
+        need(
+            "gq_cb",
+            &[(codes, 0, sz(&[n, c, bits as usize]) / 8, "codes"), (scales, 0, sz(&[2, n, c / 32]), "scales"), (book, 0, sz(&[2, n, 1 << bits]), "codebooks")],
+        )?;
+        if let Some(out) = out {
+            need("gq_cb_decode", &[(out, 0, sz(&[4, n, c]), "output")])?;
+            let a = [Arg::B(codes), Arg::B(scales), Arg::B(book), Arg::B(out), Arg::U32(u(c)?), Arg::U32(bits)];
+            self.run("gq_cb_decode", &a, (c / 32, n, 1))?;
+        }
+        if let Some((x, y, tokens, turned)) = x {
+            let (i, o) = if turned { (n, c) } else { (c, n) };
+            need("gq_cb_product", &[(x, 0, sz(&[4, tokens, i]), "input"), (y, 0, sz(&[4, tokens, o]), "output")])?;
+            let a =
+                [Arg::B(x), Arg::B(codes), Arg::B(scales), Arg::B(book), Arg::B(y), Arg::U32(u(n)?), Arg::U32(u(c)?), Arg::U32(bits), Arg::U32(turned as u32)];
+            self.run("gq_cb_product", &a, if turned { (c / 32, tokens, 1) } else { (n, tokens, 1) })?;
+        }
+        Ok(())
+    }
+
+    /// A mixture of experts' choice of each of `tokens` tokens: logits [tokens, experts] to ids and weights [tokens, topk] (`score` as moe.metal's). The
+    /// choice is one lane's loop of topk x experts x topk steps a token: experts at most `MOE_EXPERTS`, topk at most `MOE_TOPK`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route(
+        &mut self,
+        logits: &Buf,
+        ids: &Buf,
+        w: &Buf,
+        experts: usize,
+        topk: usize,
+        score: u32,
+        renorm: bool,
+        scale: f32,
+        tokens: usize,
+    ) -> Result<()> {
+        if experts == 0 || experts > MOE_EXPERTS || topk == 0 || topk > experts.min(MOE_TOPK) || score > 2 {
+            return err(format!("Metal moe_route: {topk} of {experts} experts (at most {MOE_TOPK} of {MOE_EXPERTS})"));
+        }
+        need(
+            "moe_route",
+            &[(logits, 0, sz(&[4, tokens, experts]), "logits"), (ids, 0, sz(&[4, tokens, topk]), "choice"), (w, 0, sz(&[4, tokens, topk]), "weights")],
+        )?;
+        let a = [Arg::B(logits), Arg::B(ids), Arg::B(w), Arg::U32(u(experts)?), Arg::U32(u(topk)?), Arg::U32(score), Arg::U32(renorm as u32), Arg::F32(scale)];
+        self.run("moe_route", &a, (tokens, 1, 1))
+    }
+
+    /// out [rows, inter] = silu(x[:, :inter]) x[:, inter:] for x [rows, 2 inter].
+    pub fn silu_halves(&mut self, x: &Buf, out: &Buf, rows: usize, inter: usize) -> Result<()> {
+        need("silu_halves", &[(x, 0, sz(&[4, rows, 2, inter]), "input"), (out, 0, sz(&[4, rows, inter]), "output")])?;
+        u(sz(&[rows, 2, inter]))?;
+        self.run("silu_halves", &[Arg::B(x), Arg::B(out), Arg::U32(u(rows)?), Arg::U32(u(inter)?)], over(sz(&[rows, inter])))
+    }
+
+    /// o [tokens, d] = each token's `topk` rows of y [tokens topk, d] weighed by w [tokens topk] and summed, `shared` [tokens, d] added where given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_sum(&mut self, y: &Buf, w: &Buf, shared: Option<&Buf>, o: &Buf, d: usize, topk: usize, tokens: usize) -> Result<()> {
+        need(
+            "moe_sum",
+            &[
+                (y, 0, sz(&[4, tokens, topk, d]), "experts' rows"),
+                (w, 0, sz(&[4, tokens, topk]), "weights"),
+                (shared.unwrap_or(w), 0, if shared.is_some() { sz(&[4, tokens, d]) } else { 0 }, "shared expert's rows"),
+                (o, 0, sz(&[4, tokens, d]), "output"),
+            ],
+        )?;
+        let a = [Arg::B(y), Arg::B(w), Arg::B(shared.unwrap_or(w)), Arg::B(o), Arg::U32(u(d)?), Arg::U32(u(topk)?), Arg::U32(shared.is_some() as u32)];
+        self.run("moe_sum", &a, (d.div_ceil(LANES), tokens, 1))
+    }
+
+    /// The pass committed and waited for: every kernel's writes are in its buffers when this returns. A wait has the GPU's deadline (`DEADLINE`): the
+    /// status is read until the buffer is done or has failed. A pass that failed or did not end in time is a lost device (`lost`): its kernels may still
+    /// write what it was given, so nothing that ran it is to be used again.
+    pub fn wait(self) -> Result<()> {
+        self.wait_within(DEADLINE)
+    }
+
+    /// `wait` with the deadline `within` (a model's pass: from its expected time, `PassCost::deadline`).
+    pub fn wait_within(mut self, within: std::time::Duration) -> Result<()> {
         self.ended = true;
         self.enc.endEncoding();
         self.cmd.commit();
         let t0 = std::time::Instant::now();
+        let deadline = within.min(std::time::Duration::from_micros(self.gpu.deadline_us.load(std::sync::atomic::Ordering::Relaxed)));
         loop {
             match self.cmd.status() {
                 MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error => break,
-                _ if t0.elapsed() > DEADLINE => {
-                    return err(format!("Metal: a pass did not end within {} s (a kernel that does not finish)", DEADLINE.as_secs()));
+                _ if t0.elapsed() >= deadline => {
+                    return Err(lost(format!("a pass did not end within {:.3} s (a kernel that does not finish)", deadline.as_secs_f64())));
                 }
                 _ => std::thread::sleep(std::time::Duration::from_micros(50)),
             }
         }
         match self.cmd.status() {
             MTLCommandBufferStatus::Completed => Ok(()),
-            s => err(format!(
-                "Metal: a pass ended {s:?}: {}",
+            s => Err(lost(format!(
+                "a pass ended {s:?}: {}",
                 self.cmd.error().map_or_else(|| "no error said".to_string(), |e| e.localizedDescription().to_string())
-            )),
+            ))),
         }
     }
 }

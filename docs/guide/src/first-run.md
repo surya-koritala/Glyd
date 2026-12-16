@@ -165,7 +165,60 @@ downloaded reads by a small range request. The modules a bitsandbytes config lea
 they are. A compressed-tensors checkpoint may hold several of its forms at once (each module is read by its own tensors), and its quantized
 activations (`input_activations`) are not applied: the weights are the checkpoint's, the activations run in bf16, as a weight-only reading of
 it does; a float form that a family's own reader takes as released (Kimi-K3's MXFP4 experts) stays that reader's. `glyd pull` of any of these
-repos downloads it and decodes it into the cache at once, so the first run starts from the decoded directory. As with a GGUF file:
+repos downloads it and decodes it into the cache at once, so the first run starts from the decoded directory.
+
+An MLX checkpoint is read under its release's names, by the rules mlx-lm and mlx-vlm convert by, read backwards: mlx-vlm's text model
+(`language_model.model.`) and head (`language_model.lm_head`) are the release's `model.language_model.` and `lm_head`; a stack of experts in
+mlx-lm's switch layers (`switch_mlp`, one tensor of every expert) is the release's experts one by one; a depthwise convolution stored with
+MLX's channels last is read at the release's shape; and the norms that the Qwen3.5 layout's MLX conversions store as one plus the release's
+value (the layers' input and post-attention norms, the query and key norms, the final norm) are taken back to it. The vision tower of an
+mlx-vlm checkpoint is held in MLX's own layout and is not read: the text model runs, and `run` says so.
+
+Each family's MLX checkpoints, as far as they have been checked: run on Apple hardware against MLX's own logits of the same checkpoint,
+read from their recorded headers to what the family's description reads (not run), refused with the reason, or not checked:
+
+| Family | MLX checkpoints |
+| :--- | :--- |
+| Gemma | no MLX release checked |
+| Qwen | no MLX release checked |
+| Llama | no MLX release checked |
+| Mistral | no MLX release checked |
+| Nemotron | no MLX release checked |
+| Kimi | no MLX release checked |
+| GLM | its MLX releases decode to what its description reads (not run yet) |
+| DeepSeek | no MLX release checked |
+| Muse | no MLX release checked |
+| Domyn Edge | no MLX release checked |
+| Granite | no MLX release checked |
+| Mellum | its MLX releases decode to what its description reads (not run yet) |
+| Aion | no MLX release checked |
+| LFM | its MLX releases decode to what its description reads (not run yet) |
+| MiMo | no MLX release checked |
+| MiniMax | no MLX release checked |
+| ERNIE | no MLX release checked |
+| Hunyuan | no MLX release checked |
+| Ling | no MLX release checked |
+| Flint | no MLX release checked |
+| Cosmos | no MLX release checked |
+| Cohere | no MLX release checked |
+| Bienenelfe | no MLX release checked |
+| Beam | no MLX release checked |
+| A.X | no MLX release checked |
+| AliceAI | no MLX release checked |
+| Ricursive | no MLX release checked |
+| Nanbeige | no MLX release checked |
+| Dory | refused: its MLX conversion joins the attention's four products and the MLP's two into one matrix each, which are not split back yet |
+| LongCat | no MLX release checked |
+| Inkling | refused: its MLX conversions store the stacked experts without biases, which is not MLX's affine mode |
+| dots | no MLX release checked |
+| MiniCPM | loads; run on an Apple M4, its logits MLX's own within 1.5% of the largest |
+| Alpamayo | no MLX release checked |
+| Ergo | no MLX release checked |
+| Intern | no MLX release checked |
+| Unlimited OCR | no MLX release checked |
+| Step | no MLX release checked |
+
+As with a GGUF file:
 
 - The weights are the checkpoint's quantized ones: the model is as lossy as the checkpoint is, and no command calls it lossless. `run`,
   `serve` and `fit` say so when they read it; `fit`'s quality lines and `/v1/glyd/info` (`model.checkpoint_quantized`, `level.lossless`)
@@ -174,8 +227,7 @@ repos downloads it and decodes it into the cache at once, so the first run start
   decodes the checkpoint into a directory of the cache (`$GLYD_CACHE/quantized/`, 2 bytes a weight).
 - Refused, by name: AWQ at other than 4 bits, in another layout than GEMM, or without zero points; GPTQ at 3 bits or in the Marlin
   layout; compressed-tensors' other forms (integers other than 8 bits unpacked, blocks that are not square), sparsity and transforms; MLX's other modes (`mxfp4`, `mxfp8`,
-  `nvfp4`), its experts stacked as mlx-lm's switch layers and mlx-vlm's names of a vision-language release (`language_model.model.`),
-  which are not mapped to the release's names yet; bitsandbytes' 4-bit codes stored in another type than bytes. Other float forms (a release's own FP8 with block scales, MXFP4 under
+  `nvfp4`); bitsandbytes' 4-bit codes stored in another type than bytes. Other float forms (a release's own FP8 with block scales, MXFP4 under
   its own names) are the engine's other readers' to load or refuse.
 
 ## doctor
