@@ -928,7 +928,7 @@ fn the_metal_plan_counts_an_f16_release_at_four_bytes_a_weight() {
     let at = |dtype: &str| {
         let c = cfg(dtype);
         let sh = Shape::from_model(&c).unwrap();
-        (cpu_bytes(&sh, 1024), cpu_bytes(&metal_shape(&sh, &c), 1024))
+        (cpu_bytes(&sh, 1024), cpu_bytes(&metal_shape(&sh, &c, None), 1024))
     };
     let ((cb, kb), (mb, mkv)) = at("bfloat16");
     assert_eq!((mb, mkv), (cb, kb), "bf16: as the CPU backend counts it");

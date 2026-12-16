@@ -2901,6 +2901,7 @@ fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) ->
 
 /// `start_chat` for a chat or, where `chat` is false, a plain prompt.
 fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
+    engine_failed(sh)?;
     overflow::shift_fields(o).map_err(|m| (400, m))?;
     let Prepared { pr, r, api, truncated, window } = prepare_as(sh, o, chat)?;
     let priority = priority_in(sh, o, caller()).map_err(|m| (400, m))?;
@@ -2988,7 +2989,20 @@ fn refuse_prompt(s: &mut dyn Conn, req: &Req, e: &Error) {
 
 /// One completions request on `s`: chat (messages) or plain (a prompt); or, at /v1/glyd/tokenize (`counts`), its prompt's tokens alone, counted and, where asked for, listed (a chat's where it has
 /// messages), made as its reply's would be.
+/// A request that comes after the engine failed (a lost device: the server ends itself in a moment): 503 with the failure's words, at once, never sent to an
+/// engine that will not answer.
+fn engine_failed(sh: &Shared) -> std::result::Result<(), Refused> {
+    if !sh.rt.lost.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let why = sh.rt.failed.lock().unwrap_or_else(|e| e.into_inner()).clone().map_or_else(|| "its device was lost".to_string(), |f| f.1);
+    Err((503, format!("the engine has failed: {why}")))
+}
+
 fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, chat: bool) {
+    if let Err((code, m)) = engine_failed(sh) {
+        return respond_with(s, code, "application/json", &req.cors, error_body(&m, code).as_bytes());
+    }
     let bad = |s: &mut dyn Conn, msg: &str| respond_with(s, 400, "application/json", &req.cors, error_body(msg, 400).as_bytes());
     let body = match json_body(req) {
         Ok(b) => b,
@@ -5631,6 +5645,7 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                 rt.fail(&err.to_string());
                 sched.fail(&err);
                 if err.sticky() {
+                    rt.lost.store(true, Ordering::SeqCst);
                     device_lost(&err);
                     return;
                 }
@@ -7746,6 +7761,10 @@ pub(crate) mod tests {
         assert_eq!(lost(), 1, "the server ended itself for the lost GPU, once");
         assert!(rt.failed.lock().unwrap().as_ref().is_some_and(|f| f.1.contains("Apple GPU (Metal)")));
         assert!(!get(addr, "/health_generate", None).starts_with("HTTP/1.1 200"), "the probe that runs the model fails");
+        // (a request between the loss and the end: 503 with the loss's words, at once)
+        let t0 = std::time::Instant::now();
+        let (status, text) = call(addr, "/v1/chat/completions", body);
+        assert!(status == 503 && text.contains("Apple GPU (Metal)") && t0.elapsed() < Duration::from_secs(5), "{status}: {text}");
     }
 
     /// #247: a step that finds no GPU memory (another program took it) neither fails the request nor the server: the sequence is sent back and runs again, the

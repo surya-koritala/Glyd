@@ -23,7 +23,7 @@ pub struct Gpu {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipes: HashMap<&'static str, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     pub name: String,
-    /// How long a pass is waited for, in microseconds (`DEADLINE`; a check sets it shorter to make a pass time out).
+    /// The most any pass is waited for, in microseconds (none where unset: each pass's own deadline; a check sets it to make a pass time out).
     deadline_us: std::sync::atomic::AtomicU64,
 }
 
@@ -73,7 +73,7 @@ impl Gpu {
             pipes.insert(k, p);
         }
         let name = device.name().to_string();
-        Ok(Gpu { device, queue, pipes, name, deadline_us: std::sync::atomic::AtomicU64::new(DEADLINE.as_micros() as u64) })
+        Ok(Gpu { device, queue, pipes, name, deadline_us: std::sync::atomic::AtomicU64::new(u64::MAX) })
     }
 
     /// A buffer of `bytes` (zeroed) in the memory the CPU and the GPU share.
@@ -281,7 +281,7 @@ pub fn lost(what: impl std::fmt::Display) -> Error {
 }
 
 impl Gpu {
-    /// The deadline of every later pass (`DEADLINE` where none is set): a check's, to make a pass time out.
+    /// The most every later pass is waited for, below its own deadline: a check's, to make a pass time out.
     pub fn set_deadline(&self, d: std::time::Duration) {
         self.deadline_us.store(d.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
@@ -631,12 +631,17 @@ impl Pass<'_> {
     /// The pass committed and waited for: every kernel's writes are in its buffers when this returns. A wait has the GPU's deadline (`DEADLINE`): the
     /// status is read until the buffer is done or has failed. A pass that failed or did not end in time is a lost device (`lost`): its kernels may still
     /// write what it was given, so nothing that ran it is to be used again.
-    pub fn wait(mut self) -> Result<()> {
+    pub fn wait(self) -> Result<()> {
+        self.wait_within(DEADLINE)
+    }
+
+    /// `wait` with the deadline `within` (a model's pass: from its expected time, `PassCost::deadline`).
+    pub fn wait_within(mut self, within: std::time::Duration) -> Result<()> {
         self.ended = true;
         self.enc.endEncoding();
         self.cmd.commit();
         let t0 = std::time::Instant::now();
-        let deadline = std::time::Duration::from_micros(self.gpu.deadline_us.load(std::sync::atomic::Ordering::Relaxed));
+        let deadline = within.min(std::time::Duration::from_micros(self.gpu.deadline_us.load(std::sync::atomic::Ordering::Relaxed)));
         loop {
             match self.cmd.status() {
                 MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error => break,

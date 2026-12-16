@@ -2596,7 +2596,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let free = metal.as_ref().map_or(free, |g| crate::runtime::metal::budget(g, free));
     // (`serve --users N`: N sequences at once, a slot each, their keys and values each their own; `run` has one)
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
-    let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c) } else { sh };
+    let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, None) } else { sh };
     let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, packed, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
     let why = if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) { "--device cpu" } else { "no GPU was found" };
     match &metal {
@@ -2658,6 +2658,12 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     crate::runtime::reference::set_threads(threads);
     // (the Apple GPU: the model's weights on it, a slot's keys and values for each user)
     if let Some(g) = &metal {
+        // (the release's own tensors: a matrix stored F16 or F32 is held as f32, twice what a config that said bf16 was planned at: planned again, and
+        // refused where it no longer fits)
+        if sh.release_bits <= 16.0 && crate::runtime::metal::wide_matrices(&dir) == Some(true) {
+            let wide = crate::plan::Shape { release_bits: 32.0, ..sh.clone() };
+            crate::plan::cpu_fit_at(&wide, free, Some(fit.context), most, packed, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+        }
         let e = crate::runtime::metal::load(&dir, &cd, fit.context, users)
             .map_err(|e| Refusal::unsupported(format!("{name} on the Metal backend: {}", e.msg), "Run it on the CPU backend: --device cpu"))?;
         let held = e.held();

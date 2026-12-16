@@ -1984,10 +1984,14 @@ pub fn metal_choice(
 }
 
 /// `sh` as the Metal backend holds it: a 16-bit release's matrices as bf16 where they are bf16 (two bytes a weight), else as f32 (four: an f16 release, whose
-/// values are not bf16's; `runtime::metal::seam::Mat`). Its keys and values are f32 as the CPU backend's are (`cpu_bytes`).
-pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig) -> Shape {
+/// values are not bf16's; `runtime::metal::seam::Mat`). Its keys and values are f32 as the CPU backend's are (`cpu_bytes`). The release's tensors say
+/// which where its files are at `dir` (any matrix stored F16 or F32), else its config's `torch_dtype`.
+pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Option<&std::path::Path>) -> Shape {
     let dtype = |m: &serde_json::Map<String, serde_json::Value>| m.get("torch_dtype").or(m.get("dtype")).and_then(|v| v.as_str()).map(str::to_string);
-    let bf16 = dtype(&c.text).or_else(|| dtype(&c.top)).is_some_and(|d| d == "bfloat16");
+    let bf16 = match dir.and_then(crate::runtime::metal::wide_matrices) {
+        Some(wide) => !wide,
+        None => dtype(&c.text).or_else(|| dtype(&c.top)).is_some_and(|d| d == "bfloat16"),
+    };
     match bf16 || sh.release_bits > 16.0 {
         true => sh.clone(),
         false => Shape { release_bits: 32.0, ..sh.clone() },
@@ -4033,7 +4037,14 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         Some(g) => Machine { devices: Vec::new(), ram_free: crate::runtime::metal::budget(g, machine.ram_free), ..machine },
         None => machine,
     };
-    let sh = if metal.is_some() { metal_shape(&sh, &config) } else { sh };
+    let sh = if metal.is_some() { metal_shape(&sh, &config, Some(std::path::Path::new(model)).filter(|p| p.is_dir())) } else { sh };
+    // (a pass bounded by construction: a model and context whose one-token pass is too long on the Apple GPU is refused, as `run` refuses it)
+    if let (Some(_), Some(d)) = (&metal, &described) {
+        let ctx = context.unwrap_or(crate::runtime::cpu::CPU_CTX).min(sh.max_ctx);
+        if let Err(e) = crate::runtime::metal::PassCost::of_shape(&d.desc, &sh).chunk(ctx, 512) {
+            return Err(Refusal::unsupported(format!("{name} on the Metal backend: {}", e.msg), "A shorter context (--context), or --device cpu"));
+        }
+    }
     let mut p = plan(&sh, &machine, ask);
     if let Some(g) = &metal {
         p.backend = format!("Metal on the {} (its own kernels; correct first, nothing tuned yet)", g.name);

@@ -35,3 +35,4 @@ skip a_released_dense_model_on_metal_is_the_cpu_backends because it needs a Mac'
 skip a_saved_model_on_metal_is_the_cpu_backends because it needs a Mac's GPU and a model saved at a level (GLYD_METAL_SAVE)
 skip where_a_metal_step_goes because it is a measurement on a Mac's GPU of a saved model (GLYD_METAL_SAVE), no check
 skip the_formats_products_timed because it is a measurement of the format kernels' speed on a Mac's GPU, no check
+skip a_long_prompt_on_metal_is_served_to_the_end because it needs a Mac's GPU, a downloaded dense release (GLYD_METAL_MODEL) and half an hour

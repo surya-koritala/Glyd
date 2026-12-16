@@ -138,6 +138,8 @@ pub struct MetalModel {
     rows: Vec<Vec<f32>>,
     /// A pass that failed or did not end by its deadline: its kernels may still write the scratch and the caches, which no later pass may then use.
     broken: Option<String>,
+    /// What a pass costs: the chunk was sized from it, and each pass is waited for its deadline (`PassCost`).
+    cost: super::PassCost,
 }
 
 /// Whether the Metal backend runs the description `d`, or what it does not run, in words.
@@ -583,7 +585,10 @@ impl MetalModel {
                 _ => return err("a block the Metal backend does not run"),
             });
         }
-        let chunk = CHUNK.min(ctx.max(1));
+        // (a pass bounded by construction: the chunk whose pass at the context's end is expected well within its deadline, or the refusal of a model and
+        // context whose one-token pass is too long)
+        let cost = Self::cost_of(&layers, head.as_ref().map_or(embed.rows * embed.cols, |h| h.rows() * h.cols()));
+        let chunk = cost.chunk(ctx.max(1), CHUNK.min(ctx.max(1)))?;
         // (the logits' buffer holds every row the head's product writes: an own dense head is cut to the vocabulary's rows above; a packed head writes its
         // pack's rows, a tied head the embedding's; only the vocabulary's are read)
         let head_rows = head.as_ref().map_or(embed.rows, Lin::rows);
@@ -603,7 +608,37 @@ impl MetalModel {
             scratch,
             rows: Vec::new(),
             broken: None,
+            cost,
         })
+    }
+
+    /// What a pass of these layers costs (`PassCost`): every matrix a token's products read (of experts, the chosen ones' share) and the head's
+    /// `head` weights; each attention's query width and window.
+    fn cost_of(layers: &[Layer], head: usize) -> super::PassCost {
+        let lin = |l: &Lin| (l.rows() * l.cols()) as f64;
+        let mut c = super::PassCost { params: head as f64, attn: Vec::new() };
+        for l in layers {
+            match l {
+                Layer::Attn { q, k, v, o, heads, hd, vd, window, .. } => {
+                    c.params += lin(q) + lin(k) + lin(v) + lin(o);
+                    c.attn.push(((heads * hd.max(vd)) as f64, *window as usize));
+                }
+                Layer::Moe { router, gate_up, down, experts, topk, shared, .. } => {
+                    let all = (gate_up.rows * gate_up.cols + down.rows * down.cols) as f64;
+                    c.params += lin(router) + all * *topk as f64 / (*experts).max(1) as f64;
+                    if let Some((a, b, d)) = shared {
+                        c.params += lin(a) + lin(b) + lin(d);
+                    }
+                }
+                Layer::Mlp { gate, up, down, .. } => c.params += lin(gate) + lin(up) + lin(down),
+            }
+        }
+        c
+    }
+
+    /// The prompt chunk the model was sized to (`PassCost::chunk`).
+    pub fn chunk_tokens(&self) -> usize {
+        self.chunk
     }
 
     /// The scratch of passes of up to `rows` tokens; the logits' buffer holds the head's `head_rows` (a tied head's: the embedding's rows).
@@ -797,7 +832,7 @@ impl MetalModel {
             Some(h) => h.product(&mut p, &s.last, &s.logits, 1)?,
             None => self.embed.product(&mut p, &s.last, &s.logits, 1)?,
         }
-        if let Err(e) = p.wait() {
+        if let Err(e) = p.wait_within(self.cost.deadline(t, start + t)) {
             // (the pass may still run: its scratch and caches are not reused; the model refuses every later step)
             self.broken = Some(e.msg.clone());
             return Err(e);
@@ -1502,6 +1537,40 @@ pub(crate) mod tests {
         gpu.set_deadline(crate::runtime::metal::gpu::DEADLINE);
         let e = m.forward_last(0, &[3], 2).unwrap_err();
         assert!(e.sticky() && e.msg.contains("unusable"), "{e:?}");
+    }
+
+    /// A long prompt served to the end on a release (GLYD_METAL_MODEL; GLYD_METAL_LONG tokens, 13,000 where none is said): the chunk was sized so each
+    /// pass's expected time is under the target where a 512-token pass would have passed the old 120-second constant; every pass ends within its deadline;
+    /// prints each pass's time against its estimate. Needs a Mac's GPU, a downloaded model and half an hour: not in the gate.
+    #[test]
+    #[ignore]
+    fn a_long_prompt_on_metal_is_served_to_the_end() {
+        use crate::sched::ModelStep;
+        let dir = std::path::PathBuf::from(std::env::var("GLYD_METAL_MODEL").expect("GLYD_METAL_MODEL: a model's directory"));
+        let n: usize = std::env::var("GLYD_METAL_LONG").ok().and_then(|v| v.parse().ok()).unwrap_or(13000);
+        let c = ModelConfig::load(&dir).unwrap();
+        let mut m = MetalModel::load(Arc::new(Gpu::open().unwrap()), &dir, &c, n + 64).unwrap();
+        let cost = m.cost.clone();
+        println!("chunk {} (a 512-token pass at {n} positions: about {:.0} s expected)", m.chunk, cost.seconds(512, n));
+        assert!(cost.seconds(512, n) > 120.0 && m.chunk < 512);
+        let prompt: Vec<u32> = (0..n as u32).map(|i| 1000 + i % 5000).collect();
+        let (mut worst, t0) = (0.0f64, std::time::Instant::now());
+        for (i, part) in prompt.chunks(m.chunk).enumerate() {
+            let at = i * m.chunk;
+            let t = std::time::Instant::now();
+            m.prefill(&[0], at, part, at + part.len() == n).unwrap();
+            let (took, est) = (t.elapsed().as_secs_f64(), cost.seconds(part.len(), at + part.len()));
+            worst = worst.max(took / est);
+            if i % 100 == 0 || at + part.len() == n {
+                println!(
+                    "pass {i} at {}: {took:.2} s, expected {est:.2} s, deadline {:.0} s",
+                    at + part.len(),
+                    cost.deadline(part.len(), at + part.len()).as_secs_f64()
+                );
+            }
+        }
+        let s = m.decode(&[Row::new(1000, n, &[0])]).unwrap();
+        println!("{n} tokens in {:.0} s; the slowest pass {worst:.2} of its estimate; then token {}", t0.elapsed().as_secs_f64(), s[0].token);
     }
 
     /// A step after a pass that failed is refused: the failed pass's kernels may still write the scratch and the caches.
