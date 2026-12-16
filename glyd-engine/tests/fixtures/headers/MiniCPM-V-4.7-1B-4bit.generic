@@ -1,0 +1,2 @@
+outcome: differs: the vision tower
+why: mlx-vlm's checkpoint: its config, the generation config mlx-vlm copies in taken out, keeps the vision_config the builder reads a tower by, while the tower's tensors are in MLX's layout under its own names (vision_tower., vit_merger., merger.), which the generic reading does not take for one; a run drops the tower and its config (quantized::mlx_layout) and reads the text model alone
