@@ -3154,7 +3154,7 @@ fn pipeline_stages(
     engine: &Path,
     model: &Path,
     environment: &std::collections::BTreeMap<String, String>,
-    ranges: [[u32; 2]; 2],
+    ranges: &[[u32; 2]],
     workload: (u32, u32, u32, u32),
 ) -> (
     Vec<starlings_cli::routes::StageRoute>,
@@ -3169,7 +3169,7 @@ fn pipeline_stages_with(
     engine: &Path,
     model: &Path,
     environment: &std::collections::BTreeMap<String, String>,
-    ranges: [[u32; 2]; 2],
+    ranges: &[[u32; 2]],
     (context, chunk, max_prompt, max_output): (u32, u32, u32, u32),
     sessions: u32,
 ) -> (
@@ -3201,7 +3201,8 @@ fn pipeline_stages_with(
     let private = std::env::temp_dir().join("starlings-describe-engine");
     let mut descriptors = Vec::new();
     let stages = ranges
-        .into_iter()
+        .iter()
+        .copied()
         .map(|layers| {
             let mut stage = starlings_cli::routes::StageRoute {
                 version: starlings_protocol::Version,
@@ -3285,11 +3286,14 @@ fn pipeline_cluster(
     );
     let mut authority = Daemon::start(&coordinator);
     let mut nodes = Vec::new();
-    for (role, name) in [
-        ("worker", "stage0"),
-        ("worker", "stage1"),
-        ("client", "client"),
-    ] {
+    // one worker a stage, then the client (nodes[stages.len()])
+    let names: Vec<(&str, String)> = (0..stages.len())
+        .map(|i| ("worker", format!("stage{i}")))
+        .chain([("client", "client".to_owned())])
+        .collect();
+    let client = stages.len();
+    for (role, name) in &names {
+        let (role, name) = (*role, name.as_str());
         let state = root.join(name);
         let invite = coordinator.join(format!("{name}.json"));
         invitation_once(&authority.state, role, &invite);
@@ -3308,12 +3312,10 @@ fn pipeline_cluster(
     let saved: serde_json::Value =
         serde_json::from_slice(&fs::read(coordinator.join("config.json")).unwrap()).unwrap();
     let files = PrivateDir::open(&coordinator).unwrap();
-    for (node, action) in [
-        (saved["node"].as_str().unwrap(), "control"),
-        (nodes[0].as_str(), "infer"),
-        (nodes[1].as_str(), "infer"),
-        (nodes[2].as_str(), "infer"),
-    ] {
+    let scoped: Vec<(&str, &str)> = std::iter::once((saved["node"].as_str().unwrap(), "control"))
+        .chain(nodes.iter().map(|n| (n.as_str(), "infer")))
+        .collect();
+    for (node, action) in scoped {
         files
             .write_atomic_durable(
                 "scopes.json",
@@ -3337,7 +3339,7 @@ fn pipeline_cluster(
         &[
             "cluster",
             "token",
-            &nodes[2],
+            &nodes[client],
             coordinator.join("scopes.json").to_str().unwrap(),
             "900",
             token_file.to_str().unwrap(),
@@ -3364,6 +3366,17 @@ fn pipeline_cluster(
     plan.boundary_profile = "qwen35-residual-mlp-bf16".into();
     plan.context_limit = BoundedU32::new(stages[0].context_tokens).unwrap();
     plan.model_layer_count = BoundedU32::new(layers).unwrap();
+    // one plan stage a route stage (the example has two)
+    let template = plan.stages[0].clone();
+    plan.stages = (0..stages.len())
+        .map(|i| {
+            let mut stage = template.clone();
+            stage.index = BoundedU32::new(i as u32).unwrap();
+            stage.owns_embedding = i == 0;
+            stage.owns_final_norm_and_head = i + 1 == stages.len();
+            stage
+        })
+        .collect();
     for (i, stage) in plan.stages.iter_mut().enumerate() {
         stage.node_id = nodes[i].parse().unwrap();
         stage.device_id = "cuda:0".into();
@@ -3419,14 +3432,14 @@ fn pipeline_cluster(
         &coordinator,
         "--pipeline",
         serde_json::to_value(&pipeline).unwrap(),
-        &["--ui", "127.0.0.1:0", "--ui-client", &nodes[2]],
+        &["--ui", "127.0.0.1:0", "--ui-client", &nodes[client]],
     );
     let workers: Vec<Daemon> = stages
         .iter()
-        .zip(["stage0", "stage1"])
-        .map(|(stage, name)| {
+        .enumerate()
+        .map(|(i, stage)| {
             launch(
-                &root.join(name),
+                &root.join(format!("stage{i}")),
                 "--stage",
                 serde_json::to_value(stage).unwrap(),
                 &[],
@@ -3632,7 +3645,7 @@ fn pipeline_fake_engine_drafts_give_the_plain_answer() {
         &engine,
         &model,
         &Default::default(),
-        [[0, 1], [1, 2]],
+        &[[0, 1], [1, 2]],
         (128, 4, 32, 40),
     );
     let mut answers = Vec::new();
@@ -3704,6 +3717,82 @@ fn pipeline_fake_engine_drafts_give_the_plain_answer() {
     assert_eq!(answers[0], answers[1]);
 }
 
+/// Middle stages (#200): the stand-in model of four layers through three and four stages gives
+/// the same answer, token for token, as through two; every middle stage ran the prompt's chunks
+/// and one row a decode step, and saw no tokens. A first stage that stalls in its prompt
+/// leaves the middle stage waiting for data that does not come: the request fails within its
+/// lease and the stages serve the next one.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_three_and_four_stages_answer_as_two() {
+    let temp = tempfile::tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let environment: std::collections::BTreeMap<String, String> =
+        [("COMPUTE_FIXTURE_LAYERS".to_owned(), "4".to_owned())].into();
+    let mut answers = Vec::new();
+    let splits: [&[[u32; 2]]; 3] = [
+        &[[0, 2], [2, 4]],
+        &[[0, 1], [1, 3], [3, 4]],
+        &[[0, 1], [1, 2], [2, 3], [3, 4]],
+    ];
+    for split in splits {
+        let (stages, manifest, layers) =
+            pipeline_stages(&engine, &model, &environment, split, (64, 4, 32, 16));
+        assert_eq!(layers, 4);
+        let lifetime_ms = 5000;
+        let cluster = pipeline_cluster(&stages, &manifest, layers, lifetime_ms, vec![], None, 0);
+        let (sse, _) = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
+        assert!(
+            sse.trim_end().ends_with("data: [DONE]"),
+            "{} stages: {sse}\n{}",
+            split.len(),
+            cluster.logs()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cluster.reports().is_empty() {
+            assert!(Instant::now() < deadline, "no report");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let report = cluster.reports().pop().unwrap();
+        let reports = report["stages"].as_array().unwrap();
+        assert_eq!(reports.len(), split.len());
+        let (head, tail) = (&reports[0], &reports[split.len() - 1]);
+        assert_eq!(head["tokens"], 12);
+        assert_eq!(head["tokens_sha256"], tail["tokens_sha256"]);
+        for middle in &reports[1..split.len() - 1] {
+            assert_eq!((&middle["first"], &middle["last"]), (&false.into(), &false.into()));
+            assert_eq!(middle["tokens"], 0, "{middle}");
+            assert_eq!(middle["prefill_steps"], head["prefill_steps"], "{middle}");
+            assert_eq!(middle["decode_steps"], tail["decode_steps"], "{middle}");
+            assert_eq!(middle["rows"], tail["rows"], "{middle}");
+            assert_eq!(middle["session_closed"], true);
+        }
+        answers.push((sse_text(&sse), head["tokens_sha256"].clone()));
+        if split.len() == 3 {
+            // the first stage stalls inside its prompt chunk: the middle stage's wait for it ends
+            thread::sleep(Duration::from_millis(200));
+            let (failed, elapsed) = cluster.chat("SLOW", 8, (0.0, 1.0, 1), true);
+            assert!(failed.contains("event: error"), "{failed}");
+            assert!(
+                elapsed < Duration::from_millis(u64::from(lifetime_ms) + 3000),
+                "failed after {elapsed:?}"
+            );
+            thread::sleep(Duration::from_secs(6));
+            let (again, _) = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
+            assert!(
+                again.trim_end().ends_with("data: [DONE]"),
+                "{again}\n{}",
+                cluster.logs()
+            );
+            assert_eq!(sse_text(&again), answers[1].0);
+        }
+        cluster.stop();
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0], answers[2]);
+}
+
 /// GLY-364: the coordinator's web UI over the stand-in pipeline. Its state shows the layer split
 /// and both stages' samples; chat through it answers as the client API does for the same prompt,
 /// and its last chunk carries that request's report; a wrong Host or secret is refused.
@@ -3718,7 +3807,7 @@ fn pipeline_fake_engine_web_ui_shows_the_split_and_chats_like_the_api() {
         &engine,
         &model,
         &Default::default(),
-        [[0, 1], [1, 2]],
+        &[[0, 1], [1, 2]],
         (128, 4, 32, 40),
     );
     let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 4);
@@ -3854,7 +3943,7 @@ fn pipeline_fake_engine_serves_two_requests_at_once() {
         &engine,
         &model,
         &Default::default(),
-        [[0, 1], [1, 2]],
+        &[[0, 1], [1, 2]],
         (128, 4, 32, 40),
         2,
     );
@@ -3905,7 +3994,7 @@ fn pipeline_fake_engine_decodes_at_one_round_trip_a_token() {
         &engine,
         &model,
         &Default::default(),
-        [[0, 1], [1, 2]],
+        &[[0, 1], [1, 2]],
         (128, 4, 32, 40),
     );
     let rtt = Duration::from_millis(40);
@@ -3965,7 +4054,7 @@ fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
         &engine,
         &model,
         &Default::default(),
-        [[0, 1], [1, 2]],
+        &[[0, 1], [1, 2]],
         (64, 4, 32, 16),
     );
     let lifetime_ms = 5000;
@@ -4095,7 +4184,7 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
         &engine,
         &model,
         &environment,
-        [[0, 16], [16, 32]],
+        &[[0, 16], [16, 32]],
         (context, chunk, max_prompt, max_output),
         sessions,
     );
@@ -4403,7 +4492,7 @@ fn pipeline_fake_engine_a_killed_stage_or_engine_fails_its_requests_and_serves_a
         &engine,
         &model,
         &Default::default(),
-        [[0, 1], [1, 2]],
+        &[[0, 1], [1, 2]],
         (128, 4, 32, 40),
         2,
     );
@@ -4519,14 +4608,14 @@ fn pipeline_fake_engine_identical_checkpoints_work_at_different_paths() {
         &engine,
         &root.join("first"),
         &Default::default(),
-        [[0, 1], [1, 2]],
+        &[[0, 1], [1, 2]],
         (128, 4, 32, 8),
     );
     let (other, other_manifest, _) = pipeline_stages(
         &engine,
         &root.join("second"),
         &Default::default(),
-        [[0, 1], [1, 2]],
+        &[[0, 1], [1, 2]],
         (128, 4, 32, 8),
     );
     assert_eq!(manifest, other_manifest);
@@ -4562,7 +4651,7 @@ fn pipeline_fake_engine_phase_fault_matrix() {
                         &engine,
                         &root,
                         &Default::default(),
-                        [[0, 1], [1, 2]],
+                        &[[0, 1], [1, 2]],
                         (128, 4, 32, 40),
                         sessions,
                     );
@@ -4928,7 +5017,7 @@ fn pipeline_fake_engine_a_killed_first_stage_or_coordinator_recovers_after_resta
         &engine,
         &model,
         &Default::default(),
-        [[0, 1], [1, 2]],
+        &[[0, 1], [1, 2]],
         (128, 4, 32, 40),
         2,
     );

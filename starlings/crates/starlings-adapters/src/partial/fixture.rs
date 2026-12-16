@@ -84,7 +84,13 @@ pub fn run() {
         value("--ctx").parse().unwrap_or(0),
         value("--chunk").parse().unwrap_or(0),
     );
-    let (first, last) = (layers.first() == Some(&0), layers.last() == Some(&2));
+    // (the model's layers: 2, or COMPUTE_FIXTURE_LAYERS for a pipeline of more stages)
+    let total: u64 = std::env::var("COMPUTE_FIXTURE_LAYERS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .filter(|&n| n >= 2)
+        .unwrap_or(2);
+    let (first, last) = (layers.first() == Some(&0), layers.last() == Some(&total));
     let incarnation = format!("{:016x}", std::process::id());
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
     let most: usize = value("--sessions").parse().unwrap_or(1);
@@ -110,7 +116,7 @@ pub fn run() {
         let reply = match request["op"].as_str().unwrap_or("") {
             "describe" => json!({"protocol": "glyd-range/1", "build": {"version": "fixture"},
                 "incarnation": incarnation, "pid": std::process::id(),
-                "model": {"dir": value("--model"), "family": "Fixture", "layers": 2,
+                "model": {"dir": value("--model"), "family": "Fixture", "layers": total,
                     "hidden": HIDDEN, "vocab": VOCAB, "level": "fixture"},
                 "stage": {"layers": layers, "first": first, "last": last},
                 "boundary": {"dtype": "bf16", "bytes_per_row": 4 * HIDDEN},
