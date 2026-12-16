@@ -12151,7 +12151,8 @@ fn muse_audio(mut d: Described, c: &ModelConfig) -> Result<Described> {
 /// `ln_pre` and `ln_post` the config's `layer_norm_eps`. The release's perception norm of the rows (no weight, the text's `rms_norm_eps`) is the text
 /// model's own norm of its embedding, which reads them (`kinds::Adapter`). Refused in words: a table that is not square, a rotary that is not axial,
 /// a layer of another type, an activation other than a GELU, a projection that is not the text's width. `d` as it is where the config says no
-/// vision tower. Video and audio are not read: images alone.
+/// vision tower. Video and audio are not read: images alone. Muse Glimmer's tower is this one (its builder adds it here too); its release's config
+/// says the rotary's type `default`, which the class reads as its own `axial`.
 fn muse_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     use crate::runtime::kinds::{Adapter, ImagePositions, PatchEmbed, Patches, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
     let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
@@ -12172,7 +12173,12 @@ fn muse_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     let theta = match k.raw("rope_parameters") {
         Some(Value::Object(rp)) => {
             let rk = Keys::new(rp, "vision_config.rope_parameters");
-            rk.expect("rope_type", &Value::from("axial"))?;
+            // (the class's own rotary is axial, its configuration's `default_rope_type`: a `default` is read as it, as transformers' rope
+            // standardisation reads it; Muse Glimmer's release says `default`, Muse Spark's `axial`)
+            match rk.str("rope_type")? {
+                None | Some("axial" | "default") => {}
+                Some(other) => return err(format!("vision_config.rope_parameters: rope_type {other:?}, where the tower's rotary is axial")),
+            }
             let t = rk.f64("rope_theta")?;
             rk.finish()?;
             t
@@ -12282,7 +12288,8 @@ fn muse_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
 ///  - the gated MLP (`hidden_activation`); the logits times `output_multiplier`, then soft-capped at `final_logit_softcapping`, each operation in the
 ///    model's type (both readers' heads).
 /// The defaults are transformers' configuration class's. The attention rounds as vLLM's reader does (`AttnRounding::FlashTable`). The vision tower, its adapter
-/// and its projection into the text model's width are left (`names::MUSE_GLIMMER`).
+/// and its projection into the text model's width are Muse Spark's (transformers' `MuseSparkVisionModel` is `MuseGlimmerVisionModel`), described by
+/// `muse_tower` where the config says a tower; with none they are left by name (`names::MUSE_GLIMMER`).
 fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
     let (tc, prefix, mt) = (&c.text, c.prefix(), "muse_glimmer_text");
     if !c.nested || c.text_type != mt {
@@ -12430,7 +12437,8 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
         shapes.insert(h.clone(), vec![vocab, d]);
     }
     out.shapes = shapes;
-    Ok(out)
+    // (its vision tower is Muse Spark's class: the same description, read from its own vision_config)
+    muse_tower(out, c)
 }
 
 /// DeepSeek-V4 (`deepseek_v4`): the compressed attention (`kinds::Comp`), MoE with hash routing in the first layers then sqrt-softplus

@@ -10823,9 +10823,71 @@ fn muse_spark_describes_its_tower_of_windows() {
         assert!(e.contains(words), "{words}: {e}");
     };
     refused(&|c| c["vision_config"]["pos_emb_width"] = 16.into(), "a learned table of 32 x 16 rows");
-    refused(&|c| c["vision_config"]["rope_parameters"]["rope_type"] = "default".into(), "rope_type");
+    refused(&|c| c["vision_config"]["rope_parameters"]["rope_type"] = "yarn".into(), "rope_type \"yarn\"");
     refused(&|c| c["vision_config"]["layer_types"][3] = "sliding_attention".into(), "layer 3 is \"sliding_attention\"");
     refused(&|c| c["out_hidden_size"] = 4096.into(), "out_hidden_size 4096");
+    let mut text_alone = base.clone();
+    text_alone.as_object_mut().unwrap().remove("vision_config");
+    let d = describe(&text_alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(d.tower.is_none() && d.unread.contains(&"model.vision_tower.".to_string()));
+}
+
+/// Muse Glimmer's vision tower (the release's recorded header) is Muse Spark's class: the same 50 layers of 16 heads of 96 over windows of 32 x 32
+/// patches, every fourth and the last over the image, the learned table of 32 x 32 rows, the adapter of 4,096; its projection into the text's 6,656.
+/// The release's config says the rotary's type `default`, which the class reads as its own `axial` (transformers' rope standardisation). Its 809
+/// tensors are the release's, by name and shape, and the kernels take it; nothing is left by name. A config with no vision_config leaves the tower
+/// by name, as before.
+#[test]
+fn muse_glimmer_describes_its_tower_of_windows() {
+    use super::kinds::{Act, Adapter, ImagePositions, PatchEmbed, Patches, Splice, TowerLayer, TowerMixer, TowerOut};
+    let h = fixture("headers/Muse-Glimmer-30B.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    assert_eq!(base["vision_config"]["rope_parameters"]["rope_type"], "default");
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!(
+        (t.hidden, t.patches, t.embed),
+        (1536, Patches { channels: 3, patch: 14, frames: 2, merge: 2, frame_major: true }, PatchEmbed::LinearTable { side: 32, eps: 1e-5 })
+    );
+    let layer = |window| TowerLayer { mixer: TowerMixer::Windowed { heads: 16, act: Act::Gelu, theta: 10_000.0, window }, inter: 8960, eps: 1e-5 };
+    let want: Vec<TowerLayer> = (0..50).map(|i| layer(if (i + 1) % 4 == 0 || i == 49 { 0 } else { 32 })).collect();
+    assert_eq!(t.layers, want);
+    assert_eq!(t.projector, TowerOut::Adapter(Adapter { norm_eps: 1e-5, hidden: 4096, act: Act::Gelu, out: 6656 }));
+    assert_eq!(
+        t.splice,
+        Splice { image_token: 200_092, place: "<|patch|>", positions: ImagePositions::Sequence, marks: Some(["<|image_start|>", "<|image_end|>"]) }
+    );
+    assert!(t.tiles.is_none() && t.slices.is_none() && t.head_dim() == 96);
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (every tower tensor of the release is read, at its recorded shape)
+    let roles = d.vision.as_ref().expect("its roles");
+    let named: std::collections::BTreeSet<String> = roles
+        .own
+        .iter()
+        .chain(roles.blocks.iter().flatten())
+        .map(|(_, s)| match s {
+            super::describe::Source::Tensor(n) => n.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let released: std::collections::BTreeSet<String> = table
+        .rows
+        .iter()
+        .filter(|r| ["model.vision_tower.", "model.vision_adapter.", "model.vision_projection."].iter().any(|p| r.name.starts_with(p)))
+        .map(|r| r.name.clone())
+        .collect();
+    assert_eq!((named.len(), &named), (809, &released));
+    for r in table.rows.iter().filter(|r| released.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!((d.shapes.get(&r.name), r.dtype.as_str()), (Some(&want), "BF16"), "{}", r.name);
+    }
+    assert_eq!(d.shapes.get("model.vision_projection.weight"), Some(&vec![6656, 4096]));
+    assert!(d.unread.is_empty(), "{:?}", d.unread);
+    let mut odd = base.clone();
+    odd["vision_config"]["rope_parameters"]["rope_type"] = "yarn".into();
+    let e = describe(&odd).map(|_| ()).unwrap_err().msg;
+    assert!(e.contains("rope_type \"yarn\""), "{e}");
     let mut text_alone = base.clone();
     text_alone.as_object_mut().unwrap().remove("vision_config");
     let d = describe(&text_alone).unwrap_or_else(|e| panic!("{}", e.msg));
