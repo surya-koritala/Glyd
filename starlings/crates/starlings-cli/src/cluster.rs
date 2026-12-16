@@ -170,14 +170,25 @@ impl Paths {
         Ok((Self { state, cache }, rest))
     }
     fn lock_new(&self) -> Result<StateLock> {
-        std::fs::create_dir_all(self.state.parent().ok_or(USAGE)?).map_err(storage)?;
+        create_parents(self.state.parent().ok_or(USAGE)?).map_err(storage)?;
         StateLock::acquire(&self.state).map_err(security)
     }
     pub fn cache(&self) -> Result<()> {
-        std::fs::create_dir_all(self.cache.parent().ok_or(USAGE)?).map_err(storage)?;
+        create_parents(self.cache.parent().ok_or(USAGE)?).map_err(storage)?;
         PrivateDir::ensure(&self.cache).map_err(security_fs)?;
         Ok(())
     }
+}
+
+/// The folders of `path` that are not there yet, made owner-only whatever the umask (those that are there are left as they are): a private
+/// directory refuses a group-writable parent, which an umask of 002 (a desktop Linux user's default) gives a folder made with the default mode,
+/// as `~/.local/state` is on a first run.
+pub fn create_parents(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -856,5 +867,31 @@ mod tests {
         let (paths, _) = super::Paths::parse(&[]).unwrap();
         assert_ne!(paths.state, paths.cache);
         assert!(paths.state.is_absolute() && paths.cache.is_absolute());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod parent_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn missing_parents_are_made_owner_only_and_present_ones_are_left() {
+        let temp = crate::private_tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let open = root.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o775)).unwrap();
+        super::create_parents(&open.join("a/b")).unwrap();
+        // whatever the umask, nothing made here is writable by the group or others (an umask only takes bits away from 0700)
+        for made in [open.join("a"), open.join("a/b")] {
+            let mode = std::fs::metadata(&made).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "{} is {mode:o}", made.display());
+        }
+        assert_eq!(
+            std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
+        // a state directory under the made parents is accepted as private
+        starlings_security::PrivateDir::ensure(open.join("a/b/state")).unwrap();
     }
 }

@@ -101,7 +101,7 @@ mod tests {
     use super::*;
     #[test]
     fn owner_drop_releases_its_lock_while_a_duplicate_description_survives() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().join("state");
         let owner = StateLock::acquire(&path).unwrap();
         let alias = owner._file.0.try_clone().unwrap();
@@ -128,7 +128,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cleanup_refuses_replaced_socket_without_deleting_it() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("state");
         let lock = StateLock::acquire(&path).unwrap();
         lock.directory

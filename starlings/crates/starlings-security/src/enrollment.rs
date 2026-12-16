@@ -860,7 +860,7 @@ pub(crate) mod tests {
     };
     #[test]
     fn initialization_batches_durable_schema_and_member_commits() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().join("batched-initialization");
         let authority = Authority::create(&path).unwrap();
         let mut header = [0; 100];
@@ -924,7 +924,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn setup() -> (tempfile::TempDir, std::path::PathBuf, Authority, PrivateDir) {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let path = root.join("authority");
         let authority = Authority::create(&path).unwrap();

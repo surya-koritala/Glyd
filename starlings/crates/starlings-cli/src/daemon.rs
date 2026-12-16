@@ -583,7 +583,7 @@ pub fn run(
         }
         _ => (),
     }
-    std::fs::create_dir_all(config.cache_dir.parent().ok_or("INVALID_CACHE_PATH")?)
+    cluster::create_parents(config.cache_dir.parent().ok_or("INVALID_CACHE_PATH")?)
         .map_err(|_| "CACHE_UNAVAILABLE")?;
     PrivateDir::ensure(&config.cache_dir).map_err(|_| "PRIVATE_CACHE_REQUIRED")?;
     let mut registry = None;
@@ -1711,7 +1711,7 @@ mod tests {
     }
     #[test]
     fn drain_status_does_not_confuse_request_intent_with_authority_withdrawal() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().join("coordinator");
         let authority = Authority::create(&path).unwrap();
         let epoch = authority.start_registry().unwrap();
@@ -1803,7 +1803,7 @@ mod tests {
     }
     #[test]
     fn background_admin_keeps_status_available_and_stop_remains_latched() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let directory = PrivateDir::ensure(temp.path().join("profile")).unwrap();
         let id = "00000000-0000-4000-8000-000000000001";
         let mut runtime = Runtime {

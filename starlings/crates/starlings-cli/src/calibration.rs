@@ -231,7 +231,7 @@ mod tests {
         }
     }
     fn fixture() -> (tempfile::TempDir, Input) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::private_tempdir().unwrap();
         let mut input = input();
         input.placement.nodes[0].load_us = Decimal(100);
         for name in ["success.raw", "failure.raw", "plan.json", "producer.json"] {
