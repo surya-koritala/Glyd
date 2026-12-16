@@ -3975,6 +3975,19 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let positions = crate::tune!("GLYD_FIT_POSITIONS").and_then(|v| v.parse().ok()).unwrap_or(0);
     let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions };
     let mut p = plan(&sh, &machine, ask);
+    // (this computer's Apple GPU, as Metal says it: its unified memory and working-set limit, its backend planned; the plan is the CPU backend's)
+    if let Some(g) = a.flag("machine").is_none().then(crate::runtime::metal::probe).flatten() {
+        if p.backend.starts_with("CPU") {
+            p.backend = format!("CPU (the reference arithmetic of the layer kinds); Metal on the {}: planned", g.name);
+            p.notes.retain(|n| !n.starts_with("no GPU found"));
+            p.notes.insert(0, format!("the {}'s backend (Metal) is not built yet: the CPU backend runs the model (correct and slow: the engine's reference arithmetic, not tuned)", g.name));
+        }
+        p.notes.push(format!(
+            "{}: the Metal backend is planned (ROADMAP V3); until it runs models they run on the CPU backend, in the same memory ({})",
+            g.line(Some(machine.ram_total)),
+            crate::runtime::metal::RAISE
+        ));
+    }
     // (a model no builder takes, recognised from its files: said first among the notes)
     if config.recognised() {
         p.notes.insert(0, format!("{name}: {}", crate::runtime::generic::LABEL));
