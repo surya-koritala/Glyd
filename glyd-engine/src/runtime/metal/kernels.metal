@@ -82,9 +82,12 @@ kernel void rope(device float* x [[buffer(0)]], device const uint* pos [[buffer(
     }
 }
 
-// Rows of W values of src [T, W] into the cache [ctx, W] at their tokens' positions pos[t]. Groups (T).
+// Rows of W values of src [T, W] into the cache [ctx, W] at their tokens' positions pos[t]; a position at or past ctx writes nothing (the host
+// refuses it first: this holds the cache's bound whatever the buffer holds when the pass runs). Groups (T).
 kernel void kv_store(device const float* src [[buffer(0)]], device float* cache [[buffer(1)]], device const uint* pos [[buffer(2)]],
-                     constant uint& W [[buffer(3)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+                     constant uint& W [[buffer(3)]], constant uint& ctx [[buffer(4)]],
+                     uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    if (pos[g.x] >= ctx) return;
     device const float* s = src + (ulong)g.x * W;
     device float* d = cache + (ulong)pos[g.x] * W;
     for (uint i = l; i < W; i += 32) d[i] = s[i];
@@ -92,12 +95,15 @@ kernel void kv_store(device const float* src [[buffer(0)]], device float* cache 
 
 // Causal attention of each query head of each token over the cache: q [T, H, hd], keys [ctx, KV, hd], values [ctx, KV, vd], out [T, H, vd]; the query
 // at position pos[t] reads positions 0 ..= pos[t] of its KV head (h / (H / KV)); scores times `scale`, softmax in f32. Each lane keeps a running
-// softmax of the positions it reads (j = lane, lane + 32, ...), and the 32 are joined at the end. Groups (H, T). vd at most 256.
+// softmax of the positions it reads (j = lane, lane + 32, ...), and the 32 are joined at the end. Groups (H, T). vd at most 256 (larger reads
+// none); a position at or past ctx reads the cache's ctx rows alone (the host refuses it first).
 kernel void attention(device const float* q [[buffer(0)]], device const float* kc [[buffer(1)]], device const float* vc [[buffer(2)]],
                       device float* out [[buffer(3)]], device const uint* pos [[buffer(4)]], constant uint& H [[buffer(5)]],
                       constant uint& KV [[buffer(6)]], constant uint& hd [[buffer(7)]], constant uint& vd [[buffer(8)]], constant float& scale [[buffer(9)]],
-                      uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
-    uint h = g.x, t = g.y, kvh = h / (H / KV), p = pos[t];
+                      constant uint& ctx [[buffer(10)]], uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    uint group = max(H / max(KV, 1u), 1u);
+    uint h = g.x, t = g.y, kvh = min(h / group, max(KV, 1u) - 1), p = min(pos[t], max(ctx, 1u) - 1);
+    if (vd > 256 || ctx == 0) return;
     device const float* qr = q + ((ulong)t * H + h) * hd;
     float m = -INFINITY, s = 0.0f;
     float acc[256];
