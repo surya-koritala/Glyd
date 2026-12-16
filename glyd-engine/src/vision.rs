@@ -116,6 +116,9 @@ pub struct Prep {
     /// The image sized by its count of tokens (`TokenCut`: Muse Spark's processor); None: as `tiles` and `slices` say, else by `min_pixels` and
     /// `max_pixels`.
     pub tokens: Option<TokenCut>,
+    /// Each row of the image's blocks ends with a token of its own (`kinds::Merger`'s line ends, Hy4's): an image of rows x columns blocks is rows x
+    /// (columns + 1) tokens.
+    pub newline: bool,
 }
 
 /// An image sized by its count of tokens (Muse Glimmer's and Muse Spark's processor, transformers' `MuseGlimmerImageProcessor`): resized whole to the grid
@@ -180,6 +183,8 @@ pub struct Image {
     pub slices: Option<SliceGrid>,
     /// The tokens its tokens are put between in the text (`TokenCut::marks`; a clip's, `audio::Hearing::marks`), where it has them.
     pub marks: Option<[u32; 2]>,
+    /// Each row of its blocks ends with a token of its own (`Prep::newline`).
+    pub newline: bool,
     /// A clip of audio in an image's stead (`audio::Hearing::clip`): its samples for the audio tower and its tokens; `gh`, `gw` and `patches` none.
     /// A prompt's media are images and clips alike from here on (each its place in the prompt, its rows written over its tokens' embeddings).
     pub clip: Option<crate::audio::Clip>,
@@ -376,7 +381,10 @@ impl Image {
         }
         match &self.tiles {
             Some(t) => t.tokens(),
-            None => self.gh * self.gw / (self.merge * self.merge),
+            None => {
+                let (r, c) = self.grid();
+                r * c
+            }
         }
     }
 
@@ -388,9 +396,9 @@ impl Image {
         }
     }
 
-    /// Its tokens' grid (rows, columns).
+    /// Its tokens' grid (rows, columns): its blocks', a column more where each row ends with a token of its own (`newline`).
     pub fn grid(&self) -> (usize, usize) {
-        (self.gh / self.merge, self.gw / self.merge)
+        (self.gh / self.merge, self.gw / self.merge + usize::from(self.newline))
     }
 }
 
@@ -416,7 +424,9 @@ impl Prep {
         if t.tiles.is_some() {
             return err("a vision tower of tiles with no window projectors: its rows a tile are not said");
         }
-        Prep::load_cut(dir, &t.patches, t.splice.image_token, t.splice.place, max_pixels)
+        let mut p = Prep::load_cut(dir, &t.patches, t.splice.image_token, t.splice.place, max_pixels)?;
+        p.newline = t.projector.merger().is_some();
+        Ok(p)
     }
 
     /// The image bounds of the model in `dir` whose tower cuts an image as `cut`: the image processor's settings (preprocessor_config.json, else
@@ -449,8 +459,10 @@ impl Prep {
         if !halves("image_mean") || !halves("image_std") {
             return err(format!("{}: a mean or deviation other than 0.5: not supported", p.display()));
         }
-        // (the resize is bicubic, PIL's 3, where the file says one; a rescale other than 1 / 255 is not the normalization here)
-        if num("resample").is_some_and(|r| r != 3)
+        // (the resize is bicubic, PIL's 3, where the file says one; a rescale other than 1 / 255 is not the normalization here. Hy4's processor resizes
+        // bicubic whatever its file says, as its reference did)
+        let bicubic_always = pc.get("image_processor_type").and_then(Value::as_str) == Some("HYV4VLImageProcessor");
+        if num("resample").is_some_and(|r| r != 3 && !bicubic_always)
             || ["do_resize", "do_rescale", "do_normalize"].iter().any(|k| pc.get(k).and_then(Value::as_bool) == Some(false))
         {
             return err(format!("{}: a resize that is not bicubic, or a step of the processor turned off: not supported", p.display()));
@@ -468,6 +480,7 @@ impl Prep {
             tiles: None,
             slices: None,
             tokens: None,
+            newline: false,
         })
     }
 
@@ -524,6 +537,7 @@ impl Prep {
             tiles: Some((tiles.clone(), per)),
             slices: None,
             tokens: None,
+            newline: false,
         })
     }
 
@@ -576,6 +590,7 @@ impl Prep {
             tiles: None,
             slices: Some((s.clone(), numbered)),
             tokens: None,
+            newline: false,
         })
     }
 
@@ -634,6 +649,7 @@ impl Prep {
             tiles: None,
             slices: None,
             tokens: Some(TokenCut { most, marks }),
+            newline: false,
         })
     }
 
@@ -670,7 +686,7 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, cut.most, "tokens").hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: cut.marks, clip: None })
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: cut.marks, clip: None, newline: false })
     }
 
     /// The most tokens an image is in the text.
@@ -747,6 +763,7 @@ impl Prep {
             slices: None,
             marks: None,
             clip: None,
+            newline: false,
         })
     }
 
@@ -824,6 +841,7 @@ impl Prep {
             slices: Some(SliceGrid { crops: grids, grid: (gy, gx), text, numbered }),
             marks: None,
             clip: None,
+            newline: false,
         })
     }
 
@@ -864,7 +882,7 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, self.min_pixels, self.max_pixels).hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None, clip: None })
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None, clip: None, newline: self.newline })
     }
 }
 
@@ -2432,6 +2450,7 @@ mod tests {
             tiles: Some((tiles, 1)),
             slices: None,
             tokens: None,
+            newline: false,
         };
         assert_eq!(prep.most_tokens(), 1 + 2 * 2);
         let mut png = vec![0u8; 0];
@@ -2560,7 +2579,8 @@ mod tests {
         assert!(positions(&ids, 9, &[]).is_err());
         assert_eq!(positions(&[5, 6], 9, &[]).unwrap(), (vec![[0; 3], [1; 3]], 2));
         // the template's one place an image, made as long as its tokens
-        let img = |gh, gw| Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None, slices: None, marks: None, clip: None });
+        let img =
+            |gh, gw| Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None, slices: None, marks: None, clip: None, newline: false });
         assert_eq!(expand(&[1, 9, 2, 9, 3], 9, &[img(2, 4), img(4, 2)]).unwrap(), [1, 9, 9, 2, 9, 9, 3]);
         assert!(expand(&[1, 9, 9], 9, &[img(2, 2)]).is_err());
     }
@@ -2623,6 +2643,7 @@ mod tests {
             tiles: None,
             slices: None,
             tokens: Some(cut),
+            newline: false,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (26, 34, 2, 221, 26 * 34 * 1176));
@@ -2685,6 +2706,7 @@ mod tests {
             tiles: None,
             slices: None,
             tokens: None,
+            newline: false,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 1_179_648));
@@ -2719,6 +2741,7 @@ mod tests {
             tiles: Some((tiles, 12)),
             slices: None,
             tokens: None,
+            newline: false,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.patches.len()), (72, 24, 1, 1_327_104));
@@ -2742,6 +2765,7 @@ mod tests {
             tiles: None,
             slices: Some((s, Some(numbered))),
             tokens: None,
+            newline: false,
         }
     }
 

@@ -1,0 +1,4 @@
+wide: the engine's patches 215040 values, the processor's 215040, the same bits 215040
+wide: grid [1, 14, 20], 77 rows (the engine's 77); cosine a row to the class in f32: the engine mean 0.993539 least 0.893944, the class's bf16 mean 0.994259 least 0.902723; the engine to the class's bf16 mean 0.999221; largest difference: the engine from f32 5.082e-01, the class's bf16 from f32 4.815e-01
+tall: the engine's patches 199680 values, the processor's 199680, the same bits 199680
+tall: grid [1, 26, 10], 78 rows (the engine's 78); cosine a row to the class in f32: the engine mean 0.990480 least 0.604808, the class's bf16 mean 0.992444 least 0.729591; the engine to the class's bf16 mean 0.999148; largest difference: the engine from f32 3.341e-01, the class's bf16 from f32 2.699e-01

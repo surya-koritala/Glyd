@@ -210,7 +210,8 @@ pub const ERNIE: Convention = Convention {
 };
 
 /// Hunyuan's: Hugging Face's layout under `model.`, with the hyper-head's roles (`model.hc_head`). Its drafter (`model.dfly_layers.`) and its vision
-/// tower with the adapter into the text model's width (`vit.`) are parts the description leaves: the text model runs without either.
+/// tower with the adapter into the text model's width (`vit.`) are parts the description leaves: the text model runs without either (a Hy4
+/// release's tower is read where its config says one: `describe::hy4_tower`).
 pub const HUNYUAN: Convention = Convention {
     name: "Hunyuan",
     extra: &[("out_hc_fn", "hc_head.hc_head_fn"), ("out_hc_base", "hc_head.hc_head_base"), ("out_hc_scale", "hc_head.hc_head_scale")],
@@ -1315,6 +1316,39 @@ pub mod part {
     /// Where the tower's tensors are, and its adapter's.
     pub const MUSE_TOWER_AT: &str = "model.vision_tower";
     pub const MUSE_ADAPTER_AT: &str = "model";
+
+    // ---- Hy4's vision tower (`kinds::TowerDesc`: `PatchEmbed::BiasTable`, `TowerMixer::Windowed` with no rotary, `kinds::Merger`), under `vit`: its own
+    // tensors (the patch stage and the merger, `perceive`), and a layer's (under `vit.layers.{l}`)
+    pub const HY_TOWER: Roles = &[
+        ("patch", "embeddings.patch_embedding.weight"),
+        ("patch_bias", "embeddings.patch_embedding.bias"),
+        ("pos", "embeddings.position_embedding.weight"),
+        ("proj_norm", "perceive.norm.weight"),
+        ("proj_up", "perceive.proj.0.weight"),
+        ("proj_up_bias", "perceive.proj.0.bias"),
+        ("proj_down", "perceive.proj.2.weight"),
+        ("proj_down_bias", "perceive.proj.2.bias"),
+        ("newline", "perceive.image_newline"),
+    ];
+    pub const HY_TOWER_LAYER: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("norm_in_bias", "input_layernorm.bias"),
+        ("q", "self_attn.q_proj.weight"),
+        ("q_bias", "self_attn.q_proj.bias"),
+        ("k", "self_attn.k_proj.weight"),
+        ("k_bias", "self_attn.k_proj.bias"),
+        ("v", "self_attn.v_proj.weight"),
+        ("v_bias", "self_attn.v_proj.bias"),
+        ("o", "self_attn.o_proj.weight"),
+        ("o_bias", "self_attn.o_proj.bias"),
+        ("norm_ffn", "post_attention_layernorm.weight"),
+        ("norm_ffn_bias", "post_attention_layernorm.bias"),
+        ("up", "mlp.dense_h_to_4h.weight"),
+        ("up_bias", "mlp.dense_h_to_4h.bias"),
+        ("down", "mlp.dense_4h_to_h.weight"),
+        ("down_bias", "mlp.dense_4h_to_h.bias"),
+    ];
+    pub const HY_TOWER_AT: &str = "vit";
 
     // ---- Muse Spark's audio tower (`kinds::AudioDesc`), under `model.audio_tower`: its own, a stage's (under `layers.{k}`) and a stage's block's (under
     // `layers.{k}.conv_blocks.{j}`, its roles `b{j}.` before them)
