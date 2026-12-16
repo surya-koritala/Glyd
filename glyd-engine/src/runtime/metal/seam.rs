@@ -1,7 +1,7 @@
 //! The Metal backend behind the layer-kind seam (`runtime::backend`): the dense MLP block (its input norm, the gated product, the residual) built from a
 //! description's weights and run by the engine's Metal kernels, held to the reference by `seam::check_mlp`. The other kinds are refused by `supports`
 //! here; a whole dense model runs through `model::MetalModel`, which holds its stream on the GPU from the embedding to the head.
-use super::gpu::{Arg, Buf, Gpu};
+use super::gpu::{Buf, Gpu};
 use crate::ffi::{err, Result};
 use crate::runtime::backend::{
     Arenas, Backend, Captured, Collective, DeviceId, DeviceInfo, Format, HostTensor, KindRef, LayerDesc, LayerImpl, Placement, StepCx, StepShape, Support,
@@ -41,7 +41,7 @@ pub struct Mat {
 impl Mat {
     /// `data` ([rows, cols]) put on the GPU as `Mat` says.
     pub fn new(gpu: &Gpu, rows: usize, cols: usize, data: &[f32]) -> Result<Mat> {
-        if data.len() != rows * cols {
+        if rows.checked_mul(cols) != Some(data.len()) {
             return err(format!("Metal: {} values for a matrix of [{rows}, {cols}]", data.len()));
         }
         let bf16 = data.iter().all(|x| x.to_bits() & 0xffff == 0);
@@ -62,18 +62,12 @@ impl Mat {
 
     /// y [tokens, rows] = x [tokens, cols] times this matrix turned, in `p`.
     pub fn product(&self, p: &mut super::gpu::Pass, x: &Buf, y: &Buf, tokens: usize) -> Result<()> {
-        let k = if self.bf16 { "matmul_bf16" } else { "matmul_f32" };
-        p.run(k, &[Arg::B(x), Arg::B(&self.buf), Arg::B(y), Arg::U32(self.cols as u32), Arg::U32(self.rows as u32)], (self.rows, tokens, 1))
+        p.matmul(x, &self.buf, self.bf16, y, self.rows, self.cols, tokens)
     }
 
     pub fn bytes(&self) -> usize {
         self.buf.bytes()
     }
-}
-
-/// Groups of 32 threads over `n` values.
-pub fn over(n: usize) -> (usize, usize, usize) {
-    (n.div_ceil(super::gpu::LANES), 1, 1)
 }
 
 /// The dense MLP block on Metal: x + down(silu(gate(h)) up(h)), h the RMS norm of x.
@@ -102,12 +96,12 @@ impl LayerImpl<Metal> for MlpBlock {
         let g = &self.gpu;
         let (xb, h, gb, ub, o) = (g.upload(x)?, g.buffer(4 * t * d)?, g.buffer(4 * t * i)?, g.buffer(4 * t * i)?, g.buffer(4 * t * d)?);
         let mut p = g.pass()?;
-        p.run("rms_norm", &[Arg::B(&xb), Arg::B(&self.norm), Arg::B(&h), Arg::U32(d as u32), Arg::F32(self.eps), Arg::U32(0)], (t, 1, 1))?;
+        p.rms_norm(&xb, 0, &self.norm, &h, d, t, self.eps, 0)?;
         self.gate.product(&mut p, &h, &gb, t)?;
         self.up.product(&mut p, &h, &ub, t)?;
-        p.run("silu_mul", &[Arg::B(&gb), Arg::B(&ub), Arg::B(&gb), Arg::U32((t * i) as u32)], over(t * i))?;
+        p.silu_mul(&gb, &ub, &gb, t * i)?;
         self.down.product(&mut p, &gb, &o, t)?;
-        p.run("add_scaled", &[Arg::B(&xb), Arg::B(&o), Arg::U32((t * d) as u32), Arg::F32(1.0)], over(t * d))?;
+        p.add_scaled(&xb, &o, t * d, 1.0)?;
         p.wait()?;
         x.copy_from_slice(&xb.read::<f32>()[..t * d]);
         Ok(())
@@ -193,6 +187,40 @@ mod tests {
             let r = rel(&yb.read::<f32>()[..tokens * rows], &want);
             assert!(r <= 1e-5, "[{rows}, {cols}] on {tokens} tokens (bf16 {bf16}): off by {r:.2e}");
         }
+    }
+
+    /// Every launcher holds its buffers to what the kernel reaches: a product into an output of fewer than rows x tokens values, or from an input of fewer
+    /// than cols x tokens, is refused before it runs; so are a cache write and an attention at a position at or past the cache's context, and key heads
+    /// of none.
+    #[test]
+    fn a_launch_past_a_buffer_is_refused() {
+        use crate::runtime::metal::gpu::AttnShape;
+        let m = Metal::open().unwrap();
+        let g = &m.gpu;
+        let mat = Mat::new(g, 64, 32, &vec![0.5; 64 * 32]).unwrap();
+        let (x, y) = (g.buffer(4 * 2 * 32).unwrap(), g.buffer(4 * 2 * 64).unwrap());
+        let mut p = g.pass().unwrap();
+        mat.product(&mut p, &x, &y, 2).unwrap();
+        assert!(mat.product(&mut p, &x, &y, 3).unwrap_err().msg.contains("needs"));
+        assert!(mat.product(&mut p, &x, &g.buffer(4 * 2 * 64 - 4).unwrap(), 2).is_err());
+        let (src, cache) = (g.buffer(4 * 16).unwrap(), g.buffer(4 * 8 * 16).unwrap());
+        let shape = AttnShape { heads: 2, kv: 1, hd: 8, vd: 8, scale: 1.0 };
+        // (a buffer of positions each: what a pass reads is the buffer as it is when the pass runs)
+        let at: Vec<Buf> = [7u32, 8, u32::MAX].iter().map(|&a| g.upload(&[a]).unwrap()).collect();
+        for (pos, ok) in at.iter().zip([true, false, false]) {
+            assert_eq!(p.kv_store(&src, &cache, pos, 16, 1, 8).is_ok(), ok);
+            assert_eq!(p.attention(&src, &cache, &cache, &src, pos, shape, 1, 8).is_ok(), ok);
+        }
+        let none = AttnShape { kv: 0, ..shape };
+        assert!(p.attention(&src, &cache, &cache, &src, &at[0], none, 1, 8).is_err());
+        p.wait().unwrap();
+        // (a pass dropped after a refused launch, never committed: nothing waits on it; the next pass runs)
+        let mut p = g.pass().unwrap();
+        assert!(mat.product(&mut p, &x, &y, 3).is_err());
+        drop(p);
+        let mut p = g.pass().unwrap();
+        mat.product(&mut p, &x, &y, 2).unwrap();
+        p.wait().unwrap();
     }
 
     /// The dense MLP block through the seam on Metal gives the reference's stream (five tokens of a 256-wide model, and three of 1,024), to 1e-5 of the

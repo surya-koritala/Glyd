@@ -76,7 +76,7 @@ impl Gpu {
     pub fn pass(&self) -> Result<Pass<'_>> {
         let cmd = self.queue.commandBuffer().ok_or_else(|| Error("Metal: no command buffer".into()))?;
         let enc = cmd.computeCommandEncoder().ok_or_else(|| Error("Metal: no compute encoder".into()))?;
-        Ok(Pass { gpu: self, cmd, enc })
+        Ok(Pass { gpu: self, cmd, enc, ended: false })
     }
 
     /// The bytes this process holds on the GPU now.
@@ -130,22 +130,80 @@ pub enum Arg<'a> {
     F32(f32),
 }
 
+/// An attention's shape: query heads, key heads, a key's and a value's width, the scores' factor.
+#[derive(Clone, Copy, Debug)]
+pub struct AttnShape {
+    pub heads: usize,
+    pub kv: usize,
+    pub hd: usize,
+    pub vd: usize,
+    pub scale: f32,
+}
+
+/// Groups of 32 threads over `n` values.
+pub fn over(n: usize) -> (usize, usize, usize) {
+    (n.div_ceil(LANES), 1, 1)
+}
+
+/// The product of sizes, or usize::MAX where it does not fit (then no buffer holds it).
+fn sz(parts: &[usize]) -> usize {
+    parts.iter().try_fold(1usize, |a, &b| a.checked_mul(b)).unwrap_or(usize::MAX)
+}
+
+/// A count as the kernels' u32.
+fn u(n: usize) -> Result<u32> {
+    u32::try_from(n).map_err(|_| Error(format!("Metal: a count of {n}, past what a kernel takes")))
+}
+
+/// Each buffer (read from byte `at`) holds the bytes the kernel reaches, or the refusal naming it.
+fn need(kernel: &str, bufs: &[(&Buf, usize, usize, &str)]) -> Result<()> {
+    for &(b, at, bytes, what) in bufs {
+        if at.checked_add(bytes).is_none_or(|end| end > b.bytes) {
+            return err(format!("Metal {kernel}: its {what} needs {bytes} bytes from byte {at}, where its buffer holds {}", b.bytes));
+        }
+    }
+    Ok(())
+}
+
+/// Each of the first `n` positions in `pos` below `ctx` (read on the CPU from the buffer the kernel reads, written before the pass).
+fn below(pos: &Buf, n: usize, ctx: usize, kernel: &str) -> Result<()> {
+    match pos.read::<u32>()[..n].iter().find(|&&p| p as usize >= ctx) {
+        Some(p) => err(format!("Metal {kernel}: position {p}, where the cache holds {ctx}")),
+        None => Ok(()),
+    }
+}
+
 /// One command buffer's kernels, encoded in order.
 pub struct Pass<'g> {
     gpu: &'g Gpu,
     cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     enc: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    /// Its encoding ended (`wait`): a pass dropped before (a launch refused, an error on the way) ends it and commits nothing.
+    ended: bool,
+}
+
+/// The longest a pass is waited for: past it the pass is an error (a kernel that does not end), never a hang.
+pub const DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            // (encoding ended, the command buffer never committed: Metal lets it go unrun)
+            self.enc.endEncoding();
+        }
+    }
 }
 
 impl Pass<'_> {
     /// Kernel `name` on `groups` (x, y, z) groups of `LANES` threads, its arguments bound at indices 0, 1, ... in order. Kernels of a pass run one after
-    /// another (a compute encoder's dispatches are serial unless it says otherwise), so each reads what the ones before it wrote.
-    pub fn run(&mut self, name: &str, args: &[Arg], groups: (usize, usize, usize)) -> Result<()> {
+    /// another (a compute encoder's dispatches are serial unless it says otherwise), so each reads what the ones before it wrote. Private: a Metal kernel
+    /// checks no bound, so every launch goes through one of the checked launchers below, which hold each buffer to the sizes the kernel's loops reach.
+    fn run(&mut self, name: &str, args: &[Arg], groups: (usize, usize, usize)) -> Result<()> {
         let p = self.gpu.pipes.get(name).ok_or_else(|| Error(format!("Metal: no kernel {name}")))?;
         self.enc.setComputePipelineState(p);
         for (i, a) in args.iter().enumerate() {
-            // SAFETY: the buffers outlive the pass (borrowed until `wait`, which the borrow of `self` orders after this call returns, and a buffer
-            // dropped before the pass is done is kept alive by the command buffer's own reference to it); the constants are copied now.
+            // SAFETY: the buffers outlive the pass (the command buffer holds its own reference to each until it completes); the constants are copied
+            // now; the launchers below have held every buffer to the bytes the kernel reads and writes.
             unsafe {
                 match a {
                     Arg::B(b) => self.enc.setBuffer_offset_atIndex(Some(&b.raw), 0, i),
@@ -163,11 +221,102 @@ impl Pass<'_> {
         Ok(())
     }
 
+    /// y [tokens, rows] = x [tokens, cols] w^T, w [rows, cols] of bf16 (`bf16`) or f32 values.
+    pub fn matmul(&mut self, x: &Buf, w: &Buf, bf16: bool, y: &Buf, rows: usize, cols: usize, tokens: usize) -> Result<()> {
+        let e = if bf16 { 2 } else { 4 };
+        need("matmul", &[(x, 0, sz(&[4, tokens, cols]), "input"), (w, 0, sz(&[e, rows, cols]), "weights"), (y, 0, sz(&[4, tokens, rows]), "output")])?;
+        let k = if bf16 { "matmul_bf16" } else { "matmul_f32" };
+        self.run(k, &[Arg::B(x), Arg::B(w), Arg::B(y), Arg::U32(u(cols)?), Arg::U32(u(rows)?)], (rows, tokens, 1))
+    }
+
+    /// The RMS norm of `rows` rows of `dim` values of x (from byte `at`) into y, weight w [dim], mode as the kernel's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm(&mut self, x: &Buf, at: usize, w: &Buf, y: &Buf, dim: usize, rows: usize, eps: f32, mode: u32) -> Result<()> {
+        need("rms_norm", &[(x, at, sz(&[4, dim, rows]), "input"), (w, 0, sz(&[4, dim]), "weight"), (y, 0, sz(&[4, dim, rows]), "output")])?;
+        self.run("rms_norm", &[Arg::At(x, at), Arg::B(w), Arg::B(y), Arg::U32(u(dim)?), Arg::F32(eps), Arg::U32(mode)], (rows, 1, 1))
+    }
+
+    /// out = silu(g) u, n values.
+    pub fn silu_mul(&mut self, g: &Buf, up: &Buf, out: &Buf, n: usize) -> Result<()> {
+        need("silu_mul", &[(g, 0, sz(&[4, n]), "gate"), (up, 0, sz(&[4, n]), "up"), (out, 0, sz(&[4, n]), "output")])?;
+        self.run("silu_mul", &[Arg::B(g), Arg::B(up), Arg::B(out), Arg::U32(u(n)?)], over(n))
+    }
+
+    /// x += s o, n values.
+    pub fn add_scaled(&mut self, x: &Buf, o: &Buf, n: usize, s: f32) -> Result<()> {
+        need("add_scaled", &[(x, 0, sz(&[4, n]), "stream"), (o, 0, sz(&[4, n]), "output")])?;
+        self.run("add_scaled", &[Arg::B(x), Arg::B(o), Arg::U32(u(n)?), Arg::F32(s)], over(n))
+    }
+
+    /// The rotary of `heads` heads of `hd` values of each of `tokens` tokens of x, the first `dim` of each head (`inv` [dim / 2]), to the positions in `pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope(&mut self, x: &Buf, pos: &Buf, inv: &Buf, heads: usize, hd: usize, dim: usize, style: u32, af: f32, tokens: usize) -> Result<()> {
+        if dim > hd || dim % 2 != 0 {
+            return err(format!("Metal rope: a rotary of {dim} values in heads of {hd}"));
+        }
+        need("rope", &[(x, 0, sz(&[4, tokens, heads, hd]), "values"), (pos, 0, sz(&[4, tokens]), "positions"), (inv, 0, sz(&[4, (dim / 2)]), "frequencies")])?;
+        let a = [Arg::B(x), Arg::B(pos), Arg::B(inv), Arg::U32(u(heads)?), Arg::U32(u(hd)?), Arg::U32(u(dim)?), Arg::U32(style), Arg::F32(af)];
+        self.run("rope", &a, (heads, tokens, 1))
+    }
+
+    /// Rows of `width` values of src (one a token) into a cache of `ctx` rows at the tokens' positions (`pos`, each held below `ctx`).
+    pub fn kv_store(&mut self, src: &Buf, cache: &Buf, pos: &Buf, width: usize, tokens: usize, ctx: usize) -> Result<()> {
+        need("kv_store", &[(src, 0, sz(&[4, tokens, width]), "rows"), (cache, 0, sz(&[4, ctx, width]), "cache"), (pos, 0, sz(&[4, tokens]), "positions")])?;
+        below(pos, tokens, ctx, "kv_store")?;
+        self.run("kv_store", &[Arg::B(src), Arg::B(cache), Arg::B(pos), Arg::U32(u(width)?), Arg::U32(u(ctx)?)], (tokens, 1, 1))
+    }
+
+    /// Causal attention of `heads` query heads over `kv` key heads (heads a multiple of kv), heads of `hd` (values `vd`, at most 256), the caches of `ctx`
+    /// positions, each token's position (`pos`) below `ctx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention(&mut self, q: &Buf, kc: &Buf, vc: &Buf, out: &Buf, pos: &Buf, shape: AttnShape, tokens: usize, ctx: usize) -> Result<()> {
+        let AttnShape { heads, kv, hd, vd, scale } = shape;
+        if heads == 0 || kv == 0 || hd == 0 || vd == 0 || heads % kv != 0 || vd > 256 {
+            return err(format!("Metal attention: {heads} query heads over {kv} key heads of {hd} (values {vd})"));
+        }
+        need(
+            "attention",
+            &[
+                (q, 0, sz(&[4, tokens, heads, hd]), "queries"),
+                (kc, 0, sz(&[4, ctx, kv, hd]), "keys"),
+                (vc, 0, sz(&[4, ctx, kv, vd]), "values"),
+                (out, 0, sz(&[4, tokens, heads, vd]), "output"),
+                (pos, 0, sz(&[4, tokens]), "positions"),
+            ],
+        )?;
+        below(pos, tokens, ctx, "attention")?;
+        let a = [
+            Arg::B(q),
+            Arg::B(kc),
+            Arg::B(vc),
+            Arg::B(out),
+            Arg::B(pos),
+            Arg::U32(u(heads)?),
+            Arg::U32(u(kv)?),
+            Arg::U32(u(hd)?),
+            Arg::U32(u(vd)?),
+            Arg::F32(scale),
+            Arg::U32(u(ctx)?),
+        ];
+        self.run("attention", &a, (heads, tokens, 1))
+    }
+
     /// The pass committed and waited for: every kernel's writes are in its buffers when this returns; a kernel the GPU stopped is the error.
-    pub fn wait(self) -> Result<()> {
+    /// A wait has `DEADLINE`: the status is read until the buffer is done or has failed, and past the deadline the pass is an error.
+    pub fn wait(mut self) -> Result<()> {
+        self.ended = true;
         self.enc.endEncoding();
         self.cmd.commit();
-        self.cmd.waitUntilCompleted();
+        let t0 = std::time::Instant::now();
+        loop {
+            match self.cmd.status() {
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error => break,
+                _ if t0.elapsed() > DEADLINE => {
+                    return err(format!("Metal: a pass did not end within {} s (a kernel that does not finish)", DEADLINE.as_secs()));
+                }
+                _ => std::thread::sleep(std::time::Duration::from_micros(50)),
+            }
+        }
         match self.cmd.status() {
             MTLCommandBufferStatus::Completed => Ok(()),
             s => err(format!(
