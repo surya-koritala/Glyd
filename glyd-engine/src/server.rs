@@ -47,7 +47,7 @@ pub(crate) use ollama::version_json as ollama_version_json;
 pub(crate) use rerank::PATHS as RANK_PATHS;
 /// A listener's bounds on connections and on the bodies one address holds (src/server/conns.rs).
 pub mod conns;
-mod kvfile;
+pub(crate) mod kvfile;
 /// What the server says of each request on the standard error: the access log, and the requests' and answers' bodies where turned on (src/server/logs.rs).
 pub mod logs;
 mod overflow;
