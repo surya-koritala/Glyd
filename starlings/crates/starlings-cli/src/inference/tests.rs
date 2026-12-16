@@ -245,7 +245,7 @@ impl Fixture {
     }
     fn with_config(mode: &str, streaming: bool, native: Option<ServiceConfig>) -> Self {
         let is_native = native.is_some();
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let mut authority = Authority::create(&root.join("authority")).unwrap();
         let files = PrivateDir::ensure(root.join("files")).unwrap();

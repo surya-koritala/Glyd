@@ -597,7 +597,7 @@ mod tests {
         }
     }
     fn fixture(metric: Metric, baseline: f64, candidate: f64) -> (tempfile::TempDir, Matrix) {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let raw = b"explicit synthetic evidence; not a native benchmark";
         std::fs::write(temp.path().join("raw.txt"), raw).unwrap();
         let digest = byte_digest(raw);
@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn unmeasured_plan_is_complete_and_fixture_defaults_are_closed() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let matrix = plan();
         let report = compare(&matrix, temp.path(), FixtureMode::Reject).unwrap();
         assert_eq!(report.cells.len(), Metric::ALL.len());

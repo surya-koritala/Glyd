@@ -49,7 +49,7 @@ mod tests {
                 fields.push((format!("/costs/{rows}/{index}"), "timing"));
             }
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::private_tempdir().unwrap();
         let path = dir.path().join("input.json");
         for (parent, field) in fields {
             for missing in [false, true] {

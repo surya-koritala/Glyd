@@ -1472,7 +1472,7 @@ mod tests {
 
     #[test]
     fn stop_tokens_are_the_end_of_text_and_turn_ids() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::private_tempdir().unwrap();
         std::fs::write(
             dir.path().join("tokenizer.json"),
             r#"{"added_tokens":[{"id":7,"content":"<|im_end|>"},{"id":5,"content":"<|endoftext|>"},{"id":6,"content":"<|im_start|>"}]}"#,

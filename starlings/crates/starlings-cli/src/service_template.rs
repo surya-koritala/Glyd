@@ -127,7 +127,7 @@ mod tests {
             assert!(path_text(Path::new(invalid)).is_err());
         }
         assert!(path_text(Path::new(&format!("/{}", "x".repeat(4096)))).is_err());
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("private");
         PrivateDir::ensure(&root).unwrap();
         let state = root.join("profile $HOME%h\"\\é");
