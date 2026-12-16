@@ -1070,10 +1070,10 @@ A model's weights for Glyd's GPU layouts, packed on the CPU (glyd\-gpu's).
 .br
 The glyd\-gpu program's command, which the release's install does not include: cargo install \-\-git https://github.com/surya\-koritala/Glyd glyd\-gpu. glyd itself packs a model for this computer's GPU (glyd prepare MODEL, or its first glyd run).
 .TP
-.B glyd cluster
-One model across computers (not yet: ROADMAP.md, M4).
+.B glyd cluster COMMAND
+One model across computers: up, join, ls, leave and the rest of the cluster tool (glyd cluster \-\-help).
 .br
-Today that is the starlings program.
+A machine joins with a one\-time invitation and only after the operator approves its key's fingerprint on the coordinator; machines then speak TLS 1.3, each checking the other's certificate. glyd cluster up \-\-model M \-\-machines 2 on the first machine, glyd cluster join \-\-model M on the second; glyd cluster ls lists the members, glyd cluster leave leaves. These were the starlings program's commands (same words, same state directory).
 .SH SHARED FLAGS
 The same flag means the same wherever a command takes it.
 .TP

@@ -35,12 +35,12 @@ fn export(paths: &Paths, output: &Path) -> Result<()> {
     let executable = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .map_err(|_| REFUSED)?;
-    let args = [
-        path_text(&executable)?,
-        "--state-dir",
-        path_text(&state)?,
-        "daemon",
-    ];
+    // (`glyd cluster --state-dir DIR daemon` under glyd: the host's prefix after the program)
+    let args: Vec<&str> = [path_text(&executable)?]
+        .into_iter()
+        .chain(crate::app::host().prefix.iter().copied())
+        .chain(["--state-dir", path_text(&state)?, "daemon"])
+        .collect();
     let label = format!("com.getglyd.compute.{}", config.node);
     #[cfg(target_os = "linux")]
     let (name, bytes) = (format!("{label}.service"), systemd(&args).into_bytes());
@@ -64,7 +64,7 @@ fn path_text(path: &Path) -> Result<&str> {
 }
 
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
-fn systemd(args: &[&str; 4]) -> String {
+fn systemd(args: &[&str]) -> String {
     let words: Vec<_> = args
         .iter()
         .map(|arg| {
@@ -83,7 +83,7 @@ fn systemd(args: &[&str; 4]) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn launch_agent(label: &str, args: &[&str; 4]) -> Result<Vec<u8>> {
+fn launch_agent(label: &str, args: &[&str]) -> Result<Vec<u8>> {
     use std::process::{Command, Stdio};
     let json = serde_json::to_vec(&serde_json::json!({
         "Label": label, "ProgramArguments": args,
@@ -127,7 +127,7 @@ mod tests {
             assert!(path_text(Path::new(invalid)).is_err());
         }
         assert!(path_text(Path::new(&format!("/{}", "x".repeat(4096)))).is_err());
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("private");
         PrivateDir::ensure(&root).unwrap();
         let state = root.join("profile $HOME%h\"\\é");

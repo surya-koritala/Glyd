@@ -1,7 +1,7 @@
 //! GLY-188 worker side: one approved warm rangeworker stage serving its requests, at most its
 //! route's `sessions` at once (GLY-190).
 use crate::cluster::{Result, security};
-use starlings_cli::{pipeline, routes::StageRoute};
+use crate::{pipeline, routes::StageRoute};
 use starlings_security::{
     Identity, Invitation, ListenerBudget, NodeStatus, PeerListener, PrivateDir, RegistryFence,
 };
