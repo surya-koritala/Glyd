@@ -172,7 +172,53 @@ An MLX checkpoint is read under its release's names, by the rules mlx-lm and mlx
 mlx-lm's switch layers (`switch_mlp`, one tensor of every expert) is the release's experts one by one; a depthwise convolution stored with
 MLX's channels last is read at the release's shape; and the norms that the Qwen3.5 layout's MLX conversions store as one plus the release's
 value (the layers' input and post-attention norms, the query and key norms, the final norm) are taken back to it. The vision tower of an
-mlx-vlm checkpoint is held in MLX's own layout and is not read: the text model runs, and `run` says so. As with a GGUF file:
+mlx-vlm checkpoint is held in MLX's own layout and is not read: the text model runs, and `run` says so.
+
+Each family's MLX checkpoints, as far as they have been checked: run on Apple hardware against MLX's own logits of the same checkpoint,
+read from their recorded headers to what the family's description reads (not run), refused with the reason, or not checked:
+
+| Family | MLX checkpoints |
+| :--- | :--- |
+| Gemma | no MLX release checked |
+| Qwen | no MLX release checked |
+| Llama | no MLX release checked |
+| Mistral | no MLX release checked |
+| Nemotron | no MLX release checked |
+| Kimi | no MLX release checked |
+| GLM | its MLX releases decode to what its description reads (not run yet) |
+| DeepSeek | no MLX release checked |
+| Muse | no MLX release checked |
+| Domyn Edge | no MLX release checked |
+| Granite | no MLX release checked |
+| Mellum | its MLX releases decode to what its description reads (not run yet) |
+| Aion | no MLX release checked |
+| LFM | its MLX releases decode to what its description reads (not run yet) |
+| MiMo | no MLX release checked |
+| MiniMax | no MLX release checked |
+| ERNIE | no MLX release checked |
+| Hunyuan | no MLX release checked |
+| Ling | no MLX release checked |
+| Flint | no MLX release checked |
+| Cosmos | no MLX release checked |
+| Cohere | no MLX release checked |
+| Bienenelfe | no MLX release checked |
+| Beam | no MLX release checked |
+| A.X | no MLX release checked |
+| AliceAI | no MLX release checked |
+| Ricursive | no MLX release checked |
+| Nanbeige | no MLX release checked |
+| Dory | refused: its MLX conversion joins the attention's four products and the MLP's two into one matrix each, which are not split back yet |
+| LongCat | no MLX release checked |
+| Inkling | refused: its MLX conversions store the stacked experts without biases, which is not MLX's affine mode |
+| dots | no MLX release checked |
+| MiniCPM | loads; run on an Apple M4, its logits MLX's own within 1.5% of the largest |
+| Alpamayo | no MLX release checked |
+| Ergo | no MLX release checked |
+| Intern | no MLX release checked |
+| Unlimited OCR | no MLX release checked |
+| Step | no MLX release checked |
+
+As with a GGUF file:
 
 - The weights are the checkpoint's quantized ones: the model is as lossy as the checkpoint is, and no command calls it lossless. `run`,
   `serve` and `fit` say so when they read it; `fit`'s quality lines and `/v1/glyd/info` (`model.checkpoint_quantized`, `level.lossless`)

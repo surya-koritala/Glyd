@@ -3490,9 +3490,13 @@ mod tests {
     /// `switch_mlp`, mixed 4, 5 and 6 bits) likewise.
     #[test]
     fn mlx_releases_decode_to_their_text_models() {
-        for (f, matrices, experts) in
-            [("MiniCPM-V-4.7-1B-4bit", 96, 0), ("MiniCPM-V-4.7-35B-A3B-4bit", 40 * (3 * 256 + 5) + 10 * 4, 256), ("GLM-5.3-Flash-4bit", 37338, 0)]
-        {
+        for (f, matrices, experts) in [
+            ("MiniCPM-V-4.7-1B-4bit", 96, 0),
+            ("MiniCPM-V-4.7-35B-A3B-4bit", 40 * (3 * 256 + 5) + 10 * 4, 256),
+            ("GLM-5.3-Flash-4bit", 37338, 0),
+            ("LFM3-1.7B-OptiQ-4bit", 154, 0),
+            ("Mellum2.1-12B-A2.5B-Thinking-6bit", 5518, 0),
+        ] {
             let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{f}.json"));
             let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
             let config: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
@@ -3509,7 +3513,8 @@ mod tests {
             }
             let (made, t16) = decoded(&config, &t).unwrap();
             // (mlx-vlm's towers are left with their config; GLM-5.3's conversion keeps its tower under the release's names, which its builder leaves)
-            assert!(made.get("generation_config").is_none() && made.get("vision_config").is_none() == f.starts_with("MiniCPM-V"), "{f}");
+            let towers = l.as_ref().is_some_and(|l| !l.towers.is_empty());
+            assert!(made.get("generation_config").is_none() && (!towers || made.get("vision_config").is_none()), "{f}");
             let have: std::collections::BTreeSet<String> = t16.into_keys().collect();
             let d = crate::runtime::describe::describe_held(&made, &have).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
             d.check(&have, true).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
