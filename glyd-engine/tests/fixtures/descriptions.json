@@ -455,6 +455,14 @@
     "plan": "e573993f87371fd6",
     "family": "Layers"
   },
+  "headers/LFM3-1.7B-OptiQ-4bit.json": {
+    "blocks": 48,
+    "tensors": 286,
+    "kinds": "f88d35298b1cb8f6",
+    "weights": "b987f9af3f494f80",
+    "plan": "0fa9ead20583f698",
+    "family": "Layers"
+  },
   "headers/LFM3-1.7B.json": {
     "blocks": 48,
     "tensors": 286,
@@ -512,6 +520,14 @@
     "family": "LongCat"
   },
   "headers/Mellum2.1-12B-A2.5B-Instruct.json": {
+    "blocks": 56,
+    "tensors": 5631,
+    "kinds": "b1a2c3d5f18805fa",
+    "weights": "6f5858688a341580",
+    "plan": "a0bdbb7edb873bf4",
+    "family": "Layers"
+  },
+  "headers/Mellum2.1-12B-A2.5B-Thinking-6bit.json": {
     "blocks": 56,
     "tensors": 5631,
     "kinds": "b1a2c3d5f18805fa",
