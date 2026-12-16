@@ -1121,6 +1121,11 @@ pub struct Embed {
 /// count reaches it, so a stop the count sets is seen within this many tokens of the piece that set it, however late the request's thread runs.
 pub const AHEAD: usize = 2;
 
+/// The longest a counted reply's sequence waits for its count (`held`) before it is ended with an error: the count is made by the request's own thread a token
+/// at a time, so a count that has not moved for this long is a thread that has gone or is stuck, and the sequence would otherwise hold its place and its
+/// cache for ever.
+pub const HELD_MOST: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Sequence `s` is left out of the next step: its reply is counted, and `AHEAD` of its tokens (with `flying`, its token in the step in flight) are not yet.
 /// What a copy of an adapter into a GPU slot is charged to the key whose request made it (`Sched::charge_switch`), in prompt tokens: a copy of a
 /// rank-512 adapter of a small model took 17 ms on an RTX 4080 SUPER, the time of a prompt of a couple of thousand tokens there.
@@ -1198,6 +1203,8 @@ struct Seq {
     short: Option<std::time::Instant>,
     /// When it was last sent back for room (`Sched::preempt`), until its next token is sent (`Stats::paused`).
     paused: Option<std::time::Instant>,
+    /// Since when a counted reply has waited for its count (`held`), where it waits now (`Sched::count_late`).
+    held_since: Option<std::time::Instant>,
 }
 
 /// Whether a sequence's next sample is read for log-probabilities (its reply's, or its prompt's while it is read a token a step).
@@ -1608,6 +1615,11 @@ pub struct Sched<B: ModelStep> {
     /// The fairness among keys (`ops::Admission::keys`), and the priorities the metrics have labels for (`ops::Admission::label_of`).
     fair: Fair,
     labels: Vec<i32>,
+    /// The longest a counted reply waits for its count (`HELD_MOST`; a test's shorter).
+    held_most: std::time::Duration,
+    /// A test's work between the room a step's rows are given and the rows it runs (where a request's thread may count a token).
+    #[cfg(test)]
+    between: Option<Box<dyn FnMut() + Send>>,
 }
 
 /// Deficit round robin among the API keys that wait (Dynamo's router's, `ops::KeyPolicy`): each key a flow with a deficit of tokens, in a ring the scheduler
@@ -1815,6 +1827,9 @@ impl<B: ModelStep> Sched<B> {
             },
             fair: Fair::default(),
             labels: Vec::new(),
+            held_most: HELD_MOST,
+            #[cfg(test)]
+            between: None,
         }
     }
 
@@ -2318,6 +2333,7 @@ impl<B: ModelStep> Sched<B> {
             trace: crate::otel::Clock::new(prompt_len).under(caller),
             short: None,
             paused: None,
+            held_since: None,
         };
         // (the operator's bounds of the queue (#578), held here exactly: the queue has one owner, this thread, so no two requests pass for its last place as they
         // may at the server's door (`server::over_bounds`, which refuses what it can before the prompt is made). Its requests, its prompt tokens once this prompt is
@@ -3014,6 +3030,7 @@ impl<B: ModelStep> Sched<B> {
 
     fn reap(&mut self) -> Result<()> {
         self.time_out()?;
+        self.count_late()?;
         let mut i = 0;
         while i < self.active.len() {
             if self.active[i].abort.load(Relaxed) {
@@ -3045,6 +3062,32 @@ impl<B: ModelStep> Sched<B> {
                 self.rt.figures.finished("stopped", s.began, &s.trace, s.generated);
                 self.pending.push((s.out.clone(), Ev::End(Ok(Finish::Stopped))));
             }
+        }
+        Ok(())
+    }
+
+    /// The counted replies whose count has not come for `held_most` ended with an error (`HELD_MOST`): their request's thread, which counts their tokens,
+    /// has gone or is stuck, and they would otherwise wait for ever, their place and their cache held.
+    fn count_late(&mut self) -> Result<()> {
+        let now = std::time::Instant::now();
+        let mut i = 0;
+        while i < self.active.len() {
+            let flying = self.flight.as_ref().is_some_and(|f| f.of(self.active[i].id).1.is_some()) as usize;
+            let s = &mut self.active[i];
+            if s.prefilling || !held(s, flying) {
+                s.held_since = None;
+                i += 1;
+                continue;
+            }
+            if now.duration_since(*s.held_since.get_or_insert(now)) < self.held_most {
+                i += 1;
+                continue;
+            }
+            let mut s = self.unrun(i);
+            self.give_back(&mut s)?;
+            self.rt.figures.finished("error", s.began, &s.trace, s.generated);
+            let words = format!("the reply's tokens were not counted by its request for {} s: it was ended", self.held_most.as_secs());
+            self.pending.push((s.out.clone(), Ev::End(Err(Error::of(Kind::Other, words)))));
         }
         Ok(())
     }
@@ -4548,15 +4591,20 @@ impl<B: ModelStep> Sched<B> {
         // nor anything else, in this step)
         let window = self.be.window();
         let ends = |f: &Option<Flight>, s: &Seq| ahead(f, s.id).1.is_some() && (s.generated + 1 >= s.reply.max_new || s.tokens.len() + 1 > window);
-        // (a counted reply that is `AHEAD` of its count, its token in flight with the rest, sits the step out)
-        let decoding =
-            |f: &Option<Flight>, s: &Seq| (!s.prefilling || ahead(f, s.id).1.is_some()) && !ends(f, s) && !held(s, ahead(f, s.id).1.is_some() as usize);
+        // (a counted reply that is `AHEAD` of its count, its token in flight with the rest, sits the step out. Which sit out is read once, here: the count is
+        // the request's thread's to move, and one read again after the rows are given their room could let in a row that has none)
+        let free: Vec<u64> = self.active.iter().filter(|s| !held(s, ahead(&self.flight, s.id).1.is_some() as usize)).map(|s| s.id).collect();
+        let decoding = |f: &Option<Flight>, s: &Seq| (!s.prefilling || ahead(f, s.id).1.is_some()) && !ends(f, s) && free.contains(&s.id);
         let prompting = |f: &Option<Flight>, s: &Seq| s.prefilling && ahead(f, s.id).1.is_none();
         let ids: Vec<u64> = self.active.iter().filter(|s| decoding(&self.flight, s)).map(|s| s.id).collect();
         for id in ids {
             let Some(s) = self.active.iter().find(|s| s.id == id) else { continue };
             let upto = s.done + ahead(&self.flight, id).0 + 1;
             self.ensure_pages(id, upto)?;
+        }
+        #[cfg(test)]
+        if let Some(b) = self.between.as_mut() {
+            b();
         }
         let rows: Vec<(u64, Option<usize>)> = self.active.iter().filter(|s| decoding(&self.flight, s)).map(|s| (s.id, ahead(&self.flight, s.id).1)).collect();
         let n_rows = rows.len();
@@ -4772,14 +4820,20 @@ impl<B: ModelStep> Sched<B> {
     /// One step for every sequence that is decoding (each needs a page for its next token first).
     fn decode_step(&mut self) -> Result<()> {
         let tb = std::time::Instant::now();
+        // (a counted reply that is `AHEAD` of its count sits the step out. Which sit out is read once, here: the count is the request's thread's to move, and
+        // one read again after the rows are given their room could let in a row that has none)
         let ids: Vec<u64> = self.active.iter().filter(|s| !s.prefilling && !held(s, 0)).map(|s| s.id).collect();
-        for id in ids {
+        for &id in &ids {
             let Some(s) = self.active.iter().find(|s| s.id == id) else { continue };
             let upto = s.done + 1;
             self.ensure_pages(id, upto)?;
         }
-        // (a counted reply that is `AHEAD` of its count sits the step out)
-        let idx: Vec<usize> = self.active.iter().enumerate().filter(|(_, s)| !s.prefilling && !held(s, 0)).map(|(i, _)| i).collect();
+        #[cfg(test)]
+        if let Some(b) = self.between.as_mut() {
+            b();
+        }
+        // (the rows given room, in their order now: room for one may have sent another back)
+        let idx: Vec<usize> = self.active.iter().enumerate().filter(|(_, s)| !s.prefilling && ids.contains(&s.id)).map(|(i, _)| i).collect();
         if idx.is_empty() {
             return Ok(());
         }
@@ -6106,6 +6160,83 @@ pub(crate) mod tests {
         assert_eq!(collect(&late), (reference(&prompt(9, 100), 5), Finish::Length));
         for (k, r) in rx.iter().enumerate() {
             assert_eq!(collect(r), (reference(&prompt(k as u32 + 1, 8), 400), Finish::Length));
+        }
+    }
+
+    /// A counted reply's submission with its count (`Params::counted`) and its stop flag.
+    fn add_counted(s: &mut Sched<Fake>, p: Vec<u32>, max_new: usize) -> (Receiver<Ev>, Arc<std::sync::atomic::AtomicUsize>, Arc<AtomicBool>) {
+        let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let mut r = reply(max_new);
+        r.params.counted = Some(counted.clone());
+        s.submit(Submit {
+            prompt: p,
+            reply: r,
+            out: tx,
+            abort: abort.clone(),
+            resumed: Default::default(),
+            cached: Default::default(),
+            created: Default::default(),
+            salt: 0,
+            pin: 0,
+            priority: 0,
+            key: 0,
+            images: Vec::new(),
+        });
+        (rx, counted, abort)
+    }
+
+    /// The hang of a platform route's test under load (the scheduler's thread ended by a panic, its requests waiting for ever): a counted reply's count,
+    /// which its request's thread moves at any time, was read once to give the step's rows their room and again to choose the rows, so a count that came
+    /// between let in a row with no room for its token (a page past its pages). The count is now read once a step: a count that comes between the two
+    /// is seen at the next step. Here it comes there, in the plain decode step and in the round as one step, and the reply is whole.
+    #[test]
+    fn a_count_that_comes_between_a_steps_room_and_its_rows_adds_no_row() {
+        for one_step in [false, true] {
+            let mut f = Fake::new(64, 32);
+            f.one_step = one_step;
+            let mut s = Sched::new(f, 4);
+            let (rx, counted, _abort) = add_counted(&mut s, prompt(3, 15), 120);
+            // (a token counted at every second step, between the rows' room and the rows: the reply waits for its count at most steps, and the count that
+            // lets it go on comes there)
+            let (c, mut k) = (counted.clone(), 0);
+            s.between = Some(Box::new(move || {
+                k += 1;
+                if k % 2 == 0 {
+                    c.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+            }));
+            run(&mut s);
+            assert_eq!(collect(&rx), (reference(&prompt(3, 15), 120), Finish::Length), "one_step {one_step}");
+        }
+    }
+
+    /// A counted reply whose count never comes (its request's thread gone or stuck: nothing else will count its tokens) is ended with an error once it has
+    /// waited `held_most`, its place given back, and the scheduler is idle: before, it waited for ever, and the scheduler's rounds with it. A reply beside
+    /// it is whole.
+    #[test]
+    fn a_counted_reply_whose_count_never_comes_is_ended() {
+        for one_step in [false, true] {
+            let mut f = Fake::new(64, 32);
+            f.one_step = one_step;
+            let mut s = Sched::new(f, 4);
+            s.held_most = std::time::Duration::from_millis(50);
+            let (rx, _counted, _abort) = add_counted(&mut s, prompt(4, 8), 400);
+            let (other, _) = add(&mut s, prompt(5, 8), 40);
+            let t = std::time::Instant::now();
+            while !s.idle() && t.elapsed() < std::time::Duration::from_secs(10) {
+                s.tick().unwrap();
+            }
+            assert!(s.idle(), "one_step {one_step}: still waiting after {:?}", t.elapsed());
+            assert_eq!(collect(&other), (reference(&prompt(5, 8), 40), Finish::Length), "one_step {one_step}");
+            let evs: Vec<Ev> = rx.try_iter().collect();
+            let made = evs.iter().filter(|e| matches!(e, Ev::Token(_))).count();
+            let end = match evs.last() {
+                Some(Ev::End(Err(e))) => e.msg.clone(),
+                _ => String::new(),
+            };
+            assert!(made == AHEAD && end.contains("were not counted"), "one_step {one_step}: {made} tokens, the end: {end:?}");
         }
     }
 

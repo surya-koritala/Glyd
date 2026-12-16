@@ -2676,9 +2676,22 @@ impl Held {
     }
 }
 
+/// A choice's sequence asked to end where its thread leaves by a panic, before it has seen the sequence's end: else a counted reply (`Handle::counted`), whose
+/// count that thread makes, would wait for it until `sched::HELD_MOST`. Every other way out of `drive` has seen the end or asked for it (`settle`).
+struct Release(Arc<AtomicBool>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// A choice's thread: the events of its sequence become text and log-probabilities for the request's thread. `first` is told when the first event has come (the others of the request wait for it: the prompt's blocks
 /// are then in the cache for them to find). It returns when the engine has let the sequence go: a choice that ends before the engine ends it (a stop string, its request gone) waits for that (`settle`).
 fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<Out>, mut first: Option<Sender<()>>) {
+    let _release = Release(h.abort.clone());
     let mut held = Held::new(pace.every);
     loop {
         let ev = h.events.recv();
@@ -6611,6 +6624,23 @@ pub(crate) mod tests {
         c.read_to_string(&mut out).unwrap();
         assert!(body.len() <= 1000 && out.starts_with("HTTP/1.1 413") && out.contains("over 1000 bytes once inflated"), "{out}");
         assert!(call(small, "/v1/completions", r#"{"prompt":"hi","max_tokens":1}"#).0 == 200);
+    }
+
+    /// A choice's thread that ends by a panic asks its sequence to end (`Release`): a counted reply's count is that thread's to make, and else its sequence
+    /// would wait for it. A thread that ends as it should leaves the flag as it was (it has seen the end, or asked for it itself).
+    #[test]
+    fn a_choices_thread_that_panics_releases_its_sequence() {
+        let (gone, kept) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let g = gone.clone();
+        assert!(std::thread::spawn(move || {
+            let _r = Release(g);
+            panic!("a choice's thread that fails");
+        })
+        .join()
+        .is_err());
+        let k = kept.clone();
+        std::thread::spawn(move || drop(Release(k))).join().unwrap();
+        assert_eq!((gone.load(Ordering::Relaxed), kept.load(Ordering::Relaxed)), (true, false));
     }
 
     /// vLLM's `stream_interval`: a streamed reply's deltas every N tokens (the first token's at once, then each N, the rest with the end), the text the same as a
