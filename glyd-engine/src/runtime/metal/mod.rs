@@ -3,10 +3,12 @@
 //!
 //! What is here: the GPU as the planner and the doctor see it (`probe`: its name, whether its memory is the computer's, and the working set Metal
 //! recommends, the most a program should keep on it); the device, its buffers in the memory the CPU and the GPU share and a pass of kernels (`gpu`);
-//! the backend behind the layer-kind seam (`seam`).
+//! the backend behind the layer-kind seam (`seam`); a dense model run whole on the GPU (`model`).
 
 #[cfg(target_os = "macos")]
 pub mod gpu;
+#[cfg(target_os = "macos")]
+pub mod model;
 #[cfg(target_os = "macos")]
 pub mod seam;
 
