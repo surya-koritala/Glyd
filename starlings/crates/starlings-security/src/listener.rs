@@ -197,7 +197,10 @@ impl ListenerBudget {
                 // (where no client holds more than one place beyond this one's, the oldest unauthenticated enrolment of another
                 // client: with the 1 s cut, an honest enrolment reaches its request, and leaves this list, long before it is the oldest)
                 let index = match most.filter(|(_, n)| *n > own + 1) {
-                    Some((victim, _)) => s.inflight.iter().position(|(_, client, _)| *client == victim),
+                    Some((victim, _)) => s
+                        .inflight
+                        .iter()
+                        .position(|(_, client, _)| *client == victim),
                     None => s.inflight.iter().position(|(_, client, _)| *client != ip),
                 };
                 if let Some(i) = index {
@@ -774,16 +777,30 @@ mod tests {
         // sixteen clients with one place each
         for n in 1..=16 {
             let (server, client_end) = connection();
-            held.push((n, budget.acquire_enrolment(client(n), &server).unwrap(), client_end));
+            held.push((
+                n,
+                budget.acquire_enrolment(client(n), &server).unwrap(),
+                client_end,
+            ));
         }
         // client 1 at its share's first place may not close its own; it closes the oldest of another (client 2's)
         let (server, _c) = connection();
-        assert!(matches!(budget.acquire_enrolment(client(1), &server), Err(Error::Capacity)));
-        let shut: Vec<u8> = held.iter().filter(|(_, _, c)| closed(c)).map(|(n, _, _)| *n).collect();
+        assert!(matches!(
+            budget.acquire_enrolment(client(1), &server),
+            Err(Error::Capacity)
+        ));
+        let shut: Vec<u8> = held
+            .iter()
+            .filter(|(_, _, c)| closed(c))
+            .map(|(n, _, _)| *n)
+            .collect();
         assert_eq!(shut, [2]);
         // its retries close nothing more
         for _ in 0..3 {
-            assert!(matches!(budget.acquire_enrolment(client(1), &server), Err(Error::Capacity)));
+            assert!(matches!(
+                budget.acquire_enrolment(client(1), &server),
+                Err(Error::Capacity)
+            ));
         }
         assert_eq!(held.iter().filter(|(_, _, c)| closed(c)).count(), 1);
         // a client at its share closes nothing
@@ -792,7 +809,10 @@ mod tests {
             held.retain(|(n, _, _)| *n != 2);
             budget.acquire_enrolment(client(1), &server).unwrap()
         };
-        assert!(matches!(budget.acquire_enrolment(client(1), &server2), Err(Error::Capacity)));
+        assert!(matches!(
+            budget.acquire_enrolment(client(1), &server2),
+            Err(Error::Capacity)
+        ));
         assert_eq!(held.iter().filter(|(_, _, c)| closed(c)).count(), 0);
     }
     #[test]

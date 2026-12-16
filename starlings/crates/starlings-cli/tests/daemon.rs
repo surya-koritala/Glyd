@@ -88,17 +88,17 @@ fn a_flood_of_enrolments_does_not_close_an_honest_join() {
 }
 
 /// #1192, the last re-check: eighteen addresses each holding about one place (a silent enrolment
-/// every 1.1 s, each cut after 1 s), so no client holds two beyond a newcomer's: approved machines
-/// joining over a 100 ms link still complete (the oldest unauthenticated place of another client
-/// is closed for them).
+/// a second, each cut after 1 s), so no client holds two beyond a newcomer's: approved machines
+/// joining over a link of 25 ms each way (about 0.1 s to their request) still complete (the oldest
+/// unauthenticated place of another client is closed for them).
 #[cfg(all(target_os = "linux", feature = "test-backend"))]
 #[test]
 fn a_crowd_holding_one_place_each_does_not_starve_a_join() {
     silent_enrolments_while_machines_join(
         18,
         3,
-        Some(Duration::from_millis(100)),
-        Duration::from_millis(1100),
+        Some(Duration::from_millis(25)),
+        Duration::from_millis(1000),
     );
 }
 
