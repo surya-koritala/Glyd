@@ -343,6 +343,14 @@
     "plan": "9d1fc03778fac2ba",
     "family": "Layers"
   },
+  "headers/GLM-5.3-Flash-4bit.json": {
+    "blocks": 90,
+    "tensors": 37534,
+    "kinds": "1842d14bae5bee9e",
+    "weights": "de35f5949e981594",
+    "plan": "b1ac720dee0087b0",
+    "family": "Glm"
+  },
   "headers/GLM-5.3-Flash.json": {
     "blocks": 90,
     "tensors": 74001,
@@ -527,12 +535,28 @@
     "plan": "3fc15fd8502619e3",
     "family": "Qwen35"
   },
+  "headers/MiniCPM-V-4.7-1B-4bit.json": {
+    "blocks": 48,
+    "tensors": 780,
+    "kinds": "a5d8690b21eeb8ec",
+    "weights": "e4dbc72d9efdd43e",
+    "plan": "c14da9bfee72d123",
+    "family": "Qwen35"
+  },
   "headers/MiniCPM-V-4.7-1B.json": {
     "blocks": 48,
     "tensors": 780,
     "kinds": "a5d8690b21eeb8ec",
     "weights": "e4dbc72d9efdd43e",
     "plan": "c14da9bfee72d123",
+    "family": "Qwen35"
+  },
+  "headers/MiniCPM-V-4.7-35B-A3B-4bit.json": {
+    "blocks": 80,
+    "tensors": 31792,
+    "kinds": "1b749644bd438443",
+    "weights": "8fb7974c69ac1045",
+    "plan": "c15cd36daad813ea",
     "family": "Qwen35"
   },
   "headers/MiniCPM-V-4.7-35B-A3B.json": {
