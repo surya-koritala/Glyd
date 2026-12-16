@@ -1350,6 +1350,30 @@ pub mod part {
     ];
     pub const HY_TOWER_AT: &str = "vit";
 
+    // ---- Mistral Large's Pixtral tower (`kinds::TowerMixer::Axial`), as Mistral's consolidated checkpoint names it: its own under `vision_encoder`, a
+    // layer's under `vision_encoder.transformer.layers.{l}`, and the projector's at the top (transformers' `multi_modal_projector`)
+    pub const PIXTRAL_NATIVE: Roles = &[("patch", "patch_conv.weight"), ("embed_norm", "ln_pre.weight")];
+    pub const PIXTRAL_NATIVE_LAYER: Roles = &[
+        ("norm_in", "attention_norm.weight"),
+        ("q", "attention.wq.weight"),
+        ("k", "attention.wk.weight"),
+        ("v", "attention.wv.weight"),
+        ("o", "attention.wo.weight"),
+        ("norm_ffn", "ffn_norm.weight"),
+        ("gate", "feed_forward.w1.weight"),
+        ("up", "feed_forward.w3.weight"),
+        ("down", "feed_forward.w2.weight"),
+    ];
+    pub const PIXTRAL_NATIVE_AT: &str = "vision_encoder";
+    pub const MISTRAL_PROJECTOR: Roles = &[
+        ("proj_norm", "pre_mm_projector_norm.weight"),
+        ("proj_merge", "patch_merger.merging_layer.weight"),
+        ("proj_up", "vision_language_adapter.w_in.weight"),
+        ("proj_up_bias", "vision_language_adapter.w_in.bias"),
+        ("proj_down", "vision_language_adapter.w_out.weight"),
+        ("proj_down_bias", "vision_language_adapter.w_out.bias"),
+    ];
+
     // ---- Muse Spark's audio tower (`kinds::AudioDesc`), under `model.audio_tower`: its own, a stage's (under `layers.{k}`) and a stage's block's (under
     // `layers.{k}.conv_blocks.{j}`, its roles `b{j}.` before them)
     pub const MUSE_AUDIO: Roles = &[("norm", "norm.weight"), ("proj", "proj.weight"), ("proj_bias", "proj.bias"), ("post_norm", "post_proj_norm.weight")];

@@ -593,6 +593,7 @@ fn a_tower_is_planned_and_an_image_keys_its_prompts_blocks() {
             marks: None,
             clip: None,
             newline: false,
+            lines: false,
         })
     };
     let prompt: Vec<u32> = (0..64u32).map(|i| if (20..24).contains(&i) { 9 } else { 1 + (i * 104_729) % 4000 }).collect();

@@ -224,7 +224,7 @@ impl Images {
         // M-RoPE, MiniCPM-V 4.7's)
         if let (Some(t), Some(roles)) = (k.tower.as_ref(), k.vision.as_ref()) {
             let (mrope, axes) = match t.splice.positions {
-                crate::runtime::kinds::ImagePositions::Sequence => (false, 0),
+                crate::runtime::kinds::ImagePositions::Sequence | crate::runtime::kinds::ImagePositions::Lines => (false, 0),
                 crate::runtime::kinds::ImagePositions::Canvas | crate::runtime::kinds::ImagePositions::Rows => (true, mrope_axes(k, d, &label)?),
             };
             if t.projector.out() != d.hidden {

@@ -230,6 +230,11 @@ extern "C" __global__ void __launch_bounds__(128) vis_attn96(const bf16* __restr
     vis_attn_t<96>(q, k, v, out, N, sl2, D, seg);
 }
 
+// Each patch over every patch of its image: heads of up to 128 channels (q, k, v [H, n, 128]; Pixtral's towers). Dynamic shared memory: 320 rows of 136.
+extern "C" __global__ void __launch_bounds__(128) vis_attn128(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v, bf16* __restrict__ out, int n, float sl2, int D) {
+    vis_attn_t<128>(q, k, v, out, n, sl2, D, nullptr);
+}
+
 // dst [rows, cd] = src [rows, cs] with zeros past cs (cd >= cs): a matrix's columns padded to the products' step.
 extern "C" __global__ void vis_pad(const bf16* src, bf16* dst, int cs, int cd, long long total) {
     for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
