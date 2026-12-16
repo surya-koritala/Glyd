@@ -1,0 +1,1 @@
+- `glyd kv save NAME` and `glyd kv restore NAME`: save a conversation's KV blocks to a file of `glyd serve --kv-file-dir`, and restore them, from the command line (the routes `POST /v1/glyd/kv/save` and `/restore`, signed as `glyd stop` is).

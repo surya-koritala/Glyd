@@ -3582,6 +3582,101 @@ pub fn stop(a: &Args) -> i32 {
     }
 }
 
+/// The port `glyd serve` answers on where `--port` does not say another: its own default (the KV files' routes are a model server's, not the service's).
+const SERVE_PORT: u16 = 8000;
+
+/// `glyd kv save NAME` and `glyd kv restore NAME` (#594): the path and the JSON body of the request to `glyd serve`'s KV files' routes. A save names its
+/// conversation as the routes take it: `--prompt TEXT` (the completions route's prompt), or `--messages FILE` (a JSON array of chat messages, `-` the
+/// standard input), with `--cache-salt S` where its requests had one. Err: what is missing, in words.
+fn kv_request(a: &Args, read: &dyn Fn(&str) -> std::io::Result<String>) -> Result<(&'static str, String), String> {
+    let (word, name) = match (a.pos.get(1).map(String::as_str), a.pos.get(2)) {
+        (Some(w @ ("save" | "restore")), Some(n)) => (w, n),
+        _ => return Err("save NAME or restore NAME (the file NAME.glydkv in the directory glyd serve --kv-file-dir names)".into()),
+    };
+    let mut body = serde_json::json!({ "name": name });
+    if word == "restore" {
+        if a.has("prompt") || a.has("messages") || a.has("cache-salt") {
+            return Err("restore takes a name only: the file says its conversation and its scope".into());
+        }
+        return Ok(("/v1/glyd/kv/restore", body.to_string()));
+    }
+    match (a.flag("prompt"), a.flag("messages")) {
+        (Some(p), None) => body["prompt"] = p.into(),
+        (None, Some(f)) => {
+            let text = read(f).map_err(|e| format!("--messages {f}: {e}"))?;
+            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("--messages {f}: not JSON: {e}"))?;
+            // (a file of the chat route's whole request is taken too: its messages)
+            let m = if v.is_array() { v } else { v.get("messages").cloned().unwrap_or(serde_json::Value::Null) };
+            if !m.is_array() {
+                return Err(format!("--messages {f}: a JSON array of chat messages (or a chat request with \"messages\")"));
+            }
+            body["messages"] = m;
+        }
+        _ => return Err("save names its conversation: --prompt TEXT, or --messages FILE (a JSON array of chat messages; - reads them from the standard input)".into()),
+    }
+    if let Some(salt) = a.flag("cache-salt") {
+        body["cache_salt"] = salt.into();
+    }
+    Ok(("/v1/glyd/kv/save", body.to_string()))
+}
+
+/// `glyd kv save NAME` and `glyd kv restore NAME [--port N]`: a conversation's KV blocks saved by `glyd serve` on this computer to its `--kv-file-dir`, or
+/// restored from there into its host tier (docs/serve-api.md, A conversation's KV blocks in a file). The request carries this account's secret, as
+/// `glyd stop`'s.
+pub fn kv(a: &Args) -> i32 {
+    let read = |f: &str| if f == "-" { std::io::read_to_string(std::io::stdin()) } else { std::fs::read_to_string(f) };
+    let (path, body) = match kv_request(a, &read) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("glyd kv: {e}");
+            return 1;
+        }
+    };
+    let port = match a.flag("port") {
+        Some(p) => match p.parse::<u16>() {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("glyd kv: --port {p}: not a port");
+                return 1;
+            }
+        },
+        None => SERVE_PORT,
+    };
+    let Some(secret) = read_secret() else {
+        eprintln!("glyd kv: this account has no secret yet (glyd service makes it); the KV files' routes are the account's own");
+        return 1;
+    };
+    let auth = control_auth(&secret, port, "POST", path, &body, now_secs());
+    match send_as(("127.0.0.1", port), "POST", path, Some(&body), api_key().as_deref(), Some(&auth), Duration::from_secs(600)) {
+        Ok((200, b)) => {
+            let v: serde_json::Value = serde_json::from_str(&b).unwrap_or_default();
+            let n = |k: &str| v[k].as_u64().unwrap_or(0);
+            if path.ends_with("save") {
+                println!(
+                    "Saved {} of the conversation's {} tokens ({} blocks, {} bytes, {}) as {}",
+                    n("tokens"),
+                    n("of_tokens"),
+                    n("blocks"),
+                    n("bytes"),
+                    v["form"].as_str().unwrap_or("?"),
+                    v["name"].as_str().unwrap_or("?")
+                );
+            } else {
+                println!("Restored {} tokens ({} blocks) from {}: a request that begins with them finds them", n("tokens"), n("blocks"), v["name"].as_str().unwrap_or("?"));
+            }
+            0
+        }
+        Ok((code, b)) => {
+            eprintln!("glyd kv: the server answered {code}: {}", b.trim());
+            1
+        }
+        Err(e) => {
+            eprintln!("glyd kv: no glyd serve answered on port {port} ({e}); --port N names another");
+            1
+        }
+    }
+}
+
 /// `glyd service pin MODEL` and `glyd service unpin MODEL [--port N]`: the model kept loaded once it is loaded (not unloaded when idle, nor to make room), or let go
 /// of again, for as long as the service runs; the config file's `pin` is what holds from its start. The request carries this account's secret, as `glyd stop`'s.
 fn pin(a: &Args, on: bool) -> i32 {
@@ -4350,6 +4445,37 @@ fn chat_stream(port: u16, body: &str, key: Option<&str>, each: &mut dyn FnMut(Pa
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `glyd kv` (#594): the request each word makes, signed as the server checks it, and what is refused before anything is sent.
+    #[test]
+    fn glyd_kv_makes_the_routes_requests() {
+        let args = |s: &str| Args::from(s.split(' ').map(String::from));
+        let no_file = |_: &str| Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let (path, body) = kv_request(&args("kv save chat1 --prompt hello --cache-salt s1"), &no_file).unwrap();
+        assert_eq!(path, "/v1/glyd/kv/save");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), serde_json::json!({"name": "chat1", "prompt": "hello", "cache_salt": "s1"}));
+        let msgs = |_: &str| Ok(r#"{"model": "m", "messages": [{"role": "user", "content": "hi"}]}"#.to_string());
+        let (_, body) = kv_request(&args("kv save chat1 --messages m.json"), &msgs).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["messages"][0]["content"], "hi");
+        let (path, body) = kv_request(&args("kv restore chat1"), &no_file).unwrap();
+        assert_eq!((path, body.as_str()), ("/v1/glyd/kv/restore", r#"{"name":"chat1"}"#));
+        // (the MAC the command sends is the one the routes' check takes)
+        let auth = control_auth(SECRET, 8000, "POST", path, &body, now_secs());
+        assert!(mac_ok(SECRET, 8000, "POST", path, body.as_bytes(), Some(&auth)));
+        assert!(!mac_ok(SECRET, 8001, "POST", path, body.as_bytes(), Some(&auth)), "for its port alone");
+        for (line, why) in [
+            ("kv save chat1", "--prompt TEXT"),
+            ("kv save", "save NAME"),
+            ("kv load chat1", "save NAME"),
+            ("kv restore chat1 --prompt x", "a name only"),
+            ("kv save chat1 --messages m.json", "--messages m.json"),
+        ] {
+            let e = kv_request(&args(line), &no_file).unwrap_err();
+            assert!(e.contains(why), "{line}: {e}");
+        }
+        let not_list = |_: &str| Ok(r#"{"prompt": "x"}"#.to_string());
+        assert!(kv_request(&args("kv save c --messages m.json"), &not_list).unwrap_err().contains("array of chat messages"));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]

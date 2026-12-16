@@ -1925,6 +1925,8 @@ that tier, so that a request that begins with them after a restart has them copi
 - What a file holds is as private as the conversation: its token ids are its text (with the model's tokenizer), beside its keys and values. Keep the
   directory the account's alone. A restore trusts the file's author with the replies to every request that begins with its tokens in its scope: its
   SHA-256 is a check against damage, not a signature; restore only files this account wrote.
+- From the command line: `glyd kv save NAME --prompt TEXT | --messages FILE [--cache-salt S]` and `glyd kv restore NAME`, to `glyd serve` on this
+  computer (`--port`, 8000 by default), signed with the account's secret as `glyd stop` is.
 - `POST /v1/glyd/kv/restore {"name"}`: every block of the file is read against the engine (its layout, its name, the engine's fingerprint) before any
   enters the host tier, and a file with one this engine cannot read is refused whole (400) with nothing kept; then its blocks are put in the host tier
   under their names, the least recently used of the tier's going for their
