@@ -5,9 +5,9 @@ and merger are 649 tensors under `vit.` (about 2.5 GB), spread over 8 of the sha
 the tower by name.
 
 **Result. The release's tower and merger, run alone on their own weights on the RTX 4080 SUPER: `towercheck` passes on three pictures, every stage of
-the 40 layers and the merger within its bound (the nearest at 0.81 of it). Beside transformers' HunYuan-VL classes on the CPU (with the two parts
+the 40 layers and the merger within its bound (the nearest at 0.68 of it). Beside transformers' HunYuan-VL classes on the CPU (with the two parts
 Hy4's module changes, see (b)), the pixel tensor is the processor's to the bit and the engine's rows are about as near the class run in f32 as the
-class run in bf16 is (mean cosine a row 0.9932 and 0.9924, where the class's bf16 is at 0.9943 and 0.9924). The family's small random model of the
+class run in bf16 is (mean cosine a row 0.9935 and 0.9905, where the class's bf16 is at 0.9943 and 0.9924). The family's small random model of the
 layout, with a tower of this kind beside its latent attention on four streams, answers images through `serve` on the OpenAI, Anthropic and Ollama
 APIs. The whole release was not run with an image: its text model needs a cluster.**
 
@@ -37,12 +37,12 @@ wide.png tall.png large.png --out D` (`out/towercheck.txt`; the pictures are `te
 
 | picture | patches | tokens | the nearest stage to its bound |
 | :--- | ---: | ---: | :--- |
-| `wide.png`, 320 x 230 | 14 x 20 | 77 | 0.68 (layer 0) |
-| `tall.png`, 150 x 420 | 26 x 10 | 78 | 0.81 (the patch stage) |
-| `large.png`, 720 x 400 | 24 x 44 | 276 | 0.75 (the patch stage) |
+| `wide.png`, 320 x 230 | 14 x 20 | 77 | 0.68 (layer 0, within twice the reference's own noise there) |
+| `tall.png`, 150 x 420 | 26 x 10 | 78 | 0.64 (layer 0) |
+| `large.png`, 720 x 400 | 24 x 44 | 276 | 0.34 (layer 0) |
 
-The patch stage is the nearest to its bound: the engine rounds the patch product before its bias is added, where the class's convolution adds it in
-f32 (8.1e-3 of the bound's 1e-2 at the most).
+The patch product and its bias are rounded once from the f32 sums, as the release's convolution is (a first run that rounded the product before
+adding the bias came to 0.81 of the patch stage's bound on the release, and past it on the small random model).
 
 ## (b) Against transformers' classes (CPU)
 
@@ -53,16 +53,19 @@ settings (the same resize arithmetic and bicubic resize, the same pixels a patch
 
 | picture | patches the same bits | rows, mean cosine to the class in f32: the engine | the class in bf16 | the least row: the engine | the class in bf16 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `wide.png` | 215,040 of 215,040 | 0.9932 | 0.9943 | 0.869 | 0.903 |
-| `tall.png` | 199,680 of 199,680 | 0.9924 | 0.9924 | 0.741 | 0.730 |
+| `wide.png` | 215,040 of 215,040 | 0.9935 | 0.9943 | 0.894 | 0.903 |
+| `tall.png` | 199,680 of 199,680 | 0.9905 | 0.9924 | 0.605 | 0.730 |
 
-The engine's rows to the class's own bf16: mean cosine 0.9977 and 0.9990.
+The engine's rows to the class's own bf16: mean cosine 0.9992 and 0.9991. On `tall.png` the engine's least row (0.605) is further from the class in
+f32 than the class's own bf16 run's least row (0.730); the mean is within 0.002 of it.
 
 ## (c) The small random model (RTX 4080 SUPER)
 
 `logitsmodel hy4-vl DIR --servable` (Hy4's first release's small text model under the wrapper's `text_config` with the release's M-RoPE, and a tower
-of two layers 384 wide), then `scripts/ci_serve_images.sh`'s checks for it (`out/ci-serve-images.txt`): `towercheck` on two pictures, then `serve`
-and `tests/clients/image_check.py`.
+of two layers 384 wide), then `scripts/ci_serve_images.sh`'s checks for it (`out/ci-serve-images.txt`): `towercheck` on two pictures (PASS), then
+`serve` and `tests/clients/image_check.py`: an image's tokens in the prompt as the processor's arithmetic says with a line end a row (77, 78, 77,
+276), the same request twice, a large image, two images, an image in a later turn, a stream, the Anthropic image block and Ollama's `images`, bytes
+that are no image refused; `serve --exact-replies` with the towers off. Every check passes (24).
 
 ## Not shown
 
