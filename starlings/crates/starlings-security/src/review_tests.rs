@@ -115,7 +115,7 @@ fn drain_refuses_library_enrollment_and_invites() {
 #[cfg(unix)]
 #[test]
 fn cleanup_uses_original_directory_after_profile_rename() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let original = temp.path().join("profile");
     let moved = temp.path().join("moved");
     let lock = StateLock::acquire(&original).unwrap();

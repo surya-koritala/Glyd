@@ -242,7 +242,7 @@ mod tests {
             "device": {"not_a_compute_device_identity": true}
         });
         let bytes = serde_json::to_vec(&input).unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::private_tempdir().unwrap();
         let path = dir.path().join("synthetic-costs.json");
         assert!(inspect_file(&path).is_err());
         std::fs::write(&path, &bytes).unwrap();
