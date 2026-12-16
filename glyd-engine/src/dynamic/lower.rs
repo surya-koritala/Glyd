@@ -8230,7 +8230,8 @@ mod tests {
     /// place with no weight (the first operation, a weight of ones the hidden width), the first layer's own first operation its first norm; each block's output
     /// normed in place at the norms' after a block eps (1e-8) times (1 + w), then added by the pre-norm residual's (1 + w) norm (`Op::NormAdd`), no
     /// `Op::AddNorm`; the final norm times its plain weight on the last rows, after the last block's output; the attention's gate stacked after q, k and v, and
-    /// its queries and keys normed with no weight; a rotary on the windowed layers alone; the logits times 0.707, capped at 2. Every tensor is named.
+    /// its queries and keys normed with no weight; a rotary on the windowed layers alone; the logits times 0.707, capped at 2. Every tensor of the text
+    /// model is named (its vision tower's are the tower's).
     #[test]
     fn muse_glimmer_lowers_with_its_norms_of_their_own() {
         use super::super::attn::QkNorm;
@@ -8248,7 +8249,10 @@ mod tests {
         let d = dense(&kinds, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
         let named: std::collections::BTreeSet<String> =
             d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().collect();
-        assert_eq!(named, have);
+        // (the small model's vision tower, its adapter and its projection are the tower's (src/tower.rs), not the text model's lowering)
+        let tower = |n: &String| ["model.vision_tower.", "model.vision_adapter.", "model.vision_projection."].iter().any(|p| n.starts_with(p));
+        assert_eq!(named, have.iter().filter(|n| !tower(n)).cloned().collect());
+        assert!(kinds.tower.is_some() && have.iter().filter(|n| tower(n)).count() == 57);
         let Op::RmsNorm { x: Slot::X, w, y: Slot::X, weight: NormW::Plain, eps } = d.first else { panic!("{:?}", d.first) };
         assert_eq!((d.forms.iter().find(|f| f.0 == w).map(|f| f.1), eps), (Some(super::super::SmallForm::Ones(512)), 1e-5));
         assert!(matches!(d.layers[0][0], Op::RmsNorm { x: Slot::X, y: Slot::H, weight: NormW::PlusOne, .. }), "{:?}", d.layers[0][0]);
