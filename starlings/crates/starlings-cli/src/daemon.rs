@@ -350,7 +350,7 @@ impl Runtime {
                         "ENROLLED_IDLE"
                     },
                     format!(
-                        "role={} node={} cluster={} enrollment={} connections={} handshakes={} pending_admissions={} pending_approvals={} inference={} registry={registry} admission={admission} routing={}",
+                        "role={} node={} cluster={} enrollment={} connections={} handshakes={} enrolments={} pending_admissions={} pending_approvals={} inference={} registry={registry} admission={admission} routing={}",
                         role_label(self.config.role),
                         self.config.node,
                         self.config.cluster,
@@ -360,6 +360,7 @@ impl Runtime {
                             .unwrap_or_else(|| "disabled".into()),
                         usage.connections,
                         usage.handshakes,
+                        usage.enrolments,
                         usage.pending_admissions,
                         self.approvals.len(),
                         self.route

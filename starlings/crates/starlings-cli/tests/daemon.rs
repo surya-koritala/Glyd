@@ -32,40 +32,52 @@ fn stalled_enrolment_handshakes_from_several_addresses_do_not_stop_an_approved_j
     };
     let temp = tempfile::tempdir().unwrap();
     // (private whatever the umask: a state directory's parent may not be group-writable)
-    fs::set_permissions(temp.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        temp.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let root = temp.path().canonicalize().unwrap();
     let co = root.join("coordinator");
     ok(&co, &["cluster", "init", "--listen", "127.0.0.1:0"]);
     let authority = Daemon::start(&co);
     let invite = co.join("worker.json");
     invitation_once(&authority.state, "worker", &invite);
-    let invitation: serde_json::Value = serde_json::from_slice(&fs::read(&invite).unwrap()).unwrap();
+    let invitation: serde_json::Value =
+        serde_json::from_slice(&fs::read(&invite).unwrap()).unwrap();
     let endpoint: std::net::SocketAddr = invitation["endpoint"].as_str().unwrap().parse().unwrap();
-    // six addresses, each keeping four connections that sent a TLS record header and part of a hello, then nothing
+    // six addresses, each opening connections that send a TLS record header and part of a hello, then nothing
     let stop = Arc::new(AtomicBool::new(false));
     let opened = Arc::new(AtomicUsize::new(0));
     let stallers: Vec<_> = (2..8u8)
         .map(|n| {
             let (stop, opened) = (stop.clone(), opened.clone());
             thread::spawn(move || {
-                let mut held = std::collections::VecDeque::new();
-                while !stop.load(Ordering::Relaxed) {
-                    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+                // (every connection is kept until the join is done: four a second from each address)
+                let mut held = Vec::new();
+                while !stop.load(Ordering::Relaxed) && held.len() < 60 {
+                    let socket =
+                        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                            .unwrap();
                     socket
                         .bind(&std::net::SocketAddr::from(([127, 0, 0, n], 0)).into())
                         .unwrap();
-                    if socket.connect_timeout(&endpoint.into(), Duration::from_millis(500)).is_ok() {
+                    if socket
+                        .connect_timeout(&endpoint.into(), Duration::from_millis(500))
+                        .is_ok()
+                    {
                         let mut stream: TcpStream = socket.into();
                         if stream.write_all(&[22, 3, 1, 0, 200, 1, 0, 0]).is_ok() {
                             opened.fetch_add(1, Ordering::Relaxed);
-                            held.push_back(stream);
+                            held.push(stream);
                         }
                     }
-                    if held.len() > 4 {
-                        held.pop_front();
-                    }
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(250));
                 }
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                drop(held);
             })
         })
         .collect();
@@ -84,12 +96,40 @@ fn stalled_enrolment_handshakes_from_several_addresses_do_not_stop_an_approved_j
     for s in stallers {
         s.join().unwrap();
     }
-    assert!(opened.load(Ordering::Relaxed) >= 24, "the stalled connections were not made");
+    assert!(
+        opened.load(Ordering::Relaxed) >= 24,
+        "the stalled connections were not made"
+    );
     assert!(
         joined.status.success(),
         "an approved join was refused while handshakes stalled: {}",
         String::from_utf8_lossy(&joined.stderr)
     );
+    // a stalled enrolment handshake is cut after about a second: its place is free again while its socket is still open
+    let mut stalled = TcpStream::connect(endpoint).unwrap();
+    stalled.write_all(&[22, 3, 1, 0, 200, 1, 0, 0]).unwrap();
+    let enrolments = || {
+        value(&authority.admin(&["cluster", "status"]), "enrolments=")
+            .parse::<usize>()
+            .unwrap()
+    };
+    let start = Instant::now();
+    while enrolments() == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the stalled connection was not admitted"
+        );
+        thread::sleep(Duration::from_millis(150));
+    }
+    let admitted = Instant::now();
+    while enrolments() != 0 {
+        assert!(
+            admitted.elapsed() < Duration::from_secs(3),
+            "a stalled enrolment handshake kept its place"
+        );
+        thread::sleep(Duration::from_millis(150));
+    }
+    drop(stalled);
 }
 
 #[test]
@@ -2699,7 +2739,19 @@ fn registry_process_restart_partition_drain_and_revocation() {
             }
         })),
     );
-    wait_status(&daemon, "handshakes=8");
+    // (the flood's connections are enrolment handshakes: each client's share of their budget fills)
+    let start = Instant::now();
+    while value(&daemon.admin(&["cluster", "status"]), "enrolments=")
+        .parse::<usize>()
+        .unwrap()
+        < 2
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(9),
+            "the flood did not fill the enrolment shares"
+        );
+        thread::sleep(Duration::from_millis(150));
+    }
     worker.child.kill().unwrap();
     worker.child.wait().unwrap();
     let mut worker = Daemon::start(&device);

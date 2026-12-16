@@ -599,10 +599,7 @@ mod tests {
             ipv6.acquire("fd00:1:2:3::ffff".parse().unwrap(), true),
             Err(Error::Capacity)
         ));
-        assert!(
-            ipv6.acquire("fd00:1:2:4::1".parse().unwrap(), true)
-                .is_ok()
-        );
+        assert!(ipv6.acquire("fd00:1:2:4::1".parse().unwrap(), true).is_ok());
         // (an IPv4-mapped address is its IPv4 form)
         let v4 = ListenerBudget::default();
         let _held: Vec<_> = (0..4)
