@@ -221,7 +221,7 @@ impl Drop for Mock {
     }
 }
 fn fixture(address: SocketAddr, stream: bool) -> (tempfile::TempDir, Value) {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path();
     let request = serde_json::json!({"model":"logical-model","messages":[{"role":"user","content":"private prompt"}],"max_tokens":4,"temperature":0,"top_p":1,"seed":1,"stream":stream});
     let request = serde_json::to_vec(&request).unwrap();
