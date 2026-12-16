@@ -31,7 +31,29 @@ pub(crate) fn transient_accept(error: &std::io::Error) -> bool {
 pub const MAX_CONNECTIONS: usize = 32;
 pub const MAX_PER_IP: usize = 4;
 pub const MAX_HANDSHAKES: usize = 8;
+/// Enrolment handshakes (an invitation's TLS on the registry port) have a budget of their own, apart from the other handshakes, and a share
+/// for each client (an IPv4 address, or an IPv6 /64), so that connections from a few addresses cannot hold every place while an approved
+/// machine tries to join.
+pub const MAX_ENROLMENTS: usize = 16;
+pub const MAX_ENROLMENTS_PER_CLIENT: usize = 2;
+/// An enrolment's TLS handshake ends within this, from the connection's first byte; one that stalls is cut and its place freed.
+pub(crate) const ENROLMENT_HANDSHAKE: Duration = Duration::from_secs(1);
 pub(crate) const REQUEST_TIME: Duration = Duration::from_secs(5);
+
+/// The client an address counts as for the budgets: an IPv4 address; an IPv4-mapped IPv6 address as its IPv4 form; another IPv6 address
+/// as its /64 (one host has a whole /64 to choose addresses from).
+pub fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
 
 /// Share within one listener class. Give admin/client traffic independent budgets.
 #[derive(Clone)]
@@ -44,6 +66,9 @@ struct State {
     admitted: usize,
     active: usize,
     handshakes: usize,
+    enrolments: usize,
+    /// enrolment handshakes in progress, by client
+    enrolling: BTreeMap<IpAddr, usize>,
     registry: BTreeSet<starlings_protocol::NodeId>,
     peers: BTreeMap<IpAddr, (usize, usize)>, // active, admissions in this window
 }
@@ -51,6 +76,7 @@ struct State {
 pub struct ListenerUsage {
     pub connections: usize,
     pub handshakes: usize,
+    pub enrolments: usize,
     pub tracked_addresses: usize,
     pub pending_admissions: usize,
 }
@@ -62,6 +88,8 @@ impl Default for ListenerBudget {
                 admitted: 0,
                 active: 0,
                 handshakes: 0,
+                enrolments: 0,
+                enrolling: BTreeMap::new(),
                 peers: BTreeMap::new(),
                 registry: BTreeSet::new(),
             })),
@@ -71,6 +99,7 @@ impl Default for ListenerBudget {
 }
 impl ListenerBudget {
     fn reconnect(&self, ip: IpAddr, node: starlings_protocol::NodeId) -> Result<Permit> {
+        let ip = client_key(ip);
         let mut state = self.0.lock().map_err(|_| Error::Denied)?;
         if state.registry.len() >= 63 || !state.registry.insert(node) {
             return Err(Error::Capacity);
@@ -79,6 +108,7 @@ impl ListenerBudget {
             budget: self.clone(),
             ip,
             handshake: false,
+            enrolment: false,
             node: Some(node),
         })
     }
@@ -88,11 +118,20 @@ impl ListenerBudget {
         Ok(ListenerUsage {
             connections: s.active + s.registry.len(),
             handshakes: s.handshakes,
+            enrolments: s.enrolments,
             tracked_addresses: s.peers.len(),
             pending_admissions,
         })
     }
     pub(crate) fn acquire(&self, ip: IpAddr, handshake: bool) -> Result<Permit> {
+        self.admit(ip, handshake, false)
+    }
+    /// An enrolment's handshake: the enrolment budget and the client's share of it, not the other handshakes'.
+    pub(crate) fn acquire_enrolment(&self, ip: IpAddr) -> Result<Permit> {
+        self.admit(ip, false, true)
+    }
+    fn admit(&self, ip: IpAddr, handshake: bool, enrolment: bool) -> Result<Permit> {
+        let ip = client_key(ip);
         let mut s = self.0.lock().map_err(|_| Error::Denied)?;
         if s.window.elapsed() >= Duration::from_secs(1) {
             s.window = Instant::now();
@@ -108,6 +147,9 @@ impl ListenerBudget {
             || s.admitted >= 32
             || rate >= 8
             || (handshake && s.handshakes >= MAX_HANDSHAKES)
+            || (enrolment
+                && (s.enrolments >= MAX_ENROLMENTS
+                    || s.enrolling.get(&ip).copied().unwrap_or(0) >= MAX_ENROLMENTS_PER_CLIENT))
             || (!s.peers.contains_key(&ip) && s.peers.len() >= 64)
         {
             return Err(Error::Capacity);
@@ -115,20 +157,38 @@ impl ListenerBudget {
         s.active += 1;
         s.admitted += 1;
         s.handshakes += usize::from(handshake);
+        if enrolment {
+            s.enrolments += 1;
+            *s.enrolling.entry(ip).or_default() += 1;
+        }
         s.peers.insert(ip, (active + 1, rate + 1));
         Ok(Permit {
             budget: self.clone(),
             ip,
             handshake,
+            enrolment,
             node: None,
         })
     }
 }
 pub(crate) struct Permit {
     budget: ListenerBudget,
+    /// the client's key (`client_key`)
     ip: IpAddr,
     handshake: bool,
+    enrolment: bool,
     node: Option<starlings_protocol::NodeId>,
+}
+impl State {
+    fn end_enrolment(&mut self, client: IpAddr) {
+        self.enrolments -= 1;
+        if let Some(n) = self.enrolling.get_mut(&client) {
+            *n -= 1;
+            if *n == 0 {
+                self.enrolling.remove(&client);
+            }
+        }
+    }
 }
 impl Permit {
     fn registry(&mut self, node: starlings_protocol::NodeId) -> Result<()> {
@@ -145,20 +205,28 @@ impl Permit {
         }
         state.active -= 1;
         state.handshakes -= usize::from(self.handshake);
+        if self.enrolment {
+            state.end_enrolment(self.ip);
+        }
         if let Some((active, _)) = state.peers.get_mut(&self.ip) {
             *active -= 1;
         }
         self.handshake = false;
+        self.enrolment = false;
         self.node = Some(node);
         Ok(())
     }
 
     pub(crate) fn established(&mut self) {
-        if self.handshake {
+        if self.handshake || self.enrolment {
             if let Ok(mut s) = self.budget.0.lock() {
-                s.handshakes -= 1;
+                s.handshakes -= usize::from(self.handshake);
+                if self.enrolment {
+                    s.end_enrolment(self.ip);
+                }
             }
             self.handshake = false;
+            self.enrolment = false;
         }
     }
 }
@@ -171,6 +239,9 @@ impl Drop for Permit {
             }
             s.active -= 1;
             s.handshakes -= usize::from(self.handshake);
+            if self.enrolment {
+                s.end_enrolment(self.ip);
+            }
             if let Some((active, _)) = s.peers.get_mut(&self.ip) {
                 *active -= 1;
             }
@@ -205,7 +276,7 @@ impl PeerListener {
                     };
                     let permit = match node {
                         Some(node) => self.budget.reconnect(ip, node),
-                        None => self.budget.acquire(ip, true),
+                        None => self.budget.acquire_enrolment(ip),
                     };
                     let permit = match permit {
                         Ok(permit) => permit,
@@ -482,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_reserve_survives_untrusted_capacity_and_ipv6_hosts_are_independent() {
+    fn registry_reserve_survives_untrusted_capacity_and_an_ipv6_slash_64_is_one_client() {
         let budget = ListenerBudget::default();
         let mut registry = Vec::new();
         for n in 1..=63u8 {
@@ -523,10 +594,24 @@ mod tests {
             ipv6.acquire("fd00:1:2:3::1".parse().unwrap(), true),
             Err(Error::Capacity)
         ));
+        // (another address of the same /64 is the same client; another /64 is another)
+        assert!(matches!(
+            ipv6.acquire("fd00:1:2:3::ffff".parse().unwrap(), true),
+            Err(Error::Capacity)
+        ));
         assert!(
-            ipv6.acquire("fd00:1:2:3::ffff".parse().unwrap(), true)
+            ipv6.acquire("fd00:1:2:4::1".parse().unwrap(), true)
                 .is_ok()
         );
+        // (an IPv4-mapped address is its IPv4 form)
+        let v4 = ListenerBudget::default();
+        let _held: Vec<_> = (0..4)
+            .map(|_| v4.acquire("10.9.0.1".parse().unwrap(), true).unwrap())
+            .collect();
+        assert!(matches!(
+            v4.acquire("::ffff:10.9.0.1".parse().unwrap(), true),
+            Err(Error::Capacity)
+        ));
         assert_eq!(ipv6.usage().unwrap().tracked_addresses, 2);
     }
 

@@ -19,6 +19,79 @@ static CLI_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn directed_probe_is_background_authenticated_and_expires_on_drain_and_revoke() {
     directed_probe(false);
 }
+/// #1192: connections that send part of a TLS hello and stop, from several addresses, kept up while an approved machine joins: the join
+/// completes (enrolment handshakes have a budget of their own with a share for each address, and one that stalls is cut after a second).
+/// Linux only: the loopback addresses 127.0.0.2 and up are the several addresses.
+#[cfg(target_os = "linux")]
+#[test]
+fn stalled_enrolment_handshakes_from_several_addresses_do_not_stop_an_approved_join() {
+    use std::io::Write;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    // (private whatever the umask: a state directory's parent may not be group-writable)
+    fs::set_permissions(temp.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let co = root.join("coordinator");
+    ok(&co, &["cluster", "init", "--listen", "127.0.0.1:0"]);
+    let authority = Daemon::start(&co);
+    let invite = co.join("worker.json");
+    invitation_once(&authority.state, "worker", &invite);
+    let invitation: serde_json::Value = serde_json::from_slice(&fs::read(&invite).unwrap()).unwrap();
+    let endpoint: std::net::SocketAddr = invitation["endpoint"].as_str().unwrap().parse().unwrap();
+    // six addresses, each keeping four connections that sent a TLS record header and part of a hello, then nothing
+    let stop = Arc::new(AtomicBool::new(false));
+    let opened = Arc::new(AtomicUsize::new(0));
+    let stallers: Vec<_> = (2..8u8)
+        .map(|n| {
+            let (stop, opened) = (stop.clone(), opened.clone());
+            thread::spawn(move || {
+                let mut held = std::collections::VecDeque::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+                    socket
+                        .bind(&std::net::SocketAddr::from(([127, 0, 0, n], 0)).into())
+                        .unwrap();
+                    if socket.connect_timeout(&endpoint.into(), Duration::from_millis(500)).is_ok() {
+                        let mut stream: TcpStream = socket.into();
+                        if stream.write_all(&[22, 3, 1, 0, 200, 1, 0, 0]).is_ok() {
+                            opened.fetch_add(1, Ordering::Relaxed);
+                            held.push_back(stream);
+                        }
+                    }
+                    if held.len() > 4 {
+                        held.pop_front();
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(1500));
+    let device = root.join("worker");
+    let prepared = ok(&device, &["cluster", "prepare", invite.to_str().unwrap()]);
+    authority.admin(&[
+        "cluster",
+        "approve",
+        &value(&prepared, "node="),
+        &value(&prepared, "fingerprint="),
+    ]);
+    thread::sleep(Duration::from_millis(220));
+    let joined = command(&device, &["cluster", "join", invite.to_str().unwrap()]);
+    stop.store(true, Ordering::Relaxed);
+    for s in stallers {
+        s.join().unwrap();
+    }
+    assert!(opened.load(Ordering::Relaxed) >= 24, "the stalled connections were not made");
+    assert!(
+        joined.status.success(),
+        "an approved join was refused while handshakes stalled: {}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
+}
+
 #[test]
 fn token_link_profile_exports_one_private_snapshot_without_placement_or_native_authority() {
     directed_probe(true);

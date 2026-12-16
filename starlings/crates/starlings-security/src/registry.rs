@@ -543,7 +543,12 @@ impl EnrollmentReader {
         deadline: Instant,
         node: Option<NodeId>,
     ) -> Result<RegistryRequest> {
-        let mut stream = transport::registry_server(socket, &self.identity, &self.ca, deadline)
+        // (a connection that proved no enrolled key is an enrolment: its handshake has ENROLMENT_HANDSHAKE, so one that stalls frees its place soon)
+        let handshake_by = match node {
+            Some(_) => deadline,
+            None => Instant::now() + crate::listener::ENROLMENT_HANDSHAKE,
+        };
+        let mut stream = transport::registry_server(socket, &self.identity, &self.ca, handshake_by, deadline)
             .inspect_err(|e| crate::registry_failure("server_tls", e))?;
         if stream.protocol() == Some(transport::BOOTSTRAP) {
             if node.is_some() {
