@@ -343,6 +343,14 @@
     "plan": "9d1fc03778fac2ba",
     "family": "Layers"
   },
+  "headers/GLM-5.3-Flash-4bit.json": {
+    "blocks": 90,
+    "tensors": 37534,
+    "kinds": "1842d14bae5bee9e",
+    "weights": "de35f5949e981594",
+    "plan": "b1ac720dee0087b0",
+    "family": "Glm"
+  },
   "headers/GLM-5.3-Flash.json": {
     "blocks": 90,
     "tensors": 74001,

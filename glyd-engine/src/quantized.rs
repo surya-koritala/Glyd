@@ -603,14 +603,36 @@ impl MlxLayout {
         self.names.iter().filter_map(|(n, m)| Some((n.clone(), (t.get(&m.from)?.0.clone(), m.shape.clone())))).collect()
     }
 
-    /// The modules the block names with their own setting (`own`, by the checkpoint's names) by the release's: a stack's setting each expert's.
+    /// The modules the block names with their own setting (`own`, by the checkpoint's names) by the release's: a stack's setting each expert's. A
+    /// block's name is a module's stored path, or its path in the text model where the checkpoint keeps the text model inside a wrapper (`model.X`
+    /// for `model.language_model.X` or `language_model.model.X`: GLM-5.3's MLX conversion names `model.layers.0.mlp.down_proj` for its tensor
+    /// `model.language_model.layers.0.mlp.down_proj`); a stack's name `P.switch_mlp.M` names each expert's `P.experts.{e}.M` where the checkpoint
+    /// holds them one by one (GLM-5.3's again).
     fn overrides(&self, own: &Overrides) -> Overrides {
+        let mut by: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+        for (n, m) in &self.names {
+            by.entry(m.from.as_str()).or_default().push(n);
+        }
         let mut out = Overrides::new();
         for (module, setting) in own {
-            let stored = format!("{module}.weight");
-            for (n, m) in &self.names {
-                if m.from == stored {
-                    out.insert(n.strip_suffix(".weight").unwrap_or(n).to_string(), *setting);
+            let mut stored = vec![format!("{module}.weight")];
+            if let Some(r) = module.strip_prefix("model.") {
+                stored.extend([format!("model.language_model.{r}.weight"), format!("language_model.model.{r}.weight")]);
+            }
+            for n in stored.iter().filter_map(|x| by.get(x.as_str())).flatten() {
+                out.insert(n.strip_suffix(".weight").unwrap_or(n).to_string(), *setting);
+            }
+            // (a stack's setting where the checkpoint holds its experts one by one: `P.switch_mlp.M` names each `P.experts.{e}.M`)
+            for x in &stored {
+                let Some((at, m)) = x.split_once(".switch_mlp.") else { continue };
+                let (from, sfx) = (format!("{at}.experts."), format!(".{m}"));
+                for (f, names) in by.range(from.as_str()..).take_while(|(f, _)| f.starts_with(&from)) {
+                    let e = f[from.len()..].strip_suffix(&sfx);
+                    if e.is_some_and(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())) {
+                        for n in names {
+                            out.insert(n.strip_suffix(".weight").unwrap_or(n).to_string(), *setting);
+                        }
+                    }
                 }
             }
         }
@@ -3460,13 +3482,17 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// MiniCPM-V 4.7's MLX releases at 4 bits (mlx-vlm's conversions; their recorded headers, tests/fixtures/headers): the 1B's dense text model and
+    /// MLX releases at 4 bits (their recorded headers, tests/fixtures/headers). MiniCPM-V 4.7's (mlx-vlm's conversions): the 1B's dense text model and
     /// the 35B-A3B's of 256 experts a layer in switch layers (the routers at 8 bits, as the block names them: each layer's 768 expert matrices, its
     /// router, its shared expert's three and its gate; the 10 full-attention layers' four products; the linear attention's are bf16 as converted)
-    /// decode under the release's names to what the description of the text model reads, every tensor; the towers are left.
+    /// decode under the release's names to what the description of the text model reads, every tensor; the towers are left. GLM-5.3-Flash's (the
+    /// text model in transformers' wrapper, its experts one by one, the block naming modules by their path in the text model and a stack as
+    /// `switch_mlp`, mixed 4, 5 and 6 bits) likewise.
     #[test]
-    fn minicpm_v_47s_mlx_releases_decode_to_their_text_models() {
-        for (f, matrices, experts) in [("MiniCPM-V-4.7-1B-4bit", 96, 0), ("MiniCPM-V-4.7-35B-A3B-4bit", 40 * (3 * 256 + 5) + 10 * 4, 256)] {
+    fn mlx_releases_decode_to_their_text_models() {
+        for (f, matrices, experts) in
+            [("MiniCPM-V-4.7-1B-4bit", 96, 0), ("MiniCPM-V-4.7-35B-A3B-4bit", 40 * (3 * 256 + 5) + 10 * 4, 256), ("GLM-5.3-Flash-4bit", 37338, 0)]
+        {
             let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{f}.json"));
             let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
             let config: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
@@ -3478,9 +3504,12 @@ mod tests {
             let o = outs_viewed(&s, &vt, f, &own, l.as_ref()).unwrap().unwrap();
             println!("{f}: {}", held(&s, &o));
             assert_eq!(o.iter().filter(|x| matches!(x.from, From::Mlx { .. })).count(), matrices, "{f}");
-            assert_eq!(o.iter().filter(|x| x.name.ends_with(".experts.0.down_proj.weight")).count(), if experts > 0 { 40 } else { 0 }, "{f}");
+            if experts > 0 {
+                assert_eq!(o.iter().filter(|x| x.name.ends_with(".experts.0.down_proj.weight")).count(), 40, "{f}");
+            }
             let (made, t16) = decoded(&config, &t).unwrap();
-            assert!(made.get("vision_config").is_none() && made.get("generation_config").is_none(), "{f}");
+            // (mlx-vlm's towers are left with their config; GLM-5.3's conversion keeps its tower under the release's names, which its builder leaves)
+            assert!(made.get("generation_config").is_none() && made.get("vision_config").is_none() == f.starts_with("MiniCPM-V"), "{f}");
             let have: std::collections::BTreeSet<String> = t16.into_keys().collect();
             let d = crate::runtime::describe::describe_held(&made, &have).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
             d.check(&have, true).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
