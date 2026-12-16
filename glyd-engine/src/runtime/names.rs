@@ -77,7 +77,7 @@ pub const MUSE: Convention =
     Convention { name: "Muse Spark", unread: &["model.audio_tower.", "model.vision_tower.", "model.vision_adapter.", "model.vision_projection."], ..HF };
 
 /// Muse Glimmer's: Hugging Face's under the wrapper's `model.language_model.`, with the vision tower, its adapter and its projection into the text model's
-/// width, which the text model does not run.
+/// width, which the text model does not run (the description reads them where its config says the tower: `describe::muse_tower`, Muse Spark's).
 pub const MUSE_GLIMMER: Convention =
     Convention { name: "Muse Glimmer", unread: &["model.vision_tower.", "model.vision_adapter.", "model.vision_projection."], ..HF };
 

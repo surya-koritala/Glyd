@@ -569,9 +569,9 @@
   },
   "headers/Muse-Glimmer-30B.json": {
     "blocks": 104,
-    "tensors": 627,
-    "kinds": "fc09e98e170c89e7",
-    "weights": "efd3c9653534f7cc",
+    "tensors": 1436,
+    "kinds": "8fb646fe6f017bce",
+    "weights": "1aedef79ad94a2c2",
     "plan": "60460eefb9c352e5",
     "family": "Layers"
   },

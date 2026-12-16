@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north|muse DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north|muse|muse-glimmer DIR --servable`), and the
 refusal of an image by a model that reads text alone; clips of audio on the one whose family reads them too (Muse Spark's). The models' words are random
 characters: what is checked is what a client can rely on whatever the weights write. Each picture and clip is made here and sent as base64 or a data:
 URL, so nothing is fetched.
@@ -126,8 +126,8 @@ class Settings:
             self.marks = lambda w, h: 5 + 2 * (len(self.crops(w, h)) - 1) + max(0, self.grid(w, h)[0] - 1)
             return
         ip = json.load(open(f"{directory}/processor_config.json"))["image_processor"]
-        if config.get("model_type") == "muse_spark":
-            # (Muse Spark's processor: the image resized whole to the grid of blocks of 2 x 2 patches nearest its shape within its count of tokens, the
+        if config.get("model_type") in ("muse_spark", "muse_glimmer"):
+            # (Muse Spark's processor, which is Muse Glimmer's: the image resized whole to the grid of blocks of 2 x 2 patches nearest its shape within its count of tokens, the
             # count lowered to the server's 1,048,576 pixels; its tokens between two marks)
             self.image_token = config["image_token_id"]
             self.block = self.patch * ip.get("merge_size", 2)

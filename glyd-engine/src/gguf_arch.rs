@@ -4472,7 +4472,13 @@ mod tests {
 
     #[test]
     fn a_muse_glimmer_gguf_is_its_release() {
-        round_trip("muse-glimmer", manifest("glimmer"), &[], &[], false);
+        // (the text model's file: a GGUF of the release holds no vision tower, which llama.cpp writes to a file of its own; the small model's tower
+        // and its keys left out)
+        let mut cfg = manifest("glimmer");
+        for k in ["vision_config", "image_token_id", "video_token_id", "out_hidden_size", "projector_hidden_size", "projector_hidden_act"] {
+            cfg.as_object_mut().unwrap().remove(k);
+        }
+        round_trip("muse-glimmer", cfg, &[], &[], false);
     }
 
     /// A config of tests/fixtures.
