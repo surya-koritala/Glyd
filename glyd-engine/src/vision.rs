@@ -116,6 +116,84 @@ pub struct Prep {
     /// The image sized by its count of tokens (`TokenCut`: Muse Spark's processor); None: as `tiles` and `slices` say, else by `min_pixels` and
     /// `max_pixels`.
     pub tokens: Option<TokenCut>,
+    /// Each row of the image's blocks ends with a token of its own (`kinds::Merger`'s line ends, Hy4's): an image of rows x columns blocks is rows x
+    /// (columns + 1) tokens.
+    pub newline: bool,
+    /// The image read as Pixtral's processor reads it (`PixCut`, a tower whose splice is `kinds::ImagePositions::Lines`); None: as the fields above say.
+    pub pixtral: Option<PixCut>,
+    /// The image sized by its count of patches (`GridCut`, a tower whose patch stage is `kinds::PatchEmbed::LinearCropTable`); None: as the fields
+    /// above say.
+    pub grid: Option<GridCut>,
+}
+
+/// An image as Nemotron 3.5's processor reads it (the release's `NemotronH_Omni_Reasoning_V3ImageProcessor`, as vLLM's reads it too): resized whole to
+/// a grid of patches near its own of at least `least` and at most `most` patches, each side whole blocks (`patch_grid`), bicubic and antialiased on
+/// the pixels as f32 values (no rounding to 8 bits: `resize_f32`); each value (x / 255 - mean) / std in f32 by its channel's `mean` and `std`, then
+/// bf16. Its tokens a block each between `marks` (`<img>`, `</img>`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridCut {
+    pub least: usize,
+    pub most: usize,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+    pub marks: [u32; 2],
+}
+
+/// The grid of patches (rows, columns) the release's processor resizes an image of `h` x `w` pixels to (its `_compute_target_patches`, its
+/// arithmetic in f64): each side's patches round(side / patch + 0.5) (Python's round, half to even), scaled down to at most `most` patches; scaled
+/// up to at least `least` (where `most` is more); then each side to a whole number of `merge`, up where the grid stays within `most`, else down (a
+/// block at least). The release's rounding can leave a grid past `most` where a side is under a block (a long thin picture raised to a block, its
+/// other side kept): here the grid is never past `most`, the other side then lowered to the whole blocks that fit. None where a side has no patch,
+/// or no grid of a block a side fits in `most`.
+pub fn patch_grid(h: usize, w: usize, patch: usize, merge: usize, least: usize, most: usize) -> Option<(usize, usize)> {
+    if patch == 0 || merge == 0 || most < merge * merge {
+        return None;
+    }
+    let near = |side: usize| (side as f64 / patch as f64 + 0.5).round_ties_even();
+    let (ch, cw) = (near(h), near(w));
+    let factor = (most as f64 / (ch * cw)).sqrt().min(1.0);
+    // (f64 to usize saturates: an absurd side is a huge count, held below)
+    let (mut th, mut tw) = ((factor * ch).floor() as usize, (factor * cw).floor() as usize);
+    if th == 0 || tw == 0 {
+        return None;
+    }
+    let over = |a: usize, b: usize| a.checked_mul(b).is_none_or(|n| n > most);
+    let area = |a: usize, b: usize| a.saturating_mul(b);
+    if most > least && area(th, tw) < least {
+        let up = (least as f64 / (th * tw) as f64).sqrt();
+        th = (up * th as f64).ceil() as usize;
+        tw = (up * tw as f64).ceil() as usize;
+    }
+    let rem = th % merge;
+    if rem != 0 {
+        th = if !over(th + merge - rem, tw) { th + merge - rem } else { merge.max(th - rem) };
+    }
+    let rem = tw % merge;
+    if rem != 0 {
+        tw = if !over(th, tw + merge - rem) { tw + merge - rem } else { merge.max(tw - rem) };
+    }
+    // (the cap: the longer side lowered to the whole blocks that fit beside the other)
+    if over(th, tw) {
+        if th >= tw {
+            th = most / tw / merge * merge;
+        } else {
+            tw = most / th / merge * merge;
+        }
+    }
+    (th >= merge && tw >= merge && !over(th, tw)).then_some((th, tw))
+}
+
+/// An image as Pixtral's processor reads it (transformers' `PixtralImageProcessor` with its torchvision resize, the class transformers loads by default):
+/// shrunk where a side is past `longest` (both sides divided by the larger of the two over `longest`, each floored), then each side up to whole blocks
+/// of patches (bicubic, antialiased, on the 8-bit pixels); each value (x - 255 mean) / (255 std) in f32 by its channel's `mean` and `std` (the
+/// processor's rescale and normalization fused, as torchvision computes them), then bf16. Its tokens a row of blocks at a time, each row ended by
+/// `marks[0]` (`[IMG_BREAK]`) and the last by `marks[1]` (`[IMG_END]`).
+#[derive(Clone, Copy, Debug)]
+pub struct PixCut {
+    pub longest: usize,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+    pub marks: [u32; 2],
 }
 
 /// An image sized by its count of tokens (Muse Glimmer's and Muse Spark's processor, transformers' `MuseGlimmerImageProcessor`): resized whole to the grid
@@ -180,6 +258,10 @@ pub struct Image {
     pub slices: Option<SliceGrid>,
     /// The tokens its tokens are put between in the text (`TokenCut::marks`; a clip's, `audio::Hearing::marks`), where it has them.
     pub marks: Option<[u32; 2]>,
+    /// Each row of its blocks ends with a token of its own (`Prep::newline`).
+    pub newline: bool,
+    /// Its tokens a run a row of blocks, each ended by a mark of its own (`PixCut`: `marks` the two ids, the break's then the end's).
+    pub lines: bool,
     /// A clip of audio in an image's stead (`audio::Hearing::clip`): its samples for the audio tower and its tokens; `gh`, `gw` and `patches` none.
     /// A prompt's media are images and clips alike from here on (each its place in the prompt, its rows written over its tokens' embeddings).
     pub clip: Option<crate::audio::Clip>,
@@ -376,7 +458,10 @@ impl Image {
         }
         match &self.tiles {
             Some(t) => t.tokens(),
-            None => self.gh * self.gw / (self.merge * self.merge),
+            None => {
+                let (r, c) = self.grid();
+                r * c
+            }
         }
     }
 
@@ -384,13 +469,15 @@ impl Image {
     pub fn runs(&self) -> Vec<usize> {
         match &self.slices {
             Some(s) => s.crops.iter().map(|&(r, c)| SliceGrid::crop_tokens(r, c)).collect(),
+            // (a run a row of blocks, the marks between them)
+            None if self.lines => vec![self.gw / self.merge; self.gh / self.merge],
             None => vec![self.tokens()],
         }
     }
 
-    /// Its tokens' grid (rows, columns).
+    /// Its tokens' grid (rows, columns): its blocks', a column more where each row ends with a token of its own (`newline`).
     pub fn grid(&self) -> (usize, usize) {
-        (self.gh / self.merge, self.gw / self.merge)
+        (self.gh / self.merge, self.gw / self.merge + usize::from(self.newline))
     }
 }
 
@@ -416,7 +503,210 @@ impl Prep {
         if t.tiles.is_some() {
             return err("a vision tower of tiles with no window projectors: its rows a tile are not said");
         }
-        Prep::load_cut(dir, &t.patches, t.splice.image_token, t.splice.place, max_pixels)
+        if t.splice.positions == crate::runtime::kinds::ImagePositions::Lines {
+            return Prep::load_pixtral(dir, t, max_pixels);
+        }
+        if let crate::runtime::kinds::PatchEmbed::LinearCropTable { .. } = t.embed {
+            return Prep::load_grid(dir, t, max_pixels);
+        }
+        let mut p = Prep::load_cut(dir, &t.patches, t.splice.image_token, t.splice.place, max_pixels)?;
+        p.newline = t.projector.merger().is_some();
+        Ok(p)
+    }
+
+    /// How a tower whose splice is `kinds::ImagePositions::Lines` reads an image (`PixCut`): Pixtral's processor's settings (processor_config.json's
+    /// `image_processor`, else preprocessor_config.json): the tower's patches, a resize that is bicubic, the rescale 1 / 255, a mean and a deviation a
+    /// channel, the longest side `size.longest_edge` (lowered to the side of a square of `max_pixels`), every step on; the marks the tokenizer's tokens of
+    /// the splice's (tokenizer.json). Anything else is refused in words.
+    fn load_pixtral(dir: &Path, t: &crate::runtime::kinds::TowerDesc, max_pixels: Option<usize>) -> Result<Prep> {
+        let (p, pc) = settings(dir)?;
+        let int = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
+        let cut = &t.patches;
+        let class = pc.get("image_processor_type").and_then(Value::as_str);
+        let off = ["do_resize", "do_rescale", "do_normalize", "do_convert_rgb"].iter().any(|k| pc.get(k).and_then(Value::as_bool) == Some(false));
+        let float = |x: &Value| match x {
+            Value::Number(n) => n.parse::<f64>().ok(),
+            _ => None,
+        };
+        let three = |k: &str| -> Option<[f32; 3]> {
+            let a = pc.get(k)?.as_array()?;
+            match a.iter().map(|x| float(x).map(|v| v as f32)).collect::<Option<Vec<f32>>>()?.as_slice() {
+                &[a, b, c] => Some([a, b, c]),
+                _ => None,
+            }
+        };
+        let rescale: f64 = pc.get("rescale_factor").and_then(float).unwrap_or(1.0 / 255.0);
+        let longest = pc.get("size").and_then(|s| s.get("longest_edge")).and_then(Value::as_u64).map(|x| x as usize);
+        let (Some(mean), Some(std), Some(longest)) = (three("image_mean"), three("image_std"), longest) else {
+            return err(format!("{}: no mean, deviation or longest edge a channel, where Pixtral's processor has them", p.display()));
+        };
+        if class.is_some_and(|c| !["PixtralImageProcessor", "PixtralImageProcessorFast"].contains(&c))
+            || int("patch_size").is_some_and(|x| x != cut.patch)
+            || int("resample").is_some_and(|r| r != 3)
+            || (rescale - 1.0 / 255.0).abs() > 1e-12
+            || std.iter().any(|&d| !(d > 0.0))
+            || off
+            || cut.channels != 3
+            || cut.frames != 1
+            || longest == 0
+        {
+            return err(format!(
+                "{}: not the processor of this tower (Pixtral's: patches of {}, bicubic, a rescale of 1 / 255, every step on, a longest side): not supported",
+                p.display(),
+                cut.patch
+            ));
+        }
+        // (the rescale and the normalization fused as torchvision's processor fuses them: the mean and the deviation each times 1 / the rescale, in f32)
+        let k = (1.0 / rescale) as f32;
+        let (mean, std) = (mean.map(|m| m * k), std.map(|d| d * k));
+        let longest = max_pixels.map_or(longest, |m| longest.min((m as f64).sqrt() as usize)).max(cut.patch * cut.merge);
+        let Some([a, b]) = t.splice.marks else { return err("a tower of lines whose splice has no marks") };
+        let marks = [added_token(dir, a)?, added_token(dir, b)?];
+        Ok(Prep {
+            min_pixels: 1,
+            max_pixels: longest * longest,
+            image_token: t.splice.image_token,
+            patch: cut.patch,
+            merge: cut.merge,
+            frames: 1,
+            place: t.splice.place,
+            tiles: None,
+            slices: None,
+            tokens: None,
+            newline: false,
+            pixtral: Some(PixCut { longest, mean, std, marks }),
+            grid: None,
+        })
+    }
+
+    /// How a tower of RADIO's patch stage reads an image (`GridCut`): Nemotron 3.5's processor's settings (preprocessor_config.json, else
+    /// processor_config.json's `image_processor`): the tower's patches, its blocks (1 / `downsample_ratio`), the rescale 1 / 255, a mean and a deviation a
+    /// channel (`norm_mean`, `norm_std`), `min_num_patches` and `max_num_patches` (the top lowered to the patches of `max_pixels`, the least then at most
+    /// the top); the marks the tokenizer's tokens of the splice's. Anything else is refused in words.
+    fn load_grid(dir: &Path, t: &crate::runtime::kinds::TowerDesc, max_pixels: Option<usize>) -> Result<Prep> {
+        let (p, pc) = settings(dir)?;
+        let int = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
+        let cut = &t.patches;
+        let float = |x: &Value| match x {
+            Value::Number(n) => n.parse::<f64>().ok(),
+            _ => None,
+        };
+        let three = |k: &str| -> Option<[f32; 3]> {
+            let a = pc.get(k)?.as_array()?;
+            match a.iter().map(|x| float(x).map(|v| v as f32)).collect::<Option<Vec<f32>>>()?.as_slice() {
+                &[a, b, c] => Some([a, b, c]),
+                _ => None,
+            }
+        };
+        let class = pc.get("image_processor_type").and_then(Value::as_str);
+        let rescale: f64 = pc.get("rescale_factor").and_then(float).unwrap_or(1.0 / 255.0);
+        let ratio = pc.get("downsample_ratio").and_then(float).unwrap_or(0.5);
+        let (Some(mean), Some(std)) = (three("norm_mean").or(three("image_mean")), three("norm_std").or(three("image_std"))) else {
+            return err(format!("{}: no mean or deviation a channel, where Nemotron 3.5's processor has them", p.display()));
+        };
+        let (least, said) = (int("min_num_patches").unwrap_or(1024), int("max_num_patches").unwrap_or(13312));
+        if class.is_some_and(|c| c != "NemotronH_Omni_Reasoning_V3ImageProcessor")
+            || int("patch_size").is_some_and(|x| x != cut.patch)
+            || ((1.0 / ratio).round() as usize) != cut.merge
+            || (rescale - 1.0 / 255.0).abs() > 1e-12
+            || std.iter().any(|&d| !(d > 0.0))
+            || cut.channels != 3
+            || cut.frames != 1
+            || least == 0
+            || said == 0
+        {
+            return err(format!(
+                "{}: not the processor of this tower (Nemotron 3.5's: patches of {} in blocks of {}, a rescale of 1 / 255, a mean and deviation a channel, a least and most count of patches): not supported",
+                p.display(),
+                cut.patch,
+                cut.merge
+            ));
+        }
+        let most = max_pixels.map_or(said, |m| said.min(m / (cut.patch * cut.patch))).max(cut.merge * cut.merge);
+        let least = least.min(most);
+        let Some([a, b]) = t.splice.marks else { return err("a tower of a grid of patches whose splice has no marks") };
+        let marks = [added_token(dir, a)?, added_token(dir, b)?];
+        Ok(Prep {
+            min_pixels: least * cut.patch * cut.patch,
+            max_pixels: most * cut.patch * cut.patch,
+            image_token: t.splice.image_token,
+            patch: cut.patch,
+            merge: cut.merge,
+            frames: 1,
+            place: t.splice.place,
+            tiles: None,
+            slices: None,
+            tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: Some(GridCut { least, most, mean, std, marks }),
+        })
+    }
+
+    /// An image's bytes as Nemotron 3.5's processor reads them (`GridCut`): decoded, resized in f32, normalized, cut into patches in its blocks' order.
+    fn image_grid(&self, bytes: &[u8], cut: GridCut) -> Result<Image> {
+        let (w, h, rgb) = crate::pixels::rgb(bytes).map_err(Error)?;
+        let (p, m) = (self.patch, self.merge);
+        let (gh, gw) =
+            patch_grid(h, w, p, m, cut.least, cut.most).ok_or_else(|| Error(format!("an image of {w} x {h}: a side of no patch once it is sized")))?;
+        let (nh, nw) = (gh * p, gw * p);
+        let px = resize_f32(&rgb, w, h, nw, nh);
+        let mut patches = Vec::with_capacity(gh * gw * 3 * p * p);
+        let at = |c: usize, y: usize, x: usize| bf16((px[(y * nw + x) * 3 + c] / 255.0 - cut.mean[c]) / cut.std[c]);
+        for br in 0..gh / m {
+            for bc in 0..gw / m {
+                for ir in 0..m {
+                    for ic in 0..m {
+                        let (r, c) = ((br * m + ir) * p, (bc * m + ic) * p);
+                        for ch in 0..3 {
+                            for y in 0..p {
+                                patches.extend((0..p).map(|x| at(ch, r + y, c + x)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        use std::hash::{Hash, Hasher};
+        let mut k = std::collections::hash_map::DefaultHasher::new();
+        (bytes, cut.least, cut.most, "grid").hash(&mut k);
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: Some(cut.marks), clip: None, newline: false, lines: false })
+    }
+
+    /// An image's bytes as Pixtral's processor reads them (`PixCut`): decoded, resized, normalized, cut into patches in its blocks' order.
+    fn image_pixtral(&self, bytes: &[u8], cut: PixCut) -> Result<Image> {
+        let (w, h, rgb) = crate::pixels::rgb(bytes).map_err(Error)?;
+        let (p, m) = (self.patch, self.merge);
+        let block = p * m;
+        // (the processor's arithmetic: the ratio of each side to the longest in f64, both sides divided by the larger and floored where it is past 1)
+        let ratio = (h as f64 / cut.longest as f64).max(w as f64 / cut.longest as f64);
+        let (sh, sw) = if ratio > 1.0 { ((h as f64 / ratio).floor() as usize, (w as f64 / ratio).floor() as usize) } else { (h, w) };
+        if sh == 0 || sw == 0 {
+            return err(format!("an image of {w} x {h}: a side of no pixels once its longest side is {}", cut.longest));
+        }
+        let (nh, nw) = (sh.div_ceil(block) * block, sw.div_ceil(block) * block);
+        let rgb = resize(&rgb, w, h, nw, nh);
+        let (gh, gw) = (nh / p, nw / p);
+        let mut patches = Vec::with_capacity(gh * gw * 3 * p * p);
+        let px = |c: usize, y: usize, x: usize| bf16((rgb[(y * nw + x) * 3 + c] as f32 - cut.mean[c]) / cut.std[c]);
+        for br in 0..gh / m {
+            for bc in 0..gw / m {
+                for ir in 0..m {
+                    for ic in 0..m {
+                        let (r, c) = ((br * m + ir) * p, (bc * m + ic) * p);
+                        for ch in 0..3 {
+                            for y in 0..p {
+                                patches.extend((0..p).map(|x| px(ch, r + y, c + x)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        use std::hash::{Hash, Hasher};
+        let mut k = std::collections::hash_map::DefaultHasher::new();
+        (bytes, cut.longest, "pixtral").hash(&mut k);
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: Some(cut.marks), clip: None, newline: false, lines: true })
     }
 
     /// The image bounds of the model in `dir` whose tower cuts an image as `cut`: the image processor's settings (preprocessor_config.json, else
@@ -449,8 +739,10 @@ impl Prep {
         if !halves("image_mean") || !halves("image_std") {
             return err(format!("{}: a mean or deviation other than 0.5: not supported", p.display()));
         }
-        // (the resize is bicubic, PIL's 3, where the file says one; a rescale other than 1 / 255 is not the normalization here)
-        if num("resample").is_some_and(|r| r != 3)
+        // (the resize is bicubic, PIL's 3, where the file says one; a rescale other than 1 / 255 is not the normalization here. Hy4's processor resizes
+        // bicubic whatever its file says, as its reference did)
+        let bicubic_always = pc.get("image_processor_type").and_then(Value::as_str) == Some("HYV4VLImageProcessor");
+        if num("resample").is_some_and(|r| r != 3 && !bicubic_always)
             || ["do_resize", "do_rescale", "do_normalize"].iter().any(|k| pc.get(k).and_then(Value::as_bool) == Some(false))
         {
             return err(format!("{}: a resize that is not bicubic, or a step of the processor turned off: not supported", p.display()));
@@ -468,6 +760,9 @@ impl Prep {
             tiles: None,
             slices: None,
             tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: None,
         })
     }
 
@@ -524,6 +819,9 @@ impl Prep {
             tiles: Some((tiles.clone(), per)),
             slices: None,
             tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: None,
         })
     }
 
@@ -576,6 +874,9 @@ impl Prep {
             tiles: None,
             slices: Some((s.clone(), numbered)),
             tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: None,
         })
     }
 
@@ -634,6 +935,9 @@ impl Prep {
             tiles: None,
             slices: None,
             tokens: Some(TokenCut { most, marks }),
+            newline: false,
+            pixtral: None,
+            grid: None,
         })
     }
 
@@ -670,13 +974,21 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, cut.most, "tokens").hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: cut.marks, clip: None })
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: cut.marks, clip: None, newline: false, lines: false })
     }
 
     /// The most tokens an image is in the text.
     pub fn most_tokens(&self) -> usize {
         if let Some(c) = &self.tokens {
             return c.most;
+        }
+        if let Some(c) = &self.grid {
+            return c.most / (self.merge * self.merge);
+        }
+        // (Pixtral's: the most blocks a side, a row's mark beside its blocks)
+        if let Some(c) = &self.pixtral {
+            let side = c.longest.div_ceil(self.patch * self.merge);
+            return side * (side + 1);
         }
         if self.slices.is_some() {
             return self.max_pixels / (self.patch * self.patch * 16);
@@ -747,6 +1059,8 @@ impl Prep {
             slices: None,
             marks: None,
             clip: None,
+            newline: false,
+            lines: false,
         })
     }
 
@@ -824,11 +1138,19 @@ impl Prep {
             slices: Some(SliceGrid { crops: grids, grid: (gy, gx), text, numbered }),
             marks: None,
             clip: None,
+            newline: false,
+            lines: false,
         })
     }
 
     /// An image's bytes as the tower reads them: decoded, resized, normalized, cut into patches.
     pub fn image(&self, bytes: &[u8]) -> Result<Image> {
+        if let Some(cut) = self.pixtral {
+            return self.image_pixtral(bytes, cut);
+        }
+        if let Some(cut) = self.grid {
+            return self.image_grid(bytes, cut);
+        }
         if let Some(cut) = self.tokens {
             return self.image_tokens(bytes, cut);
         }
@@ -864,7 +1186,7 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, self.min_pixels, self.max_pixels).hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None, clip: None })
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None, clip: None, newline: self.newline, lines: false })
     }
 }
 
@@ -1323,6 +1645,67 @@ fn resize(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
     resize_with(rgb, w, h, nw, nh, Resample::Bicubic)
 }
 
+/// RGB8 rows (w x h) resized to nw x nh as f32 values, as torch resizes an f32 image (`interpolate`, bicubic, antialiased, corners not aligned): the
+/// width first, then the height, each a pass of its taps in f32 (`taps_f32`), the f32 sum of each tap's value times its weight in order; a side that
+/// keeps its length is not resampled. No rounding to 8 bits (the release's processor resizes the image as f32 values).
+pub(crate) fn resize_f32(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<f32> {
+    let pass = |src: &[f32], inp: usize, out: usize, lines: usize, (si, ti): (usize, usize), (so, to): (usize, usize)| -> Vec<f32> {
+        let taps = taps_f32(inp, out);
+        let mut dst = vec![0f32; lines * out * 3];
+        for line in 0..lines {
+            for (o, (x0, wt)) in taps.iter().enumerate() {
+                for c in 0..3 {
+                    let v = |j: usize| src[line * si + (x0 + j) * ti + c];
+                    let acc = (1..wt.len()).fold(v(0) * wt[0], |a, j| a + v(j) * wt[j]);
+                    dst[line * so + o * to + c] = acc;
+                }
+            }
+        }
+        dst
+    };
+    let mut cur: Vec<f32> = rgb.iter().map(|&b| b as f32).collect();
+    if nw != w {
+        cur = pass(&cur, w, nw, h, (w * 3, 3), (nw * 3, 3));
+    }
+    if nh != h {
+        cur = pass(&cur, h, nh, nw, (3, nw * 3), (3, nw * 3));
+    }
+    cur
+}
+
+/// The taps of each output pixel of an axis `inp` long resized to `out` (`resize_f32`), torch's antialiased bicubic's (a = -0.5, two pixels either
+/// side, widened by the scale where it shrinks) in f32: the scale inp / out; a pixel's centre the scale times its index + 0.5; its first input pixel
+/// and count from the centre and the support; each weight the filter of the distance times 1 / the scale where it shrinks, the weights over their sum.
+fn taps_f32(inp: usize, out: usize) -> Vec<(usize, Vec<f32>)> {
+    let cubic = |x: f32| -> f32 {
+        let (a, x) = (-0.5f32, x.abs());
+        if x < 1.0 {
+            ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+        } else if x < 2.0 {
+            ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a
+        } else {
+            0.0
+        }
+    };
+    let scale = inp as f32 / out as f32;
+    let support = if scale >= 1.0 { 2.0 * scale } else { 2.0 };
+    let most = support.ceil() as i64 * 2 + 1;
+    let invscale = if scale >= 1.0 { (1.0f64 / scale as f64) as f32 } else { 1.0 };
+    (0..out)
+        .map(|i| {
+            let center = (scale as f64 * (i as f64 + 0.5)) as f32;
+            let xmin = (((center - support) as f64 + 0.5) as i64).max(0);
+            let xsize = ((((center + support) as f64 + 0.5) as i64).min(inp as i64) - xmin).clamp(0, most);
+            let mut wt: Vec<f32> = (0..xsize).map(|j| cubic(((((j + xmin) as f32 - center) as f64 + 0.5) * invscale as f64) as f32)).collect();
+            let total: f32 = wt.iter().fold(0f32, |a, &x| a + x);
+            if total != 0.0 {
+                wt.iter_mut().for_each(|x| *x /= total);
+            }
+            (xmin as usize, wt)
+        })
+        .collect()
+}
+
 /// `resize` with the filter `f`.
 fn resize_with(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize, f: Resample) -> Vec<u8> {
     // (a pass along an axis of `inp` pixels to `out`: `lines` lines, (the lines' stride, the pixels' step) in bytes in and out)
@@ -1388,6 +1771,14 @@ pub fn expand_media(ids: &[u32], image: u32, audio: Option<u32>, imgs: &[Arc<Ima
             continue;
         };
         match (&item.slices, item.marks) {
+            // (an image of lines, Pixtral's: a row of blocks' tokens, then the break's mark; the last row's the end's)
+            (None, Some([brk, end])) if item.lines => {
+                let (rows, cols) = (item.gh / item.merge, item.gw / item.merge);
+                for r in 0..rows {
+                    out.extend(std::iter::repeat_n(token, cols));
+                    out.push(if r + 1 == rows { end } else { brk });
+                }
+            }
             // (an image of slices: its number in the prompt, its marks and its tokens)
             (Some(s), _) => out.extend(s.ids(k)),
             // (its tokens between its marks, as the processor puts them)
@@ -2077,6 +2468,39 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Nemotron 3.5's processor's grid (`patch_grid`) as its `_compute_target_patches` computes it, on the sizes of the checks' pictures and a few
+    /// more: shrunk to its most, grown to its least, each side to whole blocks, Python's rounding of halves to even (a side of 32 pixels: 2 patches + 0.5,
+    /// rounded to 2; of 48: 3.5, to 4).
+    #[test]
+    fn nemotrons_grid_is_its_processors() {
+        let g = |h, w| super::patch_grid(h, w, 16, 2, 1024, 13312).unwrap();
+        assert_eq!([g(230, 320), g(420, 150), g(400, 720), g(1500, 701)], [(28, 38), (54, 20), (26, 46), (94, 44)]);
+        assert_eq!(super::patch_grid(32, 48, 16, 2, 4, 100), Some((2, 4)));
+        assert_eq!(super::patch_grid(4000, 4000, 16, 2, 1024, 4096), Some((64, 64)));
+    }
+
+    /// `patch_grid` never gives a grid past its most, both sides whole blocks: long thin pictures (whose release's rounding raises a side of a patch
+    /// to a block beside a long one), sizes about each rounding's edge, absurd sizes; a picture no grid of a block a side fits is refused.
+    #[test]
+    fn nemotrons_grid_is_never_past_its_most() {
+        let mut sides: Vec<usize> = vec![1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 48, 49, 100, 1000, 10_000, 100_000, 1 << 24, usize::MAX / 4];
+        sides.extend((1..40).map(|k| 16 * k + 8));
+        for (least, most) in [(1024, 13312), (1024, 4096), (256, 1024), (4, 100), (4, 4), (1024, 1024)] {
+            for &h in &sides {
+                for &w in &sides {
+                    if let Some((th, tw)) = super::patch_grid(h, w, 16, 2, least, most) {
+                        assert!(th * tw <= most && th % 2 == 0 && tw % 2 == 0 && th >= 2 && tw >= 2, "{h} x {w} in {least}..{most}: {th} x {tw}");
+                    }
+                }
+            }
+        }
+        // (a picture 16 pixels high and 120,000 wide: the release's rounding gives 2 x 6,656 patches past 13,312's half; here the long side is cut)
+        assert_eq!(super::patch_grid(16, 120_000, 16, 2, 1024, 13312), Some((2, 6656)));
+        assert_eq!(super::patch_grid(1, 10_000, 16, 2, 1024, 4096), Some((2, 802)));
+        assert_eq!(super::patch_grid(10_000, 1, 16, 2, 1024, 4096), Some((802, 2)));
+        assert_eq!(super::patch_grid(64, 64, 16, 2, 1, 3), None);
+    }
+
     use super::*;
 
     /// A resolver that answers what it was given: the lookup of a name whose DNS changes its answer between the check and the connection.
@@ -2352,7 +2776,7 @@ mod tests {
             hidden: 128,
             embed: PatchEmbed::LinearRms { eps: 1e-5 },
             layers: Vec::new(),
-            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 256, act: Act::Gelu, out: 512, bias: true, merged_norm: None }),
+            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 256, act: Act::Gelu, out: 512, bias: true, merged_norm: None, merging: false }),
             splice: Splice { image_token: 7, place: "<s><i><e>", positions: ImagePositions::Sequence, marks: None },
             tiles: None,
             slices: None,
@@ -2432,6 +2856,9 @@ mod tests {
             tiles: Some((tiles, 1)),
             slices: None,
             tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: None,
         };
         assert_eq!(prep.most_tokens(), 1 + 2 * 2);
         let mut png = vec![0u8; 0];
@@ -2560,7 +2987,9 @@ mod tests {
         assert!(positions(&ids, 9, &[]).is_err());
         assert_eq!(positions(&[5, 6], 9, &[]).unwrap(), (vec![[0; 3], [1; 3]], 2));
         // the template's one place an image, made as long as its tokens
-        let img = |gh, gw| Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None, slices: None, marks: None, clip: None });
+        let img = |gh, gw| {
+            Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None, slices: None, marks: None, clip: None, newline: false, lines: false })
+        };
         assert_eq!(expand(&[1, 9, 2, 9, 3], 9, &[img(2, 4), img(4, 2)]).unwrap(), [1, 9, 9, 2, 9, 9, 3]);
         assert!(expand(&[1, 9, 9], 9, &[img(2, 2)]).is_err());
     }
@@ -2623,6 +3052,9 @@ mod tests {
             tiles: None,
             slices: None,
             tokens: Some(cut),
+            newline: false,
+            pixtral: None,
+            grid: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (26, 34, 2, 221, 26 * 34 * 1176));
@@ -2685,6 +3117,9 @@ mod tests {
             tiles: None,
             slices: None,
             tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 1_179_648));
@@ -2719,6 +3154,9 @@ mod tests {
             tiles: Some((tiles, 12)),
             slices: None,
             tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.patches.len()), (72, 24, 1, 1_327_104));
@@ -2742,6 +3180,9 @@ mod tests {
             tiles: None,
             slices: Some((s, Some(numbered))),
             tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: None,
         }
     }
 

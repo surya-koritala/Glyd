@@ -2498,16 +2498,56 @@ pub enum PatchEmbed {
     /// nothing (`table_taps`: the release reads the table with its grid's sides crossed), the four taps' weighted sum in f32 rounded; the sum of the
     /// two rounded; then a LayerNorm with a bias (roles `embed_norm`, `embed_norm_bias`, eps `eps`: the tower's `ln_pre`).
     LinearTable { side: usize, eps: f32 },
+    /// Hy4's (HunYuan-VL's patch stage): one product with a bias (roles `patch`, `patch_bias`: the convolution of a patch's stride); plus the learned
+    /// table (role `pos`: a first row the class drops, then `side` x `side` rows in row order) resized bilinearly to the image's grid of patches by the
+    /// scale (its side + 0.1) / `side` (`scaled_taps`), the four taps' weighted sum in f32 rounded; the two summed and rounded. No norm after it.
+    BiasTable { side: usize },
+    /// RADIO's (Nemotron 3.5 Super-VL's tower, transformers' `RadioPatchEmbeddings`): one product with no bias (role `patch`), the product rounded; plus
+    /// the learned table of `side` x `side` rows (role `pos`) resized bilinearly to a square of the image's longer side in patches and cut to the
+    /// image's grid from its top left (`crop_taps`), the four taps' weighted sum in f32 rounded; the two summed and rounded. Then `prefix` learned rows
+    /// (role `prefix`: the class's tokens and registers) before the patches' rows: the layers read them with the patches, the last stage drops them.
+    LinearCropTable { side: usize, prefix: usize },
 }
 
 impl PatchEmbed {
     /// The learned rows' table's side, where the stage adds one.
     pub fn table_side(&self) -> Option<usize> {
         match *self {
-            PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } | PatchEmbed::LinearTable { side, .. } => Some(side),
+            PatchEmbed::BiasPositions { side }
+            | PatchEmbed::BiasBuckets { side }
+            | PatchEmbed::LinearTable { side, .. }
+            | PatchEmbed::BiasTable { side }
+            | PatchEmbed::LinearCropTable { side, .. } => Some(side),
             PatchEmbed::LinearRms { .. } => None,
         }
     }
+
+    /// The learned rows the stage puts before an image's patches (`LinearCropTable`'s), which the layers read and the last stage drops.
+    pub fn prefix(&self) -> usize {
+        match *self {
+            PatchEmbed::LinearCropTable { prefix, .. } => prefix,
+            _ => 0,
+        }
+    }
+}
+
+/// The four taps of `PatchEmbed::LinearCropTable`'s table (rows of a `side` x `side` table in row order) and their weights for the patch at `row`, `col`
+/// of an image of `gh` x `gw` patches, as transformers' RADIO resizes the table (`nn.functional.interpolate` of the grid to size (s, s), s the larger
+/// of gh and gw, bilinear, corners not aligned; then its top left gh x gw kept): along each axis the source place max(r (i + 0.5) - 0.5, 0) in f32, r
+/// = side / s in f32 (torch's scale where a size is given), its floor (at most the last) and the next (the last place its own next), weighted 1 - the
+/// fraction and the fraction; a tap's weight the product of its two. A square of the table's own side reads the table as it is.
+pub fn crop_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) -> [(usize, f32); 4] {
+    let s = gh.max(gw);
+    let axis = |i: usize| -> [(usize, f32); 2] {
+        let r = side as f32 / s as f32;
+        let src = (r * (i as f32 + 0.5) - 0.5).max(0.0);
+        let lo = (src as usize).min(side - 1);
+        let hi = if lo < side - 1 { lo + 1 } else { lo };
+        let frac = (src - lo as f32).clamp(0.0, 1.0);
+        [(lo, 1.0 - frac), (hi, frac)]
+    };
+    let (rt, ct) = (axis(row), axis(col));
+    [0, 1, 2, 3].map(|k| (rt[k / 2].0 * side + ct[k % 2].0, rt[k / 2].1 * ct[k % 2].1))
 }
 
 /// The four taps of `PatchEmbed::LinearTable`'s table (rows of a `side` x `side` table in row order) and their weights for the patch at `row`, `col` of
@@ -2533,6 +2573,29 @@ pub fn table_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) -> 
     };
     let (rt, ct) = (axis(a, gw), axis(b, gh));
     [0, 1, 2, 3].map(|k| (rt[k / 2].0 * side + ct[k % 2].0, rt[k / 2].1 * ct[k % 2].1))
+}
+
+/// The four taps of `PatchEmbed::BiasTable`'s table and their weights for the patch at `row`, `col` of an image of `gh` x `gw` patches: rows of the
+/// role's tensor (its first row, which the class drops, counted: a tap of the table's row r, column c is 1 + r side + c). As transformers' HunYuan-VL
+/// patch stage resizes the table (`nn.functional.interpolate` of the `side` x `side` grid with `scale_factor` (size + 0.1) / side, bilinear, corners not
+/// aligned): along each axis the source place max(s (i + 0.5) - 0.5, 0) in f32, s = 1 / the scale (its f64 inverse rounded to f32, as torch's kernel
+/// takes it), its floor and the next (the last place its own next), weighted 1 - the fraction and the fraction; a tap's weight the product of its two. A
+/// grid of the table's own size is the table as it is (torch's kernels copy where both sides are the input's).
+pub fn scaled_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) -> [(usize, f32); 4] {
+    if gh == side && gw == side {
+        let at = 1 + row * side + col;
+        return [(at, 1.0), (at, 0.0), (at, 0.0), (at, 0.0)];
+    }
+    let axis = |i: usize, size: usize| -> [(usize, f32); 2] {
+        let s = (1.0f64 / ((size as f64 + 0.1) / side as f64)) as f32;
+        let src = (s * (i as f32 + 0.5) - 0.5).max(0.0);
+        let lo = (src as usize).min(side - 1);
+        let hi = if lo < side - 1 { lo + 1 } else { lo };
+        let frac = (src - lo as f32).clamp(0.0, 1.0);
+        [(lo, 1.0 - frac), (hi, frac)]
+    };
+    let (rt, ct) = (axis(row, gh), axis(col, gw));
+    [0, 1, 2, 3].map(|k| (1 + rt[k / 2].0 * side + ct[k % 2].0, rt[k / 2].1 * ct[k % 2].1))
 }
 
 /// The bucket of `BiasBuckets` the place `i` of `n` takes in a table of `side` a side: the count of its boundaries at or below i / n (torch's
@@ -2585,8 +2648,17 @@ pub enum TowerMixer {
     /// first quarter of a head's channels by its column + 1 and the second by its row + 1, twice over (`rotate_half`), frequencies theta^(-4j / head),
     /// each angle's cos and sin rounded to bf16 (the release's tables are bf16), the turn in f32 rounded once; and each patch attends over the patches
     /// of its window of `window` x `window` (windows laid from the image's top left, a row of them after a row, the last of a row or a column cut by the
-    /// image's edge), or over every patch of its image where `window` is 0.
+    /// image's edge), or over every patch of its image where `window` is 0. Where `theta` is 0 nothing is turned (Hy4's layers: the plain layer over
+    /// the whole image, heads of up to 96).
     Windowed { heads: usize, act: Act, theta: f64, window: usize },
+    /// Pixtral's attention (Mistral 3's and Mistral Large's towers: transformers' `PixtralAttention`): `Attention`'s with as many key heads as query
+    /// heads, products with no bias (roles `q`, `k`, `v`, `o`) and no norm of a head; the queries and keys turned by Pixtral's 2-D rotary of the
+    /// patch's row and column (from 0): the first quarter of a head's channels by its row on the even frequencies of theta^(-2j / head) (j < head / 2),
+    /// the second quarter by its column on the odd ones, twice over (`rotate_half`), each angle's cos and sin rounded to bf16 (the class casts its tables
+    /// to the rows' type), the turn in f32 rounded once. Each patch attends over every patch of its image; the scores scaled by head^-0.5. Where
+    /// `interleaved`, the release keeps each head's q and k rows in the pairs Mistral's own code turns (channels 2i and 2i + 1 the pair of angle i:
+    /// transformers' conversion permutes them for `rotate_half`), and they are turned so: the same scores.
+    Axial { heads: usize, theta: f64, interleaved: bool },
 }
 
 /// The window (its number, in the windows' row order) of the patch at `row`, `col` of an image `gw` patches wide, for windows of `window` patches a
@@ -2604,6 +2676,10 @@ pub enum TowerOut {
     Windows(Windows),
     /// One row a block of patches, through an adapter and a projection (`Adapter`).
     Adapter(Adapter),
+    /// One row a block of patches through a merger, a newline row after each row of blocks (`Merger`).
+    Merger(Merger),
+    /// One row a block of patches, the block's rows side by side, through an RMS norm and two products (`Shuffle`).
+    Shuffle(Shuffle),
 }
 
 impl std::fmt::Debug for TowerOut {
@@ -2612,6 +2688,8 @@ impl std::fmt::Debug for TowerOut {
             TowerOut::Mlp(p) => p.fmt(f),
             TowerOut::Windows(w) => w.fmt(f),
             TowerOut::Adapter(a) => a.fmt(f),
+            TowerOut::Merger(m) => m.fmt(f),
+            TowerOut::Shuffle(m) => m.fmt(f),
         }
     }
 }
@@ -2623,6 +2701,8 @@ impl TowerOut {
             TowerOut::Mlp(p) => p.out,
             TowerOut::Windows(w) => w.out,
             TowerOut::Adapter(a) => a.out,
+            TowerOut::Merger(m) => m.out,
+            TowerOut::Shuffle(m) => m.out,
         }
     }
 
@@ -2630,7 +2710,7 @@ impl TowerOut {
     pub fn mlp(&self) -> Option<&Projector> {
         match self {
             TowerOut::Mlp(p) => Some(p),
-            TowerOut::Windows(_) | TowerOut::Adapter(_) => None,
+            TowerOut::Windows(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) => None,
         }
     }
 
@@ -2638,7 +2718,7 @@ impl TowerOut {
     pub fn windows(&self) -> Option<&Windows> {
         match self {
             TowerOut::Windows(w) => Some(w),
-            TowerOut::Mlp(_) | TowerOut::Adapter(_) => None,
+            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) => None,
         }
     }
 
@@ -2646,9 +2726,55 @@ impl TowerOut {
     pub fn adapter(&self) -> Option<&Adapter> {
         match self {
             TowerOut::Adapter(a) => Some(a),
-            TowerOut::Mlp(_) | TowerOut::Windows(_) => None,
+            TowerOut::Mlp(_) | TowerOut::Windows(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) => None,
         }
     }
+
+    /// The merger, where it is one.
+    pub fn merger(&self) -> Option<&Merger> {
+        match self {
+            TowerOut::Merger(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The pixel shuffle's projector, where it is one.
+    pub fn shuffle(&self) -> Option<&Shuffle> {
+        match self {
+            TowerOut::Shuffle(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+/// Nemotron 3.5's way into the text (the release's `vision_projector.vision_final_layernorm`, its pixel shuffle and `mlp1`; transformers'
+/// `NemotronH_Omni_Reasoning_V3MultiModalProjector`): where `norm_eps` is said, a LayerNorm with a bias of each patch's row (roles `proj_norm`,
+/// `proj_norm_bias`: the tower's final norm, which the release has where its text model has draft layers); each block of patches (`Patches::merge` a
+/// side) as one row of its patches' rows side by side in the block's row order (the release's pixel shuffle, version 2: channel c of patch k at k hidden
+/// + c); an RMS norm with a weight of that row (role `proj_merged_norm`, eps `rms_eps`: the square mean in f32, the row times the root and the weight in
+/// f32, rounded once, as Nemotron-H's RMS norm); a product with no bias into `hidden` (role `proj_up`), `act`, a product with no bias into the text's
+/// width `out` (role `proj_down`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shuffle {
+    pub norm_eps: Option<f32>,
+    pub rms_eps: f32,
+    pub hidden: usize,
+    pub act: Act,
+    pub out: usize,
+}
+
+/// Hy4's way into the text (its tower's `perceive`, transformers' `HYV4VLVisionPatchMerger`): an RMS norm with a weight of each patch's row (role
+/// `proj_norm`, eps `norm_eps`; the normed row rounded, then the weight's product rounded); each block of patches (`Patches::merge` a side) as one row of
+/// its patches' channels interleaved, channel c of its patch k at c merge^2 + k (the 2 x 2 convolution's input, its weight read as a product); a product
+/// with a bias into `hidden` (roles `proj_up`, `proj_up_bias`), `act`, a product with a bias into the text's width `out` (roles `proj_down`,
+/// `proj_down_bias`: the 1 x 1 convolution); and after each row of blocks of the image the learned row of a line's end (role `newline`). An image of
+/// rows x columns blocks is rows x (columns + 1) rows for the text, in that order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Merger {
+    pub norm_eps: f32,
+    pub hidden: usize,
+    pub act: Act,
+    pub out: usize,
 }
 
 /// Muse Glimmer's and Muse Spark's way into the text (the tower's `ln_post`, its pixel shuffle, the model's `vision_adapter` and `vision_projection`): a
@@ -2677,6 +2803,11 @@ pub struct Projector {
     pub out: usize,
     pub bias: bool,
     pub merged_norm: Option<f32>,
+    /// Mistral 3's projector (transformers' `Mistral3MultiModalProjector`): the row's norm an RMS norm with a weight alone (role `proj_norm`, the square
+    /// mean in f32, the normed row rounded, then the weight's product rounded), and each block's rows as one row of their channels interleaved (channel c
+    /// of its patch k at c merge^2 + k: torch's `unfold`) through a product with no bias into the tower's width (role `proj_merge`, the patch merger's
+    /// `merging_layer`) before the first product.
+    pub merging: bool,
 }
 
 /// The derived form, with `merged_norm` said only where it is set: LFM3-VL's projector reads as it did before the field (the digests of
@@ -2687,6 +2818,9 @@ impl std::fmt::Debug for Projector {
         d.field("norm_eps", &self.norm_eps).field("hidden", &self.hidden).field("act", &self.act).field("out", &self.out).field("bias", &self.bias);
         if let Some(e) = self.merged_norm {
             d.field("merged_norm", &e);
+        }
+        if self.merging {
+            d.field("merging", &true);
         }
         d.finish()
     }
@@ -2773,6 +2907,14 @@ pub enum ImagePositions {
     /// on one canvas of its slices' grid of tokens, the thumbnail stretched over it, each slice at its place, the marks at the corners they open or
     /// close; the text's rotary is M-RoPE (t, h, w).
     Canvas,
+    /// Hy4's (transformers' `HYV4VLModel.get_rope_index`): the image's rows of blocks, each ended by its line's end (`Merger`), as a grid of rows x
+    /// (columns + 1) tokens at M-RoPE positions (p, p + its row, p + its column) from the image's first position p, the text after it from p + the
+    /// larger of rows and columns + 1 (the Qwen-VL processors' reading of that grid); the text's rotary is M-RoPE (t, h, w).
+    Rows,
+    /// Pixtral's processor's (transformers' `PixtralProcessor`): each row of the image's blocks a run of the image token, ended by the splice's first mark
+    /// (`[IMG_BREAK]`), the last row by its second (`[IMG_END]`); the rows written over the runs in order, each token at its place in the sequence (the
+    /// text's own rotary), the marks the text's tokens.
+    Lines,
 }
 
 impl TowerDesc {
@@ -2784,7 +2926,8 @@ impl TowerDesc {
                 TowerMixer::Attention { heads, .. }
                 | TowerMixer::Plain { heads, .. }
                 | TowerMixer::WindowMerge { heads, .. }
-                | TowerMixer::Windowed { heads, .. } => Some(self.hidden / heads),
+                | TowerMixer::Windowed { heads, .. }
+                | TowerMixer::Axial { heads, .. } => Some(self.hidden / heads),
                 TowerMixer::GatedConv { .. } => None,
             })
             .max()

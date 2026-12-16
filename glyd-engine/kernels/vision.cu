@@ -21,6 +21,10 @@ extern "C" __global__ void vis_ln(const bf16* x, const bf16* w, const bf16* b, b
 __device__ __forceinline__ float vis_act(float x, int act) {
     if (act == 1) return 0.5f * x * (1.f + tanhf(0.7978845608028654f * (x + 0.044715f * (x * x * x))));  // gelu_pytorch_tanh
     if (act == 2) return x * 0.5f * (1.f + erff(x * 0.7071067811865476f));                               // nn.GELU()
+    if (act == 3) {                                                                                          // relu2: relu(x) squared
+        const float r = fmaxf(x, 0.f);
+        return r * r;
+    }
     return x;
 }
 
@@ -228,6 +232,11 @@ extern "C" __global__ void __launch_bounds__(128) vis_attn(const bf16* __restric
 // Each patch over the patches of its segment (seg, the grid's z): heads of up to 96 channels (q, k, v [H, N, 96]; Muse Spark's tower's windows). Dynamic shared memory: 320 rows of 104.
 extern "C" __global__ void __launch_bounds__(128) vis_attn96(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v, bf16* __restrict__ out, int N, float sl2, int D, const int* seg) {
     vis_attn_t<96>(q, k, v, out, N, sl2, D, seg);
+}
+
+// Each patch over every patch of its image: heads of up to 128 channels (q, k, v [H, n, 128]; Pixtral's towers). Dynamic shared memory: 320 rows of 136.
+extern "C" __global__ void __launch_bounds__(128) vis_attn128(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v, bf16* __restrict__ out, int n, float sl2, int D) {
+    vis_attn_t<128>(q, k, v, out, n, sl2, D, nullptr);
 }
 
 // dst [rows, cd] = src [rows, cs] with zeros past cs (cd >= cs): a matrix's columns padded to the products' step.

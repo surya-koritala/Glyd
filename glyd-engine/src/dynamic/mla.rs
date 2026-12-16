@@ -1362,7 +1362,7 @@ impl Dyn {
         }
         // (a rotary: each head's rope channels, after its nope ones, turned at the row's position)
         if let Some(rt) = a.rot {
-            self.mla_rope(r.q.ptr, nh * qh, (nh, qh), a.nope, pos, rt.table, a.rope / 2, n, false)?;
+            self.mla_rope(p, r.q.ptr, nh * qh, (nh, qh), a.nope, pos, rt.table, a.rope / 2, n, false)?;
         }
         // (the queries' scale by position, after the rotary: every channel of head h times s[h] ln(pos + 1) + b[h])
         if let Some((ss, sb)) = a.pos_scale {
@@ -1385,7 +1385,7 @@ impl Dyn {
         }
         // (a rotary: the shared key part, after the latent, turned at the row's position before it is cached)
         if let Some(rt) = a.rot.filter(|_| !borrowed) {
-            self.mla_rope(kv, kv_row, (1, 0), kr, pos, rt.table, a.rope / 2, n, false)?;
+            self.mla_rope(p, kv, kv_row, (1, 0), kr, pos, rt.table, a.rope / 2, n, false)?;
         }
         if let Some((pw, rows)) = staged.filter(|x| x.0 > ks) {
             crate::dev::memset_async(rows, 0, n * pw * 2, s)?;
@@ -1440,12 +1440,12 @@ impl Dyn {
             let turn = a.rot.filter(|rt| rt.index > 0 && ix.groups.is_none());
             let trailing = a.rot.filter(|rt| rt.index > 0 && ix.groups.is_some());
             if let Some(rt) = trailing {
-                self.mla_rope(r.iq.ptr, ih * id, (ih, id), id - rt.index, pos, rt.table, rt.index / 2, n, false)?;
+                self.mla_rope(p, r.iq.ptr, ih * id, (ih, id), id - rt.index, pos, rt.table, rt.index / 2, n, false)?;
             }
             if let Some(rt) = turn {
                 // (the channels turned: a head's first, or its trailing ones, `MlaRot::tail`)
                 let off = if rt.tail { id - rt.index } else { 0 };
-                self.mla_rope(r.iq.ptr, ih * id, (ih, id), off, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
+                self.mla_rope(p, r.iq.ptr, ih * id, (ih, id), off, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
                 match ix.key {
                     KeyNorm::Layer(eps) => {
                         launch!(k.layernorm, [nr, 1, 1], [128, 1, 1], s; r.ix.ptr, id as i32, sm(ix.k_norm), sm(ix.k_bias), r.ix.ptr, id as i32, 0u64, 0u64, 0i64, id as i32, eps)?
@@ -1454,7 +1454,7 @@ impl Dyn {
                         launch!(k.rms2, [nr, 1, 1], [256, 1, 1], s; r.ix.ptr, id as i32, sm(ix.k_norm), r.ix.ptr, id as i32, 0u64, 0u64, 0i64, id as i32, eps)?
                     }
                 }
-                self.mla_rope(r.ix.ptr, id, (1, 0), off, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
+                self.mla_rope(p, r.ix.ptr, id, (1, 0), off, pos, rt.table, rt.index / 2, n, a.parts.index_half)?;
             }
             // (each token's key normed into its cache's row, as the kind's form says: a LayerNorm with its bias, or the weighted RMS norm; the rows that decode at once,
             // each through its own table, then each other sequence's rows)
@@ -1680,10 +1680,11 @@ impl Dyn {
     }
 
     /// `mla_rope` (kernels/mla.cu) on n rows of x (rows xs apart) at the rows' positions `pos`: `heads` heads `hs` apart, `pairs` interleaved pairs from channel
-    /// `off` (where `half`, channels j and j + pairs), by the description's rotary table `t`.
+    /// `off` (where `half`, channels j and j + pairs), by the description's rotary table `t`; where part `p` reads images with M-RoPE, each pair at its axis's position.
     #[allow(clippy::too_many_arguments)]
     unsafe fn mla_rope(
         &self,
+        p: &Part,
         x: u64,
         xs: usize,
         (heads, hs): (usize, usize),
@@ -1695,8 +1696,10 @@ impl Dyn {
         half: bool,
     ) -> Result<()> {
         let (cs, sn) = self.ropes.get(t).ok_or_else(|| Error(format!("a latent attention's rotary table {t}, of {}", self.ropes.len())))?;
+        // (a model that reads images with M-RoPE, Hy4's: each pair at the position its axis says, `Images`)
+        let (rpos, rax) = self.rope3(p);
         launch!(self.km.rope, [n as u32, heads.max(1) as u32, 1], [pairs.next_multiple_of(32) as u32, 1, 1], self.dev.stream;
-            x, xs as i32, hs as i32, off as i32, pos, cs.ptr, sn.ptr, pairs as i32, half as i32)
+            x, xs as i32, hs as i32, off as i32, pos, cs.ptr, sn.ptr, pairs as i32, half as i32, rpos, rax)
     }
 
     /// olat [m, heads, kv_rank] fp32: each row's and head's softmax attention over the tokens the counts (and picks, `sel`; 0: every position up to the row's) give,

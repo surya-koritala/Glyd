@@ -302,6 +302,10 @@ impl Gguf {
                 dims.push(r.u64()?);
             }
             let (ty, offset) = (r.u32()?, r.u64()?);
+            // (a dimension of 0 would make the product 0 whatever the others say, and leave them unbounded: llama.cpp reads no such tensor either)
+            if dims.contains(&0) {
+                return err(format!("{name}: a dimension of 0 ({dims:?})"));
+            }
             let elements = dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).ok_or_else(|| Error(format!("{name}: more elements than 2^64")))?;
             let bytes = match type_info(ty) {
                 Some((tn, block, size)) => {
@@ -327,11 +331,24 @@ impl Gguf {
             _ => return err("the file ends before its data"),
         };
         let data = file_len - data_offset;
+        // (each tensor within the data, and all of them together no more than it: llama.cpp lays them one after another; a tensor of a type this does
+        // not know has no size, and is held to the elements its data could hold at a bit each)
+        let mut total: u64 = 0;
         for t in &tensors {
-            if let Some(b) = t.bytes {
-                if t.offset.checked_add(b).is_none_or(|e| e > data) {
-                    return err(format!("{}: {b} bytes at {}, past the file's {data} bytes of data", t.name, t.offset));
+            match t.bytes {
+                Some(b) => {
+                    if t.offset.checked_add(b).is_none_or(|e| e > data) {
+                        return err(format!("{}: {b} bytes at {}, past the file's {data} bytes of data", t.name, t.offset));
+                    }
+                    total = total.saturating_add(b);
+                    if total > data {
+                        return err(format!("{}: the tensors' data together past the file's {data} bytes of data", t.name));
+                    }
                 }
+                None if t.elements() > data.saturating_mul(8) => {
+                    return err(format!("{}: {} elements, more than the file's {data} bytes of data hold", t.name, t.elements()));
+                }
+                None => {}
             }
         }
         Ok(Gguf { version, meta, tensors, alignment, data_offset, file_len })
@@ -652,6 +669,10 @@ impl Gguf {
             let (ty, offset) = (e[2].as_u64().and_then(|t| u32::try_from(t).ok()).ok_or_else(|| bad(&name))?, e[3].as_u64().ok_or_else(|| bad(&name))?);
             if dims.is_empty() || dims.len() > MAX_DIMS as usize {
                 return err(format!("{name}: {} dimensions", dims.len()));
+            }
+            // (a dimension of 0 would make the product 0 whatever the others say, and leave them unbounded: llama.cpp reads no such tensor either)
+            if dims.contains(&0) {
+                return err(format!("{name}: a dimension of 0 ({dims:?})"));
             }
             let elements = dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).ok_or_else(|| Error(format!("{name}: more elements than 2^64")))?;
             let bytes = type_info(ty).and_then(|(_, block, size)| (elements / block).checked_mul(size));
@@ -2580,6 +2601,53 @@ mod tests {
             );
             assert!(d.layers.is_some() && d.hidden.is_some() && d.context.is_some(), "{}", p.display());
         }
+    }
+
+    #[test]
+    fn counts_past_what_the_file_holds_are_refused_before_anything_is_built_over_them() {
+        // a small header that says 4 billion layers, or 4 billion experts: refused at once, naming the key (it made the description build every
+        // layer's names first: minutes and gigabytes from a file of a few hundred bytes)
+        let header = |layers: u32, experts: Option<u32>| {
+            let mut b = Build::new();
+            b.s("general.architecture", "qwen3")
+                .u32("qwen3.context_length", 128)
+                .u32("qwen3.embedding_length", 4)
+                .u32("qwen3.block_count", layers)
+                .u32("qwen3.feed_forward_length", 8)
+                .u32("qwen3.attention.head_count", 2)
+                .u32("qwen3.attention.head_count_kv", 1)
+                .u32("qwen3.attention.key_length", 2)
+                .f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6)
+                .strings("tokenizer.ggml.tokens", &["a", "b"]);
+            if let Some(e) = experts {
+                b.u32("qwen3.expert_count", e);
+            }
+            b.tensor("token_embd.weight", &[4, 2], F32, &[0; 32]);
+            Gguf::parse(&b.bytes()).unwrap()
+        };
+        let refused = |g: &Gguf| {
+            let t = std::time::Instant::now();
+            let e = read(g, &|_| None).map(|_| ()).unwrap_err().what;
+            assert!(t.elapsed().as_secs() < 2, "{e}");
+            e
+        };
+        let e = refused(&header(4_000_000_000, None));
+        assert!(e.contains("num_hidden_layers 4000000000") && e.contains("more layers than the file's 1 tensors"), "{e}");
+        let e = refused(&header(1, Some(4_000_000_000)));
+        assert!(e.contains("num_experts 4000000000") && e.contains("more experts than the file's tensors' 8 elements"), "{e}");
+        // a dimension of 0, which leaves the others unbounded; the tensors' data together past the file's; a tensor of a type not known past a bit an element
+        let mut b = Build::new();
+        b.tensor("a", &[0, 1 << 40], F32, &[]);
+        assert!(Gguf::parse(&b.bytes()).unwrap_err().to_string().contains("a dimension of 0"));
+        let mut b = Build::new();
+        b.tensor("a", &[8], F32, &[0; 32]).tensor("b", &[8], F32, &[]);
+        let mut bytes = b.bytes();
+        let at = (0..bytes.len() - 8).rev().find(|&i| bytes[i..i + 8] == 32u64.to_le_bytes()).unwrap();
+        bytes[at..at + 8].copy_from_slice(&0u64.to_le_bytes());
+        assert!(Gguf::parse(&bytes).unwrap_err().to_string().contains("b: the tensors' data together past"), "{}", Gguf::parse(&bytes).unwrap_err());
+        let mut b = Build::new();
+        b.tensor("a", &[1 << 20, 1 << 20], 99, &[0; 32]);
+        assert!(Gguf::parse(&b.bytes()).unwrap_err().to_string().contains("more than the file's 32 bytes of data hold"));
     }
 
     #[test]

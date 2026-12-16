@@ -1,0 +1,6 @@
+wide: 336 x 252 pixels, 18 x 24 patches; the engine's patches 254016 values, the processor's 254016, the same bits 254016
+wide: 108 rows (the engine's 108); cosine a row to the class in f32: the engine mean 0.981953 least 0.627582, the class's bf16 mean 0.981914 least 0.508615; the engine to the class's bf16 mean 0.987383; largest difference: the engine from f32 4.197e-01, the class's bf16 from f32 3.877e-01
+tall: 168 x 420 pixels, 30 x 12 patches; the engine's patches 211680 values, the processor's 211680, the same bits 211680
+tall: 90 rows (the engine's 90); cosine a row to the class in f32: the engine mean 0.963127 least 0.261855, the class's bf16 mean 0.958008 least 0.327102; the engine to the class's bf16 mean 0.943761; largest difference: the engine from f32 5.928e-01, the class's bf16 from f32 4.260e-01
+large: 728 x 420 pixels, 30 x 52 patches; the engine's patches 917280 values, the processor's 917280, the same bits 917280
+large: 390 rows (the engine's 390); cosine a row to the class in f32: the engine mean 0.965100 least 0.221824, the class's bf16 mean 0.959383 least 0.071796; the engine to the class's bf16 mean 0.974942; largest difference: the engine from f32 5.374e-01, the class's bf16 from f32 4.314e-01

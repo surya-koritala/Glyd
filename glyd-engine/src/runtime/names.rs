@@ -210,7 +210,8 @@ pub const ERNIE: Convention = Convention {
 };
 
 /// Hunyuan's: Hugging Face's layout under `model.`, with the hyper-head's roles (`model.hc_head`). Its drafter (`model.dfly_layers.`) and its vision
-/// tower with the adapter into the text model's width (`vit.`) are parts the description leaves: the text model runs without either.
+/// tower with the adapter into the text model's width (`vit.`) are parts the description leaves: the text model runs without either (a Hy4
+/// release's tower is read where its config says one: `describe::hy4_tower`).
 pub const HUNYUAN: Convention = Convention {
     name: "Hunyuan",
     extra: &[("out_hc_fn", "hc_head.hc_head_fn"), ("out_hc_base", "hc_head.hc_head_base"), ("out_hc_scale", "hc_head.hc_head_scale")],
@@ -1315,6 +1316,96 @@ pub mod part {
     /// Where the tower's tensors are, and its adapter's.
     pub const MUSE_TOWER_AT: &str = "model.vision_tower";
     pub const MUSE_ADAPTER_AT: &str = "model";
+
+    // ---- Hy4's vision tower (`kinds::TowerDesc`: `PatchEmbed::BiasTable`, `TowerMixer::Windowed` with no rotary, `kinds::Merger`), under `vit`: its own
+    // tensors (the patch stage and the merger, `perceive`), and a layer's (under `vit.layers.{l}`)
+    pub const HY_TOWER: Roles = &[
+        ("patch", "embeddings.patch_embedding.weight"),
+        ("patch_bias", "embeddings.patch_embedding.bias"),
+        ("pos", "embeddings.position_embedding.weight"),
+        ("proj_norm", "perceive.norm.weight"),
+        ("proj_up", "perceive.proj.0.weight"),
+        ("proj_up_bias", "perceive.proj.0.bias"),
+        ("proj_down", "perceive.proj.2.weight"),
+        ("proj_down_bias", "perceive.proj.2.bias"),
+        ("newline", "perceive.image_newline"),
+    ];
+    pub const HY_TOWER_LAYER: Roles = &[
+        ("norm_in", "input_layernorm.weight"),
+        ("norm_in_bias", "input_layernorm.bias"),
+        ("q", "self_attn.q_proj.weight"),
+        ("q_bias", "self_attn.q_proj.bias"),
+        ("k", "self_attn.k_proj.weight"),
+        ("k_bias", "self_attn.k_proj.bias"),
+        ("v", "self_attn.v_proj.weight"),
+        ("v_bias", "self_attn.v_proj.bias"),
+        ("o", "self_attn.o_proj.weight"),
+        ("o_bias", "self_attn.o_proj.bias"),
+        ("norm_ffn", "post_attention_layernorm.weight"),
+        ("norm_ffn_bias", "post_attention_layernorm.bias"),
+        ("up", "mlp.dense_h_to_4h.weight"),
+        ("up_bias", "mlp.dense_h_to_4h.bias"),
+        ("down", "mlp.dense_4h_to_h.weight"),
+        ("down_bias", "mlp.dense_4h_to_h.bias"),
+    ];
+    pub const HY_TOWER_AT: &str = "vit";
+
+    // ---- Nemotron 3.5 Super-VL's RADIO tower (`kinds::PatchEmbed::LinearCropTable`), as the release names it: its patch stage under
+    // `vision_model.radio_model.model.patch_generator`, a layer's under `vision_model.radio_model.model.blocks.{l}` (q, k and v one product, `qkv`), the
+    // features' norm and the projector at the top (`vision_projector.`, `mlp1.`)
+    pub const RADIO_TOWER: Roles = &[
+        ("patch", "vision_model.radio_model.model.patch_generator.embedder.weight"),
+        ("pos", "vision_model.radio_model.model.patch_generator.pos_embed"),
+        ("prefix", "vision_model.radio_model.model.patch_generator.cls_token.token"),
+        ("proj_norm", "vision_projector.vision_final_layernorm.weight"),
+        ("proj_norm_bias", "vision_projector.vision_final_layernorm.bias"),
+        ("proj_merged_norm", "mlp1.0.weight"),
+        ("proj_up", "mlp1.1.weight"),
+        ("proj_down", "mlp1.3.weight"),
+    ];
+    pub const RADIO_TOWER_LAYER: Roles = &[
+        ("norm_in", "norm1.weight"),
+        ("norm_in_bias", "norm1.bias"),
+        ("qkv", "attn.qkv.weight"),
+        ("qkv_bias", "attn.qkv.bias"),
+        ("o", "attn.proj.weight"),
+        ("o_bias", "attn.proj.bias"),
+        ("norm_ffn", "norm2.weight"),
+        ("norm_ffn_bias", "norm2.bias"),
+        ("up", "mlp.fc1.weight"),
+        ("up_bias", "mlp.fc1.bias"),
+        ("down", "mlp.fc2.weight"),
+        ("down_bias", "mlp.fc2.bias"),
+    ];
+    pub const RADIO_TOWER_AT: &str = "vision_model.radio_model.model.blocks";
+    /// The release's tensors of the tower that compute nothing for an image: the pixels' normalization (the processor's, made external by the class),
+    /// the video's patch product, the summary's indices.
+    pub const RADIO_UNREAD: &[&str] =
+        &["vision_model.radio_model.input_conditioner.", "vision_model.radio_model.model.patch_generator.video_embedder.", "vision_model.summary_idxs"];
+
+    // ---- Mistral Large's Pixtral tower (`kinds::TowerMixer::Axial`), as Mistral's consolidated checkpoint names it: its own under `vision_encoder`, a
+    // layer's under `vision_encoder.transformer.layers.{l}`, and the projector's at the top (transformers' `multi_modal_projector`)
+    pub const PIXTRAL_NATIVE: Roles = &[("patch", "patch_conv.weight"), ("embed_norm", "ln_pre.weight")];
+    pub const PIXTRAL_NATIVE_LAYER: Roles = &[
+        ("norm_in", "attention_norm.weight"),
+        ("q", "attention.wq.weight"),
+        ("k", "attention.wk.weight"),
+        ("v", "attention.wv.weight"),
+        ("o", "attention.wo.weight"),
+        ("norm_ffn", "ffn_norm.weight"),
+        ("gate", "feed_forward.w1.weight"),
+        ("up", "feed_forward.w3.weight"),
+        ("down", "feed_forward.w2.weight"),
+    ];
+    pub const PIXTRAL_NATIVE_AT: &str = "vision_encoder";
+    pub const MISTRAL_PROJECTOR: Roles = &[
+        ("proj_norm", "pre_mm_projector_norm.weight"),
+        ("proj_merge", "patch_merger.merging_layer.weight"),
+        ("proj_up", "vision_language_adapter.w_in.weight"),
+        ("proj_up_bias", "vision_language_adapter.w_in.bias"),
+        ("proj_down", "vision_language_adapter.w_out.weight"),
+        ("proj_down_bias", "vision_language_adapter.w_out.bias"),
+    ];
 
     // ---- Muse Spark's audio tower (`kinds::AudioDesc`), under `model.audio_tower`: its own, a stage's (under `layers.{k}`) and a stage's block's (under
     // `layers.{k}.conv_blocks.{j}`, its roles `b{j}.` before them)

@@ -116,8 +116,10 @@ mod beta {
     #[test]
     fn beta_installation_preserves_notices_and_rolls_back_failed_upgrades() {
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        // (private whatever the umask, as the state directory's checks want its parents)
         let tmp = tempfile::Builder::new()
             .prefix("starlings-installer-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir()
             .unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
