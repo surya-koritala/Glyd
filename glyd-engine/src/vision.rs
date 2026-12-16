@@ -3057,7 +3057,7 @@ mod tests {
     }
 
     /// #1218: every way a tower reads an image (the Qwen-VL processors' resize, Muse Spark's grid of tokens, Pixtral's longest side, tiles, MiniCPM-V's
-    /// slices) gives a picture of an extreme shape no more tokens than the tower is sized for (`Prep::most_tokens`), or refuses it: 1 x 10,000,
+    /// slices, Nemotron 3.5's grid of patches) gives a picture of an extreme shape no more tokens than the tower is sized for (`Prep::most_tokens`), or refuses it: 1 x 10,000,
     /// 10,000 x 1, and sizes about each rounding's edge.
     #[test]
     fn an_extreme_picture_has_no_more_tokens_than_its_tower_is_sized_for() {
@@ -3074,6 +3074,7 @@ mod tests {
             tokens: None,
             newline: false,
             pixtral: None,
+            grid: None,
         };
         let tokens = Prep { min_pixels: 28 * 28, max_pixels: 16 * 28 * 28, patch: 14, tokens: Some(TokenCut { most: 16, marks: Some([5, 6]) }), ..plain(0, 0) };
         let pixtral = Prep {
@@ -3092,6 +3093,13 @@ mod tests {
             tiles: Some((crate::runtime::kinds::Tiles { side: 4, grids: vec![(4, 4), (4, 8), (8, 4)] }, 1)),
             ..plain(0, 0)
         };
+        let nemotron = Prep {
+            min_pixels: 1,
+            max_pixels: 1024 * 16 * 16,
+            frames: 1,
+            grid: Some(GridCut { least: 64, most: 1024, mean: [0.5; 3], std: [0.5; 3], marks: [5, 6] }),
+            ..plain(0, 0)
+        };
         let preps = [
             ("qwen", plain(65536, 16_777_216)),
             ("qwen at its least", plain(65536, 65536)),
@@ -3099,6 +3107,7 @@ mod tests {
             ("pixtral", pixtral),
             ("tiles", tiles),
             ("slices", minicpm_slices(448)),
+            ("nemotron", nemotron),
         ];
         let shapes = [(1, 10_000), (10_000, 1), (1, 63), (63, 1), (2, 400), (1, 449), (17, 3365), (31, 6200), (33, 6600), (1, 1)];
         for (name, prep) in &preps {
