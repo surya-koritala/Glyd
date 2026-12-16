@@ -490,6 +490,7 @@ pub(crate) fn registry_server(
     socket: TcpStream,
     identity: &Identity,
     ca: &[u8],
+    handshake_by: Instant,
     deadline: Instant,
 ) -> Result<Wire> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -508,10 +509,11 @@ pub(crate) fn registry_server(
     config.session_storage = Arc::new(NoServerSessionStorage {});
     config.max_early_data_size = 0;
     config.alpn_protocols = vec![BOOTSTRAP.to_vec(), crate::registry::ALPN.to_vec()];
-    Wire::handshake_protocols(
+    Wire::handshake_protocols_by(
         Connection::Server(ServerConnection::new(Arc::new(config))?),
         socket,
         &[BOOTSTRAP, crate::registry::ALPN],
+        handshake_by,
         deadline,
     )
 }
@@ -613,14 +615,24 @@ impl Wire {
         Self::handshake_protocols(connection, socket, &[alpn], deadline)
     }
     fn handshake_protocols(
-        mut connection: Connection,
+        connection: Connection,
         socket: TcpStream,
         protocols: &[&[u8]],
         deadline: Instant,
     ) -> Result<Self> {
+        Self::handshake_protocols_by(connection, socket, protocols, deadline, deadline)
+    }
+    /// `handshake_protocols` whose handshake must end by `handshake_by` (at most `deadline`); what follows keeps `deadline`.
+    fn handshake_protocols_by(
+        mut connection: Connection,
+        socket: TcpStream,
+        protocols: &[&[u8]],
+        handshake_by: Instant,
+        deadline: Instant,
+    ) -> Result<Self> {
         let mut socket = DeadlineSocket {
             socket,
-            deadline,
+            deadline: handshake_by.min(deadline),
             handshake_bytes: Some(128 * 1024),
             stage: None,
         };
@@ -636,6 +648,7 @@ impl Wire {
         }
         socket.remaining()?;
         socket.handshake_bytes = None;
+        socket.deadline = deadline;
         if connection.alpn_protocol() == Some(Channel::Data.alpn()) {
             socket.socket.set_nodelay(true)?;
         }
