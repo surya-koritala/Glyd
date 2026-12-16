@@ -45,4 +45,6 @@ workspace = true
 [dev-dependencies]
 tempfile = "3"
 socket2 = "0.6.5"
+# (a client that completes an enrolment's TLS and then says nothing, in the enrolment tests)
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }

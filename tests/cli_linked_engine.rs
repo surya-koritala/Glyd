@@ -168,3 +168,110 @@ fn the_names_are_listed_and_an_update_that_cannot_be_fetched_says_why() {
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o.stderr).contains("no such model name"), "{}", text(&o.stderr));
 }
+
+/// `glyd cluster WORDS` in a state directory of the test's: the program's output and whether it succeeded.
+fn cluster(exe: &Path, home: &Path, state: &Path, words: &[&str]) -> (bool, String) {
+    let mut args = vec!["cluster", "--state-dir", state.to_str().unwrap()];
+    args.extend_from_slice(words);
+    let o = run(exe, &args, home, &[]);
+    (o.status.success(), text(&o.stdout) + &text(&o.stderr))
+}
+
+/// A `glyd cluster daemon` of the test's, stopped when the test ends.
+struct ClusterDaemon(std::process::Child);
+
+impl Drop for ClusterDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `glyd cluster daemon` started on `state`, once its admin channel answers `status` (at most 20 seconds; the daemon takes eight admin requests a second).
+fn cluster_daemon(exe: &Path, home: &Path, state: &Path) -> ClusterDaemon {
+    let log_path = home.join(format!("{}.log", state.file_name().unwrap().to_string_lossy()));
+    let log = fs::File::create(&log_path).unwrap();
+    let mut c = Command::new(exe);
+    c.args(["cluster", "--state-dir", state.to_str().unwrap(), "daemon"])
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    let child = {
+        let _held = COPY_OR_START.lock().unwrap_or_else(|e| e.into_inner());
+        c.spawn().unwrap()
+    };
+    let mut daemon = ClusterDaemon(child);
+    let start = std::time::Instant::now();
+    while !(state.join("admin.cap").exists() && cluster(exe, home, state, &["status"]).0) {
+        let said = || fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon ended: {}", said());
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "the daemon did not answer: {}", said());
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    daemon
+}
+
+/// The word after `field` in `text` (`node=ID`).
+fn field(text: &str, field: &str) -> String {
+    text.split_whitespace().find_map(|w| w.strip_prefix(field)).unwrap_or_else(|| panic!("no {field} in {text}")).trim_end_matches(';').to_owned()
+}
+
+#[test]
+fn glyd_cluster_enrolls_a_machine_the_operator_approves_and_lists_it() {
+    let d = install("cluster");
+    let glyd = d.join("glyd");
+    // the cluster tool's help, as glyd says it
+    let o = run(&glyd, &["cluster", "--help"], &d, &[]);
+    let help = text(&o.stdout);
+    assert!(o.status.success() && help.contains("glyd cluster up --model") && !help.contains("starlings "), "{help}");
+    // (the states' folder is private, as the tool requires of a state directory's parent, and short: a daemon's admin socket is
+    // STATE/admin.sock, and a Unix socket's path is at most 104 bytes on macOS, 108 on Linux, which a runner's TMPDIR can use up)
+    let root = Install(PathBuf::from(format!("/tmp/glyd-cl-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&*root);
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&*root).unwrap();
+    // a coordinator on loopback and its daemon
+    let co = root.join("coordinator");
+    let (ok, out) = cluster(&glyd, &d, &co, &["init", "--listen", "127.0.0.1:0"]);
+    assert!(ok, "{out}");
+    let _coordinator = cluster_daemon(&glyd, &d, &co);
+    // an invitation for a worker; the worker makes its key and says its fingerprint; nothing is issued before the operator approves it
+    let invite = co.join("worker-invite.json");
+    let (ok, out) = cluster(&glyd, &d, &co, &["invite", "worker", invite.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    let worker = root.join("worker");
+    let (ok, prepared) = cluster(&glyd, &d, &worker, &["prepare", invite.to_str().unwrap()]);
+    assert!(ok && prepared.contains("APPROVAL_REQUIRED"), "{prepared}");
+    let (node, fingerprint) = (field(&prepared, "node="), field(&prepared, "fingerprint="));
+    // a join before the approval is refused (the coordinator holds the request for a fingerprint it was given, and none was)
+    let (ok, _) = cluster(&glyd, &d, &worker, &["join", invite.to_str().unwrap()]);
+    assert!(!ok, "a join with no approval succeeded");
+    assert!(!worker.join("identity.json").exists());
+    // a wrong fingerprint is not this machine's: its join is refused too
+    let wrong = format!("{}{}", if fingerprint.starts_with('0') { "1" } else { "0" }, &fingerprint[1..]);
+    let (ok, out) = cluster(&glyd, &d, &co, &["approve", &node, &wrong]);
+    if ok {
+        let (joined, _) = cluster(&glyd, &d, &worker, &["join", invite.to_str().unwrap()]);
+        assert!(!joined, "a join under another fingerprint succeeded: {out}");
+    }
+    // a fresh invitation, approved with the right fingerprint: the worker joins, and ls on the coordinator lists it
+    let invite = co.join("worker-invite-2.json");
+    let (ok, out) = cluster(&glyd, &d, &co, &["invite", "worker", invite.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    let worker = root.join("worker-2");
+    let (_, prepared) = cluster(&glyd, &d, &worker, &["prepare", invite.to_str().unwrap()]);
+    let (node, fingerprint) = (field(&prepared, "node="), field(&prepared, "fingerprint="));
+    let (ok, out) = cluster(&glyd, &d, &co, &["approve", &node, &fingerprint]);
+    assert!(ok, "{out}");
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let (ok, out) = cluster(&glyd, &d, &worker, &["join", invite.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    let (ok, nodes) = cluster(&glyd, &d, &co, &["ls"]);
+    assert!(ok && nodes.contains(&node), "{nodes}");
+    // the worker's daemon, then it leaves
+    let _worker = cluster_daemon(&glyd, &d, &worker);
+    let (ok, out) = cluster(&glyd, &d, &worker, &["leave"]);
+    assert!(ok, "{out}");
+}

@@ -14752,9 +14752,10 @@ pub const NEMOTRON_OMNI_AUDIO_NOT_READ: &str = "an audio encoder beside the text
 /// the text model's config under `llm_config`, which transformers' class reads as `text_config`'s older name (configuration_nemotron_h_omni.py); either
 /// key is read (`ModelConfig`). A prompt of text is the text model's own computation: the wrapper puts an image's features in the place of its
 /// placeholder tokens' embeddings and changes nothing else (transformers' modular_nemotron_h_omni.py; vLLM's and SGLang's nano_nemotron_vl.py), and the
-/// text model has no position embedding for an image to take part in. Left unread, by name: the RADIO vision tower (`vision_model.`, `vision_config`)
-/// the norm of its features (`vision_projector.`) and its projector (`mlp1.`), with the wrapper's keys of an image's, a video's and a sound's path, and the text model's draft head
-/// (`language_model.mtp.`). It reads no image. A release with an audio encoder is refused (`NEMOTRON_OMNI_AUDIO_NOT_READ`), and a text model of another
+/// text model has no position embedding for an image to take part in. Its RADIO vision tower (`vision_model.`, `vision_config`), the norm of its
+/// features (`vision_projector.`) and its projector (`mlp1.`) are read where the config says a tower (`radio_tower`); left unread, by name: the text
+/// model's draft head (`language_model.mtp.`), the tower's video patch product and its pixels' normalization (`part::RADIO_UNREAD`), with the wrapper's
+/// keys of a video's and a sound's path. A release with an audio encoder is refused (`NEMOTRON_OMNI_AUDIO_NOT_READ`), and a text model of another
 /// type is refused by its type. Nemotron 3.5 Bolt's is the wrapper over a puzzle text model (`nemotron_h_puzzle`), described the same way.
 fn nemotron_omni(c: &ModelConfig) -> Result<Described> {
     let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
@@ -14765,7 +14766,143 @@ fn nemotron_omni(c: &ModelConfig) -> Result<Described> {
         return err(format!("{top}: {NEMOTRON_OMNI_AUDIO_NOT_READ}"));
     }
     top_keys(&c.top, top, NEMOTRON_OMNI_KEYS)?;
-    nemotron_h(&c.text, &names::NEMOTRON_OMNI, mt)
+    radio_tower(nemotron_h(&c.text, &names::NEMOTRON_OMNI, mt)?, c)
+}
+
+/// Nemotron 3.5's RADIO vision tower and its projector (`kinds::TowerDesc`; the release's `vision_model`, `vision_projector` and `mlp1`, transformers'
+/// `RadioModel` and `NemotronH_Omni_Reasoning_V3MultiModalProjector`) added to its text model's description `d`, read from the wrapper's
+/// `vision_config` (`radio`) and its own keys: an image resized whole to a grid of `patch_size` patches in blocks of 1 / `downsample_ratio` a side
+/// (the release's processor: `vision::GridCut`), a patch's pixels a channel after a channel; the patch stage a product with no bias plus the learned
+/// table of (max_img_size / patch_size)^2 rows resized to the image (`PatchEmbed::LinearCropTable`), then `num_cls_tokens` + `num_registers` learned
+/// rows before the patches; `num_hidden_layers` plain layers over the image and those rows, no rotary (LayerNorms at `layer_norm_eps` and products with
+/// biases, q, k and v one product, an MLP of `hidden_size` x `mlp_ratio` with `hidden_act`: `TowerMixer::Windowed` at theta 0); the projector
+/// (`kinds::Shuffle`): the tower's final LayerNorm where the release has one (its text model's draft layers, or its `vision_final_layernorm`), each
+/// block's rows side by side, the RMS norm, `projector_hidden_size`, relu2, the text's width. An image's tokens are `img_context_token_id` between
+/// `<img>` and `</img>` (the release's processor), at their places in the sequence (the text model has no positions). Refused in words: SwiGLU MLPs,
+/// a layer scale other than 1, a pixel shuffle other than the release's (`ps_version` v2), a tower of another type. `d` as it is where the config says
+/// no tower.
+fn radio_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
+    use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Shuffle, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
+    let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let Some(v) = top("vision_config") else { return Ok(d) };
+    let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
+    let k = Keys::new(v, "vision_config");
+    k.expect("model_type", &Value::from("radio"))?;
+    let num = |key: &str, default: usize| -> Result<usize> { Ok(k.opt_usize(key)?.unwrap_or(default)) };
+    let (hidden, n, heads, patch, channels) =
+        (num("hidden_size", 1280)?, num("num_hidden_layers", 32)?, num("num_attention_heads", 16)?, num("patch_size", 16)?, num("num_channels", 3)?);
+    let largest = num("max_img_size", 2048)?;
+    let prefix = num("num_cls_tokens", 3)? + num("num_registers", 7)?;
+    let ratio = k.opt_f64("mlp_ratio")?.unwrap_or(4.0);
+    let inter = (hidden as f64 * ratio) as usize;
+    let eps = k.opt_f64("layer_norm_eps")?.unwrap_or(1e-6) as f32;
+    let tower_act = act(k.str("hidden_act")?.unwrap_or("gelu"))?;
+    if k.bool("use_swiglu_ffn", false)? {
+        return err("vision_config: use_swiglu_ffn, where the tower's MLPs are of two products with an activation between");
+    }
+    if !k.bool("qkv_bias", true)? {
+        return err("vision_config: qkv_bias false, where the tower's products have biases");
+    }
+    if k.opt_f64("layerscale_value")?.is_some_and(|x| x != 1.0) {
+        return err("vision_config: a layerscale_value other than 1, which the release's tensors do not hold");
+    }
+    // (the tower's settings that change nothing it computes for an image: the processor's bounds and normalization (made external), training's
+    // dropouts and initialization, the summary's tokens, the video's frames (video is not read), the trained size, the teachers' settings)
+    for key in [
+        "args",
+        "attention_probs_dropout_prob",
+        "drop_path_rate",
+        "dtype",
+        "hidden_dropout_prob",
+        "image_size",
+        "initializer_range",
+        "max_num_patches",
+        "min_num_patches",
+        "norm_mean",
+        "norm_std",
+        "summary_idxs",
+        "video_temporal_patch_size",
+    ] {
+        k.raw(key);
+    }
+    k.finish()?;
+    let side = if patch > 0 { largest / patch } else { 0 };
+    let ds = top("downsample_ratio").and_then(Value::as_f64).unwrap_or(0.5);
+    let merge = (1.0 / ds).round() as usize;
+    if [hidden, n, heads, patch, side, inter, merge].contains(&0) || hidden % heads != 0 || channels != 3 || (1.0 / merge as f64 - ds).abs() > 1e-9 {
+        return err(format!(
+            "vision_config: a tower of {n} layers of {heads} heads over {hidden}, patches of {patch} of {channels} channels, a table of {side} a side, a downsample ratio of {ds}: not a tower of this kind"
+        ));
+    }
+    if top("ps_version").is_some_and(|v| v.as_str() != Some("v2")) || top("vit_hidden_size").is_some_and(|v| v.as_u64() != Some(hidden as u64)) {
+        return err("ps_version or vit_hidden_size: a pixel shuffle other than the release's (v2) or a tower of another width");
+    }
+    let proj_hidden = top("projector_hidden_size").and_then(Value::as_u64).unwrap_or(4096) as usize;
+    // (the tower's final LayerNorm: where the text model has draft layers, as transformers' class builds it; the release's own key says so where it has it)
+    let mtp = c.text.get("num_nextn_predict_layers").and_then(Value::as_u64).unwrap_or(0) > 0;
+    let final_norm = top("vision_final_layernorm").and_then(Value::as_bool).unwrap_or(mtp);
+    let image_token = match top("img_context_token_id").or(top("image_token_id")).and_then(Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("img_context_token_id {t:?}: an image's token must be the vocabulary's")),
+    };
+    let out = d.desc.hidden;
+    let m = hidden * merge * merge;
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let own = names::roles(part::RADIO_TOWER, "", 0, |r| final_norm || !r.starts_with("proj_norm"));
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, channels * patch * patch]),
+            ("pos", vec![1, side * side, hidden]),
+            ("prefix", vec![prefix, hidden]),
+            ("proj_norm", vec![hidden]),
+            ("proj_norm_bias", vec![hidden]),
+            ("proj_merged_norm", vec![m]),
+            ("proj_up", vec![proj_hidden, m]),
+            ("proj_down", vec![out, proj_hidden]),
+        ],
+    );
+    let roles: Vec<Vec<(String, Source)>> = (0..n)
+        .map(|l| {
+            let r = names::roles(part::RADIO_TOWER_LAYER, &format!("{}.{l}", part::RADIO_TOWER_AT), 0, all);
+            shape_roles(
+                &mut shapes,
+                &r,
+                &[
+                    ("norm_in", vec![hidden]),
+                    ("norm_in_bias", vec![hidden]),
+                    ("qkv", vec![3 * hidden, hidden]),
+                    ("qkv_bias", vec![3 * hidden]),
+                    ("o", vec![hidden, hidden]),
+                    ("o_bias", vec![hidden]),
+                    ("norm_ffn", vec![hidden]),
+                    ("norm_ffn_bias", vec![hidden]),
+                    ("up", vec![inter, hidden]),
+                    ("up_bias", vec![inter]),
+                    ("down", vec![hidden, inter]),
+                    ("down_bias", vec![hidden]),
+                ],
+            );
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    let layer = TowerLayer { mixer: TowerMixer::Windowed { heads, act: tower_act, theta: 0.0, window: 0 }, inter, eps };
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels, patch, frames: 1, merge, frame_major: false },
+        hidden,
+        embed: PatchEmbed::LinearCropTable { side, prefix },
+        layers: vec![layer; n],
+        projector: TowerOut::Shuffle(Shuffle { norm_eps: final_norm.then_some(eps), rms_eps: 1e-5, hidden: proj_hidden, act: Act::Relu2, out }),
+        splice: Splice { image_token, place: "<image>", positions: ImagePositions::Sequence, marks: Some(["<img>", "</img>"]) },
+        tiles: None,
+        slices: None,
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    d.unread.retain(|u| !["vision_model.", "vision_projector.", "mlp1."].contains(&u.as_str()));
+    d.unread.extend(part::RADIO_UNREAD.iter().map(|u| u.to_string()));
+    Ok(d)
 }
 
 /// The Nemotron omni wrapper's own keys (`nemotron_omni`), which the text model does not read: the text model's and the towers' configs, under the
