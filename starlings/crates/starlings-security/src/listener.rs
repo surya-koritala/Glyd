@@ -37,8 +37,8 @@ pub const MAX_HANDSHAKES: usize = 8;
 pub const MAX_ENROLMENTS: usize = 16;
 pub const MAX_ENROLMENTS_PER_CLIENT: usize = 2;
 /// An unauthenticated enrolment (its TLS handshake and its request) ends within this from its admission; one that stalls or goes
-/// silent is cut and its place freed. And where every place is taken, a new enrolment closes the oldest one in its way (the client's own
-/// oldest where its share is full, else the oldest of all) instead of being refused: a held place lasts until the next connection.
+/// silent is cut and its place freed. Where every place is taken, a client with fewer places may have one closed of the client holding
+/// the most (`ListenerBudget::admit`).
 pub(crate) const ENROLMENT_TIME: Duration = Duration::from_secs(1);
 pub(crate) const REQUEST_TIME: Duration = Duration::from_secs(5);
 
@@ -71,9 +71,13 @@ struct State {
     enrolments: usize,
     /// enrolment handshakes in progress, by client
     enrolling: BTreeMap<IpAddr, usize>,
-    /// the enrolments in progress, oldest first: their number, client and a handle of their socket (to close the oldest)
+    /// the enrolments still in their unauthenticated phase (handshake, request), oldest first: their number, client and a handle of
+    /// their socket, to close one where a client with fewer places needs its place. An enrolment whose request has arrived has left
+    /// this list and its place (`Permit::established`): it is never closed for another.
     inflight: VecDeque<(u64, IpAddr, TcpStream)>,
     next_enrolment: u64,
+    /// places closed for a client and not yet free, each reserved for that client until it takes it or the reservation lapses
+    pending: Vec<(IpAddr, Instant)>,
     registry: BTreeSet<starlings_protocol::NodeId>,
     peers: BTreeMap<IpAddr, (usize, usize)>, // active, admissions in this window
 }
@@ -97,6 +101,7 @@ impl Default for ListenerBudget {
                 enrolling: BTreeMap::new(),
                 inflight: VecDeque::new(),
                 next_enrolment: 0,
+                pending: Vec::new(),
                 peers: BTreeMap::new(),
                 registry: BTreeSet::new(),
             })),
@@ -133,25 +138,16 @@ impl ListenerBudget {
     pub(crate) fn acquire(&self, ip: IpAddr, handshake: bool) -> Result<Permit> {
         self.admit(ip, handshake, None)
     }
-    /// An enrolment on `socket`: the enrolment budget and the client's share of it, not the other handshakes'. Where they are full the
-    /// oldest enrolment in the way is closed (its place is free once its thread lets it go) and this one is refused for now: the caller
-    /// tries it again while its probe lasts.
+    /// An enrolment on `socket`: every limit of the listener first, then the enrolment budget and the client's share of it (not the
+    /// other handshakes'). Where the budget is full and another client holds more than one place beyond this client's, that client's
+    /// oldest unauthenticated enrolment is closed and its place held for this client (one closing a connection, counted against its
+    /// rate); this one is refused for now and takes the place on a later try while its probe lasts, closing nothing more meanwhile.
     pub(crate) fn acquire_enrolment(&self, ip: IpAddr, socket: &TcpStream) -> Result<Permit> {
         self.admit(ip, false, Some(socket))
     }
     fn admit(&self, ip: IpAddr, handshake: bool, enrolment: Option<&TcpStream>) -> Result<Permit> {
         let ip = client_key(ip);
         let mut s = self.0.lock().map_err(|_| Error::Denied)?;
-        if enrolment.is_some() {
-            let own = s.enrolling.get(&ip).copied().unwrap_or(0) >= MAX_ENROLMENTS_PER_CLIENT;
-            if own || s.enrolments >= MAX_ENROLMENTS {
-                let oldest = s.inflight.iter().position(|(_, client, _)| !own || *client == ip);
-                if let Some((_, _, socket)) = oldest.and_then(|i| s.inflight.remove(i)) {
-                    let _ = socket.shutdown(std::net::Shutdown::Both);
-                }
-                return Err(Error::Capacity);
-            }
-        }
         if s.window.elapsed() >= Duration::from_secs(1) {
             s.window = Instant::now();
             s.admitted = 0;
@@ -169,6 +165,52 @@ impl ListenerBudget {
             || (!s.peers.contains_key(&ip) && s.peers.len() >= 64)
         {
             return Err(Error::Capacity);
+        }
+        // An enrolment, every other limit passed: a place of the enrolment budget, or one closed for it.
+        if enrolment.is_some() {
+            s.pending.retain(|(_, until)| Instant::now() < *until);
+            let mine = s.pending.iter().position(|(client, _)| *client == ip);
+            let own = s.enrolling.get(&ip).copied().unwrap_or(0);
+            let others = s.pending.len() - usize::from(mine.is_some());
+            if own >= MAX_ENROLMENTS_PER_CLIENT {
+                // (its share is full: it waits for one of its own)
+                return Err(Error::Capacity);
+            }
+            if s.enrolments + others >= MAX_ENROLMENTS {
+                if mine.is_some() {
+                    // (a place closed for it is not free yet: it waits, and closes nothing more)
+                    return Err(Error::Capacity);
+                }
+                // Close one unauthenticated enrolment of the client holding the most such places, where it holds more than one
+                // beyond this client's: the oldest of it. A client within a place of this one's keeps its own. The closing counts
+                // against this client's rate, and the place is held for it.
+                let mut held: BTreeMap<IpAddr, usize> = BTreeMap::new();
+                for (_, client, _) in &s.inflight {
+                    *held.entry(*client).or_default() += 1;
+                }
+                let most = held
+                    .iter()
+                    .filter(|(c, _)| **c != ip)
+                    .max_by_key(|(_, n)| **n)
+                    .map(|(c, n)| (*c, *n));
+                if let Some((victim, _)) = most.filter(|(_, n)| *n > own + 1)
+                    && let Some(i) = s
+                        .inflight
+                        .iter()
+                        .position(|(_, client, _)| *client == victim)
+                {
+                    if let Some((_, _, socket)) = s.inflight.remove(i) {
+                        let _ = socket.shutdown(std::net::Shutdown::Both);
+                    }
+                    s.pending.push((ip, Instant::now() + ENROLMENT_TIME));
+                    s.admitted += 1;
+                    s.peers.insert(ip, (active, rate + 1));
+                }
+                return Err(Error::Capacity);
+            }
+            if let Some(i) = mine {
+                s.pending.remove(i);
+            }
         }
         s.active += 1;
         s.admitted += 1;
@@ -310,9 +352,7 @@ impl PeerListener {
                             // Keep one proved successor per node inside the original deadline;
                             // an enrolment waits (inside its probe's second) for the place the
                             // oldest one in its way frees as it closes.
-                            if node.is_none()
-                                || !probes.iter().any(|p| p.verified == node)
-                            {
+                            if node.is_none() || !probes.iter().any(|p| p.verified == node) {
                                 probes.push_back(probe);
                             }
                             continue;
@@ -323,7 +363,11 @@ impl PeerListener {
                         continue;
                     }
                     // (an enrolment has ENROLMENT_TIME for its handshake and request, all of it)
-                    let time = if node.is_none() { ENROLMENT_TIME } else { REQUEST_TIME };
+                    let time = if node.is_none() {
+                        ENROLMENT_TIME
+                    } else {
+                        REQUEST_TIME
+                    };
                     return Ok(Some(IncomingPeer {
                         socket: probe.socket,
                         permit,
@@ -643,6 +687,148 @@ mod tests {
         assert_eq!(ipv6.usage().unwrap().tracked_addresses, 2);
     }
 
+    /// A loopback connection: the server's end (what a budget holds) and the client's.
+    fn connection() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (listener.accept().unwrap().0, client)
+    }
+    /// Whether the server closed this client's connection.
+    fn closed(client: &TcpStream) -> bool {
+        use std::io::Read;
+        client
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        match (&*client).read(&mut [0; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+        }
+    }
+    fn client(n: u8) -> IpAddr {
+        IpAddr::from([10, 7, 0, n])
+    }
+    #[test]
+    fn a_full_enrolment_budget_closes_one_place_of_the_client_holding_most_and_holds_it() {
+        let budget = ListenerBudget::default();
+        let mut held = Vec::new();
+        // seven clients with two places each, an honest joiner with one, another client with one: sixteen
+        for n in 1..=7 {
+            for _ in 0..2 {
+                let (server, client_end) = connection();
+                held.push((
+                    n,
+                    budget.acquire_enrolment(client(n), &server).unwrap(),
+                    client_end,
+                ));
+            }
+        }
+        let (server, honest) = connection();
+        let honest_permit = budget.acquire_enrolment(client(100), &server).unwrap();
+        let (server, other) = connection();
+        let _other = budget.acquire_enrolment(client(8), &server).unwrap();
+        assert_eq!(budget.usage().unwrap().enrolments, MAX_ENROLMENTS);
+        // a new client: refused for now, and one place of a client holding two is closed for it
+        let (server, _new) = connection();
+        assert!(matches!(
+            budget.acquire_enrolment(client(9), &server),
+            Err(Error::Capacity)
+        ));
+        let shut: Vec<usize> = held
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, c))| closed(c))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(shut.len(), 1, "one place closed");
+        assert!(
+            !closed(&honest) && !closed(&other),
+            "a client within a place of the newcomer keeps its own"
+        );
+        // its retries close nothing more while the closed place is not yet free
+        for _ in 0..5 {
+            assert!(matches!(
+                budget.acquire_enrolment(client(9), &server),
+                Err(Error::Capacity)
+            ));
+        }
+        assert_eq!(held.iter().filter(|(_, _, c)| closed(c)).count(), 1);
+        // the closed enrolment's thread lets its place go: the newcomer takes it (it was held for it)
+        let victim = held.remove(shut[0]);
+        drop(victim);
+        assert_eq!(budget.usage().unwrap().enrolments, MAX_ENROLMENTS - 1);
+        let _placed = budget.acquire_enrolment(client(9), &server).unwrap();
+        assert_eq!(budget.usage().unwrap().enrolments, MAX_ENROLMENTS);
+        assert_eq!(held.iter().filter(|(_, _, c)| closed(c)).count(), 0);
+        assert!(!closed(&honest));
+        drop(honest_permit);
+    }
+    #[test]
+    fn a_client_within_a_place_of_every_holder_closes_nothing() {
+        let budget = ListenerBudget::default();
+        let mut held = Vec::new();
+        for n in 1..=8 {
+            for _ in 0..2 {
+                let (server, client_end) = connection();
+                held.push((
+                    budget.acquire_enrolment(client(n), &server).unwrap(),
+                    client_end,
+                ));
+            }
+        }
+        // client 1 holding two (its share): refused, nothing closed
+        let (server, _c) = connection();
+        assert!(matches!(
+            budget.acquire_enrolment(client(1), &server),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(held.iter().filter(|(_, c)| closed(c)).count(), 0);
+        // one place of client 1 ends: client 1, now holding one, may not close another's two (2 is not more than 1 + 1)
+        held.remove(0);
+        let (server, _d) = connection();
+        let _taken = budget.acquire_enrolment(client(20), &server).unwrap();
+        let (server, _e) = connection();
+        assert!(matches!(
+            budget.acquire_enrolment(client(1), &server),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(held.iter().filter(|(_, c)| closed(c)).count(), 0);
+    }
+    #[test]
+    fn a_client_over_its_rate_closes_nothing() {
+        let budget = ListenerBudget::default();
+        let mut held = Vec::new();
+        for n in 1..=8 {
+            for _ in 0..2 {
+                let (server, client_end) = connection();
+                held.push((
+                    budget.acquire_enrolment(client(n), &server).unwrap(),
+                    client_end,
+                ));
+            }
+        }
+        // a client that used its eight admissions of this second (other connections) is refused before any closing
+        let mut others = Vec::new();
+        for _ in 0..4 {
+            others.push(budget.acquire(client(30), false).unwrap());
+        }
+        drop(others);
+        for _ in 0..4 {
+            let _ = budget.acquire(client(30), false).unwrap();
+        }
+        let (server, _c) = connection();
+        assert!(matches!(
+            budget.acquire_enrolment(client(30), &server),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(
+            held.iter().filter(|(_, c)| closed(c)).count(),
+            0,
+            "nothing closed past the rate"
+        );
+    }
     #[test]
     fn proved_successor_waits_for_the_previous_registry_slot_without_extending_deadline() {
         let (_temp, _, mut authority, files) = crate::enrollment::tests::setup();

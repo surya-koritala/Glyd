@@ -69,19 +69,42 @@ impl rustls::client::danger::ServerCertVerifier for AnyServer {
 #[cfg(target_os = "linux")]
 #[test]
 fn silent_enrolments_from_eight_addresses_do_not_stop_an_approved_join() {
+    silent_enrolments_while_machines_join(8, 1, None);
+}
+
+/// #1192, the second re-check: a flood from twelve addresses (more than the budget's sixteen places
+/// hold at two each, so newcomers keep asking for a place to be closed) while approved machines
+/// join one after another over a link of 100 ms each way, so that each honest enrolment is in
+/// flight for about 400 ms: none of them is closed, and each join completes.
+#[cfg(all(target_os = "linux", feature = "test-backend"))]
+#[test]
+fn a_flood_of_enrolments_does_not_close_an_honest_join() {
+    silent_enrolments_while_machines_join(12, 3, Some(Duration::from_millis(100)));
+}
+
+/// `addresses` loopback addresses (127.0.0.2 on) keep opening enrolments that complete their TLS
+/// handshake and then send nothing, while `joins` approved machines join one after another (through
+/// a relay that holds each byte for `link`, where given).
+#[cfg(target_os = "linux")]
+fn silent_enrolments_while_machines_join(addresses: u8, joins: usize, link: Option<Duration>) {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     let temp = tempfile::tempdir().unwrap();
-    fs::set_permissions(temp.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        temp.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let root = temp.path().canonicalize().unwrap();
     let co = root.join("coordinator");
     ok(&co, &["cluster", "init", "--listen", "127.0.0.1:0"]);
     let authority = Daemon::start(&co);
     let invite = co.join("worker.json");
     invitation_once(&authority.state, "worker", &invite);
-    let invitation: serde_json::Value = serde_json::from_slice(&fs::read(&invite).unwrap()).unwrap();
+    let invitation: serde_json::Value =
+        serde_json::from_slice(&fs::read(&invite).unwrap()).unwrap();
     let endpoint: std::net::SocketAddr = invitation["endpoint"].as_str().unwrap().parse().unwrap();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -94,20 +117,28 @@ fn silent_enrolments_from_eight_addresses_do_not_stop_an_approved_join() {
     let config = Arc::new(config);
     let stop = Arc::new(AtomicBool::new(false));
     let completed = Arc::new(AtomicUsize::new(0));
-    let silent: Vec<_> = (2..10u8)
+    let silent: Vec<_> = (2..2 + addresses)
         .map(|n| {
             let (stop, completed, config) = (stop.clone(), completed.clone(), config.clone());
             thread::spawn(move || {
                 let mut held = Vec::new();
                 while !stop.load(Ordering::Relaxed) && held.len() < 80 {
-                    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+                    let socket =
+                        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                            .unwrap();
                     socket
                         .bind(&std::net::SocketAddr::from(([127, 0, 0, n], 0)).into())
                         .unwrap();
-                    if socket.connect_timeout(&endpoint.into(), Duration::from_millis(500)).is_ok() {
+                    if socket
+                        .connect_timeout(&endpoint.into(), Duration::from_millis(500))
+                        .is_ok()
+                    {
                         let mut stream: TcpStream = socket.into();
-                        stream.set_read_timeout(Some(Duration::from_millis(900))).unwrap();
-                        let name = rustls::pki_types::ServerName::try_from("enroll.invalid").unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(900)))
+                            .unwrap();
+                        let name =
+                            rustls::pki_types::ServerName::try_from("enroll.invalid").unwrap();
                         let mut tls = rustls::ClientConnection::new(config.clone(), name).unwrap();
                         while tls.is_handshaking() {
                             if tls.complete_io(&mut stream).is_err() {
@@ -129,16 +160,37 @@ fn silent_enrolments_from_eight_addresses_do_not_stop_an_approved_join() {
         })
         .collect();
     thread::sleep(Duration::from_millis(2500));
-    let device = root.join("worker");
-    let prepared = ok(&device, &["cluster", "prepare", invite.to_str().unwrap()]);
-    authority.admin(&[
-        "cluster",
-        "approve",
-        &value(&prepared, "node="),
-        &value(&prepared, "fingerprint="),
-    ]);
-    thread::sleep(Duration::from_millis(220));
-    let joined = command(&device, &["cluster", "join", invite.to_str().unwrap()]);
+    let mut refused = Vec::new();
+    for j in 0..joins {
+        let invite = if j == 0 {
+            invite.clone()
+        } else {
+            let file = co.join(format!("worker-{j}.json"));
+            invitation_once(&authority.state, "worker", &file);
+            file
+        };
+        let device = root.join(format!("worker-{j}"));
+        let prepared = ok(&device, &["cluster", "prepare", invite.to_str().unwrap()]);
+        authority.admin(&[
+            "cluster",
+            "approve",
+            &value(&prepared, "node="),
+            &value(&prepared, "fingerprint="),
+        ]);
+        thread::sleep(Duration::from_millis(220));
+        #[cfg(feature = "test-backend")]
+        let via = link.map(|one_way| delay_proxy(endpoint, one_way).to_string());
+        #[cfg(not(feature = "test-backend"))]
+        let via: Option<String> = link.map(|_| unreachable!("a link needs the test backend"));
+        let mut words = vec!["cluster", "join", invite.to_str().unwrap()];
+        if let Some(via) = &via {
+            words.extend(["--via", via.as_str()]);
+        }
+        let joined = command(&device, &words);
+        if !joined.status.success() {
+            refused.push(String::from_utf8_lossy(&joined.stderr).into_owned());
+        }
+    }
     stop.store(true, Ordering::Relaxed);
     for s in silent {
         s.join().unwrap();
@@ -149,9 +201,8 @@ fn silent_enrolments_from_eight_addresses_do_not_stop_an_approved_join() {
         completed.load(Ordering::Relaxed)
     );
     assert!(
-        joined.status.success(),
-        "an approved join was refused while enrolments sat silent: {}",
-        String::from_utf8_lossy(&joined.stderr)
+        refused.is_empty(),
+        "approved joins refused while enrolments sat silent: {refused:?}"
     );
 }
 
