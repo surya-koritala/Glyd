@@ -36,8 +36,10 @@ pub const MAX_HANDSHAKES: usize = 8;
 /// machine tries to join.
 pub const MAX_ENROLMENTS: usize = 16;
 pub const MAX_ENROLMENTS_PER_CLIENT: usize = 2;
-/// An enrolment's TLS handshake ends within this, from the connection's first byte; one that stalls is cut and its place freed.
-pub(crate) const ENROLMENT_HANDSHAKE: Duration = Duration::from_secs(1);
+/// An unauthenticated enrolment (its TLS handshake and its request) ends within this from its admission; one that stalls or goes
+/// silent is cut and its place freed. And where every place is taken, a new enrolment closes the oldest one in its way (the client's own
+/// oldest where its share is full, else the oldest of all) instead of being refused: a held place lasts until the next connection.
+pub(crate) const ENROLMENT_TIME: Duration = Duration::from_secs(1);
 pub(crate) const REQUEST_TIME: Duration = Duration::from_secs(5);
 
 /// The client an address counts as for the budgets: an IPv4 address; an IPv4-mapped IPv6 address as its IPv4 form; another IPv6 address
@@ -69,6 +71,9 @@ struct State {
     enrolments: usize,
     /// enrolment handshakes in progress, by client
     enrolling: BTreeMap<IpAddr, usize>,
+    /// the enrolments in progress, oldest first: their number, client and a handle of their socket (to close the oldest)
+    inflight: VecDeque<(u64, IpAddr, TcpStream)>,
+    next_enrolment: u64,
     registry: BTreeSet<starlings_protocol::NodeId>,
     peers: BTreeMap<IpAddr, (usize, usize)>, // active, admissions in this window
 }
@@ -90,6 +95,8 @@ impl Default for ListenerBudget {
                 handshakes: 0,
                 enrolments: 0,
                 enrolling: BTreeMap::new(),
+                inflight: VecDeque::new(),
+                next_enrolment: 0,
                 peers: BTreeMap::new(),
                 registry: BTreeSet::new(),
             })),
@@ -108,7 +115,7 @@ impl ListenerBudget {
             budget: self.clone(),
             ip,
             handshake: false,
-            enrolment: false,
+            enrolment: None,
             node: Some(node),
         })
     }
@@ -124,15 +131,27 @@ impl ListenerBudget {
         })
     }
     pub(crate) fn acquire(&self, ip: IpAddr, handshake: bool) -> Result<Permit> {
-        self.admit(ip, handshake, false)
+        self.admit(ip, handshake, None)
     }
-    /// An enrolment's handshake: the enrolment budget and the client's share of it, not the other handshakes'.
-    pub(crate) fn acquire_enrolment(&self, ip: IpAddr) -> Result<Permit> {
-        self.admit(ip, false, true)
+    /// An enrolment on `socket`: the enrolment budget and the client's share of it, not the other handshakes'. Where they are full the
+    /// oldest enrolment in the way is closed (its place is free once its thread lets it go) and this one is refused for now: the caller
+    /// tries it again while its probe lasts.
+    pub(crate) fn acquire_enrolment(&self, ip: IpAddr, socket: &TcpStream) -> Result<Permit> {
+        self.admit(ip, false, Some(socket))
     }
-    fn admit(&self, ip: IpAddr, handshake: bool, enrolment: bool) -> Result<Permit> {
+    fn admit(&self, ip: IpAddr, handshake: bool, enrolment: Option<&TcpStream>) -> Result<Permit> {
         let ip = client_key(ip);
         let mut s = self.0.lock().map_err(|_| Error::Denied)?;
+        if enrolment.is_some() {
+            let own = s.enrolling.get(&ip).copied().unwrap_or(0) >= MAX_ENROLMENTS_PER_CLIENT;
+            if own || s.enrolments >= MAX_ENROLMENTS {
+                let oldest = s.inflight.iter().position(|(_, client, _)| !own || *client == ip);
+                if let Some((_, _, socket)) = oldest.and_then(|i| s.inflight.remove(i)) {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                }
+                return Err(Error::Capacity);
+            }
+        }
         if s.window.elapsed() >= Duration::from_secs(1) {
             s.window = Instant::now();
             s.admitted = 0;
@@ -147,9 +166,6 @@ impl ListenerBudget {
             || s.admitted >= 32
             || rate >= 8
             || (handshake && s.handshakes >= MAX_HANDSHAKES)
-            || (enrolment
-                && (s.enrolments >= MAX_ENROLMENTS
-                    || s.enrolling.get(&ip).copied().unwrap_or(0) >= MAX_ENROLMENTS_PER_CLIENT))
             || (!s.peers.contains_key(&ip) && s.peers.len() >= 64)
         {
             return Err(Error::Capacity);
@@ -157,16 +173,22 @@ impl ListenerBudget {
         s.active += 1;
         s.admitted += 1;
         s.handshakes += usize::from(handshake);
-        if enrolment {
+        let mut number = None;
+        if let Some(socket) = enrolment {
+            let handle = socket.try_clone().map_err(|_| Error::Capacity)?;
+            let n = s.next_enrolment;
+            s.next_enrolment += 1;
+            s.inflight.push_back((n, ip, handle));
             s.enrolments += 1;
             *s.enrolling.entry(ip).or_default() += 1;
+            number = Some(n);
         }
         s.peers.insert(ip, (active + 1, rate + 1));
         Ok(Permit {
             budget: self.clone(),
             ip,
             handshake,
-            enrolment,
+            enrolment: number,
             node: None,
         })
     }
@@ -176,11 +198,15 @@ pub(crate) struct Permit {
     /// the client's key (`client_key`)
     ip: IpAddr,
     handshake: bool,
-    enrolment: bool,
+    /// the enrolment's number, while it holds an enrolment place
+    enrolment: Option<u64>,
     node: Option<starlings_protocol::NodeId>,
 }
 impl State {
-    fn end_enrolment(&mut self, client: IpAddr) {
+    fn end_enrolment(&mut self, client: IpAddr, number: u64) {
+        if let Some(i) = self.inflight.iter().position(|(n, _, _)| *n == number) {
+            self.inflight.remove(i);
+        }
         self.enrolments -= 1;
         if let Some(n) = self.enrolling.get_mut(&client) {
             *n -= 1;
@@ -205,28 +231,27 @@ impl Permit {
         }
         state.active -= 1;
         state.handshakes -= usize::from(self.handshake);
-        if self.enrolment {
-            state.end_enrolment(self.ip);
+        if let Some(n) = self.enrolment.take() {
+            state.end_enrolment(self.ip, n);
         }
         if let Some((active, _)) = state.peers.get_mut(&self.ip) {
             *active -= 1;
         }
         self.handshake = false;
-        self.enrolment = false;
         self.node = Some(node);
         Ok(())
     }
 
     pub(crate) fn established(&mut self) {
-        if self.handshake || self.enrolment {
+        if self.handshake || self.enrolment.is_some() {
             if let Ok(mut s) = self.budget.0.lock() {
                 s.handshakes -= usize::from(self.handshake);
-                if self.enrolment {
-                    s.end_enrolment(self.ip);
+                if let Some(n) = self.enrolment {
+                    s.end_enrolment(self.ip, n);
                 }
             }
             self.handshake = false;
-            self.enrolment = false;
+            self.enrolment = None;
         }
     }
 }
@@ -239,8 +264,8 @@ impl Drop for Permit {
             }
             s.active -= 1;
             s.handshakes -= usize::from(self.handshake);
-            if self.enrolment {
-                s.end_enrolment(self.ip);
+            if let Some(n) = self.enrolment {
+                s.end_enrolment(self.ip, n);
             }
             if let Some((active, _)) = s.peers.get_mut(&self.ip) {
                 *active -= 1;
@@ -276,14 +301,18 @@ impl PeerListener {
                     };
                     let permit = match node {
                         Some(node) => self.budget.reconnect(ip, node),
-                        None => self.budget.acquire_enrolment(ip),
+                        None => self.budget.acquire_enrolment(ip, &probe.socket),
                     };
                     let permit = match permit {
                         Ok(permit) => permit,
                         Err(Error::Capacity) => {
                             // A reply can reach the client before the old server slot drops.
-                            // Keep one proved successor per node inside the original deadline.
-                            if node.is_some() && !probes.iter().any(|p| p.verified == node) {
+                            // Keep one proved successor per node inside the original deadline;
+                            // an enrolment waits (inside its probe's second) for the place the
+                            // oldest one in its way frees as it closes.
+                            if node.is_none()
+                                || !probes.iter().any(|p| p.verified == node)
+                            {
                                 probes.push_back(probe);
                             }
                             continue;
@@ -293,10 +322,12 @@ impl PeerListener {
                     if probe.socket.set_nonblocking(false).is_err() {
                         continue;
                     }
+                    // (an enrolment has ENROLMENT_TIME for its handshake and request, all of it)
+                    let time = if node.is_none() { ENROLMENT_TIME } else { REQUEST_TIME };
                     return Ok(Some(IncomingPeer {
                         socket: probe.socket,
                         permit,
-                        deadline: Instant::now() + REQUEST_TIME,
+                        deadline: Instant::now() + time,
                     }));
                 }
                 Ok(None) => probes.push_back(probe),

@@ -19,6 +19,142 @@ static CLI_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn directed_probe_is_background_authenticated_and_expires_on_drain_and_revoke() {
     directed_probe(false);
 }
+/// A TLS client for the enrolment port that checks nothing (the tests' silent enrolments: they
+/// complete the handshake, then send nothing).
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct AnyServer(std::sync::Arc<rustls::crypto::CryptoProvider>);
+#[cfg(target_os = "linux")]
+impl rustls::client::danger::ServerCertVerifier for AnyServer {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.3 only".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// #1192, the re-check: eight addresses keep opening enrolments that complete their TLS handshake
+/// and then send nothing, and keep them open, while an approved machine joins: the join completes.
+/// (An enrolment has one second for its handshake and request together, and where every place is
+/// taken a new one closes the oldest in its way.) Linux only: 127.0.0.2 to .9 are the addresses.
+#[cfg(target_os = "linux")]
+#[test]
+fn silent_enrolments_from_eight_addresses_do_not_stop_an_approved_join() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let co = root.join("coordinator");
+    ok(&co, &["cluster", "init", "--listen", "127.0.0.1:0"]);
+    let authority = Daemon::start(&co);
+    let invite = co.join("worker.json");
+    invitation_once(&authority.state, "worker", &invite);
+    let invitation: serde_json::Value = serde_json::from_slice(&fs::read(&invite).unwrap()).unwrap();
+    let endpoint: std::net::SocketAddr = invitation["endpoint"].as_str().unwrap().parse().unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyServer(provider)))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"starlings-enroll/1".to_vec()];
+    let config = Arc::new(config);
+    let stop = Arc::new(AtomicBool::new(false));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let silent: Vec<_> = (2..10u8)
+        .map(|n| {
+            let (stop, completed, config) = (stop.clone(), completed.clone(), config.clone());
+            thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop.load(Ordering::Relaxed) && held.len() < 80 {
+                    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+                    socket
+                        .bind(&std::net::SocketAddr::from(([127, 0, 0, n], 0)).into())
+                        .unwrap();
+                    if socket.connect_timeout(&endpoint.into(), Duration::from_millis(500)).is_ok() {
+                        let mut stream: TcpStream = socket.into();
+                        stream.set_read_timeout(Some(Duration::from_millis(900))).unwrap();
+                        let name = rustls::pki_types::ServerName::try_from("enroll.invalid").unwrap();
+                        let mut tls = rustls::ClientConnection::new(config.clone(), name).unwrap();
+                        while tls.is_handshaking() {
+                            if tls.complete_io(&mut stream).is_err() {
+                                break;
+                            }
+                        }
+                        if !tls.is_handshaking() {
+                            completed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        held.push((stream, tls));
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                drop(held);
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(2500));
+    let device = root.join("worker");
+    let prepared = ok(&device, &["cluster", "prepare", invite.to_str().unwrap()]);
+    authority.admin(&[
+        "cluster",
+        "approve",
+        &value(&prepared, "node="),
+        &value(&prepared, "fingerprint="),
+    ]);
+    thread::sleep(Duration::from_millis(220));
+    let joined = command(&device, &["cluster", "join", invite.to_str().unwrap()]);
+    stop.store(true, Ordering::Relaxed);
+    for s in silent {
+        s.join().unwrap();
+    }
+    assert!(
+        completed.load(Ordering::Relaxed) >= 16,
+        "the silent enrolments did not complete their handshakes ({})",
+        completed.load(Ordering::Relaxed)
+    );
+    assert!(
+        joined.status.success(),
+        "an approved join was refused while enrolments sat silent: {}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
+}
+
 /// #1192: connections that send part of a TLS hello and stop, from several addresses, kept up while an approved machine joins: the join
 /// completes (enrolment handshakes have a budget of their own with a share for each address, and one that stalls is cut after a second).
 /// Linux only: the loopback addresses 127.0.0.2 and up are the several addresses.
