@@ -4664,18 +4664,33 @@ fn pipeline_fake_engine_two_machine_up_join_and_saved_restart() {
     onboarding(2);
 }
 
-/// A base for `up`'s ports (STARLINGS_TEST_PORT_BASE) whose ports are all free on loopback now.
+/// A base for `up`'s ports (STARLINGS_TEST_PORT_BASE), reserved for as long as the returned
+/// listener lives. Bases are slots 40 ports apart, so two never share a port; a slot is taken by
+/// binding its last port, which `up` never uses, and holding it, so a test in another process
+/// (another CI job on this machine) skips the slot even before `up` has bound the rest. Slots lie
+/// below the systems' ephemeral ranges (32768 and up), where outgoing connections take ports.
 #[cfg(all(feature = "test-backend", unix))]
-fn free_port_base() -> u16 {
+fn reserve_port_base() -> (u16, TcpListener) {
+    const SLOT: u16 = 40;
+    const SLOTS: u32 = 300; // 20000..32000
     let offsets = [0u16, 9, 10, 19, 20, 21, 22, 29, 30, 31, 32];
-    for attempt in 0..200u32 {
-        let base = 20_000 + ((std::process::id() + attempt * 7919) % 40_000) as u16;
-        let held: Vec<_> = offsets
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let first = std::process::id().wrapping_mul(7919) ^ nanos;
+    for attempt in 0..SLOTS {
+        let base = 20_000 + (first.wrapping_add(attempt) % SLOTS) as u16 * SLOT;
+        let Ok(claim) = TcpListener::bind(("127.0.0.1", base + SLOT - 1)) else {
+            continue;
+        };
+        // Free now (nothing else on this machine listens there); released before `up` binds.
+        let free = offsets
             .iter()
             .map_while(|o| TcpListener::bind(("127.0.0.1", base + o)).ok())
-            .collect();
-        if held.len() == offsets.len() {
-            return base;
+            .count();
+        if free == offsets.len() {
+            return (base, claim);
         }
     }
     panic!("no free ports for up");
@@ -4687,7 +4702,8 @@ fn onboarding(machines: u32) {
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
     // ... at offsets from a base a test build moves: one whose ports are free now, so that jobs
     // running side by side on one machine do not meet on 9741
-    let base = free_port_base().to_string();
+    let (base, _claim) = reserve_port_base();
+    let base = base.to_string();
     // Nested state paths must still fit the Unix socket path bound on macOS.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = temp.path().canonicalize().unwrap();
