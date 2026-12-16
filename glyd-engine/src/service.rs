@@ -3612,7 +3612,11 @@ fn kv_request(a: &Args, read: &dyn Fn(&str) -> std::io::Result<String>) -> Resul
             }
             body["messages"] = m;
         }
-        _ => return Err("save names its conversation: --prompt TEXT, or --messages FILE (a JSON array of chat messages; - reads them from the standard input)".into()),
+        _ => {
+            return Err(
+                "save names its conversation: --prompt TEXT, or --messages FILE (a JSON array of chat messages; - reads them from the standard input)".into()
+            )
+        }
     }
     if let Some(salt) = a.flag("cache-salt") {
         body["cache_salt"] = salt.into();
@@ -3662,7 +3666,12 @@ pub fn kv(a: &Args) -> i32 {
                     v["name"].as_str().unwrap_or("?")
                 );
             } else {
-                println!("Restored {} tokens ({} blocks) from {}: a request that begins with them finds them", n("tokens"), n("blocks"), v["name"].as_str().unwrap_or("?"));
+                println!(
+                    "Restored {} tokens ({} blocks) from {}: a request that begins with them finds them",
+                    n("tokens"),
+                    n("blocks"),
+                    v["name"].as_str().unwrap_or("?")
+                );
             }
             0
         }
