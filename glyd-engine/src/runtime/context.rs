@@ -15,6 +15,9 @@ pub struct Context {
     pub figures: crate::ops::Figures,
     /// The engine's first failure (when, and what): nothing is sure of the GPU after one, so `/v1/glyd/info` says the server has failed from then on.
     pub failed: Mutex<Option<(f64, String)>>,
+    /// The engine's device was lost (a sticky device error, `ffi::Error::sticky`): the server ends itself in a moment, and a request that comes meanwhile is
+    /// refused at once (503, `failed`'s words), never sent to the engine.
+    pub lost: std::sync::atomic::AtomicBool,
     /// What `/v1/glyd/info` says that does not change while the server runs (`serve` sets it once the model is loaded).
     pub info: OnceLock<crate::server::Info>,
     /// The `system_fingerprint` of every reply (`server::fingerprint`), made once: by default the fingerprint of what serves the model (the build, the model and its
@@ -265,6 +268,7 @@ impl Context {
             sched: [const { AtomicU64::new(0) }; crate::sched::FIGURES],
             figures: crate::ops::Figures::new(),
             failed: Mutex::new(None),
+            lost: std::sync::atomic::AtomicBool::new(false),
             info: OnceLock::new(),
             fingerprint: OnceLock::new(),
             properties: OnceLock::new(),

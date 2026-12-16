@@ -56,7 +56,7 @@ fn the_ladder_picks_lossless_then_lossy_then_experts_in_ram() {
 
 /// The CPU backend's plan (`cpu_fit`): its weights two bytes a parameter, its keys and values in f32 for the context, the server's own and the margin
 /// kept for the system; the context asked alone, else 8,192 and the shorter ones that fit; refused in words, naming the parts, where none does.
-/// `--device` is cpu or gpu, another word refused.
+/// `--device` is cpu, gpu or metal, another word refused.
 #[test]
 fn the_cpu_backend_plans_in_the_computers_memory() {
     let sh = Shape { embed: 1e8, dense: 9e8, kv_full: 1000.0, release_bits: 16.0, max_ctx: 32768, ..Default::default() };
@@ -82,6 +82,8 @@ fn the_cpu_backend_plans_in_the_computers_memory() {
     let a = |v: &str| crate::args::Args::from(["run", "m", "--device", v].map(String::from));
     assert_eq!((device_asked(&a("cpu")).unwrap(), device_asked(&a("GPU")).unwrap()), (Some(RunsOn::Cpu), Some(RunsOn::Gpu)));
     assert!(device_asked(&a("tpu")).is_err());
+    assert_eq!(device_asked(&a("Metal")).unwrap(), Some(RunsOn::Metal));
+    assert!(RunsOn::Metal.in_host() && RunsOn::Cpu.in_host() && !RunsOn::Gpu.in_host());
     assert_eq!(device_asked(&crate::args::Args::from(["run", "m"].map(String::from))).unwrap(), None);
 }
 
@@ -877,4 +879,61 @@ fn intake_says_what_fit_says() {
     }
     // (and what is still refused is said so: Nemotron 3.5 Lightning at a hummingbird its experts' width does not take)
     assert!(refused.iter().any(|r| r == "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 hummingbird"), "{refused:?}");
+}
+
+/// The Apple GPU runs a dense model the Metal backend runs, at the lossless level, where a Mac has one: `--device cpu` and `gpu` never take it, a lossy
+/// level or a kind it does not run leaves the CPU backend's plan (and `--device metal` refuses them in words), and a computer with no Apple GPU refuses
+/// `--device metal`.
+#[test]
+fn the_apple_gpu_takes_the_dense_models_its_backend_runs() {
+    let dense = crate::runtime::config::ModelConfig::parse(
+        r#"{"architectures": ["GraniteForCausalLM"], "model_type": "granite", "hidden_size": 256, "intermediate_size": 704, "num_hidden_layers": 2,
+        "num_attention_heads": 8, "num_key_value_heads": 2, "vocab_size": 512, "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "max_position_embeddings": 4096,
+        "attention_multiplier": 0.125, "embedding_multiplier": 4.0, "residual_multiplier": 0.5, "logits_scaling": 2.0, "tie_word_embeddings": false}"#,
+    )
+    .unwrap();
+    let a = |v: Option<&str>| {
+        let mut w = vec!["run", "m"];
+        w.extend(v.map(|v| ["--device", v]).into_iter().flatten());
+        crate::args::Args::from(w.into_iter().map(String::from))
+    };
+    for d in ["cpu", "gpu"] {
+        assert!(metal_choice(&a(Some(d)), &dense, true).unwrap().is_none());
+    }
+    match crate::runtime::metal::probe() {
+        Some(g) => {
+            assert_eq!(metal_choice(&a(None), &dense, true).unwrap().map(|g| g.name), Some(g.name.clone()));
+            assert_eq!(metal_choice(&a(Some("metal")), &dense, true).unwrap().map(|g| g.name), Some(g.name));
+            assert!(metal_choice(&a(None), &dense, false).unwrap().is_none());
+            assert!(metal_choice(&a(Some("metal")), &dense, false).unwrap_err().what.contains("lossless level"));
+        }
+        None => {
+            assert!(metal_choice(&a(None), &dense, true).unwrap().is_none());
+            assert!(metal_choice(&a(Some("metal")), &dense, true).unwrap_err().what.contains("Metal names no GPU"));
+        }
+    }
+}
+
+/// The Metal backend's plan counts what it holds: a bf16 release's weights at two bytes, an f16 release's at four (held as f32), an f32 release's at four;
+/// its keys and values as the CPU backend's.
+#[test]
+fn the_metal_plan_counts_an_f16_release_at_four_bytes_a_weight() {
+    let cfg = |dtype: &str| {
+        crate::runtime::config::ModelConfig::parse(&format!(
+            r#"{{"architectures": ["GraniteForCausalLM"], "model_type": "granite", "hidden_size": 256, "intermediate_size": 704, "num_hidden_layers": 2,
+            "num_attention_heads": 8, "num_key_value_heads": 2, "vocab_size": 512, "rms_norm_eps": 1e-5, "max_position_embeddings": 4096, "torch_dtype": "{dtype}"}}"#
+        ))
+        .unwrap()
+    };
+    let at = |dtype: &str| {
+        let c = cfg(dtype);
+        let sh = Shape::from_model(&c).unwrap();
+        (cpu_bytes(&sh, 1024), cpu_bytes(&metal_shape(&sh, &c, None), 1024))
+    };
+    let ((cb, kb), (mb, mkv)) = at("bfloat16");
+    assert_eq!((mb, mkv), (cb, kb), "bf16: as the CPU backend counts it");
+    let ((cf, _), (mf, mfkv)) = at("float16");
+    assert_eq!((cf, mf, mfkv), (cb, 2 * cb, kb), "f16: twice its two bytes a weight on Metal");
+    let ((_, _), (m32, _)) = at("float32");
+    assert_eq!(m32, 2 * cb);
 }
