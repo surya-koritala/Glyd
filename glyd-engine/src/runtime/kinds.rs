@@ -2502,18 +2502,52 @@ pub enum PatchEmbed {
     /// table (role `pos`: a first row the class drops, then `side` x `side` rows in row order) resized bilinearly to the image's grid of patches by the
     /// scale (its side + 0.1) / `side` (`scaled_taps`), the four taps' weighted sum in f32 rounded; the two summed and rounded. No norm after it.
     BiasTable { side: usize },
+    /// RADIO's (Nemotron 3.5 Super-VL's tower, transformers' `RadioPatchEmbeddings`): one product with no bias (role `patch`), the product rounded; plus
+    /// the learned table of `side` x `side` rows (role `pos`) resized bilinearly to a square of the image's longer side in patches and cut to the
+    /// image's grid from its top left (`crop_taps`), the four taps' weighted sum in f32 rounded; the two summed and rounded. Then `prefix` learned rows
+    /// (role `prefix`: the class's tokens and registers) before the patches' rows: the layers read them with the patches, the last stage drops them.
+    LinearCropTable { side: usize, prefix: usize },
 }
 
 impl PatchEmbed {
     /// The learned rows' table's side, where the stage adds one.
     pub fn table_side(&self) -> Option<usize> {
         match *self {
-            PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } | PatchEmbed::LinearTable { side, .. } | PatchEmbed::BiasTable { side } => {
-                Some(side)
-            }
+            PatchEmbed::BiasPositions { side }
+            | PatchEmbed::BiasBuckets { side }
+            | PatchEmbed::LinearTable { side, .. }
+            | PatchEmbed::BiasTable { side }
+            | PatchEmbed::LinearCropTable { side, .. } => Some(side),
             PatchEmbed::LinearRms { .. } => None,
         }
     }
+
+    /// The learned rows the stage puts before an image's patches (`LinearCropTable`'s), which the layers read and the last stage drops.
+    pub fn prefix(&self) -> usize {
+        match *self {
+            PatchEmbed::LinearCropTable { prefix, .. } => prefix,
+            _ => 0,
+        }
+    }
+}
+
+/// The four taps of `PatchEmbed::LinearCropTable`'s table (rows of a `side` x `side` table in row order) and their weights for the patch at `row`, `col`
+/// of an image of `gh` x `gw` patches, as transformers' RADIO resizes the table (`nn.functional.interpolate` of the grid to size (s, s), s the larger
+/// of gh and gw, bilinear, corners not aligned; then its top left gh x gw kept): along each axis the source place max(r (i + 0.5) - 0.5, 0) in f32, r
+/// = side / s in f32 (torch's scale where a size is given), its floor (at most the last) and the next (the last place its own next), weighted 1 - the
+/// fraction and the fraction; a tap's weight the product of its two. A square of the table's own side reads the table as it is.
+pub fn crop_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) -> [(usize, f32); 4] {
+    let s = gh.max(gw);
+    let axis = |i: usize| -> [(usize, f32); 2] {
+        let r = side as f32 / s as f32;
+        let src = (r * (i as f32 + 0.5) - 0.5).max(0.0);
+        let lo = (src as usize).min(side - 1);
+        let hi = if lo < side - 1 { lo + 1 } else { lo };
+        let frac = (src - lo as f32).clamp(0.0, 1.0);
+        [(lo, 1.0 - frac), (hi, frac)]
+    };
+    let (rt, ct) = (axis(row), axis(col));
+    [0, 1, 2, 3].map(|k| (rt[k / 2].0 * side + ct[k % 2].0, rt[k / 2].1 * ct[k % 2].1))
 }
 
 /// The four taps of `PatchEmbed::LinearTable`'s table (rows of a `side` x `side` table in row order) and their weights for the patch at `row`, `col` of
@@ -2644,6 +2678,8 @@ pub enum TowerOut {
     Adapter(Adapter),
     /// One row a block of patches through a merger, a newline row after each row of blocks (`Merger`).
     Merger(Merger),
+    /// One row a block of patches, the block's rows side by side, through an RMS norm and two products (`Shuffle`).
+    Shuffle(Shuffle),
 }
 
 impl std::fmt::Debug for TowerOut {
@@ -2653,6 +2689,7 @@ impl std::fmt::Debug for TowerOut {
             TowerOut::Windows(w) => w.fmt(f),
             TowerOut::Adapter(a) => a.fmt(f),
             TowerOut::Merger(m) => m.fmt(f),
+            TowerOut::Shuffle(m) => m.fmt(f),
         }
     }
 }
@@ -2665,6 +2702,7 @@ impl TowerOut {
             TowerOut::Windows(w) => w.out,
             TowerOut::Adapter(a) => a.out,
             TowerOut::Merger(m) => m.out,
+            TowerOut::Shuffle(m) => m.out,
         }
     }
 
@@ -2672,7 +2710,7 @@ impl TowerOut {
     pub fn mlp(&self) -> Option<&Projector> {
         match self {
             TowerOut::Mlp(p) => Some(p),
-            TowerOut::Windows(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) => None,
+            TowerOut::Windows(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) => None,
         }
     }
 
@@ -2680,7 +2718,7 @@ impl TowerOut {
     pub fn windows(&self) -> Option<&Windows> {
         match self {
             TowerOut::Windows(w) => Some(w),
-            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) => None,
+            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) => None,
         }
     }
 
@@ -2688,7 +2726,7 @@ impl TowerOut {
     pub fn adapter(&self) -> Option<&Adapter> {
         match self {
             TowerOut::Adapter(a) => Some(a),
-            TowerOut::Mlp(_) | TowerOut::Windows(_) | TowerOut::Merger(_) => None,
+            TowerOut::Mlp(_) | TowerOut::Windows(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) => None,
         }
     }
 
@@ -2699,6 +2737,30 @@ impl TowerOut {
             _ => None,
         }
     }
+
+    /// The pixel shuffle's projector, where it is one.
+    pub fn shuffle(&self) -> Option<&Shuffle> {
+        match self {
+            TowerOut::Shuffle(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+/// Nemotron 3.5's way into the text (the release's `vision_projector.vision_final_layernorm`, its pixel shuffle and `mlp1`; transformers'
+/// `NemotronH_Omni_Reasoning_V3MultiModalProjector`): where `norm_eps` is said, a LayerNorm with a bias of each patch's row (roles `proj_norm`,
+/// `proj_norm_bias`: the tower's final norm, which the release has where its text model has draft layers); each block of patches (`Patches::merge` a
+/// side) as one row of its patches' rows side by side in the block's row order (the release's pixel shuffle, version 2: channel c of patch k at k hidden
+/// + c); an RMS norm with a weight of that row (role `proj_merged_norm`, eps `rms_eps`: the square mean in f32, the row times the root and the weight in
+/// f32, rounded once, as Nemotron-H's RMS norm); a product with no bias into `hidden` (role `proj_up`), `act`, a product with no bias into the text's
+/// width `out` (role `proj_down`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shuffle {
+    pub norm_eps: Option<f32>,
+    pub rms_eps: f32,
+    pub hidden: usize,
+    pub act: Act,
+    pub out: usize,
 }
 
 /// Hy4's way into the text (its tower's `perceive`, transformers' `HYV4VLVisionPatchMerger`): an RMS norm with a weight of each patch's row (role

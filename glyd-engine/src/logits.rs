@@ -3496,6 +3496,62 @@ pub fn mistral_vl_random(out: &Path) -> Result<()> {
     manifest_random(&m.to_string(), out, MISTRAL_SEED, true, "Mistral Large vision-language model")
 }
 
+/// Nemotron 3.5's small vision-language model (the `nemotron-vl` case): `kcheck_nh::random`'s text model (four layers "M*ME", 2,688 wide) under the
+/// omni wrapper beside a small RADIO tower of the release's layout and names (patches of 16 in blocks of 2 x 2, a table of 32 x 32 rows resized and cut
+/// to the image, ten rows before the patches, two layers 256 wide of four heads of 64 and an MLP of 512, the tower's final LayerNorm, the projector's RMS
+/// norm and two products into the text's width with relu2 between); its image token and two marks past the text's: the family's case, no release's.
+pub fn nemotron_vl_random(out: &Path) -> Result<()> {
+    let (vh, layers, patch, side, prefix, ph) = (256u64, 2, 16u64, 32u64, 10u64, 512u64);
+    let text: Value = json!({"architectures": ["NemotronHForCausalLM"], "model_type": "nemotron_h", "hidden_size": 2688, "num_hidden_layers": 4,
+        "hybrid_override_pattern": "M*ME", "vocab_size": 4096, "layer_norm_epsilon": 1e-5, "max_position_embeddings": 8192, "mamba_num_heads": 64,
+        "mamba_head_dim": 64, "n_groups": 8, "ssm_state_size": 128, "conv_kernel": 4, "num_attention_heads": 32, "num_key_value_heads": 2, "head_dim": 128,
+        "n_routed_experts": 16, "num_experts_per_tok": 6, "moe_intermediate_size": 1856, "moe_shared_expert_intermediate_size": 3712, "moe_latent_size": null,
+        "routed_scaling_factor": 2.5, "norm_topk_prob": true, "n_group": 1, "topk_group": 1, "n_shared_experts": 1, "mlp_hidden_act": "relu2",
+        "tie_word_embeddings": false, "eos_token_id": 2});
+    let d = 2688u64;
+    let config = json!({"architectures": ["NemotronH_Omni_Reasoning_V3"], "model_type": "nemotron_h_omni", "llm_config": text, "tie_word_embeddings": false,
+        "eos_token_id": 2, "downsample_ratio": 0.5, "img_context_token": "<image>", "img_context_token_id": 4090, "patch_size": patch,
+        "projector_hidden_size": ph, "ps_version": "v2", "sound_config": null, "vit_hidden_size": vh, "vision_final_layernorm": true,
+        "norm_mean": [0.48145466, 0.4578275, 0.40821073], "norm_std": [0.26862954, 0.26130258, 0.27577711],
+        "vision_config": {"model_type": "radio", "hidden_size": vh, "num_hidden_layers": layers, "num_attention_heads": 4, "mlp_ratio": 2.0,
+            "hidden_act": "gelu", "layer_norm_eps": 1e-6, "qkv_bias": true, "patch_size": patch, "max_img_size": side * patch, "num_cls_tokens": 3,
+            "num_registers": 7, "num_channels": 3, "use_swiglu_ffn": false, "min_num_patches": 256, "max_num_patches": 1024}});
+    let at = "vision_model.radio_model.model";
+    let mut tower: Vec<(String, Vec<u64>)> = vec![
+        (format!("{at}.patch_generator.embedder.weight"), vec![vh, 3 * patch * patch]),
+        (format!("{at}.patch_generator.pos_embed"), vec![1, side * side, vh]),
+        (format!("{at}.patch_generator.cls_token.token"), vec![prefix, vh]),
+    ];
+    for l in 0..layers {
+        let p = format!("{at}.blocks.{l}");
+        for (n, shape) in [
+            ("norm1.weight", vec![vh]),
+            ("norm1.bias", vec![vh]),
+            ("attn.qkv.weight", vec![3 * vh, vh]),
+            ("attn.qkv.bias", vec![3 * vh]),
+            ("attn.proj.weight", vec![vh, vh]),
+            ("attn.proj.bias", vec![vh]),
+            ("norm2.weight", vec![vh]),
+            ("norm2.bias", vec![vh]),
+            ("mlp.fc1.weight", vec![2 * vh, vh]),
+            ("mlp.fc1.bias", vec![2 * vh]),
+            ("mlp.fc2.weight", vec![vh, 2 * vh]),
+            ("mlp.fc2.bias", vec![vh]),
+        ] {
+            tower.push((format!("{p}.{n}"), shape));
+        }
+    }
+    tower.extend([
+        ("vision_projector.vision_final_layernorm.weight".to_string(), vec![vh]),
+        ("vision_projector.vision_final_layernorm.bias".to_string(), vec![vh]),
+        ("mlp1.0.weight".to_string(), vec![4 * vh]),
+        ("mlp1.1.weight".to_string(), vec![ph, 4 * vh]),
+        ("mlp1.3.weight".to_string(), vec![d, ph]),
+    ]);
+    let text = serde_json::to_string_pretty(&config).map_err(|e| Error(e.to_string()))?;
+    crate::kcheck_nh::random_vl(out, &text, &tower)
+}
+
 pub fn hy4_vl_random(out: &Path) -> Result<()> {
     let mut m: Value = serde_json::from_str(include_str!("../tests/fixtures/hy4_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
     let mut text: Value = match &m["config"] {
@@ -6338,10 +6394,12 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" => return write_seeing_files(dir, base),
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
+                return write_seeing_files(dir, base)
+            }
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, north, muse, muse-glimmer, hy4-vl, mistral-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -6415,6 +6473,16 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
                 "image_processor_type": "HYV4VLImageProcessor", "merge_size": tower("spatial_merge_size")?, "patch_size": tower("patch_size")?,
                 "temporal_patch_size": tower("temporal_patch_size")?, "resample": 1, "rescale_factor": 1.0 / 255.0,
                 "size": {"longest_edge": 4_194_304, "shortest_edge": 4096}}),
+        ),
+        // (Nemotron 3.5's: a plain template (the release's writes an image part as `<image>`, the server's place for one), the release's processor's
+        // settings with a least and most count of patches of the small tower; the marks around an image's tokens tokens of their own)
+        "nemotron-vl" => (
+            SERVED_PLAIN,
+            vec![("<image>", id("img_context_token_id")?), ("<img>", 4091), ("</img>", 4092)],
+            json!({"downsample_ratio": 0.5, "image_processor_type": "NemotronH_Omni_Reasoning_V3ImageProcessor", "max_model_len": 16384,
+                "min_num_patches": tower("min_num_patches")?, "max_num_patches": tower("max_num_patches")?,
+                "norm_mean": [0.48145466, 0.4578275, 0.40821073], "norm_std": [0.26862954, 0.26130258, 0.27577711],
+                "patch_size": tower("patch_size")?, "rescale_factor": 1.0 / 255.0}),
         ),
         // (Mistral Large's: a plain template (the release's writes an image part as `[IMG]`, the server's place for one), Pixtral's processor with the
         // release's settings but a longest side of 224; the break and end marks tokens of their own)
@@ -10159,6 +10227,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "hunyuan" => hunyuan_random(dir),
         "hy4" => hy4_random(dir),
         "hy4-vl" => hy4_vl_random(dir),
+        "nemotron-vl" => nemotron_vl_random(dir),
         "muse" => crate::muse_ref::random(dir),
         "kimi" => crate::kimi_ref::random(dir, 1, true, 8),
         "kimi-dsa" => crate::kimi_ref::random_dsa(dir),
