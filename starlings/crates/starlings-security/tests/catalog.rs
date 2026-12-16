@@ -594,6 +594,7 @@ fn service_path_rejects_a_renamed_catalog_and_replacement_directory() {
 /// A temporary directory that only its owner can write, whatever the umask: a state directory's checks refuse a group-writable parent, and
 /// `tempfile::tempdir()` makes one under an umask of 002 (a desktop Linux user's default).
 fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));

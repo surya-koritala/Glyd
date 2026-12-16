@@ -5024,6 +5024,7 @@ fn pipeline_fake_engine_a_killed_first_stage_or_coordinator_recovers_after_resta
 /// A temporary directory that only its owner can write, whatever the umask: a state directory's checks refuse a group-writable parent, and
 /// `tempfile::tempdir()` makes one under an umask of 002 (a desktop Linux user's default).
 fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
