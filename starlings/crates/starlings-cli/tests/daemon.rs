@@ -3761,7 +3761,10 @@ fn pipeline_fake_engine_three_and_four_stages_answer_as_two() {
         assert_eq!(head["tokens"], 12);
         assert_eq!(head["tokens_sha256"], tail["tokens_sha256"]);
         for middle in &reports[1..split.len() - 1] {
-            assert_eq!((&middle["first"], &middle["last"]), (&false.into(), &false.into()));
+            assert_eq!(
+                (&middle["first"], &middle["last"]),
+                (&false.into(), &false.into())
+            );
             assert_eq!(middle["tokens"], 0, "{middle}");
             assert_eq!(middle["prefill_steps"], head["prefill_steps"], "{middle}");
             assert_eq!(middle["decode_steps"], tail["decode_steps"], "{middle}");

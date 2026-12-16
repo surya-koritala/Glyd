@@ -200,7 +200,9 @@ impl Steps {
         if stages < 2
             || to >= stages
             || rows == 0
-            || position.checked_add(rows).is_none_or(|end| end > self.context)
+            || position
+                .checked_add(rows)
+                .is_none_or(|end| end > self.context)
         {
             return Err(Error::Invalid);
         }
@@ -917,8 +919,7 @@ impl Warm {
                 (ran, engine.session)
             });
             let control = (|| -> Result<()> {
-                let links = links
-                    .map(|(a, b)| Ok::<_, Error>((bounded(a)?, bounded(b)?)));
+                let links = links.map(|(a, b)| Ok::<_, Error>((bounded(a)?, bounded(b)?)));
                 let [(a, b), (c, d)] = [links[0]?, links[1]?];
                 loop {
                     // The request ends with its lease, or when the daemon stops.
@@ -2355,7 +2356,11 @@ mod tests {
         let mut end = 0;
         for k in 0..steps.most(20) {
             let h = steps.undrafted(k, 1).unwrap();
-            assert_eq!(h.position_start.get(), end, "step {k} starts where the last ended");
+            assert_eq!(
+                h.position_start.get(),
+                end,
+                "step {k} starts where the last ended"
+            );
             assert_eq!(h.sequence.0, k);
             end += h.token_count.get();
         }
@@ -2391,7 +2396,10 @@ mod tests {
         let t = steps.undrafted(3, 0).unwrap();
         assert_eq!(t.dtype, starlings_protocol::TensorHeaderDtype::U32);
         assert_eq!((t.source_stage.get(), t.destination_stage.get()), (2, 0));
-        assert!(steps.undrafted(3, 3).is_err(), "no stage 3 in a pipeline of three");
+        assert!(
+            steps.undrafted(3, 3).is_err(),
+            "no stage 3 in a pipeline of three"
+        );
     }
     #[test]
     fn a_middle_stage_takes_at_most_the_answers_steps() {
