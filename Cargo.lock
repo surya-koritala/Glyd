@@ -2576,6 +2576,7 @@ dependencies = [
  "httparse",
  "mdns-sd",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "socket2",
