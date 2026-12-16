@@ -319,3 +319,13 @@ fn help() {
     #[cfg(feature = "test-backend")]
     println!("Development only: fake-smoke | simulate (simulation, no model execution)");
 }
+
+/// A temporary directory that only its owner can write, whatever the umask: a state directory's checks refuse a group-writable parent, and
+/// `tempfile::tempdir()` makes one under an umask of 002 (a desktop Linux user's default).
+#[cfg(test)]
+fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
+}

@@ -42,7 +42,8 @@ jobs:
     runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.CI_RUNNER && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || matrix.os }}
     # (a pull request runs this only with the full-ci label)
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
-    timeout-minutes: 10
+    # (GitHub's macOS runner takes 9.5 to 10.5 minutes, the tests' own time: at 10 it was cancelled in the daemon pipeline step every night from 2026-12-09)
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 10 }}
     defaults:
       run:
         shell: bash
@@ -230,3 +231,31 @@ jobs:
         run: |
           cargo-deny --workspace --locked check --deny warnings
           cargo-deny --manifest-path starlings/fuzz/Cargo.toml --config starlings/fuzz/deny.toml --locked check --deny warnings
+
+  # A night (or a run by hand) on main that failed opens or adds to the one issue "Main: slow checks failing", as ci.yml's full run does; one that passed
+  # closes it where every report was a Starlings night's (.github/scripts/main-checks.sh starlings). Without it a week of red nights went unseen.
+  main-issue:
+    name: Starlings' nightly on main (the rolling issue)
+    needs: [core, windows, dependencies]
+    # (not where the run itself was cancelled; a job that timed out is a failure here)
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      # (a job's annotations: whether it died with its runner, .github/scripts/runner-lost.sh)
+      checks: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          RESULT: ${{ (needs.core.result == 'success' && needs.windows.result == 'success' && needs.dependencies.result == 'success') && 'success' || 'failure' }}
+        run: bash .github/scripts/main-checks.sh starlings

@@ -69,8 +69,8 @@ mod tests {
 
     #[test]
     fn identity_covers_bytes_names_and_templates_but_not_absolute_paths() {
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
+        let a = crate::private_tempdir().unwrap();
+        let b = crate::private_tempdir().unwrap();
         for root in [a.path(), b.path()] {
             for (name, bytes) in [
                 ("config.json", b"config".as_slice()),
@@ -106,7 +106,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hub_blob_symlinks_are_hashed_and_directory_symlinks_are_refused() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::private_tempdir().unwrap();
         let blob = tempfile::NamedTempFile::new().unwrap();
         fs::write(blob.path(), b"weights").unwrap();
         fs::write(root.path().join("config.json"), b"{}").unwrap();

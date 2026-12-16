@@ -4,7 +4,7 @@ use std::process::Command;
 
 #[test]
 fn local_catalog_flow_preserves_explicit_approval_and_has_no_inference_claim() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let state = root.join("state");
     let run = |args: &[&str]| {
@@ -119,4 +119,13 @@ fn local_catalog_flow_preserves_explicit_approval_and_has_no_inference_claim() {
     assert!(!run(&["model", "ready", id]).status.success());
     assert!(run(&["model", "revoke", id]).status.success());
     assert!(!run(&["model", "check", id]).status.success());
+}
+
+/// A temporary directory that only its owner can write, whatever the umask: a state directory's checks refuse a group-writable parent, and
+/// `tempfile::tempdir()` makes one under an umask of 002 (a desktop Linux user's default).
+fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
 }

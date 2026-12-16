@@ -25,7 +25,7 @@ fn source(path: &std::path::Path) -> (PrivateDir, Vec<u8>) {
 
 #[test]
 fn exact_identity_approval_and_restart_are_distinct() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let (dir, draft) = source(&root.join("source"));
     let manifest = seal(&draft, &dir).unwrap();
@@ -95,7 +95,7 @@ fn exact_identity_approval_and_restart_are_distinct() {
 
 #[test]
 fn unsafe_incomplete_truncated_and_tampered_inputs_never_approve() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let (dir, draft) = source(&temp.path().join("source"));
     let mut catalog = Catalog::open(&temp.path().join("catalog")).unwrap();
     assert!(
@@ -146,7 +146,7 @@ fn unsafe_incomplete_truncated_and_tampered_inputs_never_approve() {
 #[cfg(unix)]
 #[test]
 fn source_symlinks_are_rejected_before_hashing() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let path = temp.path().join("source");
     let (dir, draft) = source(&path);
     std::fs::remove_file(path.join("config.json")).unwrap();
@@ -157,7 +157,7 @@ fn source_symlinks_are_rejected_before_hashing() {
 #[test]
 fn interrupted_and_corrupt_imports_resume_without_publishing_partial_content() {
     use std::io::Read;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let (dir, draft) = source(&temp.path().join("source"));
     let manifest = seal(&draft, &dir).unwrap();
     let mut catalog = Catalog::open(&temp.path().join("cache")).unwrap();
@@ -223,7 +223,7 @@ fn interrupted_and_corrupt_imports_resume_without_publishing_partial_content() {
 
 #[test]
 fn pins_survive_restart_revocation_quota_pressure_and_orphan_cleanup() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let (source, draft) = source(&root.join("source"));
     let manifest = seal(&draft, &source).unwrap();
@@ -290,7 +290,7 @@ fn pins_survive_restart_revocation_quota_pressure_and_orphan_cleanup() {
 #[test]
 fn failed_object_publication_preserves_pinned_content_and_can_be_retried() {
     use std::{io::Read, os::unix::fs::PermissionsExt};
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let source_path = root.join("source");
     let (source, draft) = source(&source_path);
@@ -364,7 +364,7 @@ fn failed_object_publication_preserves_pinned_content_and_can_be_retried() {
 #[test]
 fn preloaded_import_is_read_only_and_cannot_follow_an_escaping_symlink() {
     use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let source_path = temp.path().join("source");
     let (dir, draft) = source(&source_path);
     let manifest = seal(&draft, &dir).unwrap();
@@ -401,7 +401,7 @@ fn preloaded_import_is_read_only_and_cannot_follow_an_escaping_symlink() {
 
 #[test]
 fn service_paths_and_quarantine_preserve_approved_objects_across_restart() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let (source, draft) = source(&root.join("source"));
     let manifest = seal(&draft, &source).unwrap();
@@ -442,7 +442,7 @@ fn service_paths_and_quarantine_preserve_approved_objects_across_restart() {
 #[test]
 fn cleanup_receipt_binds_launch_and_recovery_preserves_pins_until_commit() {
     use starlings_security::catalog::ServicePhase;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let (source, draft) = source(&root.join("source"));
     let manifest = seal(&draft, &source).unwrap();
@@ -523,7 +523,7 @@ fn cleanup_receipt_binds_launch_and_recovery_preserves_pins_until_commit() {
 fn failed_recovery_write_and_legacy_quarantine_never_release_objects() {
     use starlings_security::catalog::ServicePhase;
     use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let (source, draft) = source(&root.join("source"));
     let manifest = seal(&draft, &source).unwrap();
@@ -570,7 +570,7 @@ fn failed_recovery_write_and_legacy_quarantine_never_release_objects() {
 #[cfg(unix)]
 #[test]
 fn service_path_rejects_a_renamed_catalog_and_replacement_directory() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let (source, draft) = source(&root.join("source"));
     let manifest = seal(&draft, &source).unwrap();
@@ -589,4 +589,13 @@ fn service_path_rejects_a_renamed_catalog_and_replacement_directory() {
         catalog.asset_path(&manifest.manifest_digest, "config.json"),
         Err(Error::Denied)
     );
+}
+
+/// A temporary directory that only its owner can write, whatever the umask: a state directory's checks refuse a group-writable parent, and
+/// `tempfile::tempdir()` makes one under an umask of 002 (a desktop Linux user's default).
+fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
 }
