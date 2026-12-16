@@ -73,9 +73,9 @@
   },
   "nemotron_bolt_config.json": {
     "blocks": 88,
-    "tensors": 28331,
-    "kinds": "c7777cdedb111351",
-    "weights": "ca5c2b4fec31bc66",
+    "tensors": 28721,
+    "kinds": "350279db232e7f84",
+    "weights": "bbef1e98b8d68a63",
     "plan": "c8ae44e742c4ade2",
     "family": "NemotronH"
   },
@@ -585,9 +585,9 @@
   },
   "headers/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16.json": {
     "blocks": 88,
-    "tensors": 28331,
-    "kinds": "c7777cdedb111351",
-    "weights": "ca5c2b4fec31bc66",
+    "tensors": 28721,
+    "kinds": "350279db232e7f84",
+    "weights": "bbef1e98b8d68a63",
     "plan": "c8ae44e742c4ade2",
     "family": "NemotronH"
   },
@@ -601,9 +601,9 @@
   },
   "headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json": {
     "blocks": 88,
-    "tensors": 41643,
-    "kinds": "b4abbc3efab21433",
-    "weights": "6a70bb6ab024b79a",
+    "tensors": 42035,
+    "kinds": "1da8a1f16e27963f",
+    "weights": "91618e5d1b133c99",
     "plan": "dd7e1bb9dd78f44e",
     "family": "NemotronH"
   },

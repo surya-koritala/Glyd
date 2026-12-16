@@ -105,6 +105,8 @@ pub struct RefTower {
     proj_down: (Vec<f32>, Option<Vec<f32>>),
     /// The window projectors, a tap each (`TowerOut::Windows`; else none, and the three tensors above are its MLP projector's).
     windows: Vec<Window>,
+    /// The learned rows before an image's patches (`PatchEmbed::LinearCropTable`; else empty).
+    prefix: Vec<f32>,
 }
 
 /// What `RefTower::run` gives: the rows of the image's tokens (f32 values, bf16 where the rounding is), and the patches' rows after the patch stage and
@@ -165,11 +167,20 @@ impl RefTower {
                             _ => h,
                         };
                         let wb = |r: &str, rows: usize, cols: usize| -> Result<Wb> { Ok((get(at, r, rows * cols)?, get(at, &format!("{r}_bias"), rows)?)) };
+                        // (q, k and v three tensors, or one that holds the three a third each, RADIO's)
+                        let (q, k, v) = match roles.tensor(at, "qkv") {
+                            Ok(_) => {
+                                let (w, b) = wb("qkv", 3 * h, h)?;
+                                let part = |i: usize| (w[i * h * h..(i + 1) * h * h].to_vec(), b[i * h..(i + 1) * h].to_vec());
+                                (part(0), part(1), part(2))
+                            }
+                            Err(_) => (wb("q", h, h)?, wb("k", h, h)?, wb("v", h, h)?),
+                        };
                         let plain = Box::new(Plain {
                             norm_in: wb("norm_in", h, 1)?,
-                            q: wb("q", h, h)?,
-                            k: wb("k", h, h)?,
-                            v: wb("v", h, h)?,
+                            q,
+                            k,
+                            v,
                             o: wb("o", h, h)?,
                             norm_ffn: wb("norm_ffn", wide, 1)?,
                             up: wb("up", layer.inter, wide)?,
@@ -208,9 +219,33 @@ impl RefTower {
             PatchEmbed::LinearTable { side, .. } => (get(None, "embed_norm", h)?, get(None, "pos", side * side * h)?, get(None, "embed_norm_bias", h)?),
             // (Hy4's: the product's bias, and the table with the first row its class drops)
             PatchEmbed::BiasTable { side } => (get(None, "patch_bias", h)?, get(None, "pos", (side * side + 1) * h)?, Vec::new()),
+            // (RADIO's: the table alone; its prefix's rows below)
+            PatchEmbed::LinearCropTable { side, .. } => (Vec::new(), get(None, "pos", side * side * h)?, Vec::new()),
         };
         let p = match &t.projector {
             TowerOut::Mlp(p) => p,
+            TowerOut::Shuffle(g) => {
+                let m = h * t.patches.merge * t.patches.merge;
+                let pre = t.embed.prefix();
+                return Ok(RefTower {
+                    t: t.clone(),
+                    patch,
+                    embed_norm,
+                    embed_bias,
+                    pos,
+                    layers,
+                    proj_norm: match g.norm_eps {
+                        Some(_) => (get(None, "proj_norm", h)?, get(None, "proj_norm_bias", h)?),
+                        None => (Vec::new(), Vec::new()),
+                    },
+                    proj_merged: Some((get(None, "proj_merged_norm", m)?, Vec::new())),
+                    proj_up: (get(None, "proj_up", g.hidden * m)?, None),
+                    proj_mid: Vec::new(),
+                    proj_down: (get(None, "proj_down", g.out * g.hidden)?, None),
+                    windows: Vec::new(),
+                    prefix: if pre > 0 { get(None, "prefix", pre * h)? } else { Vec::new() },
+                });
+            }
             TowerOut::Merger(g) => {
                 let m = h * t.patches.merge * t.patches.merge;
                 return Ok(RefTower {
@@ -226,6 +261,7 @@ impl RefTower {
                     proj_mid: get(None, "newline", g.out)?,
                     proj_down: (get(None, "proj_down", g.out * g.hidden)?, Some(get(None, "proj_down_bias", g.out)?)),
                     windows: Vec::new(),
+                    prefix: Vec::new(),
                 });
             }
             TowerOut::Adapter(a) => {
@@ -243,6 +279,7 @@ impl RefTower {
                     proj_mid: get(None, "proj_mid", a.hidden * a.hidden)?,
                     proj_down: (get(None, "proj_down", a.out * a.hidden)?, None),
                     windows: Vec::new(),
+                    prefix: Vec::new(),
                 });
             }
             TowerOut::Windows(w) => {
@@ -288,6 +325,7 @@ impl RefTower {
                     proj_mid: Vec::new(),
                     proj_down: none(),
                     windows,
+                    prefix: Vec::new(),
                 });
             }
         };
@@ -318,6 +356,7 @@ impl RefTower {
                 proj_mid: get(None, "proj_merge", h * m)?,
                 proj_down: (get(None, "proj_down", p.out * p.hidden)?, bias("proj_down_bias", p.out)?),
                 windows: Vec::new(),
+                prefix: Vec::new(),
             });
         }
         Ok(RefTower {
@@ -333,6 +372,7 @@ impl RefTower {
             proj_mid: Vec::new(),
             proj_down: (get(None, "proj_down", p.out * p.hidden)?, bias("proj_down_bias", p.out)?),
             windows: Vec::new(),
+            prefix: Vec::new(),
         })
     }
 
@@ -353,7 +393,7 @@ impl RefTower {
             PatchEmbed::LinearRms { eps } => {
                 return Ok(rows(n, |i| rms(&product(&self.patch, None, &patches[i * pd..(i + 1) * pd], r), &self.embed_norm, eps, r)).concat())
             }
-            PatchEmbed::LinearTable { .. } | PatchEmbed::BiasTable { .. } => {
+            PatchEmbed::LinearTable { .. } | PatchEmbed::BiasTable { .. } | PatchEmbed::LinearCropTable { .. } => {
                 return err("a patch stage of a resampled table: its image's grid is wanted (`embed_grid`)")
             }
             PatchEmbed::BiasPositions { side } => (0..n).map(|i| i % (side * side)).collect(),
@@ -380,8 +420,25 @@ impl RefTower {
     /// rounded, then the LayerNorm with its bias; rounded at `r`'s points.
     /// Hy4's (`PatchEmbed::BiasTable`): each patch's product with its bias (rounded), plus the resized table's four taps (`kinds::scaled_taps`: their
     /// weighted sum in f32, rounded), the sum rounded; no norm.
+    /// RADIO's (`PatchEmbed::LinearCropTable`): each patch's product (no bias, rounded), plus the table resized and cut (`kinds::crop_taps`: the four
+    /// taps' weighted sum in f32, rounded), the sum rounded; the prefix's learned rows before the patches' rows.
     pub fn embed_grid(&self, patches: &[f32], gh: usize, gw: usize, r: Rounding) -> Result<Vec<f32>> {
         let (pd, h) = (self.t.patches.dim(), self.t.hidden);
+        if let PatchEmbed::LinearCropTable { side, .. } = self.t.embed {
+            let n = gh * gw;
+            if patches.len() != n * pd {
+                return err(format!("{} values of patches of {pd} for {gh} x {gw} patches", patches.len()));
+            }
+            let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+            let rc = places(gh, gw, self.t.patches.merge);
+            let rows_of = rows(n, |i| {
+                let (row, col) = rc[i];
+                let taps = crate::runtime::kinds::crop_taps(row, col, gh, gw, side);
+                let e = product(&self.patch, None, &patches[i * pd..(i + 1) * pd], r);
+                (0..h).map(|c| rd(e[c] + rd(taps.iter().fold(0f32, |a, &(at, w)| a + self.pos[at * h + c] * w)))).collect()
+            });
+            return Ok(self.prefix.iter().copied().chain(rows_of.concat()).collect());
+        }
         if let PatchEmbed::BiasTable { side } = self.t.embed {
             let n = gh * gw;
             if patches.len() != n * pd {
@@ -481,7 +538,7 @@ impl RefTower {
             return err(format!("an image of {gh} x {gw} patches and {} values, where the tower takes whole blocks of {mg} x {mg}", patches.len()));
         }
         let mut x: Vec<f32> = match t.embed {
-            PatchEmbed::LinearTable { .. } | PatchEmbed::BiasTable { .. } => self.embed_grid(patches, gh, gw, r)?,
+            PatchEmbed::LinearTable { .. } | PatchEmbed::BiasTable { .. } | PatchEmbed::LinearCropTable { .. } => self.embed_grid(patches, gh, gw, r)?,
             _ => self.embed_at(patches, r),
         };
         let embedded = x.clone();
@@ -491,7 +548,7 @@ impl RefTower {
             after.push(x.clone());
         }
         let out = match &t.projector {
-            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) => self.project_grid(&x, gw, r),
+            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) => self.project_grid(&x, gw, r),
             TowerOut::Windows(w) => {
                 let mut out = Vec::new();
                 for (k, tap) in w.taps.iter().enumerate() {
@@ -657,9 +714,9 @@ impl RefTower {
     pub fn layer_at(&self, l: usize, x: &[f32], gh: usize, gw: usize, r: Rounding) -> Result<Vec<f32>> {
         let (t, h) = (&self.t, self.t.hidden);
         let layer = self.layers.get(l).ok_or_else(|| Error(format!("the tower has no layer {l}")))?;
-        let (kind, n) = (t.layers[l], gh * gw);
+        let (kind, n) = (t.layers[l], gh * gw + t.embed.prefix());
         if x.len() != n * h {
-            return err(format!("{} values for {gh} x {gw} patches of {h}", x.len()));
+            return err(format!("{} values for {gh} x {gw} patches of {h} and {} rows before them", x.len(), t.embed.prefix()));
         }
         let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
         if let Mix::Windowed(p) = &layer.mix {
@@ -803,13 +860,15 @@ impl RefTower {
     fn windowed_at(&self, p: &Plain, kind: crate::runtime::kinds::TowerLayer, x: &[f32], gh: usize, gw: usize, r: Rounding) -> Result<Vec<f32>> {
         let h = self.t.hidden;
         let TowerMixer::Windowed { heads, act: a, theta, window } = kind.mixer else { return err("not a windowed layer") };
-        let (n, hd) = (gh * gw, h / heads);
-        if x.len() != n * h || heads == 0 || hd % 4 != 0 {
-            return err(format!("{} values for {gh} x {gw} patches of {h} in {heads} heads", x.len()));
+        // (the prefix's rows before the patches' (RADIO's): read over the whole image, unturned: place (0, 0) in window 0)
+        let pre = self.t.embed.prefix();
+        let (n, hd) = (gh * gw + pre, h / heads);
+        if x.len() != n * h || heads == 0 || hd % 4 != 0 || (pre > 0 && (window != 0 || theta != 0.0)) {
+            return err(format!("{} values for {gh} x {gw} patches of {h} in {heads} heads, {pre} rows before them", x.len()));
         }
         let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
         let lin = |wb: &Wb, row: &[f32]| product(&wb.0, Some(&wb.1), row, r);
-        let rc = places(gh, gw, self.t.patches.merge);
+        let rc: Vec<(usize, usize)> = std::iter::repeat_n((0, 0), pre).chain(places(gh, gw, self.t.patches.merge)).collect();
         let unit: Vec<usize> = rc.iter().map(|&(row, col)| if window == 0 { 0 } else { crate::runtime::kinds::window_of(row, col, gw, window) }).collect();
         // the rotary's cos and sin of each patch: a quarter of a head's channels by its column + 1, a quarter by its row + 1, twice over
         let q4 = hd / 4;
@@ -900,6 +959,25 @@ impl RefTower {
                 let row: Vec<f32> = (0..h * m).map(|j| block[(j % m) * h + j / m]).collect();
                 let up: Vec<f32> = product(&self.proj_up.0, self.proj_up.1.as_deref(), &row, r).iter().map(|&u| rd(act(g.act, u))).collect();
                 product(&self.proj_down.0, self.proj_down.1.as_deref(), &up, r)
+            })
+            .concat();
+        }
+        // (the pixel shuffle's, Nemotron's: the prefix's rows dropped, the final LayerNorm where it has one, a block's rows side by side, the RMS norm
+        // rounded once, two products with no bias and the activation between)
+        if let TowerOut::Shuffle(g) = &t.projector {
+            let m = t.patches.merge * t.patches.merge;
+            let x = &x[t.embed.prefix() * h..];
+            let normed: Vec<f32> = match g.norm_eps {
+                Some(eps) => x.chunks(h).flat_map(|row| layer_norm(row, &self.proj_norm, eps, r)).collect(),
+                None => x.to_vec(),
+            };
+            let w = self.proj_merged.as_ref().map_or(&[][..], |wb| &wb.0[..]);
+            return rows(x.len() / h / m, |i| {
+                let block = &normed[i * m * h..(i + 1) * m * h];
+                let rs = 1.0 / (block.iter().map(|v| v * v).sum::<f32>() / block.len() as f32 + g.rms_eps).sqrt();
+                let row: Vec<f32> = block.iter().zip(w).map(|(&v, &w)| rd(v * rs * w)).collect();
+                let up: Vec<f32> = product(&self.proj_up.0, None, &row, r).iter().map(|&u| rd(act(g.act, u))).collect();
+                product(&self.proj_down.0, None, &up, r)
             })
             .concat();
         }
@@ -1649,6 +1727,67 @@ pub(crate) mod tests {
         for i in 0..16 {
             assert_eq!(table_taps(i / 4, i % 4, 4, 4, 4)[0], (i, 1.0), "patch {i}");
         }
+    }
+
+    /// RADIO's table resized and cut (`kinds::crop_taps`) against torch 2.13's `interpolate` of the same 4 x 4 table (row r, column c: 10 r + c + a quarter
+    /// of (7 r + 3 c) mod 5) to a square of the grid's longer side, bilinear, corners not aligned, in f32, its top left kept: every place within 1e-5
+    /// (the four taps' sums in another order).
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn radios_table_is_resized_and_cut_as_torch_does_it() {
+        use crate::runtime::kinds::crop_taps;
+        let side = 4;
+        let table: Vec<f32> = (0..side * side).map(|i| (10 * (i / side) + i % side) as f32 + 0.25 * ((7 * (i / side) + 3 * (i % side)) % 5) as f32).collect();
+        let torch: [((usize, usize), &[f32]); 3] = [
+            (
+                (3, 5),
+                &[
+                    0.0,
+                    1.2250001430511475,
+                    2.0,
+                    2.7749998569488525,
+                    4.0,
+                    7.350000381469727,
+                    7.96250057220459,
+                    8.912500381469727,
+                    9.862500190734863,
+                    10.475000381469727,
+                    15.75,
+                    16.100000381469727,
+                    16.8125,
+                    17.712499618530273,
+                    18.5,
+                ],
+            ),
+            (
+                (7, 2),
+                &[
+                    0.0,
+                    0.6250000596046448,
+                    3.750000476837158,
+                    4.215561389923096,
+                    9.75,
+                    9.96045970916748,
+                    15.750000953674316,
+                    15.928571701049805,
+                    21.660717010498047,
+                    21.871173858642578,
+                    26.946430206298828,
+                    27.411991119384766,
+                    30.25,
+                    30.875,
+                ],
+            ),
+            ((2, 2), &[5.8125, 8.0625, 26.1875, 27.8125]),
+        ];
+        for ((gh, gw), want) in torch {
+            for (i, &w) in want.iter().enumerate() {
+                let got = crop_taps(i / gw, i % gw, gh, gw, side).iter().fold(0f32, |a, &(at, x)| a + table[at] * x);
+                assert!((got - w).abs() <= 1e-5, "{gh} x {gw}, place {i}: {got} against {w}");
+            }
+        }
+        // (a square of the table's own side is the table)
+        assert!((0..side * side).all(|i| crop_taps(i / side, i % side, side, side, side)[0] == (i, 1.0)));
     }
 
     /// Hy4's table resized to a grid (`kinds::scaled_taps`) against torch 2.13's `interpolate` of the same 4 x 4 table (row r, column c: 10 r + c + a

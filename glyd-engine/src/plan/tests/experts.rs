@@ -478,10 +478,10 @@ fn nemotron_bolt_is_sized_a_layer_by_its_own_experts() {
     assert_eq!((alike.routed_read, alike.routed_share, alike.routed_active()), (0.0, 0.0, alike.routed * 22.0 / 512.0));
     let no = sizing::level_of(&a, "nvidia/B", name, Layout::Hummingbird, &c, None, None, None).map(|_| ()).unwrap_err();
     assert!(no.what.contains("at the hummingbird level, whose packs and places hold one count and one width for every layer"), "{}", no.what);
-    // (a card that does not hold the level: places a layer, each layer's own bytes)
+    // (a card that does not hold the level: places a layer, each layer's own bytes; the room of its RADIO tower for an image of the most pixels kept beside them)
     for (layout, src) in sources.iter().filter(|s| s.0 != Layout::Int6) {
         let mut before = 0;
-        for (free, slots) in [(15.2f64, [61, 65]), (23.0, [126, 144])] {
+        for (free, slots) in [(15.2f64, [56, 60]), (23.0, [121, 139])] {
             let p = sizing::lossy_plan_with(&a, "nvidia/B", *layout, &c, None, (free * (1u64 << 30) as f64) as u64, "NVIDIA RTX 4090", None, Some(56 << 30))
                 .unwrap();
             let k = p.experts.expect("a cache");

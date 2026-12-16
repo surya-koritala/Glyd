@@ -1111,8 +1111,20 @@ pub const PUZZLE: &str = r#"{"architectures": ["NemotronH_Omni_Reasoning_V3"], "
     "moe_latent_size": 512, "routed_scaling_factor": 2.5, "norm_topk_prob": true, "n_group": 1, "topk_group": 1, "n_shared_experts": 1,
     "mlp_hidden_act": "relu2", "hidden_act": "relu2", "scoring_func": "sigmoid", "use_qk_norm": false, "tie_word_embeddings": false, "eos_token_id": 2}}"#;
 
+/// `random`'s text model under the omni wrapper beside a small RADIO vision tower and its projector (`describe::radio_tower`; the `nemotron-vl` case of
+/// `logitsmodel`): the config `text` (the wrapper's), the tower's tensors `tower` (names and shapes, random: a norm's weight about 1, a bias a tenth,
+/// the table and the prefix's rows within a half, a matrix within its inputs' count's root).
+pub fn random_vl(out: &Path, text: &str, tower: &[(String, Vec<u64>)]) -> Result<()> {
+    random_with(out, text, 0x2026_1216_0000_0001, tower)
+}
+
 /// The model of the config `text` in `out`, every tensor its reader loads (`ConfigNemotronH::packs` and `kept`, in their order) in its dtype and shape, random from `seed`.
 fn random_of(out: &Path, text: &str, seed: u64) -> Result<()> {
+    random_with(out, text, seed, &[])
+}
+
+/// `random_of`, with the tensors `extra` (a vision tower's: names and shapes, bf16) after the text model's.
+fn random_with(out: &Path, text: &str, seed: u64, extra: &[(String, Vec<u64>)]) -> Result<()> {
     let c = ConfigNemotronH::parse(text, "random", None)?;
     let mut r = seed;
     let mut uni = |a: f32, b: f32| {
@@ -1154,6 +1166,20 @@ fn random_of(out: &Path, text: &str, seed: u64) -> Result<()> {
             crate::weights::as_bytes(&(0..n).map(|_| bf(uni(lo, hi))).collect::<Vec<u16>>()).to_vec()
         };
         tensors.push((t.name.clone(), t.dtype, t.shape.clone(), bytes));
+    }
+    for (name, shape) in extra {
+        let n: u64 = shape.iter().product();
+        let (lo, hi) = match name {
+            _ if name.ends_with(".bias") => (-0.1, 0.1),
+            _ if shape.len() == 1 => (0.9, 1.1),
+            _ if name.contains("pos_embed") || name.contains("cls_token") => (-0.5, 0.5),
+            _ => {
+                let a = (3.0 / *shape.last().unwrap_or(&1) as f32).sqrt();
+                (-a, a)
+            }
+        };
+        let bytes = crate::weights::as_bytes(&(0..n).map(|_| bf(uni(lo, hi))).collect::<Vec<u16>>()).to_vec();
+        tensors.push((name.clone(), "BF16", shape.clone(), bytes));
     }
     io(std::fs::create_dir_all(out))?;
     io(std::fs::write(out.join("config.json"), text))?;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north|muse|muse-glimmer|hy4-vl|mistral-vl DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
 refusal of an image by a model that reads text alone; clips of audio on the one whose family reads them too (Muse Spark's). The models' words are random
 characters: what is checked is what a client can rely on whatever the weights write. Each picture and clip is made here and sent as base64 or a data:
 URL, so nothing is fetched.
@@ -138,6 +138,15 @@ class Settings:
             self.marks = lambda w, h: self.pixtral(w, h)[0]
             self.row_marks = self.marks
             return
+        if config.get("model_type") == "nemotron_h_omni":
+            # (Nemotron 3.5's processor: the picture's grid of patches near its own within the least and most count of patches, the most lowered to the
+            # server's 1,048,576 pixels, each side whole blocks of 2 x 2; its tokens a block each between two marks)
+            self.image_token = config["img_context_token_id"]
+            self.least, self.most = ip["min_num_patches"], min(ip["max_num_patches"], (1 << 20) // (self.patch * self.patch))
+            self.least = min(self.least, self.most)
+            self.tokens = lambda w, h: self.grid_of(w, h)[0] * self.grid_of(w, h)[1] // 4
+            self.marks = lambda w, h: 2
+            return
         if config.get("model_type") in ("muse_spark", "muse_glimmer"):
             # (Muse Spark's processor, which is Muse Glimmer's: the image resized whole to the grid of blocks of 2 x 2 patches nearest its shape within its count of tokens, the
             # count lowered to the server's 1,048,576 pixels; its tokens between two marks)
@@ -163,6 +172,20 @@ class Settings:
             if config.get("model_type") == "hy_v4_vl":
                 # (Hy4's: each row of blocks ends with a token of its own, the merger's line end)
                 self.tokens = self.lines
+
+    def grid_of(self, w, h):
+        """Nemotron 3.5's processor's grid of patches (its `_compute_target_patches`, blocks of 2 x 2)."""
+        ch, cw = round(h / self.patch + 0.5), round(w / self.patch + 0.5)
+        factor = min(math.sqrt(self.most / (ch * cw)), 1.0)
+        th, tw = math.floor(factor * ch), math.floor(factor * cw)
+        if self.most > self.least and th * tw < self.least:
+            up = math.sqrt(self.least / (th * tw))
+            th, tw = math.ceil(up * th), math.ceil(up * tw)
+        if th % 2:
+            th = th + 1 if (th + 1) * tw <= self.most else max(2, th - 1)
+        if tw % 2:
+            tw = tw + 1 if th * (tw + 1) <= self.most else max(2, tw - 1)
+        return th, tw
 
     def pixtral(self, w, h):
         """Pixtral's processor's rows and columns of blocks: both sides divided by the larger of each over the longest side and floored where that is past 1."""
