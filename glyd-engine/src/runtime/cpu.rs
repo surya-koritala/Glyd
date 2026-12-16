@@ -81,7 +81,7 @@ pub fn put_token_map(m: &mut RefModel, dir: &Path) -> Result<()> {
 }
 
 /// The sample of a row of logits: its largest (the first of equals, the smaller token, as a draw's candidates order them).
-fn largest(l: &[f32]) -> Sample {
+pub(crate) fn largest(l: &[f32]) -> Sample {
     let (token, logit) = l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b });
     Sample { token: token as u32, logit, logprob: None }
 }
