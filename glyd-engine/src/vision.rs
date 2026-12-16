@@ -457,7 +457,7 @@ impl Prep {
     /// the splice's (tokenizer.json). Anything else is refused in words.
     fn load_pixtral(dir: &Path, t: &crate::runtime::kinds::TowerDesc, max_pixels: Option<usize>) -> Result<Prep> {
         let (p, pc) = settings(dir)?;
-        let num = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
+        let int = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
         let cut = &t.patches;
         let class = pc.get("image_processor_type").and_then(Value::as_str);
         let off = ["do_resize", "do_rescale", "do_normalize", "do_convert_rgb"].iter().any(|k| pc.get(k).and_then(Value::as_bool) == Some(false));
@@ -478,8 +478,8 @@ impl Prep {
             return err(format!("{}: no mean, deviation or longest edge a channel, where Pixtral's processor has them", p.display()));
         };
         if class.is_some_and(|c| !["PixtralImageProcessor", "PixtralImageProcessorFast"].contains(&c))
-            || num("patch_size").is_some_and(|x| x != cut.patch)
-            || num("resample").is_some_and(|r| r != 3)
+            || int("patch_size").is_some_and(|x| x != cut.patch)
+            || int("resample").is_some_and(|r| r != 3)
             || (rescale - 1.0 / 255.0).abs() > 1e-12
             || std.iter().any(|&d| !(d > 0.0))
             || off
