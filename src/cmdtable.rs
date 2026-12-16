@@ -1585,11 +1585,11 @@ mod tests {
         }
         assert!(refuse_flag("glyd", "ps", &["machine"]).unwrap().contains("Those that take it: fit, doctor, bench."));
         for (command, f, takes) in [
-            ("fit", "port", "run, serve, ps, stop, service, bench, connect"),
+            ("fit", "port", "run, serve, ps, stop, kv, service, bench, connect"),
             ("run", "users", "serve, service, fit, bench, batch"),
             ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch"),
             ("ls", "lora", "serve, batch"),
-            ("serve", "prompt", "run, preflight, costs"),
+            ("serve", "prompt", "run, kv, preflight, costs"),
         ] {
             let e = refuse_flag("glyd", command, &[f]).unwrap_or_default();
             assert!(e.starts_with(&format!("glyd {command}: --{f} is not a flag of this command (")), "{e}");
