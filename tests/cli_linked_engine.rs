@@ -189,7 +189,8 @@ impl Drop for ClusterDaemon {
 
 /// `glyd cluster daemon` started on `state`, once its admin channel answers `status` (at most 20 seconds; the daemon takes eight admin requests a second).
 fn cluster_daemon(exe: &Path, home: &Path, state: &Path) -> ClusterDaemon {
-    let log = fs::File::create(home.join(format!("{}.log", state.file_name().unwrap().to_string_lossy()))).unwrap();
+    let log_path = home.join(format!("{}.log", state.file_name().unwrap().to_string_lossy()));
+    let log = fs::File::create(&log_path).unwrap();
     let mut c = Command::new(exe);
     c.args(["cluster", "--state-dir", state.to_str().unwrap(), "daemon"])
         .env_clear()
@@ -205,8 +206,9 @@ fn cluster_daemon(exe: &Path, home: &Path, state: &Path) -> ClusterDaemon {
     let mut daemon = ClusterDaemon(child);
     let start = std::time::Instant::now();
     while !(state.join("admin.cap").exists() && cluster(exe, home, state, &["status"]).0) {
-        assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon ended");
-        assert!(start.elapsed() < std::time::Duration::from_secs(20), "the daemon did not answer");
+        let said = || fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon ended: {}", said());
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "the daemon did not answer: {}", said());
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     daemon
