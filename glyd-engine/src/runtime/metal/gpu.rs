@@ -11,8 +11,8 @@ use objc2_metal::{
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
-/// The engine's Metal kernels, in the Metal shading language.
-pub const SOURCE: &str = include_str!("kernels.metal");
+/// The engine's Metal kernels, in the Metal shading language: the dense ones, then those of Glyd's own weight formats (`quant`).
+pub const SOURCE: &str = concat!(include_str!("kernels.metal"), "\n", include_str!("formats.metal"));
 
 /// The kernels' threads in a group: one SIMD group of 32 (each kernel's reductions are a SIMD group's).
 pub const LANES: usize = 32;
@@ -31,7 +31,8 @@ unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
 /// The kernels `kernels.metal` defines, by name: every one is made into a pipeline when the GPU is opened, so a kernel that does not compile fails there.
-pub const KERNELS: &[&str] = &["matmul_bf16", "matmul_f32", "rms_norm", "silu_mul", "add_scaled", "rope", "kv_store", "attention"];
+pub const KERNELS: &[&str] =
+    &["matmul_bf16", "matmul_f32", "rms_norm", "silu_mul", "add_scaled", "rope", "kv_store", "attention", "gq_unpack", "gq_product", "gq_gather"];
 
 impl Gpu {
     /// The system's GPU with the engine's kernels compiled; the refusal where Metal names no GPU or a kernel does not compile.
@@ -116,7 +117,8 @@ impl Buf {
     /// `v` written at element `at` (counted in `T`s).
     pub fn write<T: Copy>(&mut self, at: usize, v: &[T]) {
         let size = std::mem::size_of::<T>();
-        assert!((at + v.len()) * size <= self.bytes, "a write past a buffer's end");
+        let end = at.checked_add(v.len()).and_then(|n| n.checked_mul(size));
+        assert!(end.is_some_and(|e| e <= self.bytes), "a write past a buffer's end");
         // SAFETY: within the buffer (asserted), which the GPU does not use outside a pass; `&mut self` keeps it the one writer.
         unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), (self.ptr().as_ptr() as *mut T).add(at), v.len()) };
     }
@@ -171,6 +173,45 @@ fn below(pos: &Buf, n: usize, ctx: usize, kernel: &str) -> Result<()> {
         Some(p) => err(format!("Metal {kernel}: position {p}, where the cache holds {ctx}")),
         None => Ok(()),
     }
+}
+
+/// A pack as the format kernels read it (formats.metal): its three buffers, its format's number (GQ_*: 6, 5, 4 and 13 the block layouts, 2 the
+/// tiered layout, 12 the 12-bit one), its words, and its shape [rows, cols].
+pub struct PackRef<'a> {
+    pub data: &'a Buf,
+    pub aux: &'a Buf,
+    pub base: &'a Buf,
+    pub fmt: u32,
+    pub words: [u32; 3],
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// A pack's steps, each of its buffers held to what its format's kernels reach over them: the steps' bytes in `data`; a block layout's scales (128 bytes
+/// a pair of steps) in `aux`; a tiered or 12-bit pack's starts ([steps + 1] i32) in `base` (its blocks or runs are read only below `aux`'s
+/// length, which the kernels are given). Rows of 64, columns of 16 (32 for the block layouts), steps in 32 bits.
+fn pack_reach(kernel: &str, p: &PackRef) -> Result<usize> {
+    let (step, blocks) = match p.fmt {
+        6 => (768, true),
+        5 => (640, true),
+        4 | 13 => (512, true),
+        2 => (1280, false),
+        12 => (1536, false),
+        f => return err(format!("Metal {kernel}: a pack of the format numbered {f}")),
+    };
+    if p.rows == 0 || p.rows % 64 != 0 || p.cols == 0 || p.cols % if blocks { 32 } else { 16 } != 0 {
+        return err(format!("Metal {kernel}: a pack of [{}, {}]", p.rows, p.cols));
+    }
+    let steps = sz(&[p.rows / 64, p.cols / 16]);
+    u(steps)?;
+    u(p.cols)?;
+    let mut reach = vec![(p.data, 0, sz(&[steps, step]), "steps")];
+    match blocks {
+        true => reach.push((p.aux, 0, sz(&[steps / 2, 128]), "scales")),
+        false => reach.push((p.base, 0, sz(&[4, steps + 1]), "starts")),
+    }
+    need(kernel, &reach)?;
+    Ok(steps)
 }
 
 /// One command buffer's kernels, encoded in order.
@@ -299,6 +340,84 @@ impl Pass<'_> {
             Arg::U32(u(ctx)?),
         ];
         self.run("attention", &a, (heads, tokens, 1))
+    }
+
+    /// The format kernels' launches (formats.metal): each holds the pack's buffers to the bytes its shape's steps reach (`pack_reach`), the
+    /// activations and the output to the rows, columns and tokens, before the kernel runs. A tiered block or a 12-bit run is read only below the aux
+    /// buffer's own length, which the launch passes (not a number from the file).
+    pub fn gq_product(&mut self, x: &Buf, p: &PackRef, y: &Buf, tokens: usize, row0: usize, n: usize) -> Result<()> {
+        let steps = pack_reach("gq_product", p)?;
+        if row0 % 64 != 0 || n % 64 != 0 || row0.checked_add(n).is_none_or(|e| e > p.rows) {
+            return err(format!("Metal gq_product: rows {row0} to {} of a pack of {}", row0.saturating_add(n), p.rows));
+        }
+        need("gq_product", &[(x, 0, sz(&[4, tokens, p.cols]), "input"), (y, 0, sz(&[4, tokens, n]), "output")])?;
+        let _ = steps;
+        let a = [
+            Arg::B(x),
+            Arg::B(p.data),
+            Arg::B(p.aux),
+            Arg::B(p.base),
+            Arg::B(y),
+            Arg::U32(u(p.cols)?),
+            Arg::U32(u(n)?),
+            Arg::U32(u(tokens)?),
+            Arg::U32(p.fmt),
+            Arg::U32(u(p.aux.bytes)?),
+            Arg::U32(p.words[0]),
+            Arg::U32(p.words[1]),
+            Arg::U32(p.words[2]),
+            Arg::U32(u(row0 / 64)?),
+        ];
+        self.run("gq_product", &a, (n / 64, tokens.div_ceil(8), 1))
+    }
+
+    /// The pack decoded to bf16 into out [rows, cols].
+    pub fn gq_unpack(&mut self, p: &PackRef, out: &Buf) -> Result<()> {
+        let steps = pack_reach("gq_unpack", p)?;
+        need("gq_unpack", &[(out, 0, sz(&[2, p.rows, p.cols]), "output")])?;
+        let a = [
+            Arg::B(p.data),
+            Arg::B(p.aux),
+            Arg::B(p.base),
+            Arg::B(out),
+            Arg::U32(u(p.cols)?),
+            Arg::U32(p.fmt),
+            Arg::U32(u(p.aux.bytes)?),
+            Arg::U32(p.words[0]),
+            Arg::U32(p.words[1]),
+            Arg::U32(p.words[2]),
+        ];
+        self.run("gq_unpack", &a, (steps, 1, 1))
+    }
+
+    /// The experts' gather: `pairs` rows of y [pairs, rows / experts], pair j the row j / topk of x times expert ids[j]'s matrix (an id past the last
+    /// gives zeros).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gq_gather(&mut self, x: &Buf, p: &PackRef, ids: &Buf, y: &Buf, pairs: usize, topk: usize, experts: usize) -> Result<()> {
+        pack_reach("gq_gather", p)?;
+        let o = if experts > 0 && p.rows % experts == 0 { p.rows / experts } else { 0 };
+        if o == 0 || o % 64 != 0 || topk == 0 || pairs % topk != 0 {
+            return err(format!("Metal gq_gather: {pairs} pairs, {topk} a token, over {experts} experts of a pack of {} rows", p.rows));
+        }
+        need("gq_gather", &[(x, 0, sz(&[4, pairs / topk, p.cols]), "input"), (ids, 0, sz(&[4, pairs]), "experts"), (y, 0, sz(&[4, pairs, o]), "output")])?;
+        let a = [
+            Arg::B(x),
+            Arg::B(p.data),
+            Arg::B(p.aux),
+            Arg::B(p.base),
+            Arg::B(y),
+            Arg::B(ids),
+            Arg::U32(u(p.cols)?),
+            Arg::U32(u(o)?),
+            Arg::U32(u(experts)?),
+            Arg::U32(u(topk)?),
+            Arg::U32(p.fmt),
+            Arg::U32(u(p.aux.bytes)?),
+            Arg::U32(p.words[0]),
+            Arg::U32(p.words[1]),
+            Arg::U32(p.words[2]),
+        ];
+        self.run("gq_gather", &a, (o / 64, pairs, 1))
     }
 
     /// The pass committed and waited for: every kernel's writes are in its buffers when this returns; a kernel the GPU stopped is the error.

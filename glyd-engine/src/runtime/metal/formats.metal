@@ -1,0 +1,289 @@
+// Glyd's own weight formats as Metal kernels (#187), compiled with kernels.metal when the GPU is opened (gpu.rs). Written from the formats' own
+// descriptions (glyd-gpu/src/pack.rs) and held to its CPU decoders: every weight a kernel decodes is the bf16 the CPU's unpack gives, bit for bit.
+//
+// Every format is laid out in steps of 64 rows by 16 columns, a step's 1024 weights in the order of the tensor cores' operand: lane l = 4g + t holds
+// weight i = 4n + 2jh + jl at row 8n + g and column 8jh + 2t + jl of its step. A kernel here decodes one step at a time into a tile in threadgroup
+// memory (each lane its own 32 weights), then multiplies the tile by the activations. Correct first: nothing is tuned.
+//
+// Bounds: a Metal kernel checks no index, and a pack is read from a model file. The host holds every buffer to the numbers these loops use before it
+// launches one (quant.rs: the buffers' sizes against the shape, a tiered pack's blocks against its digits, a 12-bit pack's exception runs against its
+// list), and the kernels read a pack's variable-length parts (a tiered step's block, a 12-bit step's exceptions) only below the lengths the host gives.
+#include <metal_stdlib>
+using namespace metal;
+
+// A bf16 word as f32 (exact).
+inline float gq_bf(uint h) { return as_type<float>(h << 16); }
+
+// f32 rounded to bf16, to nearest and ties to even, as glyd-gpu's f32_bf16 (its integer arithmetic, so the same bits for every input).
+inline uint gq_round(float x) {
+    uint b = as_type<uint>(x);
+    return (b + 0x7FFFu + ((b >> 16) & 1u)) >> 16;
+}
+
+// Lane l's weight i: its row (bits 0-7) and column (bits 8-15) within its step.
+inline uint2 gq_place(uint l, uint i) {
+    uint g = l / 4, t = l % 4, n = i / 4, j = i % 4;
+    return uint2(8 * n + g, 8 * (j >> 1) + 2 * t + (j & 1));
+}
+
+// The scale of lane l's weight i in a block layout's step `step`: 64 scales (bf16 or an exact four-bit pack's word) a pair of steps, at 8g + n.
+inline uint gq_scale(device const ushort* blocks, ulong step, uint l, uint i) {
+    return blocks[(step / 2) * 64 + 8 * (l / 4) + i / 4];
+}
+
+// The four-, five- and six-bit block layouts' code of lane l's weight i (pack.rs's unpack_int4, unpack_int5, unpack_int6): the high bits where the
+// layout has them (two of six, one of five), then the low four. w: the step's words.
+inline uint gq_code(uint bits, device const uint* w, uint l, uint i) {
+    uint pr = i / 2, h = i % 2;
+    uint lo_at = bits == 6 ? 64 : (bits == 5 ? 32 : 0);
+    uint q = pr / 4;
+    uint lo = w[lo_at + 2 * (l + 32 * (q / 2)) + (q % 2)];
+    uint u = (lo >> (4 * (pr % 4) + 16 * h)) & 15u;
+    if (bits == 6) {
+        uint hi = w[32 * (pr / 8) + l];
+        u |= ((hi >> (2 * (pr % 8) + 16 * h)) & 3u) << 4;
+    } else if (bits == 5) {
+        uint hi = w[l];
+        u |= ((hi >> (pr + 16 * h)) & 1u) << 4;
+    }
+    return u;
+}
+
+// An exact four-bit pack's scale word as f32 (pack.rs's int4h_scale): bit 15 the sign, bits 11-14 the exponent over `base`, bits 0-10 the fraction's top 11.
+inline float gq_int4h_scale(uint h, uint base) {
+    return as_type<float>(((h & 0x8000u) << 16) | ((((h >> 11) & 15u) + base) << 23) | ((h & 0x7FFu) << 12));
+}
+
+// The formats a kernel takes (`fmt`): the block layouts by their bits, the exact four-bit layout, and penguin's two lossless layouts.
+constant uint GQ_INT6 = 6, GQ_INT5 = 5, GQ_INT4 = 4, GQ_INT4H = 13, GQ_TIERED = 2, GQ_TWELVE = 12;
+
+// A pack's buffers and words as a kernel reads them. data: the steps' bytes; aux: a block layout's scales, a tiered pack's blocks, a 12-bit pack's
+// exceptions; base: a tiered pack's block starts, a 12-bit pack's exception runs ([steps + 1]); aux_len: aux's bytes; w0-w3: the tiers (tiered),
+// the base hb (12-bit), the scales' base exponent (exact four-bit).
+struct GqPack {
+    device const uchar* data;
+    device const uchar* aux;
+    device const int* base;
+    uint aux_len;
+    uint w0, w1, w2;
+};
+
+// Bits [at, at + 18) of a tiered block's list, low bits first; bytes at `end` and past read as 0 (pack.rs's bits over the list's bytes alone).
+inline uint gq_bits18(device const uchar* b, uint at, uint end) {
+    uint v = 0;
+    for (uint i = 0; i < 4; i++) {
+        uint k = at / 8 + i;
+        v |= (k < end ? uint(b[k]) : 0u) << (8 * i);
+    }
+    return (v >> (at % 8)) & 0x3FFFFu;
+}
+
+// Lane l's 32 weights of step `step` (pack.rs's tiered_unstep, its general decode for every step): the exponents of tier 1 from the lane's two digit
+// words, the escapes' tier-2 digits from the words at the block's end, the tier-3 digits from its start, then the list's literals; the sign and
+// mantissa from the step's bytes. Every lane of the SIMD group calls it (the escapes are counted across them). The block is read only inside
+// [start, end), held below aux_len, and a block too short for its digits decodes its escapes as tier 1's escape symbol's neighbours do not exist: the
+// host refuses such a pack before any launch, so this path only keeps reads in bounds.
+inline void gq_tiered(GqPack p, ulong step, uint l, thread uint* out) {
+    device const uint* dw = (device const uint*)(p.data + step * 1280);
+    uchar sym[10];
+    for (uint r = 0; r < 9; r++) sym[r] = uchar(((r / 3 == 0 ? p.w0 : (r / 3 == 1 ? p.w1 : p.w2)) >> (8 * (r % 3))) & 0xFFu);
+    sym[9] = uchar(p.w2 >> 24);
+    uchar first[4] = {sym[0], sym[1], sym[2], 0};
+    uchar e[32];
+    uchar esc[32];
+    uint c = 0;
+    for (uint h = 0; h < 2; h++) {
+        uint word = dw[32 * h + l];
+        for (uint j = 0; j < 16; j++) e[16 * h + j] = first[(word >> (2 * j)) & 3u];
+        uint m = word & (word >> 1) & 0x55555555u;
+        while (m != 0) {
+            esc[c++] = uchar(16 * h + ctz(m) / 2);
+            m &= m - 1;
+        }
+    }
+    uint k0 = simd_prefix_exclusive_sum(c);
+    uint n1 = simd_sum(c);
+    uint s0 = uint(p.base[step] & 0x7FFFFFFF), s1 = uint(p.base[step + 1] & 0x7FFFFFFF);
+    s1 = min(s1, p.aux_len);
+    s0 = min(s0, s1);
+    device const uchar* b = p.aux + s0;
+    uint size = s1 - s0;
+    uint words = 4 * ((n1 + 15) / 16);
+    bool ok = words <= size;
+    // tier 2: each escape's digit; count the lane's tier-2 escapes (digit 3) for tier 3's places
+    uchar d2[32];
+    uint t2 = 0;
+    for (uint q = 0; q < c; q++) {
+        uint k = k0 + q;
+        uint at = size - 4 * ((k >> 4) + 1) + ((k & 15) >> 2);
+        d2[q] = ok ? uchar((b[at] >> (2 * (k & 3))) & 3u) : 0;
+        if (d2[q] < 3) e[esc[q]] = sym[3 + d2[q]];
+        else t2++;
+    }
+    uint j0 = simd_prefix_exclusive_sum(t2);
+    uint T2 = simd_sum(t2);
+    uint r0 = (2 * T2 + 7) >> 3;
+    ok = ok && size - words >= r0;
+    uint list = ok ? size - words - r0 : 0;
+    uint j = j0;
+    for (uint q = 0; q < c; q++) {
+        if (d2[q] == 3) {
+            e[esc[q]] = ok && (j >> 2) < size ? sym[6 + ((b[j >> 2] >> (2 * (j & 3))) & 3u)] : 0;
+            j++;
+        }
+    }
+    uint nl = 8 * list / 18;
+    for (uint x = 0; x < nl; x++) {
+        uint v = gq_bits18(b, 8 * r0 + 18 * x, r0 + list);
+        uint k = v & 0x3FFu;
+        if (k >= k0 && k < k0 + c) e[esc[k - k0]] = uchar(v >> 10);
+    }
+    device const uchar* sm = p.data + step * 1280 + 256;
+    for (uint i = 0; i < 32; i++) {
+        uint half_ = i / 16, at = 512 * half_ + 16 * l;
+        uint byte = sm[at + i % 16], pair = sm[at + (i ^ 1) % 16];
+        out[i] = ((pair & 1u) << 15) | (uint(e[i]) << 7) | (byte >> 1);
+    }
+}
+
+// Lane l's 32 weights of a 12-bit step (pack.rs's twelve_unstep): the high byte its sign and hb + its offset, an exception's XORed with its entry's
+// byte; the low byte as stored. The step's exceptions are read only inside [exc_base[step], exc_base[step + 1]) held below aux_len / 4.
+inline void gq_twelve(GqPack p, ulong step, uint l, thread uint* out) {
+    device const uint* dw = (device const uint*)(p.data + step * 1536);
+    uint hb = p.w0 & 0xFFu;
+    uint high[32];
+    for (uint q = 0; q < 4; q++) {
+        uint word = dw[4 * l + q];
+        for (uint j = 0; j < 4; j++) {
+            uint b = (word >> (8 * j)) & 0xFFu, rot = (word >> (8 * ((j + 3) % 4) + 4)) & 0xFFu;
+            high[8 * q + j] = (b & 0x80u) | ((hb + (b & 7u)) & 0xFFu);
+            high[8 * q + 4 + j] = ((b & 8u) << 4) | ((hb + (rot & 7u)) & 0xFFu);
+        }
+    }
+    device const int* exc = (device const int*)p.aux;
+    uint n = p.aux_len / 4;
+    uint a = min(uint(max(p.base[step], 0)), n), z = min(uint(max(p.base[step + 1], 0)), n);
+    for (uint x = a; x < z; x++) {
+        uint v = uint(exc[x]), at = v & 1023u;
+        if (at / 32 == l) high[at % 32] ^= (v >> 16) & 0xFFu;
+    }
+    device const uchar* low = p.data + step * 1536 + 512;
+    for (uint i = 0; i < 32; i++) out[i] = (high[i] << 8) | uint(low[(i / 16) * 512 + 16 * l + i % 16]);
+}
+
+// Lane l's 32 weights (bf16 words) of step `step` of a pack in format `fmt`.
+inline void gq_step(uint fmt, GqPack p, ulong step, uint l, thread uint* out) {
+    if (fmt == GQ_TIERED) {
+        gq_tiered(p, step, l, out);
+    } else if (fmt == GQ_TWELVE) {
+        gq_twelve(p, step, l, out);
+    } else {
+        uint bits = fmt == GQ_INT6 ? 6 : (fmt == GQ_INT5 ? 5 : 4);
+        uint sb = bits == 6 ? 768 : (bits == 5 ? 640 : 512);
+        device const uint* w = (device const uint*)(p.data + step * sb);
+        device const ushort* blocks = (device const ushort*)p.aux;
+        for (uint i = 0; i < 32; i++) {
+            uint u = gq_code(bits, w, l, i), s = gq_scale(blocks, step, l, i);
+            float v = fmt == GQ_INT4H ? float(int(u) - 8) * gq_int4h_scale(s, p.w0) : float(int(u) - int(1u << (bits - 1))) * gq_bf(s);
+            out[i] = gq_round(v);
+        }
+    }
+}
+
+// The pack [O, K] decoded to bf16, row-major, into out [O, K] (the CPU's unpack, for the checks). Groups (steps).
+kernel void gq_unpack(device const uchar* data [[buffer(0)]], device const uchar* aux [[buffer(1)]], device const int* base [[buffer(2)]],
+                      device ushort* out [[buffer(3)]], constant uint& K [[buffer(4)]], constant uint& fmt [[buffer(5)]], constant uint& aux_len [[buffer(6)]],
+                      constant uint& w0 [[buffer(7)]], constant uint& w1 [[buffer(8)]], constant uint& w2 [[buffer(9)]],
+                      uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    GqPack p = {data, aux, base, aux_len, w0, w1, w2};
+    ulong step = g.x;
+    uint ks = K / 16, rb = uint(step / ks), k = uint(step % ks);
+    uint v[32];
+    gq_step(fmt, p, step, l, v);
+    for (uint i = 0; i < 32; i++) {
+        uint2 at = gq_place(l, i);
+        out[(ulong)(64 * rb + at.x) * K + 16 * k + at.y] = ushort(v[i]);
+    }
+}
+
+// The tokens a group of gq_product takes at once.
+constant uint GQ_TOKENS = 8;
+
+// y[t, o] = sum_k x[t, k] W[64 rb0 + o, k] for o < O, rows 64 rb0 to 64 rb0 + O of the pack W in format `fmt` (all of them, or a merged pack's part):
+// x [T, K] f32, y [T, O] f32. Groups (O / 64, ceil(T / 8)): a group's row block of 64 rows for up to 8 tokens; each step of the row block decoded once into a tile, each lane then summing two rows (l, l + 32) over the tile's 16
+// columns for each token, in order of k (f32 sums, fma).
+kernel void gq_product(device const float* x [[buffer(0)]], device const uchar* data [[buffer(1)]], device const uchar* aux [[buffer(2)]],
+                       device const int* base [[buffer(3)]], device float* y [[buffer(4)]], constant uint& K [[buffer(5)]], constant uint& O [[buffer(6)]],
+                       constant uint& T [[buffer(7)]], constant uint& fmt [[buffer(8)]], constant uint& aux_len [[buffer(9)]], constant uint& w0 [[buffer(10)]],
+                       constant uint& w1 [[buffer(11)]], constant uint& w2 [[buffer(12)]], constant uint& rb0 [[buffer(13)]],
+                       uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    GqPack p = {data, aux, base, aux_len, w0, w1, w2};
+    threadgroup float tile[1024];
+    uint rb = rb0 + g.x, t0 = g.y * GQ_TOKENS, nt = min(GQ_TOKENS, T - t0), ks = K / 16;
+    float acc[2][8];
+    for (uint r = 0; r < 2; r++)
+        for (uint t = 0; t < 8; t++) acc[r][t] = 0.0f;
+    uint v[32];
+    for (uint k = 0; k < ks; k++) {
+        gq_step(fmt, p, (ulong)rb * ks + k, l, v);
+        for (uint i = 0; i < 32; i++) {
+            uint2 at = gq_place(l, i);
+            tile[16 * at.x + at.y] = gq_bf(v[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t = 0; t < nt; t++) {
+            device const float* xr = x + (ulong)(t0 + t) * K + 16 * k;
+            for (uint r = 0; r < 2; r++) {
+                threadgroup const float* wr = tile + 16 * (l + 32 * r);
+                float s = acc[r][t];
+                for (uint c = 0; c < 16; c++) s = fma(xr[c], wr[c], s);
+                acc[r][t] = s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint t = 0; t < nt; t++)
+        for (uint r = 0; r < 2; r++) y[(ulong)(t0 + t) * O + 64 * g.x + l + 32 * r] = acc[r][t];
+}
+
+// The experts' gather: y[j, o] = sum_k x[j / topk, k] W_e[o, k] for each pair j (a token and one of its `topk` experts, e = ids[j]), W_e rows
+// e O to e O + O of a pack holding E experts' [O, K] matrices end to end ([E O, K], as a save packs a layer's experts). x [T, K] f32 (T = pairs /
+// topk), ids [pairs], y [pairs, O]. Groups (O / 64, pairs): a group a row block of one pair's expert. An expert number past E (ids are a router's
+// output) gives that pair's rows as zeros and reads no weight.
+kernel void gq_gather(device const float* x [[buffer(0)]], device const uchar* data [[buffer(1)]], device const uchar* aux [[buffer(2)]],
+                      device const int* base [[buffer(3)]], device float* y [[buffer(4)]], device const uint* ids [[buffer(5)]],
+                      constant uint& K [[buffer(6)]], constant uint& O [[buffer(7)]], constant uint& E [[buffer(8)]], constant uint& topk [[buffer(9)]],
+                      constant uint& fmt [[buffer(10)]], constant uint& aux_len [[buffer(11)]], constant uint& w0 [[buffer(12)]],
+                      constant uint& w1 [[buffer(13)]], constant uint& w2 [[buffer(14)]], uint3 g [[threadgroup_position_in_grid]],
+                      uint l [[thread_index_in_simdgroup]]) {
+    GqPack p = {data, aux, base, aux_len, w0, w1, w2};
+    threadgroup float tile[1024];
+    uint j = g.y, e = ids[j], ks = K / 16;
+    device float* yr = y + (ulong)j * O + 64 * g.x;
+    if (e >= E) {
+        yr[l] = 0.0f;
+        yr[l + 32] = 0.0f;
+        return;
+    }
+    ulong rb = (ulong)e * (O / 64) + g.x;
+    device const float* xr = x + (ulong)(j / topk) * K;
+    float acc[2] = {0.0f, 0.0f};
+    uint v[32];
+    for (uint k = 0; k < ks; k++) {
+        gq_step(fmt, p, rb * ks + k, l, v);
+        for (uint i = 0; i < 32; i++) {
+            uint2 at = gq_place(l, i);
+            tile[16 * at.x + at.y] = gq_bf(v[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0; r < 2; r++) {
+            threadgroup const float* wr = tile + 16 * (l + 32 * r);
+            float s = acc[r];
+            for (uint c = 0; c < 16; c++) s = fma(xr[16 * k + c], wr[c], s);
+            acc[r] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    yr[l] = acc[0];
+    yr[l + 32] = acc[1];
+}
