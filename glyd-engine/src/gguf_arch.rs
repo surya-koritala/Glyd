@@ -1973,6 +1973,7 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
     }
     // the base's keys aligned to the family's description: a key it says it does not understand is taken out (each once)
     let mut cfg = Value::Object(cfg);
+    held_to_the_file(g, &cfg)?;
     while !from_base.is_empty() {
         let Err(e) = crate::runtime::describe::describe(&cfg) else { break };
         let named = crate::runtime::describe::keys_named(&e.msg);
@@ -1986,6 +1987,36 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
         from_base.retain(|p| !out.contains(p));
     }
     Ok(cfg)
+}
+
+/// The counts of the config made of `g` that the description builds a list of (its layers, each layer's experts), held to what the file could hold,
+/// before anything is built over them: a layer has a tensor of its own, so no count of layers is more than the file's tensors; every expert of every
+/// layer has at least one element of its own, so layers times experts is no more than the elements of the file's tensors of the types it knows (whose
+/// bytes together the parser holds to the data). (A header of a few kilobytes that said 4 billion layers made the description build that many layers'
+/// names: minutes and gigabytes.)
+fn held_to_the_file(g: &Gguf, cfg: &Value) -> Done<()> {
+    let tensors = g.tensors.len() as u64;
+    let elements = g.tensors.iter().filter(|t| t.bytes.is_some()).fold(0u64, |a, t| a.saturating_add(t.elements()));
+    let counts = |word: &str| -> Vec<(String, u64)> {
+        let at = |o: Option<&Map<String, Value>>, pre: &str| -> Vec<(String, u64)> {
+            o.into_iter().flatten().filter(|(k, _)| k.contains(word)).filter_map(|(k, v)| Some((format!("{pre}{k}"), v.as_u64()?))).collect()
+        };
+        let mut v = at(cfg.as_object(), "");
+        v.extend(at(cfg.get("text_config").and_then(Value::as_object), "text_config."));
+        v
+    };
+    let layers = counts("layers");
+    if let Some((k, n)) = layers.iter().find(|(_, n)| *n > tensors) {
+        return Err(Refusal::new(format!("{k} {n} (from the GGUF's metadata): more layers than the file's {tensors} tensors"), ""));
+    }
+    let most = layers.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
+    if let Some((k, n)) = counts("experts").into_iter().find(|(_, n)| n.saturating_mul(most) > elements) {
+        return Err(Refusal::new(
+            format!("{k} {n} (from the GGUF's metadata) in each of {most} layers: more experts than the file's tensors' {elements} elements"),
+            "",
+        ));
+    }
+    Ok(())
 }
 
 /// Takes the key at `path` (keys joined by dots) out of `cfg`.
