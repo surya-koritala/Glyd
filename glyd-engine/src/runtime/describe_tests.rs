@@ -3027,7 +3027,7 @@ fn dots3_note_describes_its_two_sorts_of_latent_attention() {
 
 /// Hy4's vision-language release by its recorded header (tencent/Hy4, 2026-10-29: the wrapper `hy_v4_vl` over a `hy_v4` text model in `text_config`,
 /// its top level repeating 44 of the text model's keys and holding its drafter's `dfly_*` keys) describes as its text model: the first release's 78
-/// layers, 1,979 tensors read at the checkpoint's shapes, its vision tower (`vit.`) and drafter (`model.dfly_layers.`) left by name. It was refused
+/// layers, 1,979 tensors read at the checkpoint's shapes, its vision tower's 649 beside them (`vit.`), its drafter (`model.dfly_layers.`) left by name. It was refused
 /// on the repeated keys (#557). A repeated key that says another value than `text_config`'s is refused by name.
 #[test]
 fn hy4s_vision_language_release_describes_its_text_model() {
@@ -3035,7 +3035,8 @@ fn hy4s_vision_language_release_describes_its_text_model() {
     let text = h["config"].as_str().unwrap();
     let c: serde_json::Value = serde_json::from_str(text).unwrap();
     let d = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
-    assert_eq!((d.desc.blocks.len(), d.desc.embed.streams, d.names().len()), (156, 4, 1979));
+    // (the text model's 1,979 tensors and its vision tower's 649, `hy4s_vision_tower_is_described_from_its_config`)
+    assert_eq!((d.desc.blocks.len(), d.desc.embed.streams, d.names().len()), (156, 4, 1979 + 649));
     let have = header_names(&h);
     let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
     for n in d.names() {
@@ -3044,13 +3045,68 @@ fn hy4s_vision_language_release_describes_its_text_model() {
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     let left: Vec<&String> = have.iter().filter(|n| !d.names().contains(*n)).collect();
-    assert!(left.iter().all(|n| n.starts_with("vit.") || n.starts_with("model.dfly_layers.")), "{left:?}");
-    assert_eq!(left.len(), 2710 - 1979);
+    assert!(left.iter().all(|n| n.starts_with("model.dfly_layers.")), "{left:?}");
+    assert_eq!(left.len(), 2710 - 1979 - 649);
     assert_eq!(crate::support::family(text, "Hy4").unwrap(), crate::support::Family::Hunyuan);
     let mut other = c.clone();
     other["hidden_size"] = 4096.into();
     let e = describe(&other).map(|_| ()).unwrap_err().msg;
     assert!(e.contains("hidden_size is 4096 at the top and 6144 in text_config"), "{e}");
+}
+
+/// Hy4's vision tower by the release's recorded header (tencent/Hy4, `hy_v4_vl`): 40 layers of 16 heads of 96 over the whole image with no rotary, an
+/// MLP of 6,144, the patch stage of patches of 16 with a bias and the table of 128 x 128 rows after the dropped one resized by (size + 0.1) / 128,
+/// blocks of 2 x 2, the merger into the text's 6,144 with its line end; the image's pad token 120,120 at M-RoPE positions of rows x (columns + 1).
+/// Every one of its 649 tensors is read at the release's shape, and the kernels take it. Refused in words: a 2-D rotary, a norm after the merger.
+/// With no vision_config the tower is left by name, as before.
+#[test]
+fn hy4s_vision_tower_is_described_from_its_config() {
+    use super::kinds::{Act, ImagePositions, Merger, PatchEmbed, Patches, TowerLayer, TowerMixer, TowerOut};
+    let h = fixture("headers/Hy4.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!(
+        (t.hidden, t.patches, t.embed),
+        (1536, Patches { channels: 3, patch: 16, frames: 1, merge: 2, frame_major: false }, PatchEmbed::BiasTable { side: 128 })
+    );
+    let layer = TowerLayer { mixer: TowerMixer::Windowed { heads: 16, act: Act::Gelu, theta: 0.0, window: 0 }, inter: 6144, eps: 1e-5 };
+    assert_eq!(t.layers, vec![layer; 40]);
+    assert_eq!(t.projector, TowerOut::Merger(Merger { norm_eps: 1e-5, hidden: 6144, act: Act::Gelu, out: 6144 }));
+    assert_eq!((t.splice.image_token, t.splice.positions, t.splice.marks), (120_120, ImagePositions::Rows, None));
+    assert!(t.tiles.is_none() && t.slices.is_none() && t.head_dim() == 96);
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    let named: std::collections::BTreeSet<String> = roles
+        .own
+        .iter()
+        .chain(roles.blocks.iter().flatten())
+        .map(|(_, s)| match s {
+            super::describe::Source::Tensor(n) => n.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let released: std::collections::BTreeSet<String> = table.rows.iter().filter(|r| r.name.starts_with("vit.")).map(|r| r.name.clone()).collect();
+    assert_eq!((named.len(), &named), (649, &released));
+    for r in table.rows.iter().filter(|r| released.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!((d.shapes.get(&r.name), r.dtype.as_str()), (Some(&want), "BF16"), "{}", r.name);
+    }
+    assert!(!d.unread.iter().any(|u| u == "vit."), "{:?}", d.unread);
+    let refused = |key: &str, v: serde_json::Value, words: &str| {
+        let mut c = base.clone();
+        c["vision_config"][key] = v;
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused("use_2d_rope", true.into(), "use_2d_rope = true");
+    refused("perceive_post_norm", true.into(), "perceive_post_norm = true");
+    refused("out_hidden_size", 4096.into(), "out_hidden_size 4096");
+    let mut text_alone = base.clone();
+    text_alone.as_object_mut().unwrap().remove("vision_config");
+    let d = describe(&text_alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(d.tower.is_none() && d.unread.contains(&"vit.".to_string()));
 }
 
 /// Hy4's first release by its recorded header (tencent/Hy4-preview, `hy_v4`): 78 layers of the latent attention and a feed-forward on four streams that
