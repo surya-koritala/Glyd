@@ -69,7 +69,7 @@ impl rustls::client::danger::ServerCertVerifier for AnyServer {
 #[cfg(target_os = "linux")]
 #[test]
 fn silent_enrolments_from_eight_addresses_do_not_stop_an_approved_join() {
-    silent_enrolments_while_machines_join(8, 1, None);
+    silent_enrolments_while_machines_join(8, 1, None, Duration::from_millis(100));
 }
 
 /// #1192, the second re-check: a flood from twelve addresses (more than the budget's sixteen places
@@ -79,14 +79,39 @@ fn silent_enrolments_from_eight_addresses_do_not_stop_an_approved_join() {
 #[cfg(all(target_os = "linux", feature = "test-backend"))]
 #[test]
 fn a_flood_of_enrolments_does_not_close_an_honest_join() {
-    silent_enrolments_while_machines_join(12, 3, Some(Duration::from_millis(100)));
+    silent_enrolments_while_machines_join(
+        12,
+        3,
+        Some(Duration::from_millis(100)),
+        Duration::from_millis(100),
+    );
+}
+
+/// #1192, the last re-check: eighteen addresses each holding about one place (a silent enrolment
+/// every 1.1 s, each cut after 1 s), so no client holds two beyond a newcomer's: approved machines
+/// joining over a 100 ms link still complete (the oldest unauthenticated place of another client
+/// is closed for them).
+#[cfg(all(target_os = "linux", feature = "test-backend"))]
+#[test]
+fn a_crowd_holding_one_place_each_does_not_starve_a_join() {
+    silent_enrolments_while_machines_join(
+        18,
+        3,
+        Some(Duration::from_millis(100)),
+        Duration::from_millis(1100),
+    );
 }
 
 /// `addresses` loopback addresses (127.0.0.2 on) keep opening enrolments that complete their TLS
 /// handshake and then send nothing, while `joins` approved machines join one after another (through
 /// a relay that holds each byte for `link`, where given).
 #[cfg(target_os = "linux")]
-fn silent_enrolments_while_machines_join(addresses: u8, joins: usize, link: Option<Duration>) {
+fn silent_enrolments_while_machines_join(
+    addresses: u8,
+    joins: usize,
+    link: Option<Duration>,
+    every: Duration,
+) {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -150,7 +175,7 @@ fn silent_enrolments_while_machines_join(addresses: u8, joins: usize, link: Opti
                         }
                         held.push((stream, tls));
                     }
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(every);
                 }
                 while !stop.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(50));
@@ -196,7 +221,7 @@ fn silent_enrolments_while_machines_join(addresses: u8, joins: usize, link: Opti
         s.join().unwrap();
     }
     assert!(
-        completed.load(Ordering::Relaxed) >= 16,
+        completed.load(Ordering::Relaxed) >= 16.min(usize::from(addresses) * 2),
         "the silent enrolments did not complete their handshakes ({})",
         completed.load(Ordering::Relaxed)
     );

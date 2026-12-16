@@ -139,9 +139,10 @@ impl ListenerBudget {
         self.admit(ip, handshake, None)
     }
     /// An enrolment on `socket`: every limit of the listener first, then the enrolment budget and the client's share of it (not the
-    /// other handshakes'). Where the budget is full and another client holds more than one place beyond this client's, that client's
-    /// oldest unauthenticated enrolment is closed and its place held for this client (one closing a connection, counted against its
-    /// rate); this one is refused for now and takes the place on a later try while its probe lasts, closing nothing more meanwhile.
+    /// other handshakes'). Where the budget is full, one unauthenticated enrolment of another client is closed and its place held for
+    /// this client (one closing a connection, counted against its rate): the oldest of the client holding more than one place beyond
+    /// this client's, else the oldest of any other client. This one is refused for now and takes the place on a later try while its
+    /// probe lasts, closing nothing more meanwhile. An enrolment whose request has arrived holds no place and is never closed.
     pub(crate) fn acquire_enrolment(&self, ip: IpAddr, socket: &TcpStream) -> Result<Permit> {
         self.admit(ip, false, Some(socket))
     }
@@ -181,9 +182,9 @@ impl ListenerBudget {
                     // (a place closed for it is not free yet: it waits, and closes nothing more)
                     return Err(Error::Capacity);
                 }
-                // Close one unauthenticated enrolment of the client holding the most such places, where it holds more than one
-                // beyond this client's: the oldest of it. A client within a place of this one's keeps its own. The closing counts
-                // against this client's rate, and the place is held for it.
+                // Close one unauthenticated enrolment: the oldest of the client holding the most such places, where it holds more
+                // than one beyond this client's; else the oldest of any other client. The closing counts against this client's rate,
+                // and the place is held for it.
                 let mut held: BTreeMap<IpAddr, usize> = BTreeMap::new();
                 for (_, client, _) in &s.inflight {
                     *held.entry(*client).or_default() += 1;
@@ -193,12 +194,13 @@ impl ListenerBudget {
                     .filter(|(c, _)| **c != ip)
                     .max_by_key(|(_, n)| **n)
                     .map(|(c, n)| (*c, *n));
-                if let Some((victim, _)) = most.filter(|(_, n)| *n > own + 1)
-                    && let Some(i) = s
-                        .inflight
-                        .iter()
-                        .position(|(_, client, _)| *client == victim)
-                {
+                // (where no client holds more than one place beyond this one's, the oldest unauthenticated enrolment of another
+                // client: with the 1 s cut, an honest enrolment reaches its request, and leaves this list, long before it is the oldest)
+                let index = match most.filter(|(_, n)| *n > own + 1) {
+                    Some((victim, _)) => s.inflight.iter().position(|(_, client, _)| *client == victim),
+                    None => s.inflight.iter().position(|(_, client, _)| *client != ip),
+                };
+                if let Some(i) = index {
                     if let Some((_, _, socket)) = s.inflight.remove(i) {
                         let _ = socket.shutdown(std::net::Shutdown::Both);
                     }
@@ -766,35 +768,32 @@ mod tests {
         drop(honest_permit);
     }
     #[test]
-    fn a_client_within_a_place_of_every_holder_closes_nothing() {
+    fn with_no_client_two_beyond_the_oldest_place_of_another_client_is_closed() {
         let budget = ListenerBudget::default();
         let mut held = Vec::new();
-        for n in 1..=8 {
-            for _ in 0..2 {
-                let (server, client_end) = connection();
-                held.push((
-                    budget.acquire_enrolment(client(n), &server).unwrap(),
-                    client_end,
-                ));
-            }
+        // sixteen clients with one place each
+        for n in 1..=16 {
+            let (server, client_end) = connection();
+            held.push((n, budget.acquire_enrolment(client(n), &server).unwrap(), client_end));
         }
-        // client 1 holding two (its share): refused, nothing closed
+        // client 1 at its share's first place may not close its own; it closes the oldest of another (client 2's)
         let (server, _c) = connection();
-        assert!(matches!(
-            budget.acquire_enrolment(client(1), &server),
-            Err(Error::Capacity)
-        ));
-        assert_eq!(held.iter().filter(|(_, c)| closed(c)).count(), 0);
-        // one place of client 1 ends: client 1, now holding one, may not close another's two (2 is not more than 1 + 1)
-        held.remove(0);
-        let (server, _d) = connection();
-        let _taken = budget.acquire_enrolment(client(20), &server).unwrap();
-        let (server, _e) = connection();
-        assert!(matches!(
-            budget.acquire_enrolment(client(1), &server),
-            Err(Error::Capacity)
-        ));
-        assert_eq!(held.iter().filter(|(_, c)| closed(c)).count(), 0);
+        assert!(matches!(budget.acquire_enrolment(client(1), &server), Err(Error::Capacity)));
+        let shut: Vec<u8> = held.iter().filter(|(_, _, c)| closed(c)).map(|(n, _, _)| *n).collect();
+        assert_eq!(shut, [2]);
+        // its retries close nothing more
+        for _ in 0..3 {
+            assert!(matches!(budget.acquire_enrolment(client(1), &server), Err(Error::Capacity)));
+        }
+        assert_eq!(held.iter().filter(|(_, _, c)| closed(c)).count(), 1);
+        // a client at its share closes nothing
+        let (server2, _d) = connection();
+        let _second = {
+            held.retain(|(n, _, _)| *n != 2);
+            budget.acquire_enrolment(client(1), &server).unwrap()
+        };
+        assert!(matches!(budget.acquire_enrolment(client(1), &server2), Err(Error::Capacity)));
+        assert_eq!(held.iter().filter(|(_, _, c)| closed(c)).count(), 0);
     }
     #[test]
     fn a_client_over_its_rate_closes_nothing() {
