@@ -230,7 +230,7 @@ mod tests {
             ),
             None
         );
-        let model = tempfile::tempdir().unwrap();
+        let model = crate::private_tempdir().unwrap();
         fs::write(
             model.path().join("config.json"),
             br#"{"num_hidden_layers":18446744073709551615}"#,
@@ -256,7 +256,7 @@ mod tests {
     }
     #[test]
     fn reads_layers_and_cuts_where_both_fit_most_evenly() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::private_tempdir().unwrap();
         fs::write(
             dir.path().join("config.json"),
             serde_json::to_vec(&serde_json::json!({"text_config": {"num_hidden_layers": 4,

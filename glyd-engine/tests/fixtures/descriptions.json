@@ -377,9 +377,9 @@
   },
   "headers/Hy4.json": {
     "blocks": 156,
-    "tensors": 1979,
-    "kinds": "dd022c4aa315dc60",
-    "weights": "260adccd189c3103",
+    "tensors": 2628,
+    "kinds": "d9d29e56130ab1b8",
+    "weights": "708a39f98ce3ef4e",
     "plan": "b9b535d79ac9c1b9",
     "family": "Hunyuan"
   },
@@ -561,9 +561,9 @@
   },
   "headers/Mistral-Large-4-1T-A52B.json": {
     "blocks": 144,
-    "tensors": 56249,
-    "kinds": "a66194f41870a4c3",
-    "weights": "7c1f64d6ebce060d",
+    "tensors": 56525,
+    "kinds": "b240dd94e10edc1c",
+    "weights": "987ad1afb0cb1bf6",
     "plan": "b5b110dd47de47f5",
     "family": "MistralLarge"
   },

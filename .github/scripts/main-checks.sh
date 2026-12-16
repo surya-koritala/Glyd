@@ -11,12 +11,16 @@
 #                          closes it, unless the GPU job failed on main and has not passed there since (a full run does not run it).
 #   main-checks.sh gpu     on main, when the GPU job passed (a push's, or task=gpu by hand): an issue whose every report was a GPU failure alone closes; else
 #                          the pass is noted, for the full run's close.
+#   main-checks.sh starlings  on main, when a run of starlings-ci.yml (Starlings' nightly: every OS, the Windows partitions, the dependency policy with
+#                          warnings as errors) ended: a failure opens or adds to that issue (marked `starlings`; not where every job that failed died with
+#                          its runner); a pass closes an issue whose every report was a Starlings night's, else notes the pass (`starlings-passed`), and
+#                          ci.yml's full run does not close the issue while a Starlings failure has not passed since.
 #   main-checks.sh state   on a pull request: when main's last finished fast gate failed, a warning naming the commit main is red since and the
 #                          issue. Never fails.
 #   main-checks.sh selftest  gate and full against a made-up GitHub (no network): run 48555046481, a job lost with its spot machine, opens nothing;
 #                          the same run with a test failed of itself opens the issue (ci.yml's Checks job runs it).
 #
-# Environment: GH_TOKEN, GH_REPO (owner/name); gate, full and gpu: RUN_ID, SHA; full: FULL (the result of the run's `Full tier` job); gpu: GATE (the
+# Environment: GH_TOKEN, GH_REPO (owner/name); gate, full, gpu and starlings: RUN_ID, SHA; starlings: RESULT (`success` where every job of the run passed); full: FULL (the result of the run's `Full tier` job); gpu: GATE (the
 # result of the run's `Fast gate` job: skipped for task=gpu). DRY_RUN=1 prints what it would do to the issue and changes nothing.
 # Each report on the issue ends with a mark the reader does not see: `<!-- main-checks: gpu -->` (the GPU job alone failed), `gpu+` (it and others), `other`
 # (others alone), `gpu-passed` (the GPU job passed on main since).
@@ -127,6 +131,9 @@ marks() {
 # whether the GPU job failed on main after its last pass there, by the open issue's marks
 gpu_owed() { marks "$1" | awk '$1 == "gpu" || $1 == "gpu+" { owed = 1 } $1 == "gpu-passed" { owed = 0 } END { exit owed ? 0 : 1 }'; }
 
+# whether Starlings' nightly failed on main after its last pass there, by the open issue's marks
+starlings_owed() { marks "$1" | awk '$1 == "starlings" { owed = 1 } $1 == "starlings-passed" { owed = 0 } END { exit owed ? 0 : 1 }'; }
+
 # the commit of main's newest run whose `Full tier` job passed (a timer's or one by hand on main that names no other commit), or nothing
 last_full() {
   local id sha
@@ -176,6 +183,11 @@ case "${1:-}" in
         gh issue comment "$open" --repo "$GH_REPO" --body-file "$tmp/body.md"
         exit 0
       fi
+      # (nor does it run Starlings' other systems: a Starlings night that failed stays open until a Starlings night passes)
+      if starlings_owed "$open"; then
+        echo "main's full run passed at ${SHA:0:10}, but Starlings' nightly failed on main and has not passed since: issue #$open stays open"
+        exit 0
+      fi
       if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would close issue #$open"; exit 0; fi
       gh issue close "$open" --repo "$GH_REPO" --comment "Main's full run passed at ${SHA:0:10}: $(run_url). Closing; a failure on main opens it again."
       exit 0
@@ -223,6 +235,46 @@ case "${1:-}" in
     } > "$tmp/body.md"
     if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would add to issue #$open:"; cat "$tmp/body.md"; exit 0; fi
     gh issue comment "$open" --repo "$GH_REPO" --body-file "$tmp/body.md"
+    ;;
+
+  starlings)
+    open=$(open_issue | cut -d' ' -f1)
+    if [ "$RESULT" = success ]; then
+      if [ -z "$open" ]; then echo "Starlings' nightly passed on main at ${SHA:0:10}; no issue is open"; exit 0; fi
+      if ! marks "$open" | grep -qvx 'starlings\|starlings-passed'; then
+        if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would close issue #$open"; exit 0; fi
+        gh issue close "$open" --repo "$GH_REPO" --comment "Starlings' nightly passed on main at ${SHA:0:10}: $(run_url). Every report here was a Starlings night's: closing; a failure on main opens it again."
+        exit 0
+      fi
+      {
+        echo "Starlings' nightly passed on main at ${SHA:0:10}: $(run_url). This stays open for the other failures here: it closes on the next full run of main that passes."
+        echo
+        echo "<!-- main-checks: starlings-passed -->"
+      } > "$tmp/body.md"
+      if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would add to issue #$open:"; cat "$tmp/body.md"; exit 0; fi
+      gh issue comment "$open" --repo "$GH_REPO" --body-file "$tmp/body.md"
+      exit 0
+    fi
+    if [ "$RESULT" = cancelled ]; then echo "Starlings' nightly was cancelled: nothing to report"; exit 0; fi
+    failed=$(failed_jobs) || { failed="(the run's jobs could not be read: see the run)"; : > "$tmp/failed"; echo "$failed" > "$tmp/own"; }
+    # (its result job, which fails where a partition did, is not a failure of its own)
+    grep -v '^- Core (windows-latest) (' "$tmp/own" > "$tmp/own2" || true; mv "$tmp/own2" "$tmp/own"
+    if [ ! -s "$tmp/own" ] && [ -s "$tmp/failed" ]; then
+      echo "every job of run $RUN_ID that failed died with its runner or is the run's result job: no issue"
+      exit 0
+    fi
+    {
+      echo "Starlings' nightly (starlings-ci.yml: every OS, the Windows partitions, the dependency policy with warnings as errors) failed on main at ${SHA:0:10}: $(run_url)"
+      echo
+      echo "Jobs that failed:"
+      echo "${failed:-"(see the run)"}"
+      echo
+      echo "A pull request runs these only when it is labeled full-ci; ci.yml's full run has Starlings on Linux x86_64 alone. This issue closes on the next"
+      echo "Starlings night that passes (where every report here is a Starlings night's), else on the next full run of main that passes after it."
+      echo
+      echo "<!-- main-checks: starlings -->"
+    } > "$tmp/body.md"
+    post "$tmp/body.md"
     ;;
 
   state)
@@ -307,9 +359,18 @@ GH
     lost_run 48555046484 failure "Process completed with exit code 1." "moecheck peak GPU memory: 12410 MiB (0 MiB before it) of the card's 16376 MiB" "$gpu1"
     out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=48555046484 SHA=$head_sha DRY_RUN=1 bash "$0" gate 2>&1) || bad "gate: the GPU part failed ended $?: $out"
     case "$out" in *"would open"*"1 of 2"*"<!-- main-checks: gpu -->"*) ;; *) bad "gate: a GPU part failed of itself did not open the issue as the GPU job's: $out" ;; esac
+    # (Starlings' nightly: run 49455754055 on 2026-12-15, its dependency policy failed of itself on a yanked crate, opens the issue marked as a Starlings
+    # night's; a night whose only failed jobs died with their runners opens nothing)
+    lost_run 49455754055 failure "Process completed with exit code 1." "advisories FAILED, bans ok, licenses ok, sources ok" "Dependency policy"
+    out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=49455754055 SHA=$head_sha RESULT=failure DRY_RUN=1 bash "$0" starlings 2>&1) || bad "starlings: ended $?: $out"
+    case "$out" in *"would open"*"Dependency policy (failure)"*"<!-- main-checks: starlings -->"*) ;; *) bad "starlings: a failed night did not open the issue: $out" ;; esac
+    lost_run 49455754056 cancelled "The operation was canceled." "2026-12-10T13:25:14.4147467Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped" "Dependency policy"
+    out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=49455754056 SHA=$head_sha RESULT=failure DRY_RUN=1 bash "$0" starlings 2>&1) || bad "starlings: ended $?: $out"
+    case "$out" in *"would open"* | *"would add"*) bad "starlings: a night whose job died with its runner opened the issue: $out" ;; esac
     echo "main-checks selftest: run 48555046481 (a job lost with its spot machine) opens nothing, at the gate and in a full run; a test failed of itself opens the issue;"
-    echo "  a part of the GPU tests lost with its machine opens nothing, and one failed of itself opens it marked as the GPU job's"
+    echo "  a part of the GPU tests lost with its machine opens nothing, and one failed of itself opens it marked as the GPU job's; a Starlings night that failed"
+    echo "  opens it marked as Starlings', one whose job died with its runner opens nothing"
     ;;
 
-  *) sed -n '2,23p' "$0"; exit 2 ;;
+  *) sed -n '2,27p' "$0"; exit 2 ;;
 esac
