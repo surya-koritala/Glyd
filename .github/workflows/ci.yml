@@ -68,9 +68,9 @@ on:
   workflow_dispatch:
     inputs:
       task:
-        description: "full: the full run (of `commit`); site: the site built from main and deployed; gpu: the GPU tests (`model`); gpu-bench: the speed gate (`model`); cpu-pack: a checkpoint checked or packed (`model`, `revision`, `mode`, `layout`); fuzz: the fuzz targets (`seconds`, `targets`)"
+        description: "full: the full run (of `commit`); site: the site built from main and deployed; metal: the Metal backend's tests on GitHub's macOS; gpu: the GPU tests (`model`); gpu-bench: the speed gate (`model`); cpu-pack: a checkpoint checked or packed (`model`, `revision`, `mode`, `layout`); fuzz: the fuzz targets (`seconds`, `targets`)"
         type: choice
-        options: [full, site, gpu, gpu-bench, cpu-pack, fuzz]
+        options: [full, site, metal, gpu, gpu-bench, cpu-pack, fuzz]
         default: full
       commit:
         description: "full: a commit to test in full (40 hex digits; a release's merge commit), on the ref's workflow: no push stops the run. Empty: the ref's own commit"
@@ -147,6 +147,7 @@ jobs:
       gpu: ${{ steps.diff.outputs.gpu }}
       gpubench: ${{ steps.diff.outputs.gpubench }}
       gpulogits: ${{ steps.diff.outputs.gpulogits }}
+      metal: ${{ steps.diff.outputs.metal }}
       platforms: ${{ steps.diff.outputs.platforms }}
       full: ${{ steps.diff.outputs.full }}
       nightly: ${{ steps.diff.outputs.nightly }}
@@ -225,10 +226,10 @@ jobs:
               fuzz) [[ "$SECONDS_EACH" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::task=fuzz: seconds is a whole number from 1 to 9999"; exit 1; } ;;
               site) [ "$GITHUB_REF" = refs/heads/main ] || echo "::notice::task=site on $GITHUB_REF: the site is built, and deployed only from main" ;;
             esac
-            for k in checks code tests versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpulogits gpubench platforms full nightly; do
+            for k in checks code tests versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpulogits gpubench metal platforms full nightly; do
               v=false
               case "$task/$k" in
-                site/site | gpu/gpu | gpu/gpulogits | gpu-bench/gpubench | cpu-pack/cpupack | fuzz/fuzz) v=true ;;
+                site/site | metal/metal | gpu/gpu | gpu/gpulogits | gpu-bench/gpubench | cpu-pack/cpupack | fuzz/fuzz) v=true ;;
                 site/deploy) [ "$GITHUB_REF" = refs/heads/main ] && [ "$PAGES" = true ] && v=true ;;
               esac
               echo "$k=$v" >> "$GITHUB_OUTPUT"; echo "$k=$v"
@@ -255,12 +256,12 @@ jobs:
           case "$GITHUB_EVENT_NAME" in
             pull_request)
               if [ "$FORK" != true ] && [ "$FULL_LABEL" != true ] && [[ "$HEAD_REF" != land/* ]]; then
-                batched="tests plans kernels site ibis starlings docker cpupack fuzz gpu platforms gpulogits"
+                batched="tests plans kernels site ibis starlings docker cpupack fuzz gpu platforms gpulogits metal"
                 echo "::notice::a pull request outside a landing batch: the checks that read the tree; its builds and tests run on its batch"
               fi ;;
             push)
               if git log -1 --format=%s HEAD | grep -Eq '^Merge pull request #[0-9]+ from [^ ]+/land/'; then
-                batched="tests plans kernels ibis starlings gpu gpulogits"
+                batched="tests plans kernels ibis starlings gpu gpulogits metal"
                 echo "::notice::a landing batch's merge: its builds and tests ran on the batch"
               fi ;;
           esac
@@ -307,7 +308,7 @@ jobs:
             # (a full run: everything but the checks of files that only a pull request changes; a timer's run with nothing new: nothing)
             for k in code tests versions workflows chart installers plans kernels site sign ibis; do out "$k" "$full"; done
             for k in deploy docker cpupack winget starlings; do out "$k" false; done
-            out fuzz "$nightly"; out platforms "$full"
+            out fuzz "$nightly"; out platforms "$full"; out metal "$full"
             # The GPU job, every family's logits among it, in every full run (two-hourly where main changed, nightly, by hand): a landing batch runs it by its
             # paths and the logits by theirs (below), so nothing on main goes more than two hours unchecked on a GPU. Only where a machine of the GPU pool is
             # online at the start (the runner list of the first step; none read: it runs), so that a run never waits on a GPU that is off; skipped by design
@@ -401,6 +402,10 @@ jobs:
           out gpu "$gpu"
           # (a pull request labeled `gpu` outside a batch runs them all, as by hand)
           if [ "$gpu" = true ] && { has "$logits_paths" || [[ "$HEAD_REF" != land/* ]]; }; then out gpulogits true; else out gpulogits false; fi
+          # (the Metal backend's tests on GitHub's macOS: where a change reaches the backend, its kernels or what it runs (the descriptions, the layer kinds'
+          # reference it is held to, the CPU backend beside it, the macOS bindings in the manifests); on a landing batch and a push, not on a pull request
+          # outside its batch, as the other builds and tests)
+          if has '^glyd-engine/(src/runtime/(metal/|cpu\.rs$|config\.rs$|describe\.rs$|kinds\.rs$|reference/)|Cargo\.toml$)|^Cargo\.lock$'; then out metal true; else out metal false; fi
           # (the three systems' job without the rest of the full run: a pull request labeled `platforms`)
           if [ "$full" = true ] || [ "$PLATFORMS_LABEL" = true ]; then out platforms true; else out platforms false; fi
 
@@ -1695,6 +1700,42 @@ jobs:
           echo "the macOS jobs run on $to ($why)"
           echo "runs-on=$to" >> "$GITHUB_OUTPUT"
 
+  # The Metal backend's tests (glyd-engine/src/runtime/metal: the kernels compiled from source at run time, the dense model held to the CPU reference) on
+  # GitHub's macOS arm64, a virtual machine whose Metal device is Apple's paravirtual one (the host's Apple GPU through the hypervisor: unified memory, a
+  # working set of about 5 GB of the machine's 7, Metal's mac2 family and none of the apple GPU families): what the tests need, never a speed. The
+  # build about 5 minutes, the tests seconds (2026-12-16: macos-15, 4 min 40 s and 6 s). Free for a public repository; never the owner's Mac (no
+  # self-hosted label), and a fork's pull request runs it on GitHub's machine as any other. Where `changes` says the backend or what it runs changed.
+  metal:
+    name: Metal backend (GitHub's macOS)
+    needs: changes
+    if: needs.changes.outputs.metal == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: metal-macos-15
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: The Metal device
+        run: |
+          cat > "$RUNNER_TEMP/device.swift" <<'SWIFT'
+          import Metal
+          guard let d = MTLCreateSystemDefaultDevice() else { print("no Metal device"); exit(1) }
+          print("\(d.name): unified memory \(d.hasUnifiedMemory), working set \(d.recommendedMaxWorkingSetSize) bytes, largest buffer \(d.maxBufferLength) bytes")
+          SWIFT
+          swift "$RUNNER_TEMP/device.swift"
+      - name: The Metal backend's tests
+        timeout-minutes: 20
+        run: cargo test -p glyd-engine --lib runtime::metal -- --test-threads=1
+
   # The systems the gate does not build on, once each, in the release build (what ships: the engine with --no-default-features, the program and the store):
   # compiled and unit-tested, no kernels (no nvcc: the CUDA paths report that the build has none), no GPU. Windows x86_64 on the AWS Windows pool (the jobs
   # there are not run as an administrator: the one test that needs it says so and skips) and aarch64 Linux (the architecture of GH200, GB200, DGX Spark and
@@ -1842,7 +1883,7 @@ jobs:
   gate:
     name: Fast gate
     if: always()
-    needs: [changes, check, codec, engine, plans, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, gpu, gpu-bench]
+    needs: [changes, check, codec, engine, plans, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, gpu, gpu-bench, metal]
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
