@@ -2596,6 +2596,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let free = metal.as_ref().map_or(free, |g| crate::runtime::metal::budget(g, free));
     // (`serve --users N`: N sequences at once, a slot each, their keys and values each their own; `run` has one)
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
+    let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c) } else { sh };
     let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, packed, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
     let why = if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) { "--device cpu" } else { "no GPU was found" };
     match &metal {

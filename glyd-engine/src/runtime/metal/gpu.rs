@@ -23,6 +23,8 @@ pub struct Gpu {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipes: HashMap<&'static str, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     pub name: String,
+    /// How long a pass is waited for, in microseconds (`DEADLINE`; a check sets it shorter to make a pass time out).
+    deadline_us: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: Metal's devices, queues and pipeline states may be used from any thread (Apple's Metal documentation: "thread-safe"); a `Gpu` is used by one
@@ -71,7 +73,7 @@ impl Gpu {
             pipes.insert(k, p);
         }
         let name = device.name().to_string();
-        Ok(Gpu { device, queue, pipes, name })
+        Ok(Gpu { device, queue, pipes, name, deadline_us: std::sync::atomic::AtomicU64::new(DEADLINE.as_micros() as u64) })
     }
 
     /// A buffer of `bytes` (zeroed) in the memory the CPU and the GPU share.
@@ -271,6 +273,19 @@ pub struct Pass<'g> {
 
 /// The longest a pass is waited for: past it the pass is an error (a kernel that does not end), never a hang.
 pub const DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The Apple GPU's error after which nothing that ran on it is used again: a sticky device error (`ffi::Error::sticky`), which a server takes as a lost
+/// device (it fails its requests, says so, and ends itself for the service to start the model again), as it takes a lost CUDA context.
+pub fn lost(what: impl std::fmt::Display) -> Error {
+    Error::of(crate::ffi::Kind::Device { status: 0, sticky: true }, format!("the Apple GPU (Metal): {what}"))
+}
+
+impl Gpu {
+    /// The deadline of every later pass (`DEADLINE` where none is set): a check's, to make a pass time out.
+    pub fn set_deadline(&self, d: std::time::Duration) {
+        self.deadline_us.store(d.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 impl Drop for Pass<'_> {
     fn drop(&mut self) {
@@ -613,28 +628,30 @@ impl Pass<'_> {
         self.run("moe_sum", &a, (d.div_ceil(LANES), tokens, 1))
     }
 
-    /// The pass committed and waited for: every kernel's writes are in its buffers when this returns; a kernel the GPU stopped is the error.
-    /// A wait has `DEADLINE`: the status is read until the buffer is done or has failed, and past the deadline the pass is an error.
+    /// The pass committed and waited for: every kernel's writes are in its buffers when this returns. A wait has the GPU's deadline (`DEADLINE`): the
+    /// status is read until the buffer is done or has failed. A pass that failed or did not end in time is a lost device (`lost`): its kernels may still
+    /// write what it was given, so nothing that ran it is to be used again.
     pub fn wait(mut self) -> Result<()> {
         self.ended = true;
         self.enc.endEncoding();
         self.cmd.commit();
         let t0 = std::time::Instant::now();
+        let deadline = std::time::Duration::from_micros(self.gpu.deadline_us.load(std::sync::atomic::Ordering::Relaxed));
         loop {
             match self.cmd.status() {
                 MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error => break,
-                _ if t0.elapsed() > DEADLINE => {
-                    return err(format!("Metal: a pass did not end within {} s (a kernel that does not finish)", DEADLINE.as_secs()));
+                _ if t0.elapsed() >= deadline => {
+                    return Err(lost(format!("a pass did not end within {:.3} s (a kernel that does not finish)", deadline.as_secs_f64())));
                 }
                 _ => std::thread::sleep(std::time::Duration::from_micros(50)),
             }
         }
         match self.cmd.status() {
             MTLCommandBufferStatus::Completed => Ok(()),
-            s => err(format!(
-                "Metal: a pass ended {s:?}: {}",
+            s => Err(lost(format!(
+                "a pass ended {s:?}: {}",
                 self.cmd.error().map_or_else(|| "no error said".to_string(), |e| e.localizedDescription().to_string())
-            )),
+            ))),
         }
     }
 }

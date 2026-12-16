@@ -691,7 +691,7 @@ impl MetalModel {
     pub fn forward_last(&mut self, slot: usize, tokens: &[u32], start: usize) -> Result<Vec<f32>> {
         let (d, t) = (self.desc.hidden, tokens.len());
         if let Some(why) = &self.broken {
-            return err(format!("the Metal backend's model is unusable after a pass that failed ({why}): load it again"));
+            return Err(super::gpu::lost(format!("the model is unusable after a pass that failed ({why}): load it again")));
         }
         if t == 0 || t > self.scratch.rows {
             return err(format!("{t} tokens in a pass of at most {}", self.scratch.rows));
@@ -941,7 +941,7 @@ impl crate::conv::Gen for MetalModel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::runtime::describe::Source;
     use crate::runtime::reference::model::RefModel;
@@ -950,7 +950,7 @@ mod tests {
 
     /// A small Granite (the family's own description: attention of grouped keys with the release's multipliers, the scaled residual, the SwiGLU MLP, an
     /// own head with its logits' factor), or with queries' and keys' norms and a tied head (as Qwen's dense layout reads them: `qk`).
-    fn config(qk: bool) -> serde_json::Value {
+    pub(crate) fn config(qk: bool) -> serde_json::Value {
         let mut c = serde_json::json!({
             "architectures": ["GraniteForCausalLM"], "model_type": "granite", "hidden_size": 256, "intermediate_size": 704, "num_hidden_layers": 3,
             "num_attention_heads": 8, "num_key_value_heads": 2, "vocab_size": 512, "rms_norm_eps": 1e-5, "rope_theta": 10000.0,
@@ -968,7 +968,7 @@ mod tests {
     }
 
     /// Every tensor of `d` at its role's shape, drawn from its name (bf16 values, as a release's): norms in [0.5, 1.5], matrices in +-sqrt(3 / columns).
-    fn tensors(d: &Described, inter: usize) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
+    pub(crate) fn tensors(d: &Described, inter: usize) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
         let desc = &d.desc;
         let (h, v) = (desc.hidden, desc.vocab);
         let mut t = HashMap::new();
@@ -1484,6 +1484,24 @@ mod tests {
         });
         let d = crate::runtime::describe::describe(&cfg).unwrap();
         assert!(dense_only(&d.desc).unwrap_err().msg.contains("at most"));
+    }
+
+    /// A pass that does not end within the GPU's deadline is a lost device (a sticky device error), and so is every step after it: nothing it was given
+    /// is used again.
+    #[test]
+    fn a_pass_past_its_deadline_is_a_lost_device_and_so_is_every_step_after() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        let d = crate::runtime::describe::describe(&config(false)).unwrap();
+        let t = tensors(&d, 704);
+        let src = |n: &str| t.get(n).cloned();
+        let mut m = MetalModel::from_described(gpu.clone(), &d, &src, 64).unwrap();
+        m.forward_last(0, &[1, 2], 0).unwrap();
+        gpu.set_deadline(std::time::Duration::ZERO);
+        let e = m.forward_last(0, &[3], 2).unwrap_err();
+        assert!(e.sticky() && e.msg.contains("did not end"), "{e:?}");
+        gpu.set_deadline(crate::runtime::metal::gpu::DEADLINE);
+        let e = m.forward_last(0, &[3], 2).unwrap_err();
+        assert!(e.sticky() && e.msg.contains("unusable"), "{e:?}");
     }
 
     /// A step after a pass that failed is refused: the failed pass's kernels may still write the scratch and the caches.

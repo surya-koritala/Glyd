@@ -1983,6 +1983,17 @@ pub fn metal_choice(
     }
 }
 
+/// `sh` as the Metal backend holds it: a 16-bit release's matrices as bf16 where they are bf16 (two bytes a weight), else as f32 (four: an f16 release, whose
+/// values are not bf16's; `runtime::metal::seam::Mat`). Its keys and values are f32 as the CPU backend's are (`cpu_bytes`).
+pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig) -> Shape {
+    let dtype = |m: &serde_json::Map<String, serde_json::Value>| m.get("torch_dtype").or(m.get("dtype")).and_then(|v| v.as_str()).map(str::to_string);
+    let bf16 = dtype(&c.text).or_else(|| dtype(&c.top)).is_some_and(|d| d == "bfloat16");
+    match bf16 || sh.release_bits > 16.0 {
+        true => sh.clone(),
+        false => Shape { release_bits: 32.0, ..sh.clone() },
+    }
+}
+
 impl RunsOn {
     /// Planned in the computer's memory, not a GPU's of its own: the CPU backend and the Apple GPU's (unified memory).
     pub fn in_host(self) -> bool {
@@ -4022,6 +4033,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         Some(g) => Machine { devices: Vec::new(), ram_free: crate::runtime::metal::budget(g, machine.ram_free), ..machine },
         None => machine,
     };
+    let sh = if metal.is_some() { metal_shape(&sh, &config) } else { sh };
     let mut p = plan(&sh, &machine, ask);
     if let Some(g) = &metal {
         p.backend = format!("Metal on the {} (its own kernels; correct first, nothing tuned yet)", g.name);

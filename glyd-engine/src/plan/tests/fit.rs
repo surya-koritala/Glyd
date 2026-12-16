@@ -913,3 +913,27 @@ fn the_apple_gpu_takes_the_dense_models_its_backend_runs() {
         }
     }
 }
+
+/// The Metal backend's plan counts what it holds: a bf16 release's weights at two bytes, an f16 release's at four (held as f32), an f32 release's at four;
+/// its keys and values as the CPU backend's.
+#[test]
+fn the_metal_plan_counts_an_f16_release_at_four_bytes_a_weight() {
+    let cfg = |dtype: &str| {
+        crate::runtime::config::ModelConfig::parse(&format!(
+            r#"{{"architectures": ["GraniteForCausalLM"], "model_type": "granite", "hidden_size": 256, "intermediate_size": 704, "num_hidden_layers": 2,
+            "num_attention_heads": 8, "num_key_value_heads": 2, "vocab_size": 512, "rms_norm_eps": 1e-5, "max_position_embeddings": 4096, "torch_dtype": "{dtype}"}}"#
+        ))
+        .unwrap()
+    };
+    let at = |dtype: &str| {
+        let c = cfg(dtype);
+        let sh = Shape::from_model(&c).unwrap();
+        (cpu_bytes(&sh, 1024), cpu_bytes(&metal_shape(&sh, &c), 1024))
+    };
+    let ((cb, kb), (mb, mkv)) = at("bfloat16");
+    assert_eq!((mb, mkv), (cb, kb), "bf16: as the CPU backend counts it");
+    let ((cf, _), (mf, mfkv)) = at("float16");
+    assert_eq!((cf, mf, mfkv), (cb, 2 * cb, kb), "f16: twice its two bytes a weight on Metal");
+    let ((_, _), (m32, _)) = at("float32");
+    assert_eq!(m32, 2 * cb);
+}
