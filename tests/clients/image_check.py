@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north|muse DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north|muse|muse-glimmer|hy4-vl DIR --servable`), and the
 refusal of an image by a model that reads text alone; clips of audio on the one whose family reads them too (Muse Spark's). The models' words are random
 characters: what is checked is what a client can rely on whatever the weights write. Each picture and clip is made here and sent as base64 or a data:
 URL, so nothing is fetched.
@@ -126,8 +126,8 @@ class Settings:
             self.marks = lambda w, h: 5 + 2 * (len(self.crops(w, h)) - 1) + max(0, self.grid(w, h)[0] - 1)
             return
         ip = json.load(open(f"{directory}/processor_config.json"))["image_processor"]
-        if config.get("model_type") == "muse_spark":
-            # (Muse Spark's processor: the image resized whole to the grid of blocks of 2 x 2 patches nearest its shape within its count of tokens, the
+        if config.get("model_type") in ("muse_spark", "muse_glimmer"):
+            # (Muse Spark's processor, which is Muse Glimmer's: the image resized whole to the grid of blocks of 2 x 2 patches nearest its shape within its count of tokens, the
             # count lowered to the server's 1,048,576 pixels; its tokens between two marks)
             self.image_token = config["image_token_id"]
             self.block = self.patch * ip.get("merge_size", 2)
@@ -148,6 +148,9 @@ class Settings:
             self.block = self.patch * ip["merge_size"]
             self.low, self.high = ip["size"]["shortest_edge"], min(ip["size"]["longest_edge"], 1 << 20)
             self.tokens = self.whole
+            if config.get("model_type") == "hy_v4_vl":
+                # (Hy4's: each row of blocks ends with a token of its own, the merger's line end)
+                self.tokens = self.lines
 
     def whole(self, w, h):
         f = self.block
@@ -159,6 +162,18 @@ class Settings:
             beta = math.sqrt(self.low / (h * w))
             hb, wb = math.ceil(h * beta / f) * f, math.ceil(w * beta / f) * f
         return (hb // f) * (wb // f)
+
+    def lines(self, w, h):
+        """`whole`'s grid of blocks, a token more a row (Hy4's line ends)."""
+        f = self.block
+        hb, wb = max(f, round(h / f) * f), max(f, round(w / f) * f)
+        if hb * wb > self.high:
+            beta = math.sqrt(h * w / self.high)
+            hb, wb = max(f, math.floor(h / beta / f) * f), max(f, math.floor(w / beta / f) * f)
+        elif hb * wb < self.low:
+            beta = math.sqrt(self.low / (h * w))
+            hb, wb = math.ceil(h * beta / f) * f, math.ceil(w * beta / f) * f
+        return (hb // f) * (wb // f + 1)
 
     def counted(self, w, h):
         """Muse Glimmer's processor's smart_resize: the candidates in the order of Python's set of them, the first nearest the picture's shape."""

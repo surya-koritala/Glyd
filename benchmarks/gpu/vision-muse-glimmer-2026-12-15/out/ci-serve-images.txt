@@ -1,0 +1,37 @@
+== muse-glimmer
+DIR/config.json: a tower of 3 layers over 384 (attention over windows, attention over the image, attention over windows), rows of 512; 17 steps
+  the patch stage: 1.603e-3 (bound 1e-2)
+  layer 0 (attention over windows; the reference's own noise 5.5e-3): 4.525e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 5.2e-3): 8.734e-3 (bound 2e-2)
+  layer 2 (attention over windows; the reference's own noise 5.2e-3): 3.378e-3 (bound 2e-2)
+  the projector: 4.310e-3 (bound 1e-2)
+img/wide.png: 16 x 22 patches, 88 tokens; each stage on the engine's own input within its bound, the nearest 0.44 of it (layer 1 (attention over the image; the reference's own noise 5.2e-3) 8.734e-3 (bound 2e-2)); the whole tower 8.584e-3 from the reference (10747 of 45056 values the same bits) and 7.782e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.731e-3; the tower 2 ms, the reference 83 ms
+  the patch stage: 1.667e-3 (bound 1e-2)
+  layer 0 (attention over windows; the reference's own noise 4.8e-3): 4.115e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 5.7e-3): 8.264e-3 (bound 2e-2)
+  layer 2 (attention over windows; the reference's own noise 4.5e-3): 3.165e-3 (bound 2e-2)
+  the projector: 4.219e-3 (bound 1e-2)
+img/tall.png: 30 x 10 patches, 75 tokens; each stage on the engine's own input within its bound, the nearest 0.42 of it (the projector 4.219e-3 (bound 1e-2)); the whole tower 8.475e-3 from the reference (8940 of 38400 values the same bits) and 7.765e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.110e-3; the tower 2 ms, the reference 58 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 88, 'tall': 75, 'other': 88, 'large': 252}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   muse-glimmer with --exact-replies: text served exactly, images and clips refused in words
+== granite (text alone)

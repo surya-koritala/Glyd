@@ -4,7 +4,9 @@
 # rows added before layers of the text model) and MiniCPM-V 4.7's (a thumbnail and slices, the window merge, canvas M-RoPE positions in the
 # text), North's (the Qwen-VL tower with deepstack mergers, whose rows are added after the text's first layers; M-RoPE positions of an
 # image's rows and columns in a text model of parallel blocks), and Muse Spark's (a learned table resampled to the image, windowed layers turned by a
-# 2-D rotary, an adapter; the image's tokens between two marks, at their places in the sequence). For each: `logitsmodel CASE DIR --servable` (the release's chat template, the image's tokens, the image processor's settings of the
+# 2-D rotary, an adapter; the image's tokens between two marks, at their places in the sequence), and Muse Glimmer's (the same tower beside a dense
+# text model), and Hy4's (a learned table resized to the image, layers over the image with no rotary, a merger whose rows end each line with a
+# token of their own, M-RoPE positions in a latent attention on four streams). For each: `logitsmodel CASE DIR --servable` (the release's chat template, the image's tokens, the image processor's settings of the
 # small tower), `towercheck` on two pictures (every stage of the tower on this GPU against its CPU reference; MiniCPM-V's on a third, large
 # enough to be sliced), then `serve DIR:penguin` and tests/clients/image_check.py: an image's tokens in the prompt against its size and the
 # model's settings, the same request twice, a large image, two images, an image in a later turn, a stream, the Anthropic image block and
@@ -52,7 +54,7 @@ served() {
     fi
 }
 
-for c in lfm3-vl granite-vision minicpm-v north muse; do
+for c in lfm3-vl granite-vision minicpm-v north muse muse-glimmer hy4-vl; do
     echo "== $c"
     "$E" logitsmodel "$c" "$tmp/$c" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
     pictures=("$tmp/img/wide.png" "$tmp/img/tall.png")

@@ -12151,7 +12151,8 @@ fn muse_audio(mut d: Described, c: &ModelConfig) -> Result<Described> {
 /// `ln_pre` and `ln_post` the config's `layer_norm_eps`. The release's perception norm of the rows (no weight, the text's `rms_norm_eps`) is the text
 /// model's own norm of its embedding, which reads them (`kinds::Adapter`). Refused in words: a table that is not square, a rotary that is not axial,
 /// a layer of another type, an activation other than a GELU, a projection that is not the text's width. `d` as it is where the config says no
-/// vision tower. Video and audio are not read: images alone.
+/// vision tower. Video and audio are not read: images alone. Muse Glimmer's tower is this one (its builder adds it here too); its release's config
+/// says the rotary's type `default`, which the class reads as its own `axial`.
 fn muse_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     use crate::runtime::kinds::{Adapter, ImagePositions, PatchEmbed, Patches, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
     let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
@@ -12172,7 +12173,12 @@ fn muse_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     let theta = match k.raw("rope_parameters") {
         Some(Value::Object(rp)) => {
             let rk = Keys::new(rp, "vision_config.rope_parameters");
-            rk.expect("rope_type", &Value::from("axial"))?;
+            // (the class's own rotary is axial, its configuration's `default_rope_type`: a `default` is read as it, as transformers' rope
+            // standardisation reads it; Muse Glimmer's release says `default`, Muse Spark's `axial`)
+            match rk.str("rope_type")? {
+                None | Some("axial" | "default") => {}
+                Some(other) => return err(format!("vision_config.rope_parameters: rope_type {other:?}, where the tower's rotary is axial")),
+            }
             let t = rk.f64("rope_theta")?;
             rk.finish()?;
             t
@@ -12282,7 +12288,8 @@ fn muse_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
 ///  - the gated MLP (`hidden_activation`); the logits times `output_multiplier`, then soft-capped at `final_logit_softcapping`, each operation in the
 ///    model's type (both readers' heads).
 /// The defaults are transformers' configuration class's. The attention rounds as vLLM's reader does (`AttnRounding::FlashTable`). The vision tower, its adapter
-/// and its projection into the text model's width are left (`names::MUSE_GLIMMER`).
+/// and its projection into the text model's width are Muse Spark's (transformers' `MuseSparkVisionModel` is `MuseGlimmerVisionModel`), described by
+/// `muse_tower` where the config says a tower; with none they are left by name (`names::MUSE_GLIMMER`).
 fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
     let (tc, prefix, mt) = (&c.text, c.prefix(), "muse_glimmer_text");
     if !c.nested || c.text_type != mt {
@@ -12430,7 +12437,8 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
         shapes.insert(h.clone(), vec![vocab, d]);
     }
     out.shapes = shapes;
-    Ok(out)
+    // (its vision tower is Muse Spark's class: the same description, read from its own vision_config)
+    muse_tower(out, c)
 }
 
 /// DeepSeek-V4 (`deepseek_v4`): the compressed attention (`kinds::Comp`), MoE with hash routing in the first layers then sqrt-softplus
@@ -14469,8 +14477,150 @@ fn hy4_flash(c: &ModelConfig) -> Result<Described> {
             out.unread.retain(|p| !p.contains("dfly_layers"));
         }
         out.unread.push("model.mtp_layers.".to_string());
+        if c.nested {
+            return hy4_tower(out, c);
+        }
     }
     Ok(out)
+}
+
+/// Hy4's vision tower and its merger (`kinds::TowerDesc`; transformers' `HYV4VLVisionModel`, which is HunYuan-VL's tower, and
+/// `HYV4VLVisionPatchMerger`) added to its text model's description `d`, read from the wrapper's `vision_config`: an image resized whole to blocks of
+/// `spatial_merge_size` x `spatial_merge_size` patches of `patch_size` pixels (the Qwen-VL processors' arithmetic, bicubic whatever its file says), a
+/// patch's pixels a channel after a channel; the patch stage a product with a bias plus the learned table of (max_image_size / patch_size)^2 rows after
+/// the class's dropped first, resized by (size + 0.1) / side (`PatchEmbed::BiasTable`), no norm after it; `num_hidden_layers` plain layers over the
+/// whole image with no rotary (LayerNorms and products with biases, an MLP of `intermediate_size` with `hidden_act`; `TowerMixer::Windowed` at theta
+/// 0, the norms at `rms_norm_eps`, the class's `layer_norm_eps`); the merger (`kinds::Merger`): its RMS norm at `rms_norm_eps`, the 2 x 2 convolution
+/// into `out_hidden_size` (the text's width), the activation, the 1 x 1 convolution, a line's end after each row of blocks. The image's tokens are
+/// the pad token (`image_token_id`) between `image_start_token_id` and `image_end_token_id`, as the release's template writes them (its "Picture
+/// N: " label is not written), at M-RoPE positions of rows x (columns + 1) (`ImagePositions::Rows`). Refused in words: a 2-D rotary (`use_2d_rope`;
+/// none of the release's readers turns its tower where the config does not set it, and the release does not), a norm after the merger, a table
+/// read otherwise than bilinearly, video frames merged in time, a projection that is not the text's width. `d` as it is where the config says no
+/// vision tower.
+fn hy4_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
+    use crate::runtime::kinds::{ImagePositions, Merger, PatchEmbed, Patches, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
+    let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let Some(v) = top("vision_config") else { return Ok(d) };
+    let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
+    let k = Keys::new(v, "vision_config");
+    let num = |key: &str, default: usize| -> Result<usize> { Ok(k.opt_usize(key)?.unwrap_or(default)) };
+    let (hidden, inter, n, heads) =
+        (num("hidden_size", 1152)?, num("intermediate_size", 4304)?, num("num_hidden_layers", 27)?, num("num_attention_heads", 16)?);
+    let kv = num("num_key_value_heads", heads)?;
+    let (patch, merge, frames, channels) = (num("patch_size", 16)?, num("spatial_merge_size", 2)?, num("temporal_patch_size", 1)?, num("num_channels", 3)?);
+    let largest = num("max_image_size", 2048)?;
+    let out = num("out_hidden_size", 4096)?;
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-5) as f32;
+    let tower_act = act(k.str("hidden_act")?.unwrap_or("gelu"))?;
+    // (what the release's readers require of the tower, as they read it)
+    let flag = |key: &str, want: bool| -> Result<()> {
+        match k.bool(key, want)? == want {
+            true => Ok(()),
+            false => err(format!("vision_config: {key} = {}, where the tower's readers take {want}", !want)),
+        }
+    };
+    flag("add_patchemb_bias", true)?;
+    flag("use_2d_rope", false)?;
+    flag("perceive_post_norm", false)?;
+    flag("perceive_pre_norm", true)?;
+    flag("remove_prenorm", true)?;
+    flag("video_temporal_compression", false)?;
+    k.expect("interpolate_mode", &Value::from("bilinear"))?;
+    k.expect("projector_type", &Value::from("rmsnorm_mlp_adapter"))?;
+    k.expect("spatial_patch_size", &Value::from(1))?;
+    k.expect("cat_extra_token", &Value::from(0))?;
+    k.expect("learnable_mlp_pooling_size", &Value::from(0))?;
+    // (the tower's own settings that change nothing it computes: the processor's bounds, the text's width again, kept heads, the 2-D rotary's unused
+    // numbers where it is off, the attention's span, which the class reads per image either way)
+    for key in [
+        "model_type",
+        "anyres_vit_max_image_size",
+        "img_max_token_num",
+        "max_vit_seq_len",
+        "min_image_size",
+        "resize_resolution",
+        "text_hidden_size",
+        "video_max_image_size",
+        "video_min_image_size",
+        "video_spatial_compression",
+        "rope_2d_percent",
+        "rope_2d_theta",
+        "vision_full_attention",
+        "attention_dropout",
+        "hidden_dropout",
+    ] {
+        k.raw(key);
+    }
+    k.finish()?;
+    let side = if patch > 0 { largest / patch } else { 0 };
+    if [hidden, inter, n, heads, patch, merge, side].contains(&0) || hidden % heads != 0 || kv != heads || frames != 1 || channels != 3 {
+        return err(format!(
+            "vision_config: a tower of {n} layers of {heads} heads ({kv} key heads) over {hidden}, patches of {patch} in blocks of {merge}, {frames} frames of {channels} channels: not a tower of this kind"
+        ));
+    }
+    if out != d.desc.hidden {
+        return err(format!("vision_config: out_hidden_size {out}, where the text's width is {}", d.desc.hidden));
+    }
+    if !matches!(tower_act, Act::Gelu | Act::GeluTanh) {
+        return err(format!("vision_config: hidden_act {tower_act:?}, where the tower and the merger take a GELU"));
+    }
+    let token = |key: &str| -> Result<u32> {
+        match top(key).and_then(Value::as_u64) {
+            Some(t) if (t as usize) < d.desc.vocab => Ok(t as u32),
+            t => err(format!("{key} {t:?}: an image's tokens must be the vocabulary's")),
+        }
+    };
+    let image_token = token("image_token_id")?;
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let own = names::roles(part::HY_TOWER, part::HY_TOWER_AT, 0, all);
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, channels, patch, patch]),
+            ("patch_bias", vec![hidden]),
+            ("pos", vec![side * side + 1, hidden]),
+            ("proj_norm", vec![hidden]),
+            ("proj_up", vec![out, hidden, merge, merge]),
+            ("proj_up_bias", vec![out]),
+            ("proj_down", vec![out, out, 1, 1]),
+            ("proj_down_bias", vec![out]),
+            ("newline", vec![out]),
+        ],
+    );
+    let roles: Vec<Vec<(String, Source)>> = (0..n)
+        .map(|l| {
+            let r = names::roles(part::HY_TOWER_LAYER, &format!("{}.layers.{l}", part::HY_TOWER_AT), 0, all);
+            let mut want: Vec<(&str, Vec<usize>)> = vec![("up", vec![inter, hidden]), ("up_bias", vec![inter]), ("down", vec![hidden, inter])];
+            for (role, _) in part::HY_TOWER_LAYER {
+                if !want.iter().any(|(w, _)| w == role) {
+                    want.push((role, if ["q", "k", "v", "o"].contains(role) { vec![hidden, hidden] } else { vec![hidden] }));
+                }
+            }
+            shape_roles(&mut shapes, &r, &want);
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    let layer = TowerLayer { mixer: TowerMixer::Windowed { heads, act: tower_act, theta: 0.0, window: 0 }, inter, eps };
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels, patch, frames, merge, frame_major: false },
+        hidden,
+        embed: PatchEmbed::BiasTable { side },
+        layers: vec![layer; n],
+        projector: TowerOut::Merger(Merger { norm_eps: eps, hidden: out, act: tower_act, out }),
+        splice: Splice {
+            image_token,
+            place: "<\u{ff5c}hy_image\u{2581}start:opensource\u{ff5c}><\u{ff5c}hy_image\u{2581}pad:opensource\u{ff5c}><\u{ff5c}hy_image\u{2581}end:opensource\u{ff5c}>",
+            positions: ImagePositions::Rows,
+            marks: None,
+        },
+        tiles: None,
+        slices: None,
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    d.unread.retain(|u| u != "vit.");
+    Ok(d)
 }
 
 /// The refusal of a Nemotron omni wrapper (`nemotron_h_omni`) whose release holds an audio encoder (`sound_config`, transformers' `audio_config`): the
