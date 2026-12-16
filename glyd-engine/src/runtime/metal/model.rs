@@ -1,0 +1,791 @@
+//! A dense model run whole on the Apple GPU (#186): the residual stream stays on the GPU from the embedding to the head, each step one pass of the
+//! engine's Metal kernels (`kernels.metal`). What it runs: a description of attention and dense MLP blocks (`dense_only` says what else is refused, in
+//! words): RMS norms (plain, one-plus or weightless), queries' and keys' norms, the rotary (either pairing, any scaling whose angles do not move with the
+//! sequence's length), grouped keys and values, a residual added as it is or times a factor (Granite's), a SwiGLU MLP, an embedding times a factor, and
+//! the head's own scale, cap and correction (applied on the CPU to the head's products). Weights are held as the release stores them, bf16 (else f32);
+//! activations, keys, values and every sum are f32.
+//!
+//! Like the CPU backend it is a scheduler's step of a sequence a slot (`ModelStep` in slot mode) and the `Gen` of `run`'s one answer: each slot has its own
+//! keys and values for the whole context, made the first time the slot is used.
+use super::gpu::{Arg, Buf, Gpu};
+use super::seam::{over, Mat};
+use crate::ffi::{err, Error, Result};
+use crate::runtime::config::{eos_ids, ModelConfig};
+use crate::runtime::describe::Described;
+use crate::runtime::kinds::{Act, Attn, Body, Ffn, Mixer, Mlp, ModelDesc, Norm, NormKind, NormWeight, Residual, Rope, RopeScaling, RopeStyle};
+use crate::runtime::reference::model::{Logits, Tensors};
+use crate::runtime::reference::Params;
+use crate::sched::{Finish, ModelStep, Reply, Row, Sample};
+use std::path::Path;
+use std::sync::Arc;
+
+/// The most prompt tokens a pass takes (the scheduler cuts a longer prompt into chunks of it).
+pub const CHUNK: usize = 512;
+
+/// A norm's weight as the `rms_norm` kernel reads it: the weight, and its mode (0 plain, 1 one plus it, 2 none).
+struct NormW {
+    w: Buf,
+    mode: u32,
+    eps: f32,
+}
+
+/// The rotary as the `rope` kernel reads it.
+struct RopeW {
+    inv: Buf,
+    dim: u32,
+    style: u32,
+    af: f32,
+}
+
+enum Layer {
+    Attn {
+        norm: NormW,
+        q: Mat,
+        k: Mat,
+        v: Mat,
+        o: Mat,
+        q_norm: Option<NormW>,
+        k_norm: Option<NormW>,
+        heads: usize,
+        kv: usize,
+        hd: usize,
+        vd: usize,
+        scale: f32,
+        rope: Option<RopeW>,
+        res: f32,
+    },
+    Mlp {
+        norm: NormW,
+        gate: Mat,
+        up: Mat,
+        down: Mat,
+        res: f32,
+    },
+}
+
+/// The scratch buffers of a pass of up to `rows` tokens.
+struct Scratch {
+    rows: usize,
+    x: Buf,
+    h: Buf,
+    q: Buf,
+    k: Buf,
+    v: Buf,
+    a: Buf,
+    o: Buf,
+    g: Buf,
+    u: Buf,
+    pos: Buf,
+    last: Buf,
+    logits: Buf,
+}
+
+/// A slot's sequence: its keys and values (one pair of buffers an attention block, the whole context's rows), its next position.
+#[derive(Default)]
+struct Seq {
+    held: usize,
+    kv: Vec<(Buf, Buf)>,
+}
+
+pub struct MetalModel {
+    gpu: Arc<Gpu>,
+    pub desc: ModelDesc,
+    layers: Vec<Layer>,
+    embed: Mat,
+    final_norm: NormW,
+    head: Option<Mat>,
+    logits: Logits,
+    eos: Vec<i64>,
+    ctx: usize,
+    chunk: usize,
+    seqs: Vec<Seq>,
+    scratch: Scratch,
+    rows: Vec<Vec<f32>>,
+}
+
+/// Whether the Metal backend runs the description `d`, or what it does not run, in words.
+pub fn dense_only(d: &ModelDesc) -> Result<()> {
+    let norm_ok = |n: &Norm| n.kind == NormKind::Rms && n.weight != NormWeight::InputPlusOne;
+    let e = &d.embed;
+    if e.streams > 1 || e.norm.is_some() || e.per_layer.is_some() || e.ngram.is_some() {
+        return err("the Metal backend runs one residual stream from a plain embedding (no streams, embedding norm, per-layer inputs or n-gram tables)");
+    }
+    if !norm_ok(&d.final_norm) {
+        return err("the Metal backend runs an RMS final norm");
+    }
+    if !d.mtp.is_empty() || d.vision.is_some() {
+        // (a draft head and a vision tower are left unread: the text model runs alone)
+    }
+    for (i, b) in d.blocks.iter().enumerate() {
+        let no = |what: &str| err(format!("block {i}: the Metal backend runs dense attention and MLP blocks, not {what}"));
+        if !norm_ok(&b.norm_in) || b.norm_out.is_some() {
+            return no("a norm other than one RMS norm before the body");
+        }
+        if !matches!(b.residual, Residual::Add | Residual::AddScaled(_)) {
+            return no("a residual rule other than the add (or the add times a factor)");
+        }
+        match &b.body {
+            Body::Mixer(Mixer::Attention(a)) => attn_ok(a).map_err(|e| e.context(&format!("block {i}")))?,
+            Body::Ffn(Ffn::Mlp(m)) => {
+                let Mlp { act, gated, bias, clamp, scales, norm, out_scale, conv } = m;
+                if !(*act == Act::Silu && *gated && !bias && clamp.is_none() && scales.is_none() && norm.is_none() && !out_scale && conv.is_none()) {
+                    return no("an MLP other than SwiGLU with no bias, clamp, scales, norm or convolution");
+                }
+            }
+            _ => return no("this kind"),
+        }
+    }
+    Ok(())
+}
+
+fn attn_ok(a: &Attn) -> Result<()> {
+    let plain = a.window.is_none()
+        && !a.sinks
+        && a.gate.is_none()
+        && a.softcap.is_none()
+        && !a.bias
+        && !a.k_eq_v
+        && a.indexer.is_none()
+        && a.kv_from.is_none()
+        && a.v_scale == 1.0
+        && a.q_pos_scale.is_none()
+        && !a.v_res
+        && a.q_chan.is_none()
+        && a.gate_scale.is_none()
+        && a.o_norm.is_none()
+        && a.rel.is_none()
+        && a.log_scale.is_none()
+        && a.conv.is_none()
+        && a.clip.is_none()
+        && !a.kv_dyn
+        && !a.token_sinks
+        && !a.kv_in
+        && a.v_norm.is_none();
+    if !plain {
+        return err("the Metal backend runs full causal attention with no window, sinks, gate, cap, bias or other part of its own yet");
+    }
+    let norm_ok = |n: &Option<Norm>| n.as_ref().is_none_or(|n| n.kind == NormKind::Rms && n.weight != NormWeight::InputPlusOne);
+    if !norm_ok(&a.q_norm) || !norm_ok(&a.k_norm) {
+        return err("the Metal backend runs RMS norms of the queries and keys");
+    }
+    if a.heads % a.kv_heads.max(1) != 0 || a.v_head_dim > 256 {
+        return err(format!(
+            "{} query heads over {} key heads, values of {}: the Metal backend groups them evenly, values of at most 256",
+            a.heads, a.kv_heads, a.v_head_dim
+        ));
+    }
+    if let Some(r) = &a.rope {
+        let moves = matches!(r.scaling, RopeScaling::DynamicNtk { .. } | RopeScaling::LongRope { .. });
+        if moves || r.mrope.is_some() || r.dim > a.head_dim {
+            return err("the Metal backend runs a rotary whose angles do not move with the sequence's length, of text positions, within the head");
+        }
+    }
+    Ok(())
+}
+
+fn mode_of(n: &Norm) -> u32 {
+    match n.weight {
+        NormWeight::Plain => 0,
+        NormWeight::PlusOne => 1,
+        _ => 2,
+    }
+}
+
+fn res_of(r: &Residual) -> f32 {
+    match r {
+        Residual::AddScaled(s) => *s,
+        _ => 1.0,
+    }
+}
+
+impl MetalModel {
+    /// The model in `dir` (config.json parsed once: `c`) on the Apple GPU, for sequences of up to `ctx` tokens, its description held to the checkpoint's
+    /// own tensors. A description the Metal backend does not run is refused in words, with the model's name.
+    pub fn load(gpu: Arc<Gpu>, dir: &Path, c: &ModelConfig, ctx: usize) -> Result<MetalModel> {
+        let (d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;
+        let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+        let src = crate::runtime::reference::model::described_source(&ck, &d);
+        let mut m = Self::from_described(gpu, &d, &src, ctx).map_err(|e| e.context(&format!("{label}: the Metal backend")))?;
+        let generation = std::fs::read_to_string(dir.join("generation_config.json")).ok();
+        m.eos = eos_ids(&c.text, generation.as_deref());
+        if m.eos.is_empty() {
+            m.eos = eos_ids(&c.top, generation.as_deref());
+        }
+        Ok(m)
+    }
+
+    /// The described model `d` whose tensors `src` gives, each read once and put on the GPU as it is read.
+    pub fn from_described(gpu: Arc<Gpu>, d: &Described, src: Tensors, ctx: usize) -> Result<MetalModel> {
+        let desc = d.desc.clone();
+        dense_only(&desc)?;
+        let dm = desc.hidden;
+        let get = |name: &str| src(name).ok_or_else(|| Error(format!("the checkpoint has no tensor {name}")));
+        let (es, ev) = get(&d.embed)?;
+        if es.len() != 2 || es[1] != dm || es[0] < desc.vocab {
+            return err(format!("{}: {es:?}, not [{}, {dm}]", d.embed, desc.vocab));
+        }
+        let embed = Mat::new(&gpu, es[0], dm, &ev)?;
+        drop(ev);
+        let head = match &d.head {
+            Some(h) => {
+                let (s, v) = get(h)?;
+                if s.len() != 2 || s[1] != dm || s[0] < desc.vocab {
+                    return err(format!("{h}: {s:?}, not [{}, {dm}]", desc.vocab));
+                }
+                Some(Mat::new(&gpu, s[0], dm, &v)?)
+            }
+            None => None,
+        };
+        let mut extra = Params::new();
+        for (role, s) in &d.extra {
+            let (shape, v) = crate::runtime::reference::model::load(src, role, s)?;
+            extra.put(role, &shape, v);
+        }
+        let logits = Logits::of(&desc.head, &extra)?;
+        let norm_w = |n: &Norm, w: Option<Vec<f32>>, dim: usize| -> Result<NormW> {
+            let w = match (mode_of(n), w) {
+                (2, _) => vec![0.0; dim],
+                (_, Some(w)) if w.len() == dim => w,
+                (_, w) => return err(format!("a norm's weight of {} values for {dim}", w.map_or(0, |w| w.len()))),
+            };
+            Ok(NormW { w: gpu.upload(&w)?, mode: mode_of(n), eps: n.eps })
+        };
+        let final_w = if d.final_norm.is_empty() { None } else { Some(get(&d.final_norm)?.1) };
+        let final_norm = norm_w(&desc.final_norm, final_w, dm)?;
+        let mut layers = Vec::with_capacity(desc.blocks.len());
+        for (b, roles) in desc.blocks.iter().zip(&d.blocks) {
+            let mut p = std::collections::HashMap::new();
+            for (role, s) in roles {
+                p.insert(role.as_str(), crate::runtime::reference::model::load(src, role, s)?);
+            }
+            let mat = |p: &mut std::collections::HashMap<&str, (Vec<usize>, Vec<f32>)>, role: &str, rows: usize, cols: usize| -> Result<Mat> {
+                let (s, v) = p.remove(role).ok_or_else(|| Error(format!("no weight for role {role}")))?;
+                if s.iter().product::<usize>() != rows * cols {
+                    return err(format!("{role}: {s:?}, not [{rows}, {cols}]"));
+                }
+                Mat::new(&gpu, rows, cols, &v)
+            };
+            let res = res_of(&b.residual);
+            layers.push(match &b.body {
+                Body::Mixer(Mixer::Attention(a)) => {
+                    let (hq, hk, hd, vd) = (a.heads, a.kv_heads, a.head_dim, a.v_head_dim);
+                    let (q, k) = (mat(&mut p, "q", hq * hd, dm)?, mat(&mut p, "k", hk * hd, dm)?);
+                    let (v, o) = (mat(&mut p, "v", hk * vd, dm)?, mat(&mut p, "o", dm, hq * vd)?);
+                    let mut nw = |n: &Option<Norm>, role: &str, dim: usize| -> Result<Option<NormW>> {
+                        n.as_ref().map(|n| norm_w(n, p.remove(role).map(|x| x.1), dim)).transpose()
+                    };
+                    let (q_norm, k_norm) = (nw(&a.q_norm, "q_norm", hd)?, nw(&a.k_norm, "k_norm", hd)?);
+                    let norm = norm_w(&b.norm_in, p.remove("norm_in").map(|x| x.1), dm)?;
+                    let rope = a.rope.as_ref().map(|r| rope_w(&gpu, r)).transpose()?;
+                    Layer::Attn { norm, q, k, v, o, q_norm, k_norm, heads: hq, kv: hk, hd, vd, scale: a.scale, rope, res }
+                }
+                Body::Ffn(Ffn::Mlp(_)) => {
+                    let inter = p.get("gate").map_or(0, |(s, _)| s.iter().product::<usize>() / dm);
+                    let (gate, up, down) = (mat(&mut p, "gate", inter, dm)?, mat(&mut p, "up", inter, dm)?, mat(&mut p, "down", dm, inter)?);
+                    Layer::Mlp { norm: norm_w(&b.norm_in, p.remove("norm_in").map(|x| x.1), dm)?, gate, up, down, res }
+                }
+                _ => return err("a block the Metal backend does not run"),
+            });
+        }
+        let chunk = CHUNK.min(ctx.max(1));
+        let scratch = Self::scratch(&gpu, &desc, &layers, chunk)?;
+        Ok(MetalModel {
+            gpu,
+            desc,
+            layers,
+            embed,
+            final_norm,
+            head,
+            logits,
+            eos: Vec::new(),
+            ctx,
+            chunk,
+            seqs: vec![Seq::default()],
+            scratch,
+            rows: Vec::new(),
+        })
+    }
+
+    fn scratch(gpu: &Gpu, desc: &ModelDesc, layers: &[Layer], rows: usize) -> Result<Scratch> {
+        let d = desc.hidden;
+        let (mut qw, mut kw, mut aw, mut iw) = (0, 0, 0, 0);
+        for l in layers {
+            match l {
+                Layer::Attn { heads, kv, hd, vd, .. } => {
+                    qw = qw.max(heads * hd);
+                    kw = kw.max(kv * hd.max(vd));
+                    aw = aw.max(heads * vd);
+                }
+                Layer::Mlp { gate, .. } => iw = iw.max(gate.rows),
+            }
+        }
+        let f = |n: usize| gpu.buffer(4 * rows * n.max(1));
+        Ok(Scratch {
+            rows,
+            x: f(d)?,
+            h: f(d)?,
+            q: f(qw)?,
+            k: f(kw)?,
+            v: f(kw)?,
+            a: f(aw)?,
+            o: f(d)?,
+            g: f(iw)?,
+            u: f(iw)?,
+            pos: f(1)?,
+            last: gpu.buffer(4 * d)?,
+            logits: gpu.buffer(4 * desc.vocab)?,
+        })
+    }
+
+    /// The bytes the weights hold on the GPU.
+    pub fn weights_bytes(&self) -> usize {
+        let l: usize = self
+            .layers
+            .iter()
+            .map(|l| match l {
+                Layer::Attn { q, k, v, o, .. } => q.bytes() + k.bytes() + v.bytes() + o.bytes(),
+                Layer::Mlp { gate, up, down, .. } => gate.bytes() + up.bytes() + down.bytes(),
+            })
+            .sum();
+        l + self.embed.bytes() + self.head.as_ref().map_or(0, Mat::bytes)
+    }
+
+    /// The bytes every slot's keys and values hold.
+    fn cache_bytes(&self) -> u64 {
+        self.seqs.iter().flat_map(|s| &s.kv).map(|(k, v)| (k.bytes() + v.bytes()) as u64).sum()
+    }
+
+    pub fn vocab(&self) -> usize {
+        self.desc.vocab
+    }
+
+    /// The tokens slot 0's sequence holds.
+    pub fn held_tokens(&self) -> usize {
+        self.seqs[0].held
+    }
+
+    /// Room for `n` sequences at once (at least one), a slot each, every one empty.
+    pub fn set_users(&mut self, n: usize) {
+        self.seqs = (0..n.max(1)).map(|_| Seq::default()).collect();
+        self.rows.clear();
+    }
+
+    /// The tokens of the sequence in `slot` from position `start` (where it holds `start` tokens) run through every block, their keys and values kept; the
+    /// logits of the last.
+    pub fn forward_last(&mut self, slot: usize, tokens: &[u32], start: usize) -> Result<Vec<f32>> {
+        let (d, t) = (self.desc.hidden, tokens.len());
+        if t == 0 || t > self.scratch.rows {
+            return err(format!("{t} tokens in a pass of at most {}", self.scratch.rows));
+        }
+        if start + t > self.ctx {
+            return err(format!("{t} tokens after {start}, where the context holds {}", self.ctx));
+        }
+        // (the slot's keys and values, made the first time it runs)
+        if self.seqs[slot].kv.is_empty() {
+            let mut kv = Vec::new();
+            for l in &self.layers {
+                if let Layer::Attn { kv: n, hd, vd, .. } = l {
+                    kv.push((self.gpu.buffer(4 * self.ctx * n * hd)?, self.gpu.buffer(4 * self.ctx * n * vd)?));
+                }
+            }
+            self.seqs[slot].kv = kv;
+        }
+        let s = &mut self.scratch;
+        // (the embedding's rows on the CPU, from the GPU's copy in the memory both share: times the embedding's factor in bf16, as the reference)
+        let scale = crate::runtime::reference::bf16(self.desc.embed.scale);
+        let mut x = Vec::with_capacity(t * d);
+        for &tok in tokens {
+            if tok as usize >= self.desc.vocab {
+                return err(format!("token {tok} past the vocabulary of {}", self.desc.vocab));
+            }
+            let at = tok as usize * d;
+            match self.embed.bf16 {
+                true => x.extend(self.embed.buf.read::<u16>()[at..at + d].iter().map(|&h| f32::from_bits((h as u32) << 16) * scale)),
+                false => x.extend(self.embed.buf.read::<f32>()[at..at + d].iter().map(|&v| v * scale)),
+            }
+        }
+        s.x.write(0, &x);
+        let pos: Vec<u32> = (start..start + t).map(|p| p as u32).collect();
+        s.pos.write(0, &pos);
+        let g = self.gpu.clone();
+        let mut p = g.pass()?;
+        let norm = |p: &mut super::gpu::Pass, n: &NormW, x: &Buf, y: &Buf, dim: usize, rows: usize| {
+            p.run("rms_norm", &[Arg::B(x), Arg::B(&n.w), Arg::B(y), Arg::U32(dim as u32), Arg::F32(n.eps), Arg::U32(n.mode)], (rows, 1, 1))
+        };
+        let mut cache = self.seqs[slot].kv.iter();
+        for l in &self.layers {
+            match l {
+                Layer::Attn { norm: nw, q, k, v, o, q_norm, k_norm, heads, kv, hd, vd, scale, rope, res } => {
+                    let (kc, vc) = cache.next().ok_or_else(|| Error("a slot's keys and values for fewer blocks than the model's".into()))?;
+                    norm(&mut p, nw, &s.x, &s.h, d, t)?;
+                    q.product(&mut p, &s.h, &s.q, t)?;
+                    k.product(&mut p, &s.h, &s.k, t)?;
+                    v.product(&mut p, &s.h, &s.v, t)?;
+                    if let Some(n) = q_norm {
+                        norm(&mut p, n, &s.q, &s.q, *hd, t * heads)?;
+                    }
+                    if let Some(n) = k_norm {
+                        norm(&mut p, n, &s.k, &s.k, *hd, t * kv)?;
+                    }
+                    if let Some(r) = rope {
+                        for (b, h) in [(&s.q, *heads), (&s.k, *kv)] {
+                            let args = [
+                                Arg::B(b),
+                                Arg::B(&s.pos),
+                                Arg::B(&r.inv),
+                                Arg::U32(h as u32),
+                                Arg::U32(*hd as u32),
+                                Arg::U32(r.dim),
+                                Arg::U32(r.style),
+                                Arg::F32(r.af),
+                            ];
+                            p.run("rope", &args, (h, t, 1))?;
+                        }
+                    }
+                    p.run("kv_store", &[Arg::B(&s.k), Arg::B(kc), Arg::B(&s.pos), Arg::U32((kv * hd) as u32)], (t, 1, 1))?;
+                    p.run("kv_store", &[Arg::B(&s.v), Arg::B(vc), Arg::B(&s.pos), Arg::U32((kv * vd) as u32)], (t, 1, 1))?;
+                    let args = [
+                        Arg::B(&s.q),
+                        Arg::B(kc),
+                        Arg::B(vc),
+                        Arg::B(&s.a),
+                        Arg::B(&s.pos),
+                        Arg::U32(*heads as u32),
+                        Arg::U32(*kv as u32),
+                        Arg::U32(*hd as u32),
+                        Arg::U32(*vd as u32),
+                        Arg::F32(*scale),
+                    ];
+                    p.run("attention", &args, (*heads, t, 1))?;
+                    o.product(&mut p, &s.a, &s.o, t)?;
+                    p.run("add_scaled", &[Arg::B(&s.x), Arg::B(&s.o), Arg::U32((t * d) as u32), Arg::F32(*res)], over(t * d))?;
+                }
+                Layer::Mlp { norm: nw, gate, up, down, res } => {
+                    let i = gate.rows;
+                    norm(&mut p, nw, &s.x, &s.h, d, t)?;
+                    gate.product(&mut p, &s.h, &s.g, t)?;
+                    up.product(&mut p, &s.h, &s.u, t)?;
+                    p.run("silu_mul", &[Arg::B(&s.g), Arg::B(&s.u), Arg::B(&s.g), Arg::U32((t * i) as u32)], over(t * i))?;
+                    down.product(&mut p, &s.g, &s.o, t)?;
+                    p.run("add_scaled", &[Arg::B(&s.x), Arg::B(&s.o), Arg::U32((t * d) as u32), Arg::F32(*res)], over(t * d))?;
+                }
+            }
+        }
+        // (the last token's row: the final norm, the head's product)
+        let fw = &self.final_norm;
+        let args = [Arg::At(&s.x, 4 * (t - 1) * d), Arg::B(&fw.w), Arg::B(&s.last), Arg::U32(d as u32), Arg::F32(fw.eps), Arg::U32(fw.mode)];
+        p.run("rms_norm", &args, (1, 1, 1))?;
+        self.head.as_ref().unwrap_or(&self.embed).product(&mut p, &s.last, &s.logits, 1)?;
+        p.wait()?;
+        self.seqs[slot].held = start + t;
+        Ok(s.logits.read::<f32>()[..self.desc.vocab].iter().enumerate().map(|(v, &z)| self.logits.one_at(v, z)).collect())
+    }
+
+    /// The one slot of a step's `pages`, or the refusal of another.
+    fn slot(&self, pages: &[i32]) -> Result<usize> {
+        match pages {
+            [s] if *s >= 0 && (*s as usize) < self.seqs.len() => Ok(*s as usize),
+            _ => err(format!("the Metal backend has {} slots, a sequence in one of them, not {pages:?}", self.seqs.len())),
+        }
+    }
+}
+
+fn rope_w(gpu: &Gpu, r: &Rope) -> Result<RopeW> {
+    let (inv, af) = crate::runtime::reference::rope::inv_freq(r);
+    Ok(RopeW { inv: gpu.upload(&inv)?, dim: r.dim as u32, style: (r.style == RopeStyle::Interleaved) as u32, af })
+}
+
+impl ModelStep for MetalModel {
+    fn window(&self) -> usize {
+        self.ctx
+    }
+    fn chunk(&self) -> usize {
+        self.chunk
+    }
+    fn pages(&self) -> usize {
+        0
+    }
+    fn slots(&self) -> Option<usize> {
+        Some(self.seqs.len())
+    }
+    fn eos(&self) -> Vec<i64> {
+        self.eos.clone()
+    }
+    fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
+        let s = self.slot(pages)?;
+        if start != self.seqs[s].held {
+            return err(format!("a prompt chunk at position {start}, where the sequence holds {} tokens", self.seqs[s].held));
+        }
+        let row = self.forward_last(s, tokens, start)?;
+        let sample = crate::runtime::cpu::largest(&row);
+        self.rows = vec![row];
+        Ok(last.then_some(sample))
+    }
+    fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
+        self.rows.clear();
+        let mut out = Vec::with_capacity(rows.len());
+        // (each row a sequence of its own slot, run one after another)
+        for r in rows {
+            let s = self.slot(r.pages)?;
+            if r.after.is_some() {
+                return err("the Metal backend's steps run to their end: a row's token is the host's");
+            }
+            if r.pos != self.seqs[s].held || r.pos >= self.ctx {
+                return err(format!("a decode row at position {}, where the sequence holds {} tokens of a context of {}", r.pos, self.seqs[s].held, self.ctx));
+            }
+            let l = self.forward_last(s, &[r.token], r.pos)?;
+            out.push(crate::runtime::cpu::largest(&l));
+            self.rows.push(l);
+        }
+        Ok(out)
+    }
+    fn images(&mut self, _slot: i32, _prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<()> {
+        match images.is_empty() {
+            true => Ok(()),
+            false => Err(Error::of(crate::ffi::Kind::Request, NO_IMAGES.to_string())),
+        }
+    }
+    fn logits(&mut self, row: usize) -> Result<Vec<f32>> {
+        self.rows.get(row).cloned().ok_or_else(|| Error(format!("no row {row} in the last step's {}", self.rows.len())))
+    }
+    fn release(&mut self, pages: &[i32]) -> Result<()> {
+        for &p in pages {
+            let s = self.slot(&[p])?;
+            self.seqs[s].held = 0;
+        }
+        Ok(())
+    }
+}
+
+/// What the Metal backend says of a prompt with images.
+pub const NO_IMAGES: &str = "the Metal backend reads text alone: a model's vision tower does not run on it yet";
+
+impl crate::conv::Gen for MetalModel {
+    fn capacity(&self) -> usize {
+        self.ctx
+    }
+
+    fn held(&self) -> Option<crate::dev::Held> {
+        Some(crate::dev::Held { weights: self.weights_bytes() as u64, kv: self.cache_bytes(), state: 0, kv_type: "f32", state_type: "f32" })
+    }
+
+    fn as_step(&mut self, users: usize) -> Result<Option<(usize, &mut dyn ModelStep)>> {
+        Ok(Some((users.clamp(1, self.seqs.len()), self as &mut dyn ModelStep)))
+    }
+
+    fn see(&mut self, images: Vec<std::sync::Arc<crate::vision::Image>>) -> Result<()> {
+        match images.is_empty() {
+            true => Ok(()),
+            false => err(NO_IMAGES),
+        }
+    }
+
+    fn own_speed(&self) -> bool {
+        false
+    }
+
+    fn reply(&mut self, prompt: &[u32], o: &Reply, each: &mut dyn FnMut(u32) -> bool) -> Result<(Vec<u32>, Finish)> {
+        if prompt.is_empty() || prompt.len() + 1 > self.ctx {
+            return err(format!("{} prompt tokens, where the context holds {}", prompt.len(), self.ctx));
+        }
+        self.seqs[0].held = 0;
+        let greedy = o.params.greedy();
+        let mut sampler = crate::sampler::Sampler::new(o.params.clone(), prompt);
+        let mut s = None;
+        for (i, part) in prompt.chunks(self.chunk).enumerate() {
+            let at = i * self.chunk;
+            s = self.prefill(&[0], at, part, at + part.len() == prompt.len())?;
+        }
+        let mut s = s.ok_or_else(|| Error("the prompt's last pass gave no sample".into()))?;
+        let mut out = Vec::new();
+        loop {
+            let tok = if greedy { s.token } else { crate::sched::draw_row(&mut crate::sched::Step(self), 0, &mut sampler)?.0 };
+            if !o.ignore_eos && (self.eos.contains(&(tok as i64)) || o.stop_ids.contains(&tok)) {
+                return Ok((out, Finish::Stop));
+            }
+            out.push(tok);
+            if !each(tok) {
+                return Ok((out, Finish::Stopped));
+            }
+            if out.len() >= o.max_new || self.seqs[0].held + 1 > self.ctx {
+                return Ok((out, Finish::Length));
+            }
+            s = self.decode(&[Row::new(tok, self.seqs[0].held, &[0])])?[0];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::describe::Source;
+    use crate::runtime::reference::model::RefModel;
+    use crate::runtime::reference::testing::fill;
+    use std::collections::HashMap;
+
+    /// A small Granite (the family's own description: attention of grouped keys with the release's multipliers, the scaled residual, the SwiGLU MLP, an
+    /// own head with its logits' factor), or with queries' and keys' norms and a tied head (as Qwen's dense layout reads them: `qk`).
+    fn config(qk: bool) -> serde_json::Value {
+        let mut c = serde_json::json!({
+            "architectures": ["GraniteForCausalLM"], "model_type": "granite", "hidden_size": 256, "intermediate_size": 704, "num_hidden_layers": 3,
+            "num_attention_heads": 8, "num_key_value_heads": 2, "vocab_size": 512, "rms_norm_eps": 1e-5, "rope_theta": 10000.0,
+            "max_position_embeddings": 4096, "attention_multiplier": 0.125, "embedding_multiplier": 4.0, "residual_multiplier": 0.5, "logits_scaling": 2.0,
+            "tie_word_embeddings": false, "attention_bias": false, "mlp_bias": false, "hidden_act": "silu"
+        });
+        if qk {
+            c = serde_json::json!({
+                "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 256, "intermediate_size": 704, "num_hidden_layers": 3,
+                "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 512, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0,
+                "max_position_embeddings": 4096, "tie_word_embeddings": true, "hidden_act": "silu"
+            });
+        }
+        c
+    }
+
+    /// Every tensor of `d` at its role's shape, drawn from its name (bf16 values, as a release's): norms in [0.5, 1.5], matrices in +-sqrt(3 / columns).
+    fn tensors(d: &Described, inter: usize) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
+        let desc = &d.desc;
+        let (h, v) = (desc.hidden, desc.vocab);
+        let mut t = HashMap::new();
+        let bf = |x: Vec<f32>| x.into_iter().map(crate::runtime::reference::bf16).collect::<Vec<f32>>();
+        let mut put = |name: &str, shape: Vec<usize>| {
+            let n = shape.iter().product();
+            let (lo, hi) = if shape.len() == 1 { (0.5, 1.5) } else { (-(3.0 / shape[1] as f32).sqrt(), (3.0 / shape[1] as f32).sqrt()) };
+            t.insert(name.to_string(), (shape, bf(fill(name, n, lo, hi))));
+        };
+        put(&d.embed, vec![v, h]);
+        put(&d.final_norm, vec![h]);
+        if let Some(n) = &d.head {
+            put(n, vec![v, h]);
+        }
+        for (b, roles) in desc.blocks.iter().zip(&d.blocks) {
+            for (role, s) in roles {
+                let Source::Tensor(name) = s else { panic!("{role}: a source of several tensors") };
+                let shape = match (&b.body, role.as_str()) {
+                    (_, "norm_in") => vec![h],
+                    (Body::Mixer(Mixer::Attention(a)), r) => match r {
+                        "q" => vec![a.heads * a.head_dim, h],
+                        "k" => vec![a.kv_heads * a.head_dim, h],
+                        "v" => vec![a.kv_heads * a.v_head_dim, h],
+                        "o" => vec![h, a.heads * a.v_head_dim],
+                        "q_norm" | "k_norm" => vec![a.head_dim],
+                        r => panic!("an attention role {r}"),
+                    },
+                    (_, "gate" | "up") => vec![inter, h],
+                    (_, "down") => vec![h, inter],
+                    (_, r) => panic!("a role {r}"),
+                };
+                put(name, shape);
+            }
+        }
+        t
+    }
+
+    /// The largest difference of `got` from `want` over `want`'s largest magnitude.
+    fn rel(got: &[f32], want: &[f32]) -> f32 {
+        crate::runtime::reference::testing::rel(got, want)
+    }
+
+    /// #186's acceptance on a small model: a dense model run whole on the Apple GPU gives the reference's logits (a prompt of 37 tokens in passes of 16,
+    /// then eight decode steps, each step's logits) and its greedy tokens. Bound: against the reference in f32 arithmetic (`ModelDesc::f32_arithmetic`), 1e-4 of
+    /// the largest logit; against the reference as the family rounds (bf16 at the points its release's readers round), 3e-2, and the same greedy token at
+    /// every step. Two layouts: Granite's (multipliers, scaled residual, own head) and Qwen's (queries' and keys' norms, a tied head).
+    #[test]
+    fn a_dense_model_on_metal_gives_the_references_logits_and_tokens() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        for qk in [false, true] {
+            let cfg = config(qk);
+            let mut d = crate::runtime::describe::describe(&cfg).unwrap();
+            dense_only(&d.desc).unwrap();
+            let t = tensors(&d, 704);
+            let src = |n: &str| t.get(n).cloned();
+            let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
+            let mut m = MetalModel::from_described(gpu.clone(), &d, &src, 256).unwrap();
+            m.chunk = 16;
+            let mut want_rounded = RefModel::load(&d, &src).unwrap();
+            d.desc.f32_arithmetic();
+            let mut want_f32 = RefModel::load(&d, &src).unwrap();
+            // (the prompt in passes of 16, as the scheduler cuts it)
+            let mut got = Vec::new();
+            for (i, part) in prompt.chunks(16).enumerate() {
+                got = m.forward_last(0, part, i * 16).unwrap();
+            }
+            let (mut a, mut b) = (want_f32.forward_last(&prompt, 0).unwrap(), want_rounded.forward_last(&prompt, 0).unwrap());
+            let mut worst = (0.0f32, 0.0f32);
+            for step in 0..9 {
+                let (r32, r16) = (rel(&got, &a), rel(&got, &b));
+                worst = (worst.0.max(r32), worst.1.max(r16));
+                assert!(r32 <= 1e-4, "qk {qk}, step {step}: off the f32 reference by {r32:.2e}");
+                assert!(r16 <= 3e-2, "qk {qk}, step {step}: off the rounded reference by {r16:.2e}");
+                let (tg, tw) = (crate::runtime::cpu::largest(&got).token, crate::runtime::cpu::largest(&b).token);
+                assert_eq!(tg, tw, "qk {qk}, step {step}: the greedy token");
+                if step == 8 {
+                    println!("qk {qk}: the largest distance from the f32 reference {:.2e}, from the rounded one {:.2e}", worst.0, worst.1);
+                    break;
+                }
+                let pos = prompt.len() + step;
+                got = m.forward_last(0, &[tg], pos).unwrap();
+                a = want_f32.forward_last(&[tg], pos as u32).unwrap();
+                b = want_rounded.forward_last(&[tg], pos as u32).unwrap();
+            }
+        }
+    }
+
+    /// #186's acceptance on a release: the model in GLYD_METAL_MODEL (a directory of a dense release, Granite 4.2 3B's on an M1 Max) run by the Metal
+    /// backend and by the CPU backend (the reference, as the family rounds) on one prompt, then `GLYD_METAL_TOKENS` greedy tokens (16 where none is said):
+    /// every step's logits within 5e-2 of the CPU backend's largest and the same greedy token. Prints each step's distance and both backends' tokens a
+    /// second. Needs a Mac's GPU and a downloaded model: not in the gate.
+    #[test]
+    #[ignore]
+    fn a_released_dense_model_on_metal_is_the_cpu_backends() {
+        use crate::sched::ModelStep;
+        let dir = std::path::PathBuf::from(std::env::var("GLYD_METAL_MODEL").expect("GLYD_METAL_MODEL: a model's directory"));
+        let n: usize = std::env::var("GLYD_METAL_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let c = ModelConfig::load(&dir).unwrap();
+        let tok = crate::tok::Tok::load(&dir).unwrap();
+        let prompt = tok.encode("The three primary colors of light are red, green and blue. Mixing all three gives").unwrap();
+        let t0 = std::time::Instant::now();
+        let mut m = MetalModel::load(Arc::new(Gpu::open().unwrap()), &dir, &c, 1024).unwrap();
+        println!("metal: loaded in {:.1} s, {:.2} GiB of weights on the GPU", t0.elapsed().as_secs_f64(), m.weights_bytes() as f64 / (1u64 << 30) as f64);
+        let t0 = std::time::Instant::now();
+        let mut r = crate::runtime::cpu::CpuModel::load(&dir, &c, 1024).unwrap();
+        println!("cpu: loaded in {:.1} s", t0.elapsed().as_secs_f64());
+        let run = |s: &mut dyn ModelStep, toks: &[u32], at: usize, first: bool| -> (Vec<f32>, f64) {
+            let t0 = std::time::Instant::now();
+            match first {
+                true => s.prefill(&[0], at, toks, true).unwrap(),
+                false => Some(s.decode(&[Row::new(toks[0], at, &[0])]).unwrap()[0]),
+            };
+            (s.logits(0).unwrap(), t0.elapsed().as_secs_f64())
+        };
+        let (mut gm, tm) = run(&mut m, &prompt, 0, true);
+        let (mut gc, tc) = run(&mut r, &prompt, 0, true);
+        println!("prompt of {} tokens: metal {tm:.2} s, cpu {tc:.2} s", prompt.len());
+        let (mut out, mut sm, mut sc) = (Vec::new(), 0.0, 0.0);
+        for step in 0..n {
+            let d = rel(&gm, &gc);
+            let (a, b) = (crate::runtime::cpu::largest(&gm), crate::runtime::cpu::largest(&gc));
+            println!("step {step}: off by {d:.2e} of the largest logit; metal {} ({:.3}), cpu {} ({:.3})", a.token, a.logit, b.token, b.logit);
+            assert!(d <= 5e-2, "step {step}: off by {d:.2e}");
+            assert_eq!(a.token, b.token, "step {step}: the greedy token");
+            out.push(a.token);
+            let at = prompt.len() + step;
+            let (x, t1) = run(&mut m, &[a.token], at, false);
+            let (y, t2) = run(&mut r, &[a.token], at, false);
+            (gm, gc, sm, sc) = (x, y, sm + t1, sc + t2);
+        }
+        println!("greedy: {:?}", tok.decode(&out));
+        println!("decode: metal {:.2} tokens a second, cpu {:.2}", n as f64 / sm, n as f64 / sc);
+    }
+
+    /// What the backend does not run is refused in words: a sliding window.
+    #[test]
+    fn a_window_is_refused_in_words() {
+        let mut d = crate::runtime::describe::describe(&config(false)).unwrap().desc;
+        if let Body::Mixer(Mixer::Attention(a)) = &mut d.blocks[0].body {
+            a.window = Some(64);
+        }
+        let e = dense_only(&d).unwrap_err();
+        assert!(e.msg.contains("block 0") && e.msg.contains("window"), "{}", e.msg);
+    }
+}
