@@ -4918,6 +4918,8 @@ pub(crate) mod tests {
         pub others: Option<Arc<std::sync::atomic::AtomicU64>>,
         /// The LoRA adapters it serves (`ModelStep::adapter`): a sequence may run with adapter 1 to this; 0, none. Its tokens are the same with one.
         pub adapters: u32,
+        /// It takes a prompt's images (`ModelStep::images`); its tokens are its prompt's alone, so what tells two images apart is the cache's scope.
+        pub sees: bool,
     }
 
     /// A row of logits (2,048 tokens) in which `token` is the largest and the one after it the second.
@@ -4993,6 +4995,7 @@ pub(crate) mod tests {
                 no_memory: 0..0,
                 others: None,
                 adapters: 0,
+                sees: false,
             }
         }
         /// The token after `toks` (`n` of them): the hash, or the script's word for this place.
@@ -5056,6 +5059,13 @@ pub(crate) mod tests {
     impl ModelStep for Fake {
         fn window(&self) -> usize {
             self.store.len() * PAGE
+        }
+        fn images(&mut self, _slot: i32, _prompt: &[u32], images: &[Arc<crate::vision::Image>]) -> Result<()> {
+            if images.is_empty() || self.sees {
+                Ok(())
+            } else {
+                Err(crate::ffi::Error::of(Kind::Request, "this model reads no images".to_string()))
+            }
         }
         fn adapter(&mut self, _slot: i32, k: u32) -> Result<()> {
             if k <= self.adapters {
@@ -9367,6 +9377,28 @@ pub(crate) mod tests {
         ask(&mut s, &edit);
         assert_eq!((s.be.resumed.last(), s.be.emptied, s.kept()), (Some(&(1, 50, 0)), 1, 3));
         assert!(s.kept.iter().any(|k| k.slot == 1 && k.tokens[..50] == pb[..50] && k.tokens[50] != pb[50]), "the slot of the sequence that refused, taken");
+    }
+
+    /// A request of `n` tokens after `prompt` with its `images`, run to its end: its tokens, and the prompt tokens it found in the cache.
+    pub(crate) fn ask_seeing<B: ModelStep>(s: &mut Sched<B>, prompt: &[u32], n: usize, images: Vec<Arc<crate::vision::Image>>) -> (Vec<u32>, u32) {
+        let (tx, rx) = channel();
+        let cached = Arc::new(AtomicU32::new(0));
+        s.submit(Submit {
+            prompt: prompt.to_vec(),
+            reply: reply(n),
+            out: tx,
+            abort: Arc::new(AtomicBool::new(false)),
+            resumed: Default::default(),
+            cached: cached.clone(),
+            created: Default::default(),
+            salt: 0,
+            pin: 0,
+            priority: 0,
+            key: 0,
+            images,
+        });
+        run(s);
+        (collect(&rx).0, cached.load(Relaxed))
     }
 
     /// A request of `n` tokens after `prompt` in the scope `salt`, run to its end: its tokens, and the prompt tokens it found in the cache.
