@@ -124,8 +124,10 @@ line says detected, and accepted or rejected with the reason. A note, not counte
 
 ## backend Metal (`backend-metal`)
 
-Apple GPUs, which the engine does not run yet. On a Mac the line says detected and rejected; elsewhere, not detected. A note,
-not counted.
+Apple GPUs, which the engine does not run yet. On a Mac the line says detected, with the GPU's name and its working-set limit (the
+memory Metal recommends a program keep on the GPU, `recommendedMaxWorkingSetSize`; `sudo sysctl iogpu.wired_limit_mb=N` raises it
+until the next restart), and that the backend is planned; the GPU line names the GPU and its unified memory too. Elsewhere, not
+detected. A note, not counted.
 
 ## backend CPU (`backend-cpu`)
 

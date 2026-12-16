@@ -16,6 +16,7 @@ pub mod describe;
 pub(crate) mod describe_tests;
 pub mod generic;
 pub mod kinds;
+pub mod metal;
 #[cfg(all(target_os = "macos", feature = "mlx"))]
 pub mod mlx;
 pub mod names;
