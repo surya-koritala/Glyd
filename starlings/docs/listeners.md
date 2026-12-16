@@ -24,10 +24,15 @@ The daemon uses admission-bounded threads; no thread pool or asynchronous runtim
 | Pending admission probes, shared across interfaces | 64 sockets, no TLS object or thread |
 | Admission probe lifetime | 1 second, no extension for partial bytes |
 | Local admin | Separate 32-connection budget, 4 per loopback IP |
-| Active connections from one source IP | 4 |
-| Concurrent unproved TLS handshakes | 8 |
-| Unproved admissions per fixed one-second window | 32 total, 8 per IP |
-| Tracked source addresses | 64 |
+| Active connections from one client | 4 |
+| Concurrent unproved TLS handshakes (not enrolments) | 8 |
+| Concurrent enrolment handshakes (an invitation's TLS on the registry port) | 16, 2 per client |
+| An enrolment's TLS handshake | 1 second; one that stalls is cut and its place freed |
+| Unproved admissions per fixed one-second window | 32 total, 8 per client |
+| Tracked clients | 64 |
+
+A client is an IPv4 address, an IPv4-mapped IPv6 address as its IPv4 form, or an IPv6 /64 (one host chooses among
+the addresses of its /64). The budgets above that say "per client" or "from one client" count by it.
 | TLS handshake traffic, both directions combined | 128 KiB |
 | TLS internal output buffering | 64 KiB per connection |
 | Accepted TLS/bootstrap or HTTP request | 5 seconds from acceptance |
@@ -42,7 +47,7 @@ Fixed-window rate limits allow a boundary burst; they are not sliding-window
 limits. All local admin connections share the IPv4 loopback accounting bucket.
 A retained object still consumes its slot; the owning daemon must promptly serve
 or drop it. Invitation expiry continues to bound approval validity. `ListenerUsage.pending_admissions` separately reports proof-stage sockets;
-`connections` counts admitted sockets and `handshakes` counts unproved TLS. A kernel TCP
+`connections` counts admitted sockets, `handshakes` unproved TLS other than enrolments and `enrolments` enrolment handshakes (the daemon's status shows each). A kernel TCP
 backlog is not an admitted connection and is not included in `ListenerUsage`.
 
 These bounds cover application admission, parsing, transport buffering and I/O

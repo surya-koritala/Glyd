@@ -21,6 +21,10 @@ extern "C" __global__ void vis_ln(const bf16* x, const bf16* w, const bf16* b, b
 __device__ __forceinline__ float vis_act(float x, int act) {
     if (act == 1) return 0.5f * x * (1.f + tanhf(0.7978845608028654f * (x + 0.044715f * (x * x * x))));  // gelu_pytorch_tanh
     if (act == 2) return x * 0.5f * (1.f + erff(x * 0.7071067811865476f));                               // nn.GELU()
+    if (act == 3) {                                                                                          // relu2: relu(x) squared
+        const float r = fmaxf(x, 0.f);
+        return r * r;
+    }
     return x;
 }
 

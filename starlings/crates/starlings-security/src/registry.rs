@@ -543,8 +543,16 @@ impl EnrollmentReader {
         deadline: Instant,
         node: Option<NodeId>,
     ) -> Result<RegistryRequest> {
-        let mut stream = transport::registry_server(socket, &self.identity, &self.ca, deadline)
-            .inspect_err(|e| crate::registry_failure("server_tls", e))?;
+        // (a connection that proved no enrolled key is an enrolment: its handshake and its request have ENROLMENT_TIME in all, so one
+        // that stalls or goes silent frees its place soon)
+        let deadline = match node {
+            Some(_) => deadline,
+            None => deadline.min(Instant::now() + crate::listener::ENROLMENT_TIME),
+        };
+        let handshake_by = deadline;
+        let mut stream =
+            transport::registry_server(socket, &self.identity, &self.ca, handshake_by, deadline)
+                .inspect_err(|e| crate::registry_failure("server_tls", e))?;
         if stream.protocol() == Some(transport::BOOTSTRAP) {
             if node.is_some() {
                 return Err(Error::Denied);
@@ -1567,8 +1575,11 @@ mod tests {
                     flood.push(socket);
                 }
             }
+            // (enrolment handshakes: each of the two clients, 127.0.0.1 and ::1, holds its share of the enrolment budget)
             let until = Instant::now() + Duration::from_secs(2);
-            while budget.usage().unwrap().handshakes != 8 {
+            while budget.usage().unwrap().enrolments
+                != 2 * crate::listener::MAX_ENROLMENTS_PER_CLIENT
+            {
                 assert!(Instant::now() < until, "untrusted slots were not filled");
                 thread::sleep(Duration::from_millis(1));
             }
@@ -1579,7 +1590,10 @@ mod tests {
             for _ in 0..4 {
                 client.heartbeat(None).unwrap(); // Each exchange opens a new TLS connection.
                 assert_eq!(client.fence.status().unwrap().1, NodeStatus::Online);
-                assert_eq!(budget.usage().unwrap().handshakes, 8);
+                assert_eq!(
+                    budget.usage().unwrap().enrolments,
+                    2 * crate::listener::MAX_ENROLMENTS_PER_CLIENT
+                );
                 assert!(budget.usage().unwrap().pending_admissions <= 64);
             }
             drop(flood);

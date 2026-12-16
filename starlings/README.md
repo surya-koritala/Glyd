@@ -2,7 +2,16 @@
 
 One model across several GPUs: two cards in one machine, or machines on one LAN. Each GPU holds a contiguous range of
 layers; tokens cross between stages once per step, and the output is the same tokens the whole model gives on one card.
-Becomes `glyd cluster` ([ROADMAP.md](../ROADMAP.md), M4).
+Its commands are `glyd cluster` now ([ROADMAP.md](../ROADMAP.md), M4).
+
+**From `starlings` to `glyd cluster`:** every command keeps its words after `glyd cluster`: `starlings up ...` is
+`glyd cluster up ...`, `starlings join --model ...` is `glyd cluster join --model ...`, and `starlings cluster SUBCOMMAND`
+is `glyd cluster SUBCOMMAND` (`glyd cluster init`, `invite`, `approve`, `join INVITATION`, `leave`; `glyd cluster ls` is
+`cluster nodes`). The state directory is the same one (`--state-dir`, else Starlings' default), so a machine that joined
+with `starlings` stays enrolled; stop its `starlings daemon` and start `glyd cluster daemon` on the same directory. A
+stage's engine defaults to `glyd` itself (its engine linked in) instead of a `glyd-engine` beside the program; a cluster
+whose stages approved the old engine's digest approves the new one again. The `starlings` program still builds from
+this directory, with the same commands, until its tests move to `glyd`.
 
 **Beta:** 2 GPUs, 2 machines, NVIDIA on Linux, Qwen3.5-family models. Guide: [docs/beta.md](docs/beta.md).
 
