@@ -4695,7 +4695,7 @@ fn pipeline_fake_engine_two_machine_up_join_and_saved_restart() {
 
 #[cfg(all(feature = "test-backend", unix))]
 fn onboarding(machines: u32) {
-    use std::{io::Write, os::unix::fs::PermissionsExt};
+    use std::io::Write;
     static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
     // ... at offsets (up to 32) from a base a test build moves: this binary's own ports, so that
@@ -4728,8 +4728,21 @@ fn onboarding(machines: u32) {
     weights.extend([0; 4]);
     fs::write(model.join("model.safetensors"), weights).unwrap();
     let driver = root.join("nvidia-smi");
-    fs::write(&driver, b"#!/bin/sh\nprintf '16384, 580.0\\n'\n").unwrap();
-    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+    // Written by a child shell, not here: a file this process holds open for writing can be
+    // inherited by a child another test thread forks at that moment, and executing the file
+    // while that child lives fails with "Text file busy" (ETXTBSY).
+    let wrote = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"printf '#!/bin/sh\nprintf "16384, 580.0\\n"\n' > "$1" && chmod 755 "$1""#)
+        .arg("sh")
+        .arg(&driver)
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+    assert_eq!(
+        fs::read_to_string(&driver).unwrap(),
+        "#!/bin/sh\nprintf \"16384, 580.0\\n\"\n"
+    );
     let path = std::env::join_paths(
         std::iter::once(root.clone())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
