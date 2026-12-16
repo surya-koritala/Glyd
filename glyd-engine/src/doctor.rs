@@ -143,6 +143,8 @@ pub struct Facts {
     pub wddm: bool,
     /// The system's limit of memory locked in RAM (`--load-mode lock`).
     pub memlock: crate::os::LockLimit,
+    /// The Mac's GPU as Metal says it (`runtime::metal::probe`); None elsewhere.
+    pub apple: Option<crate::runtime::metal::AppleGpu>,
 }
 
 fn dir_of(p: &Path) -> Dir {
@@ -269,6 +271,7 @@ impl Facts {
             hip: cfg!(glyd_hip),
             wddm,
             memlock: crate::os::lock_limit(),
+            apple: crate::runtime::metal::probe(),
         }
     }
 
@@ -305,12 +308,15 @@ pub const MAC_GPU: &str = "none the engine runs on: on a Mac models run on the C
 pub const MAC_GPU_FIX: &str = "Nothing to install: models run here on the CPU backend; the Metal backend for the Apple GPU is planned (ROADMAP.md, M5a)";
 
 /// The GPU line's words where no GPU is usable, and its fix, on the system `os` (`std::env::consts::OS`): a Mac's say the CPU backend runs the models
-/// and Metal is planned, never an NVIDIA driver to install; elsewhere the failure matrix's (`MATRIX[0]`).
-pub fn no_gpu_words(os: &str, found: String) -> (String, &'static str) {
-    if os == "macos" {
-        (MAC_GPU.to_string(), MAC_GPU_FIX)
-    } else {
-        (found, MATRIX[0].fix)
+/// and Metal is planned, never an NVIDIA driver to install, with the Apple GPU Metal found (its unified memory of `total` bytes and its working-set
+/// limit); elsewhere the failure matrix's (`MATRIX[0]`).
+pub fn no_gpu_words(os: &str, found: String, apple: Option<&crate::runtime::metal::AppleGpu>, total: Option<u64>) -> (String, &'static str) {
+    match (os == "macos", apple) {
+        (true, Some(g)) => {
+            (format!("{}; models run on the CPU backend here (correct and slow); the Metal backend for it is planned", g.line(total)), MAC_GPU_FIX)
+        }
+        (true, None) => (MAC_GPU.to_string(), MAC_GPU_FIX),
+        (false, _) => (found, MATRIX[0].fix),
     }
 }
 
@@ -497,12 +503,12 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         }
         // (no GPU at all: the CPU backend runs the models here, said as a note with what a GPU needs)
         (Ok(all), None) if all.is_empty() => {
-            let (found, fix) = no_gpu_words(&f.os, NO_GPU.to_string());
+            let (found, fix) = no_gpu_words(&f.os, NO_GPU.to_string(), f.apple.as_ref(), f.ram.map(|r| r.0));
             v.push(check("gpu", "GPU", Status::Note, found, Some(fix)))
         }
         // (a Mac's is no failure: the CPU backend is what runs its models)
         _ if f.os == "macos" => {
-            let (found, fix) = no_gpu_words(&f.os, String::new());
+            let (found, fix) = no_gpu_words(&f.os, String::new(), f.apple.as_ref(), f.ram.map(|r| r.0));
             v.push(check("gpu", "GPU", Status::Note, found, Some(fix)))
         }
         _ => {
@@ -552,17 +558,17 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     } else {
         check("backend-rocm", "backend ROCm", Status::Note, "not in this build (a development build with GLYD_HIP=1 runs AMD GPUs: ROADMAP V1)", None)
     });
-    v.push(check(
-        "backend-metal",
-        "backend Metal",
-        Status::Note,
-        if f.os == "macos" {
-            "detected (this is a Mac), rejected: Apple GPUs are not supported yet (ROADMAP V3)"
-        } else {
-            "not detected (planned: ROADMAP V3)"
-        },
-        None,
-    ));
+    let metal = match (f.os == "macos", &f.apple) {
+        (true, Some(g)) => format!(
+            "detected ({}, working-set limit {}), planned: the Apple GPU's backend is not built yet (ROADMAP V3); {}",
+            g.name,
+            crate::ui::gib(g.working_set),
+            crate::runtime::metal::RAISE
+        ),
+        (true, None) => "not detected (this is a Mac, and Metal names no GPU); planned: ROADMAP V3".to_string(),
+        (false, _) => "not detected (planned: ROADMAP V3)".to_string(),
+    };
+    v.push(check("backend-metal", "backend Metal", Status::Note, metal, None));
     v.push(check("backend-cpu", "backend CPU", Status::Ok, CPU_BACKEND, None));
     // a refusal that the GPU and driver checks above do not already say (AMD, Apple, an Arm computer)
     if let (Some(g), Some(r)) = (&main, &refusal) {
@@ -1104,6 +1110,7 @@ mod tests {
             hip: false,
             wddm: false,
             memlock: crate::os::LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
+            apple: None,
         }
     }
 
@@ -1266,7 +1273,11 @@ mod tests {
         assert!(get(&cs, "backend-metal")[0].found.contains("not detected") && get(&cs, "backend-cpu")[0].found.starts_with("built"));
         f.os = "macos".into();
         f.gpus = Err("no CUDA driver".into());
-        assert!(get(&checks(&f), "backend-metal")[0].found.contains("rejected: Apple GPUs are not supported yet"));
+        assert!(get(&checks(&f), "backend-metal")[0].found.starts_with("not detected (this is a Mac"));
+        f.apple =
+            Some(crate::runtime::metal::AppleGpu { name: "Apple M1 Max".into(), unified: true, working_set: 22 << 30, allocated: 0, max_buffer: 16 << 30 });
+        let m = get(&checks(&f), "backend-metal")[0].found.clone();
+        assert!(m.starts_with("detected (Apple M1 Max, working-set limit 22") && m.contains("planned") && m.contains("iogpu.wired_limit_mb"), "{m}");
     }
 
     /// #577: the system's limit of locked memory is said: none is fine, a low one a note with what raises it (never a failure: a lock that does not take is a
@@ -1357,6 +1368,17 @@ mod tests {
             assert!(!fix.contains("nvidia-smi") && !fix.contains("NVIDIA driver") && !fix.contains("--gpus") && fix.contains("Metal"), "{fix}");
             assert_eq!(get(&cs, "gpu-library")[0].status, Status::Note);
         }
+        // (the Apple GPU Metal found: its name, its unified memory and its working-set limit, Metal planned)
+        let mut f = healthy();
+        (f.os, f.arch, f.gpus) = ("macos".into(), "aarch64".into(), Ok(Vec::new()));
+        f.apple =
+            Some(crate::runtime::metal::AppleGpu { name: "Apple M1 Max".into(), unified: true, working_set: 22 << 30, allocated: 0, max_buffer: 16 << 30 });
+        let g = get(&checks(&f), "gpu")[0].clone();
+        assert!(
+            g.status == Status::Note && g.found.starts_with("Apple M1 Max (Metal): unified memory (64") && g.found.contains("working-set limit 22"),
+            "{g:?}"
+        );
+        assert!(g.found.contains("CPU backend") && g.found.contains("Metal backend for it is planned"), "{g:?}");
         let mut f = healthy();
         f.gpus = Ok(Vec::new());
         let g = get(&checks(&f), "gpu")[0].clone();

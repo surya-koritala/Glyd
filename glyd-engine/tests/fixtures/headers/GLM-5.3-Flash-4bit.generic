@@ -1,0 +1,2 @@
+outcome: refused: config keys first_k_dense_replace, hc_eps
+why: GLM-5.3-Flash's MLX release, whose config is the release's (the quantization block aside): linear attention layers beside the latent attention with an indexer, and residual streams (hc_*), as GLM-5.3-Flash.generic says

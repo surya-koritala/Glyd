@@ -25,14 +25,14 @@ pub enum Launch {
         Box<starlings_adapters::service::ServiceConfig>,
         starlings_protocol::Digest,
     ),
-    Worker(Box<starlings_cli::routes::WorkerRoute>),
-    Coordinator(Box<starlings_cli::routes::CoordinatorRoute>),
-    Stage(Box<starlings_cli::routes::StageRoute>),
-    Pipeline(Box<starlings_cli::routes::PipelineRoute>),
+    Worker(Box<crate::routes::WorkerRoute>),
+    Coordinator(Box<crate::routes::CoordinatorRoute>),
+    Stage(Box<crate::routes::StageRoute>),
+    Pipeline(Box<crate::routes::PipelineRoute>),
 }
 /// GLY-188: the coordinator's two-stage pipeline route.
 struct Pipeline {
-    config: starlings_cli::routes::PipelineRoute,
+    config: crate::routes::PipelineRoute,
     listener: starlings_security::ClientListener,
     /// One flag per session slot the stages offer (GLY-190): set while a request holds it.
     slots: Arc<Vec<AtomicBool>>,
@@ -41,7 +41,7 @@ struct Pipeline {
     sequences: Arc<Vec<std::sync::Mutex<u64>>>,
 }
 struct Route {
-    config: starlings_cli::routes::CoordinatorRoute,
+    config: crate::routes::CoordinatorRoute,
     listener: starlings_security::ClientListener,
     pool: Arc<crate::task_routing::Pool>,
     last_sample: Instant,
@@ -178,7 +178,7 @@ impl Runtime {
         }
         Ok(())
     }
-    fn activate_route(&mut self, config: starlings_cli::routes::CoordinatorRoute) -> Result<()> {
+    fn activate_route(&mut self, config: crate::routes::CoordinatorRoute) -> Result<()> {
         if self.authority.is_none()
             || self.draining
             || self.route.is_some()
@@ -552,7 +552,7 @@ pub fn run(
     paths: Paths,
     mdns: Option<IpAddr>,
     launch: Option<Launch>,
-    ui: Option<starlings_cli::ui::Config>,
+    ui: Option<crate::ui::Config>,
 ) -> Result<()> {
     let lock = cluster::lock_existing(&paths.state)?;
     if paths.state.join("left.json").exists() {
@@ -666,7 +666,7 @@ fn serve(
     mut runtime: Runtime,
     signal: Arc<AtomicBool>,
     launch: Option<Launch>,
-    ui: Option<starlings_cli::ui::Config>,
+    ui: Option<crate::ui::Config>,
 ) -> Result<()> {
     let budget = ListenerBudget::default();
     let admin = AdminListener::bind(&paths.state, ListenerBudget::default()).map_err(security)?;
@@ -920,7 +920,7 @@ fn serve(
     let mut maintained = Instant::now();
     let mut ui_published = Instant::now();
     if let (Some(ui), Some(authority)) = (&ui, &runtime.authority) {
-        ui.publish(starlings_cli::ui::snapshot(authority, ui_route(&runtime)));
+        ui.publish(crate::ui::snapshot(authority, ui_route(&runtime)));
     }
     let result = (|| -> Result<()> {
         while !runtime.stopping && !signal.load(Ordering::Relaxed) {
@@ -1071,7 +1071,7 @@ fn serve(
                         thread::Builder::new()
                             .name("pipeline-generation".into())
                             .spawn(move || {
-                                let _ = starlings_cli::pipeline::dispatch(
+                                let _ = crate::pipeline::dispatch(
                                     incoming, &admission, &reader, &config, epoch, &slots,
                                     &sequences,
                                 )
@@ -1089,7 +1089,7 @@ fn serve(
             if let Some(ui) = &ui {
                 if ui_published.elapsed() >= Duration::from_secs(1) {
                     let authority = runtime.authority.as_ref().ok_or("COORDINATOR_REQUIRED")?;
-                    ui.publish(starlings_cli::ui::snapshot(authority, ui_route(&runtime)));
+                    ui.publish(crate::ui::snapshot(authority, ui_route(&runtime)));
                     ui_published = Instant::now();
                 }
                 if let Some(job) = ui.try_accept() {
@@ -1260,9 +1260,9 @@ fn serve(
 fn ui_listener(
     paths: &Paths,
     runtime: &Runtime,
-    config: starlings_cli::ui::Config,
+    config: crate::ui::Config,
     stop: Arc<AtomicBool>,
-) -> Result<starlings_cli::ui::Ui> {
+) -> Result<crate::ui::Ui> {
     let authority = runtime.authority.as_ref().ok_or("COORDINATOR_REQUIRED")?;
     let chat = match (&runtime.pipeline, config.client) {
         (Some(pipeline), Some(client)) => {
@@ -1278,7 +1278,7 @@ fn ui_listener(
                         .into(),
                 );
             }
-            Some(starlings_cli::ui::Chat {
+            Some(crate::ui::Chat {
                 address: pipeline.listener.local_addr().map_err(security)?,
                 model,
                 lifetime_ms: pipeline.config.lifetime_ms,
@@ -1291,12 +1291,12 @@ fn ui_listener(
     };
     let join = serde_json::json!({"state_dir": paths.state.display().to_string(),
         "enrollment": runtime.addresses});
-    let ui = starlings_cli::ui::Ui::bind(config.listen, chat, join, stop)?;
+    let ui = crate::ui::Ui::bind(config.listen, chat, join, stop)?;
     let _ = writeln!(std::io::stdout(), "UI_READY: {}", ui.url());
     let _ = std::io::stdout().flush();
     Ok(ui)
 }
-fn ui_route(runtime: &Runtime) -> Option<(&starlings_cli::routes::PipelineRoute, SocketAddr)> {
+fn ui_route(runtime: &Runtime) -> Option<(&crate::routes::PipelineRoute, SocketAddr)> {
     let pipeline = runtime.pipeline.as_ref()?;
     Some((&pipeline.config, pipeline.listener.local_addr().ok()?))
 }
@@ -1510,7 +1510,7 @@ fn dispatch_client(
     incoming: starlings_security::IncomingClient,
     admission: starlings_security::ClientAdmission,
     reader: starlings_security::EnrollmentReader,
-    config: starlings_cli::routes::CoordinatorRoute,
+    config: crate::routes::CoordinatorRoute,
     pool: Arc<crate::task_routing::Pool>,
     epoch: starlings_security::AuthorityEpoch,
 ) -> std::result::Result<(), starlings_security::Error> {
@@ -1522,13 +1522,13 @@ fn dispatch_client(
         model: q.replica.manifest.clone(),
         profile: q.replica.profile.clone(),
     };
-    let (chat, response) = starlings_cli::inference::admit(incoming, &admission, &binding)?;
+    let (chat, response) = crate::inference::admit(incoming, &admission, &binding)?;
     let fail = |response: starlings_security::ClientResponse, error| {
         let id = uuid::Uuid::new_v4()
             .to_string()
             .parse()
             .map_err(|_| Error::Invalid)?;
-        let _ = response.fail(&starlings_cli::inference::failure(error, id));
+        let _ = response.fail(&crate::inference::failure(error, id));
         Err(error)
     };
     if let Err(error) = q.admit(chat.max_tokens.get()) {
@@ -1591,7 +1591,7 @@ fn dispatch_client(
                 starlings_protocol::canonical_digest(&serde_json::to_value(&plan)?, "plan_digest")?;
             *owner = Some((
                 epoch,
-                starlings_cli::inference::Dispatch::new(binding.clone(), plan, &q.replica, 60_000)?,
+                crate::inference::Dispatch::new(binding.clone(), plan, &q.replica, 60_000)?,
             ));
         }
         let channel = (|| {

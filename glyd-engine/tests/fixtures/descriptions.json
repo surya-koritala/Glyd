@@ -343,6 +343,14 @@
     "plan": "9d1fc03778fac2ba",
     "family": "Layers"
   },
+  "headers/GLM-5.3-Flash-4bit.json": {
+    "blocks": 90,
+    "tensors": 37534,
+    "kinds": "1842d14bae5bee9e",
+    "weights": "de35f5949e981594",
+    "plan": "b1ac720dee0087b0",
+    "family": "Glm"
+  },
   "headers/GLM-5.3-Flash.json": {
     "blocks": 90,
     "tensors": 74001,
@@ -447,6 +455,14 @@
     "plan": "e573993f87371fd6",
     "family": "Layers"
   },
+  "headers/LFM3-1.7B-OptiQ-4bit.json": {
+    "blocks": 48,
+    "tensors": 286,
+    "kinds": "f88d35298b1cb8f6",
+    "weights": "b987f9af3f494f80",
+    "plan": "0fa9ead20583f698",
+    "family": "Layers"
+  },
   "headers/LFM3-1.7B.json": {
     "blocks": 48,
     "tensors": 286,
@@ -511,6 +527,14 @@
     "plan": "a0bdbb7edb873bf4",
     "family": "Layers"
   },
+  "headers/Mellum2.1-12B-A2.5B-Thinking-6bit.json": {
+    "blocks": 56,
+    "tensors": 5631,
+    "kinds": "b1a2c3d5f18805fa",
+    "weights": "6f5858688a341580",
+    "plan": "a0bdbb7edb873bf4",
+    "family": "Layers"
+  },
   "headers/MiMo-V2.6-Flash-RL.json": {
     "blocks": 96,
     "tensors": 72622,
@@ -527,12 +551,28 @@
     "plan": "3fc15fd8502619e3",
     "family": "Qwen35"
   },
+  "headers/MiniCPM-V-4.7-1B-4bit.json": {
+    "blocks": 48,
+    "tensors": 780,
+    "kinds": "a5d8690b21eeb8ec",
+    "weights": "e4dbc72d9efdd43e",
+    "plan": "c14da9bfee72d123",
+    "family": "Qwen35"
+  },
   "headers/MiniCPM-V-4.7-1B.json": {
     "blocks": 48,
     "tensors": 780,
     "kinds": "a5d8690b21eeb8ec",
     "weights": "e4dbc72d9efdd43e",
     "plan": "c14da9bfee72d123",
+    "family": "Qwen35"
+  },
+  "headers/MiniCPM-V-4.7-35B-A3B-4bit.json": {
+    "blocks": 80,
+    "tensors": 31792,
+    "kinds": "1b749644bd438443",
+    "weights": "8fb7974c69ac1045",
+    "plan": "c15cd36daad813ea",
     "family": "Qwen35"
   },
   "headers/MiniCPM-V-4.7-35B-A3B.json": {

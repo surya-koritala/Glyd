@@ -81,7 +81,7 @@ pub fn put_token_map(m: &mut RefModel, dir: &Path) -> Result<()> {
 }
 
 /// The sample of a row of logits: its largest (the first of equals, the smaller token, as a draw's candidates order them).
-fn largest(l: &[f32]) -> Sample {
+pub(crate) fn largest(l: &[f32]) -> Sample {
     let (token, logit) = l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b });
     Sample { token: token as u32, logit, logprob: None }
 }
@@ -110,7 +110,9 @@ impl CpuModel {
             held.insert(n, (s.iter().map(|&x| x as usize).collect(), v));
         })
         .map_err(|e| Error(format!("{}: {e}", dir.display())))?;
-        let src = |n: &str| held.get(n).map(|(s, v)| (s.clone(), v.f32s()));
+        // (a stack's rows a pack an expert are saved as the module `STACK[r0..r1]`'s weight, `STACK[r0..r1].weight`, which the description names as rows
+        // of the stack, `STACK[r0..r1]`: Granite Swash's experts)
+        let src = |n: &str| held.get(n).or_else(|| held.get(&format!("{n}.weight"))).map(|(s, v)| (s.clone(), v.f32s()));
         let m = RefModel::load(&d, &src).map_err(|e| e.context(&format!("{label}: the CPU backend")))?;
         drop(held);
         Self::held(m, dir, c, ctx)
