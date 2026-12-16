@@ -2686,7 +2686,10 @@ pub const COSMOS_NANO_SEED: u64 = 0x2026_1203_0000_0073;
 /// plain rotary, the last over the whole context with no positions; the gated MLP; the final norm times its weight; the logits times 0.707, then soft-capped
 /// at 2 (the release's 20 does not bend a small model's logits); a head of its own, a vocabulary of 4096): the family's case, no release's. Its head is
 /// drawn at half a head's width (the manifest's `head`): at a whole one the case's noise floor was past a tenth of its bound (KL mean 1.37e-5 against
-/// 1.0e-5, `every_case_held_to_a_reference_is_well_conditioned`), four norms a layer each rounding its output.
+/// 1.0e-5, `every_case_held_to_a_reference_is_well_conditioned`), four norms a layer each rounding its output. After its text model's tensors, which are
+/// the ones they were, a small vision tower of the release's kind (Muse Spark's random tower's shape: patches of 14 pixels two frames deep in blocks of 2 x
+/// 2, a table of 4 x 4 places, three layers 384 wide of 4 heads of 96 and an MLP of 512, over windows of 4 x 4 patches, the image, and windows again; the
+/// adapter of 256 into the text's 512), its rotary's type `default` as the release's config says it, its image token 4092.
 pub fn muse_glimmer_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/glimmer_tiny_manifest.json"), out, 0x2026_1129_0000_0071, true, "Muse Glimmer model")
 }
@@ -3983,9 +3986,14 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         // (the Qwen-VL tower's, under `model.visual.` (North's): its blocks' LayerNorms' weights about 1 and every bias a tenth, as the tiles' tower's;
         // its patch product stored as a 3-D convolution, each about its inputs' count's root. Its matrices are any matrix's)
         let visual = name.starts_with("model.visual.") && shape.len() != 2;
-        let vals: Vec<f32> = if visual && (name.ends_with("norm1.weight") || name.ends_with("norm2.weight") || name.ends_with("norm.weight")) {
+        // (Muse Glimmer's tower of windowed layers, under `model.vision_tower.`: its LayerNorms' weights about 1 and every bias a tenth, as the tiles'
+        // tower's; its matrices are any matrix's)
+        let windowed = name.starts_with("model.vision_tower.layers.") || name.starts_with("model.vision_tower.ln_");
+        let vals: Vec<f32> = if (visual && (name.ends_with("norm1.weight") || name.ends_with("norm2.weight") || name.ends_with("norm.weight")))
+            || (windowed && shape.len() == 1 && name.ends_with(".weight"))
+        {
             (0..n).map(|_| (u01() + 0.5) as f32).collect()
-        } else if visual && name.ends_with(".bias") {
+        } else if (visual || windowed) && name.ends_with(".bias") {
             (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
         } else if visual && shape.len() == 5 {
             let inputs = shape[1..].iter().product::<u64>() as usize;
@@ -6218,10 +6226,10 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "north" | "muse" => return write_seeing_files(dir, base),
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "north" | "muse" | "muse-glimmer" => return write_seeing_files(dir, base),
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, north, muse), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, north, muse, muse-glimmer), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -6230,10 +6238,10 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
     Ok(())
 }
 
-/// A small model that reads images (`lfm3-vl`, `granite-vision`, `minicpm-v`, `north`, `muse`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
+/// A small model that reads images (`lfm3-vl`, `granite-vision`, `minicpm-v`, `north`, `muse`, `muse-glimmer`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
 /// image token, and the marks around it, are the tokens config.json names by id, and `processor_config.json` with the image processor's settings of
 /// the small tower (LFM3-VL's and North's: the release's bounds and steps with the tower's patches; Granite Vision's: the tile processor's with the
-/// config's grids and tile; Muse Spark's: the release's processor with at most 256 tokens an image, and its feature extractor of audio beside, its
+/// config's grids and tile; Muse Spark's and Muse Glimmer's: the release's processor with at most 256 tokens an image, and its feature extractor of audio beside, its
 /// clips' token the config's and their two marks tokens of their own). With them `serve` reads an image part of a chat (and a clip, Muse Spark's), and
 /// `towercheck` an image file.
 pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
@@ -6251,21 +6259,17 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
     let (template, marks, processor) = match case {
         // (Muse Spark's: the release's template writes an image part as its token alone, the processor puts the image's tokens between its two marks;
         // a clip's likewise, `<|audio|>` the config's audio token; the template's turns' marks tokens of their own too)
-        "muse" => (
-            include_str!("../tests/fixtures/chat_muse_spark.jinja"),
-            vec![
-                ("<|start|>", 4080),
-                ("<|message|>", 4081),
-                ("<|eom|>", 4082),
-                ("<|eot|>", 4083),
-                ("<|video|>", 4085),
-                ("<|soft_audio_start|>", 4086),
-                ("<|soft_audio_end|>", 4087),
-                ("<|audio|>", id("audio_token_id")?),
-                ("<|image_start|>", 4090),
-                ("<|image_end|>", 4091),
-                ("<|patch|>", id("image_token_id")?),
-            ],
+        // (Muse Glimmer's: its own template, which writes an image part as Muse Spark's does; the same processor; no audio)
+        "muse" | "muse-glimmer" => (
+            if case == "muse" { include_str!("../tests/fixtures/chat_muse_spark.jinja") } else { include_str!("../tests/fixtures/chat_muse_glimmer.jinja") },
+            {
+                let mut m = vec![("<|start|>", 4080), ("<|message|>", 4081), ("<|eom|>", 4082), ("<|eot|>", 4083), ("<|video|>", 4085)];
+                if case == "muse" {
+                    m.extend([("<|soft_audio_start|>", 4086), ("<|soft_audio_end|>", 4087), ("<|audio|>", id("audio_token_id")?)]);
+                }
+                m.extend([("<|image_start|>", 4090), ("<|image_end|>", 4091), ("<|patch|>", id("image_token_id")?)]);
+                m
+            },
             json!({"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true, "image_mean": halves, "image_std": halves,
                 "image_processor_type": "MuseGlimmerImageProcessor", "max_image_tokens": 256, "merge_size": tower("merge_size")?,
                 "patch_size": tower("patch_size")?, "resample": 1, "rescale_factor": 1.0 / 255.0, "temporal_patch_size": tower("patch_temporal")?}),

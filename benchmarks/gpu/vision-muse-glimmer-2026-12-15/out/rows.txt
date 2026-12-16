@@ -1,0 +1,9 @@
+the class reads the rotary as axial
+wide: the engine's patches 413952 values, the processor's 413952, the same bits 413952
+wide: cosines a row: the class's bf16 to its f32 mean 0.998187 least 0.932057; the engine to the class's bf16 mean 0.998331 least 0.928715
+wide: the tower's output (before the adapter): the engine from the class in f32 3.343e-01, cosine mean 0.994158 least 0.859693
+wide: grid [1, 16, 22], 88 tokens (the engine's 88); the rows: the engine from the class in bf16 9.302e-02, from the class in f32 8.809e-02, the class's bf16 from its f32 1.037e-01; normed as the text reads them: the engine from f32 1.866e-01, the class's bf16 from f32 1.633e-01, the rows' mean cosine 0.997473 (least 0.911896)
+tall: the engine's patches 352800 values, the processor's 352800, the same bits 352800
+tall: cosines a row: the class's bf16 to its f32 mean 0.997883 least 0.969169; the engine to the class's bf16 mean 0.998788 least 0.970529
+tall: the tower's output (before the adapter): the engine from the class in f32 1.671e-01, cosine mean 0.995506 least 0.932168
+tall: grid [1, 30, 10], 75 tokens (the engine's 75); the rows: the engine from the class in bf16 1.840e-01, from the class in f32 6.288e-02, the class's bf16 from its f32 1.880e-01; normed as the text reads them: the engine from f32 8.991e-02, the class's bf16 from f32 8.052e-02, the rows' mean cosine 0.998402 (least 0.967060)
