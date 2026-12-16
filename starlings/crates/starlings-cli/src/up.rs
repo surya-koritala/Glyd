@@ -7,12 +7,12 @@
 //! invitation, the model's context and this GPU's free memory) and the approval code (the other
 //! machine's node, fingerprint, address, engine, model and free memory). From the same numbers
 //! both sides plan the same split. Neither machine runs a model before its operator confirms.
-use base64::Engine as _;
-use starlings_adapters::partial::glyd;
-use starlings_cli::{
+use crate::{
     routes::{PipelineRoute, PipelineStage, StageRoute},
     split::{self, Shape},
 };
+use base64::Engine as _;
+use starlings_adapters::partial::glyd;
 use starlings_protocol::{Digest, Version};
 use starlings_security::{Invitation, PrivateDir};
 use std::{
@@ -121,7 +121,7 @@ impl Options {
             return Err(USAGE.into());
         }
         options.validate_workload()?;
-        // The engine and its GPU library default to the ones installed beside this binary.
+        // The engine defaults to this program where it is the engine (`glyd`), else to the one installed beside it; a GPU library likewise.
         let beside = |name: &str| {
             std::env::current_exe()
                 .ok()
@@ -129,8 +129,8 @@ impl Options {
                 .filter(|p| p.exists())
         };
         if options.engine.as_os_str().is_empty() {
-            options.engine = beside("glyd-engine")
-                .ok_or("no --engine, and no glyd-engine beside starlings")?
+            options.engine = crate::app::default_engine()
+                .ok_or("no --engine, and no glyd-engine beside this program")?
                 .canonicalize()
                 .map_err(|e| e.to_string())?;
         }
@@ -138,7 +138,7 @@ impl Options {
             options.gpu_lib = beside("libglyd_gpu_cuda13.so");
         }
         options.model = model_dir(&options.model, &options.engine, options.yes)?;
-        options.model_files = starlings_cli::model_files::digest(&options.model)?;
+        options.model_files = crate::model_files::digest(&options.model)?;
         Ok(options)
     }
     fn validate_workload(&self) -> Result<()> {
@@ -327,7 +327,7 @@ fn decode<T: serde::de::DeserializeOwned>(code: &str) -> Result<T> {
 fn cli(state: &Path, args: &[&str]) -> Result<String> {
     // Below the daemon's eight admin requests a second.
     thread::sleep(Duration::from_millis(220));
-    let out = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+    let out = crate::app::this_program()?
         .args(args)
         .arg("--state-dir")
         .arg(state)
@@ -338,7 +338,12 @@ fn cli(state: &Path, args: &[&str]) -> Result<String> {
     if out.status.success() {
         Ok(text)
     } else {
-        Err(format!("starlings {}: {}", args.join(" "), text.trim()))
+        Err(format!(
+            "{} {}: {}",
+            crate::app::host().name,
+            args.join(" "),
+            text.trim()
+        ))
     }
 }
 fn field(text: &str, name: &str) -> Result<String> {
@@ -422,7 +427,7 @@ impl Daemons {
             .append(true)
             .open(state.join("daemon.log"))
             .map_err(|e| e.to_string())?;
-        let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        let mut child = crate::app::this_program()?
             .arg("daemon")
             .args(args)
             .arg("--state-dir")

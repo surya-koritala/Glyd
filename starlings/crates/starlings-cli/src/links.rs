@@ -197,10 +197,10 @@ fn approved_record(value: &impl Serialize, approved: &Digest) -> Result<()> {
 pub fn record(paths: &crate::cluster::Paths, node: NodeId, output: &std::path::Path) -> Result<()> {
     use std::io::Write;
     let (directory, name) = crate::cluster::private_parent(output)?;
-    let reply: starlings_cli::AdminReply =
+    let reply: crate::AdminReply =
         starlings_security::admin_call(&paths.state, &crate::cluster::Command::Links { node })
             .map_err(security)?;
-    let snapshot = starlings_cli::link_record::project(&reply).map_err(str::to_owned)?;
+    let snapshot = crate::link_record::project(&reply).map_err(str::to_owned)?;
     let collector = starlings_adapters::service::executable_digest(
         &std::env::current_exe().map_err(|_| "PROFILE_COLLECTOR_UNAVAILABLE")?,
     )
