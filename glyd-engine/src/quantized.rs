@@ -526,7 +526,9 @@ pub struct MlxLayout {
 /// stack of experts `P.switch_mlp.M.{weight,scales,biases}` [E, ...] is the release's experts one by one, `P.experts.{e}.M.*`, each the e-th part of
 /// the stack's bytes (as mlx-lm stacks them from transformers' names); a depthwise convolution `conv1d.weight` [C, K, 1] (MLX's channels last) is
 /// [C, 1, K], the same bytes; and a Qwen3.5-layout text model's offset norms are said (`plus_one`: `MLX_ONE_PLUS`). Every other name is the release's.
-pub fn mlx_layout(config: &J, t: &Tensors) -> MlxLayout {
+/// A stack's count of experts is held before anything is made of it (`mlx_experts`): refused, naming the tensor, where it is not the config's count,
+/// is more than `MLX_MOST_EXPERTS`, or the stack's shape is not one of whole experts.
+pub fn mlx_layout(config: &J, t: &Tensors) -> Result<MlxLayout, String> {
     let vlm = t.keys().any(|n| n.starts_with("language_model.model."));
     let text = config.get("text_config").and_then(|c| c.get("model_type")).or_else(|| config.get("model_type")).and_then(J::as_str).unwrap_or("");
     let mut l = MlxLayout::default();
@@ -543,7 +545,8 @@ pub fn mlx_layout(config: &J, t: &Tensors) -> MlxLayout {
             }
         };
         if let (Some((at, m)), [e, rest @ ..]) = (n.split_once(".switch_mlp."), &shape[..]) {
-            if rest.len() == 2 && *e > 0 {
+            if rest.len() == 2 {
+                mlx_experts(config, name, *e, rest, &t[name].0)?;
                 for x in 0..*e {
                     l.names.insert(format!("{at}.experts.{x}.{m}"), MlxName { from: name.clone(), part: Some((x, *e)), shape: rest.to_vec() });
                 }
@@ -559,7 +562,39 @@ pub fn mlx_layout(config: &J, t: &Tensors) -> MlxLayout {
         }
         l.names.insert(n, MlxName { from: name.clone(), part: None, shape });
     }
-    l
+    Ok(l)
+}
+
+/// The most experts a stack of switch layers may hold where the config does not say its count: more than any release has (the largest
+/// have a few hundred a layer), so that a header's number cannot make the engine name billions of tensors.
+pub const MLX_MOST_EXPERTS: u64 = 4096;
+
+/// A stack `name` of `e` experts, each of shape `rest`, stored as `dtype`, held before its experts are named: `e` is the config's count of experts
+/// where the config (or its text model's) gives one (`num_experts`, `num_local_experts`, `n_routed_experts`, `moe_num_experts`), and at most
+/// `MLX_MOST_EXPERTS` in any case; every dimension is more than zero; and its bytes, e x the rest's elements x the element's size, are a number
+/// (checked arithmetic). The bytes against the file's are held where the checkpoint is read (`MlxLayout::remap`).
+fn mlx_experts(config: &J, name: &str, e: u64, rest: &[u64], dtype: &str) -> Result<(), String> {
+    let said = ["num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts"]
+        .iter()
+        .find_map(|k| config.get("text_config").and_then(|t| t.get(k)).or_else(|| config.get(k)).and_then(J::as_i64));
+    if let Some(n) = said {
+        if n != e as i64 {
+            return Err(format!("{name}: a stack of {e} experts, where the config says {n}"));
+        }
+    }
+    if e == 0 || e > MLX_MOST_EXPERTS {
+        return Err(format!("{name}: a stack of {e} experts, where a stack holds 1 to {MLX_MOST_EXPERTS}"));
+    }
+    let size: u64 = match dtype {
+        "U32" | "F32" | "I32" => 4,
+        "BF16" | "F16" => 2,
+        _ => return Err(format!("{name}: a stack stored as {dtype}, where MLX stores codes as U32 and scales and biases as floats")),
+    };
+    let bytes = rest.iter().try_fold(e.checked_mul(size), |b, d| if *d == 0 { None } else { b?.checked_mul(*d).map(Some) }).flatten();
+    if bytes.is_none() {
+        return Err(format!("{name}: a stack of {e} experts of shape {rest:?}, which is no stack of whole experts"));
+    }
+    Ok(())
 }
 
 impl MlxLayout {
@@ -601,6 +636,23 @@ impl MlxLayout {
         for (n, m) in &self.names {
             by.entry(m.from.as_str()).or_default().push((n, m));
         }
+        // (a stack's bytes, held to the file's: the experts times each one's elements times the element's size, exactly)
+        for (n, m) in &self.names {
+            if let (Some((_, of)), Some((_, t))) = (m.part, ck.get(&m.from)) {
+                let size = match t.dtype.as_str() {
+                    "U32" | "F32" | "I32" => Some(4u64),
+                    "BF16" | "F16" => Some(2),
+                    _ => None,
+                };
+                let want = m.shape.iter().try_fold(of, |b, d| b.checked_mul(*d)).and_then(|x| x.checked_mul(size?));
+                if want != Some(t.bytes) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{n}: {} holds {} bytes ({}), which are not {of} experts of shape {:?}", m.from, t.bytes, t.dtype, m.shape),
+                    ));
+                }
+            }
+        }
         ck.remap(&|name, t| {
             by.get(name)
                 .map(|v| {
@@ -621,12 +673,12 @@ impl MlxLayout {
 
 /// The checkpoint of `s` whose config is `config` and whose tensors are `t`, as the directory made reads it: an MLX checkpoint under its release's
 /// names (`mlx_layout`), with its config, its tensors, its modules' own settings and its layout; another as it is.
-fn viewed(s: &Scheme, config: &J, t: &Tensors) -> (J, Tensors, Overrides, Option<MlxLayout>) {
+fn viewed(s: &Scheme, config: &J, t: &Tensors, label: &str) -> Done<(J, Tensors, Overrides, Option<MlxLayout>)> {
     if s.method != Method::Mlx {
-        return (config.clone(), t.clone(), Overrides::new(), None);
+        return Ok((config.clone(), t.clone(), Overrides::new(), None));
     }
-    let l = mlx_layout(config, t);
-    (l.config(config), l.tensors(t), l.overrides(&mlx_overrides(config)), Some(l))
+    let l = mlx_layout(config, t).map_err(|e| refused(label, e))?;
+    Ok((l.config(config), l.tensors(t), l.overrides(&mlx_overrides(config)), Some(l)))
 }
 
 /// `outs_with` of a checkpoint as `viewed` reads it, an MLX offset norm (`MlxLayout::plus_one`) made `From::LessOne`.
@@ -1286,7 +1338,7 @@ pub fn decoded_with(config: &serde_json::Value, hf_quant: Option<&serde_json::Va
     let c = json::parse(&config.to_string()).ok()?;
     let hf = hf_quant.and_then(|h| json::parse(&h.to_string()).ok());
     let s = scheme_of(&c, hf.as_ref(), "config.json").ok()??;
-    let (c, t, own, l) = viewed(&s, &c, t);
+    let (c, t, own, l) = viewed(&s, &c, t, "config.json").ok()?;
     let o = outs_viewed(&s, &t, "config.json", &own, l.as_ref()).ok()??;
     let made = serde_json::from_str(&config_made(&c)).ok()?;
     let dtype = |o: Out| match o.from {
@@ -1663,7 +1715,7 @@ fn read_dir(dir: &Path, label: &str) -> Done<Option<Read>> {
     // (a directory this module made is a 16-bit checkpoint: its config has no quantization)
     let Some(scheme) = scheme_of(&config, hf.as_ref(), label)? else { return Ok(None) };
     let Ok(mut ck) = Checkpoint::open(dir) else { return Ok(None) };
-    let (config, _, own, layout) = viewed(&scheme, &config, &tensors_of(&ck));
+    let (config, _, own, layout) = viewed(&scheme, &config, &tensors_of(&ck), label)?;
     if let Some(l) = &layout {
         l.remap(&mut ck).map_err(|e| refused(label, e))?;
     }
@@ -1834,7 +1886,7 @@ pub fn plan_dir(
     let Ok(config) = json::parse(config_text) else { return Ok(None) };
     let hf = hf_quant.and_then(|t| json::parse(t).ok());
     let Some(scheme) = scheme_of(&config, hf.as_ref(), label)? else { return Ok(None) };
-    let (config, tensors, own, layout) = viewed(&scheme, &config, tensors);
+    let (config, tensors, own, layout) = viewed(&scheme, &config, tensors, label)?;
     let Some(outs) = outs_viewed(&scheme, &tensors, label, &own, layout.as_ref())? else { return Ok(None) };
     let types = held(&scheme, &outs);
     log(&said(label, &scheme, &types));
@@ -3264,7 +3316,7 @@ mod tests {
                 "generation_config": {{"top_k": 20, "eos_token_id": [1]}}, "top_k": 20, "eos_token_id": [1]}}"#
         ))
         .unwrap();
-        let l = mlx_layout(&config, &t);
+        let l = mlx_layout(&config, &t).unwrap();
         let at = |n: &str| l.names.get(n).map(|m| (m.from.as_str(), m.part, m.shape.clone()));
         assert_eq!(at("model.language_model.embed_tokens.weight"), Some(("language_model.model.embed_tokens.weight", None, vec![100, 64])));
         assert_eq!(at("lm_head.weight"), Some(("language_model.lm_head.weight", None, vec![100, 64])));
@@ -3294,8 +3346,42 @@ mod tests {
         let mut plain: Tensors = BTreeMap::new();
         plain.insert("model.layers.0.input_layernorm.weight".into(), ("BF16".into(), vec![64]));
         plain.insert("model.norm.weight".into(), ("BF16".into(), vec![64]));
-        let l = mlx_layout(&other, &plain);
+        let l = mlx_layout(&other, &plain).unwrap();
         assert!(l.plus_one.is_empty() && l.towers.is_empty() && l.names.keys().eq(plain.keys()));
+    }
+
+    /// A stack's count of experts is a number of the header's: held before any expert is named. A header that says four billion experts is refused at
+    /// once (the count over `MLX_MOST_EXPERTS`), as is a count that is not the config's, a stack with a dimension of zero, and one whose shape
+    /// overflows; a stack whose file holds other bytes than its experts' is refused where the checkpoint is read.
+    #[test]
+    fn a_stack_of_experts_is_held_to_its_config_and_its_bytes() {
+        let stack = |e: u64, rest: [u64; 2]| -> Tensors {
+            [("model.layers.0.mlp.switch_mlp.up_proj.weight".to_string(), ("U32".to_string(), vec![e, rest[0], rest[1]]))].into_iter().collect()
+        };
+        let plain = json::parse(r#"{"model_type": "qwen3_5_moe_text"}"#).unwrap();
+        let t0 = std::time::Instant::now();
+        let e = mlx_layout(&plain, &stack(4_000_000_000, [512, 256])).unwrap_err();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100) && e.contains("4000000000 experts"), "{e}");
+        let said = json::parse(r#"{"model_type": "x", "text_config": {"model_type": "qwen3_5_moe_text", "num_experts": 256}}"#).unwrap();
+        assert!(mlx_layout(&said, &stack(255, [512, 256])).unwrap_err().contains("the config says 256"));
+        assert_eq!(mlx_layout(&said, &stack(256, [512, 256])).unwrap().names.len(), 256);
+        assert!(mlx_layout(&plain, &stack(8, [0, 256])).unwrap_err().contains("no stack of whole experts"));
+        assert!(mlx_layout(&plain, &stack(4096, [u64::MAX / 2, 4])).unwrap_err().contains("no stack of whole experts"));
+        // (the file: a stack whose bytes are two experts' where the layout reads three; the file's own header is held to its bytes on opening)
+        let root = std::env::temp_dir().join(format!("glyd-quantized-mlxstack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_st(&root.join("model.safetensors"), &[("model.layers.0.mlp.switch_mlp.up_proj.weight", "U32", vec![2u64, 2, 8], vec![0u8; 2 * 2 * 8 * 4])]);
+        let mut l = MlxLayout::default();
+        for x in 0..3 {
+            l.names.insert(
+                format!("model.layers.0.mlp.experts.{x}.up_proj.weight"),
+                MlxName { from: "model.layers.0.mlp.switch_mlp.up_proj.weight".into(), part: Some((x, 3)), shape: vec![2, 8] },
+            );
+        }
+        let mut ck = Checkpoint::open(&root).unwrap();
+        assert!(l.remap(&mut ck).unwrap_err().to_string().contains("not 3 experts"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// An MLX directory of mlx-vlm's names with a stack of switch-layer experts at 4 bits, an offset norm and a depthwise convolution, made a 16-bit one
@@ -3388,7 +3474,7 @@ mod tests {
             let t: Tensors = table.rows.iter().map(|r| (r.name.clone(), (r.dtype.clone(), r.shape.clone()))).collect();
             let c = json::parse(h["config"].as_str().unwrap()).unwrap();
             let s = scheme_of(&c, None, f).unwrap().unwrap();
-            let (_, vt, own, l) = viewed(&s, &c, &t);
+            let (_, vt, own, l) = viewed(&s, &c, &t, f).unwrap();
             let o = outs_viewed(&s, &vt, f, &own, l.as_ref()).unwrap().unwrap();
             println!("{f}: {}", held(&s, &o));
             assert_eq!(o.iter().filter(|x| matches!(x.from, From::Mlx { .. })).count(), matrices, "{f}");
