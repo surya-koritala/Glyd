@@ -1350,6 +1350,39 @@ pub mod part {
     ];
     pub const HY_TOWER_AT: &str = "vit";
 
+    // ---- Nemotron 3.5 Super-VL's RADIO tower (`kinds::PatchEmbed::LinearCropTable`), as the release names it: its patch stage under
+    // `vision_model.radio_model.model.patch_generator`, a layer's under `vision_model.radio_model.model.blocks.{l}` (q, k and v one product, `qkv`), the
+    // features' norm and the projector at the top (`vision_projector.`, `mlp1.`)
+    pub const RADIO_TOWER: Roles = &[
+        ("patch", "vision_model.radio_model.model.patch_generator.embedder.weight"),
+        ("pos", "vision_model.radio_model.model.patch_generator.pos_embed"),
+        ("prefix", "vision_model.radio_model.model.patch_generator.cls_token.token"),
+        ("proj_norm", "vision_projector.vision_final_layernorm.weight"),
+        ("proj_norm_bias", "vision_projector.vision_final_layernorm.bias"),
+        ("proj_merged_norm", "mlp1.0.weight"),
+        ("proj_up", "mlp1.1.weight"),
+        ("proj_down", "mlp1.3.weight"),
+    ];
+    pub const RADIO_TOWER_LAYER: Roles = &[
+        ("norm_in", "norm1.weight"),
+        ("norm_in_bias", "norm1.bias"),
+        ("qkv", "attn.qkv.weight"),
+        ("qkv_bias", "attn.qkv.bias"),
+        ("o", "attn.proj.weight"),
+        ("o_bias", "attn.proj.bias"),
+        ("norm_ffn", "norm2.weight"),
+        ("norm_ffn_bias", "norm2.bias"),
+        ("up", "mlp.fc1.weight"),
+        ("up_bias", "mlp.fc1.bias"),
+        ("down", "mlp.fc2.weight"),
+        ("down_bias", "mlp.fc2.bias"),
+    ];
+    pub const RADIO_TOWER_AT: &str = "vision_model.radio_model.model.blocks";
+    /// The release's tensors of the tower that compute nothing for an image: the pixels' normalization (the processor's, made external by the class),
+    /// the video's patch product, the summary's indices.
+    pub const RADIO_UNREAD: &[&str] =
+        &["vision_model.radio_model.input_conditioner.", "vision_model.radio_model.model.patch_generator.video_embedder.", "vision_model.summary_idxs"];
+
     // ---- Mistral Large's Pixtral tower (`kinds::TowerMixer::Axial`), as Mistral's consolidated checkpoint names it: its own under `vision_encoder`, a
     // layer's under `vision_encoder.transformer.layers.{l}`, and the projector's at the top (transformers' `multi_modal_projector`)
     pub const PIXTRAL_NATIVE: Roles = &[("patch", "patch_conv.weight"), ("embed_norm", "ln_pre.weight")];

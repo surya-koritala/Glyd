@@ -125,7 +125,7 @@ extern "C" __global__ void tw_embed32(const float* e, const bf16* b, const bf16*
     }
 }
 
-// y [rows, C] = bf16(act(bf16(y32 + b))) (act 0 none, 1 GELU tanh, 2 GELU erf: vision.cu's): a product's f32 sums with its bias rounded once, as a bf16
+// y [rows, C] = bf16(act(bf16(y32 + b))) (act 0 none, 1 GELU tanh, 2 GELU erf, 3 relu2: vision.cu's): a product's f32 sums with its bias rounded once, as a bf16
 // reader's product with a bias, then its activation; with plus, plus = bf16(plus + bf16(y32 + b)) and y is not written (a residual sum). total = rows C.
 extern "C" __global__ void tw_bias32(const float* y32, const bf16* b, bf16* y, bf16* plus, int C, int act, long long total) {
     for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {

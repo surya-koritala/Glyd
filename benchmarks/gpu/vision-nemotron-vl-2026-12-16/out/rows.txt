@@ -1,0 +1,9 @@
+wide: 28 x 38 patches; the release's processor's pixels in bf16: 817149 of 817152 the engine's bits, max difference 7.812e-03
+wide: 28 x 38 patches; transformers' processor's pixels in bf16: 817149 of 817152 the engine's bits, max difference 7.812e-03
+wide: 266 rows; mean cosine to the class in f32: the engine 0.9998, the class in bf16 0.9999; least: the engine 0.9794, the class in bf16 0.9923; the engine to the class in bf16: mean 0.9999, least 0.9859
+tall: 54 x 20 patches; the release's processor's pixels in bf16: 829439 of 829440 the engine's bits, max difference 7.812e-03
+tall: 54 x 20 patches; transformers' processor's pixels in bf16: 829439 of 829440 the engine's bits, max difference 7.812e-03
+tall: 270 rows; mean cosine to the class in f32: the engine 0.9999, the class in bf16 0.9999; least: the engine 0.9988, the class in bf16 0.9988; the engine to the class in bf16: mean 1.0000, least 0.9996
+large: 26 x 46 patches; the release's processor's pixels in bf16: 918497 of 918528 the engine's bits, max difference 7.812e-03
+large: 26 x 46 patches; transformers' processor's pixels in bf16: 918481 of 918528 the engine's bits, max difference 7.812e-03
+large: 299 rows; mean cosine to the class in f32: the engine 0.9999, the class in bf16 0.9999; least: the engine 0.9916, the class in bf16 0.9897; the engine to the class in bf16: mean 1.0000, least 0.9968
