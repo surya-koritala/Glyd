@@ -4147,8 +4147,8 @@ fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
     cluster.stop();
 }
 
-/// GLY-188 on real hardware: a coordinator and two stage daemons serve one chat request through
-/// two `glyd-engine rangeworker` stages, then the whole model runs the same prompt directly and
+/// GLY-188 on real hardware: a coordinator and two stage daemons (or more: STARLINGS_RANGE_CUTS)
+/// serve one chat request through `glyd-engine rangeworker` stages, then the whole model runs the same prompt directly and
 /// must give the same tokens. Runs only with STARLINGS_RANGE_ENGINE and STARLINGS_RANGE_MODEL
 /// (GLYD_GPU_LIB is passed to the engine); the caller holds the GPU lock. Token digests are in
 /// the coordinator's log only in test-backend builds.
@@ -4178,31 +4178,55 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
         .map(|lib| ("GLYD_GPU_LIB".to_owned(), lib))
         .collect();
     let (context, chunk, max_prompt, max_output) = (1024, 32, 768, 256);
+    // STARLINGS_RANGE_CUTS: where the model is cut, "16" (two stages of the 9B, the default) or
+    // "2,4" (three stages of a six-layer model); STARLINGS_RANGE_LAYERS: its layers (32).
+    let cuts: Vec<u32> = std::env::var("STARLINGS_RANGE_CUTS")
+        .unwrap_or_else(|_| "16".into())
+        .split(',')
+        .map(|c| c.parse().unwrap())
+        .collect();
+    let total: u32 = std::env::var("STARLINGS_RANGE_LAYERS").map_or(32, |v| v.parse().unwrap());
+    let bounds: Vec<u32> = std::iter::once(0).chain(cuts).chain([total]).collect();
+    let ranges: Vec<[u32; 2]> = bounds.windows(2).map(|w| [w[0], w[1]]).collect();
     // STARLINGS_RANGE_SESSIONS=2: each stage serves two requests at once (GLY-190).
     let sessions: u32 = std::env::var("STARLINGS_RANGE_SESSIONS").map_or(1, |v| v.parse().unwrap());
     let (stages, manifest, layers) = pipeline_stages_with(
         &engine,
         &model,
         &environment,
-        &[[0, 16], [16, 32]],
+        &ranges,
         (context, chunk, max_prompt, max_output),
         sessions,
     );
-    assert_eq!(layers, 32, "stage ranges are for the 9B");
+    assert_eq!(
+        layers,
+        ranges.last().unwrap()[1],
+        "STARLINGS_RANGE_CUTS is for a model of another layer count"
+    );
     let build = stages[0].executable_sha256.clone();
     // The model's end-of-text and end-of-turn IDs end an answer.
     let config: serde_json::Value =
         serde_json::from_slice(&fs::read(model.join("config.json")).unwrap()).unwrap();
     let tokenizer: serde_json::Value =
         serde_json::from_slice(&fs::read(model.join("tokenizer_config.json")).unwrap()).unwrap();
+    // (a small random model made by the engine has no added_tokens_decoder: its generation
+    // config names its end)
+    let none = serde_json::Map::new();
     let mut stop_tokens: Vec<u32> = tokenizer["added_tokens_decoder"]
         .as_object()
-        .unwrap()
+        .unwrap_or(&none)
         .iter()
         .filter(|(_, t)| ["<|endoftext|>", "<|im_end|>"].contains(&t["content"].as_str().unwrap()))
         .map(|(id, _)| id.parse().unwrap())
         .collect();
     if let Some(eos) = config["text_config"]["eos_token_id"].as_u64() {
+        stop_tokens.push(eos as u32);
+    }
+    if let Some(eos) = fs::read(model.join("generation_config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|g| g["eos_token_id"].as_u64())
+    {
         stop_tokens.push(eos as u32);
     }
     stop_tokens.sort_unstable();
@@ -4230,12 +4254,16 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     let reports = cluster.reports();
     assert_eq!(reports.len(), 2, "{reports:?}");
     let report = reports[0].clone();
-    let [head, tail] = [&report["stages"][0], &report["stages"][1]];
-    for (stage, layers) in [(head, [0, 16]), (tail, [16, 32])] {
+    let all = report["stages"].as_array().unwrap();
+    assert_eq!(all.len(), ranges.len());
+    let (head, tail) = (&all[0], &all[ranges.len() - 1]);
+    for (stage, layers) in all.iter().zip(&ranges) {
         assert_eq!(stage["layers"], serde_json::json!(layers));
         assert_eq!(stage["session_closed"], true, "{stage}");
         assert_eq!(stage["refused_connections"], 0, "{stage}");
         assert!(stage["rows"].as_u64().unwrap() > 0);
+        // every stage held the same positions (a middle stage too)
+        assert_eq!(stage["rows"], head["rows"], "{stage}");
     }
     assert_eq!(head["first"], true);
     assert_eq!(tail["last"], true);
