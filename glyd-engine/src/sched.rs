@@ -6230,7 +6230,15 @@ pub(crate) mod tests {
             }
             assert!(s.idle(), "one_step {one_step}: still waiting after {:?}", t.elapsed());
             assert_eq!(collect(&other), (reference(&prompt(5, 8), 40), Finish::Length), "one_step {one_step}");
-            let evs: Vec<Ev> = rx.try_iter().collect();
+            // (the events come through the scheduler's sender thread: read until the end, which may come after the scheduler is idle)
+            let mut evs: Vec<Ev> = Vec::new();
+            while let Ok(e) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                let end = matches!(e, Ev::End(_));
+                evs.push(e);
+                if end {
+                    break;
+                }
+            }
             let made = evs.iter().filter(|e| matches!(e, Ev::Token(_))).count();
             let end = match evs.last() {
                 Some(Ev::End(Err(e))) => e.msg.clone(),
