@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn decoded_reply_remains_known_when_receipt_deadline_expires() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("receipt");
         PrivateDir::ensure(&path).unwrap();
         let listener = AdminListener::bind(&path, ListenerBudget::default()).unwrap();
@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn decoded_reply_still_requires_the_protected_capability_file() {
         use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("unverified-reply");
         PrivateDir::ensure(&path).unwrap();
         let listener = AdminListener::bind(&path, ListenerBudget::default()).unwrap();
@@ -379,7 +379,7 @@ mod tests {
     #[test]
     fn dispatched_command_with_lost_reply_has_an_unknown_outcome() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("lost-reply");
         PrivateDir::ensure(&path).unwrap();
         let listener = AdminListener::bind(&path, ListenerBudget::default()).unwrap();
@@ -403,7 +403,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn administrators_group_owned_pipe_still_requires_the_private_capability() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("group-owner");
         PrivateDir::ensure(&path).unwrap();
         let AdminListener {
@@ -475,7 +475,7 @@ mod tests {
         if std::env::var_os("CI").is_none() || !sudo.is_ok_and(|s| s.success()) {
             return;
         }
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().join("foreign-uid");
         PrivateDir::ensure(&path).unwrap();
         let listener = AdminListener::bind(&path, ListenerBudget::default()).unwrap();
@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn local_admin_waits_for_delayed_proof_and_response_within_one_deadline() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("delayed");
         PrivateDir::ensure(&path).unwrap();
         let listener = AdminListener::bind(&path, ListenerBudget::default()).unwrap();
@@ -525,7 +525,7 @@ mod tests {
     }
     #[test]
     fn local_admin_large_request_and_response_preserve_every_byte() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("large");
         PrivateDir::ensure(&path).unwrap();
         let listener = AdminListener::bind(&path, ListenerBudget::default()).unwrap();
@@ -542,7 +542,7 @@ mod tests {
     }
     #[test]
     fn local_admin_rejects_wrong_server_proof_before_sending_capability() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("spoof");
         PrivateDir::ensure(&path).unwrap();
         let listener = AdminListener::bind(&path, ListenerBudget::default()).unwrap();
@@ -562,7 +562,7 @@ mod tests {
     }
     #[test]
     fn local_admin_requires_private_capability_and_bounded_frame() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let path = temp.path().canonicalize().unwrap().join("ipc");
         let directory = PrivateDir::ensure(&path).unwrap();
         let budget = ListenerBudget::default();

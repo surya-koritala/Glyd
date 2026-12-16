@@ -1,4 +1,5 @@
 //! Application integration shared by the daemon and bounded acceptance harnesses.
+pub mod app;
 pub mod benchmark;
 pub mod calibration;
 pub mod collector;
@@ -14,6 +15,20 @@ pub mod routes;
 pub mod scoreboard;
 pub mod split;
 pub mod ui;
+
+// The commands' own modules (the `starlings` program's before they were this library's, so that `glyd cluster` runs them too).
+mod cluster;
+mod daemon;
+mod discovery;
+mod links;
+mod models;
+mod service;
+mod service_template;
+#[cfg(feature = "test-backend")]
+mod simulation;
+mod stage;
+mod task_routing;
+mod up;
 
 /// Strict local administrative response shared by the CLI and acceptance harness.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -38,4 +53,15 @@ impl AdminReply {
             message: error,
         }
     }
+}
+
+/// A temporary directory that only its owner can write, whatever the umask: a state directory's checks refuse a group-writable parent, and
+/// `tempfile::tempdir()` makes one under an umask of 002 (a desktop Linux user's default).
+#[cfg(test)]
+pub(crate) fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
 }

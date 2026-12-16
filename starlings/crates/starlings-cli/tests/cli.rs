@@ -2,7 +2,7 @@ use std::process::Command;
 
 #[test]
 fn offline_calibration_is_file_only_and_never_implicitly_allows_fixtures() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::private_tempdir().unwrap();
     let path = dir.path().join("calibration.json");
     let source: serde_json::Value =
         serde_json::from_slice(include_bytes!("../../../examples/mode-preview.json")).unwrap();
@@ -47,7 +47,7 @@ fn offline_calibration_is_file_only_and_never_implicitly_allows_fixtures() {
 
 #[test]
 fn offline_modes_rejects_fixtures_by_default_and_keeps_file_inputs_bounded() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::private_tempdir().unwrap();
     let path = dir.path().join("modes.json");
     let bytes = include_bytes!("../../../examples/mode-preview.json");
     std::fs::write(&path, bytes).unwrap();
@@ -96,7 +96,7 @@ fn offline_modes_rejects_fixtures_by_default_and_keeps_file_inputs_bounded() {
 #[test]
 fn offline_benchmark_inspection_verifies_evidence_and_preserves_failed_requests() {
     use starlings_protocol::{FixtureMode, byte_digest};
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path();
     let inventory = b"synthetic inventory";
     let raw = b"synthetic redacted failure log";
@@ -195,7 +195,7 @@ fn offline_benchmark_inspection_verifies_evidence_and_preserves_failed_requests(
 
 #[test]
 fn offline_scoreboard_preserves_missing_results_and_rejects_implicit_fixtures() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::private_tempdir().unwrap();
     let path = directory.path().join("matrix.json");
     let mut plan: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/scoreboard-plan.json")).unwrap();
@@ -350,7 +350,7 @@ fn host_probe_never_advertises_inference_from_hardware_alone() {
 
 #[test]
 fn collector_cli_refuses_fixture_execution_by_default_and_never_echoes_inputs() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let mut matrix: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/scoreboard-plan.json")).unwrap();
     matrix["fixture"] = true.into();
@@ -402,7 +402,7 @@ fn collector_cli_refuses_fixture_execution_by_default_and_never_echoes_inputs() 
 
 #[test]
 fn offline_preview_is_bounded_strict_and_does_not_admit() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::private_tempdir().unwrap();
     let path = directory.path().join("preview.json");
     let manifest: serde_json::Value =
         serde_json::from_slice(include_bytes!("../../../examples/model-manifest.json")).unwrap();
@@ -465,7 +465,7 @@ fn offline_preview_is_bounded_strict_and_does_not_admit() {
 /// would fail otherwise, with another message.)
 #[test]
 fn offline_the_model_provider_is_not_asked() {
-    let home = tempfile::tempdir().unwrap();
+    let home = crate::private_tempdir().unwrap();
     for variable in ["GLYD_OFFLINE", "HF_HUB_OFFLINE"] {
         let result = Command::new(env!("CARGO_BIN_EXE_starlings"))
             .current_dir(home.path())
@@ -488,4 +488,14 @@ fn offline_the_model_provider_is_not_asked() {
             "{said}"
         );
     }
+}
+
+/// A temporary directory that only its owner can write, whatever the umask: a state directory's checks refuse a group-writable parent, and
+/// `tempfile::tempdir()` makes one under an umask of 002 (a desktop Linux user's default).
+fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
 }
