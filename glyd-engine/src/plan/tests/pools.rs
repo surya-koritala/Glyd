@@ -582,7 +582,18 @@ fn a_tower_is_planned_and_an_image_keys_its_prompts_blocks() {
     // (the cache: a model that takes images, its tokens its prompt's alone, so that only the cache's keys tell two images apart)
     use crate::sched::tests::{ask_seeing, Fake};
     let image = |key: u64| {
-        std::sync::Arc::new(crate::vision::Image { gh: 4, gw: 4, patches: Vec::new(), merge: 2, key, tiles: None, slices: None, marks: None, clip: None })
+        std::sync::Arc::new(crate::vision::Image {
+            gh: 4,
+            gw: 4,
+            patches: Vec::new(),
+            merge: 2,
+            key,
+            tiles: None,
+            slices: None,
+            marks: None,
+            clip: None,
+            newline: false,
+        })
     };
     let prompt: Vec<u32> = (0..64u32).map(|i| if (20..24).contains(&i) { 9 } else { 1 + (i * 104_729) % 4000 }).collect();
     let mut fake = Fake::new(64, 32);
