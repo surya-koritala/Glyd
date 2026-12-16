@@ -585,6 +585,7 @@ impl Hearing {
             slices: None,
             marks: Some(self.marks),
             clip: Some(Clip { samples, tokens, seconds }),
+            newline: false,
         })
     }
 }

@@ -121,7 +121,12 @@ fn mrope_axes(k: &crate::runtime::describe::Described, d: &ModelDesc, label: &st
         .desc
         .blocks
         .iter()
-        .filter_map(|b| if let crate::runtime::kinds::Body::Mixer(crate::runtime::kinds::Mixer::Attention(a)) = &b.body { a.rope.as_ref() } else { None })
+        .filter_map(|b| match &b.body {
+            crate::runtime::kinds::Body::Mixer(crate::runtime::kinds::Mixer::Attention(a)) => a.rope.as_ref(),
+            // (a latent attention's rope part, Hy4's: its queries' and shared key's rotary, and its indexer's, which turn by the same table)
+            crate::runtime::kinds::Body::Mixer(crate::runtime::kinds::Mixer::Mla(m)) => m.rope.as_ref(),
+            _ => None,
+        })
         .collect();
     let rope = ropes.first().copied().ok_or_else(|| Error(format!("{label}: a vision tower and no attention whose rotary turns its tokens")))?;
     let pairs = rope.freqs;
@@ -220,7 +225,7 @@ impl Images {
         if let (Some(t), Some(roles)) = (k.tower.as_ref(), k.vision.as_ref()) {
             let (mrope, axes) = match t.splice.positions {
                 crate::runtime::kinds::ImagePositions::Sequence => (false, 0),
-                crate::runtime::kinds::ImagePositions::Canvas => (true, mrope_axes(k, d, &label)?),
+                crate::runtime::kinds::ImagePositions::Canvas | crate::runtime::kinds::ImagePositions::Rows => (true, mrope_axes(k, d, &label)?),
             };
             if t.projector.out() != d.hidden {
                 return err(format!("{label}: a vision tower whose rows are {} wide, where the text's are {}", t.projector.out(), d.hidden));
