@@ -76,6 +76,8 @@ pub fn packs(gpu: &Gpu, dir: &Path, ck: &Checkpoint) -> Result<(HashMap<String, 
     let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error(format!("glyd.json: {e}")))?;
     let entries = m.get("packs").and_then(|p| p.as_object()).ok_or_else(|| Error("glyd.json: no packs".into()))?;
     let (mut out, mut layouts) = (HashMap::new(), Vec::<(String, usize)>::new());
+    // (a stack's packs, one an expert's rows: `NAME[r0..r1]`, a layer's experts saved a pack an expert; joined below into one pack of the stack)
+    let mut members: HashMap<String, Vec<(usize, usize, Tiered)>> = HashMap::new();
     for (name, e) in entries {
         let what = |why: &str| Error(format!("glyd.json: {name}: {why}"));
         let layout = e.get("layout").and_then(|v| v.as_str()).ok_or_else(|| what("no layout"))?;
@@ -114,6 +116,17 @@ pub fn packs(gpu: &Gpu, dir: &Path, ck: &Checkpoint) -> Result<(HashMap<String, 
                     block_base: i32s(&buffer(ck, &format!("{key}block_base"), "I32")?)?,
                     tiers,
                 };
+                if let Some((stack, r0, r1)) = crate::weights::member_rows(name) {
+                    if r1.checked_sub(r0) != Some(rows) {
+                        return Err(what("rows of its stack that are not its own"));
+                    }
+                    members.entry(stack.to_string()).or_default().push((r0, r1, p));
+                    match layouts.iter_mut().find(|(l, _)| l == layout) {
+                        Some((_, n)) => *n += 1,
+                        None => layouts.push((layout.to_string(), 1)),
+                    }
+                    continue;
+                }
                 QMat::of_tiered(gpu, &p)
             }
             "mma12" => {
@@ -154,5 +167,47 @@ pub fn packs(gpu: &Gpu, dir: &Path, ck: &Checkpoint) -> Result<(HashMap<String, 
             None => layouts.push((layout.to_string(), 1)),
         }
     }
+    for (stack, mut parts) in members {
+        out.insert(stack.clone(), Lin::Packed { m: Arc::new(joined(gpu, &stack, &mut parts)?), row0: 0, rows: parts.iter().map(|p| p.2.rows).sum() });
+    }
     Ok((out, layouts))
+}
+
+/// The packs of a stack's rows (each `[r0..r1]` of it, a layer's experts a pack an expert) as one pack of the stack on the GPU: their rows from 0 on
+/// without a gap or an overlap, each of the same columns and block layout (the same words: an exact four-bit pack's scales' base), joined by their steps
+/// and scales (a block layout's steps and scales are a row block's own, so packs of whole row blocks end to end are the pack of their rows), then held
+/// to its shape as any pack (`QMat::of_tiered`). Penguin's layouts, whose steps point into blocks of their own, are refused here.
+fn joined(gpu: &Gpu, stack: &str, parts: &mut [(usize, usize, Tiered)]) -> Result<QMat> {
+    parts.sort_by_key(|p| p.0);
+    let first = &parts[0].2;
+    let (cols, tiers) = (first.cols, first.tiers);
+    if !matches!(tiers[0] >> 24, pack::INT6_TAG | pack::INT5_TAG | pack::INT4_TAG | pack::INT4H_TAG) {
+        return err(format!("{stack}: an expert's packs in penguin's layout: the Metal backend joins the block layouts' alone"));
+    }
+    let mut at = 0;
+    for (r0, r1, p) in parts.iter() {
+        if *r0 != at || p.cols != cols || p.tiers != tiers || p.rows % 64 != 0 || cols % 32 != 0 {
+            return err(format!("{stack}: its packs' rows {r0}..{r1} do not follow on from {at} in one layout and width"));
+        }
+        // (each part's buffers its own rows', so that every part's steps and scales stay where the joined pack reads them)
+        let steps = p.rows / 64 * (cols / 16);
+        let sb = match tiers[0] >> 24 {
+            pack::INT6_TAG => pack::INT6_STEP_BYTES,
+            pack::INT5_TAG => pack::INT5_STEP_BYTES,
+            _ => pack::INT4_STEP_BYTES,
+        };
+        if p.data.len() != steps * sb || p.blocks.len() != steps / 2 * 128 {
+            return err(format!("{stack}: its pack of rows {r0}..{r1} has buffers that are not its shape's"));
+        }
+        at = *r1;
+    }
+    let rows = at;
+    let mut data = Vec::with_capacity(parts.iter().map(|p| p.2.data.len()).sum());
+    let mut blocks = Vec::with_capacity(parts.iter().map(|p| p.2.blocks.len()).sum());
+    for (_, _, p) in parts.iter_mut() {
+        data.append(&mut p.data);
+        blocks.append(&mut p.blocks);
+    }
+    let steps = rows / 64 * (cols / 16);
+    QMat::of_tiered(gpu, &Tiered { rows, cols, data, blocks, block_base: vec![0; steps + 1], tiers }).map_err(|e| e.context(stack))
 }

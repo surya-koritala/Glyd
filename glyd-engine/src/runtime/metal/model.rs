@@ -13,7 +13,9 @@ use super::seam::Mat;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::{eos_ids, ModelConfig};
 use crate::runtime::describe::Described;
-use crate::runtime::kinds::{Act, Attn, Body, Ffn, Mixer, Mlp, ModelDesc, Norm, NormKind, NormWeight, Residual, Rope, RopeScaling, RopeStyle};
+use crate::runtime::kinds::{
+    Act, Attn, Body, Ffn, Mixer, Mlp, ModelDesc, Moe, Norm, NormKind, NormWeight, Residual, Rope, RopeScaling, RopeStyle, RouterScore,
+};
 use crate::runtime::reference::model::{Logits, Tensors};
 use crate::runtime::reference::Params;
 use crate::sched::{Finish, ModelStep, Reply, Row, Sample};
@@ -54,6 +56,25 @@ enum Layer {
         scale: f32,
         rope: Option<RopeW>,
         res: f32,
+        /// A sliding window's positions (0: every position), and the learned sink a head where the attention has them.
+        window: u32,
+        sinks: Option<Buf>,
+    },
+    /// A mixture of experts (#187): the router's product, the choice and weights on the GPU (`moe_route`), each chosen expert's two products from the
+    /// pack of every expert of the layer (`QMat::gather`), the weighted sum (`moe_sum`), a shared expert added.
+    Moe {
+        norm: NormW,
+        router: Lin,
+        gate_up: std::sync::Arc<super::quant::QMat>,
+        down: std::sync::Arc<super::quant::QMat>,
+        experts: usize,
+        topk: usize,
+        inter: usize,
+        score: u32,
+        renorm: bool,
+        scale: f32,
+        shared: Option<(Lin, Lin, Lin)>,
+        res: f32,
     },
     Mlp {
         norm: NormW,
@@ -79,6 +100,19 @@ struct Scratch {
     pos: Buf,
     last: Buf,
     logits: Buf,
+    /// A mixture of experts': the router's logits [rows, E], the choice [rows, k] and its weights, the gathered rows' first products [rows k, 2 inter], their
+    /// activation [rows k, inter], the experts' outputs [rows k, hidden], the shared expert's [rows, hidden].
+    moe: Option<MoeScratch>,
+}
+
+struct MoeScratch {
+    logits: Buf,
+    ids: Buf,
+    w: Buf,
+    gu: Buf,
+    act: Buf,
+    ey: Buf,
+    sh: Buf,
 }
 
 /// A slot's sequence: its keys and values (one pair of buffers an attention block, the whole context's rows), its next position.
@@ -130,20 +164,70 @@ pub fn dense_only(d: &ModelDesc) -> Result<()> {
         match &b.body {
             Body::Mixer(Mixer::Attention(a)) => attn_ok(a).map_err(|e| e.context(&format!("block {i}")))?,
             Body::Ffn(Ffn::Mlp(m)) => {
-                let Mlp { act, gated, bias, clamp, scales, norm, out_scale, conv } = m;
-                if !(*act == Act::Silu && *gated && !bias && clamp.is_none() && scales.is_none() && norm.is_none() && !out_scale && conv.is_none()) {
+                if !swiglu(m) {
                     return no("an MLP other than SwiGLU with no bias, clamp, scales, norm or convolution");
                 }
             }
+            Body::Ffn(Ffn::Moe(m)) => moe_ok(m).map_err(|e| e.context(&format!("block {i}")))?,
             _ => return no("this kind"),
         }
     }
     Ok(())
 }
 
+/// A SwiGLU MLP with no bias, clamp, scales, norm or convolution.
+fn swiglu(m: &Mlp) -> bool {
+    let Mlp { act, gated, bias, clamp, scales, norm, out_scale, conv } = m;
+    *act == Act::Silu && *gated && !bias && clamp.is_none() && scales.is_none() && norm.is_none() && !out_scale && conv.is_none()
+}
+
+/// Whether the Metal backend runs the mixture of experts `m`: one router's softmax, sigmoid or softmax over the chosen logits, with no choice bias,
+/// groups, hash table, factor an expert or learned scalar, read as stored; SwiGLU experts of the block's own on its normed input, a shared SwiGLU expert
+/// added in full; nothing else of the kind's (a latent, identity experts, experts every token takes, a bank, a norm of each output, a convolution).
+fn moe_ok(m: &Moe) -> Result<()> {
+    let r = &m.router;
+    let router = matches!(r.score, RouterScore::Softmax | RouterScore::Sigmoid | RouterScore::SoftmaxChosen)
+        && r.logit_scale == 1.0
+        && !r.bias
+        && r.groups.is_none()
+        && !r.hash
+        && r.routers == 1
+        && !r.expert_scale
+        && !r.bias_on_logits
+        && !r.groups_zero
+        && !r.learned_scale
+        && !r.rounded
+        && r.top_k >= 1
+        && r.top_k <= m.experts
+        && m.experts <= super::gpu::MOE_EXPERTS
+        && r.top_k <= super::gpu::MOE_TOPK;
+    if !router {
+        return err(format!(
+            "the Metal backend runs one router's softmax, sigmoid or softmax over the chosen logits of at most {} experts, {} a token, with no choice \
+             bias, groups, hash table or factors",
+            super::gpu::MOE_EXPERTS,
+            super::gpu::MOE_TOPK
+        ));
+    }
+    let plain = swiglu(&m.expert)
+        && m.shared.as_ref().is_none_or(swiglu)
+        && !m.shared_gate
+        && !m.shared_average
+        && m.latent.is_none()
+        && m.experts_from.is_none()
+        && m.zero_experts == 0
+        && m.input_of.is_none()
+        && m.sink == 0
+        && m.conv.is_none()
+        && m.out_norm.is_none();
+    match plain {
+        true => Ok(()),
+        false => err("the Metal backend runs SwiGLU experts of the block's own and a shared SwiGLU expert added in full, nothing else of a mixture of experts"),
+    }
+}
+
 fn attn_ok(a: &Attn) -> Result<()> {
-    let plain = a.window.is_none()
-        && !a.sinks
+    let plain = !a.prompt_kept
         && a.gate.is_none()
         && a.softcap.is_none()
         && !a.bias
@@ -165,7 +249,7 @@ fn attn_ok(a: &Attn) -> Result<()> {
         && !a.kv_in
         && a.v_norm.is_none();
     if !plain {
-        return err("the Metal backend runs full causal attention with no window, sinks, gate, cap, bias or other part of its own yet");
+        return err("the Metal backend runs causal attention (a window and learned sinks a head too) with no gate, cap, bias or other part of its own yet");
     }
     let norm_ok = |n: &Option<Norm>| n.as_ref().is_none_or(|n| n.kind == NormKind::Rms && n.weight != NormWeight::InputPlusOne);
     if !norm_ok(&a.q_norm) || !norm_ok(&a.k_norm) {
@@ -188,6 +272,19 @@ fn attn_ok(a: &Attn) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The stack whose rows `members` are, each `STACK[r0..r1]` in order from row 0 with no gap (a save's experts of a layer): its name, or None.
+fn stack_of<'a>(members: impl Iterator<Item = &'a String>) -> Option<String> {
+    let (mut stack, mut at) = (None::<&str>, 0usize);
+    for m in members {
+        let (s, r0, r1) = crate::weights::member_rows(m)?;
+        if stack.is_some_and(|x| x != s) || r0 != at || r1 <= r0 {
+            return None;
+        }
+        (stack, at) = (Some(s), r1);
+    }
+    stack.map(str::to_string)
 }
 
 fn mode_of(n: &Norm) -> u32 {
@@ -356,10 +453,28 @@ impl MetalModel {
         for (b, roles) in desc.blocks.iter().zip(&d.blocks) {
             let mut p = std::collections::HashMap::new();
             let mut lins = std::collections::HashMap::new();
+            // (a role of rows of a packed matrix, `Source::RowsOf` of one range: a shared expert's gate and up, one stored matrix; whole row blocks)
+            let mut parts: std::collections::HashMap<&str, Lin> = std::collections::HashMap::new();
             for (role, s) in roles {
                 match s {
                     crate::runtime::describe::Source::Tensor(n) if packed.contains_key(n) => {
                         lins.insert(role.as_str(), n.clone());
+                    }
+                    // (a save's experts: each expert's rows of the stack a member `STACK[r0..r1]`, which `saved::packs` joined into one pack of the stack)
+                    crate::runtime::describe::Source::Experts(v) if stack_of(v.iter().flatten()).is_some_and(|n| packed.contains_key(&n)) => {
+                        lins.insert(role.as_str(), stack_of(v.iter().flatten()).unwrap_or_default());
+                    }
+                    crate::runtime::describe::Source::Rows(v) if stack_of(v.iter()).is_some_and(|n| packed.contains_key(&n)) => {
+                        lins.insert(role.as_str(), stack_of(v.iter()).unwrap_or_default());
+                    }
+                    crate::runtime::describe::Source::RowsOf(n, ranges) if packed.contains_key(n) => {
+                        let (Some(Lin::Packed { m, row0, rows }), [(a, b)]) = (packed.get(n), &ranges[..]) else {
+                            return err(format!("{n}: rows of a pack in one range"));
+                        };
+                        if a > b || *b > *rows || a % 64 != 0 || b % 64 != 0 {
+                            return err(format!("{n}: rows {a} to {b} of a pack of {rows}, not whole row blocks of 64 inside it"));
+                        }
+                        parts.insert(role.as_str(), Lin::Packed { m: m.clone(), row0: row0 + a, rows: b - a });
                     }
                     _ => {
                         p.insert(role.as_str(), crate::runtime::reference::model::load(src, role, s)?);
@@ -370,7 +485,27 @@ impl MetalModel {
                 Some(l) => l.rows(),
                 None => p.get("gate").map_or(0, |(s, _): &(Vec<usize>, Vec<f32>)| s.iter().product::<usize>() / dm),
             };
+            // (a mixture of experts' experts from a save's packs, every expert of a matrix one pack on the GPU: `saved::packs`; its shared expert's width)
+            let mut experts_held = None;
+            if let Body::Ffn(Ffn::Moe(m)) = &b.body {
+                let e = m.experts;
+                let mut whole = |role: &str| -> Result<std::sync::Arc<super::quant::QMat>> {
+                    match lins.get(role).and_then(|n| packed.remove(n)) {
+                        Some(Lin::Packed { m, row0: 0, rows }) if rows == m.rows && rows % e == 0 => Ok(m),
+                        Some(_) => err(format!("{role}: a pack that is not every expert's rows")),
+                        None => err(format!("{role}: the Metal backend runs experts from a save's packs (a lossy level), not as stored")),
+                    }
+                };
+                experts_held = Some((whole("experts_gate_up")?, whole("experts_down")?));
+            }
+            let si = parts.get("shared_gate").map(Lin::rows).or_else(|| p.get("shared_gate").map(|(s, _)| s[0])).unwrap_or(0);
             let mut mat = |p: &mut std::collections::HashMap<&str, (Vec<usize>, Vec<f32>)>, role: &str, rows: usize, cols: usize| -> Result<Lin> {
+                if let Some(l) = parts.remove(role) {
+                    if l.rows() != rows || l.cols() != cols {
+                        return err(format!("{role}: a part of a pack of [{}, {}], not [{rows}, {cols}]", l.rows(), l.cols()));
+                    }
+                    return Ok(l);
+                }
                 if let Some(n) = lins.get(role) {
                     return take(&mut packed, n, Some(rows), cols)?.ok_or_else(|| Error(format!("{n}: a pack taken twice")));
                 }
@@ -392,11 +527,58 @@ impl MetalModel {
                     let (q_norm, k_norm) = (nw(&a.q_norm, "q_norm", hd)?, nw(&a.k_norm, "k_norm", hd)?);
                     let norm = norm_w(&b.norm_in, p.remove("norm_in").map(|x| x.1), dm)?;
                     let rope = a.rope.as_ref().map(|r| rope_w(&gpu, r)).transpose()?;
-                    Layer::Attn { norm, q, k, v, o, q_norm, k_norm, heads: hq, kv: hk, hd, vd, scale: a.scale, rope, res }
+                    let sinks = match a.sinks {
+                        true => match p.remove("sinks") {
+                            Some((_, v)) if v.len() == hq => Some(gpu.upload(&v)?),
+                            other => return err(format!("sinks of {} values for {hq} heads", other.map_or(0, |x| x.1.len()))),
+                        },
+                        false => None,
+                    };
+                    let window = match a.window {
+                        Some(w) => u32::try_from(w).ok().filter(|&w| w > 0).ok_or_else(|| Error(format!("a window of {w} positions")))?,
+                        None => 0,
+                    };
+                    Layer::Attn { norm, q, k, v, o, q_norm, k_norm, heads: hq, kv: hk, hd, vd, scale: a.scale, rope, res, window, sinks }
                 }
                 Body::Ffn(Ffn::Mlp(_)) => {
                     let (gate, up, down) = (mat(&mut p, "gate", inter, dm)?, mat(&mut p, "up", inter, dm)?, mat(&mut p, "down", dm, inter)?);
                     Layer::Mlp { norm: norm_w(&b.norm_in, p.remove("norm_in").map(|x| x.1), dm)?, gate, up, down, res }
+                }
+                Body::Ffn(Ffn::Moe(m)) => {
+                    let e = m.experts;
+                    let norm = norm_w(&b.norm_in, p.remove("norm_in").map(|x| x.1), dm)?;
+                    let router = mat(&mut p, "router", e, dm)?;
+                    let (gate_up, down) = experts_held.take().ok_or_else(|| Error("a mixture of experts with no experts".into()))?;
+                    let inter = gate_up.rows / e / 2;
+                    if gate_up.cols != dm || down.cols != inter || down.rows != e * dm || inter == 0 || inter % 64 != 0 {
+                        return err(format!(
+                            "experts of [{}, {}] and [{}, {}] for {e} experts on {dm}: each [2 inter, {dm}] and [{dm}, inter], inter whole row blocks of 64",
+                            gate_up.rows, gate_up.cols, down.rows, down.cols
+                        ));
+                    }
+                    let shared = match &m.shared {
+                        Some(_) => Some((mat(&mut p, "shared_gate", si, dm)?, mat(&mut p, "shared_up", si, dm)?, mat(&mut p, "shared_down", dm, si)?)),
+                        None => None,
+                    };
+                    let score = match m.router.score {
+                        RouterScore::Softmax => 0,
+                        RouterScore::Sigmoid => 1,
+                        _ => 2,
+                    };
+                    Layer::Moe {
+                        norm,
+                        router,
+                        gate_up,
+                        down,
+                        experts: e,
+                        topk: m.router.top_k,
+                        inter,
+                        score,
+                        renorm: m.router.renorm,
+                        scale: m.router.scale,
+                        shared,
+                        res,
+                    }
                 }
                 _ => return err("a block the Metal backend does not run"),
             });
@@ -428,6 +610,7 @@ impl MetalModel {
     fn scratch(gpu: &Gpu, desc: &ModelDesc, layers: &[Layer], rows: usize, head_rows: usize) -> Result<Scratch> {
         let d = desc.hidden;
         let (mut qw, mut kw, mut aw, mut iw) = (0, 0, 0, 0);
+        let (mut ew, mut pk, mut gw, mut moe) = (0, 0, 0, false);
         for l in layers {
             match l {
                 Layer::Attn { heads, kv, hd, vd, .. } => {
@@ -436,6 +619,13 @@ impl MetalModel {
                     aw = aw.max(heads * vd);
                 }
                 Layer::Mlp { gate, .. } => iw = iw.max(gate.rows()),
+                Layer::Moe { experts, topk, inter, shared, .. } => {
+                    moe = true;
+                    ew = ew.max(*experts);
+                    pk = pk.max(*topk);
+                    gw = gw.max(*inter);
+                    iw = iw.max(shared.as_ref().map_or(0, |s| s.0.rows()));
+                }
             }
         }
         let f = |n: usize| gpu.buffer(4 * rows * n.max(1));
@@ -453,6 +643,10 @@ impl MetalModel {
             pos: f(1)?,
             last: gpu.buffer(4 * d)?,
             logits: gpu.buffer(4 * head_rows.max(desc.vocab))?,
+            moe: match moe {
+                true => Some(MoeScratch { logits: f(ew)?, ids: f(pk)?, w: f(pk)?, gu: f(pk * 2 * gw)?, act: f(pk * gw)?, ey: f(pk * d)?, sh: f(d)? }),
+                false => None,
+            },
         })
     }
 
@@ -464,6 +658,9 @@ impl MetalModel {
             .map(|l| match l {
                 Layer::Attn { q, k, v, o, .. } => q.bytes() + k.bytes() + v.bytes() + o.bytes(),
                 Layer::Mlp { gate, up, down, .. } => gate.bytes() + up.bytes() + down.bytes(),
+                Layer::Moe { router, gate_up, down, shared, .. } => {
+                    router.bytes() + gate_up.bytes() + down.bytes() + shared.as_ref().map_or(0, |(g, u, d)| g.bytes() + u.bytes() + d.bytes())
+                }
             })
             .sum();
         l + self.embed.bytes() + self.head.as_ref().map_or(0, Lin::bytes)
@@ -536,7 +733,7 @@ impl MetalModel {
         let mut cache = self.seqs[slot].kv.iter();
         for l in &self.layers {
             match l {
-                Layer::Attn { norm: nw, q, k, v, o, q_norm, k_norm, heads, kv, hd, vd, scale, rope, res } => {
+                Layer::Attn { norm: nw, q, k, v, o, q_norm, k_norm, heads, kv, hd, vd, scale, rope, res, window, sinks } => {
                     let (kc, vc) = cache.next().ok_or_else(|| Error("a slot's keys and values for fewer blocks than the model's".into()))?;
                     norm(&mut p, nw, &s.x, &s.h, d, t)?;
                     q.product(&mut p, &s.h, &s.q, t)?;
@@ -554,8 +751,32 @@ impl MetalModel {
                     }
                     p.kv_store(&s.k, kc, &s.pos, kv * hd, t, ctx)?;
                     p.kv_store(&s.v, vc, &s.pos, kv * vd, t, ctx)?;
-                    p.attention(&s.q, kc, vc, &s.a, &s.pos, AttnShape { heads: *heads, kv: *kv, hd: *hd, vd: *vd, scale: *scale }, t, ctx)?;
+                    let shape = AttnShape { heads: *heads, kv: *kv, hd: *hd, vd: *vd, scale: *scale };
+                    match (*window, sinks) {
+                        (0, None) => p.attention(&s.q, kc, vc, &s.a, &s.pos, shape, t, ctx)?,
+                        (w, sk) => p.attention_ws(&s.q, kc, vc, &s.a, &s.pos, shape, t, ctx, w as usize, sk.as_ref())?,
+                    }
                     o.product(&mut p, &s.a, &s.o, t)?;
+                    p.add_scaled(&s.x, &s.o, t * d, *res)?;
+                }
+                Layer::Moe { norm: nw, router, gate_up, down, experts, topk, inter, score, renorm, scale, shared, res } => {
+                    let ms = s.moe.as_ref().ok_or_else(|| Error("a mixture of experts with no scratch of its own".into()))?;
+                    let (pairs, i) = (t * topk, *inter);
+                    // (each launch below holds its buffers to the numbers it is given: the launchers' checks)
+                    norm(&mut p, nw, &s.x, &s.h, d, t)?;
+                    router.product(&mut p, &s.h, &ms.logits, t)?;
+                    p.moe_route(&ms.logits, &ms.ids, &ms.w, *experts, *topk, *score, *renorm, *scale, t)?;
+                    gate_up.gather(&mut p, &s.h, &ms.ids, &ms.gu, pairs, *topk, *experts)?;
+                    p.silu_halves(&ms.gu, &ms.act, pairs, i)?;
+                    down.gather(&mut p, &ms.act, &ms.ids, &ms.ey, pairs, 1, *experts)?;
+                    if let Some((sg, su, sd)) = shared {
+                        let si = sg.rows();
+                        sg.product(&mut p, &s.h, &s.g, t)?;
+                        su.product(&mut p, &s.h, &s.u, t)?;
+                        p.silu_mul(&s.g, &s.u, &s.g, t * si)?;
+                        sd.product(&mut p, &s.g, &ms.sh, t)?;
+                    }
+                    p.moe_sum(&ms.ey, &ms.w, shared.as_ref().map(|_| &ms.sh), &s.o, d, *topk, t)?;
                     p.add_scaled(&s.x, &s.o, t * d, *res)?;
                 }
                 Layer::Mlp { norm: nw, gate, up, down, res } => {
@@ -835,6 +1056,81 @@ mod tests {
         }
     }
 
+    /// #187's mixture of experts on a small model: Granite Swash's experts layout (a softmax over the chosen logits, 2 of 6 experts, a shared expert,
+    /// sliding windows of 8 positions and a learned sink a head, the family's multipliers), every expert of a layer one six-bit pack as a save holds them
+    /// joined, run whole on the Apple GPU against the reference on the pack's own weights (the CPU's decode): a prompt of 37 tokens in passes of 16, then
+    /// eight decode steps: 1e-4 of the largest logit against the reference in f32 arithmetic and its greedy token at every step. The reference as the
+    /// family rounds is printed and not bounded: a random model's router has near ties, which a rounding chooses otherwise (a release's run is held to it).
+    #[test]
+    fn a_model_of_experts_on_metal_gives_the_references_logits_and_tokens() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        let cfg = serde_json::json!({
+            "architectures": ["GraniteMoeSWAForCausalLM"], "model_type": "granitemoe_swa", "hidden_size": 256, "intermediate_size": 128,
+            "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2, "vocab_size": 512, "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 4096, "attention_multiplier": 0.125, "embedding_multiplier": 4.0, "residual_multiplier": 0.5,
+            "logits_scaling": 2.0, "tie_word_embeddings": true, "attention_bias": false, "mlp_bias": false, "hidden_act": "silu",
+            "num_local_experts": 6, "num_experts_per_tok": 2, "shared_intermediate_size": 128, "sliding_window": 8,
+            "layer_types": ["full_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}
+        });
+        let mut d = crate::runtime::describe::describe(&cfg).unwrap();
+        dense_only(&d.desc).unwrap();
+        // (every tensor drawn at its shape as bf16; each stack of experts packed whole in six bits and its values the pack's decode, for the reference)
+        let bf = |x: Vec<f32>| x.into_iter().map(crate::runtime::reference::bf16).collect::<Vec<f32>>();
+        let mut t: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
+        let mut packed = HashMap::new();
+        for (name, shape) in &d.shapes {
+            let n: usize = shape.iter().product();
+            let (lo, hi) = match shape.len() {
+                1 if name.ends_with("sinks") => (-1.0, 1.0),
+                1 => (0.5, 1.5),
+                _ => (-(3.0 / shape[shape.len() - 1] as f32).sqrt(), (3.0 / shape[shape.len() - 1] as f32).sqrt()),
+            };
+            let mut v = bf(fill(name, n, lo, hi));
+            if shape.len() == 3 {
+                let (rows, cols) = (shape[0] * shape[1], shape[2]);
+                let w: Vec<u16> = v.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
+                let pk = glyd_gpu::pack::pack_int6_checked(&w, rows, cols).unwrap();
+                let mut back = vec![0u16; rows * cols];
+                assert!(glyd_gpu::pack::unpack_int6(&pk, &mut back));
+                v = back.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+                let m = Arc::new(super::super::quant::QMat::of_tiered(&gpu, &pk).unwrap());
+                packed.insert(name.clone(), Lin::Packed { m, row0: 0, rows });
+            }
+            t.insert(name.clone(), (shape.clone(), v));
+        }
+        assert_eq!(packed.len(), 8, "two stacks of experts a layer");
+        let src = |n: &str| t.get(n).cloned();
+        let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
+        let mut m = MetalModel::from_parts(gpu.clone(), &d, &src, packed, 256).unwrap();
+        m.chunk = 16;
+        let mut want_rounded = RefModel::load(&d, &src).unwrap();
+        d.desc.f32_arithmetic();
+        let mut want_f32 = RefModel::load(&d, &src).unwrap();
+        let mut got = Vec::new();
+        for (i, part) in prompt.chunks(16).enumerate() {
+            got = m.forward_last(0, part, i * 16).unwrap();
+        }
+        let (mut a, mut b) = (want_f32.forward_last(&prompt, 0).unwrap(), want_rounded.forward_last(&prompt, 0).unwrap());
+        let mut worst = (0.0f32, 0.0f32);
+        for step in 0..9 {
+            let (r32, r16) = (rel(&got, &a), rel(&got, &b));
+            worst = (worst.0.max(r32), worst.1.max(r16));
+            assert!(r32 <= 1e-4, "step {step}: off the f32 reference by {r32:.2e}");
+            let (tg, tw) = (crate::runtime::cpu::largest(&got).token, crate::runtime::cpu::largest(&a).token);
+            assert_eq!(tg, tw, "step {step}: the greedy token");
+            if step == 8 {
+                // (the reference as the family rounds is printed, not bounded: a random model's router has near ties, which its roundings choose otherwise)
+                println!("experts: the largest distance from the f32 reference {:.2e}, from the rounded one {:.2e}", worst.0, worst.1);
+                break;
+            }
+            let pos = prompt.len() + step;
+            got = m.forward_last(0, &[tg], pos).unwrap();
+            a = want_f32.forward_last(&[tg], pos as u32).unwrap();
+            b = want_rounded.forward_last(&[tg], pos as u32).unwrap();
+        }
+    }
+
     /// #186's acceptance on a release: the model in GLYD_METAL_MODEL (a directory of a dense release, Granite 4.2 3B's on an M1 Max) run by the Metal
     /// backend and by the CPU backend (the reference, as the family rounds) on one prompt, then `GLYD_METAL_TOKENS` greedy tokens (16 where none is said):
     /// every step's logits within 5e-2 of the CPU backend's largest and the same greedy token. Prints each step's distance and both backends' tokens a
@@ -926,28 +1222,175 @@ mod tests {
             };
             (s.logits(0).unwrap(), t0.elapsed().as_secs_f64())
         };
+        // (GLYD_METAL_F32: the reference in f32 arithmetic on the same weights beside it, the one the logits (1e-3) and greedy tokens are held to; the
+        // CPU backend, which rounds as the family's release does, is then reported, its distance and its greedy tokens counted: a mixture of experts'
+        // router has near ties that a rounding chooses otherwise)
+        let mut f32_ref = match (std::env::var("GLYD_METAL_F32").is_ok(), saved) {
+            (true, true) => {
+                let (mut d, _) = crate::runtime::describe::describe_dir_of(&dir, &c).unwrap();
+                d.desc.f32_arithmetic();
+                let mut held: HashMap<String, (Vec<usize>, glyd_gpu::save::Values)> = HashMap::new();
+                glyd_gpu::save::decoded_each(&dir, 8, &glyd_gpu::save::Decoder::Cpu, &mut |n, s, v| {
+                    held.insert(n, (s.iter().map(|&x| x as usize).collect(), v));
+                })
+                .unwrap();
+                let src = |n: &str| held.get(n).or_else(|| held.get(&format!("{n}.weight"))).map(|(s, v)| (s.clone(), v.f32s()));
+                Some(RefModel::load(&d, &src).unwrap())
+            }
+            (true, false) => {
+                let (mut d, _) = crate::runtime::describe::describe_dir_of(&dir, &c).unwrap();
+                d.desc.f32_arithmetic();
+                let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+                let src = crate::runtime::reference::model::described_source(&ck, &d);
+                let r = RefModel::load(&d, &src).unwrap();
+                Some(r)
+            }
+            _ => None,
+        };
+        let mut gf = f32_ref.as_mut().map(|f| f.forward_last(&prompt, 0).unwrap());
         let (mut gm, tm) = run(&mut m, &prompt, 0, true);
         let (mut gc, tc) = run(&mut r, &prompt, 0, true);
         if let Ok(f) = std::env::var("GLYD_METAL_LOGITS") {
             std::fs::write(&f, gm.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
         }
         println!("prompt of {} tokens: metal {tm:.2} s, cpu {tc:.2} s", prompt.len());
-        let (mut out, mut sm, mut sc, mut worst) = (Vec::new(), 0.0, 0.0, 0.0f32);
+        let (mut out, mut sm, mut sc, mut worst, mut worst32, mut same) = (Vec::new(), 0.0, 0.0, 0.0f32, 0.0f32, 0);
         for step in 0..n {
             let d = rel(&gm, &gc);
             worst = worst.max(d);
             let (a, b) = (crate::runtime::cpu::largest(&gm), crate::runtime::cpu::largest(&gc));
             println!("step {step}: off by {d:.2e} of the largest logit; metal {} ({:.3}), cpu {} ({:.3})", a.token, a.logit, b.token, b.logit);
-            assert!(d <= 5e-2, "step {step}: off by {d:.2e}");
-            assert_eq!(a.token, b.token, "step {step}: the greedy token");
+            // (with the f32 reference beside it, the CPU backend's distance is reported, not bounded: a router's choices under the family's roundings
+            // move the logits further than the backends' arithmetic does)
+            assert!(gf.is_some() || d <= 5e-2, "step {step}: off by {d:.2e}");
+            same += (a.token == b.token) as usize;
+            match &gf {
+                Some(f) => {
+                    let (d32, t32) = (rel(&gm, f), crate::runtime::cpu::largest(f).token);
+                    worst32 = worst32.max(d32);
+                    println!("        the f32 reference's: off by {d32:.2e}, its token {t32}");
+                    assert!(d32 <= 1e-3, "step {step}: off the f32 reference by {d32:.2e}");
+                    assert_eq!(a.token, t32, "step {step}: the f32 reference's greedy token");
+                }
+                None => assert_eq!(a.token, b.token, "step {step}: the greedy token"),
+            }
             out.push(a.token);
             let at = prompt.len() + step;
             let (x, t1) = run(&mut m, &[a.token], at, false);
             let (y, t2) = run(&mut r, &[a.token], at, false);
+            gf = f32_ref.as_mut().map(|f| f.forward_last(&[a.token], at as u32).unwrap());
             (gm, gc, sm, sc) = (x, y, sm + t1, sc + t2);
         }
         println!("greedy: {:?} {out:?}", tok.decode(&out));
+        println!("greedy tokens equal to the CPU backend's: {same} of {n}; largest distance from the f32 reference {worst32:.2e}");
         println!("largest distance {worst:.2e}; decode: metal {:.2} tokens a second, cpu {:.2}", n as f64 / sm, n as f64 / sc);
+    }
+
+    /// Where a decode step of the model in GLYD_METAL_SAVE goes on the Apple GPU (a save's directory, or a release's for penguin packed as it loads): the
+    /// step's wall time; every product of the model alone (each in a pass of its own, ten times, so a pass's cost is apart), summed by its format; a
+    /// pass's own cost (one tiny kernel, committed and waited for) and a launch's (two hundred tiny kernels in one pass); the host's share of a step (the
+    /// logits read back and put through the head's rule); the launches a step makes. A measurement, nothing tuned: not in the gate.
+    #[test]
+    #[ignore]
+    fn where_a_metal_step_goes() {
+        let dir = std::path::PathBuf::from(std::env::var("GLYD_METAL_SAVE").expect("GLYD_METAL_SAVE: a saved model's directory"));
+        let c = ModelConfig::load(&dir).unwrap();
+        let gpu = Arc::new(Gpu::open().unwrap());
+        let mut m = match dir.join("glyd.json").exists() {
+            true => MetalModel::load_saved(gpu.clone(), &dir, &c, 512).unwrap().0,
+            false => MetalModel::load_penguin(gpu.clone(), &dir, &c, 512).unwrap().0,
+        };
+        let now = std::time::Instant::now;
+        let prompt: Vec<u32> = (0..16).map(|i| 100 + i).collect();
+        m.forward_last(0, &prompt, 0).unwrap();
+        let t0 = now();
+        for i in 0..8 {
+            m.forward_last(0, &[200 + i as u32], 16 + i).unwrap();
+        }
+        let step = t0.elapsed().as_secs_f64() / 8.0;
+        // (each product alone, by its format)
+        let (mut by, mut launches) = (std::collections::BTreeMap::<String, (usize, f64)>::new(), 2usize);
+        let x = gpu.buffer(4 * 1 << 16).unwrap();
+        let y = gpu.buffer(4 * m.desc.vocab.max(1 << 16)).unwrap();
+        let time = |l: &Lin| -> f64 {
+            let t = now();
+            for _ in 0..10 {
+                let mut p = gpu.pass().unwrap();
+                l.product(&mut p, &x, &y, 1).unwrap();
+                p.wait().unwrap();
+            }
+            t.elapsed().as_secs_f64() / 10.0
+        };
+        let name = |l: &Lin| match l {
+            Lin::Dense(d) => format!("dense {}", if d.bf16 { "bf16" } else { "f32" }),
+            Lin::Packed { m, .. } => format!("{:?}", m.fmt),
+        };
+        for l in &m.layers {
+            let lins: Vec<&Lin> = match l {
+                Layer::Attn { q, k, v, o, q_norm, k_norm, rope, sinks, window, .. } => {
+                    launches += 7 + q_norm.is_some() as usize + k_norm.is_some() as usize + 2 * rope.is_some() as usize;
+                    let _ = (sinks, window);
+                    vec![q, k, v, o]
+                }
+                Layer::Mlp { gate, up, down, .. } => {
+                    launches += 6;
+                    vec![gate, up, down]
+                }
+                Layer::Moe { router, shared, .. } => {
+                    launches += 8 + 4 * shared.is_some() as usize;
+                    let mut v = vec![router];
+                    if let Some((a, b, c)) = shared {
+                        v.extend([a, b, c]);
+                    }
+                    v
+                }
+            };
+            for l in lins {
+                let t = time(l);
+                let e = by.entry(name(l)).or_default();
+                *e = (e.0 + 1, e.1 + t);
+            }
+        }
+        let head = match &m.head {
+            Some(h) => time(h),
+            None => {
+                let t = now();
+                for _ in 0..10 {
+                    let mut p = gpu.pass().unwrap();
+                    m.embed.product(&mut p, &x, &y, 1).unwrap();
+                    p.wait().unwrap();
+                }
+                t.elapsed().as_secs_f64() / 10.0
+            }
+        };
+        // (a pass's cost, and a launch's)
+        let tiny = gpu.buffer(4 * 32).unwrap();
+        let t = now();
+        for _ in 0..50 {
+            let mut p = gpu.pass().unwrap();
+            p.add_scaled(&tiny, &tiny, 1, 0.0).unwrap();
+            p.wait().unwrap();
+        }
+        let pass = t.elapsed().as_secs_f64() / 50.0;
+        let t = now();
+        let mut p = gpu.pass().unwrap();
+        for _ in 0..200 {
+            p.add_scaled(&tiny, &tiny, 1, 0.0).unwrap();
+        }
+        p.wait().unwrap();
+        let launch = (t.elapsed().as_secs_f64() - pass) / 200.0;
+        // (the host's share: the logits read back and put through the head's rule)
+        let t = now();
+        let _: Vec<f32> = m.scratch.logits.read::<f32>()[..m.desc.vocab].iter().enumerate().map(|(v, &z)| m.logits.one_at(v, z)).collect();
+        let host = t.elapsed().as_secs_f64();
+        let products: f64 = by.values().map(|v| v.1).sum::<f64>() + head;
+        println!("a decode step: {:.1} ms ({:.2} tokens a second), {launches} launches in one pass", 1e3 * step, 1.0 / step);
+        for (k, (n, t)) in &by {
+            println!("  {n} products {k}: {:.1} ms a step ({:.3} ms each, alone with its pass)", 1e3 * t, 1e3 * t / *n as f64);
+        }
+        println!("  the head's product: {:.1} ms", 1e3 * head);
+        println!("  every product alone, with a pass each: {:.1} ms; a pass alone {:.3} ms; a launch {:.4} ms", 1e3 * products, 1e3 * pass, 1e3 * launch);
+        println!("  the host's logits: {:.2} ms", 1e3 * host);
     }
 
     /// A checkpoint whose head has more rows than the config's vocabulary: the head is its first `vocab` rows, and a step writes `vocab` logits (a head of
@@ -1017,17 +1460,30 @@ mod tests {
         m.forward_last(0, &[1], 63).unwrap();
     }
 
-    /// A config of no key heads, no query heads, no head width, or query heads that are no multiple of the key heads is refused in words.
+    /// A config of no key heads, no query heads, no head width, or query heads that are no multiple of the key heads is refused in words, with a window
+    /// and sinks as without; a mixture of experts of more experts or more a token than the router's kernel takes is refused.
     #[test]
     fn heads_the_kernels_cannot_group_are_refused() {
         let base = crate::runtime::describe::describe(&config(false)).unwrap().desc;
         for (heads, kv, hd) in [(8, 0, 32), (0, 2, 32), (8, 2, 0), (8, 3, 32)] {
-            let mut d = base.clone();
-            if let Body::Mixer(Mixer::Attention(a)) = &mut d.blocks[0].body {
-                (a.heads, a.kv_heads, a.head_dim) = (heads, kv, hd);
+            for windowed in [false, true] {
+                let mut d = base.clone();
+                if let Body::Mixer(Mixer::Attention(a)) = &mut d.blocks[0].body {
+                    (a.heads, a.kv_heads, a.head_dim) = (heads, kv, hd);
+                    if windowed {
+                        (a.window, a.sinks) = (Some(8), true);
+                    }
+                }
+                assert!(dense_only(&d).unwrap_err().msg.contains("block 0"), "{heads} {kv} {hd}");
             }
-            assert!(dense_only(&d).unwrap_err().msg.contains("block 0"), "{heads} {kv} {hd}");
         }
+        let cfg = serde_json::json!({
+            "architectures": ["GraniteMoeSWAForCausalLM"], "model_type": "granitemoe_swa", "hidden_size": 256, "intermediate_size": 128,
+            "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 2, "vocab_size": 512, "num_local_experts": 2048,
+            "num_experts_per_tok": 2, "tie_word_embeddings": true
+        });
+        let d = crate::runtime::describe::describe(&cfg).unwrap();
+        assert!(dense_only(&d.desc).unwrap_err().msg.contains("at most"));
     }
 
     /// A step after a pass that failed is refused: the failed pass's kernels may still write the scratch and the caches.
@@ -1042,14 +1498,14 @@ mod tests {
         assert!(m.forward_last(0, &[1], 0).unwrap_err().msg.contains("unusable"));
     }
 
-    /// What the backend does not run is refused in words: a sliding window.
+    /// What the backend does not run is refused in words: a score's soft-cap.
     #[test]
-    fn a_window_is_refused_in_words() {
+    fn a_soft_cap_is_refused_in_words() {
         let mut d = crate::runtime::describe::describe(&config(false)).unwrap().desc;
         if let Body::Mixer(Mixer::Attention(a)) = &mut d.blocks[0].body {
-            a.window = Some(64);
+            a.softcap = Some(30.0);
         }
         let e = dense_only(&d).unwrap_err();
-        assert!(e.msg.contains("block 0") && e.msg.contains("window"), "{}", e.msg);
+        assert!(e.msg.contains("block 0") && e.msg.contains("cap"), "{}", e.msg);
     }
 }

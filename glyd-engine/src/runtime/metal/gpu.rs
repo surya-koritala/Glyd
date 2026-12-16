@@ -11,8 +11,8 @@ use objc2_metal::{
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
-/// The engine's Metal kernels, in the Metal shading language: the dense ones, then those of Glyd's own weight formats (`quant`).
-pub const SOURCE: &str = concat!(include_str!("kernels.metal"), "\n", include_str!("formats.metal"));
+/// The engine's Metal kernels, in the Metal shading language: the dense ones, those of Glyd's own weight formats (`quant`) and of a mixture of experts.
+pub const SOURCE: &str = concat!(include_str!("kernels.metal"), "\n", include_str!("formats.metal"), "\n", include_str!("moe.metal"));
 
 /// The kernels' threads in a group: one SIMD group of 32 (each kernel's reductions are a SIMD group's).
 pub const LANES: usize = 32;
@@ -47,6 +47,10 @@ pub const KERNELS: &[&str] = &[
     "gq_rows_product",
     "gq_cb_decode",
     "gq_cb_product",
+    "moe_route",
+    "silu_halves",
+    "moe_sum",
+    "attention_ws",
 ];
 
 impl Gpu {
@@ -223,6 +227,10 @@ pub struct CbRef<'a> {
     pub c: usize,
 }
 
+/// The most experts a router's choice takes, and the most it chooses (`moe_route`'s loop: a token's choice is topk x experts x topk steps of one lane).
+pub const MOE_EXPERTS: usize = 1024;
+pub const MOE_TOPK: usize = 32;
+
 /// A pack's steps, each of its buffers held to what its format's kernels reach over them: the steps' bytes in `data`; a block layout's scales (128 bytes
 /// a pair of steps) in `aux`; a tiered, compact or 12-bit pack's starts ([steps + 1] i32) in `base` (its blocks or runs are read only below `aux`'s
 /// length, which the kernels are given). Rows of 64, columns of 16 (32 for the block layouts), steps in 32 bits.
@@ -380,6 +388,57 @@ impl Pass<'_> {
         self.run("attention", &a, (heads, tokens, 1))
     }
 
+    /// Causal attention as `attention`, a query reading the last `window` positions of the cache (0: all of them) and, where `sinks` is given, a learned
+    /// logit a head (sinks [heads]) in its softmax.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_ws(
+        &mut self,
+        q: &Buf,
+        kc: &Buf,
+        vc: &Buf,
+        out: &Buf,
+        pos: &Buf,
+        shape: AttnShape,
+        tokens: usize,
+        ctx: usize,
+        window: usize,
+        sinks: Option<&Buf>,
+    ) -> Result<()> {
+        let AttnShape { heads, kv, hd, vd, scale } = shape;
+        if heads == 0 || kv == 0 || hd == 0 || vd == 0 || heads % kv != 0 || vd > 256 {
+            return err(format!("Metal attention_ws: {heads} query heads over {kv} key heads of {hd} (values {vd})"));
+        }
+        need(
+            "attention_ws",
+            &[
+                (q, 0, sz(&[4, tokens, heads, hd]), "queries"),
+                (kc, 0, sz(&[4, ctx, kv, hd]), "keys"),
+                (vc, 0, sz(&[4, ctx, kv, vd]), "values"),
+                (out, 0, sz(&[4, tokens, heads, vd]), "output"),
+                (pos, 0, sz(&[4, tokens]), "positions"),
+                (sinks.unwrap_or(pos), 0, if sinks.is_some() { sz(&[4, heads]) } else { 0 }, "sinks"),
+            ],
+        )?;
+        below(pos, tokens, ctx, "attention_ws")?;
+        let a = [
+            Arg::B(q),
+            Arg::B(kc),
+            Arg::B(vc),
+            Arg::B(out),
+            Arg::B(pos),
+            Arg::U32(u(heads)?),
+            Arg::U32(u(kv)?),
+            Arg::U32(u(hd)?),
+            Arg::U32(u(vd)?),
+            Arg::F32(scale),
+            Arg::U32(u(window)?),
+            Arg::B(sinks.unwrap_or(pos)),
+            Arg::U32(sinks.is_some() as u32),
+            Arg::U32(u(ctx)?),
+        ];
+        self.run("attention_ws", &a, (heads, tokens, 1))
+    }
+
     /// The format kernels' launches (formats.metal): each holds the pack's buffers to the bytes its shape's steps reach (`pack_reach`), the
     /// activations and the output to the rows, columns and tokens, before the kernel runs. A tiered block or a 12-bit run is read only below the aux
     /// buffer's own length, which the launch passes (not a number from the file).
@@ -503,6 +562,55 @@ impl Pass<'_> {
             self.run("gq_cb_product", &a, if turned { (c / 32, tokens, 1) } else { (n, tokens, 1) })?;
         }
         Ok(())
+    }
+
+    /// A mixture of experts' choice of each of `tokens` tokens: logits [tokens, experts] to ids and weights [tokens, topk] (`score` as moe.metal's). The
+    /// choice is one lane's loop of topk x experts x topk steps a token: experts at most `MOE_EXPERTS`, topk at most `MOE_TOPK`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route(
+        &mut self,
+        logits: &Buf,
+        ids: &Buf,
+        w: &Buf,
+        experts: usize,
+        topk: usize,
+        score: u32,
+        renorm: bool,
+        scale: f32,
+        tokens: usize,
+    ) -> Result<()> {
+        if experts == 0 || experts > MOE_EXPERTS || topk == 0 || topk > experts.min(MOE_TOPK) || score > 2 {
+            return err(format!("Metal moe_route: {topk} of {experts} experts (at most {MOE_TOPK} of {MOE_EXPERTS})"));
+        }
+        need(
+            "moe_route",
+            &[(logits, 0, sz(&[4, tokens, experts]), "logits"), (ids, 0, sz(&[4, tokens, topk]), "choice"), (w, 0, sz(&[4, tokens, topk]), "weights")],
+        )?;
+        let a = [Arg::B(logits), Arg::B(ids), Arg::B(w), Arg::U32(u(experts)?), Arg::U32(u(topk)?), Arg::U32(score), Arg::U32(renorm as u32), Arg::F32(scale)];
+        self.run("moe_route", &a, (tokens, 1, 1))
+    }
+
+    /// out [rows, inter] = silu(x[:, :inter]) x[:, inter:] for x [rows, 2 inter].
+    pub fn silu_halves(&mut self, x: &Buf, out: &Buf, rows: usize, inter: usize) -> Result<()> {
+        need("silu_halves", &[(x, 0, sz(&[4, rows, 2, inter]), "input"), (out, 0, sz(&[4, rows, inter]), "output")])?;
+        u(sz(&[rows, 2, inter]))?;
+        self.run("silu_halves", &[Arg::B(x), Arg::B(out), Arg::U32(u(rows)?), Arg::U32(u(inter)?)], over(sz(&[rows, inter])))
+    }
+
+    /// o [tokens, d] = each token's `topk` rows of y [tokens topk, d] weighed by w [tokens topk] and summed, `shared` [tokens, d] added where given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_sum(&mut self, y: &Buf, w: &Buf, shared: Option<&Buf>, o: &Buf, d: usize, topk: usize, tokens: usize) -> Result<()> {
+        need(
+            "moe_sum",
+            &[
+                (y, 0, sz(&[4, tokens, topk, d]), "experts' rows"),
+                (w, 0, sz(&[4, tokens, topk]), "weights"),
+                (shared.unwrap_or(w), 0, if shared.is_some() { sz(&[4, tokens, d]) } else { 0 }, "shared expert's rows"),
+                (o, 0, sz(&[4, tokens, d]), "output"),
+            ],
+        )?;
+        let a = [Arg::B(y), Arg::B(w), Arg::B(shared.unwrap_or(w)), Arg::B(o), Arg::U32(u(d)?), Arg::U32(u(topk)?), Arg::U32(shared.is_some() as u32)];
+        self.run("moe_sum", &a, (d.div_ceil(LANES), tokens, 1))
     }
 
     /// The pass committed and waited for: every kernel's writes are in its buffers when this returns; a kernel the GPU stopped is the error.

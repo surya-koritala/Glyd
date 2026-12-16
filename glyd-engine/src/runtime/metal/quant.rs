@@ -630,6 +630,44 @@ mod tests {
         assert!(CbMat::of(&g, &bad, false).is_err());
     }
 
+    /// One matrix of [2560, 2560] (a 3B model's attention output) multiplied by one token's activations, 50 times in one pass, in each format and as
+    /// bf16 by the dense kernel (`matmul_bf16`): the time a product takes on the GPU with a pass's cost spread out, and the bytes a second it reads.
+    /// A measurement, nothing tuned: not in the gate.
+    #[test]
+    #[ignore]
+    fn the_formats_products_timed() {
+        let g = Gpu::open().unwrap();
+        let (rows, cols, reps) = (2560usize, 2560usize, 50);
+        let w = bf16s("timed", rows * cols, 0.05);
+        let (x, y) = (g.upload(&fill("timed x", cols, -1.0, 1.0)).unwrap(), g.buffer(4 * rows).unwrap());
+        let time = |run: &dyn Fn(&mut Pass)| -> f64 {
+            let t = std::time::Instant::now();
+            let mut p = g.pass().unwrap();
+            for _ in 0..reps {
+                run(&mut p);
+            }
+            p.wait().unwrap();
+            t.elapsed().as_secs_f64() / reps as f64
+        };
+        let wf: Vec<f32> = w.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+        let dense = super::super::seam::Mat::new(&g, rows, cols, &wf).unwrap();
+        let t = time(&|p| dense.product(p, &x, &y, 1).unwrap());
+        println!("dense bf16: {:.3} ms, {:.1} GB/s", 1e3 * t, (2 * rows * cols) as f64 / t / 1e9);
+        let mats: Vec<(&str, QMat)> = vec![
+            ("int6", QMat::of_tiered(&g, &pack::pack_int6_checked(&w, rows, cols).unwrap()).unwrap()),
+            ("int5", QMat::of_tiered(&g, &pack::pack_int5_checked(&w, rows, cols).unwrap()).unwrap()),
+            ("int4", QMat::of_tiered(&g, &pack::pack_int4_checked(&w, rows, cols).unwrap()).unwrap()),
+            ("tiered", QMat::of_tiered(&g, &pack::pack_tiered_checked(&w, rows, cols).unwrap()).unwrap()),
+            ("12-bit", QMat::of_twelve(&g, &pack::pack_twelve_checked(&w, rows, cols).unwrap()).unwrap()),
+        ];
+        for (n, m) in &mats {
+            let t = time(&|p| m.product(p, &x, &y, 1).unwrap());
+            let t8 = time(&|p| m.product(p, &x, &y, 1).unwrap());
+            let t = t.min(t8);
+            println!("{n}: {:.3} ms, {:.1} GB/s of its pack, {} groups of 32 threads", 1e3 * t, m.bytes() as f64 / t / 1e9, rows / 64);
+        }
+    }
+
     /// A pack whose buffers are not its shape's is refused before any launch, in words: a tiered block start past its blocks, a block too short for
     /// its digits, steps missing, a 12-bit exception run past its list or falling, another layout's tag; and a launch on buffers shorter than its
     /// numbers.
