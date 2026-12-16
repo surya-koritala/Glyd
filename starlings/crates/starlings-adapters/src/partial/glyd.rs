@@ -219,10 +219,64 @@ pub fn describe(reader: &mut impl Read, writer: &mut impl Write) -> Result<Value
     Ok(value)
 }
 
-/// The Qwen3.5 dense boundary of an approved descriptor: token ids into the first stage, the
-/// bf16 residual/MLP-output pair between stages, one sampled token out of the last.
-/// `workload` carries this stage's maxima; each session states its own counts.
-pub fn qwen_boundary(
+/// The most tensors a boundary between stages holds (the engine's slots; a data message takes
+/// eight).
+pub const BOUNDARY_TENSORS: usize = 7;
+
+/// The boundary between stages that an engine's descriptor names (`boundary.tensors`, in
+/// order): each tensor's width, every one bf16 [rows, width], the first the residual. Refused
+/// unless the widths add up to the descriptor's `bytes_per_row`, there are 1 to
+/// BOUNDARY_TENSORS of them, and no stage after the first reads the chunk's token ids
+/// (`boundary.tokens`): the pipeline carries the boundary alone between stages.
+pub fn boundary_widths(descriptor: &Value) -> Result<Vec<BoundedU32<1, 1048576>>> {
+    let b = &descriptor["boundary"];
+    let tensors = b["tensors"].as_array().ok_or(Error::Invalid)?;
+    if b["dtype"] != "bf16" || tensors.is_empty() || tensors.len() > BOUNDARY_TENSORS {
+        return Err(Error::Unsupported);
+    }
+    if b["tokens"] != false {
+        return Err(Error::Unsupported);
+    }
+    let widths = tensors
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let shape = t["shape"].as_array().ok_or(Error::Invalid)?;
+            if shape.len() != 2 || shape[0] != "rows" || (i == 0) != (t["name"] == "residual") {
+                return Err(Error::Invalid);
+            }
+            let w = shape[1].as_u64().and_then(|n| u32::try_from(n).ok());
+            BoundedU32::new(w.ok_or(Error::Invalid)?).map_err(|_| Error::Invalid)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let words: u64 = widths.iter().map(|w| u64::from(w.get())).sum();
+    if number(b, "bytes_per_row")? != 2 * words {
+        return Err(Error::Invalid);
+    }
+    Ok(widths)
+}
+
+/// The boundary tensors' patterns: the residual, then the rest, each bf16 [rows, width].
+fn boundary_patterns(widths: &[BoundedU32<1, 1048576>]) -> Vec<TensorPattern> {
+    widths
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| TensorPattern {
+            role: if i == 0 {
+                TensorHeaderTensorRole::Residual
+            } else {
+                TensorHeaderTensorRole::Hidden
+            },
+            dtype: TensorHeaderDtype::Bf16,
+            shape: vec![Dimension::Tokens, Dimension::Fixed(w)],
+        })
+        .collect()
+}
+
+/// The boundary of an approved descriptor: token ids into the first stage, the engine's boundary
+/// tensors (`boundary_widths`: the residual and the rest, bf16) between stages, one sampled token
+/// out of the last. `workload` carries this stage's maxima; each session states its own counts.
+pub fn range_boundary(
     descriptor: &Value,
     build: &Digest,
     execution_profile: &str,
@@ -237,24 +291,10 @@ pub fn qwen_boundary(
             .as_bool()
             .ok_or(Error::Invalid)?,
     );
-    let hidden = BoundedU32::new(
-        u32::try_from(number(&descriptor["model"], "hidden")?).map_err(|_| Error::Invalid)?,
-    )
-    .map_err(|_| Error::Invalid)?;
+    let widths = boundary_widths(descriptor)?;
     let vocabulary =
         u32::try_from(number(&descriptor["model"], "vocab")?).map_err(|_| Error::Invalid)?;
-    let pair = || {
-        [
-            TensorHeaderTensorRole::Residual,
-            TensorHeaderTensorRole::Hidden,
-        ]
-        .map(|role| TensorPattern {
-            role,
-            dtype: TensorHeaderDtype::Bf16,
-            shape: vec![Dimension::Tokens, Dimension::Fixed(hidden)],
-        })
-        .to_vec()
-    };
+    let pair = || boundary_patterns(&widths);
     let tokens = || {
         vec![TensorPattern {
             role: TensorHeaderTensorRole::TokenIds,
@@ -424,12 +464,20 @@ impl<R: Read, W: Write> Worker<R, W> {
         {
             return Err(Error::Invalid);
         }
-        // Qwen's documented pair is residual then MLP output (the generic hidden role).
+        // The engine's boundary: the residual, then its other tensors (the generic hidden role),
+        // each bf16 [rows, width].
         let pair = |patterns: &[TensorPattern]| {
-            patterns.len() == 2
-                && patterns[0].role == TensorHeaderTensorRole::Residual
-                && patterns[1].role == TensorHeaderTensorRole::Hidden
-                && patterns.iter().all(|p| p.dtype == TensorHeaderDtype::Bf16)
+            (1..=BOUNDARY_TENSORS).contains(&patterns.len())
+                && patterns.iter().enumerate().all(|(i, p)| {
+                    p.role
+                        == if i == 0 {
+                            TensorHeaderTensorRole::Residual
+                        } else {
+                            TensorHeaderTensorRole::Hidden
+                        }
+                        && p.dtype == TensorHeaderDtype::Bf16
+                        && matches!(p.shape[..], [Dimension::Tokens, Dimension::Fixed(_)])
+                })
         };
         let tokens = |patterns: &[TensorPattern]| {
             patterns.len() == 1 && patterns[0].role == TensorHeaderTensorRole::TokenIds
@@ -950,30 +998,19 @@ impl<R: Read, W: Write> Worker<R, W> {
         {
             return Err(Error::Conflict);
         }
-        let hidden =
-            u32::try_from(number(&value["model"], "hidden")?).map_err(|_| Error::Invalid)?;
-        if hidden == 0
-            || value["boundary"]["dtype"] != "bf16"
-            || number(&value["boundary"], "bytes_per_row")? != u64::from(hidden) * 4
-        {
-            return Err(Error::Unsupported);
-        }
+        // The approved boundary is the one this engine describes, tensor for tensor.
+        let boundary = boundary_patterns(&boundary_widths(value)?);
         for (patterns, tokens) in [
             (&self.approval.boundary.inputs, self.approval.first),
             (&self.approval.boundary.outputs, self.approval.last),
         ] {
-            for pattern in patterns {
-                let shape = if tokens {
-                    vec![Dimension::Tokens]
-                } else {
-                    vec![
-                        Dimension::Tokens,
-                        Dimension::Fixed(BoundedU32::new(hidden).map_err(|_| Error::Invalid)?),
-                    ]
-                };
-                if pattern.shape != shape {
-                    return Err(Error::Conflict);
-                }
+            let same = if tokens {
+                patterns.iter().all(|p| p.shape == [Dimension::Tokens])
+            } else {
+                *patterns == boundary
+            };
+            if !same {
+                return Err(Error::Conflict);
             }
         }
         Ok(incarnation)
@@ -1326,7 +1363,8 @@ mod tests {
     fn describe(b: &BoundaryContract) -> Value {
         json!({"protocol":"glyd-range/1","incarnation":"6649fc7bbb44e0f9","pid":123,
             "build":{"version":"synthetic"}, "model":{"vocab":16,"hidden":2},
-            "stage":{"first":b.inputs[0].role == TensorHeaderTensorRole::TokenIds,"last":b.output_tokens == OutputTokens::SampledOne},"boundary":{"dtype":"bf16","bytes_per_row":8},
+            "stage":{"first":b.inputs[0].role == TensorHeaderTensorRole::TokenIds,"last":b.output_tokens == OutputTokens::SampledOne},"boundary":{"dtype":"bf16","bytes_per_row":8,
+                "tensors":[{"name":"residual","shape":["rows",2]},{"name":"mlp_out","shape":["rows",2]}],"tokens":false},
             "state":{"reset":"synthetic"},"ops":["describe","prepare","commit","begin_session","run_chunk","status","cancel","end_session","unload"],"device":0,
             "limits":{"sessions":1,"context_tokens":b.key.workload.context_tokens.get(),
                 "chunk_tokens":b.key.workload.prefill_chunk_tokens.get(),"max_head_bytes":HEAD_LIMIT,"max_body_bytes":BODY_LIMIT}})
@@ -1446,6 +1484,60 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// The boundary an engine describes is the one the stages carry (#200): the residual first,
+    /// then the layout's other tensors, each bf16 [rows, width]; a layout the pipeline does not
+    /// carry is refused before a stage loads: later stages that read the token ids, more tensors
+    /// than a message takes, widths that do not add up, a first tensor that is not the residual.
+    #[test]
+    fn the_boundary_is_the_engines_tensors_and_others_are_refused() {
+        let d = |tensors: Value, bytes: u64, tokens: bool| json!({"boundary":{"dtype":"bf16","bytes_per_row":bytes,"tensors":tensors,"tokens":tokens}});
+        let t = |name: &str, w: u64| json!({"name":name,"shape":["rows",w]});
+        let three = json!([t("residual", 256), t("h", 256), t("s", 1024)]);
+        let widths = boundary_widths(&d(three.clone(), 3072, false)).unwrap();
+        assert_eq!(
+            widths.iter().map(|w| w.get()).collect::<Vec<_>>(),
+            [256, 256, 1024]
+        );
+        let patterns = boundary_patterns(&widths);
+        assert_eq!(patterns[0].role, TensorHeaderTensorRole::Residual);
+        assert!(
+            patterns[1..]
+                .iter()
+                .all(|p| p.role == TensorHeaderTensorRole::Hidden
+                    && p.dtype == TensorHeaderDtype::Bf16
+                    && matches!(p.shape[..], [Dimension::Tokens, Dimension::Fixed(_)]))
+        );
+        // (later stages read the token ids: Hunyuan's n-gram memory, Qwen3.8-Flash-Next's)
+        assert_eq!(
+            boundary_widths(&d(three.clone(), 3072, true)),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(boundary_widths(&d(three, 3070, false)), Err(Error::Invalid));
+        let eight: Vec<Value> = std::iter::once(t("residual", 4))
+            .chain((1..8).map(|i| t(&format!("t{i}"), 4)))
+            .collect();
+        assert_eq!(
+            boundary_widths(&d(json!(eight), 64, false)),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(
+            boundary_widths(&d(json!([t("h", 4), t("residual", 4)]), 16, false)),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            boundary_widths(&d(
+                json!([{"name":"residual","shape":[2,"rows",4]}]),
+                16,
+                false
+            )),
+            Err(Error::Invalid)
+        );
+        // (a descriptor of before #200, which names no tensors)
+        assert_eq!(
+            boundary_widths(&json!({"boundary":{"dtype":"bf16","bytes_per_row":16}})),
+            Err(Error::Invalid)
+        );
+    }
     #[test]
     fn reply_ready_waits_for_a_frame_without_reading_it() {
         let b = boundary();

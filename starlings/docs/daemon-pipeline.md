@@ -138,10 +138,26 @@ first only. A middle stage sees no tokens, so it works out every step from the p
 the prompt in chunks, then one row a decode step at the next position (a pipeline with a
 middle stage does not draft; `draft_tokens` must be 0). It admits, for each step, exactly
 that step's header: its sequence, phase, position and rows, and the plan's width (the
-model's hidden size), type (bf16) and route (the stage before it to this one), all checked
+boundary's words a row, below), type (bf16) and route (the stage before it to this one), all checked
 before anything is allocated. At most `prefill + max_output - 1` steps are taken, none past
 the context. The answer's end is the stage before closing its connection where a decode
 step would begin; a wait for data is at most 10 s, and anything else fails the request.
+
+## The boundary between stages
+
+A stage hands the next what its engine describes (`describe`'s `boundary.tensors`, under the
+approved descriptor digest): the residual first, then the layout's other tensors, each bf16
+`[rows, its width]`. Qwen3.5's is the residual and the MLP's output, `hidden` wide each; the
+described layers' add two more, Kimi-K3's the completed blocks, GLM-5.3-Flash's and
+DeepSeek-V4's the residual streams. On the wire a step's boundary is one tensor of shape
+`[rows, width]`, `width` the tensors' widths added (`bytes_per_row` / 2): their bytes one after
+the other, each `[rows, its width]` row-major, in the descriptor's order. Every receiving stage
+admits exactly that shape, type and size for the step, and splits the bytes back into the
+engine's tensors by the approved layouts. A layout whose stages after the first read the token
+ids (`boundary.tokens`: Hunyuan's, Qwen3.8-Flash-Next's), or whose boundary is more than seven
+tensors, is refused when the stage starts, before it loads a weight
+(`STAGE_LAYOUT_UNSUPPORTED`). A model whose layers the engine does not cut into stages (Gemma 4)
+is refused by the engine itself, in its words.
 
 ## One request
 
@@ -167,7 +183,7 @@ step would begin; a wait for data is at most 10 s, and anything else fails the r
    invocation ID
    `step_invocation(generation, k)` on both stages. The prompt runs in chunks:
    stage 0 starts each one locally (`enqueue_prompt`, on the 1→0 grant), sends its
-   boundary (residual and MLP output as one bf16 `[2, rows, hidden]` tensor) and
+   boundary (one bf16 `[rows, width]` tensor, below) and
    moves on; stage 1 runs each boundary in order. The head step returns its token to
    stage 0 as step k + 1: decode phase, position = start + rows, one u32 row. Stage 0
    detokenizes the answer so far and sends only the new text to the coordinator.

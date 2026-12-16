@@ -1,0 +1,1 @@
+- `glyd cluster` serves every model layout the engine cuts into stages across machines, not only the Qwen3.5 layout: each stage hands the next the tensors its engine describes, and every stage admits exactly that shape. A layout whose later stages need the token ids (Hunyuan's, Qwen3.8-Flash-Next's) is refused when the stage starts, before it loads a weight.

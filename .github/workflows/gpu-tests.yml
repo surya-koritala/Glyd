@@ -348,6 +348,24 @@ jobs:
             rm -rf "$d" "$RUNNER_TEMP/range.log"
           done
           [ -z "$failed" ] || { echo "the stages as worker processes differ from the whole model for:$failed"; exit 1; }
+      - name: glyd cluster's pipeline through real engine processes, two and three stages (#200; a coordinator and a stage daemon a range, mutual TLS on loopback; random models of the Qwen3.5 layout, the described layers without and with experts, Kimi-K3's and GLM-5.3-Flash's; starlings-cli tests/daemon.rs real_pipeline_daemons_generate_through_two_stages_like_the_whole_model) the answer's tokens the whole model's in one process
+        if: matrix.part == 1
+        run: |
+          # (the test runs where STARLINGS_RANGE_ENGINE and STARLINGS_RANGE_MODEL are set; every case runs, the failed ones are named at the end)
+          cargo test --locked -p starlings-cli --features test-backend --test daemon --no-run
+          failed=""
+          for c in qwen35 granite mellum kimi glm; do
+            d="$RUNNER_TEMP/cluster-$c"
+            "$E" logitsmodel "$c" "$d" --servable > /dev/null || { failed="$failed $c(model)"; continue; }
+            n=$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c.get("text_config", c)["num_hidden_layers"])' "$d/config.json")
+            for cuts in 2 1,2; do
+              STARLINGS_RANGE_ENGINE="$E" STARLINGS_RANGE_MODEL="$d" STARLINGS_RANGE_CUTS="$cuts" STARLINGS_RANGE_LAYERS="$n" STARLINGS_RANGE_NEW=16 \
+                cargo test --locked -p starlings-cli --features test-backend --test daemon real_pipeline_daemons_generate_through_two_stages_like_the_whole_model \
+                > "$RUNNER_TEMP/cluster.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/cluster.log"; failed="$failed $c($cuts)"; }
+            done
+            rm -rf "$d" "$RUNNER_TEMP/cluster.log"
+          done
+          [ -z "$failed" ] || { echo "the cluster's stages differ from the whole model for:$failed"; exit 1; }
       - name: Several sequences at once on the description executor (random Gemma 4, Qwen3.5-layout in both its shapes, plain dense, Muse Spark, Kimi-K3, GLM-5.3-Flash and GLM-5.3 models, GLM-5.3's also in FP8 as released, each reply against the one-at-a-time reply; logits.rs usercheck)
         if: matrix.part == 2
         run: |
