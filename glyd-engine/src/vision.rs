@@ -158,7 +158,7 @@ pub fn patch_grid(h: usize, w: usize, patch: usize, merge: usize, least: usize, 
         return None;
     }
     let over = |a: usize, b: usize| a.checked_mul(b).is_none_or(|n| n > most);
-    let area = |a: usize, b: usize| a.checked_mul(b).unwrap_or(usize::MAX);
+    let area = |a: usize, b: usize| a.saturating_mul(b);
     if most > least && area(th, tw) < least {
         let up = (least as f64 / (th * tw) as f64).sqrt();
         th = (up * th as f64).ceil() as usize;
