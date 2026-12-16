@@ -227,11 +227,11 @@ fn glyd_cluster_enrolls_a_machine_the_operator_approves_and_lists_it() {
     let o = run(&glyd, &["cluster", "--help"], &d, &[]);
     let help = text(&o.stdout);
     assert!(o.status.success() && help.contains("glyd cluster up --model") && !help.contains("starlings "), "{help}");
-    // (the states' folder is private, as the tool requires of a state directory's parent)
-    let root = d.join("states");
-    fs::create_dir(&root).unwrap();
-    fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let root = root.canonicalize().unwrap();
+    // (the states' folder is private, as the tool requires of a state directory's parent, and short: a daemon's admin socket is
+    // STATE/admin.sock, and a Unix socket's path is at most 104 bytes on macOS, 108 on Linux, which a runner's TMPDIR can use up)
+    let root = Install(PathBuf::from(format!("/tmp/glyd-cl-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&*root);
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&*root).unwrap();
     // a coordinator on loopback and its daemon
     let co = root.join("coordinator");
     let (ok, out) = cluster(&glyd, &d, &co, &["init", "--listen", "127.0.0.1:0"]);

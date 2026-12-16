@@ -38,10 +38,33 @@ const USAGE: &str = "usage: starlings up --model DIR|HUB_NAME [--engine FILE] [-
                      \x20      starlings join --model DIR|HUB_NAME [--engine FILE] [--gpu-lib FILE] \
                      [--host IP] [--yes]";
 // ponytail: fixed ports; flags when two of these run on one machine.
-const REGISTRY: u16 = 9741;
-const CHAT: &str = "127.0.0.1:9750";
-const UI: &str = "127.0.0.1:9751";
-const STAGE_PORTS: [u16; 2] = [9760, 9770];
+const BASE: u16 = 9741;
+/// The ports `up` and `join` use: the registry, then the chat API, the web UI and each stage's
+/// three, at fixed offsets from a base (9741). A test build moves the base with
+/// STARLINGS_TEST_PORT_BASE, so tests that run side by side on one machine do not meet.
+fn base() -> u16 {
+    #[cfg(any(debug_assertions, feature = "test-backend"))]
+    if let Some(base) = std::env::var("STARLINGS_TEST_PORT_BASE")
+        .ok()
+        .and_then(|b| b.parse::<u16>().ok())
+        .filter(|b| (1024..=65000).contains(b))
+    {
+        return base;
+    }
+    BASE
+}
+fn registry_port() -> u16 {
+    base()
+}
+fn chat_address() -> String {
+    format!("127.0.0.1:{}", base() + 9)
+}
+fn ui_address() -> String {
+    format!("127.0.0.1:{}", base() + 10)
+}
+fn stage_port(stage: usize) -> u16 {
+    base() + 19 + 10 * stage as u16
+}
 const CHUNK: u32 = 32;
 
 struct Options {
@@ -895,7 +918,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             (
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 host,
-                STAGE_PORTS[0],
+                stage_port(0),
                 devices[0],
             ),
             &describe_dir,
@@ -916,7 +939,12 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         stop = stop_flag()?;
         cli(
             coordinator,
-            &["cluster", "init", "--listen", &format!("{host}:{REGISTRY}")],
+            &[
+                "cluster",
+                "init",
+                "--listen",
+                &format!("{host}:{}", registry_port()),
+            ],
         )?;
         daemons.start(coordinator, &[])?;
         let mut nodes = Vec::new();
@@ -932,20 +960,26 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             &o,
             &shape,
             [0, 1],
-            (IpAddr::V4(Ipv4Addr::LOCALHOST), host, STAGE_PORTS[0], 0),
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), host, stage_port(0), 0),
             &describe_dir,
         )?;
         println!("Starlings on this machine, the first of two:");
         summary(&o, layers)?;
         println!(
-            "  cluster  on {host}:{REGISTRY} (this LAN), layers from 0; the split is set once"
+            "  cluster  on {host}:{} (this LAN), layers from 0; the split is set once",
+            registry_port()
         );
         println!("           the other machine answers");
         confirm("Start the cluster?", o.yes)?;
         stop = stop_flag()?;
         cli(
             coordinator,
-            &["cluster", "init", "--listen", &format!("{host}:{REGISTRY}")],
+            &[
+                "cluster",
+                "init",
+                "--listen",
+                &format!("{host}:{}", registry_port()),
+            ],
         )?;
         daemons.start(coordinator, &[])?;
         let mut nodes = Vec::new();
@@ -1049,7 +1083,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             &o,
             &shape,
             [0, cut],
-            (IpAddr::V4(Ipv4Addr::LOCALHOST), host, STAGE_PORTS[0], 0),
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), host, stage_port(0), 0),
             &describe_dir,
         )?
         .0,
@@ -1062,7 +1096,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 &o,
                 &shape,
                 range,
-                (host, host, STAGE_PORTS[1], gpu1),
+                (host, host, stage_port(1), gpu1),
                 &describe_dir,
             )?
             .0,
@@ -1070,10 +1104,10 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
     }
     let second = match &remote {
         Some(r) => PipelineStage {
-            endpoint: (r.host, STAGE_PORTS[1]).into(),
-            data: (r.host, STAGE_PORTS[1] + 1).into(),
+            endpoint: (r.host, stage_port(1)).into(),
+            data: (r.host, stage_port(1) + 1).into(),
             more_data: (1..o.sessions as u16)
-                .map(|s| (r.host, STAGE_PORTS[1] + 1 + s).into())
+                .map(|s| (r.host, stage_port(1) + 1 + s).into())
                 .collect(),
         },
         None => PipelineStage {
@@ -1129,7 +1163,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
     .map_err(|e| format!("{e:?}"))?;
     let pipeline = PipelineRoute {
         version: Version,
-        listen: CHAT.parse().map_err(|_| "chat address")?,
+        listen: chat_address().parse().map_err(|_| "chat address")?,
         plan,
         stages: vec![
             PipelineStage {
@@ -1153,7 +1187,12 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         "--pipeline",
         &pipeline,
         |d| pipeline.validate(d),
-        &["--ui", UI, "--ui-client", nodes.last().ok_or("no client")?],
+        &[
+            "--ui",
+            &ui_address(),
+            "--ui-client",
+            nodes.last().ok_or("no client")?,
+        ],
     )?;
     for (dir, stage) in &locals {
         launch(
@@ -1226,7 +1265,10 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         .find_map(|l| l.strip_prefix("UI_READY: "))
         .unwrap_or("(see the coordinator's daemon.log)");
     println!("READY: open {ui}");
-    println!("  API: http://{CHAT}/v1/chat/completions, model {manifest}");
+    println!(
+        "  API: http://{}/v1/chat/completions, model {manifest}",
+        chat_address()
+    );
     println!("  bearer token for the API (one hour): {}", token.display());
     println!("Ctrl-C stops everything.");
     daemons.supervise(&stop)
@@ -1281,7 +1323,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
             &o,
             &shape,
             [cut, layers],
-            (host, host, STAGE_PORTS[1], 0),
+            (host, host, stage_port(1), 0),
             &state.join("describe"),
         )?;
         println!("Starlings: this machine joins the cluster at {endpoint}");
@@ -1360,7 +1402,7 @@ fn serve(
         o,
         &shape,
         [cut, layers],
-        (host, host, STAGE_PORTS[1], 0),
+        (host, host, stage_port(1), 0),
         &state.join("describe"),
     )?;
     let mut daemons = Daemons(Vec::new());
