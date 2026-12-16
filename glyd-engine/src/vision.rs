@@ -172,15 +172,9 @@ pub fn patch_grid(h: usize, w: usize, patch: usize, merge: usize, least: usize, 
     if rem != 0 {
         tw = if !over(th, tw + merge - rem) { tw + merge - rem } else { merge.max(tw - rem) };
     }
-    // (the cap: the longer side lowered to the whole blocks that fit beside the other)
-    if over(th, tw) {
-        if th >= tw {
-            th = most / tw / merge * merge;
-        } else {
-            tw = most / th / merge * merge;
-        }
-    }
-    (th >= merge && tw >= merge && !over(th, tw)).then_some((th, tw))
+    // (the cap: the longer side lowered to the whole blocks that fit beside the other, `capped` in blocks of merge x merge patches)
+    let (bh, bw) = capped(th / merge, tw / merge, most / (merge * merge))?;
+    Some((bh * merge, bw * merge))
 }
 
 /// An image as Pixtral's processor reads it (transformers' `PixtralImageProcessor` with its torchvision resize, the class transformers loads by default):
@@ -949,7 +943,8 @@ impl Prep {
         if w == 0 || h == 0 {
             return err(format!("an image of {w} x {h}"));
         }
-        let (bh, bw) = token_grid(h, w, p * m, cut.most);
+        let (bh, bw) = token_grid(h, w, p * m, cut.most)
+            .ok_or_else(|| Error(format!("an image of {w} x {h}: no grid of blocks fits the {} an image may have here", cut.most)))?;
         let (nh, nw) = (bh * p * m, bw * p * m);
         let rgb = resize_with(&rgb, w, h, nw, nh, Resample::Lanczos);
         let (gh, gw) = (nh / p, nw / p);
@@ -1476,7 +1471,9 @@ pub(crate) fn base64_within(s: &str, most: usize, what: &str) -> Result<Vec<u8>>
 }
 
 /// The processor's smart_resize: each side rounded (half to even) to a multiple of `factor` (a block of patches: 32), then scaled down or up, keeping the aspect,
-/// where the pixels are past the bounds.
+/// where the pixels are past the bounds. The processor's rounding can leave a grid past `max_pixels` where a side is under a block (a long thin picture's
+/// short side raised to a block beside its long one): here the blocks are never more than the `max_pixels` / `factor`² a tower is sized for
+/// (`Prep::most_tokens`), the longer side then lowered to the blocks that fit beside the other. Refused where no grid of a block a side fits.
 fn smart_resize(h: usize, w: usize, min_pixels: usize, max_pixels: usize, factor: usize) -> Result<(usize, usize)> {
     if h.max(w) as f64 / h.min(w) as f64 > 200.0 {
         return err(format!("an image of {w} x {h}: its sides may differ 200 times at most"));
@@ -1493,14 +1490,31 @@ fn smart_resize(h: usize, w: usize, min_pixels: usize, max_pixels: usize, factor
         hb = (hf * beta / f).ceil() * f;
         wb = (wf * beta / f).ceil() * f;
     }
-    Ok((hb as usize, wb as usize))
+    // (f64 to usize saturates: an absurd side is a huge count, held to the cap below)
+    let most = max_pixels.checked_div(factor.saturating_mul(factor)).unwrap_or(0);
+    let (bh, bw) = capped(hb as usize / factor.max(1), wb as usize / factor.max(1), most)
+        .ok_or_else(|| Error(format!("an image of {w} x {h}: no grid of blocks of {factor} pixels fits the {max_pixels} pixels an image may be here")))?;
+    Ok((bh * factor, bw * factor))
+}
+
+/// A grid of `a` x `b` blocks held to at most `most` blocks (`smart_resize`, `token_grid`, `patch_grid`): as it is where it fits, else its longer side lowered to the blocks that fit beside the
+/// other (checked: a product past `usize` is past `most`). None where a side has no block, or a block a side does not fit.
+fn capped(a: usize, b: usize, most: usize) -> Option<(usize, usize)> {
+    let (a, b) = match a.checked_mul(b) {
+        Some(n) if n <= most => (a, b),
+        _ if a >= b => (most.checked_div(b).unwrap_or(0), b),
+        _ => (a, most.checked_div(a).unwrap_or(0)),
+    };
+    (a >= 1 && b >= 1 && a.checked_mul(b).is_some_and(|n| n <= most)).then_some((a, b))
 }
 
 /// Muse Glimmer's processor's `smart_resize` (transformers' image_processing_muse_glimmer.py), its grid of blocks: an image of `h` x `w` pixels in blocks of
 /// `block` pixels is h / block by w / block blocks, brought down keeping its shape to `most` blocks where it is more; of that size's whole numbers of
 /// blocks above and below each side (none of them 0, no more than `most` blocks in all), the one whose shape is nearest the image's, the first of
-/// those as near in the order Python's set of them gives (`py_set_order`); none: each side rounded (half to even), 1 at least.
-pub fn token_grid(h: usize, w: usize, block: usize, most: usize) -> (usize, usize) {
+/// those as near in the order Python's set of them gives (`py_set_order`); none: each side rounded (half to even), 1 at least. That last can be past
+/// `most` (a long thin picture: its short side under a block raised to one beside its long side): the grid is then held to `most` blocks, its longer
+/// side lowered to the blocks that fit beside the other (`capped`). None where no grid of a block fits (`most` 0).
+pub fn token_grid(h: usize, w: usize, block: usize, most: usize) -> Option<(usize, usize)> {
     let (mut ih, mut iw) = (h as f64 / block as f64, w as f64 / block as f64);
     let ratio = if ih > 0.0 { iw / ih } else { 1.0 };
     if ih * iw > most as f64 {
@@ -1508,15 +1522,17 @@ pub fn token_grid(h: usize, w: usize, block: usize, most: usize) -> (usize, usiz
         iw = ih * ratio;
     }
     let (fh, ch, fw, cw) = (ih.floor() as i64, ih.ceil() as i64, iw.floor() as i64, iw.ceil() as i64);
-    let found: Vec<(i64, i64)> =
-        py_set_order(&[(fh, fw), (fh, cw), (ch, fw), (ch, cw)]).into_iter().filter(|&(a, b)| a >= 1 && b >= 1 && a * b <= most as i64).collect();
+    let found: Vec<(i64, i64)> = py_set_order(&[(fh, fw), (fh, cw), (ch, fw), (ch, cw)])
+        .into_iter()
+        .filter(|&(a, b)| a >= 1 && b >= 1 && a.checked_mul(b).is_some_and(|n| n <= most as i64))
+        .collect();
     let near = |&(a, b): &(i64, i64)| (a as f64 / b as f64 - h as f64 / w as f64).abs();
     let best = found.iter().fold(None, |best: Option<(i64, i64)>, g| match best {
         Some(b) if near(&b) <= near(g) => Some(b),
         _ => Some(*g),
     });
     let (a, b) = best.unwrap_or(((ih.round_ties_even() as i64).max(1), (iw.round_ties_even() as i64).max(1)));
-    (a as usize, b as usize)
+    capped(a as usize, b as usize, most)
 }
 
 /// Pairs of small non-negative numbers in the order CPython's `list(set(pairs))` gives them (the processor's candidates' order, which picks among
@@ -2964,6 +2980,145 @@ mod tests {
         assert!(smart_resize(1, 300, 65536, 16_777_216, 32).is_err());
     }
 
+    /// #1218: the grids of `smart_resize` (the Qwen-VL-style towers) and `token_grid` (Muse Spark's) are never past the blocks their tower is sized
+    /// for, whatever the picture's shape: long thin pictures (whose processors' rounding raises the short side to a block beside the long one),
+    /// sizes about each rounding's edge, absurd sizes; a picture no grid fits is refused, and the pictures of the processors' own checks keep
+    /// their grids (`smart_resize_as_the_processor_has_it`, `muse_grids_are_the_processors`).
+    #[test]
+    fn image_grids_are_never_past_their_most() {
+        let mut sides: Vec<usize> = vec![1, 2, 13, 14, 15, 16, 17, 27, 28, 29, 31, 32, 33, 47, 48, 49, 63, 64, 65, 100, 1000, 10_000, 100_000];
+        sides.extend((1..40).map(|k| 28 * k + 14));
+        sides.extend((1..40).map(|k| 32 * k + 16));
+        sides.extend([1 << 24, usize::MAX / 4]);
+        for (lo, hi, f) in [(65536, 16_777_216, 32), (65536, 65536, 32), (65536, 200_000, 32), (3136, 12_845_056, 28), (784, 784, 28)] {
+            for &h in &sides {
+                for &w in &sides {
+                    if let Ok((nh, nw)) = smart_resize(h, w, lo, hi, f) {
+                        let (bh, bw) = (nh / f, nw / f);
+                        assert!(nh % f == 0 && nw % f == 0 && bh >= 1 && bw >= 1 && bh * bw <= hi / (f * f), "{h} x {w} in {lo}..{hi}: {nh} x {nw}");
+                    }
+                }
+            }
+        }
+        for (block, most) in [(28, 4096), (28, 256), (32, 4096), (28, 16), (28, 1)] {
+            for &h in &sides {
+                for &w in &sides {
+                    let (a, b) = token_grid(h, w, block, most).unwrap_or_else(|| panic!("{h} x {w}: no grid in {most}"));
+                    assert!(a >= 1 && b >= 1 && a * b <= most, "{h} x {w} in {most} blocks of {block}: {a} x {b}");
+                }
+            }
+        }
+        // (the shapes that passed the cap before: a picture of 1 x 63 pixels where the least and the most are one, raised to 2 x 64 blocks of a cap of
+        // 64; a picture of 1 x 50,000,000 pixels, 1 x 452,548 blocks of a cap of 4,096)
+        assert_eq!(smart_resize(1, 63, 65536, 65536, 32).unwrap(), (64, 1024));
+        assert_eq!(token_grid(1, 50_000_000, 28, 4096), Some((1, 4096)));
+        assert_eq!(token_grid(50_000_000, 1, 28, 4096), Some((4096, 1)));
+        assert_eq!(token_grid(1, 10_000, 28, 16), Some((1, 16)));
+        assert_eq!(token_grid(28, 28, 28, 0), None);
+        assert!(smart_resize(64, 64, 0, 512, 32).is_err(), "no block of 32 x 32 pixels fits 512");
+    }
+
+    /// A grey picture of `w` x `h` pixels as the smallest PNG (stored blocks, at most 65,535 bytes each).
+    fn grey_png(w: usize, h: usize) -> Vec<u8> {
+        let raw: Vec<u8> = (0..h).flat_map(|y| std::iter::once(0).chain((0..3 * w).map(move |x| ((x + y) % 251) as u8))).collect();
+        let adler = raw.iter().fold((1u32, 0u32), |(a, b), &v| ((a + v as u32) % 65521, (b + (a + v as u32) % 65521) % 65521));
+        let mut z = vec![0x78, 0x01];
+        let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+        for (i, b) in blocks.iter().enumerate() {
+            z.push(u8::from(i + 1 == blocks.len()));
+            z.extend((b.len() as u16).to_le_bytes());
+            z.extend((!(b.len() as u16)).to_le_bytes());
+            z.extend(*b);
+        }
+        z.extend(((adler.1 << 16) | adler.0).to_be_bytes());
+        let crc = |d: &[u8]| {
+            !d.iter().fold(!0u32, |mut c, &b| {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = (c >> 1) ^ (0xEDB8_8320 & (!(c & 1)).wrapping_add(1));
+                }
+                c
+            })
+        };
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |tag: &[u8; 4], data: &[u8]| {
+            png.extend((data.len() as u32).to_be_bytes());
+            let body: Vec<u8> = tag.iter().chain(data).copied().collect();
+            png.extend(&body);
+            png.extend(crc(&body).to_be_bytes());
+        };
+        let mut head = (w as u32).to_be_bytes().to_vec();
+        head.extend((h as u32).to_be_bytes());
+        head.extend([8, 2, 0, 0, 0]);
+        chunk(b"IHDR", &head);
+        chunk(b"IDAT", &z);
+        chunk(b"IEND", &[]);
+        png
+    }
+
+    /// #1218: every way a tower reads an image (the Qwen-VL processors' resize, Muse Spark's grid of tokens, Pixtral's longest side, tiles, MiniCPM-V's
+    /// slices, Nemotron 3.5's grid of patches) gives a picture of an extreme shape no more tokens than the tower is sized for (`Prep::most_tokens`), or refuses it: 1 x 10,000,
+    /// 10,000 x 1, and sizes about each rounding's edge.
+    #[test]
+    fn an_extreme_picture_has_no_more_tokens_than_its_tower_is_sized_for() {
+        let plain = |lo: usize, hi: usize| Prep {
+            min_pixels: lo,
+            max_pixels: hi,
+            image_token: 7,
+            patch: 16,
+            merge: 2,
+            frames: 2,
+            place: "<i>",
+            tiles: None,
+            slices: None,
+            tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: None,
+        };
+        let tokens = Prep { min_pixels: 28 * 28, max_pixels: 16 * 28 * 28, patch: 14, tokens: Some(TokenCut { most: 16, marks: Some([5, 6]) }), ..plain(0, 0) };
+        let pixtral = Prep {
+            min_pixels: 1,
+            max_pixels: 256 * 256,
+            frames: 1,
+            pixtral: Some(PixCut { longest: 256, mean: [0.5; 3], std: [0.5; 3], marks: [5, 6] }),
+            ..plain(0, 0)
+        };
+        let tiles = Prep {
+            min_pixels: 16,
+            max_pixels: 48,
+            patch: 2,
+            merge: 1,
+            frames: 1,
+            tiles: Some((crate::runtime::kinds::Tiles { side: 4, grids: vec![(4, 4), (4, 8), (8, 4)] }, 1)),
+            ..plain(0, 0)
+        };
+        let nemotron = Prep {
+            min_pixels: 1,
+            max_pixels: 1024 * 16 * 16,
+            frames: 1,
+            grid: Some(GridCut { least: 64, most: 1024, mean: [0.5; 3], std: [0.5; 3], marks: [5, 6] }),
+            ..plain(0, 0)
+        };
+        let preps = [
+            ("qwen", plain(65536, 16_777_216)),
+            ("qwen at its least", plain(65536, 65536)),
+            ("muse", tokens),
+            ("pixtral", pixtral),
+            ("tiles", tiles),
+            ("slices", minicpm_slices(448)),
+            ("nemotron", nemotron),
+        ];
+        let shapes = [(1, 10_000), (10_000, 1), (1, 63), (63, 1), (2, 400), (1, 449), (17, 3365), (31, 6200), (33, 6600), (1, 1)];
+        for (name, prep) in &preps {
+            for &(h, w) in &shapes {
+                if let Ok(img) = prep.image(&grey_png(w, h)) {
+                    assert!(img.tokens() <= prep.most_tokens(), "{name}: {w} x {h}: {} tokens, the tower sized for {}", img.tokens(), prep.most_tokens());
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_resize_that_keeps_a_flat_image_flat() {
         let rgb: Vec<u8> = (0..37 * 23).flat_map(|_| [200u8, 10, 99]).collect();
@@ -3084,7 +3239,7 @@ mod tests {
         let most = [(36, 36), (8, 11), (15, 5), (14, 25), (55, 73), (73, 55), (1, 1), (1, 1), (4, 179), (39, 69), (19, 19), (28, 12)];
         let few = [(16, 16), (8, 11), (15, 5), (12, 21), (14, 18), (18, 14), (1, 1), (1, 1), (2, 113), (12, 21), (16, 16), (24, 10)];
         for ((&(h, w), &a), &b) in sizes.iter().zip(&most).zip(&few) {
-            assert_eq!((token_grid(h, w, 28, 4096), token_grid(h, w, 28, 256)), (a, b), "{h} x {w}");
+            assert_eq!((token_grid(h, w, 28, 4096), token_grid(h, w, 28, 256)), (Some(a), Some(b)), "{h} x {w}");
         }
         let product = |a: [i64; 2], b: [i64; 2]| [(a[0], b[0]), (a[0], b[1]), (a[1], b[0]), (a[1], b[1])];
         for (a, b, want) in [
