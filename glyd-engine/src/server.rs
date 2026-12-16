@@ -10919,7 +10919,7 @@ pub(crate) mod tests {
     }
 
     /// A request by the id its reply carries: running while it runs; a cancel (POST /v1/glyd/requests/ID/cancel) makes it cancelling, then ended, cancelled, once the engine has let go of its sequences, its stream
-    /// ended as a client's stop ends one (a finish reason, [DONE]); a client that goes away ends it the same way (`client gone`); a running request's id is not taken by another; a request that runs to its end is
+    /// ended with the finish reason `cancelled` and [DONE]; a client that goes away ends it the same way (`client gone`); a running request's id is not taken by another; a request that runs to its end is
     /// ended, finished, before its answer is sent; an id no request has is not found.
     #[test]
     fn a_request_by_its_id_its_cancel_and_its_end() {
@@ -10954,7 +10954,7 @@ pub(crate) mod tests {
         assert_eq!((at(&s, &["cancel"]).as_str(), at(&s, &["how"]).as_str()), (Some("asked"), Some("cancelled")), "{s:?}");
         let mut rest = String::new();
         r.read_to_string(&mut rest).unwrap();
-        assert!(rest.contains("\"finish_reason\":\"stop\"") && rest.contains("data: [DONE]"), "{rest}");
+        assert!(rest.contains("\"finish_reason\":\"cancelled\"") && rest.contains("data: [DONE]"), "{rest}");
         // ended, its id may be given again; a client that goes away ends its request as a cancel does
         let (r, id) = first_event(addr, body);
         drop(r);

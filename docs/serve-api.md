@@ -1509,8 +1509,8 @@ data: [DONE]
 
 - The first event of each choice carries the role and `"content":""`. A delta carries `reasoning_content` and `reasoning`
   (the same text), or `content`, or `tool_calls`.
-- `finish_reason`: `stop` (the end token, a stop string or stop token, or a cancel: below), `length` (`max_tokens`, or the
-  context full), `tool_calls`.
+- `finish_reason`: `stop` (the end token, a stop string or stop token), `length` (`max_tokens`, or the
+  context full), `tool_calls`, `cancelled` (a cancel by id, a cancel of all, or the client gone: below).
 - The usage event (`"choices":[]`) comes only with `stream_options.include_usage` (or, for every stream, where the operator says
   `--enable-force-include-usage`, vLLM's flag: every chunk then carries the usage so far too, as with `continuous_usage_stats`). Then `data: [DONE]`, and the chunked
   body ends. With `continuous_usage_stats: true` beside it (vLLM's field), every chunk carries the usage so far in
@@ -1806,8 +1806,8 @@ curl -s -X POST -H "Authorization: Bearer $GLYD_API_KEY" http://127.0.0.1:8238/v
   of the engine of that day, which read the whole prompt first; it has not been measured on this one.
 - A client that closes its connection is cancelled the same way, seen at the next write or within a second: `ended` 0.031 s
   after curl was killed in the record.
-- A cancelled request whose client still reads gets the end of a client's stop: finish_reason `stop`, the usage, `[DONE]`.
-  The status says `cancelled`.
+- A cancelled request whose client still reads gets its end: finish_reason `cancelled` (Ollama's `done_reason` too; Anthropic's
+  `stop_reason` stays `end_turn`, which has no other word for it), the usage, `[DONE]`. The status says `cancelled`.
 - `ended` is said once every choice's thread has seen its sequence's end from the engine, before the reply's last bytes go
   out. Nothing is freed then: the KV and the state are made at load and the next request uses them (what a finished request leaves is kept for its conversation's next turn).
 - The last 64 ended requests are kept; an id given again under the same key names the new request. Ids are matched as the path has them (no
