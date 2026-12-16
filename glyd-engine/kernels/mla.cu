@@ -138,12 +138,15 @@ extern "C" __global__ void scatter_rows(const bf16* src, int ss, bf16* dst, int 
 // in fp32 and rounded once; cos and sin bf16 [positions, pairs] (the executor's rotary tables, transformers' bf16 cos and sin). The latent attention's queries and shared
 // key part, and its indexer's queries and keys, before they are cached or scored. Grid (rows, heads), a thread a pair; a row at a negative position (a graph's padding row) is left.
 // `half`: pair j is channels off + j and off + j + pairs instead, the same angle (the halves' pairing: ERNIE's indexer's, `kinds::Indexer::rope_style`).
-extern "C" __global__ void mla_rope(bf16* x, int xs, int hs, int off, const int* pos, const bf16* cs, const bf16* sn, int pairs, int half) {
+// `rpos` (null: none): the rows' M-RoPE positions [rows, 6] (attn.cu's `Att::rpos`), pair j turned at the position `mrope_ax(rax, j)` says instead of pos[i] (Hy4's
+// images: an image's tokens at their rows and columns); pos still says whether the row is one.
+extern "C" __global__ void mla_rope(bf16* x, int xs, int hs, int off, const int* pos, const bf16* cs, const bf16* sn, int pairs, int half, const int* rpos, unsigned long long rax) {
     const int j = threadIdx.x;
     if (j >= pairs || pos[blockIdx.x] < 0) return;
     bf16* p = x + (size_t)blockIdx.x * xs + (size_t)blockIdx.y * hs + off + (half ? j : 2 * j);
     bf16* q = p + (half ? pairs : 1);
-    const size_t t = (size_t)pos[blockIdx.x] * pairs + j;
+    const int at = rpos ? rpos[6 * blockIdx.x + mrope_ax(rax, j)] : pos[blockIdx.x];
+    const size_t t = (size_t)at * pairs + j;
     const float c = b2f(cs[t]), s = b2f(sn[t]), a = b2f(p[0]), b = b2f(q[0]);
     p[0] = f2b(a * c - b * s);
     q[0] = f2b(b * c + a * s);
