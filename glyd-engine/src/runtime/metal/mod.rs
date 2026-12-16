@@ -44,6 +44,41 @@ impl AppleGpu {
     }
 }
 
+/// Whether the Metal backend runs the description of the model whose config is `c`, or why not, in words (none but a Mac's build runs it).
+pub fn runs(c: &crate::runtime::config::ModelConfig) -> crate::ffi::Result<()> {
+    let d = crate::runtime::describe::describe_config(c)?;
+    #[cfg(target_os = "macos")]
+    {
+        model::dense_only(&d.desc)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = d;
+        crate::ffi::err("the Metal backend is a Mac's")
+    }
+}
+
+/// The model in `dir` on the Apple GPU (`model::MetalModel`), for sequences of up to `ctx` tokens, `users` at once; a Mac's build alone.
+pub fn load(dir: &std::path::Path, c: &crate::runtime::config::ModelConfig, ctx: usize, users: usize) -> crate::ffi::Result<Box<dyn crate::conv::Gen>> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut m = model::MetalModel::load(std::sync::Arc::new(gpu::Gpu::open()?), dir, c, ctx)?;
+        m.set_users(users);
+        Ok(Box::new(m))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dir, c, ctx, users);
+        crate::ffi::err("the Metal backend is a Mac's")
+    }
+}
+
+/// The bytes a plan on this GPU may take of the computer's `free` memory: no more than the working-set limit (the memory is one, the GPU's share of it the
+/// limit).
+pub fn budget(g: &AppleGpu, free: u64) -> u64 {
+    free.min(g.working_set.saturating_sub(g.allocated))
+}
+
 /// How the working-set limit is raised, in words.
 pub const RAISE: &str = "sudo sysctl iogpu.wired_limit_mb=N raises the working-set limit until the next restart";
 

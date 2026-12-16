@@ -996,7 +996,7 @@ pub(crate) fn degrade_decision(yes: bool, config: Option<&str>, can_ask: bool) -
 pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &Asked, interactive: bool, ui: &RefCell<Ui>) -> Done<(Args, Option<Layout>)> {
     let same = || Ok((a.clone(), layout));
     // (the CPU backend, asked for: its one level is no GPU's ladder; `load_cpu` plans it in the computer's memory)
-    if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) {
+    if crate::plan::device_asked(a)?.is_some_and(crate::plan::RunsOn::in_host) {
         return same();
     }
     // (a glyd-v7 directory or a pre-packed repo is at its own level; a model whose config is not to be had is the paths' own to say)
@@ -2520,7 +2520,7 @@ fn lora_on(e: &mut dyn Gen, dir: &Path, c: &ModelConfig, asked: (Vec<crate::lora
 /// GPU). `--device gpu` is a GPU's run, refused as one where there is none.
 pub(crate) fn on_cpu(a: &Args) -> Done<bool> {
     Ok(match crate::plan::device_asked(a)? {
-        Some(d) => d == crate::plan::RunsOn::Cpu,
+        Some(d) => d.in_host(),
         None => no_gpu_here(),
     })
 }
@@ -2590,14 +2590,25 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     };
     crate::support::context_check(&name, fam, sh.max_ctx, asked)?;
     let most = sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX));
+    // (a Mac's GPU where it runs the model, at the lossless level: the Metal backend, planned within the GPU's working-set limit)
+    let metal = crate::plan::metal_choice(a, &c, !packed)?;
     let free = crate::offload::host_memory().unwrap_or(8 << 30);
+    let free = metal.as_ref().map_or(free, |g| crate::runtime::metal::budget(g, free));
     // (`serve --users N`: N sequences at once, a slot each, their keys and values each their own; `run` has one)
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
     let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, packed, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
     let why = if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) { "--device cpu" } else { "no GPU was found" };
-    ui.borrow_mut().line(&format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS));
+    match &metal {
+        Some(g) => {
+            ui.borrow_mut().line(&format!("{name} runs on the Metal backend of the {} (its own kernels, correct first: nothing on it is tuned yet).", g.name))
+        }
+        None => ui.borrow_mut().line(&format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS)),
+    }
     // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
     let line = match packed {
+        _ if metal.is_some() => {
+            format!("Plan: penguin (lossless) on the Metal backend: {}.", fit.text().replace("the computer's memory", "the unified memory"))
+        }
         true => cpu_level_line(level_name(layout), &fit.text()),
         // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
         false => cpu_plan_line(crate::quantized::lossy_source(&base).as_ref(), &fit.text()),
@@ -2644,6 +2655,34 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let cd = dir_config(&dir, &name)?;
     ui.borrow_mut().status(&loading_status(&name, false));
     crate::runtime::reference::set_threads(threads);
+    // (the Apple GPU: the model's weights on it, a slot's keys and values for each user)
+    if let Some(g) = &metal {
+        let e = crate::runtime::metal::load(&dir, &cd, fit.context, users)
+            .map_err(|e| Refusal::unsupported(format!("{name} on the Metal backend: {}", e.msg), "Run it on the CPU backend: --device cpu"))?;
+        let held = e.held();
+        let tok = Tok::load_with(&dir, &cd).map_err(cannot)?;
+        let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
+        let mut defaults = sampler::generation_defaults(&dir);
+        sampling_defaults(a, &mut defaults)?;
+        let line = format!(
+            "Ready in {}: {name} on the {} (Metal), {} of weights in its unified memory, {} tokens of context, {}.",
+            fmt_time(t0.elapsed().as_secs_f64()),
+            g.name,
+            gib(held.as_ref().map_or(0, |h| h.weights)),
+            fit.context,
+            match users {
+                1 => "one user at a time".to_string(),
+                n => format!("{n} users at once (each step runs their tokens one after another)"),
+            }
+        );
+        let info = (!served.is_empty()).then(|| {
+            let weights = "penguin level: the release's weights as stored (lossless), on the Metal backend".to_string();
+            let about = about(served, &dir, requested(served, a.has("lossy")), level_name(layout), true, &weights, held.as_ref(), None);
+            server::Info { about, gpu: None, held, concurrency: users, window: fit.context, refused: &[], started }
+        });
+        let vocab = cd.num("vocab_size").unwrap_or(0);
+        return Ok((e, tok, chat, defaults, vocab, line, info));
+    }
     let e = match packed {
         true => crate::runtime::cpu::CpuModel::load_saved(&dir, &cd, fit.context, threads),
         false => crate::runtime::cpu::CpuModel::load(&dir, &cd, fit.context),
