@@ -528,7 +528,7 @@ mod tests {
     fn a_request_reads_an_item_once_and_gives_its_hold_back_when_answered() {
         let b = Arc::new(Budget::new(1 << 30, 2));
         let fetched = AtomicUsize::new(0);
-        let item = || Image { gh: 0, gw: 0, patches: vec![0; 1000], merge: 1, key: 1, tiles: None, slices: None, marks: None, clip: None };
+        let item = || Image { gh: 0, gw: 0, patches: vec![0; 1000], merge: 1, key: 1, tiles: None, slices: None, marks: None, clip: None, newline: false };
         let one = |key: &str| {
             read(
                 &b,
@@ -581,7 +581,18 @@ mod tests {
                         },
                         |x| {
                             let (_, _, rgb) = crate::pixels::rgb(x).map_err(crate::ffi::Error)?;
-                            Ok(Image { gh: 0, gw: 0, patches: vec![0; rgb.len() / 1000], merge: 1, key: 0, tiles: None, slices: None, marks: None, clip: None })
+                            Ok(Image {
+                                gh: 0,
+                                gw: 0,
+                                patches: vec![0; rgb.len() / 1000],
+                                merge: 1,
+                                key: 0,
+                                tiles: None,
+                                slices: None,
+                                marks: None,
+                                clip: None,
+                                newline: false,
+                            })
                         },
                     )
                     .map(|_| ())

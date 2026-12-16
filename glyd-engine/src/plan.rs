@@ -1747,7 +1747,8 @@ pub fn host_own(experts: u64) -> u64 {
 /// The memory a machine of `ram_free` bytes free is taken to have in all where nothing says: its free memory is seven eighths of it (the presets': 56
 /// GiB free of 64, 14 of 16, 112 of 128).
 pub fn total_of_free(ram_free: u64) -> u64 {
-    ram_free / 7 * 8
+    // (a machine file may say any number: one near the top of u64 does not overflow)
+    (ram_free / 7).saturating_mul(8)
 }
 
 /// The margin kept for the system on a machine of `total` bytes of memory (None: it does not say): what `asked` says (`--host-margin`), else the
@@ -8899,6 +8900,15 @@ pub mod sizing {
 mod tests {
     use super::*;
     use crate::runtime::config::mc;
+
+    #[test]
+    fn a_machine_of_any_free_memory_has_a_total() {
+        // (a machine file may say any number; found by the fuzzer: the top of u64 overflowed)
+        assert_eq!(total_of_free(56 << 30), 64 << 30);
+        assert_eq!(total_of_free(0), 0);
+        assert_eq!(total_of_free(u64::MAX), u64::MAX);
+        assert_eq!(total_of_free(u64::MAX / 8 * 7), u64::MAX / 8 * 7 / 7 * 8);
+    }
 
     // (the tests by subject, a file each in src/plan/tests/)
     mod dense;
