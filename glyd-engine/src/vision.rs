@@ -172,15 +172,9 @@ pub fn patch_grid(h: usize, w: usize, patch: usize, merge: usize, least: usize, 
     if rem != 0 {
         tw = if !over(th, tw + merge - rem) { tw + merge - rem } else { merge.max(tw - rem) };
     }
-    // (the cap: the longer side lowered to the whole blocks that fit beside the other)
-    if over(th, tw) {
-        if th >= tw {
-            th = most / tw / merge * merge;
-        } else {
-            tw = most / th / merge * merge;
-        }
-    }
-    (th >= merge && tw >= merge && !over(th, tw)).then_some((th, tw))
+    // (the cap: the longer side lowered to the whole blocks that fit beside the other, `capped` in blocks of merge x merge patches)
+    let (bh, bw) = capped(th / merge, tw / merge, most / (merge * merge))?;
+    Some((bh * merge, bw * merge))
 }
 
 /// An image as Pixtral's processor reads it (transformers' `PixtralImageProcessor` with its torchvision resize, the class transformers loads by default):
@@ -1503,7 +1497,7 @@ fn smart_resize(h: usize, w: usize, min_pixels: usize, max_pixels: usize, factor
     Ok((bh * factor, bw * factor))
 }
 
-/// A grid of `a` x `b` blocks held to at most `most` blocks: as it is where it fits, else its longer side lowered to the blocks that fit beside the
+/// A grid of `a` x `b` blocks held to at most `most` blocks (`smart_resize`, `token_grid`, `patch_grid`): as it is where it fits, else its longer side lowered to the blocks that fit beside the
 /// other (checked: a product past `usize` is past `most`). None where a side has no block, or a block a side does not fit.
 fn capped(a: usize, b: usize, most: usize) -> Option<(usize, usize)> {
     let (a, b) = match a.checked_mul(b) {
