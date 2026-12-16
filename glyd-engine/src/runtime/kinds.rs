@@ -2617,6 +2617,14 @@ pub enum TowerMixer {
     /// image's edge), or over every patch of its image where `window` is 0. Where `theta` is 0 nothing is turned (Hy4's layers: the plain layer over
     /// the whole image, heads of up to 96).
     Windowed { heads: usize, act: Act, theta: f64, window: usize },
+    /// Pixtral's attention (Mistral 3's and Mistral Large's towers: transformers' `PixtralAttention`): `Attention`'s with as many key heads as query
+    /// heads, products with no bias (roles `q`, `k`, `v`, `o`) and no norm of a head; the queries and keys turned by Pixtral's 2-D rotary of the
+    /// patch's row and column (from 0): the first quarter of a head's channels by its row on the even frequencies of theta^(-2j / head) (j < head / 2),
+    /// the second quarter by its column on the odd ones, twice over (`rotate_half`), each angle's cos and sin rounded to bf16 (the class casts its tables
+    /// to the rows' type), the turn in f32 rounded once. Each patch attends over every patch of its image; the scores scaled by head^-0.5. Where
+    /// `interleaved`, the release keeps each head's q and k rows in the pairs Mistral's own code turns (channels 2i and 2i + 1 the pair of angle i:
+    /// transformers' conversion permutes them for `rotate_half`), and they are turned so: the same scores.
+    Axial { heads: usize, theta: f64, interleaved: bool },
 }
 
 /// The window (its number, in the windows' row order) of the patch at `row`, `col` of an image `gw` patches wide, for windows of `window` patches a
@@ -2733,6 +2741,11 @@ pub struct Projector {
     pub out: usize,
     pub bias: bool,
     pub merged_norm: Option<f32>,
+    /// Mistral 3's projector (transformers' `Mistral3MultiModalProjector`): the row's norm an RMS norm with a weight alone (role `proj_norm`, the square
+    /// mean in f32, the normed row rounded, then the weight's product rounded), and each block's rows as one row of their channels interleaved (channel c
+    /// of its patch k at c merge^2 + k: torch's `unfold`) through a product with no bias into the tower's width (role `proj_merge`, the patch merger's
+    /// `merging_layer`) before the first product.
+    pub merging: bool,
 }
 
 /// The derived form, with `merged_norm` said only where it is set: LFM3-VL's projector reads as it did before the field (the digests of
@@ -2743,6 +2756,9 @@ impl std::fmt::Debug for Projector {
         d.field("norm_eps", &self.norm_eps).field("hidden", &self.hidden).field("act", &self.act).field("out", &self.out).field("bias", &self.bias);
         if let Some(e) = self.merged_norm {
             d.field("merged_norm", &e);
+        }
+        if self.merging {
+            d.field("merging", &true);
         }
         d.finish()
     }
@@ -2833,6 +2849,10 @@ pub enum ImagePositions {
     /// (columns + 1) tokens at M-RoPE positions (p, p + its row, p + its column) from the image's first position p, the text after it from p + the
     /// larger of rows and columns + 1 (the Qwen-VL processors' reading of that grid); the text's rotary is M-RoPE (t, h, w).
     Rows,
+    /// Pixtral's processor's (transformers' `PixtralProcessor`): each row of the image's blocks a run of the image token, ended by the splice's first mark
+    /// (`[IMG_BREAK]`), the last row by its second (`[IMG_END]`); the rows written over the runs in order, each token at its place in the sequence (the
+    /// text's own rotary), the marks the text's tokens.
+    Lines,
 }
 
 impl TowerDesc {
@@ -2844,7 +2864,8 @@ impl TowerDesc {
                 TowerMixer::Attention { heads, .. }
                 | TowerMixer::Plain { heads, .. }
                 | TowerMixer::WindowMerge { heads, .. }
-                | TowerMixer::Windowed { heads, .. } => Some(self.hidden / heads),
+                | TowerMixer::Windowed { heads, .. }
+                | TowerMixer::Axial { heads, .. } => Some(self.hidden / heads),
                 TowerMixer::GatedConv { .. } => None,
             })
             .max()

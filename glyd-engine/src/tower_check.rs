@@ -295,6 +295,7 @@ pub fn run(a: &Args) -> Result<()> {
         .iter()
         .map(|l| match l.mixer {
             TowerMixer::Attention { .. } => "attention",
+            TowerMixer::Axial { .. } => "attention over the image",
             TowerMixer::GatedConv { .. } => "convolution",
             TowerMixer::Plain { .. } => "plain",
             TowerMixer::WindowMerge { .. } => "window merge",

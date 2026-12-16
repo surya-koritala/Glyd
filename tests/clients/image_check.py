@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north|muse|muse-glimmer|hy4-vl DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north|muse|muse-glimmer|hy4-vl|mistral-vl DIR --servable`), and the
 refusal of an image by a model that reads text alone; clips of audio on the one whose family reads them too (Muse Spark's). The models' words are random
 characters: what is checked is what a client can rely on whatever the weights write. Each picture and clip is made here and sent as base64 or a data:
 URL, so nothing is fetched.
@@ -116,6 +116,8 @@ class Settings:
         tower = config["vision_config"]
         self.patch = tower["patch_size"]
         self.marks = lambda w, h: 0
+        # (the marks a picture's own grid adds to the prompt, beside its tokens: Pixtral's, a row's end each)
+        self.row_marks = lambda w, h: 0
         if config.get("model_type") == "minicpmv4_7":
             # (a thumbnail and slices, MiniCPM-V's processor's arithmetic: its settings in preprocessor_config.json, the class's 448 a side)
             pre = json.load(open(f"{directory}/preprocessor_config.json"))
@@ -126,6 +128,16 @@ class Settings:
             self.marks = lambda w, h: 5 + 2 * (len(self.crops(w, h)) - 1) + max(0, self.grid(w, h)[0] - 1)
             return
         ip = json.load(open(f"{directory}/processor_config.json"))["image_processor"]
+        if config.get("model_type") == "mistral_large4":
+            # (Pixtral's processor: the longest side at most its longest edge, lowered to the side of the server's 1,048,576 pixels, each side up to whole
+            # blocks; a row of blocks' tokens then a mark, the break's or the last row's end)
+            self.image_token = config["image_token_index"]
+            self.block = self.patch * config.get("spatial_merge_size", 2)
+            self.longest = min(ip["size"]["longest_edge"], math.isqrt(1 << 20))
+            self.tokens = lambda w, h: self.pixtral(w, h)[0] * self.pixtral(w, h)[1]
+            self.marks = lambda w, h: self.pixtral(w, h)[0]
+            self.row_marks = self.marks
+            return
         if config.get("model_type") in ("muse_spark", "muse_glimmer"):
             # (Muse Spark's processor, which is Muse Glimmer's: the image resized whole to the grid of blocks of 2 x 2 patches nearest its shape within its count of tokens, the
             # count lowered to the server's 1,048,576 pixels; its tokens between two marks)
@@ -151,6 +163,13 @@ class Settings:
             if config.get("model_type") == "hy_v4_vl":
                 # (Hy4's: each row of blocks ends with a token of its own, the merger's line end)
                 self.tokens = self.lines
+
+    def pixtral(self, w, h):
+        """Pixtral's processor's rows and columns of blocks: both sides divided by the larger of each over the longest side and floored where that is past 1."""
+        ratio = max(h / self.longest, w / self.longest)
+        if ratio > 1:
+            h, w = int(math.floor(h / ratio)), int(math.floor(w / ratio))
+        return (h - 1) // self.block + 1, (w - 1) // self.block + 1
 
     def whole(self, w, h):
         f = self.block
@@ -338,7 +357,8 @@ def see(url, directory):
         assert other[2] == said[0][2] and (other[0], other[3]) != (said[0][0], said[0][3]), (other, said[0])
         # (and another picture in its place is another prompt)
         other = ask([{"role": "user", "content": [image_part("tall"), text_part("What is in the picture?")]}], ignore_eos=True)
-        assert other["usage"]["prompt_tokens"] - said[0][2] == count["tall"] - count["wide"], (other["usage"], said[0][2])
+        rows = s.row_marks(*SIZES["tall"]) - s.row_marks(*SIZES["wide"])
+        assert other["usage"]["prompt_tokens"] - said[0][2] == count["tall"] - count["wide"] + rows, (other["usage"], said[0][2])
 
     @check
     def a_large_image_is_its_tokens():
