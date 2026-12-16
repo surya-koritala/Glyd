@@ -315,10 +315,11 @@ impl Choice {
         }
         d.lps = std::mem::take(&mut self.pending);
         let mut finish_reason = match finish {
-            _ if self.stops.hit => "stop",
+            // (stopped where its text ended it: a stop string, or the mark of a tool's answer the model began to write)
+            _ if self.stopped() => "stop",
             Finish::Length => "length",
             Finish::Stop => "stop",
-            // (stopped by its flag with no stop string found: a cancel by id, a cancel of all, or a client gone)
+            // (stopped by its flag with nothing in its text that ended it: a cancel by id, a cancel of all, or a client gone)
             Finish::Stopped => "cancelled",
         };
         let (mut calls, mut content) = (Vec::new(), Some(self.content.clone()));
