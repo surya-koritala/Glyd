@@ -7,8 +7,8 @@
 //!
 //! Like the CPU backend it is a scheduler's step of a sequence a slot (`ModelStep` in slot mode) and the `Gen` of `run`'s one answer: each slot has its own
 //! keys and values for the whole context, made the first time the slot is used.
-use super::gpu::{Arg, Buf, Gpu};
-use super::seam::{over, Mat};
+use super::gpu::{AttnShape, Buf, Gpu};
+use super::seam::Mat;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::{eos_ids, ModelConfig};
 use crate::runtime::describe::Described;
@@ -164,11 +164,15 @@ fn attn_ok(a: &Attn) -> Result<()> {
     if !plain {
         return err("the Metal backend runs full causal attention with no window, sinks, gate, cap, bias or other part of its own yet");
     }
+    let wide = |a: usize, b: usize| a.checked_mul(b).is_none_or(|n| n > 1 << 24);
+    if wide(a.heads, a.head_dim.max(a.v_head_dim)) || wide(a.kv_heads, a.head_dim.max(a.v_head_dim)) {
+        return err(format!("{} heads of {}: past what the Metal backend sizes", a.heads, a.head_dim.max(a.v_head_dim)));
+    }
     let norm_ok = |n: &Option<Norm>| n.as_ref().is_none_or(|n| n.kind == NormKind::Rms && n.weight != NormWeight::InputPlusOne);
     if !norm_ok(&a.q_norm) || !norm_ok(&a.k_norm) {
         return err("the Metal backend runs RMS norms of the queries and keys");
     }
-    if a.heads % a.kv_heads.max(1) != 0 || a.v_head_dim > 256 {
+    if a.heads == 0 || a.kv_heads == 0 || a.head_dim == 0 || a.v_head_dim == 0 || a.heads % a.kv_heads != 0 || a.v_head_dim > 256 {
         return err(format!(
             "{} query heads over {} key heads, values of {}: the Metal backend groups them evenly, values of at most 256",
             a.heads, a.kv_heads, a.v_head_dim
@@ -176,7 +180,7 @@ fn attn_ok(a: &Attn) -> Result<()> {
     }
     if let Some(r) = &a.rope {
         let moves = matches!(r.scaling, RopeScaling::DynamicNtk { .. } | RopeScaling::LongRope { .. });
-        if moves || r.mrope.is_some() || r.dim > a.head_dim {
+        if moves || r.mrope.is_some() || r.dim > a.head_dim || r.dim % 2 != 0 {
             return err("the Metal backend runs a rotary whose angles do not move with the sequence's length, of text positions, within the head");
         }
     }
@@ -232,7 +236,8 @@ impl MetalModel {
                 if s.len() != 2 || s[1] != dm || s[0] < desc.vocab {
                     return err(format!("{h}: {s:?}, not [{}, {dm}]", desc.vocab));
                 }
-                Some(Mat::new(&gpu, s[0], dm, &v)?)
+                // (the vocabulary's rows alone: a head of more rows than the vocabulary writes no logit past it)
+                Some(Mat::new(&gpu, desc.vocab, dm, &v[..desc.vocab * dm])?)
             }
             None => None,
         };
@@ -288,7 +293,8 @@ impl MetalModel {
             });
         }
         let chunk = CHUNK.min(ctx.max(1));
-        let scratch = Self::scratch(&gpu, &desc, &layers, chunk)?;
+        let head_rows = head.as_ref().unwrap_or(&embed).rows;
+        let scratch = Self::scratch(&gpu, &desc, &layers, chunk, head_rows)?;
         Ok(MetalModel {
             gpu,
             desc,
@@ -306,7 +312,8 @@ impl MetalModel {
         })
     }
 
-    fn scratch(gpu: &Gpu, desc: &ModelDesc, layers: &[Layer], rows: usize) -> Result<Scratch> {
+    /// The scratch of passes of up to `rows` tokens; the logits' buffer holds the head's `head_rows` (a tied head's: the embedding's rows).
+    fn scratch(gpu: &Gpu, desc: &ModelDesc, layers: &[Layer], rows: usize, head_rows: usize) -> Result<Scratch> {
         let d = desc.hidden;
         let (mut qw, mut kw, mut aw, mut iw) = (0, 0, 0, 0);
         for l in layers {
@@ -333,7 +340,7 @@ impl MetalModel {
             u: f(iw)?,
             pos: f(1)?,
             last: gpu.buffer(4 * d)?,
-            logits: gpu.buffer(4 * desc.vocab)?,
+            logits: gpu.buffer(4 * head_rows)?,
         })
     }
 
@@ -409,9 +416,8 @@ impl MetalModel {
         s.pos.write(0, &pos);
         let g = self.gpu.clone();
         let mut p = g.pass()?;
-        let norm = |p: &mut super::gpu::Pass, n: &NormW, x: &Buf, y: &Buf, dim: usize, rows: usize| {
-            p.run("rms_norm", &[Arg::B(x), Arg::B(&n.w), Arg::B(y), Arg::U32(dim as u32), Arg::F32(n.eps), Arg::U32(n.mode)], (rows, 1, 1))
-        };
+        let norm = |p: &mut super::gpu::Pass, n: &NormW, x: &Buf, y: &Buf, dim: usize, rows: usize| p.rms_norm(x, 0, &n.w, y, dim, rows, n.eps, n.mode);
+        let ctx = self.ctx;
         let mut cache = self.seqs[slot].kv.iter();
         for l in &self.layers {
             match l {
@@ -428,53 +434,29 @@ impl MetalModel {
                         norm(&mut p, n, &s.k, &s.k, *hd, t * kv)?;
                     }
                     if let Some(r) = rope {
-                        for (b, h) in [(&s.q, *heads), (&s.k, *kv)] {
-                            let args = [
-                                Arg::B(b),
-                                Arg::B(&s.pos),
-                                Arg::B(&r.inv),
-                                Arg::U32(h as u32),
-                                Arg::U32(*hd as u32),
-                                Arg::U32(r.dim),
-                                Arg::U32(r.style),
-                                Arg::F32(r.af),
-                            ];
-                            p.run("rope", &args, (h, t, 1))?;
-                        }
+                        p.rope(&s.q, &s.pos, &r.inv, *heads, *hd, r.dim as usize, r.style, r.af, t)?;
+                        p.rope(&s.k, &s.pos, &r.inv, *kv, *hd, r.dim as usize, r.style, r.af, t)?;
                     }
-                    p.run("kv_store", &[Arg::B(&s.k), Arg::B(kc), Arg::B(&s.pos), Arg::U32((kv * hd) as u32)], (t, 1, 1))?;
-                    p.run("kv_store", &[Arg::B(&s.v), Arg::B(vc), Arg::B(&s.pos), Arg::U32((kv * vd) as u32)], (t, 1, 1))?;
-                    let args = [
-                        Arg::B(&s.q),
-                        Arg::B(kc),
-                        Arg::B(vc),
-                        Arg::B(&s.a),
-                        Arg::B(&s.pos),
-                        Arg::U32(*heads as u32),
-                        Arg::U32(*kv as u32),
-                        Arg::U32(*hd as u32),
-                        Arg::U32(*vd as u32),
-                        Arg::F32(*scale),
-                    ];
-                    p.run("attention", &args, (*heads, t, 1))?;
+                    p.kv_store(&s.k, kc, &s.pos, kv * hd, t, ctx)?;
+                    p.kv_store(&s.v, vc, &s.pos, kv * vd, t, ctx)?;
+                    p.attention(&s.q, kc, vc, &s.a, &s.pos, AttnShape { heads: *heads, kv: *kv, hd: *hd, vd: *vd, scale: *scale }, t, ctx)?;
                     o.product(&mut p, &s.a, &s.o, t)?;
-                    p.run("add_scaled", &[Arg::B(&s.x), Arg::B(&s.o), Arg::U32((t * d) as u32), Arg::F32(*res)], over(t * d))?;
+                    p.add_scaled(&s.x, &s.o, t * d, *res)?;
                 }
                 Layer::Mlp { norm: nw, gate, up, down, res } => {
                     let i = gate.rows;
                     norm(&mut p, nw, &s.x, &s.h, d, t)?;
                     gate.product(&mut p, &s.h, &s.g, t)?;
                     up.product(&mut p, &s.h, &s.u, t)?;
-                    p.run("silu_mul", &[Arg::B(&s.g), Arg::B(&s.u), Arg::B(&s.g), Arg::U32((t * i) as u32)], over(t * i))?;
+                    p.silu_mul(&s.g, &s.u, &s.g, t * i)?;
                     down.product(&mut p, &s.g, &s.o, t)?;
-                    p.run("add_scaled", &[Arg::B(&s.x), Arg::B(&s.o), Arg::U32((t * d) as u32), Arg::F32(*res)], over(t * d))?;
+                    p.add_scaled(&s.x, &s.o, t * d, *res)?;
                 }
             }
         }
         // (the last token's row: the final norm, the head's product)
         let fw = &self.final_norm;
-        let args = [Arg::At(&s.x, 4 * (t - 1) * d), Arg::B(&fw.w), Arg::B(&s.last), Arg::U32(d as u32), Arg::F32(fw.eps), Arg::U32(fw.mode)];
-        p.run("rms_norm", &args, (1, 1, 1))?;
+        p.rms_norm(&s.x, 4 * (t - 1) * d, &fw.w, &s.last, d, 1, fw.eps, fw.mode)?;
         self.head.as_ref().unwrap_or(&self.embed).product(&mut p, &s.last, &s.logits, 1)?;
         p.wait()?;
         self.seqs[slot].held = start + t;
@@ -776,6 +758,58 @@ mod tests {
         }
         println!("greedy: {:?}", tok.decode(&out));
         println!("decode: metal {:.2} tokens a second, cpu {:.2}", n as f64 / sm, n as f64 / sc);
+    }
+
+    /// A checkpoint whose head has more rows than the config's vocabulary: the head is its first `vocab` rows, and a step writes `vocab` logits (a head of
+    /// all its rows wrote past the logits' buffer). A head of fewer rows is refused.
+    #[test]
+    fn a_head_of_more_rows_than_the_vocabulary_writes_the_vocabularys_logits() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        let d = crate::runtime::describe::describe(&config(false)).unwrap();
+        let mut t = tensors(&d, 704);
+        let head = d.head.clone().unwrap();
+        let (v, h) = (d.desc.vocab, d.desc.hidden);
+        t.insert(head.clone(), (vec![v + 4096, h], fill("wide head", (v + 4096) * h, -0.1, 0.1)));
+        let src = |n: &str| t.get(n).cloned();
+        let mut m = MetalModel::from_described(gpu.clone(), &d, &src, 64).unwrap();
+        let l = m.forward_last(0, &[1, 2, 3], 0).unwrap();
+        assert!(l.len() == v && l.iter().all(|x| x.is_finite()));
+        t.insert(head, (vec![v - 1, h], fill("short head", (v - 1) * h, -0.1, 0.1)));
+        let src = |n: &str| t.get(n).cloned();
+        assert!(MetalModel::from_described(gpu, &d, &src, 64).is_err());
+    }
+
+    /// A token at or past the vocabulary and a position at or past the context are refused before any kernel runs; the slot's sequence is as it was.
+    #[test]
+    fn tokens_past_the_vocabulary_and_positions_past_the_context_are_refused() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        let d = crate::runtime::describe::describe(&config(false)).unwrap();
+        let t = tensors(&d, 704);
+        let src = |n: &str| t.get(n).cloned();
+        let mut m = MetalModel::from_described(gpu, &d, &src, 64).unwrap();
+        let v = d.desc.vocab as u32;
+        for bad in [v, v + 1, u32::MAX] {
+            let e = m.forward_last(0, &[1, bad], 0).unwrap_err();
+            assert!(e.msg.contains("past the vocabulary"), "{}", e.msg);
+        }
+        for (tokens, at) in [(vec![1u32], 64usize), (vec![1], 65), (vec![1, 2], 63)] {
+            assert!(m.forward_last(0, &tokens, at).unwrap_err().msg.contains("the context holds 64"));
+        }
+        assert_eq!(m.held_tokens(), 0);
+        m.forward_last(0, &[1], 63).unwrap();
+    }
+
+    /// A config of no key heads, no query heads, no head width, or query heads that are no multiple of the key heads is refused in words.
+    #[test]
+    fn heads_the_kernels_cannot_group_are_refused() {
+        let base = crate::runtime::describe::describe(&config(false)).unwrap().desc;
+        for (heads, kv, hd) in [(8, 0, 32), (0, 2, 32), (8, 2, 0), (8, 3, 32)] {
+            let mut d = base.clone();
+            if let Body::Mixer(Mixer::Attention(a)) = &mut d.blocks[0].body {
+                (a.heads, a.kv_heads, a.head_dim) = (heads, kv, hd);
+            }
+            assert!(dense_only(&d).unwrap_err().msg.contains("block 0"), "{heads} {kv} {hd}");
+        }
     }
 
     /// What the backend does not run is refused in words: a sliding window.
