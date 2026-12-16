@@ -778,7 +778,7 @@ mod tests {
     #[test]
     fn fixture_validation_preserves_approval_and_final_bytes_without_duplicate_hashing() {
         use starlings_adapters::service::Error;
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::private_tempdir().unwrap();
         let directory = root.path().canonicalize().unwrap();
         let executable = directory.join("unlaunchable.bin");
         std::fs::write(&executable, b"fixture bytes").unwrap();
@@ -857,7 +857,7 @@ mod tests {
 
     #[test]
     fn durable_ownership_refuses_before_registry_without_mutating_records() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let digest: Digest = "1".repeat(64).try_into().unwrap();
         let record = ServiceRecord {

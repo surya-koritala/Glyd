@@ -26,7 +26,7 @@ fn token_link_profile_exports_one_private_snapshot_without_placement_or_native_a
 fn directed_probe(token_profile: bool) {
     use starlings_protocol::content_hash;
     use starlings_security::PrivateDir;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let co = root.join("coordinator");
     ok(&co, &["cluster", "init", "--listen", "127.0.0.1:0"]);
@@ -399,7 +399,7 @@ fn production_route(mode: &str) {
         catalog::{Catalog, seal},
     };
     use std::io::Write;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let coordinator = root.join("coordinator");
     ok(
@@ -1398,7 +1398,7 @@ fn mutation_reply_allows_observation(succeeded: bool, stderr: &str) -> bool {
 fn catalog_service_initialization_collisions_report_bounded_phases_and_preserve_state() {
     for collision in ["lock", "enrollment.sqlite", "cache", "authority.json"] {
         eprintln!("INIT_COLLISION_CASE={collision}");
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let state = temp.path().canonicalize().unwrap().join("init-collision");
         let mut lock = Some(starlings_security::StateLock::acquire(&state).unwrap());
         let retained = b"retained authority fixture";
@@ -1482,7 +1482,7 @@ fn catalog_service_initialization_collisions_report_bounded_phases_and_preserve_
 
 #[test]
 fn catalog_service_initialization_without_trace_remains_silent() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let state = temp.path().canonicalize().unwrap().join("untraced-init");
     let output = command_with_init_trace(
         &state,
@@ -1516,7 +1516,7 @@ fn catalog_service_cli_lock_poison_cannot_mask_later_command_results() {
         })
         .is_err()
     );
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let state = temp.path().canonicalize().unwrap().join("lock-poison");
     let output = command(&state, &["cluster", "status"]);
     assert!(!output.status.success());
@@ -1531,7 +1531,7 @@ fn catalog_service_cli_lock_poison_cannot_mask_later_command_results() {
 #[cfg(feature = "test-backend")]
 #[test]
 fn catalog_service_memory_collection_cannot_block_registry_contact() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let co = root.join("coordinator");
     let device = root.join("worker");
@@ -1625,7 +1625,7 @@ fn catalog_service_memory_collection_cannot_block_registry_contact() {
 #[test]
 fn catalog_service_observation_paths_match_and_record_paired_latency() {
     use std::io::Write;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let state = temp.path().canonicalize().unwrap().join("observation");
     ok(&state, &["cluster", "init", "--listen", "127.0.0.1:0"]);
     let mut daemon = Daemon::start(&state);
@@ -1750,7 +1750,7 @@ fn catalog_service_fixture_wait_stops_at_client_exit_deadline_and_accept_error()
 #[cfg(feature = "test-backend")]
 #[test]
 fn catalog_service_admin_reply_loss_is_unknown_after_one_authenticated_command() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let state = temp.path().canonicalize().unwrap().join("admin-reply-loss");
     starlings_security::PrivateDir::ensure(&state).unwrap();
     let listener = starlings_security::AdminListener::bind(
@@ -1829,7 +1829,7 @@ fn catalog_service_mutation_reply_requires_success_or_started_unknown() {
 fn catalog_service_publication_reply_loss_requires_active_observation_without_retry() {
     use std::io::Write;
     for (token, active) in [(false, true), (false, false), (true, true), (true, false)] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::private_tempdir().unwrap();
         let state = temp
             .path()
             .canonicalize()
@@ -2185,7 +2185,7 @@ impl Drop for Daemon {
 
 #[test]
 fn real_processes_enroll_roles_drain_leave_restart_and_preserve_data() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let coordinator = root.join("coordinator");
     ok(
@@ -2320,7 +2320,7 @@ fn real_processes_enroll_roles_drain_leave_restart_and_preserve_data() {
 
 #[test]
 fn invalid_configuration_and_endpoint_collision_fail_without_deleting_data() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let state = root.join("invalid");
     assert!(
@@ -2356,7 +2356,7 @@ fn invalid_configuration_and_endpoint_collision_fail_without_deleting_data() {
 #[cfg(unix)]
 #[test]
 fn termination_signal_uses_ordered_cleanup() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let state = temp.path().canonicalize().unwrap().join("signal");
     ok(&state, &["cluster", "init", "--listen", "127.0.0.1:0"]);
     for signal in ["-TERM", "-INT", "-HUP"] {
@@ -2399,7 +2399,7 @@ fn wait_status(daemon: &Daemon, expected: &str) -> String {
 #[test]
 fn windows_console_events_preserve_ordered_cleanup() {
     use std::os::windows::process::CommandExt;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     if std::env::var_os("STARLINGS_TEST_CONSOLE_READY").is_none() {
         let log = temp.path().join("console-launch.log");
         let output = fs::File::create(&log).unwrap();
@@ -2513,7 +2513,7 @@ fn wait_node(daemon: &Daemon, node: &str, status: &str) {
 }
 #[test]
 fn registry_process_restart_partition_drain_and_revocation() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let coordinator = root.join("coordinator");
     let device = root.join("worker");
@@ -2656,7 +2656,7 @@ fn registry_process_restart_partition_drain_and_revocation() {
 
 #[test]
 fn multiple_listeners_explicit_routes_and_topology_work_without_multicast() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let state = root.join("coordinator");
     ok(
@@ -2761,7 +2761,7 @@ fn multiple_listeners_explicit_routes_and_topology_work_without_multicast() {
 
 #[test]
 fn offline_leave_and_global_option_forms_preserve_identity() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let coordinator = root.join("coordinator");
     ok(
@@ -2803,7 +2803,7 @@ fn offline_leave_and_global_option_forms_preserve_identity() {
 
 #[test]
 fn resets_busy_database_and_broken_stdout_do_not_stop_the_daemon() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let state = temp.path().canonicalize().unwrap().join("resilience");
     ok(&state, &["cluster", "init", "--listen", "127.0.0.1:0"]);
     let log = state.join("test-daemon.log");
@@ -2864,7 +2864,7 @@ fn catalog_service_survives_failure_and_retains_pins_on_drain_and_restart() {
         PrivateDir,
         catalog::{Catalog, seal},
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let coordinator = root.join("coordinator");
     ok(
@@ -3276,7 +3276,7 @@ fn pipeline_cluster(
     use starlings_cli::routes::{PipelineRoute, PipelineStage};
     use starlings_protocol::*;
     use starlings_security::{ClientToken, PrivateDir};
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let coordinator = root.join("coordinator");
     ok(
@@ -3625,7 +3625,7 @@ fn sse_text(sse: &str) -> String {
 #[cfg(feature = "test-backend")]
 #[test]
 fn pipeline_fake_engine_drafts_give_the_plain_answer() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let model = temp.path().canonicalize().unwrap();
     let engine = PathBuf::from(BIN).canonicalize().unwrap();
     let (stages, manifest, layers) = pipeline_stages(
@@ -3711,7 +3711,7 @@ fn pipeline_fake_engine_drafts_give_the_plain_answer() {
 #[test]
 fn pipeline_fake_engine_web_ui_shows_the_split_and_chats_like_the_api() {
     use std::io::Write;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let model = temp.path().canonicalize().unwrap();
     let engine = PathBuf::from(BIN).canonicalize().unwrap();
     let (stages, manifest, layers) = pipeline_stages(
@@ -3847,7 +3847,7 @@ fn pipeline_fake_engine_web_ui_shows_the_split_and_chats_like_the_api() {
 #[cfg(feature = "test-backend")]
 #[test]
 fn pipeline_fake_engine_serves_two_requests_at_once() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let model = temp.path().canonicalize().unwrap();
     let engine = PathBuf::from(BIN).canonicalize().unwrap();
     let (stages, manifest, layers) = pipeline_stages_with(
@@ -3898,7 +3898,7 @@ fn pipeline_fake_engine_serves_two_requests_at_once() {
 #[cfg(feature = "test-backend")]
 #[test]
 fn pipeline_fake_engine_decodes_at_one_round_trip_a_token() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let model = temp.path().canonicalize().unwrap();
     let engine = PathBuf::from(BIN).canonicalize().unwrap();
     let (stages, manifest, layers) = pipeline_stages(
@@ -3958,7 +3958,7 @@ fn pipeline_fake_engine_decodes_at_one_round_trip_a_token() {
 #[cfg(feature = "test-backend")]
 #[test]
 fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let model = temp.path().canonicalize().unwrap();
     let engine = PathBuf::from(BIN).canonicalize().unwrap();
     let (stages, manifest, layers) = pipeline_stages(
@@ -4396,7 +4396,7 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
 #[cfg(all(feature = "test-backend", unix))]
 #[test]
 fn pipeline_fake_engine_a_killed_stage_or_engine_fails_its_requests_and_serves_after_restart() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let model = temp.path().canonicalize().unwrap();
     let engine = PathBuf::from(BIN).canonicalize().unwrap();
     let (stages, manifest, layers) = pipeline_stages_with(
@@ -4512,7 +4512,7 @@ fn pipeline_fake_engine_a_killed_stage_or_engine_fails_its_requests_and_serves_a
 #[cfg(feature = "test-backend")]
 #[test]
 fn pipeline_fake_engine_identical_checkpoints_work_at_different_paths() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let engine = PathBuf::from(BIN).canonicalize().unwrap();
     let (mut stages, manifest, layers) = pipeline_stages(
@@ -4555,7 +4555,7 @@ fn pipeline_fake_engine_phase_fault_matrix() {
                     eprintln!(
                         "FAULT_CASE sessions={sessions} stage={stage} engine={target_engine} phase={phase}"
                     );
-                    let temp = tempfile::tempdir().unwrap();
+                    let temp = crate::private_tempdir().unwrap();
                     let root = temp.path().canonicalize().unwrap();
                     let engine = PathBuf::from(BIN).canonicalize().unwrap();
                     let (mut stages, manifest, layers) = pipeline_stages_with(
@@ -4664,11 +4664,46 @@ fn pipeline_fake_engine_two_machine_up_join_and_saved_restart() {
     onboarding(2);
 }
 
+/// A base for `up`'s ports (STARLINGS_TEST_PORT_BASE), reserved for as long as the returned
+/// listener lives. Bases are slots 40 ports apart, so two never share a port; a slot is taken by
+/// binding its last port, which `up` never uses, and holding it, so a test in another process
+/// (another CI job on this machine) skips the slot even before `up` has bound the rest. Slots lie
+/// below the systems' ephemeral ranges (32768 and up), where outgoing connections take ports.
+#[cfg(all(feature = "test-backend", unix))]
+fn reserve_port_base() -> (u16, TcpListener) {
+    const SLOT: u16 = 40;
+    const SLOTS: u32 = 300; // 20000..32000
+    let offsets = [0u16, 9, 10, 19, 20, 21, 22, 29, 30, 31, 32];
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let first = std::process::id().wrapping_mul(7919) ^ nanos;
+    for attempt in 0..SLOTS {
+        let base = 20_000 + (first.wrapping_add(attempt) % SLOTS) as u16 * SLOT;
+        let Ok(claim) = TcpListener::bind(("127.0.0.1", base + SLOT - 1)) else {
+            continue;
+        };
+        // Free now (nothing else on this machine listens there); released before `up` binds.
+        let free = offsets
+            .iter()
+            .map_while(|o| TcpListener::bind(("127.0.0.1", base + o)).ok())
+            .count();
+        if free == offsets.len() {
+            return (base, claim);
+        }
+    }
+    panic!("no free ports for up");
+}
 #[cfg(all(feature = "test-backend", unix))]
 fn onboarding(machines: u32) {
     use std::{io::Write, os::unix::fs::PermissionsExt};
     static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
+    // ... at offsets from a base a test build moves: one whose ports are free now, so that jobs
+    // running side by side on one machine do not meet on 9741
+    let (base, _claim) = reserve_port_base();
+    let base = base.to_string();
     // Nested state paths must still fit the Unix socket path bound on macOS.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -4709,6 +4744,7 @@ fn onboarding(machines: u32) {
         let mut cmd = Command::new(BIN);
         cmd.env("PATH", &path)
             .env("HF_HUB_CACHE", &cache)
+            .env("STARLINGS_TEST_PORT_BASE", &base)
             .args(["--state-dir"])
             .arg(&state)
             // The stand-in has no fetch command: this succeeds only by reusing the cached pin.
@@ -4758,6 +4794,7 @@ fn onboarding(machines: u32) {
             let peer_log = fs::File::create(&peer_log_path).unwrap();
             let mut peer = Up(Command::new(BIN)
                 .env("PATH", &path)
+                .env("STARLINGS_TEST_PORT_BASE", &base)
                 .env("HF_HUB_CACHE", &cache)
                 .arg("--state-dir")
                 .arg(&peer_state)
@@ -4831,11 +4868,12 @@ fn onboarding(machines: u32) {
             "messages": [{"role": "user", "content": "hello"}], "max_tokens": 8,
             "temperature": 0.0, "top_p": 1.0, "seed": 1, "stream": true}))
         .unwrap();
-        let mut socket = TcpStream::connect("127.0.0.1:9750").unwrap();
+        let chat = format!("127.0.0.1:{}", base.parse::<u16>().unwrap() + 9);
+        let mut socket = TcpStream::connect(&chat).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:9750\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", token.bearer(), body.len()).unwrap();
+        write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {chat}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", token.bearer(), body.len()).unwrap();
         socket.write_all(&body).unwrap();
         let mut reply = String::new();
         socket.read_to_string(&mut reply).unwrap();
@@ -4921,7 +4959,7 @@ fn wait_stage_ready(cluster: &PipelineCluster, i: usize) {
 #[cfg(all(feature = "test-backend", unix))]
 #[test]
 fn pipeline_fake_engine_a_killed_first_stage_or_coordinator_recovers_after_restart() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let model = temp.path().canonicalize().unwrap();
     let engine = PathBuf::from(BIN).canonicalize().unwrap();
     let (stages, manifest, layers) = pipeline_stages_with(
@@ -5019,4 +5057,14 @@ fn pipeline_fake_engine_a_killed_first_stage_or_coordinator_recovers_after_resta
     wait_stage_ready(&cluster, 1);
     serves(&cluster);
     cluster.stop();
+}
+
+/// A temporary directory that only its owner can write, whatever the umask: a state directory's checks refuse a group-writable parent, and
+/// `tempfile::tempdir()` makes one under an umask of 002 (a desktop Linux user's default).
+fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
 }
