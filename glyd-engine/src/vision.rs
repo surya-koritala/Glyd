@@ -142,29 +142,45 @@ pub struct GridCut {
 /// The grid of patches (rows, columns) the release's processor resizes an image of `h` x `w` pixels to (its `_compute_target_patches`, its
 /// arithmetic in f64): each side's patches round(side / patch + 0.5) (Python's round, half to even), scaled down to at most `most` patches; scaled
 /// up to at least `least` (where `most` is more); then each side to a whole number of `merge`, up where the grid stays within `most`, else down (a
-/// block at least). None where a side has no patch.
+/// block at least). The release's rounding can leave a grid past `most` where a side is under a block (a long thin picture raised to a block, its
+/// other side kept): here the grid is never past `most`, the other side then lowered to the whole blocks that fit. None where a side has no patch,
+/// or no grid of a block a side fits in `most`.
 pub fn patch_grid(h: usize, w: usize, patch: usize, merge: usize, least: usize, most: usize) -> Option<(usize, usize)> {
+    if patch == 0 || merge == 0 || most < merge * merge {
+        return None;
+    }
     let near = |side: usize| (side as f64 / patch as f64 + 0.5).round_ties_even();
     let (ch, cw) = (near(h), near(w));
     let factor = (most as f64 / (ch * cw)).sqrt().min(1.0);
+    // (f64 to usize saturates: an absurd side is a huge count, held below)
     let (mut th, mut tw) = ((factor * ch).floor() as usize, (factor * cw).floor() as usize);
     if th == 0 || tw == 0 {
         return None;
     }
-    if most > least && th * tw < least {
+    let over = |a: usize, b: usize| a.checked_mul(b).is_none_or(|n| n > most);
+    let area = |a: usize, b: usize| a.checked_mul(b).unwrap_or(usize::MAX);
+    if most > least && area(th, tw) < least {
         let up = (least as f64 / (th * tw) as f64).sqrt();
         th = (up * th as f64).ceil() as usize;
         tw = (up * tw as f64).ceil() as usize;
     }
     let rem = th % merge;
     if rem != 0 {
-        th = if (th + merge - rem) * tw <= most { th + merge - rem } else { merge.max(th - rem) };
+        th = if !over(th + merge - rem, tw) { th + merge - rem } else { merge.max(th - rem) };
     }
     let rem = tw % merge;
     if rem != 0 {
-        tw = if th * (tw + merge - rem) <= most { tw + merge - rem } else { merge.max(tw - rem) };
+        tw = if !over(th, tw + merge - rem) { tw + merge - rem } else { merge.max(tw - rem) };
     }
-    Some((th, tw))
+    // (the cap: the longer side lowered to the whole blocks that fit beside the other)
+    if over(th, tw) {
+        if th >= tw {
+            th = most / tw / merge * merge;
+        } else {
+            tw = most / th / merge * merge;
+        }
+    }
+    (th >= merge && tw >= merge && !over(th, tw)).then_some((th, tw))
 }
 
 /// An image as Pixtral's processor reads it (transformers' `PixtralImageProcessor` with its torchvision resize, the class transformers loads by default):
@@ -2461,6 +2477,28 @@ mod tests {
         assert_eq!([g(230, 320), g(420, 150), g(400, 720), g(1500, 701)], [(28, 38), (54, 20), (26, 46), (94, 44)]);
         assert_eq!(super::patch_grid(32, 48, 16, 2, 4, 100), Some((2, 4)));
         assert_eq!(super::patch_grid(4000, 4000, 16, 2, 1024, 4096), Some((64, 64)));
+    }
+
+    /// `patch_grid` never gives a grid past its most, both sides whole blocks: long thin pictures (whose release's rounding raises a side of a patch
+    /// to a block beside a long one), sizes about each rounding's edge, absurd sizes; a picture no grid of a block a side fits is refused.
+    #[test]
+    fn nemotrons_grid_is_never_past_its_most() {
+        let mut sides: Vec<usize> = vec![1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 48, 49, 100, 1000, 10_000, 100_000, 1 << 24, usize::MAX / 4];
+        sides.extend((1..40).map(|k| 16 * k + 8));
+        for (least, most) in [(1024, 13312), (1024, 4096), (256, 1024), (4, 100), (4, 4), (1024, 1024)] {
+            for &h in &sides {
+                for &w in &sides {
+                    if let Some((th, tw)) = super::patch_grid(h, w, 16, 2, least, most) {
+                        assert!(th * tw <= most && th % 2 == 0 && tw % 2 == 0 && th >= 2 && tw >= 2, "{h} x {w} in {least}..{most}: {th} x {tw}");
+                    }
+                }
+            }
+        }
+        // (a picture 16 pixels high and 120,000 wide: the release's rounding gives 2 x 6,656 patches past 13,312's half; here the long side is cut)
+        assert_eq!(super::patch_grid(16, 120_000, 16, 2, 1024, 13312), Some((2, 6656)));
+        assert_eq!(super::patch_grid(1, 10_000, 16, 2, 1024, 4096), Some((2, 802)));
+        assert_eq!(super::patch_grid(10_000, 1, 16, 2, 1024, 4096), Some((802, 2)));
+        assert_eq!(super::patch_grid(64, 64, 16, 2, 1, 3), None);
     }
 
     use super::*;
