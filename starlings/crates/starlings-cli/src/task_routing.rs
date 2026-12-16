@@ -1,5 +1,5 @@
 //! Coordinator-owned selection. No I/O under the router lock or untrusted qualification.
-use starlings_cli::{
+use crate::{
     inference::Dispatch,
     routes::{CoordinatorReplica, CoordinatorRoute},
 };
@@ -28,7 +28,7 @@ struct State {
 #[cfg(all(test, feature = "test-backend"))]
 mod tests {
     use super::*;
-    use starlings_cli::routes::Qualification;
+    use crate::routes::Qualification;
     use starlings_core::routing::WarmReplica;
     use starlings_protocol::*;
     use starlings_security::{Error, ResourceSample};

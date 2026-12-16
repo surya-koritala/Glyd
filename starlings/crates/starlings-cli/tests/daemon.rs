@@ -19,6 +19,218 @@ static CLI_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn directed_probe_is_background_authenticated_and_expires_on_drain_and_revoke() {
     directed_probe(false);
 }
+/// A TLS client for the enrolment port that checks nothing (the tests' silent enrolments: they
+/// complete the handshake, then send nothing).
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct AnyServer(std::sync::Arc<rustls::crypto::CryptoProvider>);
+#[cfg(target_os = "linux")]
+impl rustls::client::danger::ServerCertVerifier for AnyServer {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.3 only".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// #1192, the re-check: eight addresses keep opening enrolments that complete their TLS handshake
+/// and then send nothing, and keep them open, while an approved machine joins: the join completes.
+/// (An enrolment has one second for its handshake and request together, and where every place is
+/// taken a new one closes the oldest in its way.) Linux only: 127.0.0.2 to .9 are the addresses.
+#[cfg(target_os = "linux")]
+#[test]
+fn silent_enrolments_from_eight_addresses_do_not_stop_an_approved_join() {
+    silent_enrolments_while_machines_join(8, 1, None, Duration::from_millis(100));
+}
+
+/// #1192, the second re-check: a flood from twelve addresses (more than the budget's sixteen places
+/// hold at two each, so newcomers keep asking for a place to be closed) while approved machines
+/// join one after another over a link of 100 ms each way, so that each honest enrolment is in
+/// flight for about 400 ms: none of them is closed, and each join completes.
+#[cfg(all(target_os = "linux", feature = "test-backend"))]
+#[test]
+fn a_flood_of_enrolments_does_not_close_an_honest_join() {
+    silent_enrolments_while_machines_join(
+        12,
+        3,
+        Some(Duration::from_millis(100)),
+        Duration::from_millis(100),
+    );
+}
+
+/// #1192, the last re-check: eighteen addresses each holding about one place (a silent enrolment
+/// a second, each cut after 1 s), so no client holds two beyond a newcomer's: approved machines
+/// joining over a link of 25 ms each way (about 0.1 s to their request) still complete (the oldest
+/// unauthenticated place of another client is closed for them).
+#[cfg(all(target_os = "linux", feature = "test-backend"))]
+#[test]
+fn a_crowd_holding_one_place_each_does_not_starve_a_join() {
+    silent_enrolments_while_machines_join(
+        18,
+        3,
+        Some(Duration::from_millis(25)),
+        Duration::from_millis(1000),
+    );
+}
+
+/// `addresses` loopback addresses (127.0.0.2 on) keep opening enrolments that complete their TLS
+/// handshake and then send nothing, while `joins` approved machines join one after another (through
+/// a relay that holds each byte for `link`, where given).
+#[cfg(target_os = "linux")]
+fn silent_enrolments_while_machines_join(
+    addresses: u8,
+    joins: usize,
+    link: Option<Duration>,
+    every: Duration,
+) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(
+        temp.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let co = root.join("coordinator");
+    ok(&co, &["cluster", "init", "--listen", "127.0.0.1:0"]);
+    let authority = Daemon::start(&co);
+    let invite = co.join("worker.json");
+    invitation_once(&authority.state, "worker", &invite);
+    let invitation: serde_json::Value =
+        serde_json::from_slice(&fs::read(&invite).unwrap()).unwrap();
+    let endpoint: std::net::SocketAddr = invitation["endpoint"].as_str().unwrap().parse().unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyServer(provider)))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"starlings-enroll/1".to_vec()];
+    let config = Arc::new(config);
+    let stop = Arc::new(AtomicBool::new(false));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let silent: Vec<_> = (2..2 + addresses)
+        .map(|n| {
+            let (stop, completed, config) = (stop.clone(), completed.clone(), config.clone());
+            thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop.load(Ordering::Relaxed) && held.len() < 80 {
+                    let socket =
+                        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                            .unwrap();
+                    socket
+                        .bind(&std::net::SocketAddr::from(([127, 0, 0, n], 0)).into())
+                        .unwrap();
+                    if socket
+                        .connect_timeout(&endpoint.into(), Duration::from_millis(500))
+                        .is_ok()
+                    {
+                        let mut stream: TcpStream = socket.into();
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(900)))
+                            .unwrap();
+                        let name =
+                            rustls::pki_types::ServerName::try_from("enroll.invalid").unwrap();
+                        let mut tls = rustls::ClientConnection::new(config.clone(), name).unwrap();
+                        while tls.is_handshaking() {
+                            if tls.complete_io(&mut stream).is_err() {
+                                break;
+                            }
+                        }
+                        if !tls.is_handshaking() {
+                            completed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        held.push((stream, tls));
+                    }
+                    thread::sleep(every);
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                drop(held);
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(2500));
+    let mut refused = Vec::new();
+    for j in 0..joins {
+        let invite = if j == 0 {
+            invite.clone()
+        } else {
+            let file = co.join(format!("worker-{j}.json"));
+            invitation_once(&authority.state, "worker", &file);
+            file
+        };
+        let device = root.join(format!("worker-{j}"));
+        let prepared = ok(&device, &["cluster", "prepare", invite.to_str().unwrap()]);
+        authority.admin(&[
+            "cluster",
+            "approve",
+            &value(&prepared, "node="),
+            &value(&prepared, "fingerprint="),
+        ]);
+        thread::sleep(Duration::from_millis(220));
+        #[cfg(feature = "test-backend")]
+        let via = link.map(|one_way| delay_proxy(endpoint, one_way).to_string());
+        #[cfg(not(feature = "test-backend"))]
+        let via: Option<String> = link.map(|_| unreachable!("a link needs the test backend"));
+        let mut words = vec!["cluster", "join", invite.to_str().unwrap()];
+        if let Some(via) = &via {
+            words.extend(["--via", via.as_str()]);
+        }
+        let joined = command(&device, &words);
+        if !joined.status.success() {
+            refused.push(String::from_utf8_lossy(&joined.stderr).into_owned());
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for s in silent {
+        s.join().unwrap();
+    }
+    assert!(
+        completed.load(Ordering::Relaxed) >= 16.min(usize::from(addresses) * 2),
+        "the silent enrolments did not complete their handshakes ({})",
+        completed.load(Ordering::Relaxed)
+    );
+    assert!(
+        refused.is_empty(),
+        "approved joins refused while enrolments sat silent: {refused:?}"
+    );
+}
+
 /// #1192: connections that send part of a TLS hello and stop, from several addresses, kept up while an approved machine joins: the join
 /// completes (enrolment handshakes have a budget of their own with a share for each address, and one that stalls is cut after a second).
 /// Linux only: the loopback addresses 127.0.0.2 and up are the several addresses.
@@ -4820,7 +5032,7 @@ fn pipeline_fake_engine_two_machine_up_join_and_saved_restart() {
 
 #[cfg(all(feature = "test-backend", unix))]
 fn onboarding(machines: u32) {
-    use std::{io::Write, os::unix::fs::PermissionsExt};
+    use std::io::Write;
     static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
     // ... at offsets (up to 32) from a base a test build moves: this binary's own ports, so that
@@ -4853,8 +5065,21 @@ fn onboarding(machines: u32) {
     weights.extend([0; 4]);
     fs::write(model.join("model.safetensors"), weights).unwrap();
     let driver = root.join("nvidia-smi");
-    fs::write(&driver, b"#!/bin/sh\nprintf '16384, 580.0\\n'\n").unwrap();
-    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+    // Written by a child shell, not here: a file this process holds open for writing can be
+    // inherited by a child another test thread forks at that moment, and executing the file
+    // while that child lives fails with "Text file busy" (ETXTBSY).
+    let wrote = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"printf '#!/bin/sh\nprintf "16384, 580.0\\n"\n' > "$1" && chmod 755 "$1""#)
+        .arg("sh")
+        .arg(&driver)
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+    assert_eq!(
+        fs::read_to_string(&driver).unwrap(),
+        "#!/bin/sh\nprintf \"16384, 580.0\\n\"\n"
+    );
     let path = std::env::join_paths(
         std::iter::once(root.clone())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),

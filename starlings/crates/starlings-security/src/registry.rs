@@ -543,11 +543,13 @@ impl EnrollmentReader {
         deadline: Instant,
         node: Option<NodeId>,
     ) -> Result<RegistryRequest> {
-        // (a connection that proved no enrolled key is an enrolment: its handshake has ENROLMENT_HANDSHAKE, so one that stalls frees its place soon)
-        let handshake_by = match node {
+        // (a connection that proved no enrolled key is an enrolment: its handshake and its request have ENROLMENT_TIME in all, so one
+        // that stalls or goes silent frees its place soon)
+        let deadline = match node {
             Some(_) => deadline,
-            None => Instant::now() + crate::listener::ENROLMENT_HANDSHAKE,
+            None => deadline.min(Instant::now() + crate::listener::ENROLMENT_TIME),
         };
+        let handshake_by = deadline;
         let mut stream =
             transport::registry_server(socket, &self.identity, &self.ca, handshake_by, deadline)
                 .inspect_err(|e| crate::registry_failure("server_tls", e))?;

@@ -1,4 +1,5 @@
 //! Application integration shared by the daemon and bounded acceptance harnesses.
+pub mod app;
 pub mod benchmark;
 pub mod calibration;
 pub mod collector;
@@ -14,6 +15,20 @@ pub mod routes;
 pub mod scoreboard;
 pub mod split;
 pub mod ui;
+
+// The commands' own modules (the `starlings` program's before they were this library's, so that `glyd cluster` runs them too).
+mod cluster;
+mod daemon;
+mod discovery;
+mod links;
+mod models;
+mod service;
+mod service_template;
+#[cfg(feature = "test-backend")]
+mod simulation;
+mod stage;
+mod task_routing;
+mod up;
 
 /// Strict local administrative response shared by the CLI and acceptance harness.
 #[derive(serde::Serialize, serde::Deserialize)]
