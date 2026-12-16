@@ -29,36 +29,44 @@ extern "C" __global__ void tw_gate(const bf16* gu, bf16* m, int I, long long tot
     }
 }
 
-#define TWD 80  // a head's values padded with zeros to the attention kernel's (vision.cu VHD)
+#define TWD 128  // the widest head; a head's values padded with zeros to the attention kernel's width W (vision.cu: 80, or 128)
 
-// The heads of a patch's q, k and v products (qkv [n, (H + 2 KV) D]: H query heads, then KV key heads, then KV value heads) into q, k, v [H, n, 80] (zeros past D), a key or
-// value head given to each of the H / KV query heads it serves: each query and key head through an RMS norm of its own weight (qn, kn [D]; rounded as tw_rms), then turned by
-// the 2D rotary of the patch's (row, column) (pos [n, 2]), the row on the first D / 4 frequencies of each half and the column on the last D / 4 (rot [positions, D / 4, 2]: the
-// cos and sin of a position on a frequency, fp32), q cos + rotate_half(q) sin in fp32, rounded once. Block a patch, a thread a head of q, k or v.
-extern "C" __global__ void tw_heads(const bf16* qkv, const bf16* qn, const bf16* kn, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int KV, int D, float eps) {
+// The heads of a patch's q, k and v products (qkv [n, (H + 2 KV) D]: H query heads, then KV key heads, then KV value heads) into q, k, v [H, n, W] (zeros past D), a key or
+// value head given to each of the H / KV query heads it serves: each query and key head through an RMS norm of its own weight (qn, kn [D]; rounded as tw_rms; none where qn
+// is null), then turned by the 2D rotary of the patch's (row, column) (pos [n, 2]), the row on the first D / 4 angles of each half and the column on the last D / 4 (rot
+// [positions, D / 2, 2]: the cos and sin of a position on each of a half's angles, its first D / 4 the row's frequencies and its last the column's, fp32), q cos +
+// rotate_half(q) sin in fp32, rounded once (pairs: each head's channels in interleaved pairs, 2j and 2j + 1 turned by angle j). Block a patch, a thread a
+// head of q, k or v.
+extern "C" __global__ void tw_heads(const bf16* qkv, const bf16* qn, const bf16* kn, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int KV, int D, float eps, int W, int pairs) {
     const int t = blockIdx.x, half = D / 2, q4 = D / 4, group = H / KV;
     const bf16* row = qkv + (size_t)t * (H + 2 * KV) * D;
     for (int i = threadIdx.x; i < 3 * H; i += blockDim.x) {
         const int which = i / H, h = i % H;
         const bf16* src = which == 0 ? row + h * D : row + (H + (which - 1) * KV + h / group) * D;
-        bf16* out = (which == 0 ? q : which == 1 ? k : v) + ((size_t)h * n + t) * TWD;
-        for (int d = D; d < TWD; d++) out[d] = f2b(0.f);
+        bf16* out = (which == 0 ? q : which == 1 ? k : v) + ((size_t)h * n + t) * W;
+        for (int d = D; d < W; d++) out[d] = f2b(0.f);
         if (which == 2) {
             for (int d = 0; d < D; d++) out[d] = src[d];
             continue;
         }
         const bf16* w = which == 0 ? qn : kn;
-        float y[TWD], ss = 0.f;
-        for (int d = 0; d < D; d++) {
-            const float x = b2f(src[d]);
-            ss += x * x;
+        float y[TWD];
+        if (w) {
+            float ss = 0.f;
+            for (int d = 0; d < D; d++) {
+                const float x = b2f(src[d]);
+                ss += x * x;
+            }
+            const float rs = rsqrtf(ss / D + eps);
+            for (int d = 0; d < D; d++) y[d] = b2f(f2b(b2f(w[d]) * b2f(f2b(b2f(src[d]) * rs))));
+        } else {
+            for (int d = 0; d < D; d++) y[d] = b2f(src[d]);
         }
-        const float rs = rsqrtf(ss / D + eps);
-        for (int d = 0; d < D; d++) y[d] = b2f(f2b(b2f(w[d]) * b2f(f2b(b2f(src[d]) * rs))));
         for (int d = 0; d < D; d++) {
-            const int j = d % half;
-            const float* cs = rot + ((size_t)pos[2 * t + (j < q4 ? 0 : 1)] * q4 + j % q4) * 2;
-            const float r = d < half ? -y[d + half] : y[d - half];
+            // (rotate_half's halves; or, pairs, the interleaved pairs: channel 2j + p the half p's channel of angle j)
+            const int j = pairs ? d / 2 : d % half;
+            const float* cs = rot + ((size_t)pos[2 * t + (j < q4 ? 0 : 1)] * half + j) * 2;
+            const float r = pairs ? ((d & 1) ? y[d - 1] : -y[d + 1]) : (d < half ? -y[d + half] : y[d - half]);
             out[d] = f2b(__fadd_rn(__fmul_rn(y[d], cs[0]), __fmul_rn(r, cs[1])));
         }
     }

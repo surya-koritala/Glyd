@@ -3450,6 +3450,52 @@ pub const HY4_SEED: u64 = 0x2026_1203_0000_0401;
 /// the release's kind under `vit.` (patches of 16 pixels in blocks of 2 x 2, the patch stage a product with a bias and a table of 4 x 4 rows after the
 /// dropped one resized by (size + 0.1) / 4, two layers 384 wide of 4 heads of 96 and an MLP of 512 over the whole image with no rotary, the merger's
 /// RMS norm, its 2 x 2 and 1 x 1 convolutions into the text's 256 and its line end); its image's tokens 4090 (start), 4092 (pad), 4091 (end).
+/// Mistral Large's small vision-language model (the `mistral-vl` case): `mistral_random`'s text model under the wrapper (`mistral_large4`) beside a small
+/// Pixtral tower of its layout as the release names it (two layers 640 wide of five heads of 128, an MLP of 1,024, patches of 14 in blocks of 2 x 2,
+/// the projector's merging product and two products with no bias), its image token and two marks past the text's: the family's case, no release's.
+/// Its q and k are drawn at random, so their pairs' order is the release's by construction.
+pub fn mistral_vl_random(out: &Path) -> Result<()> {
+    let mut m: Value = serde_json::from_str(include_str!("../tests/fixtures/mistral_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
+    let mut text: Value = match &m["config"] {
+        Value::String(t) => serde_json::from_str(t).map_err(|e| Error(e.to_string()))?,
+        c => c.clone(),
+    };
+    let d = text["hidden_size"].as_u64().unwrap_or(256);
+    if let Some(o) = text.as_object_mut() {
+        o.remove("architectures");
+    }
+    let (vh, vi, layers, patch, merge) = (640u64, 1024u64, 2, 14u64, 2u64);
+    let config = json!({"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4", "text_config": text,
+        "image_token_index": 4090, "spatial_merge_size": merge, "projector_hidden_act": "gelu", "multimodal_projector_bias": false,
+        "vision_feature_layer": -1, "tie_word_embeddings": false,
+        "vision_config": {"model_type": "pixtral", "hidden_size": vh, "intermediate_size": vi, "num_hidden_layers": layers, "num_attention_heads": 5,
+            "head_dim": 128, "hidden_act": "silu", "patch_size": patch, "image_size": 224, "num_channels": 3, "attention_dropout": 0.0,
+            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "axial"}}});
+    let mut tensors: Vec<Value> = m["tensors"].as_array().cloned().unwrap_or_default();
+    let t = |n: String, shape: Vec<u64>| json!([n, "BF16", shape]);
+    tensors.push(t("vision_encoder.patch_conv.weight".into(), vec![vh, 3, patch, patch]));
+    tensors.push(t("vision_encoder.ln_pre.weight".into(), vec![vh]));
+    for l in 0..layers {
+        let p = format!("vision_encoder.transformer.layers.{l}");
+        for n in ["attention_norm", "ffn_norm"] {
+            tensors.push(t(format!("{p}.{n}.weight"), vec![vh]));
+        }
+        for n in ["wq", "wk", "wv", "wo"] {
+            tensors.push(t(format!("{p}.attention.{n}.weight"), vec![vh, vh]));
+        }
+        tensors.push(t(format!("{p}.feed_forward.w1.weight"), vec![vi, vh]));
+        tensors.push(t(format!("{p}.feed_forward.w3.weight"), vec![vi, vh]));
+        tensors.push(t(format!("{p}.feed_forward.w2.weight"), vec![vh, vi]));
+    }
+    tensors.push(t("pre_mm_projector_norm.weight".into(), vec![vh]));
+    tensors.push(t("patch_merger.merging_layer.weight".into(), vec![vh, vh * merge * merge]));
+    tensors.push(t("vision_language_adapter.w_in.weight".into(), vec![d, vh]));
+    tensors.push(t("vision_language_adapter.w_out.weight".into(), vec![d, d]));
+    m["config"] = Value::String(serde_json::to_string_pretty(&config).map_err(|e| Error(e.to_string()))?);
+    m["tensors"] = Value::Array(tensors);
+    manifest_random(&m.to_string(), out, MISTRAL_SEED, true, "Mistral Large vision-language model")
+}
+
 pub fn hy4_vl_random(out: &Path) -> Result<()> {
     let mut m: Value = serde_json::from_str(include_str!("../tests/fixtures/hy4_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
     let mut text: Value = match &m["config"] {
@@ -4044,9 +4090,13 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         // (the Qwen-VL tower's, under `model.visual.` (North's): its blocks' LayerNorms' weights about 1 and every bias a tenth, as the tiles' tower's;
         // its patch product stored as a 3-D convolution, each about its inputs' count's root. Its matrices are any matrix's)
         let visual = name.starts_with("model.visual.") && shape.len() != 2;
-        // (Muse Glimmer's tower of windowed layers, under `model.vision_tower.`, and Hy4's, under `vit.`: its norms' weights about 1 and every bias a
-        // tenth, as the tiles' tower's; a convolution's weight [rows, inputs...] about its inputs' count's root; its matrices are any matrix's)
-        let windowed = name.starts_with("model.vision_tower.layers.") || name.starts_with("model.vision_tower.ln_") || name.starts_with("vit.");
+        // (Muse Glimmer's tower of windowed layers, under `model.vision_tower.`, Hy4's, under `vit.`, and Mistral Large's Pixtral tower, under
+        // `vision_encoder.`: its norms' weights about 1 and every bias a tenth, as the tiles' tower's; a convolution's weight [rows, inputs...] about its
+        // inputs' count's root; its matrices are any matrix's)
+        let windowed = name.starts_with("model.vision_tower.layers.")
+            || name.starts_with("model.vision_tower.ln_")
+            || name.starts_with("vit.")
+            || name.starts_with("vision_encoder.");
         let vals: Vec<f32> = if (visual && (name.ends_with("norm1.weight") || name.ends_with("norm2.weight") || name.ends_with("norm.weight")))
             || (windowed && shape.len() == 1 && name.ends_with(".weight"))
         {
@@ -6288,10 +6338,10 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "north" | "muse" | "muse-glimmer" | "hy4-vl" => return write_seeing_files(dir, base),
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" => return write_seeing_files(dir, base),
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, north, muse, muse-glimmer, hy4-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, north, muse, muse-glimmer, hy4-vl, mistral-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -6365,6 +6415,16 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
                 "image_processor_type": "HYV4VLImageProcessor", "merge_size": tower("spatial_merge_size")?, "patch_size": tower("patch_size")?,
                 "temporal_patch_size": tower("temporal_patch_size")?, "resample": 1, "rescale_factor": 1.0 / 255.0,
                 "size": {"longest_edge": 4_194_304, "shortest_edge": 4096}}),
+        ),
+        // (Mistral Large's: a plain template (the release's writes an image part as `[IMG]`, the server's place for one), Pixtral's processor with the
+        // release's settings but a longest side of 224; the break and end marks tokens of their own)
+        "mistral-vl" => (
+            SERVED_PLAIN,
+            vec![("[IMG]", id("image_token_index")?), ("[IMG_BREAK]", 4091), ("[IMG_END]", 4092)],
+            json!({"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true, "do_pad": true,
+                "image_mean": [0.48145466, 0.4578275, 0.40821073], "image_std": [0.26862954, 0.26130258, 0.27577711],
+                "image_processor_type": "PixtralImageProcessor", "patch_size": tower("patch_size")?, "resample": 3, "rescale_factor": 1.0 / 255.0,
+                "size": {"longest_edge": 224}}),
         ),
         "lfm3-vl" => (
             include_str!("../tests/fixtures/chat_lfm3_vl.jinja"),
@@ -6483,7 +6543,8 @@ pub fn write_serving_files_at(dir: &Path, template: &str, extra: &[(&str, usize)
     let vocab: serde_json::Map<String, Value> = tokens.iter().map(|(i, n, _)| (n.clone(), json!(i))).collect();
     let added: Vec<Value> = tokens
         .iter()
-        .filter(|(i, n, _)| *i > 0 && n.starts_with('<') && n.len() > 1)
+        // (special tokens as `<|...|>`, and Mistral's as `[IMG]`)
+        .filter(|(i, n, _)| *i > 0 && (n.starts_with('<') || n.starts_with('[')) && n.len() > 1)
         .map(|(i, n, special)| json!({"id": i, "content": n, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special}))
         .collect();
     let tok = json!({"version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": null,
@@ -10082,6 +10143,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "ling" => ling_random(dir),
         "ling-released" => ling_released_random(dir),
         "mistral" => mistral_random(dir),
+        "mistral-vl" => mistral_vl_random(dir),
         "mistral-released" => mistral_released_random(dir),
         "alice" => alice_random(dir),
         "axk2" => axk2_random(dir),
