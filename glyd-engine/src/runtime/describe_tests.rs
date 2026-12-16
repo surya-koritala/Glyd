@@ -3027,7 +3027,7 @@ fn dots3_note_describes_its_two_sorts_of_latent_attention() {
 
 /// Hy4's vision-language release by its recorded header (tencent/Hy4, 2026-10-29: the wrapper `hy_v4_vl` over a `hy_v4` text model in `text_config`,
 /// its top level repeating 44 of the text model's keys and holding its drafter's `dfly_*` keys) describes as its text model: the first release's 78
-/// layers, 1,979 tensors read at the checkpoint's shapes, its vision tower (`vit.`) and drafter (`model.dfly_layers.`) left by name. It was refused
+/// layers, 1,979 tensors read at the checkpoint's shapes, its vision tower's 649 beside them (`vit.`), its drafter (`model.dfly_layers.`) left by name. It was refused
 /// on the repeated keys (#557). A repeated key that says another value than `text_config`'s is refused by name.
 #[test]
 fn hy4s_vision_language_release_describes_its_text_model() {
@@ -3035,7 +3035,8 @@ fn hy4s_vision_language_release_describes_its_text_model() {
     let text = h["config"].as_str().unwrap();
     let c: serde_json::Value = serde_json::from_str(text).unwrap();
     let d = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
-    assert_eq!((d.desc.blocks.len(), d.desc.embed.streams, d.names().len()), (156, 4, 1979));
+    // (the text model's 1,979 tensors and its vision tower's 649, `hy4s_vision_tower_is_described_from_its_config`)
+    assert_eq!((d.desc.blocks.len(), d.desc.embed.streams, d.names().len()), (156, 4, 1979 + 649));
     let have = header_names(&h);
     let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
     for n in d.names() {
@@ -3044,13 +3045,68 @@ fn hy4s_vision_language_release_describes_its_text_model() {
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     let left: Vec<&String> = have.iter().filter(|n| !d.names().contains(*n)).collect();
-    assert!(left.iter().all(|n| n.starts_with("vit.") || n.starts_with("model.dfly_layers.")), "{left:?}");
-    assert_eq!(left.len(), 2710 - 1979);
+    assert!(left.iter().all(|n| n.starts_with("model.dfly_layers.")), "{left:?}");
+    assert_eq!(left.len(), 2710 - 1979 - 649);
     assert_eq!(crate::support::family(text, "Hy4").unwrap(), crate::support::Family::Hunyuan);
     let mut other = c.clone();
     other["hidden_size"] = 4096.into();
     let e = describe(&other).map(|_| ()).unwrap_err().msg;
     assert!(e.contains("hidden_size is 4096 at the top and 6144 in text_config"), "{e}");
+}
+
+/// Hy4's vision tower by the release's recorded header (tencent/Hy4, `hy_v4_vl`): 40 layers of 16 heads of 96 over the whole image with no rotary, an
+/// MLP of 6,144, the patch stage of patches of 16 with a bias and the table of 128 x 128 rows after the dropped one resized by (size + 0.1) / 128,
+/// blocks of 2 x 2, the merger into the text's 6,144 with its line end; the image's pad token 120,120 at M-RoPE positions of rows x (columns + 1).
+/// Every one of its 649 tensors is read at the release's shape, and the kernels take it. Refused in words: a 2-D rotary, a norm after the merger.
+/// With no vision_config the tower is left by name, as before.
+#[test]
+fn hy4s_vision_tower_is_described_from_its_config() {
+    use super::kinds::{Act, ImagePositions, Merger, PatchEmbed, Patches, TowerLayer, TowerMixer, TowerOut};
+    let h = fixture("headers/Hy4.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!(
+        (t.hidden, t.patches, t.embed),
+        (1536, Patches { channels: 3, patch: 16, frames: 1, merge: 2, frame_major: false }, PatchEmbed::BiasTable { side: 128 })
+    );
+    let layer = TowerLayer { mixer: TowerMixer::Windowed { heads: 16, act: Act::Gelu, theta: 0.0, window: 0 }, inter: 6144, eps: 1e-5 };
+    assert_eq!(t.layers, vec![layer; 40]);
+    assert_eq!(t.projector, TowerOut::Merger(Merger { norm_eps: 1e-5, hidden: 6144, act: Act::Gelu, out: 6144 }));
+    assert_eq!((t.splice.image_token, t.splice.positions, t.splice.marks), (120_120, ImagePositions::Rows, None));
+    assert!(t.tiles.is_none() && t.slices.is_none() && t.head_dim() == 96);
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    let named: std::collections::BTreeSet<String> = roles
+        .own
+        .iter()
+        .chain(roles.blocks.iter().flatten())
+        .map(|(_, s)| match s {
+            super::describe::Source::Tensor(n) => n.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let released: std::collections::BTreeSet<String> = table.rows.iter().filter(|r| r.name.starts_with("vit.")).map(|r| r.name.clone()).collect();
+    assert_eq!((named.len(), &named), (649, &released));
+    for r in table.rows.iter().filter(|r| released.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!((d.shapes.get(&r.name), r.dtype.as_str()), (Some(&want), "BF16"), "{}", r.name);
+    }
+    assert!(!d.unread.iter().any(|u| u == "vit."), "{:?}", d.unread);
+    let refused = |key: &str, v: serde_json::Value, words: &str| {
+        let mut c = base.clone();
+        c["vision_config"][key] = v;
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused("use_2d_rope", true.into(), "use_2d_rope = true");
+    refused("perceive_post_norm", true.into(), "perceive_post_norm = true");
+    refused("out_hidden_size", 4096.into(), "out_hidden_size 4096");
+    let mut text_alone = base.clone();
+    text_alone.as_object_mut().unwrap().remove("vision_config");
+    let d = describe(&text_alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(d.tower.is_none() && d.unread.contains(&"vit.".to_string()));
 }
 
 /// Hy4's first release by its recorded header (tencent/Hy4-preview, `hy_v4`): 78 layers of the latent attention and a feed-forward on four streams that
@@ -4085,7 +4141,10 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
     assert_eq!(sorts, "ccacacacacacac");
     assert!(t.layers.iter().all(|l| l.inter == 2560 && l.eps == 1e-5));
     assert!(t.layers.iter().any(|l| l.mixer == TowerMixer::Attention { heads: 16, kv_heads: 8, theta: 1e6 }));
-    assert_eq!(t.projector, super::kinds::TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4096, act: Act::Gelu, out: 2048, bias: true, merged_norm: None }));
+    assert_eq!(
+        t.projector,
+        super::kinds::TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4096, act: Act::Gelu, out: 2048, bias: true, merged_norm: None, merging: false })
+    );
     assert!(t.tiles.is_none());
     assert_eq!(t.splice, Splice { image_token: 125_030, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence, marks: None });
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
@@ -5381,10 +5440,12 @@ fn mistral_large_describes_its_latent_attentions_their_indexers_and_its_experts(
         assert_eq!(d.names().contains(&format!("layers.{l}.attention.indexer.q_input_norm.bias")), full, "layer {l}");
         assert_eq!(d.blocks[2 * l].iter().any(|(r, _)| r == "rope_alpha"), l % 4 != 3, "layer {l}");
     }
-    assert_eq!(d.unread, ["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter.", "mtp_dspark."]);
-    for left in ["vision_encoder.patch_conv.weight", "vision_language_adapter.w_in.weight", "mtp_dspark.backbone.mask_embedding"] {
-        assert!(have.contains(left) && !d.names().contains(left), "{left}");
+    // (the vision tower and its projector are read: `mistral_larges_vision_tower_is_described_from_its_config`)
+    assert_eq!(d.unread, ["mtp_dspark."]);
+    for read in ["vision_encoder.patch_conv.weight", "vision_language_adapter.w_in.weight"] {
+        assert!(have.contains(read) && d.names().contains(read), "{read}");
     }
+    assert!(have.contains("mtp_dspark.backbone.mask_embedding") && !d.names().contains("mtp_dspark.backbone.mask_embedding"));
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     // (its kinds choose the loader of the latent attention with plain residuals, which lowers its layout: `dynamic::lower::latent_moe`)
     crate::dynamic::split::loader(&d).map(|_| ()).unwrap_or_else(|e| panic!("{}", e.msg));
@@ -5414,6 +5475,66 @@ fn mistral_tiny(keys: serde_json::Value) -> serde_json::Value {
         "projector_hidden_act": "gelu", "vision_feature_layer": -1, "multimodal_projector_bias": false, "spatial_merge_size": 2,
         "transformers_weights": "consolidated.safetensors.index.json", "vision_config": {"model_type": "pixtral", "num_hidden_layers": 2}, "text_config": text,
     })
+}
+
+/// Mistral Large's vision tower and projector as released (Mistral-Large-4-1T-A52B's config and header): Pixtral's tower of 30 layers over 2048, heads
+/// of 128 turned by its axial rotary in Mistral's interleaved pairs, gated SiLU MLPs of 6144, patches of 14 in blocks of 2 x 2; Mistral 3's projector
+/// (an RMS norm, the merging product, two products with no bias and a GELU between) into the text's 6144; an image's rows of blocks ended by
+/// `[IMG_BREAK]` and `[IMG_END]`. Every tensor the description names is the release's, at its shape and bf16; what the builder does not take is
+/// refused in words.
+#[test]
+fn mistral_larges_vision_tower_is_described_from_its_config() {
+    use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, TowerLayer, TowerMixer, TowerOut};
+    let h = fixture("headers/Mistral-Large-4-1T-A52B.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!(
+        (t.hidden, t.patches, t.embed),
+        (2048, Patches { channels: 3, patch: 14, frames: 1, merge: 2, frame_major: false }, PatchEmbed::LinearRms { eps: 1e-5 })
+    );
+    let layer = TowerLayer { mixer: TowerMixer::Axial { heads: 16, theta: 10_000.0, interleaved: true }, inter: 6144, eps: 1e-5 };
+    assert_eq!(t.layers, vec![layer; 30]);
+    let proj = Projector { norm_eps: 1e-5, hidden: 6144, act: Act::Gelu, out: 6144, bias: false, merged_norm: None, merging: true };
+    assert_eq!(t.projector, TowerOut::Mlp(proj));
+    assert_eq!(
+        (t.splice.image_token, t.splice.place, t.splice.positions, t.splice.marks),
+        (10, "[IMG]", ImagePositions::Lines, Some(["[IMG_BREAK]", "[IMG_END]"]))
+    );
+    assert!(t.tiles.is_none() && t.slices.is_none() && t.head_dim() == 128);
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    let named: std::collections::BTreeSet<String> = roles
+        .own
+        .iter()
+        .chain(roles.blocks.iter().flatten())
+        .map(|(_, s)| match s {
+            super::describe::Source::Tensor(n) => n.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let image = ["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter."];
+    let released: std::collections::BTreeSet<String> =
+        table.rows.iter().filter(|r| image.iter().any(|p| r.name.starts_with(p))).map(|r| r.name.clone()).collect();
+    assert_eq!((named.len(), &named), (276, &released));
+    for r in table.rows.iter().filter(|r| released.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!((d.shapes.get(&r.name), r.dtype.as_str()), (Some(&want), "BF16"), "{}", r.name);
+    }
+    assert!(!d.unread.iter().any(|u| image.contains(&u.as_str())), "{:?}", d.unread);
+    let refused = |key: &str, v: serde_json::Value, words: &str| {
+        let mut c = base.clone();
+        c["vision_config"][key] = v;
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused("hidden_act", "gelu".into(), "hidden_act");
+    refused("model_type", "siglip_vision_model".into(), "model_type");
+    refused("rope_parameters", serde_json::json!({"rope_type": "yarn", "rope_theta": 10000.0}), "axial");
+    let mut c = base.clone();
+    c["vision_feature_layer"] = (-2).into();
+    assert!(describe(&c).map(|_| ()).unwrap_err().msg.contains("vision_feature_layer"));
 }
 
 /// The Mistral Large builder reads a config as transformers' config class does: the layers without positions from the list or from the interval; each
@@ -5449,9 +5570,12 @@ fn mistral_large_reads_its_config_as_transformers_does() {
     assert!(d.names().contains("layers.7.attention.indexer.wk.weight") && !d.names().contains("layers.2.attention.indexer.wk.weight"));
     assert!(d.names().contains("lerope.alpha") && d.scales.is_empty() && d.fp8_block.is_none());
     assert_eq!(d.shapes["layers.1.experts.7.w3.weight"], [16, 32]);
-    // (the text model alone, with no wrapper: the same description)
+    // (the text model alone, with no wrapper: the same description, but for the wrapper's vision tower)
     let alone = describe(&mistral_tiny(serde_json::json!({}))["text_config"]).unwrap_or_else(|e| panic!("{}", e.msg));
-    assert_eq!((format!("{:?}", alone.desc), alone.names()), (format!("{:?}", d.desc), d.names()));
+    let image = ["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter."];
+    let text: std::collections::BTreeSet<String> = d.names().into_iter().filter(|n| !image.iter().any(|p| n.starts_with(p))).collect();
+    assert_eq!((format!("{:?}", alone.desc), alone.names()), (format!("{:?}", d.desc), text));
+    assert!(alone.tower.is_none() && d.tower.is_some());
     // (the config class's defaults: every (interval)-th layer without positions, 4 where unsaid; every layer its own latents and indexer; the first
     // layer dense; the rotary YaRN over 512 positions by 2048 with no magnitude factor; eps 1e-5; a cap of 30; the head its own matrix)
     let bare = ok(serde_json::json!({"no_rope_layers": null, "no_rope_layer_interval": null, "kv_source_layers": null, "indexer_types": null,
@@ -9056,7 +9180,10 @@ fn minicpm_v_describes_its_tower_of_slices() {
     let mut layers = vec![plain; 28];
     layers[7] = TowerLayer { mixer: TowerMixer::WindowMerge { heads: 16, window: 2, act: Act::GeluTanh }, inter: 17216, eps: 1e-6 };
     assert_eq!(t.layers, layers);
-    assert_eq!(t.projector, TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4608, act: Act::Gelu, out: 1024, bias: true, merged_norm: Some(1e-6) }));
+    assert_eq!(
+        t.projector,
+        TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4608, act: Act::Gelu, out: 1024, bias: true, merged_norm: Some(1e-6), merging: false })
+    );
     assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Canvas, marks: None });
     assert_eq!(t.slices, Some(Slices { scale: 448, most: 9, block: 56, image: [248_078, 248_079], slice: [248_088, 248_089], newline: 198 }));
     assert_eq!((t.tiles.is_none(), t.shrunk_after(6), t.shrunk_after(7), t.shrunk_after(27)), (true, 1, 2, 2));

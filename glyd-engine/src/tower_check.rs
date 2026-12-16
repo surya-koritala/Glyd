@@ -14,7 +14,8 @@
 //! own input at the same bounds. A model with an audio tower (`runtime::kinds::AudioDesc`, Muse Spark's) given WAV files: each step of the tower (each
 //! stage's patch stage and blocks, the projection) on the engine's own input against its CPU reference (`--samples=1 --out D`: each clip as a request's
 //! reading of it alone, on no GPU: its samples and the ids of a chat that carries it, to set beside the release's processor's). A tower of windowed layers (Muse Spark's: `runtime::kinds::TowerMixer::Windowed`, its adapter `runtime::kinds::Adapter`):
-//! the patch stage with its table and norm, each layer over its windows or its image, the adapter, likewise.
+//! the patch stage with its table and norm, each layer over its windows or its image, the adapter, likewise; Hy4's (its patch stage of a bias and a
+//! table resized by (size + 0.1) / side, layers over the image with no rotary, the merger and its line ends), likewise.
 
 use crate::args::Args;
 use crate::dev::Dev;
@@ -294,6 +295,7 @@ pub fn run(a: &Args) -> Result<()> {
         .iter()
         .map(|l| match l.mixer {
             TowerMixer::Attention { .. } => "attention",
+            TowerMixer::Axial { .. } => "attention over the image",
             TowerMixer::GatedConv { .. } => "convolution",
             TowerMixer::Plain { .. } => "plain",
             TowerMixer::WindowMerge { .. } => "window merge",
@@ -375,7 +377,7 @@ pub fn run(a: &Args) -> Result<()> {
             judge(format!("layer {l} ({}; the reference's own noise {noise:.1e})", kinds[l]), far(&stages[l + 1], &want), LAYER_BOUND.max(2.0 * noise));
         }
         if taps.is_empty() {
-            judge("the projector".into(), far(&rows, &reference.project_at(&f32s(&stages[ran]), Rounding::Once)), PRODUCT_BOUND);
+            judge("the projector".into(), far(&rows, &reference.project_grid(&f32s(&stages[ran]), img.gw, Rounding::Once)), PRODUCT_BOUND);
         }
         for (k, tap) in taps.iter().enumerate() {
             let want = reference.window_at(k, &f32s(&stages[tap.after]), Rounding::Once)?;

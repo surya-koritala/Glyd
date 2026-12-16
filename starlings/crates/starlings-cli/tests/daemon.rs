@@ -4789,11 +4789,46 @@ fn pipeline_fake_engine_two_machine_up_join_and_saved_restart() {
     onboarding(2);
 }
 
+/// A base for `up`'s ports (STARLINGS_TEST_PORT_BASE), reserved for as long as the returned
+/// listener lives. Bases are slots 40 ports apart, so two never share a port; a slot is taken by
+/// binding its last port, which `up` never uses, and holding it, so a test in another process
+/// (another CI job on this machine) skips the slot even before `up` has bound the rest. Slots lie
+/// below the systems' ephemeral ranges (32768 and up), where outgoing connections take ports.
+#[cfg(all(feature = "test-backend", unix))]
+fn reserve_port_base() -> (u16, TcpListener) {
+    const SLOT: u16 = 40;
+    const SLOTS: u32 = 300; // 20000..32000
+    let offsets = [0u16, 9, 10, 19, 20, 21, 22, 29, 30, 31, 32];
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    let first = std::process::id().wrapping_mul(7919) ^ nanos;
+    for attempt in 0..SLOTS {
+        let base = 20_000 + (first.wrapping_add(attempt) % SLOTS) as u16 * SLOT;
+        let Ok(claim) = TcpListener::bind(("127.0.0.1", base + SLOT - 1)) else {
+            continue;
+        };
+        // Free now (nothing else on this machine listens there); released before `up` binds.
+        let free = offsets
+            .iter()
+            .map_while(|o| TcpListener::bind(("127.0.0.1", base + o)).ok())
+            .count();
+        if free == offsets.len() {
+            return (base, claim);
+        }
+    }
+    panic!("no free ports for up");
+}
 #[cfg(all(feature = "test-backend", unix))]
 fn onboarding(machines: u32) {
     use std::{io::Write, os::unix::fs::PermissionsExt};
     static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
+    // ... at offsets from a base a test build moves: one whose ports are free now, so that jobs
+    // running side by side on one machine do not meet on 9741
+    let (base, _claim) = reserve_port_base();
+    let base = base.to_string();
     // Nested state paths must still fit the Unix socket path bound on macOS.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -4834,6 +4869,7 @@ fn onboarding(machines: u32) {
         let mut cmd = Command::new(BIN);
         cmd.env("PATH", &path)
             .env("HF_HUB_CACHE", &cache)
+            .env("STARLINGS_TEST_PORT_BASE", &base)
             .args(["--state-dir"])
             .arg(&state)
             // The stand-in has no fetch command: this succeeds only by reusing the cached pin.
@@ -4883,6 +4919,7 @@ fn onboarding(machines: u32) {
             let peer_log = fs::File::create(&peer_log_path).unwrap();
             let mut peer = Up(Command::new(BIN)
                 .env("PATH", &path)
+                .env("STARLINGS_TEST_PORT_BASE", &base)
                 .env("HF_HUB_CACHE", &cache)
                 .arg("--state-dir")
                 .arg(&peer_state)
@@ -4956,11 +4993,12 @@ fn onboarding(machines: u32) {
             "messages": [{"role": "user", "content": "hello"}], "max_tokens": 8,
             "temperature": 0.0, "top_p": 1.0, "seed": 1, "stream": true}))
         .unwrap();
-        let mut socket = TcpStream::connect("127.0.0.1:9750").unwrap();
+        let chat = format!("127.0.0.1:{}", base.parse::<u16>().unwrap() + 9);
+        let mut socket = TcpStream::connect(&chat).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:9750\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", token.bearer(), body.len()).unwrap();
+        write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {chat}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", token.bearer(), body.len()).unwrap();
         socket.write_all(&body).unwrap();
         let mut reply = String::new();
         socket.read_to_string(&mut reply).unwrap();

@@ -555,3 +555,57 @@ fn the_releases_attention_kinds_reserve_less_in_twelve_bit_pages_for_many_users(
         assert!(t.most_bytes(1) > b.most_bytes(1), "{name}: one user reserves more in 12-bit pages");
     }
 }
+
+/// #174's fourth box, both of its claims in one place. The planner counts a vision tower's room: MiniCPM-V-4.7-1B's plan on an L4 for 4 users holds the
+/// dynamic route's work and the room its tower takes for an image of the most pixels (`sizing::tower_room`: 1,082,232,320 bytes), and the same release
+/// with no vision_config holds the work alone. And an image is part of a prompt's keys in the cache: a request with the same tokens and the same image
+/// finds the first one's blocks, one with another image in their place finds none, and one of the same tokens with no image finds none.
+#[test]
+fn a_tower_is_planned_and_an_image_keys_its_prompts_blocks() {
+    let (config, table) = recorded_release("MiniCPM-V-4.7-1B");
+    let c = mc(&config);
+    let room = crate::runtime::describe::describe_config(&c).map_or(0, |d| sizing::tower_room(&d, &c));
+    assert_eq!(room, 1_082_232_320);
+    let work = |text: &str, name: &str| {
+        let dir = model_dir(name, "MiniCPM-V-4.7-1B", text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let f = fit_report(&args(&["fit", &format!("{}:penguin", dir.display()), "--machine", "l4", "--users", "4"])).unwrap_or_else(|r| panic!("{}", r.what));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        (f.json["work_bytes"].as_u64().unwrap(), f.json["context"].as_u64().unwrap() as usize)
+    };
+    let (seeing, ctx) = work(&config, "tower-planned");
+    assert_eq!(seeing, dynamic_work_for(4, ctx) + room);
+    let mut blind: serde_json::Value = serde_json::from_str(&config).unwrap();
+    blind.as_object_mut().unwrap().remove("vision_config");
+    let (alone, ctx) = work(&blind.to_string(), "tower-not-planned");
+    assert_eq!(alone, dynamic_work_for(4, ctx));
+    // (the cache: a model that takes images, its tokens its prompt's alone, so that only the cache's keys tell two images apart)
+    use crate::sched::tests::{ask_seeing, Fake};
+    let image = |key: u64| {
+        std::sync::Arc::new(crate::vision::Image {
+            gh: 4,
+            gw: 4,
+            patches: Vec::new(),
+            merge: 2,
+            key,
+            tiles: None,
+            slices: None,
+            marks: None,
+            clip: None,
+            newline: false,
+            lines: false,
+        })
+    };
+    let prompt: Vec<u32> = (0..64u32).map(|i| if (20..24).contains(&i) { 9 } else { 1 + (i * 104_729) % 4000 }).collect();
+    let mut fake = Fake::new(64, 32);
+    fake.sees = true;
+    let mut s = crate::sched::Sched::new(fake, 2);
+    let (first, found) = ask_seeing(&mut s, &prompt, 4, vec![image(1)]);
+    assert_eq!(found, 0);
+    let (again, found) = ask_seeing(&mut s, &prompt, 4, vec![image(1)]);
+    assert!(found >= 48 && again == first, "the same image: {found} tokens found");
+    let (_, found) = ask_seeing(&mut s, &prompt, 4, vec![image(2)]);
+    assert_eq!(found, 0, "another image in the same place");
+    let (_, found) = ask_seeing(&mut s, &prompt, 4, Vec::new());
+    assert_eq!(found, 0, "the same tokens with no image");
+}
