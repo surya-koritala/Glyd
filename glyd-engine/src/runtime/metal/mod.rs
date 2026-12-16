@@ -12,6 +12,8 @@ pub mod model;
 #[cfg(target_os = "macos")]
 pub mod quant;
 #[cfg(target_os = "macos")]
+pub mod saved;
+#[cfg(target_os = "macos")]
 pub mod seam;
 
 /// The computer's Apple GPU as Metal says it.

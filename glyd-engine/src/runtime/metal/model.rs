@@ -8,6 +8,7 @@
 //! Like the CPU backend it is a scheduler's step of a sequence a slot (`ModelStep` in slot mode) and the `Gen` of `run`'s one answer: each slot has its own
 //! keys and values for the whole context, made the first time the slot is used.
 use super::gpu::{AttnShape, Buf, Gpu};
+use super::saved::Lin;
 use super::seam::Mat;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::{eos_ids, ModelConfig};
@@ -40,10 +41,10 @@ struct RopeW {
 enum Layer {
     Attn {
         norm: NormW,
-        q: Mat,
-        k: Mat,
-        v: Mat,
-        o: Mat,
+        q: Lin,
+        k: Lin,
+        v: Lin,
+        o: Lin,
         q_norm: Option<NormW>,
         k_norm: Option<NormW>,
         heads: usize,
@@ -56,9 +57,9 @@ enum Layer {
     },
     Mlp {
         norm: NormW,
-        gate: Mat,
-        up: Mat,
-        down: Mat,
+        gate: Lin,
+        up: Lin,
+        down: Lin,
         res: f32,
     },
 }
@@ -93,7 +94,7 @@ pub struct MetalModel {
     layers: Vec<Layer>,
     embed: Mat,
     final_norm: NormW,
-    head: Option<Mat>,
+    head: Option<Lin>,
     logits: Logits,
     eos: Vec<i64>,
     ctx: usize,
@@ -101,6 +102,8 @@ pub struct MetalModel {
     seqs: Vec<Seq>,
     scratch: Scratch,
     rows: Vec<Vec<f32>>,
+    /// A pass that failed or did not end by its deadline: its kernels may still write the scratch and the caches, which no later pass may then use.
+    broken: Option<String>,
 }
 
 /// Whether the Metal backend runs the description `d`, or what it does not run, in words.
@@ -164,13 +167,13 @@ fn attn_ok(a: &Attn) -> Result<()> {
     if !plain {
         return err("the Metal backend runs full causal attention with no window, sinks, gate, cap, bias or other part of its own yet");
     }
-    let wide = |a: usize, b: usize| a.checked_mul(b).is_none_or(|n| n > 1 << 24);
-    if wide(a.heads, a.head_dim.max(a.v_head_dim)) || wide(a.kv_heads, a.head_dim.max(a.v_head_dim)) {
-        return err(format!("{} heads of {}: past what the Metal backend sizes", a.heads, a.head_dim.max(a.v_head_dim)));
-    }
     let norm_ok = |n: &Option<Norm>| n.as_ref().is_none_or(|n| n.kind == NormKind::Rms && n.weight != NormWeight::InputPlusOne);
     if !norm_ok(&a.q_norm) || !norm_ok(&a.k_norm) {
         return err("the Metal backend runs RMS norms of the queries and keys");
+    }
+    let wide = |a: usize, b: usize| a.checked_mul(b).is_none_or(|n| n > 1 << 24);
+    if wide(a.heads, a.head_dim.max(a.v_head_dim)) || wide(a.kv_heads, a.head_dim.max(a.v_head_dim)) {
+        return err(format!("{} heads of {}: past what the Metal backend sizes", a.heads, a.head_dim.max(a.v_head_dim)));
     }
     if a.heads == 0 || a.kv_heads == 0 || a.head_dim == 0 || a.v_head_dim == 0 || a.heads % a.kv_heads != 0 || a.v_head_dim > 256 {
         return err(format!(
@@ -210,35 +213,127 @@ impl MetalModel {
         let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
         let src = crate::runtime::reference::model::described_source(&ck, &d);
         let mut m = Self::from_described(gpu, &d, &src, ctx).map_err(|e| e.context(&format!("{label}: the Metal backend")))?;
-        let generation = std::fs::read_to_string(dir.join("generation_config.json")).ok();
-        m.eos = eos_ids(&c.text, generation.as_deref());
-        if m.eos.is_empty() {
-            m.eos = eos_ids(&c.top, generation.as_deref());
-        }
+        m.eos_of(dir, c);
         Ok(m)
+    }
+
+    /// The save in `dir` (a glyd-v7 directory: a lossy level's, kestrel's, linnet's or wren's, or penguin's) on the Apple GPU, its packs kept as they are
+    /// saved and multiplied by the kernels of Glyd's formats (`quant`); the tensors saved as they are (norms) read as a release's. A packed embedding is
+    /// decoded once on the GPU (`QMat::unpack`, the CPU's bits) and its rows read as bf16 ones. Returns the model and the layouts of its packs, with
+    /// how many of each.
+    pub fn load_saved(gpu: Arc<Gpu>, dir: &Path, c: &ModelConfig, ctx: usize) -> Result<(MetalModel, Vec<(String, usize)>)> {
+        let (d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;
+        let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+        let (packed, layouts) = super::saved::packs(&gpu, dir, &ck).map_err(|e| e.context(&format!("{label}: the Metal backend")))?;
+        let src = crate::runtime::reference::model::described_source(&ck, &d);
+        let mut m = Self::from_parts(gpu, &d, &src, packed, ctx).map_err(|e| e.context(&format!("{label}: the Metal backend")))?;
+        m.eos_of(dir, c);
+        Ok((m, layouts))
+    }
+
+    /// The release in `dir` at the lossless level, penguin, on the Apple GPU: each matrix of a block and the head (where it is its own) packed as it loads
+    /// (`pack::pack_smallest_checked`: the tiered layout, or the 12-bit one where that is smaller; each step decoded back and held to its weights before it
+    /// is kept), then multiplied by the kernels of its layout; the embedding is held as the release's bf16 rows (its rows are read, not multiplied, but
+    /// for a tied head). A matrix whose values are not all bf16, or whose shape the layouts do not take, stays as it is stored. Returns the model and the
+    /// layouts of its packs, with how many of each.
+    pub fn load_penguin(gpu: Arc<Gpu>, dir: &Path, c: &ModelConfig, ctx: usize) -> Result<(MetalModel, Vec<(String, usize)>)> {
+        let (d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;
+        let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+        let src = crate::runtime::reference::model::described_source(&ck, &d);
+        let mut names: Vec<&String> = d.head.iter().collect();
+        for roles in &d.blocks {
+            for (role, s) in roles {
+                if let (true, crate::runtime::describe::Source::Tensor(n)) = (matches!(role.as_str(), "q" | "k" | "v" | "o" | "gate" | "up" | "down"), s) {
+                    names.push(n);
+                }
+            }
+        }
+        let (mut packed, mut layouts) = (std::collections::HashMap::new(), vec![("mma".to_string(), 0), ("mma12".to_string(), 0)]);
+        for n in names {
+            let Some((shape, v)) = src(n) else { continue };
+            let ([rows, cols], true) = (shape[..].try_into().unwrap_or([0, 0]), v.iter().all(|x| x.to_bits() & 0xFFFF == 0)) else { continue };
+            if rows == 0 || rows % 64 != 0 || cols == 0 || cols % 16 != 0 {
+                continue;
+            }
+            let w: Vec<u16> = v.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
+            drop(v);
+            let q = match glyd_gpu::pack::pack_smallest_checked(&w, rows, cols) {
+                Some(glyd_gpu::pack::Packed::Tiered(t)) => (0, super::quant::QMat::of_tiered(&gpu, &t)?),
+                Some(glyd_gpu::pack::Packed::Twelve(t)) => (1, super::quant::QMat::of_twelve(&gpu, &t)?),
+                None => return err(format!("{label}: {n}: its pack does not decode to its weights")),
+            };
+            layouts[q.0].1 += 1;
+            packed.insert(n.clone(), Lin::Packed { m: Arc::new(q.1), row0: 0, rows });
+        }
+        let mut m = Self::from_parts(gpu, &d, &src, packed, ctx).map_err(|e| e.context(&format!("{label}: the Metal backend")))?;
+        m.eos_of(dir, c);
+        Ok((m, layouts))
+    }
+
+    /// The end tokens of the model in `dir`.
+    fn eos_of(&mut self, dir: &Path, c: &ModelConfig) {
+        let generation = std::fs::read_to_string(dir.join("generation_config.json")).ok();
+        self.eos = eos_ids(&c.text, generation.as_deref());
+        if self.eos.is_empty() {
+            self.eos = eos_ids(&c.top, generation.as_deref());
+        }
     }
 
     /// The described model `d` whose tensors `src` gives, each read once and put on the GPU as it is read.
     pub fn from_described(gpu: Arc<Gpu>, d: &Described, src: Tensors, ctx: usize) -> Result<MetalModel> {
+        Self::from_parts(gpu, d, src, std::collections::HashMap::new(), ctx)
+    }
+
+    /// `from_described`, the matrices `packed` names (by tensor) taken as they are on the GPU and not read from `src`.
+    fn from_parts(gpu: Arc<Gpu>, d: &Described, src: Tensors, mut packed: std::collections::HashMap<String, Lin>, ctx: usize) -> Result<MetalModel> {
         let desc = d.desc.clone();
         dense_only(&desc)?;
         let dm = desc.hidden;
         let get = |name: &str| src(name).ok_or_else(|| Error(format!("the checkpoint has no tensor {name}")));
-        let (es, ev) = get(&d.embed)?;
-        if es.len() != 2 || es[1] != dm || es[0] < desc.vocab {
-            return err(format!("{}: {es:?}, not [{}, {dm}]", d.embed, desc.vocab));
-        }
-        let embed = Mat::new(&gpu, es[0], dm, &ev)?;
-        drop(ev);
-        let head = match &d.head {
-            Some(h) => {
-                let (s, v) = get(h)?;
-                if s.len() != 2 || s[1] != dm || s[0] < desc.vocab {
-                    return err(format!("{h}: {s:?}, not [{}, {dm}]", desc.vocab));
-                }
-                // (the vocabulary's rows alone: a head of more rows than the vocabulary writes no logit past it)
-                Some(Mat::new(&gpu, desc.vocab, dm, &v[..desc.vocab * dm])?)
+        // (a packed weight of `name`, held to [rows, cols] and to whole row blocks of its pack)
+        let take = |packed: &mut std::collections::HashMap<String, Lin>, name: &str, rows: Option<usize>, cols: usize| -> Result<Option<Lin>> {
+            let Some(l) = packed.remove(name) else { return Ok(None) };
+            if rows.is_some_and(|r| r != l.rows()) || l.cols() != cols {
+                return err(format!("{name}: a pack of [{}, {}], not [{}, {cols}]", l.rows(), l.cols(), rows.map_or("?".into(), |r| r.to_string())));
             }
+            if let Lin::Packed { row0, rows, .. } = &l {
+                if row0 % 64 != 0 || rows % 64 != 0 {
+                    return err(format!("{name}: rows {row0} to {} of its pack, not whole row blocks of 64", row0 + rows));
+                }
+            }
+            Ok(Some(l))
+        };
+        let embed = match take(&mut packed, &d.embed, None, dm)? {
+            Some(Lin::Packed { m, row0: 0, rows }) if rows == m.rows && rows >= desc.vocab => {
+                // (decoded once on the GPU, the CPU's bits, and held as a release's bf16 rows)
+                let buf = gpu.buffer(2 * m.rows * m.cols)?;
+                let mut p = gpu.pass()?;
+                m.unpack(&mut p, &buf)?;
+                p.wait()?;
+                Mat { buf, rows: m.rows, cols: m.cols, bf16: true }
+            }
+            Some(_) => return err(format!("{}: a pack of the embedding that is not its own rows", d.embed)),
+            None => {
+                let (es, ev) = get(&d.embed)?;
+                if es.len() != 2 || es[1] != dm || es[0] < desc.vocab {
+                    return err(format!("{}: {es:?}, not [{}, {dm}]", d.embed, desc.vocab));
+                }
+                Mat::new(&gpu, es[0], dm, &ev)?
+            }
+        };
+        let head = match &d.head {
+            Some(h) => match take(&mut packed, h, None, dm)? {
+                Some(l) if l.rows() >= desc.vocab => Some(l),
+                Some(l) => return err(format!("{h}: a pack of {} rows for a vocabulary of {}", l.rows(), desc.vocab)),
+                None => {
+                    let (s, v) = get(h)?;
+                    if s.len() != 2 || s[1] != dm || s[0] < desc.vocab {
+                        return err(format!("{h}: {s:?}, not [{}, {dm}]", desc.vocab));
+                    }
+                    // (the vocabulary's rows alone: a head of more rows than the vocabulary writes no logit past it)
+                    Some(Lin::Dense(Mat::new(&gpu, desc.vocab, dm, &v[..desc.vocab * dm])?))
+                }
+            },
             None => None,
         };
         let mut extra = Params::new();
@@ -260,15 +355,30 @@ impl MetalModel {
         let mut layers = Vec::with_capacity(desc.blocks.len());
         for (b, roles) in desc.blocks.iter().zip(&d.blocks) {
             let mut p = std::collections::HashMap::new();
+            let mut lins = std::collections::HashMap::new();
             for (role, s) in roles {
-                p.insert(role.as_str(), crate::runtime::reference::model::load(src, role, s)?);
+                match s {
+                    crate::runtime::describe::Source::Tensor(n) if packed.contains_key(n) => {
+                        lins.insert(role.as_str(), n.clone());
+                    }
+                    _ => {
+                        p.insert(role.as_str(), crate::runtime::reference::model::load(src, role, s)?);
+                    }
+                }
             }
-            let mat = |p: &mut std::collections::HashMap<&str, (Vec<usize>, Vec<f32>)>, role: &str, rows: usize, cols: usize| -> Result<Mat> {
+            let inter = match lins.get("gate").and_then(|n| packed.get(n)) {
+                Some(l) => l.rows(),
+                None => p.get("gate").map_or(0, |(s, _): &(Vec<usize>, Vec<f32>)| s.iter().product::<usize>() / dm),
+            };
+            let mut mat = |p: &mut std::collections::HashMap<&str, (Vec<usize>, Vec<f32>)>, role: &str, rows: usize, cols: usize| -> Result<Lin> {
+                if let Some(n) = lins.get(role) {
+                    return take(&mut packed, n, Some(rows), cols)?.ok_or_else(|| Error(format!("{n}: a pack taken twice")));
+                }
                 let (s, v) = p.remove(role).ok_or_else(|| Error(format!("no weight for role {role}")))?;
                 if s.iter().product::<usize>() != rows * cols {
                     return err(format!("{role}: {s:?}, not [{rows}, {cols}]"));
                 }
-                Mat::new(&gpu, rows, cols, &v)
+                Ok(Lin::Dense(Mat::new(&gpu, rows, cols, &v)?))
             };
             let res = res_of(&b.residual);
             layers.push(match &b.body {
@@ -285,7 +395,6 @@ impl MetalModel {
                     Layer::Attn { norm, q, k, v, o, q_norm, k_norm, heads: hq, kv: hk, hd, vd, scale: a.scale, rope, res }
                 }
                 Body::Ffn(Ffn::Mlp(_)) => {
-                    let inter = p.get("gate").map_or(0, |(s, _)| s.iter().product::<usize>() / dm);
                     let (gate, up, down) = (mat(&mut p, "gate", inter, dm)?, mat(&mut p, "up", inter, dm)?, mat(&mut p, "down", dm, inter)?);
                     Layer::Mlp { norm: norm_w(&b.norm_in, p.remove("norm_in").map(|x| x.1), dm)?, gate, up, down, res }
                 }
@@ -293,7 +402,9 @@ impl MetalModel {
             });
         }
         let chunk = CHUNK.min(ctx.max(1));
-        let head_rows = head.as_ref().unwrap_or(&embed).rows;
+        // (the logits' buffer holds every row the head's product writes: an own dense head is cut to the vocabulary's rows above; a packed head writes its
+        // pack's rows, a tied head the embedding's; only the vocabulary's are read)
+        let head_rows = head.as_ref().map_or(embed.rows, Lin::rows);
         let scratch = Self::scratch(&gpu, &desc, &layers, chunk, head_rows)?;
         Ok(MetalModel {
             gpu,
@@ -309,6 +420,7 @@ impl MetalModel {
             seqs: vec![Seq::default()],
             scratch,
             rows: Vec::new(),
+            broken: None,
         })
     }
 
@@ -323,7 +435,7 @@ impl MetalModel {
                     kw = kw.max(kv * hd.max(vd));
                     aw = aw.max(heads * vd);
                 }
-                Layer::Mlp { gate, .. } => iw = iw.max(gate.rows),
+                Layer::Mlp { gate, .. } => iw = iw.max(gate.rows()),
             }
         }
         let f = |n: usize| gpu.buffer(4 * rows * n.max(1));
@@ -340,7 +452,7 @@ impl MetalModel {
             u: f(iw)?,
             pos: f(1)?,
             last: gpu.buffer(4 * d)?,
-            logits: gpu.buffer(4 * head_rows)?,
+            logits: gpu.buffer(4 * head_rows.max(desc.vocab))?,
         })
     }
 
@@ -354,7 +466,7 @@ impl MetalModel {
                 Layer::Mlp { gate, up, down, .. } => gate.bytes() + up.bytes() + down.bytes(),
             })
             .sum();
-        l + self.embed.bytes() + self.head.as_ref().map_or(0, Mat::bytes)
+        l + self.embed.bytes() + self.head.as_ref().map_or(0, Lin::bytes)
     }
 
     /// The bytes every slot's keys and values hold.
@@ -381,10 +493,13 @@ impl MetalModel {
     /// logits of the last.
     pub fn forward_last(&mut self, slot: usize, tokens: &[u32], start: usize) -> Result<Vec<f32>> {
         let (d, t) = (self.desc.hidden, tokens.len());
+        if let Some(why) = &self.broken {
+            return err(format!("the Metal backend's model is unusable after a pass that failed ({why}): load it again"));
+        }
         if t == 0 || t > self.scratch.rows {
             return err(format!("{t} tokens in a pass of at most {}", self.scratch.rows));
         }
-        if start + t > self.ctx {
+        if start.checked_add(t).is_none_or(|e| e > self.ctx) {
             return err(format!("{t} tokens after {start}, where the context holds {}", self.ctx));
         }
         // (the slot's keys and values, made the first time it runs)
@@ -444,7 +559,7 @@ impl MetalModel {
                     p.add_scaled(&s.x, &s.o, t * d, *res)?;
                 }
                 Layer::Mlp { norm: nw, gate, up, down, res } => {
-                    let i = gate.rows;
+                    let i = gate.rows();
                     norm(&mut p, nw, &s.x, &s.h, d, t)?;
                     gate.product(&mut p, &s.h, &s.g, t)?;
                     up.product(&mut p, &s.h, &s.u, t)?;
@@ -457,8 +572,15 @@ impl MetalModel {
         // (the last token's row: the final norm, the head's product)
         let fw = &self.final_norm;
         p.rms_norm(&s.x, 4 * (t - 1) * d, &fw.w, &s.last, d, 1, fw.eps, fw.mode)?;
-        self.head.as_ref().unwrap_or(&self.embed).product(&mut p, &s.last, &s.logits, 1)?;
-        p.wait()?;
+        match &self.head {
+            Some(h) => h.product(&mut p, &s.last, &s.logits, 1)?,
+            None => self.embed.product(&mut p, &s.last, &s.logits, 1)?,
+        }
+        if let Err(e) = p.wait() {
+            // (the pass may still run: its scratch and caches are not reused; the model refuses every later step)
+            self.broken = Some(e.msg.clone());
+            return Err(e);
+        }
         self.seqs[slot].held = start + t;
         Ok(s.logits.read::<f32>()[..self.desc.vocab].iter().enumerate().map(|(v, &z)| self.logits.one_at(v, z)).collect())
     }
@@ -760,6 +882,74 @@ mod tests {
         println!("decode: metal {:.2} tokens a second, cpu {:.2}", n as f64 / sm, n as f64 / sc);
     }
 
+    /// #187's acceptance on a save: the model saved at a level in GLYD_METAL_SAVE (a glyd-v7 directory: kestrel, linnet, wren or penguin) run by the Metal
+    /// backend from its packs (`load_saved`: each matrix multiplied by the kernels of its format) and by the CPU backend from the same packs decoded on the
+    /// CPU (`CpuModel::load_saved`, the reference as the family rounds); or, where GLYD_METAL_SAVE is a release's directory, penguin packed as it loads
+    /// (`load_penguin`) against the CPU backend on the release on one prompt, then `GLYD_METAL_TOKENS` greedy tokens (16 where none is said): every
+    /// step's logits within 5e-2 of the CPU backend's largest and the same greedy token. Prints the packs' layouts, each step's distance, the greedy
+    /// tokens, the first logits (`GLYD_METAL_LOGITS`: a file they are written to, one per line, for a comparison with another engine) and both backends'
+    /// tokens a second. Needs a Mac's GPU and a saved model: not in the gate.
+    #[test]
+    #[ignore]
+    fn a_saved_model_on_metal_is_the_cpu_backends() {
+        use crate::sched::ModelStep;
+        let dir = std::path::PathBuf::from(std::env::var("GLYD_METAL_SAVE").expect("GLYD_METAL_SAVE: a saved model's directory"));
+        let n: usize = std::env::var("GLYD_METAL_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let c = ModelConfig::load(&dir).unwrap();
+        let tok = crate::tok::Tok::load(&dir).unwrap();
+        let prompt = tok.encode("The three primary colors of light are red, green and blue. Mixing all three gives").unwrap();
+        let t0 = std::time::Instant::now();
+        // (a release's directory, with no glyd.json: penguin, packed as it loads, and the CPU backend on the release)
+        let saved = dir.join("glyd.json").exists();
+        let gpu = Arc::new(Gpu::open().unwrap());
+        let (mut m, layouts) = match saved {
+            true => MetalModel::load_saved(gpu, &dir, &c, 1024).unwrap(),
+            false => MetalModel::load_penguin(gpu, &dir, &c, 1024).unwrap(),
+        };
+        println!(
+            "metal: loaded in {:.1} s, {:.2} GiB of weights on the GPU; packs {layouts:?}",
+            t0.elapsed().as_secs_f64(),
+            m.weights_bytes() as f64 / (1u64 << 30) as f64
+        );
+        assert!(!layouts.is_empty(), "a save with no packs");
+        let t0 = std::time::Instant::now();
+        let mut r = match saved {
+            true => crate::runtime::cpu::CpuModel::load_saved(&dir, &c, 1024, 8).unwrap(),
+            false => crate::runtime::cpu::CpuModel::load(&dir, &c, 1024).unwrap(),
+        };
+        println!("cpu: loaded in {:.1} s", t0.elapsed().as_secs_f64());
+        let run = |s: &mut dyn ModelStep, toks: &[u32], at: usize, first: bool| -> (Vec<f32>, f64) {
+            let t0 = std::time::Instant::now();
+            match first {
+                true => s.prefill(&[0], at, toks, true).unwrap(),
+                false => Some(s.decode(&[Row::new(toks[0], at, &[0])]).unwrap()[0]),
+            };
+            (s.logits(0).unwrap(), t0.elapsed().as_secs_f64())
+        };
+        let (mut gm, tm) = run(&mut m, &prompt, 0, true);
+        let (mut gc, tc) = run(&mut r, &prompt, 0, true);
+        if let Ok(f) = std::env::var("GLYD_METAL_LOGITS") {
+            std::fs::write(&f, gm.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+        }
+        println!("prompt of {} tokens: metal {tm:.2} s, cpu {tc:.2} s", prompt.len());
+        let (mut out, mut sm, mut sc, mut worst) = (Vec::new(), 0.0, 0.0, 0.0f32);
+        for step in 0..n {
+            let d = rel(&gm, &gc);
+            worst = worst.max(d);
+            let (a, b) = (crate::runtime::cpu::largest(&gm), crate::runtime::cpu::largest(&gc));
+            println!("step {step}: off by {d:.2e} of the largest logit; metal {} ({:.3}), cpu {} ({:.3})", a.token, a.logit, b.token, b.logit);
+            assert!(d <= 5e-2, "step {step}: off by {d:.2e}");
+            assert_eq!(a.token, b.token, "step {step}: the greedy token");
+            out.push(a.token);
+            let at = prompt.len() + step;
+            let (x, t1) = run(&mut m, &[a.token], at, false);
+            let (y, t2) = run(&mut r, &[a.token], at, false);
+            (gm, gc, sm, sc) = (x, y, sm + t1, sc + t2);
+        }
+        println!("greedy: {:?} {out:?}", tok.decode(&out));
+        println!("largest distance {worst:.2e}; decode: metal {:.2} tokens a second, cpu {:.2}", n as f64 / sm, n as f64 / sc);
+    }
+
     /// A checkpoint whose head has more rows than the config's vocabulary: the head is its first `vocab` rows, and a step writes `vocab` logits (a head of
     /// all its rows wrote past the logits' buffer). A head of fewer rows is refused.
     #[test]
@@ -777,6 +967,34 @@ mod tests {
         t.insert(head, (vec![v - 1, h], fill("short head", (v - 1) * h, -0.1, 0.1)));
         let src = |n: &str| t.get(n).cloned();
         assert!(MetalModel::from_described(gpu, &d, &src, 64).is_err());
+    }
+
+    /// A tied head whose embedding has more rows than the vocabulary, and a packed head of more rows than it: the logits' buffer holds every row the head
+    /// writes, and a step gives the vocabulary's logits.
+    #[test]
+    fn a_tied_or_packed_head_of_more_rows_than_the_vocabulary_stays_in_its_buffer() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        // (tied: Qwen's dense layout, its embedding 4,096 rows past the vocabulary)
+        let d = crate::runtime::describe::describe(&config(true)).unwrap();
+        let mut t = tensors(&d, 704);
+        let (v, h) = (d.desc.vocab, d.desc.hidden);
+        t.insert(d.embed.clone(), (vec![v + 4096, h], fill("wide embed", (v + 4096) * h, -0.1, 0.1)));
+        let src = |n: &str| t.get(n).cloned();
+        let mut m = MetalModel::from_described(gpu.clone(), &d, &src, 64).unwrap();
+        let l = m.forward_last(0, &[1, 2, 3], 0).unwrap();
+        assert!(l.len() == v && l.iter().all(|x| x.is_finite()));
+        // (packed: Granite's own head as a six-bit pack of 4,096 rows past the vocabulary)
+        let d = crate::runtime::describe::describe(&config(false)).unwrap();
+        let t = tensors(&d, 704);
+        let rows = v + 4096;
+        let w: Vec<u16> = fill("packed head", rows * h, -0.1, 0.1).iter().map(|x| (x.to_bits() >> 16) as u16).collect();
+        let pk = glyd_gpu::pack::pack_int6_checked(&w, rows, h).unwrap();
+        let qm = Arc::new(super::super::quant::QMat::of_tiered(&gpu, &pk).unwrap());
+        let packed = HashMap::from([(d.head.clone().unwrap(), Lin::Packed { m: qm, row0: 0, rows })]);
+        let src = |n: &str| t.get(n).cloned();
+        let mut m = MetalModel::from_parts(gpu, &d, &src, packed, 64).unwrap();
+        let l = m.forward_last(0, &[1, 2, 3], 0).unwrap();
+        assert!(l.len() == v && l.iter().all(|x| x.is_finite()));
     }
 
     /// A token at or past the vocabulary and a position at or past the context are refused before any kernel runs; the slot's sequence is as it was.
@@ -810,6 +1028,18 @@ mod tests {
             }
             assert!(dense_only(&d).unwrap_err().msg.contains("block 0"), "{heads} {kv} {hd}");
         }
+    }
+
+    /// A step after a pass that failed is refused: the failed pass's kernels may still write the scratch and the caches.
+    #[test]
+    fn a_model_after_a_failed_pass_is_refused() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        let d = crate::runtime::describe::describe(&config(false)).unwrap();
+        let t = tensors(&d, 704);
+        let src = |n: &str| t.get(n).cloned();
+        let mut m = MetalModel::from_described(gpu, &d, &src, 64).unwrap();
+        m.broken = Some("a pass that did not end".into());
+        assert!(m.forward_last(0, &[1], 0).unwrap_err().msg.contains("unusable"));
     }
 
     /// What the backend does not run is refused in words: a sliding window.
