@@ -1220,7 +1220,12 @@ fn own_dirs(dir: &Path) -> std::io::Result<()> {
     missing.reverse();
     for d in missing {
         match std::fs::create_dir(d) {
+            // (Unix only: Windows refuses to open a folder as a file, "Access is denied", and its
+            // folders have no such bits; there nothing is done to a folder made here)
+            #[cfg(unix)]
             Ok(()) => without_others_write(&std::fs::File::open(d)?)?,
+            #[cfg(not(unix))]
+            Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
