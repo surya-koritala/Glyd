@@ -233,14 +233,7 @@ impl Steps {
             let ms = ptt - (b * pr + c * pk);
             (ms > 0.0).then(|| pt / ms * 1000.0)
         });
-        Some(Profile {
-            decode_steps: n,
-            base_ms: a,
-            per_row_ms: b,
-            per_1k_kv_tokens_ms: c,
-            prefill_steps: pn,
-            prefill_tokens_per_second: prefill.flatten(),
-        })
+        Some(Profile { decode_steps: n, base_ms: a, per_row_ms: b, per_1k_kv_tokens_ms: c, prefill_steps: pn, prefill_tokens_per_second: prefill.flatten() })
     }
 
     /// The steps so far, their time (s), prompt tokens, rows that decode and those rows' KV tokens.
@@ -1402,7 +1395,14 @@ mod tests {
     #[test]
     fn the_capacity_profile_is_the_fit_of_the_steps() {
         let cost = |rows: u64, kv: u64| 2.0 + 0.5 * rows as f64 + 0.25 * kv as f64 / 1000.0;
-        let step = |prefill: u64, rows: u64, kv: u64, ms: f64| Step { ns: (ms * 1e6) as u64, prefill_tokens: prefill, decode_rows: rows, decode_kv_tokens: kv, queued: 0, queued_uncached: 0 };
+        let step = |prefill: u64, rows: u64, kv: u64, ms: f64| Step {
+            ns: (ms * 1e6) as u64,
+            prefill_tokens: prefill,
+            decode_rows: rows,
+            decode_kv_tokens: kv,
+            queued: 0,
+            queued_uncached: 0,
+        };
         let s = Steps::new();
         for i in 0..7u64 {
             s.step(step(0, 1 + i % 4, 1000 * (1 + i), cost(1 + i % 4, 1000 * (1 + i))));

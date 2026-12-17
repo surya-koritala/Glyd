@@ -86,7 +86,11 @@ fn profile(rt: &Context, users: u64, lengths: &[(u64, u64)]) -> String {
         .flat_map(|&(ctx, _)| rows.iter().map(move |&r| (r, ctx)))
         .map(|(r, ctx)| {
             let ms = p.step_ms(r, ctx);
-            format!("{{\"rows\":{r},\"context\":{ctx},\"step_ms\":{},\"tokens_per_second\":{}}}", num(ms), num(if ms > 0.0 { r as f64 * 1000.0 / ms } else { f64::NAN }))
+            format!(
+                "{{\"rows\":{r},\"context\":{ctx},\"step_ms\":{},\"tokens_per_second\":{}}}",
+                num(ms),
+                num(if ms > 0.0 { r as f64 * 1000.0 / ms } else { f64::NAN })
+            )
         })
         .collect();
     format!(
