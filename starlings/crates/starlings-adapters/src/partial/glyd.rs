@@ -468,6 +468,30 @@ pub struct Worker<R, W> {
     head_limit: usize,
     body_limit: usize,
     broken: bool,
+    /// The engine's own words for the last request it refused (`ok: false`), escaped and cut
+    /// short: a stage that does not load says why (an allocation the GPU did not have, say).
+    last_error: Option<String>,
+}
+
+/// At most this many characters of an engine's error are kept.
+pub const ENGINE_ERROR_CHARS: usize = 300;
+
+/// An engine's error text as it may be printed: control characters escaped, cut short.
+fn engine_words(text: &str) -> String {
+    let printable = || {
+        text.chars().flat_map(|c| {
+            if c.is_control() {
+                c.escape_debug().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+    };
+    let mut out: String = printable().take(ENGINE_ERROR_CHARS).collect();
+    if printable().nth(ENGINE_ERROR_CHARS).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 
 impl<R: Read, W: Write> Worker<R, W> {
@@ -530,7 +554,14 @@ impl<R: Read, W: Write> Worker<R, W> {
             head_limit: HEAD_LIMIT,
             body_limit: BODY_LIMIT,
             broken: false,
+            last_error: None,
         })
+    }
+
+    /// The engine's words for the last request it refused, if any (printable, at most
+    /// `ENGINE_ERROR_CHARS` characters).
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
     /// An I/O/protocol failure permanently closes this mapping. Never retransmit an ambiguous step.
@@ -964,6 +995,7 @@ impl<R: Read, W: Write> Worker<R, W> {
             .map_err(|_| Error::State)?;
         let pending = self.pending.remove(id).ok_or(Error::Conflict)?;
         if !ok {
+            self.last_error = value["error"].as_str().map(engine_words);
             if let Pending::Run { session, step, .. } = pending
                 && self.session(&session).is_ok_and(|s| s.cancelled)
                 && value["error"].as_str().is_some()
@@ -1588,6 +1620,59 @@ mod tests {
         assert_eq!(full(33), Err(Error::Unsupported));
     }
     #[cfg(unix)]
+    #[test]
+    fn an_engine_that_refuses_to_load_says_why_in_its_own_words() {
+        // (what an L4 stage of a real 8B model at kestrel, 128k context, answered on prepare)
+        let words =
+            "cuMemAlloc of 5376 MiB (2528 MiB of the GPU's 22614 MiB free): out of memory (2)";
+        let b = boundary();
+        for (error, kept) in [
+            (words.to_string(), words.to_string()),
+            // control characters are escaped, and a long text is cut short
+            (
+                format!("{words}\u{1b}[2J{}", "x".repeat(400)),
+                String::new(),
+            ),
+        ] {
+            let mut bytes = frame(&reply("c1", describe(&b), vec![]).0, &[]);
+            bytes.extend(frame(
+                &json!({"id": "c2", "ok": false, "error": error}),
+                &[],
+            ));
+            let mut w = Worker::new(
+                Cursor::new(bytes),
+                vec![],
+                Approval {
+                    descriptor: descriptor_digest(&describe(&b)).unwrap(),
+                    engine_bytes_limit: 1000,
+                    payload_bytes_limit: 1024,
+                    first: b.inputs[0].role == TensorHeaderTensorRole::TokenIds,
+                    last: b.output_tokens == OutputTokens::SampledOne,
+                    vocabulary: 16,
+                    boundary: b.clone(),
+                },
+                FixtureMode::Simulation,
+            )
+            .unwrap();
+            assert_eq!(w.last_error(), None);
+            w.describe().unwrap();
+            assert!(matches!(w.receive(), Ok(Event::Described)));
+            w.prepare().unwrap();
+            assert_eq!(w.receive().err(), Some(Error::State));
+            let said = w.last_error().unwrap();
+            if kept.is_empty() {
+                assert!(said.starts_with(words) && said.ends_with("..."), "{said}");
+                assert!(
+                    !said.contains('\u{1b}') && said.contains("\\u{1b}"),
+                    "{said}"
+                );
+                assert_eq!(said.chars().count(), ENGINE_ERROR_CHARS + 3);
+            } else {
+                assert_eq!(said, kept);
+            }
+        }
+    }
+
     #[test]
     fn reply_ready_waits_for_a_frame_without_reading_it() {
         let b = boundary();

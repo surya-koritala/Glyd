@@ -39,7 +39,8 @@ fn read(input: &mut impl Read) -> Option<(Value, Vec<u8>)> {
 }
 fn write(output: &mut impl Write, mut head: Value, id: &Value, body: &[u8]) -> Option<()> {
     head["id"] = id.clone();
-    head["ok"] = true.into();
+    // (a reply that carries an error is a refusal, as the engine's)
+    head["ok"] = head.get("error").is_none().into();
     let head = serde_json::to_vec(&head).ok()?;
     output.write_all(&(head.len() as u32).to_le_bytes()).ok()?;
     output.write_all(&(body.len() as u32).to_le_bytes()).ok()?;
@@ -151,6 +152,9 @@ pub fn fit() {
     let mut plan = plan;
     if plan.get("plan").is_none() {
         plan["level"] = level.into();
+        // (every session asked, held at once, as the engine's plan says them)
+        plan["users"] = value("--users").parse::<u64>().unwrap_or(1).into();
+        plan["context"] = value("--context").parse::<u64>().unwrap_or(4096).into();
     }
     println!("{plan}");
     // (a refusal, as the engine's: its words on standard error, exit 3)
@@ -264,6 +268,19 @@ pub fn run() {
                 "ops": ["describe", "prepare", "commit", "begin_session", "run_chunk",
                     "status", "end_session", "tokenize", "detokenize"],
                 "device": {"name": "fixture"}}),
+            // A model directory with a file `fixture-prepare-error` is refused at prepare in its
+            // words (as the engine refuses an allocation the GPU does not have).
+            "prepare"
+                if std::path::Path::new(&value("--model"))
+                    .join("fixture-prepare-error")
+                    .exists() =>
+            {
+                let words = std::fs::read_to_string(
+                    std::path::Path::new(&value("--model")).join("fixture-prepare-error"),
+                )
+                .unwrap_or_default();
+                json!({"error": words.trim_end()})
+            }
             // Each session's room is a byte of keys and values and a byte of state.
             "prepare" => json!({"instance": "i-1", "weights_bytes": 1, "kv_bytes": most,
                 "state_bytes": most, "scratch_bytes": 1, "engine_bytes": 2 + 2 * most,

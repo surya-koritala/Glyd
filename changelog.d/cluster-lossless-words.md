@@ -1,0 +1,1 @@
+- `glyd cluster up` and the guide say what lossless means across machines: the answer is the whole model's in one process at the cluster's prompt chunks (the rows between stages are the bf16 rows one process keeps there too), and can part from one card's `glyd serve` answer at a near tie, since that reads a prompt in other chunks.

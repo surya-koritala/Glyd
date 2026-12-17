@@ -1,0 +1,1 @@
+- The self-benchmark (`POST /v1/glyd/capacity/benchmark`) counts as users only requests that generate: a client that asks for the model list, the Ollama list or a count of tokens no longer ends it early, with `force` or without.

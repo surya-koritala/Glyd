@@ -112,6 +112,12 @@ pub fn held(dir: &Path, d: &Described) -> Result<Held, String> {
 /// may begin (`starts`, empty: anywhere). Each stage holds its layers' weights, their keys and values for every session, the embedding on the first, the head
 /// and the final norm (and a tied head's embedding) on the last, and the process's own (`host_own` of its weights). Refused in words where a stage does not
 /// fit its GPU.
+/// Each GPU's room: its free bytes (the working set at most) and its own computer's free memory less the margin, the same memory counted once; each Mac of
+/// a cluster its own (`Device::ram_free`), else the machine's (#1316: the least of the members' for all gave unequal Macs equal shares).
+pub fn rooms(m: &Machine, margin: u64) -> Vec<u64> {
+    m.devices.iter().map(|g| g.free.min(g.ram_free.unwrap_or(m.ram_free).saturating_sub(margin))).collect()
+}
+
 pub fn stages(h: &Held, room: &[u64], ctx: usize, users: usize, starts: &[bool]) -> Result<(Vec<usize>, Vec<Stage>), String> {
     let (n, nl) = (room.len(), h.layers.len());
     let per = (ctx as u64).saturating_mul(users.max(1) as u64);
@@ -234,9 +240,7 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
     }
     let _margin = MarginFor::machine(&m, a)?;
     let margin = host_margin();
-    // (a GPU's room: its free bytes (the working set at most) and the computer's free memory less the margin, the same memory counted once)
-    let ram = m.ram_free.saturating_sub(margin);
-    let room: Vec<u64> = m.devices.iter().map(|g| g.free.min(ram)).collect();
+    let room = rooms(&m, margin);
     let starts = super::sizing::stage_starts(&config, held.layers.len());
     let n = m.devices.len();
     let (devices, st) = match stages(&held, &room, ctx, users, &starts) {
@@ -387,6 +391,32 @@ mod tests {
         let room = (1.2 * GIB as f64) as u64;
         assert!(d.as_array().unwrap().iter().all(|x| x["bytes"].as_u64().is_some_and(|b| b > 0 && b <= room)), "{j}");
         assert!(r.text.contains("on the Metal backend of 2 Apple GPU(s)"), "{}", r.text);
+    }
+
+    /// #1316: two Macs of unequal memory (17.8 and 21.1 GiB free, as on #1310), each its own computer's free memory in the machine file the cluster
+    /// writes: each GPU's room is its own computer's less the margin, and the stages follow the rooms (`stages`, by share of room); with the machine's one
+    /// free memory for both (the smaller's, as before), the rooms were the same.
+    #[test]
+    fn macs_of_unequal_memory_get_rooms_of_their_own() {
+        let g = |ram: Option<f64>| {
+            let mut g = serde_json::json!({"name": "Apple M4", "vendor": "apple", "cc": [0, 0], "total_gib": 32.0, "free_gib": 24.0, "unified": true});
+            if let Some(r) = ram {
+                g["ram_free_gib"] = r.into();
+            }
+            g
+        };
+        let machine = |a: Option<f64>, b: Option<f64>| {
+            Machine::from_json(&serde_json::json!({"name": "c", "peer": false, "ram_free_gib": 17.8, "gpus": [g(a), g(b)]}).to_string()).unwrap()
+        };
+        let margin = 6 * GIB;
+        let gib = |x: f64| (x * GIB as f64) as u64;
+        assert_eq!(rooms(&machine(Some(17.8), Some(21.1)), margin), vec![gib(17.8) - margin, gib(21.1) - margin]);
+        assert_eq!(rooms(&machine(None, None), margin), vec![gib(17.8) - margin; 2]);
+        // (the room is the GPU's free bytes where those are fewer)
+        assert_eq!(rooms(&machine(Some(64.0), None), margin)[0], gib(24.0));
+        // (the machine file says it back as read)
+        let m = machine(Some(17.8), Some(21.1));
+        assert_eq!(Machine::from_json(&m.json().to_string()).unwrap().devices[1].ram_free, Some(gib(21.1)));
     }
 
     #[cfg(feature = "dev")]
