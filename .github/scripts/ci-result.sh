@@ -22,6 +22,7 @@ tree             checks
 signoff          checks
 codec            codec
 engine           engine
+engine-slow      engineslow
 plans            plans
 kernels          kernels
 hip              kernels
