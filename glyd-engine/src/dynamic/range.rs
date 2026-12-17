@@ -1180,6 +1180,9 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 return err(format!("{hs}: cancelled during this chunk; its output is withdrawn and the session is closed to new chunks (end it)"));
             }
             ses.n = at + n;
+            // (the chunk ran: what is refused from here on (a head whose logits are not finite, a draw that fails) leaves the session past this chunk,
+            // with numbers that overflowed in it; it takes no more chunks, and the reply says so (#1311))
+            let ran = |e: crate::ffi::Error| Error(format!("{}; the chunk ran, so the session takes no more chunks: end it and begin another", e.msg));
             let mut pairs = vec![("rows", num(n)), ("position_end", num(ses.n))];
             if !s.st.last {
                 pairs.push(("body", obj(vec![("what", text("boundary")), ("rows", num(n)), ("bytes", num(io.len() * 2))])));
@@ -1189,14 +1192,27 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 return Ok((pairs, Vec::new()));
             }
             let logits = get_bool(&f.head, "logits").unwrap_or(false);
-            let (picks, w) = e.head_out(rows, logits)?;
+            let (picks, w) = match e.head_out(rows, logits) {
+                Ok(x) => x,
+                Err(x) => {
+                    ses.cancelled = true;
+                    return Err(ran(x));
+                }
+            };
             let (mut token, mut logit) = picks[rows - 1];
             if let Some(sm) = sampler.as_mut() {
-                (token, logit) = e.draw(rows - 1, sm)?;
+                match e.draw(rows - 1, sm) {
+                    Ok(x) => (token, logit) = x,
+                    Err(x) => {
+                        ses.cancelled = true;
+                        return Err(ran(x));
+                    }
+                }
             }
             // (a reply's numbers are JSON's: a logit that is not finite is the model's overflow, refused in words)
             if !logit.is_finite() {
-                return err(format!("the head's logit of token {token} is {logit}, not a finite number (the stage's numbers overflowed)"));
+                ses.cancelled = true;
+                return Err(ran(Error(format!("the head's logit of token {token} is {logit}, not a finite number (the stage's numbers overflowed)"))));
             }
             pairs.push(("token", num(token)));
             pairs.push(("logit", num(logit)));
