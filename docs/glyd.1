@@ -69,7 +69,7 @@ Flags:
 .br
 \-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two); on the CPU backend, the threads of every product (its cores)
 .br
-\-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
+\-\-draft DIR: a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model
 .br
 \-\-draft\-tokens N: the tokens the draft model proposes a round (8)
 .br
@@ -302,7 +302,7 @@ Flags:
 .br
 \-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two); on the CPU backend, the threads of every product (its cores)
 .br
-\-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
+\-\-draft DIR: a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model
 .br
 \-\-draft\-tokens N: the tokens the draft model proposes a round (8)
 .br
@@ -655,7 +655,7 @@ Flags:
 .br
 \-\-users N
 .br
-\-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
+\-\-draft DIR: a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model
 .br
 \-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
 .br
@@ -757,7 +757,7 @@ Flags:
 .br
 \-\-costs: the model's cost profile as JSON, as glyd costs prints it, with its flags
 .br
-\-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
+\-\-draft DIR: a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model
 .br
 \-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
 .br
@@ -814,7 +814,7 @@ Flags:
 .br
 \-\-yes
 .br
-\-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
+\-\-draft DIR: a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model
 .br
 \-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
 .br
@@ -906,6 +906,8 @@ Flags:
 \-\-cc M.m: with \-\-bar, the GPU's compute capability where the result does not say it
 .br
 \-\-compare: BASE CAND: the regression gate, CAND's results against BASE's
+.br
+\-\-draft DIR: a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model
 .br
 \-\-draft\-compare: each load measured with speculative decoding and with \-\-no\-draft, and the speedup
 .br
@@ -1042,7 +1044,7 @@ Flags:
 .br
 \-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two); on the CPU backend, the threads of every product (its cores)
 .br
-\-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
+\-\-draft DIR: a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model
 .br
 \-\-draft\-tokens N: the tokens the draft model proposes a round (8)
 .br

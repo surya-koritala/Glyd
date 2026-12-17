@@ -1,7 +1,7 @@
 //! `glyd bench`: one benchmark harness (R8). It puts fixed prompts at fixed concurrencies on an OpenAI-compatible server over HTTP and writes the speed as JSON, `glyd-bench/1` (docs/bench.md).
 //!
 //!   glyd-engine bench MODEL[:LEVEL] [--suite gate|bar|full|arrive|chat|shared | --loads short:1,4k:8,4k+250ms:8,1k*4:8,same4k+250ms:8,...] [--runs 5] [--warmup 1] [--max-tokens 128] [--ctx N] [--out FILE] [--label TEXT]
-//!                     [--against URL] [--weights-gib G] [--bandwidth-gbs B] [--port P] [--no-draft | --draft-compare] [--eval gsm8k[:N]] [--quality [--quality-ref RESULT.json]]
+//!                     [--against URL] [--weights-gib G] [--bandwidth-gbs B] [--port P] [--draft DIR] [--no-draft | --draft-compare] [--eval gsm8k[:N]] [--quality [--quality-ref RESULT.json]]
 //!       starts `serve MODEL` of this program (or measures the server at --against, whatever program it is: vLLM, llama.cpp, SGLang) and measures each load: per load, one warm-up round and `runs` rounds
 //!       of N simultaneous requests, every prompt different from its first token on (no prefix to share). Time to first token, inter-token latency, decode tokens/s a user and in all, prefill tokens/s,
 //!       each as the runs' mean, standard deviation, median and the runs themselves; the peak GPU memory; and the decode rate as a share of the ceiling (the weights' bytes a token over the memory's
@@ -628,7 +628,7 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
     cmd.env("GLYD_ENGINE_CACHED_USAGE", "1");
     cmd.args(["serve", model, "--host", "127.0.0.1", "--port", &port.to_string()]);
     // (the flags of the bench that are its server's too: `serve` refuses one it does not take)
-    for f in ["ctx", "context", "expert-cache", "host-memory"] {
+    for f in ["ctx", "context", "draft", "expert-cache", "host-memory"] {
         if let Some(v) = a.flag(f) {
             cmd.args([format!("--{f}"), v.to_string()]);
         }
