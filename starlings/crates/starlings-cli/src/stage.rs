@@ -131,13 +131,20 @@ fn supervise(
     let directory = PrivateDir::open(state).map_err(|_| "PRIVATE_STATE_REQUIRED")?;
     let pin = Invitation::load(&directory, "bootstrap.json").map_err(security)?;
     set(status, "loading");
-    let launch = || {
-        pipeline::Warm::launch(route, &state.join("engine"), state, stop)
-            .map(Arc::new)
-            .map_err(|e| format!("STAGE_LAUNCH: {e:?}"))
-            .inspect_err(|e| eprintln!("{e}"))
+    // A load the daemon's stop ended is not a failure of the launch: `None`, and nothing logged
+    // (#1316: a stop during a restart's load read as `STAGE_LAUNCH: Expired`).
+    let launch = || match pipeline::Warm::launch(route, &state.join("engine"), state, stop) {
+        Ok(warm) => Ok(Some(Arc::new(warm))),
+        Err(_) if stop.load(Ordering::Relaxed) => Ok(None),
+        Err(e) => {
+            let e = format!("STAGE_LAUNCH: {e:?}");
+            eprintln!("{e}");
+            Err(e)
+        }
     };
-    let mut warm = launch()?;
+    let Some(mut warm) = launch()? else {
+        return Ok(());
+    };
     // #1316: when the engine was started again for an engine that stopped, within RESTARTS_FOR.
     let mut restarts: Vec<std::time::Instant> = Vec::new();
     let control = PeerListener::bind(route.listen, ListenerBudget::default()).map_err(security)?;
@@ -189,6 +196,10 @@ fn supervise(
                 thread::sleep(REACH_AGAIN);
             }
         });
+        // #1316: a new engine's load, on a thread of its own, once the old engine has stopped.
+        let mut reloading: Option<
+            thread::ScopedJoinHandle<'_, Result<Option<Arc<pipeline::Warm>>>>,
+        > = None;
         while !stop.load(Ordering::Relaxed) {
             // Offline, the warm stage takes no connection; it stays loaded for the coordinator's
             // return.
@@ -198,12 +209,46 @@ fn supervise(
                 continue;
             }
             let busy = active.load(Ordering::Acquire);
+            if let Some(load) = reloading.take() {
+                if load.is_finished() {
+                    match load.join().map_err(|_| "STAGE_THREAD_FAILED")? {
+                        Ok(Some(new)) => warm = new,
+                        // (the daemon stops: the loop ends on its next turn)
+                        Ok(None) => continue,
+                        Err(error) => return Err(error),
+                    }
+                    // (a new runtime for the new engine: nothing of the old one's requests is
+                    // held)
+                    runtime = None;
+                    if let Ok(mut report) = status.lock() {
+                        report.error = None;
+                    }
+                    continue;
+                }
+                reloading = Some(load);
+                // #1316: while the engine loads again (as long as a release takes to load), a
+                // connection is closed at once, so that the coordinator's request is refused
+                // now as not ready rather than failing when its handshake gives up (10 s).
+                // Nothing is read from it; the listeners stay bound.
+                while let Ok(Some(early)) = control.try_accept() {
+                    drop(early);
+                }
+                for (_, listener, _) in &data {
+                    while let Ok(Some(stale)) = listener.try_accept() {
+                        drop(stale);
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
             if !warm.usable() {
                 // #1316: an engine that died, was killed silent, or answered so that its state is
                 // unknown is never used again; once the requests on it have ended, the stage
                 // starts a new one (the same approved engine and model files, checked again as
                 // at the first start) and serves the next request. One that keeps stopping
-                // ends the stage, as before.
+                // ends the stage, as before. From now until the new engine has loaded the stage
+                // is not advertised (`qualify_sample`), and the daemon sends that at once.
+                set(status, "loading");
                 if busy > 0 {
                     thread::sleep(Duration::from_millis(20));
                     continue;
@@ -221,14 +266,9 @@ fn supervise(
                     "STAGE_ENGINE_RESTART layers={}..{}",
                     route.layers[0], route.layers[1]
                 );
-                set(status, "loading");
                 warm.stop_engine();
-                warm = launch()?;
-                // (a new runtime for the new engine: nothing of the old one's requests is held)
-                runtime = None;
-                if let Ok(mut report) = status.lock() {
-                    report.error = None;
-                }
+                // (beside this loop, which meanwhile closes what connects: see above)
+                reloading = Some(threads.spawn(launch));
                 continue;
             }
             set(status, if busy == 0 { "ready" } else { "serving" });
@@ -324,9 +364,11 @@ fn supervise(
                                 report.failed_requests += 1;
                                 report.error = Some(format!("LAST_REQUEST: {error:?}"));
                             }
-                            // A killed or ambiguous engine is never advertised again.
+                            // A killed or ambiguous engine is never advertised again; the
+                            // stage loads another (#1316: not "failed", which is the stage's
+                            // end, and which `join` and `up` restart the whole daemon for).
                             if !warm.usable() {
-                                report.state = "failed";
+                                report.state = "loading";
                             }
                         }
                         // The request's hold on the runtime goes before its slot does.
@@ -372,6 +414,14 @@ pub fn plan_profiles(
             if fp8_coded { ":fp8-coded" } else { "" }
         ),
     ]
+}
+/// Whether the stage is advertised now (`qualify_sample`): a change is sent to the registry at
+/// once, not at the next heartbeat (#1316: a stage that loads its engine again, and is ready
+/// again, is known to the first machine within a moment, not up to 3 s later).
+pub fn advertised(report: &Mutex<Status>) -> bool {
+    report
+        .lock()
+        .is_ok_and(|r| matches!(r.state, "ready" | "serving"))
 }
 /// Advertise the warm stage only while it can take a request: its backend, its layer
 /// sharding and the device memory the engine reported at prepare.
