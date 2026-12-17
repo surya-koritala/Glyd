@@ -724,9 +724,13 @@ pub const CMDS: &[Cmd] = &[
         name: "connect",
         args: "[TOOL]",
         summary: "what to give a program so that it talks to the server on this computer",
-        detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed.",
+        detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed. A server with \
+                 --tls-cert is found over HTTPS with --tls-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines \
+                 then say https and name the file to trust.",
         flags: &[],
-        own: &[],
+        own: &[
+            Flag::new("tls-ca", "FILE", "the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS"),
+        ],
     },
     Cmd {
         name: "verify",
