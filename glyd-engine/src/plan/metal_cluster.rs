@@ -207,10 +207,9 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
     let asked = tagged.then(|| layout.map_or("penguin", crate::levels::name_of));
     if let Some(asked) = asked.filter(|&l| l != level) {
         let fix = match level {
-            "penguin" => format!(
-                "Save it at {asked} first and give the cluster the save: glyd-engine pack {model} OUT --layout {}",
-                layout.map_or("i6", |l| l.name())
-            ),
+            "penguin" => {
+                format!("Save it at {asked} first and give the cluster the save: glyd-engine pack {model} OUT --layout {}", layout.map_or("i6", |l| l.name()))
+            }
             _ => format!("This save is at {level}: name {level}, or none"),
         };
         let held = match level {
@@ -364,7 +363,8 @@ mod tests {
         let machine = |free_gib: f64, vendor: &str| {
             let g = serde_json::json!({"name": "Apple M4", "vendor": vendor, "cc": [0, 0], "total_gib": 17.76, "free_gib": free_gib, "unified": vendor == "apple", "cublas": false});
             let f = root.join(format!("m-{free_gib}-{vendor}.json"));
-            std::fs::write(&f, serde_json::json!({"name": "c", "peer": false, "ram_free_gib": 2.0 * free_gib + 6.5, "gpus": [g.clone(), g]}).to_string()).unwrap();
+            std::fs::write(&f, serde_json::json!({"name": "c", "peer": false, "ram_free_gib": 2.0 * free_gib + 6.5, "gpus": [g.clone(), g]}).to_string())
+                .unwrap();
             f
         };
         let fit = |m: &Path, tag: &str, ctx: &str| {
@@ -401,7 +401,9 @@ mod tests {
             std::fs::write(&f, serde_json::json!({"name": "c", "peer": false, "ram_free_gib": 20.0, "gpus": [g.clone(), g]}).to_string()).unwrap();
             f
         };
-        let words = |tag: &str, m: &Path| crate::args::Args::from(["fit".to_string(), format!("{}{tag}", model.display()), "--machine".into(), m.display().to_string()]);
+        let words = |tag: &str, m: &Path| {
+            crate::args::Args::from(["fit".to_string(), format!("{}{tag}", model.display()), "--machine".into(), m.display().to_string()])
+        };
         let lossy = report(&words(":kestrel", &file("apple"))).err().map(|r| (r.what, r.fix));
         let nvidia = report(&words("", &file("nvidia"))).unwrap().is_none();
         let _ = std::fs::remove_dir_all(&root);
