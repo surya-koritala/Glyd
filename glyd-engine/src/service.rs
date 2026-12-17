@@ -3861,16 +3861,19 @@ fn run_entry_delete(name: &str) -> bool {
 #[cfg(windows)]
 fn start_detached(exe: &str, flags: &[String]) -> bool {
     use std::os::windows::process::CommandExt;
-    // (DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP: no console, and no Ctrl-C of this one's)
-    std::process::Command::new(exe)
-        .args(["service", "--background"])
-        .args(flags)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x0000_0008 | 0x0000_0200)
-        .spawn()
-        .is_ok()
+    // (DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP: no console, and no Ctrl-C of this one's; and not this one's pipes either, or a caller
+    // reading this command's output to its end waits for the service)
+    crate::os::win::without_inherited_std(|| {
+        std::process::Command::new(exe)
+            .args(["service", "--background"])
+            .args(flags)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0000_0008 | 0x0000_0200)
+            .spawn()
+            .is_ok()
+    })
 }
 
 #[cfg(not(windows))]
@@ -3984,6 +3987,8 @@ fn install(a: &Args) -> i32 {
         }
     }
     let port = port_of(a).unwrap_or(DEFAULT_PORT);
+    // (on Windows: whether the service was started from the Run key, so the messages below name the right way to look at it)
+    let mut from_run_key = false;
     let ok = if cfg!(windows) {
         // (a scheduled task of this user, at this user's logon, and started now; where Task Scheduler refuses it, this user's Run key and a process started now)
         match task_create(TASK, &exe, &flags) {
@@ -4007,6 +4012,7 @@ fn install(a: &Args) -> i32 {
                     );
                     return 1;
                 }
+                from_run_key = true;
                 start_detached(&exe, &flags)
             }
         }
@@ -4022,7 +4028,13 @@ fn install(a: &Args) -> i32 {
     if !ok {
         eprintln!(
             "glyd service install: {} is written, but the system's service manager would not start it (no systemd user session here?). Run it with: glyd service{}",
-            if cfg!(windows) { format!("the scheduled task {TASK}") } else { path.display().to_string() },
+            if from_run_key {
+                format!("the value {TASK} of {RUN_KEY}")
+            } else if cfg!(windows) {
+                format!("the scheduled task {TASK}")
+            } else {
+                path.display().to_string()
+            },
             flags.iter().map(|f| format!(" {f}")).collect::<String>()
         );
         return 1;
@@ -4042,12 +4054,14 @@ fn install(a: &Args) -> i32 {
         Some(who) if !who.contains("glyd") => eprintln!("glyd service install: the service did not come up: port {port} is in use by {who}. Stop it, or install on another port: glyd service install --port N"),
         _ => eprintln!(
             "glyd service install: the service did not answer on port {port} yet: {}",
-            if cfg!(windows) {
-                "schtasks /Query /TN GlydService /V /FO LIST"
+            if from_run_key {
+                format!("its log is in {} (glyd service runs it here instead)", crate::os::tilde(&log_dir()))
+            } else if cfg!(windows) {
+                "schtasks /Query /TN GlydService /V /FO LIST".to_string()
             } else if cfg!(target_os = "macos") {
-                "launchctl print gui/$(id -u)/com.getglyd.glyd"
+                "launchctl print gui/$(id -u)/com.getglyd.glyd".to_string()
             } else {
-                "systemctl --user status glyd.service"
+                "systemctl --user status glyd.service".to_string()
             }
         ),
     }
