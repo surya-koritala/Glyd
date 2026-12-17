@@ -382,33 +382,65 @@ fn challenge_of(query: &str) -> Option<&str> {
     query.split('&').find_map(|kv| kv.strip_prefix("challenge=")).filter(|c| !c.is_empty() && c.len() <= 128)
 }
 
-/// What `glyd serve` on `port` puts in its `/health` answer for a request whose query is `query` (#594): the proof of this account's secret for the challenge
-/// it names, as the service answers it, so that `glyd kv` sends its key and its text to this account's own server alone. Only to this computer's own address
-/// (`peer`): a program that holds the port elsewhere and passes the challenge on gets nothing back. None: no challenge, another address, or no secret.
-pub(crate) fn serve_proof(port: u16, query: &str, peer: Option<std::net::IpAddr>) -> Option<String> {
+/// The proof `glyd serve` gives (#594), in a domain of its own: under a key derived from the account's secret (never the secret itself), over the role, the
+/// address the connection reached and the port, so that a server's proof never passes for the service's (`proof`) nor the other way round, and a proof
+/// the real server gave on another address or port (to a program that holds the dialled one and passed the challenge on) is not the one asked for.
+fn serve_proof_of(secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
+    let derived = hmac_sha256(secret.as_bytes(), b"glyd-serve-health-key");
+    hex(&hmac_sha256(&derived, format!("glyd-serve-health\0{}\0{port}\0{challenge}", local.to_canonical()).as_bytes()))
+}
+
+/// What `glyd serve` on `port` puts in its `/health` answer for a request whose query is `query` (#594): its proof (`serve_proof_of`) for the challenge
+/// it names, so that `glyd kv` sends its key and its text to this account's own server alone. Only for a request from this computer's own address (`peer`),
+/// that reached the server on `local`, that names the server's own port (`port=`), and that did not come through the service (`via_service`: it carried a
+/// caller line). None otherwise, or with no challenge or no secret.
+pub(crate) fn serve_proof(
+    port: u16,
+    query: &str,
+    peer: Option<std::net::IpAddr>,
+    local: Option<std::net::IpAddr>,
+    via_service: bool,
+) -> Option<String> {
     let c = challenge_of(query)?;
-    if !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
+    let asked: u16 = query.split('&').find_map(|kv| kv.strip_prefix("port="))?.parse().ok()?;
+    if asked != port || via_service || !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
         return None;
     }
-    Some(proof(&caller_secret()?, port, c))
+    Some(serve_proof_of(&caller_secret()?, local?, port, c))
+}
+
+/// Whose proof a challenge asks for: the service's (`proof`) or a `glyd serve`'s (`serve_proof_of`); each is taken for its own alone.
+#[derive(Clone, Copy)]
+enum Role {
+    Service,
+    Serve,
 }
 
 /// What answers on a port to a challenge made now.
 enum Answer {
-    /// It proved the account's secret for that port: its `/health` body.
-    Proved(serde_json::Value),
-    /// Something answered, without the proof (another program, another account's glyd, or a glyd older than the challenge).
+    /// It proved the account's secret, in the role asked for, for the address and port dialled.
+    Proved,
+    /// Something answered, without that proof (another program, another account's glyd, a glyd of the other role, or one older than the challenge).
     Unproved,
     /// Nothing answered: why.
     Silent(String),
 }
 
-/// Asks what answers on `addr` for the proof of `secret` for a challenge made now: nothing but `GET /health?challenge=...` is sent.
-fn challenge(addr: (&str, u16), secret: &str) -> Answer {
+/// Asks what answers on `addr` (an IP address and a port) for the proof of `secret` in `role` for a challenge made now: nothing but `GET /health?...` is sent.
+fn challenge(addr: (&str, u16), secret: &str, role: Role) -> Answer {
     let c = random_hex(16);
-    match get(addr, &format!("/health?challenge={c}"), None, Duration::from_millis(800)) {
+    let (path, want) = match role {
+        Role::Service => (format!("/health?challenge={c}"), proof(secret, addr.1, &c)),
+        Role::Serve => {
+            let Ok(ip) = addr.0.parse::<std::net::IpAddr>() else { return Answer::Silent(format!("{}: not an address", addr.0)) };
+            (format!("/health?challenge={c}&port={}", addr.1), serve_proof_of(secret, ip, addr.1, &c))
+        }
+    };
+    match get(addr, &path, None, Duration::from_millis(800)) {
         Ok((200, body)) => match serde_json::from_str::<serde_json::Value>(&body) {
-            Ok(v) if v["proof"].as_str().is_some_and(|p| p == proof(secret, addr.1, &c)) => Answer::Proved(v),
+            Ok(v) if v["proof"].as_str().is_some_and(|p| p.len() == want.len() && p.bytes().zip(want.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0) => {
+                Answer::Proved
+            }
             _ => Answer::Unproved,
         },
         Ok(_) => Answer::Unproved,
@@ -416,10 +448,9 @@ fn challenge(addr: (&str, u16), secret: &str) -> Answer {
     }
 }
 
-/// Whether what answers on `addr` is the service of the account that has `secret`: it is asked for the proof of a challenge made now (a `glyd serve`'s proof
-/// is not the service's: it does not say it is the service).
+/// Whether what answers on `addr` is the service of the account that has `secret`: it is asked for the service's proof of a challenge made now.
 fn verified_with(addr: (&str, u16), secret: &str) -> bool {
-    matches!(challenge(addr, secret), Answer::Proved(v) if v["service"] == "glyd")
+    matches!(challenge(addr, secret, Role::Service), Answer::Proved)
 }
 
 /// Whether the service of this account answers on `port`.
@@ -2937,13 +2968,25 @@ fn autoload_of(query: &str) -> Option<bool> {
     query.split('&').find_map(|kv| kv.strip_prefix("autoload=")).map(|v| v == "true" || v == "1")
 }
 
+/// `path` with no `challenge=` in its query: the service passes no challenge on to a model's server, whose proof is for callers on this computer that dial it
+/// themselves (`serve_proof`).
+fn unchallenged(path: &str) -> String {
+    match path.split_once('?') {
+        Some((p, q)) if q.split('&').any(|kv| kv.starts_with("challenge=")) => {
+            let kept: Vec<&str> = q.split('&').filter(|kv| !kv.starts_with("challenge=")).collect();
+            if kept.is_empty() { p.to_string() } else { format!("{p}?{}", kept.join("&")) }
+        }
+        _ => path.to_string(),
+    }
+}
+
 /// The request passed to the worker on `port` and its answer streamed back to the end (the connection is closed after it on both sides, so a server-sent stream is passed as it comes).
 /// `caller`: the value of `CALLER_HEADER` that tells the worker who the client is (`caller_value`), where the service knows it.
 fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) {
     let Ok(mut up) = TcpStream::connect(("127.0.0.1", port)) else { return error(client, 503, "the model's program is not answering") };
     // (the request's id, the client's or the service's own, which the model's server echoes; the caller's trace context, traceparent and tracestate, passes as
     // the client sent it, so that the model's spans are the caller's span's children)
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{}", req.method, req.path, id_line());
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{}", req.method, unchallenged(&req.path), id_line());
     if let Some(c) = caller {
         head.push_str(&format!("{CALLER_HEADER}: {c}\r\n"));
     }
@@ -3715,12 +3758,12 @@ pub fn kv(a: &Args) -> i32 {
 }
 
 /// `glyd kv`'s request (`path`, `body`) to `glyd serve` on `port`, with the API key `key` and the MAC of `secret`: sent only once the program on the port has
-/// proved this account's secret for that port (`challenge`); until then nothing but the challenge goes to it. Err: why nothing was sent, or the request
+/// proved this account's secret as a `glyd serve` for 127.0.0.1 and that port (`challenge`); until then nothing but the challenge goes to it. Err: why nothing was sent, or the request
 /// failed, in words.
 fn kv_send(port: u16, secret: &str, key: Option<&str>, path: &str, body: &str) -> Result<(u16, String), String> {
     let addr = ("127.0.0.1", port);
-    match challenge(addr, secret) {
-        Answer::Proved(_) => {}
+    match challenge(addr, secret, Role::Serve) {
+        Answer::Proved => {}
         Answer::Unproved => {
             return Err(format!(
                 "something answers on port {port}, but it does not prove this account's secret ({}): a glyd serve of another account, a glyd serve older than this glyd (restart it with this one), or another program. Nothing was sent to it",
@@ -4538,20 +4581,27 @@ pub(crate) mod tests {
     /// port (one that answers /health as an older glyd serve does, and one that answers with another account's proof) gets the challenge and nothing else.
     #[test]
     fn glyd_kv_sends_nothing_but_the_challenge_to_another_program() {
-        for answer in [r#"{"status":"ok"}"#.to_string(), format!(r#"{{"status":"ok","proof":"{}"}}"#, proof("another-accounts-secret-another-accounts", 1, "x"))]
-        {
+        // what the stand-ins answer to a challenge: as an older glyd serve; another account's proof; this account's SERVICE's proof (a proof of another role)
+        let answers: [fn(&str, u16) -> String; 3] = [
+            |_, _| r#"{"status":"ok"}"#.to_string(),
+            |c, p| format!(r#"{{"status":"ok","proof":"{}"}}"#, serve_proof_of("another-accounts-secret-another-accounts", "127.0.0.1".parse().unwrap(), p, c)),
+            |c, p| format!(r#"{{"status":"ok","service":"glyd","proof":"{}"}}"#, proof(SECRET, p, c)),
+        ];
+        for answer in answers {
             let squat = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = squat.local_addr().unwrap().port();
             let got = Arc::new(Mutex::new(Vec::<u8>::new()));
             let seen = got.clone();
-            let body = answer.clone();
             std::thread::spawn(move || {
                 for c in squat.incoming().flatten() {
                     let mut c = Stream::Plain(c);
+                    let mut body = String::from("{}");
                     if let Ok(r) = read_request(&mut c, &crate::server::Times::default()) {
                         let mut g = seen.lock().unwrap();
                         g.extend_from_slice(format!("{} {} {:?}\n", r.method, r.path, r.headers).as_bytes());
                         g.extend_from_slice(&r.body);
+                        let q = r.path.split_once('?').map_or("", |(_, q)| q).to_string();
+                        body = answer(challenge_of(&q).unwrap_or(""), port);
                     }
                     respond(&mut c, 200, "application/json", &body);
                 }
@@ -4569,12 +4619,23 @@ pub(crate) mod tests {
         // nothing on the port: said so, and nothing to send to
         let e = kv_send(free_port().unwrap(), SECRET, None, "/v1/glyd/kv/save", "{}").unwrap_err();
         assert!(e.contains("no glyd serve answered"), "{e}");
-        // the proof is answered to this computer's own address alone, and a serve's proof does not make it the service
-        assert_eq!(serve_proof(9, "challenge=abc", Some("127.0.0.1".parse().unwrap())), Some(proof(SECRET, 9, "abc")));
-        assert_eq!(serve_proof(9, "challenge=abc", Some("::ffff:127.0.0.1".parse().unwrap())), Some(proof(SECRET, 9, "abc")));
-        assert_eq!(serve_proof(9, "challenge=abc", Some("192.168.1.2".parse().unwrap())), None);
-        assert_eq!(serve_proof(9, "challenge=abc", None), None);
-        assert_eq!(serve_proof(9, "x=1", Some("127.0.0.1".parse().unwrap())), None);
+        // the server's proof: to this computer's own address alone, for its own port named, not through the service, and never the service's
+        let lo: Option<std::net::IpAddr> = Some("127.0.0.1".parse().unwrap());
+        let mine = Some(serve_proof_of(SECRET, "127.0.0.1".parse().unwrap(), 9, "abc"));
+        assert_eq!(serve_proof(9, "challenge=abc&port=9", lo, lo, false), mine);
+        assert_eq!(serve_proof(9, "challenge=abc&port=9", Some("::ffff:127.0.0.1".parse().unwrap()), lo, false), mine);
+        assert_eq!(serve_proof(9, "challenge=abc&port=9", Some("192.168.1.2".parse().unwrap()), lo, false), None);
+        assert_eq!(serve_proof(9, "challenge=abc&port=9", None, lo, false), None);
+        assert_eq!(serve_proof(9, "challenge=abc&port=9", lo, lo, true), None, "through the service");
+        assert_eq!(serve_proof(9, "challenge=abc&port=8", lo, lo, false), None, "another port");
+        assert_eq!(serve_proof(9, "challenge=abc", lo, lo, false), None);
+        assert_eq!(serve_proof(9, "x=1&port=9", lo, lo, false), None);
+        assert_ne!(mine, Some(proof(SECRET, 9, "abc")), "a server's proof is not the service's");
+        assert_ne!(mine, Some(serve_proof_of(SECRET, "::1".parse().unwrap(), 9, "abc")), "for the address reached");
+        // the service passes no challenge on
+        assert_eq!(unchallenged("/v1/health?challenge=abc&port=9"), "/v1/health?port=9");
+        assert_eq!(unchallenged("/v1/health?challenge=abc"), "/v1/health");
+        assert_eq!(unchallenged("/v1/models?x=1"), "/v1/models?x=1");
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
