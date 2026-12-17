@@ -669,6 +669,7 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("bits", "B", "the bits a weight of the level, for the record"),
             Flag::new("cc", "M.m", "with --bar, the GPU's compute capability where the result does not say it"),
             Flag::new("compare", "", "BASE CAND: the regression gate, CAND's results against BASE's"),
+            DRAFT,
             Flag::new("draft-compare", "", "each load measured with speculative decoding and with --no-draft, and the speedup"),
             Flag::new("engine", "NAME", "the engine --against's server is, for the record (glyd for the server the bench starts)"),
             Flag::new("eval", "SUITE", "a quality suite run with the loads (gsm8k, gsm8k:N)"),

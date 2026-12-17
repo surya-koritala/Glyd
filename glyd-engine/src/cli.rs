@@ -2195,7 +2195,16 @@ pub(crate) fn own_draft_kind(d: &Path) -> bool {
 /// one sequence of the plan's context (or its own longest, where that is shorter), drafting for the served model in `served` (config `m`, `vocab` tokens):
 /// the memory the plan kept for it (src/plan.rs `sizing::draft_model_bytes`). Refused in words where its tokenizer is not the served model's
 /// (`draft::same_vocabulary`), or the executor does not load it.
-fn draft_model(d: &Path, o: &crate::dynamic::Opts, plan: &LoadPlan, served: &Path, m: &ModelConfig, vocab: usize) -> Done<crate::dynamic::DraftModel> {
+#[allow(clippy::too_many_arguments)]
+fn draft_model(
+    d: &Path,
+    o: &crate::dynamic::Opts,
+    plan: &LoadPlan,
+    served: &Path,
+    m: &ModelConfig,
+    vocab: usize,
+    most: usize,
+) -> Done<crate::dynamic::DraftModel> {
     let said = dir_said(d);
     let words = |why: String| {
         Refusal::unsupported(
@@ -2211,7 +2220,7 @@ fn draft_model(d: &Path, o: &crate::dynamic::Opts, plan: &LoadPlan, served: &Pat
     let ctx = plan.context.min(dc.shared.max_position_embeddings.unwrap_or(plan.context));
     let load = OneGpuLoad { o: crate::dynamic::Opts { ctx, ..o.clone() }, level: plan.layout, draft: None, experts: None, saved: None };
     let e = (one.load)(d, &dc, &load).map_err(|e| words(e.msg))?;
-    crate::dynamic::DraftModel::new(e, &said, vocab).map_err(words)
+    crate::dynamic::DraftModel::new(e, &said, vocab, most).map_err(words)
 }
 
 /// The terminal's replies on the one sequence of `e` (chat_loop's jobs, on this thread): the jobs a server would send never come, as no port is held.
@@ -2965,19 +2974,20 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         // (no draft model: prompt lookup drafts a reply that runs alone, where the model's state can be gone back in; --no-draft runs without it)
         // (a draft model of any family where one is named (src/dynamic/draft_model.rs), else prompt lookup)
         if !a.has("no-draft") {
-            let (on, by): (Box<dyn crate::draft::Drafter>, String) = match &other {
+            let top = crate::dynamic::VERIFY_ROWS - 1;
+            let (on, by, k): (Box<dyn crate::draft::Drafter>, String, usize) = match &other {
                 Some(d) => {
-                    let dm = draft_model(d, &o, plan, dir, m, e.desc().vocab)?;
+                    let most = a.num("draft-tokens", 8usize).map_err(|x| Refusal::new(x.msg, "--draft-tokens takes a number: --draft-tokens 4"))?;
+                    let dm = draft_model(d, &o, plan, dir, m, e.desc().vocab, most)?;
                     let by = format!("with the draft model {}", dm.said());
-                    (Box::new(dm), by)
+                    (Box::new(dm), by, most.clamp(1, top))
                 }
-                None => (Box::new(crate::draft::PromptLookup::default()), "by prompt lookup".to_string()),
+                None => (Box::new(crate::draft::PromptLookup::default()), "by prompt lookup".to_string(), top),
             };
             let line = match e.set_drafter(Some(on)) {
-                Ok(()) => format!(
-                    "Drafting {by} while one reply runs alone (up to {} tokens a round, each checked by the model; --no-draft runs without it).",
-                    crate::dynamic::VERIFY_ROWS - 1
-                ),
+                Ok(()) => {
+                    format!("Drafting {by} while one reply runs alone (up to {k} tokens a round, each checked by the model; --no-draft runs without it).")
+                }
                 Err(why) => format!("Not drafted: {why}."),
             };
             ui.borrow_mut().line(&line);

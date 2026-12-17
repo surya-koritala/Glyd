@@ -10634,7 +10634,7 @@ fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize, model: 
                 random_dyn_with(case, level, "draftcheck", &o)?.0
             }
         };
-        let dm = crate::dynamic::DraftModel::new(d, "the random model", vocab as usize).map_err(Error)?;
+        let dm = crate::dynamic::DraftModel::new(d, "the random model", vocab as usize, crate::dynamic::VERIFY_ROWS).map_err(Error)?;
         e.set_drafter(Some(Box::new(dm))).map_err(Error)?;
     } else {
         e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 4 })).map_err(Error)?;

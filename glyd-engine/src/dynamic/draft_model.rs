@@ -19,6 +19,8 @@ pub struct DraftModel {
     snap: Vec<Buf>,
     /// The served model's vocabulary: a draft past it (a draft model's padded head) ends the draft there.
     vocab: usize,
+    /// The most tokens it drafts a round (`--draft-tokens`; a verify pass's rows bound it too).
+    most: usize,
     name: String,
     /// Its prompts' tokens read (catching up with the served model) and its decode steps (drafts), for the start's and a check's counts.
     pub read: u64,
@@ -26,9 +28,9 @@ pub struct DraftModel {
 }
 
 impl DraftModel {
-    /// `e` (a loaded engine of one sequence, `name` as the start says it) drafting for a served model of `vocab` tokens. Refused in words where it cannot
-    /// draft: an engine in stages, or one that drafts itself.
-    pub fn new(e: Dyn, name: &str, vocab: usize) -> std::result::Result<DraftModel, String> {
+    /// `e` (a loaded engine of one sequence, `name` as the start says it) drafting at most `most` tokens a round for a served model of `vocab` tokens.
+    /// Refused in words where it cannot draft: an engine in stages, or one that drafts itself.
+    pub fn new(e: Dyn, name: &str, vocab: usize, most: usize) -> std::result::Result<DraftModel, String> {
         if !e.stage.first || !e.stage.last {
             return Err(format!("the draft model {name} is not drafted with in stages"));
         }
@@ -36,7 +38,7 @@ impl DraftModel {
             return Err(format!("the draft model {name} has a draft model of its own"));
         }
         let snap = e.states.iter().map(|b| Buf::new(b.bytes)).collect::<Result<Vec<_>>>().map_err(|x| format!("the draft model {name}: {}", x.msg))?;
-        Ok(DraftModel { e: Box::new(e), held: Vec::new(), snap, vocab, name: name.to_string(), read: 0, steps: 0 })
+        Ok(DraftModel { e: Box::new(e), held: Vec::new(), snap, vocab, most: most.max(1), name: name.to_string(), read: 0, steps: 0 })
     }
 
     /// The GPU bytes its weights take.
@@ -55,6 +57,7 @@ impl crate::draft::Drafter for DraftModel {
     /// sequence), then a step from the last token and one from each draft. Nothing where `ctx` has a token past its vocabulary or its cache has no room.
     fn propose(&mut self, ctx: &[u32], k: usize) -> Result<Vec<u32>> {
         let Some((&last, before)) = ctx.split_last() else { return Ok(Vec::new()) };
+        let k = k.min(self.most);
         let e = &mut *self.e;
         let dv = e.desc().vocab;
         if k == 0 || before.len() + 1 + k > e.ctx || ctx.iter().any(|&t| t as usize >= dv) {
