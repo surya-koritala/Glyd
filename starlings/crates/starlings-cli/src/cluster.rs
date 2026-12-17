@@ -727,9 +727,36 @@ fn prepare(paths: Paths, invite: &Path) -> Result<()> {
         ),
     )
 }
+/// #591 (RELEASING.md, Two releases side by side): this program's release `here` and the one a
+/// record names (`there`; none from a program before records named theirs), both named where they
+/// differ. The record's words are a release's name (the record refuses anything else when read).
+pub(crate) fn same_release(
+    here: &str,
+    there: Option<&str>,
+    whose: &str,
+) -> std::result::Result<(), String> {
+    match there {
+        Some(there) if there == here => Ok(()),
+        Some(there) => Err(format!(
+            "this machine runs Glyd {here} and {whose} Glyd {there}: a cluster runs one release. \
+             Install the same release on both and make the invitation again"
+        )),
+        None => Err(format!(
+            "this machine runs Glyd {here} and {whose} was made by an older glyd, which names no \
+             release: install the same release on both and make it again"
+        )),
+    }
+}
 fn join(paths: Paths, invite: &Path, via: Option<SocketAddr>) -> Result<()> {
     let (input, name) = private_parent(invite)?;
     let mut invitation = Invitation::load(&input, &name).map_err(security)?;
+    // #591: the invitation's program and this one are one release, both named where not
+    same_release(
+        crate::app::release(),
+        invitation.release(),
+        "the invitation's coordinator",
+    )
+    .map_err(|words| format!("RELEASE_MISMATCH: {words}"))?;
     if let Some(via) = via {
         invitation.set_endpoint(via).map_err(security)?;
     }
@@ -748,7 +775,9 @@ fn join(paths: Paths, invite: &Path, via: Option<SocketAddr>) -> Result<()> {
         id
     } else {
         let mut id = pending;
-        invitation.enroll(&mut id).map_err(security)?;
+        invitation
+            .enroll_with(&mut id, Some(crate::app::release()))
+            .map_err(security)?;
         id.save(lock.directory(), "identity.json")
             .map_err(security)?;
         id

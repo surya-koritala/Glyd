@@ -2521,6 +2521,108 @@ impl Drop for Daemon {
     }
 }
 
+/// #591: `invite`, `join` with an invitation file and `approve` refuse two releases. The
+/// invitation names the coordinator's release and the join request the joiner's; `join` compares
+/// the invitation's with its own and the coordinator compares the request's when it approves,
+/// both named in each refusal. Same release: joined. An invitation of an older or a newer release:
+/// refused by `join`. One with no release (made by an older program): refused as that. One whose
+/// release was changed to the joiner's (another release than the coordinator's): `join` goes on,
+/// and the coordinator refuses the request at its approval, naming both.
+#[cfg(feature = "test-backend")]
+#[test]
+fn the_lower_level_commands_refuse_two_releases() {
+    let temp = crate::private_tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let coordinator = root.join("coordinator");
+    ok(
+        &coordinator,
+        &["cluster", "init", "--listen", "127.0.0.1:0"],
+    );
+    let daemon = Daemon::start(&coordinator);
+    let ours = env!("CARGO_PKG_VERSION");
+    // (a CLI run as a program of `release`, where one is given)
+    let run = |device: &Path, args: &[&str], release: Option<&str>| -> (bool, String) {
+        let mut process = Command::new(BIN);
+        process.arg("--state-dir").arg(device).args(args);
+        match release {
+            Some(r) => process.env("STARLINGS_TEST_RELEASE", r),
+            None => process.env_remove("STARLINGS_TEST_RELEASE"),
+        };
+        let out = process.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let edit = |file: &Path, release: Option<&str>| {
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(
+            v["release"], ours,
+            "the invitation names the coordinator's release"
+        );
+        match release {
+            Some(r) => v["release"] = r.into(),
+            None => {
+                v.as_object_mut().unwrap().remove("release");
+            }
+        }
+        fs::write(file, serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    let enrolled = |name: &str, file_release: Option<Option<&str>>, joiner: Option<&str>| {
+        let invite = coordinator.join(format!("invite-{name}.json"));
+        invitation_once(&daemon.state, "worker", &invite);
+        if let Some(release) = file_release {
+            edit(&invite, release);
+        }
+        let device = root.join(name);
+        let (prepared_ok, prepared) = run(
+            &device,
+            &["cluster", "prepare", invite.to_str().unwrap()],
+            joiner,
+        );
+        assert!(prepared_ok, "{prepared}");
+        let (node, fingerprint) = (value(&prepared, "node="), value(&prepared, "fingerprint="));
+        daemon.admin(&["cluster", "approve", &node, &fingerprint]);
+        run(
+            &device,
+            &["cluster", "join", invite.to_str().unwrap()],
+            joiner,
+        )
+    };
+    let (joined, said) = enrolled("same", None, None);
+    assert!(joined, "{said}");
+    for other in ["0.0.1", "99.0.0"] {
+        let (joined, said) = enrolled(&format!("other-{other}"), Some(Some(other)), None);
+        assert!(!joined, "{said}");
+        assert!(
+            said.contains(&format!(
+                "this machine runs Glyd {ours} and the invitation's coordinator Glyd {other}"
+            )),
+            "{said}"
+        );
+    }
+    let (joined, said) = enrolled("missing", Some(None), None);
+    assert!(!joined, "{said}");
+    assert!(
+        said.contains(
+            "the invitation's coordinator was made by an older glyd, which names no release"
+        ),
+        "{said}"
+    );
+    // The invitation's release changed to the joiner's: refused where the coordinator approves.
+    let (joined, said) = enrolled("changed", Some(Some("99.0.0")), Some("99.0.0"));
+    assert!(!joined, "{said}");
+    let log = fs::read_to_string(&daemon.log).unwrap();
+    assert!(
+        log.contains(&format!(
+            "this machine runs Glyd {ours} and the joining machine Glyd 99.0.0"
+        )),
+        "{log}"
+    );
+    assert!(log.contains("ENROLLMENT_REFUSED"), "{log}");
+}
+
 #[test]
 fn real_processes_enroll_roles_drain_leave_restart_and_preserve_data() {
     let temp = crate::private_tempdir().unwrap();

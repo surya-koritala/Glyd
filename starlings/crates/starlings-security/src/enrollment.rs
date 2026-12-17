@@ -159,6 +159,20 @@ pub struct Invitation {
     pub(crate) ca: Vec<u8>,
     token: [u8; 32],
     expires: i64,
+    /// The release of the program that made it (#591): none from a release before this field,
+    /// which `join` refuses as made by an older one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<String>,
+}
+/// The most bytes of a release's name a record carries.
+const MAX_RELEASE: usize = 64;
+/// A release's name as a record may carry it: 1 to MAX_RELEASE letters, digits, '.', '-' or '+'.
+fn release_ok(release: &Option<String>) -> bool {
+    release.as_deref().is_none_or(|r| {
+        (1..=MAX_RELEASE).contains(&r.len())
+            && r.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+    })
 }
 impl Invitation {
     pub fn load(directory: &PrivateDir, name: &str) -> Result<Self> {
@@ -167,10 +181,15 @@ impl Invitation {
             || invite.ca.len() > 4096
             || invite.coordinator.certificate.len() > 4096
             || invite.endpoint.port() == 0
+            || !release_ok(&invite.release)
         {
             return Err(Error::Invalid);
         }
         Ok(invite)
+    }
+    /// The release of the program that made it; none from one before releases were named.
+    pub fn release(&self) -> Option<&str> {
+        self.release.as_deref()
     }
     pub fn endpoint(&self) -> SocketAddr {
         self.endpoint
@@ -193,6 +212,16 @@ impl Invitation {
         transport::verify_issued(&identity.member, &self.ca, &identity.key)
     }
     pub fn enroll(&self, identity: &mut Identity) -> Result<()> {
+        self.enroll_with(identity, None)
+    }
+    /// `enroll`, its request naming `release`, this program's (#591), for the coordinator to
+    /// compare with its own; it travels with the node and its key, over the bootstrap channel to
+    /// the pinned coordinator that the invitation's token authenticates.
+    pub fn enroll_with(&self, identity: &mut Identity, release: Option<&str>) -> Result<()> {
+        let release = release.map(str::to_owned);
+        if !release_ok(&release) {
+            return Err(Error::Invalid);
+        }
         if now()? >= self.expires {
             return Err(Error::Expired);
         }
@@ -214,6 +243,7 @@ impl Invitation {
                 node: identity.node(),
                 token: self.token,
                 csr: identity.csr()?,
+                release,
             },
         )?;
         let issued: Member = receive(&mut stream)?;
@@ -236,6 +266,9 @@ struct Request {
     node: NodeId,
     token: [u8; 32],
     csr: Vec<u8>,
+    /// The joining program's release (#591): none from a release before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<String>,
 }
 
 /// Only this object can be approved; it binds the CSR, credential and bootstrap connection.
@@ -257,6 +290,10 @@ impl PendingEnrollment {
     }
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+    /// The joining program's release, as its request names it (#591); none from an older one.
+    pub fn release(&self) -> Option<&str> {
+        self.request.release.as_deref()
     }
 }
 
@@ -304,6 +341,9 @@ impl EnrollmentReader {
     }
     pub(crate) fn receive_stream(self, mut stream: transport::Wire) -> Result<PendingEnrollment> {
         let request: Request = receive(&mut stream)?;
+        if !release_ok(&request.release) {
+            return Err(Error::Invalid);
+        }
         let role = invitation_role(&self.access.lock()?.database, &request.token, now()?)?;
         let csr = checked_csr(&request.csr)?;
         let fingerprint = fingerprint(request.node, &csr.public_key.subject_public_key_info());
@@ -332,8 +372,20 @@ pub struct InvitationIssuer {
     access: crate::authorization::Access,
     coordinator: Member,
     ca: Vec<u8>,
+    /// The release its invitations name (#591).
+    release: Option<String>,
 }
 impl InvitationIssuer {
+    /// Invitations naming `release`, this program's (#591); refused where it is not a name a
+    /// record may carry.
+    pub fn naming(mut self, release: &str) -> Result<Self> {
+        let release = Some(release.to_owned());
+        if !release_ok(&release) {
+            return Err(Error::Invalid);
+        }
+        self.release = release;
+        Ok(self)
+    }
     /// Publish outside the policy lock, then commit only if admission is still live.
     /// The phase observer must not block or reenter policy operations.
     pub fn invite_observed(
@@ -392,6 +444,7 @@ impl InvitationIssuer {
             ca: self.ca.clone(),
             token,
             expires,
+            release: self.release.clone(),
         })?;
         phase("policy_lock");
         let mut state = self.access.lock()?;
@@ -669,6 +722,7 @@ impl Authority {
             access: self.access.clone(),
             coordinator: self.identity.member.clone(),
             ca: self.ca.clone(),
+            release: None,
         }
     }
     pub fn receive_enrollment(&self, socket: TcpStream) -> Result<PendingEnrollment> {
@@ -943,7 +997,63 @@ pub(crate) mod tests {
             node: identity.node(),
             token: invitation.token,
             csr: identity.csr().unwrap(),
+            release: None,
         }
+    }
+    /// #591: an invitation names the release of the program that made it (none where its issuer
+    /// names none, as before), and a join request the joining program's, which the coordinator's
+    /// pending enrollment says; a file of an older program (no field) is still read, as none; a
+    /// name that is not a release's is refused in the file, by the issuer and in a request.
+    #[test]
+    fn invitations_and_join_requests_name_their_release() {
+        let (_temp, _, mut authority, files) = setup();
+        let text_of = |name: &str| {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut files.open_file(name).unwrap(), &mut text).unwrap();
+            text
+        };
+        let endpoint: SocketAddr = "127.0.0.1:9741".parse().unwrap();
+        let issuer = authority.invitation_issuer().naming("0.41.0").unwrap();
+        issuer
+            .invite_observed(&files, "named.json", endpoint, Role::Worker, |_| {})
+            .unwrap();
+        let named = Invitation::load(&files, "named.json").unwrap();
+        assert_eq!(named.release(), Some("0.41.0"));
+        let older = invitation(&mut authority, &files, "older.json");
+        assert_eq!(older.release(), None);
+        let text = text_of("older.json");
+        assert!(!text.contains("release"), "{text}");
+        for bad in ["", "0.41.0 ; rm", &"9".repeat(65), "0.41\n0"] {
+            assert!(
+                authority.invitation_issuer().naming(bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        // (a file whose release was changed to a name no release has is refused when read)
+        let mut value: serde_json::Value = serde_json::from_str(&text_of("named.json")).unwrap();
+        value["release"] = "0.41.0\u{1b}[2J".into();
+        files
+            .write_atomic_durable("bad.json", &serde_json::to_vec(&value).unwrap())
+            .unwrap();
+        assert_eq!(
+            Invitation::load(&files, "bad.json").err(),
+            Some(Error::Invalid)
+        );
+        let mut identity = Identity::generate(named.cluster()).unwrap();
+        assert_eq!(
+            named.enroll_with(&mut identity, Some("bad name")),
+            Err(Error::Invalid)
+        );
+        let mut request = request(&named, &identity);
+        request.release = Some("0.40.0".into());
+        assert_eq!(request.release.as_deref(), Some("0.40.0"));
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let read: Request = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read.release.as_deref(), Some("0.40.0"));
+        let old: Request =
+            serde_json::from_slice(&serde_json::to_vec(&self::request(&named, &identity)).unwrap())
+                .unwrap();
+        assert_eq!(old.release, None);
     }
     #[test]
     fn paused_invitation_publication_cannot_block_policy_maintenance() {
@@ -1134,6 +1244,7 @@ pub(crate) mod tests {
             ca: invite.ca.clone(),
             token: [17; 32],
             expires: invite.expires,
+            release: None,
         };
         {
             let mut state = authority.access.lock().unwrap();
