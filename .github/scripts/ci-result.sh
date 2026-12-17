@@ -18,6 +18,7 @@ table='
 changes          -
 gate             -
 check            checks
+lint-nodefault   code
 tree             checks
 signoff          checks
 codec            codec
