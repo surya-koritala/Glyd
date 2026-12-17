@@ -1,11 +1,13 @@
 //! `glyd bench`: one benchmark harness (R8). It puts fixed prompts at fixed concurrencies on an OpenAI-compatible server over HTTP and writes the speed as JSON, `glyd-bench/1` (docs/bench.md).
 //!
 //!   glyd-engine bench MODEL[:LEVEL] [--suite gate|bar|full|arrive|chat|shared | --loads short:1,4k:8,4k+250ms:8,1k*4:8,same4k+250ms:8,...] [--runs 5] [--warmup 1] [--max-tokens 128] [--ctx N] [--out FILE] [--label TEXT]
-//!                     [--against URL] [--weights-gib G] [--bandwidth-gbs B] [--port P] [--no-draft] [--eval gsm8k[:N]] [--quality [--quality-ref RESULT.json]]
+//!                     [--against URL] [--weights-gib G] [--bandwidth-gbs B] [--port P] [--no-draft | --draft-compare] [--eval gsm8k[:N]] [--quality [--quality-ref RESULT.json]]
 //!       starts `serve MODEL` of this program (or measures the server at --against, whatever program it is: vLLM, llama.cpp, SGLang) and measures each load: per load, one warm-up round and `runs` rounds
 //!       of N simultaneous requests, every prompt different from its first token on (no prefix to share). Time to first token, inter-token latency, decode tokens/s a user and in all, prefill tokens/s,
 //!       each as the runs' mean, standard deviation, median and the runs themselves; the peak GPU memory; and the decode rate as a share of the ceiling (the weights' bytes a token over the memory's
-//!       bandwidth: the engine's own weights from /v1/glyd/info, else --weights-gib).
+//!       bandwidth: the engine's own weights from /v1/glyd/info, else --weights-gib). --draft-compare: the loads measured twice, on a server that drafts and on one with --no-draft, each
+//!       load's decode tokens/s a user both ways and their ratio kept (`draft_speedup`, `without_draft`).
+//!       Loads of speculative decoding: `--suite draft` (`short` and `edit`, one at a time: a reply that writes the prompt's text out again with a change).
 //!   glyd-engine bench --compare BASE.json CAND.json [--history DIR] [--z 3] [--floor 0.003] [--kl-max 0.005] [--synthetic F]
 //!       the regression gate: each metric of each load of CAND against BASE's, a regression where it is worse by more than the noise band: z times the measured spread of the runs of both files
 //!       (the standard error of two medians) and, where DIR holds earlier results on the same machine, of the medians from one session to another. Exit 0 within the band, 1 a regression, 2 not
@@ -55,7 +57,7 @@ impl Rng {
 /// The tokens a prompt kind is about (None: a short question). `same4k` is the 4k prompt whose notes are the same in every request (`prompt`).
 pub(crate) fn kind_tokens(kind: &str) -> Result<Option<usize>> {
     Ok(match kind.strip_prefix("same").filter(|k| *k != "short").unwrap_or(kind) {
-        "short" => None,
+        "short" | "edit" => None,
         "1k" => Some(1024),
         "2k" => Some(2048),
         "4k" => Some(4096),
@@ -64,7 +66,7 @@ pub(crate) fn kind_tokens(kind: &str) -> Result<Option<usize>> {
         "32k" => Some(32768),
         // (a prompt of N tokens, as `plancheck` fills the context a plan allows: 27852t)
         t if t.strip_suffix('t').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n >= 64) => t.strip_suffix('t').and_then(|n| n.parse().ok()),
-        _ => return err(format!("prompt {kind}: short, 1k, 2k, 4k, 8k, 16k or 32k, same1k to same32k, or NNNt (NNN tokens, 64 or more)")),
+        _ => return err(format!("prompt {kind}: short, edit, 1k, 2k, 4k, 8k, 16k or 32k, same1k to same32k, or NNNt (NNN tokens, 64 or more)")),
     })
 }
 
@@ -99,6 +101,17 @@ fn kind_parts(kind: &str) -> Result<Kind<'_>> {
 pub fn prompt(kind: &str, seed: u64) -> Result<String> {
     let same = kind.starts_with("same");
     Ok(match kind_tokens(kind)? {
+        // (an edit: a short program to write out again with one change, most of the reply the prompt's own text, as an editor's requests are)
+        None if kind == "edit" => {
+            let mut r = Rng(0x2545_F491_4F6C_DD1D ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let words: Vec<&str> = WORDS.split_whitespace().collect();
+            let mut w = || words[(r.next() % words.len() as u64) as usize];
+            let lines: Vec<String> = (0..12).map(|i| format!("    let {}_{i} = {}(\"{}\", {});", w(), w(), w(), i * 7 + 3)).collect();
+            format!(
+                "[{seed}] Write this function out again in full, the same in every line but its name, which becomes `renamed`:\n\nfn original() {{\n{}\n}}",
+                lines.join("\n")
+            )
+        }
         None => format!("[{seed}] Explain {}, in detail, in about 300 words.", TOPICS[seed as usize % TOPICS.len()]),
         Some(n) => {
             let words: Vec<&str> = WORDS.split_whitespace().collect();
@@ -133,7 +146,9 @@ pub fn suite(name: &str) -> Result<Vec<(String, usize)>> {
         "shared" => mk(&["same1k+250ms", "same4k+250ms", "same4k*4"], &[8]),
         // P20's occupancy check (a datacenter GPU's, 1x H100): one-token decode and batched decode, each load's decode as a share of the ceiling (`pct_of_ceiling`)
         "occupancy" => mk(&["short"], &[1, 8, 32, 64]),
-        s => return err(format!("--suite {s}: gate, bar, full, arrive, chat, shared or occupancy")),
+        // speculative decoding's loads (with --draft-compare): a reply alone that writes its own text, and one that writes the prompt's out again with a change
+        "draft" => mk(&["short", "edit"], &[1]),
+        s => return err(format!("--suite {s}: gate, bar, full, arrive, chat, shared, occupancy or draft")),
     })
 }
 
@@ -621,7 +636,7 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
     // (the server's places for requests at once: its default of 4 would make 8 at once 4 and 4 waiting; the most the loads ask for, at most the 8 it takes)
     cmd.args(["--users".to_string(), a.flag("users").map_or(users.to_string(), str::to_string)]);
     if a.has("no-draft") {
-        // (the draft model's speculative decoding off: the decode rate is then the weights' bytes over the bandwidth, which the ceiling is)
+        // (speculative decoding off, the draft model's and prompt lookup's: the decode rate is then the weights' bytes over the bandwidth, which the ceiling is)
         cmd.arg("--no-draft");
     }
     #[cfg(unix)]
@@ -719,6 +734,62 @@ fn held_note(most: usize, concurrency: Option<usize>) -> Option<String> {
 
 /// `bench MODEL ...`: see the top of this file. Prints the table, writes --out.
 pub fn measure(a: &Args) -> Result<()> {
+    // (--draft-compare: every load measured on a server that drafts, then on one started with --no-draft; the second's cells and each load's speedup kept in the first's result)
+    let result = if a.has("draft-compare") {
+        if a.has("against") || a.has("no-draft") {
+            return err("--draft-compare starts this program's server twice, with speculative decoding and with --no-draft: not with --against or --no-draft");
+        }
+        let mut on = measure_one(a)?;
+        let mut plain = a.clone();
+        plain.flags.push(("no-draft".to_string(), None));
+        let mut off = measure_one(&plain)?;
+        let speedup = draft_speedup(&on["cells"], &off["cells"]);
+        if !a.has("quiet") {
+            eprintln!("{:<12} {:>18} {:>18} {:>8}", "load", "decode tok/s draft", "decode tok/s none", "speedup");
+            for c in speedup.as_array().into_iter().flatten() {
+                let n = |k: &str| c[k].as_f64().map_or("-".to_string(), |v| format!("{v:.2}"));
+                eprintln!(
+                    "{:<12} {:>18} {:>18} {:>8}",
+                    format!("{} x{}", c["prompt"].as_str().unwrap_or(""), c["conc"]),
+                    n("draft"),
+                    n("no_draft"),
+                    n("speedup")
+                );
+            }
+        }
+        on["without_draft"] = json!({"cells": off["cells"].take(), "peak_mib": off["peak_mib"].take(), "contention": off["contention"].take()});
+        on["draft_speedup"] = speedup;
+        on
+    } else {
+        measure_one(a)?
+    };
+    match a.flag("out") {
+        Some(f) => std::fs::write(f, serde_json::to_string_pretty(&result).unwrap_or_default() + "\n").map_err(|e| Error(format!("{f}: {e}")))?,
+        None => println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default()),
+    }
+    Ok(())
+}
+
+/// Each load's median decode tokens/s a user with speculative decoding (`on`'s cells) and without (`off`'s), and their ratio: `draft_speedup` of a
+/// `--draft-compare` result.
+pub fn draft_speedup(on: &Value, off: &Value) -> Value {
+    let med = |c: &Value| c["decode_tps_per_user"]["median"].as_f64();
+    let rows: Vec<Value> = on
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let other = off.as_array().into_iter().flatten().find(|o| o["prompt"] == c["prompt"] && o["conc"] == c["conc"]);
+            let (d, n) = (med(c), other.and_then(med));
+            json!({"prompt": c["prompt"], "conc": c["conc"], "draft": d, "no_draft": n,
+                "speedup": d.zip(n).filter(|(_, n)| *n > 0.0).map(|(d, n)| (d / n * 1000.0).round() / 1000.0)})
+        })
+        .collect();
+    Value::Array(rows)
+}
+
+/// One measurement of the loads (`measure`'s): the result as JSON.
+fn measure_one(a: &Args) -> Result<Value> {
     let against = a.flag("against").map(|u| u.trim_end_matches('/').to_string());
     let model_arg = a.pos.get(1).map(String::as_str);
     if against.is_none() && model_arg.is_none() {
@@ -916,17 +987,13 @@ pub fn measure(a: &Args) -> Result<()> {
         "cells": cells,
     });
     drop(server);
-    match a.flag("out") {
-        Some(f) => std::fs::write(f, serde_json::to_string_pretty(&result).unwrap_or_default() + "\n").map_err(|e| Error(format!("{f}: {e}")))?,
-        None => println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default()),
-    }
     if busy {
         eprintln!(
             "bench: the GPU was busy before the run began ({idle} MiB used, {}% utilized): the result is marked contended and the gate will not decide on it",
             util.unwrap_or(0.0)
         );
     }
-    Ok(())
+    Ok(result)
 }
 
 // ---- a small eval
@@ -1624,6 +1691,23 @@ mod tests {
         // (a spread of rel_sd around base, alternating: the sample sd is about rel_sd * base)
         let r: Vec<f64> = (0..n).map(|i| base * (1.0 + if i % 2 == 0 { rel_sd } else { -rel_sd })).collect();
         stats(&r)
+    }
+
+    /// --draft-compare's speedup: each load's median decode tokens/s a user with drafting over the same load's without, a load measured only one way or
+    /// at no speed without left with none.
+    #[test]
+    fn a_draft_comparison_is_each_loads_decode_with_over_without() {
+        let cell = |p: &str, c: u64, d: f64| json!({"prompt": p, "conc": c, "decode_tps_per_user": {"median": d}});
+        let on = json!([cell("short", 1, 60.0), cell("edit", 1, 150.0), cell("short", 8, 40.0)]);
+        let off = json!([cell("short", 1, 50.0), cell("edit", 1, 60.0), cell("short", 8, 0.0)]);
+        let s = draft_speedup(&on, &off);
+        assert_eq!(s[0]["speedup"], json!(1.2));
+        assert_eq!(s[1]["speedup"], json!(2.5));
+        assert!(s[2]["speedup"].is_null());
+        assert!(draft_speedup(&on, &json!([]))[0]["speedup"].is_null());
+        // (the edit prompt: a program to write out again, its own for each seed)
+        let (a, b) = (prompt("edit", 1).unwrap(), prompt("edit", 2).unwrap());
+        assert!(a.contains("fn original()") && a != b && suite("draft").unwrap() == [("short".to_string(), 1), ("edit".to_string(), 1)]);
     }
 
     /// A server this program starts finds the GPU as others left it: memory in use past a desktop's is another process. A server that was

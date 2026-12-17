@@ -78,6 +78,7 @@ pub mod addfamily;
 pub mod device;
 pub mod disk;
 pub mod doctor;
+pub mod draft;
 #[cfg(feature = "dev")]
 pub mod dsv4_ref;
 pub mod dynamic;

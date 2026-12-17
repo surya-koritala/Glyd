@@ -1055,7 +1055,7 @@ impl crate::sched::ModelStep for Run {
         }
     }
     /// Stages whose last drafts with a head of the model: the sequence's decode a drafting round (`Split::spec_round`), as a reply alone runs it.
-    fn draft(&mut self, row: &crate::sched::Row, sampler: Option<&mut crate::sampler::Sampler>) -> Result<Option<Vec<u32>>> {
+    fn draft(&mut self, row: &crate::sched::Row, _ctx: &[u32], sampler: Option<&mut crate::sampler::Sampler>) -> Result<Option<Vec<u32>>> {
         match self {
             Run::Split(e) if e.drafting() => {
                 if row.pos != e.n {

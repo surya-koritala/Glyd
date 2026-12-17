@@ -2210,6 +2210,9 @@ pub struct Dyn {
     skinny_on: bool,
     big: Part,
     draft: Option<Draft>,
+    /// Prompt lookup's drafting of the scheduler's lone sequence (src/draft.rs), where `set_lookup` turned it on; its rounds, tokens drafted and kept.
+    lookup: Option<crate::draft::PromptLookup>,
+    lookup_n: [u64; 3],
     pub layout: Layout,
     ropes: Vec<(Buf, Buf)>,
     /// Each ring's bytes into kc and into vc (a ring of keys alone has no room in vc), and the positions it holds.
@@ -3427,6 +3430,8 @@ impl Dyn {
             skinny_on: crate::tune!("GLYD_G4_SKINNY").map_or(big.d.skinny, |v| v != "0"),
             big,
             draft,
+            lookup: None,
+            lookup_n: [0; 3],
             layout,
             ropes,
             ring_off,
@@ -5665,6 +5670,107 @@ impl Dyn {
         Ok(s)
     }
 
+    /// Prompt lookup's drafting (src/draft.rs `PromptLookup`) turned on for the scheduler's sequence that decodes alone (`ModelStep::draft`), or off (None); where it
+    /// cannot be, why (`lookup_refusal`), and it stays off.
+    pub fn set_lookup(&mut self, on: Option<crate::draft::PromptLookup>) -> std::result::Result<(), String> {
+        self.lookup = None;
+        let Some(l) = on else { return Ok(()) };
+        if let Some(why) = self.lookup_refusal() {
+            return Err(why);
+        }
+        self.lookup = Some(l);
+        Ok(())
+    }
+
+    /// Whether prompt lookup drafts on this engine (`set_lookup`).
+    pub fn looks_up(&self) -> bool {
+        self.lookup.is_some()
+    }
+
+    /// Prompt lookup's rounds so far, the tokens they drafted, and those the model kept.
+    pub fn lookup_stats(&self) -> (u64, u64, u64) {
+        (self.lookup_n[0], self.lookup_n[1], self.lookup_n[2])
+    }
+
+    /// Why this engine's sequences are not drafted by prompt lookup, in words; None where they can be: the drafted tokens are checked in a verify pass
+    /// (`verify_rows`: each row as a step runs it) and the rows past the kept ones gone back in (`rewind`), which a model whose operations are not run so, or not
+    /// gone back in, cannot take (`unverifiable_op`); nor experts not all on the GPU (the expert cache's rows are not each a step's), the 12-bit KV pages, a
+    /// model in stages, exact replies; a model with a draft model or head drafts with that.
+    pub fn lookup_refusal(&self) -> Option<String> {
+        let fam = &self.big.d.family;
+        if self.draft.is_some() {
+            return Some(format!("{fam} drafts with its draft model"));
+        }
+        if !self.stage.first || !self.stage.last {
+            return Some(format!("{fam} in stages is not drafted"));
+        }
+        if let Some(op) = unverifiable_op(&self.big.d) {
+            return Some(format!(
+                "{fam} is not drafted: its operation {} is not checked row after row in one pass, or not gone back in when a draft is not kept",
+                rows::op_name(op)
+            ));
+        }
+        if self.big.moe.iter().any(|b| b.resident().is_none()) {
+            return Some(format!("{fam} is not drafted: its experts are not all held on the GPU"));
+        }
+        if self.holds_12bit_pages() {
+            return Some(format!("{fam} is not drafted with the 12-bit KV pages"));
+        }
+        if rows::exact() {
+            return Some("exact replies are not drafted".into());
+        }
+        None
+    }
+
+    /// A round of prompt lookup on the selected sequence (`ModelStep::draft`): the tokens that followed the last match of `ctx`'s end (src/draft.rs) checked after
+    /// `last` in one verify pass (`verify_rows`), kept as `accept` keeps them, and the rows past them gone back in (`rewind`). None where nothing is drafted
+    /// (no match, no room for a pass's blocks or rows): the step is then a plain one. The tokens as steps one at a time would give them; the cache then holds
+    /// `last` and the kept drafts.
+    pub(super) fn lookup_round(&mut self, slot: usize, last: u32, ctx: &[u32], sampler: Option<&mut crate::sampler::Sampler>) -> Result<Option<Vec<u32>>> {
+        let Some(mut lk) = self.lookup else { return Ok(None) };
+        let pos = self.n;
+        let k = VERIFY_ROWS.min(self.head_room()).min(self.ctx.saturating_sub(pos + 1)).saturating_sub(1);
+        let drafts = crate::draft::Drafter::propose(&mut lk, ctx, k);
+        if drafts.is_empty() {
+            return Ok(None);
+        }
+        // (the pass's room, made once: where the GPU has no memory for it, the sequences are not drafted from here on)
+        if self.verify.is_none() || self.vpart.is_none() {
+            let made = self.verify_room().and_then(|v| {
+                let (heads, d) = self.big.d.heads();
+                Buf::new(VERIFY_ROWS * heads.max(1) * attn::SPLITS * (d + 2) * 4).map(|b| (v, b))
+            });
+            match made {
+                Ok((v, b)) => (self.verify, self.vpart) = (Some(v), Some(b)),
+                Err(e) => {
+                    eprintln!("Prompt lookup's drafting turned off: no memory for a verify pass's room ({})", e.msg);
+                    self.lookup = None;
+                    return Ok(None);
+                }
+            }
+        }
+        let mut seq = Vec::with_capacity(drafts.len() + 1);
+        seq.push(last);
+        seq.extend(drafts);
+        let n = seq.len();
+        // (the blocks the pass writes: where the pools have none, a plain step)
+        if !crate::sched::ModelStep::grow(self, slot as i32, pos + n)? {
+            return Ok(None);
+        }
+        self.host_out()?;
+        let mut io = Vec::new();
+        self.verify_rows(&seq, pos, &mut io, n)?;
+        let mut big = vec![0i32; n];
+        self.big.tok.read(0, &mut big)?;
+        let big: Vec<u32> = big.into_iter().map(|t| t as u32).collect();
+        let (out, kept) = accept(&seq, &big, &mut crate::sched::Step(self), sampler)?;
+        self.rewind(kept + 1)?;
+        for (c, v) in self.lookup_n.iter_mut().zip([1, n as u64 - 1, kept as u64]) {
+            *c += v;
+        }
+        Ok(Some(out))
+    }
+
     /// One round of drafting: from `last` (the token after the cache's, not in it yet) the draft model proposes k tokens, then the big model reads `last` and
     /// them in one pass and keeps the drafts up to its first disagreement and its own token there (greedy), or checks each by `sampler`. The tokens returned
     /// (1 to k + 1) are what steps would give one by one; the cache then holds `last` and the kept drafts.
@@ -5725,7 +5831,7 @@ impl Dyn {
 /// A drafted round's tokens from the model's check of `seq` (the last token, then the drafts): greedy (no `sampler`), the drafts kept up to the model's first
 /// disagreement (its own token a row: `big`) and its token there; with `sampler`, each draft checked against its row of the pass's head rows (`rows`) as the draw sees it,
 /// made on the GPU (`sched::check_row`), and the sampler's token where it is not kept, or after the last (`sched::draw_row_again`). The tokens and how many drafts were kept.
-pub(super) fn accept(seq: &[u32], big: &[u32], rows: &mut dyn crate::sched::Rows, sampler: Option<&mut crate::sampler::Sampler>) -> Result<(Vec<u32>, usize)> {
+pub(crate) fn accept(seq: &[u32], big: &[u32], rows: &mut dyn crate::sched::Rows, sampler: Option<&mut crate::sampler::Sampler>) -> Result<(Vec<u32>, usize)> {
     let k = seq.len() - 1;
     match sampler {
         None => {
