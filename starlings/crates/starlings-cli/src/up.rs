@@ -356,12 +356,19 @@ struct PlanCode {
     #[serde(default)]
     ranges: Vec<[u32; 2]>,
 }
-/// The digest of a cluster's plan: its level and form, every stage's layers and the model files.
-/// Every stage reports it back in its samples (`routes::PLAN_PROFILE`) and the first machine
-/// refuses to serve where one differs from its own (#1297).
-fn plan_check(form: &cluster_plan::Form, ranges: &[[u32; 2]], files: &Digest) -> Result<Digest> {
+/// The digest of a cluster's plan: its level and form, every stage's layers, every machine's
+/// address in stage order (#1316: a changed one in the plan code gives another check, not a false
+/// READY or a false "cannot reach") and the model files. Every stage reports it back in its
+/// samples (`routes::PLAN_PROFILE`) and the first machine refuses to serve where one differs from
+/// its own (#1297).
+fn plan_check(
+    form: &cluster_plan::Form,
+    ranges: &[[u32; 2]],
+    hosts: &[IpAddr],
+    files: &Digest,
+) -> Result<Digest> {
     starlings_protocol::content_hash(&serde_json::json!({
-        "form": form, "ranges": ranges, "files": files,
+        "form": form, "ranges": ranges, "hosts": hosts, "files": files,
     }))
     .map_err(|e| format!("{e:?}"))
 }
@@ -1873,23 +1880,21 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         let places: Vec<String> = std::iter::once(format!("this machine ({host})"))
             .chain(peers.iter().map(|p| p.host.to_string()))
             .collect();
+        let hosts: Vec<IpAddr> = std::iter::once(host)
+            .chain(peers.iter().map(|p| p.host))
+            .collect();
         println!("The plan:");
         print_plan(&plan, &members, &places);
         println!(
             "  plan check {} (each machine shows it)",
-            short(&plan_check(&plan.form, &plan.ranges, &manifest)?)
+            short(&plan_check(&plan.form, &plan.ranges, &hosts, &manifest)?)
         );
-        let hosts: Vec<IpAddr> = std::iter::once(host)
-            .chain(peers.iter().map(|p| p.host))
-            .collect();
         print_ports(&hosts, o.sessions);
         let plan_code = encode(&PlanCode {
             nodes: std::iter::once(nodes[0].clone())
                 .chain(peers.iter().map(|p| p.node.clone()))
                 .collect(),
-            hosts: std::iter::once(host)
-                .chain(peers.iter().map(|p| p.host))
-                .collect(),
+            hosts,
             members: plan_members,
             boundary: boundary.clone(),
             form: plan.form.clone(),
@@ -1933,7 +1938,10 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
     };
     o.form = form;
     // (#1297: what every stage reports back before the first request)
-    let check = plan_check(&o.form, &ranges, &manifest)?;
+    let hosts: Vec<IpAddr> = std::iter::once(host)
+        .chain(remotes.iter().map(|r| r.host))
+        .collect();
+    let check = plan_check(&o.form, &ranges, &hosts, &manifest)?;
     if !daemons.0.is_empty() {
         let config: serde_json::Value =
             crate::cluster::read(&private(coordinator)?, "config.json")?;
@@ -2513,7 +2521,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     }
     o.form = planned.form.clone();
     check_form(&o, &describe_dir)?;
-    let check = plan_check(&planned.form, &planned.ranges, &o.model_files)?;
+    let check = plan_check(&planned.form, &planned.ranges, &plan.hosts, &o.model_files)?;
     println!("The plan:");
     print_plan(&planned, &plan.members, &places);
     println!(
@@ -3147,20 +3155,37 @@ mod tests {
         assert!(super::node_name("5f0e-11:ab"));
     }
 
-    /// #1297: the plan's digest covers its level and form, every stage's layers and the model
-    /// files; a stage whose sample names another plan, or none, is refused with both named.
+    /// #1297: the plan's digest covers its level and form, every stage's layers, every machine's
+    /// address (#1316) and the model files; a stage whose sample names another plan, or none, is refused with both named.
     #[test]
     fn a_stage_serving_another_plan_is_refused_with_both_named() {
         let files = starlings_protocol::byte_digest(b"files");
         let wren = cluster_plan::Form::of("wren", false, false).unwrap();
         let kestrel = cluster_plan::Form::of("kestrel", false, false).unwrap();
         let ranges = [[0, 3], [3, 6], [6, 8]];
-        let check = super::plan_check(&wren, &ranges, &files).unwrap();
-        assert_eq!(check, super::plan_check(&wren, &ranges, &files).unwrap());
+        let hosts: Vec<std::net::IpAddr> = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+            .iter()
+            .map(|h| h.parse().unwrap())
+            .collect();
+        let check = super::plan_check(&wren, &ranges, &hosts, &files).unwrap();
+        assert_eq!(
+            check,
+            super::plan_check(&wren, &ranges, &hosts, &files).unwrap()
+        );
+        // (#1316: a machine's address changed in the plan code is another plan check)
+        let mut moved = hosts.clone();
+        moved[2] = "10.0.0.9".parse().unwrap();
         for other in [
-            super::plan_check(&kestrel, &ranges, &files).unwrap(),
-            super::plan_check(&wren, &[[0, 4], [4, 6], [6, 8]], &files).unwrap(),
-            super::plan_check(&wren, &ranges, &starlings_protocol::byte_digest(b"x")).unwrap(),
+            super::plan_check(&kestrel, &ranges, &hosts, &files).unwrap(),
+            super::plan_check(&wren, &[[0, 4], [4, 6], [6, 8]], &hosts, &files).unwrap(),
+            super::plan_check(&wren, &ranges, &moved, &files).unwrap(),
+            super::plan_check(
+                &wren,
+                &ranges,
+                &hosts,
+                &starlings_protocol::byte_digest(b"x"),
+            )
+            .unwrap(),
         ] {
             assert_ne!(other, check);
         }
@@ -3179,7 +3204,7 @@ mod tests {
         let ours = (&check, [6, 8], &wren);
         super::same_plan(&sample(&profiles(&wren, &check, [6, 8])), ours, place).unwrap();
         // (the plan code that machine got was changed to kestrel: it planned and loaded kestrel)
-        let theirs = super::plan_check(&kestrel, &ranges, &files).unwrap();
+        let theirs = super::plan_check(&kestrel, &ranges, &hosts, &files).unwrap();
         let e = super::same_plan(&sample(&profiles(&kestrel, &theirs, [6, 8])), ours, place)
             .unwrap_err();
         assert!(

@@ -63,7 +63,17 @@ impl ClientListener {
         socket.set_nonblocking(false)?;
         // Bound queued output before admission; OS accounting may include extra overhead.
         socket2::SockRef::from(&socket).set_send_buffer_size(CLIENT_SEND_BUFFER)?;
-        let permit = self.budget.acquire(peer.ip(), false)?;
+        let permit = match self.budget.acquire(peer.ip(), false) {
+            Ok(permit) => permit,
+            Err(Error::Capacity) => {
+                // #1316: past the listener's share the caller is told so (503, try again), not
+                // dropped with no answer. Written once without waiting (a fresh socket's buffer
+                // takes it), so the accept loop is never held; the request is not read.
+                let _ = busy(&socket);
+                return Err(Error::Capacity);
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Some(IncomingClient {
             host: socket.local_addr()?.to_string(),
             socket,
@@ -71,6 +81,24 @@ impl ClientListener {
             deadline: Instant::now() + REQUEST_TIME,
         }))
     }
+}
+/// The answer to a connection past the listener's share: 503 with `Retry-After`, written once
+/// on a non-blocking socket, its write side then shut so the caller reads it before the close.
+fn busy(socket: &TcpStream) -> Result<()> {
+    const BUSY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 110\r\nRetry-After: 1\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{\"error\":{\"code\":\"CAPACITY_UNAVAILABLE\",\"message\":\"Too many connections at once; try again\",\"retryable\":true}}";
+    socket.set_nonblocking(true)?;
+    // (what the caller sent already, read without waiting: a close with unread bytes resets the
+    // connection, and the answer with it)
+    let mut sent = [0u8; 4096];
+    for _ in 0..4 {
+        match (&*socket).read(&mut sent) {
+            Ok(n) if n > 0 => continue,
+            _ => break,
+        }
+    }
+    (&*socket).write_all(BUSY)?;
+    socket.shutdown(std::net::Shutdown::Write)?;
+    Ok(())
 }
 impl IncomingClient {
     /// Production HTTP admission reports bounded redacted failures. It never includes
@@ -360,6 +388,54 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
         thread,
     };
+
+    /// #1316: a connection past the listener's share of one address is answered 503 with
+    /// `Retry-After`, not dropped with no answer; a listener with a larger share (the pipeline's
+    /// chat listener, every local caller one address) takes the fifth. Real sockets.
+    #[test]
+    fn a_connection_past_the_share_is_answered_503() {
+        let accepted = |listener: &ClientListener| -> Result<IncomingClient> {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.try_accept() {
+                    Ok(Some(incoming)) => return Ok(incoming),
+                    Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(5)),
+                    Ok(None) => panic!("no connection arrived"),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        for (share, held) in [(None, 4), (Some(6), 6)] {
+            let budget = share.map_or_else(ListenerBudget::default, ListenerBudget::with_share);
+            let listener = ClientListener::bind(([127, 0, 0, 1], 0).into(), budget).unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut kept = Vec::new();
+            for _ in 0..held {
+                let socket = TcpStream::connect(address).unwrap();
+                kept.push((socket, accepted(&listener).unwrap()));
+            }
+            let mut fifth = TcpStream::connect(address).unwrap();
+            fifth
+                .write_all(
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}",
+                )
+                .unwrap();
+            thread::sleep(Duration::from_millis(50));
+            assert!(matches!(accepted(&listener), Err(Error::Capacity)));
+            fifth
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut answer = String::new();
+            fifth.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+            assert!(answer.contains("\r\nRetry-After: 1\r\n"), "{answer}");
+            let body = answer.split("\r\n\r\n").nth(1).unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["error"]["code"], "CAPACITY_UNAVAILABLE");
+            assert_eq!(listener.budget.usage().unwrap().connections, held);
+            drop(kept);
+        }
+    }
 
     #[test]
     fn would_block_retries_partial_writes_and_stops_at_the_absolute_deadline() {

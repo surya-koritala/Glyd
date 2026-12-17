@@ -34,6 +34,10 @@ const REACH_AGAIN: Duration = Duration::from_secs(1);
 /// load): one try of each place left a round, so at most one connection a second to each; a
 /// place not reached by then stays named unreached.
 const REACH_FOR: Duration = Duration::from_secs(900);
+/// The engine is started again at most this many times in RESTARTS_FOR (#1316); one more stop
+/// ends the stage.
+const MOST_RESTARTS: usize = 3;
+const RESTARTS_FOR: Duration = Duration::from_secs(600);
 pub struct Owner {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
@@ -127,9 +131,15 @@ fn supervise(
     let directory = PrivateDir::open(state).map_err(|_| "PRIVATE_STATE_REQUIRED")?;
     let pin = Invitation::load(&directory, "bootstrap.json").map_err(security)?;
     set(status, "loading");
-    let warm = pipeline::Warm::launch(route, &state.join("engine"), state, stop)
-        .map_err(|e| format!("STAGE_LAUNCH: {e:?}"))
-        .inspect_err(|e| eprintln!("{e}"))?;
+    let launch = || {
+        pipeline::Warm::launch(route, &state.join("engine"), state, stop)
+            .map(Arc::new)
+            .map_err(|e| format!("STAGE_LAUNCH: {e:?}"))
+            .inspect_err(|e| eprintln!("{e}"))
+    };
+    let mut warm = launch()?;
+    // #1316: when the engine was started again for an engine that stopped, within RESTARTS_FOR.
+    let mut restarts: Vec<std::time::Instant> = Vec::new();
     let control = PeerListener::bind(route.listen, ListenerBudget::default()).map_err(security)?;
     // One data listener for each session slot (GLY-190).
     let data = std::iter::once(route.data_listen)
@@ -187,11 +197,40 @@ fn supervise(
                 thread::sleep(Duration::from_millis(20));
                 continue;
             }
-            if !warm.usable() {
-                // No restart or reattachment after an engine state the adapter cannot account for.
-                return Err("STAGE_ENGINE_UNUSABLE: restart the daemon".into());
-            }
             let busy = active.load(Ordering::Acquire);
+            if !warm.usable() {
+                // #1316: an engine that died, was killed silent, or answered so that its state is
+                // unknown is never used again; once the requests on it have ended, the stage
+                // starts a new one (the same approved engine and model files, checked again as
+                // at the first start) and serves the next request. One that keeps stopping
+                // ends the stage, as before.
+                if busy > 0 {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                restarts.retain(|at| at.elapsed() < RESTARTS_FOR);
+                if restarts.len() >= MOST_RESTARTS {
+                    return Err(format!(
+                        "STAGE_ENGINE_UNUSABLE: the engine stopped {} times in {} minutes; restart the daemon",
+                        MOST_RESTARTS + 1,
+                        RESTARTS_FOR.as_secs() / 60
+                    ));
+                }
+                restarts.push(std::time::Instant::now());
+                eprintln!(
+                    "STAGE_ENGINE_RESTART layers={}..{}",
+                    route.layers[0], route.layers[1]
+                );
+                set(status, "loading");
+                warm.stop_engine();
+                warm = launch()?;
+                // (a new runtime for the new engine: nothing of the old one's requests is held)
+                runtime = None;
+                if let Ok(mut report) = status.lock() {
+                    report.error = None;
+                }
+                continue;
+            }
             set(status, if busy == 0 { "ready" } else { "serving" });
             // A data connection outside a request belongs to nobody. Only while none is in
             // flight: a request's peer may connect before this stage has read its Start.
@@ -264,7 +303,7 @@ fn supervise(
                         continue;
                     };
                     active.fetch_add(1, Ordering::AcqRel);
-                    let (warm, data, pin, active) = (&warm, &data, &pin, &active);
+                    let (warm, data, pin, active) = (warm.clone(), &data, &pin, &active);
                     threads.spawn(move || {
                         let shared = shared;
                         let served = warm.serve(
