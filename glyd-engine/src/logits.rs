@@ -10526,6 +10526,190 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
     Ok(())
 }
 
+/// The random models `usercheck all --lookup` takes, a case of each family's layout (src/draft.rs).
+pub const LOOKUP_CASES: &[&str] = &[
+    "gemma4",
+    "qwen35",
+    "qwen35-wide",
+    "qwen35moe",
+    "minicpm",
+    "dense",
+    "domynedge",
+    "granite-swa",
+    "granite-moe",
+    "granite",
+    "mellum",
+    "lfm3",
+    "muse-glimmer",
+    "flint",
+    "cohere2-moe",
+    "north",
+    "kolibri",
+    "apertus",
+    "ricursive",
+    "mimo",
+    "minimax",
+    "cosmos",
+    "alpamayo-edge",
+    "ling",
+    "mistral",
+    "alice",
+    "axk2",
+    "dots3",
+    "longcat",
+    "longcat-lite",
+    "beam",
+    "nanbeige",
+    "dory",
+    "inkling",
+    "inkling2",
+    "hunyuan",
+    "hy4",
+    "muse",
+    "kimi",
+    "kimi-dsa",
+    "glm",
+    "glm-dsa",
+    "nemotron",
+    "deepseek-v4",
+    "qwen4x",
+    "ernie",
+];
+
+/// `usercheck CASE --lookup [--users N] [--tokens T]` (CASE `all`: every case of `LOOKUP_CASES`): the case's random model drafted by prompt lookup (src/draft.rs,
+/// `Dyn::set_lookup`), its greedy replies held to the model's own undrafted ones token for token: each prompt through the scheduler alone (each decode step a
+/// round of drafts where the lookup finds any, matches of one token on), then all at once (drafted while one runs alone; held with GLYD_ENGINE_BATCH_PREFILL=0,
+/// else counted). The prompts repeat themselves, so that the lookup finds matches; the rounds, the drafts and those kept are printed. A model prompt lookup does not draft is said with why (`Dyn::lookup_refusal`), and passes:
+/// it runs undrafted. Then a sampled reply (temperature 0.8, top-k 40) through the drafted scheduler, which must end at its length.
+fn users_looked_up(case: &str, level: &str, users: usize, tokens: usize) -> Result<()> {
+    if case == "all" {
+        let mut failed = Vec::new();
+        for c in LOOKUP_CASES {
+            if let Err(e) = users_looked_up(c, level, users, tokens) {
+                println!("FAIL {c}: {}", e.msg);
+                failed.push(*c);
+            }
+        }
+        return if failed.is_empty() { Ok(()) } else { err(format!("usercheck --lookup: {} failed: {failed:?}", failed.len())) };
+    }
+    use crate::conv::Gen;
+    use crate::sched::{Ev, Finish, Reply, Sched, Submit};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let o = DynOpts { ctx: 1024, ..dyn_opts(level_layout(level)?) };
+    let (mut e, _) = random_dyn_with(case, level, "lookupcheck", &o)?;
+    if let Some(why) = e.lookup_refusal() {
+        println!("NOT DRAFTED {case} at {level}: {why}");
+        return Ok(());
+    }
+    let vocab = e.desc().vocab as u32;
+    // (each prompt a stretch of tokens said three times, then its first few again: a lookup finds the rest)
+    let prompts: Vec<Vec<u32>> = (0..users)
+        .map(|u| {
+            let part: Vec<u32> = (0..7 + 5 * u as u32).map(|i| 3 + (i * 7919 + u as u32 * 104_729) % (vocab - 3)).collect();
+            part.iter().chain(&part).chain(&part).chain(&part[..3]).copied().collect()
+        })
+        .collect();
+    let greedy = Reply {
+        params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+        max_new: tokens,
+        ignore_eos: true,
+        logprobs: None,
+        stop_ids: Vec::new(),
+        progress: false,
+        adapter: 0,
+    };
+    // (the model's own replies, undrafted)
+    let want = prompts.iter().map(|p| e.reply(p, &greedy, &mut |_| true).map(|r| r.0)).collect::<Result<Vec<_>>>()?;
+    // (matches of one token too: rounds at most steps, most of their drafts not kept, some kept, so that both ways of a round are run)
+    e.set_lookup(Some(crate::draft::PromptLookup { min: 1, max: 4 })).map_err(Error)?;
+    let Some((slots, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+    let mut s = Sched::new(step, slots).keeping(false);
+    let mut ask = |ps: &[Vec<u32>], reply: &Reply| -> Result<Vec<Vec<u32>>> {
+        let mut rx = Vec::new();
+        for p in ps {
+            let (tx, r) = std::sync::mpsc::channel();
+            s.submit(Submit {
+                prompt: p.clone(),
+                reply: reply.clone(),
+                out: tx,
+                abort: Arc::new(AtomicBool::new(false)),
+                resumed: Default::default(),
+                cached: Default::default(),
+                created: Default::default(),
+                salt: 0,
+                pin: 0,
+                priority: 0,
+                key: 0,
+                images: Vec::new(),
+            });
+            rx.push(r);
+        }
+        while !s.idle() {
+            s.tick()?;
+        }
+        rx.iter()
+            .map(|r| {
+                let mut out = Vec::new();
+                loop {
+                    match r.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
+                        Ev::Token(t) => out.push(t),
+                        Ev::Lp(_) | Ev::Progress(_) => {}
+                        Ev::End(Ok(Finish::Length)) => return Ok(out),
+                        Ev::End(f) => return err(format!("a sequence ended {f:?} before its {} tokens", reply.max_new)),
+                    }
+                }
+            })
+            .collect()
+    };
+    let mut fails = 0usize;
+    for (i, p) in prompts.iter().enumerate() {
+        let got = ask(std::slice::from_ref(p), &greedy)?.remove(0);
+        let ok = got == want[i];
+        fails += !ok as usize;
+        println!(
+            "{} {case}: drafted by prompt lookup, reply {i} alone: {}",
+            if ok { "PASS" } else { "FAIL" },
+            if ok { "the model's own, token for token".into() } else { format!("{got:?} against {:?}", want[i]) }
+        );
+    }
+    // (at once: every reply the model's own where prompts run one a pass (GLYD_ENGINE_BATCH_PREFILL=0); with prompts together a reply may part from it at a
+    // near tie whatever drafts (`users_check`), so counted)
+    let one_a_pass = std::env::var_os("GLYD_ENGINE_BATCH_PREFILL").is_some_and(|v| v == "0");
+    let together = ask(&prompts, &greedy)?;
+    let same = together.iter().zip(&want).filter(|(a, b)| a == b).count();
+    if one_a_pass {
+        fails += prompts.len() - same;
+    }
+    println!(
+        "{} {case}: {} prompts at once{}: {same} of {} replies the model's own",
+        if same == prompts.len() {
+            "PASS"
+        } else if one_a_pass {
+            "FAIL"
+        } else {
+            "COUNTED"
+        },
+        prompts.len(),
+        if one_a_pass { ", one a pass" } else { ", prompts together" },
+        prompts.len()
+    );
+    let sampled = Reply { params: crate::sampler::Params { temperature: 0.8, top_k: 40, seed: 7, ..Default::default() }, ..greedy.clone() };
+    let n = ask(&prompts[..1], &sampled)?.remove(0).len();
+    println!("PASS {case}: a sampled reply through the drafted scheduler, {n} tokens");
+    drop(s);
+    let (rounds, drafted, kept) = e.lookup_stats();
+    println!("  {case}: {rounds} rounds of drafts, {drafted} tokens drafted, {kept} kept");
+    if fails > 0 {
+        return err(format!("usercheck {case} --lookup: {fails} replies not the model's own"));
+    }
+    if rounds == 0 {
+        return err(format!("usercheck {case} --lookup: no round was drafted"));
+    }
+    println!("PASS usercheck {case} --lookup");
+    Ok(())
+}
+
 /// The plan `serve` makes of the case's random model at `level` on this GPU for `users` sequences, its draft model off (`plan::planned`): the plan the load takes,
 /// its context, prompt chunk, layout, sequences and their bytes; or why it gives none (a refusal is the planner's word that it would not load).
 /// The plan `serve DIR --users N` makes of the dynamic route's model in `dir` on this machine (src/cli.rs `dynamic_plan`, what `serve` loads), with the run's flags:
@@ -13065,6 +13249,9 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     if let Some(k) = a.flag("draft") {
         let k = k.parse().map_err(|_| Error(format!("--draft {k}: not a number")))?;
         return users_drafted(case, level, users, tokens, k);
+    }
+    if a.has("lookup") {
+        return users_looked_up(case, level, users, a.num("tokens", 48usize)?);
     }
     // (--ctx plan: the random model at the context the planner gives it on this GPU, each prompt filling it to within half a chunk with its reply: the long-context check;
     // with --kv12 the plan made for 12-bit pages wherever the planner makes one (GLYD_KV=lossless asks for them, and GLYD_KV12_ALWAYS takes their plan also where a

@@ -1,0 +1,14 @@
+# The engine's library tests that run after the merge, on main, and in every full run, not in a landing batch's gate: each took over a minute on GitHub's
+# 4-core runners (four at once; batches 1330 and 1331, 2026-12-17), which the gate's five minutes cannot hold. One full test path a line. ci.yml's engine
+# parts skip these names; its job `engine-slow` runs exactly these and fails where a name runs no test or not exactly one (a test renamed or removed).
+logits::tests::every_case_held_to_a_reference_is_well_conditioned
+logits::tests::the_cpu_backend_runs_the_lossy_levels
+logits::tests::the_cpu_backends_users_are_each_alone
+logits::tests::the_delta_rule_s_chunked_form_on_the_family_s_random_cases
+plan::tests::fit::fit_and_run_agree_on_every_preset_and_model
+plan::tests::fit::intake_says_what_fit_says
+plan::tests::releases::kolibri_is_sized_and_planned_from_its_release
+cli::tests::a_models_config_is_parsed_once_by_fit_run_and_serve
+pack::tests::a_dense_loaders_save_loads_as_its_source
+pack::tests::every_save_is_the_one_recorded
+quantized::tests::mlx_releases_decode_to_their_text_models

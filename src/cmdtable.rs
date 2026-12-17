@@ -291,6 +291,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("tool-strict", "LEVEL", "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)").model("forced").on(&["serve", "batch", "service"]),
     Flag::new("top-k", "N", "the default top_k of a request that names none (0: no cut)").model("the model's generation_config.json, else 0").on(&["run", "serve", "batch", "service"]),
     Flag::new("top-p", "X", "the default top_p of a request that names none").model("the model's generation_config.json, else 1").on(&["run", "serve", "batch", "service"]),
+    Flag::new("uds", "PATH", "listen on a Unix socket at PATH, for this account's programs, in place of a port (vLLM's flag): the socket is the owner's alone (mode 0600, from the moment it exists), an old one nobody answers on is replaced, anything else at the path is left and refused, and it is taken away when the server ends; the API, its key and its bounds are as over a port, but a request that manages the server is not taken on it (it comes from no address); --host, --port and --ollama-port are not used, and TLS, --with and Windows are refused").on(&["serve"]),
     Flag::new("users", "N", "how many users the server holds at once").model("4").on(&["serve", "batch", "service", "fit", "bench"]),
     Flag::new("wait-cap", "SECS", "a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s)").model("none").on(&["serve", "service"]),
     Flag::new("waiting-timeout", "SECS", "a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none").model("0 (none)").on(&["serve", "service"]),
@@ -306,7 +307,7 @@ const SPLIT: Flag =
     Flag::new("split", "CUTS", "the layers a model is cut at to run over several GPUs, --devices naming the GPU of each part (docs/guide/src/multi-gpu.md)");
 const DRAFT: Flag = Flag::new("draft", "DIR", "a draft model's directory for speculative decoding, in place of the one found beside the model");
 const DRAFT_TOKENS: Flag = Flag::new("draft-tokens", "N", "the tokens the draft model proposes a round (8)");
-const NO_DRAFT: Flag = Flag::new("no-draft", "", "no speculative decoding where the model has a draft model");
+const NO_DRAFT: Flag = Flag::new("no-draft", "", "no speculative decoding: no draft model, no prompt lookup");
 const EXPERT_CACHE: Flag =
     Flag::new("expert-cache", "GIB", "the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds");
 const CPU_THREADS: Flag = Flag::new(
@@ -666,6 +667,7 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("bits", "B", "the bits a weight of the level, for the record"),
             Flag::new("cc", "M.m", "with --bar, the GPU's compute capability where the result does not say it"),
             Flag::new("compare", "", "BASE CAND: the regression gate, CAND's results against BASE's"),
+            Flag::new("draft-compare", "", "each load measured with speculative decoding and with --no-draft, and the speedup"),
             Flag::new("engine", "NAME", "the engine --against's server is, for the record (glyd for the server the bench starts)"),
             Flag::new("eval", "SUITE", "a quality suite run with the loads (gsm8k, gsm8k:N)"),
             EXPERT_CACHE,
@@ -908,6 +910,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("load").but(&["stackcheck"]),
     DevFlag::value("logprobs"),
     DevFlag::value("long"),
+    DevFlag::switch("lookup"),
     DevFlag::value("lora").but(&["kindcheck"]),
     DevFlag::value("m"),
     DevFlag::value("max"),

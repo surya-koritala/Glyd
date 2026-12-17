@@ -85,7 +85,7 @@ Flags:
 .br
 \-\-max\-tokens N: the most tokens of that answer (2,048, and never more than the context has left after the prompt)
 .br
-\-\-no\-draft: no speculative decoding where the model has a draft model
+\-\-no\-draft: no speculative decoding: no draft model, no prompt lookup
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
@@ -288,6 +288,8 @@ Flags:
 .br
 \-\-top\-p X
 .br
+\-\-uds PATH
+.br
 \-\-users N
 .br
 \-\-wait\-cap SECS
@@ -312,7 +314,7 @@ Flags:
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
-\-\-no\-draft: no speculative decoding where the model has a draft model
+\-\-no\-draft: no speculative decoding: no draft model, no prompt lookup
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
@@ -661,7 +663,7 @@ Flags:
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
-\-\-no\-draft: no speculative decoding where the model has a draft model
+\-\-no\-draft: no speculative decoding: no draft model, no prompt lookup
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
@@ -771,7 +773,7 @@ Flags:
 .br
 \-\-new N: the tokens of the reply (256)
 .br
-\-\-no\-draft: no speculative decoding where the model has a draft model
+\-\-no\-draft: no speculative decoding: no draft model, no prompt lookup
 .br
 \-\-no\-gpu: the GPU is not asked anything: from the files alone, where the GPU is busy or absent
 .br
@@ -820,7 +822,7 @@ Flags:
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
-\-\-no\-draft: no speculative decoding where the model has a draft model
+\-\-no\-draft: no speculative decoding: no draft model, no prompt lookup
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
@@ -905,6 +907,8 @@ Flags:
 .br
 \-\-compare: BASE CAND: the regression gate, CAND's results against BASE's
 .br
+\-\-draft\-compare: each load measured with speculative decoding and with \-\-no\-draft, and the speedup
+.br
 \-\-engine NAME: the engine \-\-against's server is, for the record (glyd for the server the bench starts)
 .br
 \-\-eval SUITE: a quality suite run with the loads (gsm8k, gsm8k:N)
@@ -929,7 +933,7 @@ Flags:
 .br
 \-\-model NAME: the model's name in the requests to \-\-against's server
 .br
-\-\-no\-draft: no speculative decoding where the model has a draft model
+\-\-no\-draft: no speculative decoding: no draft model, no prompt lookup
 .br
 \-\-noise X: with \-\-bar, the share of a speed that is noise (0.03)
 .br
@@ -1054,7 +1058,7 @@ Flags:
 .br
 \-\-lossy: the kestrel level, as MODEL:kestrel names it
 .br
-\-\-no\-draft: no speculative decoding where the model has a draft model
+\-\-no\-draft: no speculative decoding: no draft model, no prompt lookup
 .br
 \-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .br
@@ -1416,6 +1420,9 @@ the default top_k of a request that names none (0: no cut)
 .TP
 .B \-\-top\-p X
 the default top_p of a request that names none
+.TP
+.B \-\-uds PATH
+listen on a Unix socket at PATH, for this account's programs, in place of a port (vLLM's flag): the socket is the owner's alone (mode 0600, from the moment it exists), an old one nobody answers on is replaced, anything else at the path is left and refused, and it is taken away when the server ends; the API, its key and its bounds are as over a port, but a request that manages the server is not taken on it (it comes from no address); \-\-host, \-\-port and \-\-ollama\-port are not used, and TLS, \-\-with and Windows are refused
 .TP
 .B \-\-users N
 how many users the server holds at once

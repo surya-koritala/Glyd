@@ -265,6 +265,7 @@ These are a command line's or the environment's alone.
 | `--max-cpu-loras N` | `GLYD_MAX_CPU_LORAS` | The LoRA adapters kept in the computer's memory, ready for the GPU's slots (vLLM's flag): one used longest ago is let go past it and read again from its directory when a request asks for it; never fewer than --max-loras (every adapter given where it is not set) |
 | `--max-loras N` | `GLYD_MAX_LORAS` | The LoRA adapters on the GPU at once (vLLM's flag): the rows of one step run with at most this many, and a request whose adapter would pass them waits while others run (every adapter given where it is not set) |
 | `--status-file FILE` | `GLYD_STATUS_FILE` | A file the start writes its state to: ready, or the reason of a refusal |
+| `--uds PATH` | `GLYD_UDS` | Listen on a Unix socket at PATH, for this account's programs, in place of a port (vLLM's flag): the socket is the owner's alone (mode 0600, from the moment it exists), an old one nobody answers on is replaced, anything else at the path is left and refused, and it is taken away when the server ends; the API, its key and its bounds are as over a port, but a request that manages the server is not taken on it (it comes from no address); --host, --port and --ollama-port are not used, and TLS, --with and Windows are refused |
 
 ## The schema
 

@@ -60,6 +60,9 @@ pub(crate) mod stored;
 /// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
+/// The Unix socket listener (`glyd serve --uds PATH`): made owner-only, an old one replaced, taken away at the end (src/server/unix.rs).
+#[cfg(unix)]
+pub(crate) mod unix;
 /// The step watchdog: a timer on the scheduler's rounds, and the deep probe's kept answer (src/server/watchdog.rs).
 pub mod watchdog;
 /// (WebAssembly, the guide's calculator: no server listens there, so none serves TLS)
@@ -4083,6 +4086,59 @@ pub fn listen_in(
     let bound = frontend::serve(addr, move |port| Ctx { name, window, key, local_only, port, tx, loading, life, times: Times::default(), rt, tls, conns })
         .map_err(|e| Error(format!("{addr}: {e}")))?;
     Ok(bound)
+}
+
+/// `listen_in` on a Unix socket at `path` (`glyd serve --uds PATH`, #586): the socket made owner-only and taken away when the process ends (src/server/unix.rs),
+/// the API answering on it with the key, the Host and Origin checks, the bounds and the shares of connections and bodies it has over a port (every connection of the
+/// socket is one client, `frontend::UNIX_CLIENT`), no TLS. A request over it comes from no address, so the requests that manage the server (taken from this
+/// computer's own address, with the account's secret) are refused as they are from another address. Returns the path it listens on.
+#[cfg(unix)]
+pub fn listen_unix(path: &std::path::Path, name: &str, window: usize, key: Option<String>, tx: Sender<Job>) -> Result<std::path::PathBuf> {
+    let at = listen_unix_in(path, name, window, key, tx, crate::ops::Life::global(), crate::runtime::context::Context::current(), conns::process())?;
+    // (taken away when the process ends: its exit, Ctrl-C, the terminal closing)
+    unix::remove_at_exit(&at);
+    Ok(at)
+}
+
+/// `listen_unix` for the model of the runtime context `rt`, with the life and the bounds of connections it answers to (a test's own), and the socket left as it is when the
+/// process ends (`unix::remove_at_exit` is the process's one, for the one server it runs).
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn listen_unix_in(
+    path: &std::path::Path,
+    name: &str,
+    window: usize,
+    key: Option<String>,
+    tx: Sender<Job>,
+    life: Arc<crate::ops::Life>,
+    rt: Arc<crate::runtime::context::Context>,
+    conns: Arc<conns::Conns>,
+) -> Result<std::path::PathBuf> {
+    crate::ops::init();
+    let _ = rt.figures.model.set(name.to_string());
+    let (listener, at) = unix::bind(path).map_err(Error)?;
+    let key = Arc::new(key.map(|k| key_digest(&k)));
+    let name = Arc::new(name.to_string());
+    let made = frontend::serve_unix(listener, move || Ctx {
+        name,
+        window,
+        key,
+        // (a socket is this computer's own: the Host and Origin checks are on, as on its own address)
+        local_only: true,
+        port: 0,
+        tx,
+        loading: Arc::new(AtomicBool::new(false)),
+        life,
+        times: Times::default(),
+        rt,
+        tls: None,
+        conns,
+    });
+    if let Err(e) = made {
+        unix::discard(&at);
+        return Err(Error(format!("{}: {e}", at.display())));
+    }
+    Ok(at)
 }
 
 /// A refusal of the Host or the Origin as the Python server's was: a JSON error of type `Forbidden`.
