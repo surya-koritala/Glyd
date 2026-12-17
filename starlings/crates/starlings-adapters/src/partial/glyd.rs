@@ -1500,7 +1500,6 @@ mod tests {
         frame(&h, &b)
     }
 
-    #[cfg(unix)]
     /// The boundary an engine describes is the one the stages carry (#200): the residual first,
     /// then the layout's other tensors, each bf16 [rows, width]; a layout the pipeline does not
     /// carry is refused before a stage loads: later stages that read the token ids, more tensors
@@ -1588,6 +1587,7 @@ mod tests {
         assert_ne!(full(32), Err(Error::Unsupported));
         assert_eq!(full(33), Err(Error::Unsupported));
     }
+    #[cfg(unix)]
     #[test]
     fn reply_ready_waits_for_a_frame_without_reading_it() {
         let b = boundary();
