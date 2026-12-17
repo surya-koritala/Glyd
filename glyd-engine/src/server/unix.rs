@@ -1,0 +1,779 @@
+//! The Unix socket listener (`glyd serve --uds PATH`, #586): the API on a socket in the file system, for programs on this computer that are the account's own
+//! (a gateway beside it, a sidecar, a script), with no port.
+//!
+//! The socket is the owner's alone: it is made with the process's umask set to 0o177 for the one call that creates it, so that it is a node of mode 0600 from the
+//! moment it exists (no `chmod` after, in the moment of which another account could open it), and it is checked at once (a socket, ours, 0600) before the listener is
+//! used. What is at the path first is looked at without following a link (`symlink_metadata`): nothing there is the common case; a socket of ours that nobody answers on
+//! (the one a server that was killed left) is replaced; a socket somebody answers on is a server that runs, and the start is refused; anything else (a file, a link, a
+//! folder, another account's socket) is refused and left as it is, never deleted. The folder the socket is in is
+//! resolved (links followed, once) and the socket is made at the resolved path; that folder and every folder above it up to `/` must be this account's or root's, and
+//! none may be one the group or others can write unless it is sticky (as `/tmp`, where the entry below must be this account's or root's): another account that owns or
+//! can write one could rename the folder or put a socket of its own in the socket's place, and a client would send its API key there. The chain is looked at before
+//! anything is asked of what is in the folder, again right before the socket is made, and once more after, where the folder must be the same one. The node is removed when the process ends (`remove_ours`: on exit, and on SIGINT and SIGHUP), and only if it is still the
+//! node this process made (its device and inode), a socket.
+//!
+//! What it does not do: it takes no TLS (the socket is the owner's, the process's TLS flags are refused with it, `cli::unix_check`), and a request over it comes from no
+//! address, so the requests that manage the server (which are taken from this computer's own address, with the account's secret) are not served on it.
+
+use std::io;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// How long a socket found at the path is given to answer a connection before it is taken for one that runs (a server whose queue of connections is full does not
+/// answer in time, and it is not one nobody answers on).
+const PROBE: Duration = Duration::from_secs(2);
+
+/// One call's worth of umask at a time: the mask is the process's, and two binds that set and restore it would leave the wrong one.
+static UMASK: Mutex<()> = Mutex::new(());
+
+/// The process's umask, set to 0o177 (the owner's read and write only) and set back as this is dropped.
+struct Private {
+    old: libc::mode_t,
+    _only: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Private {
+    fn new() -> Private {
+        let only = UMASK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: umask takes a mode and returns the old one; it cannot fail.
+        let old = unsafe { libc::umask(0o177) };
+        Private { old, _only: only }
+    }
+}
+
+impl Drop for Private {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { libc::umask(self.old) };
+    }
+}
+
+/// The longest path (in bytes) the system's socket address holds, with the end mark.
+fn longest() -> usize {
+    // SAFETY: an all-zero sockaddr_un is a valid value of the struct (plain integers and a byte array).
+    let a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    a.sun_path.len() - 1
+}
+
+/// The account this process runs as.
+fn me() -> u32 {
+    // SAFETY: geteuid takes nothing and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Whether a connection's peer (its account, as the system says it for the connection: `SO_PEERCRED`, `LOCAL_PEERCRED`) is the account this server runs as, or root: a
+/// check beside the socket's mode (0600), for a file system or a mount that does not keep the mode.
+pub(crate) fn same_account(uid: u32) -> bool {
+    uid == me() || uid == 0
+}
+
+/// Whether the node at `path` is a socket of the account's own that nobody answers on (a refused connection is the whole sign: any other answer, a connection
+/// taken or one that waits, is a server that runs, and any other failure is not known to be none).
+fn stale(path: &Path) -> Result<bool, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let at = path.to_path_buf();
+    // (a connection that waits, for a queue that is full, is not waited for here for ever: it is a server's)
+    std::thread::spawn(move || {
+        let _ = tx.send(UnixStream::connect(&at).map(drop));
+    });
+    match rx.recv_timeout(PROBE) {
+        Ok(Ok(())) => Ok(false),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(true),
+        // (gone as it was looked at: nothing is in the way)
+        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Ok(Err(e)) => Err(format!("{}: cannot tell whether a server answers on it ({e}): glyd does not replace it", path.display())),
+        Err(_) => Ok(false),
+    }
+}
+
+/// What is wrong with a folder of the chain from the socket's folder up to `/` (`checked_folder`), by its owner and mode and the owner of the entry below it.
+#[derive(Debug, PartialEq, Eq)]
+enum Fault {
+    /// Owned by an account that is neither this process's nor root: it can rename the folder or take what is in it away, whatever its mode says to others.
+    Owner,
+    /// Writable by the group or others, with no sticky bit: they can rename what is in it or put their own in its place.
+    Writable,
+    /// Sticky, so that its entries are their owners' to rename, and the entry below it is another account's.
+    Entry,
+}
+
+/// Whether a folder of `owner` and `mode` (the file's full mode) may be in the chain of a socket's folder for the account `me`, where the entry below it is owned
+/// by `below` (None: there is none yet, the socket is being made). Root's own, and this account's; and not one the group or others can write, unless it is sticky
+/// (`/tmp`), where only an entry's owner may rename it, so that the entry below must be this account's or root's.
+fn folder_fault(owner: u32, mode: u32, me: u32, below: Option<u32>) -> Option<Fault> {
+    if owner != me && owner != 0 {
+        Some(Fault::Owner)
+    } else if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        Some(Fault::Writable)
+    } else if mode & 0o022 != 0 && below.is_some_and(|b| b != me && b != 0) {
+        Some(Fault::Entry)
+    } else {
+        None
+    }
+}
+
+/// The folder `dir` the socket is made in, resolved (links followed once, here: the socket is made at the resolved path), and looked at as far as `/`: it and every
+/// folder above it must be this account's or root's, and none may be one the group or others can write unless it is sticky (`folder_fault`). Another account that
+/// owns or can write a folder of the chain can rename it, or put a socket of its own where this one is expected, and a client would send its key there. Returns the
+/// resolved folder and its device and inode (looked at again right before the socket is made, and after). Err: which folder and why, and what to do.
+fn checked_folder(dir: &Path) -> Result<(PathBuf, (u64, u64)), String> {
+    let real = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let me = me();
+    let (mut below, mut ident) = (None, None);
+    for d in real.ancestors() {
+        let m = std::fs::symlink_metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        if !m.is_dir() {
+            return Err(format!("{}: not a folder", d.display()));
+        }
+        if let Some(f) = folder_fault(m.uid(), m.permissions().mode(), me, below) {
+            let which = if d == real { "the socket's folder".to_string() } else { format!("a folder above the socket's, {}", real.display()) };
+            let (why, fix) = match f {
+                Fault::Owner => (
+                    format!("owned by another account (uid {})", m.uid()),
+                    "it could rename the folder or put a socket of its own where this one is expected, and a client would send the API key there. Use a folder under one you own, \
+                     only you can write (mkdir -m 700 ~/.glyd)",
+                ),
+                Fault::Writable => (
+                    "writable by the group or others, with no sticky bit".to_string(),
+                    "they could rename what is in it or put a socket of their own where this one is expected, and a client would send the API key there. Take the write bit \
+                     away (chmod go-w FOLDER), or use a folder only you can write (mkdir -m 700 ~/.glyd)",
+                ),
+                Fault::Entry => (
+                    "sticky, with an entry below it that is another account's".to_string(),
+                    "another account owns what leads to the socket and could rename it. Use a folder only you can write (mkdir -m 700 ~/.glyd)",
+                ),
+            };
+            return Err(format!("{}: {which} is {why}: {fix}", d.display()));
+        }
+        ident.get_or_insert((m.dev(), m.ino()));
+        below = Some(m.uid());
+    }
+    Ok((real, ident.expect("a path has a folder")))
+}
+
+/// A listener on a socket at `path`, made as the module's text says: owner-only from the first moment, an old socket nobody answers on replaced, nothing else at
+/// the path touched. Err: why not, in words.
+pub(crate) fn bind(path: &Path) -> Result<(UnixListener, PathBuf), String> {
+    if path.as_os_str().is_empty() || path.as_os_str().to_string_lossy().ends_with('/') {
+        return Err(format!("{}: a socket's path names a file, not a folder", path.display()));
+    }
+    let path = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let name = path.file_name().ok_or_else(|| format!("{}: a socket's path names a file, not a folder", path.display()))?.to_owned();
+    let dir = path.parent().ok_or_else(|| format!("{}: no folder to make it in", path.display()))?;
+    // (the folder resolved and looked at before anything is asked of what is in it, and the socket made at the resolved path: a link in the path is followed here, once)
+    let (dir, ident) = checked_folder(dir)?;
+    let path = dir.join(name);
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).len();
+    if bytes > longest() {
+        return Err(format!("{}: {bytes} bytes, and a socket's path may be at most {} on this system: give a shorter one", path.display(), longest()));
+    }
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(m) if !m.file_type().is_socket() => {
+            let what = if m.file_type().is_symlink() {
+                "a link"
+            } else if m.is_dir() {
+                "a folder"
+            } else {
+                "a file"
+            };
+            return Err(format!("{}: {what} is there, not a socket: glyd does not remove it (give another path, or take it away yourself)", path.display()));
+        }
+        Ok(m) if m.uid() != me() => return Err(format!("{}: a socket of another account is there: glyd does not remove it", path.display())),
+        Ok(m) => {
+            if !stale(&path)? {
+                return Err(format!("{}: a server is listening on it already (give another path, or stop that server)", path.display()));
+            }
+            // (once more, as it is taken away: still the node that was looked at, and still a socket; a file put there meanwhile is left)
+            match std::fs::symlink_metadata(&path) {
+                Ok(n) if n.file_type().is_socket() && n.dev() == m.dev() && n.ino() == m.ino() => {
+                    std::fs::remove_file(&path).map_err(|e| format!("{}: the old socket cannot be removed: {e}", path.display()))?
+                }
+                Ok(_) => return Err(format!("{}: changed as it was looked at: glyd does not remove it", path.display())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+    }
+    // (right before the socket is made: the chain looked at again, and it is the folder that was looked at first)
+    let again = checked_folder(&dir)?;
+    if again != (dir.clone(), ident) {
+        return Err(format!("{}: the folder changed as it was looked at: glyd does not make the socket there", dir.display()));
+    }
+    let listener = {
+        // (the node is made with no bit for the group or others: there is no moment in which another account could open it)
+        let _private = Private::new();
+        UnixListener::bind(&path).map_err(|e| match e.kind() {
+            io::ErrorKind::AddrInUse => format!("{}: something was made there as the socket was: glyd does not remove it", path.display()),
+            _ => format!("{}: {e}", path.display()),
+        })?
+    };
+    // (and looked at before it is used: the folder is still the one that was looked at, and the socket is a socket, ours, the owner's alone; a folder that was
+    // swapped, or a file system that gives other bits, is refused, the node that was made taken away)
+    if checked_folder(&dir).map(|(d, i)| (d, i)).ok() != Some((dir.clone(), ident)) {
+        discard(&path);
+        return Err(format!("{}: the folder changed as the socket was made: glyd does not use it", dir.display()));
+    }
+    let m = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !m.file_type().is_socket() || m.uid() != me() || m.permissions().mode() & 0o777 != 0o600 {
+        let mode = m.permissions().mode() & 0o777;
+        if m.file_type().is_socket() && m.uid() == me() {
+            let _ = std::fs::remove_file(&path);
+        }
+        return Err(format!("{}: the socket was made with mode {mode:o}, not 600: this file system does not keep a socket private", path.display()));
+    }
+    Ok((listener, path))
+}
+
+/// The socket at `path`, which this process has just made and cannot use, taken away: only where it is a socket of the account's own.
+pub(crate) fn discard(path: &Path) {
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if m.file_type().is_socket() && m.uid() == me() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The socket this process made, for its removal: its path (a C string, leaked) and its node's device and inode. A signal's handler reads them, so they are atomics.
+static PATH: AtomicPtr<libc::c_char> = AtomicPtr::new(std::ptr::null_mut());
+static DEV: AtomicU64 = AtomicU64::new(0);
+static INO: AtomicU64 = AtomicU64::new(0);
+
+/// The node `path` as it is now: its device and inode, where it is a socket.
+fn node(path: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    m.file_type().is_socket().then(|| (m.dev(), m.ino()))
+}
+
+/// The socket at `path` (made by `bind`) is taken away when the process ends: on its exit, and at SIGINT (Ctrl-C) and SIGHUP (the terminal closing), which end it.
+/// A socket a process that is killed leaves is replaced by the next `bind`.
+pub(crate) fn remove_at_exit(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Some((dev, ino)) = node(path) else { return };
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return };
+    DEV.store(dev, Ordering::SeqCst);
+    INO.store(ino, Ordering::SeqCst);
+    PATH.store(c.into_raw(), Ordering::SeqCst);
+    extern "C" fn at_exit() {
+        remove_ours();
+    }
+    extern "C" fn on_signal(sig: libc::c_int) {
+        remove_ours();
+        // SAFETY: _exit is async-signal-safe.
+        unsafe { libc::_exit(128 + sig) }
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: atexit registers a function that takes nothing; signal sets a handler that does what async-signal-safe calls allow (lstat, unlink, _exit). A signal
+        // that was ignored (a program started in the background, nohup) stays ignored.
+        unsafe {
+            libc::atexit(at_exit);
+            for sig in [libc::SIGINT, libc::SIGHUP] {
+                let old = libc::signal(sig, on_signal as *const () as libc::sighandler_t);
+                if old == libc::SIG_IGN {
+                    libc::signal(sig, libc::SIG_IGN);
+                }
+            }
+        }
+    });
+}
+
+/// The socket this process made, taken away where it is still there as it was made (a socket, the same device and inode): once. Only calls that are safe in a signal's
+/// handler (`lstat`, `unlink`): it is called from one.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn remove_ours() {
+    let p = PATH.swap(std::ptr::null_mut(), Ordering::SeqCst);
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: p is the C string `remove_at_exit` leaked, kept for as long as the process runs; lstat fills a zeroed stat; unlink takes the path.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::lstat(p, &mut st) == 0
+            && (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFSOCK as u32
+            && st.st_dev as u64 == DEV.load(Ordering::SeqCst)
+            && st.st_ino as u64 == INO.load(Ordering::SeqCst)
+        {
+            libc::unlink(p);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    /// A folder only its owner can enter, in the system's temporary folder (or `/tmp`, where the chain above the temporary folder is one a socket may not be
+    /// made under: a folder of the group that its owner's umask made).
+    pub(crate) fn private_dir(tag: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let base = if checked_folder(&base).is_ok() { base } else { PathBuf::from("/tmp") };
+        let d = base.join(format!("glyd-uds-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        d
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The socket is the owner's alone whatever the process's umask is, and the mask is the process's again after the call.
+    #[test]
+    fn the_socket_is_private_from_its_first_moment_whatever_the_umask() {
+        let d = private_dir("mode");
+        let p = d.join("s.sock");
+        let set = |m: libc::mode_t| {
+            let _g = UMASK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: umask takes a mode and returns the old one.
+            unsafe { libc::umask(m) }
+        };
+        let before = set(0);
+        let made = bind(&p);
+        let after = set(before);
+        let (_l, got) = made.unwrap();
+        assert_eq!(got, p);
+        assert_eq!(after, 0, "the umask is as it was after the call");
+        assert_eq!(mode(&p), 0o600, "no bit for the group or others");
+        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_socket());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What a server that was killed leaves is replaced; one that runs is not, and is not disturbed.
+    #[test]
+    fn a_socket_nobody_answers_on_is_replaced_and_one_that_is_answered_is_not() {
+        let d = private_dir("stale");
+        let p = d.join("s.sock");
+        // (a listener dropped leaves its node: what a process that was killed leaves)
+        drop(UnixListener::bind(&p).unwrap());
+        let old = std::fs::symlink_metadata(&p).unwrap().ino();
+        let (live, _) = bind(&p).expect("a socket nobody answers on is replaced");
+        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_socket());
+        assert_eq!(mode(&p), 0o600);
+        let _ = old;
+        // the one that runs answers: a second server is refused, and the first still takes connections
+        let e = bind(&p).map(|_| ()).unwrap_err();
+        assert!(e.contains("listening on it already"), "{e}");
+        let me = std::thread::spawn({
+            let p = p.clone();
+            move || UnixStream::connect(p).is_ok()
+        });
+        assert!(live.accept().is_ok() && me.join().unwrap(), "the server that runs is as it was");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Nothing but a socket is replaced: a file, a link (to a file, and to a socket nobody answers on), a folder and a link to a folder are refused in words and
+    /// left as they were, their targets too.
+    #[test]
+    fn nothing_but_a_socket_is_ever_removed_and_no_link_is_followed() {
+        let d = private_dir("keep");
+        let (file, link_file, link_sock, dir, link_dir, sock) = (d.join("f"), d.join("lf"), d.join("ls"), d.join("d"), d.join("ld"), d.join("old.sock"));
+        std::fs::write(&file, b"precious").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        drop(UnixListener::bind(&sock).unwrap());
+        std::os::unix::fs::symlink(&file, &link_file).unwrap();
+        std::os::unix::fs::symlink(&sock, &link_sock).unwrap();
+        std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+        for (p, what) in [(&file, "a file"), (&link_file, "a link"), (&link_sock, "a link"), (&dir, "a folder"), (&link_dir, "a link")] {
+            let e = bind(p).map(|_| ()).unwrap_err();
+            assert!(e.contains(what) && e.contains("not a socket") && e.contains("does not remove"), "{}: {e}", p.display());
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"precious");
+        assert!(std::fs::symlink_metadata(&link_file).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&link_sock).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&sock).unwrap().file_type().is_socket(), "the socket a link points to is not taken away through the link");
+        assert!(dir.is_dir() && std::fs::symlink_metadata(&link_dir).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A connection from the account itself, or root, is let in; another account's is not.
+    #[test]
+    fn only_the_account_and_root_are_let_in() {
+        let me = me();
+        assert!(same_account(me) && same_account(0));
+        assert!(!same_account(me.wrapping_add(1)));
+    }
+
+    /// What may be in the chain of a socket's folder, by made-up owners and modes (so that every case runs whoever runs the test): this account's folder and root's;
+    /// not another's, whatever its mode; not one the group or others can write, unless it is sticky, and then the entry below it is this account's or root's.
+    #[test]
+    fn a_folder_of_the_chain_is_the_accounts_or_roots_and_not_writable_by_others_unless_sticky() {
+        let (me, other) = (1000, 1001);
+        // (owner, mode, the entry below's owner) -> the fault, if any
+        for (owner, mode, below, want) in [
+            (me, 0o40700, None, None),
+            (me, 0o40755, Some(me), None),
+            (0, 0o40755, Some(me), None),
+            (0, 0o41777, Some(me), None),
+            (0, 0o41777, None, None),
+            (0, 0o41777, Some(0), None),
+            (me, 0o41777, Some(me), None),
+            (other, 0o40755, Some(me), Some(Fault::Owner)),
+            (other, 0o40700, None, Some(Fault::Owner)),
+            (other, 0o41777, Some(me), Some(Fault::Owner)),
+            (me, 0o40775, Some(me), Some(Fault::Writable)),
+            (me, 0o40757, Some(me), Some(Fault::Writable)),
+            (0, 0o40777, Some(me), Some(Fault::Writable)),
+            (0, 0o41777, Some(other), Some(Fault::Entry)),
+            (me, 0o41770, Some(other), Some(Fault::Entry)),
+        ] {
+            assert_eq!(folder_fault(owner, mode, me, below), want, "owner {owner}, mode {mode:o}, below {below:?}");
+        }
+    }
+
+    /// The folder the socket is made in is refused where the group or others can write it (the sticky bit, as /tmp has, lets it be), and it is the same for a folder
+    /// above it, which another account could rename.
+    #[test]
+    fn a_folder_or_an_ancestor_others_can_write_to_is_refused_unless_it_is_sticky() {
+        let d = private_dir("folder");
+        for (m, ok) in [(0o777, false), (0o770, false), (0o707, false), (0o755, true), (0o1777, true), (0o1770, true)] {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(m)).unwrap();
+            let p = d.join("s.sock");
+            let r = bind(&p);
+            assert_eq!(r.is_ok(), ok, "mode {m:o}: {:?}", r.as_ref().map(|_| ()));
+            if let Err(e) = &r {
+                assert!(e.contains("writable by the group or others") && e.contains("chmod go-w") && e.contains(&d.display().to_string()), "{e}");
+            }
+            drop(r);
+            let _ = std::fs::remove_file(&p);
+        }
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // an ancestor: the socket's own folder is private, the one above it is not
+        let open = d.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let inner = open.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let e = bind(&inner.join("s.sock")).map(|_| ()).unwrap_err();
+        assert!(e.contains(&format!("{}: a folder above the socket's", open.display())) && e.contains("writable by the group or others"), "{e}");
+        assert!(!inner.join("s.sock").exists(), "nothing was made");
+        // (sticky, as /tmp: the same chain is let be)
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(bind(&inner.join("s.sock")).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A link in the path is followed once, before anything is looked at, and the socket is made at the resolved path: a link to a folder others can write is refused
+    /// for that folder, and a link to a private one is let be, the socket in the folder it leads to.
+    #[test]
+    fn a_link_to_a_folder_is_resolved_and_the_folder_it_leads_to_is_the_one_looked_at() {
+        let d = private_dir("link");
+        let open = d.join("open");
+        let private = d.join("private");
+        for (f, m) in [(&open, 0o777), (&private, 0o700)] {
+            std::fs::create_dir(f).unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(m)).unwrap();
+        }
+        std::os::unix::fs::symlink(&open, d.join("to-open")).unwrap();
+        std::os::unix::fs::symlink(&private, d.join("to-private")).unwrap();
+        let e = bind(&d.join("to-open").join("s.sock")).map(|_| ()).unwrap_err();
+        let real = std::fs::canonicalize(&open).unwrap();
+        assert!(e.contains(&format!("{}: the socket's folder is writable by the group or others", real.display())), "{e}");
+        assert!(!open.join("s.sock").exists());
+        let (_l, at) = bind(&d.join("to-private").join("s.sock")).unwrap();
+        assert_eq!(at, std::fs::canonicalize(&private).unwrap().join("s.sock"), "made at the resolved path");
+        assert!(private.join("s.sock").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The system's own temporary folder (root's, sticky) is a folder a socket may be in, and so is a folder of the account's own: the usual places.
+    #[test]
+    fn the_temporary_folder_and_a_private_folder_are_where_a_socket_may_be() {
+        let p = PathBuf::from(format!("/tmp/glyd-uds-tmp-{}.sock", std::process::id()));
+        let (l, at) = bind(&p).expect("/tmp is root's and sticky");
+        assert_eq!(mode(&at), 0o600);
+        drop(l);
+        let _ = std::fs::remove_file(&at);
+        let d = private_dir("usual");
+        assert!(bind(&d.join("s.sock")).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A folder, or an ancestor, owned by another account is refused whatever its mode (where the test may make one: as root).
+    #[test]
+    fn a_folder_or_an_ancestor_of_another_account_is_refused() {
+        if me() != 0 {
+            eprintln!("skipped: a folder of another account can be made as root only; the decision is held by a_folder_of_the_chain_is_the_accounts_or_roots_and_not_writable_by_others_unless_sticky");
+            return;
+        }
+        let d = private_dir("owner");
+        let theirs = d.join("theirs");
+        let inner = theirs.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        for f in [&theirs, &inner] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::chown(f, Some(65534), Some(65534)).unwrap();
+        }
+        // the socket's folder is theirs; the ancestor is theirs (its own folder is root's here: it is the one above that is refused)
+        let e = bind(&theirs.join("s.sock")).map(|_| ()).unwrap_err();
+        assert!(e.contains(&format!("{}: the socket's folder is owned by another account (uid 65534)", theirs.display())) && e.contains("mkdir -m 700"), "{e}");
+        std::os::unix::fs::chown(&inner, Some(0), Some(0)).unwrap();
+        let e = bind(&inner.join("s.sock")).map(|_| ()).unwrap_err();
+        assert!(e.contains(&format!("{}: a folder above the socket's", theirs.display())) && e.contains("owned by another account"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A path past the system's limit is refused in words (not a bare error of the system), a path that is a folder's too.
+    #[test]
+    fn a_path_that_is_too_long_or_names_no_file_is_refused_in_words() {
+        let d = private_dir("long");
+        let e = bind(&d.join("x".repeat(200))).map(|_| ()).unwrap_err();
+        assert!(e.contains("at most") && e.contains("shorter"), "{e}");
+        let e = bind(&PathBuf::from(format!("{}/", d.display()))).map(|_| ()).unwrap_err();
+        assert!(e.contains("names a file") || e.contains("a folder is there"), "{e}");
+        let e = bind(&d.join("missing").join("s.sock")).map(|_| ()).unwrap_err();
+        assert!(e.contains("missing"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The socket is taken away only where it is still the node that was made: a file put at the path since, or another socket, is left.
+    #[test]
+    fn the_socket_removed_at_exit_is_the_one_that_was_made() {
+        let d = private_dir("exit");
+        let p = d.join("s.sock");
+        let (l, _) = bind(&p).unwrap();
+        let (dev, ino) = node(&p).unwrap();
+        // (the process's own record is one, for the one server it runs: set here for this test's node, and read as the exit's handler reads it)
+        let c = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str())).unwrap();
+        DEV.store(dev, Ordering::SeqCst);
+        INO.store(ino, Ordering::SeqCst);
+        PATH.store(c.into_raw(), Ordering::SeqCst);
+        // replaced by a file with the same name: not removed
+        drop(l);
+        std::fs::remove_file(&p).unwrap();
+        std::fs::write(&p, b"mine").unwrap();
+        remove_ours();
+        assert_eq!(std::fs::read(&p).unwrap(), b"mine", "a file at the path is not removed");
+        // the node as it was made: removed, once
+        std::fs::remove_file(&p).unwrap();
+        let (l, _) = bind(&p).unwrap();
+        let (dev, ino) = node(&p).unwrap();
+        let c = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str())).unwrap();
+        DEV.store(dev, Ordering::SeqCst);
+        INO.store(ino, Ordering::SeqCst);
+        PATH.store(c.into_raw(), Ordering::SeqCst);
+        remove_ours();
+        assert!(std::fs::symlink_metadata(&p).is_err(), "the socket is taken away");
+        remove_ours();
+        drop(l);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The process that runs the next test's cases: it makes a socket as a server does and waits to be ended (the cases below start this test again with
+    /// `GLYD_UDS_CHILD` and the path set); run by itself it does nothing.
+    #[test]
+    fn the_process_whose_socket_is_taken_away_at_its_end() {
+        let (Ok(how), Ok(p)) = (std::env::var("GLYD_UDS_CHILD"), std::env::var("GLYD_UDS_PATH")) else { return };
+        let (_l, path) = bind(Path::new(&p)).unwrap();
+        // (a test run started in the background has these two ignored, as a shell leaves them, and `remove_at_exit` leaves an ignored signal ignored: this process is
+        // the one the test ends with them, so they are what a server started in the foreground has)
+        // SAFETY: signal sets the default action of two signals, in a process that is about to make its own handlers.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        }
+        remove_at_exit(&path);
+        println!("READY");
+        let _ = std::io::stdout().flush();
+        if how == "exit" {
+            std::process::exit(0);
+        }
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A server that ends (its exit, Ctrl-C, the terminal closing) takes its socket away; one that is killed leaves it, which the next start replaces.
+    #[test]
+    fn the_socket_is_taken_away_when_the_process_ends() {
+        use std::io::BufRead;
+        for (how, signal) in [("exit", 0), ("wait", libc::SIGINT), ("wait", libc::SIGHUP), ("wait", libc::SIGKILL)] {
+            let d = private_dir("end");
+            let p = d.join("s.sock");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::unix::tests::the_process_whose_socket_is_taken_away_at_its_end", "--nocapture", "--test-threads=1"])
+                .env("GLYD_UDS_CHILD", how)
+                .env("GLYD_UDS_PATH", &p)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::inherit())
+                .spawn()
+                .unwrap();
+            let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            while !line.contains("READY") {
+                line.clear();
+                assert!(out.read_line(&mut line).unwrap() > 0, "the process ended before it made its socket");
+            }
+            // (the one that exits at once is gone before it can be looked at)
+            assert!(how == "exit" || std::fs::symlink_metadata(&p).unwrap().file_type().is_socket());
+            if signal != 0 {
+                // SAFETY: kill sends a signal to the child process this test started.
+                unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+            }
+            // (bounded: a process that does not end is a failure of the test, not a wait for ever)
+            let t = std::time::Instant::now();
+            let status = loop {
+                if let Some(s) = child.try_wait().unwrap() {
+                    break s;
+                }
+                if t.elapsed() > Duration::from_secs(30) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the process did not end ({how}, signal {signal})");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let left = std::fs::symlink_metadata(&p).is_ok();
+            if signal == libc::SIGKILL {
+                assert!(left, "a process that is killed cannot take its socket away");
+                // ... and the next start replaces it
+                assert!(bind(&p).is_ok(), "the socket a killed server left is replaced");
+            } else {
+                assert!(!left, "the socket is taken away as the process ends ({how}, signal {signal}: {status:?})");
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// A made-up model's server on the socket at `p` (`Fake`: its answers are a hash of the prompt, what a client of the API sees, with no GPU), with its own bounds of
+    /// connections.
+    fn serve_on(p: &Path, key: Option<&str>, conns: Arc<crate::server::conns::Conns>) {
+        use crate::server::*;
+        let f = crate::sched::tests::Fake::new(512, 64);
+        let words: Vec<String> = (1..=1100).map(|i| format!(" w{i}")).collect();
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        let window = f.store.len() * crate::kv::PAGE;
+        let rt = crate::runtime::context::Context::new();
+        let shared = Arc::new(Shared {
+            tok: crate::tok::tests::toy(&refs),
+            chat: None,
+            name: "fake".to_string(),
+            defaults: crate::sampler::Params { temperature: 1.0, ..Default::default() },
+            window,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: rt.clone(),
+        });
+        describe(&shared);
+        let (tx, rx) = std::sync::mpsc::channel();
+        listen_unix_in(p, "fake", window, key.map(str::to_string), tx.clone(), Arc::default(), rt, conns).unwrap();
+        std::thread::spawn(move || work_with(&mut crate::sched::Sched::new(f, 4), shared, &rx, &tx));
+    }
+
+    fn req(method: &str, path: &str, headers: &str, body: &str) -> String {
+        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    /// The API answers on the socket: with the key the server was given (a request with none, or the wrong one, is 401; the page and the health check are open),
+    /// through the same Host and Origin checks, and what a client sends is answered by the model.
+    #[test]
+    fn the_api_answers_on_the_socket_with_the_checks_it_has_over_a_port() {
+        let d = private_dir("api");
+        let p = d.join("s.sock");
+        serve_on(&p, Some("sesame"), crate::server::conns::unshared());
+        assert_eq!(ask(&p, &req("GET", "/health", "", "")).0, 200, "the health check is open");
+        assert_eq!(ask(&p, &req("GET", "/ping", "", "")).0, 200, "so is SageMaker's");
+        let (st, out) = ask(&p, &req("GET", "/v1/models", "", ""));
+        assert!(st == 401 && out.contains("WWW-Authenticate: Bearer"), "{out}");
+        assert_eq!(ask(&p, &req("GET", "/v1/models", "Authorization: Bearer wrong\r\n", "")).0, 401);
+        let (st, out) = ask(&p, &req("GET", "/v1/models", "Authorization: Bearer sesame\r\n", ""));
+        assert!(st == 200 && out.contains("\"fake\""), "{out}");
+        let body = r#"{"messages":[{"role":"user","content":"hello there"}],"max_tokens":6,"temperature":0}"#;
+        let (st, out) = ask(&p, &req("POST", "/v1/chat/completions", "Content-Type: application/json\r\nAuthorization: Bearer sesame\r\n", body));
+        assert!(st == 200 && out.contains("chat.completion"), "{st}: {out}");
+        let (st, _) = ask(&p, &req("POST", "/v1/chat/completions", "Content-Type: application/json\r\n", body));
+        assert_eq!(st, 401, "a request for the model needs the key on the socket as on a port");
+        // the Host and the Origin: another name, another page's script (a socket is this computer's own: the checks of its own address)
+        let other = req("GET", "/health", "", "").replace("Host: localhost", "Host: evil.example");
+        assert_eq!(ask(&p, &other).0, 421);
+        assert_eq!(ask(&p, &req("GET", "/health", "Origin: http://evil.example\r\n", "")).0, 403);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The requests that manage the server are taken from this computer's own address with the account's secret; a request on the socket has no address, so they are
+    /// refused on it, the secret or not, as they are from another address.
+    #[test]
+    fn the_requests_that_manage_the_server_are_not_taken_on_the_socket() {
+        let d = private_dir("manage");
+        let p = d.join("s.sock");
+        serve_on(&p, None, crate::server::conns::unshared());
+        let all = r#"{"abort_all":true}"#;
+        let mac = crate::service::control_auth(crate::service::tests::SECRET, 0, "POST", "/abort_request", all, crate::service::now_secs());
+        for auth in ["", mac.as_str()] {
+            let h = if auth.is_empty() { String::new() } else { format!("X-Glyd-Auth: {auth}\r\n") };
+            let (st, out) = ask(&p, &req("POST", "/abort_request", &h, all));
+            assert!(st == 403 && out.contains("this computer's own address only"), "{st}: {out}");
+        }
+        // (and what is no management is as it is: a request to end one request by its id is the key's)
+        assert_eq!(ask(&p, &req("POST", "/abort_request", "Content-Type: application/json\r\n", r#"{"rid":"nothing"}"#)).0, 200);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Every connection of the socket is one client in the shares of one client: it holds as many connections and bytes of bodies as one address may, and no more,
+    /// while the places and the bytes it gives back are its own again.
+    #[test]
+    fn the_socket_is_one_client_with_the_share_of_one_address() {
+        use crate::server::conns::{Conns, Limits};
+        let d = private_dir("share");
+        let p = d.join("s.sock");
+        let conns = Conns::new(Limits { open: 64, per_address: 3, body_per_address: 1000 });
+        serve_on(&p, None, conns.clone());
+        let keep = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+        let mut held: Vec<UnixStream> = (0..3)
+            .map(|_| {
+                let mut c = UnixStream::connect(&p).unwrap();
+                c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                c.write_all(keep.as_bytes()).unwrap();
+                let mut got = [0u8; 12];
+                c.read_exact(&mut got).unwrap();
+                assert!(got.starts_with(b"HTTP/1.1 200"));
+                c
+            })
+            .collect();
+        assert_eq!(conns.of(crate::server::frontend::UNIX_CLIENT), 3);
+        let (st, out) = ask(&p, &req("GET", "/health", "", ""));
+        assert!(st == 503 && out.contains("from this address") && out.contains("Retry-After: 1"), "{st}: {out}");
+        drop(held.pop());
+        let t = std::time::Instant::now();
+        while conns.of(crate::server::frontend::UNIX_CLIENT) != 2 {
+            assert!(t.elapsed() < Duration::from_secs(20), "the place given back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ask(&p, &req("GET", "/health", "", "")).0, 200, "the place it gave back is its own again");
+        // the bodies: past the share, 503 at once (the head says the length; the bytes that arrive are counted)
+        drop(held);
+        let t = std::time::Instant::now();
+        while conns.open() != 0 {
+            assert!(t.elapsed() < Duration::from_secs(20), "all places given back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut c = UnixStream::connect(&p).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4000\r\n\r\n").unwrap();
+        c.write_all(&[b' '; 2000]).unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 503") && out.contains("request bodies"), "{out}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (a request on a connection to the socket, its answer read to the end of the connection)
+    pub(crate) fn ask(p: &Path, request: &str) -> (u16, String) {
+        let mut c = UnixStream::connect(p).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(request.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        (out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0), out)
+    }
+}
