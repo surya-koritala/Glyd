@@ -49,7 +49,7 @@ pub(crate) use rerank::PATHS as RANK_PATHS;
 mod capacity;
 /// A listener's bounds on connections and on the bodies one address holds (src/server/conns.rs).
 pub mod conns;
-mod kvfile;
+pub(crate) mod kvfile;
 /// What the server says of each request on the standard error: the access log, and the requests' and answers' bodies where turned on (src/server/logs.rs).
 pub mod logs;
 mod overflow;
@@ -98,6 +98,10 @@ pub struct Req {
     received: std::time::Instant,
     /// The address the request came from, where the connection has one (a request that manages the server is taken from this computer's own address alone).
     peer: Option<std::net::IpAddr>,
+    /// The address of this server the connection reached (the server's proof is for it: `service::serve_proof`).
+    local: Option<std::net::IpAddr>,
+    /// Whether it carried `glyd service`'s caller line (`X-Glyd-Caller`), good or not: it came through the service, or says it did.
+    via_service: bool,
     /// The client the request is counted as in the shares of one client (media decoding, a platform request's bytes; the connection's and the body's are
     /// the front end's): the caller `glyd service` verified and said in its `X-Glyd-Caller` (`service::caller_check`, #1130), else None (the request's
     /// own address, `peer`). Never what a client says of itself.
@@ -397,6 +401,8 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
         coding: h.coding,
         received: std::time::Instant::now(),
         peer: None,
+        local: None,
+        via_service: h.caller.is_some(),
         client: None,
         control: h.control,
         trace: h.trace,
@@ -4568,7 +4574,15 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET", "/health" | "/v1/health") if loading.load(Ordering::Relaxed) => {
             respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}")
         }
-        ("GET", "/health" | "/v1/health") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ok\"}"),
+        // (a challenge on /health itself (never /v1/health, a path the service passes on) from this computer's own address, for this server's own port and
+        // not through the service, is answered with the server's proof of the account's secret: `glyd kv` asks before it sends a key or a conversation)
+        ("GET", "/health") => {
+            match crate::service::serve_proof(ctx.port, req.path.split_once('?').map_or("", |(_, q)| q), req.peer, req.local, req.via_service) {
+                Some(p) => respond_with(&mut *s, 200, "application/json", &cors, serde_json::json!({"status": "ok", "proof": p}).to_string().as_bytes()),
+                None => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ok\"}"),
+            }
+        }
+        ("GET", "/v1/health") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ok\"}"),
         // (SageMaker's health check, answered as /health is: vLLM's takes GET and POST)
         ("GET" | "POST", "/ping") if loading.load(Ordering::Relaxed) => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}"),
         ("GET" | "POST", "/ping") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ok\"}"),
