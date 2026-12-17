@@ -65,11 +65,43 @@ fn capacity(rt: &Context, running: u64, waiting: u64) -> String {
     let pair = |now: u64, planned: u64| if planned > 0 { format!("{{\"bytes\":{now},\"planned_bytes\":{planned}}}") } else { "null".into() };
     let by: Vec<String> = lengths.iter().map(|(t, n)| format!("{{\"tokens\":{t},\"more_sequences\":{n}}}")).collect();
     format!(
-        "{{\"sequences_most\":{},\"running\":{running},\"waiting\":{waiting},\"by_length\":[{}],\"kv_cache\":{},\"expert_cache\":{}}}",
+        "{{\"sequences_most\":{},\"running\":{running},\"waiting\":{waiting},\"by_length\":[{}],\"kv_cache\":{},\"expert_cache\":{},\"profile\":{}}}",
         c.users.load(Relaxed),
         by.join(","),
         pair(c.kv_bytes.load(Relaxed), c.kv_planned_bytes.load(Relaxed)),
-        pair(c.expert_bytes.load(Relaxed), c.expert_planned_bytes.load(Relaxed))
+        pair(c.expert_bytes.load(Relaxed), c.expert_planned_bytes.load(Relaxed)),
+        profile(rt, c.users.load(Relaxed), &lengths)
+    )
+}
+
+/// What a step costs on this server and model, fitted from its own steps (#589, `ops::Steps::profile`): the fit's terms, the prompt tokens a second, and
+/// a decode step's time and tokens a second for one row and for the most rows at once, at each length `capacity` gives. Null before enough steps.
+pub(crate) fn profile(rt: &Context, users: u64, lengths: &[(u64, u64)]) -> String {
+    let Some(p) = rt.figures.steps.profile() else { return "null".into() };
+    let num = |x: f64| if x.is_finite() { format!("{x:.4}") } else { "null".into() };
+    let mut rows = vec![1, users.max(1)];
+    rows.dedup();
+    let decode: Vec<String> = lengths
+        .iter()
+        .flat_map(|&(ctx, _)| rows.iter().map(move |&r| (r, ctx)))
+        .map(|(r, ctx)| {
+            let ms = p.step_ms(r, ctx);
+            format!(
+                "{{\"rows\":{r},\"context\":{ctx},\"step_ms\":{},\"tokens_per_second\":{}}}",
+                num(ms),
+                num(if ms > 0.0 { r as f64 * 1000.0 / ms } else { f64::NAN })
+            )
+        })
+        .collect();
+    format!(
+        "{{\"decode_steps\":{},\"decode_step_ms\":{{\"base\":{},\"per_row\":{},\"per_1k_kv_tokens\":{}}},\"prefill_steps\":{},\"prefill_tokens_per_second\":{},\"decode\":[{}]}}",
+        p.decode_steps.round(),
+        num(p.base_ms),
+        num(p.per_row_ms),
+        num(p.per_1k_kv_tokens_ms),
+        p.prefill_steps.round(),
+        p.prefill_tokens_per_second.map_or("null".into(), num),
+        decode.join(",")
     )
 }
 
