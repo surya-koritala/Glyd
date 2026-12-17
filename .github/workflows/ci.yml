@@ -159,6 +159,8 @@ jobs:
       gpu: ${{ steps.diff.outputs.gpu }}
       gpubench: ${{ steps.diff.outputs.gpubench }}
       gpulogits: ${{ steps.diff.outputs.gpulogits }}
+      # (all, or cluster: the GPU job's three checks of glyd cluster alone, for a change that reaches Starlings and not the engine)
+      gpuscope: ${{ steps.diff.outputs.gpuscope }}
       metal: ${{ steps.diff.outputs.metal }}
       platforms: ${{ steps.diff.outputs.platforms }}
       full: ${{ steps.diff.outputs.full }}
@@ -424,7 +426,9 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ] && [ "$PAGES" = true ] && [ "$site" = true ]; then out deploy true; else out deploy false; fi
           # (Ibis and Starlings, where they change: on a pull request and on main)
           if has '^ibis/'; then out ibis true; else out ibis false; fi
-          if has '^starlings/' || reach starlings-cli || reach starlings-core || reach starlings-adapters || reach starlings-protocol || reach starlings-security; then out starlings true; else out starlings false; fi
+          star=false
+          if has '^starlings/' || reach starlings-cli || reach starlings-core || reach starlings-adapters || reach starlings-protocol || reach starlings-security; then star=true; fi
+          out starlings "$star"
           # The checks of files a pull request changes, not repeated on main: the container images (built from the latest release's files), the CPU pack
           # (a release's checkpoint against the engine's description of it), the release signing, the winget manifests.
           pr=false; [ "$GITHUB_EVENT_NAME" != push ] && pr=true
@@ -454,6 +458,11 @@ jobs:
               fi ;;
             push) if has "$gpu_paths" || [ "$lock_engine" = true ]; then gpu=true; fi ;;
           esac
+          # (a change that reaches Starlings and not the engine: the GPU job's checks of glyd cluster through real engine processes alone, after the merge
+          # as the rest; a change that reaches the engine runs them with everything else)
+          if [ "$gpu" = false ] && [ "$star" = true ] && { [ "$GITHUB_EVENT_NAME" = push ] || [[ "$HEAD_REF" == land/* ]]; }; then
+            gpu=true; echo "gpuscope=cluster" >> "$GITHUB_OUTPUT"; echo "gpuscope=cluster"
+          fi
           [ "$GPU_ON" = true ] || gpu=false
           out gpu "$gpu"
           # (a pull request labeled `gpu` outside a batch runs them all, as by hand)
@@ -1525,6 +1534,7 @@ jobs:
       archs: '89'
       model: ${{ inputs.task == 'gpu' && inputs.model || 'ibm-granite/granite-4.2-3b:wren' }}
       logits: ${{ needs.changes.outputs.gpulogits == 'true' }}
+      scope: ${{ needs.changes.outputs.gpuscope || 'all' }}
 
   # The speed of the engine on the project's GPU machine (GPU_RUNNER), held to main's last result on the same GPU: `glyd-engine bench` (glyd-engine/src/bench.rs,
   # docs/bench.md) puts the gate's loads on `glyd-engine serve`, and `bench --compare` fails the run where a metric is worse than the noise band (the measured
