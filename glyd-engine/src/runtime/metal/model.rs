@@ -808,6 +808,12 @@ impl MetalModel {
         self.chunk
     }
 
+    /// A check's: passes of at most `n` tokens (at most the scratch's).
+    #[cfg(test)]
+    pub(crate) fn set_chunk(&mut self, n: usize) {
+        self.chunk = n.min(self.chunk).max(1);
+    }
+
     /// The scratch of passes of up to `rows` tokens; the logits' buffer holds the head's `head_rows` (a tied head's: the embedding's rows).
     fn scratch(gpu: &Gpu, desc: &ModelDesc, layers: &[Layer], rows: usize, head_rows: usize, last: bool) -> Result<Scratch> {
         let d = desc.hidden;
