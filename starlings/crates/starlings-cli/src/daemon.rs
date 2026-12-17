@@ -92,7 +92,10 @@ impl Runtime {
             self.authority
                 .as_ref()
                 .ok_or("COORDINATOR_REQUIRED")?
-                .invitation_issuer(),
+                .invitation_issuer()
+                // (#591: each invitation names this program's release)
+                .naming(crate::app::release())
+                .map_err(security)?,
             endpoint,
         ))
     }
@@ -539,6 +542,17 @@ impl Runtime {
             .get(&pending.node())
             .is_some_and(|(fp, expires)| fp == pending.fingerprint() && *expires > Instant::now());
         if !valid {
+            return None;
+        }
+        // #591: one release across a cluster; a joining program of another release, or of one
+        // before releases were named, is refused here, both named, and its approval is spent.
+        if let Err(words) = crate::cluster::same_release(
+            crate::app::release(),
+            pending.release(),
+            "the joining machine",
+        ) {
+            self.approvals.remove(&pending.node());
+            eprintln!("ENROLLMENT_REFUSED node={}: {words}", pending.node());
             return None;
         }
         let (fingerprint, _) = self.approvals.remove(&pending.node())?;
