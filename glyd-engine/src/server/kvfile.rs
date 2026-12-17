@@ -556,6 +556,19 @@ mod tests {
         (head.split_whitespace().nth(1).unwrap().parse().unwrap(), rest.to_string())
     }
 
+    /// `glyd kv` against a real `glyd serve` (#594, the review of #1276): the server answers the challenge with the proof of the account's secret for its
+    /// port, so the command's request goes and is answered; the same proof is not the service's (`glyd stop`, `ps` and `run` do not take a serve for it).
+    #[test]
+    fn glyd_kv_is_answered_by_a_real_server_that_proves_the_secret() {
+        let dir = std::env::temp_dir().join(format!("glyd-kvproof-{}", crate::service::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let addr = serve(&dir);
+        let (st, b) = crate::service::tests::kv_send_for_test(addr.port(), "/v1/glyd/kv/restore", r#"{"name":"none-such"}"#).unwrap();
+        assert!(st == 404 && b.contains("no KV file is named none-such"), "{st} {b}");
+        assert!(!crate::service::tests::verified_for_test(addr.port()), "a serve is not the service");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The routes end to end on the fake model: a conversation run, saved (the account's secret needed), the server restarted (another server, the same
     /// directory), restored, and run again: the same reply, its saved start found and not run again. The file is owner-only; a name that would leave the
     /// directory, a file not there, a file of another model (said by name) and one damaged are refused, and nothing is written outside the directory.

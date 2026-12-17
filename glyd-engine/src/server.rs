@@ -4529,7 +4529,12 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET", "/health" | "/v1/health") if loading.load(Ordering::Relaxed) => {
             respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}")
         }
-        ("GET", "/health" | "/v1/health") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ok\"}"),
+        // (a challenge from this computer's own address is answered with the proof of the account's secret for this port, as the service answers it: `glyd kv`
+        // asks before it sends a key or a conversation)
+        ("GET", "/health" | "/v1/health") => match crate::service::serve_proof(ctx.port, req.path.split_once('?').map_or("", |(_, q)| q), req.peer) {
+            Some(p) => respond_with(&mut *s, 200, "application/json", &cors, serde_json::json!({"status": "ok", "proof": p}).to_string().as_bytes()),
+            None => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ok\"}"),
+        },
         // (SageMaker's health check, answered as /health is: vLLM's takes GET and POST)
         ("GET" | "POST", "/ping") if loading.load(Ordering::Relaxed) => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}"),
         ("GET" | "POST", "/ping") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ok\"}"),
