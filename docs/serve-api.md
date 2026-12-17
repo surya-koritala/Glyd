@@ -157,6 +157,34 @@ glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem -
   (`--host`, 127.0.0.1 by default: the certificate must hold it); its lines then say `https://`, and `SSL_CERT_FILE` (curl: `--cacert`) names FILE. Without it a
   server with `--tls-cert` is not found (a plain request is not answered), and it says so.
 
+## A Unix socket
+
+```bash
+glyd serve MODEL --uds ~/.glyd/glyd.sock                          # the API on a socket, on no port
+curl --unix-socket ~/.glyd/glyd.sock http://localhost/v1/models   # a client speaks HTTP over it, with any host name that is localhost's
+```
+
+For programs on this computer that are the account's own (a gateway or a sidecar beside the server, a script): nothing else can reach it, and no port is taken.
+`--uds PATH` (`GLYD_UDS`; Linux and macOS: on Windows it is refused in words) serves the socket in place of a port; `--host`, `--port` and `--ollama-port` are not
+used (a line says so where one is given), and `--with` and TLS are refused, before the model loads.
+
+- The socket is the owner's alone: it is made with mode 0600 from the moment it exists (the process's umask is 0o177 for the one call that creates it, so there is no
+  moment in which another account could open it, and it is checked at once), in a folder that others cannot write to (a folder the group or others can write is refused
+  unless it has the sticky bit, as `/tmp`: another account could take the socket's place there).
+- What is at the path first is looked at without following a link. Nothing: the socket is made. A socket of the account's own that nobody answers on (what a server that was
+  killed leaves) is replaced. A socket somebody answers on is a server that runs, and this one does not start. Anything else (a file, a link, a folder, another account's
+  socket) is refused in words and left as it was: the server never removes it. The path may be at most as long as the system's socket address holds (107 bytes on Linux, 103
+  on macOS).
+- The socket is taken away when the server ends (its exit, SIGTERM's drain, Ctrl-C, the terminal closing), and only the node this server made (its device and inode, a
+  socket). A server killed outright leaves it; the next start replaces it.
+- The API is as on a port: the key (`GLYD_API_KEY`) guards `/v1`, `/api` and `/metrics`, the Host and Origin checks are those of this computer's own address, and the bounds
+  of the process hold (connections, bodies, requests in flight, the queue, a platform route's bytes). Every connection of the socket is one client in the shares of one
+  client: it holds at most `--max-connections-per-address` connections and `--max-body-bytes-per-address` bytes of bodies, as one address does, so a program that opens
+  many cannot take every place from the port's clients.
+- A request on the socket comes from no address, so the requests that manage the server (`POST /abort_request` with no id, the KV, self-benchmark and adapter routes,
+  `/api/create` and `/api/copy`), which are taken from this computer's own address with the account's secret, are refused on it (403, in words), the secret or not.
+  Use the server's port for them (`glyd stop` and the service do).
+
 ## Operations: metrics, readiness and drain
 
 `GET /metrics` (guarded by the key where there is one: Prometheus takes `authorization: {credentials: ...}` in its scrape config) answers, from the first request on:

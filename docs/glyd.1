@@ -288,6 +288,8 @@ Flags:
 .br
 \-\-top\-p X
 .br
+\-\-uds PATH
+.br
 \-\-users N
 .br
 \-\-wait\-cap SECS
@@ -1416,6 +1418,9 @@ the default top_k of a request that names none (0: no cut)
 .TP
 .B \-\-top\-p X
 the default top_p of a request that names none
+.TP
+.B \-\-uds PATH
+listen on a Unix socket at PATH, for this account's programs, in place of a port (vLLM's flag): the socket is the owner's alone (mode 0600, from the moment it exists), an old one nobody answers on is replaced, anything else at the path is left and refused, and it is taken away when the server ends; the API, its key and its bounds are as over a port, but a request that manages the server is not taken on it (it comes from no address); \-\-host, \-\-port and \-\-ollama\-port are not used, and TLS, \-\-with and Windows are refused
 .TP
 .B \-\-users N
 how many users the server holds at once

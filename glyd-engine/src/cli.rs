@@ -669,23 +669,15 @@ pub(crate) fn v6_prefix_of(a: &Args) -> Done<u8> {
     Ok(bits)
 }
 
-/// The server of a model on --port (8000 where none is given, else the first free one after it), or where no --port is given the port after `after` (the first model's of
-/// `serve --with`).
-fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, after: Option<u16>) -> Done<std::net::SocketAddr> {
+/// What every listener of a server sets before it listens, the port's or the socket's: the address and the key checked (and the lists the Host and Origin checks read),
+/// the shares of one client's connections and bodies, and the SIGTERM drain.
+fn listener_setup(a: &Args) -> Done<()> {
     access_check(a)?;
     // (the share of one client address of the connections and of the bodies: src/server/conns.rs)
     let per = a.flag("max-connections-per-address").map(|_| a.num::<usize>("max-connections-per-address", 0)).transpose()?;
     let body = a.flag("max-body-bytes-per-address").map(|_| a.num::<usize>("max-body-bytes-per-address", 0)).transpose()?;
     server::conns::set_shares(per, body);
     server::conns::set_v6_prefix(v6_prefix_of(a)?);
-    let host = a.flag("host").unwrap_or("127.0.0.1").to_string();
-    // (Vertex's port, where its routes are on and no --port is given: the platform sends its requests there)
-    let platform = crate::runtime::context::Context::current().platforms.get().and_then(|p| p.port(&|k| std::env::var(k).ok())).filter(|_| !a.has("port"));
-    let port: u16 = match platform {
-        Some(p) => p,
-        None => a.num("port", after.map_or(8000u16, |p| p.saturating_add(1)))?,
-    };
-    let explicit = a.has("port") || platform.is_some();
     // SIGTERM: /ready answers 503 for --drain-delay seconds while requests are still served, then the server stops taking requests and lets those in flight end
     // (up to --drain-timeout seconds), then ends the process
     crate::ops::drain_on_sigterm(
@@ -694,6 +686,59 @@ fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, afte
         std::time::Duration::from_secs(a.num("drain-timeout", crate::ops::DRAIN_SECONDS)?),
         |_| {},
     );
+    Ok(())
+}
+
+/// `--uds PATH` (`GLYD_UDS`): the Unix socket the server listens on, in place of a port. None where it is not given (given empty is not given, as the TLS flags are).
+fn uds_of(a: &Args) -> Option<&str> {
+    a.flag("uds").filter(|p| !p.is_empty())
+}
+
+/// What `--uds` does not go with, refused before the model loads, in words: the platform where there is no Unix socket (Windows), `--with` (the second model's server would
+/// want the same path), and TLS (the socket is the account's own; the certificate is for a port).
+fn unix_check(a: &Args) -> Done<()> {
+    let Some(path) = uds_of(a) else { return Ok(()) };
+    if cfg!(not(unix)) {
+        return Err(Refusal::new(
+            format!("--uds {path}: a Unix socket listener is not available on Windows"),
+            "Listen on this computer's own address instead, the default: glyd serve MODEL --port 8000",
+        ));
+    }
+    if a.has("with") {
+        return Err(Refusal::new(
+            "--uds: one server listens on the socket; --with serves two models, each with a server of its own",
+            "Give --uds to each model's own glyd serve, with its own path",
+        ));
+    }
+    if ["tls-cert", "tls-key", "tls-client-ca"].iter().any(|f| a.flag(f).is_some_and(|v| !v.is_empty())) {
+        return Err(Refusal::new(
+            "--uds: a Unix socket takes no TLS: it is the account's own, and a certificate is for a port",
+            "Leave --tls-cert, --tls-key and --tls-client-ca out (or give them empty), or serve on a port for TLS",
+        ));
+    }
+    Ok(())
+}
+
+/// The server on the Unix socket `path` (`--uds`): set up as a port's is, the socket made owner-only (src/server/unix.rs). The path it listens on.
+#[cfg(unix)]
+fn listen_uds(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, path: &str) -> Done<PathBuf> {
+    listener_setup(a)?;
+    server::listen_unix(Path::new(path), name, window, api_key(a), tx)
+        .map_err(|e| Refusal::new(e.msg, "Give a path in a folder only you can write, as --uds ~/.glyd/glyd.sock"))
+}
+
+/// The server of a model on --port (8000 where none is given, else the first free one after it), or where no --port is given the port after `after` (the first model's of
+/// `serve --with`).
+fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, after: Option<u16>) -> Done<std::net::SocketAddr> {
+    listener_setup(a)?;
+    let host = a.flag("host").unwrap_or("127.0.0.1").to_string();
+    // (Vertex's port, where its routes are on and no --port is given: the platform sends its requests there)
+    let platform = crate::runtime::context::Context::current().platforms.get().and_then(|p| p.port(&|k| std::env::var(k).ok())).filter(|_| !a.has("port"));
+    let port: u16 = match platform {
+        Some(p) => p,
+        None => a.num("port", after.map_or(8000u16, |p| p.saturating_add(1)))?,
+    };
+    let explicit = a.has("port") || platform.is_some();
     // the checks of the Host and the Origin are on for every address of this computer's own, a loopback one the user names included; an address that is not is open to the network, with the key (or the user's word) it was let start with
     let local_only = server::is_loopback_addr(&host);
     for p in port..=port.saturating_add(if explicit { 0 } else { 20 }) {
@@ -731,19 +776,40 @@ fn also_on_ollamas_port(a: &Args, host: &str, name: &str, window: usize, local_o
 /// Some(false)) and a reranker (Some(true)) write none, and say the route to ask for their vectors or scores instead (a chat request to a reranker is refused).
 /// `glyd service` reads the port from the start of it (`NAME is served at http://127.0.0.1:PORT:`).
 fn served_line(name: &str, addr: &str, embedding: Option<bool>) -> String {
-    let what = match embedding {
+    let scheme = if server::tls::current().is_some() { "https" } else { "http" };
+    format!("{name} is served at {scheme}://{addr}: {}. Ctrl-C stops it.", served_what(embedding))
+}
+
+/// What a server answers with, as the line that says it is up names it (`served_line`).
+fn served_what(embedding: Option<bool>) -> &'static str {
+    match embedding {
         None => "the chat page at /, the API at /v1 (OpenAI-compatible)",
         Some(false) => "the API at /v1 (OpenAI-compatible: POST /v1/embeddings; it writes no text, so no chat page)",
         Some(true) => "the API at /v1 (POST /v1/rerank, /v1/score; it writes no text, so no chat page)",
-    };
-    let scheme = if server::tls::current().is_some() { "https" } else { "http" };
-    format!("{name} is served at {scheme}://{addr}: {what}. Ctrl-C stops it.")
+    }
+}
+
+/// The line that says a server is up on a Unix socket: HTTP over it, as a client that speaks a socket asks (`curl --unix-socket PATH http://localhost/v1/models`).
+#[cfg(unix)]
+fn served_line_unix(name: &str, path: &Path, embedding: Option<bool>) -> String {
+    format!(
+        "{name} is served on the Unix socket {} (HTTP over it, for this account's programs only; curl --unix-socket {} http://localhost/v1/models): {}. Ctrl-C stops it.",
+        path.display(),
+        path.display(),
+        served_what(embedding)
+    )
+}
+
+#[cfg(not(unix))]
+fn served_line_unix(_name: &str, _path: &Path, _embedding: Option<bool>) -> String {
+    String::new()
 }
 
 /// What the address and the key leave open, said where the server starts: an address that is not this computer's own opens the model to the network, and the origins the user let in are named.
 fn access_notes(ui: &RefCell<Ui>, a: &Args) {
     let key = api_key(a).is_some();
-    if let Some(h) = a.flag("host").filter(|h| !server::is_loopback_addr(h)) {
+    // (a server on a Unix socket listens on no address: --host is not used)
+    if let Some(h) = a.flag("host").filter(|h| !server::is_loopback_addr(h) && uds_of(a).is_none()) {
         ui.borrow_mut().note(&format!(
             "listening on {h}: anyone who can reach this computer's network address can send the model prompts{} {} The chat page, /health and /stats stay open without a key.",
             if server::tls::current().is_some() {
@@ -1478,8 +1544,9 @@ pub fn serve(a: &Args) -> i32 {
     }
     let ui = RefCell::new(Ui::new());
     status_file(a);
-    // (before the GPU is looked at and the model is read: an address that may not be served is refused first, and TLS's files that cannot be served)
-    if let Err(r) = access_check(a).and_then(|_| tls_check(a)) {
+    // (before the GPU is looked at and the model is read: an address that may not be served is refused first, and TLS's files that cannot be served; and a Unix
+    // socket where there is none, or beside what it does not go with)
+    if let Err(r) = unix_check(a).and_then(|_| access_check(a)).and_then(|_| tls_check(a)) {
         return fail(&ui, &r);
     }
     // (and a chat template file that does not parse, or a default for it that is not one)
@@ -1543,7 +1610,7 @@ impl Pair {
 fn serve_two(a: &Args, with: String) -> i32 {
     let ui = RefCell::new(Ui::new());
     status_file(a);
-    if let Err(r) = access_check(a).and_then(|_| tls_check(a)) {
+    if let Err(r) = unix_check(a).and_then(|_| access_check(a)).and_then(|_| tls_check(a)) {
         return fail(&ui, &r);
     }
     if let Err(r) = template_check(a) {
@@ -1780,11 +1847,25 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         rt: crate::runtime::context::Context::current(),
     });
     server::describe(&shared);
-    let addr = match listen_after(a, &name, window, tx.clone(), after) {
-        Ok(x) => x,
-        Err(r) => return fail(ui, &r),
+    // (on the Unix socket where `--uds` gives one, else on a port)
+    #[cfg(unix)]
+    let socket = match uds_of(a) {
+        Some(path) => match listen_uds(a, &name, window, tx.clone(), path) {
+            Ok(p) => Some(p),
+            Err(r) => return fail(ui, &r),
+        },
+        None => None,
     };
-    if let Some(p) = pair {
+    #[cfg(not(unix))]
+    let socket: Option<PathBuf> = None;
+    let addr = match &socket {
+        Some(_) => None,
+        None => match listen_after(a, &name, window, tx.clone(), after) {
+            Ok(x) => Some(x),
+            Err(r) => return fail(ui, &r),
+        },
+    };
+    if let (Some(p), Some(addr)) = (pair, addr) {
         p.tell(addr.port());
     }
     // (ready, for the status file, when every model this process serves is)
@@ -1798,8 +1879,22 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         Some(_) => {}
         None => STATUS.ready(),
     }
-    access_notes(ui, a);
-    ui.borrow_mut().line(&served_line(&name, &addr.to_string(), embedding.map(|s| s.rank.is_some())));
+    let embedding = embedding.map(|s| s.rank.is_some());
+    match (&socket, addr) {
+        (Some(path), _) => {
+            // (the port's flags are not read: said, where one was given)
+            if ["host", "port", "ollama-port"].iter().any(|f| a.has(f)) {
+                ui.borrow_mut().note("--uds: the server listens on the socket alone: --host, --port and --ollama-port are not used.");
+            }
+            access_notes(ui, a);
+            ui.borrow_mut().line(&served_line_unix(&name, path, embedding));
+        }
+        (None, Some(addr)) => {
+            access_notes(ui, a);
+            ui.borrow_mut().line(&served_line(&name, &addr.to_string(), embedding));
+        }
+        (None, None) => unreachable!("a server listens on a socket or a port"),
+    }
     match e.as_step(users) {
         Ok(Some((k, step))) => {
             // (the host tier of KV pages, #569: within what the computer has free after the experts' memory; where the engine does not copy its blocks to the host
@@ -4437,6 +4532,48 @@ mod tests {
         };
         assert_eq!(status(&format!("[::1]:{}", addr.port())), 200);
         assert_eq!((status("localhost"), status("evil.example")), (200, 421), "the Host check is on for the IPv6 loopback too");
+    }
+
+    /// `--uds PATH` makes the server listen on a socket made for the account alone, and on no port: the API answers on it (`/health` and a request that needs the key),
+    /// and the flag is refused, before the model loads, where it is not served (Windows), beside `--with`, or beside TLS.
+    #[cfg(unix)]
+    #[test]
+    fn uds_serves_on_a_private_socket_and_is_refused_beside_what_it_does_not_go_with() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        use std::os::unix::net::UnixStream;
+        let d = server::unix::tests::private_dir("cli");
+        let p = d.join("glyd.sock");
+        let ps = p.to_str().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let a = args(&["serve", "m", "--uds", ps, "--api-key", "sesame"]);
+        assert!(unix_check(&a).is_ok());
+        let at = listen_uds(&a, "m", 4096, tx, ps).map_err(|r| r.to_string()).unwrap();
+        assert_eq!(at, p);
+        let m = std::fs::symlink_metadata(&p).unwrap();
+        assert!(m.file_type().is_socket() && m.permissions().mode() & 0o777 == 0o600, "{:o}", m.permissions().mode());
+        let get = |path: &str, auth: &str| -> u16 {
+            let mut c = UnixStream::connect(&p).unwrap();
+            c.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n").as_bytes()).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out.split_whitespace().nth(1).unwrap().parse().unwrap()
+        };
+        assert_eq!((get("/health", ""), get("/v1/models", ""), get("/v1/models", "Authorization: Bearer sesame\r\n")), (200, 401, 200));
+        // what it does not go with
+        for (extra, words) in [
+            (&["--with", "m2"][..], "--with"),
+            (&["--tls-cert", "c.pem", "--tls-key", "k.pem"], "takes no TLS"),
+            (&["--tls-client-ca", "ca.pem"], "takes no TLS"),
+        ] {
+            let mut v = vec!["serve", "m", "--uds", ps];
+            v.extend_from_slice(extra);
+            let e = unix_check(&args(&v)).unwrap_err().to_string();
+            assert!(e.contains(words), "{e}");
+        }
+        // (empty is not given, as the TLS flags are; the TLS flags empty are off)
+        assert!(unix_check(&args(&["serve", "m", "--uds", "", "--with", "m2"])).is_ok());
+        assert!(unix_check(&args(&["serve", "m", "--uds", ps, "--tls-cert", "", "--tls-key", ""])).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `--ollama-port N` makes the server listen on N too, where N is free, with the checks the server's own address has; a port in use is said and does not stop the server.
