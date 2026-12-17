@@ -151,6 +151,9 @@ pub fn fit() {
     let mut plan = plan;
     if plan.get("plan").is_none() {
         plan["level"] = level.into();
+        // (every session asked, held at once, as the engine's plan says them)
+        plan["users"] = value("--users").parse::<u64>().unwrap_or(1).into();
+        plan["context"] = value("--context").parse::<u64>().unwrap_or(4096).into();
     }
     println!("{plan}");
     // (a refusal, as the engine's: its words on standard error, exit 3)

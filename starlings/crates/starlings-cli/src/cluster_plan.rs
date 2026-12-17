@@ -290,6 +290,7 @@ pub fn plan(
     // (a refusal's words are on its standard error: its first lines)
     let said = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).into_owned();
     let plan = read(&answer, &said, members, layers)?;
+    sessions_held(&answer, sessions)?;
     match level {
         Some(named) if named != plan.form.level => Err(format!(
             "the engine plans {} where {} was named",
@@ -298,6 +299,28 @@ pub fn plan(
         )),
         _ => Ok(plan),
     }
+}
+
+/// That the engine's plan holds every session asked at once (its `users`). Each stage is started
+/// with all of them (`--sessions`), each its own keys and values beside the stage's layers; where
+/// they do not all fit there, the planner plans fewer (a lossy level's stages one sequence) and
+/// says so, and a stage started with more would run out of GPU memory while it loads (#1316: the
+/// 8B at kestrel, 128k tokens, 2 sessions on two 24 GB cards was planned at one session's 14.0
+/// GiB and its first stage failed allocating the second's). Refused in words instead.
+pub fn sessions_held(answer: &serde_json::Value, sessions: u32) -> Result<()> {
+    let held = answer["users"].as_u64().unwrap_or(0);
+    if held >= u64::from(sessions) {
+        return Ok(());
+    }
+    if held == 0 {
+        return Err("the engine's plan does not say how many sessions it holds at once".into());
+    }
+    Err(format!(
+        "the engine's plan holds {held} session(s) at once at {} tokens of context, not the \
+         {sessions} asked: every session's keys and values do not fit beside the layers on \
+         these GPUs; start with --sessions {held}, a shorter --ctx, or another machine",
+        answer["context"].as_u64().unwrap_or(0)
+    ))
 }
 
 /// The engine's words for a plan it does not give (`said`: its standard error, else its JSON's
@@ -532,6 +555,30 @@ mod tests {
     fn stages(cuts: &[u64]) -> serde_json::Value {
         serde_json::json!({"cuts": cuts, "devices": (0..=cuts.len()).collect::<Vec<_>>(),
             "across": false, "coded": false, "twelve": false, "host_bytes": 0})
+    }
+
+    /// #1316: a plan that holds fewer sessions than the stages are started with is refused before
+    /// any stage loads (a stage whose sessions' keys and values the plan did not count runs out
+    /// of GPU memory at load); one that holds them all, or more, is taken.
+    #[test]
+    fn a_plan_that_holds_fewer_sessions_than_asked_is_refused() {
+        let held = |users: u64| {
+            let mut a = answer(stages(&[6]));
+            a["users"] = users.into();
+            a["context"] = 131_072.into();
+            a
+        };
+        assert!(sessions_held(&held(2), 2).is_ok());
+        assert!(sessions_held(&held(2), 1).is_ok());
+        assert!(sessions_held(&held(1), 1).is_ok());
+        let e = sessions_held(&held(1), 2).unwrap_err();
+        assert!(
+            e.contains("holds 1 session(s) at once at 131072 tokens of context, not the 2 asked")
+                && e.contains("--sessions 1"),
+            "{e}"
+        );
+        let e = sessions_held(&answer(stages(&[6])), 1).unwrap_err();
+        assert!(e.contains("does not say how many sessions"), "{e}");
     }
 
     /// The engine's cuts are the members' layers; a plan the cluster does not run is refused in
