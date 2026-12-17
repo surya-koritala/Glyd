@@ -125,7 +125,7 @@ fn digest(files: &Files) -> Option<[u8; 32]> {
     Some(h.finalize().into())
 }
 
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
@@ -1269,6 +1269,37 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         let _ = p.read_to_end(&mut out);
         assert!(!String::from_utf8_lossy(&out).starts_with("HTTP/1.1"), "{}", String::from_utf8_lossy(&out));
+    }
+
+    /// `glyd connect --tls-ca FILE` (#586) finds a server over HTTPS where its certificate is the authority's for the address asked, and its lines say
+    /// https and name the file to trust; without the file, or with another authority's, no server is found (nothing is weakened to find one).
+    #[test]
+    fn glyd_connect_finds_a_server_over_https_with_its_authority() {
+        let ca = Authority::new("Test CA");
+        let dir = Dir::new("connect");
+        let leaf = ca.leaf(&["localhost", "127.0.0.1"], 2020, 2099, false);
+        let addr = serve_tls(Arc::new(Tls::new(files(&dir, &leaf, None, ClientAuth::Off)).unwrap()), Duration::ZERO);
+        let ca_file = dir.put("ca.pem", &ca.cert_pem);
+        let ca_path = ca_file.to_string_lossy().into_owned();
+        let cfg = crate::connect::tls_client(&ca_path).unwrap();
+        let found = crate::connect::find_with("127.0.0.1", Some(addr.port()), None, Some((&ca_path, &cfg))).expect("found over https");
+        assert_eq!((found.port, found.tls_ca.as_deref()), (addr.port(), Some(ca_path.as_str())));
+        let lines = crate::connect::settings("openai", &found, false, true).unwrap();
+        assert!(lines.contains(&format!("OPENAI_BASE_URL=https://127.0.0.1:{}/v1", addr.port())), "{lines}");
+        let curl = crate::connect::settings("curl", &found, false, true).unwrap();
+        assert!(curl.contains("curl -s --cacert ") && curl.contains("https://127.0.0.1:"), "{curl}");
+        // (plain HTTP finds nothing there; nor does another authority, nor a name the certificate does not hold)
+        assert_eq!(crate::connect::find("127.0.0.1", Some(addr.port()), None), None);
+        let other = Authority::new("Another CA");
+        let other_file = dir.put("other.pem", &other.cert_pem);
+        let other_cfg = crate::connect::tls_client(&other_file.to_string_lossy()).unwrap();
+        assert_eq!(crate::connect::find_with("127.0.0.1", Some(addr.port()), None, Some(("x", &other_cfg))), None);
+        let bare = ca.leaf(&["example.test"], 2020, 2099, false);
+        let addr2 = serve_tls(Arc::new(Tls::new(files(&Dir::new("connect-name"), &bare, None, ClientAuth::Off)).unwrap()), Duration::ZERO);
+        assert_eq!(crate::connect::find_with("127.0.0.1", Some(addr2.port()), None, Some((&ca_path, &cfg))), None);
+        // (a file with no certificate is refused in words)
+        let empty = dir.put("empty.pem", "nothing here\n");
+        assert!(crate::connect::tls_client(&empty.to_string_lossy()).unwrap_err().contains("no certificate"));
     }
 
     /// Client certificates required: a client with none is refused, and so is one whose certificate another authority signed; one the authority signed is

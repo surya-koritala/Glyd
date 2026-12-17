@@ -334,6 +334,20 @@ jobs:
         if: matrix.part == 1
         run: |
           "$E" levelcheck --fixtures glyd-engine/tests/logits
+      - name: A model's layers as worker processes over their protocol, two and three stages (#200; random models of the Qwen3.5 layout, the plain dense kind, the described layers without and with experts, Kimi-K3's and GLM-5.3-Flash's; range.rs rangecheck --workers) every token and logit the whole model's in one process, bit for bit
+        if: matrix.part == 1
+        run: |
+          # (each worker loads its layers by the stage loader serve --split cuts with; every case runs, the failed ones are named at the end)
+          failed=""
+          for c in qwen35 dense granite mellum kimi glm; do
+            d="$RUNNER_TEMP/range-$c"
+            "$E" logitsmodel "$c" "$d" --servable > /dev/null || { failed="$failed $c(model)"; continue; }
+            for cuts in 2 1,2; do
+              "$E" rangecheck "$d" --workers --cuts "$cuts" --prompt 96 --new 16 --chunk 32 > "$RUNNER_TEMP/range.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/range.log"; failed="$failed $c($cuts)"; }
+            done
+            rm -rf "$d" "$RUNNER_TEMP/range.log"
+          done
+          [ -z "$failed" ] || { echo "the stages as worker processes differ from the whole model for:$failed"; exit 1; }
       - name: Several sequences at once on the description executor (random Gemma 4, Qwen3.5-layout in both its shapes, plain dense, Muse Spark, Kimi-K3, GLM-5.3-Flash and GLM-5.3 models, GLM-5.3's also in FP8 as released, each reply against the one-at-a-time reply; logits.rs usercheck)
         if: matrix.part == 2
         run: |
