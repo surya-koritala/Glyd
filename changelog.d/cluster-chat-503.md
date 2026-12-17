@@ -1,0 +1,1 @@
+- `glyd cluster`: the local chat listener takes as many connections at once as the cluster serves and queues (18), and answers one past that with 503 and `Retry-After` instead of closing it unanswered; before, it took 4 for all local callers together.

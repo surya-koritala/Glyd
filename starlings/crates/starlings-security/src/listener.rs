@@ -80,6 +80,8 @@ struct State {
     pending: Vec<(IpAddr, Instant)>,
     registry: BTreeSet<starlings_protocol::NodeId>,
     peers: BTreeMap<IpAddr, (usize, usize)>, // active, admissions in this window
+    /// one client's share of the connections (`MAX_PER_IP`, or a listener's own: `with_share`)
+    per_ip: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListenerUsage {
@@ -91,6 +93,14 @@ pub struct ListenerUsage {
 }
 impl Default for ListenerBudget {
     fn default() -> Self {
+        Self::with_share(MAX_PER_IP)
+    }
+}
+impl ListenerBudget {
+    /// A budget whose one client (one address) may hold `per_ip` connections at once (1 to
+    /// `MAX_CONNECTIONS`), every other limit as the default's. For a loopback listener every local
+    /// caller is one address, so its share is every local caller's together (#1316).
+    pub fn with_share(per_ip: usize) -> Self {
         Self(
             Arc::new(Mutex::new(State {
                 window: Instant::now(),
@@ -104,6 +114,7 @@ impl Default for ListenerBudget {
                 pending: Vec::new(),
                 peers: BTreeMap::new(),
                 registry: BTreeSet::new(),
+                per_ip: per_ip.clamp(1, MAX_CONNECTIONS),
             })),
             Arc::new(Mutex::new(VecDeque::new())),
         )
@@ -159,7 +170,7 @@ impl ListenerBudget {
         }
         let (active, rate) = s.peers.get(&ip).copied().unwrap_or_default();
         if s.active >= MAX_CONNECTIONS
-            || active >= MAX_PER_IP
+            || active >= s.per_ip
             || s.admitted >= 32
             || rate >= 8
             || (handshake && s.handshakes >= MAX_HANDSHAKES)

@@ -1,0 +1,1 @@
+- `glyd cluster`: a stage whose engine stopped (it died, or stayed silent past the 75 s bound of an engine call) starts a new one by itself and serves the next request, with no `join` started again; after four stops in ten minutes the stage ends as before.

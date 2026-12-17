@@ -777,9 +777,13 @@ fn serve(
                 return Err("ROUTE_ACTIVATION_REFUSED".into());
             }
             runtime.pipeline = Some(Pipeline {
+                // #1316: on loopback every local caller is one address, so the share of one is
+                // what the pipeline serves and queues at once (two sessions and `MAX_WAITING`):
+                // a fifth local caller is not refused while the queue has room. Fairness among
+                // them is the queue's, by verified client token.
                 listener: starlings_security::ClientListener::bind(
                     route.listen,
-                    ListenerBudget::default(),
+                    ListenerBudget::with_share(crate::pipeline::MAX_WAITING + 2),
                 )
                 .map_err(security)?,
                 sessions: Arc::new(crate::pipeline::Sessions::new(

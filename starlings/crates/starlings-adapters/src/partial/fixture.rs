@@ -4,7 +4,8 @@
 //! COMPUTE_FIXTURE_BOUNDARY lists ("8,4,16": three tensors, the first the residual), as the
 //! engine's layouts of more tensors and other widths hand over.
 //! A prompt containing "HANG" makes the first stage hang inside that run_chunk; "SLOW" makes
-//! it take 6.5 s, after which it reads a pending cancel like the real engine. "REPEAT" switches
+//! it take 6.5 s, and "LONG" 10 s (a long prompt's chunk), after which it reads a pending cancel
+//! like the real engine. "REPEAT" switches
 //! the sampled token to `repeat` of the tokens the session holds (the first stage writes each
 //! row's token into its boundary row), so drafts sometimes miss and a wrong rewind shows.
 use serde_json::{Value, json};
@@ -286,6 +287,9 @@ pub fn run() {
                     vec![1, HANG]
                 } else if text.contains("SLOW") {
                     vec![1, SLOW]
+                } else if text.contains("LONG") {
+                    // (two of SLOW's: no prompt's own bytes make it)
+                    vec![1, SLOW, SLOW]
                 } else if text.contains("REPEAT") {
                     [1, REPEAT]
                         .into_iter()
@@ -360,8 +364,14 @@ pub fn run() {
                             std::thread::sleep(std::time::Duration::from_secs(60));
                         }
                     }
-                    if tokens.iter().any(|t| t.as_u64() == Some(u64::from(SLOW))) {
-                        std::thread::sleep(std::time::Duration::from_millis(6500));
+                    match tokens
+                        .iter()
+                        .filter(|t| t.as_u64() == Some(u64::from(SLOW)))
+                        .count()
+                    {
+                        0 => {}
+                        1 => std::thread::sleep(std::time::Duration::from_millis(6500)),
+                        _ => std::thread::sleep(std::time::Duration::from_secs(10)),
                     }
                     tokens.len() as u64
                 } else {
