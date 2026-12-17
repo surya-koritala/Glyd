@@ -1048,13 +1048,15 @@ Flags:
 .B glyd connect [TOOL]
 What to give a program so that it talks to the server on this computer.
 .br
-Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed.
+Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed. A server with \-\-tls\-cert is found over HTTPS with \-\-tls\-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines then say https and name the file to trust.
 .br
 Flags:
 .br
 \-\-host ADDRESS
 .br
 \-\-port N
+.br
+\-\-tls\-ca FILE: the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS
 .TP
 .B glyd verify MODEL | PATH
 Check a model's packed weights bit for bit.
