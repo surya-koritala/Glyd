@@ -1437,6 +1437,14 @@ pub fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// What the fuzz target `image_grid` reaches (fuzz/fuzz_targets/image_grid.rs): the grids a picture of any size is given, which a tower is sized for.
+pub mod fuzzing {
+    /// `smart_resize` (the Qwen-VL-style towers' resize): the picture's size in pixels, a multiple of `factor` a side, or why it is refused.
+    pub fn smart_resize(h: usize, w: usize, min_pixels: usize, max_pixels: usize, factor: usize) -> Result<(usize, usize), String> {
+        super::smart_resize(h, w, min_pixels, max_pixels, factor).map_err(|e| e.msg)
+    }
+}
+
 /// Standard base64 (padding and white space allowed), an image's: at most `MAX_BYTES`.
 #[cfg(test)]
 fn base64(s: &str) -> Result<Vec<u8>> {

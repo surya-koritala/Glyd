@@ -139,3 +139,10 @@ path = "fuzz_targets/kv_file.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "image_grid"
+path = "fuzz_targets/image_grid.rs"
+test = false
+doc = false
+bench = false
