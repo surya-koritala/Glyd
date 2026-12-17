@@ -71,6 +71,15 @@ pub const GEMMA: Convention = Convention {
     ..HF
 };
 
+/// EmbeddingGemma 2's (its wrapper's base model saved alone, `EmbeddingGemma2Model`): Hugging Face's under `language_model.`, with the vision and audio
+/// towers and their embedders, which the text encoder does not run, and the projection after the final norm, which the embedding path reads
+/// (src/embed.rs), not the description.
+pub const EMBEDDING_GEMMA2: Convention = Convention {
+    name: "EmbeddingGemma 2",
+    unread: &["vision_tower.", "audio_tower.", "embed_vision.", "embed_audio.", "language_model.embedding_projection."],
+    ..HF
+};
+
 /// Muse Spark's: Hugging Face's, with its audio and vision towers, the vision adapter and its projection, which the text model does not run (the
 /// description reads the vision tower, its adapter and its projection where its config says the tower: `describe::muse_tower`).
 pub const MUSE: Convention =
@@ -1434,6 +1443,14 @@ pub mod part {
     ];
     pub const GEMMA_PER_LAYER_IN: Roles =
         &[("ple_embed", "embed_tokens_per_layer.weight"), ("ple_proj", "per_layer_model_projection.weight"), ("ple_norm", "per_layer_projection_norm.weight")];
+    /// EmbeddingGemma 2's per-layer branch (under `ple_block.`, the layer scalar the layer's) and its inputs (projection-only, under `ple.`).
+    pub const EG2_PER_LAYER: Roles = &[
+        ("gate", "ple_block.per_layer_input_gate.weight"),
+        ("proj", "ple_block.per_layer_projection.weight"),
+        ("norm_out", "ple_block.post_per_layer_input_norm.weight"),
+        ("res_scale", "layer_scalar"),
+    ];
+    pub const EG2_PER_LAYER_IN: Roles = &[("ple_proj", "ple.per_layer_model_projection.weight"), ("ple_norm", "ple.per_layer_projection_norm.weight")];
     pub const GEMMA_MLP: Roles = &[
         ("norm_in", "pre_feedforward_layernorm.weight"),
         ("gate", "mlp.gate_proj.weight"),

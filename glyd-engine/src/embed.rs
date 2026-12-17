@@ -17,6 +17,10 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::OnceLock;
 
+/// The text models that read their input both ways by their type, whose configs say no `is_causal` (transformers' attention class has it false):
+/// EmbeddingGemma 2's.
+pub const ENCODERS: [&str; 1] = ["embedding_gemma2_text"];
+
 /// How the token rows of an input become one vector (sentence-transformers' Pooling modes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pooling {
@@ -227,8 +231,10 @@ impl Spec {
         let cfg = json_file(dir, "config.json")?.ok_or_else(|| Error(format!("{}: no config.json", dir.display())))?;
         let text = cfg.get("text_config").filter(|t| t.is_object()).unwrap_or(&cfg);
         let key = |k: &str| text.get(k).or_else(|| cfg.get(k)).filter(|v| !v.is_null());
+        let text_type = text.get("model_type").and_then(Value::as_str).unwrap_or("");
         let both_ways = match key("is_causal") {
-            None => false,
+            // (an encoder by its type, whose config says nothing of it: EmbeddingGemma 2's text model, whose attention transformers runs with no causal mask)
+            None => ENCODERS.contains(&text_type),
             Some(v) => !v.as_bool().ok_or_else(|| Error("config.json: is_causal is not true or false".into()))?,
         };
         let hidden = key("hidden_size").and_then(Value::as_u64).map(|n| n as usize);
@@ -251,7 +257,7 @@ impl Spec {
                 None => None,
             },
         };
-        let Some(Modules { pooling, include_prompt, width, dense, normalize, from }) = said else {
+        let Some(Modules { pooling, include_prompt, mut width, mut dense, normalize, from }) = said else {
             if both_ways {
                 return err(
                     "config.json says is_causal false (each token reads the tokens after it too) and the release says no pooling (no modules.json with \
@@ -260,6 +266,20 @@ impl Spec {
             }
             return Ok(None);
         };
+        // (the model's own projection after its final norm, EmbeddingGemma 2's `embedding_projection`: a product of every token's row, which is the product
+        // of their pooled row where the pooling is a weighted sum of the rows; done after the pooling here, the first of the Dense modules)
+        if text_type == "embedding_gemma2_text" {
+            let proj = Self::projection(dir, &cfg, text, hidden.ok_or_else(|| Error("config.json: an embedding projection and no hidden_size".into()))?)?;
+            if proj.outputs != width || pooling == Pooling::Max {
+                return err(format!(
+                    "{from}: a pooling by {} of {width} dimensions after the model's projection to {}: the projection is made after a pooling that sums the rows",
+                    pooling.name(),
+                    proj.outputs
+                ));
+            }
+            width = proj.inputs;
+            dense.insert(0, proj);
+        }
         if let Some(h) = hidden.filter(|&h| h != width) {
             return err(format!("{from}: vectors of {width} dimensions, where the model's hidden width is {h}"));
         }
@@ -454,6 +474,22 @@ impl Spec {
             into = d.outputs;
         }
         Ok(Some(Modules { pooling: mode, include_prompt, width, dense, normalize, from: f }))
+    }
+
+    /// The model's projection after its final norm (EmbeddingGemma 2's `embedding_projection`, [embedding_dim, hidden], no bias), from the release's
+    /// checkpoint, under the text model's names (`language_model.` where the wrapper's base model is saved alone, `EmbeddingGemma2Model`).
+    fn projection(dir: &Path, cfg: &Value, text: &Value, hidden: usize) -> Result<Dense> {
+        let outputs =
+            text.get("embedding_dim").and_then(Value::as_u64).filter(|&n| n > 0).ok_or_else(|| Error("config.json: no embedding_dim".into()))? as usize;
+        let arch = cfg.get("architectures").and_then(|a| a.get(0)).and_then(Value::as_str).unwrap_or("");
+        let name =
+            if arch == "EmbeddingGemma2Model" { "language_model.embedding_projection.weight" } else { "model.language_model.embedding_projection.weight" };
+        let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("the checkpoint: {e}")))?;
+        let Some((shape, w)) = crate::formats::tensor(&ck, name) else { return err(format!("the checkpoint has no {name}, the model's embedding projection")) };
+        if shape != [outputs, hidden] {
+            return err(format!("{name} of shape {shape:?}, where the config says [{outputs}, {hidden}]"));
+        }
+        Ok(Dense { inputs: hidden, outputs, w, b: None, act: Act::Identity })
     }
 
     /// A Dense module of the release, from its folder `path`: its `config.json` (in and out features, the bias, the activation) and its weights
@@ -917,6 +953,34 @@ pub(crate) mod tests {
         let three = files.map(|(f, t)| (f, if f == "2_Dense/config.json" { r#"{"in_features":3,"out_features":2}"# } else { t }));
         let st3 = safetensors(&[("linear.weight", &[2, 3], w), ("linear.bias", &[2], &[0.0; 2])]);
         assert!(Spec::read(&release_with(&three, &[("2_Dense/model.safetensors", st3)])).unwrap_err().msg.contains("of 3 inputs after 2 values"));
+    }
+
+    /// EmbeddingGemma 2's layout: its text model's type reads both ways (its config says no `is_causal`), and its projection after the final norm
+    /// (`embedding_projection`, in the checkpoint under `language_model.`) is the first module after the mean pooling of the hidden rows, whose width the
+    /// Pooling module's config gives as the projection's: the mean [3, 4] through [[1, 0], [0, 1], [1, 1]] is [3, 4, 7], normalised. A max pooling (not
+    /// a sum of the rows, so not before the projection) and a projection of another shape are refused.
+    #[test]
+    fn embeddinggemma_2s_projection_is_the_first_module_after_the_pooling() {
+        let config = r#"{"architectures":["EmbeddingGemma2Model"],"model_type":"embedding_gemma2",
+            "text_config":{"model_type":"embedding_gemma2_text","hidden_size":2,"embedding_dim":3}}"#;
+        let modules = r#"[{"path":"","type":"sentence_transformers.base.modules.transformer.Transformer"},
+            {"path":"1_Pooling","type":"sentence_transformers.sentence_transformer.modules.pooling.Pooling"},
+            {"path":"2_Normalize","type":"sentence_transformers.base.modules.normalize.Normalize"}]"#;
+        let pool = |m: &str| format!(r#"{{"embedding_dimension":3,"pooling_mode":"{m}","include_prompt":true}}"#);
+        let w: &[f32] = &[1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let st = safetensors(&[("language_model.embedding_projection.weight", &[3, 2], w)]);
+        let mean = pool("mean");
+        let files = [("config.json", config), ("modules.json", modules), ("1_Pooling/config.json", mean.as_str())];
+        let s = Spec::read(&release_with(&files, &[("model.safetensors", st.clone())])).unwrap().unwrap();
+        assert_eq!((s.both_ways, s.width, s.dims(), s.dense.len(), s.dense[0].act, s.normalize), (true, 2, 3, 1, Act::Identity, true));
+        let mut want = [3.0, 4.0, 7.0];
+        normalize(&mut want);
+        close(&s.pool(&ROWS).unwrap(), &want);
+        let max = pool("max");
+        let maxed = [files[0], files[1], ("1_Pooling/config.json", max.as_str())];
+        assert!(Spec::read(&release_with(&maxed, &[("model.safetensors", st)])).unwrap_err().msg.contains("a pooling that sums the rows"));
+        let wrong = safetensors(&[("language_model.embedding_projection.weight", &[2, 3], w)]);
+        assert!(Spec::read(&release_with(&files, &[("model.safetensors", wrong)])).unwrap_err().msg.contains("of shape [2, 3]"));
     }
 
     const CROSS_MODULES: &str = r#"[{"idx":0,"name":"0","path":"","type":"sentence_transformers.base.modules.transformer.Transformer"},

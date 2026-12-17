@@ -11120,3 +11120,137 @@ fn muse_spark_describes_its_audio_tower() {
     let d = describe(&alone).unwrap_or_else(|e| panic!("{}", e.msg));
     assert!(d.audio.is_none() && d.unread == vec!["model.audio_tower.".to_string()]);
 }
+
+/// EmbeddingGemma 2's released config (google/embeddinggemma-2's, its towers' keys cut): the text encoder, 24 layers of Gemma 4's kinds under
+/// `language_model.` (the wrapper's base model saved alone), the sliding layers' window two-sided and one more than the release's inclusive radius, the
+/// global layers' heads of 512 over one key-value head of their own products, the per-layer inputs projection-only under `ple.` and their branch under
+/// `ple_block.`; the towers and the projection after the final norm left by name; the family a description's whole. Its shapes are the release's
+/// (google/embeddinggemma-2's safetensors header, read 2026-12-17).
+#[test]
+fn embeddinggemma_2_is_gemma_4_read_both_ways() {
+    use super::kinds::{Body, Mixer};
+    let sw = |i: usize| if i % 6 == 5 { "full_attention" } else { "sliding_attention" };
+    let types: Vec<&str> = (0..24).map(sw).collect();
+    let full = serde_json::json!({"head_dim": 512, "num_key_value_heads": 1});
+    let config = serde_json::json!({
+        "architectures": ["EmbeddingGemma2Model"], "model_type": "embedding_gemma2", "dtype": "bfloat16", "initializer_range": 0.02,
+        "audio_token_id": 258881, "boa_token_id": 256000, "boi_token_id": 255999, "eoa_token_index": 258883, "eoi_token_id": 258882, "image_token_id": 258880,
+        "text_config": {"attention_bias": false, "attention_dropout": 0.0, "bos_token_id": 2, "dtype": "bfloat16", "embedding_dim": 768, "eos_token_id": 1,
+            "head_dim": 256, "hidden_activation": "gelu_pytorch_tanh", "hidden_size": 512, "hidden_size_per_layer_input": 512, "initializer_range": 0.02,
+            "intermediate_size": 2048, "layer_types": types, "max_position_embeddings": 262144, "model_type": "embedding_gemma2_text",
+            "num_attention_heads": 4, "num_hidden_layers": 24, "num_key_value_heads": 2, "pad_token_id": 0,
+            "per_layer_config": {"05": full, "11": full, "17": full, "23": full}, "rms_norm_eps": 1e-06,
+            "rope_parameters": {"full_attention": {"rope_theta": 1000000.0, "rope_type": "default"}, "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}},
+            "sliding_window": 512, "vocab_size": 262144}
+    });
+    assert_eq!(super::config::family_of(&config.to_string()), Some(crate::support::Family::Layers));
+    let d = describe(&config).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(d.desc.blocks.len(), 72);
+    let attn = |l: usize| match &d.desc.blocks[3 * l].body {
+        Body::Mixer(Mixer::Attention(a)) => a.clone(),
+        b => panic!("{b:?}"),
+    };
+    let (s, g) = (attn(0), attn(5));
+    assert_eq!((s.window, s.two_sided, s.heads, s.kv_heads, s.head_dim, s.scale), (Some(513), true, 4, 2, 256, 1.0));
+    assert_eq!((g.window, g.two_sided, g.kv_heads, g.head_dim, g.k_eq_v), (None, false, 1, 512, false));
+    assert!(matches!(d.desc.blocks[2].body, Body::PerLayer(p) if p.layer == 0) && matches!(d.desc.blocks[71].body, Body::PerLayer(p) if p.layer == 23));
+    let pl = d.desc.embed.per_layer.unwrap();
+    assert_eq!((pl.dim, pl.layers, pl.own), (512, 24, false));
+    let names = d.names();
+    for n in [
+        "language_model.embed_tokens.weight",
+        "language_model.norm.weight",
+        "language_model.layers.5.self_attn.v_proj.weight",
+        "language_model.layers.23.ple_block.per_layer_input_gate.weight",
+        "language_model.layers.23.layer_scalar",
+        "language_model.ple.per_layer_model_projection.weight",
+        "language_model.ple.per_layer_projection_norm.weight",
+    ] {
+        assert!(names.contains(n), "{n}");
+    }
+    assert!(!names.iter().any(|n| n.contains("embed_tokens_per_layer") || n.contains("embedding_projection")), "{names:?}");
+    for t in ["vision_tower.", "audio_tower.", "embed_vision.", "embed_audio.", "language_model.embedding_projection."] {
+        assert!(d.unread.iter().any(|u| u == t), "{t}: {:?}", d.unread);
+    }
+    // (the release's shapes)
+    for (n, s) in [
+        ("language_model.layers.0.self_attn.q_proj.weight", vec![1024, 512]),
+        ("language_model.layers.0.self_attn.k_proj.weight", vec![512, 512]),
+        ("language_model.layers.5.self_attn.q_proj.weight", vec![2048, 512]),
+        ("language_model.layers.5.self_attn.k_proj.weight", vec![512, 512]),
+        ("language_model.layers.5.self_attn.o_proj.weight", vec![512, 2048]),
+        ("language_model.layers.5.self_attn.q_norm.weight", vec![512]),
+        ("language_model.layers.0.ple_block.per_layer_projection.weight", vec![512, 512]),
+        ("language_model.ple.per_layer_model_projection.weight", vec![12288, 512]),
+        ("language_model.ple.per_layer_projection_norm.weight", vec![512]),
+        ("language_model.embed_tokens.weight", vec![262144, 512]),
+    ] {
+        assert_eq!(d.shapes.get(n), Some(&s), "{n}");
+    }
+    // (an encoder of no embedding width, or per-layer inputs from a table, is not this model)
+    let mut c = config.clone();
+    c["text_config"]["vocab_size_per_layer_input"] = serde_json::json!(262144);
+    assert!(describe(&c).unwrap_err().msg.contains("per-layer inputs"));
+}
+
+/// EmbeddingGemma 2 on the CPU reference, a random small one (three layers: two sliding of a radius of 2, then a global one): its input read both ways
+/// (`RefModel::hidden_rows`), so the first token's row moves with a later token where in order it does not; its sliding attention two-sided, so a row
+/// reads the keys within the radius on either side and nothing else (its row the same bits when the keys past it change, and the same bits as a run of
+/// those keys alone); its per-layer inputs the normed projection alone, by hand for a token.
+#[cfg(feature = "dev")]
+#[test]
+fn embeddinggemma_2_reads_both_ways_on_the_reference() {
+    use super::reference::model::checkpoint_tensor;
+    use super::reference::{matvec, norm::norm};
+    let text = r#"{"architectures": ["EmbeddingGemma2Model"], "model_type": "embedding_gemma2",
+        "text_config": {"model_type": "embedding_gemma2_text", "hidden_size": 64, "num_hidden_layers": 3, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 32, "per_layer_config": {"2": {"head_dim": 64, "num_key_value_heads": 1}}, "intermediate_size": 64, "vocab_size": 256,
+        "rms_norm_eps": 1e-6, "sliding_window": 2, "layer_types": ["sliding_attention", "sliding_attention", "full_attention"],
+        "hidden_size_per_layer_input": 16, "embedding_dim": 48, "max_position_embeddings": 4096, "hidden_activation": "gelu_pytorch_tanh",
+        "rope_parameters": {"sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}, "full_attention": {"rope_theta": 1000000.0, "rope_type": "default"}}}}"#;
+    let dir = std::env::temp_dir().join(format!("glyd-eg2-ref-{}", std::process::id()));
+    crate::logits::gemma4_shaped_random(&dir, text, 0x2026_1217_0e92).unwrap();
+    let d = super::describe::describe_dir(&dir).unwrap().0;
+    let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+    let src = |n: &str| checkpoint_tensor(&ck, n);
+    let mut m = RefModel::load(&d, &src).unwrap();
+    let differs = |a: &[f32], b: &[f32]| a.iter().zip(b).any(|(x, y)| (x - y).abs() > 1e-4 * y.abs().max(1.0));
+    let toks = [2u32, 17, 40, 77, 91, 120, 33, 1];
+    let mut later = toks;
+    later[6] = 99;
+    let (both, both_later) = (m.hidden_rows(&toks, true).unwrap(), m.hidden_rows(&later, true).unwrap());
+    assert!(both.len() == 8 && both.iter().flatten().all(|v| v.is_finite()) && both[0].len() == 64);
+    assert!(differs(&both[0], &both_later[0]), "both ways: the first row reads the seventh token");
+    let (once, once_later) = (m.hidden_rows(&toks, false).unwrap(), m.hidden_rows(&later, false).unwrap());
+    assert_eq!(once[0], once_later[0], "in order: the first row reads no token after it");
+    assert!(differs(&both[0], &once[0]));
+    // (the sliding block alone, its window a radius of 2: row t reads the keys of rows t - 2 ..= t + 2)
+    let x: Vec<f32> = (0..8 * 64).map(|i| ((i * 37 % 101) as f32 / 101.0 - 0.5) * 2.0).collect();
+    let run = |m: &mut RefModel, x: &[f32], at: u32| {
+        let mut y = x.to_vec();
+        let n = x.len() / 64;
+        let pos: Vec<u32> = (at..at + n as u32).collect();
+        m.layers[0].forward_both(&pos, 7, &toks[..n], &mut y).unwrap();
+        y
+    };
+    let whole = run(&mut m, &x, 0);
+    let mut moved = x.clone();
+    moved[6 * 64..7 * 64].iter_mut().for_each(|v| *v += 0.75);
+    let after = run(&mut m, &moved, 0);
+    assert_eq!(&whole[..4 * 64], &after[..4 * 64], "rows 0 to 3 read no key of row 6");
+    assert!(differs(&whole[4 * 64..5 * 64], &after[4 * 64..5 * 64]), "row 4 reads row 6's key");
+    assert_eq!(&run(&mut m, &x[..3 * 64], 0)[..64], &whole[..64], "row 0: the keys of rows 0 to 2 alone");
+    assert_eq!(&run(&mut m, &x[64..6 * 64], 1)[2 * 64..3 * 64], &whole[3 * 64..4 * 64], "row 3: the keys of rows 1 to 5 alone");
+    // (token 9's per-layer inputs by hand: the scaled embedding's product, times hidden^-0.5, normed a layer at a time; no table, no blend)
+    let get = |r: &str| match &d.extra.iter().find(|(n, _)| n == r).unwrap().1 {
+        super::describe::Source::Tensor(n) => src(n).unwrap().1,
+        s => panic!("{s:?}"),
+    };
+    let e = src(&d.embed).unwrap().1;
+    let row: Vec<f32> = e[9 * 64..][..64].iter().map(|&x| x * d.desc.embed.scale).collect();
+    let ctx: Vec<f32> = matvec(&get("ple_proj"), 64, &row).iter().map(|v| v / 8.0).collect();
+    let (pl, w) = (d.desc.embed.per_layer.unwrap(), get("ple_norm"));
+    let want: Vec<f32> = ctx.chunks(16).flat_map(|c| norm(&pl.norm, c, Some(&w), None)).collect();
+    assert_eq!(m.per_layer_input(9).unwrap(), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}

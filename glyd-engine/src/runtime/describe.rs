@@ -808,6 +808,7 @@ fn ministral3_rope(k: &Keys, o: &Map<String, Value>) -> Result<Map<String, Value
 /// types, `step5_vl` and `step5`, are the dense lowering's, its full layers' indexer over closed regions with them (`dynamic::picked::IdxRegions`).
 pub const LAYERS: &[&str] = &[
     "domynedge",
+    "embedding_gemma2",
     "granite",
     "granite_speech",
     "granite_docling",
@@ -1000,6 +1001,12 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         },
         "alice_ai" => alice_ai(tc, prefix, mt, tied_top),
         "gemma4_text" | "gemma4_unified_text" => gemma4(tc, prefix, mt, tied_top),
+        // (EmbeddingGemma 2's text encoder: Gemma 4's layers read both ways, its per-layer inputs projection-only; the wrapper's base model saved alone,
+        // `EmbeddingGemma2Model`, its text model's names under `language_model.`)
+        "embedding_gemma2_text" => {
+            let prefix = if c.arch == "EmbeddingGemma2Model" { "language_model." } else { prefix };
+            gemma4_as(tc, prefix, mt, tied_top, G4Form::EmbeddingGemma2)
+        }
         "domynedge" => domyn_edge(tc, prefix, mt, tied_top),
         "granite" => granite(tc, prefix, mt, tied_top),
         "granite_swa" => granite_swa(tc, prefix, mt, tied_top),
@@ -1197,6 +1204,7 @@ fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = cv.layer(prefix, l);
         let (mut ar, fr) = (
@@ -1596,6 +1604,7 @@ fn dory(tc: &Map<String, Value>, mt: &str, tied_top: Option<bool>) -> Result<Des
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let (ar, fr) =
             (names::roles(part::DORY_ATTN, &names::DORY.layer("", 2 * l), 0, all), names::roles(part::DORY_MLP, &names::DORY.layer("", 2 * l + 1), 0, all));
@@ -2394,6 +2403,7 @@ fn unlimited_ocr(c: &ModelConfig) -> Result<Described> {
             token_sinks: false,
             kv_in: false,
             prompt_kept: true,
+            two_sided: false,
         };
         let p = cv.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -2938,6 +2948,7 @@ fn step5(c: &ModelConfig) -> Result<Described> {
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = cv.layer(prefix, l);
         let mut ar = names::roles(part::STEP5_ATTN, &p, 0, |r| r != "g" || gate.is_some());
@@ -3281,6 +3292,7 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let ar = names::roles(part::INKLING_ATTN, &p, 0, all);
         let (q, kvw) = (nq * hdl, nk * hdl);
@@ -3658,6 +3670,7 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
             token_sinks: true,
             kv_in: !sl,
             prompt_kept: false,
+            two_sided: false,
         };
         let mut ar = names::roles(if sl { part::INKLING2_ATTN } else { part::INKLING2_FULL }, &p, 0, all);
         // (the attention's mix's query or queries: the first layer reads the embedding as it is, and has none)
@@ -3890,6 +3903,7 @@ fn domyn_edge(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::HF.layer(prefix, l);
         let (ar, fr) = (names::roles(part::DOMYN_ATTN, &p, 0, all), names::roles(part::DOMYN_MLP, &p, 0, all));
@@ -4076,6 +4090,7 @@ fn granite_swash(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Opti
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -4569,6 +4584,7 @@ fn granite_dense(
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = cv.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -4862,6 +4878,7 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::ERGO.layer(prefix, l);
         // (q, k and v: the rows of the one stored matrix, the query heads' first)
@@ -5072,6 +5089,7 @@ fn ricursive(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::RICURSIVE_ATTN, &p, 0, |r| (r != "g" || gated_out) && (r != "v_res" || v_res));
@@ -5282,6 +5300,7 @@ fn layer_typed(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -5453,6 +5472,7 @@ fn flint(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::HF.layer(prefix, l);
         let mut ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias"));
@@ -5689,6 +5709,7 @@ fn cohere2_moe(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -5853,6 +5874,7 @@ fn apertus1p5(c: &ModelConfig) -> Result<Described> {
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (names::roles(part::APERTUS_ATTN, &p, 0, all), names::roles(part::APERTUS_MLP, &p, 0, all));
@@ -6022,6 +6044,7 @@ fn kolibri1(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::KOLIBRI_ATTN, &p, 0, all);
@@ -6272,6 +6295,7 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
                     token_sinks: false,
                     kv_in: false,
                     prompt_kept: false,
+                    two_sided: false,
                 };
                 first_rope = first_rope.or(a.rope.clone());
                 let r = names::roles(part::LFM_ATTN, &p, 0, |r| (gate || r != "g") && (sandwich || r != "norm_out"));
@@ -6802,6 +6826,7 @@ fn mimo_v2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<boo
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let (q, kw, vw) = (s.heads * s.hd, s.kv * s.hd, s.kv * s.vd);
         let mut ar = Vec::new();
@@ -7088,6 +7113,7 @@ fn cosmos3_edge_text(
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = cv.layer(prefix, l);
         let (ar, fr) = (names::roles(parts.0, &p, 0, |r| matches!(r, "norm_in" | "q" | "k" | "v" | "o")), names::roles(parts.1, &p, 0, all));
@@ -7339,6 +7365,7 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::ATTN, &p, 0, |r| !r.ends_with("_bias") && !matches!(r, "q_norm" | "k_norm"));
@@ -7658,6 +7685,7 @@ fn minimax_m3(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Descri
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let ar = names::roles(part::MINIMAX_ATTN, &p, 0, |r| indexed[l] || !r.starts_with("index_"));
         shape_roles(
@@ -7920,6 +7948,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
                     token_sinks: false,
                     kv_in: false,
                     prompt_kept: false,
+                    two_sided: false,
                 };
                 let sh = vec![
                     ("q", vec![heads * hd * if gate { 2 } else { 1 }, d]),
@@ -8310,6 +8339,7 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         token_sinks: false,
         kv_in: false,
         prompt_kept: false,
+        two_sided: false,
     };
     let (mut blocks, mut roles, mut shapes) = (Vec::new(), Vec::new(), BTreeMap::new());
     let qd = kh * kd;
@@ -8682,6 +8712,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let mut r = names::roles(part::ATTN, p, 0, |r| r != "norm_in" && !r.ends_with("_bias"));
         r.extend(names::roles(part::QX_INDEXER, p, 0, all));
@@ -9001,7 +9032,26 @@ fn qwen_vl_tower(mut d: Described, c: &ModelConfig, deep_ok: bool, place: &'stat
 pub const LAST_LAYER_NOT_FULL: &str =
     "the last of layer_types is not full_attention: transformers runs the last layer as a full attention whatever the list says, with tensors of that shape";
 
+/// The models a Gemma 4 description reads: Gemma 4's text model, or EmbeddingGemma 2's text encoder (`gemma4_as`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum G4Form {
+    Gemma4,
+    EmbeddingGemma2,
+}
+
 fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+    gemma4_as(tc, prefix, mt, tied_top, G4Form::Gemma4)
+}
+
+/// Gemma 4's text model, or (`G4Form::EmbeddingGemma2`) EmbeddingGemma 2's text encoder (transformers' `EmbeddingGemma2TextModel`): Gemma 4's layers
+/// (sandwich norms, q and k norms with weights and a weightless v norm, scale 1, the layer scalar after the per-layer branch), read both ways by its
+/// embedding pass (an encoder's: no causal mask), its sliding layers' window two-sided (`Attn::two_sided`: the release's `sliding_window` is the
+/// inclusive radius, so the window is one more), its global layers' head and key-value heads from `per_layer_config` (512 and 1, the keys their own
+/// products), its per-layer inputs projection-only (`PerLayerIn::own` false: the normed projection of the scaled embedding, no table, no blend), the
+/// branch under `ple_block.` and the projection and its norm under `ple.`. The projection to `embedding_dim` after the final norm is the embedding
+/// path's (src/embed.rs `Spec::read`), not the description's; the vision and audio towers are left by name.
+fn gemma4_as(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, form: G4Form) -> Result<Described> {
+    let eg2 = form == G4Form::EmbeddingGemma2;
     let k = Keys::new(tc, mt);
     // (transformers' Gemma 4 ties the head to the embedding unless the config says otherwise, where Llama and Qwen default to a head of their own)
     let (d, layers, vocab, eps, tied) = common(&k, tied_top.or(Some(true)))?;
@@ -9016,7 +9066,8 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     // (with neither, the config class's own: 512, whatever the sliding layers' head is)
     let ghd = k.opt_usize("global_head_dim")?.or(per_first("head_dim")).unwrap_or(if per.is_some() { hd } else { 512 });
     let k_eq_v = k.bool("attention_k_eq_v", false)?;
-    let gkv = if k_eq_v { k.opt_usize("num_global_key_value_heads")?.or(per_first("num_key_value_heads")).unwrap_or(kv) } else { kv };
+    // (EmbeddingGemma 2's global layers: fewer key-value heads, each its own keys and values, as per_layer_config says)
+    let gkv = if k_eq_v || eg2 { k.opt_usize("num_global_key_value_heads")?.or(per_first("num_key_value_heads")).unwrap_or(kv) } else { kv };
     k.opt_usize("num_global_key_value_heads")?;
     let window = k.usize("sliding_window")?;
     let max_pos = k.opt_usize("max_position_embeddings")?;
@@ -9025,6 +9076,10 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     // per-layer inputs (E2B, E4B): `ple` values a layer for each token, from a second table of `vocab_size_per_layer_input` rows
     let ple = k.opt_usize("hidden_size_per_layer_input")?.unwrap_or(0);
     let ple_vocab = k.opt_usize("vocab_size_per_layer_input")?;
+    // (EmbeddingGemma 2: the width its embedding path projects the pooled vector to, and its projection-only per-layer inputs)
+    if eg2 && (k.usize("embedding_dim")? == 0 || ple == 0 || ple_vocab.is_some()) {
+        return err(format!("{mt}: an encoder of no embedding width, or per-layer inputs of {ple} values from a table ({ple_vocab:?} rows)"));
+    }
     // KV sharing (E2B, E4B): the last `shared` layers' queries attend to the keys and values of the last earlier layer of their type; with the
     // double-wide MLP those layers' intermediate width is twice the config's
     let shared = k.opt_usize("num_kv_shared_layers")?.unwrap_or(0);
@@ -9108,7 +9163,8 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             kv_heads: kvh,
             head_dim: h,
             v_head_dim: h,
-            window: sliding.then_some(window),
+            // (EmbeddingGemma 2's window: the keys within the radius on either side, the query's own among them)
+            window: sliding.then_some(if eg2 { window + 1 } else { window }),
             sinks: false,
             rope: Some(if sliding { sl.clone() } else { gl.clone() }),
             q_norm: Some(n),
@@ -9136,6 +9192,7 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: eg2 && sliding,
         };
         let p = names::GEMMA.layer(prefix, l);
         let own_kv = kv_from.is_none();
@@ -9176,14 +9233,14 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         blocks.push(Block { norm_in: n, body: Body::Ffn(Ffn::Mlp(gated(act))), norm_out: Some(n), residual: mlp_res });
         roles.push(f);
         if ple > 0 {
-            let g = names::roles(part::GEMMA_PER_LAYER, &p, 0, all);
+            let g = names::roles(if eg2 { part::EG2_PER_LAYER } else { part::GEMMA_PER_LAYER }, &p, 0, all);
             shape_roles(&mut shapes, &g, &[("gate", vec![ple, d]), ("proj", vec![d, ple]), ("norm_out", vec![d]), ("res_scale", vec![1])]);
             let norm_in = Norm { kind: NormKind::Identity, weight: NormWeight::None, eps, rounding: Rounding::F32 };
             blocks.push(Block { norm_in, body: Body::PerLayer(PerLayer { layer: l, act }), norm_out: Some(n), residual: Residual::AddThenScale });
             roles.push(g);
         }
     }
-    let per_layer = (ple > 0).then(|| PerLayerIn { dim: ple, layers, vocab: ple_vocab.unwrap_or(vocab), norm: n });
+    let per_layer = (ple > 0).then(|| PerLayerIn { dim: ple, layers, vocab: ple_vocab.unwrap_or(vocab), norm: n, own: !eg2 });
     let desc = ModelDesc {
         hidden: d,
         vocab,
@@ -9196,11 +9253,11 @@ fn gemma4(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         vision: None,
         rope: None,
     };
-    let mut out = finish(&k, desc, &names::GEMMA, prefix, roles, 0)?;
+    let mut out = finish(&k, desc, if eg2 { &names::EMBEDDING_GEMMA2 } else { &names::GEMMA }, prefix, roles, 0)?;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(pl) = per_layer {
-        let x = names::roles(part::GEMMA_PER_LAYER_IN, prefix.trim_end_matches('.'), 0, all);
+        let x = names::roles(if eg2 { part::EG2_PER_LAYER_IN } else { part::GEMMA_PER_LAYER_IN }, prefix.trim_end_matches('.'), 0, all);
         shape_roles(&mut shapes, &x, &[("ple_embed", vec![pl.vocab, layers * ple]), ("ple_proj", vec![layers * ple, d]), ("ple_norm", vec![ple])]);
         out.extra.extend(x);
     }
@@ -10253,6 +10310,7 @@ fn beam(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>)
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::HF.layer(prefix, l);
         let ar = names::roles(part::BEAM_ATTN, &p, 0, all);
@@ -12161,6 +12219,7 @@ fn muse(c: &ModelConfig) -> Result<Described> {
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::MUSE.layer(prefix, l);
         blocks.push(Block {
@@ -12526,6 +12585,7 @@ fn muse_glimmer(c: &ModelConfig) -> Result<Described> {
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let p = names::MUSE_GLIMMER.layer(prefix, l);
         let (ar, fr) = (names::roles(part::GLIMMER_ATTN, &p, 0, all), names::roles(part::GEMMA_MLP, &p, 0, |r| r != "res_scale"));
@@ -15154,6 +15214,7 @@ fn nemotron_h(tc: &Map<String, Value>, cv: &Convention, mt: &str) -> Result<Desc
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         }
     };
     let moe_keys =

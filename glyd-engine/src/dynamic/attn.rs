@@ -1904,6 +1904,7 @@ mod tests {
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         }
     }
 

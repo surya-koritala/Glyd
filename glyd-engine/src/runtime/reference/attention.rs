@@ -39,6 +39,9 @@ pub struct KvCache {
     pub prompt: Option<u32>,
     /// With DASH's router (`IndexForm::Dash`): what the sequence's last query read (`DashRead`: its keys, their biases, the blocks and their priors).
     pub dash: Option<DashRead>,
+    /// The input is read both ways (an embedding model's pass, `model::RefModel::hidden_rows`): a query reads every key of the cache, those at positions
+    /// after its own too, within its window on either side where the window is two-sided (`Attn::two_sided`). False: a key at or before the query alone.
+    pub both: bool,
 }
 
 /// Whether the query at position `pos` attends to the key at position `key` (at or before it) under the attention's window: every key with none; the last
@@ -47,6 +50,8 @@ pub struct KvCache {
 pub fn in_window(a: &Attn, prompt: Option<u32>, pos: u32, key: u32) -> bool {
     match a.window {
         None => true,
+        // (a two-sided window, EmbeddingGemma 2's: the key's distance either way, the keys after the query read in a pass that reads both ways)
+        Some(w) if a.two_sided => pos.abs_diff(key) < w as u32,
         Some(w) => pos - key < w as u32 || (a.prompt_kept && prompt.is_none_or(|p| key < p)),
     }
 }
@@ -961,7 +966,20 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
             a.indexer.is_some()
         ));
     }
-    let seen: Vec<usize> = (0..src.pos.len()).filter(|&j| src.pos[j] <= pos && in_window(a, src.prompt, pos, src.pos[j])).collect();
+    // (a pass that reads both ways: an attention of plain keys, whose window is none or two-sided)
+    if src.both && (a.indexer.is_some() || a.prompt_kept || a.rel.is_some() || a.conv.is_some() || (a.window.is_some() && !a.two_sided)) {
+        return err(format!(
+            "attention: a pass that reads both ways over an indexer {}, a window of {:?} (two-sided {}), the prompt kept {}, relative positions {} or a \
+             convolution {}: each reads the keys before a query alone",
+            a.indexer.is_some(),
+            a.window,
+            a.two_sided,
+            a.prompt_kept,
+            a.rel.is_some(),
+            a.conv.is_some()
+        ));
+    }
+    let seen: Vec<usize> = (0..src.pos.len()).filter(|&j| (src.both || src.pos[j] <= pos) && in_window(a, src.prompt, pos, src.pos[j])).collect();
     // (the tokens attended to: one list for every head, or with the block-max indexer a list a KV head)
     let mut records = None;
     // (DASH: the local window and the remote blocks its router reads, each remote key with its block's bias; the keys from the prompt's end on are
@@ -1143,6 +1161,7 @@ mod tests {
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let mut p = Params::new();
         let bfv = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<_>>();

@@ -191,9 +191,29 @@ impl CpuModel {
     }
 }
 
+/// The slot an embedding model's input runs in on the CPU backend (`ModelStep::hidden`): none a sequence of the server's has, emptied after each input.
+const EMBED_SLOT: u32 = u32::MAX;
+
 impl ModelStep for CpuModel {
     fn window(&self) -> usize {
         self.ctx
+    }
+    // (an embedding model's input: run whole in a slot of its own, read both ways where the model reads so, every block of it the reference's)
+    fn embeds(&self, _both_ways: bool) -> Result<()> {
+        Ok(())
+    }
+    // (the reference runs an input read both ways whole, whatever its length: the context bounds it)
+    fn both_most(&self) -> usize {
+        self.ctx
+    }
+    fn hidden(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
+        if tokens.is_empty() || tokens.len() > self.ctx {
+            return err(format!("an input of {} tokens, where the context holds {}", tokens.len(), self.ctx));
+        }
+        self.m.use_slot(EMBED_SLOT);
+        let rows = self.m.hidden_rows(tokens, both_ways);
+        self.m.use_slot(0);
+        Ok(rows?.concat())
     }
     fn chunk(&self) -> usize {
         self.chunk

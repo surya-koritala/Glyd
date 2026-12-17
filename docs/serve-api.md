@@ -643,11 +643,13 @@ embedding model where its files say how its token rows become one vector: senten
 folder's `config.json` gives the mode, and a Normalize module after it, as `1_Pooling/config.json` and `config_sentence_transformers.json` hold them), or a
 `pooling` key in its `config.json`. The modes are sentence-transformers' (`cls`, `mean`, `max`, `mean_sqrt_len_tokens`, `weightedmean`, `lasttoken`); a
 `default_prompt_name` puts its prompt before every input. A model whose config says `is_causal: false` reads every token of an input from every other, after
-it too: such an input runs in one pass of at most the prompt chunk's tokens. The engine gives each token's final normed hidden state; the pooling, the
+it too: such an input runs in one pass of at most the prompt chunk's tokens on a GPU (on the CPU backend, `--device cpu`, of up to the context's). The engine gives each token's final normed hidden state; the pooling, the
 normalisation and a cut are made on the host in f32. sentence-transformers' Dense modules after the pooling are read too (each its folder's `config.json`
 and `model.safetensors`: `in_features`, `out_features`, `bias`, `activation_function` Identity, Tanh (its default) or Sigmoid), run on the host in f32 with
 f64 sums; the vector's width is the last one's outputs. Releases read: the plain dense kind (Llama, Mistral, Qwen layouts, and Ministral 3 alone or inside
-Mistral 3's wrapper, its text model alone, where it reads both ways). Not read yet: several modes side by side, a pooling that leaves a prompt's tokens out,
+Mistral 3's wrapper, its text model alone, where it reads both ways), and on the CPU backend EmbeddingGemma 2 (an encoder by its type: every token read
+from every other, its sliding layers' window on both sides of a token, its per-layer inputs, and its projection after the final norm made after the mean
+pooling, before the Normalize module; its text alone; on a GPU it is refused by name for now). Not read yet: several modes side by side, a pooling that leaves a prompt's tokens out,
 encoders (BERT-style models).
 
 - `/v1/embeddings`: `input` a string, a list of strings, a list of token ids or a list of such lists; `encoding_format` `float` (the default) or `base64`
