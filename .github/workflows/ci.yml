@@ -353,10 +353,21 @@ jobs:
               # Main's pushes run one at a time and a newer one supersedes one still waiting (the workflow's `concurrency`), and a run that failed is
               # followed by more: so a push to main is checked against the newest push to main whose run passed, where it is among main's last 300
               # commits (else against main before it, as above). Every commit then lies in the range of a run that passed, or of the run that fails.
-              git fetch -q --no-tags --depth=300 origin "$GITHUB_SHA" 2> /dev/null || true
-              green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2> /dev/null) || green=""
-              if [[ "$green" =~ ^[0-9a-f]{40}$ ]] && [ "$green" != "$GITHUB_SHA" ] && git merge-base --is-ancestor "$green" HEAD 2> /dev/null; then
+              # Fails closed: where that push cannot be read or found (the API, an empty answer, a commit past the 300), the run reads every file as
+              # changed (against the empty tree) and so runs every check its paths could ask for.
+              empty=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+              if ! git fetch -q --no-tags --depth=300 origin "$GITHUB_SHA" 2> /dev/null; then
+                base=$empty; echo "::notice::main's history could not be fetched: every check by its paths"
+              elif ! green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2> /dev/null); then
+                base=$empty; echo "::notice::main's last push whose run passed could not be read: every check by its paths"
+              elif ! [[ "$green" =~ ^[0-9a-f]{40}$ ]]; then
+                base=$empty; echo "::notice::no push to main whose run passed was found: every check by its paths"
+              elif [ "$green" = "$GITHUB_SHA" ]; then
+                echo "main's last push whose run passed is this commit: against main before it"
+              elif git merge-base --is-ancestor "$green" HEAD 2> /dev/null; then
                 base=$green; echo "against main's last push whose run passed, ${green:0:10}"
+              else
+                base=$empty; echo "::notice::main's last push whose run passed, ${green:0:10}, is not among the last 300 commits: every check by its paths"
               fi
               # (the push of a batch's merge builds and tests nothing again: the batch's gate ran them on this tree; where the range holds any other
               # push, a pull request merged by its author, everything by its paths)
@@ -1248,9 +1259,14 @@ jobs:
             chosen=$(echo "$ASKED" | tr ' ' '\n')
           elif [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = merge_group ] || [ "$GITHUB_EVENT_NAME" = push ]; then
             # (a push: against the commit `changes` read it against, main's last push whose run passed)
+            # (fails closed: a base that cannot be read, or the empty tree `changes` used for one it could not find, fuzzes every target)
             from=HEAD^1
-            if [ "$GITHUB_EVENT_NAME" = push ] && [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && git fetch -q --no-tags --depth=1 origin "$BASE"; then from=$BASE; fi
-            git diff --no-renames --name-only "$from" HEAD | grep -v '\.md$' | tee "$RUNNER_TEMP/changed" || true
+            if [ "$GITHUB_EVENT_NAME" = push ]; then
+              if [ "$BASE" = 4b825dc642cb6eb9a060e54bf8d69288fbee4904 ] || ! [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || ! git fetch -q --no-tags --depth=1 origin "$BASE"; then from=""; else from=$BASE; fi
+            fi
+            if [ -z "$from" ]; then : > "$RUNNER_TEMP/changed"; echo "every target: the base of this push could not be read"
+            else git diff --no-renames --name-only "$from" HEAD > "$RUNNER_TEMP/all-changed" || { echo "::error::the changed files could not be read"; exit 1; }
+              grep -v '\.md$' "$RUNNER_TEMP/all-changed" | tee "$RUNNER_TEMP/changed" || true; fi
             want=$(bash .github/scripts/fuzz-targets.sh < "$RUNNER_TEMP/changed")
             echo "targets of the changed files: ${want:-none known, so all}"
             if [ -n "$want" ] && [ "$want" != all ]; then
