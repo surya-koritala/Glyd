@@ -5,8 +5,11 @@ GPU cannot hold it or the work is spread over several computers. Starlings (our 
 and carries the tensors between them; any program that speaks the frames below can. Each worker holds only its layers'
 weights, keys and values; together they give the whole model's tokens and logits, bit for bit.
 
-`glyd-engine rangeworker` (src/dynamic/range.rs) is the process, in the release build; the engine's stage is
-`Dyn::new_stage` (glyd-engine/src/dynamic/mod.rs); the proof is `glyd-engine rangecheck`, a development build's. The numbers are from one run on an
+`glyd-engine rangeworker` (src/dynamic/range.rs) is the process, in the release build. It loads its layers with the stage
+loader that `serve --split` cuts a model over GPUs with (`split::ranged`: the dynamic route's loaders and the dense
+lowering's, every expert of the stage on its GPU), so every model description that `serve --split` cuts runs as workers;
+another is refused at start, in the loader's words, before a weight is read. The proof is `glyd-engine rangecheck`, a
+development build's. The numbers are from one run on an
 RTX 4080 SUPER with Qwen3.5-9B: [benchmarks/gpu/rtx4080s-range-2026-10-20](../benchmarks/gpu/rtx4080s-range-2026-10-20/README.md).
 `glyd-range/1` is what `describe` says in `protocol`; a change that breaks a client of this page gets a new number.
 
@@ -22,9 +25,26 @@ The whole model on one GPU is the stage `0..layers`: the same code, the same ker
 the stages reproduce it bit for bit: a cut adds two copies (GPU to host, host to GPU) of tensors the whole model keeps on
 the GPU between two layers, and nothing else.
 
-## The boundary (Qwen3.5, 3.6, 3.8 dense)
+## The boundary
 
-What the whole-model path has live between layer `l` and layer `l + 1` of Qwen3.5 is a pair, not one tensor:
+What a stage hands the next is what the whole-model path has live between layer `l` and layer `l + 1`: the engine's
+slots that a later operation reads (`Dyn::boundary`), each bf16 `[rows, width]`, the residual X first. `describe` lists
+them (`boundary.tensors`: name, slot, shape) before anything is loaded, from the model's description lowered from its
+config; `prepare` checks that the loaded stage hands over exactly those. Random models of the layouts, as `describe` says:
+
+| layout (random case) | tensors after the residual | bytes a row |
+| :--- | :--- | :--- |
+| Qwen3.5 (qwen35), plain dense (dense) | mlp_out | 4 x hidden |
+| described layers (granite), with experts (granite-moe) | h, mlp_out, o | 8 x hidden |
+| described layers with experts (mellum, cohere2-moe, minimax) | mlp_out | 4 x hidden |
+| Kimi-K3 (kimi), AliceAI, Inkling 2 | blk (the completed blocks, 2 or 3 x hidden) | 6 or 8 x hidden |
+| GLM-5.3-Flash (glm), DeepSeek-V4, Hunyuan | h, o, s (the four residual streams) | 14 x hidden |
+
+A stage after the first whose layers read the chunk's token ids (an n-gram memory's rows, a hash-routed block of experts:
+Hunyuan's and Qwen3.8-Flash-Next's layouts) says `boundary.tokens: true`; its `run_chunk` then carries `tokens` (exactly
+its `rows`, each in the vocabulary) beside `rows` and the body. Any other later stage refuses `tokens`.
+
+Qwen3.5's, in full: a pair, not one tensor:
 
 | order | name | slot | what | shape | dtype |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -89,7 +109,7 @@ before anything is allocated, and the worker ends (the stream is not trusted pas
 
 | op | request | reply |
 | :--- | :--- | :--- |
-| `describe` | | `protocol`, `build`, `incarnation`, `pid`, `model` (dir, family, layers, hidden, vocab, level), `stage` (layers, first, last, embedding, final_norm, lm_head, sampling), `boundary` (dtype, byte_layout, bytes_per_row, tensors, in, out, positions), `state` (kv, recurrent, reset, verify), `limits` (context_tokens, chunk_tokens, max_head_bytes, max_body_bytes, sessions: `--sessions`, 1 by default, kept_replies, kept_reply_bytes, head_rows: the last stage's `--head-rows`, 0 on the others, verify_rows: 8), `ops`, `device` |
+| `describe` | | `protocol`, `build`, `incarnation`, `pid`, `model` (dir, family, layers, hidden, vocab, level), `stage` (layers, first, last, embedding, final_norm, lm_head, sampling), `boundary` (dtype, byte_layout, bytes_per_row, tensors, tokens, in, out, positions), `state` (kv, recurrent, reset, verify), `limits` (context_tokens, chunk_tokens, max_head_bytes, max_body_bytes, sessions: `--sessions`, 1 by default, kept_replies, kept_reply_bytes, head_rows: the last stage's `--head-rows`, 0 on the others, verify_rows: 8), `ops`, `device` |
 | `inspect` | | `available` false before `prepare`; after it: `layers` [{layer, kind, weights_bytes, kv_bytes_per_token, state_bytes}], `embedding_bytes`, `lm_head_bytes`, `small_tensors_bytes`, `kv_bytes_per_token`, `state_bytes`, `boundary_bytes_per_token`, and the allocation (below) |
 | `prepare` | | loads the stage: `instance` (a handle), `load_s`, `describe`, `weights_bytes`, `kv_bytes`, `state_bytes`, `scratch_bytes`, `engine_bytes`, `peak_bytes`, `device` {name, compute_capability, free_bytes, total_bytes}. A second `prepare` is refused until `unload` |
 | `commit` | `instance` | `committed`, `ready`. Nothing runs before it |
@@ -289,8 +309,11 @@ tokenizer and chat template `--workers` needs; `qwen35-wide` is the other dense 
   session's 256 tokens and logits equal to its own whole-model run, bit for bit, with the passes of the two in turn,
   plain, drafted and mixed, and one session cancelled and ended half way
   ([rtx4080s-range-sessions-2026-10-22](../benchmarks/gpu/rtx4080s-range-sessions-2026-10-22/README.md)).
-- Other families run as stages in `Split` (Gemma 4, Nemotron, GLM: `splitcheck` across two GPUs); the worker and
-  `rangecheck` take Qwen3.5 only for now.
+- Every layout `serve --split` cuts (above): CI's GPU job runs `rangecheck --workers` on random models of the Qwen3.5
+  layout, the plain dense kind, the described layers (Granite's), the described layers with experts (Mellum's), Kimi-K3's
+  and GLM-5.3-Flash's, in two stages and three, every token and logit against the whole model in one process. A model
+  whose description no loader cuts (Gemma 4's layers, which end in a scalar after their add) does not start: the worker
+  says so in the loader's words. A stage may not begin inside layers that one stage keeps together (`stage_starts`).
 - Speed is not the point here and not tuned: a chunk's boundary goes GPU to host to GPU through pipes (16 KiB a token).
 
 ## Known limits
@@ -302,12 +325,12 @@ tokenizer and chat template `--workers` needs; `qwen35-wide` is the other dense 
   first, and the LM head is not one the engine makes room to decode. A prefill chunk's rows are not one-row steps: their logits
   equal the whole model's on the same chunk, not a decode step's (the tokens agreed on 8 of 8 rows in the record run);
   a verify chunk's rows are (above).
-- Verify chunks: Qwen3.5 only (the worker's family), at most 8 rows (the products' one-row kernel), greedy checks on the
+- Verify chunks: linnet only (the level whose verify pass is checked bit for bit; Qwen3.5's), at most 8 rows (the products' one-row kernel), greedy checks on the
   caller's side. A rewind reaches back one verify chunk only. The exactness is measured on the 4080 SUPER (Ada) with the
   linnet layout; another GPU or layout whose product of 2 to 8 rows takes another kernel than one row's would not be exact.
 - `inspect` is the loaded stage's allocation, not a plan from the config.
 - A cancel cannot interrupt a chunk's GPU pass; it takes effect at the chunk's end (a 1,024-token prefill chunk of half
   the 9B model is about 100 ms on the 4080 SUPER).
 - Transport security, multi-machine networking and a process owner are the caller's (Compute's); the worker is pipes only.
-- `rangecheck` is in a development build only; the release build has the worker. CI checks the worker without a GPU;
-  the GPU proof is a `rangecheck --workers` run by hand.
+- `rangecheck` is in a development build only; the release build has the worker. CI checks the worker without a GPU
+  (describe, the boundary of each layout, the refusal) and with one (`rangecheck --workers`, above).
