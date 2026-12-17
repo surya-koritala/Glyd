@@ -168,6 +168,17 @@ zero) are planned; until then a floor of one replica (`minReplicas: 1`, the defa
 
 A support bundle of a replica: `kubectl exec POD -- glyd doctor --report`.
 
+Autoscaling (`autoscaling.enabled`) has no alert of its own; what to look at when the count does not do what you expect:
+
+| What you see | Why it can be | What to do |
+| :--- | :--- | :--- |
+| The count stays at `minReplicas` under load | KEDA cannot read the signals: a wrong `autoscaling.keda.prometheus` address, a Prometheus that needs `authenticationRef`, or a `metricSelector` that picks no series | `kubectl describe scaledobject NAME -n NS` (NAME: the release's, as `kubectl get scaledobject` lists it) (its conditions say which trigger failed); run the trigger's query in Prometheus; with `engine: hpa`, `kubectl describe hpa` and the metrics adapter's rules |
+| The count rises, then the new pods sit not ready | a replica's cold start (scheduling on a GPU node, the image, the model's load) is longer than `behavior.scaleUp.stabilizationWindowSeconds`, so each poll asks for another | raise the scale-up window to about a replica's cold start (the table above); keep the cache volume so a start does not download |
+| The count moves up and down under steady load | the signal sits at its target, inside no band | `autoscaling.tolerance` (Kubernetes with the HPA's configurable tolerance), a longer `scaleDown.stabilizationWindowSeconds`, or a target further from the steady load |
+| The count stays up long after the load ends | by design: down slow, after 10 minutes below the targets (`scaleDown.stabilizationWindowSeconds`), then one pod each 5 minutes | shorten the scale-down window and period where replicas are cheap to start again; `kubectl describe hpa` shows which signal holds the count |
+| With scale to zero, a first request is refused after a while | no replica became ready within `scaleToZero.coldStartTimeout` (10 minutes), or the reply's headers took past `responseHeaderTimeout` | the new pod's events and log (no GPU node free, a download); raise the timeouts for a large model; a request that streams gets its headers at once |
+| With scale to zero, requests go straight to the Service and fail at 0 | the client does not go through the interceptor, or its Host is not one of `scaleToZero.hosts` | send to `keda-add-ons-http-interceptor-proxy` in KEDA's namespace with a listed Host |
+
 ## Several nodes: LeaderWorkerSet
 
 `leaderWorkerSet.enabled` makes the pods a LeaderWorkerSet (its controller must be installed): one group a replica, restarted whole, its leader
