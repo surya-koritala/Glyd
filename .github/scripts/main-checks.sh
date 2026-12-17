@@ -3,7 +3,7 @@
 # full-ci):
 #
 #   main-checks.sh gate    on a push to main whose gate failed: opens the one issue "Main: slow checks failing", or adds to it, with the failing jobs and
-#                          the two latest merges (each passed its own gate; pull requests need not be up to date with main). Not where every job that
+#                          the pull requests landed since main's last push whose run passed (the two latest merges where that cannot be read). Not where every job that
 #                          failed died with its runner (runner-lost.sh: the scaler runs them again), nor where the commit is no longer main's head and a
 #                          later commit's gate has passed.
 #   main-checks.sh full    on main, when a full run ended: a failure opens or adds to that issue with the commits since main's last full run that passed
@@ -151,15 +151,27 @@ case "${1:-}" in
   gate)
     failed=$(failed_jobs) || { failed="(the run's jobs could not be read: see the run)"; : > "$tmp/failed"; echo "$failed" > "$tmp/own"; }
     nothing_to_open "$gate_job" '.event == "push"'
-    merges=$(gh api "repos/$GH_REPO/commits?sha=$SHA&per_page=2" | commit_lines) || merges="(could not be read)"
+    # (the pull requests landed since main's last push whose run passed: this run checked all of them, ci.yml's `changes`; the two latest merges where
+    # that run cannot be read)
+    green=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2> /dev/null) || green=""
+    landed=""
+    if [[ "$green" =~ ^[0-9a-f]{40}$ ]] && [ "$green" != "$SHA" ]; then
+      landed=$(gh api "repos/$GH_REPO/compare/$green...$SHA" --jq '.commits' 2> /dev/null | commit_lines | grep -E '^- [0-9a-f]+ (Land #[0-9]+|.*\(#[0-9]+\)$)') || landed=""
+    fi
+    if [ -z "$landed" ]; then merges=$(gh api "repos/$GH_REPO/commits?sha=$SHA&per_page=2" | commit_lines) || merges="(could not be read)"; fi
     {
       echo "The fast gate failed on main at ${SHA:0:10}: $(run_url)"
       echo
       echo "Jobs that failed:"
       echo "${failed:-"(none failed outright: see the run)"}"
       echo
-      echo "The two latest merges (each passed its own gate; pull requests need not be up to date with main, so two that passed apart can fail together):"
-      echo "$merges"
+      if [ -n "$landed" ]; then
+        echo "The pull requests landed since main's last run that passed (${green:0:10}); the slow checks run after the merge, so one of these broke it:"
+        echo "$landed"
+      else
+        echo "The two latest merges (each passed its own gate; pull requests need not be up to date with main, so two that passed apart can fail together):"
+        echo "$merges"
+      fi
       echo
       echo "Fixing main comes first. This issue closes on the next full run of main that passes (one the GPU job has also passed since its failure here, as a"
       echo "full run does not run it; a failure of the GPU job alone closes on its next pass on main)."
@@ -359,6 +371,16 @@ GH
     lost_run 48555046484 failure "Process completed with exit code 1." "moecheck peak GPU memory: 12410 MiB (0 MiB before it) of the card's 16376 MiB" "$gpu1"
     out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=48555046484 SHA=$head_sha DRY_RUN=1 bash "$0" gate 2>&1) || bad "gate: the GPU part failed ended $?: $out"
     case "$out" in *"would open"*"1 of 2"*"<!-- main-checks: gpu -->"*) ;; *) bad "gate: a GPU part failed of itself did not open the issue as the GPU job's: $out" ;; esac
+    # (the same with main's last push that passed known: the pull requests landed since it are named, a batch's members and one merged by its author)
+    green_sha=1111111111111111111111111111111111111111
+    jq -n --arg s "$green_sha" '{workflow_runs: [{head_sha: $s}]}' > "$(put "repos/owner/repo/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1")"
+    jq -n '{commits: [{sha: "aaaaaaaaaaaa", commit: {message: "Land #1201\n\nSigned-off-by: x"}}, {sha: "bbbbbbbbbbbb", commit: {message: "A fix of the engine (#1202)"}},
+      {sha: "cccccccccccc", commit: {message: "Merge pull request #1203 from owner/land/batch-1217-1800"}}, {sha: "dddddddddddd", commit: {message: "Land #1204"}}]}' \
+      > "$(put "repos/owner/repo/compare/$green_sha...$head_sha")"
+    out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=48555046484 SHA=$head_sha DRY_RUN=1 bash "$0" gate 2>&1) || bad "gate: with a run that passed ended $?: $out"
+    case "$out" in *"landed since main's last run that passed (1111111111)"*"Land #1201"*"(#1202)"*"Land #1204"*) ;; *) bad "gate: the pull requests landed since the last run that passed were not named: $out" ;; esac
+    case "$out" in *"Merge pull request #1203"*) bad "gate: a batch's merge commit was listed as a pull request: $out" ;; esac
+    rm -f "$(put "repos/owner/repo/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1")"
     # (Starlings' nightly: run 49455754055 on 2026-12-15, its dependency policy failed of itself on a yanked crate, opens the issue marked as a Starlings
     # night's; a night whose only failed jobs died with their runners opens nothing)
     lost_run 49455754055 failure "Process completed with exit code 1." "advisories FAILED, bans ok, licenses ok, sources ok" "Dependency policy"
@@ -368,7 +390,8 @@ GH
     out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=49455754056 SHA=$head_sha RESULT=failure DRY_RUN=1 bash "$0" starlings 2>&1) || bad "starlings: ended $?: $out"
     case "$out" in *"would open"* | *"would add"*) bad "starlings: a night whose job died with its runner opened the issue: $out" ;; esac
     echo "main-checks selftest: run 48555046481 (a job lost with its spot machine) opens nothing, at the gate and in a full run; a test failed of itself opens the issue;"
-    echo "  a part of the GPU tests lost with its machine opens nothing, and one failed of itself opens it marked as the GPU job's; a Starlings night that failed"
+    echo "  a part of the GPU tests lost with its machine opens nothing, and one failed of itself opens it marked as the GPU job's, naming the pull requests"
+    echo "  landed since main's last run that passed; a Starlings night that failed"
     echo "  opens it marked as Starlings', one whose job died with its runner opens nothing"
     ;;
 

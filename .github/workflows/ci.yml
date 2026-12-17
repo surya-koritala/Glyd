@@ -4,14 +4,22 @@ name: CI
 # on a version tag or by hand, keep the runners, or are pieces this one calls: .github/scripts/check-one-ci.sh holds it). The job `changes` decides what a
 # run checks:
 #
-# THE GATE, on every pull request, merge-queue entry and push to main (never cancelled on main): `Checks` (formatting, clippy, the dependency policy, the
-# versions, the tree's size, every commit's sign-off and the workflow files, each a step of its own; the required checks `Tree size` and `signoff` report two of
-# them), Build & Test (the codec, the store and the glyd-gpu crate) and the engine's Linux x86_64 tests (development build, three parts side by side); and where
-# (ONCE a change: a same-repository pull request that is not a landing batch, a branch `land/...`, runs only the checks that read the tree, and the push a
-# batch's merge makes does not build or test again: see `batched` in the job `changes`)
-# a change touches their files: the recorded plans, the kernels' compile (nvcc and HIP), the installers, the site (deployed from main), the container images,
-# the CPU pack, the release signing, the winget manifests, Ibis, the fuzz targets that read the changed parsers, Starlings, and the real-GPU tests (a pull
-# request labeled `gpu`, a push to main that changes the engine). `Fast gate` passes when each of these passed or was skipped by design.
+# THE GATE, on every pull request, merge-queue entry and push to main: `Checks` (formatting, clippy, the dependency policy, the versions, the tree's size,
+# every commit's sign-off and the workflow files, each a step of its own; the required checks `Tree size` and `signoff` report two of them), Build & Test (the
+# codec, the store and the glyd-gpu crate) and the engine's Linux x86_64 tests (development build, in parts side by side), each where the change reaches its
+# crates (.github/scripts/crates.sh: a crate's files, a Cargo.lock entry among its dependencies, a crate it depends on); and where a change touches their
+# files: the kernels' compile (nvcc and HIP), the installers, the site (deployed from main), the container images, the CPU pack, the release signing, the
+# winget manifests, Ibis and Starlings. `Fast gate` passes when each of these passed or was skipped by design.
+# ONCE a change: a same-repository pull request that is not a landing batch (a branch `land/...`) runs only the checks that read the tree; its builds and
+# tests run on its batch; and the push a batch's merge makes does not build or test them again (`batched` in the job `changes`).
+#
+# AFTER THE MERGE, on main (the push a merge makes; `slow` in the job `changes`): the slow checks, by the paths main got since its last push whose run
+# passed: the real-GPU tests (both parts; every family's logits among them where a family, a kernel or the logits' fixtures changed), the recorded plans,
+# the Metal backend on GitHub's macOS and the fuzz targets' build (and a minute of each target that reads a changed parser). A landing batch does not wait
+# for them. Main's pushes run one at a time, a newer one superseding one still waiting; the GPU job waits for a GPU machine (it is never skipped because none
+# is online: the runner keeper starts one for a job that waits). A failure opens or adds to the issue "Main: slow checks failing", naming the pull requests
+# landed since main's last run that passed, and the lander stops until it closes. So what a batch changes reaches main checked by the gate alone and is
+# under these checks for the length of one such run (about 30 minutes with two GPU machines; longer while it waits for one).
 #
 # THE FULL RUN: every two hours when main has changed since its last full run, nightly (once a night: of three timers, the first that GitHub runs), by hand
 # (gh workflow run ci.yml --ref main [-f commit=<a commit>], which no push stops: a release's commit is tested so right after its pull request merges), and on a
@@ -29,8 +37,9 @@ name: CI
 # task): a job cancelled, never run, or skipped because a job it needs did not pass fails them (.github/scripts/ci-result.sh).
 #
 # A pull request no longer proves before it merges (unless labeled full-ci): Windows, macOS and aarch64 Linux, the release build's tests, the minimum Rust
-# version and the recorded plans outside the planner's files. A failure there is found on main within two hours, and always before a release: a failed gate on
-# main, or a failed full run of main, opens or updates the one issue "Main: slow checks failing" (.github/scripts/main-checks.sh), and the next full run that
+# version; nor, since they run after the merge, the GPU tests, the recorded plans, Metal and the fuzz targets' build. A failure there is found on main within
+# two hours, and always before a release: a failed gate on main (the run after a merge), or a failed full run of main, opens or updates the one issue
+# "Main: slow checks failing" (.github/scripts/main-checks.sh), and the next full run that
 # passes closes it (where the GPU job failed on main, once it has also passed there since: a full run does not run it; a failure of the GPU job alone closes on
 # its next pass on main). A pull request's run says, without failing, when main's last gate failed.
 #
@@ -106,11 +115,12 @@ on:
 permissions:
   contents: read
 
-# A pull request's older run is cancelled by its newer one; any other run is a group of its own (its run id): no push stops a run of main, a timer's or one
-# by hand (two by hand that need one machine, the GPU, wait for it in turn).
+# A pull request's older run is cancelled by its newer one. Main's pushes are one group: one run at a time, none stopped once it has started, and a newer
+# push supersedes one still waiting (GitHub cancels the waiting run; the newer run reads its changes against main's last push whose run passed, so it checks
+# them). Any other run is a group of its own (its run id): a timer's or one by hand (two by hand that need one machine, the GPU, wait for it in turn).
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-push' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # What this run does: a pull request's, a merge-queue entry's and a push's gate by the paths they change (a skipped job counts as passed for a required
@@ -129,6 +139,8 @@ jobs:
       checks: ${{ steps.diff.outputs.checks }}
       code: ${{ steps.diff.outputs.code }}
       tests: ${{ steps.diff.outputs.tests }}
+      codec: ${{ steps.diff.outputs.codec }}
+      engine: ${{ steps.diff.outputs.engine }}
       versions: ${{ steps.diff.outputs.versions }}
       workflows: ${{ steps.diff.outputs.workflows }}
       chart: ${{ steps.diff.outputs.chart }}
@@ -155,6 +167,8 @@ jobs:
       light: ${{ steps.route.outputs.light }}
       cpu: ${{ steps.route.outputs.cpu }}
       parts: ${{ steps.parts.outputs.parts }}
+      # (the commit this run's changes are read against: the fuzz targets' build reads it on a push)
+      base: ${{ steps.diff.outputs.base }}
     steps:
       # (the runners online, for the route below: listed with GH_RUNNER_TOKEN, as mac-route lists them, before the checkout and by curl alone: no file of
       # the tree runs while the token is in a step's environment (.github/scripts/check-runs-on.sh holds it). A fork's run gets no secret, and none is asked
@@ -226,7 +240,7 @@ jobs:
               fuzz) [[ "$SECONDS_EACH" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::task=fuzz: seconds is a whole number from 1 to 9999"; exit 1; } ;;
               site) [ "$GITHUB_REF" = refs/heads/main ] || echo "::notice::task=site on $GITHUB_REF: the site is built, and deployed only from main" ;;
             esac
-            for k in checks code tests versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpulogits gpubench metal platforms full nightly; do
+            for k in checks code tests codec engine versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpulogits gpubench metal platforms full nightly; do
               v=false
               case "$task/$k" in
                 site/site | metal/metal | gpu/gpu | gpu/gpulogits | gpu-bench/gpubench | cpu-pack/cpupack | fuzz/fuzz) v=true ;;
@@ -239,7 +253,7 @@ jobs:
           # (a full run checks all that a full run of main does, whatever it changes: a pull request labeled full-ci too)
           out() {
             local v=$2
-            case " code versions workflows chart installers plans kernels site sign ibis " in *" $1 "*) [ "${full:-false}" = true ] && v=true ;; esac
+            case " code codec engine versions workflows chart installers plans kernels site sign ibis " in *" $1 "*) [ "${full:-false}" = true ] && v=true ;; esac
             # (the builds and tests run once, on the landing batch: `batched`, set below)
             case " $batched " in *" $1 "*) v=false ;; esac
             # (the signing check needs the repository's token to sign with: never on a fork's pull request)
@@ -252,17 +266,18 @@ jobs:
           # dependency policy, versions, the workflow files, the installers: `code` still says its code changed) and no build, test (`tests`), kernel compile, site build or GPU job (label it
           # `full-ci` to run them on it); and the push a batch's merge makes runs none of them again (its tree is the batch's: main requires the
           # branch up to date), only the site's build and deploy where the site changed. A fork's pull request is gated whole, as before.
-          batched=""
+          # The slow checks run AFTER the merge, on main: a landing batch's gate is what reads the tree and the unit tests of what it changes, and the GPU
+          # tests, every family's logits, the recorded plans, Metal and the fuzz targets' build run on the push its merge makes (`slow` below), by the same
+          # paths, against everything main got since its last run that passed. A failure there opens the rolling issue, which stops the lander.
+          batched=""; slow="plans fuzz gpu gpulogits metal"
           case "$GITHUB_EVENT_NAME" in
             pull_request)
               if [ "$FORK" != true ] && [ "$FULL_LABEL" != true ] && [[ "$HEAD_REF" != land/* ]]; then
-                batched="tests plans kernels site ibis starlings docker cpupack fuzz gpu platforms gpulogits metal"
+                batched="tests codec engine plans kernels site ibis starlings docker cpupack fuzz gpu platforms gpulogits metal"
                 echo "::notice::a pull request outside a landing batch: the checks that read the tree; its builds and tests run on its batch"
-              fi ;;
-            push)
-              if git log -1 --format=%s HEAD | grep -Eq '^Merge pull request #[0-9]+ from [^ ]+/land/'; then
-                batched="tests plans kernels ibis starlings gpu gpulogits metal"
-                echo "::notice::a landing batch's merge: its builds and tests ran on the batch"
+              elif [ "$FORK" != true ] && [ "$FULL_LABEL" != true ]; then
+                batched=$slow
+                echo "::notice::a landing batch: the checks that read the tree and the unit tests of what it changes; $slow run on main after its merge"
               fi ;;
           esac
           case "$GITHUB_EVENT_NAME" in
@@ -306,7 +321,7 @@ jobs:
           out full "$full"; out nightly "$nightly"; out checks true; out gpubench false
           if [ "$diff" = false ]; then
             # (a full run: everything but the checks of files that only a pull request changes; a timer's run with nothing new: nothing)
-            for k in code tests versions workflows chart installers plans kernels site sign ibis; do out "$k" "$full"; done
+            for k in code tests codec engine versions workflows chart installers plans kernels site sign ibis; do out "$k" "$full"; done
             for k in deploy docker cpupack winget starlings; do out "$k" false; done
             out fuzz "$nightly"; out platforms "$full"; out metal "$full"
             # The GPU job, every family's logits among it, in every full run (two-hourly where main changed, nightly, by hand): a landing batch runs it by its
@@ -334,8 +349,34 @@ jobs:
             *)
               # (a push: what it brought, against main before it; its parent where that is not there to read)
               base=HEAD^1
-              if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] && git fetch -q --no-tags --depth=1 origin "$BEFORE" 2> /dev/null; then base=$BEFORE; fi ;;
+              if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] && git fetch -q --no-tags --depth=1 origin "$BEFORE" 2> /dev/null; then base=$BEFORE; fi
+              # Main's pushes run one at a time and a newer one supersedes one still waiting (the workflow's `concurrency`), and a run that failed is
+              # followed by more: so a push to main is checked against the newest push to main whose run passed, where it is among main's last 300
+              # commits (else against main before it, as above). Every commit then lies in the range of a run that passed, or of the run that fails.
+              # Fails closed: where that push cannot be read or found (the API, an empty answer, a commit past the 300), the run reads every file as
+              # changed (against the empty tree) and so runs every check its paths could ask for.
+              empty=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+              if ! git fetch -q --no-tags --depth=300 origin "$GITHUB_SHA" 2> /dev/null; then
+                base=$empty; echo "::notice::main's history could not be fetched: every check by its paths"
+              elif ! green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2> /dev/null); then
+                base=$empty; echo "::notice::main's last push whose run passed could not be read: every check by its paths"
+              elif ! [[ "$green" =~ ^[0-9a-f]{40}$ ]]; then
+                base=$empty; echo "::notice::no push to main whose run passed was found: every check by its paths"
+              elif [ "$green" = "$GITHUB_SHA" ]; then
+                echo "main's last push whose run passed is this commit: against main before it"
+              elif git merge-base --is-ancestor "$green" HEAD 2> /dev/null; then
+                base=$green; echo "against main's last push whose run passed, ${green:0:10}"
+              else
+                base=$empty; echo "::notice::main's last push whose run passed, ${green:0:10}, is not among the last 300 commits: every check by its paths"
+              fi
+              # (the push of a batch's merge builds and tests nothing again: the batch's gate ran them on this tree; where the range holds any other
+              # push, a pull request merged by its author, everything by its paths)
+              if [ "$base" != "$empty" ] && git log --first-parent --format=%s "$base..HEAD" 2> /dev/null | grep -q . && ! git log --first-parent --format=%s "$base..HEAD" | grep -Evq '^Merge pull request #[0-9]+ from [^ ]+/land/'; then
+                batched="tests codec engine kernels ibis starlings"
+                echo "::notice::landing batches' merges alone: their builds and tests ran on the batches; the slow checks run here"
+              fi ;;
           esac
+          echo "base=$(git rev-parse "$base")" >> "$GITHUB_OUTPUT"
           git diff --no-renames --name-only "$base" HEAD > "$RUNNER_TEMP/changed"
           cat "$RUNNER_TEMP/changed"
           has() { grep -Eq "$1" "$RUNNER_TEMP/changed"; }
@@ -350,6 +391,19 @@ jobs:
           out code "$code"
           # (the builds and tests of code: not on a pull request outside its landing batch, nor again on the batch's merge)
           out tests "$code"
+          # The crates the change reaches (.github/scripts/crates.sh: a crate's own files, a Cargo.lock entry in its dependencies, a crate it depends on;
+          # `all` for a file it does not know), and the tests of those alone: Build & Test where the root crate, the store or glyd-gpu is reached; the
+          # engine's parts where the engine is, or the root crate's own files changed (its routing to the engine is tested there); Starlings where one of
+          # its crates is. So a change of Starlings and of its lines of Cargo.lock does not run the engine's tests.
+          # (fails closed: no pipe, so the script's own status is read; a failure, or an answer that is empty, is `all`; `none` is said explicitly)
+          crates=$(bash .github/scripts/crates.sh --safe "$base" < "$RUNNER_TEMP/changed") || crates=all
+          crates=$(echo $crates); [ -n "$crates" ] || crates=all
+          echo "the crates this change reaches: $crates"
+          reach() { case " $crates " in *" all "* | *" $1 "*) return 0 ;; esac; return 1; }
+          if reach glyd || reach glyd-store || reach glyd-gpu; then out codec true; else out codec false; fi
+          if reach glyd-engine || reach glyd-engine-c || has '^(src/|tests/|benches/|examples/|build\.rs$)'; then out engine true; else out engine false; fi
+          # (Cargo.lock reaches the engine's GPU tests, Metal and every family's logits only where it changes the engine's dependencies)
+          lock_engine=false; if has '^Cargo\.lock$' && reach glyd-engine; then lock_engine=true; fi
           # (the Versions agree step also runs the route tables' check, xtask's tests: gpu/route_tables.h against its record in benchmarks/gpu/autotune-2026-10-06)
           if [ "$code" = true ] || has '^benchmarks/gpu/autotune-2026-10-06/'; then out versions true; else out versions false; fi
           # (a workflow file, an action or a script of theirs: actionlint, the fork guard and the one-workflow rule read them all)
@@ -370,42 +424,44 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ] && [ "$PAGES" = true ] && [ "$site" = true ]; then out deploy true; else out deploy false; fi
           # (Ibis and Starlings, where they change: on a pull request and on main)
           if has '^ibis/'; then out ibis true; else out ibis false; fi
-          if has '^starlings/'; then out starlings true; else out starlings false; fi
+          if has '^starlings/' || reach starlings-cli || reach starlings-core || reach starlings-adapters || reach starlings-protocol || reach starlings-security; then out starlings true; else out starlings false; fi
           # The checks of files a pull request changes, not repeated on main: the container images (built from the latest release's files), the CPU pack
-          # (a release's checkpoint against the engine's description of it), the release signing, the winget manifests, the fuzz targets that read a changed parser.
+          # (a release's checkpoint against the engine's description of it), the release signing, the winget manifests.
           pr=false; [ "$GITHUB_EVENT_NAME" != push ] && pr=true
           if [ "$pr" = true ] && has '^docker/'; then out docker true; else out docker false; fi
           if [ "$pr" = true ] && has '^(glyd-engine/src/(intake|pack)\.rs|glyd-gpu/src/save\.rs|glyd-gpu/src/bin/glyd-gpu\.rs|\.github/actions/cpu-pack/)'; then out cpupack true; else out cpupack false; fi
           if [ "$pr" = true ] && has '^\.github/actions/sign-release/'; then out sign true; else out sign false; fi
           if [ "$pr" = true ] && has '^(winget/|scripts/winget_manifest\.sh$|scripts/check_winget\.sh$)'; then out winget true; else out winget false; fi
-          if [ "$pr" = true ] && [ -n "$(grep -v '\.md$' "$RUNNER_TEMP/changed" | bash .github/scripts/fuzz-targets.sh)" ]; then out fuzz true; else out fuzz false; fi
+          # (the fuzz targets' build: on a push to main too, after a batch's merge, where it moved from the batch's gate)
+          # (fails closed: the script's own status is read, no pipe; where it fails, the build runs)
+          grep -v '\.md$' "$RUNNER_TEMP/changed" > "$RUNNER_TEMP/changed-code" || true
+          ft=$(bash .github/scripts/fuzz-targets.sh < "$RUNNER_TEMP/changed-code") || ft=all
+          if [ -n "$ft" ]; then out fuzz true; else out fuzz false; fi
           # The GPU tests: a same-repository pull request labeled `gpu` (label it before a push), a push to main that changes the engine, the kernels, the GPU
           # library or what builds and runs them; where GPU_RUNNER names the GPU machine. (A path rule on pull requests would start them for most pull requests:
           # one 13 to 18 minute job each on one GPU.)
-          # A landing batch (a same-repository branch `land/...`) runs them as a push to main did before the batches, by its paths, label or not: the
-          # lander's label `gpu` is added after the pull request is opened, and the run of 2026-12-10 23:32 for #1044 was started without it.
-          # A batch's GPU job by its paths alone: the lander's label `gpu` no longer adds it (it is on every batch, and every batch ran the GPU job by it,
-          # 1129, 1131 and 1082 with none of these paths among them). Inside the job, every family's logits (about 254 s) only where the batch changes a
-          # family's description or lowering, the reference, a kernel, the logits check or its fixtures (`gpulogits`); the full runs always run them.
-          gpu=false; gpu_paths='^(glyd-engine/|gpu/|glyd-gpu/|Cargo\.lock$|scripts/ci_gpu_build\.sh$|xtask/src/ci_[^/]*\.rs$|\.github/workflows/gpu-tests\.yml$|tests/clients/)'
-          logits_paths='^(glyd-engine/(kernels/|build\.rs$|src/runtime/|src/dynamic/|src/logits(\.rs$|/)|tests/logits/)|gpu/|Cargo\.lock$|\.github/workflows/gpu-tests\.yml$)'
+          # A landing batch (a same-repository branch `land/...`) no longer runs them: they run on the push its merge makes, by the paths main got since its
+          # last push whose run passed (`slow` above). Inside the job, every family's logits (about 254 s) only where those change a family's description or
+          # lowering, the reference, a kernel, the logits check or its fixtures (`gpulogits`); the full runs always run them.
+          gpu=false; gpu_paths='^(glyd-engine/|gpu/|glyd-gpu/|scripts/ci_gpu_build\.sh$|xtask/src/ci_[^/]*\.rs$|\.github/workflows/gpu-tests\.yml$|tests/clients/)'
+          logits_paths='^(glyd-engine/(kernels/|build\.rs$|src/runtime/|src/dynamic/|src/logits(\.rs$|/)|tests/logits/)|gpu/|\.github/workflows/gpu-tests\.yml$)'
           case "$GITHUB_EVENT_NAME" in
             pull_request)
               if [ "$FORK" != true ] && [[ "$HEAD_REF" == land/* ]]; then
-                if has "$gpu_paths"; then gpu=true; fi
+                if has "$gpu_paths" || [ "$lock_engine" = true ]; then gpu=true; fi
               else
                 gpu=$GPU_LABEL
               fi ;;
-            push) if has "$gpu_paths"; then gpu=true; fi ;;
+            push) if has "$gpu_paths" || [ "$lock_engine" = true ]; then gpu=true; fi ;;
           esac
           [ "$GPU_ON" = true ] || gpu=false
           out gpu "$gpu"
           # (a pull request labeled `gpu` outside a batch runs them all, as by hand)
-          if [ "$gpu" = true ] && { has "$logits_paths" || [[ "$HEAD_REF" != land/* ]]; }; then out gpulogits true; else out gpulogits false; fi
+          if [ "$gpu" = true ] && { has "$logits_paths" || [ "$lock_engine" = true ] || { [ "$GITHUB_EVENT_NAME" = pull_request ] && [[ "$HEAD_REF" != land/* ]]; }; }; then out gpulogits true; else out gpulogits false; fi
           # (the Metal backend's tests on GitHub's macOS: where a change reaches the backend, its kernels or what it runs (the descriptions, the layer kinds'
           # reference it is held to, the CPU backend beside it, the macOS bindings in the manifests); on a landing batch and a push, not on a pull request
           # outside its batch, as the other builds and tests)
-          if has '^glyd-engine/(src/runtime/(metal/|cpu\.rs$|config\.rs$|describe\.rs$|kinds\.rs$|reference/)|Cargo\.toml$)|^Cargo\.lock$'; then out metal true; else out metal false; fi
+          if has '^glyd-engine/(src/runtime/(metal/|cpu\.rs$|config\.rs$|describe\.rs$|kinds\.rs$|reference/)|Cargo\.toml$)' || [ "$lock_engine" = true ]; then out metal true; else out metal false; fi
           # (the three systems' job without the rest of the full run: a pull request labeled `platforms`)
           if [ "$full" = true ] || [ "$PLATFORMS_LABEL" = true ]; then out platforms true; else out platforms false; fi
 
@@ -533,6 +589,7 @@ jobs:
           bash .github/scripts/aws/runners.sh selftest
           bash .github/scripts/ci-result.sh --selftest
           bash .github/scripts/main-checks.sh selftest
+          bash .github/scripts/crates.sh --selftest
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
@@ -580,7 +637,7 @@ jobs:
   codec:
     name: Build & Test
     needs: changes
-    if: needs.changes.outputs.tests == 'true'
+    if: needs.changes.outputs.codec == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
@@ -630,7 +687,7 @@ jobs:
     # is built without its kernels); and the Rust glyd's routing of glyd run and glyd serve to the engine.
     name: The Rust engine (tests, the Rust glyd's routing) (${{ matrix.part }})
     needs: changes
-    if: needs.changes.outputs.tests == 'true'
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
     timeout-minutes: 45
     # Jobs side by side, each test run once; the parts are `changes`' output `parts` (three on the PC's runners, six on GitHub's 4-core runners, below).
@@ -1194,6 +1251,7 @@ jobs:
         name: The targets
         env:
           ASKED: ${{ inputs.task == 'fuzz' && inputs.targets || '' }}
+          BASE: ${{ needs.changes.outputs.base }}
         run: |
           bash .github/scripts/fuzz-targets.sh --selftest
           all=$(cd fuzz && cargo "+$NIGHTLY" fuzz list)
@@ -1204,8 +1262,16 @@ jobs:
           if [ -n "$ASKED" ]; then
             for t in $ASKED; do echo "$all" | grep -qx -- "$t" || { echo "::error::no fuzz target $t (the targets: $(echo $all))"; exit 1; }; done
             chosen=$(echo "$ASKED" | tr ' ' '\n')
-          elif [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = merge_group ]; then
-            git diff --no-renames --name-only HEAD^1 HEAD | grep -v '\.md$' | tee "$RUNNER_TEMP/changed" || true
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = merge_group ] || [ "$GITHUB_EVENT_NAME" = push ]; then
+            # (a push: against the commit `changes` read it against, main's last push whose run passed)
+            # (fails closed: a base that cannot be read, or the empty tree `changes` used for one it could not find, fuzzes every target)
+            from=HEAD^1
+            if [ "$GITHUB_EVENT_NAME" = push ]; then
+              if [ "$BASE" = 4b825dc642cb6eb9a060e54bf8d69288fbee4904 ] || ! [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || ! git fetch -q --no-tags --depth=1 origin "$BASE"; then from=""; else from=$BASE; fi
+            fi
+            if [ -z "$from" ]; then : > "$RUNNER_TEMP/changed"; echo "every target: the base of this push could not be read"
+            else git diff --no-renames --name-only "$from" HEAD > "$RUNNER_TEMP/all-changed" || { echo "::error::the changed files could not be read"; exit 1; }
+              grep -v '\.md$' "$RUNNER_TEMP/all-changed" | tee "$RUNNER_TEMP/changed" || true; fi
             want=$(bash .github/scripts/fuzz-targets.sh < "$RUNNER_TEMP/changed")
             echo "targets of the changed files: ${want:-none known, so all}"
             if [ -n "$want" ] && [ "$want" != all ]; then
