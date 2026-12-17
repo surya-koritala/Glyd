@@ -265,6 +265,20 @@ impl Steps {
 fn at<T>(step: &'static str, result: Result<T>) -> Result<T> {
     result.inspect_err(|error| eprintln!("PIPELINE_STEP_FAILED step={step} reason={error:?}"))
 }
+/// A stage engine's reply while it loads; where the engine refused the request, its own words go
+/// to the daemon's log (`STAGE_ENGINE_REFUSED`), so a stage that does not load says why.
+fn refused<R: std::io::Read, W: std::io::Write>(
+    reply: std::result::Result<Event, partial::Error>,
+    worker: &glyd::Worker<R, W>,
+    step: &str,
+) -> Result<Event> {
+    reply.map_err(|error| {
+        if let Some(words) = worker.last_error() {
+            eprintln!("STAGE_ENGINE_REFUSED step={step} error=\"{words}\"");
+        }
+        engine_error(error)
+    })
+}
 fn engine_error(error: partial::Error) -> Error {
     match error {
         partial::Error::Invalid => Error::Invalid,
@@ -394,14 +408,26 @@ pub struct Warm {
 impl Warm {
     /// Launch the approved engine, compare its `describe` with the approved digest, then load
     /// and commit the stage. A load past LOAD_LIMIT, or a stop, kills the engine.
-    /// `private` is a daemon-owned directory for the engine's checked copies.
+    /// `private` is a daemon-owned directory for the engine's checked copies; `sealed`, the
+    /// daemon's state directory, holds the model files' stamps (`model_files::SEAL_FILE`, #1316):
+    /// the files are verified against the approved digest before the engine starts, each read
+    /// only where its stamp is not the one kept (written by `up` or `join`, which read them, or
+    /// by this stage's last start), and again once it has loaded, by the stamps of the same open
+    /// files (`model_files::recheck`). With `--verify-files` every check hashes every file.
     pub fn launch(
         route: &StageRoute,
         private: &std::path::Path,
+        sealed: &std::path::Path,
         stop: &AtomicBool,
     ) -> Result<Self> {
-        crate::model_files::verify(&route.model, &route.model_files_sha256)
-            .map_err(|_| Error::Denied)?;
+        let (known, verify_files) =
+            crate::model_files::read_seal(sealed, &route.model, Some(&route.model_files_sha256));
+        let found = crate::model_files::verify_sealed(
+            &route.model,
+            &route.model_files_sha256,
+            known.as_ref(),
+        )
+        .map_err(|_| Error::Denied)?;
         let (process, stdout, stdin) = glyd::RangeProcess::spawn(
             &route.executable,
             &route.executable_sha256,
@@ -417,7 +443,24 @@ impl Warm {
         if killed {
             return Err(Error::Expired);
         }
-        loaded
+        let loaded = loaded?;
+        // (the files as loaded are the files approved: the same open files' stamps compared
+        // before and after the engine read them; any difference, or --verify-files, is a full
+        // hash, and a refusal where it differs from the approved digest)
+        let found = if verify_files {
+            crate::model_files::verify_sealed(&route.model, &route.model_files_sha256, None)
+        } else {
+            crate::model_files::recheck(&route.model, &route.model_files_sha256, found)
+        }
+        .map_err(|_| Error::Denied)?;
+        let _ = crate::model_files::write_seal(
+            sealed,
+            &route.model,
+            &route.model_files_sha256,
+            &found.seal,
+            verify_files,
+        );
+        Ok(loaded)
     }
     fn load(
         route: &StageRoute,
@@ -483,26 +526,24 @@ impl Warm {
         )
         .map_err(engine_error)?;
         worker.describe().map_err(engine_error)?;
-        let Event::Described = worker.receive().map_err(engine_error)? else {
+        let Event::Described = refused(worker.receive(), &worker, "describe")? else {
             return Err(Error::Invalid);
         };
         worker.prepare().map_err(engine_error)?;
-        let Event::Prepared(allocation) = worker.receive().map_err(engine_error)? else {
+        let Event::Prepared(allocation) = refused(worker.receive(), &worker, "prepare")? else {
             return Err(Error::Invalid);
         };
         worker.commit().map_err(engine_error)?;
-        let Event::Committed = worker.receive().map_err(engine_error)? else {
+        let Event::Committed = refused(worker.receive(), &worker, "commit")? else {
             return Err(Error::Invalid);
         };
         if first {
             // The first tokenize loads the tokenizer; keep that out of a request's Count.
             worker.tokenize("").map_err(engine_error)?;
-            let Event::Tokens(_) = worker.receive().map_err(engine_error)? else {
+            let Event::Tokens(_) = refused(worker.receive(), &worker, "tokenize")? else {
                 return Err(Error::Invalid);
             };
         }
-        crate::model_files::verify(&route.model, &route.model_files_sha256)
-            .map_err(|_| Error::Denied)?;
         Ok(Self {
             manifest: contract.key.manifest_digest.clone(),
             worker: std::sync::Mutex::new(worker),

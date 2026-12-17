@@ -12,8 +12,110 @@ pub fn digest(model: &Path) -> Result<Digest, String> {
     identity(&assets(model)?)
 }
 
+/// What a file's metadata says of it (#1316), from its OPEN handle: device, inode, length, and
+/// modification and change times in nanoseconds. A file written, truncated, replaced or renamed
+/// over since has another: a write sets the change time to the clock's, which no user tool sets
+/// back (the modification time anyone who can write the file can).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stamp {
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    device: u64,
+    inode: u64,
+}
+/// Each file's stamp and digest when it was last read in full (`sealed`).
+pub type Seal = BTreeMap<String, (Stamp, Digest)>;
+/// A seal as kept in a private state directory (`SEAL_FILE`): bound to the model directory's
+/// canonical path and the digest of its files, or a word that every file is hashed in full
+/// (`--verify-files`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kept {
+    pub model: std::path::PathBuf,
+    pub digest: Digest,
+    pub verify_files: bool,
+    pub files: Seal,
+}
+/// The name of a seal in a state directory, and the most of it read.
+pub const SEAL_FILE: &str = "model-files.seal";
+const MAX_SEAL: u64 = 16 << 20;
+/// A file changed this recently before its hash began is not sealed: a change in the same tick of
+/// a coarse clock could leave the same stamp.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(2);
+/// The most files a stage keeps open from its first check to the one after loading.
+const MOST_HELD: usize = 512;
+
+/// The stamp of the open file `file` (at `path`), where it can be trusted to show a change: its
+/// filesystem is a local Linux one known to keep fine change times (ext4, XFS, Btrfs, ZFS, F2FS;
+/// not tmpfs, where a write through a mapping need not change the change time), and nobody else
+/// can write it as this account sees it: a regular file owned by this account or root, not
+/// writable by group or others, in a directory of which the same holds. None elsewhere (a network
+/// or unknown filesystem, a file others may write, macOS, Windows): such a file is always hashed
+/// in full.
+#[cfg(target_os = "linux")]
+fn stamp(file: &fs::File, path: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    const KNOWN: [u64; 5] = [0xEF53, 0x5846_5342, 0x9123_683E, 0x2FC1_2FC1, 0xF2F5_2010];
+    let kind = rustix::fs::fstatfs(file).ok()?.f_type as u64;
+    if !KNOWN.contains(&kind) {
+        return None;
+    }
+    // (this account: the owner of this process's own /proc entry)
+    let me = fs::metadata("/proc/self").ok()?.uid();
+    let only_ours = |m: &fs::Metadata| (m.uid() == me || m.uid() == 0) && m.mode() & 0o022 == 0;
+    let m = file.metadata().ok()?;
+    let directory = fs::canonicalize(path)
+        .ok()?
+        .parent()
+        .map(fs::metadata)?
+        .ok()?;
+    if !m.is_file() || !only_ours(&m) || !directory.is_dir() || !only_ours(&directory) {
+        return None;
+    }
+    Some(Stamp {
+        len: m.len(),
+        modified: (m.mtime(), m.mtime_nsec()),
+        changed: (m.ctime(), m.ctime_nsec()),
+        device: m.dev(),
+        inode: m.ino(),
+    })
+}
+#[cfg(not(target_os = "linux"))]
+fn stamp(_: &fs::File, _: &Path) -> Option<Stamp> {
+    None
+}
+/// Whether a stamp's change time is at least SETTLED before `now` (not in the future either).
+fn settled(stamp: &Stamp, now: std::time::SystemTime) -> bool {
+    let Ok(now) = now.duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    let changed = i128::from(stamp.changed.0) * 1_000_000_000 + i128::from(stamp.changed.1);
+    changed + SETTLED.as_nanos() as i128 <= now.as_nanos() as i128
+}
+
 /// The files `digest` hashes, each with its bytes and digest.
 pub fn assets(model: &Path) -> Result<Assets, String> {
+    sealed(model, None).map(|r| r.assets)
+}
+
+/// What `sealed` found: the files' bytes and digests, the seal of those that may be kept, and the
+/// files kept open with their stamps (`recheck`).
+pub struct Sealed {
+    pub assets: Assets,
+    pub seal: Seal,
+    held: Vec<(String, fs::File, Stamp)>,
+}
+
+/// `assets`, and the seal of them (#1316: a release of 59 GB was read three times before a stage
+/// served, about five minutes each). A file whose stamp, read from its open handle, is the one in
+/// `known` keeps the digest there and is not read; every other file is read and hashed. Only a
+/// file with a stamp (`stamp`: a filesystem known to keep fine change times) whose change was at
+/// least SETTLED before its hash began is sealed.
+pub fn sealed(model: &Path, known: Option<&Seal>) -> Result<Sealed, String> {
+    let mut seal = Seal::new();
+    let mut held = Vec::new();
     let mut assets = BTreeMap::new();
     let mut directories = vec![(model.to_path_buf(), String::new())];
     while let Some((directory, prefix)) = directories.pop() {
@@ -44,13 +146,36 @@ pub fn assets(model: &Path) -> Result<Assets, String> {
             if !before.is_file() {
                 return Err("model asset is not a regular file".into());
             }
-            let hash = starlings_security::catalog::fingerprint(&mut file, before.len())
-                .map_err(|e| format!("model asset {name}: {e:?}"))?;
-            let after = file.metadata().map_err(|e| e.to_string())?;
-            if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
-                return Err("model changed while hashing".into());
+            let key = format!("{prefix}{name}");
+            let began = std::time::SystemTime::now();
+            let stamped = stamp(&file, &entry.path());
+            let kept = known
+                .and_then(|k| k.get(&key))
+                .filter(|(s, _)| stamped.as_ref() == Some(s))
+                .map(|(_, d)| d.clone());
+            let read = kept.is_none();
+            let hash = match kept {
+                Some(hash) => hash,
+                None => {
+                    let hash = starlings_security::catalog::fingerprint(&mut file, before.len())
+                        .map_err(|e| format!("model asset {name}: {e:?}"))?;
+                    let after = file.metadata().map_err(|e| e.to_string())?;
+                    if before.len() != after.len()
+                        || before.modified().ok() != after.modified().ok()
+                        || stamp(&file, &entry.path()) != stamped
+                    {
+                        return Err("model changed while hashing".into());
+                    }
+                    hash
+                }
+            };
+            if let Some(s) = stamped.filter(|s| !read || settled(s, began)) {
+                seal.insert(key.clone(), (s.clone(), hash.clone()));
+                if held.len() < MOST_HELD {
+                    held.push((key.clone(), file, s));
+                }
             }
-            assets.insert(format!("{prefix}{name}"), (before.len(), hash));
+            assets.insert(key, (before.len(), hash));
         }
     }
     if !assets.contains_key("config.json")
@@ -59,7 +184,103 @@ pub fn assets(model: &Path) -> Result<Assets, String> {
     {
         return Err("model needs config.json, tokenizer.json and safetensors weights".into());
     }
-    Ok(assets)
+    if held.len() != assets.len() {
+        // (not every file can be checked by its stamp after loading: none is, all are read again)
+        held.clear();
+    }
+    Ok(Sealed { assets, seal, held })
+}
+
+impl Sealed {
+    /// Whether every file is as it was: the same open files' stamps now as when they were
+    /// hashed or kept, each name still that file (its device and inode), and no file more or
+    /// fewer (#1316: the check after the engine has read them). False where any differs, or
+    /// where the files were not all held: then they are hashed in full again.
+    pub fn unchanged(&self, model: &Path) -> bool {
+        !self.held.is_empty()
+            && self.held.iter().all(|(name, file, was)| {
+                let path = model.join(name);
+                stamp(file, &path).as_ref() == Some(was)
+                    && fs::File::open(&path)
+                        .ok()
+                        .and_then(|f| stamp(&f, &path))
+                        .is_some_and(|s| s == *was)
+            })
+            && count(model).ok() == Some(self.assets.len())
+    }
+}
+
+/// The files `sealed` would take, counted without opening them.
+fn count(model: &Path) -> Result<usize, String> {
+    let mut n = 0;
+    let mut directories = vec![(model.to_path_buf(), true)];
+    while let Some((directory, root)) = directories.pop() {
+        for entry in fs::read_dir(&directory).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if root && entry.file_name() == "chat_templates" && kind.is_dir() {
+                directories.push((entry.path(), false));
+            } else if !(kind.is_dir() && root) {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// The seal kept in `directory` for the model at `model` (canonical) whose files are `digest`
+/// (where it is known): its files, or None where there is none, it is of another model path or
+/// digest, it cannot be read, or anything in it is odd (then every file is hashed in full). The
+/// second value: whether `--verify-files` was given (every file always hashed in full).
+pub fn read_seal(directory: &Path, model: &Path, digest: Option<&Digest>) -> (Option<Seal>, bool) {
+    use std::io::Read;
+    let kept = (|| {
+        let file = starlings_security::PrivateDir::open(directory)
+            .ok()?
+            .open_file(SEAL_FILE)
+            .ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SEAL + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MAX_SEAL {
+            return None;
+        }
+        serde_json::from_slice::<Kept>(&bytes).ok()
+    })();
+    let Some(kept) = kept else {
+        return (None, false);
+    };
+    if kept.verify_files {
+        return (None, true);
+    }
+    let canonical = fs::canonicalize(model).ok();
+    let ours = canonical.as_deref() == Some(kept.model.as_path())
+        && digest.is_none_or(|d| *d == kept.digest);
+    (ours.then_some(kept.files), false)
+}
+
+/// Write the seal of the model at `model` whose files are `digest` to `directory` (`SEAL_FILE`),
+/// owner-only and atomically; with `verify_files`, only that word (no file is kept).
+pub fn write_seal(
+    directory: &Path,
+    model: &Path,
+    digest: &Digest,
+    seal: &Seal,
+    verify_files: bool,
+) -> Result<(), String> {
+    let kept = Kept {
+        model: fs::canonicalize(model).map_err(|e| e.to_string())?,
+        digest: digest.clone(),
+        verify_files,
+        files: if verify_files {
+            Seal::new()
+        } else {
+            seal.clone()
+        },
+    };
+    let bytes = serde_json::to_vec(&kept).map_err(|e| e.to_string())?;
+    starlings_security::PrivateDir::open(directory)
+        .and_then(|d| d.write_atomic_durable(SEAL_FILE, &bytes))
+        .map_err(|e| format!("{SEAL_FILE}: {e:?}"))
 }
 
 /// The identity of a model's files (`digest`).
@@ -182,17 +403,199 @@ pub fn kind(model: &Path) -> String {
 }
 
 pub fn verify(model: &Path, expected: &Digest) -> Result<(), String> {
-    if &digest(model)? != expected {
+    verify_sealed(model, expected, None).map(|_| ())
+}
+
+/// `verify`, reading only the files whose stamp is not the one in `known` (#1316); what was found,
+/// with the files held for `recheck`.
+pub fn verify_sealed(
+    model: &Path,
+    expected: &Digest,
+    known: Option<&Seal>,
+) -> Result<Sealed, String> {
+    let found = sealed(model, known)?;
+    if &identity(&found.assets)? != expected {
         return Err(
             "model files changed; approve the checkpoint again in a new state directory".into(),
         );
     }
-    Ok(())
+    Ok(found)
+}
+
+/// The check after the engine has read the files (#1316): where every file is as `before` found
+/// it (`Sealed::unchanged`), nothing is read; else every file is hashed in full and compared with
+/// the approved digest, refused as `verify` refuses.
+pub fn recheck(model: &Path, expected: &Digest, before: Sealed) -> Result<Sealed, String> {
+    if before.unchanged(model) {
+        return Ok(before);
+    }
+    drop(before);
+    verify_sealed(model, expected, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model of three files, written more than SETTLED ago (so that they may be kept by their
+    /// stamps), its directory, the digest of its files, and whether its filesystem keeps fine
+    /// change times (else nothing is ever kept, which the tests then hold instead).
+    fn settled_model() -> (tempfile::TempDir, std::path::PathBuf, Digest, bool) {
+        let dir = crate::private_tempdir().unwrap();
+        let model = dir.path().join("model");
+        fs::create_dir(&model).unwrap();
+        for (name, bytes) in [
+            ("config.json", &b"{}"[..]),
+            ("tokenizer.json", b"{}"),
+            ("model.safetensors", b"weights"),
+        ] {
+            fs::write(model.join(name), bytes).unwrap();
+        }
+        // (writable by nobody else, whatever the umask: else nothing is kept by its stamp)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (path, mode) in [(model.clone(), 0o755), (model.join("config.json"), 0o644)]
+                .into_iter()
+                .chain(["tokenizer.json", "model.safetensors"].map(|n| (model.join(n), 0o644)))
+            {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+        let config = model.join("config.json");
+        let trusted = stamp(&fs::File::open(&config).unwrap(), &config).is_some();
+        if trusted {
+            std::thread::sleep(SETTLED + std::time::Duration::from_millis(200));
+        }
+        let truth = digest(&model).unwrap();
+        (dir, model, truth, trusted)
+    }
+    /// Other bytes of the same length in the weights, the modification time put back.
+    fn changed_with_mtime_put_back(model: &Path) {
+        let path = model.join("model.safetensors");
+        let was = fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, b"WEIGHTS").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(was)
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), was);
+    }
+
+    /// #1316 (the review of the start-up change): a kept digest is used only for a file whose
+    /// stamp, from its open handle, is the one kept; content changed with its modification time
+    /// put back has another change time, so it is read and refused, as `join` and a stage's
+    /// saved restart check it; a file changed within SETTLED of its hash is never kept; on a
+    /// filesystem not known to keep fine change times nothing is kept.
+    #[test]
+    fn content_changed_with_its_mtime_put_back_is_refused_at_join_and_restart() {
+        let (_dir, model, truth, trusted) = settled_model();
+        let first = sealed(&model, None).unwrap();
+        if !trusted {
+            assert!(first.seal.is_empty() && first.held.is_empty());
+            changed_with_mtime_put_back(&model);
+            assert!(verify_sealed(&model, &truth, Some(&first.seal)).is_err());
+            return;
+        }
+        assert_eq!(first.seal.len(), 3);
+        assert_eq!(identity(&first.assets).unwrap(), truth);
+        // (kept, not read: a made-up digest kept for an unchanged file comes back)
+        let made_up = starlings_protocol::byte_digest(b"never read");
+        let mut forged = first.seal.clone();
+        forged.get_mut("model.safetensors").unwrap().1 = made_up.clone();
+        assert_eq!(
+            sealed(&model, Some(&forged)).unwrap().assets["model.safetensors"].1,
+            made_up
+        );
+        changed_with_mtime_put_back(&model);
+        // (`join` and the stage's start compare with the approved digest)
+        let e = verify_sealed(&model, &truth, Some(&first.seal))
+            .err()
+            .unwrap();
+        assert!(e.contains("model files changed"), "{e}");
+        // (changed just now: read, and not kept)
+        let fresh = sealed(&model, Some(&forged)).unwrap();
+        assert_ne!(fresh.assets["model.safetensors"].1, made_up);
+        assert!(!fresh.seal.contains_key("model.safetensors"));
+        assert!(fresh.held.is_empty());
+    }
+
+    /// #1316: a file another account or the group may write, or one in such a directory, is
+    /// never kept by its stamp: it is read in full every time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_others_may_write_is_always_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, model, _, trusted) = settled_model();
+        if !trusted {
+            return;
+        }
+        let weights = model.join("model.safetensors");
+        fs::set_permissions(&weights, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(stamp(&fs::File::open(&weights).unwrap(), &weights).is_none());
+        fs::set_permissions(&weights, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&model, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(stamp(&fs::File::open(&weights).unwrap(), &weights).is_none());
+        assert!(sealed(&model, None).unwrap().seal.is_empty());
+    }
+
+    /// #1316: the check after the engine has read the files compares the same open files'
+    /// stamps: unchanged, nothing is read; content changed with its modification time put back
+    /// is hashed in full and refused.
+    #[test]
+    fn content_changed_with_its_mtime_put_back_while_loading_is_refused() {
+        let (_dir, model, truth, trusted) = settled_model();
+        let before = verify_sealed(&model, &truth, None).unwrap();
+        assert_eq!(before.held.is_empty(), !trusted);
+        let before = recheck(&model, &truth, before).unwrap();
+        changed_with_mtime_put_back(&model);
+        assert!(!before.unchanged(&model));
+        let e = recheck(&model, &truth, before).err().unwrap();
+        assert!(e.contains("model files changed"), "{e}");
+    }
+
+    /// #1316: the kept list is read only where it is of this model's canonical path and digest;
+    /// one of another, an unreadable one, and one with an unknown field are none (a full hash);
+    /// `--verify-files` is kept as a word and gives no files. Owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_list_is_bound_to_the_model_and_its_digest() {
+        let (dir, model, truth, _) = settled_model();
+        let found = sealed(&model, None).unwrap();
+        let state = dir.path().join("state");
+        starlings_security::PrivateDir::ensure(&state).unwrap();
+        assert_eq!(read_seal(&state, &model, None), (None, false));
+        write_seal(&state, &model, &truth, &found.seal, false).unwrap();
+        assert_eq!(
+            read_seal(&state, &model, Some(&truth)),
+            (Some(found.seal.clone()), false)
+        );
+        assert_eq!(read_seal(&state, &model, None).0, Some(found.seal.clone()));
+        let other = starlings_protocol::byte_digest(b"other");
+        assert_eq!(read_seal(&state, &model, Some(&other)), (None, false));
+        let elsewhere = dir.path().join("copy");
+        fs::create_dir(&elsewhere).unwrap();
+        assert_eq!(read_seal(&state, &elsewhere, Some(&truth)), (None, false));
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(state.join(SEAL_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+        let mut odd: serde_json::Value =
+            serde_json::from_slice(&fs::read(state.join(SEAL_FILE)).unwrap()).unwrap();
+        odd["more"] = 1.into();
+        starlings_security::PrivateDir::open(&state)
+            .unwrap()
+            .write_atomic_durable(SEAL_FILE, odd.to_string().as_bytes())
+            .unwrap();
+        assert_eq!(read_seal(&state, &model, Some(&truth)), (None, false));
+        write_seal(&state, &model, &truth, &found.seal, true).unwrap();
+        assert_eq!(read_seal(&state, &model, Some(&truth)), (None, true));
+    }
 
     #[test]
     fn identity_covers_bytes_names_and_templates_but_not_absolute_paths() {

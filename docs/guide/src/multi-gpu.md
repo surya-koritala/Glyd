@@ -74,7 +74,11 @@ stages and never put across the GPUs.
 ## Starlings, one model across machines
 
 Starlings is a beta. One model across two GPUs in one machine, or two machines on one LAN, NVIDIA on Linux, Qwen3.5, 3.6 and 3.8
-models. Each GPU holds a contiguous range of layers and the output is the same tokens the whole model gives on one card.
+models. Each GPU holds a contiguous range of layers. At a lossless level (penguin) the answer is the whole model's in one
+process at the same prompt chunks: the rows handed between stages are the bf16 rows the engine keeps there on one card too,
+so nothing is rounded that one process does not round (the GPU job checks the tokens equal, two and three stages). It is not
+always bit for bit one card's `glyd serve` answer: the cluster reads a prompt in chunks of 32 tokens, `serve` in its own, and
+a greedy answer can part at a near tie (seen once in 128 tokens on two L4s against one).
 
 Build it (from the repository root; the binary is `target/release/starlings`):
 
@@ -93,6 +97,8 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
 - It opens a web UI and an OpenAI-style `/v1/chat/completions` on loopback (port 9750).
 - It answers as many requests at once as `--sessions` (1 or 2); each stage's memory is held once for all of them. One more
   request waits its turn (at most 16 waiting, for at most 60 s); past that it is answered 503 with `Retry-After`.
+- Every session has its own keys and values on every stage, for the whole context. Where the sessions asked do not all fit
+  beside the layers (a long `--ctx` at a lossy level), `up` refuses before any stage loads and says how many fit.
 - A client that closes its connection ends only its own request: the stage finishes the step it is on (a prompt's chunk) and
   gives the session back. A stage whose engine stops (it died, or stayed silent past 75 s in one call) starts a new one by
   itself and serves the next request; after four stops in ten minutes it ends, and its machine's `join` is started again.

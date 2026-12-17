@@ -132,9 +132,10 @@ fn supervise(
     let pin = Invitation::load(&directory, "bootstrap.json").map_err(security)?;
     set(status, "loading");
     let launch = || {
-        pipeline::Warm::launch(route, &state.join("engine"), stop)
+        pipeline::Warm::launch(route, &state.join("engine"), state, stop)
             .map(Arc::new)
             .map_err(|e| format!("STAGE_LAUNCH: {e:?}"))
+            .inspect_err(|e| eprintln!("{e}"))
     };
     let mut warm = launch()?;
     // #1316: when the engine was started again for an engine that stopped, within RESTARTS_FOR.

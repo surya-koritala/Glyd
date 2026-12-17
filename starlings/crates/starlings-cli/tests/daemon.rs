@@ -6435,6 +6435,70 @@ fn up_refuses_absurd_gpus_and_plans_the_cluster_does_not_run() {
     }
 }
 
+/// A stage whose engine refuses to load (on real machines: an allocation the GPU did not have) is
+/// named with the engine's own words, escaped, in `up`'s refusal and in the stage's log, where
+/// before `up` said only "did not load; see its daemon.log" and the log said nothing.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+fn up_says_in_the_engines_words_why_a_stage_did_not_load() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let model = root.join("model");
+    fs::create_dir(&model).unwrap();
+    fs::write(model.join("config.json"), br#"{"num_hidden_layers":4}"#).unwrap();
+    fs::write(model.join("tokenizer.json"), b"{}").unwrap();
+    let header =
+        br#"{"model.embed_tokens.weight":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+    let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+    weights.extend(header);
+    weights.push(0);
+    fs::write(model.join("model.safetensors"), weights).unwrap();
+    let words = "cuMemAlloc of 5376 MiB (2528 MiB of the GPU's 22614 MiB free): out of memory (2)";
+    fs::write(
+        model.join("fixture-prepare-error"),
+        format!("{words}\u{1b}[2J"),
+    )
+    .unwrap();
+    fs::write(root.join("lines"), "Fake GPU, 8.9, 16384, 8000, 580.0\n").unwrap();
+    let wrote = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"printf '#!/bin/sh\ncat "%s"\n' "$2" > "$1" && chmod 755 "$1""#)
+        .arg("sh")
+        .arg(root.join("nvidia-smi"))
+        .arg(root.join("lines"))
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+    let path = std::env::join_paths(
+        std::iter::once(root.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let state = root.join("s/state");
+    let mut up = Command::new(BIN);
+    up.env("PATH", path)
+        .env("STARLINGS_TEST_PORT_BASE", test_ports(40).to_string())
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["up", "--model"])
+        .arg(&model)
+        .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"])
+        .stdin(std::process::Stdio::null());
+    let out = up.output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("did not load (step=prepare error="), "{said}");
+    assert!(said.contains(words), "{said}");
+    assert!(
+        !said.contains('\u{1b}') && said.contains("\\u{1b}"),
+        "{said}"
+    );
+    let log = fs::read_to_string(state.join("stage0/daemon.log")).unwrap_or_default()
+        + &fs::read_to_string(state.join("stage1/daemon.log")).unwrap_or_default();
+    assert!(log.contains("STAGE_ENGINE_REFUSED step=prepare"), "{log}");
+    assert!(log.contains("STAGE_LAUNCH: Transport"), "{log}");
+}
+
 /// #200: `up --machines 3` and two `join`s with the real engine, as three processes on loopback
 /// (one GPU stands for three machines: each process's nvidia-smi gives the sizes at which the
 /// engine's planner cuts the model in three, found here with `fit --machine`). The plan's stages

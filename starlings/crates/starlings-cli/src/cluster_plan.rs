@@ -7,6 +7,12 @@
 //! load it). A plan the cluster cannot run is refused in words: experts or layers kept in the
 //! computer's memory, one layer split across GPUs, or a plan that leaves a member out.
 //!
+//! A Mac is a member as its engine describes its Apple GPU (the Metal backend's view): its name,
+//! its memory the computer's, and Metal's working-set limit as the GPU's memory in all, what a
+//! stage may take now within it as its free memory. A cluster of Macs is planned with them; a mix
+//! of Macs and NVIDIA machines is refused in words (`machine`) until stages of the two are proven
+//! together.
+//!
 //! A member's numbers are untrusted input: each is bounded before it reaches the planner (the
 //! fuzzer once overflowed the planner with an absurd free memory). A member that overstates its
 //! memory gets a larger share; its own stage then fails to load, which `up` says by name.
@@ -29,7 +35,30 @@ pub const MAX_MEMBERS: usize = crate::pipeline::MAX_STAGES;
 /// The most of the engine's answer read.
 const MAX_ANSWER: usize = 4 << 20;
 
-/// One member as it reports itself: its GPU and its computer's free memory, in bytes.
+/// The maker of a member's GPU, which says the backend its stage runs on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vendor {
+    /// CUDA (the dynamic engine).
+    #[default]
+    Nvidia,
+    /// A Mac's Apple GPU (the Metal backend).
+    Apple,
+}
+
+impl Vendor {
+    /// The machine description's word (`glyd-engine fit --machine FILE`).
+    pub fn word(self) -> &'static str {
+        match self {
+            Vendor::Nvidia => "nvidia",
+            Vendor::Apple => "apple",
+        }
+    }
+}
+
+/// One member as it reports itself: its GPU and its computer's free memory, in bytes. An Apple
+/// GPU's `total` is Metal's working-set limit (the most a program should keep on it), its `free`
+/// what a stage may take now within it, `unified` its memory the computer's; its `cc` is [0, 0].
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Member {
@@ -38,6 +67,11 @@ pub struct Member {
     pub total: u64,
     pub free: u64,
     pub ram: u64,
+    // (absent from a member of a release before them: an NVIDIA GPU with its own memory)
+    #[serde(default)]
+    pub vendor: Vendor,
+    #[serde(default)]
+    pub unified: bool,
 }
 
 impl Member {
@@ -48,7 +82,14 @@ impl Member {
         let name = !self.gpu.is_empty()
             && self.gpu.len() <= 64
             && self.gpu.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
+        // (an Apple GPU's memory is the computer's, and it has no compute capability; an NVIDIA
+        // GPU's memory is its own)
+        let kind = match self.vendor {
+            Vendor::Apple => self.unified && self.cc == [0, 0],
+            Vendor::Nvidia => !self.unified,
+        };
         if !name
+            || !kind
             || self.cc.iter().any(|&c| c > 99)
             || !(MIN_GPU_BYTES..=MAX_GPU_BYTES).contains(&self.total)
             || self.free > self.total
@@ -82,15 +123,29 @@ pub fn machine(members: &[Member]) -> Result<serde_json::Value> {
     for m in members {
         m.validate()?;
     }
+    // A mix of Macs and NVIDIA machines is refused HERE, for now: a stage on Metal hands on one
+    // bf16 residual where a CUDA stage hands on the engine's described slots, and the two have not
+    // been run as stages of one model. Lift this once a mixed pair is proven (#200, box 4).
+    if members.iter().any(|m| m.vendor != members[0].vendor) {
+        return Err(
+            "a cluster of Macs and NVIDIA machines is not run yet (their stages hand each other \
+             the model's activations in different forms): start it with machines of one kind"
+                .into(),
+        );
+    }
     let g = |b: u64| b as f64 / GIB as f64;
+    // (the least computer free memory of any member, for what the planner counts of the
+    // machine as one; and each member's own beside its GPU, #1316: a Mac's GPU memory is its own
+    // computer's, and the least for all gave unequal Macs equal shares)
     let ram = members.iter().map(|m| m.ram).min().unwrap_or(0);
     Ok(serde_json::json!({
         "name": "glyd cluster",
         "peer": false,
         "ram_free_gib": g(ram),
         "gpus": members.iter().map(|m| serde_json::json!({
-            "name": m.gpu, "vendor": "nvidia", "cc": m.cc, "total_gib": g(m.total),
-            "free_gib": g(m.free), "cublas": true,
+            "name": m.gpu, "vendor": m.vendor.word(), "cc": m.cc, "total_gib": g(m.total),
+            "free_gib": g(m.free), "cublas": m.vendor == Vendor::Nvidia, "unified": m.unified,
+            "ram_free_gib": g(m.ram),
         })).collect::<Vec<_>>(),
     }))
 }
@@ -290,6 +345,7 @@ pub fn plan(
     // (a refusal's words are on its standard error: its first lines)
     let said = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).into_owned();
     let plan = read(&answer, &said, members, layers)?;
+    sessions_held(&answer, sessions)?;
     match level {
         Some(named) if named != plan.form.level => Err(format!(
             "the engine plans {} where {} was named",
@@ -298,6 +354,28 @@ pub fn plan(
         )),
         _ => Ok(plan),
     }
+}
+
+/// That the engine's plan holds every session asked at once (its `users`). Each stage is started
+/// with all of them (`--sessions`), each its own keys and values beside the stage's layers; where
+/// they do not all fit there, the planner plans fewer (a lossy level's stages one sequence) and
+/// says so, and a stage started with more would run out of GPU memory while it loads (#1316: the
+/// 8B at kestrel, 128k tokens, 2 sessions on two 24 GB cards was planned at one session's 14.0
+/// GiB and its first stage failed allocating the second's). Refused in words instead.
+pub fn sessions_held(answer: &serde_json::Value, sessions: u32) -> Result<()> {
+    let held = answer["users"].as_u64().unwrap_or(0);
+    if held >= u64::from(sessions) {
+        return Ok(());
+    }
+    if held == 0 {
+        return Err("the engine's plan does not say how many sessions it holds at once".into());
+    }
+    Err(format!(
+        "the engine's plan holds {held} session(s) at once at {} tokens of context, not the \
+         {sessions} asked: every session's keys and values do not fit beside the layers on \
+         these GPUs; start with --sessions {held}, a shorter --ctx, or another machine",
+        answer["context"].as_u64().unwrap_or(0)
+    ))
 }
 
 /// The engine's words for a plan it does not give (`said`: its standard error, else its JSON's
@@ -442,7 +520,87 @@ mod tests {
             total: 24 * GIB,
             free: free_gib * GIB,
             ram: 64 * GIB,
+            ..Member::default()
         }
+    }
+
+    /// A Mac as its engine describes it: an Apple M4 of 24 GiB, its working set 17.8 GiB.
+    fn mac(free_gib: u64) -> Member {
+        Member {
+            gpu: "Apple M4".into(),
+            cc: [0, 0],
+            total: 19_069_665_280,
+            free: free_gib * GIB,
+            ram: 18 * GIB,
+            vendor: Vendor::Apple,
+            unified: true,
+        }
+    }
+
+    /// A cluster of Macs is described to the planner as Apple GPUs with their real numbers (the
+    /// working set as the memory in all, what a stage may take as free, their memory the
+    /// computer's, no cuBLAS); a mix of Macs and NVIDIA machines is refused in words; an Apple GPU
+    /// that says its memory is its own, or a compute capability, is not one; a member of a release
+    /// before the vendor was said is an NVIDIA one.
+    #[test]
+    fn macs_are_apple_gpus_with_their_numbers_and_a_mix_is_refused() {
+        let m = machine(&[mac(12), mac(10)]).unwrap();
+        assert_eq!(m["gpus"][0]["vendor"], "apple");
+        assert_eq!(m["gpus"][0]["unified"], true);
+        assert_eq!(m["gpus"][0]["cublas"], false);
+        assert_eq!(m["gpus"][0]["cc"], serde_json::json!([0, 0]));
+        assert_eq!(m["gpus"][1]["free_gib"], 10.0);
+        assert!((m["gpus"][0]["total_gib"].as_f64().unwrap() - 17.76).abs() < 0.01);
+        let n = machine(&[member(20), member(20)]).unwrap();
+        assert_eq!(
+            (
+                n["gpus"][0]["vendor"].as_str(),
+                n["gpus"][0]["cublas"].as_bool()
+            ),
+            (Some("nvidia"), Some(true))
+        );
+        for pair in [[mac(10), member(20)], [member(20), mac(10)]] {
+            let e = machine(&pair).unwrap_err();
+            assert!(e.contains("Macs and NVIDIA machines is not run yet"), "{e}");
+        }
+        assert!(
+            Member {
+                unified: false,
+                ..mac(10)
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Member {
+                cc: [8, 9],
+                ..mac(10)
+            }
+            .validate()
+            .is_err()
+        );
+        // (an NVIDIA GPU's memory is its own)
+        assert!(
+            Member {
+                unified: true,
+                ..member(20)
+            }
+            .validate()
+            .is_err()
+        );
+        let e = machine(&[mac(10), member(20)]).unwrap_err();
+        assert!(!e.contains("  "), "{e}");
+        let old: Member = serde_json::from_str(
+            r#"{"gpu":"NVIDIA L4","cc":[8,9],"total":25769803776,"free":1,"ram":1}"#,
+        )
+        .unwrap();
+        assert_eq!((old.vendor, old.unified), (Vendor::Nvidia, false));
+        assert!(
+            serde_json::from_str::<Member>(
+                r#"{"gpu":"x","cc":[0,0],"total":1,"free":1,"ram":1,"vendor":"amd"}"#
+            )
+            .is_err()
+        );
     }
 
     /// A member's numbers are bounded before the planner sees them: an absurd free memory, a
@@ -508,6 +666,14 @@ mod tests {
         assert_eq!(m["peer"], false);
         assert_eq!(m["ram_free_gib"], 8.0);
         assert_eq!(m["gpus"][1]["free_gib"], 10.0);
+        // (#1316: each member's own computer's free memory beside its GPU)
+        assert_eq!(
+            (
+                m["gpus"][0]["ram_free_gib"].as_f64(),
+                m["gpus"][1]["ram_free_gib"].as_f64()
+            ),
+            (Some(64.0), Some(8.0))
+        );
         assert_eq!(m["gpus"].as_array().unwrap().len(), 2);
     }
 
@@ -532,6 +698,30 @@ mod tests {
     fn stages(cuts: &[u64]) -> serde_json::Value {
         serde_json::json!({"cuts": cuts, "devices": (0..=cuts.len()).collect::<Vec<_>>(),
             "across": false, "coded": false, "twelve": false, "host_bytes": 0})
+    }
+
+    /// #1316: a plan that holds fewer sessions than the stages are started with is refused before
+    /// any stage loads (a stage whose sessions' keys and values the plan did not count runs out
+    /// of GPU memory at load); one that holds them all, or more, is taken.
+    #[test]
+    fn a_plan_that_holds_fewer_sessions_than_asked_is_refused() {
+        let held = |users: u64| {
+            let mut a = answer(stages(&[6]));
+            a["users"] = users.into();
+            a["context"] = 131_072.into();
+            a
+        };
+        assert!(sessions_held(&held(2), 2).is_ok());
+        assert!(sessions_held(&held(2), 1).is_ok());
+        assert!(sessions_held(&held(1), 1).is_ok());
+        let e = sessions_held(&held(1), 2).unwrap_err();
+        assert!(
+            e.contains("holds 1 session(s) at once at 131072 tokens of context, not the 2 asked")
+                && e.contains("--sessions 1"),
+            "{e}"
+        );
+        let e = sessions_held(&answer(stages(&[6])), 1).unwrap_err();
+        assert!(e.contains("does not say how many sessions"), "{e}");
     }
 
     /// The engine's cuts are the members' layers; a plan the cluster does not run is refused in
