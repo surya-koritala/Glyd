@@ -44,7 +44,8 @@ fn get(addr: SocketAddr, host: &str, path: &str, key: Option<&str>, tls: Option<
     let s = TcpStream::connect_timeout(&addr, Duration::from_millis(400)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(3))).ok()?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{}Connection: close\r\n\r\n", key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n")));
+    let req =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{}Connection: close\r\n\r\n", key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n")));
     let mut out = Vec::new();
     match tls {
         None => {
@@ -78,7 +79,8 @@ fn get(addr: SocketAddr, host: &str, path: &str, key: Option<&str>, tls: Option<
 pub fn tls_client(file: &str) -> Result<TlsClient, String> {
     use rustls::pki_types::{pem::PemObject, CertificateDer};
     let mut roots = rustls::RootCertStore::empty();
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(file).and_then(|i| i.collect::<Result<_, _>>()).map_err(|e| format!("--tls-ca {file}: {e}"))?;
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(file).and_then(|i| i.collect::<Result<_, _>>()).map_err(|e| format!("--tls-ca {file}: {e}"))?;
     for c in certs {
         roots.add(c).map_err(|e| format!("--tls-ca {file}: {e}"))?;
     }
@@ -242,7 +244,9 @@ pub fn connect(a: &Args) -> i32 {
                 port.map_or(format!("{DEFAULT_PORT}-{} or {OLLAMA_PORT}", DEFAULT_PORT + 20), |p| p.to_string())
             );
             if tls.is_none() {
-                eprintln!("glyd: a server with --tls-cert does not answer plain HTTP: give glyd connect --tls-ca FILE, the authority that signed its certificate");
+                eprintln!(
+                    "glyd: a server with --tls-cert does not answer plain HTTP: give glyd connect --tls-ca FILE, the authority that signed its certificate"
+                );
             }
             Found { host, port: port.unwrap_or(DEFAULT_PORT), tls_ca: tls.as_ref().map(|t| t.0.clone()), model: String::new() }
         }
@@ -306,7 +310,10 @@ mod tests {
         // a listener of the server's own answers /v1/models without an engine: `owned_by` glyd is what marks it
         let (tx, _rx) = std::sync::mpsc::channel();
         let addr = crate::server::listen("127.0.0.1:0", "Qwen/Qwen3-8B", 4096, Some("k".to_string()), true, tx).unwrap();
-        assert_eq!(find("127.0.0.1", Some(addr.port()), Some("k")), Some(Found { host: "127.0.0.1".into(), port: addr.port(), tls_ca: None, model: "Qwen/Qwen3-8B".into() }));
+        assert_eq!(
+            find("127.0.0.1", Some(addr.port()), Some("k")),
+            Some(Found { host: "127.0.0.1".into(), port: addr.port(), tls_ca: None, model: "Qwen/Qwen3-8B".into() })
+        );
         // wrong key, none given, or nothing there: none
         assert_eq!(find("127.0.0.1", Some(addr.port()), Some("wrong")), None);
         assert_eq!(find("127.0.0.1", Some(addr.port()), None), None);
