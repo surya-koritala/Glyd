@@ -91,6 +91,8 @@ pub struct Req {
     cors: String,
     /// The request's place in the server's count of requests in flight, for as long as it is answered (it goes with the request to the thread that answers it): a drain waits for these.
     inflight: Option<crate::ops::Inflight>,
+    /// It counts among the users' requests present (`Context::users`) while it is held.
+    present: Option<crate::ops::Present>,
     /// The body's media type and its coding, as the head said them (`body_of`, `json_type`).
     ctype: String,
     coding: String,
@@ -397,6 +399,7 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
         preflight,
         cors: String::new(),
         inflight: None,
+        present: None,
         ctype: h.ctype,
         coding: h.coding,
         received: std::time::Instant::now(),
@@ -4443,6 +4446,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             let body = error_body("the server is answering as many requests as it takes: try again", 503);
             return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), body.as_bytes());
         }
+        req.present = Some(crate::ops::Present::enter(&ctx.rt.users));
         match life.enter() {
             Some(g) => req.inflight = Some(g),
             None => {
