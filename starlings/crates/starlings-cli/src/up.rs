@@ -594,10 +594,64 @@ impl Drop for Daemons {
     }
 }
 
+/// This machine's GPUs as members: a Mac's Apple GPU as its engine describes it (`device`, the
+/// Metal backend's view in `describe`), else each NVIDIA GPU as its driver reports it.
+fn gpus(device: &serde_json::Value) -> Result<Vec<Member>> {
+    match cfg!(target_os = "macos") {
+        true => apple_gpu(device, mac_available()).map(|m| vec![m]),
+        false => nvidia_gpus(),
+    }
+}
+
+/// A Mac's Apple GPU as its engine's `describe` says it (`device`): its name, its memory the
+/// computer's, Metal's working-set limit as its memory in all; free, what a stage may take now:
+/// the computer's available memory (`available`) within the working set, as the engine's own
+/// Metal plan takes it. Bounded as an NVIDIA GPU's numbers are.
+fn apple_gpu(device: &serde_json::Value, available: u64) -> Result<Member> {
+    if device["backend"] != "metal" || device["unified_memory"] != true {
+        return Err(
+            "this Mac's engine describes no Apple GPU with the computer's memory \
+                    (Metal)"
+                .into(),
+        );
+    }
+    let working_set = device["working_set_bytes"].as_u64().ok_or(
+        "this Mac's engine does not describe its Apple GPU's working set (an engine of an \
+         older release, or Metal names no GPU here)",
+    )?;
+    let gpu = Member {
+        gpu: device["name"].as_str().unwrap_or("").to_owned(),
+        cc: [0, 0],
+        total: working_set,
+        free: available.min(working_set),
+        ram: available.min(cluster_plan::MAX_RAM_BYTES),
+        vendor: cluster_plan::Vendor::Apple,
+        unified: true,
+    };
+    gpu.validate()?;
+    Ok(gpu)
+}
+
+/// A Mac's available memory as the system says it, the engine's reading (hw.memsize times the
+/// share kern.memorystatus_level gives); 0 where it is not said.
+fn mac_available() -> u64 {
+    let number = |key: &str| -> Option<u64> {
+        let out = Command::new("/usr/sbin/sysctl")
+            .args(["-n", key])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    };
+    match (number("hw.memsize"), number("kern.memorystatus_level")) {
+        (Some(total), Some(level)) if level <= 100 => total / 100 * level,
+        _ => 0,
+    }
+}
+
 /// Each NVIDIA GPU of this machine, in index order, as the driver reports it, with this
 /// computer's free memory. The engine needs a driver for CUDA 13 (580 or newer); an older one is
 /// named here rather than failing later at load.
-fn gpus() -> Result<Vec<Member>> {
+fn nvidia_gpus() -> Result<Vec<Member>> {
     let out = Command::new("nvidia-smi")
         .args([
             "--query-gpu=name,compute_cap,memory.total,memory.free,driver_version",
@@ -640,6 +694,7 @@ fn gpus() -> Result<Vec<Member>> {
             total: mib(total)?,
             free: mib(free)?,
             ram,
+            ..Member::default()
         };
         gpu.validate()?;
         found.push(gpu);
@@ -754,9 +809,12 @@ fn describe(stage: &StageRoute, describe_dir: &Path) -> Result<serde_json::Value
     described.map_err(|e| format!("engine describe: {e:?}"))
 }
 
-/// The model as this machine's engine describes it: its layers, and the boundary its stages
-/// hand on (`boundary_of`).
-fn model_of(o: &Options, describe_dir: &Path) -> Result<(u32, serde_json::Value)> {
+/// The model as this machine's engine describes it: its layers, the boundary its stages hand on
+/// (`boundary_of`), and the device its stages run on (a Mac's Apple GPU: `gpus`).
+fn model_of(
+    o: &Options,
+    describe_dir: &Path,
+) -> Result<(u32, serde_json::Value, serde_json::Value)> {
     o.validate_workload()?;
     let probe = stage_route(
         o,
@@ -775,7 +833,11 @@ fn model_of(o: &Options, describe_dir: &Path) -> Result<(u32, serde_json::Value)
         .as_u64()
         .filter(|n| (2..=4096).contains(n))
         .ok_or("the engine describes no layer count of 2 to 4096 for this model")?;
-    Ok((layers as u32, boundary_of(&described, &o.model)?))
+    Ok((
+        layers as u32,
+        boundary_of(&described, &o.model)?,
+        described["device"].clone(),
+    ))
 }
 
 /// The boundary between stages an engine describes (`boundary.bytes_per_row` and its tensors),
@@ -1093,7 +1155,6 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         (true, Some(host)) => host,
         (true, None) => address_toward((Ipv4Addr::new(192, 0, 2, 1), 9).into())?,
     };
-    let gpus = gpus()?;
     let saved = read_json(&state.join("up.json"));
     if coordinator.exists() && saved["machines"] != o.machines {
         return Err(format!(
@@ -1103,7 +1164,8 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         ));
     }
     let describe_dir = state.join("describe");
-    let (layers, boundary) = model_of(&o, &describe_dir)?;
+    let (layers, boundary, device) = model_of(&o, &describe_dir)?;
+    let gpus = gpus(&device)?;
     let manifest = o.model_files.clone();
     let environment: BTreeMap<String, String> = o
         .gpu_lib
@@ -1614,7 +1676,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         (o.context, o.sessions, o.drafts, o.machines) =
             (saved.context, saved.sessions, saved.drafts, saved.machines);
         o.validate_workload()?;
-        let (layers, _) = model_of(&o, &describe_dir)?;
+        let (layers, _, _) = model_of(&o, &describe_dir)?;
         if saved.range[0] >= saved.range[1]
             || saved.range[1] > layers
             || !(1..stages_of(saved.machines)).contains(&(saved.index as usize))
@@ -1651,8 +1713,8 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         .map_err(|e| format!("invitation: {e:?}"))?
         .endpoint();
     let host = o.host.map_or_else(|| address_toward(endpoint), Ok)?;
-    let me = gpus()?.swap_remove(0);
-    let (layers, boundary) = model_of(&o, &describe_dir)?;
+    let (layers, boundary, device) = model_of(&o, &describe_dir)?;
+    let me = gpus(&device)?.swap_remove(0);
     println!(
         "Starlings: this machine joins the cluster at {endpoint} as machine {} of {}",
         index + 1,
@@ -1832,6 +1894,40 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Mac's member is its engine's description of its Apple GPU (`describe`'s `device`, as the
+    /// Metal backend's worker gives it): the working set as its memory in all, what a stage may
+    /// take as free, the available memory as the computer's. A device that is not Metal's, or
+    /// whose memory is its own, or that leaves a number out, is no member.
+    #[test]
+    fn a_macs_member_is_its_engines_apple_gpu() {
+        let device = serde_json::json!({"backend": "metal", "name": "Apple M4", "unified_memory": true,
+            "working_set_bytes": 19_069_665_280u64, "memory_bytes": 25_769_803_776u64});
+        let m = apple_gpu(&device, 20_000_000_000).unwrap();
+        assert_eq!(
+            (m.gpu.as_str(), m.vendor, m.unified, m.cc),
+            ("Apple M4", cluster_plan::Vendor::Apple, true, [0, 0])
+        );
+        assert_eq!(
+            (m.total, m.free, m.ram),
+            (19_069_665_280, 19_069_665_280, 20_000_000_000)
+        );
+        // (what a stage may take: the available memory, within the working set)
+        assert_eq!(apple_gpu(&device, 8 << 30).unwrap().free, 8 << 30);
+        for (k, v) in [
+            ("backend", serde_json::json!("cuda")),
+            ("unified_memory", serde_json::json!(false)),
+            ("working_set_bytes", serde_json::Value::Null),
+            ("working_set_bytes", serde_json::json!(u64::MAX)),
+        ] {
+            let mut d = device.clone();
+            d[k] = v;
+            assert!(apple_gpu(&d, 1 << 30).is_err(), "{k}");
+        }
+        if cfg!(target_os = "macos") {
+            assert!(mac_available() > 0);
+        }
+    }
 
     fn options() -> Options {
         Options {
