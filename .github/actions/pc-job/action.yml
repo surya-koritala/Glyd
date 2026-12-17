@@ -76,6 +76,13 @@ runs:
         if [ "$(du -sk "$keep" | cut -f1)" -gt $((15 * 1024 * 1024)) ]; then rm -rf "$keep"; mkdir -p "$keep"; fi
         rm -rf target && ln -s "$keep" target
         echo "target/ is $keep ($(du -sh "$keep" | cut -f1))"
+    # (an AWS CPU machine of several runners (handoff start-cpu.sh): each job its own temp folder, emptied when it starts. The machine lives for
+    # hours and its jobs share /tmp: batch 1364 failed when a test wrote /tmp/glyd-engine-stdin-PID, a name an earlier job on the machine had left)
+    - if: runner.os == 'Linux' && startsWith(runner.name, 'aws-glyd-cpu-')
+      shell: bash
+      run: |
+        rm -rf "$RUNNER_TEMP/job-tmp"; mkdir -p "$RUNNER_TEMP/job-tmp"; chmod 700 "$RUNNER_TEMP/job-tmp"
+        echo "TMPDIR=$RUNNER_TEMP/job-tmp" >> "$GITHUB_ENV"
     - id: warm
       if: runner.os == 'Linux' && startsWith(runner.name, 'aws-') && inputs.keep-target != ''
       shell: bash
