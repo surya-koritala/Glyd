@@ -15,7 +15,9 @@ name: CI
 # tests run on its batch; and the push a batch's merge makes does not build or test them again (`batched` in the job `changes`).
 #
 # AFTER THE MERGE, on main (the push a merge makes; `slow` in the job `changes`): the slow checks, by the paths main got since its last push whose run
-# passed: the real-GPU tests (both parts; every family's logits among them where a family, a kernel or the logits' fixtures changed), the recorded plans,
+# passed: the real-GPU tests (both parts; every family's logits among them where a family, a kernel or the logits' fixtures changed), the engine's tests
+# of minutes (its #[ignore]d tests that hold a rule, and glyd-engine/tests/after-merge.txt's: job engine-slow, which then saves main's incremental build
+# state of the engine for the gate's parts), the recorded plans,
 # the Metal backend on GitHub's macOS and the fuzz targets' build (and a minute of each target that reads a changed parser). A landing batch does not wait
 # for them. Main's pushes run one at a time, a newer one superseding one still waiting; the GPU job waits for a GPU machine (it is never skipped because none
 # is online: the runner keeper starts one for a job that waits). A failure opens or adds to the issue "Main: slow checks failing", naming the pull requests
@@ -142,6 +144,7 @@ jobs:
       tests: ${{ steps.diff.outputs.tests }}
       codec: ${{ steps.diff.outputs.codec }}
       engine: ${{ steps.diff.outputs.engine }}
+      engineslow: ${{ steps.diff.outputs.engineslow }}
       versions: ${{ steps.diff.outputs.versions }}
       workflows: ${{ steps.diff.outputs.workflows }}
       chart: ${{ steps.diff.outputs.chart }}
@@ -203,9 +206,9 @@ jobs:
           GITHUB_HOSTED: ${{ !(vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) || vars.AWS_CI != 'on' && steps.route.outputs.cpu == '"ubuntu-latest"' }}
         run: |
           if [ "$GITHUB_HOSTED" = true ]; then
-            parts='[{"part":"logits","lib":"logits::"},{"part":"plan-fit","lib":"plan::tests::fit::"},{"part":"plan","lib":"plan:: runtime:: costs::","skip":"plan::tests::fit::"},{"part":"rest","rest":true},{"part":"glyd","glyd":true,"skew":true},{"part":"ignored","ignored":true}]'
+            parts='[{"part":"logits","lib":"logits::"},{"part":"plan-fit","lib":"plan::tests::fit::"},{"part":"plan","lib":"plan:: runtime:: costs::","skip":"plan::tests::fit::"},{"part":"rest","rest":true},{"part":"targets","targets":true},{"part":"glyd","glyd":true,"skew":true}]'
           else
-            parts='[{"part":"tests-a","lib":"plan:: logits:: runtime:: costs::"},{"part":"tests-b","rest":true,"glyd":true},{"part":"ignored","ignored":true,"skew":true}]'
+            parts='[{"part":"tests-a","lib":"plan:: logits:: runtime:: costs::"},{"part":"tests-b","rest":true,"targets":true,"glyd":true,"skew":true}]'
           fi
           echo "parts=$parts" >> "$GITHUB_OUTPUT"; echo "the engine's parts: $parts"
       - id: diff
@@ -243,7 +246,7 @@ jobs:
               fuzz) [[ "$SECONDS_EACH" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::task=fuzz: seconds is a whole number from 1 to 9999"; exit 1; } ;;
               site) [ "$GITHUB_REF" = refs/heads/main ] || echo "::notice::task=site on $GITHUB_REF: the site is built, and deployed only from main" ;;
             esac
-            for k in checks code tests codec engine versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpulogits gpubench metal platforms full nightly; do
+            for k in checks code tests codec engine engineslow versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpulogits gpubench metal platforms full nightly; do
               v=false
               case "$task/$k" in
                 site/site | metal/metal | gpu/gpu | gpu/gpulogits | gpu-bench/gpubench | cpu-pack/cpupack | fuzz/fuzz) v=true ;;
@@ -256,7 +259,7 @@ jobs:
           # (a full run checks all that a full run of main does, whatever it changes: a pull request labeled full-ci too)
           out() {
             local v=$2
-            case " code codec engine versions workflows chart installers plans kernels site sign ibis " in *" $1 "*) [ "${full:-false}" = true ] && v=true ;; esac
+            case " code codec engine engineslow versions workflows chart installers plans kernels site sign ibis " in *" $1 "*) [ "${full:-false}" = true ] && v=true ;; esac
             # (the builds and tests run once, on the landing batch: `batched`, set below)
             case " $batched " in *" $1 "*) v=false ;; esac
             # (the signing check needs the repository's token to sign with: never on a fork's pull request)
@@ -272,11 +275,11 @@ jobs:
           # The slow checks run AFTER the merge, on main: a landing batch's gate is what reads the tree and the unit tests of what it changes, and the GPU
           # tests, every family's logits, the recorded plans, Metal and the fuzz targets' build run on the push its merge makes (`slow` below), by the same
           # paths, against everything main got since its last run that passed. A failure there opens the rolling issue, which stops the lander.
-          batched=""; slow="plans fuzz gpu gpulogits metal"
+          batched=""; slow="engineslow plans fuzz gpu gpulogits metal"
           case "$GITHUB_EVENT_NAME" in
             pull_request)
               if [ "$FORK" != true ] && [ "$FULL_LABEL" != true ] && [[ "$HEAD_REF" != land/* ]]; then
-                batched="tests codec engine plans kernels site ibis starlings docker cpupack fuzz gpu platforms gpulogits metal"
+                batched="tests codec engine engineslow plans kernels site ibis starlings docker cpupack fuzz gpu platforms gpulogits metal"
                 echo "::notice::a pull request outside a landing batch: the checks that read the tree; its builds and tests run on its batch"
               elif [ "$FORK" != true ] && [ "$FULL_LABEL" != true ]; then
                 batched=$slow
@@ -324,7 +327,7 @@ jobs:
           out full "$full"; out nightly "$nightly"; out checks true; out gpubench false
           if [ "$diff" = false ]; then
             # (a full run: everything but the checks of files that only a pull request changes; a timer's run with nothing new: nothing)
-            for k in code tests codec engine versions workflows chart installers plans kernels site sign ibis; do out "$k" "$full"; done
+            for k in code tests codec engine engineslow versions workflows chart installers plans kernels site sign ibis; do out "$k" "$full"; done
             for k in deploy docker cpupack winget starlings; do out "$k" false; done
             out fuzz "$nightly"; out platforms "$full"; out metal "$full"
             # The GPU job, every family's logits among it, in every full run (two-hourly where main changed, nightly, by hand): a landing batch runs it by its
@@ -404,7 +407,10 @@ jobs:
           echo "the crates this change reaches: $crates"
           reach() { case " $crates " in *" all "* | *" $1 "*) return 0 ;; esac; return 1; }
           if reach glyd || reach glyd-store || reach glyd-gpu; then out codec true; else out codec false; fi
-          if reach glyd-engine || reach glyd-engine-c || has '^(src/|tests/|benches/|examples/|build\.rs$)'; then out engine true; else out engine false; fi
+          if reach glyd-engine || reach glyd-engine-c || has '^(src/|tests/|benches/|examples/|build\.rs$)'; then engine=true; else engine=false; fi
+          out engine "$engine"
+          # (the engine's tests of minutes, after the merge: the ignored ones that hold a rule and glyd-engine/tests/after-merge.txt's; job engine-slow)
+          out engineslow "$engine"
           # (Cargo.lock reaches the engine's GPU tests, Metal and every family's logits only where it changes the engine's dependencies)
           lock_engine=false; if has '^Cargo\.lock$' && reach glyd-engine; then lock_engine=true; fi
           # (the Versions agree step also runs the route tables' check, xtask's tests: gpu/route_tables.h against its record in benchmarks/gpu/autotune-2026-10-06)
@@ -769,6 +775,21 @@ jobs:
         with:
           shared-key: engine
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The engine's own incremental build state from main's last after-merge run (job engine-slow saves it), on GitHub's machines: rust-cache restores the
+      # dependencies alone, and the engine crate is most of the build (4.5 to 6 minutes of a part on a 4-core runner, 2026-12-17); with main's state rustc
+      # recompiles what changed (30 s to 3 minutes for a batch's change, measured at 4 jobs). Missing or stale, the build is a whole one, as before.
+      - name: The engine's incremental build state from main
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: target/ci/incremental
+          key: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+      - if: runner.environment == 'github-hosted'
+        run: echo "CARGO_PROFILE_CI_INCREMENTAL=true" >> "$GITHUB_ENV"
+      # (the tests of minutes run after the merge, glyd-engine/tests/after-merge.txt: each part skips them by name)
+      - run: |
+          { printf 'AFTER_MERGE_SKIP='; grep -v '^#' glyd-engine/tests/after-merge.txt | grep . | sed 's/^/--skip /' | xargs; } >> "$GITHUB_ENV"
       # (as many tests at once as the runner's memory holds, pc-job's `threads`: several of the suite's tests each hold a gibibyte and a half (every family's
       # small model, every recorded release planned), and past the runner's memory the kernel ends the job, which reads "The runner has received a shutdown
       # signal". 6 on the PC's runners (12 GiB and 8 cores each; 4 when they had 9 GiB), 8 on an AWS machine (16 GiB), 4 on GitHub's (4 cores). Where the
@@ -783,9 +804,10 @@ jobs:
         run: |
           skip=()
           for word in $SKIP; do skip+=(--skip "$word"); done
-          # (WORDS unquoted: each word a filter of its own)
-          cargo test --profile ci -p glyd-engine --lib -- --test-threads="$THREADS" --skip plan::tests::the_plans_are_the_recorded_ones "${skip[@]}" $WORDS
-      - name: The engine's other tests (the development build)
+          # (WORDS and AFTER_MERGE_SKIP unquoted: each word a filter of its own)
+          # shellcheck disable=SC2086
+          cargo test --profile ci -p glyd-engine --lib -- --test-threads="$THREADS" --skip plan::tests::the_plans_are_the_recorded_ones $AFTER_MERGE_SKIP "${skip[@]}" $WORDS
+      - name: The engine's other library tests (the development build)
         if: matrix.rest
         timeout-minutes: 30
         env:
@@ -793,15 +815,17 @@ jobs:
         run: |
           skip=()
           for word in $SHARD_A; do skip+=(--skip "$word"); done
-          cargo test --profile ci -p glyd-engine --lib -- --test-threads="$THREADS" --skip plan::tests::the_plans_are_the_recorded_ones "${skip[@]}"
+          # shellcheck disable=SC2086
+          cargo test --profile ci -p glyd-engine --lib -- --test-threads="$THREADS" --skip plan::tests::the_plans_are_the_recorded_ones $AFTER_MERGE_SKIP "${skip[@]}"
+      # (the engine's programs' and integration tests' and its doc tests: a build of their own, a part of their own on GitHub's runners)
+      - name: The engine's program, integration and doc tests (the development build)
+        if: matrix.targets
+        timeout-minutes: 30
+        env:
+          THREADS: ${{ steps.job.outputs.threads || '4' }}
+        run: |
           cargo test --profile ci -p glyd-engine --bins --test '*' -- --test-threads="$THREADS"
           cargo test --profile ci -p glyd-engine --doc
-      # (the tests #[ignore]d for their minutes that hold a rule, a random test model's noise floor at most a tenth of the kind's bound and the two references' agreement: the `run` lines of
-      # glyd-engine/tests/ignored-in-gate.txt, the one list; scripts/check_tree.sh fails on an ignored test that is on neither list)
-      - name: The engine's ignored tests that hold a rule (the noise floors, the references' agreement)
-        if: matrix.ignored
-        timeout-minutes: 20
-        run: bash scripts/test_ignored.sh
       # (R10: each saved checkpoint of tests/data/packs, every pack format Glyd has written, read as its readers read it and run on the CPU reference of the layer kinds, its
       # logits against the digest recorded for it in glyd-engine/tests/packs; the unit test above holds the same, this prints a line for each format)
       - name: Every pack format loads to its recorded logits on the CPU (src/packcheck.rs)
@@ -859,6 +883,108 @@ jobs:
       - name: The engine's one test of minutes, alone (the development build)
         timeout-minutes: 40
         run: cargo test --profile ci -p glyd-engine --lib -- --exact plan::tests::the_plans_are_the_recorded_ones
+
+  # The engine's tests of minutes, after the merge (a push to main that reaches the engine) and in every full run, not in a landing batch's gate: the
+  # #[ignore]d tests that hold a rule (a random test model's noise floor at most a tenth of the kind's bound, the two references' agreement: the `run` lines
+  # of glyd-engine/tests/ignored-in-gate.txt, scripts/test_ignored.sh; check_tree.sh fails on an ignored test on neither list), and the library's tests of
+  # glyd-engine/tests/after-merge.txt, each name exactly one test. On main it then saves the engine's incremental build state for the gate's parts.
+  engine-slow:
+    name: The Rust engine (the tests of minutes, after the merge)
+    needs: changes
+    if: needs.changes.outputs.engineslow == 'true'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      # (the key of the incremental build state saved here, on main and GitHub's runners: engine-cache-prune keeps it and deletes the older ones)
+      saved: ${{ steps.saved.outputs.key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - id: job
+        uses: ./.github/actions/pc-job
+        with:
+          keep-target: engine
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
+        with:
+          shared-key: engine
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: The engine's incremental build state from main
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: target/ci/incremental
+          key: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+      - if: runner.environment == 'github-hosted'
+        run: echo "CARGO_PROFILE_CI_INCREMENTAL=true" >> "$GITHUB_ENV"
+      - name: The engine's ignored tests that hold a rule (the noise floors, the references' agreement)
+        timeout-minutes: 25
+        run: bash scripts/test_ignored.sh
+      # (each name of the list is exactly one test of the library, and no other test's name holds it: the gate's --skip matches by substring, so a name
+      # that also matched another test would drop that one from the gate and from here)
+      - name: The library's tests of glyd-engine/tests/after-merge.txt
+        timeout-minutes: 30
+        env:
+          THREADS: ${{ steps.job.outputs.threads || '4' }}
+        run: |
+          set -o pipefail
+          names=$(grep -v '^#' glyd-engine/tests/after-merge.txt | grep . | xargs)
+          [ -n "$names" ] || { echo "::error::glyd-engine/tests/after-merge.txt names no test"; exit 1; }
+          cargo test --profile ci -p glyd-engine --lib -- --list --format terse 2> /dev/null | sed -n 's/: test$//p' > "$RUNNER_TEMP/tests"
+          rc=0
+          for t in $names; do
+            n=$(grep -cF -- "$t" "$RUNNER_TEMP/tests" || true)
+            [ "$n" = 1 ] || { echo "::error::$t names $n tests of the library (one wanted)"; rc=1; }
+          done
+          [ "$rc" = 0 ] || exit 1
+          log="$RUNNER_TEMP/slow.log"
+          # shellcheck disable=SC2086
+          cargo test --profile ci -p glyd-engine --lib -- --test-threads="$THREADS" --exact $names 2>&1 | tee "$log" || true
+          ran=$(grep -cE '^test .* \.\.\. ok$' "$log" || true)
+          [ "$ran" = "$(wc -w <<< "$names")" ] || { echo "::error::ran $ran of the list's $(wc -w <<< "$names") tests"; exit 1; }
+      # (main's incremental build state of the engine's library tests, its programs and its integration tests, for the gate's parts)
+      - name: The engine's build for the gate's parts
+        if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main'
+        run: cargo test --profile ci -p glyd-engine --no-run
+      - name: Save the engine's incremental build state
+        if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: target/ci/incremental
+          key: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+      - id: saved
+        if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main'
+        env:
+          KEY: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+        run: echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+  # The older copies of the engine's incremental build state, deleted once engine-slow saved a new one on main (the repository's caches hold 10 GB). A job
+  # of its own: the only one with `actions: write`, no checkout, nothing built or run but these calls; in no result job's needs, so its failure leaves main
+  # green.
+  engine-cache-prune:
+    name: The engine's older incremental build states deleted (main)
+    needs: engine-slow
+    if: ${{ !cancelled() && needs.engine-slow.result == 'success' && needs.engine-slow.outputs.saved != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KEEP: ${{ needs.engine-slow.outputs.saved }}
+        run: |
+          gh api "repos/$GH_REPO/actions/caches?key=engine-incr-&per_page=100" --jq '.actions_caches[] | "\(.id) \(.key)"' |
+            while read -r id key; do [ "$key" = "$KEEP" ] || gh api -X DELETE "repos/$GH_REPO/actions/caches/$id" > /dev/null || true; done
 
   # The engine's CUDA kernels as a development build has them (kernels/engine.cu, and Qwen3.5's in kernels/qwen35.cu) compiled by nvcc 13 for every architecture a build
   # takes, with no GPU: a kernel that does not compile never reaches one, and a kernel past 64 registers a thread must name its block size (cargo xtask kernel-regs). ptxas's
@@ -1993,7 +2119,7 @@ jobs:
   gate:
     name: Fast gate
     if: always()
-    needs: [changes, check, lint-nodefault, codec, engine, plans, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, gpu, gpu-bench, metal]
+    needs: [changes, check, lint-nodefault, codec, engine, engine-slow, plans, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, gpu, gpu-bench, metal]
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
