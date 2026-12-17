@@ -1018,6 +1018,9 @@ mod sig {
     extern "C" fn on_term(_: i32) {
         // the first SIGTERM starts the drain (the watcher thread sees the count); a second leaves at once
         if SIGNALS.fetch_add(1, Relaxed) >= 1 {
+            // (the Unix socket a server listens on is taken away first: `lstat` and `unlink`, which are async-signal-safe)
+            #[cfg(unix)]
+            crate::server::unix::remove_ours();
             // SAFETY: _exit is async-signal-safe.
             unsafe { _exit(143) }
         }
