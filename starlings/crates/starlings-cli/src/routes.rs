@@ -279,7 +279,18 @@ pub struct StageRoute {
     pub sessions: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more_data_listen: Vec<SocketAddr>,
+    /// #200: the engine's `--layout` (the plan's level as a layout: `i6`, `i5`, `i4`, `mma`,
+    /// `mma12`). Empty: none passed (the directory's own level, or the engine's lossless choice),
+    /// as in records approved before levels, so their digests still hold.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub layout: String,
+    /// #200: the engine's `--fp8-coded`: an FP8 release's matrices held coded, where the plan
+    /// says only that fits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fp8_coded: bool,
 }
+/// The layouts a stage may be launched with (`StageRoute::layout`).
+pub const STAGE_LAYOUTS: [&str; 5] = ["mma", "mma12", "i6", "i5", "i4"];
 fn one() -> u32 {
     1
 }
@@ -332,6 +343,7 @@ impl StageRoute {
                         .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
             })
             || self.environment.contains_key("GLYD_GPU_LIB") != self.gpu_library_sha256.is_some()
+            || !(self.layout.is_empty() || STAGE_LAYOUTS.contains(&self.layout.as_str()))
         {
             return Err(Error::Denied);
         }
@@ -357,6 +369,13 @@ impl StageRoute {
         // One engine session for each request served at once (GLY-190).
         if self.sessions > 1 {
             arguments.extend(["--sessions".into(), self.sessions.to_string()]);
+        }
+        // The plan's level, as every stage of the pipeline loads it (#200).
+        if !self.layout.is_empty() {
+            arguments.extend(["--layout".into(), self.layout.clone()]);
+        }
+        if self.fp8_coded {
+            arguments.push("--fp8-coded".into());
         }
         arguments
     }
@@ -595,19 +614,40 @@ mod tests {
             head_rows: 0,
             sessions: 1,
             more_data_listen: vec![],
+            layout: String::new(),
+            fp8_coded: false,
         };
         stage
             .validate(&starlings_protocol::content_hash(&stage).unwrap())
             .unwrap();
         assert_eq!(stage.arguments()[4], "0..16");
         assert!(
+            !stage
+                .arguments()
+                .iter()
+                .any(|a| a.starts_with("--layout") || a == "--fp8-coded")
+        );
+        // (the plan's level as a layout, and an FP8 release coded: on the engine's command line)
+        let mut level = stage.clone();
+        (level.layout, level.fp8_coded) = ("i5".into(), true);
+        level
+            .validate(&starlings_protocol::content_hash(&level).unwrap())
+            .unwrap();
+        assert!(level.arguments().ends_with(&[
+            "--layout".into(),
+            "i5".into(),
+            "--fp8-coded".into()
+        ]));
+        assert!(
             stage.validate(&digest).is_err(),
             "approval covers the record"
         );
-        for change in 0..6 {
+        for change in 0..8 {
             let mut bad = stage.clone();
             match change {
                 0 => bad.max_output_tokens = 257,
+                6 => bad.layout = "hb".into(),
+                7 => bad.layout = "i5 --model /x".into(),
                 1 => bad.listen = "8.8.8.8:9800".parse().unwrap(),
                 2 => bad.model = "relative".into(),
                 3 => bad.gpu_library_sha256 = None,

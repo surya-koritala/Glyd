@@ -434,6 +434,8 @@ struct Setup {
     /// A stage after the first whose layers read the pass's token ids (`dynamic::reads_tokens`): its run_chunk carries them beside the boundary.
     tokens_in: bool,
     level: String,
+    /// An FP8 release's matrices held coded (`--fp8-coded`: penguin's form where only that fits a plan, `Spread::coded`), else the GPU's own form (plain on an HBM GPU).
+    fp8_coded: bool,
     st: Stage,
     o: Opts,
     inc: u64,
@@ -467,6 +469,16 @@ impl Setup {
         ])
     }
 
+    /// The form the stage holds its weights in, which every stage of one model must share: the level (`level`'s first word), the layout asked (`--layout`'s name, or
+    /// "own": a saved directory's, or the loader's lossless choice for the GPU), and an FP8 release's matrices ("coded", or "gpu": the GPU's own form).
+    fn weights(&self) -> Value {
+        obj(vec![
+            ("level", text(self.level.split(' ').next().unwrap_or_default())),
+            ("layout", text(self.o.layout.map_or("own", |l| l.name()))),
+            ("fp8", text(if self.fp8_coded { "coded" } else { "gpu" })),
+        ])
+    }
+
     fn describe(&self) -> Vec<(&'static str, Value)> {
         let (a, b) = self.st.layers;
         vec![
@@ -474,7 +486,7 @@ impl Setup {
             ("build", obj(vec![("version", text(env!("CARGO_PKG_VERSION"))), ("commit", option_env!("GLYD_SOURCE_COMMIT").filter(|c| !c.is_empty()).map_or(Value::Null, Value::from)), ("development", Value::Bool(cfg!(feature = "dev")))])),
             ("incarnation", text(&format!("{:016x}", self.inc))),
             ("pid", num(std::process::id())),
-            ("model", obj(vec![("dir", text(&self.dir.display().to_string())), ("family", text(self.model.desc.family)), ("layers", num(self.model.layers)), ("hidden", num(self.model.desc.hidden)), ("vocab", num(self.model.desc.vocab)), ("level", text(&self.level))])),
+            ("model", obj(vec![("dir", text(&self.dir.display().to_string())), ("family", text(self.model.desc.family)), ("layers", num(self.model.layers)), ("hidden", num(self.model.desc.hidden)), ("vocab", num(self.model.desc.vocab)), ("level", text(&self.level)), ("weights", self.weights())])),
             ("stage", obj(vec![("layers", list([num(a), num(b)])), ("first", Value::Bool(self.st.first)), ("last", Value::Bool(self.st.last)), ("embedding", Value::Bool(self.st.first)), ("final_norm", Value::Bool(self.st.last)), ("lm_head", Value::Bool(self.st.last)), ("sampling", text(match (self.st.last, METAL) { (true, false) => "greedy (argmax of the bf16 logits); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step)", (true, true) => "greedy (argmax of the logits, f32 on the Apple GPU); no sampling on the Metal backend yet (ask for the logits and draw on your side)", (false, _) => "none" }))])),
             ("boundary", self.boundary_json()),
             ("state", obj(vec![
@@ -555,7 +567,7 @@ const METAL: bool = cfg!(target_os = "macos");
 pub(crate) const METAL_CHUNK: usize = 512;
 pub(crate) const METAL_HEAD_ROWS: usize = 8;
 
-/// `worker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--no-graph]`: the stage on its standard input and output until `exit` or the end of the input.
+/// `worker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--no-graph]`: the stage on its standard input and output until `exit` or the end of the input.
 pub fn worker(a: &Args) -> Result<()> {
     let setup = Arc::new(setup_of(a)?);
     let nl = setup.model.layers;
@@ -644,6 +656,14 @@ pub fn worker(a: &Args) -> Result<()> {
 
 /// A worker's setup from its command line (`worker`'s flags): the model as its stages are cut (`Model::load`, refused in words where they are not), the stage,
 /// the limits. Nothing is loaded and no GPU is asked.
+/// A run_chunk's token ids, each below the vocabulary's `vocab`: refused, not cut to 32 bits (an id of 2^32 + 5 is not 5).
+fn token_ids(ids: &[u64], vocab: usize) -> Result<Vec<u32>> {
+    ids.iter()
+        .map(|&x| u32::try_from(x).ok().filter(|&t| (t as usize) < vocab))
+        .collect::<Option<Vec<u32>>>()
+        .ok_or_else(|| Error(format!("tokens: token ids, each below the vocabulary's {vocab}")))
+}
+
 fn setup_of(a: &Args) -> Result<Setup> {
     let spec = a.flag("model").ok_or_else(|| Error("--model MODEL[:level] (a directory, or a Hub id in the cache)".into()))?;
     let (dir, layout) = resolve(spec)?;
@@ -686,14 +706,13 @@ fn setup_of(a: &Args) -> Result<Setup> {
     // (the Metal backend hands on the residual alone, its every add made: one bf16 tensor)
     let boundary = if METAL { vec![("residual".to_string(), Slot::X, model.desc.hidden)] } else { model.boundary() };
     let bytes_per_row: usize = boundary.iter().map(|x| 2 * x.2).sum();
-    if o.chunk * bytes_per_row > MAX_BODY {
-        return err(format!(
-            "--chunk {}: a chunk's boundary takes {} bytes ({bytes_per_row} a row), more than a frame's {MAX_BODY}",
-            o.chunk,
-            o.chunk * bytes_per_row
-        ));
-    }
-    let max_body = (o.chunk * bytes_per_row).max(model.desc.vocab * 2 * head_rows).min(MAX_BODY);
+    // (in checked arithmetic: a product that wraps would pass the check)
+    let chunk_bytes = o
+        .chunk
+        .checked_mul(bytes_per_row)
+        .filter(|&b| b <= MAX_BODY)
+        .ok_or_else(|| Error(format!("--chunk {}: a chunk's boundary takes more than a frame's {MAX_BODY} bytes ({bytes_per_row} a row)", o.chunk)))?;
+    let max_body = chunk_bytes.max(model.desc.vocab.saturating_mul(2).saturating_mul(head_rows)).min(MAX_BODY);
     let tokens_in = !METAL && !st.first && super::reads_tokens(&model.desc, st.layers);
     // (on a Mac a release runs as stored, the lossless level as `glyd run` holds it on the Apple GPU; a save at its own level)
     let level = match (METAL, layout, dir.join("glyd.json").exists()) {
@@ -702,6 +721,7 @@ fn setup_of(a: &Args) -> Result<Setup> {
     };
     Ok(Setup {
         level,
+        fp8_coded: a.has("fp8-coded"),
         max_body,
         defaults: crate::sampler::generation_defaults(&dir),
         dir,
@@ -945,6 +965,10 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 return err("prepared already (unload first)");
             }
             let t0 = Instant::now();
+            // (an FP8 release's matrices coded where the plan says only that fits; the engine's own state, read as each matrix is packed)
+            if s.fp8_coded {
+                crate::fold::f8h_plain_set(Some(false));
+            }
             let e = engine_of(s)?;
             let want: Vec<(Slot, usize)> = s.boundary.iter().map(|x| (x.1, x.2)).collect();
             if e.boundary() != want {
@@ -1084,14 +1108,8 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 (true, Some(v)) => v.as_u64().ok_or_else(|| Error("head_rows: a number of rows".into()))? as usize,
             };
             let (tokens, n) = if s.st.first {
-                let t: Vec<u32> = f
-                    .head
-                    .get("tokens")
-                    .and_then(Value::as_u64s)
-                    .ok_or_else(|| Error("the first stage's run_chunk needs tokens".into()))?
-                    .into_iter()
-                    .map(|x| x as u32)
-                    .collect();
+                let t = f.head.get("tokens").and_then(Value::as_u64s).ok_or_else(|| Error("the first stage's run_chunk needs tokens".into()))?;
+                let t = token_ids(&t, s.model.desc.vocab)?;
                 let n = t.len();
                 (t, n)
             } else {
@@ -1105,8 +1123,8 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 let given = f.head.get("tokens").filter(|v| !matches!(v, Value::Null));
                 let t = match (s.tokens_in, given) {
                     (true, Some(v)) => {
-                        let t: Vec<u32> = v.as_u64s().ok_or_else(|| Error("tokens: token ids".into()))?.into_iter().map(|x| x as u32).collect();
-                        if t.len() != n || t.iter().any(|&x| x as usize >= s.model.desc.vocab) {
+                        let t = token_ids(&v.as_u64s().ok_or_else(|| Error("tokens: token ids".into()))?, s.model.desc.vocab)?;
+                        if t.len() != n {
                             return err(format!("tokens: the chunk's {n} token ids, each below the vocabulary's {}", s.model.desc.vocab));
                         }
                         t
@@ -2831,6 +2849,16 @@ mod tests {
 
     fn frame(id: &str, op: &str, body: &[u8]) -> Frame {
         Frame { head: obj(vec![("op", text(op)), ("id", text(id))]), body: body.to_vec() }
+    }
+
+    /// A run_chunk's token ids are refused past the vocabulary and past 32 bits, never cut to them (2^32 + 5 is not 5).
+    #[test]
+    fn token_ids_past_the_vocabulary_or_32_bits_are_refused() {
+        assert_eq!(token_ids(&[0, 5, 99], 100).unwrap(), vec![0, 5, 99]);
+        assert!(token_ids(&[100], 100).is_err());
+        assert!(token_ids(&[(1u64 << 32) + 5], 100).is_err());
+        assert!(token_ids(&[u64::MAX], usize::MAX).is_err());
+        assert!(token_ids(&[], 100).unwrap().is_empty());
     }
 
     /// A tokenize's messages: system, user and assistant turns, the last a user's; any other role, a missing content, no turns or a last turn not the user's

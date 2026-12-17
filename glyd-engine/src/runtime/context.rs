@@ -66,6 +66,9 @@ pub struct Context {
     pub embedding: OnceLock<crate::embed::Spec>,
     /// The step watchdog's timer on the scheduler's rounds, and the deep probe's kept answer (src/server/watchdog.rs).
     pub watch: crate::server::watchdog::Watch,
+    /// The users' requests this server has accepted and not yet answered (a request that runs sequences or is counted as one: `server::dispatch`), from the
+    /// moment it is accepted, before its first step: what the self-benchmark yields to (#1287).
+    pub users: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The prompt tokens the server's own passes must have read before their rate is the one a first-token target is read at (`Context::prefill_rate`).
@@ -286,6 +289,7 @@ impl Context {
             adapters: OnceLock::new(),
             embedding: OnceLock::new(),
             watch: Default::default(),
+            users: Default::default(),
         })
     }
 

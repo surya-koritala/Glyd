@@ -70,6 +70,96 @@ fn save(
     }
 }
 
+/// A model directory's layer count, as its config.json says (`num_hidden_layers`, at its top or
+/// in its `text_config`).
+pub fn config_layers(model: &std::path::Path) -> Option<u64> {
+    let config: Value =
+        serde_json::from_slice(&std::fs::read(model.join("config.json")).ok()?).ok()?;
+    config
+        .get("text_config")
+        .unwrap_or(&config)
+        .get("num_hidden_layers")?
+        .as_u64()
+}
+
+/// The stand-in's `fit MODEL --machine FILE --json`: the model's layers over the described GPUs
+/// in order, each GPU's share as its share of the free memory, as the engine's planner cuts a
+/// model no one GPU holds. Where a GPU is described with 1000 GiB or more free the model fits it
+/// whole (no stages); where one has less than 1 GiB free the plan is refused, in the engine's
+/// form.
+pub fn fit() {
+    let args: Vec<String> = std::env::args().collect();
+    let value = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let machine: Value = std::fs::read(value("--machine"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let free: Vec<f64> = machine["gpus"]
+        .as_array()
+        .map(|g| g.iter().filter_map(|g| g["free_gib"].as_f64()).collect())
+        .unwrap_or_default();
+    // (the model as `MODEL:LEVEL`; the stand-in plans penguin where none is named)
+    let level = args
+        .get(2)
+        .and_then(|m| m.rsplit_once(':'))
+        .map_or("penguin", |(_, l)| l)
+        .to_owned();
+    let layers = args
+        .get(2)
+        .map(|m| m.rsplit_once(':').map_or(m.as_str(), |(dir, _)| dir))
+        .and_then(|m| config_layers(std::path::Path::new(m)))
+        .unwrap_or(2);
+    let plan = if free.is_empty() || free.len() as u64 > layers || free.iter().any(|&f| f < 1.0) {
+        json!({"plan": null, "notes": ["nothing fits this machine"]})
+    } else if free.iter().any(|&f| f >= 1000.0) {
+        // (as the engine says a model one GPU holds on its own route: no stages, the GPU whole)
+        json!({"experts": null, "spread": null, "placement_gpus": {"peer": false, "devices":
+            [{"gpu": 0, "holds": "whole", "layers": [], "bytes": layers << 20}]}})
+    } else {
+        let all: f64 = free.iter().sum();
+        let mut cuts = Vec::new();
+        let mut held = 0.0;
+        for f in &free[..free.len() - 1] {
+            held += f;
+            let cut = ((layers as f64) * held / all).round() as u64;
+            cuts.push(cut.clamp(cuts.last().map_or(1, |c| c + 1), layers - 1));
+        }
+        let bounds: Vec<u64> = std::iter::once(0)
+            .chain(cuts.clone())
+            .chain([layers])
+            .collect();
+        // (each GPU holds a MiB a layer)
+        let devices: Vec<Value> = bounds
+            .windows(2)
+            .enumerate()
+            .map(|(k, w)| {
+                json!({"gpu": k, "holds": "stages", "layers": [[w[0], w[1]]],
+                    "bytes": (w[1] - w[0]) << 20})
+            })
+            .collect();
+        json!({"experts": null, "spread": {"cuts": cuts,
+            "devices": (0..free.len()).collect::<Vec<_>>(), "across": false, "coded": false,
+            "twelve": false, "host_bytes": 0},
+            "placement_gpus": {"peer": false, "devices": devices}})
+    };
+    let mut plan = plan;
+    if plan.get("plan").is_none() {
+        plan["level"] = level.into();
+    }
+    println!("{plan}");
+    // (a refusal, as the engine's: its words on standard error, exit 3)
+    if plan["plan"].is_null() && plan.get("plan").is_some() {
+        eprintln!("glyd: it does not fit these GPUs");
+        std::process::exit(3);
+    }
+}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     let value = |flag: &str| {
@@ -87,10 +177,12 @@ pub fn run() {
         value("--ctx").parse().unwrap_or(0),
         value("--chunk").parse().unwrap_or(0),
     );
-    // (the model's layers: 2, or COMPUTE_FIXTURE_LAYERS for a pipeline of more stages)
+    // (the model's layers: COMPUTE_FIXTURE_LAYERS for a pipeline of more stages, else its
+    // config.json's num_hidden_layers, else 2)
     let total: u64 = std::env::var("COMPUTE_FIXTURE_LAYERS")
         .ok()
         .and_then(|n| n.parse().ok())
+        .or_else(|| config_layers(std::path::Path::new(&value("--model"))))
         .filter(|&n| n >= 2)
         .unwrap_or(2);
     let (first, last) = (layers.first() == Some(&0), layers.last() == Some(&total));
@@ -105,6 +197,24 @@ pub fn run() {
         .filter(|w| !w.is_empty() && w[0] >= 2 && w.iter().all(|&n| n > 0))
         .unwrap_or(vec![HIDDEN, HIDDEN]);
     let words: u64 = widths.iter().sum();
+    // (the form the stage holds its weights in, as the engine describes it: the level of its
+    // `--layout`, penguin where none; a saved pack's own, its glyd.json's)
+    let layout = value("--layout");
+    let level = match layout.as_str() {
+        "i6" => "kestrel",
+        "i5" => "linnet",
+        "i4" => "wren",
+        _ => "penguin",
+    };
+    let saved = std::fs::read(std::path::Path::new(&value("--model")).join("glyd.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|m| m["level"].as_str().map(str::to_owned));
+    let weights = json!({
+        "level": saved.unwrap_or_else(|| level.into()),
+        "layout": if layout.is_empty() { "own" } else { layout.as_str() },
+        "fp8": if args.iter().any(|a| a == "--fp8-coded") { "coded" } else { "gpu" },
+    });
     let tensors: Vec<Value> = widths
         .iter()
         .enumerate()
@@ -143,7 +253,8 @@ pub fn run() {
             "describe" => json!({"protocol": "glyd-range/1", "build": {"version": "fixture"},
                 "incarnation": incarnation, "pid": std::process::id(),
                 "model": {"dir": value("--model"), "family": "Fixture", "layers": total,
-                    "hidden": HIDDEN, "vocab": VOCAB, "level": "fixture"},
+                    "hidden": HIDDEN, "vocab": VOCAB, "level": "fixture",
+                    "weights": weights},
                 "stage": {"layers": layers, "first": first, "last": last},
                 "boundary": {"dtype": "bf16", "bytes_per_row": 2 * words, "tensors": tensors,
                     "tokens": false},

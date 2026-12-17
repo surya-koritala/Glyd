@@ -296,7 +296,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 
 | | key | |
 | :--- | :--- | :--- |
-| `GET /health` | no | `{"status":"ok"}`: the process is up (a load balancer's liveness probe) |
+| `GET /health` | no | `{"status":"ok"}`: the process is up (a load balancer's liveness probe). With `?challenge=C&port=P`, from this computer's own address, for the server's own port, and not passed on by `glyd service`: also `"proof"`, a MAC of the account's secret (under a key of the server's own, over the address the connection reached, the port and C) that `glyd kv` checks |
 | `GET /ready` | no | `{"status":"ready"}` where the model is loaded and the server takes requests; 503 `{"status":"loading"}` while it loads (`qwenserve`, which listens while it loads; `serve` binds its port after the load), 503 `{"status":"draining"}` after SIGTERM, 503 `{"status":"stuck"}` once the step watchdog fired (readiness probe) |
 | `GET /version` | no | `{"version", "commit", "api"}`: the build's version (vLLM's route and key), the commit it was built from (null where the build was given none) and the API's version |
 | `GET /metrics` | with a key | Prometheus text (version 0.0.4): see Operations |
@@ -1953,6 +1953,11 @@ that tier, so that a request that begins with them after a restart has them copi
 - What a file holds is as private as the conversation: its token ids are its text (with the model's tokenizer), beside its keys and values. Keep the
   directory the account's alone. A restore trusts the file's author with the replies to every request that begins with its tokens in its scope: its
   SHA-256 is a check against damage, not a signature; restore only files this account wrote.
+- From the command line: `glyd kv save NAME --prompt TEXT | --messages FILE [--cache-salt S]` and `glyd kv restore NAME`, to `glyd serve` on this
+  computer (`--port`, 8000 by default), signed with the account's secret as `glyd stop` is. Before it sends anything else (the API key, the
+  conversation), it asks `GET /health?challenge=C&port=P` and goes on only when the answer proves the account's secret for 127.0.0.1 and that port;
+  a program on the port that does not (another account's server, a `glyd serve` older than this command, any other listener) is refused with
+  nothing sent. `--messages FILE` or `-` keeps a private conversation out of the process list, where `--prompt TEXT` is seen by every account.
 - `POST /v1/glyd/kv/restore {"name"}`: every block of the file is read against the engine (its layout, its name, the engine's fingerprint) before any
   enters the host tier, and a file with one this engine cannot read is refused whole (400) with nothing kept; then its blocks are put in the host tier
   under their names, the least recently used of the tier's going for their

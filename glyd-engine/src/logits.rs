@@ -2778,6 +2778,71 @@ pub fn ergo_random(out: &Path) -> Result<()> {
 /// The seed of `ergo_random`'s draw.
 pub const ERGO_SEED: u64 = 0x2026_1201_0000_0e60;
 
+/// The model of the directory `dir` rewritten in a GGUF converter's merged form (`gguf_arch::Row::merged`): its config with `key` true (the key the
+/// reading of such a file writes), and its tensors as `merge` makes them of the release's (each name's dtype, shape and values; a name it does not give
+/// is left out).
+#[allow(clippy::type_complexity)]
+fn merged_form(
+    dir: &Path,
+    key: &str,
+    merge: &dyn Fn(&BTreeMap<String, (String, Vec<u64>, Vec<f32>)>) -> Vec<(String, &'static str, Vec<u64>, Vec<f32>)>,
+) -> Result<()> {
+    let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+    let mut all = BTreeMap::new();
+    for n in ck.names().map(str::to_string).collect::<Vec<_>>() {
+        let (_, t) = ck.get(&n).ok_or_else(|| Error(format!("{n}: not in the model")))?;
+        let (dtype, shape) = (t.dtype.clone(), t.shape.clone());
+        let (_, v) = crate::formats::tensor(&ck, &n).ok_or_else(|| Error(format!("{n}: not read")))?;
+        all.insert(n, (dtype, shape, v));
+    }
+    drop(ck);
+    let bf = |x: f32| -> u16 {
+        let b = x.to_bits();
+        ((b.wrapping_add(0x7fff + ((b >> 16) & 1))) >> 16) as u16
+    };
+    let made: Vec<(String, &str, Vec<u64>, Vec<u8>)> = merge(&all)
+        .into_iter()
+        .map(|(n, d, s, v)| {
+            let b = if d == "F32" { v.iter().flat_map(|x| x.to_le_bytes()).collect() } else { v.iter().flat_map(|x| bf(*x).to_le_bytes()).collect() };
+            (n, d, s, b)
+        })
+        .collect();
+    let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = made.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.as_slice())).collect();
+    crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?;
+    let p = dir.join("config.json");
+    let mut c: Value = serde_json::from_str(&io(std::fs::read_to_string(&p))?).map_err(|e| Error(e.to_string()))?;
+    c[key] = Value::Bool(true);
+    io(std::fs::write(&p, serde_json::to_string_pretty(&c).map_err(|e| Error(e.to_string()))?))?;
+    Ok(())
+}
+
+/// A tensor of `merged_form`'s as the release has it.
+#[allow(clippy::type_complexity)]
+fn kept(n: &str, t: &(String, Vec<u64>, Vec<f32>)) -> (String, &'static str, Vec<u64>, Vec<f32>) {
+    (n.to_string(), if t.0 == "F32" { "F32" } else { "BF16" }, t.1.clone(), t.2.clone())
+}
+
+/// Ergo's small model (`ergo_random`'s) as its GGUF files hold it (`gguf_arch`'s `ergo` row): each residual gate folded into the norm after its block by
+/// the converter's arithmetic (`gguf_arch::fold_ergo_gate`: that norm's weight times sigmoid(s), the residual's factor sqrt(1 - sigmoid(s)^2), each
+/// f32), the file's form the description runs (`GateP::merged`).
+pub fn ergo_gguf_random(out: &Path) -> Result<()> {
+    ergo_random(out)?;
+    merged_form(out, "residual_gates_folded", &|all| {
+        let mut v = Vec::new();
+        for (n, t) in all {
+            if let Some(p) = n.strip_suffix("_residual.scale") {
+                let Some(w) = all.get(&format!("{p}_norm.weight")) else { continue };
+                let (folded, factor) = crate::gguf_arch::fold_ergo_gate(&t.2, &w.2);
+                v.push((format!("{p}_residual.factor"), "F32", t.1.clone(), factor));
+                v.push((format!("{p}_norm.folded_weight"), "F32", w.1.clone(), folded));
+            } else if !(n.ends_with("post_attention_norm.weight") || n.ends_with("post_ffn_norm.weight")) {
+                v.push(kept(n, t));
+            }
+        }
+        v
+    })
+}
+
 /// `ergo_random` drawn from `seed` (not 0).
 pub fn ergo_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/ergo_tiny_manifest.json"), out, seed, true, "Ergo model")
@@ -4515,6 +4580,25 @@ pub fn ernie_random(out: &Path) -> Result<()> {
 /// The seed of `ernie_random`'s draw.
 pub const ERNIE_SEED: u64 = 0x2026_1128_0000_005b;
 
+/// ERNIE 5.5's small model (`ernie_random`'s) as its GGUF files hold it (`gguf_arch`'s `ernie5_5` row): each layer's heads' mix held as the one matrix
+/// I + V U^T the converter computes (`gguf_arch::whole_head_mix`, f32), the file's form the description runs (`Comp::mix_whole`, `Mla::mix_whole`).
+pub fn ernie_gguf_random(out: &Path) -> Result<()> {
+    ernie_random(out)?;
+    merged_form(out, "head_mix_whole", &|all| {
+        let mut v = Vec::new();
+        for (n, t) in all {
+            if let Some(p) = n.strip_suffix("vha_postmix_U") {
+                let Some(x) = all.get(&format!("{p}vha_postmix_V")) else { continue };
+                let (h, r) = (t.1[0] as usize, t.1[1] as usize);
+                v.push((format!("{p}vha_mix"), "F32", vec![h as u64, h as u64], crate::gguf_arch::whole_head_mix(&t.2, &x.2, h, r)));
+            } else if !n.ends_with("vha_postmix_V") {
+                v.push(kept(n, t));
+            }
+        }
+        v
+    })
+}
+
 /// `ernie_random` drawn from `seed` (not 0).
 pub fn ernie_draw(out: &Path, seed: u64) -> Result<()> {
     let m: Value = serde_json::from_str(include_str!("../tests/fixtures/ernie_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
@@ -4953,6 +5037,16 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 2 experts of 8 by sigmoid scores and a choice bias: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "ergo-gguf",
+            family: "Ergo as its GGUF files hold it (the ergo case's model with each residual gate folded into the norm after its block, as llama.cpp's converter folds it)",
+            weights: Weights::Random(ergo_gguf_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -5433,6 +5527,16 @@ pub fn cases() -> Vec<Case> {
             cpu: Some(described_cpu),
             vocab: 4096,
             // (its routers take 2 experts of 8 by the sum of two sigmoid scores: near ties that a bf16 engine takes either way)
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "ernie-gguf",
+            family: "ERNIE 5.5 as its GGUF files hold it (the ernie case's model with each layer's heads' mix held whole, I + V U^T, as llama.cpp's converter stores it)",
+            weights: Weights::Random(ernie_gguf_random),
+            engine: ernie_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
             on_choices: Some(ref_drive),
             also: None,
         },
@@ -6765,6 +6869,33 @@ mod tests {
                 rows.into_iter().map(|r| r.iter().map(|x| x.to_bits()).collect()).collect()
             };
             assert_eq!(logits(case), logits(read), "{read}");
+        }
+    }
+
+    /// The two families whose GGUF files hold the converter's merged form (`ergo-gguf`, `ernie-gguf`: the release cases' random models rewritten as the
+    /// files hold them) against their releases' fixtures, both recorded from the CPU reference of their descriptions on the same draw: the same tokens
+    /// likeliest on every row, and the logits of the tokens both list within 5e-3 and the log-sum-exp within 2e-4. ERNIE 5.5's are equal (the mix held
+    /// whole differs from the release's by f32 rounding of one matrix, which the bf16 roundings after it absorb on this model); Ergo's differ by up to
+    /// 4.5e-3 on logits up to 2.2: its release's reader rounds each block's normed output times the norm's weight to bf16 and then multiplies by the
+    /// gate's b, the file's form rounds the normed output times the folded weight (w b), so the bf16 rounding falls on another value (2^-9 relative a
+    /// channel at most). That is the bound of the file's form against the release, of these models.
+    #[test]
+    fn the_merged_forms_are_their_releases_within_their_bound() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
+        for (release, merged) in [("ergo", "ergo-gguf"), ("ernie", "ernie-gguf")] {
+            let (a, b) = (Fixture::read(&dir.join(format!("{release}.json.gz"))).unwrap(), Fixture::read(&dir.join(format!("{merged}.json.gz"))).unwrap());
+            assert_eq!((a.prompt.clone(), a.rows.len()), (b.prompt.clone(), b.rows.len()), "{merged}");
+            let (mut worst, mut lse) = (0f32, 0f64);
+            for (x, y) in a.rows.iter().zip(&b.rows) {
+                assert_eq!(x.ids[0], y.ids[0], "{merged}: the likeliest token");
+                for (i, v) in x.ids.iter().zip(&x.logits) {
+                    if let Some(j) = y.ids.iter().position(|t| t == i) {
+                        worst = worst.max((v - y.logits[j]).abs());
+                    }
+                }
+                lse = lse.max((x.lse - y.lse).abs());
+            }
+            assert!(worst <= 5e-3 && lse <= 2e-4, "{merged}: logits within {worst}, log-sum-exp within {lse}");
         }
     }
 
@@ -10106,7 +10237,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load(dir, o)?,
         "qwen4x" | "qwen4x-s2" | "qwen4" => crate::dynamic::qwen4x::load(dir, o)?,
         "qwen4x-cb" | "qwen4x-rel" => qwen4x_cb_load(dir, o)?,
-        "ernie" => crate::dynamic::ernie::load(dir, o)?,
+        "ernie" | "ernie-gguf" => crate::dynamic::ernie::load(dir, o)?,
         // (a family a description is the whole of, by its model's config: the dense loader runs every one, so a new case of one needs no line here)
         _ if crate::runtime::config::ModelConfig::load(dir).ok().and_then(|c| c.family()) == Some(crate::support::Family::Layers) => {
             crate::dynamic::dense::load(dir, o)?

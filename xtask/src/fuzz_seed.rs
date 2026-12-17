@@ -131,6 +131,10 @@ impl Seeds {
         self.put("gguf", "synthetic-no-family", &Self::synthetic_gguf("olmo9", &[("blk.0.attn_norm.weight", &[64], 0, 0)], 9000))?;
         // (a family's row with both joins of parts, read whole: A.X-K2's)
         self.put("gguf", "synthetic-axk2", &Self::axk2_gguf())?;
+        // (the two families read in the converter's merged form, read whole: Ergo's gates folded, its experts MXFP4 and each turned; ERNIE 5.5's heads'
+        // mix held whole, its streams' scales and its two routers each one tensor, its logits' correction in the metadata)
+        self.put("gguf", "synthetic-ergo", &Self::ergo_gguf())?;
+        self.put("gguf", "synthetic-ernie", &Self::ernie_gguf())?;
         // (blocks cut from released quantized files, the decoders' own test's: one seed a cut, which the target reads as blocks of every type)
         let cuts = String::from_utf8(self.tracked("glyd-engine/tests/fixtures/gguf/quantized-blocks.jsonl")).unwrap_or_default();
         for (i, line) in cuts.lines().filter(|l| !l.trim().is_empty()).enumerate() {
@@ -310,6 +314,258 @@ impl Seeds {
         out.resize(out.len().div_ceil(32) * 32, 0);
         out.extend(vec![0u8; at as usize]);
         out
+    }
+
+    /// A GGUF of `meta` (key, value type, value bytes) and `tensors` (name, dimensions as llama.cpp writes them, the fastest first, and type: 0 F32, 30 BF16,
+    /// 39 MXFP4), its data zeros, each tensor's aligned to 32.
+    fn gguf_of(meta: &[(String, u32, Vec<u8>)], tensors: &[(String, Vec<u64>, u32)]) -> Vec<u8> {
+        let mut out = cat(&[b"GGUF", &u32le(3), &(tensors.len() as u64).to_le_bytes(), &(meta.len() as u64).to_le_bytes()]);
+        for (key, ty, val) in meta {
+            out.extend(gstr(key));
+            out.extend(u32le(*ty));
+            out.extend(val);
+        }
+        let mut at = 0u64;
+        for (name, dims, ty) in tensors {
+            out.extend(gstr(name));
+            out.extend(u32le(dims.len() as u32));
+            for x in dims {
+                out.extend(x.to_le_bytes());
+            }
+            out.extend(u32le(*ty));
+            out.extend(at.to_le_bytes());
+            let n = dims.iter().product::<u64>();
+            let bytes = match ty {
+                0 => n * 4,
+                39 => n / 32 * 17,
+                _ => n * 2,
+            };
+            at = (at + bytes).div_ceil(32) * 32;
+        }
+        out.resize(out.len().div_ceil(32) * 32, 0);
+        out.extend(vec![0u8; at as usize]);
+        out
+    }
+
+    /// The tokenizer of the micro files: three tokens, byte-level BPE, a template.
+    fn micro_vocab(pre: &str) -> Vec<(String, u32, Vec<u8>)> {
+        vec![
+            ("tokenizer.ggml.model".into(), 8, gstr("gpt2")),
+            ("tokenizer.ggml.pre".into(), 8, gstr(pre)),
+            ("tokenizer.ggml.tokens".into(), 9, cat(&[&u32le(8), &3u64.to_le_bytes(), &gstr("a"), &gstr("b"), &gstr("<|end|>")])),
+            ("tokenizer.ggml.token_type".into(), 9, cat(&[&u32le(5), &3u64.to_le_bytes(), &1i32.to_le_bytes(), &1i32.to_le_bytes(), &3i32.to_le_bytes()])),
+            ("tokenizer.ggml.merges".into(), 9, cat(&[&u32le(8), &1u64.to_le_bytes(), &gstr("a b")])),
+            ("tokenizer.ggml.eos_token_id".into(), 4, u32le(2)),
+            ("tokenizer.chat_template".into(), 8, gstr("{{ messages[0].content }}")),
+        ]
+    }
+
+    /// A micro Ergo (`ergo`) as llama.cpp's converter writes it, its data zeros: two layers (a dense one, then one of four experts), the queries, keys
+    /// and values one product, each residual gate folded (the norm after the block and the residual's factor), the router and the shared expert's
+    /// products turned, the routed experts MXFP4 and each turned; the sliding window's pattern a layer.
+    fn ergo_gguf() -> Vec<u8> {
+        // (hidden, heads and their width, experts and theirs, the vocabulary)
+        let (d, h, hd, e, fe, vocab) = (32u64, 2, 16, 4, 32, 3);
+        let k = |key: &str| format!("ergo.{key}");
+        let f32le = |x: f32| x.to_le_bytes().to_vec();
+        let mut meta: Vec<(String, u32, Vec<u8>)> = vec![
+            ("general.architecture".into(), 8, gstr("ergo")),
+            (k("block_count"), 4, u32le(2)),
+            (k("context_length"), 4, u32le(64)),
+            (k("embedding_length"), 4, u32le(d as u32)),
+            (k("feed_forward_length"), 4, u32le(64)),
+            (k("attention.head_count"), 4, u32le(h as u32)),
+            (k("attention.head_count_kv"), 4, u32le(1)),
+            (k("rope.freq_base"), 6, f32le(1e6)),
+            (k("attention.layer_norm_rms_epsilon"), 6, f32le(1e-12)),
+            (k("expert_count"), 4, u32le(e as u32)),
+            (k("expert_used_count"), 4, u32le(2)),
+            (k("attention.key_length"), 4, u32le(hd as u32)),
+            (k("attention.value_length"), 4, u32le(hd as u32)),
+            (k("leading_dense_block_count"), 4, u32le(1)),
+            (k("expert_feed_forward_length"), 4, u32le(fe as u32)),
+            (k("expert_shared_feed_forward_length"), 4, u32le(32)),
+            (k("expert_shared_count"), 4, u32le(1)),
+            (k("expert_gating_func"), 4, u32le(2)),
+            (k("expert_weights_norm"), 7, vec![1]),
+            (k("expert_weights_scale"), 6, f32le(2.828_427)),
+            (k("attention.sliding_window"), 4, u32le(8)),
+            (k("attention.sliding_window_pattern"), 9, cat(&[&u32le(7), &2u64.to_le_bytes(), &[1, 0]])),
+        ];
+        meta.extend(Self::micro_vocab("default"));
+        let mut tensors: Vec<(String, Vec<u64>, u32)> = vec![("token_embd.weight".into(), vec![d, vocab], 30), ("output_norm.weight".into(), vec![d], 0)];
+        tensors.push(("output.weight".into(), vec![d, vocab], 30));
+        for l in 0..2 {
+            let b = |s: &str| format!("blk.{l}.{s}");
+            tensors.extend([
+                (b("attn_norm.weight"), vec![d], 0),
+                (b("attn_qkv.weight"), vec![d, (h + 2) * hd], 30),
+                (b("attn_q_norm.weight"), vec![hd], 0),
+                (b("attn_k_norm.weight"), vec![hd], 0),
+                (b("attn_output.weight"), vec![h * hd, d], 30),
+                (b("post_attention_norm.weight"), vec![d], 0),
+                (b("attn_resid_scale.weight"), vec![d], 0),
+                (b("ffn_norm.weight"), vec![d], 0),
+                (b("post_ffw_norm.weight"), vec![d], 0),
+                (b("ffn_resid_scale.weight"), vec![d], 0),
+            ]);
+            if l == 0 {
+                tensors.extend([(b("ffn_up.weight"), vec![d, 64], 30), (b("ffn_down.weight"), vec![64, d], 30)]);
+            } else {
+                tensors.extend([
+                    (b("ffn_gate_inp.weight"), vec![d, e], 0),
+                    (b("exp_probs_b.bias"), vec![e], 0),
+                    (b("ffn_up_exps.weight"), vec![d, fe, e], 39),
+                    (b("ffn_down_exps.weight"), vec![fe, d, e], 39),
+                    (b("ffn_post_exp_norm.weight"), vec![d, e], 0),
+                    (b("ffn_up_shexp.weight"), vec![d, 32], 30),
+                    (b("ffn_down_shexp.weight"), vec![32, d], 30),
+                    (b("ffn_post_shexp_norm.weight"), vec![d], 0),
+                ]);
+            }
+        }
+        Self::gguf_of(&meta, &tensors)
+    }
+
+    /// A micro ERNIE 5.5 (`ernie5_5`) as llama.cpp's converter writes it, its data zeros: a compressed layer (its compressor, sinks, the grouped output
+    /// in two, a dense MLP) and a latent one (kv_b in two, its indexer, experts in a latent with two routers stacked and a scale an expert), each on four
+    /// residual streams whose three scales are one tensor, each heads' mix held whole; the logits' correction in the metadata; a latent layer's compress
+    /// ratio written 0.
+    fn ernie_gguf() -> Vec<u8> {
+        // (hidden, heads, the compressed head, the rotary, the query latent, the output groups and their rank, the latent attention's widths, the indexer's,
+        // the streams, experts and theirs, the experts' latent, the vocabulary)
+        let (d, h, hd, rd, ql, og, ol, nope, v, kvl, ih, id, hc, e, fe, lat, vocab) = (32u64, 4, 16, 8, 16, 2, 8, 8, 8, 16, 2, 8, 2, 4, 8, 16, 3);
+        let k = |key: &str| format!("ernie5_5.{key}");
+        let f32le = |x: f32| x.to_le_bytes().to_vec();
+        let mut meta: Vec<(String, u32, Vec<u8>)> = vec![
+            ("general.architecture".into(), 8, gstr("ernie5_5")),
+            (k("block_count"), 4, u32le(2)),
+            (k("context_length"), 4, u32le(4096)),
+            (k("embedding_length"), 4, u32le(d as u32)),
+            (k("feed_forward_length"), 4, u32le(32)),
+            (k("attention.head_count"), 4, u32le(h as u32)),
+            (k("attention.head_count_kv"), 4, u32le(1)),
+            (k("rope.scaling.type"), 8, gstr("yarn")),
+            (k("rope.scaling.factor"), 6, f32le(16.0)),
+            (k("rope.scaling.original_context_length"), 4, u32le(256)),
+            (k("rope.scaling.yarn_beta_fast"), 6, f32le(32.0)),
+            (k("rope.scaling.yarn_beta_slow"), 6, f32le(1.0)),
+            (k("rope.freq_base"), 6, f32le(8e6)),
+            (k("attention.layer_norm_rms_epsilon"), 6, f32le(1e-6)),
+            (k("expert_count"), 4, u32le(e as u32)),
+            (k("expert_used_count"), 4, u32le(2)),
+            (k("expert_group_count"), 4, u32le(1)),
+            (k("expert_group_used_count"), 4, u32le(1)),
+            (k("expert_gating_func"), 4, u32le(2)),
+            (k("attention.key_length"), 4, u32le((kvl + rd) as u32)),
+            (k("attention.value_length"), 4, u32le(hd as u32)),
+            (k("rope.dimension_count"), 4, u32le(rd as u32)),
+            (k("attention.kv_lora_rank"), 4, u32le(kvl as u32)),
+            (k("attention.key_length_mla"), 4, u32le((nope + rd) as u32)),
+            (k("attention.value_length_mla"), 4, u32le(v as u32)),
+            (k("attention.q_lora_rank"), 4, u32le(ql as u32)),
+            (k("attention.sliding_window"), 4, u32le(8)),
+            (k("attention.output_group_count"), 4, u32le(og as u32)),
+            (k("attention.output_lora_rank"), 4, u32le(ol as u32)),
+            (k("attention.compress_ratios"), 9, cat(&[&u32le(5), &2u64.to_le_bytes(), &128i32.to_le_bytes(), &0i32.to_le_bytes()])),
+            (k("attention.compress_rope_freq_base"), 6, f32le(160_000.0)),
+            (k("attention.indexer.head_count"), 4, u32le(ih as u32)),
+            (k("attention.indexer.key_length"), 4, u32le(id as u32)),
+            (k("attention.indexer.top_k"), 4, u32le(32)),
+            (k("hyper_connection.count"), 4, u32le(hc as u32)),
+            (k("hyper_connection.sinkhorn_iterations"), 4, u32le(2)),
+            (k("hyper_connection.epsilon"), 6, f32le(1e-6)),
+            (k("leading_dense_block_count"), 4, u32le(1)),
+            (k("expert_feed_forward_length"), 4, u32le(fe as u32)),
+            (k("expert_shared_count"), 4, u32le(1)),
+            (k("expert_weights_norm"), 7, vec![1]),
+            (k("expert_latent_length"), 4, u32le(lat as u32)),
+            (k("activation.situ_beta"), 6, f32le(4.0)),
+            (k("activation.situ_linear_beta"), 6, f32le(25.0)),
+            (
+                k("logit_multimax"),
+                9,
+                cat(&[
+                    &u32le(6),
+                    &8u64.to_le_bytes(),
+                    &[15.625f32, 15.9375, 8.75, 0.367_187_5, -0.133_789, 0.279_297, -0.097_656, -0.030_151]
+                        .iter()
+                        .flat_map(|x| x.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                ]),
+            ),
+        ];
+        meta.extend(Self::micro_vocab("ernie5"));
+        let mut tensors: Vec<(String, Vec<u64>, u32)> = vec![
+            ("token_embd.weight".into(), vec![d, vocab], 30),
+            ("output.weight".into(), vec![d, vocab], 30),
+            ("output_norm.weight".into(), vec![d], 0),
+            ("output_hc_base.weight".into(), vec![hc], 0),
+            ("output_hc_fn.weight".into(), vec![hc * d, hc], 0),
+            ("output_hc_scale.weight".into(), vec![1], 0),
+        ];
+        let mix = (2 + hc) * hc;
+        for l in 0..2 {
+            let b = |s: &str| format!("blk.{l}.{s}");
+            for x in ["attn", "ffn"] {
+                tensors.extend([
+                    (b(&format!("hc_{x}_fn.weight")), vec![hc * d, mix], 0),
+                    (b(&format!("hc_{x}_base.weight")), vec![mix], 0),
+                    (b(&format!("hc_{x}_scale.weight")), vec![3], 0),
+                ]);
+            }
+            tensors.extend([(b("attn_norm.weight"), vec![d], 0), (b("ffn_norm.weight"), vec![d], 0), (b("attn_q_a.weight"), vec![d, ql], 30)]);
+            tensors.push((b("attn_q_a_norm.weight"), vec![ql], 0));
+            if l == 0 {
+                tensors.extend([
+                    (b("attn_q_b.weight"), vec![ql, h * hd], 30),
+                    (b("attn_kv.weight"), vec![d, hd], 30),
+                    (b("attn_kv_a_norm.weight"), vec![hd], 0),
+                    (b("attn_output_a.weight"), vec![h * hd / og, og * ol], 30),
+                    (b("attn_output_b.weight"), vec![og * ol, d], 30),
+                    (b("attn_gate.weight"), vec![ql, og * ol], 30),
+                    (b("attn_sinks.weight"), vec![h], 0),
+                    (b("attn_vha.weight"), vec![h, h], 0),
+                    (b("attn_compressor_ape.weight"), vec![hd, 128], 0),
+                    (b("attn_compressor_gate.weight"), vec![d, hd], 30),
+                    (b("attn_compressor_kv.weight"), vec![d, hd], 30),
+                    (b("attn_compressor_norm.weight"), vec![hd], 0),
+                    (b("ffn_gate.weight"), vec![d, 32], 30),
+                    (b("ffn_up.weight"), vec![d, 32], 30),
+                    (b("ffn_down.weight"), vec![32, d], 30),
+                ]);
+            } else {
+                tensors.extend([
+                    (b("attn_q_b.weight"), vec![ql, h * (nope + rd)], 30),
+                    (b("attn_kv_a_mqa.weight"), vec![d, kvl + rd], 30),
+                    (b("attn_kv_a_norm.weight"), vec![kvl], 0),
+                    (b("attn_k_b.weight"), vec![nope, kvl, h], 30),
+                    (b("attn_v_b.weight"), vec![kvl, v, h], 30),
+                    (b("attn_output.weight"), vec![h * v, d], 30),
+                    (b("attn_gate.weight"), vec![ql, h * v], 30),
+                    (b("attn_sinks.weight"), vec![h], 0),
+                    (b("attn_vha.weight"), vec![h, h], 0),
+                    (b("indexer.attn_q_b.weight"), vec![ql, ih * id], 30),
+                    (b("indexer.attn_k.weight"), vec![d, id], 30),
+                    (b("indexer.k_norm.weight"), vec![id], 0),
+                    (b("indexer.k_norm.bias"), vec![id], 0),
+                    (b("indexer.proj.weight"), vec![d, ih], 30),
+                    (b("ffn_gate_inp.weight"), vec![d, 2 * e], 0),
+                    (b("exp_probs_b.bias"), vec![e], 0),
+                    (b("exp_scale.weight"), vec![e], 0),
+                    (b("ffn_routed_down.weight"), vec![d, lat], 30),
+                    (b("ffn_routed_up.weight"), vec![lat, d], 30),
+                    (b("ffn_routed_norm.weight"), vec![lat], 0),
+                    (b("ffn_gate_shexp.weight"), vec![d, fe], 30),
+                    (b("ffn_up_shexp.weight"), vec![d, fe], 30),
+                    (b("ffn_down_shexp.weight"), vec![fe, d], 30),
+                    (b("ffn_gate_exps.weight"), vec![lat, fe, e], 30),
+                    (b("ffn_up_exps.weight"), vec![lat, fe, e], 30),
+                    (b("ffn_down_exps.weight"), vec![fe, lat, e], 30),
+                ]);
+            }
+        }
+        Self::gguf_of(&meta, &tensors)
     }
 
     // ---- safetensors --------------------------------------------------------------------------------------------------------------------------

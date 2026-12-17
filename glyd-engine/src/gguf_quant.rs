@@ -25,6 +25,7 @@
 //! | IQ2_S | 82 | f16 `d`, 32 bytes of point indexes' low 8 bits, 32 bytes of signs, 8 bytes of their high 2 bits, 8 bytes of two 4-bit scales | the same |
 //! | IQ1_S | 50 | f16 `d`, 32 bytes of point indexes' low 8 bits, eight 16-bit numbers (high 3 bits of four indexes, a 3-bit scale, the shift's sign) | `(d * (2 * scale + 1)) * (level + shift)`, the shift 1/8 or -1/8 |
 //! | IQ1_M | 56 | 32 bytes of point indexes' low 8 bits, 16 bytes of their high 3 bits and shifts' signs, 8 bytes of 3-bit scales holding `d`'s 16 bits | the same, a scale a 16 values |
+//! | MXFP4 | 17 | a byte `e` (an E8M0 power of two), 16 bytes of codes | `E2M1[c] * 2^(e - 127)`, as ggml writes it: `2 * E2M1[c]` times half that power |
 //!
 //! In the 32-value types byte `j`'s low four bits are value `j` and its high four value `j + 16`; IQ4_XS's codes are eight such runs of 16 bytes. Where a
 //! k-quant's codes lie is said at each type's function below. The two IQ4 types' four-bit codes are not a level each but an index into the format's 16
@@ -55,9 +56,11 @@ pub const IQ3_S: u32 = 21;
 pub const IQ2_S: u32 = 22;
 pub const IQ4_XS: u32 = 23;
 pub const IQ1_M: u32 = 29;
+pub const MXFP4: u32 = 39;
 
 /// The names of the types decoded, as a refusal lists them.
-pub const NAMES: &str = "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S and IQ1_M";
+pub const NAMES: &str =
+    "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M and MXFP4";
 
 /// The 16 levels an IQ4_NL or IQ4_XS code stands for, each times the block's or the run's scale: the format's, the same in every file (llama.cpp's
 /// `kvalues_iq4nl`, ggml/src/ggml-common.h).
@@ -85,6 +88,7 @@ pub fn block(ty: u32) -> Option<(usize, usize)> {
         IQ2_S => (256, 82),
         IQ1_S => (256, 50),
         IQ1_M => (256, 56),
+        MXFP4 => (32, 17),
         _ => return None,
     })
 }
@@ -226,6 +230,29 @@ fn q6_k(b: &[u8], out: &mut [f32]) {
         let high = (b[128 + h * 32 + l] >> (2 * k)) & 3;
         let scale = b[192 + i / 16] as i8;
         *o = (d * scale as f32) * ((low | high << 4) as i32 - 32) as f32;
+    }
+}
+
+/// The 16 values an MXFP4 code stands for, doubled (ggml's `kvalues_mxfp4`): the E2M1 values 0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives, times two
+/// so that each is an integer; the block's power of two is halved to match (`e8m0_half`).
+const MXFP4_LEVELS: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Half the power of two an E8M0 byte stands for, 2^(e - 128), as ggml computes it (`GGML_E8M0_TO_FP32_HALF`): its bits made directly, a subnormal for
+/// e 0 and 1 (2^-128 and 2^-127), and 2^127 for e 255 (ggml gives that byte no NaN).
+fn e8m0_half(e: u8) -> f32 {
+    if e < 2 {
+        f32::from_bits(0x0020_0000 << e)
+    } else {
+        f32::from_bits((e as u32 - 1) << 23)
+    }
+}
+
+/// MXFP4: the scale byte first, then the 32 values' codes as the 32-value types lay theirs (`nibble`). Every value is an integer up to 12 times a power of
+/// two, so the product is exact (a subnormal one too) and the same however it is computed.
+fn mxfp4(b: &[u8], out: &mut [f32]) {
+    let d = e8m0_half(b[0]);
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = MXFP4_LEVELS[nibble(&b[1..], i) as usize] as f32 * d;
     }
 }
 
@@ -425,6 +452,7 @@ pub fn dequantize(ty: u32, bytes: &[u8], out: &mut Vec<f32>) -> bool {
         IQ2_XS => iq2_xs,
         IQ2_S => iq2_s,
         IQ1_S => iq1_s,
+        MXFP4 => mxfp4,
         _ => iq1_m,
     };
     let start = out.len();
@@ -906,7 +934,9 @@ mod tests {
     /// Q4_1, Q5_0 and Q5_1 files; A.X-K2's IQ4_XS file, its IQ4_XS and IQ4_NL tensors; Qwen4-35B-A3B's UD-IQ3_XXS file, its IQ3_XXS and IQ3_S
     /// tensors, its UD-IQ2_XXS file's IQ2_XXS, IQ2_XS and IQ2_S and its UD-IQ1_S file's IQ1_S and IQ1_M), each with the values llama.cpp's own dequantization gave it (the same file rewritten in F32 by llama-quantize,
     /// benchmarks/gpu/rtx4080s-gguf-quantized-2026-12-06 and benchmarks/gpu/m3-verification-2026-12-10/gguf; for the IQ types ggml's `dequantize_row_*`
-    /// of the tensor's bytes, read whole): the same bits, for every type decoded.
+    /// of the tensor's bytes, read whole; for MXFP4, blocks of ggml-org's Ergo file, its routed experts, each with the values of the same expert's row
+    /// in the MXFP4 release the file was converted from, its E2M1 codes times its E8M0 scales by the format's definition, range-read from both: the
+    /// converter repacks the codes, so the two are one set of values): the same bits, for every type decoded.
     #[test]
     fn blocks_of_released_files_decode_to_llama_cpps_values() {
         let mut seen: Vec<String> = Vec::new();
@@ -923,7 +953,7 @@ mod tests {
         }
         for ty in [
             "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS", "IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS",
-            "IQ2_S", "IQ1_S", "IQ1_M",
+            "IQ2_S", "IQ1_S", "IQ1_M", "MXFP4",
         ] {
             assert!(seen.iter().any(|s| s == ty), "no block of {ty}");
         }
@@ -933,12 +963,15 @@ mod tests {
     fn what_is_not_whole_blocks_or_not_a_type_decoded_is_left() {
         let mut v = vec![1.0];
         assert!(
-            !dequantize(Q4_K, &[0; 143], &mut v) && !dequantize(35, &[0; 66], &mut v) && !dequantize(39, &[0; 17], &mut v) && !dequantize(0, &[0; 4], &mut v)
+            !dequantize(Q4_K, &[0; 143], &mut v)
+                && !dequantize(35, &[0; 66], &mut v)
+                && !dequantize(MXFP4, &[0; 16], &mut v)
+                && !dequantize(0, &[0; 4], &mut v)
         );
         assert_eq!(v, [1.0]);
         assert!(dequantize(Q8_0, &[], &mut v) && v == [1.0]);
         // every type's block is the table's (src/gguf.rs)
-        for ty in [Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M] {
+        for ty in [Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, MXFP4] {
             let (values, size) = block(ty).unwrap();
             let (name, v, s) = crate::gguf::type_info(ty).unwrap();
             assert_eq!((values as u64, size as u64), (v, s), "{name}");
