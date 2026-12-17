@@ -860,6 +860,9 @@ fn status(l: &Live, inc: u64, who: Option<&str>) -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// The worker's exit status after a lost GPU (a pass that failed or did not end: a sticky device error), after its reply.
+pub const LOST_EXIT: i32 = 75;
+
 /// The executor: the stage's engine lives on this thread (its GPU context is the thread's); the lifecycle requests run here, one after another, in the order they came.
 fn executor(rx: mpsc::Receiver<Job>, s: &Setup, live: &Mutex<Live>, store: &Mutex<Store>) {
     let mut held: Option<Held> = None;
@@ -877,6 +880,9 @@ fn executor(rx: mpsc::Receiver<Job>, s: &Setup, live: &Mutex<Live>, store: &Mute
         live.lock().unwrap_or_else(|e| e.into_inner()).running =
             Some((id.clone(), op.clone(), Instant::now(), get_str(&f.head, "session").map(str::to_string)));
         let r = exec(&op, &f, s, &mut held, &mut counter, live);
+        // (a pass that failed or did not end: the GPU's work is not to be trusted after it (a lost device), so the worker answers and ends, and the
+        // cluster sees a lost worker it starts again, not a stage that refuses every later chunk)
+        let lost = r.as_ref().err().filter(|e| e.sticky()).map(|e| e.msg.clone());
         let reply = reply_frame(&id, r);
         {
             let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
@@ -889,6 +895,10 @@ fn executor(rx: mpsc::Receiver<Job>, s: &Setup, live: &Mutex<Live>, store: &Mute
         }
         store.lock().unwrap_or_else(|e| e.into_inner()).done(&id, &reply);
         send(&reply);
+        if let Some(why) = lost {
+            eprintln!("worker: the GPU is lost ({why}); ending");
+            std::process::exit(LOST_EXIT);
+        }
         if op == "exit" {
             drop(held);
             std::process::exit(0);
@@ -1085,7 +1095,12 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 let n = t.len();
                 (t, n)
             } else {
-                let n = get_u64(&f.head, "rows").ok_or_else(|| Error("a later stage's run_chunk needs rows".into()))? as usize;
+                let n = get_u64(&f.head, "rows").ok_or_else(|| Error("a later stage's run_chunk needs rows".into()))?;
+                // (bounded before anything is made of it)
+                if n == 0 || n > s.o.chunk as u64 {
+                    return err(format!("{n} rows: a chunk has 1 to {} (--chunk)", s.o.chunk));
+                }
+                let n = n as usize;
                 // (the chunk's token ids where this stage's layers read them, exactly its rows of them, each in the vocabulary; none where they do not)
                 let given = f.head.get("tokens").filter(|v| !matches!(v, Value::Null));
                 let t = match (s.tokens_in, given) {
@@ -1112,6 +1127,10 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             }
             if !s.st.first && f.body.len() != n * bpr {
                 return err(format!("a body of {} bytes, where {n} rows of the boundary take {}", f.body.len(), n * bpr));
+            }
+            // (a boundary is bf16 words of finite numbers: an infinity or a NaN, whose exponent's bits are all set, is refused before the pass)
+            if let Some(i) = f.body.chunks_exact(2).position(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7F80 == 0x7F80) {
+                return err(format!("the boundary's word {i} is not a finite number"));
             }
             if head && (rows == 0 || rows > n || (s.st.last && rows > s.head_rows)) {
                 return err(format!("head_rows {rows}: 1 to the chunk's {n} rows, at most {} here (--head-rows)", s.head_rows));
@@ -1159,6 +1178,10 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             let (mut token, mut logit) = picks[rows - 1];
             if let Some(sm) = sampler.as_mut() {
                 (token, logit) = e.draw(rows - 1, sm)?;
+            }
+            // (a reply's numbers are JSON's: a logit that is not finite is the model's overflow, refused in words)
+            if !logit.is_finite() {
+                return err(format!("the head's logit of token {token} is {logit}, not a finite number (the stage's numbers overflowed)"));
             }
             pairs.push(("token", num(token)));
             pairs.push(("logit", num(logit)));

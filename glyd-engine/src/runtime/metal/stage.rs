@@ -38,7 +38,13 @@ impl MetalStage {
             }
         };
         let c = ModelConfig::load(dir)?;
-        let (mut m, _) = MetalModel::load_cut(Arc::new(Gpu::open()?), dir, &c, ctx, weights, Some(st.layers))?;
+        let gpu = Arc::new(Gpu::open()?);
+        // (a development build's check of a lost device through the program: every pass waited for at most this many microseconds; never in a release)
+        #[cfg(feature = "dev")]
+        if let Some(us) = std::env::var("GLYD_METAL_PASS_DEADLINE_US").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            gpu.set_deadline(std::time::Duration::from_micros(us));
+        }
+        let (mut m, _) = MetalModel::load_cut(gpu, dir, &c, ctx, weights, Some(st.layers))?;
         if m.cut != (Cut { layers: st.layers, first: st.first, last: st.last }) {
             return err(format!("layers {}..{}: the Metal backend counts the model's layers otherwise ({:?})", st.layers.0, st.layers.1, m.cut));
         }
