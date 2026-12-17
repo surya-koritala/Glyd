@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Clone, serde::Serialize)]
@@ -97,15 +97,22 @@ fn supervise(
     status: &Mutex<Status>,
 ) -> Result<()> {
     let online = || fence.status().is_ok_and(|(_, s)| s == NodeStatus::Online);
-    let until = Instant::now() + Duration::from_secs(15);
-    while !stop.load(Ordering::Relaxed) && !online() && Instant::now() < until {
+    // The registry may be another machine's, started after this one (a saved cluster's machines
+    // start in any order, and its first machine describes its model before its coordinator
+    // runs): the stage waits for it as long as the daemon runs, as a loaded stage waits for its
+    // return. A fixed wait failed the stage of a machine started earlier, or of a slow start
+    // (#1297). Only a registry that has revoked this node ends it.
+    while !online() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if fence.status().is_ok_and(|(_, s)| s == NodeStatus::Revoked) {
+            return Err("REGISTRY_REVOKED".into());
+        }
         thread::sleep(Duration::from_millis(20));
     }
     if stop.load(Ordering::Relaxed) {
         return Ok(());
-    }
-    if !online() {
-        return Err("REGISTRY_UNAVAILABLE".into());
     }
     let directory = PrivateDir::open(state).map_err(|_| "PRIVATE_STATE_REQUIRED")?;
     let pin = Invitation::load(&directory, "bootstrap.json").map_err(security)?;
@@ -256,6 +263,26 @@ fn supervise(
     Ok(())
 }
 
+/// How a stage's sample names the plan it serves (`StageRoute::plan`) and what it loaded: its
+/// layers, layout and whether FP8 matrices are held coded (#1297).
+pub fn plan_profiles(
+    plan: &starlings_protocol::Digest,
+    layers: [u32; 2],
+    layout: &str,
+    fp8_coded: bool,
+) -> [String; 2] {
+    [
+        format!("{}{}", crate::routes::PLAN_PROFILE, plan.as_str()),
+        format!(
+            "{}{}..{}:{}{}",
+            crate::routes::SERVES_PROFILE,
+            layers[0],
+            layers[1],
+            if layout.is_empty() { "-" } else { layout },
+            if fp8_coded { ":fp8-coded" } else { "" }
+        ),
+    ]
+}
 /// Advertise the warm stage only while it can take a request: its backend, its layer
 /// sharding and the device memory the engine reported at prepare.
 // ponytail: device bytes are the engine's prepare-time report, not a live NVML sample.
@@ -289,11 +316,21 @@ pub fn qualify_sample(
         reserved_bytes: Decimal(0),
         device_ids: vec![route.device_id.clone()],
     });
+    // (#1297: and the plan it serves, and what it loaded, for the first machine to compare)
+    let mut profiles = vec![route.execution_profile.clone()];
+    if let Some(plan) = &route.plan {
+        profiles.extend(plan_profiles(
+            plan,
+            route.layers,
+            &route.layout,
+            route.fp8_coded,
+        ));
+    }
     sample.backends = vec![Backend {
         backend_id: route.backend_id.clone(),
         build_digest: route.executable_sha256.clone(),
         architectures: vec![family.clone()],
-        execution_profiles: vec![route.execution_profile.clone()],
+        execution_profiles: profiles,
         boundary_profiles: vec![route.boundary_profile.clone()],
         task_types: vec![BackendTaskTypes::Generate],
         layer_sharding: true,

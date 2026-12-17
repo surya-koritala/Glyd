@@ -152,18 +152,33 @@ pub(super) fn activate(session: &mut Session, deadline: Instant) -> Result<Profi
         producer_sha256,
     })
 }
-/// The SHA-256 of the running program's file, read in pieces (no bound on its size: a release that grows past any number is still read) once per
-/// process and kept: the program does not change while it runs, and a probe after the first pays nothing for it. A shipped engine build is about
-/// 270 MB; the first probe reads it in well under a second on a machine that can run it.
+/// The SHA-256 of the running program, read in pieces (no bound on its size: a release that grows past any number is still read) once per process
+/// and kept: a probe after the first pays nothing for it. A shipped engine build is about 270 MB; it is read in well under a second on a machine
+/// that can run it. The daemon takes it at start (`take_program_digest`), so a program replaced on disk while it runs is not what is read: on
+/// Linux the file read is the running program itself (`/proc/self/exe`, whose path `current_exe` gives as "... (deleted)" once it is replaced),
+/// elsewhere the file at the program's path when the daemon started.
 fn producer_digest() -> Result<starlings_protocol::Digest> {
+    // (a read that fails is not kept: the next probe reads again)
     static KEPT: std::sync::OnceLock<starlings_protocol::Digest> = std::sync::OnceLock::new();
-    if let Some(d) = KEPT.get() {
-        return Ok(d.clone());
+    if let Some(digest) = KEPT.get() {
+        return Ok(digest.clone());
     }
-    let binary = std::fs::File::open(std::env::current_exe()?)?;
+    let binary = std::fs::File::open(running_program()?)?;
     let length = binary.metadata()?.len();
     let digest = crate::catalog::fingerprint(binary, length)?;
     Ok(KEPT.get_or_init(|| digest).clone())
+}
+/// The file of the program that runs: on Linux the kernel's link to its own image, which stays readable when the path it came from is replaced.
+fn running_program() -> std::io::Result<std::path::PathBuf> {
+    if cfg!(target_os = "linux") {
+        Ok("/proc/self/exe".into())
+    } else {
+        std::env::current_exe()
+    }
+}
+/// Takes the running program's digest now (a daemon's start), for every probe this process answers or sends; the same digest after.
+pub fn take_program_digest() -> Result<starlings_protocol::Digest> {
+    producer_digest()
 }
 fn response(id: Uuid, sequence: u32) -> [u8; REPLY] {
     let mut bytes = [0x5a; REPLY];
