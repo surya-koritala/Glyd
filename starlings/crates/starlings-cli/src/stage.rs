@@ -127,7 +127,7 @@ fn supervise(
     let directory = PrivateDir::open(state).map_err(|_| "PRIVATE_STATE_REQUIRED")?;
     let pin = Invitation::load(&directory, "bootstrap.json").map_err(security)?;
     set(status, "loading");
-    let warm = pipeline::Warm::launch(route, &state.join("engine"), stop)
+    let warm = pipeline::Warm::launch(route, &state.join("engine"), state, stop)
         .map_err(|e| format!("STAGE_LAUNCH: {e:?}"))?;
     let control = PeerListener::bind(route.listen, ListenerBudget::default()).map_err(security)?;
     // One data listener for each session slot (GLY-190).

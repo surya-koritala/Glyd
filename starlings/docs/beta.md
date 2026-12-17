@@ -44,11 +44,31 @@ On the first machine:
 
     starlings up --model glyd/Qwen3.8-27B-linnet --machines 2
 
-It prints a **join code** and a **cluster check**. On the second machine, within five minutes:
+It says to start `join` on the second machine:
 
     starlings join --model glyd/Qwen3.8-27B-linnet
 
-1. Paste the join code when the second machine asks for it. That machine shows the cluster
+The second machine reads its model files first (minutes for a large release) and then asks for
+its join code. When it asks, press Enter on the first machine: it prints the **join code** and a
+**cluster check**. A join code is good for five minutes from then. A machine started again with
+the same files and state directory reads only the files that changed.
+
+How a file is known unchanged without reading it: each machine keeps, in its private state
+directory, every file's digest with its device, inode, length and modification and change times
+in nanoseconds, read from the open file, and only on a local Linux filesystem known to keep fine
+change times (ext4, XFS, Btrfs, ZFS, F2FS; not tmpfs) and for a file nobody else can write (owned
+by this account or root, not writable by group or others, in a directory of which the same holds). A write sets the change time to the clock's,
+and no user tool sets it back, so a file written since is read again, even with its modification
+time put back. A file changed less than two seconds before it was read is not kept; on any other
+filesystem, on macOS and on Windows every file is read every time. After a stage's engine has
+loaded, the same open files' stamps are compared again, and any difference reads every file.
+What this does not prove: that nobody with control of that machine's disk or clock (root, or the
+disk itself) changed a file and its change time; nor that a program of the same account that holds
+a file mapped for writing while the cluster starts did not change it unseen (such a program could
+change the engine itself too, so it is outside what this check is for). `--verify-files` on `up` or `join` reads every
+file in full at every check.
+
+1. Paste the join code on the second machine. That machine shows the cluster
    check; it must be the same as the first machine's. It shows which layers it will take; answer
    y.
 2. It prints an **approval code** and an **approval check**. Paste the code on the first
