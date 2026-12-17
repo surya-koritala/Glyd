@@ -315,9 +315,12 @@ impl Choice {
         }
         d.lps = std::mem::take(&mut self.pending);
         let mut finish_reason = match finish {
-            _ if self.stops.hit => "stop",
+            // (stopped where its text ended it: a stop string, or the mark of a tool's answer the model began to write)
+            _ if self.stopped() => "stop",
             Finish::Length => "length",
-            Finish::Stop | Finish::Stopped => "stop",
+            Finish::Stop => "stop",
+            // (stopped by its flag with nothing in its text that ended it: a cancel by id, a cancel of all, or a client gone)
+            Finish::Stopped => "cancelled",
         };
         let (mut calls, mut content) = (Vec::new(), Some(self.content.clone()));
         if let Some(t) = self.cfg.tools.as_ref() {
@@ -405,9 +408,9 @@ mod tests {
         c.token(&t, 3).unwrap();
         let (_, done) = c.end(&t, Finish::Length).unwrap();
         assert_eq!((done.finish_reason, done.tokens), ("length", 1));
-        // a reply that is stopped by the client ends as a stop
+        // a reply that is cancelled ends saying so
         let mut c = Choice::new(Cfg::default());
-        assert_eq!(c.end(&t, Finish::Stopped).unwrap().1.finish_reason, "stop");
+        assert_eq!(c.end(&t, Finish::Stopped).unwrap().1.finish_reason, "cancelled");
     }
 
     /// A chat reply is split into thinking and answer; with the thinking hidden it is counted and kept apart, not sent.
