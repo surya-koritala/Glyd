@@ -2185,6 +2185,35 @@ pub(crate) fn draft_dir(a: &Args, dir: Option<&Path>) -> Option<PathBuf> {
     a.flag("draft").map(PathBuf::from).or_else(|| dir.map(|d| d.join("draft")).filter(|d| d.join("config.json").exists()))
 }
 
+/// Whether the draft model in `d` is a row's own draft kind, which its family's loader loads beside the model (Gemma 4's "-assistant": src/dynamic/split.rs
+/// `OneGpu::drafts`); else it is a model of any family the executor loads, drafting from a cache of its own (`dynamic::DraftModel`, `draft_model`).
+pub(crate) fn own_draft_kind(d: &Path) -> bool {
+    ModelConfig::load(d).is_ok_and(|c| c.model_type.ends_with("_assistant") || c.text_type.ends_with("_assistant"))
+}
+
+/// The draft model in `d` (a model of any family the one-GPU route loads, `own_draft_kind` not), loaded on the served model's GPU at the plan's level for
+/// one sequence of the plan's context (or its own longest, where that is shorter), drafting for the served model in `served` (config `m`, `vocab` tokens):
+/// the memory the plan kept for it (src/plan.rs `sizing::draft_model_bytes`). Refused in words where its tokenizer is not the served model's
+/// (`draft::same_vocabulary`), or the executor does not load it.
+fn draft_model(d: &Path, o: &crate::dynamic::Opts, plan: &LoadPlan, served: &Path, m: &ModelConfig, vocab: usize) -> Done<crate::dynamic::DraftModel> {
+    let said = dir_said(d);
+    let words = |why: String| {
+        Refusal::unsupported(
+            format!("the draft model {said}: {why}"),
+            "Name a smaller model with the served model's tokenizer that glyd runs (--draft DIR), or run without one: --no-draft",
+        )
+    };
+    let dc = ModelConfig::load(d).map_err(|e| words(e.msg))?;
+    let (dt, st) = (Tok::load_with(d, &dc).map_err(|e| words(e.msg))?, Tok::load_with(served, m).map_err(|e| words(e.msg))?);
+    crate::draft::same_vocabulary(&dt, &st).map_err(&words)?;
+    let dd = crate::runtime::describe::describe_config(&dc).map_err(|e| words(e.msg))?;
+    let one = crate::dynamic::split::one_gpu(&dd).map_err(|e| words(e.msg))?;
+    let ctx = plan.context.min(dc.shared.max_position_embeddings.unwrap_or(plan.context));
+    let load = OneGpuLoad { o: crate::dynamic::Opts { ctx, ..o.clone() }, level: plan.layout, draft: None, experts: None, saved: None };
+    let e = (one.load)(d, &dc, &load).map_err(|e| words(e.msg))?;
+    crate::dynamic::DraftModel::new(e, &said, vocab).map_err(words)
+}
+
 /// The terminal's replies on the one sequence of `e` (chat_loop's jobs, on this thread): the jobs a server would send never come, as no port is held.
 fn work_lossy(e: &mut dyn Gen, tok: &Tok, chat: Option<&Chat>, rx: &mpsc::Receiver<Job>) {
     while let Ok(job) = rx.recv() {
@@ -2865,8 +2894,11 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     }
     // (drafted where its loader takes a draft model and one is found: the big model checks every draft token, so the tokens are its own; greedy replies draft,
     // sampled ones step)
-    let draft =
-        draft_dir(a, Some(dir)).filter(|_| one.drafts && plan.draft > 0).map(|d| (d, a.num("draft-tokens", 8usize).unwrap_or(8).clamp(1, plan.chunk - 1)));
+    let draft = draft_dir(a, Some(dir))
+        .filter(|d| one.drafts && plan.draft > 0 && own_draft_kind(d))
+        .map(|d| (d, a.num("draft-tokens", 8usize).unwrap_or(8).clamp(1, plan.chunk - 1)));
+    // (a draft model of any family, where one is named or found beside the model and is not the row's own kind: the plan kept its memory)
+    let other = draft_dir(a, Some(dir)).filter(|d| draft.is_none() && plan.draft > 0 && !own_draft_kind(d));
     if let Some((d, k)) = &draft {
         // (the draft model by its name: --draft's directory, else the one packed with the model, by its repo; never a folder of the cache)
         let drafter = match a.flag("draft") {
@@ -2926,15 +2958,24 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         Some(d) => crate::dynamic::experts::SavedExperts::open(&d).map_err(cannot)?,
         None => None,
     };
-    let load = OneGpuLoad { o, level: plan.layout, draft: draft.as_ref().map(|(d, k)| (d.as_path(), *k)), experts, saved: saved.as_ref() };
+    let load = OneGpuLoad { o: o.clone(), level: plan.layout, draft: draft.as_ref().map(|(d, k)| (d.as_path(), *k)), experts, saved: saved.as_ref() };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
     if draft.is_none() {
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
         // (no draft model: prompt lookup drafts a reply that runs alone, where the model's state can be gone back in; --no-draft runs without it)
+        // (a draft model of any family where one is named (src/dynamic/draft_model.rs), else prompt lookup)
         if !a.has("no-draft") {
-            let line = match e.set_lookup(Some(crate::draft::PromptLookup::default())) {
+            let (on, by): (Box<dyn crate::draft::Drafter>, String) = match &other {
+                Some(d) => {
+                    let dm = draft_model(d, &o, plan, dir, m, e.desc().vocab)?;
+                    let by = format!("with the draft model {}", dm.said());
+                    (Box::new(dm), by)
+                }
+                None => (Box::new(crate::draft::PromptLookup::default()), "by prompt lookup".to_string()),
+            };
+            let line = match e.set_drafter(Some(on)) {
                 Ok(()) => format!(
-                    "Drafting by prompt lookup while one reply runs alone (up to {} tokens a round, each checked by the model; --no-draft runs without it).",
+                    "Drafting {by} while one reply runs alone (up to {} tokens a round, each checked by the model; --no-draft runs without it).",
                     crate::dynamic::VERIFY_ROWS - 1
                 ),
                 Err(why) => format!("Not drafted: {why}."),

@@ -7,6 +7,8 @@ pub mod alice;
 pub mod attn;
 mod comp;
 pub mod deepseek_v4;
+mod draft_model;
+pub use draft_model::DraftModel;
 pub mod dense;
 pub(crate) mod entry;
 pub mod ernie;
@@ -2210,8 +2212,9 @@ pub struct Dyn {
     skinny_on: bool,
     big: Part,
     draft: Option<Draft>,
-    /// Prompt lookup's drafting of the scheduler's lone sequence (src/draft.rs), where `set_lookup` turned it on; its rounds, tokens drafted and kept.
-    lookup: Option<crate::draft::PromptLookup>,
+    /// The drafter of the scheduler's lone sequence (src/draft.rs: prompt lookup, a draft model of any family), where `set_lookup` or `set_drafter` turned
+    /// one on; its rounds, tokens drafted and kept.
+    lookup: Option<Box<dyn crate::draft::Drafter>>,
     lookup_n: [u64; 3],
     pub layout: Layout,
     ropes: Vec<(Buf, Buf)>,
@@ -5673,13 +5676,27 @@ impl Dyn {
     /// Prompt lookup's drafting (src/draft.rs `PromptLookup`) turned on for the scheduler's sequence that decodes alone (`ModelStep::draft`), or off (None); where it
     /// cannot be, why (`lookup_refusal`), and it stays off.
     pub fn set_lookup(&mut self, on: Option<crate::draft::PromptLookup>) -> std::result::Result<(), String> {
+        match on {
+            Some(l) => self.set_drafter(Some(Box::new(l))),
+            None => self.set_drafter(None),
+        }
+    }
+
+    /// A drafter of the scheduler's sequence that decodes alone (src/draft.rs: prompt lookup, `DraftModel`) turned on, or none; where it cannot be, why
+    /// (`lookup_refusal`), and none drafts.
+    pub fn set_drafter(&mut self, on: Option<Box<dyn crate::draft::Drafter>>) -> std::result::Result<(), String> {
         self.lookup = None;
-        let Some(l) = on else { return Ok(()) };
+        let Some(d) = on else { return Ok(()) };
         if let Some(why) = self.lookup_refusal() {
             return Err(why);
         }
-        self.lookup = Some(l);
+        self.lookup = Some(d);
         Ok(())
+    }
+
+    /// The name of the drafter that drafts on this engine (`set_drafter`), where one does.
+    pub fn drafter_name(&self) -> Option<&'static str> {
+        self.lookup.as_ref().map(|d| d.name())
     }
 
     /// Whether prompt lookup drafts on this engine (`set_lookup`).
@@ -5727,10 +5744,14 @@ impl Dyn {
     /// (no match, no room for a pass's blocks or rows): the step is then a plain one. The tokens as steps one at a time would give them; the cache then holds
     /// `last` and the kept drafts.
     pub(super) fn lookup_round(&mut self, slot: usize, last: u32, ctx: &[u32], sampler: Option<&mut crate::sampler::Sampler>) -> Result<Option<Vec<u32>>> {
-        let Some(mut lk) = self.lookup else { return Ok(None) };
+        let Some(mut lk) = self.lookup.take() else { return Ok(None) };
         let pos = self.n;
         let k = VERIFY_ROWS.min(self.head_room()).min(self.ctx.saturating_sub(pos + 1)).saturating_sub(1);
-        let drafts = crate::draft::Drafter::propose(&mut lk, ctx, k);
+        let drafts = lk.propose(ctx, k);
+        self.lookup = Some(lk);
+        // (a draft model's passes are on its own engine: this one's current again)
+        self.dev.make_current()?;
+        let drafts = drafts?;
         if drafts.is_empty() {
             return Ok(None);
         }
@@ -5743,7 +5764,7 @@ impl Dyn {
             match made {
                 Ok((v, b)) => (self.verify, self.vpart) = (Some(v), Some(b)),
                 Err(e) => {
-                    eprintln!("Prompt lookup's drafting turned off: no memory for a verify pass's room ({})", e.msg);
+                    eprintln!("Drafting turned off: no memory for a verify pass's room ({})", e.msg);
                     self.lookup = None;
                     return Ok(None);
                 }
