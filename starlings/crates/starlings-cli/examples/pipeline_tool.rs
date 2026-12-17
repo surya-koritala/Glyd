@@ -102,7 +102,7 @@ fn main() {
                 prefill_chunk_tokens: BoundedU32::new(stage.chunk_tokens).unwrap(),
                 sessions: BoundedU32::new(1).unwrap(),
             };
-            let (mut contract, first, last, vocabulary) = glyd::qwen_boundary(
+            let (mut contract, first, last, vocabulary) = glyd::range_boundary(
                 &d,
                 &stage.executable_sha256,
                 &stage.execution_profile,
