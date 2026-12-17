@@ -226,8 +226,9 @@ jobs:
           CPU: ${{ steps.route.outputs.cpu }}
         run: |
           if [ "$GITHUB_HOSTED" != true ] && [[ "$CPU" == *glyd-aws-heavy* ]]; then
-            # (an AWS CPU machine: one part, the warm build once and every test at once on its cores)
-            parts='[{"part":"all","lib":" ","targets":true,"glyd":true,"pack":true,"route":true,"linked":true,"skew":true}]'
+            # (an AWS CPU machine: three parts on three of its runners, each from its own copy of the warm build. Measured there on 2026-12-17: the
+            # engine's test build from the warm incremental state 139 s, the library's tests at 48 threads in one job 310 s, so one part was 7.5 minutes)
+            parts='[{"part":"a","lib":"logits:: costs::"},{"part":"b","lib":"plan:: runtime::"},{"part":"c","rest":true,"targets":true,"glyd":true,"pack":true,"route":true,"linked":true,"skew":true}]'
           elif [ "$GITHUB_HOSTED" = true ]; then
             parts='[{"part":"logits","lib":"logits::"},{"part":"plan-fit","lib":"plan::tests::fit::"},{"part":"plan","lib":"plan:: runtime:: costs::","skip":"plan::tests::fit::"},{"part":"rest","rest":true},{"part":"targets","targets":true},{"part":"glyd","glyd":true,"skew":true}]'
           else
