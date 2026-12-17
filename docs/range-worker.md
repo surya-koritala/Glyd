@@ -281,6 +281,37 @@ Each run's SHA-256 of (tokens, logits) is printed. On a random model: `glyd-engi
 tokenizer and chat template `--workers` needs; `qwen35-wide` is the other dense shape), then `glyd-engine rangecheck DIR:linnet
 --workers [--sessions 2]` (the verify chunks are checked at linnet only).
 
+## On a Mac: the Apple GPU
+
+On macOS the worker runs its stage on the Apple GPU with the Metal backend (the one `glyd run` and `glyd serve` use there);
+nothing on the command line changes. What differs from a stage on an NVIDIA GPU:
+
+- The models it takes are the ones the Metal backend runs whole (dense attention and SwiGLU MLP blocks, and blocks of
+  experts from a save's packs); another is refused at start, before a weight is read, in the backend's words.
+- The weights: a release's own tensors (bf16 as stored: the lossless level as `glyd run` holds it on Metal), or a save's
+  packs at its level (a glyd-v7 directory: penguin, kestrel, linnet, wren). A release with a lossy level asked as it loads
+  (`MODEL:kestrel` of a release) is refused: save it at that level first (`glyd-engine pack MODEL OUT --layout i6`).
+- The boundary is one tensor, `residual` [rows, hidden] in bf16, the residual stream with every add made (the Metal
+  backend adds each block's output as it goes, so there is no deferred MLP output to hand on). `describe` says so, the
+  same on every stage. The whole model on Metal keeps the residual in f32, so a model cut into stages is not bit for bit
+  the whole one: the cut rounds it to bf16 once a stage. Measured on Granite 4.2 3B on an Apple M4: the stages give the
+  whole model's greedy tokens, their logits within 2e-3 of the largest of the whole model's. Against the CPU reference cut
+  the same way (its residual rounded to bf16 where a stage begins), the random models' logits agree within 5e-6 of the
+  largest but where a value lies within the two sides' last-bit difference of half a bf16 step and rounds the other way
+  (2.2e-4 seen once).
+- Keys and values are f32 (the backend's), every session's made at `prepare`; passes of at most 512 tokens (`--chunk`),
+  sized down where a long context would make a pass too long for its deadline (`prepare` refuses a `--chunk` past it);
+  the head on at most 8 rows (`--head-rows`).
+- Not on Metal yet, refused in words before a chunk runs: `sampling` (greedy only: ask for the logits and draw on your
+  side), `verify` chunks and `keep_previous`. `describe` says `verify_rows` 0 and that sampling is not offered.
+- A pass that fails or does not end by its deadline is a lost GPU: the worker answers that chunk with the error and
+  ends with status 75, so the pipeline sees a lost worker (and starts it again) rather than a stage that refuses every
+  later chunk. On every system a later stage's boundary that holds an infinity or a NaN is refused before the pass, and a
+  head whose logit is not finite is refused in words, never written into a reply.
+- `rangecheck` on a Mac checks the whole model on the Apple GPU, the stages in one process (each its own model of its own
+  layers) and, with `--workers`, a worker process a stage: the workers give the in-process stages' tokens, each reply's
+  `logit` to the bit and the same bf16 logits.
+
 ## Against Compute's proposal (partial-worker-contract.md)
 
 | Compute | here |

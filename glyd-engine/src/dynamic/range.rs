@@ -256,9 +256,109 @@ enum Job {
     Resend(String),
 }
 
+/// What a worker's stage runs on: the dynamic engine on an NVIDIA GPU, or the Metal backend on a Mac's Apple GPU (`runtime::metal::stage`). The
+/// operations a worker asks of it, one stage of the model's layers.
+pub(crate) trait StageEngine {
+    /// The boundary the stage hands on: each slot and its width (bf16 words a row).
+    fn boundary(&self) -> Vec<(Slot, usize)>;
+    fn describe(&self) -> String;
+    /// Each layer's weights' bytes, keys' and values' bytes a token and state bytes, by the model's layer; the embedding's, the head's and the small
+    /// tensors' bytes.
+    fn layer_costs(&self) -> (Vec<(usize, usize, usize)>, usize, usize, usize);
+    fn state_bytes(&self) -> usize;
+    /// The memory it holds, as `inspect` and `prepare` say it.
+    fn allocated(&self) -> Vec<(&'static str, Value)>;
+    fn select(&mut self, i: usize) -> Result<()>;
+    fn reset(&mut self) -> Result<()>;
+    /// The keys' and values' bytes and the states' bytes one session holds.
+    fn session_bytes(&self) -> (u64, u64);
+    fn capacity(&self) -> usize;
+    /// The last verify chunk's (position, rows), where the last chunk was one.
+    fn verified(&self) -> Option<(usize, usize)>;
+    fn rewind(&mut self, keep: usize) -> Result<()>;
+    fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()>;
+    fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()>;
+    fn head_out(&self, rows: usize, words: bool) -> Result<super::HeadOut>;
+    /// The token `sm` draws from row `row` of the last pass's head, and its logit.
+    fn draw(&mut self, row: usize, sm: &mut Sampler) -> Result<(u32, f32)>;
+}
+
+impl StageEngine for Dyn {
+    fn boundary(&self) -> Vec<(Slot, usize)> {
+        Dyn::boundary(self)
+    }
+    fn describe(&self) -> String {
+        Dyn::describe(self)
+    }
+    fn layer_costs(&self) -> (Vec<(usize, usize, usize)>, usize, usize, usize) {
+        Dyn::layer_costs(self)
+    }
+    fn state_bytes(&self) -> usize {
+        Dyn::state_bytes(self)
+    }
+    fn allocated(&self) -> Vec<(&'static str, Value)> {
+        allocated(self)
+    }
+    fn select(&mut self, i: usize) -> Result<()> {
+        Dyn::select(self, i)
+    }
+    fn reset(&mut self) -> Result<()> {
+        Dyn::reset(self)
+    }
+    fn session_bytes(&self) -> (u64, u64) {
+        let (h, k) = (self.held().expect("the dynamic engine says what it holds"), self.seqs().0 as u64);
+        (h.kv / k, h.state / k)
+    }
+    fn capacity(&self) -> usize {
+        Dyn::capacity(self)
+    }
+    fn verified(&self) -> Option<(usize, usize)> {
+        Dyn::verified(self)
+    }
+    fn rewind(&mut self, keep: usize) -> Result<()> {
+        Dyn::rewind(self, keep)
+    }
+    fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
+        Dyn::verify_rows(self, tokens, at, io, head)
+    }
+    fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
+        Dyn::stage_rows(self, tokens, at, io, head)
+    }
+    fn head_out(&self, rows: usize, words: bool) -> Result<super::HeadOut> {
+        Dyn::head_out(self, rows, words)
+    }
+    fn draw(&mut self, row: usize, sm: &mut Sampler) -> Result<(u32, f32)> {
+        // (drawn from what this GPU makes of the row (`sched::draw_row`: its candidates, the request's changes put on it, its weights and tokens by range), as one GPU's
+        // scheduler draws; the token's logit the model's)
+        let token = crate::sched::draw_row_again(&mut crate::sched::Step(&mut *self), row, sm)?.0;
+        let logit = crate::sched::ModelStep::gather(&mut *self, row, &[token])?.first().map_or(f32::NAN, |x| x.1);
+        Ok((token, logit))
+    }
+}
+
+/// The stage's engine of the worker's setup: on a Mac the Metal backend's (its Apple GPU), elsewhere the dynamic engine's, with the last stage's head rows
+/// and a sequence a session.
+fn engine_of(s: &Setup) -> Result<Box<dyn StageEngine>> {
+    #[cfg(target_os = "macos")]
+    {
+        let e = crate::runtime::metal::stage::MetalStage::load(&s.dir, s.o.layout, s.st, s.o.ctx, s.o.chunk, s.sessions)?;
+        Ok(Box::new(e))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut e = (s.model.make)(s.st, &s.o)?;
+        if s.st.last {
+            e.set_head_rows(s.head_rows)?;
+        }
+        // (each session more: its own keys and values, states and graph)
+        e.add_seqs(s.sessions - 1)?;
+        Ok(Box::new(e))
+    }
+}
+
 /// The stage's engine, once prepared, and the sessions open on it (in the order begun).
 struct Held {
-    e: Dyn,
+    e: Box<dyn StageEngine>,
     instance: String,
     committed: bool,
     sessions: Vec<Session>,
@@ -279,6 +379,7 @@ struct Model {
     /// (rangecheck's whole model's, a development build's)
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     eos: Vec<i64>,
+    #[cfg_attr(all(target_os = "macos", not(feature = "dev")), allow(dead_code))]
     make: MakeStage,
     desc: ModelDesc,
     /// The layers a stage may begin at (`sizing::stage_starts`: not inside a group of layers one stage keeps together); empty: every one.
@@ -386,19 +487,43 @@ impl Setup {
             ("incarnation", text(&format!("{:016x}", self.inc))),
             ("pid", num(std::process::id())),
             ("model", obj(vec![("dir", text(&self.dir.display().to_string())), ("family", text(self.model.desc.family)), ("layers", num(self.model.layers)), ("hidden", num(self.model.desc.hidden)), ("vocab", num(self.model.desc.vocab)), ("level", text(&self.level)), ("weights", self.weights())])),
-            ("stage", obj(vec![("layers", list([num(a), num(b)])), ("first", Value::Bool(self.st.first)), ("last", Value::Bool(self.st.last)), ("embedding", Value::Bool(self.st.first)), ("final_norm", Value::Bool(self.st.last)), ("lm_head", Value::Bool(self.st.last)), ("sampling", text(if self.st.last { "greedy (argmax of the bf16 logits); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step)" } else { "none" }))])),
+            ("stage", obj(vec![("layers", list([num(a), num(b)])), ("first", Value::Bool(self.st.first)), ("last", Value::Bool(self.st.last)), ("embedding", Value::Bool(self.st.first)), ("final_norm", Value::Bool(self.st.last)), ("lm_head", Value::Bool(self.st.last)), ("sampling", text(match (self.st.last, METAL) { (true, false) => "greedy (argmax of the bf16 logits); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step)", (true, true) => "greedy (argmax of the logits, f32 on the Apple GPU); no sampling on the Metal backend yet (ask for the logits and draw on your side)", (false, _) => "none" }))])),
             ("boundary", self.boundary_json()),
             ("state", obj(vec![
-                ("kv", text("the stage's full-attention layers' keys and values, bf16, for context_tokens positions: the stage's, made at prepare, overwritten by position")),
+                ("kv", text(if METAL { "the stage's attention layers' keys and values, f32 (the Metal backend's), for context_tokens positions a session: made at prepare, overwritten by position" } else { "the stage's full-attention layers' keys and values, bf16, for context_tokens positions: the stage's, made at prepare, overwritten by position" })),
                 ("recurrent", text("the stage's linear-attention layers' convolution state (bf16) and delta-rule state (fp32): the stage's, zeroed at begin_session")),
                 ("reset", text("begin_session zeroes the recurrent states and sets the position to 0; the keys and values are written over as positions are used")),
                 ("verify", text("run_chunk verify true (phase decode, 1 to verify_rows rows): each row as a decode step at its position, bit for bit; the next run_chunk may carry keep_previous K (1 to that chunk's rows): before it runs, the stage keeps the verify chunk's first K rows and drops the rest, and its position_start is the verify chunk's + K. Every stage gets the same K")),
             ])),
-            ("limits", obj(vec![("context_tokens", num(self.o.ctx)), ("chunk_tokens", num(self.o.chunk)), ("max_head_bytes", num(MAX_HEAD)), ("max_body_bytes", num(self.max_body)), ("sessions", num(self.sessions)), ("kept_replies", num(KEEP)), ("kept_reply_bytes", num(KEEP_BODY)), ("head_rows", num(if self.st.last { self.head_rows } else { 0 })), ("verify_rows", num(if verified_level(&self.level) { VERIFY_ROWS.min(self.o.chunk) } else { 0 }))])),
+            ("limits", obj(vec![("context_tokens", num(self.o.ctx)), ("chunk_tokens", num(self.o.chunk)), ("max_head_bytes", num(MAX_HEAD)), ("max_body_bytes", num(self.max_body)), ("sessions", num(self.sessions)), ("kept_replies", num(KEEP)), ("kept_reply_bytes", num(KEEP_BODY)), ("head_rows", num(if self.st.last { self.head_rows } else { 0 })), ("verify_rows", num(if verified_level(&self.level) && !METAL { VERIFY_ROWS.min(self.o.chunk) } else { 0 }))])),
             ("ops", list(OPS.map(text))),
-            ("device", obj(vec![("ordinal", num(self.o.device))])),
+            ("device", match METAL {
+                true => apple_device(),
+                false => obj(vec![("backend", text("cuda")), ("ordinal", num(self.o.device))]),
+            }),
         ]
     }
+}
+
+/// The Apple GPU as a Mac's worker describes it, for a cluster's plan (as an NVIDIA member's driver reports its GPU): its name, its memory the computer's,
+/// the working set Metal recommends (the most a program should keep on it) and the computer's memory in all. Nothing that moves from one moment to the
+/// next (a cluster approves a stage by the hash of its `describe`): what a stage may take now is the computer's available memory within the working
+/// set (`metal::budget`), which the member reads itself. Null numbers where Metal or the system does not say.
+fn apple_device() -> Value {
+    let g = crate::runtime::metal::probe();
+    // (the computer's memory in all, as the system says: macOS's hw.memsize, in meminfo's words)
+    let total = crate::os::meminfo()
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:")?.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        .map(|k| k * 1024);
+    obj(vec![
+        ("backend", text("metal")),
+        ("name", g.as_ref().map_or(Value::Null, |g| Value::from(g.name.as_str()))),
+        ("unified_memory", Value::Bool(g.as_ref().is_some_and(|g| g.unified))),
+        ("working_set_bytes", g.as_ref().map_or(Value::Null, |g| num(g.working_set))),
+        ("memory_bytes", total.map_or(Value::Null, num)),
+    ])
 }
 
 /// What an operation answers: the reply's pairs and its body, or the error.
@@ -435,6 +560,12 @@ fn layers_arg(a: &Args, nl: usize) -> Result<(usize, usize)> {
     }
     Ok((x, y))
 }
+
+/// A Mac's worker runs its stage on the Apple GPU (the Metal backend); every other system's on an NVIDIA GPU (the dynamic engine).
+const METAL: bool = cfg!(target_os = "macos");
+/// The Metal backend's most tokens a pass and rows of logits a pass (`runtime::metal::model::{CHUNK, HEAD_ROWS}`; macOS's build alone has the module).
+pub(crate) const METAL_CHUNK: usize = 512;
+pub(crate) const METAL_HEAD_ROWS: usize = 8;
 
 /// `worker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--no-graph]`: the stage on its standard input and output until `exit` or the end of the input.
 pub fn worker(a: &Args) -> Result<()> {
@@ -538,14 +669,23 @@ fn setup_of(a: &Args) -> Result<Setup> {
     let (dir, layout) = resolve(spec)?;
     let layout = a.layout()?.or(layout);
     // (--no-graph: a development build's)
+    // (the Apple GPU's passes are at most `metal::model::CHUNK` tokens, its last stage's head at most `HEAD_ROWS` rows)
+    let (chunk_most, rows_most) = if METAL { (METAL_CHUNK, METAL_HEAD_ROWS) } else { (usize::MAX, 64) };
     let o = Opts {
         ctx: a.num("ctx", 4096usize)?,
-        chunk: a.num("chunk", 1024usize)?,
+        chunk: a.num("chunk", 1024usize.min(chunk_most))?,
         graph: !(cfg!(feature = "dev") && a.has("no-graph")),
         device: a.num("device", 0i32)?,
         layout,
     };
+    if o.chunk > chunk_most {
+        return err(format!("--chunk {}: a pass on the Apple GPU is at most {chunk_most} tokens", o.chunk));
+    }
     let model = Model::load(&dir, o.ctx)?;
+    if METAL {
+        // (what the Metal backend runs, refused in words before a weight is read)
+        crate::runtime::metal::runs(&ModelConfig::load(&dir)?).map_err(|e| Error(format!("{}: {}", dir.display(), e.msg)))?;
+    }
     let nl = model.layers;
     let (la, lb) = layers_arg(a, nl)?;
     // (a stage begins where the planner may cut: not inside layers that one stage keeps together, as `serve --split` cuts them)
@@ -556,14 +696,15 @@ fn setup_of(a: &Args) -> Result<Setup> {
     }
     let st = Stage { layers: (la, lb), first: la == 0, last: lb == nl };
     let head_rows = a.num("head-rows", 1usize)?;
-    if head_rows == 0 || head_rows > o.chunk.min(64) {
-        return err(format!("--head-rows {head_rows}: 1 to {} (the chunk, and 64)", o.chunk.min(64)));
+    if head_rows == 0 || head_rows > o.chunk.min(rows_most) {
+        return err(format!("--head-rows {head_rows}: 1 to {} (the chunk, and {rows_most})", o.chunk.min(rows_most)));
     }
     let sessions = a.num("sessions", 1usize)?;
     if !(1..=MAX_SESSIONS).contains(&sessions) {
         return err(format!("--sessions {sessions}: 1 to {MAX_SESSIONS}"));
     }
-    let boundary = model.boundary();
+    // (the Metal backend hands on the residual alone, its every add made: one bf16 tensor)
+    let boundary = if METAL { vec![("residual".to_string(), Slot::X, model.desc.hidden)] } else { model.boundary() };
     let bytes_per_row: usize = boundary.iter().map(|x| 2 * x.2).sum();
     // (in checked arithmetic: a product that wraps would pass the check)
     let chunk_bytes = o
@@ -572,9 +713,14 @@ fn setup_of(a: &Args) -> Result<Setup> {
         .filter(|&b| b <= MAX_BODY)
         .ok_or_else(|| Error(format!("--chunk {}: a chunk's boundary takes more than a frame's {MAX_BODY} bytes ({bytes_per_row} a row)", o.chunk)))?;
     let max_body = chunk_bytes.max(model.desc.vocab.saturating_mul(2).saturating_mul(head_rows)).min(MAX_BODY);
-    let tokens_in = !st.first && super::reads_tokens(&model.desc, st.layers);
+    let tokens_in = !METAL && !st.first && super::reads_tokens(&model.desc, st.layers);
+    // (on a Mac a release runs as stored, the lossless level as `glyd run` holds it on the Apple GPU; a save at its own level)
+    let level = match (METAL, layout, dir.join("glyd.json").exists()) {
+        (true, None, false) => "penguin (the release's tensors as stored)".to_string(),
+        _ => level_name(&dir, layout)?,
+    };
     Ok(Setup {
-        level: level_name(&dir, layout)?,
+        level,
         fp8_coded: a.has("fp8-coded"),
         max_body,
         defaults: crate::sampler::generation_defaults(&dir),
@@ -734,6 +880,9 @@ fn status(l: &Live, inc: u64, who: Option<&str>) -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// The worker's exit status after a lost GPU (a pass that failed or did not end: a sticky device error), after its reply.
+pub const LOST_EXIT: i32 = 75;
+
 /// The executor: the stage's engine lives on this thread (its GPU context is the thread's); the lifecycle requests run here, one after another, in the order they came.
 fn executor(rx: mpsc::Receiver<Job>, s: &Setup, live: &Mutex<Live>, store: &Mutex<Store>) {
     let mut held: Option<Held> = None;
@@ -751,6 +900,9 @@ fn executor(rx: mpsc::Receiver<Job>, s: &Setup, live: &Mutex<Live>, store: &Mute
         live.lock().unwrap_or_else(|e| e.into_inner()).running =
             Some((id.clone(), op.clone(), Instant::now(), get_str(&f.head, "session").map(str::to_string)));
         let r = exec(&op, &f, s, &mut held, &mut counter, live);
+        // (a pass that failed or did not end: the GPU's work is not to be trusted after it (a lost device), so the worker answers and ends, and the
+        // cluster sees a lost worker it starts again, not a stage that refuses every later chunk)
+        let lost = r.as_ref().err().filter(|e| e.sticky()).map(|e| e.msg.clone());
         let reply = reply_frame(&id, r);
         {
             let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
@@ -763,6 +915,10 @@ fn executor(rx: mpsc::Receiver<Job>, s: &Setup, live: &Mutex<Live>, store: &Mute
         }
         store.lock().unwrap_or_else(|e| e.into_inner()).done(&id, &reply);
         send(&reply);
+        if let Some(why) = lost {
+            eprintln!("worker: the GPU is lost ({why}); ending");
+            std::process::exit(LOST_EXIT);
+        }
         if op == "exit" {
             drop(held);
             std::process::exit(0);
@@ -813,12 +969,7 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             if s.fp8_coded {
                 crate::fold::f8h_plain_set(Some(false));
             }
-            let mut e = (s.model.make)(s.st, &s.o)?;
-            if s.st.last {
-                e.set_head_rows(s.head_rows)?;
-            }
-            // (each session more: its own keys and values, states and graph)
-            e.add_seqs(s.sessions - 1)?;
+            let e = engine_of(s)?;
             let want: Vec<(Slot, usize)> = s.boundary.iter().map(|x| (x.1, x.2)).collect();
             if e.boundary() != want {
                 return err(format!("the engine's boundary {:?} is not the one described {want:?}", e.boundary()));
@@ -827,7 +978,7 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             let instance = handle('i', s.inc, *counter);
             let mut pairs =
                 vec![("instance", text(&instance)), ("load_s", num(format!("{:.2}", t0.elapsed().as_secs_f64()))), ("describe", text(&e.describe()))];
-            pairs.extend(allocated(&e));
+            pairs.extend(e.allocated());
             *held = Some(Held { e, instance, committed: false, sessions: Vec::new() });
             Ok((pairs, Vec::new()))
         }
@@ -868,7 +1019,7 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 ("state_bytes", num(h.e.state_bytes())),
                 ("boundary_bytes_per_token", num(s.bytes_per_row)),
             ];
-            pairs.extend(allocated(&h.e));
+            pairs.extend(h.e.allocated());
             Ok((pairs, Vec::new()))
         }
         "commit" => {
@@ -896,13 +1047,13 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             let handle = handle('s', s.inc, *counter);
             h.sessions.push(Session { handle: handle.clone(), n: 0, cancelled: false, seq });
             // (the session's own: the sequences are alike)
-            let (hd, k) = (h.e.held().expect("the dynamic engine says what it holds"), h.e.seqs().0 as u64);
+            let (kv, state) = h.e.session_bytes();
             Ok((
                 vec![
                     ("session", text(&handle)),
                     ("context_tokens", num(h.e.capacity())),
-                    ("kv_bytes", num(hd.kv / k)),
-                    ("state_bytes", num(hd.state / k)),
+                    ("kv_bytes", num(kv)),
+                    ("state_bytes", num(state)),
                     ("tokens", num(0)),
                 ],
                 Vec::new(),
@@ -927,6 +1078,9 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             let verify = get_bool(&f.head, "verify").unwrap_or(false);
             if verify && phase != "decode" {
                 return err("verify: a decode chunk (phase decode)");
+            }
+            if verify && METAL {
+                return err("verify: not on the Metal backend yet (its verify pass is not checked against its steps)");
             }
             if verify && !verified_level(&s.level) {
                 return err(format!("verify on {}: checked bit for bit on linnet only so far", s.level));
@@ -959,7 +1113,12 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 let n = t.len();
                 (t, n)
             } else {
-                let n = get_u64(&f.head, "rows").ok_or_else(|| Error("a later stage's run_chunk needs rows".into()))? as usize;
+                let n = get_u64(&f.head, "rows").ok_or_else(|| Error("a later stage's run_chunk needs rows".into()))?;
+                // (bounded before anything is made of it)
+                if n == 0 || n > s.o.chunk as u64 {
+                    return err(format!("{n} rows: a chunk has 1 to {} (--chunk)", s.o.chunk));
+                }
+                let n = n as usize;
                 // (the chunk's token ids where this stage's layers read them, exactly its rows of them, each in the vocabulary; none where they do not)
                 let given = f.head.get("tokens").filter(|v| !matches!(v, Value::Null));
                 let t = match (s.tokens_in, given) {
@@ -987,12 +1146,19 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             if !s.st.first && f.body.len() != n * bpr {
                 return err(format!("a body of {} bytes, where {n} rows of the boundary take {}", f.body.len(), n * bpr));
             }
+            // (a boundary is bf16 words of finite numbers: an infinity or a NaN, whose exponent's bits are all set, is refused before the pass)
+            if let Some(i) = f.body.chunks_exact(2).position(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7F80 == 0x7F80) {
+                return err(format!("the boundary's word {i} is not a finite number"));
+            }
             if head && (rows == 0 || rows > n || (s.st.last && rows > s.head_rows)) {
                 return err(format!("head_rows {rows}: 1 to the chunk's {n} rows, at most {} here (--head-rows)", s.head_rows));
             }
             // (checked before the chunk runs: a refused request leaves the session as it was)
             let mut sampler = match f.head.get("sampling") {
                 Some(v) if s.st.last && !matches!(v, Value::Null) => {
+                    if METAL {
+                        return err("sampling: not on the Metal backend yet (greedy; ask for the logits with logits true and draw on your side)");
+                    }
                     if rows != 1 {
                         return err("sampling draws the last row's token: head true, head_rows 1 (the rows' logits come back for a draw on your side)");
                     }
@@ -1029,10 +1195,11 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             let (picks, w) = e.head_out(rows, logits)?;
             let (mut token, mut logit) = picks[rows - 1];
             if let Some(sm) = sampler.as_mut() {
-                // (drawn from what this GPU makes of the row (`sched::draw_row`: its candidates, the request's changes put on it, its weights and tokens by range), as one GPU's
-                // scheduler draws; the token's logit the model's)
-                token = crate::sched::draw_row_again(&mut crate::sched::Step(&mut *e), rows - 1, sm)?.0;
-                logit = crate::sched::ModelStep::gather(&mut *e, rows - 1, &[token])?.first().map_or(f32::NAN, |x| x.1);
+                (token, logit) = e.draw(rows - 1, sm)?;
+            }
+            // (a reply's numbers are JSON's: a logit that is not finite is the model's overflow, refused in words)
+            if !logit.is_finite() {
+                return err(format!("the head's logit of token {token} is {logit}, not a finite number (the stage's numbers overflowed)"));
             }
             pairs.push(("token", num(token)));
             pairs.push(("logit", num(logit)));
@@ -1718,6 +1885,193 @@ fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((V
 /// and ended mid-way), each against its own whole-model run. Prints "all checks passed", or the first difference and exits 1.
 #[cfg(feature = "dev")]
 pub fn rangecheck(a: &Args) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if METAL {
+        return rangecheck_metal(a);
+    }
+    rangecheck_cuda(a)
+}
+
+/// The largest difference of `got` from `want` over `want`'s largest magnitude.
+#[cfg(all(feature = "dev", target_os = "macos"))]
+fn rel(got: &[f32], want: &[f32]) -> f32 {
+    let m = want.iter().fold(0f32, |m, x| m.max(x.abs())).max(f32::MIN_POSITIVE);
+    got.iter().zip(want).fold(0f32, |e, (a, b)| e.max((a - b).abs())) / m
+}
+
+/// rangecheck on a Mac (#200): the model on the Apple GPU whole, then cut at `--cuts` into stages in this process (each stage its own `MetalModel`
+/// holding its own layers, the boundary bf16 rows between them), then with `--workers` one `rangeworker` process a stage through `glyd-range/1`. A
+/// random prompt of `--prompt` tokens (64), `--new` greedy tokens (16). Held: the stages give the whole model's greedy tokens, their logits within 5e-2 of
+/// the largest (the boundary rounded to bf16 where the whole model keeps it f32: printed each step); the workers give the stages' tokens, the same
+/// `logit` to the bit and the same bf16 logits. Prints the tokens a second of each.
+#[cfg(all(feature = "dev", target_os = "macos"))]
+fn rangecheck_metal(a: &Args) -> Result<()> {
+    use crate::runtime::metal::gpu::Gpu;
+    use crate::runtime::metal::model::{MetalModel, StageIn, StageOut, Weights};
+    let spec = a.need(1, "MODEL[:level]")?;
+    let (dir, layout) = resolve(spec)?;
+    let (np, new) = (a.num("prompt", 64usize)?, a.num("new", 16usize)?.max(1));
+    let ctx = a.num("ctx", (np + new + 16).div_ceil(16) * 16)?;
+    let model = Model::load(&dir, ctx)?;
+    let (nl, vocab) = (model.layers, model.desc.vocab);
+    let cuts: Vec<usize> = match (a.flag("cuts"), a.flag("cut")) {
+        (Some(v), _) => v.split(',').map(|x| x.trim().parse::<usize>().map_err(|_| Error(format!("--cuts {v}: layer numbers")))).collect::<Result<_>>()?,
+        (None, Some(v)) => vec![v.trim().parse::<usize>().map_err(|_| Error(format!("--cut {v}: a layer number")))?],
+        (None, None) => vec![nl / 2],
+    };
+    if cuts.windows(2).any(|w| w[0] >= w[1]) || cuts.iter().any(|&c| c == 0 || c >= nl) {
+        return err(format!("cuts {cuts:?}: ascending, inside 1..{nl}"));
+    }
+    let weights = match (dir.join("glyd.json").exists(), layout) {
+        (true, _) => Weights::Saved,
+        (false, None) => Weights::Release,
+        (false, Some(l)) => {
+            return err(format!("{}: packed at {} as it loads: the Metal backend runs a release's own tensors or a save's packs", dir.display(), l.name()))
+        }
+    };
+    let level = match weights {
+        Weights::Release => "penguin (the release's tensors as stored)".to_string(),
+        _ => level_name(&dir, layout)?,
+    };
+    let c = ModelConfig::load(&dir)?;
+    let gpu = Arc::new(Gpu::open()?);
+    let prompt = crate::report::random_prompt(np, vocab);
+    let bounds = stage_bounds(&cuts, nl);
+    println!("rangecheck on the Apple GPU (Metal): {} at {level}, {nl} layers, prompt {np} random tokens (report::random_prompt), {new} greedy tokens, ctx {ctx}; cuts {cuts:?}", dir.display());
+
+    // 1. the whole model
+    let t0 = Instant::now();
+    let (mut whole, _) = MetalModel::load_cut(gpu.clone(), &dir, &c, ctx, weights, None)?;
+    let mut chunk = a.num("chunk", METAL_CHUNK)?.min(whole.chunk_tokens());
+    println!("whole model: loaded in {:.1} s, {} of weights", t0.elapsed().as_secs_f64(), crate::ui::gib(whole.weights_bytes() as u64));
+    let mut l = Vec::new();
+    for (i, ch) in prompt.chunks(chunk).enumerate() {
+        l = whole.forward_last(0, ch, i * chunk)?;
+    }
+    let (mut wt, mut wl, t) = (Vec::new(), Vec::new(), Instant::now());
+    for i in 0..new {
+        let tok = crate::runtime::cpu::largest(&l).token;
+        wt.push(tok);
+        wl.push(std::mem::take(&mut l));
+        if i + 1 < new {
+            l = whole.forward_last(0, &[tok], np + i)?;
+        }
+    }
+    let rate = |n: usize, t: Instant| (n.max(2) - 1) as f64 / t.elapsed().as_secs_f64();
+    println!("whole model: tokens {:?}; {:.2} tokens a second", wt, rate(new, t));
+    drop(whole);
+
+    // 2. the stages in this process
+    let t0 = Instant::now();
+    let mut st: Vec<MetalModel> =
+        bounds.iter().map(|&b| MetalModel::load_cut(gpu.clone(), &dir, &c, ctx, weights, Some(b)).map(|x| x.0)).collect::<Result<_>>()?;
+    chunk = st.iter().map(MetalModel::chunk_tokens).fold(chunk, usize::min);
+    let held: Vec<String> = st.iter().map(|m| format!("{}..{} {}", m.cut.layers.0, m.cut.layers.1, crate::ui::gib(m.weights_bytes() as u64))).collect();
+    println!("stages {bounds:?} in one process: loaded in {:.1} s: {}; passes of {chunk}", t0.elapsed().as_secs_f64(), held.join(", "));
+    let pass = |st: &mut [MetalModel], toks: &[u32], at: usize| -> Result<Vec<f32>> {
+        let mut rows = Vec::new();
+        for (i, m) in st.iter_mut().enumerate() {
+            let input = if i == 0 { StageIn::Tokens(toks) } else { StageIn::Rows(&rows) };
+            match m.stage(0, input, at, 1)? {
+                StageOut::Rows(r) => rows = r,
+                StageOut::Logits(mut l) => return l.pop().ok_or_else(|| Error("no logits".into())),
+            }
+        }
+        err("no last stage")
+    };
+    for (i, ch) in prompt.chunks(chunk).enumerate() {
+        l = pass(&mut st, ch, i * chunk)?;
+    }
+    let (mut stt, mut stl, mut worst, t) = (Vec::new(), Vec::new(), 0f32, Instant::now());
+    for i in 0..new {
+        let tok = crate::runtime::cpu::largest(&l).token;
+        let e = rel(&l, &wl[i]);
+        worst = worst.max(e);
+        if tok != wt[i] || e > 5e-2 {
+            return err(format!("stages in one process, token {i}: {tok} where the whole model gave {}; off its logits by {e:.2e} of the largest", wt[i]));
+        }
+        stt.push(tok);
+        stl.push(std::mem::take(&mut l));
+        if i + 1 < new {
+            l = pass(&mut st, &[tok], np + i)?;
+        }
+    }
+    println!("stages in one process: the whole model's {new} greedy tokens; the largest distance from its logits {worst:.2e} of the largest (the boundary in bf16); {:.2} tokens a second", rate(new, t));
+    drop(st);
+
+    // 3. one worker process a stage
+    if a.has("workers") {
+        let exe = match a.flag("worker-exe") {
+            Some(p) => PathBuf::from(p),
+            None => std::env::current_exe().map_err(|e| Error(format!("this program's path: {e}")))?,
+        };
+        let o = Opts { ctx, chunk, graph: true, device: 0, layout };
+        let t0 = Instant::now();
+        let mut ws: Vec<Client> = bounds.iter().enumerate().map(|(k, &b)| Client::spawn(&exe, &dir, b, &o, 1, 1, k)).collect::<Result<_>>()?;
+        for w in &mut ws {
+            let d = w.call("describe", vec![], vec![])?;
+            println!(
+                "{}: describe: boundary {}, device {}",
+                w.tag,
+                d.head.get("boundary").map(json::to_compact).unwrap_or_default(),
+                d.head.get("device").map(json::to_compact).unwrap_or_default()
+            );
+            let p = w.call("prepare", vec![], vec![])?;
+            w.instance = get_str(&p.head, "instance").unwrap_or("").to_string();
+            println!("{}: prepare: {}", w.tag, json::to_compact(&p.head));
+            w.call("commit", vec![("instance", text(&w.instance.clone()))], vec![])?;
+            let s = w.call("begin_session", vec![("instance", text(&w.instance.clone()))], vec![])?;
+            w.session = get_str(&s.head, "session").unwrap_or("").to_string();
+        }
+        println!("workers: {} processes ready in {:.1} s", ws.len(), t0.elapsed().as_secs_f64());
+        let mut at = 0;
+        let mut out = None;
+        for ch in prompt.chunks(chunk) {
+            out = Some(chain(&mut ws, ch, at, at + ch.len() == prompt.len(), vec![])?);
+            at += ch.len();
+        }
+        let mut r = out.ok_or_else(|| Error("no token after the prompt".into()))?;
+        let t = Instant::now();
+        for i in 0..new {
+            let (tok, words) = picked(&r)?;
+            let want: Vec<f32> = stl[i].iter().map(|&v| crate::runtime::reference::bf16(v)).collect();
+            let lo = logit_of(&r);
+            if tok != stt[i] || words != want || lo.to_bits() != stl[i][tok as usize].to_bits() {
+                return err(format!(
+                    "workers, token {i}: {tok} (logit {lo}) where the stages in one process gave {} ({}); the bf16 logits {}",
+                    stt[i],
+                    stl[i][stt[i] as usize],
+                    if words == want { "the same" } else { "differ" }
+                ));
+            }
+            if i + 1 < new {
+                r = chain(&mut ws, &[tok], at, true, vec![])?;
+                at += 1;
+            }
+        }
+        println!(
+            "workers: the stages' {new} greedy tokens, each logit to the bit and the bf16 logits the same; {:.2} tokens a second through the pipes",
+            rate(new, t)
+        );
+        for mut w in ws {
+            let (ses, inst) = (w.session.clone(), w.instance.clone());
+            w.call("end_session", vec![("session", text(&ses))], vec![])?;
+            w.call("unload", vec![("instance", text(&inst))], vec![])?;
+            w.call("exit", vec![], vec![])?;
+            let tag = w.tag.clone();
+            let code = w.wait()?;
+            if code != 0 {
+                return err(format!("{tag}: exited with {code}"));
+            }
+        }
+    }
+    println!("all checks passed");
+    Ok(())
+}
+
+/// rangecheck on an NVIDIA GPU: the whole model, the stages in one process and the workers, bit for bit (above).
+#[cfg(feature = "dev")]
+fn rangecheck_cuda(a: &Args) -> Result<()> {
     let spec = a.need(1, "MODEL[:level]")?;
     let (dir, layout) = resolve(spec)?;
     let (np, new) = (a.num("prompt", 1024usize)?, a.num("new", 256usize)?.max(1));
@@ -2533,7 +2887,8 @@ mod tests {
     /// boundary, the slots the engine hands the next stage and their widths, and whether a later stage reads the chunk's token ids; a model whose description
     /// no loader cuts does not start, and says why by the loader's words. Random models of the Qwen3.5 layout, the plain dense kind, the described layers
     /// (Granite's), the described layers with experts (Mellum's), Kimi-K3's depth mix and Hunyuan's latent attention on streams beside an n-gram memory; Gemma 4 refused.
-    #[cfg(feature = "dev")]
+    /// (a Mac's worker is the Metal backend's: `a_macs_worker_describes_one_residual_and_refuses_what_metal_does_not_run`)
+    #[cfg(all(feature = "dev", not(target_os = "macos")))]
     #[test]
     fn a_worker_describes_every_cut_layouts_boundary_before_a_weight_is_read() {
         let made = |case: &str| {
@@ -2575,6 +2930,54 @@ mod tests {
         let e = setup(&dir, "0..1").err().expect("Gemma 4's layers are not cut into stages").msg;
         assert!(e.contains("no loader of the dynamic route lowers its layer kinds") && e.contains("this model's are not cut"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Mac's worker (#200): its stage is the Metal backend's, whose boundary is the residual alone, one bf16 tensor [rows, hidden] (every add made), the
+    /// same on every stage; its device is the Apple GPU; sampling and verify are not offered. A model the Metal backend does not run (Qwen3.5's linear
+    /// attention) does not start, and says so before a weight is read; a pass longer than the Apple GPU's is refused.
+    #[cfg(all(feature = "dev", target_os = "macos"))]
+    #[test]
+    fn a_macs_worker_describes_one_residual_and_refuses_what_metal_does_not_run() {
+        let made = |case: &str| {
+            let dir = std::env::temp_dir().join(format!("glyd-range-{}-{case}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            crate::logits::make_model(&Args::from(["logitsmodel".to_string(), case.to_string(), dir.display().to_string()]))
+                .unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            dir
+        };
+        let setup = |dir: &Path, layers: &str, chunk: &str| {
+            setup_of(&Args::from(
+                ["rangeworker", "--model", &dir.display().to_string(), "--layers", layers, "--ctx", "256", "--chunk", chunk].map(String::from),
+            ))
+        };
+        let dir = made("granite");
+        let first = setup(&dir, "0..2", "64").unwrap_or_else(|e| panic!("{}", e.msg));
+        let nl = first.model.layers;
+        let later = setup(&dir, &format!("2..{nl}"), "64").unwrap_or_else(|e| panic!("{}", e.msg));
+        let too_long = setup(&dir, "0..2", "1024").err().map(|e| e.msg).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let d = obj(later.describe());
+        let s = |path: &[&str]| path.iter().fold(Some(&d), |v, k| v.and_then(|v| v.get(k))).map(json::to_compact).unwrap_or_default();
+        assert_eq!(later.boundary, vec![("residual".to_string(), Slot::X, 512)]);
+        assert_eq!(first.boundary, later.boundary);
+        assert_eq!(s(&["boundary", "bytes_per_row"]), "1024");
+        assert_eq!(s(&["boundary", "tokens"]), "false");
+        assert_eq!(s(&["device", "backend"]), "\"metal\"");
+        // (the Apple GPU as a cluster's member reports it: its memory the computer's, the working set, the computer's memory in all)
+        assert_eq!(s(&["device", "unified_memory"]), "true");
+        let ws: u64 = s(&["device", "working_set_bytes"]).trim_matches('"').parse().unwrap();
+        let all: u64 = s(&["device", "memory_bytes"]).trim_matches('"').parse().unwrap();
+        assert!(ws > 0 && ws <= all, "{ws} {all}");
+        // (the same every time: a cluster approves a stage by the hash of its describe)
+        let device = || obj(later.describe()).get("device").map(json::to_compact).unwrap_or_default();
+        assert_eq!(device(), device());
+        assert_eq!(s(&["limits", "verify_rows"]), "0");
+        assert!(s(&["stage", "sampling"]).contains("no sampling on the Metal backend"), "{}", s(&["stage", "sampling"]));
+        assert!(too_long.contains("at most 512"), "{too_long}");
+        let dir = made("qwen35");
+        let e = setup(&dir, "0..1", "64").err().map(|e| e.msg).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(e.contains("the Metal backend runs"), "{e}");
     }
 
     /// A frame is written as its two lengths, its head and its body, and read back the same; an empty body too; the stream's clean end is None, a cut-off frame an error.
