@@ -288,7 +288,16 @@ pub struct StageRoute {
     /// says only that fits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fp8_coded: bool,
+    /// #1297: the digest of the cluster plan this stage is part of (its level and form, every
+    /// stage's layers and the model files), which the stage reports back to the first machine in
+    /// its samples (`PLAN_PROFILE`) before the first request. None: a stage launched alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Digest>,
 }
+/// How a stage's sample names the plan it serves (`StageRoute::plan`): this, then the digest.
+pub const PLAN_PROFILE: &str = "glyd-plan:";
+/// How a stage's sample says what it loaded: this, then `START..END:LAYOUT`, and `:fp8-coded`.
+pub const SERVES_PROFILE: &str = "glyd-serves:";
 /// The layouts a stage may be launched with (`StageRoute::layout`).
 pub const STAGE_LAYOUTS: [&str; 5] = ["mma", "mma12", "i6", "i5", "i4"];
 fn one() -> u32 {
@@ -616,6 +625,7 @@ mod tests {
             more_data_listen: vec![],
             layout: String::new(),
             fp8_coded: false,
+            plan: None,
         };
         stage
             .validate(&starlings_protocol::content_hash(&stage).unwrap())

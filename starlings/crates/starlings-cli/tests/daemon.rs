@@ -3600,6 +3600,7 @@ fn pipeline_stages_with(
                 // release's matrices coded. The whole-model reference takes the same.
                 layout: std::env::var("STARLINGS_RANGE_LAYOUT").unwrap_or_default(),
                 fp8_coded: std::env::var("STARLINGS_RANGE_FP8_CODED").is_ok_and(|v| v == "1"),
+                plan: None,
             };
             let (process, mut stdout, mut stdin) = glyd::RangeProcess::spawn(
                 engine,
@@ -5265,8 +5266,34 @@ fn pipeline_fake_engine_three_machine_up_join_and_saved_restart() {
     onboarding(3);
 }
 
+/// #1297: a plan code changed on its way to one machine. Its level changed: that machine plans and
+/// loads the other level, and the first machine refuses to serve, both plans named, before any
+/// request (it served at mixed levels before). Its layers changed: `join` refuses at once, both
+/// named (every request failed with no cause before).
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; two interactive processes"]
+fn pipeline_fake_engine_a_changed_plan_code_is_refused_with_both_named() {
+    onboarding_with(2, Tamper::Level);
+    onboarding_with(2, Tamper::Ranges);
+}
+
+#[cfg(all(feature = "test-backend", unix))]
+#[derive(Clone, Copy, PartialEq)]
+enum Tamper {
+    None,
+    Level,
+    Ranges,
+}
+
 #[cfg(all(feature = "test-backend", unix))]
 fn onboarding(machines: u32) {
+    onboarding_with(machines, Tamper::None);
+}
+
+#[cfg(all(feature = "test-backend", unix))]
+fn onboarding_with(machines: u32, tamper: Tamper) {
+    use base64::Engine;
     use std::io::Write;
     static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
@@ -5368,16 +5395,23 @@ fn onboarding(machines: u32) {
     }
     for _ in 0..2 {
         let log_path = root.join("up.log");
-        let log = fs::File::create(&log_path).unwrap();
-        let mut up = Up(command()
-            .stdin(std::process::Stdio::piped())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap());
+        let spawn_up = || {
+            let log = fs::File::create(&log_path).unwrap();
+            Up(command()
+                .stdin(std::process::Stdio::piped())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap())
+        };
         // Each other machine: its join code, then its approval code and check typed into `up`,
         // then the plan code `up` prints once all are approved.
         let fresh = machines > 1 && !peer_state(1).join("join.json").exists();
+        // (#1297: on the saved restart of two, the other starts first and waits longer than the
+        // fixed 15 s its stage once gave the first machine's registry, which failed it; a saved
+        // cluster's machines start in any order. Three restart together, as before.)
+        let late = machines == 2 && !fresh;
+        let mut up = (!late).then(spawn_up);
         let mut peers = Vec::new();
         for k in 1..machines {
             let code_file = state.join(format!("join-code-{k}.json"));
@@ -5385,7 +5419,7 @@ fn onboarding(machines: u32) {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while !code_file.exists() {
                     assert!(
-                        up.0.try_wait().unwrap().is_none(),
+                        up.as_mut().unwrap().0.try_wait().unwrap().is_none(),
                         "{}",
                         fs::read_to_string(&log_path).unwrap()
                     );
@@ -5422,6 +5456,27 @@ fn onboarding(machines: u32) {
             }
             peers.push((peer, peer_log_path));
         }
+        if late {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            for k in 1..machines {
+                let log = peer_state(k).join("stage/daemon.log");
+                while fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .matches("DAEMON_READY")
+                    .count()
+                    < 2
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "machine {k}'s stage did not start"
+                    );
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            thread::sleep(Duration::from_secs(16));
+            up = Some(spawn_up());
+        }
+        let mut up = up.unwrap();
         if fresh {
             // (the approval codes in reverse order: each says its own place)
             for (peer, peer_log_path) in peers.iter_mut().rev() {
@@ -5462,8 +5517,60 @@ fn onboarding(machines: u32) {
                 assert!(Instant::now() < deadline, "no plan code: {text}");
                 thread::sleep(Duration::from_millis(100));
             };
-            for (peer, _) in &mut peers {
-                writeln!(peer.0.stdin.as_mut().unwrap(), "{plan}").unwrap();
+            // (the last machine's plan code changed on its way, where the test says so)
+            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            let mut changed: serde_json::Value =
+                serde_json::from_slice(&b64.decode(&plan).unwrap()).unwrap();
+            match tamper {
+                Tamper::None => {}
+                Tamper::Level => {
+                    changed["form"] = serde_json::json!({"level": "kestrel", "layout": "i6"})
+                }
+                Tamper::Ranges => changed["ranges"] = serde_json::json!([[0, 2], [2, 2]]),
+            }
+            let changed = b64.encode(serde_json::to_vec(&changed).unwrap());
+            let last = peers.len() - 1;
+            let peer_logs: Vec<std::path::PathBuf> = peers.iter().map(|p| p.1.clone()).collect();
+            for (k, (peer, _)) in peers.iter_mut().enumerate() {
+                let code = if k == last { &changed } else { &plan };
+                writeln!(peer.0.stdin.as_mut().unwrap(), "{code}").unwrap();
+            }
+            if tamper != Tamper::None {
+                let (process, log, words): (&mut Up, &std::path::Path, &[&str]) = match tamper {
+                    Tamper::Level => (
+                        &mut up,
+                        &log_path,
+                        &[
+                            "machine 2 (127.0.0.1) serves another plan than this machine's: it \
+                             loaded layers 1..2:i6 (plan check ",
+                            "this machine planned layers 1..2 there at penguin",
+                        ],
+                    ),
+                    _ => (
+                        &mut peers[last].0,
+                        &peer_logs[last],
+                        &[
+                            "machine 1 (127.0.0.1) planned layers 0..2, 2..2 for the stages, and \
+                           this machine's engine plans 0..1, 1..2 for the same machines",
+                        ],
+                    ),
+                };
+                let deadline = Instant::now() + Duration::from_secs(90);
+                while process.0.try_wait().unwrap().is_none() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "not refused: {}",
+                        fs::read_to_string(log).unwrap()
+                    );
+                    thread::sleep(Duration::from_millis(100));
+                }
+                let said = fs::read_to_string(log).unwrap();
+                for w in words {
+                    assert!(said.contains(w), "{said}");
+                }
+                // (nothing was served: no token for a client)
+                assert!(!state.join("coordinator/token.json").exists());
+                return;
             }
         }
         let deadline = Instant::now() + Duration::from_secs(45);
@@ -5481,12 +5588,22 @@ fn onboarding(machines: u32) {
             assert!(up.0.try_wait().unwrap().is_none(), "{text}");
             assert!(
                 Instant::now() < deadline,
-                "up did not become ready: {text}\n{}",
+                "up did not become ready: {text}\n{}\n{}",
                 peers
                     .iter()
                     .map(|(_, l)| fs::read_to_string(l).unwrap_or_default())
                     .collect::<Vec<_>>()
-                    .join("\n== another machine\n")
+                    .join("\n== another machine\n"),
+                (1..machines)
+                    .map(|k| peer_state(k).join("stage"))
+                    .chain([state.join("coordinator"), state.join("stage0")])
+                    .map(|d| format!(
+                        "== {}\n{}",
+                        d.display(),
+                        fs::read_to_string(d.join("daemon.log")).unwrap_or_default()
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             );
             thread::sleep(Duration::from_millis(100));
         }

@@ -171,3 +171,66 @@ fn maximum_profile_reply_fits_admin_record_and_never_becomes_placement_input() {
             .native_qualified
     );
 }
+
+/// The program a probe reports is the one that runs: a copy of this test program is started, its
+/// file is replaced on disk (as an upgrade replaces it), and only then does the copy take its
+/// digest. It is the digest of the file it was started from, not an error and not the new file's.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_probe_digest_is_the_running_programs_after_its_file_is_replaced() {
+    use std::process::Command;
+    const CHILD: &str = "STARLINGS_TEST_PROGRAM_DIGEST_DIR";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::write(dir.join("started"), b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !dir.join("replaced").exists() {
+            assert!(Instant::now() < deadline, "the file was not replaced");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let said = match producer_digest() {
+            Ok(digest) => digest.as_str().to_owned(),
+            Err(e) => format!("error {e:?}"),
+        };
+        std::fs::write(dir.join("digest"), said).unwrap();
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let program = dir.join("program");
+    // (copied by a child, not here: a file this process holds open for writing can be inherited
+    // by a child another test thread forks, and executing it then fails with ETXTBSY)
+    let copied = Command::new("cp")
+        .arg(std::env::current_exe().unwrap())
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let file = std::fs::File::open(&program).unwrap();
+    let length = file.metadata().unwrap().len();
+    let started_from = crate::catalog::fingerprint(file, length).unwrap();
+    let mut child = Command::new(&program)
+        .args([
+            "--exact",
+            "probes::token::tests::the_probe_digest_is_the_running_programs_after_its_file_is_replaced",
+            "--test-threads=1",
+        ])
+        .env(CHILD, dir)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !dir.join("started").exists() {
+        assert!(child.try_wait().unwrap().is_none(), "the copy ended early");
+        assert!(Instant::now() < deadline, "the copy did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(dir.join("new"), b"another release").unwrap();
+    std::fs::rename(dir.join("new"), &program).unwrap();
+    std::fs::write(dir.join("replaced"), b"").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("digest")).unwrap(),
+        started_from.as_str()
+    );
+}
