@@ -171,10 +171,12 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 - The socket is the owner's alone: it is made with mode 0600 from the moment it exists (the process's umask is 0o177 for the one call that creates it, so there is no
   moment in which another account could open it, and it is checked at once), and each connection's account is checked to be the server's (or root's) beside the mode.
 - Its folder is resolved first (links followed, once) and the socket is made at the resolved path. That folder and every folder above it up to `/` must be the
-  account's own or root's, and none may be writable by the group or others unless it has the sticky bit (as `/tmp`, where the entry below must be the account's or
-  root's): another account that owns or can write one of them could rename the folder, or put a socket of its own in the socket's place, and a client would send its
-  API key there. The start is refused in words that name the folder and why, and say what to do (`mkdir -m 700 ~/.glyd`; `chmod go-w FOLDER`). The chain is looked at
-  before anything is asked of what is in the folder, again right before the socket is made, and after, where it must be the same folder.
+  account's own or root's, and none may be writable by the group or others unless it has the sticky bit and is above the socket's own folder (as `/tmp`, where the
+  entry below must be the account's or root's). The socket's own folder is the account's alone, sticky or not: a socket is made in a folder of one's own in `/tmp`
+  (`mkdir -m 700 /tmp/glyd-$USER`), not in `/tmp`. Another account that owns or can write a folder of the chain could rename the folder, or put a socket of its own in the
+  socket's place, and a client would send its API key there. The start is refused in words that name the folder and why, and say what to do (`mkdir -m 700 ~/.glyd`;
+  `chmod go-w FOLDER`). The chain is looked at before anything is asked of what is in the folder, again right before the socket is made, and after, where it must be
+  the same folder.
 - What is at the path first is looked at without following a link. Nothing: the socket is made. A socket of the account's own that nobody answers on (what a server that was
   killed leaves) is replaced. A socket somebody answers on is a server that runs, and this one does not start. Anything else (a file, a link, a folder, another account's
   socket) is refused in words and left as it was: the server never removes it. The path may be at most as long as the system's socket address holds (107 bytes on Linux, 103
@@ -188,6 +190,8 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 - A request on the socket comes from no address, so the requests that manage the server (`POST /abort_request` with no id, the KV, self-benchmark and adapter routes,
   `/api/create` and `/api/copy`), which are taken from this computer's own address with the account's secret, are refused on it (403, in words), the secret or not.
   Use the server's port for them (`glyd stop` and the service do).
+- A server on a socket has no port: Programs that find a server by its port (`glyd connect`, `glyd kv`, the service's models) do not find it. It is stopped by its signal (SIGTERM drains it
+  as on a port, Ctrl-C ends it) and has no management routes; to manage it, serve on a port.
 
 ## Operations: metrics, readiness and drain
 
