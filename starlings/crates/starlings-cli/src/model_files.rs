@@ -64,9 +64,10 @@ fn stamp(file: &fs::File, path: &Path) -> Option<Stamp> {
 enum Untrusted {
     /// Not a filesystem known to keep fine change times, or its metadata could not be read.
     Unknown,
-    /// Its group or others may write it, or its directory (named): writable by someone else as
-    /// far as this account can tell, so always read in full.
-    Writable(std::path::PathBuf),
+    /// Its group or others may write it, or its directory: writable by someone else as far as
+    /// this account can tell, so always read in full. The paths that fail the rule (the file,
+    /// its folder or both, as they are on disk: a link's target and the folder holding it).
+    Writable(Vec<std::path::PathBuf>),
 }
 /// Whether a file or directory of owner `uid` and `mode` is one only this account (`me`) or root
 /// can write: the owner is either, and neither its group nor others have the write bit. Who is in
@@ -91,17 +92,21 @@ fn trusted(file: &fs::File, path: &Path) -> Result<Stamp, Untrusted> {
     // (this account: the owner of this process's own /proc entry)
     let me = fs::metadata("/proc/self").map_err(unknown)?.uid();
     let m = file.metadata().map_err(unknown)?;
-    let parent = fs::canonicalize(path)
-        .map_err(unknown)?
-        .parent()
-        .ok_or(Untrusted::Unknown)?
-        .to_path_buf();
+    let real = fs::canonicalize(path).map_err(unknown)?;
+    let parent = real.parent().ok_or(Untrusted::Unknown)?.to_path_buf();
     let directory = fs::metadata(&parent).map_err(unknown)?;
     if !m.is_file() || !directory.is_dir() {
         return Err(Untrusted::Unknown);
     }
-    if !only_ours(me, m.uid(), m.mode()) || !only_ours(me, directory.uid(), directory.mode()) {
-        return Err(Untrusted::Writable(parent));
+    let failing: Vec<std::path::PathBuf> = [
+        (!only_ours(me, m.uid(), m.mode())).then_some(real),
+        (!only_ours(me, directory.uid(), directory.mode())).then_some(parent),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !failing.is_empty() {
+        return Err(Untrusted::Writable(failing));
     }
     Ok(Stamp {
         len: m.len(),
@@ -138,8 +143,9 @@ pub fn assets(model: &Path) -> Result<Assets, String> {
 pub struct Sealed {
     pub assets: Assets,
     /// The files read in full that had no stamp only because their group or others may write
-    /// them (or their directory): each file's directory and bytes (`writable_note`).
-    writable: Vec<(std::path::PathBuf, u64)>,
+    /// them (or their folder): the paths that fail the rule, and each file's bytes
+    /// (`writable_note`).
+    writable: Vec<(Vec<std::path::PathBuf>, u64)>,
     pub seal: Seal,
     held: Vec<(String, fs::File, Stamp)>,
 }
@@ -187,8 +193,8 @@ pub fn sealed(model: &Path, known: Option<&Seal>) -> Result<Sealed, String> {
             let began = std::time::SystemTime::now();
             let stamped = match trusted(&file, &entry.path()) {
                 Ok(stamp) => Some(stamp),
-                Err(Untrusted::Writable(directory)) => {
-                    writable.push((directory, before.len()));
+                Err(Untrusted::Writable(failing)) => {
+                    writable.push((failing, before.len()));
                     None
                 }
                 Err(Untrusted::Unknown) => None,
@@ -241,27 +247,27 @@ pub fn sealed(model: &Path, known: Option<&Seal>) -> Result<Sealed, String> {
 }
 
 impl Sealed {
-    /// Where files were read in full only because their group or others may write them: one
-    /// line naming the folder that holds them all, how much each start reads again for it, and
-    /// the command that lets them be read once (#1316: an Ubuntu login's umask 002 makes every
-    /// file it writes group-writable, and a 59 GB release was read three times). None where there
-    /// are none. The modes of files this program did not make are never changed.
+    /// Where files were read in full only because their group or others may write them (or
+    /// their folder): what each start reads again for them, the files and folders that fail the
+    /// rule, and a command that takes the write away from exactly those (#1316: an Ubuntu login's
+    /// umask 002 makes every file it writes group-writable; a 59 GB release was read three
+    /// times). None where there are none. The modes of files this program did not make are never
+    /// changed by it.
     pub fn writable_note(&self, model: &Path) -> Option<String> {
         if self.writable.is_empty() {
             return None;
         }
         let bytes: u64 = self.writable.iter().map(|(_, b)| b).sum();
         let model = fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
-        // (the deepest folder holding the model directory and every such file's directory: a
-        // Hub snapshot's files are in the repository's blobs)
-        let folder = self.writable.iter().fold(model, |common, (d, _)| {
-            common
-                .ancestors()
-                .find(|a| d.starts_with(a))
-                .unwrap_or(Path::new("/"))
-                .to_path_buf()
-        });
-        Some(note(&folder, self.writable.len(), bytes))
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let home = home.and_then(|h| fs::canonicalize(&h).ok().or(Some(h)));
+        Some(note(
+            &model,
+            home.as_deref(),
+            &self.writable,
+            self.writable.len(),
+            bytes,
+        ))
     }
     /// Whether every file is as it was: the same open files' stamps now as when they were
     /// hashed or kept, each name still that file (its device and inode), and no file more or
@@ -281,18 +287,107 @@ impl Sealed {
     }
 }
 
-/// `Sealed::writable_note`'s words.
-fn note(folder: &Path, files: usize, bytes: u64) -> String {
+/// The most paths `note` names (and puts in its command): the rest are counted.
+const MOST_NAMED: usize = 6;
+
+/// A path in single quotes for a POSIX shell (a quote in it as `'\''`), where that can be pasted
+/// safely: none where it has a control character (a newline would end the command) or is not
+/// UTF-8.
+fn quoted(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!("'{}'", text.replace('\'', r"'\''")))
+}
+
+/// Why `path` (a file or folder failing the rule) is not one to name in a command, where it is
+/// not: `/`, the home folder itself or one holding it, or a folder that is not the model's own
+/// (the model folder `model`, or the folder holding a file it links to, which is not one of the
+/// model folder's ancestors: a link's target's folder, as a Hub snapshot's are its blobs).
+fn not_ours(path: &Path, model: &Path, home: Option<&Path>, folder: bool) -> Option<&'static str> {
+    if !path.is_absolute() || path.parent().is_none() {
+        return Some("the root folder");
+    }
+    if home.is_some_and(|h| h.starts_with(path)) {
+        return Some("a home folder or one holding it");
+    }
+    if folder && path != model && model.starts_with(path) {
+        return Some("a folder holding the model folder, not the model's own");
+    }
+    // (only this account's own: not a shared folder such as /tmp, nor root's)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let me = fs::metadata("/proc/self").map(|m| m.uid());
+        if fs::symlink_metadata(path)
+            .ok()
+            .zip(me.ok())
+            .is_none_or(|(m, me)| m.uid() != me || m.file_type().is_symlink())
+        {
+            return Some("not this account's own");
+        }
+    }
+    None
+}
+
+/// `Sealed::writable_note`'s words: `files` files of `bytes` read again, the paths of `failing`
+/// that fail the rule (named once each, at most MOST_NAMED), and a command for exactly those,
+/// each quoted after `--`; where one cannot be named safely, the reason and no command.
+fn note(
+    model: &Path,
+    home: Option<&Path>,
+    failing: &[(Vec<std::path::PathBuf>, u64)],
+    files: usize,
+    bytes: u64,
+) -> String {
     let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
-    format!(
-        "{files} model file(s) ({}) in {} can be written by their group or by others (their mode or \
-         their folder's), so this machine reads them in full again before its stage starts and after \
-         it loads ({} more each start). If nobody else should write them, `chmod -R g-w,o-w {}` lets \
-         them be read once.",
+    let mut paths: Vec<(&Path, bool)> = Vec::new();
+    for (each, _) in failing {
+        for path in each {
+            if !paths.iter().any(|(p, _)| *p == path.as_path()) {
+                // (a folder first fails as a file's folder: the file's own path is the file)
+                let folder = path.is_dir();
+                paths.push((path, folder));
+            }
+        }
+    }
+    // (folders first: one folder may be the reason for many files)
+    paths.sort_by_key(|(p, folder)| (!*folder, p.to_path_buf()));
+    let said = format!(
+        "{files} model file(s) ({}) can be written by their group or by others (their mode or \
+         their folder's), so this machine reads them in full again before its stage starts and \
+         after it loads ({} more each start).",
         gb(bytes),
-        folder.display(),
-        gb(2 * bytes),
-        folder.display()
+        gb(2 * bytes)
+    );
+    let mut words = Vec::new();
+    for (path, folder) in &paths {
+        if let Some(why) = not_ours(path, model, home, *folder) {
+            return format!(
+                "{said} One of the paths that may be written is {why}, so no command is given \
+                 here: check the modes of the model's files and their folders yourself."
+            );
+        }
+        let Some(q) = quoted(path) else {
+            return format!(
+                "{said} A path that may be written has a character a shell line cannot carry \
+                 (a newline or another control character, or it is not UTF-8), so no command is \
+                 given here: check the modes of the model's files and their folders yourself."
+            );
+        };
+        words.push(q);
+    }
+    let rest = words.len().saturating_sub(MOST_NAMED);
+    words.truncate(MOST_NAMED);
+    let more = match rest {
+        0 => String::new(),
+        n => format!(" ({n} more like them are named when this runs again)"),
+    };
+    format!(
+        "{said} If nobody else should write them, this takes the write away from the paths that \
+         may be written{more}: chmod g-w,o-w -- {}",
+        words.join(" ")
     )
 }
 
@@ -632,8 +727,8 @@ mod tests {
     /// (its umask 002), are not kept by their stamps even where their group is the account's own:
     /// who is in a group is not asked (a directory service, systemd's user records or an
     /// `initgroups` source may add members /etc/group does not name). They are read in full, and
-    /// `up` and `join` say so once, naming the folder, what each start reads again, and the
-    /// command that lets them be read once. Made 0644 in 0755, the same files are kept.
+    /// `up` and `join` say so once: what each start reads again, and a command naming exactly the
+    /// files and folders that fail the rule. Made 0644 in 0755, the same files are kept.
     #[cfg(target_os = "linux")]
     #[test]
     fn group_writable_files_of_our_own_group_are_read_and_named_once() {
@@ -654,19 +749,22 @@ mod tests {
         let note = found.writable_note(&model).unwrap();
         let folder = fs::canonicalize(&model).unwrap();
         assert!(
-            note.starts_with(&format!(
-                "3 model file(s) (0.0 GB) in {} can be written by their group",
-                folder.display()
-            )),
+            note.starts_with("3 model file(s) (0.0 GB) can be written by their group"),
             "{note}"
         );
+        // (exactly the folder and the three files, quoted, after `--`; never recursive)
+        let q = |p: &Path| format!("'{}'", p.display());
         assert!(
             note.ends_with(&format!(
-                "`chmod -R g-w,o-w {}` lets them be read once.",
-                folder.display()
+                "chmod g-w,o-w -- {} {} {} {}",
+                q(&folder),
+                q(&folder.join("config.json")),
+                q(&folder.join("model.safetensors")),
+                q(&folder.join("tokenizer.json"))
             )),
             "{note}"
         );
+        assert!(!note.contains("-R"), "{note}");
         fs::set_permissions(&model, fs::Permissions::from_mode(0o755)).unwrap();
         for name in ["config.json", "tokenizer.json", "model.safetensors"] {
             fs::set_permissions(model.join(name), fs::Permissions::from_mode(0o644)).unwrap();
@@ -675,6 +773,140 @@ mod tests {
         let again = verify_sealed(&model, &truth, None).unwrap();
         assert_eq!(again.seal.len(), 3);
         assert!(again.writable_note(&model).is_none());
+    }
+
+    /// #1316 (review): the command names only the paths that fail the rule, each quoted for a
+    /// shell after `--`, never recursive, never `/`, a home folder, a folder holding the model's,
+    /// or one not this account's; where a path cannot be said safely, the reason and no command.
+    /// A Hub cache (a snapshot's links into its blobs), links into another tree, a space and a
+    /// quote, a newline, a leading dash.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_command_names_only_the_paths_that_fail_quoted() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let set = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let dir = crate::private_tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let files = |folder: &Path, mode: u32| {
+            fs::create_dir_all(folder).unwrap();
+            for (name, bytes) in [
+                ("config.json", &b"{}"[..]),
+                ("tokenizer.json", b"{}"),
+                ("model.safetensors", b"weights"),
+            ] {
+                fs::write(folder.join(name), bytes).unwrap();
+                set(&folder.join(name), mode);
+            }
+        };
+        let note = |model: &Path| sealed(model, None).unwrap().writable_note(model);
+        let trusted = {
+            files(&root.join("probe"), 0o644);
+            set(&root.join("probe"), 0o755);
+            let c = root.join("probe/config.json");
+            stamp(&fs::File::open(&c).unwrap(), &c).is_some()
+        };
+        if !trusted {
+            return;
+        }
+        let q = |p: &Path| format!("'{}'", p.display());
+        // A Hub cache: the snapshot's links into the repository's blobs, 0664 in a 0775 blobs.
+        let repo = root.join("hub/models--org--name");
+        let (blobs, snap) = (repo.join("blobs"), repo.join("snapshots/abc"));
+        files(&blobs, 0o664);
+        set(&blobs, 0o775);
+        fs::create_dir_all(&snap).unwrap();
+        set(&snap, 0o755);
+        for name in ["config.json", "tokenizer.json", "model.safetensors"] {
+            symlink(format!("../../blobs/{name}"), snap.join(name)).unwrap();
+        }
+        let said = note(&snap).unwrap();
+        assert!(
+            said.ends_with(&format!(
+                "chmod g-w,o-w -- {} {} {} {}",
+                q(&blobs),
+                q(&blobs.join("config.json")),
+                q(&blobs.join("model.safetensors")),
+                q(&blobs.join("tokenizer.json"))
+            )),
+            "{said}"
+        );
+        assert!(
+            !said.contains(&format!("{} ", q(&repo))) && !said.contains("-R"),
+            "{said}"
+        );
+        // Links into another tree: that tree's folder holding the real files is named, not the
+        // common parent of the two.
+        let (model, other) = (root.join("trees/model"), root.join("trees/other"));
+        files(&other, 0o644);
+        set(&other, 0o775);
+        fs::create_dir_all(&model).unwrap();
+        set(&model, 0o755);
+        for name in ["config.json", "tokenizer.json", "model.safetensors"] {
+            symlink(other.join(name), model.join(name)).unwrap();
+        }
+        let said = note(&model).unwrap();
+        assert!(
+            said.ends_with(&format!("chmod g-w,o-w -- {}", q(&other))),
+            "{said}"
+        );
+        // A link to a file in a folder that holds the model folder: no command, the reason.
+        set(&other, 0o755);
+        fs::write(root.join("trees/loose.bin"), b"x").unwrap();
+        set(&root.join("trees/loose.bin"), 0o644);
+        set(&root.join("trees"), 0o775);
+        fs::remove_file(model.join("model.safetensors")).unwrap();
+        symlink(
+            root.join("trees/loose.bin"),
+            model.join("model.safetensors"),
+        )
+        .unwrap();
+        let said = note(&model).unwrap();
+        assert!(!said.contains("chmod"), "{said}");
+        assert!(said.contains("a folder holding the model folder"), "{said}");
+        set(&root.join("trees"), 0o755);
+        // A space and a quote, and a leading dash: quoted, after `--`.
+        let odd = root.join("-rf my model's");
+        files(&odd, 0o664);
+        set(&odd, 0o755);
+        let said = note(&odd).unwrap();
+        let expected =
+            format!("'{}'", odd.join("config.json").display()).replace("model's", r"model'\''s");
+        assert!(
+            said.contains(&format!("chmod g-w,o-w -- {expected}")),
+            "{said}"
+        );
+        // A newline: no command.
+        let newline = root.join("two\nlines");
+        files(&newline, 0o664);
+        set(&newline, 0o755);
+        let said = note(&newline).unwrap();
+        assert!(!said.contains("chmod"), "{said}");
+        assert!(said.contains("a newline"), "{said}");
+        // The root folder, a home folder, another account's folder: never named.
+        let model = root.join("m");
+        assert_eq!(
+            not_ours(Path::new("/"), &model, None, true),
+            Some("the root folder")
+        );
+        assert_eq!(
+            not_ours(&root, &model, Some(&root.join("home/me")), true),
+            Some("a home folder or one holding it")
+        );
+        assert_eq!(
+            not_ours(
+                &root.join("home/me"),
+                &model,
+                Some(&root.join("home/me")),
+                true
+            ),
+            Some("a home folder or one holding it")
+        );
+        assert_eq!(
+            not_ours(Path::new("/tmp"), &model, None, true),
+            Some("not this account's own")
+        );
+        assert_eq!(quoted(Path::new("/a/b'c")).unwrap(), r"'/a/b'\''c'");
+        assert_eq!(quoted(Path::new("/a/b\nc")), None);
     }
 
     /// #1316: the write bits decide, not who is in the group. Where a file has an access control
