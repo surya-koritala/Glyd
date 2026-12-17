@@ -57,7 +57,9 @@ fn get(addr: SocketAddr, host: &str, path: &str, key: Option<&str>, tls: Option<
         #[cfg(not(target_arch = "wasm32"))]
         Some(cfg) => {
             // (the server's certificate checked against the authority given, for the name or address asked: never less)
-            let name = rustls::pki_types::ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']').to_string()).ok()?;
+            // (`host` is the Host header's `name:port`: the name alone, an IPv6 address out of its brackets)
+            let bare = host.rsplit_once(':').map_or(host, |(h, _)| h).trim_start_matches('[').trim_end_matches(']');
+            let name = rustls::pki_types::ServerName::try_from(bare.to_string()).ok()?;
             let mut t = rustls::StreamOwned::new(rustls::ClientConnection::new(cfg.clone(), name).ok()?, s);
             t.write_all(req.as_bytes()).ok()?;
             t.flush().ok()?;
