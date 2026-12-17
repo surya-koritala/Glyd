@@ -1,0 +1,1 @@
+- `glyd cluster up` and `join` refuse two machines on different Glyd releases at the start, naming both (one release across a cluster, as RELEASING.md's rule for releases side by side says).

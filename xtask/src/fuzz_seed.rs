@@ -627,6 +627,30 @@ impl Seeds {
         Ok(())
     }
 
+    fn image_grid(&self) -> Res<()> {
+        // (a picture's height and width, eight bytes each: the shapes that passed a tower's cap before, and each rounding edge of blocks of 28 and 32)
+        let size = |h: u64, w: u64| cat(&[&h.to_le_bytes(), &w.to_le_bytes()]);
+        let mut seeds: Vec<(String, Vec<u8>)> = vec![
+            ("1x10000".into(), size(1, 10_000)),
+            ("10000x1".into(), size(10_000, 1)),
+            ("1x50000000".into(), size(1, 50_000_000)),
+            ("1x63".into(), size(1, 63)),
+            ("13x200000".into(), size(13, 200_000)),
+            ("absurd".into(), size(u64::MAX, u64::MAX >> 1)),
+            ("zero".into(), size(0, 640)),
+            ("square".into(), size(1024, 1024)),
+        ];
+        for edge in [14u64, 16, 28, 32, 42, 48] {
+            for d in [edge - 1, edge, edge + 1] {
+                seeds.push((format!("edge-{d}x{}", 200 * d), size(d, 200 * d)));
+            }
+        }
+        for (name, data) in seeds {
+            self.put("image_grid", &name, &data)?;
+        }
+        Ok(())
+    }
+
     fn wav(&self) -> Res<()> {
         let tone: Vec<i16> = (0..480).map(|i| ((i as f64 * 0.2).sin() * 12_000.0) as i16).collect();
         let pcm16: Vec<u8> = tone.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -745,7 +769,7 @@ pub fn run(root: &Path, want: &[String]) -> Res<String> {
     let want: BTreeSet<&str> = want.iter().map(String::as_str).collect();
     // (a target whose seeds another's make: constraint's with the requests, checkpoint_index's with safetensors, machine's with the configs, strftime's with the templates)
     type Make = fn(&Seeds) -> Res<()>;
-    let makers: [(&str, Option<&str>, Make); 12] = [
+    let makers: [(&str, Option<&str>, Make); 13] = [
         ("json", None, Seeds::json),
         ("gguf", None, Seeds::gguf),
         ("safetensors_header", Some("checkpoint_index"), Seeds::safetensors),
@@ -758,6 +782,7 @@ pub fn run(root: &Path, want: &[String]) -> Res<String> {
         ("pack_dir", None, Seeds::pack_dir),
         ("wav", None, Seeds::wav),
         ("kv_file", None, Seeds::kv_file),
+        ("image_grid", None, Seeds::image_grid),
     ];
     for (name, also, make) in makers {
         if want.is_empty() || want.contains(name) || also.is_some_and(|a| want.contains(a)) {
