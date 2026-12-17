@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Which of the workspace's crates a change reaches: ci.yml's `changes` runs a crate's tests only where the change reaches it.
 #
-#   crates.sh BASE < CHANGED     prints the workspace crates the changed files reach (one a line), or `all`
-#   crates.sh --selftest         made-up lock files and changes (ci.yml's Checks job runs it)
+#   crates.sh BASE < CHANGED         prints the workspace crates the changed files reach (one a line), `all`, or `none` (it reaches no crate)
+#   crates.sh --safe BASE < CHANGED  the same, failing closed: where the reading fails or prints nothing, `all` (ci.yml's `changes` runs this)
+#   crates.sh --selftest             made-up lock files and changes (ci.yml's Checks job runs it)
 #
 # A file under a crate's directory reaches that crate; a change of Cargo.lock reaches the crates whose dependencies (all of them, every kind, as the lock
 # file lists them) hold a package whose entry changed between BASE's Cargo.lock and the checkout's; and a crate reaches every workspace crate that depends
@@ -107,7 +108,18 @@ main() {
   local named
   named=$(for c in $out; do members "$tmp/head" | grep "^$c@" || true; done | xargs)
   if [ -n "$named" ]; then out="$out $(reached "$tmp/head" $named | xargs)"; fi
-  for c in $out; do echo "$c"; done | sort -u
+  out=$(for c in $out; do echo "$c"; done | sort -u)
+  if [ -n "$out" ]; then echo "$out"; else echo none; fi
+}
+
+# --safe: an answer that is not a list of crates, `all` or `none` (the reading failed, or said nothing) is `all`: a check is never skipped because the
+# reading went wrong. CRATES_INNER (the self-test's) names the script to run in place of this one.
+safe() {
+  local base=$1 ans
+  if ! ans=$(bash "${CRATES_INNER:-$0}" "$base"); then echo "crates.sh: the reading failed: all" >&2; echo all; return 0; fi
+  ans=$(echo $ans)
+  if [ -z "$ans" ] || ! [[ "$ans" =~ ^[a-z0-9_\ -]+$ ]]; then echo "crates.sh: no answer that names crates ('$ans'): all" >&2; echo all; return 0; fi
+  echo "$ans"
 }
 
 selftest() {
@@ -205,16 +217,31 @@ L
   out=$(cd "$d" && printf 'glyd-net/src/lib.rs\ndocs/x.md\n' | bash "$self" HEAD | xargs)
   [ "$out" = "glyd glyd-engine glyd-net glyd-store" ] || bad "glyd-net changed: want its dependents, got '$out'"
   out=$(cd "$d" && printf 'docs/x.md\nchangelog.d/a.md\n' | bash "$self" HEAD | xargs)
-  [ -z "$out" ] || bad "docs alone: want nothing, got '$out'"
+  [ "$out" = none ] || bad "docs alone: want none, got '$out'"
+  # (--safe: a reading that fails or says nothing is all; a good one passes through)
+  printf '#!/bin/bash\nexit 3\n' > "$d/fails.sh"; printf '#!/bin/bash\nexit 0\n' > "$d/silent.sh"; printf '#!/bin/bash\necho "glyd: oops"\n' > "$d/garbled.sh"
+  for inner in fails silent garbled; do
+    out=$(cd "$d" && echo glyd-net/src/lib.rs | CRATES_INNER="$d/$inner.sh" bash "$self" --safe HEAD 2> /dev/null | xargs)
+    [ "$out" = all ] || bad "--safe with a reading that $inner: want all, got '$out'"
+  done
+  out=$(cd "$d" && printf 'docs/x.md\n' | bash "$self" --safe HEAD | xargs)
+  [ "$out" = none ] || bad "--safe, docs alone: want none, got '$out'"
+  out=$(cd "$d" && printf 'starlings/crates/starlings-cli/src/main.rs\n' | bash "$self" --safe HEAD | xargs)
+  [ "$out" = starlings-cli ] || bad "--safe, a Starlings file: want starlings-cli, got '$out'"
+  # (a base whose Cargo.lock cannot be read, with the lock changed: all)
+  out=$(cd "$d" && printf 'Cargo.lock\n' | bash "$self" --safe 0000000000000000000000000000000000000000 | xargs)
+  [ "$out" = all ] || bad "a base that cannot be read: want all, got '$out'"
   out=$(cd "$d" && printf 'docs/x.md\nscripts/new_thing.sh\n' | bash "$self" HEAD | xargs)
   [ "$out" = all ] || bad "an unknown file: want all, got '$out'"
   out=$(cd "$d" && printf 'starlings/crates/starlings-cli/src/main.rs\n' | bash "$self" HEAD | xargs)
   [ "$out" = starlings-cli ] || bad "a Starlings file: want starlings-cli, got '$out'"
-  echo "crates selftest: a lock change reaches the crates whose closure holds it (by version where the lock names two), a crate its dependents, docs nothing, an unknown file all"
+  echo "crates selftest: a lock change reaches the crates whose closure holds it (by version where the lock names two), a crate its dependents, docs nothing, an unknown file all;"
+  echo "  --safe answers all where the reading fails, says nothing or names no crates"
 }
 
 case "${1:-}" in
   --selftest) selftest ;;
+  --safe) safe "${2:?crates.sh --safe BASE}" ;;
   "") sed -n '2,6p' "$0"; exit 2 ;;
   *) main "$1" ;;
 esac

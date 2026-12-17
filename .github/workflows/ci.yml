@@ -395,8 +395,10 @@ jobs:
           # `all` for a file it does not know), and the tests of those alone: Build & Test where the root crate, the store or glyd-gpu is reached; the
           # engine's parts where the engine is, or the root crate's own files changed (its routing to the engine is tested there); Starlings where one of
           # its crates is. So a change of Starlings and of its lines of Cargo.lock does not run the engine's tests.
-          crates=$(bash .github/scripts/crates.sh "$base" < "$RUNNER_TEMP/changed" | xargs) || crates=all
-          echo "the crates this change reaches: ${crates:-none}"
+          # (fails closed: no pipe, so the script's own status is read; a failure, or an answer that is empty, is `all`; `none` is said explicitly)
+          crates=$(bash .github/scripts/crates.sh --safe "$base" < "$RUNNER_TEMP/changed") || crates=all
+          crates=$(echo $crates); [ -n "$crates" ] || crates=all
+          echo "the crates this change reaches: $crates"
           reach() { case " $crates " in *" all "* | *" $1 "*) return 0 ;; esac; return 1; }
           if reach glyd || reach glyd-store || reach glyd-gpu; then out codec true; else out codec false; fi
           if reach glyd-engine || reach glyd-engine-c || has '^(src/|tests/|benches/|examples/|build\.rs$)'; then out engine true; else out engine false; fi
@@ -431,7 +433,10 @@ jobs:
           if [ "$pr" = true ] && has '^\.github/actions/sign-release/'; then out sign true; else out sign false; fi
           if [ "$pr" = true ] && has '^(winget/|scripts/winget_manifest\.sh$|scripts/check_winget\.sh$)'; then out winget true; else out winget false; fi
           # (the fuzz targets' build: on a push to main too, after a batch's merge, where it moved from the batch's gate)
-          if [ -n "$(grep -v '\.md$' "$RUNNER_TEMP/changed" | bash .github/scripts/fuzz-targets.sh)" ]; then out fuzz true; else out fuzz false; fi
+          # (fails closed: the script's own status is read, no pipe; where it fails, the build runs)
+          grep -v '\.md$' "$RUNNER_TEMP/changed" > "$RUNNER_TEMP/changed-code" || true
+          ft=$(bash .github/scripts/fuzz-targets.sh < "$RUNNER_TEMP/changed-code") || ft=all
+          if [ -n "$ft" ]; then out fuzz true; else out fuzz false; fi
           # The GPU tests: a same-repository pull request labeled `gpu` (label it before a push), a push to main that changes the engine, the kernels, the GPU
           # library or what builds and runs them; where GPU_RUNNER names the GPU machine. (A path rule on pull requests would start them for most pull requests:
           # one 13 to 18 minute job each on one GPU.)
