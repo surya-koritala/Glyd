@@ -7,16 +7,18 @@
 //!
 //! - `PromptLookup` (here): the tokens that followed the latest earlier occurrence of the context's last few tokens. No weights, no GPU work: a model that
 //!   repeats what it was given (code edited, a document quoted, a list continued) has its repeats drafted.
-//! - a draft model, and the model's own multi-token-prediction head where its description has one (src/dynamic/mod.rs `spec_round`): drafted on the GPU, the
-//!   draft model reading the big model's hidden state.
+//! - `dynamic::DraftModel`: a smaller model of any family the executor loads, with the served model's tokenizer (`same_vocabulary`), drafting greedily on
+//!   the GPU from its own cache of the sequence (`--draft DIR`).
+//! - Gemma 4's "-assistant" draft model and the model's own multi-token-prediction head where its description has one (src/dynamic/mod.rs `spec_round`):
+//!   drafted on the GPU, reading the big model's hidden state.
 //!
 //! A model whose state a verify pass cannot go back in (`dynamic::unverifiable_op`) is not drafted, and the start says so.
 
 /// Tokens proposed to follow a sequence.
 pub trait Drafter {
     /// Up to `k` tokens proposed to follow `ctx` (the sequence's tokens: its prompt and its reply so far, the last the one the round starts from). Empty:
-    /// nothing to propose this round (the round is then a plain step).
-    fn propose(&mut self, ctx: &[u32], k: usize) -> Vec<u32>;
+    /// nothing to propose this round (the round is then a plain step). An error is the GPU's (a draft model's pass).
+    fn propose(&mut self, ctx: &[u32], k: usize) -> crate::ffi::Result<Vec<u32>>;
     /// The drafter's name, as the start's line says it.
     fn name(&self) -> &'static str;
 }
@@ -37,8 +39,8 @@ impl Default for PromptLookup {
 }
 
 impl Drafter for PromptLookup {
-    fn propose(&mut self, ctx: &[u32], k: usize) -> Vec<u32> {
-        lookup(ctx, self.min, self.max, k)
+    fn propose(&mut self, ctx: &[u32], k: usize) -> crate::ffi::Result<Vec<u32>> {
+        Ok(lookup(ctx, self.min, self.max, k))
     }
     fn name(&self) -> &'static str {
         "prompt lookup"
@@ -61,6 +63,23 @@ pub fn lookup(ctx: &[u32], min: usize, max: usize, k: usize) -> Vec<u32> {
         }
     }
     Vec::new()
+}
+
+/// Whether a draft model's tokenizer is the served model's (`draft`, `served`: their tokenizers' pieces by id): the same number of tokens, each id the same
+/// piece. Where it is not, why in words: a draft model's tokens are checked as the served model's ids, so another vocabulary drafts nothing it would keep.
+pub fn same_vocabulary(draft: &crate::tok::Tok, served: &crate::tok::Tok) -> std::result::Result<(), String> {
+    let (d, s) = (draft.vocab_size(), served.vocab_size());
+    if d != s {
+        return Err(format!("its tokenizer has {d} tokens, the served model's {s}: a draft model must have the served model's tokenizer"));
+    }
+    match (0..d as u32).find(|&i| draft.piece(i) != served.piece(i)) {
+        Some(i) => Err(format!(
+            "its tokenizer's token {i} is {:?}, the served model's {:?}: a draft model must have the served model's tokenizer",
+            draft.piece(i).unwrap_or_default(),
+            served.piece(i).unwrap_or_default()
+        )),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -87,7 +106,30 @@ mod tests {
         // (min 1: a single token matches)
         assert_eq!(lookup(&[1, 2, 3, 1], 1, 4, 2), vec![2, 3]);
         let mut d = PromptLookup::default();
-        assert_eq!((d.name(), d.propose(&[1, 7, 8, 9, 7, 8], 4)), ("prompt lookup", vec![9, 7, 8]));
+        assert_eq!((d.name(), d.propose(&[1, 7, 8, 9, 7, 8], 4).expect("a lookup")), ("prompt lookup", vec![9, 7, 8]));
+    }
+
+    /// A draft model's tokenizer must be the served model's: the same pieces at the same ids; another count of tokens, or a piece at another id, is refused
+    /// in words.
+    #[test]
+    fn a_draft_model_must_have_the_served_models_tokenizer() {
+        let tok = |name: &str, vocab: &str| {
+            let dir = std::env::temp_dir().join(format!("glyd-draftvocab-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let json = format!(
+                r#"{{"version":"1.0","model":{{"type":"WordLevel","vocab":{{{vocab}}},"unk_token":"<unk>"}},"pre_tokenizer":{{"type":"Whitespace"}}}}"#
+            );
+            std::fs::write(dir.join("tokenizer.json"), json).unwrap();
+            let t = crate::tok::Tok::load(&dir).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            t
+        };
+        let served = tok("served", r#""<unk>":0,"a":1,"b":2"#);
+        assert_eq!(same_vocabulary(&tok("same", r#""<unk>":0,"a":1,"b":2"#), &served), Ok(()));
+        let more = same_vocabulary(&tok("more", r#""<unk>":0,"a":1,"b":2,"c":3"#), &served).unwrap_err();
+        assert!(more.contains("4 tokens, the served model's 3"), "{more}");
+        let moved = same_vocabulary(&tok("moved", r#""<unk>":0,"b":1,"a":2"#), &served).unwrap_err();
+        assert!(moved.contains("token 1 is \"b\", the served model's \"a\""), "{moved}");
     }
 
     /// A verify pass's rows as a draw reads them: row i's logits (the model's after the round's tokens up to i), and nothing made on a GPU.

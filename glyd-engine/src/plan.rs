@@ -5952,6 +5952,8 @@ pub mod sizing {
         /// a server's context is cut to whole blocks of it, as the pools hold a context (`Dyn::page`).
         pub cover: usize,
         pub draft: Option<u64>,
+        /// The bytes of a draft model of any family beside it (`draft_model_bytes`; 0: none), for any number of users.
+        pub draft_model: u64,
         pub smaller: Option<Smaller>,
         pub experts: Option<Result<CacheOf, String>>,
         /// Its layers' bytes, where a stage of the layers loads at this level (`lossy_stages`; None where its loader loads it whole alone).
@@ -6101,6 +6103,22 @@ pub mod sizing {
     /// download, the smaller download a penguin refusal names (`qat_wren`), its experts where its feed-forwards are the Moe kind's (`experts_of`), and each
     /// layer's bytes for its stages. Refused in the table's words for a level its row does not run (`support::check_in`), in its family's reader's for a config
     /// the engine does not run (`Lossy::reads`), and in its experts' for a level they are not held at.
+
+    /// The GPU bytes a draft model of any family takes beside the model (`--draft DIR`, or the model directory's `draft/`; not a row's own draft kind,
+    /// `cli::own_draft_kind`, which its row's `Lossy::draft` counts): its weights at the model's level (`level_of` of its own config: refused in its words
+    /// where this route does not run it at that level), one sequence's states and keys and values at the context asked (else `LOSSY_CTX`; its own longest
+    /// where that is shorter: src/cli.rs `draft_model` loads it so), and an engine's work. 0: none, or `--no-draft`.
+    pub(crate) fn draft_model_bytes(a: &Args, packed: Option<&Path>, layout: Layout, asked: Option<usize>) -> Done<u64> {
+        let Some(d) = draft_dir(a, packed).filter(|d| !crate::cli::own_draft_kind(d)) else { return Ok(0) };
+        let said = d.display().to_string();
+        let c =
+            ModelConfig::load(&d).map_err(|e| Refusal::unsupported(format!("the draft model {said}: {}", e.msg), "Name a model's directory: --draft DIR"))?;
+        let name = d.file_name().map_or_else(|| said.clone(), |n| n.to_string_lossy().into_owned());
+        let lv = level_of(&Args::from(["run".to_string(), said.clone()]), &said, &name, layout, &c, None, None, asked)?;
+        let n = lv.needs(layout, 1, false, false, 0);
+        let ctx = asked.unwrap_or(LOSSY_CTX).min(lv.max_pos) as u64;
+        Ok(n.weights + n.per_seq + ctx * n.per_token + n.chunks.first().map_or(0, |c| c.1))
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn level_of(
@@ -6276,6 +6294,7 @@ pub mod sizing {
             page: lossy.page,
             cover: low.rings.iter().map(|r| crate::dynamic::pages::BLOCK * r.ratio.max(1)).max().unwrap_or(crate::dynamic::pages::BLOCK),
             draft,
+            draft_model: 0,
             smaller,
             experts,
             layers: Some(LayerBytes { whole, dense, ram, ram_refused, low }),
@@ -6397,7 +6416,8 @@ pub mod sizing {
     ) -> Done<LoadPlan> {
         let name = crate::levels::short_name(model);
         let asked = if a.has("context") || a.has("ctx") { Some(a.either("context", "ctx", 0usize)?) } else { None };
-        let lv = level_of(a, model, &name, layout, c, gen, packed, asked)?;
+        let mut lv = level_of(a, model, &name, layout, c, gen, packed, asked)?;
+        lv.draft_model = draft_model_bytes(a, packed, layout, asked)?;
         // (the GPU's rule sizes the weights the GPUs hold; the tables read by rows on the host are the plan's too, #970)
         let p = lossy_plan_of(a, &name, layout, c, free, gpu, host, devs, asked, &lv)?.with_tables(lv.tables);
         tables_locked(a, &name, &p, host)?;
@@ -6472,7 +6492,7 @@ pub mod sizing {
         let users = users_asked(a)?;
         // (a drafted engine runs one sequence at a time (src/dynamic/rows.rs `serve_rows`): a plan of more users than one holds them with no draft model, and the
         // loader loads none (src/cli.rs `open_lossy` drafts where the plan has a draft model))
-        let draft = lv.draft.filter(|_| users == 1).unwrap_or(0);
+        let draft = lv.draft.filter(|_| users == 1).unwrap_or(0) + lv.draft_model;
         // (a server's keys and values in the executor's 12-bit pages where GLYD_KV=lossless asks for them, it has no draft model and its description has rings they
         // take, by its attention kinds: those rings at the pages' bytes a token, the others bf16, and what their pools spend once; taken by `one_gpu_pages`' rule)
         let twelve = twelve_pages(a) && draft == 0 && !lv.rings12.is_empty();
@@ -8964,6 +8984,44 @@ pub mod sizing {
             assert_eq!(qwen3_fit(&c, "dense-36l", "NVIDIA L4", 8 << 30, Layout::Tiered, None, 1, true).unwrap_err().code, crate::ui::CANNOT);
             // more than the model's own context
             assert!(qwen3_fit(&Config { max_pos: 2048, ..dense_36l() }, "tiny", "NVIDIA L4", 22 << 30, Layout::Tiered, Some(4096), 1, true).is_err());
+        }
+
+        /// #145: a draft model of any family (`--draft DIR`, not a row's own draft kind) is in the plan: its weights at the model's level, one sequence's keys,
+        /// values and states at the context, and an engine's work (`draft_model_bytes`), so the context left is less than without it; `--no-draft` plans none.
+        #[test]
+        fn a_draft_model_of_any_family_is_in_the_plan() {
+            let q35 = crate::runtime::config::ModelConfig::parse(
+                &std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen35_configs.json")).unwrap(),
+            )
+            .unwrap();
+            let text = |m: &str| serde_json::Value::Object(q35.top[m].as_object().unwrap().clone()).to_string();
+            let dir = std::env::temp_dir().join(format!("glyd-draftplan-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.json"), text("Qwen/Qwen3.5-0.8B")).unwrap();
+            let d = dir.display().to_string();
+            let a = |more: &[&str]| crate::args::Args::from(["run", "Qwen/Qwen3.5-9B"].iter().chain(more).map(|s| s.to_string()));
+            let plan = |x: &crate::args::Args| {
+                lossy_plan_with(
+                    x,
+                    "Qwen/Qwen3.5-9B",
+                    Layout::Int4,
+                    &mc(&text("Qwen/Qwen3.5-9B")),
+                    None,
+                    15 << 30,
+                    "NVIDIA GeForce RTX 4080 SUPER",
+                    None,
+                    Some(0),
+                )
+                .unwrap()
+            };
+            let (with, without, off) = (plan(&a(&["--draft", &d])), plan(&a(&[])), plan(&a(&["--draft", &d, "--no-draft"])));
+            let bytes = draft_model_bytes(&a(&["--draft", &d]), None, Layout::Int4, None).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            // (the 0.8B model's weights at four bits (its embedding and head of 248,320 tokens in bf16), its keys, values and states at the default context and
+            // an engine's work: between 0.5 and 3 GiB)
+            assert!(bytes > 512 << 20 && bytes < 3 << 30, "{bytes}");
+            assert_eq!((with.draft, without.draft, off.draft), (bytes, 0, 0));
+            assert!(with.gpu_total() <= 15 << 30 && with.context <= without.context, "{with:?} against {without:?}");
         }
 
         /// One rule sizes every one-GPU path (P2f): a context asked that does not fit is refused, at any level, with the longest that does, and that one loads; where
