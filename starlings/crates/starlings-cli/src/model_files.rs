@@ -56,25 +56,54 @@ const MOST_HELD: usize = 512;
 /// in full.
 #[cfg(target_os = "linux")]
 fn stamp(file: &fs::File, path: &Path) -> Option<Stamp> {
+    trusted(file, path).ok()
+}
+/// Why a file has no stamp (`trusted`).
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Untrusted {
+    /// Not a filesystem known to keep fine change times, or its metadata could not be read.
+    Unknown,
+    /// Its group or others may write it, or its directory (named): writable by someone else as
+    /// far as this account can tell, so always read in full.
+    Writable(std::path::PathBuf),
+}
+/// Whether a file or directory of owner `uid` and `mode` is one only this account (`me`) or root
+/// can write: the owner is either, and neither its group nor others have the write bit. Who is in
+/// its group is not asked: a group may take members from sources this cannot list (a directory
+/// service, systemd's user records, `initgroups`), and where a file has an access control list
+/// the group bits are its mask, which a named other account's write sets.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn only_ours(me: u32, uid: u32, mode: u32) -> bool {
+    (uid == me || uid == 0) && mode & 0o022 == 0
+}
+#[cfg(target_os = "linux")]
+fn trusted(file: &fs::File, path: &Path) -> Result<Stamp, Untrusted> {
     use std::os::unix::fs::MetadataExt;
     const KNOWN: [u64; 5] = [0xEF53, 0x5846_5342, 0x9123_683E, 0x2FC1_2FC1, 0xF2F5_2010];
-    let kind = rustix::fs::fstatfs(file).ok()?.f_type as u64;
+    let unknown = |_| Untrusted::Unknown;
+    let kind = rustix::fs::fstatfs(file)
+        .map_err(|_| Untrusted::Unknown)?
+        .f_type as u64;
     if !KNOWN.contains(&kind) {
-        return None;
+        return Err(Untrusted::Unknown);
     }
     // (this account: the owner of this process's own /proc entry)
-    let me = fs::metadata("/proc/self").ok()?.uid();
-    let only_ours = |m: &fs::Metadata| (m.uid() == me || m.uid() == 0) && m.mode() & 0o022 == 0;
-    let m = file.metadata().ok()?;
-    let directory = fs::canonicalize(path)
-        .ok()?
+    let me = fs::metadata("/proc/self").map_err(unknown)?.uid();
+    let m = file.metadata().map_err(unknown)?;
+    let parent = fs::canonicalize(path)
+        .map_err(unknown)?
         .parent()
-        .map(fs::metadata)?
-        .ok()?;
-    if !m.is_file() || !only_ours(&m) || !directory.is_dir() || !only_ours(&directory) {
-        return None;
+        .ok_or(Untrusted::Unknown)?
+        .to_path_buf();
+    let directory = fs::metadata(&parent).map_err(unknown)?;
+    if !m.is_file() || !directory.is_dir() {
+        return Err(Untrusted::Unknown);
     }
-    Some(Stamp {
+    if !only_ours(me, m.uid(), m.mode()) || !only_ours(me, directory.uid(), directory.mode()) {
+        return Err(Untrusted::Writable(parent));
+    }
+    Ok(Stamp {
         len: m.len(),
         modified: (m.mtime(), m.mtime_nsec()),
         changed: (m.ctime(), m.ctime_nsec()),
@@ -85,6 +114,10 @@ fn stamp(file: &fs::File, path: &Path) -> Option<Stamp> {
 #[cfg(not(target_os = "linux"))]
 fn stamp(_: &fs::File, _: &Path) -> Option<Stamp> {
     None
+}
+#[cfg(not(target_os = "linux"))]
+fn trusted(_: &fs::File, _: &Path) -> Result<Stamp, Untrusted> {
+    Err(Untrusted::Unknown)
 }
 /// Whether a stamp's change time is at least SETTLED before `now` (not in the future either).
 fn settled(stamp: &Stamp, now: std::time::SystemTime) -> bool {
@@ -104,6 +137,9 @@ pub fn assets(model: &Path) -> Result<Assets, String> {
 /// files kept open with their stamps (`recheck`).
 pub struct Sealed {
     pub assets: Assets,
+    /// The files read in full that had no stamp only because their group or others may write
+    /// them (or their directory): each file's directory and bytes (`writable_note`).
+    writable: Vec<(std::path::PathBuf, u64)>,
     pub seal: Seal,
     held: Vec<(String, fs::File, Stamp)>,
 }
@@ -116,6 +152,7 @@ pub struct Sealed {
 pub fn sealed(model: &Path, known: Option<&Seal>) -> Result<Sealed, String> {
     let mut seal = Seal::new();
     let mut held = Vec::new();
+    let mut writable = Vec::new();
     let mut assets = BTreeMap::new();
     let mut directories = vec![(model.to_path_buf(), String::new())];
     while let Some((directory, prefix)) = directories.pop() {
@@ -148,7 +185,14 @@ pub fn sealed(model: &Path, known: Option<&Seal>) -> Result<Sealed, String> {
             }
             let key = format!("{prefix}{name}");
             let began = std::time::SystemTime::now();
-            let stamped = stamp(&file, &entry.path());
+            let stamped = match trusted(&file, &entry.path()) {
+                Ok(stamp) => Some(stamp),
+                Err(Untrusted::Writable(directory)) => {
+                    writable.push((directory, before.len()));
+                    None
+                }
+                Err(Untrusted::Unknown) => None,
+            };
             let kept = known
                 .and_then(|k| k.get(&key))
                 .filter(|(s, _)| stamped.as_ref() == Some(s))
@@ -188,10 +232,37 @@ pub fn sealed(model: &Path, known: Option<&Seal>) -> Result<Sealed, String> {
         // (not every file can be checked by its stamp after loading: none is, all are read again)
         held.clear();
     }
-    Ok(Sealed { assets, seal, held })
+    Ok(Sealed {
+        assets,
+        seal,
+        held,
+        writable,
+    })
 }
 
 impl Sealed {
+    /// Where files were read in full only because their group or others may write them: one
+    /// line naming the folder that holds them all, how much each start reads again for it, and
+    /// the command that lets them be read once (#1316: an Ubuntu login's umask 002 makes every
+    /// file it writes group-writable, and a 59 GB release was read three times). None where there
+    /// are none. The modes of files this program did not make are never changed.
+    pub fn writable_note(&self, model: &Path) -> Option<String> {
+        if self.writable.is_empty() {
+            return None;
+        }
+        let bytes: u64 = self.writable.iter().map(|(_, b)| b).sum();
+        let model = fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
+        // (the deepest folder holding the model directory and every such file's directory: a
+        // Hub snapshot's files are in the repository's blobs)
+        let folder = self.writable.iter().fold(model, |common, (d, _)| {
+            common
+                .ancestors()
+                .find(|a| d.starts_with(a))
+                .unwrap_or(Path::new("/"))
+                .to_path_buf()
+        });
+        Some(note(&folder, self.writable.len(), bytes))
+    }
     /// Whether every file is as it was: the same open files' stamps now as when they were
     /// hashed or kept, each name still that file (its device and inode), and no file more or
     /// fewer (#1316: the check after the engine has read them). False where any differs, or
@@ -208,6 +279,21 @@ impl Sealed {
             })
             && count(model).ok() == Some(self.assets.len())
     }
+}
+
+/// `Sealed::writable_note`'s words.
+fn note(folder: &Path, files: usize, bytes: u64) -> String {
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+    format!(
+        "{files} model file(s) ({}) in {} can be written by their group or by others (their mode or \
+         their folder's), so this machine reads them in full again before its stage starts and after \
+         it loads ({} more each start). If nobody else should write them, `chmod -R g-w,o-w {}` lets \
+         them be read once.",
+        gb(bytes),
+        folder.display(),
+        gb(2 * bytes),
+        folder.display()
+    )
 }
 
 /// The files `sealed` would take, counted without opening them.
@@ -540,6 +626,87 @@ mod tests {
         fs::set_permissions(&model, fs::Permissions::from_mode(0o775)).unwrap();
         assert!(stamp(&fs::File::open(&weights).unwrap(), &weights).is_none());
         assert!(sealed(&model, None).unwrap().seal.is_empty());
+    }
+
+    /// #1316 (the second run on three machines): an Ubuntu login's files, 0664 in 0775 folders
+    /// (its umask 002), are not kept by their stamps even where their group is the account's own:
+    /// who is in a group is not asked (a directory service, systemd's user records or an
+    /// `initgroups` source may add members /etc/group does not name). They are read in full, and
+    /// `up` and `join` say so once, naming the folder, what each start reads again, and the
+    /// command that lets them be read once. Made 0644 in 0755, the same files are kept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn group_writable_files_of_our_own_group_are_read_and_named_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, model, truth, trusted) = settled_model();
+        if !trusted {
+            return;
+        }
+        let none = verify_sealed(&model, &truth, None).unwrap();
+        assert!(none.writable_note(&model).is_none());
+        assert_eq!(none.seal.len(), 3);
+        fs::set_permissions(&model, fs::Permissions::from_mode(0o775)).unwrap();
+        for name in ["config.json", "tokenizer.json", "model.safetensors"] {
+            fs::set_permissions(model.join(name), fs::Permissions::from_mode(0o664)).unwrap();
+        }
+        let found = verify_sealed(&model, &truth, Some(&none.seal)).unwrap();
+        assert!(found.seal.is_empty());
+        let note = found.writable_note(&model).unwrap();
+        let folder = fs::canonicalize(&model).unwrap();
+        assert!(
+            note.starts_with(&format!(
+                "3 model file(s) (0.0 GB) in {} can be written by their group",
+                folder.display()
+            )),
+            "{note}"
+        );
+        assert!(
+            note.ends_with(&format!(
+                "`chmod -R g-w,o-w {}` lets them be read once.",
+                folder.display()
+            )),
+            "{note}"
+        );
+        fs::set_permissions(&model, fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["config.json", "tokenizer.json", "model.safetensors"] {
+            fs::set_permissions(model.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::thread::sleep(SETTLED + std::time::Duration::from_millis(200));
+        let again = verify_sealed(&model, &truth, None).unwrap();
+        assert_eq!(again.seal.len(), 3);
+        assert!(again.writable_note(&model).is_none());
+    }
+
+    /// #1316: the write bits decide, not who is in the group. Where a file has an access control
+    /// list, its group bits are the list's mask: a named other account given write shows there,
+    /// and the file is not kept (on a filesystem that takes ACLs, with `setfacl`; the decision on
+    /// the same modes everywhere). A file of our own group with its group's write bit is never
+    /// ours alone, whatever /etc/group says.
+    #[test]
+    fn a_group_or_acl_writer_is_never_trusted() {
+        let me = 1000;
+        assert!(only_ours(me, me, 0o100644));
+        assert!(only_ours(me, 0, 0o100644));
+        assert!(!only_ours(me, 1001, 0o100644));
+        // (an ACL's mask with write, as `u:eve:rw` sets it, shows as the group's write bit)
+        assert!(!only_ours(me, me, 0o100664));
+        assert!(!only_ours(me, me, 0o100646));
+        assert!(!only_ours(me, me, 0o40775));
+        #[cfg(target_os = "linux")]
+        {
+            let (_dir, model, _, trusted) = settled_model();
+            let weights = model.join("model.safetensors");
+            let acl = std::process::Command::new("setfacl")
+                .args(["-m", "u:nobody:rw"])
+                .arg(&weights)
+                .status()
+                .is_ok_and(|s| s.success());
+            if trusted && acl {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(fs::metadata(&weights).unwrap().mode() & 0o020, 0o020);
+                assert!(stamp(&fs::File::open(&weights).unwrap(), &weights).is_none());
+            }
+        }
     }
 
     /// #1316: the check after the engine has read the files compares the same open files'
