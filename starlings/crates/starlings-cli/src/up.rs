@@ -196,6 +196,12 @@ impl Options {
             .filter(|_| !options.verify_files)
             .and_then(|s| crate::model_files::read_seal(s, &options.model, None).0);
         let found = crate::model_files::sealed(&options.model, known.as_ref())?;
+        // (#1316: once, where the files' own modes make every later check read them again)
+        if !options.verify_files
+            && let Some(note) = found.writable_note(&options.model)
+        {
+            println!("{note}");
+        }
         (options.assets, options.seal) = (found.assets, found.seal);
         options.model_files = crate::model_files::identity(&options.assets)?;
         options.files = crate::model_files::kind(&options.model);
