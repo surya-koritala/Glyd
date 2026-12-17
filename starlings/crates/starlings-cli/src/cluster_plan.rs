@@ -81,10 +81,14 @@ impl Member {
         let name = !self.gpu.is_empty()
             && self.gpu.len() <= 64
             && self.gpu.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
-        // (an Apple GPU's memory is the computer's, and it has no compute capability)
-        let apple = self.vendor != Vendor::Apple || (self.unified && self.cc == [0, 0]);
+        // (an Apple GPU's memory is the computer's, and it has no compute capability; an NVIDIA
+        // GPU's memory is its own)
+        let kind = match self.vendor {
+            Vendor::Apple => self.unified && self.cc == [0, 0],
+            Vendor::Nvidia => !self.unified,
+        };
         if !name
-            || !apple
+            || !kind
             || self.cc.iter().any(|&c| c > 99)
             || !(MIN_GPU_BYTES..=MAX_GPU_BYTES).contains(&self.total)
             || self.free > self.total
@@ -123,7 +127,8 @@ pub fn machine(members: &[Member]) -> Result<serde_json::Value> {
     // been run as stages of one model. Lift this once a mixed pair is proven (#200, box 4).
     if members.iter().any(|m| m.vendor != members[0].vendor) {
         return Err(
-            "a cluster of Macs and NVIDIA machines is not run yet (their stages hand each other              the model's activations in different forms): start it with machines of one kind"
+            "a cluster of Macs and NVIDIA machines is not run yet (their stages hand each other \
+             the model's activations in different forms): start it with machines of one kind"
                 .into(),
         );
     }
@@ -399,6 +404,17 @@ mod tests {
             .validate()
             .is_err()
         );
+        // (an NVIDIA GPU's memory is its own)
+        assert!(
+            Member {
+                unified: true,
+                ..member(20)
+            }
+            .validate()
+            .is_err()
+        );
+        let e = machine(&[mac(10), member(20)]).unwrap_err();
+        assert!(!e.contains("  "), "{e}");
         let old: Member = serde_json::from_str(
             r#"{"gpu":"NVIDIA L4","cc":[8,9],"total":25769803776,"free":1,"ram":1}"#,
         )

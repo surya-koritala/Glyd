@@ -859,8 +859,9 @@ fn model_of(
 /// wide as the model's config says (`hidden_size`) where it says.
 fn boundary_of(described: &serde_json::Value, model: &Path) -> Result<serde_json::Value> {
     let b = &described["boundary"];
+    // (with the backend its stages run on: an Apple GPU's Metal, an NVIDIA GPU's CUDA)
     let boundary = serde_json::json!({"bytes_per_row": b["bytes_per_row"], "tensors": b["tensors"],
-        "tokens": b["tokens"]});
+        "tokens": b["tokens"], "backend": described["device"]["backend"]});
     let config = read_json(&model.join("config.json"));
     let hidden = config
         .get("text_config")
@@ -877,6 +878,27 @@ fn boundary_of(described: &serde_json::Value, model: &Path) -> Result<serde_json
         ));
     }
     Ok(boundary)
+}
+
+/// A member's kind is what its own engine describes its stages on (`backend` in its boundary): an
+/// Apple GPU's on Metal, an NVIDIA GPU's not. A machine that says one and describes the other is
+/// refused, by name, before it is approved or planned with.
+fn same_kind(member: &Member, boundary: &serde_json::Value, name: &str) -> Result<()> {
+    let metal = boundary["backend"] == "metal";
+    if metal == (member.vendor == cluster_plan::Vendor::Apple) {
+        return Ok(());
+    }
+    Err(format!(
+        "{name} says its GPU is {} ({}), and its engine describes its stages on {}: not the \
+         same machine",
+        member.vendor.word(),
+        member.gpu.escape_default(),
+        if metal {
+            "an Apple GPU (Metal)"
+        } else {
+            "an NVIDIA GPU (CUDA)"
+        }
+    ))
 }
 
 /// Every machine's engine describes the same boundary between stages, or none is started: a
@@ -1196,6 +1218,9 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
     let describe_dir = state.join("describe");
     let (layers, boundary, device) = model_of(&o, &describe_dir)?;
     let gpus = gpus(&device)?;
+    for g in &gpus {
+        same_kind(g, &boundary, "this machine")?;
+    }
     let manifest = o.model_files.clone();
     let environment: BTreeMap<String, String> = o
         .gpu_lib
@@ -1370,6 +1395,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 &peer.boundary,
                 (&format!("this machine ({host})"), &name),
             )?;
+            same_kind(&peer.member, &peer.boundary, &name)?;
             println!(
                 "{name}: node {}, {} with {} of {} free",
                 peer.node,
@@ -1816,6 +1842,11 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     for (k, m) in plan.members.iter().enumerate() {
         m.validate()
             .map_err(|e| format!("machine {} ({}): {e}", k + 1, plan.hosts[k]))?;
+        same_kind(
+            m,
+            &plan.boundary,
+            &format!("machine {} ({})", k + 1, plan.hosts[k]),
+        )?;
     }
     same_boundary(
         &plan.boundary,
@@ -1924,6 +1955,45 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A member is the kind its own engine describes its stages on: a machine whose code says
+    /// Apple and whose engine describes CUDA stages is refused by name, and the other way round.
+    #[test]
+    fn a_member_is_the_kind_its_engine_describes() {
+        let device = serde_json::json!({"backend": "metal", "name": "Apple M4", "unified_memory": true,
+            "working_set_bytes": 19_069_665_280u64, "memory_bytes": 25_769_803_776u64});
+        let mac = apple_gpu(&device, 8 << 30).unwrap();
+        let nvidia = Member {
+            gpu: "NVIDIA L4".into(),
+            cc: [8, 9],
+            total: 24 << 30,
+            free: 20 << 30,
+            ram: 64 << 30,
+            ..Member::default()
+        };
+        let on = |b: serde_json::Value| serde_json::json!({"bytes_per_row": 512, "backend": b});
+        let (metal, cuda, older) = (
+            on("metal".into()),
+            on("cuda".into()),
+            on(serde_json::Value::Null),
+        );
+        assert!(same_kind(&mac, &metal, "m").is_ok());
+        assert!(same_kind(&nvidia, &cuda, "m").is_ok() && same_kind(&nvidia, &older, "m").is_ok());
+        // (an NVIDIA machine whose code says Apple, and the other way round)
+        let liar = Member {
+            vendor: cluster_plan::Vendor::Apple,
+            unified: true,
+            cc: [0, 0],
+            ..nvidia.clone()
+        };
+        assert!(liar.validate().is_ok());
+        let e = same_kind(&liar, &cuda, "machine 2 (10.0.0.2)").unwrap_err();
+        assert!(
+            e.contains("machine 2 (10.0.0.2)") && e.contains("CUDA") && !e.contains("  "),
+            "{e}"
+        );
+        assert!(same_kind(&nvidia, &metal, "m").is_err());
+    }
 
     /// A Mac's member is its engine's description of its Apple GPU (`describe`'s `device`, as the
     /// Metal backend's worker gives it): the working set as its memory in all, what a stage may
