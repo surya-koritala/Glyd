@@ -145,6 +145,9 @@ pub struct Worker {
     node: NodeId,
     cluster: ClusterId,
     capacity: u64,
+    /// #1308: a layer-pipeline stage's own memory, held once for the stage (`place`); None: each
+    /// lease reserves its plan stage's whole figure, as before.
+    placed: Option<u64>,
     epoch: u64,
     now: u64,
     mode: FixtureMode,
@@ -177,6 +180,7 @@ impl Worker {
             node,
             cluster,
             capacity,
+            placed: None,
             epoch,
             now: 0,
             mode,
@@ -268,6 +272,28 @@ impl Worker {
         self.retired_generations.clear();
         Ok(true)
     }
+    /// #1308: hold a layer-pipeline stage's own memory once, for the stage, when it is placed:
+    /// its weights, every session's keys and values and its margins, which its plan stage's
+    /// figure counts for every session together (all of it but `scratch_budget_bytes`). A
+    /// request's lease then reserves only what is its own, the plan stage's scratch (the inputs
+    /// it holds at once), within what is left of `capacity`; a plan whose stage says another
+    /// figure than the one placed is refused. Once, before any lease; at most `capacity`.
+    pub fn place(&mut self, bytes: u64) -> Result<(), CoreError> {
+        if self.placed.is_some() || !self.reservations.is_empty() || bytes == 0 {
+            return Err(CoreError::State);
+        }
+        if bytes > self.capacity {
+            return Err(CoreError::Capacity);
+        }
+        self.placed = Some(bytes);
+        Ok(())
+    }
+    /// The stage's own memory held once (`place`), 0 where none was placed.
+    pub fn placed_bytes(&self) -> u64 {
+        self.placed.unwrap_or(0)
+    }
+    /// What the leases hold: the requests' reservations (the bytes held once for a placed stage
+    /// are not among them, so 0 still means that no request holds anything).
     pub fn reserved_bytes(&self) -> u64 {
         self.reservations
             .values()
@@ -881,9 +907,25 @@ impl Worker {
             .iter()
             .filter(|s| s.node_id == self.node)
             .collect();
-        if stages.len() != 1
-            || stages[0].reserved_bytes().map_err(|_| CoreError::Invalid)? != lease.reserved_bytes.0
-        {
+        let [stage] = stages.as_slice() else {
+            return Err(CoreError::Invalid);
+        };
+        let whole = stage.reserved_bytes().map_err(|_| CoreError::Invalid)?;
+        // A placed stage: the plan's figure for the stage is the one placed, and the lease is the
+        // request's own; else the lease is the stage's whole figure.
+        let own = match self.placed {
+            Some(placed) => {
+                let own = stage.scratch_budget_bytes.0;
+                if plan.mode != PlacementPlanMode::LayerPipeline
+                    || whole.checked_sub(own) != Some(placed)
+                {
+                    return Err(CoreError::Invalid);
+                }
+                own
+            }
+            None => whole,
+        };
+        if own != lease.reserved_bytes.0 {
             return Err(CoreError::Invalid);
         }
         if let Some(existing) = self.reservations.get(&lease.lease_id) {
@@ -912,7 +954,8 @@ impl Worker {
             .ok_or(CoreError::Clock)?;
         if self
             .reserved_bytes()
-            .checked_add(lease.reserved_bytes.0)
+            .checked_add(self.placed_bytes())
+            .and_then(|n| n.checked_add(lease.reserved_bytes.0))
             .is_none_or(|n| n > self.capacity)
         {
             return Err(CoreError::Capacity);

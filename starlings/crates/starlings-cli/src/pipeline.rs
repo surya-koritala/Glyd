@@ -1800,16 +1800,167 @@ impl<'p> Decoder<'p> {
     }
 }
 
-/// Coordinator side: admit the client, count on the first stage, give each stage its lease,
-/// session and grants, then relay the first stage's text as SSE (or one JSON answer).
-// ponytail: one request at a time through the stages; another is refused, not queued.
+/// #1308: the most requests that wait for a session at once, and of one verified client.
+pub const MAX_WAITING: usize = 16;
+pub const MAX_WAITING_PER_CLIENT: usize = 8;
+/// The longest a request waits for a session (a request ends within one lease, 60 s at most).
+pub const WAIT_LIMIT: Duration = Duration::from_secs(60);
+/// What a request refused for want of a session is told to wait before it is sent again.
+pub const RETRY_AFTER_SECONDS: u32 = 1;
+/// How often a waiting request looks whether its client is still there.
+const WAIT_LOOK: Duration = Duration::from_millis(100);
+
+/// #1308: the pipeline's sessions, the count the plan gave (the same on every stage). A request
+/// takes one for its whole life and gives it back on every end, whatever ended it (done, failed,
+/// its client gone, a stage lost: `Taken`'s drop). With all taken, a request waits its turn,
+/// first come first served, while its client is there, at most `MAX_WAITING` requests
+/// (`MAX_WAITING_PER_CLIENT` of one client, as its token verified it) and at most the wait
+/// given; past either it is refused, and answered 503 with Retry-After.
+pub struct Sessions {
+    queue: std::sync::Mutex<Queue>,
+    turn: std::sync::Condvar,
+}
+struct Queue {
+    taken: Vec<bool>,
+    /// Each waiting request's ticket and client, in order of arrival.
+    waiting: std::collections::VecDeque<(u64, starlings_protocol::NodeId)>,
+    next: u64,
+}
+/// One session of `Sessions`, given back when dropped.
+pub struct Taken<'a> {
+    sessions: &'a Sessions,
+    slot: usize,
+}
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.sessions.lock();
+        queue.taken[self.slot] = false;
+        drop(queue);
+        self.sessions.turn.notify_all();
+    }
+}
+/// Why a request got no session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoSession {
+    /// `MAX_WAITING` wait already, or `MAX_WAITING_PER_CLIENT` of this client.
+    Full,
+    /// None came free within the wait.
+    TimedOut,
+    /// The client left while it waited.
+    Gone,
+}
+impl Sessions {
+    pub fn new(count: usize) -> Self {
+        Self {
+            queue: std::sync::Mutex::new(Queue {
+                taken: vec![false; count],
+                waiting: Default::default(),
+                next: 0,
+            }),
+            turn: std::sync::Condvar::new(),
+        }
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The sessions taken and the requests waiting, now.
+    pub fn usage(&self) -> (usize, usize) {
+        let queue = self.lock();
+        (
+            queue.taken.iter().filter(|&&t| t).count(),
+            queue.waiting.len(),
+        )
+    }
+    /// A session for a request of `client`: at once where one is free and none waits, else in
+    /// its turn within `wait`, while `gone` says its client is still there.
+    pub fn take(
+        &self,
+        client: starlings_protocol::NodeId,
+        wait: Duration,
+        gone: impl Fn() -> bool,
+    ) -> std::result::Result<Taken<'_>, NoSession> {
+        let free = |queue: &Queue| queue.taken.iter().position(|t| !t);
+        let mut queue = self.lock();
+        if queue.waiting.is_empty()
+            && let Some(slot) = free(&queue)
+        {
+            queue.taken[slot] = true;
+            return Ok(Taken {
+                sessions: self,
+                slot,
+            });
+        }
+        if queue.waiting.len() >= MAX_WAITING
+            || queue.waiting.iter().filter(|(_, c)| *c == client).count() >= MAX_WAITING_PER_CLIENT
+        {
+            return Err(NoSession::Full);
+        }
+        let ticket = queue.next;
+        queue.next += 1;
+        queue.waiting.push_back((ticket, client));
+        let until = Instant::now() + wait;
+        let outcome = loop {
+            if queue.waiting.front().is_some_and(|(t, _)| *t == ticket)
+                && let Some(slot) = free(&queue)
+            {
+                queue.taken[slot] = true;
+                break Ok(slot);
+            }
+            let now = Instant::now();
+            if now >= until {
+                break Err(NoSession::TimedOut);
+            }
+            if gone() {
+                break Err(NoSession::Gone);
+            }
+            queue = self
+                .turn
+                .wait_timeout(queue, (until - now).min(WAIT_LOOK))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        };
+        queue.waiting.retain(|(t, _)| *t != ticket);
+        drop(queue);
+        // (the next in line may go: this one took a session, or left the line)
+        self.turn.notify_all();
+        outcome.map(|slot| Taken {
+            sessions: self,
+            slot,
+        })
+    }
+}
+/// The answer to a request that got no session: 503, to be sent again (with Retry-After).
+fn no_session(request_id: RequestId, why: NoSession) -> starlings_protocol::WireError {
+    let message = match why {
+        NoSession::TimedOut => format!(
+            "Busy: every session of the cluster was taken for {} s; send the request again",
+            WAIT_LIMIT.as_secs()
+        ),
+        _ => format!(
+            "Busy: every session of the cluster is taken and {MAX_WAITING} requests wait (at \
+             most {MAX_WAITING_PER_CLIENT} of one client); send the request again"
+        ),
+    };
+    starlings_protocol::WireError {
+        error: starlings_protocol::ErrorDetail {
+            code: starlings_protocol::ErrorDetailCode::CapacityUnavailable,
+            message,
+            request_id,
+            retryable: true,
+        },
+    }
+}
+
+/// Coordinator side: admit the client, take one of the pipeline's sessions (waiting its turn
+/// while all are taken), count on the first stage, give each stage its lease, session and
+/// grants, then relay the first stage's text as SSE (or one JSON answer).
 pub fn dispatch(
     incoming: IncomingClient,
     admission: &ClientAdmission,
     reader: &EnrollmentReader,
     route: &PipelineRoute,
     epoch: AuthorityEpoch,
-    slots: &[AtomicBool],
+    sessions: &Sessions,
     sequences: &[std::sync::Mutex<u64>],
 ) -> Result<()> {
     let binding = GenerationBinding {
@@ -1822,31 +1973,26 @@ pub fn dispatch(
     let request_id: RequestId = id()?;
     let temperature = chat.temperature.unwrap_or(0.0);
     let top_p = chat.top_p.unwrap_or(1.0);
-    // A free session slot on both stages (GLY-190): its data listeners carry this request.
-    let slot = slots.iter().position(|s| !s.swap(true, Ordering::AcqRel));
-    let refused = if chat.max_tokens.get() > route.max_output_tokens
+    if chat.max_tokens.get() > route.max_output_tokens
         || !(0.0..=2.0).contains(&temperature)
         || !(top_p > 0.0 && top_p <= 1.0)
     {
-        Some(Error::Invalid)
-    } else if slot.is_none() {
-        Some(Error::Busy)
-    } else {
-        None
-    };
-    struct Free<'a>(Option<&'a AtomicBool>);
-    impl Drop for Free<'_> {
-        fn drop(&mut self) {
-            if let Some(slot) = self.0 {
-                slot.store(false, Ordering::Release);
-            }
+        let _ = response.fail(&crate::inference::failure(Error::Invalid, request_id));
+        return Err(Error::Invalid);
+    }
+    // A session on every stage (GLY-190, #1308): its data listeners carry this request. Held
+    // until this function returns, on every path.
+    let watch = response.watch()?;
+    let taken = match sessions.take(response.client(), WAIT_LIMIT, || watch.check().is_err()) {
+        Ok(taken) => taken,
+        // (no one to answer)
+        Err(NoSession::Gone) => return Err(Error::Transport),
+        Err(why) => {
+            let _ = response.fail_retry(&no_session(request_id, why), RETRY_AFTER_SECONDS);
+            return Err(Error::Busy);
         }
-    }
-    let _free = Free(slot.map(|i| &slots[i]));
-    if let Some(error) = refused {
-        let _ = response.fail(&crate::inference::failure(error, request_id));
-        return Err(error);
-    }
+    };
+    drop(watch);
     // #1297: no stage is reached, and no token made, until every stage's current sample says the
     // plan this route was approved with (a stage that loads, or restarts, with another plan is
     // not scheduled). The usual answer of a cluster that is not ready.
@@ -1854,12 +2000,11 @@ pub fn dispatch(
         let _ = response.fail(&not_ready(request_id));
         return Err(Error::Capacity);
     }
-    let slot = slot.ok_or(Error::Busy)?;
     let mut started = false;
     let result = relay_pipeline(
         reader,
         route,
-        slot,
+        taken.slot,
         sequences,
         binding,
         &chat,
@@ -2292,7 +2437,9 @@ fn records(
             issued_at: plan.created_at.clone(),
             lifetime_ms: bounded(route.lifetime_ms)?,
             max_sessions: plan.max_sessions,
-            reserved_bytes: Decimal(stage.reserved_bytes()?),
+            // #1308: what is this request's own on the stage, its scratch: the stage holds the
+            // rest once, for every session (`Worker::place`)
+            reserved_bytes: stage.scratch_budget_bytes,
         };
         sessions.push(Session {
             kind: "Session".into(),
@@ -2326,6 +2473,138 @@ fn records(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn client(n: u64) -> starlings_protocol::NodeId {
+        format!("00000000-0000-4000-8000-{n:012x}").parse().unwrap()
+    }
+    /// #1308: N+1 requests with N sessions: the last waits its turn and takes the first session
+    /// given back; the waiting are served in order of arrival; one that leaves gives its place.
+    #[test]
+    fn a_request_past_the_sessions_waits_its_turn_in_order() {
+        let sessions = Sessions::new(2);
+        let a = sessions.take(client(1), WAIT_LIMIT, || false).unwrap();
+        let b = sessions.take(client(1), WAIT_LIMIT, || false).unwrap();
+        assert_ne!(a.slot, b.slot);
+        assert_eq!(sessions.usage(), (2, 0));
+        let order = std::sync::Mutex::new(Vec::new());
+        let leave = AtomicBool::new(false);
+        thread::scope(|threads| {
+            let (sessions, order, leave) = (&sessions, &order, &leave);
+            let wait = |n: u64| {
+                threads.spawn(move || {
+                    let taken = sessions.take(client(n), WAIT_LIMIT, || false);
+                    order.lock().unwrap().push(n);
+                    taken.map(|t| t.slot)
+                })
+            };
+            let c = wait(3);
+            while sessions.usage().1 < 1 {
+                thread::sleep(Duration::from_millis(5));
+            }
+            // (one that leaves the line before its turn)
+            let d = threads.spawn(move || {
+                sessions
+                    .take(client(4), WAIT_LIMIT, || leave.load(Ordering::Acquire))
+                    .map(|t| t.slot)
+            });
+            while sessions.usage().1 < 2 {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let e = wait(5);
+            while sessions.usage().1 < 3 {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(50));
+            assert!(
+                order.lock().unwrap().is_empty(),
+                "none goes while all are taken"
+            );
+            leave.store(true, Ordering::Release);
+            assert_eq!(d.join().unwrap(), Err(NoSession::Gone));
+            let slot = b.slot;
+            drop(b);
+            assert_eq!(c.join().unwrap(), Ok(slot));
+            drop(a);
+            assert!(e.join().unwrap().is_ok());
+            assert_eq!(*order.lock().unwrap(), [3, 5]);
+        });
+        // every session given back, nobody waiting
+        assert_eq!(sessions.usage(), (0, 0));
+    }
+    /// #1308: the line is bounded, and so is one client's share of it and the wait; past each
+    /// the request is refused at once (answered 503 with Retry-After).
+    #[test]
+    fn the_line_for_a_session_is_bounded() {
+        let sessions = Sessions::new(1);
+        let held = sessions.take(client(1), WAIT_LIMIT, || false).unwrap();
+        assert_eq!(
+            sessions
+                .take(client(1), Duration::from_millis(50), || false)
+                .err(),
+            Some(NoSession::TimedOut)
+        );
+        let go = AtomicBool::new(false);
+        thread::scope(|threads| {
+            let (sessions, go) = (&sessions, &go);
+            let waiters: Vec<_> = (0..MAX_WAITING)
+                .map(|i| {
+                    // half from one client (its whole share), half from others
+                    let who = if i < MAX_WAITING_PER_CLIENT {
+                        2
+                    } else {
+                        10 + i as u64
+                    };
+                    let waiter = threads.spawn(move || {
+                        sessions
+                            .take(client(who), WAIT_LIMIT, || go.load(Ordering::Acquire))
+                            .err()
+                    });
+                    while sessions.usage().1 <= i {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    waiter
+                })
+                .collect();
+            assert_eq!(sessions.usage(), (1, MAX_WAITING));
+            // the line is full: for anyone, at once
+            assert_eq!(
+                sessions.take(client(99), WAIT_LIMIT, || false).err(),
+                Some(NoSession::Full)
+            );
+            go.store(true, Ordering::Release);
+            for waiter in waiters {
+                assert_eq!(waiter.join().unwrap(), Some(NoSession::Gone));
+            }
+        });
+        // one client's share full while the line is not
+        thread::scope(|threads| {
+            let (sessions, go) = (&sessions, &go);
+            go.store(false, Ordering::Release);
+            let waiters: Vec<_> = (0..MAX_WAITING_PER_CLIENT)
+                .map(|i| {
+                    let waiter = threads.spawn(move || {
+                        sessions
+                            .take(client(2), WAIT_LIMIT, || go.load(Ordering::Acquire))
+                            .err()
+                    });
+                    while sessions.usage().1 <= i {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    waiter
+                })
+                .collect();
+            assert_eq!(
+                sessions.take(client(2), WAIT_LIMIT, || false).err(),
+                Some(NoSession::Full)
+            );
+            go.store(true, Ordering::Release);
+            for waiter in waiters {
+                assert_eq!(waiter.join().unwrap(), Some(NoSession::Gone));
+            }
+        });
+        drop(held);
+        assert_eq!(sessions.usage(), (0, 0));
+        assert!(sessions.take(client(2), WAIT_LIMIT, || false).is_ok());
+    }
     /// GLY-190: a request waiting for the shared engine is not in a call, so its watchdogs
     /// leave the other request's call alone.
     #[test]

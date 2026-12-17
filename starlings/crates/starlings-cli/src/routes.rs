@@ -264,6 +264,12 @@ pub struct StageRoute {
     /// Device and pool name the plan uses for this stage, e.g. `cuda:0`.
     pub device_id: String,
     pub engine_bytes_limit: starlings_protocol::Decimal,
+    /// #1308: what the plan has this stage hold, for every session together (its weights, every
+    /// session's keys and values and its margins: the plan stage's figure but its scratch),
+    /// reserved once for the stage within `engine_bytes_limit` when it is placed; each request
+    /// then reserves only its own, its scratch. Required (a record without it is refused).
+    #[serde(default = "nothing")]
+    pub stage_bytes: starlings_protocol::Decimal,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub environment: std::collections::BTreeMap<String, String>,
     /// The approved bytes of the library `GLYD_GPU_LIB` names; required with it.
@@ -301,6 +307,9 @@ pub const PLAN_PROFILE: &str = "glyd-plan:";
 pub const SERVES_PROFILE: &str = "glyd-serves:";
 /// The layouts a stage may be launched with (`StageRoute::layout`).
 pub const STAGE_LAYOUTS: [&str; 5] = ["mma", "mma12", "i6", "i5", "i4"];
+fn nothing() -> starlings_protocol::Decimal {
+    starlings_protocol::Decimal(0)
+}
 fn one() -> u32 {
     1
 }
@@ -327,6 +336,8 @@ impl StageRoute {
                 .checked_add(self.max_output_tokens)
                 .is_none_or(|n| n > self.context_tokens)
             || self.engine_bytes_limit.0 == 0
+            || self.stage_bytes.0 == 0
+            || self.stage_bytes.0 > self.engine_bytes_limit.0
             || self.head_rows > starlings_protocol::MAX_DECODE_ROWS.min(self.chunk_tokens)
             || !(1..=2).contains(&self.sessions)
             || self.more_data_listen.len() + 1 != self.sessions as usize
@@ -632,6 +643,7 @@ mod tests {
             backend_id: "glyd-rangeworker".into(),
             device_id: "cuda:0".into(),
             engine_bytes_limit: starlings_protocol::Decimal(1 << 30),
+            stage_bytes: starlings_protocol::Decimal(1 << 29),
             environment: [("GLYD_GPU_LIB".into(), "/opt/lib.so".into())].into(),
             gpu_library_sha256: Some(digest.clone()),
             head_rows: 0,
@@ -666,10 +678,12 @@ mod tests {
             stage.validate(&digest).is_err(),
             "approval covers the record"
         );
-        for change in 0..8 {
+        for change in 0..9 {
             let mut bad = stage.clone();
             match change {
                 0 => bad.max_output_tokens = 257,
+                // (#1308: a stage held once that is more than the machine has)
+                8 => bad.stage_bytes = starlings_protocol::Decimal((1 << 30) + 1),
                 6 => bad.layout = "hb".into(),
                 7 => bad.layout = "i5 --model /x".into(),
                 1 => bad.listen = "8.8.8.8:9800".parse().unwrap(),

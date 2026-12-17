@@ -71,6 +71,17 @@ fn stage_port(stage: usize) -> u16 {
     base() + 19 + 10 * stage as u16
 }
 const CHUNK: u32 = 32;
+/// The plan stage's budgets beside what the engine plans of a stage's GPU (`cluster_plan::Plan`'s
+/// bytes, every session's keys and values in it): a state budget and a safety reserve, held once
+/// for the stage with those bytes (`held`), and a scratch budget, the inputs one request holds at
+/// once, which is all a request reserves of its own (#1308).
+const STATE_BUDGET: u64 = 256 << 20;
+const SCRATCH_BUDGET: u64 = 64 << 20;
+const SAFETY_RESERVE: u64 = 512 << 20;
+/// What a stage the engine plans `bytes` of holds once, for every session (#1308).
+fn held(bytes: u64) -> u64 {
+    bytes.saturating_add(STATE_BUDGET + SAFETY_RESERVE)
+}
 
 struct Options {
     model: PathBuf,
@@ -927,6 +938,8 @@ fn stage_route(
         // The core's bookkeeping limit: what the plan gives the stage on its GPU (the engine's
         // plan counts every session).
         engine_bytes_limit: starlings_protocol::Decimal(bytes.max(1)),
+        // (set where the stage is placed: `local_stage`)
+        stage_bytes: starlings_protocol::Decimal(0),
         environment,
         gpu_library_sha256: o.gpu_lib.as_deref().map(digest).transpose()?,
         head_rows: if last { (o.drafts() + 1).min(CHUNK) } else { 0 },
@@ -1078,7 +1091,7 @@ fn local_stage(
     o: &Options,
     total: u32,
     range: [u32; 2],
-    bytes: u64,
+    (limit, planned): (u64, u64),
     addresses: (IpAddr, IpAddr, u16, usize),
     describe_dir: &Path,
     plan: Option<&Digest>,
@@ -1087,7 +1100,23 @@ fn local_stage(
     if range[0] >= range[1] || range[1] > total {
         return Err("stage layers are outside this model".into());
     }
-    let mut stage = stage_route(o, Some(total), range, bytes, addresses)?;
+    let mut stage = stage_route(o, Some(total), range, limit, addresses)?;
+    // (#1308: the stage's memory once, for every session, and each session's own beside it)
+    stage.stage_bytes = starlings_protocol::Decimal(held(planned));
+    let most = u64::from(o.sessions)
+        .saturating_mul(SCRATCH_BUDGET)
+        .saturating_add(stage.stage_bytes.0);
+    if most > limit {
+        return Err(format!(
+            "layers {}..{} need about {} here with {} session(s) (the plan's {}, its margins and              each session's inputs), where this GPU had {} free: less context, fewer sessions,              or another machine",
+            range[0],
+            range[1],
+            gib(most),
+            o.sessions,
+            gib(planned),
+            gib(limit)
+        ));
+    }
     let described = describe(&stage, describe_dir)?;
     if described["model"]["layers"].as_u64() != Some(u64::from(total)) {
         return Err("the engine reads a different layer count for this stage".into());
@@ -1713,7 +1742,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             &o,
             layers,
             ranges[k],
-            limits[k],
+            (limits[k], bytes[k]),
             (control, host, stage_port(k), gpu),
             &describe_dir,
             Some(&check),
@@ -1760,9 +1789,9 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 "owns_embedding": i == 0, "owns_final_norm_and_head": i + 1 == stages,
                 "memory_pool_id": "cuda:0",
                 "resident_bytes": bytes[i].to_string(),
-                "state_budget_bytes": (256u64 << 20).to_string(),
-                "scratch_budget_bytes": (64u64 << 20).to_string(),
-                "safety_reserve_bytes": (512u64 << 20).to_string(),
+                "state_budget_bytes": STATE_BUDGET.to_string(),
+                "scratch_budget_bytes": SCRATCH_BUDGET.to_string(),
+                "safety_reserve_bytes": SAFETY_RESERVE.to_string(),
             })
         })
         .collect();
@@ -2212,7 +2241,7 @@ fn serve(
         o,
         layers,
         saved.range,
-        saved.limit,
+        (saved.limit, saved.bytes),
         (saved.host, saved.host, stage_port(saved.index as usize), 0),
         &state.join("describe"),
         saved.plan.as_ref(),

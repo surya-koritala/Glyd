@@ -91,6 +91,8 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
 ```
 
 - It opens a web UI and an OpenAI-style `/v1/chat/completions` on loopback (port 9750).
+- It answers as many requests at once as `--sessions` (1 or 2); each stage's memory is held once for all of them. One more
+  request waits its turn (at most 16 waiting, for at most 60 s); past that it is answered 503 with `Retry-After`.
 - Two machines need one LAN with private addresses and TCP ports 9741 and 9761-9762 open from the second to the first, 9770-9772
   the other way. Each GPU needs about half the model free (the 27B: about 10 GB) plus 1 GiB.
 - Measurements are in [starlings/benchmarks](https://github.com/surya-koritala/Glyd/tree/main/starlings/benchmarks).

@@ -3507,6 +3507,12 @@ fn test_ports(count: u32) -> u16 {
     panic!("no free ports in this binary's block");
 }
 
+/// #1308: what `pipeline_cluster`'s plan has each stage hold for every session (6 GiB resident,
+/// a 256 MiB state budget and a 512 MiB safety reserve), placed once for the stage; each request
+/// reserves its 64 MiB scratch beside it.
+#[cfg(feature = "test-backend")]
+const STAGE_HELD: u64 = (6 << 30) + (256 << 20) + (512 << 20);
+
 /// A loopback address for a stage to listen on (see `test_ports`).
 #[cfg(feature = "test-backend")]
 fn stage_port() -> std::net::SocketAddr {
@@ -3589,6 +3595,9 @@ fn pipeline_stages_with(
                 backend_id: "glyd-rangeworker".into(),
                 device_id: "cuda:0".into(),
                 engine_bytes_limit: starlings_protocol::Decimal(15 << 30),
+                // #1308: the plan stage's figure but its scratch (`pipeline_cluster`'s plan), held
+                // once for the stage
+                stage_bytes: starlings_protocol::Decimal(STAGE_HELD),
                 environment: environment.clone(),
                 gpu_library_sha256: gpu.clone(),
                 // Room for drafted steps on the last stage (GLY-360).
@@ -3981,7 +3990,8 @@ impl PipelineCluster {
         fs::read_to_string(&self.authority.log)
             .unwrap()
             .lines()
-            .filter_map(|l| l.strip_prefix("PIPELINE_REPORT "))
+            // (anywhere in its line: another thread's line may have begun before it)
+            .filter_map(|l| l.split_once("PIPELINE_REPORT ").map(|(_, r)| r))
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
@@ -4413,6 +4423,168 @@ fn pipeline_fake_engine_serves_two_requests_at_once() {
             "{state}"
         );
     }
+    cluster.stop();
+}
+
+/// #1308 with the stand-in engine: stages of two sessions on machines that each have 10 GiB for
+/// them, where the plan has each stage hold 6.75 GiB for both sessions (more than half), serve two
+/// requests at once: the stage's memory is held once, each request holds only its own. Before,
+/// each request reserved the whole stage again and the second one failed (`WORKER_LOST`). Over a
+/// link of 40 ms a round trip each answer takes over a second, and the two reports overlap in
+/// time: both held their stages at once; each answer is the answer alone.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_a_stage_of_more_than_half_its_memory_serves_two_at_once() {
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (mut stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (128, 4, 32, 40),
+        2,
+    );
+    let limit = 10u64 << 30;
+    assert!(STAGE_HELD > limit / 2);
+    for stage in &mut stages {
+        stage.engine_bytes_limit = starlings_protocol::Decimal(limit);
+    }
+    let link = Some(Duration::from_millis(20));
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], link, 0);
+    let prompts = ["REPEAT abc abd", "REPEAT xyz xya"];
+    let together: Vec<String> = thread::scope(|threads| {
+        let cluster = &cluster;
+        let runs: Vec<_> = prompts
+            .iter()
+            .map(|prompt| threads.spawn(move || cluster.chat(prompt, 30, (0.0, 1.0, 1), true).0))
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    for sse in &together {
+        assert!(
+            sse.trim_end().ends_with("data: [DONE]"),
+            "{sse}\n{}",
+            cluster.logs()
+        );
+    }
+    // (each report's span: its end, less its time; a report is logged just after its answer)
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cluster.reports().len() < 2 {
+        assert!(Instant::now() < deadline, "no reports: {}", cluster.logs());
+        thread::sleep(Duration::from_millis(20));
+    }
+    let spans: Vec<(f64, f64)> = cluster
+        .reports()
+        .iter()
+        .map(|r| {
+            let end = r["at"].as_f64().unwrap();
+            (end - r["ms"].as_f64().unwrap(), end)
+        })
+        .collect();
+    assert_eq!(spans.len(), 2);
+    assert!(
+        spans[0].0.max(spans[1].0) < spans[0].1.min(spans[1].1),
+        "the two answers did not overlap: {spans:?}"
+    );
+    for (prompt, sse) in prompts.iter().zip(&together) {
+        let (alone, _) = cluster.chat(prompt, 30, (0.0, 1.0, 1), true);
+        assert_eq!(sse_text(sse), sse_text(&alone), "{prompt}");
+        assert_eq!(sse_text(sse).len(), 30);
+    }
+    assert_ne!(sse_text(&together[0]), sse_text(&together[1]));
+    for worker in &cluster.workers {
+        let state = stage_state(worker);
+        assert_eq!(
+            (&state["requests"], &state["failed_requests"]),
+            (&4.into(), &0.into()),
+            "{state}"
+        );
+    }
+    cluster.stop();
+}
+
+/// #1308 with the stand-in engine, stages of one session: a request that comes while the session
+/// is taken waits its turn and is answered (it is not refused); a client that leaves in the middle
+/// of its answer, or while it waits, gives its session or its place back, and the next request is
+/// answered as alone.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_a_request_past_the_sessions_waits_and_a_client_that_leaves_gives_its_back()
+{
+    use std::io::Write;
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (128, 4, 32, 40),
+        1,
+    );
+    // (over a link of 40 ms a round trip, an answer of 40 tokens takes more than a second)
+    let link = Some(Duration::from_millis(20));
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], link, 0);
+    let (alone, _) = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
+    assert!(alone.trim_end().ends_with("data: [DONE]"), "{alone}");
+    // N + 1 requests with N = 1 session: the second waits for the first's slow chunk (6.5 s).
+    let (first, second) = thread::scope(|threads| {
+        let cluster = &cluster;
+        let first = threads.spawn(move || cluster.chat("SLOW", 8, (0.0, 1.0, 1), true));
+        thread::sleep(Duration::from_millis(500));
+        let second = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
+        (first.join().unwrap(), second)
+    });
+    for (sse, _) in [&first, &second] {
+        assert!(
+            sse.trim_end().ends_with("data: [DONE]"),
+            "{sse}\n{}",
+            cluster.logs()
+        );
+    }
+    assert_eq!(sse_text(&second.0), sse_text(&alone));
+    assert!(
+        second.1 > Duration::from_secs(4),
+        "it waited: {:?}",
+        second.1
+    );
+    // A client that leaves in the middle of its answer, and one that leaves while it waits.
+    // (Not in a slow chunk: a call that runs on well past the longest so far once its request
+    // has ended gets the shared engine killed, as before.)
+    let open = |text: &str| {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": cluster.manifest, "messages": [{"role": "user", "content": text}],
+            "max_tokens": 40, "temperature": 0.0, "top_p": 1.0, "seed": 1, "stream": true,
+        }))
+        .unwrap();
+        let address = &cluster.address;
+        let mut socket = TcpStream::connect(address).unwrap();
+        write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", cluster.token.bearer(), body.len()).unwrap();
+        socket.write_all(&body).unwrap();
+        socket
+    };
+    let running = open("REPEAT xyz xya");
+    thread::sleep(Duration::from_millis(500));
+    let waiting = open("REPEAT abc abd");
+    thread::sleep(Duration::from_millis(300));
+    drop(waiting);
+    drop(running);
+    let (next, waited) = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
+    assert!(
+        next.trim_end().ends_with("data: [DONE]"),
+        "{next}\n{}",
+        cluster.logs()
+    );
+    assert_eq!(sse_text(&next), sse_text(&alone));
+    assert!(waited < Duration::from_secs(30), "{waited:?}");
+    // and again at once: nothing is left holding the session
+    thread::sleep(Duration::from_millis(200));
+    let (again, waited) = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
+    assert_eq!(sse_text(&again), sse_text(&alone));
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
     cluster.stop();
 }
 
