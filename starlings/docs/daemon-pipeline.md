@@ -50,6 +50,10 @@ With two machines, two codes are copied by hand:
 - The approval code goes from the second machine back to the first. It holds the second
   machine's node, fingerprint, LAN address, engine digest, model digest and free GPU memory.
 
+Both codes also carry their machine's Glyd release (its engine's `--version`). A cluster runs one
+release: the second machine refuses a join code of another release, and the first refuses an
+approval code of another, each naming both releases.
+
 The join code is pasted at the second machine's prompt, never given on its command line. Byte
 arrays in it are base64, so it fits one terminal line (about 2 KB).
 
