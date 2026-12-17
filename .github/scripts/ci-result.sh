@@ -20,8 +20,8 @@ gate             -
 check            checks
 tree             checks
 signoff          checks
-codec            tests
-engine           tests
+codec            codec
+engine           engine
 plans            plans
 kernels          kernels
 hip              kernels
@@ -92,11 +92,15 @@ selftest() {
     NEEDS=$3 check selftest > /dev/null 2>&1 || got=1
     if [ "$got" = "$expect" ]; then echo "ok: $what"; else echo "FAILED: $what (exit $got, wanted $expect)"; fails=1; fi
   }
-  local pr='"changes": {"result": "success", "outputs": {"checks": "true", "code": "true", "tests": "true", "platforms": "false", "full": "false", "site": "false", "gpu": "false"}}'
+  local pr='"changes": {"result": "success", "outputs": {"checks": "true", "code": "true", "tests": "true", "codec": "true", "engine": "true", "platforms": "false", "full": "false", "site": "false", "gpu": "false"}}'
   case_ 0 "every job asked for succeeded, the rest skipped by design" \
     "{$pr, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"success\"}, \"engine\": {\"result\": \"success\"}, \"site\": {\"result\": \"skipped\"}, \"gpu\": {\"result\": \"skipped\"}}"
   case_ 0 "a pull request outside its landing batch: code changed, its builds and tests not asked for" \
-    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\", \"code\": \"true\", \"tests\": \"false\"}}, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"skipped\"}, \"engine\": {\"result\": \"skipped\"}}"
+    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\", \"code\": \"true\", \"tests\": \"false\", \"codec\": \"false\", \"engine\": \"false\"}}, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"skipped\"}, \"engine\": {\"result\": \"skipped\"}}"
+  case_ 0 "a landing batch of Starlings alone: the engine's tests not asked for (crates.sh), skipped by design" \
+    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\", \"code\": \"true\", \"tests\": \"true\", \"codec\": \"true\", \"engine\": \"false\", \"starlings\": \"true\"}}, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"success\"}, \"engine\": {\"result\": \"skipped\"}, \"starlings\": {\"result\": \"success\"}}"
+  case_ 1 "the engine's tests asked for (crates.sh) but skipped" \
+    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\", \"code\": \"true\", \"tests\": \"true\", \"codec\": \"false\", \"engine\": \"true\"}}, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"skipped\"}, \"engine\": {\"result\": \"skipped\"}}"
   case_ 1 "a job asked for was cancelled" \
     "{$pr, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"success\"}, \"engine\": {\"result\": \"cancelled\"}}"
   case_ 1 "a job asked for was skipped (a job it needs failed)" \
@@ -121,18 +125,18 @@ selftest() {
     "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\"}}, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"skipped\"}}"
   case_ 1 "no NEEDS at all" ""
   # (the GPU tests, two parts in gpu-tests.yml's matrix: ci.yml's `gpu` is their one result, a success only where both parts succeeded)
-  local batch='"changes": {"result": "success", "outputs": {"checks": "true", "tests": "true", "gpu": "true"}}'
+  local batch='"changes": {"result": "success", "outputs": {"checks": "true", "tests": "true", "codec": "true", "engine": "true", "gpu": "true"}}'
   case_ 0 "a landing batch: both parts of the GPU tests passed" \
     "{$batch, \"check\": {\"result\": \"success\"}, \"engine\": {\"result\": \"success\"}, \"gpu\": {\"result\": \"success\"}}"
   case_ 1 "a landing batch: a part of the GPU tests failed (the called workflow's result is failure)" \
     "{$batch, \"check\": {\"result\": \"success\"}, \"engine\": {\"result\": \"success\"}, \"gpu\": {\"result\": \"failure\"}}"
   case_ 0 "a task by hand: the site alone" \
-    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"false\", \"code\": \"false\", \"tests\": \"false\", \"site\": \"true\", \"deploy\": \"true\"}}, \"check\": {\"result\": \"skipped\"}, \"codec\": {\"result\": \"skipped\"}, \"site\": {\"result\": \"success\"}, \"site-deploy\": {\"result\": \"success\"}}"
+    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"false\", \"code\": \"false\", \"tests\": \"false\", \"codec\": \"false\", \"engine\": \"false\", \"site\": \"true\", \"deploy\": \"true\"}}, \"check\": {\"result\": \"skipped\"}, \"codec\": {\"result\": \"skipped\"}, \"site\": {\"result\": \"success\"}, \"site-deploy\": {\"result\": \"success\"}}"
   case_ 1 "a task by hand whose deploy was skipped" \
     "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"false\", \"site\": \"true\", \"deploy\": \"true\"}}, \"check\": {\"result\": \"skipped\"}, \"site\": {\"result\": \"success\"}, \"site-deploy\": {\"result\": \"skipped\"}}"
   # (the Metal backend's job on GitHub's macOS: asked for where the backend or what it runs changed)
   case_ 0 "a landing batch that does not reach the Metal backend: its job skipped by design" \
-    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\", \"tests\": \"true\", \"metal\": \"false\"}}, \"check\": {\"result\": \"success\"}, \"engine\": {\"result\": \"success\"}, \"metal\": {\"result\": \"skipped\"}}"
+    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\", \"tests\": \"true\", \"codec\": \"true\", \"engine\": \"true\", \"metal\": \"false\"}}, \"check\": {\"result\": \"success\"}, \"engine\": {\"result\": \"success\"}, \"metal\": {\"result\": \"skipped\"}}"
   case_ 1 "a landing batch that reaches the Metal backend, its tests failed" \
     "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\", \"metal\": \"true\"}}, \"check\": {\"result\": \"success\"}, \"metal\": {\"result\": \"failure\"}}"
   # (every job of ci.yml that a result job waits for is in the table)

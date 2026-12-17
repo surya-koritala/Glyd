@@ -12,8 +12,11 @@ duplicates of a key and caches of merged pull requests first) before evictions s
 
 - **A pull request** (not a landing batch): only the checks that read the tree (formatting, clippy, the dependency policy, the versions, the tree's size,
   sign-off, the workflow files, the installers' parse). Its builds and tests run on its landing batch.
-- **A landing batch** (a branch `land/...`, opened by the lander): the gate: those checks again, Build & Test, the engine's tests in parts, and where the
-  batch touches their files the kernels' compile, the site, Starlings, Ibis, the container images, the CPU pack, the signing and the winget manifests.
+- **A landing batch** (a branch `land/...`, opened by the lander): the gate: those checks again, and the tests of the crates the batch reaches
+  (`.github/scripts/crates.sh`: a crate's own files, a `Cargo.lock` entry among its dependencies, or a crate it depends on): Build & Test for the root crate,
+  the store and glyd-gpu, the engine's tests in parts for the engine, Starlings for its crates; and where the batch touches their files the kernels' compile,
+  the site, Ibis, the container images, the CPU pack, the signing and the winget manifests. A `Cargo.lock` change reaches the GPU tests and Metal only where
+  it changes the engine's dependencies.
 - **After the merge** (the push a batch's merge makes to main): the slow checks, by the paths main got since its last push whose run passed: the GPU tests
   (both parts; every family's logits where a family, a kernel or the logits' fixtures changed), the recorded plans, the Metal backend on GitHub's macOS and the
   fuzz targets' build. Main's pushes run one at a time; a newer push supersedes one still waiting, and its run covers the superseded push's changes. The GPU
