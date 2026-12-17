@@ -41,6 +41,11 @@ if [ "$target" = gpu ]; then
   out=$(docker run --rm "$tag" serve Qwen/Qwen3.8-27B --host 0.0.0.0 2>&1 || true)
   head -n 2 <<< "$out"
   grep -q 'GLYD_API_KEY' <<< "$out" || fail "glyd serve on 0.0.0.0 with no key did not ask for one"
+  # (a platform runs the image with `serve` alone, as SageMaker's `docker run IMAGE serve` does: the model and the address are the environment's, and the start
+  # reaches the same refusal the flags reach)
+  out=$(docker run --rm -e GLYD_MODEL=Qwen/Qwen3.8-27B -e GLYD_HOST=0.0.0.0 "$tag" serve 2>&1 || true)
+  head -n 2 <<< "$out"
+  grep -q 'GLYD_API_KEY' <<< "$out" || fail "glyd serve alone, the address in the environment and no key, did not ask for one"
 else
   [ "$rc" = 127 ] && grep -q 'engine is not installed here' <<< "$out" || fail "glyd doctor (exit $rc) of the cpu image did not say the engine is elsewhere"
 fi

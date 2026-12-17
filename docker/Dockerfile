@@ -44,6 +44,9 @@ CMD ["--help"]
 # glyd with Glyd's engine linked: the default image. `glyd serve` listens on 127.0.0.1 unless told, which is the container's own: --host 0.0.0.0 opens it to
 # the published port, and an open address needs GLYD_API_KEY, or --insecure-no-auth where an open server is meant (publish the port on 127.0.0.1 only then).
 # Models go under /home/glyd/.cache (the Hub's downloads and the packed copies): keep it on a volume.
+# A managed platform runs the image through its entry point, `glyd`: SageMaker's `docker run IMAGE serve` is `glyd serve`, with the model in GLYD_MODEL, the address in
+# GLYD_HOST and the platform's port (SAGEMAKER_BIND_TO_PORT, Vertex's AIP_HTTP_PORT, KServe's PORT, else 8080) taken from the environment; a page for each platform is
+# in docs/guide/src (sagemaker.md, vertex.md, kserve.md).
 FROM nvidia/cuda:12.9.1-base-ubuntu24.04@sha256:29e5e3425e2e0f5a4e97c9fb4695ba4887cd78210a43cf94c3bcafc6ab01c5e6 AS gpu
 ARG GLYD_VERSION
 LABEL org.opencontainers.image.title="glyd" \

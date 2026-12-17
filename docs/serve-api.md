@@ -431,15 +431,15 @@ server's key as the API is, where it has one. None of the three platforms has ru
 SDKs shape them (`glyd-engine/src/server/platforms.rs`), and no deploy (SageMaker, Vertex, a KServe InferenceService through the Helm chart) has been made.
 
 - SageMaker (vLLM's, SGLang's and TGI's routes): `POST /invocations` with a chat (`messages`), a completion (`prompt`) or an embedding (`input`) body,
-  answered as that route (streamed where it asks), and `GET`, `POST /ping` as `/health`. SageMaker sends to port 8080: `glyd serve MODEL --host 0.0.0.0
-  --port 8080` (the container's entry point does not yet start a model by itself).
+  answered as that route (streamed where it asks), and `GET`, `POST /ping` as `/health`. These stay on with no flag. SageMaker runs the image with the one word `serve`
+  and sends to port 8080 (`SAGEMAKER_BIND_TO_PORT` where it sets one): see the port below, and [the SageMaker page](guide/src/sagemaker.md).
 - Vertex AI (a custom container; TGI's and SGLang's shapes): `POST` at `AIP_PREDICT_ROUTE` (`/predict` where the flag alone turns it on; `/vertex` and
   `/vertex_generate` too) takes `{"instances": [...], "parameters": {...}}` and answers `{"predictions": [...]}` in order: an instance with `messages` is a
   chat and its prediction the `chat.completion` object; with `prompt`, or TGI's `inputs` with its `parameters` (`max_new_tokens` and the sampling ones),
   or a string, a completion and its prediction the `text_completion` object. The request's `parameters` go beside each instance's own fields (its own
   win); none is streamed. At most 64 instances (400 past it), run one after another; the first that fails is the answer, with its status and error.
   `GET` at `AIP_HEALTH_ROUTE` answers as `/ready` does (200, or 503 while the model loads or the server drains); where it is not set `/health` is the
-  health route. The server listens on `AIP_HTTP_PORT` where no `--port` is given. Vertex's own defaults (`/v1/endpoints/ENDPOINT/deployedModels/MODEL:predict`
+  health route. Vertex's own defaults (`/v1/endpoints/ENDPOINT/deployedModels/MODEL:predict`
   and the same without `:predict`) are taken; a route that is one of the server's own, or not a path, is refused at the start.
 - KServe v2 (the Open Inference Protocol, as Triton and KServe's runtimes serve it), for the model served (its name as `glyd serve` was given it,
   `%2F` for a `/`): `GET /v2/models/NAME` its metadata (`{"name", "versions": [], "platform": "glyd", "inputs": [text_input, BYTES], "outputs":
@@ -450,6 +450,16 @@ SDKs shape them (`glyd-engine/src/server/platforms.rs`), and no deploy (SageMake
   "text_output" (or the one output the request names), "datatype": "BYTES", "shape": [N], "data": [texts]}]}`. Each also with `/versions/V` before its
   last part. Another model's name is 404, an input it does not read 400, in KServe's error body (`{"error": "..."}`). `/v2/health/live`,
   `/v2/health/ready` and `/v2` are as above.
+- The port and the model each platform gives the container's entry point (`glyd`, which each platform runs as `glyd serve ...`): where no `--port` is given, the port is
+  the platform's: Vertex's `AIP_HTTP_PORT` (where its routes are on), SageMaker's `SAGEMAKER_BIND_TO_PORT` (wherever it is set: the platform alone sets it),
+  KServe's `PORT` (the one Knative gives a container; where `kserve` is named); the first of them that is set. Where a platform is named in `--platform-routes` (or
+  Vertex's environment says it runs there) and sets none, 8080, which all three send to. A variable that is no port, or a port that is taken, ends the start in words
+  (the platform sends to that port alone: no other is tried), and `--port` goes over them. The model is the command line's; where `glyd serve` is run with none, the
+  environment's `GLYD_MODEL` (SageMaker runs the image as `serve`, and nothing else: its model is a setting of the deployment). The address is not the platform's to
+  say: a container is reached from outside by `--host 0.0.0.0` (`GLYD_HOST`), which needs a key or `--insecure-no-auth` (`GLYD_INSECURE_NO_AUTH=1`): SageMaker and
+  Vertex authenticate their callers themselves and pass no key of the server's, so a deployment there is open on the platform's private network, and its port is
+  published nowhere else; the same image run anywhere else with those settings is open on 0.0.0.0. KServe's ingress does not authenticate by default: give the
+  server a key from a Secret (`GLYD_API_KEY`), and keep the open form for an ingress set to authenticate (the KServe page says what that takes). A page for each platform: [SageMaker](guide/src/sagemaker.md), [Vertex AI](guide/src/vertex.md), [KServe](guide/src/kserve.md).
 - The bytes a prediction's or an inference's answers hold are counted as they are made: each token's text, its log-probabilities (with their `bytes`)
   and its ids, as the answer writes them, before they are held, and each instance's answer as it is written; a prompt's echo and its ids before it
   runs. One request's answers may hold `--platform-answer-bytes` (32 MiB where not given); one client's requests (its address, an IPv6 one by its /64)

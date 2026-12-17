@@ -679,8 +679,8 @@ fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, afte
     server::conns::set_shares(per, body);
     server::conns::set_v6_prefix(v6_prefix_of(a)?);
     let host = a.flag("host").unwrap_or("127.0.0.1").to_string();
-    // (Vertex's port, where its routes are on and no --port is given: the platform sends its requests there)
-    let platform = crate::runtime::context::Context::current().platforms.get().and_then(|p| p.port(&|k| std::env::var(k).ok())).filter(|_| !a.has("port"));
+    // (the port a managed platform gives, where no --port is given: the platform sends its requests there)
+    let platform = platform_port(a, crate::runtime::context::Context::current().platforms.get(), &|k| std::env::var(k).ok().filter(|v| !v.is_empty()), after)?;
     let port: u16 = match platform {
         Some(p) => p,
         None => a.num("port", after.map_or(8000u16, |p| p.saturating_add(1)))?,
@@ -711,6 +711,21 @@ fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, afte
         }
     }
     Err(Refusal::new(format!("ports {port} to {} are all in use", port + 20), "Choose another: --port N"))
+}
+
+/// The port the managed platforms' environment `env` gives the server of the platforms `platforms` (`Platforms::port`): Vertex's `AIP_HTTP_PORT`, SageMaker's
+/// `SAGEMAKER_BIND_TO_PORT`, KServe's `PORT`, else 8080 where a platform is named. None where `--port` is given (the flag goes over the platform), where none is named,
+/// and for the second model of `serve --with` (it is on the port after the first's); a variable that is no port is a refusal, in words.
+fn platform_port(
+    a: &Args,
+    platforms: Option<&crate::server::platforms::Platforms>,
+    env: &dyn Fn(&str) -> Option<String>,
+    after: Option<u16>,
+) -> Done<Option<u16>> {
+    match platforms.filter(|_| !a.has("port") && after.is_none()).map(|p| p.port(env)).transpose() {
+        Ok(p) => Ok(p.flatten()),
+        Err(why) => Err(Refusal::new(why, "Leave the variable out, or give --port N (a flag goes over the platform's variable)")),
+    }
 }
 
 /// `--ollama-port PORT` (Ollama's own is 11434): the same server also listens there, for the programs that look for Ollama at its port. Only where the port is free: where it is not (Ollama runs there), that is said and
@@ -4464,6 +4479,86 @@ mod tests {
         assert!(listen_after(&args(&["serve", "m", "--port", "0", "--ollama-port", &q.to_string()]), "m", 4096, tx.clone(), None).is_ok());
         // not a port: said, and the server starts
         assert!(listen_after(&args(&["serve", "m", "--port", "0", "--ollama-port", "x"]), "m", 4096, tx, None).is_ok());
+    }
+
+    /// The port each platform sets is the port the server listens on where no `--port` is given, and the platform's own probe and route answer there (#593): SageMaker's
+    /// `SAGEMAKER_BIND_TO_PORT` (`/ping`, `/invocations`), Vertex's `AIP_HTTP_PORT` (its health and prediction routes), KServe's `PORT` (its v2 health and model routes). A
+    /// flag goes over the platform, a platform's variable that is no port is refused, and a variable of another platform is not read.
+    #[test]
+    fn a_server_listens_on_the_port_its_platform_gives_and_answers_its_routes() {
+        use crate::server::platforms::Platforms;
+        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let ask = |port: u16, method: &str, path: &str, body: &str| -> u16 {
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let head = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            c.write_all(head.as_bytes()).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out.split_whitespace().nth(1).unwrap().parse().unwrap()
+        };
+        // the port the platform gives (as `listen_after` computes it), and a server listening there, with the platform's routes on
+        let serve = |extra: &[&str], flag: Option<&str>, env: Vec<(&'static str, String)>| -> Result<u16, String> {
+            let get = move |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+            let p = Platforms::of(flag, &get).unwrap();
+            let mut v = vec!["serve", "m"];
+            v.extend_from_slice(extra);
+            let a = args(&v);
+            let port = platform_port(&a, Some(&p), &get, None).map_err(|r| r.to_string())?.or_else(|| a.flag("port").and_then(|p| p.parse().ok())).unwrap_or(0);
+            // (a runtime context of its own for each server, with the routes the platforms turn on)
+            let rt = crate::runtime::context::Context::new();
+            let _ = rt.platforms.set(p);
+            let (tx, rx) = mpsc::channel();
+            std::mem::forget(rx);
+            let addr =
+                server::listen_in(&format!("127.0.0.1:{port}"), "m", 4096, None, true, tx, Arc::new(AtomicBool::new(false)), crate::ops::Life::global(), rt)
+                    .map_err(|e| e.msg)?;
+            Ok(addr.port())
+        };
+        // SageMaker, a container of a multi-container endpoint: its variable names the port
+        let port = free();
+        assert_eq!(serve(&[], None, vec![("SAGEMAKER_BIND_TO_PORT", port.to_string())]), Ok(port));
+        assert_eq!(
+            (ask(port, "GET", "/ping", ""), ask(port, "POST", "/invocations", "{}")),
+            (200, 400),
+            "the probe, and the invocation route (a body of no kind is 400)"
+        );
+        // Vertex: its port and its health route, as the platform sets them (its prediction route runs the model, so it is answered by the engine's thread, which this
+        // test has none of: server::platforms::tests send it requests through a made-up model)
+        let port = free();
+        let env = vec![
+            ("AIP_HTTP_PORT", port.to_string()),
+            ("AIP_HEALTH_ROUTE", "/v1/endpoints/1/deployedModels/2".to_string()),
+            ("AIP_PREDICT_ROUTE", "/v1/endpoints/1/deployedModels/2:predict".to_string()),
+        ];
+        assert_eq!(serve(&[], None, env), Ok(port));
+        assert!(matches!(ask(port, "GET", "/v1/endpoints/1/deployedModels/2", ""), 200 | 503), "its health route is the server's readiness");
+        // KServe, run under Knative: PORT, with its v2 routes
+        let port = free();
+        assert_eq!(serve(&[], Some("kserve"), vec![("PORT", port.to_string())]), Ok(port));
+        assert_eq!((ask(port, "GET", "/v2/health/live", ""), ask(port, "GET", "/v2/models/m", ""), ask(port, "GET", "/v2/models/other", "")), (200, 200, 404));
+        // a flag goes over the platform's variable; a variable of a platform that is not named is not read; one that is no port is refused, in words
+        let (flag, other) = (free(), free());
+        assert_eq!(serve(&["--port", &flag.to_string()], None, vec![("SAGEMAKER_BIND_TO_PORT", other.to_string())]), Ok(flag));
+        let (pa, vp) = (other.to_string(), other.to_string());
+        let neither = |k: &str| ["PORT", "AIP_HTTP_PORT"].contains(&k).then(|| pa.clone());
+        assert_eq!(
+            platform_port(&args(&["serve", "m"]), Some(&Platforms::default()), &neither, None).map_err(|r| r.to_string()),
+            Ok(None),
+            "PORT is KServe's, AIP_HTTP_PORT Vertex's: neither is read where its platform is not named ({vp}): the server's own port"
+        );
+        let e = serve(&[], None, vec![("SAGEMAKER_BIND_TO_PORT", "http".to_string())]).unwrap_err();
+        assert!(e.contains("SAGEMAKER_BIND_TO_PORT=http") && e.contains("not a port"), "{e}");
+        // the second model of `serve --with` is on the port after the first's, whatever the platform says
+        let p = Platforms::of(Some("sagemaker"), &|_| None).unwrap();
+        assert_eq!(platform_port(&args(&["serve", "m"]), Some(&p), &|_| None, Some(9000)).map_err(|r| r.to_string()), Ok(None));
+        assert_eq!(
+            platform_port(&args(&["serve", "m"]), Some(&p), &|_| None, None).map_err(|r| r.to_string()),
+            Ok(Some(8080)),
+            "a platform named sets none: 8080"
+        );
     }
 
     #[test]
