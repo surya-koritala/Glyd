@@ -2,7 +2,9 @@
 //! `capacity.profile`) has this server's steps to be fitted from before users' requests come. The account's own route (this computer's own address and its
 //! secret in X-Glyd-Auth, as the KV files' routes; `dispatch` made the check). It runs a few rounds of made-up sequences through the scheduler as any
 //! request's are: one sequence, then as many as the scheduler runs at once, at a short and at a longer prompt, each writing `TOKENS` tokens. It does not run
-//! while users' sequences run or wait, unless `{"force": true}`, and one runs at a time.
+//! while users' requests are present (counted from the moment one is accepted, before its first step) or their sequences run or wait, unless
+//! `{"force": true}`, and one runs at a time. A user who arrives while it runs ends it: its sequences are stopped at their next step, and it answers the
+//! rounds it measured, the last marked `"yielded": true` (#1287).
 
 use super::*;
 use std::sync::atomic::Ordering::Relaxed;
@@ -12,6 +14,8 @@ use std::time::Instant;
 const TOKENS: usize = 32;
 /// The most time one round may take before its sequences are ended and the benchmark answers what it has.
 const ROUND: Duration = Duration::from_secs(120);
+/// How often a round looks for a user who arrived, between its sequences' events.
+const LOOK: Duration = Duration::from_millis(10);
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -39,16 +43,21 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         Err((code, why)) => return answer(s, code, error_body(&why, code)),
     };
     let (running, waiting) = (sh.rt.sched[5].load(Relaxed), sh.rt.sched[6].load(Relaxed));
-    if running + waiting > 0 && !force {
+    let present = sh.rt.users.load(Relaxed);
+    if (present > 0 || running + waiting > 0) && !force {
         return answer(
             s,
             409,
             error_body(
-                &format!("{running} sequences run and {waiting} wait: the benchmark would share the steps with them ({{\"force\": true}} runs it anyway)"),
+                &format!(
+                    "{present} users' requests are being answered ({running} sequences run and {waiting} wait): the benchmark would share the steps with them ({{\"force\": true}} runs it anyway)"
+                ),
                 409,
             ),
         );
     }
+    // (a user who arrives from now on ends the benchmark; with force, those present at its start are beside it)
+    let arrived = || sh.rt.users.load(Relaxed) > present;
     if RUNNING.swap(true, Ordering::AcqRel) {
         return answer(s, 409, error_body("a self-benchmark is running: one runs at a time", 409));
     }
@@ -90,15 +99,21 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
             }
             ends.push((events, abort));
         }
-        let mut done = 0;
-        for (events, abort) in &ends {
+        let (mut done, mut yielded) = (0, false);
+        'round: for (events, abort) in &ends {
             loop {
-                match events.recv_timeout(ROUND.saturating_sub(t0.elapsed())) {
+                if arrived() {
+                    yielded = true;
+                    break 'round;
+                }
+                let left = ROUND.saturating_sub(t0.elapsed());
+                match events.recv_timeout(left.min(LOOK)) {
                     Ok(crate::sched::Ev::End(_)) => {
                         done += 1;
                         break;
                     }
                     Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {}
                     Err(_) => {
                         abort.store(true, Ordering::Release);
                         break;
@@ -106,8 +121,12 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
                 }
             }
         }
-        ran.push(format!("{{\"rows\":{rows},\"prompt_tokens\":{prompt},\"tokens\":{TOKENS},\"ended\":{done},\"seconds\":{:.3}}}", t0.elapsed().as_secs_f64()));
-        if done < rows || s.gone() {
+        let yielded_field = if yielded { ",\"yielded\":true" } else { "" };
+        ran.push(format!(
+            "{{\"rows\":{rows},\"prompt_tokens\":{prompt},\"tokens\":{TOKENS},\"ended\":{done},\"seconds\":{:.3}{yielded_field}}}",
+            t0.elapsed().as_secs_f64()
+        ));
+        if yielded || done < rows || s.gone() {
             for (_, abort) in &ends {
                 abort.store(true, Ordering::Release);
             }
@@ -123,6 +142,9 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
 #[cfg(test)]
 mod tests {
     use crate::sched::tests::Fake;
+
+    /// The benchmark runs one at a time in a process (`RUNNING`): the tests that run it take turns.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn post(addr: std::net::SocketAddr, body: &str, auth: bool) -> (u16, String) {
         use std::io::{Read, Write};
@@ -152,6 +174,7 @@ mod tests {
     /// then has) is fitted from them; a body it does not take is refused.
     #[test]
     fn the_self_benchmark_fills_the_capacity_profile() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let rt = crate::runtime::context::Context::new();
         let addr = crate::server::tests::serve_fake_in(Fake::new(64, 32), None, 2, false, None, &[], rt.clone());
         assert_eq!(rt.figures.steps.profile(), None, "nothing served yet");
@@ -164,5 +187,49 @@ mod tests {
         assert!(rounds.len() == 4 && rounds.iter().all(|r| r["ended"] == r["rows"]), "{body}");
         assert!(v["profile"]["decode_steps"].as_f64().unwrap() >= 8.0, "{body}");
         assert!(rt.figures.steps.profile().is_some());
+    }
+
+    /// A user's request counts from the moment it is accepted, before its first step: the benchmark does not start beside it (#1287).
+    #[test]
+    fn the_benchmark_does_not_start_beside_a_user_just_accepted() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = crate::runtime::context::Context::new();
+        let mut f = Fake::new(64, 32);
+        f.decode_delay = std::time::Duration::from_millis(100);
+        let addr = crate::server::tests::serve_fake_in(f, None, 2, false, None, &[], rt.clone());
+        let user = std::thread::spawn(move || crate::server::tests::call(addr, "/v1/completions", r#"{"prompt":" w1 w2 w3","max_tokens":6,"temperature":0}"#));
+        let t = std::time::Instant::now();
+        while rt.users.load(std::sync::atomic::Ordering::Relaxed) == 0 && t.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (code, body) = post(addr, "", true);
+        assert!(code == 409 && body.contains("1 users' requests"), "{code} {body}");
+        assert_eq!(user.join().unwrap().0, 200);
+    }
+
+    /// A user who arrives while the benchmark runs ends it at once (its sequences stopped, the rounds it measured answered, the last marked yielded), and
+    /// is answered as soon as it would be with no benchmark, not after the benchmark's rounds (#1287).
+    #[test]
+    fn a_user_who_arrives_ends_the_benchmark() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = crate::runtime::context::Context::new();
+        let mut f = Fake::new(64, 32);
+        f.decode_delay = std::time::Duration::from_millis(20);
+        let addr = crate::server::tests::serve_fake_in(f, None, 1, false, None, &[], rt.clone());
+        let t = std::time::Instant::now();
+        let bench = std::thread::spawn(move || post(addr, "", true));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let asked = std::time::Instant::now();
+        let (code, reply) = crate::server::tests::call(addr, "/v1/completions", r#"{"prompt":" w1 w2 w3","max_tokens":8,"temperature":0}"#);
+        let waited = asked.elapsed();
+        assert_eq!(code, 200, "{reply}");
+        let (code, body) = bench.join().unwrap();
+        let took = t.elapsed();
+        assert_eq!(code, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let rounds = v["rounds"].as_array().unwrap();
+        assert!(rounds.len() < 2 && rounds.last().unwrap()["yielded"] == true, "{body}");
+        // (the benchmark's whole run is 2 rounds of 32 steps of 20 ms at least; the user's 8 tokens are about 160 ms, past the one step it may share)
+        assert!(waited < std::time::Duration::from_millis(1000), "the user waited {waited:?} (the benchmark took {took:?}): {body}");
     }
 }
