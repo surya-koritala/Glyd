@@ -4923,6 +4923,11 @@ fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
         "ffffffff",
         "eight copies of the fixture's token 5"
     );
+    // (its report is logged after the answer has gone out: wait for it, bounded)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cluster.reports().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
     let report = &cluster.reports()[0];
     let [head, tail] = [&report["stages"][0], &report["stages"][1]];
     assert_eq!(report["finish"], "length");
@@ -5107,6 +5112,12 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     let body: serde_json::Value =
         serde_json::from_str(json.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(body["choices"][0]["message"]["content"], answer.as_str());
+    // (the coordinator logs a request's report after its answer has gone out: a fast answer can
+    // be read here before its line is written, as glm(2) on an L4 was; wait for it, bounded)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cluster.reports().len() < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
     let reports = cluster.reports();
     assert_eq!(reports.len(), 2, "{reports:?}");
     let report = reports[0].clone();
