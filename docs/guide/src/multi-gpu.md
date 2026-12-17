@@ -93,8 +93,13 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
 - It opens a web UI and an OpenAI-style `/v1/chat/completions` on loopback (port 9750).
 - It answers as many requests at once as `--sessions` (1 or 2); each stage's memory is held once for all of them. One more
   request waits its turn (at most 16 waiting, for at most 60 s); past that it is answered 503 with `Retry-After`.
-- Two machines need one LAN with private addresses and TCP ports 9741 and 9761-9762 open from the second to the first, 9770-9772
-  the other way. Each GPU needs about half the model free (the 27B: about 10 GB) plus 1 GiB.
+- The machines need one LAN with private addresses, and a request crosses every machine in a ring: the last stage sends to the
+  first. The first machine accepts TCP 9741 (the cluster) from every other machine and its stage's data ports (9761, and 9762
+  with two sessions) from the last machine; machine k+1 accepts its stage's port (9760 + 10k) from the first machine and its
+  data ports (the next one or two) from machine k. Two machines: 9741 and 9761-9762 from the second to the first, 9770-9772
+  the other way. `up` and `join` print this table for the machines at hand. Before it says READY, `up` tries every path a
+  request takes, both ways, and a closed one stops it, naming the machine, the address and the port.
+- Each GPU needs about half the model free (the 27B: about 10 GB) plus 1 GiB.
 - Measurements are in [starlings/benchmarks](https://github.com/surya-koritala/Glyd/tree/main/starlings/benchmarks).
 - One GPU for both halves works and is slower than the whole model: it proves the setup.
 

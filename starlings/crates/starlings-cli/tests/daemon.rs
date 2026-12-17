@@ -3610,6 +3610,7 @@ fn pipeline_stages_with(
                 layout: std::env::var("STARLINGS_RANGE_LAYOUT").unwrap_or_default(),
                 fp8_coded: std::env::var("STARLINGS_RANGE_FP8_CODED").is_ok_and(|v| v == "1"),
                 plan: None,
+                reach: vec![],
             };
             let (process, mut stdout, mut stdin) = glyd::RangeProcess::spawn(
                 engine,
@@ -4588,6 +4589,64 @@ fn pipeline_fake_engine_a_request_past_the_sessions_waits_and_a_client_that_leav
     cluster.stop();
 }
 
+/// #1310 with the stand-in engine: each stage tries where its requests connect (the next
+/// stage's data listeners) and says in its samples, which the first machine reads before it
+/// says READY, the places it has not reached: here the second stage's is a closed port, named
+/// until something listens there; the first stage's, the second stage's listener, is reached.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_a_stage_says_which_place_it_cannot_reach() {
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (mut stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (128, 4, 32, 40),
+        1,
+    );
+    let closed = stage_port();
+    stages[0].reach = vec![stages[1].data_listen];
+    stages[1].reach = vec![closed];
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 0);
+    let says = |i: usize| -> Vec<String> {
+        let view = cluster
+            .authority
+            .admin(&["cluster", "resources", &cluster.nodes[i]]);
+        let view: serde_json::Value =
+            serde_json::from_str(view.strip_prefix("RESOURCES: ").unwrap().trim()).unwrap();
+        view["sample"]["capabilities"]["backends"][0]["execution_profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.as_str())
+            .filter(|p| p.starts_with("glyd-reach") || p.starts_with("glyd-unreached"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let until = |i: usize, word: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while says(i) != [word] {
+            assert!(
+                Instant::now() < deadline,
+                "stage {i} says {:?}, not {word}\n{}",
+                says(i),
+                cluster.logs()
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    until(0, "glyd-reach:ok");
+    until(1, &format!("glyd-unreached:{closed}"));
+    // (it keeps trying: once something listens there, it says so)
+    let listener = TcpListener::bind(closed).unwrap();
+    until(1, "glyd-reach:ok");
+    drop(listener);
+    cluster.stop();
+}
+
 /// The stages' data connections over a 40 ms round trip (a relay that delays every byte): each
 /// decode step crosses the link once each way, so a token costs one round trip plus engine time.
 #[cfg(feature = "test-backend")]
@@ -5462,6 +5521,16 @@ fn pipeline_fake_engine_a_stage_restarted_alone_with_another_plan_is_not_schedul
     onboarding_with(2, Tamper::LoneRestart);
 }
 
+/// #1310: a plan code that names another first machine than the one this machine joined (where
+/// the last stage would connect): `join` refuses it, both addresses named, before its stage is
+/// launched, so nothing is tried at the address the code chose.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; two interactive processes"]
+fn pipeline_fake_engine_a_plan_code_naming_another_first_machine_is_refused() {
+    onboarding_with(2, Tamper::Unreached);
+}
+
 #[cfg(all(feature = "test-backend", unix))]
 #[derive(Clone, Copy, PartialEq)]
 enum Tamper {
@@ -5469,6 +5538,8 @@ enum Tamper {
     Level,
     Ranges,
     LoneRestart,
+    /// #1310: the last machine is told another address for the first machine.
+    Unreached,
 }
 
 /// #1297: a client that asks every 0.2 s while it runs, through the coordinator's web UI (once
@@ -5945,6 +6016,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                     changed["form"] = serde_json::json!({"level": "kestrel", "layout": "i6"})
                 }
                 Tamper::Ranges => changed["ranges"] = serde_json::json!([[0, 2], [2, 2]]),
+                Tamper::Unreached => changed["hosts"][0] = "127.0.0.2".into(),
             }
             let changed = b64.encode(serde_json::to_vec(&changed).unwrap());
             let last = peers.len() - 1;
@@ -5961,8 +6033,16 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 let code = if k == last { &changed } else { &plan };
                 writeln!(peer.0.stdin.as_mut().unwrap(), "{code}").unwrap();
             }
-            if matches!(tamper, Tamper::Level | Tamper::Ranges) {
+            if matches!(tamper, Tamper::Level | Tamper::Ranges | Tamper::Unreached) {
                 let (process, log, words): (&mut Up, &std::path::Path, &[&str]) = match tamper {
+                    Tamper::Unreached => (
+                        &mut peers[last].0,
+                        &peer_logs[last],
+                        &[
+                            "the plan code names 127.0.0.2 as the first machine, which this \
+                             machine joined at 127.0.0.1: it is not this cluster's plan code",
+                        ],
+                    ),
                     Tamper::Level => (
                         &mut up,
                         &log_path,

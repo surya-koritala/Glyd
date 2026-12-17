@@ -300,7 +300,17 @@ pub struct StageRoute {
     /// plan expected of it (`PipelineRoute::stage_profiles`). None: a stage launched alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Digest>,
+    /// #1310: where this stage's requests connect: the next stage's data listeners, one a session
+    /// (the last stage's are the first stage's). The stage tries each before its first request
+    /// and says in its samples which it could not reach (`REACH_PROFILE`, `UNREACHED_PROFILE`),
+    /// so that the first machine names a closed path before it says READY. Empty: not tried.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reach: Vec<SocketAddr>,
 }
+/// How a stage's sample says it reached every address of its `StageRoute::reach`.
+pub const REACH_PROFILE: &str = "glyd-reach:ok";
+/// How a stage's sample says what it has not reached yet: this, then the addresses, by commas.
+pub const UNREACHED_PROFILE: &str = "glyd-unreached:";
 /// How a stage's sample names the plan it serves (`StageRoute::plan`): this, then the digest.
 pub const PLAN_PROFILE: &str = "glyd-plan:";
 /// How a stage's sample says what it loaded: this, then `START..END:LAYOUT`, and `:fp8-coded`.
@@ -365,10 +375,29 @@ impl StageRoute {
             })
             || self.environment.contains_key("GLYD_GPU_LIB") != self.gpu_library_sha256.is_some()
             || !(self.layout.is_empty() || STAGE_LAYOUTS.contains(&self.layout.as_str()))
+            || !self.reach_is_a_stages()
         {
             return Err(Error::Denied);
         }
         Ok(())
+    }
+    /// #1310: `reach` is none, or a stage's data listeners and nothing else to choose: one per
+    /// session, on one address of the local network ranges (as every address of a pipeline's
+    /// routes is), at consecutive ports from the first; never this stage's own.
+    fn reach_is_a_stages(&self) -> bool {
+        let Some(first) = self.reach.first() else {
+            return true;
+        };
+        self.reach.len() == self.sessions as usize
+            && first.port() != 0
+            && self.reach.iter().enumerate().all(|(s, a)| {
+                starlings_security::network::local_address(*a, false)
+                    && a.ip() == first.ip()
+                    && u32::from(a.port()) == u32::from(first.port()) + s as u32
+                    && *a != self.listen
+                    && *a != self.data_listen
+                    && !self.more_data_listen.contains(a)
+            })
     }
     /// The approved launch; nothing loads before `prepare`.
     pub fn arguments(&self) -> Vec<String> {
@@ -652,6 +681,7 @@ mod tests {
             layout: String::new(),
             fp8_coded: false,
             plan: None,
+            reach: vec!["10.0.0.2:9771".parse().unwrap()],
         };
         stage
             .validate(&starlings_protocol::content_hash(&stage).unwrap())
@@ -678,12 +708,18 @@ mod tests {
             stage.validate(&digest).is_err(),
             "approval covers the record"
         );
-        for change in 0..9 {
+        for change in 0..13 {
             let mut bad = stage.clone();
             match change {
                 0 => bad.max_output_tokens = 257,
                 // (#1308: a stage held once that is more than the machine has)
                 8 => bad.stage_bytes = starlings_protocol::Decimal((1 << 30) + 1),
+                // (#1310: more places to reach than sessions, or a place no one listens at, or
+                // one outside the local network ranges, or this stage's own listener)
+                9 => bad.reach.push("10.0.0.2:9772".parse().unwrap()),
+                10 => bad.reach = vec!["0.0.0.0:9771".parse().unwrap()],
+                11 => bad.reach = vec!["8.8.8.8:9771".parse().unwrap()],
+                12 => bad.reach = vec!["127.0.0.1:9801".parse().unwrap()],
                 6 => bad.layout = "hb".into(),
                 7 => bad.layout = "i5 --model /x".into(),
                 1 => bad.listen = "8.8.8.8:9800".parse().unwrap(),
