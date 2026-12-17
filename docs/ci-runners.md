@@ -18,7 +18,9 @@ duplicates of a key and caches of merged pull requests first) before evictions s
   the site, Ibis, the container images, the CPU pack, the signing and the winget manifests. A `Cargo.lock` change reaches the GPU tests and Metal only where
   it changes the engine's dependencies.
 - **After the merge** (the push a batch's merge makes to main): the slow checks, by the paths main got since its last push whose run passed: the GPU tests
-  (both parts; every family's logits where a family, a kernel or the logits' fixtures changed), the recorded plans, the Metal backend on GitHub's macOS and the
+  (both parts; every family's logits where a family, a kernel or the logits' fixtures changed), the engine's tests of minutes (its ignored tests that hold
+  a rule and `glyd-engine/tests/after-merge.txt`; the job also saves main's incremental build state of the engine, which the gate's engine parts restore on
+  GitHub's runners), the recorded plans, the Metal backend on GitHub's macOS and the
   fuzz targets' build. Main's pushes run one at a time; a newer push supersedes one still waiting, and its run covers the superseded push's changes. The GPU
   job waits for a GPU machine rather than being skipped. A failure opens or adds to the issue "Main: slow checks failing" with the pull requests landed since
   main's last run that passed; the lander stops while it is open. What a batch changes is therefore on main, checked by the gate alone, for the length of one
