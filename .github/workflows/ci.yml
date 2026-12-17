@@ -441,7 +441,7 @@ jobs:
           [ "$GPU_ON" = true ] || gpu=false
           out gpu "$gpu"
           # (a pull request labeled `gpu` outside a batch runs them all, as by hand)
-          if [ "$gpu" = true ] && { has "$logits_paths" || [[ "$HEAD_REF" != land/* ]]; }; then out gpulogits true; else out gpulogits false; fi
+          if [ "$gpu" = true ] && { has "$logits_paths" || { [ "$GITHUB_EVENT_NAME" = pull_request ] && [[ "$HEAD_REF" != land/* ]]; }; }; then out gpulogits true; else out gpulogits false; fi
           # (the Metal backend's tests on GitHub's macOS: where a change reaches the backend, its kernels or what it runs (the descriptions, the layer kinds'
           # reference it is held to, the CPU backend beside it, the macOS bindings in the manifests); on a landing batch and a push, not on a pull request
           # outside its batch, as the other builds and tests)
