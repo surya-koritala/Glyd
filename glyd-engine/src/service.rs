@@ -239,9 +239,43 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     Sha256::new().chain_update(opad).chain_update(inner).finalize().into()
 }
 
-/// What the service on `port` answers to a challenge: it shows it has the secret without saying it, and the answer is for that port (one answer is no use at another).
-fn proof(secret: &str, port: u16, challenge: &str) -> String {
+/// What a service older than this glyd answered to a challenge: over the port alone, not the address its connection reached. Read only to tell such a
+/// service, which is refused in words (`Answer::Older`), never taken.
+fn old_service_proof(secret: &str, port: u16, challenge: &str) -> String {
     hex(&hmac_sha256(secret.as_bytes(), format!("glyd-health\0{port}\0{challenge}").as_bytes()))
+}
+
+/// The proof of the account's secret a Glyd on this computer gives to a challenge (#594, #1295), one code path for both roles: under a key derived from
+/// the secret for the role (never the secret itself), over the role, the address the connection reached (the accepted socket's own, canonical), the port
+/// and the challenge. A service's proof never passes for a server's nor the other way round, and a proof given on another address or port (to a program
+/// that holds the dialled one and passed the challenge on) is not the one asked for.
+fn proof_of(role: Role, secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
+    let name = match role {
+        Role::Service => "glyd-service-health",
+        Role::Serve => "glyd-serve-health",
+    };
+    let derived = hmac_sha256(secret.as_bytes(), format!("{name}-key").as_bytes());
+    hex(&hmac_sha256(&derived, format!("{name}\0{}\0{port}\0{challenge}", local.to_canonical()).as_bytes()))
+}
+
+/// What a Glyd of `role` on `port` puts in its `/health` answer for a request whose query is `query`: its proof (`proof_of`) for the challenge it names.
+/// Only for a request from this computer's own address (`peer`), that reached it on `local`, that names its own port (`port=`), and that did not come
+/// through the service (`via_service`: it carried a caller line). None otherwise, or with no challenge.
+fn proof_for(
+    role: Role,
+    secret: &str,
+    port: u16,
+    query: &str,
+    peer: Option<std::net::IpAddr>,
+    local: Option<std::net::IpAddr>,
+    via_service: bool,
+) -> Option<String> {
+    let c = challenge_of(query)?;
+    let asked: u16 = query.split('&').find_map(|kv| kv.strip_prefix("port="))?.parse().ok()?;
+    if asked != port || via_service || !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
+        return None;
+    }
+    Some(proof_of(role, secret, local?, port, c))
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -385,9 +419,9 @@ fn challenge_of(query: &str) -> Option<&str> {
 /// The proof `glyd serve` gives (#594), in a domain of its own: under a key derived from the account's secret (never the secret itself), over the role, the
 /// address the connection reached and the port, so that a server's proof never passes for the service's (`proof`) nor the other way round, and a proof
 /// the real server gave on another address or port (to a program that holds the dialled one and passed the challenge on) is not the one asked for.
+#[cfg(test)]
 fn serve_proof_of(secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
-    let derived = hmac_sha256(secret.as_bytes(), b"glyd-serve-health-key");
-    hex(&hmac_sha256(&derived, format!("glyd-serve-health\0{}\0{port}\0{challenge}", local.to_canonical()).as_bytes()))
+    proof_of(Role::Serve, secret, local, port, challenge)
 }
 
 /// What `glyd serve` on `port` puts in its `/health` answer for a request whose query is `query` (#594): its proof (`serve_proof_of`) for the challenge
@@ -395,46 +429,119 @@ fn serve_proof_of(secret: &str, local: std::net::IpAddr, port: u16, challenge: &
 /// that reached the server on `local`, that names the server's own port (`port=`), and that did not come through the service (`via_service`: it carried a
 /// caller line). None otherwise, or with no challenge or no secret.
 pub(crate) fn serve_proof(port: u16, query: &str, peer: Option<std::net::IpAddr>, local: Option<std::net::IpAddr>, via_service: bool) -> Option<String> {
-    let c = challenge_of(query)?;
-    let asked: u16 = query.split('&').find_map(|kv| kv.strip_prefix("port="))?.parse().ok()?;
-    if asked != port || via_service || !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
-        return None;
-    }
-    Some(serve_proof_of(&caller_secret()?, local?, port, c))
+    proof_for(Role::Serve, &caller_secret()?, port, query, peer, local, via_service)
 }
 
 /// Whose proof a challenge asks for: the service's (`proof`) or a `glyd serve`'s (`serve_proof_of`); each is taken for its own alone.
 #[derive(Clone, Copy)]
-enum Role {
+pub(crate) enum Role {
     Service,
     Serve,
 }
 
 /// What answers on a port to a challenge made now.
 enum Answer {
-    /// It proved the account's secret, in the role asked for, for the address and port dialled.
-    Proved,
+    /// It proved the account's secret, in the role asked for, for the address and port dialled; with the connection it proved it on, kept open for the
+    /// request that follows (#1295: nothing can take the port between the check and the request), or None where the program closed it (a glyd older than
+    /// this one: the request then goes on a connection of its own).
+    Proved(Option<TcpStream>),
     /// Something answered, without that proof (another program, another account's glyd, a glyd of the other role, or one older than the challenge).
     Unproved,
     /// Nothing answered: why.
     Silent(String),
+    /// A service older than this glyd answered, with a proof over its port alone (not the address reached): refused, never taken.
+    Older,
 }
 
-/// Asks what answers on `addr` (an IP address and a port) for the proof of `secret` in `role` for a challenge made now: nothing but `GET /health?...` is sent.
-fn challenge(addr: (&str, u16), secret: &str, role: Role) -> Answer {
-    let c = random_hex(16);
-    let (path, want) = match role {
-        Role::Service => (format!("/health?challenge={c}"), proof(secret, addr.1, &c)),
-        Role::Serve => {
-            let Ok(ip) = addr.0.parse::<std::net::IpAddr>() else { return Answer::Silent(format!("{}: not an address", addr.0)) };
-            (format!("/health?challenge={c}&port={}", addr.1), serve_proof_of(secret, ip, addr.1, &c))
+/// How long a challenge may take, its connection and its whole answer each.
+const CHALLENGE_TIME: Duration = Duration::from_secs(3);
+
+/// The most of a challenge's answer that is read (a proof is 64 hex digits in a short JSON object).
+const CHALLENGE_MOST: usize = 64 << 10;
+
+/// The most of any answer a command reads from a program on this computer (#1295): a listener that sends without end is cut here, not read into memory.
+pub const ANSWER_MOST: usize = 64 << 20;
+
+/// An answer read from `s` before `until` (the whole answer, not each read: a listener that sends one byte at a time is cut at the deadline), of at most
+/// `most` bytes in all: (status, body, whether the connection may carry another request: the answer said `Connection: keep-alive` and a length, and the
+/// body of that length is read, nothing past it). Err in words.
+fn read_answer(s: &mut TcpStream, until: Instant, most: usize) -> Result<(u16, String, bool), String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    // (where the head ends, the body's length, and whether the connection is kept)
+    let mut framing: Option<(usize, Option<usize>, bool)> = None;
+    let whole = loop {
+        if let Some((h, Some(n), _)) = framing {
+            // (h + n is at most twice `most`: the length was held to `most` as it was read)
+            if h.checked_add(n).is_some_and(|end| buf.len() >= end) {
+                buf.truncate(h + n);
+                break true;
+            }
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("no whole answer in time".into());
+        }
+        s.set_read_timeout(Some(left)).ok();
+        match s.read(&mut chunk) {
+            Ok(0) => break false,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err("no whole answer in time".into()),
+            Err(e) => return Err(e.to_string()),
+        }
+        if buf.len() > most {
+            return Err(format!("an answer of more than {most} bytes"));
+        }
+        if framing.is_none() {
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..p]).to_ascii_lowercase();
+                let header = |name: &str| head.split("\r\n").skip(1).find_map(|l| l.strip_prefix(name).map(|v| v.trim().to_string()));
+                let chunked = header("transfer-encoding:").is_some_and(|v| v.contains("chunked"));
+                // (a length is a number of digits within the answer's bound, refused otherwise before anything is added to it or cut by it; a chunked
+                // body is read to its end within the same bound)
+                let len = match header("content-length:").filter(|_| !chunked) {
+                    None => None,
+                    Some(v) => match v.parse::<u64>() {
+                        Ok(n) if n <= most as u64 => Some(n as usize),
+                        Ok(n) => return Err(format!("an answer that says it is {n} bytes, past the {most} read")),
+                        Err(_) => return Err(format!("an answer whose Content-Length is not a length: {}", v.chars().take(40).collect::<String>())),
+                    },
+                };
+                framing = Some((p + 4, len, header("connection:").is_some_and(|v| v == "keep-alive")));
+            }
         }
     };
-    match get(addr, &path, None, Duration::from_millis(800)) {
-        Ok((200, body)) => match serde_json::from_str::<serde_json::Value>(&body) {
-            Ok(v) if v["proof"].as_str().is_some_and(|p| p.len() == want.len() && p.bytes().zip(want.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0) => {
-                Answer::Proved
-            }
+    let (h, len, keep) = framing.ok_or("no answer")?;
+    let head = String::from_utf8_lossy(&buf[..h]);
+    let code = head.split(' ').nth(1).and_then(|c| c.parse().ok()).ok_or("no status")?;
+    Ok((code, String::from_utf8_lossy(&buf[h..]).into_owned(), whole && keep && len.is_some()))
+}
+
+/// Asks what answers on `addr` (an IP address and a port) for the proof of `secret` in `role` for a challenge made now: nothing but `GET /health?...` is sent,
+/// on a connection asked to be kept for the request that follows it.
+fn challenge(addr: (&str, u16), secret: &str, role: Role) -> Answer {
+    let c = random_hex(16);
+    let Ok(ip) = addr.0.parse::<std::net::IpAddr>() else { return Answer::Silent(format!("{}: not an address", addr.0)) };
+    let (path, want) = (format!("/health?challenge={c}&port={}", addr.1), proof_of(role, secret, ip, addr.1, &c));
+    let same = |p: &str, want: &str| p.len() == want.len() && p.bytes().zip(want.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0;
+    let a = match addr.to_socket_addrs().map(|mut i| i.next()) {
+        Ok(Some(a)) => a,
+        Ok(None) => return Answer::Silent("no address".into()),
+        Err(e) => return Answer::Silent(e.to_string()),
+    };
+    let mut s = match TcpStream::connect_timeout(&a, CHALLENGE_TIME) {
+        Ok(s) => s,
+        Err(e) => return Answer::Silent(e.to_string()),
+    };
+    s.set_write_timeout(Some(CHALLENGE_TIME)).ok();
+    if let Err(e) = s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {a}\r\nConnection: keep-alive\r\n\r\n").as_bytes()) {
+        return Answer::Silent(e.to_string());
+    }
+    match read_answer(&mut s, Instant::now() + CHALLENGE_TIME, CHALLENGE_MOST) {
+        Ok((200, body, kept)) => match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(v) if v["proof"].as_str().is_some_and(|p| same(p, &want)) => Answer::Proved(kept.then_some(s)),
+            Ok(v) if matches!(role, Role::Service) && v["proof"].as_str().is_some_and(|p| same(p, &old_service_proof(secret, addr.1, &c))) => Answer::Older,
             _ => Answer::Unproved,
         },
         Ok(_) => Answer::Unproved,
@@ -442,9 +549,102 @@ fn challenge(addr: (&str, u16), secret: &str, role: Role) -> Answer {
     }
 }
 
+/// Why a request to a program on this computer was not answered (`send_proved`).
+#[derive(Debug)]
+pub(crate) enum NotSent {
+    /// Something answers on the port without the proof: nothing but the challenge was sent to it.
+    Unproved,
+    /// Nothing answered the challenge: why.
+    Silent(String),
+    /// It proved the secret and closed the connection after (a glyd older than this one): nothing was sent to it, as nothing proves a new connection.
+    Closed,
+    /// A service older than this glyd, whose proof does not cover the address reached: nothing was sent to it.
+    Older,
+    /// It proved the secret, and the request then failed: why.
+    Failed(String),
+}
+
+impl NotSent {
+    /// In words, for the program on `port` (`what` it was asked to be).
+    pub(crate) fn words(&self, what: &str, port: u16) -> String {
+        match self {
+            NotSent::Unproved => format!("something answers on port {port}, but it does not prove this account's secret as {what}: nothing was sent to it"),
+            NotSent::Silent(e) => format!("no {what} answered on port {port} ({e})"),
+            NotSent::Older => format!(
+                "{what} on port {port} is a glyd service older than this glyd (its proof does not cover the address reached): nothing was sent to it; restart the service with this glyd (glyd service stop, then glyd service install or glyd service)"
+            ),
+            NotSent::Closed => format!("{what} on port {port} proved this account's secret and closed the connection, as a glyd older than this one does: nothing was sent to it (restart it with this glyd)"),
+            NotSent::Failed(e) => format!("the request to {what} on port {port} failed: {e}"),
+        }
+    }
+}
+
+/// The connection to `addr` on which what listens proved `secret` in `role` for a challenge made now, kept for the request that follows on it (#1295):
+/// the one way a key, a MAC, a prompt or a caller line goes to a program on this computer. A program that closes the connection after its proof (a glyd
+/// older than this one) is sent nothing: a new connection is proved by nothing.
+pub(crate) fn proved_conn(addr: (&str, u16), secret: &str, role: Role) -> Result<TcpStream, NotSent> {
+    match challenge(addr, secret, role) {
+        Answer::Proved(Some(s)) => {
+            // (the challenge's deadlines let go: the request's own are set by whoever sends it)
+            s.set_read_timeout(None).ok();
+            s.set_write_timeout(None).ok();
+            Ok(s)
+        }
+        Answer::Proved(None) => Err(NotSent::Closed),
+        Answer::Older => Err(NotSent::Older),
+        Answer::Unproved => Err(NotSent::Unproved),
+        Answer::Silent(e) => Err(NotSent::Silent(e)),
+    }
+}
+
+/// The connection to the `glyd serve` of a model on `port` that the service started, proved for this account's secret on it (`proved_conn`).
+fn proved_child(port: u16) -> Result<TcpStream, NotSent> {
+    let secret = account_secret().ok_or_else(|| NotSent::Silent("the account's secret is not there".into()))?;
+    proved_conn(("127.0.0.1", port), &secret, Role::Serve)
+}
+
+/// `send_as` to the program on `addr` once it proved `secret` in `role`, on the connection it proved it on (`proved_conn`, #1295): the key, the MAC and
+/// the body go to nothing that has not proved the secret on that connection, and nothing can take the port between the check and the request.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_proved(
+    addr: (&str, u16),
+    secret: &str,
+    role: Role,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    key: Option<&str>,
+    auth: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, String), NotSent> {
+    let mut s = proved_conn(addr, secret, role)?;
+    let a = s.peer_addr().map_err(|e| NotSent::Failed(e.to_string()))?;
+    send_on(&mut s, a, method, path, body, key, auth, Instant::now() + timeout).map_err(NotSent::Failed)
+}
+
+/// A connection to the service of this account on `port` that has proved its secret on it, kept for the request that follows (`run`'s stream). Err:
+/// why not (`proved_conn`).
+fn proved_service(port: u16, secret: &str) -> Result<TcpStream, NotSent> {
+    proved_conn(("127.0.0.1", port), secret, Role::Service)
+}
+
+/// `GET path` with the API key `key` to the Glyd of this account on `addr` (this computer's own address: a `glyd serve` or the service), on the
+/// connection it proved the secret on (`glyd connect`, #1295). Err: why nothing was sent, or the request failed.
+pub(crate) fn get_proved(addr: SocketAddr, path: &str, key: &str, timeout: Duration) -> Result<(u16, String), NotSent> {
+    let secret = account_secret().ok_or_else(|| NotSent::Silent("the account's secret is not there".into()))?;
+    let ip = addr.ip().to_canonical().to_string();
+    // (the service is asked for its proof only where it listens, this computer's 127.0.0.1)
+    match send_proved((&ip, addr.port()), &secret, Role::Serve, "GET", path, None, Some(key), None, timeout) {
+        Err(NotSent::Unproved) if addr.ip().to_canonical() == std::net::IpAddr::from([127, 0, 0, 1]) => {
+            send_proved((&ip, addr.port()), &secret, Role::Service, "GET", path, None, Some(key), None, timeout)
+        }
+        r => r,
+    }
+}
+
 /// Whether what answers on `addr` is the service of the account that has `secret`: it is asked for the service's proof of a challenge made now.
 fn verified_with(addr: (&str, u16), secret: &str) -> bool {
-    matches!(challenge(addr, secret, Role::Service), Answer::Proved)
+    matches!(challenge(addr, secret, Role::Service), Answer::Proved(_))
 }
 
 /// Whether the service of this account answers on `port`.
@@ -890,11 +1090,24 @@ impl Launcher for Processes {
             if let Ok(Some(status)) = child.child.try_wait() {
                 return Err(format!("the worker for {} ended ({status}) before it was ready; its log, {}:\n{}", spec.arg, log.display(), tail(&log, 8)));
             }
-            // (the worker opens its port when its model is loaded, and says which in its log)
+            // (the worker opens its port when its model is loaded, and says which in its log; the port is taken only once what answers there proves this
+            // account's secret as a glyd serve for that port (#1295): the key, the signed caller lines and the aborts go to nothing else. While the
+            // worker lives it holds the port; a lease is given only while it lives, `Handle::alive`)
             if let Some(port) = served_port(&std::fs::read_to_string(&log).unwrap_or_default()) {
-                if get(("127.0.0.1", port), "/health", None, Duration::from_secs(2)).is_ok_and(|(code, _)| code == 200) {
-                    child.port = port;
-                    return Ok(Box::new(child));
+                let secret = account_secret().ok_or("the account's secret is not there: the service makes it before it starts a model")?;
+                match challenge(("127.0.0.1", port), &secret, Role::Serve) {
+                    Answer::Proved(_) => {
+                        child.port = port;
+                        return Ok(Box::new(child));
+                    }
+                    Answer::Unproved | Answer::Older => {
+                        child.stop();
+                        return Err(format!(
+                            "the worker for {} said it serves on port {port}, and what answers there does not prove this account's secret: nothing was sent to it",
+                            spec.arg
+                        ));
+                    }
+                    Answer::Silent(_) => {}
                 }
             }
             if t0.elapsed() > LOAD_TIMEOUT {
@@ -1629,7 +1842,9 @@ impl Pool {
 /// What the model's server on `port` says of GPU memory other programs took while it serves (`/v1/glyd/info`'s `memory.pressure`); None where it does not answer
 /// soon or says nothing of it.
 fn model_pressure(port: u16) -> Option<serde_json::Value> {
-    let (code, body) = get(("127.0.0.1", port), "/v1/glyd/info", api_key().as_deref(), Duration::from_millis(500)).ok()?;
+    let mut s = proved_child(port).ok()?;
+    let a = s.peer_addr().ok()?;
+    let (code, body) = send_on(&mut s, a, "GET", "/v1/glyd/info", None, api_key().as_deref(), None, Instant::now() + Duration::from_millis(500)).ok()?;
     let v: serde_json::Value = serde_json::from_str(&body).ok().filter(|_| code == 200)?;
     Some(v["memory"]["pressure"].clone()).filter(|p| p.is_object())
 }
@@ -1686,6 +1901,10 @@ impl Stream {
 
     fn peer_addr(&self) -> std::io::Result<SocketAddr> {
         self.tcp().peer_addr()
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.tcp().local_addr()
     }
 
     fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
@@ -1903,13 +2122,19 @@ fn id_line() -> String {
 }
 
 fn respond(s: &mut Stream, code: u16, ctype: &str, body: &str) {
+    respond_kept(s, code, ctype, body, false)
+}
+
+/// `respond`, the connection kept for another request where `kept`.
+fn respond_kept(s: &mut Stream, code: u16, ctype: &str, body: &str, kept: bool) {
     // (a 503 is the service's refusal of a request it has no room for now: a client and a load balancer try again, #578)
     let retry = if code == 503 { "Retry-After: 1\r\n" } else { "" };
     let head = format!(
-        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{retry}{}Connection: close\r\n\r\n",
+        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{retry}{}Connection: {}\r\n\r\n",
         reason(code),
         body.len(),
-        id_line()
+        id_line(),
+        if kept { "keep-alive" } else { "close" }
     );
     let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes()));
     let _ = s.flush();
@@ -1936,7 +2161,8 @@ pub fn send(addr: impl ToSocketAddrs, method: &str, path: &str, body: Option<&st
     send_as(addr, method, path, body, key, None, timeout)
 }
 
-/// `send`, with a control request's authorization (`control_auth`) in a header.
+/// `send`, with a control request's authorization (`control_auth`) in a header. `timeout` bounds the connection and the whole answer, which is read to
+/// at most `ANSWER_MOST` bytes.
 pub fn send_as(
     addr: impl ToSocketAddrs,
     method: &str,
@@ -1948,7 +2174,23 @@ pub fn send_as(
 ) -> Result<(u16, String), String> {
     let a: SocketAddr = addr.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;
     let mut s = TcpStream::connect_timeout(&a, timeout).map_err(|e| e.to_string())?;
-    s.set_read_timeout(Some(timeout)).ok();
+    send_on(&mut s, a, method, path, body, key, auth, Instant::now() + timeout)
+}
+
+/// One request on `s` (connected to `a`) and its whole answer before `until`, of at most `ANSWER_MOST` bytes (#1295: a listener that sends a byte at a
+/// time, or without end, is cut, not waited on or read into memory).
+#[allow(clippy::too_many_arguments)]
+fn send_on(
+    s: &mut TcpStream,
+    a: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    key: Option<&str>,
+    auth: Option<&str>,
+    until: Instant,
+) -> Result<(u16, String), String> {
+    s.set_write_timeout(Some(until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))).ok();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {a}\r\nConnection: close\r\n");
     if let Some(k) = key {
         req.push_str(&format!("Authorization: Bearer {k}\r\n"));
@@ -1961,12 +2203,7 @@ pub fn send_as(
         None => req.push_str("\r\n"),
     }
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    s.read_to_end(&mut out).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out).into_owned();
-    let (head, body) = text.split_once("\r\n\r\n").ok_or("no answer")?;
-    let code = head.split(' ').nth(1).and_then(|c| c.parse().ok()).ok_or("no status")?;
-    Ok((code, body.to_string()))
+    read_answer(s, until, ANSWER_MOST).map(|(code, body, _)| (code, body))
 }
 
 /// Where the service's models are kept, and the Hub a pull fetches from.
@@ -2412,7 +2649,18 @@ impl Server {
             Err((code, why)) => return ollama_error(s, code, &why),
         };
         let asked = serde_json::json!({ "model": spec.serve.as_deref().unwrap_or(&spec.arg) }).to_string();
-        let got = send(("127.0.0.1", lease.port), "POST", "/api/show", Some(&asked), self.key.as_deref(), Duration::from_secs(60));
+        let got = send_proved(
+            ("127.0.0.1", lease.port),
+            &self.secret,
+            Role::Serve,
+            "POST",
+            "/api/show",
+            Some(&asked),
+            self.key.as_deref(),
+            None,
+            Duration::from_secs(60),
+        )
+        .map_err(|e| e.words("the model's server", lease.port));
         self.pool.release(lease);
         let mut show: serde_json::Value = match got {
             Ok((200, body)) => serde_json::from_str(&body).unwrap_or_default(),
@@ -2686,7 +2934,17 @@ impl Server {
             let local = (self.local)();
             let Some(lease) = spec_of(&name, &self.manifest, &local).ok().and_then(|sp| self.pool.acquire(&sp).ok()) else { continue };
             let auth = all.then(|| control_auth(&self.secret, lease.port, "POST", "/abort_request", &body, now_secs()));
-            let said = send_as(("127.0.0.1", lease.port), "POST", "/abort_request", Some(&body), self.key.as_deref(), auth.as_deref(), Duration::from_secs(10));
+            let said = send_proved(
+                ("127.0.0.1", lease.port),
+                &self.secret,
+                Role::Serve,
+                "POST",
+                "/abort_request",
+                Some(&body),
+                self.key.as_deref(),
+                auth.as_deref(),
+                Duration::from_secs(10),
+            );
             self.pool.release(lease);
             match said {
                 Ok((200, b)) => n += serde_json::from_str::<serde_json::Value>(&b).ok().and_then(|v| v["aborted"].as_u64()).unwrap_or(0),
@@ -2706,7 +2964,12 @@ impl Server {
         forward(s, req, port, caller.as_deref());
     }
 
-    fn handle(&self, mut s: Stream) {
+    fn handle(&self, s: Stream) {
+        self.handle_on(s, true)
+    }
+
+    /// One request on `s`; `first`: it is the connection's first, after which a challenge's answer may keep the connection for one request more (#1295).
+    fn handle_on(&self, mut s: Stream, first: bool) {
         let peer = s.peer_addr().ok().map(|a| a.ip());
         let req = match read_request(&mut s, &self.times) {
             Ok(r) => r,
@@ -2765,16 +3028,23 @@ impl Server {
         match (req.method.as_str(), path.as_str()) {
             ("GET", "/health") => {
                 // (a challenge is answered with the proof of the secret: `glyd ps`, `stop` and `run` ask before they send a key or a prompt)
-                let proof = challenge_of(query).map(|c| proof(&self.secret, self.port, c));
+                // (one code path with glyd serve's: for this computer's own address, the port named its own, over the address the connection reached)
+                let local = s.local_addr().ok().map(|a| a.ip());
+                let proof = proof_for(Role::Service, &self.secret, self.port, query, peer, local, false);
                 // (its connections: `full` where this one took the last place; past it a connection is answered 503 `too many connections`)
                 let (open, most) = (self.conns.open(), self.conns.limits().open);
                 let conns = serde_json::json!({"open": open, "most": most, "full": open >= most});
-                respond(
-                    &mut s,
-                    200,
-                    "application/json",
-                    &serde_json::json!({"status": "ok", "service": "glyd", "proof": proof, "connections": conns}).to_string(),
-                );
+                let body = serde_json::json!({"status": "ok", "service": "glyd", "proof": proof, "connections": conns}).to_string();
+                // (a challenge asked on a connection to be kept, from this computer's own address: the request it proves the service for goes on the same
+                // connection (#1295), so nothing can take the port between the check and the request; one request more, then the connection ends)
+                let kept = first
+                    && proof.is_some()
+                    && peer.is_some_and(|ip| ip.to_canonical().is_loopback())
+                    && req.header("connection").is_some_and(|v| v.eq_ignore_ascii_case("keep-alive"));
+                respond_kept(&mut s, 200, "application/json", &body, kept);
+                if kept {
+                    return self.handle_on(s, false);
+                }
             }
             // (SageMaker's health check: the service is up, as /health says)
             ("GET" | "POST", "/ping") => respond(&mut s, 200, "application/json", "{\"status\":\"ok\",\"service\":\"glyd\"}"),
@@ -2981,7 +3251,12 @@ fn unchallenged(path: &str) -> String {
 /// The request passed to the worker on `port` and its answer streamed back to the end (the connection is closed after it on both sides, so a server-sent stream is passed as it comes).
 /// `caller`: the value of `CALLER_HEADER` that tells the worker who the client is (`caller_value`), where the service knows it.
 fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) {
-    let Ok(mut up) = TcpStream::connect(("127.0.0.1", port)) else { return error(client, 503, "the model's program is not answering") };
+    // (on a connection the model's server proved the account's secret on for its port (#1295): the client's key and the signed caller line go to nothing else)
+    let mut up = match proved_child(port) {
+        Ok(up) => up,
+        Err(NotSent::Silent(_)) => return error(client, 503, "the model's program is not answering"),
+        Err(_) => return error(client, 503, "what answers on the model's port does not prove this account's secret: nothing was sent to it"),
+    };
     // (the request's id, the client's or the service's own, which the model's server echoes; the caller's trace context, traceparent and tracestate, passes as
     // the client sent it, so that the model's spans are the caller's span's children)
     let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{}", req.method, unchallenged(&req.path), id_line());
@@ -3519,24 +3794,34 @@ pub fn ps(a: &Args) -> i32 {
             return 1;
         }
     };
-    if !verified(port) {
-        match get(("127.0.0.1", port), "/health", None, Duration::from_millis(800)) {
-            Ok(_) => eprintln!(
-                "glyd ps: something answers on port {port}, but it is not the glyd service of this account (it does not prove the secret in {}): {}",
-                secret_path().display(),
-                port_owner(port).unwrap_or_else(|| "another program".into())
-            ),
-            Err(_) => eprintln!("glyd ps: the service is not running on port {port}. glyd service install starts it at login (glyd service runs it here)."),
+    // (the key goes on the connection the service proved the secret on: nothing can take the port between the check and the request)
+    let sent = match read_secret() {
+        Some(secret) => {
+            send_proved(("127.0.0.1", port), &secret, Role::Service, "GET", "/v1/glyd/service", None, service_key(a).as_deref(), None, Duration::from_secs(3))
         }
-        if let Some(l) = crate::update_check::staged_line() {
-            eprintln!("{l}");
-        }
-        return 1;
-    }
-    let (code, body) = match get(("127.0.0.1", port), "/v1/glyd/service", service_key(a).as_deref(), Duration::from_secs(3)) {
+        None => Err(match get(("127.0.0.1", port), "/health", None, Duration::from_millis(800)) {
+            Ok(_) => NotSent::Unproved,
+            Err(e) => NotSent::Silent(e),
+        }),
+    };
+    let (code, body) = match sent {
         Ok(x) => x,
-        Err(e) => {
+        Err(NotSent::Failed(e)) => {
             eprintln!("glyd ps: {e}");
+            return 1;
+        }
+        Err(e) => {
+            match e {
+                NotSent::Unproved => eprintln!(
+                    "glyd ps: something answers on port {port}, but it is not the glyd service of this account (it does not prove the secret in {}): {}",
+                    secret_path().display(),
+                    port_owner(port).unwrap_or_else(|| "another program".into())
+                ),
+                _ => eprintln!("glyd ps: the service is not running on port {port}. glyd service install starts it at login (glyd service runs it here)."),
+            }
+            if let Some(l) = crate::update_check::staged_line() {
+                eprintln!("{l}");
+            }
             return 1;
         }
     };
@@ -3626,12 +3911,22 @@ pub fn stop(a: &Args) -> i32 {
             return 1;
         }
     };
-    let Some(secret) = read_secret().filter(|_| verified(port)) else {
+    let Some(secret) = read_secret() else {
         eprintln!("glyd stop: the service of this account is not running on port {port}");
         return 1;
     };
     let auth = control_auth(&secret, port, "POST", "/v1/glyd/unload", &body, now_secs());
-    match send_as(("127.0.0.1", port), "POST", "/v1/glyd/unload", Some(&body), service_key(a).as_deref(), Some(&auth), Duration::from_secs(60)) {
+    match send_proved(
+        ("127.0.0.1", port),
+        &secret,
+        Role::Service,
+        "POST",
+        "/v1/glyd/unload",
+        Some(&body),
+        service_key(a).as_deref(),
+        Some(&auth),
+        Duration::from_secs(60),
+    ) {
         Ok((200, b)) => {
             let n = serde_json::from_str::<serde_json::Value>(&b).ok().and_then(|v| v["unloaded"].as_u64()).unwrap_or(0);
             if n == 0 {
@@ -3759,20 +4054,16 @@ pub fn kv(a: &Args) -> i32 {
 /// proved this account's secret as a `glyd serve` for 127.0.0.1 and that port (`challenge`); until then nothing but the challenge goes to it. Err: why nothing was sent, or the request
 /// failed, in words.
 fn kv_send(port: u16, secret: &str, key: Option<&str>, path: &str, body: &str) -> Result<(u16, String), String> {
-    let addr = ("127.0.0.1", port);
-    match challenge(addr, secret, Role::Serve) {
-        Answer::Proved => {}
-        Answer::Unproved => {
-            return Err(format!(
-                "something answers on port {port}, but it does not prove this account's secret ({}): a glyd serve of another account, a glyd serve older than this glyd (restart it with this one), or another program. Nothing was sent to it",
-                secret_path().display()
-            ))
-        }
-        Answer::Silent(e) => return Err(format!("no glyd serve answered on port {port} ({e}); --port N names another")),
-    }
+    // (the request goes on the connection the proof came on: nothing can take the port between them)
     let auth = control_auth(secret, port, "POST", path, body, now_secs());
-    send_as(addr, "POST", path, Some(body), key, Some(&auth), Duration::from_secs(600))
-        .map_err(|e| format!("the request to glyd serve on port {port} failed: {e}"))
+    send_proved(("127.0.0.1", port), secret, Role::Serve, "POST", path, Some(body), key, Some(&auth), Duration::from_secs(600)).map_err(|e| match e {
+        NotSent::Unproved => format!(
+            "something answers on port {port}, but it does not prove this account's secret ({}): a glyd serve of another account, a glyd serve older than this glyd (restart it with this one), or another program. Nothing was sent to it",
+            secret_path().display()
+        ),
+        NotSent::Silent(e) => format!("no glyd serve answered on port {port} ({e}); --port N names another"),
+        e => e.words("glyd serve", port),
+    })
 }
 
 /// `glyd service pin MODEL` and `glyd service unpin MODEL [--port N]`: the model kept loaded once it is loaded (not unloaded when idle, nor to make room), or let go
@@ -3790,13 +4081,23 @@ fn pin(a: &Args, on: bool) -> i32 {
             return 1;
         }
     };
-    let Some(secret) = read_secret().filter(|_| verified(port)) else {
+    let Some(secret) = read_secret() else {
         eprintln!("glyd service {word}: the service of this account is not running on port {port}");
         return 1;
     };
     let body = serde_json::json!({"model": m, "pin": on}).to_string();
     let auth = control_auth(&secret, port, "POST", "/v1/glyd/pin", &body, now_secs());
-    match send_as(("127.0.0.1", port), "POST", "/v1/glyd/pin", Some(&body), service_key(a).as_deref(), Some(&auth), Duration::from_secs(10)) {
+    match send_proved(
+        ("127.0.0.1", port),
+        &secret,
+        Role::Service,
+        "POST",
+        "/v1/glyd/pin",
+        Some(&body),
+        service_key(a).as_deref(),
+        Some(&auth),
+        Duration::from_secs(10),
+    ) {
         Ok((200, b)) => {
             let loaded = serde_json::from_str::<serde_json::Value>(&b).ok().and_then(|v| v["loaded"].as_bool()).unwrap_or(false);
             match (on, loaded) {
@@ -3824,12 +4125,22 @@ fn stop_service(a: &Args) -> i32 {
         return 0;
     }
     let port = port_of(a).unwrap_or(DEFAULT_PORT);
-    let Some(secret) = read_secret().filter(|_| verified(port)) else {
+    let Some(secret) = read_secret() else {
         eprintln!("glyd service stop: no service of this account is running on port {port}");
         return 1;
     };
     let auth = control_auth(&secret, port, "POST", "/v1/glyd/shutdown", "{}", now_secs());
-    match send_as(("127.0.0.1", port), "POST", "/v1/glyd/shutdown", Some("{}"), service_key(a).as_deref(), Some(&auth), Duration::from_secs(10)) {
+    match send_proved(
+        ("127.0.0.1", port),
+        &secret,
+        Role::Service,
+        "POST",
+        "/v1/glyd/shutdown",
+        Some("{}"),
+        service_key(a).as_deref(),
+        Some(&auth),
+        Duration::from_secs(10),
+    ) {
         Ok((200, _)) => {
             println!("The service is stopping");
             0
@@ -4279,9 +4590,19 @@ fn uninstall(a: &Args) -> i32 {
             }
             // (nothing ends a service the Run key started but the service itself: it is asked, where it is this account's)
             let port = port_of(a).unwrap_or(DEFAULT_PORT);
-            if let Some(secret) = read_secret().filter(|_| !task && verified(port)) {
+            if let Some(secret) = read_secret().filter(|_| !task) {
                 let auth = control_auth(&secret, port, "POST", "/v1/glyd/shutdown", "{}", now_secs());
-                let _ = send_as(("127.0.0.1", port), "POST", "/v1/glyd/shutdown", Some("{}"), service_key(a).as_deref(), Some(&auth), Duration::from_secs(10));
+                let _ = send_proved(
+                    ("127.0.0.1", port),
+                    &secret,
+                    Role::Service,
+                    "POST",
+                    "/v1/glyd/shutdown",
+                    Some("{}"),
+                    service_key(a).as_deref(),
+                    Some(&auth),
+                    Duration::from_secs(10),
+                );
             }
         }
         println!(
@@ -4429,15 +4750,23 @@ pub fn attach(a: &Args) -> Option<i32> {
                 body["thinking_token_budget"] = serde_json::json!(budget);
             }
         }
-        // (proved again for each request, just before it is sent: the program on the port is the account's own service when its prompt and its key go)
-        if !verified(port) {
-            eprintln!("glyd run: the service on port {port} is gone or is not this account's: nothing was sent to it");
-            return Some(1);
-        }
+        // (proved again for each request, on the connection the request then goes on: the program on the port is the account's own service when its
+        // prompt and its key go, and nothing can take the port between the two)
+        let conn = match read_secret().map(|secret| proved_service(port, &secret)) {
+            Some(Ok(c)) => c,
+            Some(Err(e @ NotSent::Closed)) => {
+                eprintln!("glyd run: {}", e.words("the service", port));
+                return Some(1);
+            }
+            _ => {
+                eprintln!("glyd run: the service on port {port} is gone or is not this account's: nothing was sent to it");
+                return Some(1);
+            }
+        };
         let mut answer = term::Show::new(std::io::stdout(), styled);
         let mut thinking = term::Show::new(std::io::stderr(), styled);
         let apart = one_shot.is_some();
-        let sent = chat_stream(port, &body.to_string(), key.as_deref(), &mut |part, t| match part {
+        let sent = chat_stream(conn, port, &body.to_string(), key.as_deref(), &mut |part, t| match part {
             Part::Reasoning if apart => thinking.part(part, t),
             Part::Content if apart => {
                 thinking.close();
@@ -4523,8 +4852,9 @@ fn read_stream(lines: &mut dyn Iterator<Item = String>, each: &mut dyn FnMut(Par
 }
 
 /// A streamed chat answer from the service, its pieces given to `each` as they come; how it ended.
-fn chat_stream(port: u16, body: &str, key: Option<&str>, each: &mut dyn FnMut(Part, &str)) -> Result<StreamEnd, String> {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+fn chat_stream(mut s: TcpStream, port: u16, body: &str, key: Option<&str>, each: &mut dyn FnMut(Part, &str)) -> Result<StreamEnd, String> {
+    // (a stream's reads wait for the model's tokens: no deadline for the whole, as the connection was made before)
+    s.set_read_timeout(None).ok();
     let mut req = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
@@ -4597,7 +4927,7 @@ pub(crate) mod tests {
         let answers: [fn(&str, u16) -> String; 3] = [
             |_, _| r#"{"status":"ok"}"#.to_string(),
             |c, p| format!(r#"{{"status":"ok","proof":"{}"}}"#, serve_proof_of("another-accounts-secret-another-accounts", "127.0.0.1".parse().unwrap(), p, c)),
-            |c, p| format!(r#"{{"status":"ok","service":"glyd","proof":"{}"}}"#, proof(SECRET, p, c)),
+            |c, p| format!(r#"{{"status":"ok","service":"glyd","proof":"{}"}}"#, proof_of(Role::Service, SECRET, "127.0.0.1".parse().unwrap(), p, c)),
         ];
         for answer in answers {
             let squat = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4642,7 +4972,7 @@ pub(crate) mod tests {
         assert_eq!(serve_proof(9, "challenge=abc&port=8", lo, lo, false), None, "another port");
         assert_eq!(serve_proof(9, "challenge=abc", lo, lo, false), None);
         assert_eq!(serve_proof(9, "x=1&port=9", lo, lo, false), None);
-        assert_ne!(mine, Some(proof(SECRET, 9, "abc")), "a server's proof is not the service's");
+        assert_ne!(mine, Some(proof_of(Role::Service, SECRET, "127.0.0.1".parse().unwrap(), 9, "abc")), "a server's proof is not the service's");
         assert_ne!(mine, Some(serve_proof_of(SECRET, "::1".parse().unwrap(), 9, "abc")), "for the address reached");
         // the service passes no challenge on
         assert_eq!(unchallenged("/v1/health?challenge=abc&port=9"), "/v1/health?port=9");
@@ -4836,7 +5166,7 @@ pub(crate) mod tests {
                     }
                     let Ok(s) = conn else { continue };
                     let mut s = Stream::Plain(s);
-                    let req = read_request(&mut s, &crate::server::Times::default());
+                    let req = read_after_proof(&mut s, port);
                     match req {
                         Ok(r) if r.path == "/health" => respond(&mut s, 200, "application/json", "{\"status\":\"ok\"}"),
                         // (an abort: one request asked to end where it carries the account's secret for this port)
@@ -6043,6 +6373,213 @@ pub(crate) mod tests {
         verified_with(("127.0.0.1", port), SECRET)
     }
 
+    /// A stand-in model server's request on `s`: a challenge for its `port` answered with a `glyd serve`'s proof of the tests' secret, the connection kept,
+    /// and the request after it read (the service sends a model's server nothing but on a connection proved so, #1295).
+    fn read_after_proof(s: &mut Stream, port: u16) -> Result<Request, (u16, String)> {
+        let r = read_request(s, &crate::server::Times::default())?;
+        let (path, q) = r.path.split_once('?').unwrap_or((r.path.as_str(), ""));
+        match (path, challenge_of(q)) {
+            ("/health", Some(c)) => {
+                let body = serde_json::json!({"status": "ok", "proof": serve_proof_of(SECRET, "127.0.0.1".parse().unwrap(), port, c)}).to_string();
+                respond_kept(s, 200, "application/json", &body, true);
+                read_request(s, &crate::server::Times::default())
+            }
+            _ => Ok(r),
+        }
+    }
+
+    /// A `glyd serve`'s proof of the tests' secret for 127.0.0.1 and `port` (a stand-in's answer in other modules' tests).
+    pub(crate) fn serve_proof_for_test(port: u16, challenge: &str) -> String {
+        serve_proof_of(SECRET, "127.0.0.1".parse().unwrap(), port, challenge)
+    }
+
+    /// Whether the program on `port` proves the tests' secret as a `glyd serve` (`serve`) or the service, and keeps the connection for the request after.
+    pub(crate) fn proof_kept_for_test(port: u16, serve: bool) -> bool {
+        matches!(challenge(("127.0.0.1", port), SECRET, if serve { Role::Serve } else { Role::Service }), Answer::Proved(Some(_)))
+    }
+
+    /// The service keeps the connection a challenge came on for the one request after it (#1295): the request is answered on it, as any, and the
+    /// connection then ends; a challenge that asks to close, or a second one on the kept connection, is answered `Connection: close`.
+    #[test]
+    fn the_request_goes_on_the_connection_the_service_proved_its_secret_on() {
+        let f = Fakes::new();
+        let (addr, _sv) = live_service(&f, None, Some("sk-k"), true);
+        let Answer::Proved(Some(mut c)) = challenge(("127.0.0.1", addr.port()), SECRET, Role::Service) else { panic!("no kept proof") };
+        let (code, body) = send_on(&mut c, addr, "GET", "/v1/glyd/service", None, Some("sk-k"), None, Instant::now() + Duration::from_secs(10)).unwrap();
+        assert!(code == 200 && body.contains("\"models\""), "{code} {body}");
+        let (code, _) =
+            send_proved(("127.0.0.1", addr.port()), SECRET, Role::Service, "GET", "/v1/glyd/service", None, Some("sk-k"), None, Duration::from_secs(10))
+                .unwrap();
+        assert_eq!(code, 200);
+        // (a challenge with no keep-alive asked: closed after it; a second challenge on a kept connection: closed after it)
+        let raw = |c: &mut TcpStream, keep: &str| {
+            c.write_all(format!("GET /health?challenge=abc&port={} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: {keep}\r\n\r\n", addr.port()).as_bytes())
+                .unwrap();
+            read_answer(c, Instant::now() + Duration::from_secs(10), CHALLENGE_MOST).unwrap()
+        };
+        let mut c = TcpStream::connect(addr).unwrap();
+        assert!(!raw(&mut c, "close").2);
+        let mut c = TcpStream::connect(addr).unwrap();
+        let (_, first, kept) = raw(&mut c, "keep-alive");
+        assert!(kept && first.contains("\"proof\""), "{first}");
+        let (_, _, again) = raw(&mut c, "keep-alive");
+        assert!(!again, "one request more, then the connection ends");
+        // (another program's answer is never kept for a request: nothing but the challenge went to it)
+        assert!(matches!(
+            send_proved(("127.0.0.1", free_port().unwrap()), SECRET, Role::Service, "GET", "/", None, None, None, Duration::from_secs(1)),
+            Err(NotSent::Silent(_))
+        ));
+    }
+
+    /// A command's answer from a program on this computer is bounded (#1295): one that sends a byte at a time is cut at the request's deadline, for the
+    /// whole answer and not each read, and one that sends without end is cut at `ANSWER_MOST` bytes, not read into memory.
+    #[test]
+    fn a_commands_answer_is_bounded_in_time_and_size() {
+        let drip = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dp = drip.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut c, _)) = drip.accept() {
+                let mut b = [0u8; 1024];
+                let _ = c.read(&mut b);
+                for x in b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n".iter().cycle().take(400) {
+                    if c.write_all(&[*x]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let t = Instant::now();
+        let e = send_as(("127.0.0.1", dp), "GET", "/v1/glyd/service", None, None, None, Duration::from_secs(1)).unwrap_err();
+        assert!(e.contains("no whole answer in time") && t.elapsed() < Duration::from_secs(4), "{e} after {:?}", t.elapsed());
+        let flood = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fp = flood.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut c, _)) = flood.accept() {
+                let mut b = [0u8; 1024];
+                let _ = c.read(&mut b);
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                let chunk = vec![b'x'; 1 << 20];
+                while c.write_all(&chunk).is_ok() {}
+            }
+        });
+        let e = send_as(("127.0.0.1", fp), "GET", "/v1/glyd/service", None, None, None, Duration::from_secs(60)).unwrap_err();
+        assert!(e.contains(&format!("more than {ANSWER_MOST} bytes")), "{e}");
+    }
+
+    /// An answer's `Content-Length` is held to the answer's bound before anything is added to it or cut by it (#1295): 2^64 - 1, 2^63, one past the bound
+    /// and a negative one are each refused in words, never a panic or a wrap; a length within it reads that many bytes.
+    #[test]
+    fn an_answers_length_past_its_bound_is_refused() {
+        let answer = |len: &str| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\nhello");
+            std::thread::spawn(move || {
+                if let Ok((mut c, _)) = l.accept() {
+                    let _ = c.write_all(head.as_bytes());
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            });
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            read_answer(&mut c, Instant::now() + Duration::from_secs(5), 1024)
+        };
+        for len in [u64::MAX.to_string(), (1u64 << 63).to_string(), "1025".to_string(), "-5".to_string(), "12abc".to_string()] {
+            let e = answer(&len).unwrap_err();
+            assert!(e.contains("past the 1024 read") || e.contains("not a length"), "{len}: {e}");
+        }
+        assert_eq!(answer("5").unwrap().1, "hello");
+        assert_eq!(answer("3").unwrap().1, "hel", "nothing past the length is read");
+    }
+
+    /// A program that relays the service's proof from another port of 127.0.0.1, or from another loopback address on the service's own port, gets no
+    /// key and no MAC (#1295): the service's proof covers the address its connection reached and the port, as a model's server's does, and the service's
+    /// role is asked only at 127.0.0.1. A service older than this glyd (its proof over the port alone) is refused in words.
+    #[test]
+    fn a_relay_of_the_services_proof_gets_nothing() {
+        let f = Fakes::new();
+        let (addr, _sv) = live_service(&f, None, Some("sk-k"), true);
+        let relay = |l: TcpListener| {
+            let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let got = seen.clone();
+            std::thread::spawn(move || {
+                for c in l.incoming().flatten() {
+                    let Ok(up) = TcpStream::connect(addr) else { continue };
+                    let (mut back, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let mut b = [0u8; 4096];
+                        while let Ok(n @ 1..) = up2.read(&mut b) {
+                            if back.write_all(&b[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let (mut c, mut up) = (c, up);
+                    let mut b = [0u8; 4096];
+                    while let Ok(n @ 1..) = c.read(&mut b) {
+                        // (the port named is put right for the service, as a relay that knows it would)
+                        let t = String::from_utf8_lossy(&b[..n]).replace(&format!("port={}", l_port(&c)), &format!("port={}", addr.port()));
+                        got.lock().unwrap().extend_from_slice(t.as_bytes());
+                        if up.write_all(t.as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            seen
+        };
+        fn l_port(c: &TcpStream) -> u16 {
+            c.local_addr().map_or(0, |a| a.port())
+        }
+        let check = |host: &str, port: u16, seen: &Arc<Mutex<Vec<u8>>>| {
+            let r = send_proved(
+                (host, port),
+                SECRET,
+                Role::Service,
+                "POST",
+                "/v1/glyd/shutdown",
+                Some("{}"),
+                Some("sk-k"),
+                Some("mac-of-it"),
+                Duration::from_secs(3),
+            );
+            assert!(matches!(r, Err(NotSent::Unproved)), "{host}:{port}: {r:?}");
+            let a: SocketAddr = format!("{host}:{port}").parse().unwrap();
+            assert!(get_proved(a, "/v1/models", "sk-k", Duration::from_secs(3)).is_err());
+            let got = String::from_utf8_lossy(&seen.lock().unwrap()).to_string();
+            assert!(got.contains("GET /health?challenge=") && !got.contains("sk-k") && !got.contains("mac-of-it"), "{host}:{port}: {got}");
+        };
+        // (another port of 127.0.0.1)
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = l.local_addr().unwrap().port();
+        check("127.0.0.1", p, &relay(l));
+        // (another loopback address on the service's own port, where the system lets both be held)
+        #[cfg(target_os = "linux")]
+        {
+            let l = TcpListener::bind(("127.0.0.2", addr.port())).unwrap();
+            check("127.0.0.2", addr.port(), &relay(l));
+        }
+        // (the real service, dialled where it listens: proved)
+        assert!(
+            send_proved(("127.0.0.1", addr.port()), SECRET, Role::Service, "GET", "/v1/glyd/service", None, Some("sk-k"), None, Duration::from_secs(5)).is_ok()
+        );
+        // (an older service: its proof over the port alone is told apart and refused in words)
+        let old = TcpListener::bind("127.0.0.1:0").unwrap();
+        let op = old.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in old.incoming().flatten() {
+                let mut c = Stream::Plain(c);
+                if let Ok(r) = read_request(&mut c, &crate::server::Times::default()) {
+                    let q = r.path.split_once('?').map_or("", |x| x.1).to_string();
+                    let body = format!(r#"{{"status":"ok","service":"glyd","proof":"{}"}}"#, old_service_proof(SECRET, op, challenge_of(&q).unwrap_or("")));
+                    respond(&mut c, 200, "application/json", &body);
+                }
+            }
+        });
+        let e = send_proved(("127.0.0.1", op), SECRET, Role::Service, "GET", "/v1/glyd/service", None, Some("sk-k"), None, Duration::from_secs(3)).unwrap_err();
+        assert!(matches!(e, NotSent::Older) && e.words("the service", op).contains("older than this glyd"), "{e:?}");
+    }
+
     #[test]
     fn the_service_proves_it_has_the_secret_and_another_listener_cannot() {
         let f = Fakes::new();
@@ -6062,10 +6599,17 @@ pub(crate) mod tests {
         assert!(!verified_with(("127.0.0.1", sp), SECRET));
         assert!(!verified_with(("127.0.0.1", free_port().unwrap()), SECRET), "nothing listens");
         // the secret is only ever a hash on the wire
-        let (_, body) = http(addr, "GET", "/health?challenge=abc", &[], "");
-        assert!(!body.contains(SECRET) && body.contains(&proof(SECRET, addr.port(), "abc")), "{body}");
-        // an answer is for the port that gave it
-        assert_ne!(proof(SECRET, 1, "abc"), proof(SECRET, 2, "abc"));
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let (_, body) = http(addr, "GET", &format!("/health?challenge=abc&port={}", addr.port()), &[], "");
+        assert!(!body.contains(SECRET) && body.contains(&proof_of(Role::Service, SECRET, lo, addr.port(), "abc")), "{body}");
+        // (no proof without the port named, or for another port)
+        for q in ["challenge=abc".to_string(), format!("challenge=abc&port={}", addr.port() ^ 1)] {
+            let (_, body) = http(addr, "GET", &format!("/health?{q}"), &[], "");
+            assert!(body.contains("\"proof\":null"), "{q}: {body}");
+        }
+        // an answer is for the port and the address that gave it
+        assert_ne!(proof_of(Role::Service, SECRET, lo, 1, "abc"), proof_of(Role::Service, SECRET, lo, 2, "abc"));
+        assert_ne!(proof_of(Role::Service, SECRET, lo, 1, "abc"), proof_of(Role::Service, SECRET, "::1".parse().unwrap(), 1, "abc"));
         assert_ne!(random_hex(16), random_hex(16));
     }
 
