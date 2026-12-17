@@ -333,6 +333,8 @@ struct Setup {
     /// A stage after the first whose layers read the pass's token ids (`dynamic::reads_tokens`): its run_chunk carries them beside the boundary.
     tokens_in: bool,
     level: String,
+    /// An FP8 release's matrices held coded (`--fp8-coded`: penguin's form where only that fits a plan, `Spread::coded`), else the GPU's own form (plain on an HBM GPU).
+    fp8_coded: bool,
     st: Stage,
     o: Opts,
     inc: u64,
@@ -366,6 +368,16 @@ impl Setup {
         ])
     }
 
+    /// The form the stage holds its weights in, which every stage of one model must share: the level (`level`'s first word), the layout asked (`--layout`'s name, or
+    /// "own": a saved directory's, or the loader's lossless choice for the GPU), and an FP8 release's matrices ("coded", or "gpu": the GPU's own form).
+    fn weights(&self) -> Value {
+        obj(vec![
+            ("level", text(self.level.split(' ').next().unwrap_or_default())),
+            ("layout", text(self.o.layout.map_or("own", |l| l.name()))),
+            ("fp8", text(if self.fp8_coded { "coded" } else { "gpu" })),
+        ])
+    }
+
     fn describe(&self) -> Vec<(&'static str, Value)> {
         let (a, b) = self.st.layers;
         vec![
@@ -373,7 +385,7 @@ impl Setup {
             ("build", obj(vec![("version", text(env!("CARGO_PKG_VERSION"))), ("commit", option_env!("GLYD_SOURCE_COMMIT").filter(|c| !c.is_empty()).map_or(Value::Null, Value::from)), ("development", Value::Bool(cfg!(feature = "dev")))])),
             ("incarnation", text(&format!("{:016x}", self.inc))),
             ("pid", num(std::process::id())),
-            ("model", obj(vec![("dir", text(&self.dir.display().to_string())), ("family", text(self.model.desc.family)), ("layers", num(self.model.layers)), ("hidden", num(self.model.desc.hidden)), ("vocab", num(self.model.desc.vocab)), ("level", text(&self.level))])),
+            ("model", obj(vec![("dir", text(&self.dir.display().to_string())), ("family", text(self.model.desc.family)), ("layers", num(self.model.layers)), ("hidden", num(self.model.desc.hidden)), ("vocab", num(self.model.desc.vocab)), ("level", text(&self.level)), ("weights", self.weights())])),
             ("stage", obj(vec![("layers", list([num(a), num(b)])), ("first", Value::Bool(self.st.first)), ("last", Value::Bool(self.st.last)), ("embedding", Value::Bool(self.st.first)), ("final_norm", Value::Bool(self.st.last)), ("lm_head", Value::Bool(self.st.last)), ("sampling", text(if self.st.last { "greedy (argmax of the bf16 logits); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step)" } else { "none" }))])),
             ("boundary", self.boundary_json()),
             ("state", obj(vec![
@@ -424,7 +436,7 @@ fn layers_arg(a: &Args, nl: usize) -> Result<(usize, usize)> {
     Ok((x, y))
 }
 
-/// `worker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--no-graph]`: the stage on its standard input and output until `exit` or the end of the input.
+/// `worker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--no-graph]`: the stage on its standard input and output until `exit` or the end of the input.
 pub fn worker(a: &Args) -> Result<()> {
     let setup = Arc::new(setup_of(a)?);
     let nl = setup.model.layers;
@@ -556,6 +568,7 @@ fn setup_of(a: &Args) -> Result<Setup> {
     let tokens_in = !st.first && super::reads_tokens(&model.desc, st.layers);
     Ok(Setup {
         level: level_name(&dir, layout)?,
+        fp8_coded: a.has("fp8-coded"),
         max_body,
         defaults: crate::sampler::generation_defaults(&dir),
         dir,
@@ -789,6 +802,10 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 return err("prepared already (unload first)");
             }
             let t0 = Instant::now();
+            // (an FP8 release's matrices coded where the plan says only that fits; the engine's own state, read as each matrix is packed)
+            if s.fp8_coded {
+                crate::fold::f8h_plain_set(Some(false));
+            }
             let mut e = (s.model.make)(s.st, &s.o)?;
             if s.st.last {
                 e.set_head_rows(s.head_rows)?;

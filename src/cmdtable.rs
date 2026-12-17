@@ -843,6 +843,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("fmt"),
     DevFlag::value("fmts"),
     DevFlag::switch("fp8").but(&["ceiling"]),
+    DevFlag::switch("fp8-coded"),
     DevFlag::value("from"),
     DevFlag::value("gain"),
     DevFlag::value("gap-us"),

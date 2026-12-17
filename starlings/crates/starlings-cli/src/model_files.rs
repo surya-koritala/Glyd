@@ -54,6 +54,44 @@ pub fn digest(model: &Path) -> Result<Digest, String> {
     starlings_protocol::content_hash(&(1u32, assets)).map_err(|e| format!("model identity: {e:?}"))
 }
 
+/// What a model directory holds, in words another machine's are named beside: a pack (its
+/// glyd.json's format and level), or a release (its weight files and their bytes). The words name
+/// files; `digest` is what proves two machines hold the same ones.
+pub fn kind(model: &Path) -> String {
+    let manifest: Option<serde_json::Value> = fs::read(model.join("glyd.json"))
+        .ok()
+        .filter(|b| b.len() <= 1 << 20)
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let word = |v: &serde_json::Value| -> String {
+        v.as_str()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
+            .take(24)
+            .collect()
+    };
+    if let Some(m) = manifest {
+        let level = match word(&m["level"]) {
+            l if l.is_empty() => format!("layout {}", word(&m["layout"])),
+            l => l,
+        };
+        return format!("a {} pack at {level}", word(&m["format"]));
+    }
+    let (mut files, mut bytes) = (0u64, 0u64);
+    for entry in fs::read_dir(model).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".safetensors") {
+            files += 1;
+            bytes += fs::metadata(entry.path()).map_or(0, |m| m.len());
+        }
+    }
+    format!(
+        "a release of {files} weight file{} ({:.1} GB)",
+        if files == 1 { "" } else { "s" },
+        bytes as f64 / 1e9
+    )
+}
+
 pub fn verify(model: &Path, expected: &Digest) -> Result<(), String> {
     if &digest(model)? != expected {
         return Err(
@@ -84,6 +122,15 @@ mod tests {
         }
         let approved = digest(a.path()).unwrap();
         assert_eq!(approved, digest(b.path()).unwrap());
+        assert_eq!(kind(a.path()), "a release of 1 weight file (0.0 GB)");
+        fs::write(
+            a.path().join("glyd.json"),
+            br#"{"format": "glyd-v7", "layout": "i5", "level": "linnet\u001b[2J"}"#,
+        )
+        .unwrap();
+        assert_eq!(kind(a.path()), "a glyd-v7 pack at linnet2J");
+        assert_ne!(digest(a.path()).unwrap(), approved);
+        fs::remove_file(a.path().join("glyd.json")).unwrap();
         for name in [
             "model.safetensors",
             "config.json",
