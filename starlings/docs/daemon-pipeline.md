@@ -80,9 +80,30 @@ GPU each, which do not reach each other directly, and asks its approved engine
 (`spread.cuts`, one GPU each, in order) are the machines' layers. With one release on every
 machine, the same numbers give every machine the same plan. A plan the cluster does not run yet is
 refused in words: experts or layers kept in the computer's memory, every layer split across the
-GPUs, matrices held in a smaller form than released, a plan on fewer machines than were started,
-or a model one GPU holds whole (serve it there). `--machines 1` plans two stages on this
-machine's GPUs (two GPUs, or two halves of one) the same way.
+GPUs, a plan on fewer machines than were started, or a model one GPU holds whole (serve it
+there). `--machines 1` plans two stages on this machine's GPUs (two GPUs, or two halves of one)
+the same way.
+
+The level is chosen as on one machine: `--model NAME:LEVEL` names penguin, kestrel, linnet or
+wren; with none named the planner takes the best level the machines hold together (never
+hummingbird, which a stage does not load and `:hummingbird` is refused). The plan says the level
+and its form (kestrel, linnet and wren in six-, five- and four-bit codes; penguin lossless,
+coded, or 12-bit where the plan holds bf16 matrices so, and an FP8 release's matrices coded where
+only that fits), and every machine prints it. The plan code carries it: each other machine plans
+at that level and refuses another (its own `:LEVEL`, or a plan of its engine at another form), and
+each stage is launched with it (`rangeworker --layout L [--fp8-coded]`). Before anything starts,
+each machine's engine describes a stage, and a stage that would load another level, layout or
+FP8 form (a saved pack of another level, say) is refused with the plan's level and its files
+named. A stage packs its own layers at load from the release (or reads them from a saved pack of
+that level), and reads only its own layers' tensors into memory.
+
+Every machine hashes its model directory (every file at its root and the chat templates, each
+whole) and the codes carry the hash and what the files are (a release of N weight files, or a
+pack's format and level); two machines whose hashes differ are refused with both named. Equal
+hashes prove the two machines hold byte-identical files when each hashed them. They do not prove
+the files are the publisher's (nothing is signed), that a file is not changed after the check
+while a stage runs, or that two builds read them alike (the release check and the engine digest
+cover that), and a pack of a level is only as faithful as the release it was made from.
 
 A machine's numbers are its own word: each is bounded (a GPU of 1 GiB to 1 TiB, at most that free,
 a name of 64 printable characters, at most 64 TiB of the computer's memory free) before the
@@ -99,7 +120,8 @@ refused with both machines named, before any stage starts.
 Each other machine shows its GPU and asks before it sends its code, then shows the plan and asks
 before it serves its layers (`--yes` skips both). The first machine always asks for each other
 node's check before it approves it. Each machine runs only the stage its own operator confirmed.
-A pipeline of more than two stages drafts nothing.
+A pipeline of more than two stages drafts nothing, and neither does one at a level other than
+linnet (the only level whose verify pass the engine has checked bit for bit).
 
 A rerun of either command reuses its saved enrollment and split after checking the checkpoint
 contents and the saved layers. `up` also checks the context, sessions, drafts, host and number of

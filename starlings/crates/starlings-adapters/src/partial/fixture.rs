@@ -104,7 +104,12 @@ pub fn fit() {
         .as_array()
         .map(|g| g.iter().filter_map(|g| g["free_gib"].as_f64()).collect())
         .unwrap_or_default();
-    // (the model as `MODEL:LEVEL`)
+    // (the model as `MODEL:LEVEL`; the stand-in plans penguin where none is named)
+    let level = args
+        .get(2)
+        .and_then(|m| m.rsplit_once(':'))
+        .map_or("penguin", |(_, l)| l)
+        .to_owned();
     let layers = args
         .get(2)
         .map(|m| m.rsplit_once(':').map_or(m.as_str(), |(dir, _)| dir))
@@ -143,6 +148,10 @@ pub fn fit() {
             "twelve": false, "host_bytes": 0},
             "placement_gpus": {"peer": false, "devices": devices}})
     };
+    let mut plan = plan;
+    if plan.get("plan").is_none() {
+        plan["level"] = level.into();
+    }
     println!("{plan}");
     // (a refusal, as the engine's: its words on standard error, exit 3)
     if plan["plan"].is_null() && plan.get("plan").is_some() {
@@ -188,6 +197,24 @@ pub fn run() {
         .filter(|w| !w.is_empty() && w[0] >= 2 && w.iter().all(|&n| n > 0))
         .unwrap_or(vec![HIDDEN, HIDDEN]);
     let words: u64 = widths.iter().sum();
+    // (the form the stage holds its weights in, as the engine describes it: the level of its
+    // `--layout`, penguin where none; a saved pack's own, its glyd.json's)
+    let layout = value("--layout");
+    let level = match layout.as_str() {
+        "i6" => "kestrel",
+        "i5" => "linnet",
+        "i4" => "wren",
+        _ => "penguin",
+    };
+    let saved = std::fs::read(std::path::Path::new(&value("--model")).join("glyd.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|m| m["level"].as_str().map(str::to_owned));
+    let weights = json!({
+        "level": saved.unwrap_or_else(|| level.into()),
+        "layout": if layout.is_empty() { "own" } else { layout.as_str() },
+        "fp8": if args.iter().any(|a| a == "--fp8-coded") { "coded" } else { "gpu" },
+    });
     let tensors: Vec<Value> = widths
         .iter()
         .enumerate()
@@ -226,7 +253,8 @@ pub fn run() {
             "describe" => json!({"protocol": "glyd-range/1", "build": {"version": "fixture"},
                 "incarnation": incarnation, "pid": std::process::id(),
                 "model": {"dir": value("--model"), "family": "Fixture", "layers": total,
-                    "hidden": HIDDEN, "vocab": VOCAB, "level": "fixture"},
+                    "hidden": HIDDEN, "vocab": VOCAB, "level": "fixture",
+                    "weights": weights},
                 "stage": {"layers": layers, "first": first, "last": last},
                 "boundary": {"dtype": "bf16", "bytes_per_row": 2 * words, "tensors": tensors,
                     "tokens": false},

@@ -89,7 +89,7 @@ where the model has them, as before this change; their boundary is not reduced t
 ## The process and its protocol
 
 ```
-glyd-engine rangeworker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--no-graph]
+glyd-engine rangeworker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--no-graph]
 ```
 
 MODEL is a directory (a glyd/NAME-LEVEL snapshot, a lossless glyd-v4 save, or a bf16 checkpoint packed at load) or a Hub
@@ -97,7 +97,9 @@ id in the cache; `ORG/NAME:level` takes glyd/NAME-level from the cache. `--head-
 default): the most rows the last stage's head runs on in one chunk; each row more costs the last stage `vocab x 2 + 8`
 bytes and the LM head's workspace for that many rows where it needs more (Qwen3.5-9B linnet, `--head-rows 8`: 3,476,536
 bytes more scratch, the workspace unchanged). `--sessions N` (1 or 2; 1 by default): the sessions open at once, each with
-its own KV, states and graph, made at `prepare` ([two sessions a stage](#two-sessions-a-stage---sessions-2)). The worker loads nothing until `prepare`. Its
+its own KV, states and graph, made at `prepare` ([two sessions a stage](#two-sessions-a-stage---sessions-2)). `--layout L` packs a checkpoint
+at load in that layout (`i6` kestrel, `i5` linnet, `i4` wren, `mma` or `mma12` penguin; a saved directory keeps its own);
+`--fp8-coded` holds an FP8 release's matrices coded (the same values in about 7 bits of 8) where a plan says only that fits, as `serve` does. The worker loads nothing until `prepare`. Its
 standard input and output carry frames; its standard error is its own lines (the load's, errors'). `--no-graph` is a
 development build's.
 
@@ -109,7 +111,7 @@ before anything is allocated, and the worker ends (the stream is not trusted pas
 
 | op | request | reply |
 | :--- | :--- | :--- |
-| `describe` | | `protocol`, `build`, `incarnation`, `pid`, `model` (dir, family, layers, hidden, vocab, level), `stage` (layers, first, last, embedding, final_norm, lm_head, sampling), `boundary` (dtype, byte_layout, bytes_per_row, tensors, tokens, in, out, positions), `state` (kv, recurrent, reset, verify), `limits` (context_tokens, chunk_tokens, max_head_bytes, max_body_bytes, sessions: `--sessions`, 1 by default, kept_replies, kept_reply_bytes, head_rows: the last stage's `--head-rows`, 0 on the others, verify_rows: 8), `ops`, `device` |
+| `describe` | | `protocol`, `build`, `incarnation`, `pid`, `model` (dir, family, layers, hidden, vocab, level, weights: the level, the layout asked or `own`, and `fp8` `coded` or `gpu`, which every stage of one cluster must share), `stage` (layers, first, last, embedding, final_norm, lm_head, sampling), `boundary` (dtype, byte_layout, bytes_per_row, tensors, tokens, in, out, positions), `state` (kv, recurrent, reset, verify), `limits` (context_tokens, chunk_tokens, max_head_bytes, max_body_bytes, sessions: `--sessions`, 1 by default, kept_replies, kept_reply_bytes, head_rows: the last stage's `--head-rows`, 0 on the others, verify_rows: 8), `ops`, `device` |
 | `inspect` | | `available` false before `prepare`; after it: `layers` [{layer, kind, weights_bytes, kv_bytes_per_token, state_bytes}], `embedding_bytes`, `lm_head_bytes`, `small_tensors_bytes`, `kv_bytes_per_token`, `state_bytes`, `boundary_bytes_per_token`, and the allocation (below) |
 | `prepare` | | loads the stage: `instance` (a handle), `load_s`, `describe`, `weights_bytes`, `kv_bytes`, `state_bytes`, `scratch_bytes`, `engine_bytes`, `peak_bytes`, `device` {name, compute_capability, free_bytes, total_bytes}. A second `prepare` is refused until `unload` |
 | `commit` | `instance` | `committed`, `ready`. Nothing runs before it |
