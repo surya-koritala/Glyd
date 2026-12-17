@@ -76,7 +76,19 @@ pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
     std::process::exit(0);
 }
 
+/// `glyd serve` given no model, where the environment names one (`GLYD_MODEL`): the model it serves. A platform starts the container's program with the one word `serve`
+/// (SageMaker runs `IMAGE serve`), and the model it serves is a setting of the deployment, an environment variable, as the platform's settings are. A model on the
+/// command line is the command line's.
+pub(crate) fn model_from_env(a: &mut Args, env: &dyn Fn(&str) -> Option<String>) {
+    if a.pos.len() == 1 && a.pos[0] == "serve" {
+        if let Some(m) = env("GLYD_MODEL").map(|m| m.trim().to_string()).filter(|m| !m.is_empty()) {
+            a.pos.push(m);
+        }
+    }
+}
+
 pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
+    model_from_env(&mut a, &|k| std::env::var(k).ok());
     // (the flags as given: what a variant, the environment, the config file and a model's name add below are the command's own)
     let given: Vec<String> = a.flags.iter().map(|(k, _)| k.clone()).collect();
     // a flag that nothing reads (a slip of the hand, or a flag of a later release) is refused before anything is read or started: `serve MODEL --exact-reply` once
@@ -253,6 +265,28 @@ fn refusal_of(prog: &str, c: &str, given: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `glyd serve` with no model serves the one `GLYD_MODEL` names: a platform runs the container with `serve` alone (SageMaker: `IMAGE serve`). A model on the command
+    /// line is the command line's, another command is not given one, and with no variable it is as it was.
+    #[test]
+    fn serve_alone_serves_the_model_the_environment_names() {
+        let env = |k: &str| (k == "GLYD_MODEL").then(|| " org/m:linnet ".to_string());
+        let words = |w: &[&str]| Args::from(w.iter().map(|x| x.to_string()));
+        let mut a = words(&["serve", "--host", "0.0.0.0"]);
+        model_from_env(&mut a, &env);
+        assert_eq!(a.pos, ["serve", "org/m:linnet"], "the model is the variable's, trimmed");
+        let mut a = words(&["serve", "other/model"]);
+        model_from_env(&mut a, &env);
+        assert_eq!(a.pos, ["serve", "other/model"], "a model on the command line is the command line's");
+        let mut a = words(&["run"]);
+        model_from_env(&mut a, &env);
+        assert_eq!(a.pos, ["run"], "only serve reads it");
+        for none in [None, Some(""), Some("  ")] {
+            let mut a = words(&["serve"]);
+            model_from_env(&mut a, &|_| none.map(str::to_string));
+            assert_eq!(a.pos, ["serve"], "no model, as it was: {none:?}");
+        }
+    }
 
     /// `glyd-engine pack MODEL DIR --layout hummingbird --usage FILE` is the engine's own development command, not glyd-gpu's `pack` of the table: its flags
     /// are not refused by the table's row (the GPU job's hummingbird pack was refused so); a command of the table is still held to its row.

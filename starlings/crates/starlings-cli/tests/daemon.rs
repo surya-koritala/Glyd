@@ -1611,10 +1611,23 @@ fn production_route(mode: &str) {
     chat.max_tokens = BoundedU32::new(4).unwrap();
     let mut unsupported = serde_json::to_value(&chat).unwrap();
     unsupported["tools"] = serde_json::json!([]);
-    assert!(send(&unsupported).starts_with("HTTP/1.1 400"));
+    let refused = send(&unsupported);
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    // (#1316: the refusal names the field)
+    assert!(
+        refused.contains("`tools` is not taken by this cluster"),
+        "{refused}"
+    );
     let mut wrong_model = chat.clone();
     wrong_model.model = byte_digest(b"different model").to_string();
-    assert!(request(&wrong_model).starts_with("HTTP/1.1 403"));
+    let refused = request(&wrong_model);
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    assert!(refused.contains("`model` must be "), "{refused}");
+    let mut no_seed = serde_json::to_value(&chat).unwrap();
+    no_seed.as_object_mut().unwrap().remove("seed");
+    let refused = send(&no_seed);
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    assert!(refused.contains("`seed` is required here"), "{refused}");
     mutation_once(
         &authority.state,
         &["cluster", "revoke-token", token_file.to_str().unwrap()],
@@ -5419,6 +5432,96 @@ fn pipeline_fake_engine_a_killed_stage_or_engine_fails_its_requests_and_serves_a
     );
     assert_eq!(sse_text(&last), "ffffffff");
     assert_eq!(stage_state(&cluster.workers[0])["state"], "ready");
+    cluster.stop();
+}
+
+/// #1316: a stage's engine killed while the stage is idle, as on three machines: the stage starts
+/// a new one by itself, which takes longer to load than a connection's handshake waits (12 s
+/// here; a release's layers take that and more). A request asked at once, and every 0.5 s after,
+/// is refused as not ready (503, to be tried again) within moments, never lost after the
+/// handshake's 10 s (WORKER_LOST, as the run found); once the new engine has loaded the next is
+/// served, the stage's daemon never restarted and no launch reported as failed. (The stand-in
+/// that loads at once, and tests that asked only once the stage said "ready", did not show it.)
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+fn pipeline_fake_engine_a_request_while_a_stage_loads_again_is_refused_as_not_ready_then_served() {
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let load = Duration::from_secs(12);
+    // (in the directory the stand-in's model is made in)
+    fs::create_dir_all(model.join("fixture-model")).unwrap();
+    fs::write(
+        model.join("fixture-model/fixture-prepare-ms"),
+        load.as_millis().to_string(),
+    )
+    .unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (128, 4, 32, 40),
+        1,
+    );
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 5000, vec![], None, 0);
+    let (first, _) = cluster.chat("hello one", 8, (0.0, 1.0, 1), true);
+    assert!(
+        first.trim_end().ends_with("data: [DONE]"),
+        "{first}\n{}",
+        cluster.logs()
+    );
+    let daemon = cluster.workers[1].child.id();
+    let children = || -> Vec<u32> {
+        let pids = Command::new("pgrep")
+            .args(["-P", &daemon.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&pids.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    };
+    let engine = children()[0];
+    assert!(
+        Command::new("kill")
+            .args(["-9", &engine.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let killed = Instant::now();
+    let mut refused = 0;
+    let served = loop {
+        let (reply, elapsed) = cluster.chat("hello again", 8, (0.0, 1.0, 1), true);
+        if reply.trim_end().ends_with("data: [DONE]") {
+            break reply;
+        }
+        assert!(
+            reply.starts_with("HTTP/1.1 503") && reply.contains(r#""retryable":true"#),
+            "a request while the stage loads again: {reply}\n{}",
+            cluster.logs()
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "refused after {elapsed:?}: {reply}"
+        );
+        refused += 1;
+        assert!(
+            killed.elapsed() < load + Duration::from_secs(30),
+            "not served after the restart\n{}",
+            cluster.logs()
+        );
+        thread::sleep(Duration::from_millis(500));
+    };
+    assert_eq!(sse_text(&served), "ffffffff");
+    assert!(refused > 0, "served while the engine loaded");
+    assert!(killed.elapsed() >= load);
+    let logs = cluster.logs();
+    assert!(logs.contains("STAGE_ENGINE_RESTART layers=1..2"), "{logs}");
+    assert!(!logs.contains("STAGE_LAUNCH"), "{logs}");
+    assert_eq!(cluster.workers[1].child.id(), daemon);
+    assert!(!children().contains(&engine));
     cluster.stop();
 }
 

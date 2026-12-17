@@ -313,39 +313,64 @@ pub fn plan(
         .and_then(|d| d.write_atomic_durable("machine.json", &bytes))
         .map_err(|e| format!("{}: {e:?}", dir.display()))?;
     let file = dir.join("machine.json");
-    let mut tagged = model.as_os_str().to_owned();
-    if let Some(level) = level {
-        tagged.push(format!(":{level}"));
-    }
-    let mut command = Command::new(engine);
-    command
-        .arg("fit")
-        .arg(tagged)
-        .arg("--machine")
-        .arg(&file)
-        .args(["--json", "--context", &context.to_string()])
-        .args(["--users", &sessions.to_string()])
-        .env_clear()
-        .envs(environment)
-        .env("GLYD_NO_PROBE", "1")
-        .stdin(Stdio::null());
-    if let Some(path) = std::env::var_os("PATH") {
-        command.env("PATH", path);
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        command.env("HOME", home);
-    }
-    let out = command
-        .output()
-        .map_err(|e| format!("{} fit: {e}", engine.display()))?;
-    if out.stdout.len() > MAX_ANSWER {
-        return Err("the engine's plan is too long to read".into());
-    }
-    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    // (a refusal's words are on its standard error: its first lines)
-    let said = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).into_owned();
+    let tagged = |level: Option<&str>| {
+        let mut tagged = model.as_os_str().to_owned();
+        if let Some(level) = level {
+            tagged.push(format!(":{level}"));
+        }
+        tagged
+    };
+    let ask = |level: Option<&str>, context: u32| -> Result<(serde_json::Value, String)> {
+        let mut command = Command::new(engine);
+        command
+            .arg("fit")
+            .arg(tagged(level))
+            .arg("--machine")
+            .arg(&file)
+            .args(["--json", "--context", &context.to_string()])
+            .args(["--users", &sessions.to_string()])
+            .env_clear()
+            .envs(environment)
+            .env("GLYD_NO_PROBE", "1")
+            .stdin(Stdio::null());
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            command.env("HOME", home);
+        }
+        let out = command
+            .output()
+            .map_err(|e| format!("{} fit: {e}", engine.display()))?;
+        if out.stdout.len() > MAX_ANSWER {
+            return Err("the engine's plan is too long to read".into());
+        }
+        let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        // (a refusal's words are on its standard error: its first lines)
+        let said = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).into_owned();
+        Ok((answer, said))
+    };
+    let (answer, said) = ask(level, context)?;
     let plan = read(&answer, &said, members, layers)?;
-    sessions_held(&answer, sessions)?;
+    if let Err(words) = sessions_held(&answer, sessions) {
+        // #1316: and the longest context at which the same level holds every session, where
+        // there is one (the engine's own plan, asked again at shorter contexts)
+        let level = plan.form.level.clone();
+        let holds = |context: u32| {
+            ask(Some(&level), context).is_ok_and(|(answer, said)| {
+                read(&answer, &said, members, layers).is_ok()
+                    && sessions_held(&answer, sessions).is_ok()
+            })
+        };
+        return Err(match longest(context, holds) {
+            Some(fits) => format!(
+                "{words}; at {} the longest context that holds all {sessions} is {fits} tokens \
+                 (--ctx {fits})",
+                plan.form.words()
+            ),
+            None => words,
+        });
+    }
     match level {
         Some(named) if named != plan.form.level => Err(format!(
             "the engine plans {} where {} was named",
@@ -355,6 +380,30 @@ pub fn plan(
         _ => Ok(plan),
     }
 }
+
+/// The longest context below `context`, in steps of CONTEXT_STEP tokens, at which `holds`, where
+/// any does (`holds` is taken to hold at every context below one where it holds): at most a
+/// dozen asks.
+pub fn longest(context: u32, holds: impl Fn(u32) -> bool) -> Option<u32> {
+    // (low: the most steps known to hold; high: the least known not to, the first at or past
+    // `context`, which does not)
+    let mut high = context.saturating_sub(1) / CONTEXT_STEP + 1;
+    if high <= 1 || !holds(CONTEXT_STEP) {
+        return None;
+    }
+    let mut low = 1;
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if holds(mid * CONTEXT_STEP) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Some(low * CONTEXT_STEP)
+}
+/// The step of `longest`'s contexts.
+const CONTEXT_STEP: u32 = 1024;
 
 /// That the engine's plan holds every session asked at once (its `users`). Each stage is started
 /// with all of them (`--sessions`), each its own keys and values beside the stage's layers; where
@@ -703,6 +752,32 @@ mod tests {
     /// #1316: a plan that holds fewer sessions than the stages are started with is refused before
     /// any stage loads (a stage whose sessions' keys and values the plan did not count runs out
     /// of GPU memory at load); one that holds them all, or more, is taken.
+    /// #1316: a context that does not hold every session is refused with the longest that
+    /// would (in steps of 1024 tokens, the engine asked about a dozen times at most), or none
+    /// where not even the shortest step holds them.
+    #[test]
+    fn the_longest_context_that_holds_every_session_is_found() {
+        let asked = std::cell::Cell::new(0);
+        let asked = &asked;
+        let up_to = |most: u32| {
+            move |context: u32| {
+                asked.set(asked.get() + 1);
+                context <= most
+            }
+        };
+        assert_eq!(longest(131_072, up_to(100_000)), Some(99_328));
+        assert!(asked.get() <= 9, "{}", asked.get());
+        assert_eq!(longest(131_072, up_to(1024)), Some(1024));
+        assert_eq!(longest(131_072, up_to(130_048)), Some(130_048));
+        assert_eq!(longest(131_072, up_to(1000)), None);
+        assert_eq!(longest(2048, up_to(1500)), Some(1024));
+        assert_eq!(
+            longest(1024, up_to(4096)),
+            None,
+            "only contexts below the one asked"
+        );
+    }
+
     #[test]
     fn a_plan_that_holds_fewer_sessions_than_asked_is_refused() {
         let held = |users: u64| {

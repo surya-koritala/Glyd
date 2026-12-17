@@ -262,7 +262,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("offline", "", "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where, and glyd update puts in place only a release that is staged (HF_HUB_OFFLINE=1 says the same)").global("off").on(&["run", "serve", "batch", "pull", "rm", "service", "fit", "doctor", "names", "update", "supports", "preflight", "prepare", "costs", "verify"]),
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none").on(&["serve"]),
     Flag::new("platform-answer-bytes", "N", "the most bytes one request on a managed platform's route (a Vertex prediction, a KServe inference) may hold of its answers, counted as they are made: past it 400, and a client's requests hold at most 4 times it, all of them 16 times").model("33554432 (32 MiB)").on(&["serve"]),
-    Flag::new("platform-routes", "LIST", "a managed platform's routes beside the API, between commas: vertex (its prediction and health routes, and its port: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on").model("none").on(&["serve"]),
+    Flag::new("platform-routes", "LIST", "a managed platform's routes beside the API, between commas: vertex (its prediction and health routes: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on. A platform named gives the port the server listens on where --port is not given: vertex AIP_HTTP_PORT, kserve PORT, SAGEMAKER_BIND_TO_PORT wherever it is set, else 8080").model("none").on(&["serve"]),
     Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service").on(&["run", "serve", "ps", "stop", "kv", "service", "bench", "connect"]),
     Flag::new("prefill-schedule-interval", "N", "prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token").model("1 (every round)").on(&["serve", "service"]),
     Flag::new("presence-penalty", "X", "the default presence_penalty of a request that names none").model("0").on(&["run", "serve", "batch", "service"]),
@@ -377,7 +377,8 @@ pub const CMDS: &[Cmd] = &[
         name: "serve",
         args: "MODEL[:LEVEL]",
         summary: "the OpenAI-compatible API and the chat page",
-        detail: "Also the Anthropic and Ollama request shapes (docs/serve-api.md). GLYD_API_KEY, in the environment, guards /v1. Every flag under Flags below has an environment variable \
+        detail: "Also the Anthropic and Ollama request shapes (docs/serve-api.md). GLYD_API_KEY, in the environment, guards /v1. GLYD_MODEL names the model where none is given on the command line \
+                 (a managed platform runs the container with `serve` alone: docs/serve-api.md, Managed platforms). Every flag under Flags below has an environment variable \
                  (GLYD_ and its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.",
         flags: &[],
         own: &[

@@ -462,6 +462,7 @@ mod tests {
             ("cli.rs", "access_check", &["serve", "service"], &[]),
             ("cli.rs", "access_notes", &["serve"], &[]),
             ("cli.rs", "listen_after", &["serve"], &[]),
+            ("cli.rs", "platform_port", &["serve"], &[]),
             ("cli.rs", "also_on_ollamas_port", &["serve"], &[]),
             ("cli.rs", "operator_of", &["serve", "service"], &[]),
             ("cli.rs", "knobs_of", &["serve", "service"], &[]),

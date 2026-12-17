@@ -230,9 +230,9 @@ jobs:
             # engine's test build from the warm incremental state 139 s, the library's tests at 48 threads in one job 310 s, so one part was 7.5 minutes)
             parts='[{"part":"a","lib":"logits:: costs::"},{"part":"b","lib":"plan:: runtime::"},{"part":"c","rest":true,"targets":true,"glyd":true,"pack":true,"route":true,"linked":true,"skew":true}]'
           elif [ "$GITHUB_HOSTED" = true ]; then
-            parts='[{"part":"logits","lib":"logits::"},{"part":"plan-fit","lib":"plan::tests::fit::"},{"part":"plan","lib":"plan:: runtime:: costs::","skip":"plan::tests::fit::"},{"part":"rest","rest":true},{"part":"targets","targets":true},{"part":"glyd","glyd":true,"skew":true}]'
+            parts='[{"part":"logits","lib":"logits::"},{"part":"plan-fit","lib":"plan::tests::fit::"},{"part":"plan","lib":"plan:: runtime:: costs::","skip":"plan::tests::fit::"},{"part":"rest","rest":true},{"part":"targets","targets":true},{"part":"glyd-pack","pack":true,"skew":true},{"part":"glyd-route","route":true},{"part":"glyd-linked","linked":true}]'
           else
-            parts='[{"part":"tests-a","lib":"plan:: logits:: runtime:: costs::"},{"part":"tests-b","rest":true,"targets":true,"glyd":true,"skew":true}]'
+            parts='[{"part":"tests-a","lib":"plan:: logits:: runtime:: costs::"},{"part":"tests-b","rest":true,"targets":true,"pack":true,"route":true,"linked":true,"skew":true}]'
           fi
           echo "parts=$parts" >> "$GITHUB_OUTPUT"; echo "the engine's parts: $parts"
       - id: diff
@@ -853,16 +853,18 @@ jobs:
           cargo test --profile ci -p glyd-engine --doc
       # (R10: each saved checkpoint of tests/data/packs, every pack format Glyd has written, read as its readers read it and run on the CPU reference of the layer kinds, its
       # logits against the digest recorded for it in glyd-engine/tests/packs; the unit test above holds the same, this prints a line for each format)
+      # (the old part `glyd`, 13.1 minutes in batch 1350: three builds one after another, the engine's program, the Rust glyd's tests and the glyd with the
+      # engine linked in; three parts side by side on GitHub's runners)
       - name: Every pack format loads to its recorded logits on the CPU (src/packcheck.rs)
-        if: matrix.glyd
+        if: matrix.pack
         run: cargo run --profile ci -q -p glyd-engine -- packcheck
       - name: The Rust glyd's routing of the model commands to the engine
-        if: matrix.glyd
+        if: matrix.route
         run: cargo test --profile ci -p glyd --test cli_engine_program
       # (the glyd the release ships, the engine linked into it: help, the manual page, the refusals of flags and the names, as the program says them. The file needs `--features engine`,
       # which no other job builds, so it is a second build of glyd-engine: about a minute on a PC runner)
       - name: The glyd with the engine linked in (its help, manual page, flag refusals and names)
-        if: matrix.glyd
+        if: matrix.linked
         run: cargo test --profile ci -p glyd --features engine --test cli_linked_engine
       # (the skew rule of RELEASING.md, Two releases side by side: the latest published release beside this commit's engine, each serving a small random
       # model on the CPU in turn; the full run's, so every release's commit has passed it before its tag: the contract's `api`, every metric family and every

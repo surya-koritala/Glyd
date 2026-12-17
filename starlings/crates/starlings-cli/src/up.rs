@@ -2108,6 +2108,57 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             &[],
         )?;
     }
+    let place_of = |k: usize| match k.checked_sub(1).and_then(|i| remotes.get(i)) {
+        Some(r) => format!("machine {} ({})", k + 1, r.host),
+        None if many => format!("this machine ({host})"),
+        None => "this machine".into(),
+    };
+    let hosts: Vec<IpAddr> = std::iter::once(host)
+        .chain(remotes.iter().map(|r| r.host))
+        .collect();
+    let opened = |what: String| {
+        if many {
+            let table: Vec<String> = ports(&hosts, o.sessions)
+                .into_iter()
+                .map(|l| format!("\n  {l}"))
+                .collect();
+            format!(
+                "{what}: every request would fail. Let it through (a firewall rule), then start \
+                 again; each machine accepts:{}",
+                table.concat()
+            )
+        } else {
+            format!("{what}: every request would fail")
+        }
+    };
+    // #1316: this machine's path to each other machine's stage is tried as soon as that stage's
+    // daemon has taken its ports, before any engine loads (a closed port was named only after
+    // the loads, 128 s on the second run, and minutes for a larger release).
+    for (k, stage) in endpoints.iter().enumerate().skip(1) {
+        if k.checked_sub(1).and_then(|i| remotes.get(i)).is_none() {
+            continue;
+        }
+        let endpoint = stage.endpoint;
+        // (its daemon first: it runs, and takes its ports, once its join has the plan code,
+        // which its operator pastes; then REACH_WAIT for the path)
+        wait(
+            &stop,
+            Duration::from_secs(900),
+            &format!("{}'s stage to start", place_of(k)),
+            || !sample_of(coordinator, &nodes[k]).is_null(),
+        )?;
+        wait(&stop, REACH_WAIT, "", || {
+            std::net::TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)).is_ok()
+        })
+        .map_err(|_| {
+            opened(format!(
+                "this machine ({host}) cannot reach {} at {endpoint} (TCP {}, where stage {k} \
+                 takes this machine's requests)",
+                place_of(k),
+                endpoint.port()
+            ))
+        })?;
+    }
     println!("Loading the model...");
     for (dir, _) in &locals {
         let mut failed = None;
@@ -2160,46 +2211,6 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
     // this machine's requests to each other machine's stage, and each stage's connection to the
     // next (the last stage's to the first, which a firewall closed on the first run over two
     // machines: both said READY, and every request failed).
-    let place_of = |k: usize| match k.checked_sub(1).and_then(|i| remotes.get(i)) {
-        Some(r) => format!("machine {} ({})", k + 1, r.host),
-        None if many => format!("this machine ({host})"),
-        None => "this machine".into(),
-    };
-    let hosts: Vec<IpAddr> = std::iter::once(host)
-        .chain(remotes.iter().map(|r| r.host))
-        .collect();
-    let opened = |what: String| {
-        if many {
-            let table: Vec<String> = ports(&hosts, o.sessions)
-                .into_iter()
-                .map(|l| format!("\n  {l}"))
-                .collect();
-            format!(
-                "{what}: every request would fail. Let it through (a firewall rule), then start \
-                 again; each machine accepts:{}",
-                table.concat()
-            )
-        } else {
-            format!("{what}: every request would fail")
-        }
-    };
-    for (k, stage) in endpoints.iter().enumerate().skip(1) {
-        if k.checked_sub(1).and_then(|i| remotes.get(i)).is_none() {
-            continue;
-        }
-        let endpoint = stage.endpoint;
-        wait(&stop, REACH_WAIT, "", || {
-            std::net::TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)).is_ok()
-        })
-        .map_err(|_| {
-            opened(format!(
-                "this machine ({host}) cannot reach {} at {endpoint} (TCP {}, where stage {k} \
-                 takes this machine's requests)",
-                place_of(k),
-                endpoint.port()
-            ))
-        })?;
-    }
     for (k, node) in nodes[..stages].iter().enumerate() {
         let next = (k + 1) % stages;
         // (a stage given no places to try says nothing)

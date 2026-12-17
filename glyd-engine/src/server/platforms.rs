@@ -7,13 +7,18 @@
 //!   SGLang's `/vertex_generate` too), takes `{"instances": [...], "parameters": {...}}` and answers `{"predictions": [...]}`: each instance a chat
 //!   (`messages`), a completion (`prompt`, or TGI's `inputs` with its `parameters`) or a string (a prompt), with the request's `parameters` beside its own
 //!   fields, answered as its route answers it (its prediction the chat or completion object); its health route, at `AIP_HEALTH_ROUTE` (`/health` where
-//!   not set), answers as `/ready` does. The server listens on `AIP_HTTP_PORT` where `--port` is not given (`cli::listen_after`).
+//!   not set), answers as `/ready` does.
 //! - KServe's v2 protocol (the Open Inference Protocol, as Triton and KServe's runtimes serve it) for the model served: its metadata
 //!   (`GET /v2/models/NAME`), its readiness (`GET /v2/models/NAME/ready`: 200, or 400 while it loads or drains, the body empty as the protocol has it), and an
 //!   inference of text (`POST /v2/models/NAME/infer`; each with `/versions/V` before its last part too): the texts of its `BYTES` input (`text_input`, or
 //!   its one input of that type) each a completion, its other inputs of one value (`max_tokens`, `temperature`, ...: Triton's TensorRT-LLM backend's names)
 //!   and its `parameters` the completion's fields; the texts written are the output `text_output` (or the one output the request names), `BYTES`, one a
 //!   text. Another model's name is 404.
+//!
+//! The port each platform sets is the one the server listens on where `--port` is not given (`Platforms::port`, read by `cli::listen_after`): Vertex's `AIP_HTTP_PORT`,
+//! SageMaker's `SAGEMAKER_BIND_TO_PORT` (which it sets for a container of a multi-container endpoint; set, it is the port wherever the server runs), KServe's
+//! `PORT` (the one Knative gives a container, which KServe's serverless mode runs it under); where a platform is named and its variable is not set, 8080, which all
+//! three send to.
 //!
 //! Each instance and each text is run by its route's own handler, one after another, at most `MOST` in one request (more is 400), so a request's refusals,
 //! and its sampling are that route's. The request is one for a reply everywhere the API's are (`server::generates`: the bounds of the queue and of what is
@@ -122,6 +127,8 @@ pub struct Platforms {
     pub vertex: Option<(String, String)>,
     /// KServe v2's model routes.
     pub kserve: bool,
+    /// SageMaker named in `--platform-routes` (its routes are on always: it gives the port, `Platforms::port`).
+    pub sagemaker: bool,
     /// The most bytes one request's answers may hold (`--platform-answer-bytes`): `ANSWER_BYTES` where None.
     pub answer_bytes: Option<usize>,
     /// A test's word that the early estimate is not made (`answer_bound`), so that what stops a request is the count of the bytes made alone.
@@ -313,8 +320,8 @@ impl Platforms {
             match w {
                 "vertex" => vertex = true,
                 "kserve" => p.kserve = true,
-                // (on always)
-                "sagemaker" => {}
+                // (its routes are on always: naming it says the server runs there, and so its port)
+                "sagemaker" => p.sagemaker = true,
                 other => return Err(format!("`{other}` is not a platform: vertex, kserve and sagemaker are")),
             }
         }
@@ -360,11 +367,29 @@ impl Platforms {
         (!name.is_empty()).then_some(Route::Kserve { name, version, what })
     }
 
-    /// The port Vertex gives (`AIP_HTTP_PORT`), where its routes are on.
-    pub fn port(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<u16> {
-        self.vertex.as_ref().and(env("AIP_HTTP_PORT")).and_then(|p| p.parse().ok()).filter(|&p| p > 0)
+    /// The port the platforms' environment gives the server (`env`), where `--port` is not given: Vertex's `AIP_HTTP_PORT` where its routes are on, SageMaker's
+    /// `SAGEMAKER_BIND_TO_PORT` wherever it is set (the platform alone sets it), KServe's `PORT` where its routes are on (Knative's variable, which KServe's serverless
+    /// mode sets); the first of them in this order that is set. Where a platform is on or named and none of them is set, `DEFAULT_PORT` (8080: the port Vertex, SageMaker
+    /// and KServe send to); where none is, None (the server's own port). Err: a variable that is not a port, in words.
+    pub fn port(&self, env: &dyn Fn(&str) -> Option<String>) -> std::result::Result<Option<u16>, String> {
+        let names = [(self.vertex.is_some(), "AIP_HTTP_PORT"), (true, "SAGEMAKER_BIND_TO_PORT"), (self.kserve, "PORT")];
+        for (_, name) in names.iter().filter(|(on, _)| *on) {
+            if let Some(v) = env(name) {
+                return v
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .map(Some)
+                    .ok_or_else(|| format!("{name}={v}: not a port (the platform names the one the container listens on, 1 to 65535)"));
+            }
+        }
+        Ok((self.vertex.is_some() || self.kserve || self.sagemaker).then_some(DEFAULT_PORT))
     }
 }
+
+/// The port Vertex AI, SageMaker and KServe send a container's requests to where the platform's environment names none.
+pub const DEFAULT_PORT: u16 = 8080;
 
 /// KServe's model metadata of the model served: its name, no versions, and its one input and output of text.
 pub(super) fn kserve_model(name: &str) -> String {
@@ -948,14 +973,14 @@ mod tests {
     fn the_platforms_routes_are_on_only_where_asked() {
         let none = Platforms::of(None, &env(&[])).unwrap();
         assert_eq!(none, Platforms::default());
-        assert_eq!((none.route("POST", "/vertex"), none.route("GET", "/v2/models/m"), none.port(&env(VERTEX))), (None, None, None));
+        assert_eq!((none.route("POST", "/vertex"), none.route("GET", "/v2/models/m"), none.port(&env(VERTEX))), (None, None, Ok(None)));
         let v = Platforms::of(None, &env(VERTEX)).unwrap();
         assert_eq!(v.vertex, Some(("/v1/endpoints/123/deployedModels/456:predict".into(), "/v1/endpoints/123/deployedModels/456".into())));
         assert_eq!(
             (v.route("POST", "/v1/endpoints/123/deployedModels/456:predict"), v.route("GET", "/v1/endpoints/123/deployedModels/456")),
             (Some(Route::VertexPredict), Some(Route::VertexHealth))
         );
-        assert_eq!((v.port(&env(VERTEX)), v.kserve, v.route("GET", "/v2/models/m")), (Some(8080), false, None));
+        assert_eq!((v.port(&env(VERTEX)), v.kserve, v.route("GET", "/v2/models/m")), (Ok(Some(8080)), false, None));
         let both = Platforms::of(Some("vertex, kserve,sagemaker"), &env(&[])).unwrap();
         assert_eq!((both.vertex.clone(), both.kserve), (Some(("/predict".into(), "/health".into())), true));
         assert_eq!(both.route("GET", "/health"), None, "the server's own /health stays its own");
@@ -970,6 +995,34 @@ mod tests {
         for bad in ["/v1/chat/completions", "predict", "/ping", "/v2/models/m/infer", "/a b"] {
             let e: &'static [(&'static str, &'static str)] = Box::leak(vec![("AIP_PREDICT_ROUTE", bad)].into_boxed_slice());
             assert!(Platforms::of(None, &env(e)).is_err(), "{bad}");
+        }
+    }
+
+    /// The port each platform sets (`Platforms::port`): Vertex's `AIP_HTTP_PORT` where its routes are on, SageMaker's `SAGEMAKER_BIND_TO_PORT` wherever it is set, KServe's
+    /// `PORT` where its routes are on; 8080 where a platform is named and sets none; none (the server's own port) where none is on; a value that is no port is refused,
+    /// naming the variable.
+    #[test]
+    fn each_platform_gives_the_port_the_server_listens_on() {
+        let sm = |flag: &str| Platforms::of(Some(flag), &env(&[])).unwrap();
+        let none = Platforms::default();
+        let pairs: [&'static [(&'static str, &'static str)]; 4] =
+            [&[], &[("SAGEMAKER_BIND_TO_PORT", "8081")], &[("AIP_HTTP_PORT", "8082")], &[("PORT", "8083")]];
+        // (nothing named: SageMaker's variable alone is read, the platform's own, wherever the server runs; the others are not)
+        assert_eq!(pairs.map(|e| none.port(&env(e))), [Ok(None), Ok(Some(8081)), Ok(None), Ok(None)]);
+        // SageMaker named: its variable, else 8080
+        assert_eq!(pairs.map(|e| sm("sagemaker").port(&env(e))), [Ok(Some(8080)), Ok(Some(8081)), Ok(Some(8080)), Ok(Some(8080))]);
+        // Vertex: AIP_HTTP_PORT (its environment says it runs there), else 8080 where the flag names it
+        let v = Platforms::of(None, &env(VERTEX)).unwrap();
+        assert_eq!(v.port(&env(&[("AIP_HTTP_PORT", "9000"), ("AIP_PREDICT_ROUTE", "/predict")])), Ok(Some(9000)));
+        assert_eq!(pairs.map(|e| sm("vertex").port(&env(e))), [Ok(Some(8080)), Ok(Some(8081)), Ok(Some(8082)), Ok(Some(8080))]);
+        // KServe: PORT, else 8080
+        assert_eq!(pairs.map(|e| sm("kserve").port(&env(e))), [Ok(Some(8080)), Ok(Some(8081)), Ok(Some(8080)), Ok(Some(8083))]);
+        // a value that is no port: refused, in the variable's name
+        for (name, bad) in [("PORT", "0"), ("PORT", "http"), ("PORT", "70000"), ("PORT", ""), ("SAGEMAKER_BIND_TO_PORT", "-1")] {
+            let e: &'static [(&'static str, &'static str)] = Box::leak(vec![(name, bad)].into_boxed_slice());
+            let p = if name == "PORT" { sm("kserve") } else { none.clone() };
+            let err = p.port(&env(e)).unwrap_err();
+            assert!(err.contains(&format!("{name}={bad}")) && err.contains("not a port"), "{err}");
         }
     }
 

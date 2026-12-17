@@ -171,10 +171,12 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 - The socket is the owner's alone: it is made with mode 0600 from the moment it exists (the process's umask is 0o177 for the one call that creates it, so there is no
   moment in which another account could open it, and it is checked at once), and each connection's account is checked to be the server's (or root's) beside the mode.
 - Its folder is resolved first (links followed, once) and the socket is made at the resolved path. That folder and every folder above it up to `/` must be the
-  account's own or root's, and none may be writable by the group or others unless it has the sticky bit (as `/tmp`, where the entry below must be the account's or
-  root's): another account that owns or can write one of them could rename the folder, or put a socket of its own in the socket's place, and a client would send its
-  API key there. The start is refused in words that name the folder and why, and say what to do (`mkdir -m 700 ~/.glyd`; `chmod go-w FOLDER`). The chain is looked at
-  before anything is asked of what is in the folder, again right before the socket is made, and after, where it must be the same folder.
+  account's own or root's, and none may be writable by the group or others unless it has the sticky bit and is above the socket's own folder (as `/tmp`, where the
+  entry below must be the account's or root's). The socket's own folder is the account's alone, sticky or not: a socket is made in a folder of one's own in `/tmp`
+  (`mkdir -m 700 /tmp/glyd-$USER`), not in `/tmp`. Another account that owns or can write a folder of the chain could rename the folder, or put a socket of its own in the
+  socket's place, and a client would send its API key there. The start is refused in words that name the folder and why, and say what to do (`mkdir -m 700 ~/.glyd`;
+  `chmod go-w FOLDER`). The chain is looked at before anything is asked of what is in the folder, again right before the socket is made, and after, where it must be
+  the same folder.
 - What is at the path first is looked at without following a link. Nothing: the socket is made. A socket of the account's own that nobody answers on (what a server that was
   killed leaves) is replaced. A socket somebody answers on is a server that runs, and this one does not start. Anything else (a file, a link, a folder, another account's
   socket) is refused in words and left as it was: the server never removes it. The path may be at most as long as the system's socket address holds (107 bytes on Linux, 103
@@ -188,6 +190,8 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 - A request on the socket comes from no address, so the requests that manage the server (`POST /abort_request` with no id, the KV, self-benchmark and adapter routes,
   `/api/create` and `/api/copy`), which are taken from this computer's own address with the account's secret, are refused on it (403, in words), the secret or not.
   Use the server's port for them (`glyd stop` and the service do).
+- A server on a socket has no port: Programs that find a server by its port (`glyd connect`, `glyd kv`, the service's models) do not find it. It is stopped by its signal (SIGTERM drains it
+  as on a port, Ctrl-C ends it) and has no management routes; to manage it, serve on a port.
 
 ## Operations: metrics, readiness and drain
 
@@ -463,15 +467,15 @@ server's key as the API is, where it has one. None of the three platforms has ru
 SDKs shape them (`glyd-engine/src/server/platforms.rs`), and no deploy (SageMaker, Vertex, a KServe InferenceService through the Helm chart) has been made.
 
 - SageMaker (vLLM's, SGLang's and TGI's routes): `POST /invocations` with a chat (`messages`), a completion (`prompt`) or an embedding (`input`) body,
-  answered as that route (streamed where it asks), and `GET`, `POST /ping` as `/health`. SageMaker sends to port 8080: `glyd serve MODEL --host 0.0.0.0
-  --port 8080` (the container's entry point does not yet start a model by itself).
+  answered as that route (streamed where it asks), and `GET`, `POST /ping` as `/health`. These stay on with no flag. SageMaker runs the image with the one word `serve`
+  and sends to port 8080 (`SAGEMAKER_BIND_TO_PORT` where it sets one): see the port below, and [the SageMaker page](guide/src/sagemaker.md).
 - Vertex AI (a custom container; TGI's and SGLang's shapes): `POST` at `AIP_PREDICT_ROUTE` (`/predict` where the flag alone turns it on; `/vertex` and
   `/vertex_generate` too) takes `{"instances": [...], "parameters": {...}}` and answers `{"predictions": [...]}` in order: an instance with `messages` is a
   chat and its prediction the `chat.completion` object; with `prompt`, or TGI's `inputs` with its `parameters` (`max_new_tokens` and the sampling ones),
   or a string, a completion and its prediction the `text_completion` object. The request's `parameters` go beside each instance's own fields (its own
   win); none is streamed. At most 64 instances (400 past it), run one after another; the first that fails is the answer, with its status and error.
   `GET` at `AIP_HEALTH_ROUTE` answers as `/ready` does (200, or 503 while the model loads or the server drains); where it is not set `/health` is the
-  health route. The server listens on `AIP_HTTP_PORT` where no `--port` is given. Vertex's own defaults (`/v1/endpoints/ENDPOINT/deployedModels/MODEL:predict`
+  health route. Vertex's own defaults (`/v1/endpoints/ENDPOINT/deployedModels/MODEL:predict`
   and the same without `:predict`) are taken; a route that is one of the server's own, or not a path, is refused at the start.
 - KServe v2 (the Open Inference Protocol, as Triton and KServe's runtimes serve it), for the model served (its name as `glyd serve` was given it,
   `%2F` for a `/`): `GET /v2/models/NAME` its metadata (`{"name", "versions": [], "platform": "glyd", "inputs": [text_input, BYTES], "outputs":
@@ -482,6 +486,16 @@ SDKs shape them (`glyd-engine/src/server/platforms.rs`), and no deploy (SageMake
   "text_output" (or the one output the request names), "datatype": "BYTES", "shape": [N], "data": [texts]}]}`. Each also with `/versions/V` before its
   last part. Another model's name is 404, an input it does not read 400, in KServe's error body (`{"error": "..."}`). `/v2/health/live`,
   `/v2/health/ready` and `/v2` are as above.
+- The port and the model each platform gives the container's entry point (`glyd`, which each platform runs as `glyd serve ...`): where no `--port` is given, the port is
+  the platform's: Vertex's `AIP_HTTP_PORT` (where its routes are on), SageMaker's `SAGEMAKER_BIND_TO_PORT` (wherever it is set: the platform alone sets it),
+  KServe's `PORT` (the one Knative gives a container; where `kserve` is named); the first of them that is set. Where a platform is named in `--platform-routes` (or
+  Vertex's environment says it runs there) and sets none, 8080, which all three send to. A variable that is no port, or a port that is taken, ends the start in words
+  (the platform sends to that port alone: no other is tried), and `--port` goes over them. The model is the command line's; where `glyd serve` is run with none, the
+  environment's `GLYD_MODEL` (SageMaker runs the image as `serve`, and nothing else: its model is a setting of the deployment). The address is not the platform's to
+  say: a container is reached from outside by `--host 0.0.0.0` (`GLYD_HOST`), which needs a key or `--insecure-no-auth` (`GLYD_INSECURE_NO_AUTH=1`): SageMaker and
+  Vertex authenticate their callers themselves and pass no key of the server's, so a deployment there is open on the platform's private network, and its port is
+  published nowhere else; the same image run anywhere else with those settings is open on 0.0.0.0. KServe's ingress does not authenticate by default: give the
+  server a key from a Secret (`GLYD_API_KEY`), and keep the open form for an ingress set to authenticate (the KServe page says what that takes). A page for each platform: [SageMaker](guide/src/sagemaker.md), [Vertex AI](guide/src/vertex.md), [KServe](guide/src/kserve.md).
 - The bytes a prediction's or an inference's answers hold are counted as they are made: each token's text, its log-probabilities (with their `bytes`)
   and its ids, as the answer writes them, before they are held, and each instance's answer as it is written; a prompt's echo and its ids before it
   runs. One request's answers may hold `--platform-answer-bytes` (32 MiB where not given); one client's requests (its address, an IPv6 one by its /64)
@@ -1226,6 +1240,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   chat may run to the context's end, a plain completion stops at 16 tokens (the legacy default).
 - Sampling: temperature 0 is greedy; seed, top_p, top_k, min_p, the penalties, logit_bias, allowed_token_ids, stop,
   stop_token_ids, ignore_eos as vLLM takes them; llama.cpp's later samplers and their order (The samplers and their order, below).
+- `draft` (the engine's own field, chat and completions): `false` turns speculative decoding off for the request, its tokens made a step each. Drafted
+  or not, a greedy reply is the same tokens and a sampled one is drawn from the same distribution; `--no-draft` turns it off for every request.
 - `bad_words` (vLLM's field, chat and completions): a list of words the reply may not write. Each is made tokens as vLLM makes them (its start's white
   space taken off, as it begins a text, and after a space where that is another first token of as many tokens), and a word's last token is taken out of
   each step's row where the reply's tokens so far end with the rest of the word (a word of one token: always), on the host's row and on what a GPU puts on
