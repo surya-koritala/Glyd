@@ -114,7 +114,8 @@ fn plain_name(s: &str) -> bool {
 }
 
 /// The server on `host`: at `port`, or where none is given at the first of 8000 to 8020, then 11434, that answers as Glyd does (`/v1/models` with `owned_by` glyd). `None` where there is none. Each port is asked without
-/// the key first, and the key goes only to a port whose refusal is a Glyd server's, on this computer's own address: another program on these ports is never sent it.
+/// the key first, and the key goes only to a port whose refusal is a Glyd server's, on this computer's own address, and that proves this account's secret
+/// (a `glyd serve` or the service; over TLS, its certificate): another program on these ports is never sent it.
 pub fn find(host: &str, port: Option<u16>, key: Option<&str>) -> Option<Found> {
     find_with(host, port, key, None)
 }
@@ -128,10 +129,25 @@ pub fn find_with(host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(
         let at = format!("{host}:{p}");
         let body = match get(addr, &at, "/v1/models", None, cfg) {
             Some((200, body)) => body,
-            Some((401, refusal)) if refusal.contains(KEY_REFUSAL) && is_loopback(host) => match key.and_then(|k| get(addr, &at, "/v1/models", Some(k), cfg)) {
-                Some((200, body)) => body,
-                _ => continue,
-            },
+            // (a refusal's words prove nothing, any program can say them: the key goes over plain HTTP only to a Glyd of this account that proves its
+            // secret for this address and port (#1295); over TLS, to the server whose certificate the authority given signed)
+            // (a refusal's words prove nothing, any program can say them: over plain HTTP the key goes only on a connection on which a Glyd of this
+            // account proved its secret for this address and port (#1295); over TLS on a connection whose certificate the authority given signed)
+            Some((401, refusal)) if refusal.contains(KEY_REFUSAL) && is_loopback(host) && key.is_some() => {
+                let k = key.unwrap_or_default();
+                let answer = match cfg {
+                    Some(_) => get(addr, &at, "/v1/models", Some(k), cfg).ok_or_else(|| "no answer".to_string()),
+                    None => crate::service::get_proved(addr, "/v1/models", k, Duration::from_secs(3)).map_err(|e| e.words("a Glyd of this account", p)),
+                };
+                match answer {
+                    Ok((200, body)) => body,
+                    Ok(_) => continue,
+                    Err(why) => {
+                        eprintln!("glyd: {why}; the key was not sent to it");
+                        continue;
+                    }
+                }
+            }
             _ => continue,
         };
         let Ok(v) = glyd_gpu::json::parse(&body) else { continue };
@@ -343,6 +359,82 @@ mod tests {
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let all = seen.join().unwrap();
         assert!(all.contains("GET /v1/models") && !all.contains("sk-secret-key") && !all.to_ascii_lowercase().contains("authorization"), "{all}");
+    }
+
+    /// A program that copies a Glyd server's refusal word for word, and answers the challenge with a 200 of its own, is not sent the key (#1295): only a
+    /// server that proves this account's secret is.
+    #[test]
+    fn the_key_is_not_sent_to_a_program_that_copies_glyds_refusal() {
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = other.local_addr().unwrap().port();
+        let seen = std::thread::spawn(move || {
+            let mut all = String::new();
+            for _ in 0..4 {
+                let Ok((mut c, _)) = other.accept() else { break };
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let got = String::from_utf8_lossy(&buf[..n]).to_string();
+                all.push_str(&got);
+                let body = if got.starts_with("GET /health") {
+                    r#"{"status":"ok","proof":"0000000000000000000000000000000000000000000000000000000000000000"}"#.to_string()
+                } else {
+                    format!(r#"{{"error":{{"message":"{KEY_REFUSAL} Authorization: Bearer KEY"}}}}"#)
+                };
+                let code = if got.starts_with("GET /health") { "200 OK" } else { "401 Unauthorized" };
+                let _ = c.write_all(format!("HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+            all
+        });
+        assert_eq!(find("127.0.0.1", Some(port), Some("sk-secret-key")), None);
+        for _ in 0..4 {
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        }
+        let all = seen.join().unwrap();
+        assert!(all.contains("GET /v1/models") && all.contains("GET /health?challenge="), "{all}");
+        assert!(!all.contains("sk-secret-key") && !all.to_ascii_lowercase().contains("authorization"), "{all}");
+    }
+
+    /// A program that answers the proof as this account's Glyd would (here it knows the tests' secret: a stand-in for a relay of the real server's
+    /// proof), and hands the port to another program for every connection after: the key goes on the proved connection alone, and the other program
+    /// receives nothing (#1295). Before, the key went on a new connection after the proof.
+    #[test]
+    fn the_key_goes_on_the_connection_that_proved_the_secret() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (proved, other) = (std::sync::Arc::new(std::sync::Mutex::new(String::new())), std::sync::Arc::new(std::sync::Mutex::new(String::new())));
+        let (p2, o2) = (proved.clone(), other.clone());
+        std::thread::spawn(move || {
+            let read = |c: &mut std::net::TcpStream| {
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                String::from_utf8_lossy(&buf[..n]).to_string()
+            };
+            for (i, c) in l.incoming().flatten().enumerate().take(4) {
+                let mut c = c;
+                let got = read(&mut c);
+                if i == 0 {
+                    let body = format!(r#"{{"error":{{"message":"{KEY_REFUSAL} Authorization: Bearer KEY"}}}}"#);
+                    let _ = c.write_all(format!("HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+                } else if let Some(ch) =
+                    got.split("challenge=").nth(1).filter(|_| got.contains("&port=")).map(|r| r.split('&').next().unwrap_or("").to_string())
+                {
+                    let body = format!(r#"{{"status":"ok","proof":"{}"}}"#, crate::service::tests::serve_proof_for_test(port, &ch));
+                    let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len()).as_bytes());
+                    let after = read(&mut c);
+                    p2.lock().unwrap().push_str(&after);
+                    let models = r#"{"object":"list","data":[{"id":"m","object":"model","owned_by":"glyd"}]}"#;
+                    let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{models}", models.len()).as_bytes());
+                } else {
+                    o2.lock().unwrap().push_str(&got);
+                }
+            }
+        });
+        let found = find("127.0.0.1", Some(port), Some("sk-secret-key"));
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        assert_eq!(found.map(|f| f.model), Some("m".to_string()));
+        assert!(proved.lock().unwrap().contains("sk-secret-key"), "the key on the proved connection");
+        assert!(!other.lock().unwrap().contains("sk-secret-key"), "{}", other.lock().unwrap());
     }
 
     #[test]
