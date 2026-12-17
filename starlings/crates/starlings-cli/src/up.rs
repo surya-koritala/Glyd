@@ -312,10 +312,17 @@ fn same_release(here: &str, there: &str) -> Result<()> {
     if here == there {
         return Ok(());
     }
+    // (the other machine's words, printed escaped and cut short: a code from elsewhere does not
+    // write to this terminal)
     let theirs = if there.is_empty() {
         "a release from before this check".to_owned()
     } else {
-        format!("Glyd {there}")
+        let shown: String = there
+            .chars()
+            .take(40)
+            .flat_map(char::escape_default)
+            .collect();
+        format!("Glyd {shown}")
     };
     Err(format!(
         "this machine runs Glyd {here} and the other machine {theirs}: a cluster runs one \
@@ -1673,6 +1680,11 @@ mod tests {
             e.contains("Glyd 0.40.0") && e.contains("before this check"),
             "{e}"
         );
+        // (the other machine's string is printed escaped and cut short: no terminal control)
+        let e = super::same_release("0.40.0", &format!("0.39\u{1b}[2J{}", "9".repeat(100)))
+            .unwrap_err();
+        assert!(!e.contains('\u{1b}') && e.contains("\\u{1b}"), "{e}");
+        assert!(!e.contains(&"9".repeat(40)), "{e}");
         // (a code from a release before the field reads with none)
         let old: super::ApprovalCode = serde_json::from_value(serde_json::json!({"node": "n",
             "fingerprint": "f", "host": "10.0.0.2", "engine": "0".repeat(64),
