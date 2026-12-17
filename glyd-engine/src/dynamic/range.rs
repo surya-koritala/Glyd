@@ -2094,8 +2094,17 @@ pub fn rangecheck(a: &Args) -> Result<()> {
             w0.call("tokenize", vec![("text", text(say)), ("chat", Value::Bool(true))], vec![])?.head.get("ids").and_then(Value::as_u64s).unwrap_or_default();
         let shown = w0.call("detokenize", vec![("ids", list(chat.iter().map(|&x| num(x)))), ("skip_special", Value::Bool(false))], vec![])?;
         let shown = get_str(&shown.head, "text").unwrap_or("").to_string();
-        if !(chat.len() > ids.len() && shown.contains(say) && shown.contains("user")) {
-            return err(format!("tokenize as a chat: {} ids, {shown:?}", chat.len()));
+        // (the prompt glyd serve makes of one user message: the model's template with its generation prompt, or serve's lines where it has none)
+        let tok = Tok::load(&dir)?;
+        let want: Vec<u64> = match Chat::load(&dir)? {
+            Some(c) => tok.encode_with(&c.render(&[Message::new("user", say)], true, None)?, false)?,
+            None => tok.encode(&format!("user: {say}\nassistant:"))?,
+        }
+        .into_iter()
+        .map(u64::from)
+        .collect();
+        if !(chat == want && shown.contains(say)) {
+            return err(format!("tokenize as a chat: {} ids, where serve's prompt is {}: {shown:?}", chat.len(), want.len()));
         }
         println!(
             "{}: tokenize {say:?}: {} ids ({t_first:.1} ms, the tokenizer loaded); detokenize: the same text back; as a chat: {} ids, {shown:?}",
