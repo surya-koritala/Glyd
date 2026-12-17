@@ -139,12 +139,10 @@ pub(super) fn activate(session: &mut Session, deadline: Instant) -> Result<Profi
         return Err(Error::Denied);
     }
     let addresses = (socket.local_addr()?, socket.peer_addr()?);
-    let binary = std::fs::File::open(std::env::current_exe()?)?;
-    let length = binary.metadata()?.len();
-    if length > 128 * 1024 * 1024 {
-        return Err(Error::Capacity);
+    let producer_sha256 = producer_digest()?;
+    if Instant::now() >= deadline {
+        return Err(Error::Expired);
     }
-    let producer_sha256 = crate::catalog::fingerprint(binary, length)?;
     session.check()?;
     session.deadline = deadline;
     session.remaining += PROFILE_BYTES - BYTE_LIMIT;
@@ -153,6 +151,19 @@ pub(super) fn activate(session: &mut Session, deadline: Instant) -> Result<Profi
         addresses,
         producer_sha256,
     })
+}
+/// The SHA-256 of the running program's file, read in pieces (no bound on its size: a release that grows past any number is still read) once per
+/// process and kept: the program does not change while it runs, and a probe after the first pays nothing for it. A shipped engine build is about
+/// 270 MB; the first probe reads it in well under a second on a machine that can run it.
+fn producer_digest() -> Result<starlings_protocol::Digest> {
+    static KEPT: std::sync::OnceLock<starlings_protocol::Digest> = std::sync::OnceLock::new();
+    if let Some(d) = KEPT.get() {
+        return Ok(d.clone());
+    }
+    let binary = std::fs::File::open(std::env::current_exe()?)?;
+    let length = binary.metadata()?.len();
+    let digest = crate::catalog::fingerprint(binary, length)?;
+    Ok(KEPT.get_or_init(|| digest).clone())
 }
 fn response(id: Uuid, sequence: u32) -> [u8; REPLY] {
     let mut bytes = [0x5a; REPLY];
