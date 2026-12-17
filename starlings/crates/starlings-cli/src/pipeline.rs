@@ -409,14 +409,26 @@ pub struct Warm {
 impl Warm {
     /// Launch the approved engine, compare its `describe` with the approved digest, then load
     /// and commit the stage. A load past LOAD_LIMIT, or a stop, kills the engine.
-    /// `private` is a daemon-owned directory for the engine's checked copies.
+    /// `private` is a daemon-owned directory for the engine's checked copies; `sealed`, the
+    /// daemon's state directory, holds the model files' stamps (`model_files::SEAL_FILE`, #1316):
+    /// the files are verified against the approved digest before the engine starts, each read
+    /// only where its stamp is not the one kept (written by `up` or `join`, which read them, or
+    /// by this stage's last start), and again once it has loaded, by the stamps of the same open
+    /// files (`model_files::recheck`). With `--verify-files` every check hashes every file.
     pub fn launch(
         route: &StageRoute,
         private: &std::path::Path,
+        sealed: &std::path::Path,
         stop: &AtomicBool,
     ) -> Result<Self> {
-        crate::model_files::verify(&route.model, &route.model_files_sha256)
-            .map_err(|_| Error::Denied)?;
+        let (known, verify_files) =
+            crate::model_files::read_seal(sealed, &route.model, Some(&route.model_files_sha256));
+        let found = crate::model_files::verify_sealed(
+            &route.model,
+            &route.model_files_sha256,
+            known.as_ref(),
+        )
+        .map_err(|_| Error::Denied)?;
         let (process, stdout, stdin) = glyd::RangeProcess::spawn(
             &route.executable,
             &route.executable_sha256,
@@ -432,7 +444,24 @@ impl Warm {
         if killed {
             return Err(Error::Expired);
         }
-        loaded
+        let loaded = loaded?;
+        // (the files as loaded are the files approved: the same open files' stamps compared
+        // before and after the engine read them; any difference, or --verify-files, is a full
+        // hash, and a refusal where it differs from the approved digest)
+        let found = if verify_files {
+            crate::model_files::verify_sealed(&route.model, &route.model_files_sha256, None)
+        } else {
+            crate::model_files::recheck(&route.model, &route.model_files_sha256, found)
+        }
+        .map_err(|_| Error::Denied)?;
+        let _ = crate::model_files::write_seal(
+            sealed,
+            &route.model,
+            &route.model_files_sha256,
+            &found.seal,
+            verify_files,
+        );
+        Ok(loaded)
     }
     fn load(
         route: &StageRoute,
@@ -516,8 +545,6 @@ impl Warm {
                 return Err(Error::Invalid);
             };
         }
-        crate::model_files::verify(&route.model, &route.model_files_sha256)
-            .map_err(|_| Error::Denied)?;
         Ok(Self {
             manifest: contract.key.manifest_digest.clone(),
             worker: std::sync::Mutex::new(worker),
