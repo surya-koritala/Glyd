@@ -128,7 +128,8 @@ fn supervise(
     let pin = Invitation::load(&directory, "bootstrap.json").map_err(security)?;
     set(status, "loading");
     let warm = pipeline::Warm::launch(route, &state.join("engine"), state, stop)
-        .map_err(|e| format!("STAGE_LAUNCH: {e:?}"))?;
+        .map_err(|e| format!("STAGE_LAUNCH: {e:?}"))
+        .inspect_err(|e| eprintln!("{e}"))?;
     let control = PeerListener::bind(route.listen, ListenerBudget::default()).map_err(security)?;
     // One data listener for each session slot (GLY-190).
     let data = std::iter::once(route.data_listen)

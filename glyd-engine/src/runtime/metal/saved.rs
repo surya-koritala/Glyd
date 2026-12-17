@@ -72,6 +72,11 @@ fn i32s(b: &[u8]) -> Result<Vec<i32>> {
 /// layout the kernels do not take (the row and codebook layouts, the three-bit and compact ones, hummingbird's), an experts' pack, and any pack whose
 /// entry or buffers are not its shape's.
 pub fn packs(gpu: &Gpu, dir: &Path, ck: &Checkpoint) -> Result<(HashMap<String, Lin>, Vec<(String, usize)>)> {
+    packs_of(gpu, dir, ck, &|_| true)
+}
+
+/// `packs`, of the tensors `keep` keeps alone (a stage's own layers': `model::keeps`); the others are not read.
+pub fn packs_of(gpu: &Gpu, dir: &Path, ck: &Checkpoint, keep: &dyn Fn(&str) -> bool) -> Result<(HashMap<String, Lin>, Vec<(String, usize)>)> {
     let text = std::fs::read_to_string(dir.join("glyd.json")).map_err(|e| Error(format!("{}: {e}", dir.join("glyd.json").display())))?;
     let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error(format!("glyd.json: {e}")))?;
     let entries = m.get("packs").and_then(|p| p.as_object()).ok_or_else(|| Error("glyd.json: no packs".into()))?;
@@ -79,6 +84,12 @@ pub fn packs(gpu: &Gpu, dir: &Path, ck: &Checkpoint) -> Result<(HashMap<String, 
     // (a stack's packs, one an expert's rows: `NAME[r0..r1]`, a layer's experts saved a pack an expert; joined below into one pack of the stack)
     let mut members: HashMap<String, Vec<(usize, usize, Tiered)>> = HashMap::new();
     for (name, e) in entries {
+        // (kept by its own name, a stack's member by its stack's (`NAME[r0..r1]`), or by a tensor it holds: the embedding's pack is `model.embed_tokens`,
+        // its tensor `model.embed_tokens.weight`)
+        let held: Vec<&str> = e.get("tensors").and_then(|v| v.as_array()).map_or(Vec::new(), |t| t.iter().filter_map(|t| t.get("name")?.as_str()).collect());
+        if !keep(crate::weights::member_rows(name).map_or(name.as_str(), |m| m.0)) && !held.iter().any(|n| keep(n)) {
+            continue;
+        }
         let what = |why: &str| Error(format!("glyd.json: {name}: {why}"));
         let layout = e.get("layout").and_then(|v| v.as_str()).ok_or_else(|| what("no layout"))?;
         if e.get("experts").is_some() {

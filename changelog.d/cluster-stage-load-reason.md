@@ -1,0 +1,1 @@
+- `glyd cluster up` and `join` now say why a stage did not load, in the engine's own words (for example a GPU allocation that did not fit), where they said only "did not load; see its daemon.log" and the log said nothing; the stage's log carries the same line.
