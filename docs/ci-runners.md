@@ -28,6 +28,21 @@ duplicates of a key and caches of merged pull requests first) before evictions s
 - **The full run** (every two hours when main changed, nightly, by hand, `full-ci`): everything, including Windows, macOS and aarch64 Linux. A release needs
   one that passed on its commit.
 
+## The AWS CPU machines (AWS_RUNNERS)
+
+While the repository variable `AWS_RUNNERS` is set (any value), the Linux jobs that route through `changes` run on the project's AWS CPU machine when one
+is online: the builds and tests, Checks, its lint and the site on its runners labelled `glyd-aws-heavy`, the seconds-long jobs (tree size, sign-off, the
+result jobs, the installers' parse) on `glyd-aws-light`. A landing batch's run and a push to main wait up to 3 minutes for one to come online, then run on
+GitHub's runners as before; a pull request's own run does not wait. `What this run checks` itself, the kernels' compile, Starlings, macOS, a fork's pull
+request and the release's builds stay where they were. `gh variable delete AWS_RUNNERS` puts everything back at the next run.
+
+The machine (one c7i.16xlarge, 64 cores, two at most) is started by the owner's tooling when a pull request is labelled `ready` or a batch's or main's run
+is waiting, boots in about 3 minutes, makes a build of main for each kind of job on a second disk (XFS with copy-on-write copies), and runs several
+runners side by side, each in a mount namespace of its own so that every job's checkout is at the one path the build was made at. A job's target/ is a
+copy-on-write copy of that build (`.github/scripts/aws/warm-target.sh`, `GLYD_WARM_COPY`), so it builds only what its change touched, incrementally,
+and no job ever sees another's build. The machine ends itself after 30 idle minutes and 12 hours after it starts. No AWS credential is on it; the jobs run
+as `runner` without sudo and cannot reach the instance metadata.
+
 ## Where each job runs, and the variables that choose
 
 Every route to a self-hosted runner is behind the fork guard (`github.event.pull_request.head.repo.full_name == github.repository`,

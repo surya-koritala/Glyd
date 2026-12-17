@@ -46,7 +46,10 @@ name: CI
 # passes closes it (where the GPU job failed on main, once it has also passed there since: a full run does not run it; a failure of the GPU job alone closes on
 # its next pass on main). A pull request's run says, without failing, when main's last gate failed.
 #
-# Where the jobs run (docs/ci-runners.md): where the repository variable CI_RUNNER names the owner's PC, the builds on its CPU runners (label ci-cpu: an AWS
+# Where the jobs run (docs/ci-runners.md): where the repository variable AWS_RUNNERS is set and one of the project's AWS CPU machines is online (a landing
+# batch's run and a push to main wait for one up to 3 minutes), the Linux jobs that route through `changes` go there: the builds and tests, Checks and the
+# site to its runners labelled glyd-aws-heavy, the seconds-long jobs to glyd-aws-light, each job's target/ a copy-on-write copy of the machine's warm
+# build of main (warm-target.sh); never a fork's pull request; deleting AWS_RUNNERS puts them back where they were. Else, where CI_RUNNER names the owner's PC, the builds on its CPU runners (label ci-cpu: an AWS
 # machine of the project's image is started for one that waited, while AWS_CI is `on`), the seconds-long jobs on its light runners (ci-light), and Checks and
 # the site on a light runner or an AWS x86_64 machine (aws-linux-x64); aarch64 Linux and Windows on their AWS pools while AWS_CI is `on`; macOS on the owner's
 # Mac where MACOS_RUNNER names it and it is online at the run's start (mac-route; a run the scaler moved off a sleeping Mac, MACOS_FALLBACK, on GitHub's); the
@@ -171,6 +174,9 @@ jobs:
       nightly: ${{ steps.diff.outputs.nightly }}
       # (where the light jobs and the builds go while AWS_CI is not `on`: .github/scripts/route.sh)
       light: ${{ steps.route.outputs.light }}
+      # (Checks, its lint beside it and the site: the light route on the PC, the builds' on the AWS machines, route.sh)
+      build: ${{ steps.route.outputs.build }}
+      pccpu: ${{ steps.route.outputs.pccpu }}
       cpu: ${{ steps.route.outputs.cpu }}
       parts: ${{ steps.parts.outputs.parts }}
       # (the commit this run's changes are read against: the fuzz targets' build reads it on a push)
@@ -179,13 +185,25 @@ jobs:
       # (the runners online, for the route below: listed with GH_RUNNER_TOKEN, as mac-route lists them, before the checkout and by curl alone: no file of
       # the tree runs while the token is in a step's environment (.github/scripts/check-runs-on.sh holds it). A fork's run gets no secret, and none is asked
       # for: GitHub's runners. Never fails: an empty list routes to GitHub's.)
+      # (AWS_RUNNERS set: the project's AWS CPU machines (handoff start-cpu.sh, labels glyd-aws-heavy and glyd-aws-light) take the run's Linux jobs where
+      # one is online; a landing batch's run and a push to main wait for one up to 3 minutes, then go to GitHub's runners, so landing never stops for a
+      # missing machine. Deleting AWS_RUNNERS puts everything back on GitHub's runners at the next run.)
       - name: The runners online
         env:
-          GH_TOKEN: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.GH_RUNNER_TOKEN || '' }}
+          GH_TOKEN: ${{ (vars.CI_RUNNER || vars.AWS_RUNNERS) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.GH_RUNNER_TOKEN || '' }}
+          AWS_WAIT: ${{ vars.AWS_RUNNERS && (github.event_name == 'push' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'land/')) && '180' || '0' }}
         run: |
           : > "$RUNNER_TEMP/runners.json"
-          [ -z "$GH_TOKEN" ] || curl -fsS --max-time 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" -o "$RUNNER_TEMP/runners.json" || : > "$RUNNER_TEMP/runners.json"
+          [ -n "$GH_TOKEN" ] || exit 0
+          end=$(( $(date +%s) + AWS_WAIT ))
+          while :; do
+            curl -fsS --max-time 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" -o "$RUNNER_TEMP/runners.json" || : > "$RUNNER_TEMP/runners.json"
+            if jq -e '[.runners[]? | select(.status == "online" and ([.labels[].name] | index("glyd-aws-heavy")))] | length > 0' "$RUNNER_TEMP/runners.json" > /dev/null 2>&1; then break; fi
+            [ "$(date +%s)" -lt "$end" ] || break
+            echo "no AWS CPU machine online yet: waiting (until $(date -u -d @"$end" +%T))"
+            sleep 15
+          done
       # (every job checks out the commit a run by hand names, `commit`, or the event's own where it names none)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,13 +217,19 @@ jobs:
         env:
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           CI_RUNNER: ${{ vars.CI_RUNNER }}
+          AWS_RUNNERS: ${{ vars.AWS_RUNNERS }}
         run: RUNNERS="$RUNNER_TEMP/runners.json" bash .github/scripts/route.sh decide >> "$GITHUB_OUTPUT"
       # (the engine job's parts: three on the PC's runners (8 cores each) and on AWS's, six on GitHub's 4-core runners; the engine job says what each runs)
       - id: parts
         env:
-          GITHUB_HOSTED: ${{ !(vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) || vars.AWS_CI != 'on' && steps.route.outputs.cpu == '"ubuntu-latest"' }}
+          GITHUB_HOSTED: ${{ !((vars.CI_RUNNER || vars.AWS_RUNNERS) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) || vars.AWS_CI != 'on' && steps.route.outputs.cpu == '"ubuntu-latest"' }}
+          CPU: ${{ steps.route.outputs.cpu }}
         run: |
-          if [ "$GITHUB_HOSTED" = true ]; then
+          if [ "$GITHUB_HOSTED" != true ] && [[ "$CPU" == *glyd-aws-heavy* ]]; then
+            # (an AWS CPU machine: three parts on three of its runners, each from its own copy of the warm build. Measured there on 2026-12-17: the
+            # engine's test build from the warm incremental state 139 s, the library's tests at 48 threads in one job 310 s, so one part was 7.5 minutes)
+            parts='[{"part":"a","lib":"logits:: costs::"},{"part":"b","lib":"plan:: runtime::"},{"part":"c","rest":true,"targets":true,"glyd":true,"pack":true,"route":true,"linked":true,"skew":true}]'
+          elif [ "$GITHUB_HOSTED" = true ]; then
             parts='[{"part":"logits","lib":"logits::"},{"part":"plan-fit","lib":"plan::tests::fit::"},{"part":"plan","lib":"plan:: runtime:: costs::","skip":"plan::tests::fit::"},{"part":"rest","rest":true},{"part":"targets","targets":true},{"part":"glyd-pack","pack":true,"skew":true},{"part":"glyd-route","route":true},{"part":"glyd-linked","linked":true}]'
           else
             parts='[{"part":"tests-a","lib":"plan:: logits:: runtime:: costs::"},{"part":"tests-b","rest":true,"targets":true,"pack":true,"route":true,"linked":true,"skew":true}]'
@@ -491,7 +515,7 @@ jobs:
     name: Checks (format, lint, dependencies, versions, tree, sign-off, workflows)
     needs: changes
     if: needs.changes.outputs.checks == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(needs.changes.outputs.code == 'true' && vars.AWS_CI == 'on' && '["self-hosted","aws-linux-x64"]' || vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (never the project's runners for a fork)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(needs.changes.outputs.code == 'true' && vars.AWS_CI == 'on' && '["self-hosted","aws-linux-x64"]' || vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.build || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (never the project's runners for a fork)
     timeout-minutes: 30
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
@@ -616,7 +640,7 @@ jobs:
     name: Lint (the engine without default features, and the WebAssembly build)
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(needs.changes.outputs.code == 'true' && vars.AWS_CI == 'on' && '["self-hosted","aws-linux-x64"]' || vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as check)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(needs.changes.outputs.code == 'true' && vars.AWS_CI == 'on' && '["self-hosted","aws-linux-x64"]' || vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.build || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as check)
     timeout-minutes: 30
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
@@ -651,7 +675,7 @@ jobs:
     name: Tree size
     needs: [changes, check]
     if: ${{ !cancelled() && needs.changes.outputs.checks != 'false' }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
       - env:
@@ -665,7 +689,7 @@ jobs:
     name: signoff
     needs: [changes, check]
     if: ${{ !cancelled() && needs.changes.outputs.checks != 'false' }}
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
       - env:
@@ -687,7 +711,7 @@ jobs:
     name: Build & Test
     needs: changes
     if: needs.changes.outputs.codec == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
       # the codec's release builds target x86-64-v3 (AVX2), as its benchmarks do
@@ -737,7 +761,7 @@ jobs:
     name: The Rust engine (tests, the Rust glyd's routing) (${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
     timeout-minutes: 45
     # Jobs side by side, each test run once; the parts are `changes`' output `parts` (three on the PC's runners, six on GitHub's 4-core runners, below).
     # A part runs the library's tests whose names hold one of its words (`lib`, less its `skip`), or the rest (`rest`: every other test of every target, the
@@ -863,7 +887,7 @@ jobs:
     name: The Rust engine (the recorded plans)
     needs: changes
     if: needs.changes.outputs.plans == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -895,7 +919,7 @@ jobs:
     name: The Rust engine (the tests of minutes, after the merge)
     needs: changes
     if: needs.changes.outputs.engineslow == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
     timeout-minutes: 60
     permissions:
       contents: read
@@ -997,7 +1021,7 @@ jobs:
     name: The engine's kernels compile (nvcc 13, no GPU)
     needs: changes
     if: needs.changes.outputs.kernels == 'true'
-    runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AWS_CI == 'on' && vars.CI_RUNNER || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (its own container on either; never the PC for a fork's pull request)
+    runs-on: ${{ (vars.CI_RUNNER || vars.AWS_RUNNERS) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AWS_CI == 'on' && vars.CI_RUNNER || needs.changes.outputs.pccpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (its own container on either; never the PC for a fork's pull request)
     timeout-minutes: 40
     container:
       image: nvidia/cuda:13.0.3-devel-rockylinux8
@@ -1144,7 +1168,7 @@ jobs:
     name: The site builds (the guide, the fit calculator)
     needs: changes
     if: needs.changes.outputs.site == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","aws-linux-x64"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as check)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","aws-linux-x64"]' || needs.changes.outputs.build || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as check)
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1199,7 +1223,7 @@ jobs:
     name: The site deployed (main)
     needs: [changes, site]
     if: needs.changes.outputs.deploy == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 10
     # (one deploy at a time, none cancelled: a push's and a release's, task=site, share the group)
     concurrency:
@@ -1834,7 +1858,7 @@ jobs:
     name: Starlings (tests, lint, dependency policy)
     needs: changes
     if: needs.changes.outputs.starlings == 'true'
-    runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AWS_CI == 'on' && vars.CI_RUNNER || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the PC's runners only: its tests need the PC's systemd; never for a fork)
+    runs-on: ${{ (vars.CI_RUNNER || vars.AWS_RUNNERS) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AWS_CI == 'on' && vars.CI_RUNNER || needs.changes.outputs.pccpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the PC's runners only: its tests need the PC's systemd; never for a fork)
     timeout-minutes: 20
     env:
       RUSTFLAGS: -D warnings
@@ -2062,7 +2086,7 @@ jobs:
     name: Minimum Rust version
     needs: [changes, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.changes.outputs.full == 'true' }}  # (the gate's own result: a job's implicit success() would also count the gate's skipped jobs)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
     timeout-minutes: 20
     env:
       # (rust-toolchain.toml pins the toolchain of the other jobs; this one asks for the minimum)
@@ -2094,7 +2118,7 @@ jobs:
     name: The Rust engine, release build (tests)
     needs: [changes, gate]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.changes.outputs.full == 'true' }}  # (as msrv)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec)
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2124,7 +2148,7 @@ jobs:
     name: Fast gate
     if: always()
     needs: [changes, check, lint-nodefault, codec, engine, engine-slow, plans, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, gpu, gpu-bench, metal]
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
       # (the decision, .github/scripts/ci-result.sh, at this run's own commit: its table names this file's jobs)
@@ -2142,7 +2166,7 @@ jobs:
     name: Full tier
     if: always() && needs.changes.outputs.full == 'true'
     needs: [changes, gate, mac-route, platform, msrv, plans, engine-release, kernels, hip]
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
       # (the decision, .github/scripts/ci-result.sh, at this run's own commit: its table names this file's jobs)
@@ -2160,7 +2184,7 @@ jobs:
     name: CI result
     if: always()
     needs: [changes, gate, tree, signoff, full, kernels, hip, site-deploy, mac-route, platform, msrv, engine-release, new-releases]
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
       # (the decision, .github/scripts/ci-result.sh, at this run's own commit: its table names this file's jobs)

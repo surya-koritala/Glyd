@@ -4,6 +4,9 @@
 #   light  the seconds-long jobs and Checks: the PC's light runners (ci-light) when one is online; GitHub's ubuntu-latest otherwise
 #   cpu    the builds and tests: CI_RUNNER's runners (the PC's CPU runners) when at least $MIN_IDLE of them are online and idle; ubuntu-latest otherwise
 #          (a PC that is off, in Windows, or busy with another run's builds: a wave behind another run costs about what GitHub's runners do)
+#   build  Checks, its lint beside it and the site: as light on the PC; as cpu on the AWS CPU machines
+# AWS_RUNNERS set (the project's AWS CPU machines, handoff's start-cpu.sh: several runners on one large machine, labels glyd-aws-heavy and glyd-aws-light):
+# where one of glyd-aws-heavy is online, light, cpu and build go there, before and instead of the PC's route.
 # Each is a runs-on as JSON (`["self-hosted","ci-light"]`, `"ubuntu-latest"`). A fork's pull request, an unset CI_RUNNER, no token that may list the
 # runners (an empty list), or a list that cannot be read: GitHub's for both. While AWS_CI is `on` the jobs keep their AWS routes and this is not read.
 #   route.sh decide     env FORK, CI_RUNNER, RUNNERS=<file>: the runners as GitHub's API lists them, read by the workflow before its checkout (this file
@@ -17,8 +20,12 @@ GH='"ubuntu-latest"'
 LIGHT='["self-hosted","ci-light"]'
 
 decide() {
-  local list want light=$GH cpu=$GH why nl idle up
-  if [ "${FORK:-false}" != false ]; then why="a fork's pull request: GitHub's"
+  local list want light=$GH cpu=$GH build="" why nl idle up aws
+  if [ "${FORK:-false}" = false ] && [ -n "${AWS_RUNNERS:-}" ] && [ -n "${RUNNERS:-}" ] && list=$(cat "$RUNNERS" 2> /dev/null) && \
+     aws=$(jq '[.runners[]? | select(.status == "online" and ([.labels[].name] | index("glyd-aws-heavy")))] | length' <<< "$list" 2> /dev/null) && [ "${aws:-0}" -gt 0 ]; then
+    light='["self-hosted","glyd-aws-light"]'; cpu='["self-hosted","glyd-aws-heavy"]'; build=$cpu
+    why="AWS_RUNNERS: $aws runners of the AWS CPU machines online"
+  elif [ "${FORK:-false}" != false ]; then why="a fork's pull request: GitHub's"
   elif [ -z "${CI_RUNNER:-}" ]; then why="CI_RUNNER is not set: GitHub's"
   elif ! want=$(jq -ce 'select(type == "array" and length > 0 and all(.[]; type == "string")) | map(ascii_downcase)' <<< "$CI_RUNNER" 2> /dev/null); then
     why="CI_RUNNER is not a list of labels: GitHub's"
@@ -37,6 +44,9 @@ decide() {
   fi
   echo "light=$(jq -c . <<< "$light")"
   echo "cpu=$(jq -c . <<< "$cpu")"
+  echo "build=$(jq -c . <<< "${build:-$light}")"
+  # (the kernels' compile (a CUDA container) and Starlings (the PC's systemd): the PC's route, GitHub's while the AWS CPU machines take the run)
+  if [ -n "$build" ]; then echo "pccpu=$GH"; else echo "pccpu=$(jq -c . <<< "$cpu")"; fi
   echo "route: light $light, cpu $cpu ($why)" >&2
 }
 
@@ -56,7 +66,7 @@ selftest() {
   echo '{"message": "Bad credentials"}' > "$t/refused"
   check() { # case, env..., expected light, expected cpu
     local name=$1 el=${*: -2:1} ec=${*: -1} out
-    out=$(env "${@:2:$#-3}" bash "$0" decide 2> /dev/null)
+    out=$(env "${@:2:$#-3}" bash "$0" decide 2> /dev/null | head -2)
     if [ "$out" != "light=$el"$'\n'"cpu=$ec" ]; then echo "route selftest: $name: got $(tr '\n' ' ' <<< "$out")wanted light=$el cpu=$ec"; fail=1; fi
   }
   check "the PC on and free" FORK=false CI_RUNNER="$pc" RUNNERS="$t/free" "$LIGHT" "$pc"
@@ -70,6 +80,19 @@ selftest() {
   check "CI_RUNNER unset" FORK=false CI_RUNNER= RUNNERS="$t/free" "$GH" "$GH"
   check "CI_RUNNER not a list" FORK=false CI_RUNNER=glyd-pc RUNNERS="$t/free" "$GH" "$GH"
   check "three idle wanted" FORK=false CI_RUNNER="$pc" RUNNERS="$t/free" MIN_IDLE=3 "$LIGHT" "$GH"
+  # (the AWS CPU machines: online, they take all; a fork never; offline, or AWS_RUNNERS unset, the PC's route or GitHub's)
+  local AH='["self-hosted","glyd-aws-heavy"]' AL='["self-hosted","glyd-aws-light"]'
+  { jq '.runners[]' "$t/free"; r online true aws-glyd-cpu-1-heavy-1 self-hosted Linux X64 glyd-aws-heavy; r online false aws-glyd-cpu-1-light-1 self-hosted Linux X64 glyd-aws-light; } | jq -s '{runners: .}' > "$t/aws"
+  jq '.runners |= map(if (.name | startswith("aws-glyd")) then .status = "offline" else . end)' "$t/aws" > "$t/awsoff"
+  check "AWS machines online" FORK=false CI_RUNNER= AWS_RUNNERS=on RUNNERS="$t/aws" "$AL" "$AH"
+  check "AWS machines online, the PC too" FORK=false CI_RUNNER="$pc" AWS_RUNNERS=on RUNNERS="$t/aws" "$AL" "$AH"
+  check "AWS machines online, a fork" FORK=true CI_RUNNER= AWS_RUNNERS=on RUNNERS="$t/aws" "$GH" "$GH"
+  check "AWS machines offline" FORK=false CI_RUNNER= AWS_RUNNERS=on RUNNERS="$t/awsoff" "$GH" "$GH"
+  check "AWS machines online, AWS_RUNNERS unset" FORK=false CI_RUNNER= AWS_RUNNERS= RUNNERS="$t/aws" "$GH" "$GH"
+  b=$(FORK=false AWS_RUNNERS=on RUNNERS="$t/aws" bash "$0" decide 2> /dev/null | sed -n 's/^build=//p')
+  [ "$b" = "$AH" ] || { echo "route selftest: on AWS, build is $b, not the heavy runners"; fail=1; }
+  b=$(FORK=false CI_RUNNER="$pc" RUNNERS="$t/free" bash "$0" decide 2> /dev/null | sed -n 's/^build=//p')
+  [ "$b" = "$LIGHT" ] || { echo "route selftest: on the PC, build is $b, not the light runners"; fail=1; }
   # (ci.yml: a label only AWS machines carry, or the PC's ci-cpu that the AWS pool shares, is named only behind AWS_CI == 'on')
   local f="${CI_YML:-$(dirname "$0")/../workflows/ci.yml}" bad
   bad=$(grep -nE '"(aws-[a-z0-9-]+|ci-cpu)"' "$f" | grep -v "vars.AWS_CI == 'on' && '\[\"self-hosted\",\"\(aws-[a-z0-9-]*\|ci-cpu\)\"\]'" | grep -vE '^[0-9]+: *(#|pool: )' || true)
