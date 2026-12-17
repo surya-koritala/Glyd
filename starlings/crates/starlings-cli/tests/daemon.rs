@@ -4162,6 +4162,56 @@ fn pipeline_fake_engine_three_and_four_stages_answer_as_two() {
     assert_eq!(answers[0], answers[2]);
 }
 
+/// #200: a layout whose boundary is other tensors than Qwen3.5's pair (three, 8, 4 and 16
+/// wide: the stand-in engine's COMPUTE_FIXTURE_BOUNDARY) goes through two and three stages as
+/// real processes with mutual TLS over loopback, every step's [rows, 28] boundary admitted
+/// exactly, and answers as the pair does.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_a_boundary_of_other_tensors_answers_as_the_pair() {
+    let temp = tempfile::tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let mut answers = Vec::new();
+    for (boundary, split) in [
+        (None, &[[0, 2], [2, 4]][..]),
+        (Some("8,4,16"), &[[0, 2], [2, 4]][..]),
+        (Some("8,4,16"), &[[0, 1], [1, 3], [3, 4]][..]),
+    ] {
+        let mut environment: std::collections::BTreeMap<String, String> =
+            [("COMPUTE_FIXTURE_LAYERS".to_owned(), "4".to_owned())].into();
+        if let Some(b) = boundary {
+            environment.insert("COMPUTE_FIXTURE_BOUNDARY".to_owned(), b.to_owned());
+        }
+        let (stages, manifest, layers) =
+            pipeline_stages(&engine, &model, &environment, split, (64, 4, 32, 16));
+        let cluster = pipeline_cluster(&stages, &manifest, layers, 5000, vec![], None, 0);
+        let (sse, _) = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
+        assert!(
+            sse.trim_end().ends_with("data: [DONE]"),
+            "{boundary:?} {} stages: {sse}\n{}",
+            split.len(),
+            cluster.logs()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cluster.reports().is_empty() {
+            assert!(Instant::now() < deadline, "no report");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let report = cluster.reports().pop().unwrap();
+        let reports = report["stages"].as_array().unwrap();
+        assert_eq!(reports.len(), split.len());
+        for stage in reports {
+            assert_eq!(stage["rows"], reports[0]["rows"], "{stage}");
+            assert_eq!(stage["session_closed"], true, "{stage}");
+        }
+        answers.push((sse_text(&sse), reports[0]["tokens_sha256"].clone()));
+        cluster.stop();
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0], answers[2]);
+}
+
 /// GLY-364: the coordinator's web UI over the stand-in pipeline. Its state shows the layer split
 /// and both stages' samples; chat through it answers as the client API does for the same prompt,
 /// and its last chunk carries that request's report; a wrong Host or secret is refused.
@@ -4576,8 +4626,11 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     // The model's end-of-text and end-of-turn IDs end an answer.
     let config: serde_json::Value =
         serde_json::from_slice(&fs::read(model.join("config.json")).unwrap()).unwrap();
-    let tokenizer: serde_json::Value =
-        serde_json::from_slice(&fs::read(model.join("tokenizer_config.json")).unwrap()).unwrap();
+    // (a small random model of another layout made by the engine may have no tokenizer_config.json)
+    let tokenizer: serde_json::Value = fs::read(model.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     // (a small random model made by the engine has no added_tokens_decoder: its generation
     // config names its end)
     let none = serde_json::Map::new();
@@ -4588,8 +4641,13 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
         .filter(|(_, t)| ["<|endoftext|>", "<|im_end|>"].contains(&t["content"].as_str().unwrap()))
         .map(|(id, _)| id.parse().unwrap())
         .collect();
-    if let Some(eos) = config["text_config"]["eos_token_id"].as_u64() {
-        stop_tokens.push(eos as u32);
+    // (a number or a list, in the config's text_config or at its top)
+    for eos in [
+        &config["text_config"]["eos_token_id"],
+        &config["eos_token_id"],
+    ] {
+        let ids = eos.as_array().cloned().unwrap_or_else(|| vec![eos.clone()]);
+        stop_tokens.extend(ids.iter().filter_map(|t| t.as_u64()).map(|t| t as u32));
     }
     if let Some(eos) = fs::read(model.join("generation_config.json"))
         .ok()
@@ -4733,7 +4791,7 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
         prefill_chunk_tokens: BoundedU32::new(chunk).unwrap(),
         sessions: BoundedU32::new(1).unwrap(),
     };
-    let (contract, first, last, vocabulary) = glyd::qwen_boundary(
+    let (contract, first, last, vocabulary) = glyd::range_boundary(
         &d,
         &build,
         "glyd-range",

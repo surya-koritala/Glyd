@@ -1,5 +1,8 @@
 //! Development-only stand-in for `glyd-engine rangeworker` (glyd-range/1 over stdio): a
-//! two-layer, hidden-4, vocab-64 "model" with zero boundaries and a fixed sampled token.
+//! two-layer, hidden-4, vocab-64 "model" with zero boundaries and a fixed sampled token. Its
+//! boundary is the residual and the MLP's output, 4 wide each, or the widths
+//! COMPUTE_FIXTURE_BOUNDARY lists ("8,4,16": three tensors, the first the residual), as the
+//! engine's layouts of more tensors and other widths hand over.
 //! A prompt containing "HANG" makes the first stage hang inside that run_chunk; "SLOW" makes
 //! it take 6.5 s, after which it reads a pending cancel like the real engine. "REPEAT" switches
 //! the sampled token to `repeat` of the tokens the session holds (the first stage writes each
@@ -91,6 +94,29 @@ pub fn run() {
         .filter(|&n| n >= 2)
         .unwrap_or(2);
     let (first, last) = (layers.first() == Some(&0), layers.last() == Some(&total));
+    // (the boundary's tensors' widths; the residual's holds a row's token in its first bytes)
+    let widths: Vec<u64> = std::env::var("COMPUTE_FIXTURE_BOUNDARY")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .filter_map(|n| n.parse().ok())
+                .collect::<Vec<u64>>()
+        })
+        .filter(|w| !w.is_empty() && w[0] >= 2 && w.iter().all(|&n| n > 0))
+        .unwrap_or(vec![HIDDEN, HIDDEN]);
+    let words: u64 = widths.iter().sum();
+    let tensors: Vec<Value> = widths
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let name = if i == 0 {
+                "residual".to_owned()
+            } else {
+                format!("t{i}")
+            };
+            json!({"name": name, "shape": ["rows", w]})
+        })
+        .collect();
     let incarnation = format!("{:016x}", std::process::id());
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
     let most: usize = value("--sessions").parse().unwrap_or(1);
@@ -119,7 +145,8 @@ pub fn run() {
                 "model": {"dir": value("--model"), "family": "Fixture", "layers": total,
                     "hidden": HIDDEN, "vocab": VOCAB, "level": "fixture"},
                 "stage": {"layers": layers, "first": first, "last": last},
-                "boundary": {"dtype": "bf16", "bytes_per_row": 4 * HIDDEN},
+                "boundary": {"dtype": "bf16", "bytes_per_row": 2 * words, "tensors": tensors,
+                    "tokens": false},
                 "state": {"reset": "fixture"},
                 "limits": {"sessions": most, "context_tokens": ctx, "chunk_tokens": chunk,
                     "max_head_bytes": 1 << 20, "max_body_bytes": 1 << 20},
@@ -229,11 +256,11 @@ pub fn run() {
                 } else {
                     request["rows"].as_u64().unwrap_or(0)
                 };
-                if !first && body.len() as u64 != rows * 4 * HIDDEN {
+                if !first && body.len() as u64 != rows * 2 * words {
                     return;
                 }
                 // Each row's token rides in the first bytes of its residual row.
-                let row = |i: u64| (i * 2 * HIDDEN) as usize;
+                let row = |i: u64| (i * 2 * widths[0]) as usize;
                 if !first {
                     held.extend(
                         (0..rows).map(|i| {
@@ -250,7 +277,7 @@ pub fn run() {
                 }
                 rewind = verify.then_some(start);
                 if !last {
-                    let mut bytes = vec![0; (rows * 4 * HIDDEN) as usize];
+                    let mut bytes = vec![0; (rows * 2 * words) as usize];
                     for i in 0..rows {
                         let token = held[(start + i) as usize];
                         bytes[row(i)..row(i) + 4].copy_from_slice(&token.to_le_bytes());

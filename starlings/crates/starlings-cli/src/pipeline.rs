@@ -146,7 +146,9 @@ struct Steps {
     boundary_profile: String,
     /// One a stage, in plan order.
     leases: Vec<LeaseId>,
-    hidden: u32,
+    /// The boundary's bf16 words a row: its tensors' widths together (the engine's
+    /// `boundary.bytes_per_row` / 2; Qwen3.5's residual and MLP output, 2 x hidden).
+    width: u32,
     prompt: u32,
     chunk: u32,
     /// The plan's context: no step reaches past it.
@@ -186,8 +188,9 @@ impl Steps {
         self.header_at(k, TensorHeaderPhase::Prefill, position, rows, to)
     }
     /// Step k's input: token IDs into the first stage (a prompt chunk, or the last stage's
-    /// tokens for the step before), the bf16 residual/MLP-output pair, as one
-    /// [2, rows, hidden] tensor, into the last.
+    /// tokens for the step before), the boundary into every other stage, as one bf16
+    /// [rows, width] tensor: the engine's boundary tensors one after the other, each
+    /// [rows, its width], in the order the approved descriptor lists them.
     fn header_at(
         &self,
         k: u64,
@@ -219,13 +222,13 @@ impl Steps {
             (
                 TensorHeaderTensorRole::Hidden,
                 TensorHeaderDtype::Bf16,
-                vec![bounded(2)?, bounded(rows)?, bounded(self.hidden)?],
+                vec![bounded(rows)?, bounded(self.width)?],
             )
         };
         let total = if tokens {
             4 * u64::from(rows)
         } else {
-            4 * u64::from(rows) * u64::from(self.hidden)
+            2 * u64::from(rows) * u64::from(self.width)
         };
         let chunk = total.min(DATA_PAYLOAD_LIMIT as u64);
         let header = TensorHeader {
@@ -380,7 +383,8 @@ pub struct Warm {
     contract: BoundaryContract,
     first: bool,
     last: bool,
-    hidden: u32,
+    /// The boundary's bf16 words a row (`Steps::width`).
+    width: u32,
     vocabulary: u32,
     manifest: Digest,
     /// The engine's device report at prepare: name, free and total bytes.
@@ -438,17 +442,29 @@ impl Warm {
             prefill_chunk_tokens: bounded(route.chunk_tokens)?,
             sessions: bounded(route.sessions)?,
         };
-        let (mut contract, first, last, vocabulary) = glyd::qwen_boundary(
+        // A layout whose boundary the pipeline does not carry is refused by name here, before the
+        // stage loads a weight: one whose layers after the first read the token ids, or one of
+        // more tensors than a data message takes.
+        let (mut contract, first, last, vocabulary) = glyd::range_boundary(
             &d,
             &route.executable_sha256,
             &route.execution_profile,
             &route.boundary_profile,
             workload,
         )
+        .inspect_err(|_| {
+            eprintln!(
+                "STAGE_LAYOUT_UNSUPPORTED family={:?} tensors={} tokens_after_the_first_stage={}",
+                d["model"]["family"].as_str().unwrap_or(""),
+                d["boundary"]["tensors"].as_array().map_or(0, Vec::len),
+                d["boundary"]["tokens"]
+            )
+        })
         .map_err(engine_error)?;
         contract.key.manifest_digest = route.model_files_sha256.clone();
-        let hidden = d["model"]["hidden"]
+        let width = d["boundary"]["bytes_per_row"]
             .as_u64()
+            .map(|n| n / 2)
             .and_then(|n| u32::try_from(n).ok())
             .ok_or(Error::Invalid)?;
         let family = d["model"]["family"].as_str().unwrap_or("").to_owned();
@@ -495,7 +511,7 @@ impl Warm {
             contract,
             first,
             last,
-            hidden,
+            width,
             vocabulary,
             device: allocation.device,
             family,
@@ -743,7 +759,7 @@ impl Warm {
             generation: session.generation_id,
             boundary_profile: plan.boundary_profile.clone(),
             leases,
-            hidden: self.hidden,
+            width: self.width,
             prompt: session.prompt_token_count.get(),
             chunk,
             context: plan.context_limit.get(),
@@ -1088,8 +1104,22 @@ impl Engine<'_> {
         let inputs: Vec<&[u8]> = if self.first {
             vec![bytes]
         } else {
-            let (residual, mlp_out) = bytes.split_at(bytes.len() / 2);
-            vec![residual, mlp_out]
+            // the boundary's tensors one after the other, each as long as its layout says
+            let mut rest = bytes;
+            let mut views = Vec::with_capacity(call.inputs.len());
+            for layout in &call.inputs {
+                let n = usize::try_from(layout.bytes.0).map_err(|_| Error::Invalid)?;
+                if n > rest.len() {
+                    return Err(Error::Invalid);
+                }
+                let (view, after) = rest.split_at(n);
+                views.push(view);
+                rest = after;
+            }
+            if !rest.is_empty() {
+                return Err(Error::Invalid);
+            }
+            views
         };
         let session = self.session.clone().ok_or(Error::Invalid)?;
         // One pass at a time on the stage's engine; another request's waits for this one. The
@@ -1514,7 +1544,7 @@ impl<'a> Data<'a> {
             .prompt
             .min(steps.chunk)
             .max(MAX_DECODE_ROWS.min(steps.chunk));
-        let largest = 2 * 4 * u64::from(rows) * u64::from(steps.hidden);
+        let largest = 2 * 2 * u64::from(rows) * u64::from(steps.width);
         let budget = ReceiveBudget::new(largest, largest, largest)?;
         let mut ran = Ran::default();
         let mut slot = None;
@@ -1629,7 +1659,7 @@ impl<'a> Data<'a> {
         let [mut input, mut out] = at("connect", self.connect(steps, plan))?;
         let (queue, queued) = mpsc::sync_channel(1);
         let rows = steps.prompt.min(steps.chunk).max(1);
-        let largest = 2 * 4 * u64::from(rows) * u64::from(steps.hidden);
+        let largest = 2 * 2 * u64::from(rows) * u64::from(steps.width);
         let budget = ReceiveBudget::new(largest, largest, largest)?;
         let prefill = steps.prefill();
         let most = steps.most(plan.output);
@@ -2277,7 +2307,7 @@ mod tests {
             generation: id().unwrap(),
             boundary_profile: "qwen35-residual-mlp-bf16".into(),
             leases: vec![id().unwrap(), id().unwrap()],
-            hidden: 4096,
+            width: 2 * 4096,
             prompt: 70,
             chunk: 32,
             context: 2048,
@@ -2334,7 +2364,7 @@ mod tests {
             generation: id().unwrap(),
             boundary_profile: "qwen35-residual-mlp-bf16".into(),
             leases: vec![id().unwrap(), id().unwrap(), id().unwrap()],
-            hidden: 64,
+            width: 2 * 64,
             prompt: 10,
             chunk: 4,
             context: 32,
@@ -2383,7 +2413,7 @@ mod tests {
                 assert_eq!(h.dtype, starlings_protocol::TensorHeaderDtype::Bf16);
                 assert_eq!(
                     h.shape.iter().map(|d| d.get()).collect::<Vec<_>>(),
-                    [2, h.token_count.get(), 64]
+                    [h.token_count.get(), 2 * 64]
                 );
                 assert_eq!(h.total_tensor_bytes.0, 4 * rows * 64);
                 assert_eq!(
@@ -2419,7 +2449,7 @@ mod tests {
             generation: id().unwrap(),
             boundary_profile: "qwen35-residual-mlp-bf16".into(),
             leases: vec![id().unwrap(), id().unwrap()],
-            hidden: 4,
+            width: 2 * 4,
             prompt: 6,
             chunk: 6,
             context: 64,
