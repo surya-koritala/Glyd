@@ -521,6 +521,40 @@ pub mod win {
         -(bias as i64) * 60
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32;
+        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+
+    /// `spawn` run while this process's own standard input, output and error are not inheritable, then marked as they were. A process
+    /// started to outlive this one would otherwise also hold the caller's pipe (Windows hands a child every inheritable handle, whatever
+    /// its own standard handles are), and a caller reading this one's output to its end, `glyd service install | Out-File x`, would wait
+    /// for that process to exit. A child given a standard handle by `Stdio::inherit` still gets it: std makes it a copy of its own.
+    pub fn without_inherited_std<T>(spawn: impl FnOnce() -> T) -> T {
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        // (STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE)
+        let mut was = Vec::new();
+        for which in [-10i32 as u32, -11i32 as u32, -12i32 as u32] {
+            // SAFETY: the process's own standard handles; a missing one is null or INVALID_HANDLE_VALUE and the calls refuse it.
+            unsafe {
+                let h = GetStdHandle(which);
+                let mut flags = 0u32;
+                if !h.is_null() && h as isize != -1 && GetHandleInformation(h, &mut flags) != 0 && flags & HANDLE_FLAG_INHERIT != 0 {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                    was.push(h);
+                }
+            }
+        }
+        let out = spawn();
+        for h in was {
+            // SAFETY: a handle read above, still this process's.
+            unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        }
+        out
+    }
+
     /// The file marked sparse (FSCTL_SET_SPARSE); a refusal leaves it as it was, only slower to fill out of order.
     pub fn set_sparse(f: &std::fs::File) {
         use std::os::windows::io::AsRawHandle;
