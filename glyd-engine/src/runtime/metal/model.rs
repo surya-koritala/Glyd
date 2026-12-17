@@ -25,6 +25,35 @@ use std::sync::Arc;
 /// The most prompt tokens a pass takes (the scheduler cuts a longer prompt into chunks of it).
 pub const CHUNK: usize = 512;
 
+/// The most tokens of a pass the last stage gives logits of (`MetalModel::stage`'s `head_rows`).
+pub const HEAD_ROWS: usize = 8;
+
+/// Where a model's matrices come from: the release's tensors as stored (bf16, else f32), a save's packs (a glyd-v7 directory: `saved::packs`), or
+/// penguin packed as the release loads (`MetalModel::load_penguin`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Weights {
+    Release,
+    Saved,
+    Penguin,
+}
+
+/// The tensors a stage `cut` of `d` reads, by name: its own layers' (`sizes::layer_of`), the embedding where it embeds or its head is tied, the final norm
+/// and the head where it is the last; a tensor of no layer otherwise not (`keeps` filters a save's and penguin's packs, which are made as they load).
+fn keeps(d: &Described, cut: &Cut) -> Result<impl Fn(&str) -> bool> {
+    let cut = *cut;
+    let (embed, head, last) = (d.embed.clone(), d.head.clone(), cut.last);
+    let embeds = cut.first || (cut.last && d.head.is_none());
+    Ok(move |n: &str| {
+        if cut.whole() {
+            return true;
+        }
+        match crate::sizes::layer_of(n) {
+            Some(l) => cut.holds(l),
+            None => (embeds && n == embed) || (last && head.as_deref() == Some(n)),
+        }
+    })
+}
+
 /// A norm's weight as the `rms_norm` kernel reads it: the weight, and its mode (0 plain, 1 one plus it, 2 none).
 struct NormW {
     w: Buf,
@@ -122,14 +151,85 @@ struct Seq {
     kv: Vec<(Buf, Buf)>,
 }
 
+/// The layers a `MetalModel` holds: the whole model, or a range of its layers (a stage of a pipeline: `glyd-engine rangeworker`, `glyd cluster`). The
+/// first stage embeds the tokens; a later one takes the residual of the stage before as bf16 rows [tokens, hidden] (the boundary); the last runs the final
+/// norm and the head. A stage holds the weights, keys and values of its own layers alone (and the embedding where it embeds or its head is tied to it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cut {
+    /// Layers `a..b` of the model (its decoder layers, as the config counts them and the planner cuts them).
+    pub layers: (usize, usize),
+    pub first: bool,
+    pub last: bool,
+}
+
+impl Cut {
+    /// Every layer: the whole model.
+    pub const WHOLE: Cut = Cut { layers: (0, usize::MAX), first: true, last: true };
+
+    /// Layers `a..b` of a model of `nl` layers.
+    pub fn of(a: usize, b: usize, nl: usize) -> Result<Cut> {
+        if a >= b || b > nl {
+            return err(format!("layers {a}..{b} of a model of {nl}: 0 <= a < b <= {nl}"));
+        }
+        Ok(Cut { layers: (a, b), first: a == 0, last: b == nl })
+    }
+
+    pub fn whole(&self) -> bool {
+        self.first && self.last
+    }
+
+    fn holds(&self, layer: usize) -> bool {
+        (self.layers.0..self.layers.1).contains(&layer)
+    }
+}
+
+/// The layer each block of `d` is of, by its tensors' names (`model.layers.N....`): a dense layer is two blocks (its attention, its MLP), both of layer N.
+/// Refused where a block names no layer's tensor or the layers do not rise from 0 one at a time.
+pub fn block_layers(d: &Described) -> Result<Vec<usize>> {
+    let mut out: Vec<usize> = Vec::with_capacity(d.blocks.len());
+    for (i, roles) in d.blocks.iter().enumerate() {
+        let l = roles
+            .iter()
+            .flat_map(|(_, s)| s.names())
+            .find_map(|n| crate::sizes::layer_of(&n))
+            .ok_or_else(|| Error(format!("block {i}: no tensor of a layer (model.layers.N...), so its layer is not known")))?;
+        match out.last() {
+            None if l != 0 => return err(format!("block {i}: of layer {l}, where the first block is of layer 0")),
+            Some(&p) if l != p && l != p + 1 => return err(format!("block {i}: of layer {l} after a block of layer {p}")),
+            _ => {}
+        }
+        out.push(l);
+    }
+    Ok(out)
+}
+
+/// What a stage is given: the tokens (the first stage embeds them), or the stage before's boundary, bf16 rows [tokens, hidden] (the bits, row after row).
+pub enum StageIn<'a> {
+    Tokens(&'a [u32]),
+    Rows(&'a [u16]),
+}
+
+/// What a stage gives: the boundary for the stage after (bf16 rows [tokens, hidden], each the f32 residual rounded to the nearest bf16, ties to even),
+/// or, on the last stage, the logits of its last `head_rows` tokens, row after row.
+pub enum StageOut {
+    Rows(Vec<u16>),
+    Logits(Vec<Vec<f32>>),
+}
+
 pub struct MetalModel {
     gpu: Arc<Gpu>,
     pub desc: ModelDesc,
+    /// The layers held (`Cut::WHOLE` where the model is whole).
+    pub cut: Cut,
     layers: Vec<Layer>,
-    embed: Mat,
-    final_norm: NormW,
+    /// The model's layer of each block held (a whole model's: the block's own number).
+    layer_of: Vec<usize>,
+    /// The embedding: the first stage's, or the last's where the head is tied to it; None on another stage.
+    embed: Option<Mat>,
+    /// The final norm and the head's own scale, cap and correction: the last stage's.
+    final_norm: Option<NormW>,
     head: Option<Lin>,
-    logits: Logits,
+    logits: Option<Logits>,
     eos: Vec<i64>,
     ctx: usize,
     chunk: usize,
@@ -308,12 +408,36 @@ impl MetalModel {
     /// The model in `dir` (config.json parsed once: `c`) on the Apple GPU, for sequences of up to `ctx` tokens, its description held to the checkpoint's
     /// own tensors. A description the Metal backend does not run is refused in words, with the model's name.
     pub fn load(gpu: Arc<Gpu>, dir: &Path, c: &ModelConfig, ctx: usize) -> Result<MetalModel> {
+        Ok(Self::load_cut(gpu, dir, c, ctx, Weights::Release, None)?.0)
+    }
+
+    /// The model in `dir` as `held` says (the release's tensors, a save's packs, or penguin packed as it loads), whole or the layers `layers` (a..b) of
+    /// it alone (`Cut`): a stage reads and holds its own layers' tensors and packs, no other's. Returns the model and the layouts of its packs.
+    pub fn load_cut(
+        gpu: Arc<Gpu>,
+        dir: &Path,
+        c: &ModelConfig,
+        ctx: usize,
+        held: Weights,
+        layers: Option<(usize, usize)>,
+    ) -> Result<(MetalModel, Vec<(String, usize)>)> {
         let (d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;
+        let what = |e: Error| e.context(&format!("{label}: the Metal backend"));
+        let cut = match layers {
+            Some((a, b)) => Cut::of(a, b, block_layers(&d).map_err(what)?.last().map_or(0, |l| l + 1)).map_err(what)?,
+            None => Cut::WHOLE,
+        };
         let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
         let src = crate::runtime::reference::model::described_source(&ck, &d);
-        let mut m = Self::from_described(gpu, &d, &src, ctx).map_err(|e| e.context(&format!("{label}: the Metal backend")))?;
+        let keep = keeps(&d, &cut).map_err(what)?;
+        let (packed, layouts) = match held {
+            Weights::Release => (std::collections::HashMap::new(), Vec::new()),
+            Weights::Saved => super::saved::packs_of(&gpu, dir, &ck, &|n| keep(n)).map_err(what)?,
+            Weights::Penguin => Self::penguin_packs(&gpu, &d, &src, &|n| keep(n)).map_err(|e| e.context(&label))?,
+        };
+        let mut m = Self::from_parts_cut(gpu, &d, &src, packed, ctx, cut).map_err(what)?;
         m.eos_of(dir, c);
-        Ok(m)
+        Ok((m, layouts))
     }
 
     /// The save in `dir` (a glyd-v7 directory: a lossy level's, kestrel's, linnet's or wren's, or penguin's) on the Apple GPU, its packs kept as they are
@@ -321,13 +445,7 @@ impl MetalModel {
     /// decoded once on the GPU (`QMat::unpack`, the CPU's bits) and its rows read as bf16 ones. Returns the model and the layouts of its packs, with
     /// how many of each.
     pub fn load_saved(gpu: Arc<Gpu>, dir: &Path, c: &ModelConfig, ctx: usize) -> Result<(MetalModel, Vec<(String, usize)>)> {
-        let (d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;
-        let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
-        let (packed, layouts) = super::saved::packs(&gpu, dir, &ck).map_err(|e| e.context(&format!("{label}: the Metal backend")))?;
-        let src = crate::runtime::reference::model::described_source(&ck, &d);
-        let mut m = Self::from_parts(gpu, &d, &src, packed, ctx).map_err(|e| e.context(&format!("{label}: the Metal backend")))?;
-        m.eos_of(dir, c);
-        Ok((m, layouts))
+        Self::load_cut(gpu, dir, c, ctx, Weights::Saved, None)
     }
 
     /// The release in `dir` at the lossless level, penguin, on the Apple GPU: each matrix of a block and the head (where it is its own) packed as it loads
@@ -336,9 +454,16 @@ impl MetalModel {
     /// for a tied head). A matrix whose values are not all bf16, or whose shape the layouts do not take, stays as it is stored. Returns the model and the
     /// layouts of its packs, with how many of each.
     pub fn load_penguin(gpu: Arc<Gpu>, dir: &Path, c: &ModelConfig, ctx: usize) -> Result<(MetalModel, Vec<(String, usize)>)> {
-        let (d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;
-        let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
-        let src = crate::runtime::reference::model::described_source(&ck, &d);
+        Self::load_cut(gpu, dir, c, ctx, Weights::Penguin, None)
+    }
+
+    /// Penguin's packs of the described model `d` (`load_penguin`), of the matrices `keep` keeps; the layouts and how many of each.
+    fn penguin_packs(
+        gpu: &Gpu,
+        d: &Described,
+        src: Tensors,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Result<(std::collections::HashMap<String, Lin>, Vec<(String, usize)>)> {
         let mut names: Vec<&String> = d.head.iter().collect();
         for roles in &d.blocks {
             for (role, s) in roles {
@@ -348,7 +473,7 @@ impl MetalModel {
             }
         }
         let (mut packed, mut layouts) = (std::collections::HashMap::new(), vec![("mma".to_string(), 0), ("mma12".to_string(), 0)]);
-        for n in names {
+        for n in names.into_iter().filter(|n| keep(n)) {
             let Some((shape, v)) = src(n) else { continue };
             let ([rows, cols], true) = (shape[..].try_into().unwrap_or([0, 0]), v.iter().all(|x| x.to_bits() & 0xFFFF == 0)) else { continue };
             if rows == 0 || rows % 64 != 0 || cols == 0 || cols % 16 != 0 {
@@ -357,16 +482,14 @@ impl MetalModel {
             let w: Vec<u16> = v.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
             drop(v);
             let q = match glyd_gpu::pack::pack_smallest_checked(&w, rows, cols) {
-                Some(glyd_gpu::pack::Packed::Tiered(t)) => (0, super::quant::QMat::of_tiered(&gpu, &t)?),
-                Some(glyd_gpu::pack::Packed::Twelve(t)) => (1, super::quant::QMat::of_twelve(&gpu, &t)?),
-                None => return err(format!("{label}: {n}: its pack does not decode to its weights")),
+                Some(glyd_gpu::pack::Packed::Tiered(t)) => (0, super::quant::QMat::of_tiered(gpu, &t)?),
+                Some(glyd_gpu::pack::Packed::Twelve(t)) => (1, super::quant::QMat::of_twelve(gpu, &t)?),
+                None => return err(format!("{n}: its pack does not decode to its weights")),
             };
             layouts[q.0].1 += 1;
             packed.insert(n.clone(), Lin::Packed { m: Arc::new(q.1), row0: 0, rows });
         }
-        let mut m = Self::from_parts(gpu, &d, &src, packed, ctx).map_err(|e| e.context(&format!("{label}: the Metal backend")))?;
-        m.eos_of(dir, c);
-        Ok((m, layouts))
+        Ok((packed, layouts))
     }
 
     /// The end tokens of the model in `dir`.
@@ -384,10 +507,31 @@ impl MetalModel {
     }
 
     /// `from_described`, the matrices `packed` names (by tensor) taken as they are on the GPU and not read from `src`.
-    fn from_parts(gpu: Arc<Gpu>, d: &Described, src: Tensors, mut packed: std::collections::HashMap<String, Lin>, ctx: usize) -> Result<MetalModel> {
+    fn from_parts(gpu: Arc<Gpu>, d: &Described, src: Tensors, packed: std::collections::HashMap<String, Lin>, ctx: usize) -> Result<MetalModel> {
+        Self::from_parts_cut(gpu, d, src, packed, ctx, Cut::WHOLE)
+    }
+
+    /// `from_parts` of the layers `cut` holds: their blocks' tensors read, the embedding where the stage embeds or its head is tied to it, the final
+    /// norm and the head where it is the last.
+    pub fn from_parts_cut(
+        gpu: Arc<Gpu>,
+        d: &Described,
+        src: Tensors,
+        mut packed: std::collections::HashMap<String, Lin>,
+        ctx: usize,
+        cut: Cut,
+    ) -> Result<MetalModel> {
         let desc = d.desc.clone();
         dense_only(&desc)?;
         let dm = desc.hidden;
+        let of_layer: Vec<usize> = match cut.whole() {
+            true => (0..d.blocks.len()).collect(),
+            false => block_layers(d)?,
+        };
+        if !cut.whole() && of_layer.last().is_none_or(|&l| cut.layers.1 > l + 1) {
+            return err(format!("layers {}..{} of a model of {}", cut.layers.0, cut.layers.1, of_layer.last().map_or(0, |l| l + 1)));
+        }
+        let held = |b: usize| cut.whole() || cut.holds(of_layer[b]);
         let get = |name: &str| src(name).ok_or_else(|| Error(format!("the checkpoint has no tensor {name}")));
         // (a packed weight of `name`, held to [rows, cols] and to whole row blocks of its pack)
         let take = |packed: &mut std::collections::HashMap<String, Lin>, name: &str, rows: Option<usize>, cols: usize| -> Result<Option<Lin>> {
@@ -402,26 +546,31 @@ impl MetalModel {
             }
             Ok(Some(l))
         };
-        let embed = match take(&mut packed, &d.embed, None, dm)? {
-            Some(Lin::Packed { m, row0: 0, rows }) if rows == m.rows && rows >= desc.vocab => {
-                // (decoded once on the GPU, the CPU's bits, and held as a release's bf16 rows)
-                let buf = gpu.buffer(2 * m.rows * m.cols)?;
-                let mut p = gpu.pass()?;
-                m.unpack(&mut p, &buf)?;
-                p.wait()?;
-                Mat { buf, rows: m.rows, cols: m.cols, bf16: true }
-            }
-            Some(_) => return err(format!("{}: a pack of the embedding that is not its own rows", d.embed)),
-            None => {
-                let (es, ev) = get(&d.embed)?;
-                if es.len() != 2 || es[1] != dm || es[0] < desc.vocab {
-                    return err(format!("{}: {es:?}, not [{}, {dm}]", d.embed, desc.vocab));
+        // (the embedding where the stage embeds, or where it is the last and its head is tied to the embedding)
+        let embed = match cut.first || (cut.last && d.head.is_none()) {
+            false => None,
+            true => Some(match take(&mut packed, &d.embed, None, dm)? {
+                Some(Lin::Packed { m, row0: 0, rows }) if rows == m.rows && rows >= desc.vocab => {
+                    // (decoded once on the GPU, the CPU's bits, and held as a release's bf16 rows)
+                    let buf = gpu.buffer(2 * m.rows * m.cols)?;
+                    let mut p = gpu.pass()?;
+                    m.unpack(&mut p, &buf)?;
+                    p.wait()?;
+                    Mat { buf, rows: m.rows, cols: m.cols, bf16: true }
                 }
-                Mat::new(&gpu, es[0], dm, &ev)?
-            }
+                Some(_) => return err(format!("{}: a pack of the embedding that is not its own rows", d.embed)),
+                None => {
+                    let (es, ev) = get(&d.embed)?;
+                    if es.len() != 2 || es[1] != dm || es[0] < desc.vocab {
+                        return err(format!("{}: {es:?}, not [{}, {dm}]", d.embed, desc.vocab));
+                    }
+                    Mat::new(&gpu, es[0], dm, &ev)?
+                }
+            }),
         };
-        let head = match &d.head {
-            Some(h) => match take(&mut packed, h, None, dm)? {
+        let head = match (&d.head, cut.last) {
+            (_, false) | (None, true) => None,
+            (Some(h), true) => match take(&mut packed, h, None, dm)? {
                 Some(l) if l.rows() >= desc.vocab => Some(l),
                 Some(l) => return err(format!("{h}: a pack of {} rows for a vocabulary of {}", l.rows(), desc.vocab)),
                 None => {
@@ -433,14 +582,18 @@ impl MetalModel {
                     Some(Lin::Dense(Mat::new(&gpu, desc.vocab, dm, &v[..desc.vocab * dm])?))
                 }
             },
-            None => None,
         };
-        let mut extra = Params::new();
-        for (role, s) in &d.extra {
-            let (shape, v) = crate::runtime::reference::model::load(src, role, s)?;
-            extra.put(role, &shape, v);
-        }
-        let logits = Logits::of(&desc.head, &extra)?;
+        let logits = match cut.last {
+            true => {
+                let mut extra = Params::new();
+                for (role, s) in &d.extra {
+                    let (shape, v) = crate::runtime::reference::model::load(src, role, s)?;
+                    extra.put(role, &shape, v);
+                }
+                Some(Logits::of(&desc.head, &extra)?)
+            }
+            false => None,
+        };
         let norm_w = |n: &Norm, w: Option<Vec<f32>>, dim: usize| -> Result<NormW> {
             let w = match (mode_of(n), w) {
                 (2, _) => vec![0.0; dim],
@@ -449,10 +602,13 @@ impl MetalModel {
             };
             Ok(NormW { w: gpu.upload(&w)?, mode: mode_of(n), eps: n.eps })
         };
-        let final_w = if d.final_norm.is_empty() { None } else { Some(get(&d.final_norm)?.1) };
-        let final_norm = norm_w(&desc.final_norm, final_w, dm)?;
+        let final_norm = match cut.last {
+            true => Some(norm_w(&desc.final_norm, if d.final_norm.is_empty() { None } else { Some(get(&d.final_norm)?.1) }, dm)?),
+            false => None,
+        };
         let mut layers = Vec::with_capacity(desc.blocks.len());
-        for (b, roles) in desc.blocks.iter().zip(&d.blocks) {
+        let layer_of: Vec<usize> = (0..d.blocks.len()).filter(|&i| held(i)).map(|i| of_layer[i]).collect();
+        for (_, (b, roles)) in desc.blocks.iter().zip(&d.blocks).enumerate().filter(|(i, _)| held(*i)) {
             let mut p = std::collections::HashMap::new();
             let mut lins = std::collections::HashMap::new();
             // (a role of rows of a packed matrix, `Source::RowsOf` of one range: a shared expert's gate and up, one stored matrix; whole row blocks)
@@ -587,16 +743,27 @@ impl MetalModel {
         }
         // (a pass bounded by construction: the chunk whose pass at the context's end is expected well within its deadline, or the refusal of a model and
         // context whose one-token pass is too long)
-        let cost = Self::cost_of(&layers, head.as_ref().map_or(embed.rows * embed.cols, |h| h.rows() * h.cols()));
+        // (the head's weights where the stage is the last: its own, or the tied embedding's)
+        let head_w = match (cut.last, &head, &embed) {
+            (false, _, _) => 0,
+            (true, Some(h), _) => h.rows() * h.cols(),
+            (true, None, e) => e.as_ref().map_or(0, |e| e.rows * e.cols),
+        };
+        let cost = Self::cost_of(&layers, head_w);
         let chunk = cost.chunk(ctx.max(1), CHUNK.min(ctx.max(1)))?;
         // (the logits' buffer holds every row the head's product writes: an own dense head is cut to the vocabulary's rows above; a packed head writes its
-        // pack's rows, a tied head the embedding's; only the vocabulary's are read)
-        let head_rows = head.as_ref().map_or(embed.rows, Lin::rows);
-        let scratch = Self::scratch(&gpu, &desc, &layers, chunk, head_rows)?;
+        // pack's rows, a tied head the embedding's; only the vocabulary's are read. A stage that is not the last has no head)
+        let head_rows = match cut.last {
+            true => head.as_ref().map_or(embed.as_ref().map_or(0, |e| e.rows), Lin::rows),
+            false => 0,
+        };
+        let scratch = Self::scratch(&gpu, &desc, &layers, chunk, head_rows, cut.last)?;
         Ok(MetalModel {
             gpu,
             desc,
+            cut,
             layers,
+            layer_of,
             embed,
             final_norm,
             head,
@@ -642,7 +809,7 @@ impl MetalModel {
     }
 
     /// The scratch of passes of up to `rows` tokens; the logits' buffer holds the head's `head_rows` (a tied head's: the embedding's rows).
-    fn scratch(gpu: &Gpu, desc: &ModelDesc, layers: &[Layer], rows: usize, head_rows: usize) -> Result<Scratch> {
+    fn scratch(gpu: &Gpu, desc: &ModelDesc, layers: &[Layer], rows: usize, head_rows: usize, last: bool) -> Result<Scratch> {
         let d = desc.hidden;
         let (mut qw, mut kw, mut aw, mut iw) = (0, 0, 0, 0);
         let (mut ew, mut pk, mut gw, mut moe) = (0, 0, 0, false);
@@ -676,8 +843,8 @@ impl MetalModel {
             g: f(iw)?,
             u: f(iw)?,
             pos: f(1)?,
-            last: gpu.buffer(4 * d)?,
-            logits: gpu.buffer(4 * head_rows.max(desc.vocab))?,
+            last: gpu.buffer(4 * d * if last { HEAD_ROWS } else { 1 })?,
+            logits: gpu.buffer(4 * if last { HEAD_ROWS * head_rows.max(desc.vocab) } else { 1 })?,
             moe: match moe {
                 true => Some(MoeScratch { logits: f(ew)?, ids: f(pk)?, w: f(pk)?, gu: f(pk * 2 * gw)?, act: f(pk * gw)?, ey: f(pk * d)?, sh: f(d)? }),
                 false => None,
@@ -698,11 +865,29 @@ impl MetalModel {
                 }
             })
             .sum();
-        l + self.embed.bytes() + self.head.as_ref().map_or(0, Lin::bytes)
+        l + self.embed.as_ref().map_or(0, Mat::bytes) + self.head.as_ref().map_or(0, Lin::bytes)
+    }
+
+    /// Each layer's weights' bytes and its keys' and values' bytes a token (f32), by the model's layer up to the last held (zero for a layer before the
+    /// stage's); the embedding's and the head's bytes (a tied head's: none of its own).
+    pub fn layer_costs(&self) -> (Vec<(usize, usize)>, usize, usize) {
+        let mut out = vec![(0, 0); self.layer_of.last().map_or(0, |l| l + 1)];
+        for (l, &at) in self.layers.iter().zip(&self.layer_of) {
+            let (w, kv) = match l {
+                Layer::Attn { q, k, v, o, kv, hd, vd, .. } => (q.bytes() + k.bytes() + v.bytes() + o.bytes(), 4 * kv * (hd + vd)),
+                Layer::Mlp { gate, up, down, .. } => (gate.bytes() + up.bytes() + down.bytes(), 0),
+                Layer::Moe { router, gate_up, down, shared, .. } => {
+                    (router.bytes() + gate_up.bytes() + down.bytes() + shared.as_ref().map_or(0, |(g, u, d)| g.bytes() + u.bytes() + d.bytes()), 0)
+                }
+            };
+            out[at].0 += w;
+            out[at].1 += kv;
+        }
+        (out, self.embed.as_ref().map_or(0, Mat::bytes), self.head.as_ref().map_or(0, Lin::bytes))
     }
 
     /// The bytes every slot's keys and values hold.
-    fn cache_bytes(&self) -> u64 {
+    pub fn cache_bytes(&self) -> u64 {
         self.seqs.iter().flat_map(|s| &s.kv).map(|(k, v)| (k.bytes() + v.bytes()) as u64).sum()
     }
 
@@ -722,11 +907,75 @@ impl MetalModel {
     }
 
     /// The tokens of the sequence in `slot` from position `start` (where it holds `start` tokens) run through every block, their keys and values kept; the
-    /// logits of the last.
+    /// logits of the last. The whole model's alone (a stage's is `stage`).
     pub fn forward_last(&mut self, slot: usize, tokens: &[u32], start: usize) -> Result<Vec<f32>> {
-        let (d, t) = (self.desc.hidden, tokens.len());
+        if !self.cut.whole() {
+            return err(format!("layers {}..{} of the model: a stage runs its pass through `stage`", self.cut.layers.0, self.cut.layers.1));
+        }
+        match self.pass(slot, StageIn::Tokens(tokens), start, 1)? {
+            StageOut::Logits(mut l) => l.pop().ok_or_else(|| Error("a pass gave no logits".into())),
+            StageOut::Rows(_) => err("the whole model gave no logits"),
+        }
+    }
+
+    /// A stage's pass (`Cut`): `input` (the tokens on the first stage, the stage before's boundary on a later one) of the sequence in `slot` from position
+    /// `start` (where it holds `start` tokens) through the stage's layers, their keys and values kept; the boundary for the stage after, or on the last
+    /// stage the logits of the last `head_rows` tokens (1 to `HEAD_ROWS`). The boundary is the residual rounded to bf16 (the whole model keeps it f32: a
+    /// model cut in stages is not bit for bit the whole one).
+    pub fn stage(&mut self, slot: usize, input: StageIn, start: usize, head_rows: usize) -> Result<StageOut> {
+        if slot >= self.seqs.len() {
+            return err(format!("slot {slot} of {}", self.seqs.len()));
+        }
+        if start != self.seqs[slot].held {
+            return err(format!("a pass at position {start}, where the sequence holds {} tokens", self.seqs[slot].held));
+        }
+        self.pass(slot, input, start, head_rows)
+    }
+
+    /// Forget the sequence in `slot` (its next pass starts at position 0; its keys and values are written over).
+    pub fn reset(&mut self, slot: usize) -> Result<()> {
+        let s = self.seqs.get_mut(slot).ok_or_else(|| Error(format!("no slot {slot}")))?;
+        s.held = 0;
+        Ok(())
+    }
+
+    /// The sequences it has room for (`set_users`), a slot each.
+    pub fn users(&self) -> usize {
+        self.seqs.len()
+    }
+
+    /// The tokens the sequence in `slot` holds.
+    pub fn held_at(&self, slot: usize) -> usize {
+        self.seqs.get(slot).map_or(0, |s| s.held)
+    }
+
+    /// The context the model was sized for.
+    pub fn context(&self) -> usize {
+        self.ctx
+    }
+
+    /// The bytes one slot's keys and values take (made at its first pass): every attention layer the stage holds, the whole context, f32.
+    pub fn kv_bytes_per_slot(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|l| match l {
+                Layer::Attn { kv, hd, vd, .. } => (4 * self.ctx * kv * (hd + vd)) as u64,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn pass(&mut self, slot: usize, input: StageIn, start: usize, head_rows: usize) -> Result<StageOut> {
+        let d = self.desc.hidden;
+        let t = match &input {
+            StageIn::Tokens(v) => v.len(),
+            StageIn::Rows(v) => v.len() / d.max(1),
+        };
         if let Some(why) = &self.broken {
             return Err(super::gpu::lost(format!("the model is unusable after a pass that failed ({why}): load it again")));
+        }
+        if self.cut.last && (head_rows == 0 || head_rows > HEAD_ROWS.min(t.max(1))) {
+            return err(format!("the logits of {head_rows} tokens: 1 to {} (the pass's, and {HEAD_ROWS})", HEAD_ROWS.min(t.max(1))));
         }
         if t == 0 || t > self.scratch.rows {
             return err(format!("{t} tokens in a pass of at most {}", self.scratch.rows));
@@ -745,18 +994,32 @@ impl MetalModel {
             self.seqs[slot].kv = kv;
         }
         let s = &mut self.scratch;
-        // (the embedding's rows on the CPU, from the GPU's copy in the memory both share: times the embedding's factor in bf16, as the reference)
-        let scale = crate::runtime::reference::bf16(self.desc.embed.scale);
         let mut x = Vec::with_capacity(t * d);
-        for &tok in tokens {
-            if tok as usize >= self.desc.vocab {
-                return err(format!("token {tok} past the vocabulary of {}", self.desc.vocab));
+        match (input, self.cut.first, &self.embed) {
+            (StageIn::Tokens(tokens), true, Some(e)) => {
+                // (the embedding's rows on the CPU, from the GPU's copy in the memory both share: times the embedding's factor in bf16, as the reference)
+                let scale = crate::runtime::reference::bf16(self.desc.embed.scale);
+                for &tok in tokens {
+                    if tok as usize >= self.desc.vocab {
+                        return err(format!("token {tok} past the vocabulary of {}", self.desc.vocab));
+                    }
+                    let at = tok as usize * d;
+                    match e.bf16 {
+                        true => x.extend(e.buf.read::<u16>()[at..at + d].iter().map(|&h| f32::from_bits((h as u32) << 16) * scale)),
+                        false => x.extend(e.buf.read::<f32>()[at..at + d].iter().map(|&v| v * scale)),
+                    }
+                }
             }
-            let at = tok as usize * d;
-            match self.embed.bf16 {
-                true => x.extend(self.embed.buf.read::<u16>()[at..at + d].iter().map(|&h| f32::from_bits((h as u32) << 16) * scale)),
-                false => x.extend(self.embed.buf.read::<f32>()[at..at + d].iter().map(|&v| v * scale)),
+            (StageIn::Rows(rows), false, _) => {
+                if rows.len() != t * d {
+                    return err(format!("a boundary of {} values, not whole rows of {d}", rows.len()));
+                }
+                x.extend(rows.iter().map(|&h| f32::from_bits((h as u32) << 16)));
             }
+            (StageIn::Tokens(_), _, _) => {
+                return err(format!("layers {}..{}: a later stage takes the boundary of the stage before, not tokens", self.cut.layers.0, self.cut.layers.1))
+            }
+            (StageIn::Rows(_), _, _) => return err("the first stage takes tokens, not a boundary"),
         }
         s.x.write(0, &x);
         let pos: Vec<u32> = (start..start + t).map(|p| p as u32).collect();
@@ -825,12 +1088,15 @@ impl MetalModel {
                 }
             }
         }
-        // (the last token's row: the final norm, the head's product)
-        let fw = &self.final_norm;
-        p.rms_norm(&s.x, 4 * (t - 1) * d, &fw.w, &s.last, d, 1, fw.eps, fw.mode)?;
-        match &self.head {
-            Some(h) => h.product(&mut p, &s.last, &s.logits, 1)?,
-            None => self.embed.product(&mut p, &s.last, &s.logits, 1)?,
+        // (the last stage: the last tokens' rows, the final norm, the head's product)
+        let k = head_rows;
+        if let (true, Some(fw)) = (self.cut.last, &self.final_norm) {
+            p.rms_norm(&s.x, 4 * (t - k) * d, &fw.w, &s.last, d, k, fw.eps, fw.mode)?;
+            match (&self.head, &self.embed) {
+                (Some(h), _) => h.product(&mut p, &s.last, &s.logits, k)?,
+                (None, Some(e)) => e.product(&mut p, &s.last, &s.logits, k)?,
+                (None, None) => return err("the last stage has no head"),
+            }
         }
         if let Err(e) = p.wait_within(self.cost.deadline(t, start + t)) {
             // (the pass may still run: its scratch and caches are not reused; the model refuses every later step)
@@ -838,7 +1104,16 @@ impl MetalModel {
             return Err(e);
         }
         self.seqs[slot].held = start + t;
-        Ok(s.logits.read::<f32>()[..self.desc.vocab].iter().enumerate().map(|(v, &z)| self.logits.one_at(v, z)).collect())
+        if !self.cut.last {
+            // (the boundary: each value rounded to the nearest bf16, ties to even, as the reference rounds)
+            return Ok(StageOut::Rows(s.x.read::<f32>()[..t * d].iter().map(|&v| (crate::runtime::reference::bf16(v).to_bits() >> 16) as u16).collect()));
+        }
+        let (l, v) = (self.logits.as_ref().ok_or_else(|| Error("the last stage has no head".into()))?, self.desc.vocab);
+        // (a row of the head's product is its rows wide: an own dense head's the vocabulary's, a packed or tied head's its pack's or the embedding's)
+        let width = s.logits.bytes() / 4 / HEAD_ROWS;
+        let w = self.head.as_ref().map_or(self.embed.as_ref().map_or(v, |e| e.rows), Lin::rows).min(width);
+        let all = s.logits.read::<f32>();
+        Ok(StageOut::Logits((0..k).map(|r| all[r * w..r * w + v].iter().enumerate().map(|(i, &z)| l.one_at(i, z)).collect()).collect()))
     }
 
     /// The one slot of a step's `pages`, or the refusal of another.
@@ -1392,7 +1667,7 @@ pub(crate) mod tests {
                 let t = now();
                 for _ in 0..10 {
                     let mut p = gpu.pass().unwrap();
-                    m.embed.product(&mut p, &x, &y, 1).unwrap();
+                    m.embed.as_ref().unwrap().product(&mut p, &x, &y, 1).unwrap();
                     p.wait().unwrap();
                 }
                 t.elapsed().as_secs_f64() / 10.0
@@ -1416,7 +1691,7 @@ pub(crate) mod tests {
         let launch = (t.elapsed().as_secs_f64() - pass) / 200.0;
         // (the host's share: the logits read back and put through the head's rule)
         let t = now();
-        let _: Vec<f32> = m.scratch.logits.read::<f32>()[..m.desc.vocab].iter().enumerate().map(|(v, &z)| m.logits.one_at(v, z)).collect();
+        let _: Vec<f32> = m.scratch.logits.read::<f32>()[..m.desc.vocab].iter().enumerate().map(|(v, &z)| m.logits.as_ref().unwrap().one_at(v, z)).collect();
         let host = t.elapsed().as_secs_f64();
         let products: f64 = by.values().map(|v| v.1).sum::<f64>() + head;
         println!("a decode step: {:.1} ms ({:.2} tokens a second), {launches} launches in one pass", 1e3 * step, 1.0 / step);
@@ -1594,5 +1869,278 @@ pub(crate) mod tests {
         }
         let e = dense_only(&d).unwrap_err();
         assert!(e.msg.contains("block 0") && e.msg.contains("cap"), "{}", e.msg);
+    }
+
+    /// Stages of `bounds` (layers a..b each) of the described model `d` on the GPU, each its own `MetalModel` holding its own layers, passes of 16.
+    fn stages_of(gpu: &Arc<Gpu>, d: &Described, src: Tensors, bounds: &[(usize, usize)], nl: usize) -> Vec<MetalModel> {
+        bounds
+            .iter()
+            .map(|&(a, b)| {
+                let mut m = MetalModel::from_parts_cut(gpu.clone(), d, src, HashMap::new(), 256, Cut::of(a, b, nl).unwrap()).unwrap();
+                m.chunk = 16;
+                m
+            })
+            .collect()
+    }
+
+    /// The stages chained as `glyd-range/1` chains them: the tokens into the first, each stage's bf16 rows into the next, the last's logits of its last
+    /// `k` tokens.
+    pub(crate) fn chained(stages: &mut [MetalModel], tokens: &[u32], start: usize, k: usize) -> Vec<Vec<f32>> {
+        let mut rows = Vec::new();
+        for (i, m) in stages.iter_mut().enumerate() {
+            let input = if i == 0 { StageIn::Tokens(tokens) } else { StageIn::Rows(&rows) };
+            match m.stage(0, input, start, k).unwrap() {
+                StageOut::Rows(r) => {
+                    assert_eq!(r.len(), tokens.len() * m.desc.hidden, "stage {i}: a boundary row a token");
+                    rows = r;
+                }
+                StageOut::Logits(l) => return l,
+            }
+        }
+        panic!("no last stage")
+    }
+
+    /// The blocks where a stage of `cuts` begins (a dense layer is two blocks), as the reference's `forward_seen` counts them: the residual seen there is
+    /// rounded to bf16, as the boundary is.
+    fn cut_blocks(d: &Described, cuts: &[usize]) -> Vec<usize> {
+        let of = block_layers(d).unwrap();
+        cuts.iter().map(|&c| of.iter().position(|&l| l == c).unwrap()).collect()
+    }
+
+    /// A model cut into stages on Metal (M5a, #200): a small model cut into two and three ranges of its layers, each stage holding its own layers alone
+    /// (the first the embedding, the last the final norm and head, each its own keys and values), the boundary between them bf16 rows [tokens, hidden] as
+    /// `glyd-range/1` hands them on. A prompt of 37 tokens in passes of 16, then eight decode steps, the head on the prompt's last 4 rows. Bounds: against
+    /// the CPU reference cut the same way (f32 arithmetic, its residual rounded to bf16 where a stage begins) 1e-3 of the largest logit, every row (mostly
+    /// under 5e-6; the two sides' f32 sums differ in their last bits, so a value within that of half a bf16 step rounds the other way, one bf16 step of one
+    /// value: 2.2e-4 seen once on the M4); against
+    /// the whole model on Metal, which keeps the residual f32 (so a cut model is not bit for bit the whole one), 3e-2 and printed; the same greedy token as
+    /// both at every step. Granite's layout (multipliers, scaled residual, own head) and Qwen's (queries' and keys' norms, a tied head: the last stage holds
+    /// the embedding for its head, the middle one no embedding at all).
+    #[test]
+    fn a_model_cut_in_stages_on_metal_is_the_reference_cut_the_same_way() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        for qk in [false, true] {
+            let cfg = config(qk);
+            let mut d = crate::runtime::describe::describe(&cfg).unwrap();
+            assert_eq!(block_layers(&d).unwrap(), [0, 0, 1, 1, 2, 2]);
+            let t = tensors(&d, 704);
+            let src = |n: &str| t.get(n).cloned();
+            let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
+            let mut whole = MetalModel::from_described(gpu.clone(), &d, &src, 256).unwrap();
+            whole.chunk = 16;
+            let all = whole.weights_bytes();
+            let cases: [&[usize]; 3] = [&[1], &[2], &[1, 2]];
+            let mut staged: Vec<Vec<MetalModel>> = Vec::new();
+            for cuts in cases {
+                let mut b: Vec<usize> = vec![0];
+                b.extend(cuts);
+                b.push(3);
+                let st = stages_of(&gpu, &d, &src, &b.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>(), 3);
+                // (each stage holds its own layers: together no more than the whole but for a tied head's embedding held twice)
+                assert!(st.iter().all(|m| m.weights_bytes() < all), "qk {qk}, cuts {cuts:?}");
+                assert!(st.iter().skip(1).all(|m| !m.cut.first) && st.iter().rev().skip(1).all(|m| !m.cut.last));
+                staged.push(st);
+            }
+            d.desc.f32_arithmetic();
+            for (cuts, st) in cases.iter().zip(staged.iter_mut()) {
+                whole.set_users(1);
+                let at = cut_blocks(&d, cuts);
+                let mut r = RefModel::load(&d, &src).unwrap();
+                let seen = |n: &mut usize| {
+                    let hit = at.contains(n);
+                    *n += 1;
+                    hit
+                };
+                let reference = |r: &mut RefModel, toks: &[u32], start: usize| -> Vec<Vec<f32>> {
+                    let mut n = 0usize;
+                    r.forward_seen(toks, start as u32, &mut |x: &mut [f32]| {
+                        if seen(&mut n) {
+                            x.iter_mut().for_each(|v| *v = crate::runtime::reference::bf16(*v));
+                        }
+                    })
+                    .unwrap()
+                };
+                let (mut got, mut w) = (Vec::new(), Vec::new());
+                for (i, part) in prompt.chunks(16).enumerate() {
+                    let k = if (i + 1) * 16 >= prompt.len() { 4 } else { 1 };
+                    got = chained(st, part, i * 16, k);
+                    w = whole.forward_last(0, part, i * 16).unwrap();
+                }
+                let want = reference(&mut r, &prompt, 0);
+                // (the head on the prompt's last 4 rows: each row against the reference's)
+                for (j, row) in got.iter().enumerate() {
+                    let e = rel(row, &want[want.len() - 4 + j]);
+                    assert!(e <= 1e-3, "qk {qk}, cuts {cuts:?}: the prompt's row {} off the reference cut so by {e:.2e}", prompt.len() - 4 + j);
+                }
+                let (mut g, mut a) = (got.pop().unwrap(), want.last().unwrap().clone());
+                let mut worst = (0.0f32, 0.0f32);
+                for step in 0..9 {
+                    let (rr, rw) = (rel(&g, &a), rel(&g, &w));
+                    worst = (worst.0.max(rr), worst.1.max(rw));
+                    assert!(rr <= 1e-3, "qk {qk}, cuts {cuts:?}, step {step}: off the reference cut so by {rr:.2e}");
+                    assert!(rw <= 3e-2, "qk {qk}, cuts {cuts:?}, step {step}: off the whole model by {rw:.2e}");
+                    let tg = crate::runtime::cpu::largest(&g).token;
+                    assert_eq!(tg, crate::runtime::cpu::largest(&a).token, "qk {qk}, cuts {cuts:?}, step {step}: the reference's greedy token");
+                    assert_eq!(tg, crate::runtime::cpu::largest(&w).token, "qk {qk}, cuts {cuts:?}, step {step}: the whole model's greedy token");
+                    if step == 8 {
+                        break;
+                    }
+                    let pos = prompt.len() + step;
+                    g = chained(st, &[tg], pos, 1).pop().unwrap();
+                    a = reference(&mut r, &[tg], pos).pop().unwrap();
+                    w = whole.forward_last(0, &[tg], pos).unwrap();
+                }
+                println!(
+                    "qk {qk}, cuts {cuts:?}: the largest distance from the reference cut so {:.2e}, from the whole model on Metal {:.2e}",
+                    worst.0, worst.1
+                );
+            }
+        }
+    }
+
+    /// A stage is held to its place: a later stage refuses tokens and the first a boundary; a boundary of rows not whole, a pass out of the sequence's
+    /// order, logits of more rows than `HEAD_ROWS` or than the pass are refused; the whole model's step refuses a stage; ranges outside the model are refused.
+    #[test]
+    fn a_stage_refuses_what_is_not_its_own() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        let d = crate::runtime::describe::describe(&config(false)).unwrap();
+        let t = tensors(&d, 704);
+        let src = |n: &str| t.get(n).cloned();
+        let mut st = stages_of(&gpu, &d, &src, &[(0, 1), (1, 3)], 3);
+        let msg = |r: Result<StageOut>| r.err().map(|e| e.msg).unwrap_or_default();
+        assert!(msg(st[1].stage(0, StageIn::Tokens(&[1, 2]), 0, 1)).contains("not tokens"));
+        assert!(msg(st[0].stage(0, StageIn::Rows(&[0; 256]), 0, 1)).contains("takes tokens"));
+        assert!(msg(st[1].stage(0, StageIn::Rows(&[0; 300]), 0, 1)).contains("whole rows"));
+        assert!(msg(st[1].stage(0, StageIn::Rows(&[0; 256]), 5, 1)).contains("holds 0"));
+        assert!(msg(st[1].stage(0, StageIn::Rows(&[0; 256 * 2]), 0, 3)).contains("1 to 2"));
+        assert!(msg(st[1].stage(0, StageIn::Rows(&[0; 256 * 16]), 0, HEAD_ROWS + 1)).contains("1 to 8"));
+        assert!(st[0].forward_last(0, &[1], 0).unwrap_err().msg.contains("through `stage`"));
+        assert!(Cut::of(2, 2, 3).is_err() && Cut::of(1, 4, 3).is_err());
+        assert!(MetalModel::from_parts_cut(gpu.clone(), &d, &src, HashMap::new(), 64, Cut { layers: (2, 5), first: false, last: true }).is_err());
+        // (the sequence goes on from where a refused pass left it; a reset starts it again)
+        assert!(matches!(st[0].stage(0, StageIn::Tokens(&[1, 2]), 0, 1).unwrap(), StageOut::Rows(r) if r.len() == 512));
+        assert_eq!(st[0].held_at(0), 2);
+        st[0].reset(0).unwrap();
+        assert_eq!(st[0].held_at(0), 0);
+    }
+
+    /// Penguin cut into stages: the random Granite saved as a release (bf16 safetensors) and loaded at penguin whole and as two stages (`load_cut`), each
+    /// stage packing its own layers' matrices alone (fewer packs than the whole model's, together as many): the stages chained give the whole model's greedy
+    /// tokens over a prompt and eight steps, its logits within 3e-2 (the boundary's bf16 rounding).
+    #[test]
+    fn penguin_cut_into_stages_is_the_whole_model_at_penguin() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        let cfg = config(false);
+        let d = crate::runtime::describe::describe(&cfg).unwrap();
+        let t = tensors(&d, 704);
+        let dir = std::env::temp_dir().join(format!("glyd-metal-stages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        let mut names: Vec<&String> = t.keys().collect();
+        names.sort();
+        let bytes: Vec<(String, Vec<u64>, Vec<u8>)> = names
+            .iter()
+            .map(|n| {
+                let (shape, v) = &t[*n];
+                (n.to_string(), shape.iter().map(|&x| x as u64).collect(), v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect())
+            })
+            .collect();
+        let list: Vec<(&str, &str, Vec<u64>, &[u8])> = bytes.iter().map(|(n, s, b)| (n.as_str(), "BF16", s.clone(), &b[..])).collect();
+        crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &list).unwrap();
+        let c = ModelConfig::load(&dir).unwrap();
+        let (mut whole, lw) = MetalModel::load_cut(gpu.clone(), &dir, &c, 256, Weights::Penguin, None).unwrap();
+        let (s0, l0) = MetalModel::load_cut(gpu.clone(), &dir, &c, 256, Weights::Penguin, Some((0, 2))).unwrap();
+        let (s1, l1) = MetalModel::load_cut(gpu.clone(), &dir, &c, 256, Weights::Penguin, Some((2, 3))).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let count = |l: &[(String, usize)]| l.iter().map(|x| x.1).sum::<usize>();
+        assert!(count(&l0) < count(&lw) && count(&l1) < count(&lw) && count(&l0) + count(&l1) == count(&lw), "{lw:?} {l0:?} {l1:?}");
+        let mut st = vec![s0, s1];
+        whole.chunk = 16;
+        st.iter_mut().for_each(|m| m.chunk = 16);
+        let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
+        let (mut g, mut w) = (Vec::new(), Vec::new());
+        for (i, part) in prompt.chunks(16).enumerate() {
+            g = chained(&mut st, part, i * 16, 1).pop().unwrap();
+            w = whole.forward_last(0, part, i * 16).unwrap();
+        }
+        let mut worst = 0.0f32;
+        for step in 0..9 {
+            let e = rel(&g, &w);
+            worst = worst.max(e);
+            assert!(e <= 3e-2, "step {step}: off the whole model at penguin by {e:.2e}");
+            let tg = crate::runtime::cpu::largest(&g).token;
+            assert_eq!(tg, crate::runtime::cpu::largest(&w).token, "step {step}: the greedy token");
+            if step == 8 {
+                break;
+            }
+            let pos = prompt.len() + step;
+            g = chained(&mut st, &[tg], pos, 1).pop().unwrap();
+            w = whole.forward_last(0, &[tg], pos).unwrap();
+        }
+        println!("penguin in two stages: packs {lw:?} whole, {l0:?} and {l1:?} the stages; the largest distance from the whole model {worst:.2e}");
+    }
+
+    /// A release cut into stages (M5a, #200): the model in GLYD_METAL_MODEL (a dense release's directory; GLYD_METAL_LEVEL `penguin` packs it as it loads,
+    /// else its own tensors) whole and cut in two and in three ranges of its layers (the halves; the thirds), on one prompt then `GLYD_METAL_TOKENS` greedy
+    /// tokens (16 where none is said): the stages chained give the whole model's greedy tokens, the logits within 5e-2 of the largest (the boundary's bf16
+    /// rounding; printed each step), and the tokens a second of each (one process, stages one after another). Needs a Mac's GPU and a downloaded model: not
+    /// in the gate.
+    #[test]
+    #[ignore]
+    fn a_release_cut_into_stages_on_metal_is_the_whole_one() {
+        let dir = std::path::PathBuf::from(std::env::var("GLYD_METAL_MODEL").expect("GLYD_METAL_MODEL: a model's directory"));
+        let n: usize = std::env::var("GLYD_METAL_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let held = match std::env::var("GLYD_METAL_LEVEL").as_deref() {
+            Ok("penguin") => Weights::Penguin,
+            _ => Weights::Release,
+        };
+        let c = ModelConfig::load(&dir).unwrap();
+        let tok = crate::tok::Tok::load(&dir).unwrap();
+        let prompt = tok.encode("The three primary colors of light are red, green and blue. Mixing all three gives").unwrap();
+        let gpu = Arc::new(Gpu::open().unwrap());
+        let (whole_tokens, whole_logits, whole_rate) = {
+            let t0 = std::time::Instant::now();
+            let (mut m, _) = MetalModel::load_cut(gpu.clone(), &dir, &c, 1024, held, None).unwrap();
+            println!("whole: loaded in {:.1} s, {:.2} GiB of weights", t0.elapsed().as_secs_f64(), m.weights_bytes() as f64 / (1u64 << 30) as f64);
+            let mut l = m.forward_last(0, &prompt, 0).unwrap();
+            let (mut toks, mut logits, t0) = (Vec::new(), Vec::new(), std::time::Instant::now());
+            for step in 0..n {
+                let tg = crate::runtime::cpu::largest(&l).token;
+                toks.push(tg);
+                logits.push(l);
+                l = m.forward_last(0, &[tg], prompt.len() + step).unwrap();
+            }
+            (toks, logits, n as f64 / t0.elapsed().as_secs_f64())
+        };
+        println!("whole: {:?} {whole_tokens:?}; {whole_rate:.2} tokens a second", tok.decode(&whole_tokens));
+        let nl = c.num("num_hidden_layers").unwrap_or(0);
+        for parts in [2usize, 3] {
+            let b: Vec<usize> = (0..=parts).map(|i| i * nl / parts).collect();
+            let t0 = std::time::Instant::now();
+            let mut st: Vec<MetalModel> =
+                b.windows(2).map(|w| MetalModel::load_cut(gpu.clone(), &dir, &c, 1024, held, Some((w[0], w[1]))).unwrap().0).collect();
+            let sizes: Vec<String> =
+                st.iter().map(|m| format!("{}..{}: {:.2} GiB", m.cut.layers.0, m.cut.layers.1, m.weights_bytes() as f64 / (1u64 << 30) as f64)).collect();
+            println!("{parts} stages: loaded in {:.1} s: {}", t0.elapsed().as_secs_f64(), sizes.join(", "));
+            let chunk = st.iter().map(|m| m.chunk).min().unwrap();
+            let mut l = Vec::new();
+            for (i, part) in prompt.chunks(chunk).enumerate() {
+                l = chained(&mut st, part, i * chunk, 1).pop().unwrap();
+            }
+            let (mut worst, t0) = (0.0f32, std::time::Instant::now());
+            for step in 0..n {
+                let e = rel(&l, &whole_logits[step]);
+                worst = worst.max(e);
+                let tg = crate::runtime::cpu::largest(&l).token;
+                println!("{parts} stages, step {step}: off the whole model by {e:.2e} of the largest logit; token {tg} (whole {})", whole_tokens[step]);
+                assert!(e <= 5e-2, "{parts} stages, step {step}: off by {e:.2e}");
+                assert_eq!(tg, whole_tokens[step], "{parts} stages, step {step}: the greedy token");
+                l = chained(&mut st, &[tg], prompt.len() + step, 1).pop().unwrap();
+            }
+            println!(
+                "{parts} stages: the same {n} greedy tokens; the largest distance {worst:.2e}; {:.2} tokens a second",
+                n as f64 / t0.elapsed().as_secs_f64()
+            );
+        }
     }
 }
