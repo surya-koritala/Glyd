@@ -143,6 +143,9 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
 mod tests {
     use crate::sched::tests::Fake;
 
+    /// The benchmark runs one at a time in a process (`RUNNING`): the tests that run it take turns.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn post(addr: std::net::SocketAddr, body: &str, auth: bool) -> (u16, String) {
         use std::io::{Read, Write};
         let path = "/v1/glyd/capacity/benchmark";
@@ -171,6 +174,7 @@ mod tests {
     /// then has) is fitted from them; a body it does not take is refused.
     #[test]
     fn the_self_benchmark_fills_the_capacity_profile() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let rt = crate::runtime::context::Context::new();
         let addr = crate::server::tests::serve_fake_in(Fake::new(64, 32), None, 2, false, None, &[], rt.clone());
         assert_eq!(rt.figures.steps.profile(), None, "nothing served yet");
@@ -188,13 +192,12 @@ mod tests {
     /// A user's request counts from the moment it is accepted, before its first step: the benchmark does not start beside it (#1287).
     #[test]
     fn the_benchmark_does_not_start_beside_a_user_just_accepted() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let rt = crate::runtime::context::Context::new();
         let mut f = Fake::new(64, 32);
         f.decode_delay = std::time::Duration::from_millis(100);
         let addr = crate::server::tests::serve_fake_in(f, None, 2, false, None, &[], rt.clone());
-        let user = std::thread::spawn(move || {
-            crate::server::tests::call(addr, "/v1/completions", r#"{"prompt":" w1 w2 w3","max_tokens":6,"temperature":0}"#)
-        });
+        let user = std::thread::spawn(move || crate::server::tests::call(addr, "/v1/completions", r#"{"prompt":" w1 w2 w3","max_tokens":6,"temperature":0}"#));
         let t = std::time::Instant::now();
         while rt.users.load(std::sync::atomic::Ordering::Relaxed) == 0 && t.elapsed().as_secs() < 5 {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -208,6 +211,7 @@ mod tests {
     /// is answered as soon as it would be with no benchmark, not after the benchmark's rounds (#1287).
     #[test]
     fn a_user_who_arrives_ends_the_benchmark() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let rt = crate::runtime::context::Context::new();
         let mut f = Fake::new(64, 32);
         f.decode_delay = std::time::Duration::from_millis(20);
