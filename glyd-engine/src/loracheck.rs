@@ -407,10 +407,32 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
     // whose adapter would pass the slots, the engine copies an adapter into a slot as a request of it takes its place, the host reads one it let go again
     // from its directory. The batches are not the first run's, so each request is held to its reference within the bound, the base's too, not to the bit)
     let mut e = crate::logits::load_dyn(case, &base, &o, level)?;
-    e.adapt(&base, &m, &adapters, lora::Pool { gpu: POOL_GPU, host: POOL_HOST, hold: std::time::Duration::ZERO })?;
+    e.adapt(&base, &m, &adapters, lora::Pool { gpu: POOL_GPU, host: POOL_HOST, hold: std::time::Duration::ZERO, more: false })?;
     let pooled = serve(&mut e, &prompts, &which, tokens)?;
     let (loads, reads) = e.adapter_loads();
     drop(e);
+    // (an adapter loaded while the engine serves, #179 (`POST /v1/load_lora_adapter`): the last adapter's files read again as a version of their own,
+    // number ADAPTERS + 1, which that adapter's requests run with now: each held to that adapter's merged model; the version let go after)
+    let mut e = crate::logits::load_dyn(case, &base, &o, level)?;
+    e.adapt(&base, &m, &adapters, lora::Pool { more: true, ..lora::Pool::default() })?;
+    let again = lora::read_dir("again", "again", &adapters[ADAPTERS - 1].dir).map_err(Error)?;
+    let live_k = ADAPTERS as u32 + 1;
+    crate::sched::ModelStep::adapter_add(&mut e, &again, live_k)?;
+    let moved = |j: usize| if which(j) as usize == ADAPTERS { live_k } else { which(j) };
+    let live = serve(&mut e, &prompts, &moved, tokens)?;
+    crate::sched::ModelStep::adapter_drop(&mut e, live_k);
+    let dropped = !crate::sched::ModelStep::adapter_ready(&e, live_k) || crate::sched::ModelStep::adapter(&mut e, 0, live_k).is_err();
+    drop(e);
+    let (mut lkl, mut llive) = (Vec::new(), 0usize);
+    for j in (0..REQUESTS).filter(|&j| which(j) as usize == ADAPTERS) {
+        let (got, want) = (&live[j], &refs[ADAPTERS][j]);
+        let same = got.0.iter().zip(&want.0).take_while(|(a, b)| a == b).count();
+        for t in 0..(same + 1).min(got.1.len()).min(want.1.len()) {
+            lkl.push(kl(&want.1[t], &got.1[t]).0);
+        }
+        llive += 1;
+    }
+    let lmax = lkl.iter().fold(0f64, |a, &b| a.max(b));
     let (mut pkl, mut ptop, mut papart) = (Vec::new(), (0usize, 0usize), 0usize);
     for j in 0..REQUESTS {
         let (got, want) = (&pooled[j], &refs[which(j) as usize][j]);
@@ -464,7 +486,8 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
     // (the pool was used: more copies into the slots than there are slots, and adapters read again from their directories)
     let pooled_ok = pmean <= 4.0 * bound_mean && pmax <= 4.0 * bound_max && ptop1 >= bound_top && loads > POOL_GPU && reads > 0;
     let visible = effect_mean > 100.0 * mean;
-    let ok = base_moved == 0 && (!judged || (kept && visible && pooled_ok));
+    let live_ok = llive > 0 && lmax <= 4.0 * bound_max && dropped;
+    let ok = base_moved == 0 && (!judged || (kept && visible && pooled_ok && live_ok));
     println!(
         "{} {case} at {level}: {REQUESTS} requests in one batch over {ADAPTERS} adapters and the base ({} modules of the model adapted, ranks 4 to 32): \
          the adapters' rows against their merged models' KL mean {mean:.2e} max {max:.2e}, best token {top1:.3} ({}four times the case's bound of the \
@@ -484,6 +507,12 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
          slots, {reads} adapters read again from their directories; {papart} requests chose a token apart from their reference within {tokens}",
         if pooled_ok || !judged { "PASS" } else { "FAIL" },
         if judged { "" } else { "not judged at a lossy level; " },
+    );
+    println!(
+        "{} {case} at {level}: adapter {ADAPTERS} loaded again while the engine serves, as a version of its own: its {llive} requests against its merged          model KL max {lmax:.2e} ({}four times the case's bound); the version let go after{}",
+        if live_ok || !judged { "PASS" } else { "FAIL" },
+        if judged { "" } else { "not judged at a lossy level; " },
+        if dropped { ", a sequence of it refused" } else { ", and a sequence of it still let in" },
     );
     Ok(ok)
 }

@@ -466,6 +466,13 @@ pub trait ModelStep {
     fn adapter_resident(&self, _k: u32) -> bool {
         true
     }
+    /// Adapter `a`, read while the server runs, served from now on as adapter `k` (src/lora.rs `Lora::add`). Err in words: a step that serves no
+    /// adapters, or an adapter that does not fit the adapters' stacks.
+    fn adapter_add(&mut self, _a: &crate::lora::Adapter, _k: u32) -> Result<()> {
+        Err(crate::ffi::Error::of(Kind::Request, "this model serves no LoRA adapters (glyd serve MODEL --lora NAME=PATH serves one)".to_string()))
+    }
+    /// Adapter version `k` let go (`Lora::drop_version`): no sequence runs with it.
+    fn adapter_drop(&mut self, _k: u32) {}
     /// Whether the step holds replies exact (`--exact-replies`, src/dynamic/rows.rs `exact`): a token's keys and values are then one thing as a prompt's row and
     /// another as a decode step's, so the scheduler keeps, names and shares a sequence's prompt alone, and a sequence run again reads what it wrote a step each
     /// (`Sched::exact`).
@@ -853,6 +860,12 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn adapter_resident(&self, k: u32) -> bool {
         (**self).adapter_resident(k)
+    }
+    fn adapter_add(&mut self, a: &crate::lora::Adapter, k: u32) -> Result<()> {
+        (**self).adapter_add(a, k)
+    }
+    fn adapter_drop(&mut self, k: u32) {
+        (**self).adapter_drop(k)
     }
     fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
         (**self).prompt_len(slot, n)
@@ -3198,6 +3211,26 @@ impl<B: ModelStep> Sched<B> {
         })
     }
 
+    /// The sequences waiting or running with adapter version `k` (src/server/adapters.rs: an unload waits for them, a version replaced is let go once there
+    /// are none).
+    pub fn adapter_users(&self, k: u32) -> usize {
+        self.waiting.iter().chain(&self.active).chain(&self.loading).filter(|s| s.reply.adapter == k).count()
+    }
+
+    /// Adapter `a`, read while the server runs, served as adapter `k` from now on (`ModelStep::adapter_add`).
+    pub fn adapter_add(&mut self, a: &crate::lora::Adapter, k: u32) -> Result<()> {
+        self.be.adapter_add(a, k)
+    }
+
+    /// The adapter versions of `ks` that no sequence waits or runs with let go (`ModelStep::adapter_drop`): those let go.
+    pub fn adapter_let_go(&mut self, ks: &[u32]) -> Vec<u32> {
+        let free: Vec<u32> = ks.iter().copied().filter(|&k| self.adapter_users(k) == 0).collect();
+        for &k in &free {
+            self.be.adapter_drop(k);
+        }
+        free
+    }
+
     /// The adapters of the sequences running (0, the base, left out), each once.
     fn adapters_running(&self) -> Vec<u32> {
         let mut running: Vec<u32> = self.active.iter().chain(&self.loading).map(|a| a.reply.adapter).filter(|&a| a > 0).collect();
@@ -4972,6 +5005,8 @@ pub(crate) mod tests {
         pub others: Option<Arc<std::sync::atomic::AtomicU64>>,
         /// The LoRA adapters it serves (`ModelStep::adapter`): a sequence may run with adapter 1 to this; 0, none. Its tokens are the same with one.
         pub adapters: u32,
+        /// Adapter versions let go (`adapter_drop`).
+        pub gone: Vec<u32>,
         /// It takes a prompt's images (`ModelStep::images`); its tokens are its prompt's alone, so what tells two images apart is the cache's scope.
         pub sees: bool,
     }
@@ -5049,6 +5084,7 @@ pub(crate) mod tests {
                 no_memory: 0..0,
                 others: None,
                 adapters: 0,
+                gone: Vec::new(),
                 sees: false,
             }
         }
@@ -5122,11 +5158,24 @@ pub(crate) mod tests {
             }
         }
         fn adapter(&mut self, _slot: i32, k: u32) -> Result<()> {
+            if k == crate::lora::UNLOADED || self.gone.contains(&k) {
+                return Err(crate::ffi::Error::of(Kind::Refused(404), format!("adapter {k}: it was unloaded from this server")));
+            }
             if k <= self.adapters {
                 Ok(())
             } else {
                 Err(crate::ffi::Error::of(Kind::Request, "this model serves no LoRA adapters".to_string()))
             }
+        }
+        fn adapter_add(&mut self, _a: &crate::lora::Adapter, k: u32) -> Result<()> {
+            if self.adapters == 0 || k != self.adapters + 1 {
+                return Err(crate::ffi::Error::of(Kind::Request, format!("adapter {k}: this fake serves {}", self.adapters)));
+            }
+            self.adapters = k;
+            Ok(())
+        }
+        fn adapter_drop(&mut self, k: u32) {
+            self.gone.push(k);
         }
         fn chunk(&self) -> usize {
             self.chunk

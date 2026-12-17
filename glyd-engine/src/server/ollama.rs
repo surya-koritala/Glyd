@@ -579,7 +579,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
     };
     // (the reply names the adapter it ran with as its model where the request named one, as chat's reply does (`reply_name`); else the model as Ollama lists it)
     let model = match super::reply_name(sh, &v) {
-        adapter if adapter != sh.name => adapter.to_string(),
+        adapter if adapter != sh.name => adapter,
         _ => listed_name(&sh.name),
     };
     let shape = Shape { chat, model };
