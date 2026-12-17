@@ -24,7 +24,16 @@ pub struct Status {
     /// The engine's device report at prepare: name, free and total bytes.
     device: Option<(String, u64, u64)>,
     family: Option<String>,
+    /// #1310: the places of `StageRoute::reach` this stage has not reached yet.
+    unreached: Vec<std::net::SocketAddr>,
 }
+/// How long a try to reach a place of `StageRoute::reach` waits, and the wait between rounds.
+const REACH_TRY: Duration = Duration::from_secs(2);
+const REACH_AGAIN: Duration = Duration::from_secs(1);
+/// How long the tries go on from the stage's load (the 15 minutes `up` waits for every stage to
+/// load): one try of each place left a round, so at most one connection a second to each; a
+/// place not reached by then stays named unreached.
+const REACH_FOR: Duration = Duration::from_secs(900);
 pub struct Owner {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
@@ -40,6 +49,7 @@ impl Owner {
             failed_requests: 0,
             device: None,
             family: None,
+            unreached: Vec::new(),
         }));
         let (stopped, report) = (stop.clone(), status.clone());
         let thread = thread::Builder::new()
@@ -133,6 +143,7 @@ fn supervise(
         let mut report = status.lock().map_err(|_| "STAGE_STATE_FAILED")?;
         report.device = warm.device.clone();
         report.family = Some(warm.family.clone());
+        report.unreached = route.reach.clone();
         report.state = "ready";
     }
     // Requests in flight: at most the route's sessions, each on its own thread and engine session.
@@ -141,6 +152,32 @@ fn supervise(
     // none is in flight.
     let mut runtime: Option<(u64, Arc<starlings_security::StageRuntime>)> = None;
     thread::scope(|threads| -> Result<()> {
+        // #1310: the places this stage's requests connect to, each tried until it answers (a
+        // plain connection, closed at once: a data listener drops what is not a stage's), so
+        // that a closed path is named before the first request, not by every request failing.
+        threads.spawn(|| {
+            let left = || {
+                status
+                    .lock()
+                    .map(|s| s.unreached.clone())
+                    .unwrap_or_default()
+            };
+            let until = std::time::Instant::now() + REACH_FOR;
+            while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+                let unreached = left();
+                if unreached.is_empty() {
+                    return;
+                }
+                for address in unreached {
+                    if std::net::TcpStream::connect_timeout(&address, REACH_TRY).is_ok()
+                        && let Ok(mut report) = status.lock()
+                    {
+                        report.unreached.retain(|a| *a != address);
+                    }
+                }
+                thread::sleep(REACH_AGAIN);
+            }
+        });
         while !stop.load(Ordering::Relaxed) {
             // Offline, the warm stage takes no connection; it stays loaded for the coordinator's
             // return.
@@ -268,6 +305,14 @@ fn supervise(
     Ok(())
 }
 
+/// How a stage's sample says the places of its `StageRoute::reach` it has not reached (#1310).
+pub fn reach_profile(unreached: &[std::net::SocketAddr]) -> String {
+    if unreached.is_empty() {
+        return crate::routes::REACH_PROFILE.into();
+    }
+    let places: Vec<String> = unreached.iter().map(ToString::to_string).collect();
+    format!("{}{}", crate::routes::UNREACHED_PROFILE, places.join(","))
+}
 /// How a stage's sample names the plan it serves (`StageRoute::plan`) and what it loaded: its
 /// layers, layout and whether FP8 matrices are held coded (#1297).
 pub fn plan_profiles(
@@ -323,6 +368,10 @@ pub fn qualify_sample(
     });
     // (#1297: and the plan it serves, and what it loaded, for the first machine to compare)
     let mut profiles = vec![route.execution_profile.clone()];
+    // (#1310: and whether it reached where its requests connect)
+    if !route.reach.is_empty() {
+        profiles.push(reach_profile(&report.unreached));
+    }
     if let Some(plan) = &route.plan {
         profiles.extend(plan_profiles(
             plan,
