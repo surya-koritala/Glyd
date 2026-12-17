@@ -158,15 +158,15 @@ pub(super) fn activate(session: &mut Session, deadline: Instant) -> Result<Profi
 /// Linux the file read is the running program itself (`/proc/self/exe`, whose path `current_exe` gives as "... (deleted)" once it is replaced),
 /// elsewhere the file at the program's path when the daemon started.
 fn producer_digest() -> Result<starlings_protocol::Digest> {
-    static KEPT: std::sync::OnceLock<Option<starlings_protocol::Digest>> =
-        std::sync::OnceLock::new();
-    KEPT.get_or_init(|| {
-        let binary = std::fs::File::open(running_program().ok()?).ok()?;
-        let length = binary.metadata().ok()?.len();
-        crate::catalog::fingerprint(binary, length).ok()
-    })
-    .clone()
-    .ok_or(Error::Storage)
+    // (a read that fails is not kept: the next probe reads again)
+    static KEPT: std::sync::OnceLock<starlings_protocol::Digest> = std::sync::OnceLock::new();
+    if let Some(digest) = KEPT.get() {
+        return Ok(digest.clone());
+    }
+    let binary = std::fs::File::open(running_program()?)?;
+    let length = binary.metadata()?.len();
+    let digest = crate::catalog::fingerprint(binary, length)?;
+    Ok(KEPT.get_or_init(|| digest).clone())
 }
 /// The file of the program that runs: on Linux the kernel's link to its own image, which stays readable when the path it came from is replaced.
 fn running_program() -> std::io::Result<std::path::PathBuf> {

@@ -364,7 +364,10 @@ fn same_plan(
         said(crate::routes::SERVES_PROFILE),
     );
     let (check, range, form) = planned;
-    if theirs.as_deref() == Some(check.as_str()) {
+    // (what it says it loaded is compared too, not only printed)
+    let [_, loaded] = crate::stage::plan_profiles(check, range, &form.layout, form.fp8_coded);
+    let loaded = cluster_plan::shown(&loaded[crate::routes::SERVES_PROFILE.len()..], 80);
+    if theirs.as_deref() == Some(check.as_str()) && serves.as_deref() == Some(loaded.as_str()) {
         return Ok(());
     }
     let ours = format!(
@@ -375,6 +378,11 @@ fn same_plan(
         short(check)
     );
     Err(match (theirs, serves) {
+        (Some(theirs), serves) if theirs == check.as_str() => format!(
+            "{place} says it serves this machine's plan but loaded {}, and {ours} (layers \
+             {loaded}): start it again with the plan code this machine shows",
+            serves.map_or("what it does not say".into(), |s| format!("layers {s}")),
+        ),
         (Some(theirs), serves) => format!(
             "{place} serves another plan than this machine's: it loaded {} (plan check {}), and \
              {ours}. Its plan code was changed on the way, or its engine plans otherwise: start \
@@ -1783,6 +1791,13 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         lifetime_ms: 60_000,
         stop_tokens: stop_tokens(&o.model),
         draft_tokens: o.drafts(),
+        // (#1297: the coordinator issues a stage only while its sample says this plan)
+        stage_profiles: ranges
+            .iter()
+            .map(|&r| {
+                crate::stage::plan_profiles(&check, r, &o.form.layout, o.form.fp8_coded).to_vec()
+            })
+            .collect(),
     };
 
     // The approved launches: each daemon gets exactly the record built above.
@@ -1860,8 +1875,10 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 ranges[k][0], ranges[k][1]
             ));
         }
-        // (#1297: each stage serves this plan, as its sample over the cluster's own channel says,
-        // or no request is served)
+        // (#1297: each stage says it serves this plan, over the cluster's own channel, or `up`
+        // refuses with both named; the coordinator holds the same words on every request. They
+        // are the stage's own word: an honest stage given another plan, or an older one without
+        // them, is caught; one that says what it does not run is not.)
         same_plan(&sample, (&check, ranges[k], &o.form), &place)?;
     }
     // (#1297) Every stage at once, as the coordinator issues a request: each restarted worker's
@@ -2679,6 +2696,18 @@ mod tests {
             )),
             "{e}"
         );
+        // (the same plan check, other layers loaded: compared, not only printed)
+        let e =
+            super::same_plan(&sample(&profiles(&wren, &check, [5, 8])), ours, place).unwrap_err();
+        assert!(
+            e.contains(
+                "machine 3 (10.0.0.3) says it serves this machine's plan but loaded layers 5..8"
+            ),
+            "{e}"
+        );
+        let e = super::same_plan(&sample(&profiles(&kestrel, &check, [6, 8])), ours, place)
+            .unwrap_err();
+        assert!(e.contains("but loaded layers 6..8:i6"), "{e}");
         let e = super::same_plan(&sample(&["glyd-range".into()]), ours, place).unwrap_err();
         assert!(e.contains("sent no plan check"), "{e}");
         // (what another machine says is printed escaped)

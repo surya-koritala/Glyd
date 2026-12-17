@@ -1847,6 +1847,13 @@ pub fn dispatch(
         let _ = response.fail(&crate::inference::failure(error, request_id));
         return Err(error);
     }
+    // #1297: no stage is reached, and no token made, until every stage's current sample says the
+    // plan this route was approved with (a stage that loads, or restarts, with another plan is
+    // not scheduled). The usual answer of a cluster that is not ready.
+    if !serves_plan(reader, route, epoch.number) {
+        let _ = response.fail(&not_ready(request_id));
+        return Err(Error::Capacity);
+    }
     let slot = slot.ok_or(Error::Busy)?;
     let mut started = false;
     let result = relay_pipeline(
@@ -1866,6 +1873,35 @@ pub fn dispatch(
         thread::sleep(TEARDOWN);
     }
     result
+}
+
+/// Whether the registry would schedule every stage of `route` now, each with a current sample
+/// that says the words the route expects of it (`PipelineRoute::stage_profiles`, #1297). Those
+/// words are each stage's own: an honest stage launched with another plan, or an older one that
+/// sends none, is held out; a stage that says what it does not run is not.
+fn serves_plan(reader: &EnrollmentReader, route: &PipelineRoute, epoch: Decimal) -> bool {
+    route.stage_profiles.is_empty()
+        || route
+            .plan
+            .stages
+            .iter()
+            .zip(&route.stage_profiles)
+            .all(|(stage, words)| {
+                reader
+                    .stage_says(stage.node_id, epoch, words)
+                    .unwrap_or(false)
+            })
+}
+/// A request that came before every stage serves the cluster's plan: refused, nothing run.
+fn not_ready(request_id: RequestId) -> starlings_protocol::WireError {
+    starlings_protocol::WireError {
+        error: starlings_protocol::ErrorDetail {
+            code: starlings_protocol::ErrorDetailCode::CapacityUnavailable,
+            message: "Not ready: a stage of the cluster does not serve its plan yet".into(),
+            request_id,
+            retryable: true,
+        },
+    }
 }
 
 /// Cancels every stage connection when the request ends, on every path.
@@ -1983,6 +2019,10 @@ fn relay_pipeline(
                 drop(sequence);
             }
             issuers.push(issuer);
+        }
+        // (#1297: and again before any stage starts: a stage may have restarted since)
+        if !serves_plan(reader, route, epoch.number) {
+            return Err(Error::Capacity);
         }
         let start = Command::Start {
             leases: leases.iter().map(|l| l.lease_id).collect(),

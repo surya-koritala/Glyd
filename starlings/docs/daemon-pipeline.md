@@ -101,10 +101,19 @@ that level), and reads only its own layers' tensors into memory.
 Both the first machine and each other one print a plan check: a digest of the plan's level and
 form, every stage's layers and the model files' hash. Each stage reports the check of the plan it
 was launched with, and the layers and layout it loaded, in its samples to the first machine over
-the cluster's authenticated channel; the first machine waits for every stage's and refuses to
-serve (no client token is made, no request taken) where one differs from its own, naming what
-that machine loaded and what it planned there. So a plan code changed on its way to one machine
-(another level, say) does not give a cluster that serves at mixed levels.
+the cluster's authenticated channel. The first machine's coordinator holds what it expects of
+each stage and issues a request to a stage only while that stage's latest sample says exactly
+that, on every request: before READY, after a saved restart, and after one machine restarts
+alone. Until then a request (through the API or the web UI) is refused as not ready (503,
+`CAPACITY_UNAVAILABLE`) and reaches no stage. `up` also compares them and refuses to start, with
+no client token made, naming what that machine loaded and what this one planned there. So a plan
+code changed on its way to one machine (another level, say) does not give a cluster that serves
+at mixed levels.
+
+The check is each machine's own word. It catches an honest machine given another plan (a changed
+plan code, or a saved stage of another level) and an older machine that sends no check; it does
+not catch a machine that sends the expected words while it runs something else, since the check
+can be computed from the plan code.
 
 Every machine hashes its model directory (every file at its root and the chat templates, each
 whole) and the codes carry the hash and what the files are (a release of N weight files, or a

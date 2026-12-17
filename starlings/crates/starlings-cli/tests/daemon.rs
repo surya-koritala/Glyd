@@ -3793,6 +3793,7 @@ fn pipeline_cluster(
         lifetime_ms,
         stop_tokens,
         draft_tokens,
+        stage_profiles: vec![],
     };
     let launch = |state: &Path, flag: &str, record: serde_json::Value, more: &[&str]| {
         PrivateDir::open(state)
@@ -5278,12 +5279,253 @@ fn pipeline_fake_engine_a_changed_plan_code_is_refused_with_both_named() {
     onboarding_with(2, Tamper::Ranges);
 }
 
+/// #1297: after READY, the other machine's stage restarts alone with another plan (its saved
+/// level and plan check changed). The coordinator's registry would schedule it, but the
+/// coordinator does not issue it: every request through the API and the web UI is refused as not
+/// ready, no stage reached. With its own plan back, the next request is served.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; two interactive processes"]
+fn pipeline_fake_engine_a_stage_restarted_alone_with_another_plan_is_not_scheduled() {
+    onboarding_with(2, Tamper::LoneRestart);
+}
+
 #[cfg(all(feature = "test-backend", unix))]
 #[derive(Clone, Copy, PartialEq)]
 enum Tamper {
     None,
     Level,
     Ranges,
+    LoneRestart,
+}
+
+/// #1297: a client that asks every 0.2 s while it runs, through the coordinator's web UI (once
+/// its log says where) and its API (with a token it makes itself), and keeps every answer.
+#[cfg(all(feature = "test-backend", unix))]
+struct Asker {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<thread::JoinHandle<Vec<(&'static str, String)>>>,
+}
+#[cfg(all(feature = "test-backend", unix))]
+impl Asker {
+    fn start(coordinator: PathBuf, api: String, own: PathBuf) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = thread::spawn(move || {
+            let mut answers = Vec::new();
+            let mut ui: Option<(String, String)> = None;
+            let mut bearer: Option<(String, serde_json::Value)> = None;
+            while !flag.load(Relaxed) {
+                thread::sleep(Duration::from_millis(200));
+                if ui.is_none() {
+                    ui = fs::read_to_string(coordinator.join("daemon.log"))
+                        .unwrap_or_default()
+                        .lines()
+                        .rev()
+                        .find_map(|l| l.strip_prefix("UI_READY: http://"))
+                        .and_then(|l| l.split_once("/#k="))
+                        .map(|(a, k)| (a.to_owned(), k.to_owned()));
+                }
+                let Some((address, key)) = &ui else { continue };
+                let head = format!(
+                    "Host: {address}\r\nX-Starlings-UI: {key}\r\nContent-Type: application/json\r\n"
+                );
+                let body = serde_json::json!({"messages": [{"role": "user", "content": "hello"}],
+                    "max_tokens": 8, "temperature": 0.0, "seed": 1});
+                if let Some(reply) = ask(address, "POST /ui/v1/chat", &head, &body.to_string()) {
+                    answers.push(("ui", reply));
+                }
+                if bearer.is_none() {
+                    bearer = asker_token(&coordinator, &own, address, &head);
+                }
+                if let Some((bearer, model)) = &bearer {
+                    let body = serde_json::json!({"model": model,
+                        "messages": [{"role": "user", "content": "hello"}], "max_tokens": 8,
+                        "temperature": 0.0, "top_p": 1.0, "seed": 1, "stream": true});
+                    let head = format!(
+                        "Host: {api}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\n"
+                    );
+                    if let Some(reply) =
+                        ask(&api, "POST /v1/chat/completions", &head, &body.to_string())
+                    {
+                        answers.push(("api", reply));
+                    }
+                }
+            }
+            answers
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+    fn finish(mut self) -> Vec<(&'static str, String)> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+#[cfg(all(feature = "test-backend", unix))]
+impl Drop for Asker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+/// One HTTP request; the whole reply, or None where nothing answered.
+#[cfg(all(feature = "test-backend", unix))]
+fn ask(address: &str, request: &str, head: &str, body: &str) -> Option<String> {
+    use std::io::Write;
+    let mut socket = TcpStream::connect(address).ok()?;
+    socket
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .ok()?;
+    write!(
+        socket,
+        "{request} HTTP/1.1\r\n{head}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut reply = String::new();
+    let _ = socket.read_to_string(&mut reply);
+    (!reply.is_empty()).then_some(reply)
+}
+/// An API token for the cluster's client node (the UI's state names it and the model), made as
+/// `up` makes its own; None until the coordinator answers.
+#[cfg(all(feature = "test-backend", unix))]
+fn asker_token(
+    coordinator: &Path,
+    own: &Path,
+    ui: &str,
+    head: &str,
+) -> Option<(String, serde_json::Value)> {
+    let state = ask(ui, "GET /ui/v1/state", head, "")?;
+    let state: serde_json::Value = serde_json::from_str(state.split_once("\r\n\r\n")?.1).ok()?;
+    let model = state["route"]["model"].clone();
+    let client = state["nodes"]
+        .as_array()?
+        .iter()
+        .find(|n| n["role"] == "controller")?["node"]
+        .as_str()?
+        .to_owned();
+    let files = starlings_security::PrivateDir::open(own).ok()?;
+    files
+        .write_atomic_durable(
+            "scopes.json",
+            &serde_json::to_vec(&serde_json::json!([{"model": model, "action": "infer"}])).ok()?,
+        )
+        .ok()?;
+    let _ = fs::remove_file(own.join("token.json"));
+    let made = Command::new(BIN)
+        .arg("--state-dir")
+        .arg(coordinator)
+        .args(["cluster", "token", &client])
+        .arg(own.join("scopes.json"))
+        .arg("600")
+        .arg(own.join("token.json"))
+        .output()
+        .ok()?;
+    if !made.status.success() {
+        return None;
+    }
+    let token = starlings_security::ClientToken::load(&files, "token.json").ok()?;
+    Some((token.bearer(), model))
+}
+/// #1297: the last other machine's stage restarts alone with another plan (its saved level and
+/// plan check changed, as an honest machine given another plan code would hold them): its
+/// registry standing comes back, and still no request is issued to it. Then with its own plan
+/// again: served.
+#[cfg(all(feature = "test-backend", unix))]
+fn lone_restart<P>(
+    peers: &mut Vec<(P, PathBuf)>,
+    peer_state: &Path,
+    coordinator: &Path,
+    own: &Path,
+    api: &str,
+    spawn: impl Fn(&Path) -> P,
+) {
+    let (peer, log) = peers.pop().unwrap();
+    drop(peer);
+    let files = starlings_security::PrivateDir::open(peer_state).unwrap();
+    let saved = fs::read(peer_state.join("join.json")).unwrap();
+    let mut other: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    other["form"] = serde_json::json!({"level": "kestrel", "layout": "i6"});
+    other["plan"] = serde_json::json!("ab".repeat(32));
+    files
+        .write_atomic_durable("join.json", &serde_json::to_vec(&other).unwrap())
+        .unwrap();
+    // (every worker online with a ready sample: the registry would schedule it)
+    let schedulable = || {
+        thread::sleep(Duration::from_millis(250));
+        let out = Command::new(BIN)
+            .arg("--state-dir")
+            .arg(coordinator)
+            .args(["cluster", "nodes"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let nodes: serde_json::Value = text
+            .strip_prefix("NODES: ")
+            .and_then(|v| serde_json::from_str(v.trim()).ok())
+            .unwrap_or_default();
+        let workers: Vec<&serde_json::Value> = nodes
+            .as_array()
+            .map(|n| n.iter().filter(|n| n["role"] == "worker").collect())
+            .unwrap_or_default();
+        workers.len() >= 2 && workers.iter().all(|n| n["schedulable"] == true)
+    };
+    let wait = |what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !schedulable() {
+            assert!(
+                Instant::now() < deadline,
+                "{what}: not schedulable: {}",
+                fs::read_to_string(&log).unwrap_or_default()
+            );
+        }
+    };
+    let peer = spawn(&log);
+    wait("restarted with another plan");
+    let asker = Asker::start(coordinator.into(), api.into(), own.into());
+    thread::sleep(Duration::from_secs(8));
+    let answers = asker.finish();
+    none_served(&answers);
+    // (held out by its plan, not by its absence)
+    assert!(schedulable());
+    drop(peer);
+    files.write_atomic_durable("join.json", &saved).unwrap();
+    let peer = spawn(&log);
+    wait("restarted with its own plan");
+    let asker = Asker::start(coordinator.into(), api.into(), own.into());
+    thread::sleep(Duration::from_secs(12));
+    let answers = asker.finish();
+    for via in ["ui", "api"] {
+        assert!(
+            answers
+                .iter()
+                .any(|(v, r)| *v == via && sse_text(r) == "ffffffff"),
+            "{via} not served with its own plan back: {answers:?}"
+        );
+    }
+    drop(peer);
+}
+/// What the asker got: no token from any stage on either way in, and each way refused in words
+/// as not ready at least once.
+#[cfg(all(feature = "test-backend", unix))]
+fn none_served(answers: &[(&str, String)]) {
+    for (via, reply) in answers {
+        assert!(
+            sse_text(reply).is_empty() && !reply.contains("[DONE]"),
+            "{via} was answered: {reply}"
+        );
+    }
+    for via in ["ui", "api"] {
+        assert!(
+            answers.iter().any(|(v, r)| *v == via
+                && r.contains("503")
+                && r.contains("Not ready: a stage of the cluster does not serve its plan yet")),
+            "{via} never refused as not ready: {answers:?}"
+        );
+    }
 }
 
 #[cfg(all(feature = "test-backend", unix))]
@@ -5351,6 +5593,10 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     .unwrap();
     let state = root.join("missing/parents/state");
     let peer_state = |k: u32| root.join(format!("peer{k}/state"));
+    // (the asking client's own files: its scopes and token)
+    let own = root.join("asker");
+    fs::create_dir(&own).unwrap();
+    fs::set_permissions(&own, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     // #200: three machines at a level the first names (the second names it too, the third
     // takes it from the plan code); the others at the planner's choice
     let (named, joined): (&str, &[&str]) = if machines == 3 {
@@ -5522,7 +5768,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             let mut changed: serde_json::Value =
                 serde_json::from_slice(&b64.decode(&plan).unwrap()).unwrap();
             match tamper {
-                Tamper::None => {}
+                Tamper::None | Tamper::LoneRestart => {}
                 Tamper::Level => {
                     changed["form"] = serde_json::json!({"level": "kestrel", "layout": "i6"})
                 }
@@ -5531,11 +5777,19 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             let changed = b64.encode(serde_json::to_vec(&changed).unwrap());
             let last = peers.len() - 1;
             let peer_logs: Vec<std::path::PathBuf> = peers.iter().map(|p| p.1.clone()).collect();
+            // (#1297: a client asks every 0.2 s from the moment the coordinator runs)
+            let asker = (tamper == Tamper::Level).then(|| {
+                Asker::start(
+                    state.join("coordinator"),
+                    format!("127.0.0.1:{}", base.parse::<u16>().unwrap() + 9),
+                    own.clone(),
+                )
+            });
             for (k, (peer, _)) in peers.iter_mut().enumerate() {
                 let code = if k == last { &changed } else { &plan };
                 writeln!(peer.0.stdin.as_mut().unwrap(), "{code}").unwrap();
             }
-            if tamper != Tamper::None {
+            if matches!(tamper, Tamper::Level | Tamper::Ranges) {
                 let (process, log, words): (&mut Up, &std::path::Path, &[&str]) = match tamper {
                     Tamper::Level => (
                         &mut up,
@@ -5568,8 +5822,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 for w in words {
                     assert!(said.contains(w), "{said}");
                 }
-                // (nothing was served: no token for a client)
+                // (nothing was served: no token for a client, and no answer to one that asked)
                 assert!(!state.join("coordinator/token.json").exists());
+                if let Some(asker) = asker {
+                    none_served(&asker.finish());
+                }
                 return;
             }
         }
@@ -5664,6 +5921,32 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             "{planned}"
         );
         assert_eq!(planned["ranges"][stages - 1][1], layer_count, "{planned}");
+        if tamper == Tamper::LoneRestart {
+            lone_restart(
+                &mut peers,
+                &peer_state(1),
+                &coordinator,
+                &own,
+                &format!("127.0.0.1:{}", base.parse::<u16>().unwrap() + 9),
+                |log: &Path| {
+                    let peer_log = fs::File::create(log).unwrap();
+                    Up(Command::new(BIN)
+                        .env("PATH", &path)
+                        .env("STARLINGS_TEST_PORT_BASE", &base)
+                        .env("HF_HUB_CACHE", &cache)
+                        .arg("--state-dir")
+                        .arg(peer_state(1))
+                        .args(["join", "--model", joined[0], "--engine", BIN])
+                        .args(["--host", "127.0.0.1", "--yes"])
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(peer_log.try_clone().unwrap())
+                        .stderr(peer_log)
+                        .spawn()
+                        .unwrap())
+                },
+            );
+            return;
+        }
         drop(peers);
         drop(up);
         let names: &[&str] = if machines == 1 {

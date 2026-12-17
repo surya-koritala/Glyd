@@ -645,6 +645,22 @@ pub struct StageIssuer {
     id: RequestId,
 }
 impl EnrollmentReader {
+    /// Whether the registry would schedule `node` in `epoch` now and its current sample names
+    /// each of `profiles` (#1297: the plan a pipeline stage says it serves). False without a
+    /// registry.
+    pub fn stage_says(
+        &self,
+        node: NodeId,
+        epoch: starlings_protocol::Decimal,
+        profiles: &[String],
+    ) -> Result<bool> {
+        Ok(self
+            .access
+            .lock()?
+            .registry
+            .as_ref()
+            .is_some_and(|r| r.eligible_saying(node, epoch, std::time::Instant::now(), profiles)))
+    }
     pub fn stage_issuer(
         &self,
         token: &ClientToken,

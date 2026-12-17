@@ -290,7 +290,8 @@ pub struct StageRoute {
     pub fp8_coded: bool,
     /// #1297: the digest of the cluster plan this stage is part of (its level and form, every
     /// stage's layers and the model files), which the stage reports back to the first machine in
-    /// its samples (`PLAN_PROFILE`) before the first request. None: a stage launched alone.
+    /// its samples (`PLAN_PROFILE`); the coordinator issues it a request only while it says the
+    /// plan expected of it (`PipelineRoute::stage_profiles`). None: a stage launched alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Digest>,
 }
@@ -410,6 +411,14 @@ pub struct PipelineRoute {
     /// records approved before it, so their digests still hold.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub draft_tokens: u32,
+    /// #1297: for each stage in plan order, the words its sample must carry before a request is
+    /// issued to it (`stage::plan_profiles`: the plan check and the layers and layout it loaded).
+    /// The coordinator checks them on every request, so a stage that restarts with another plan
+    /// is not scheduled. They are the stage's own word: they catch an honest machine given
+    /// another plan and an older one without them, not one that says what it does not run.
+    /// Empty: no check (a route approved before it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_profiles: Vec<Vec<String>>,
 }
 fn is_zero(n: &u32) -> bool {
     *n == 0
@@ -452,6 +461,11 @@ impl PipelineRoute {
             || !(1000..=60_000).contains(&self.lifetime_ms)
             || self.stop_tokens.len() > 64
             || self.draft_tokens >= starlings_protocol::MAX_DECODE_ROWS
+            || !(self.stage_profiles.is_empty() || self.stage_profiles.len() == stages)
+            || self
+                .stage_profiles
+                .iter()
+                .any(|p| p.is_empty() || p.len() > 4 || p.iter().any(|w| w.len() > 128))
             || serde_json::to_vec(self)?.len() > 16 * 1024
         {
             return Err(Error::Denied);
