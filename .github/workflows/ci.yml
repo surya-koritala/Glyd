@@ -5,7 +5,8 @@ name: CI
 # run checks:
 #
 # THE GATE, on every pull request, merge-queue entry and push to main: `Checks` (formatting, clippy, the dependency policy, the versions, the tree's size,
-# every commit's sign-off and the workflow files, each a step of its own; the required checks `Tree size` and `signoff` report two of them), Build & Test (the
+# every commit's sign-off and the workflow files, each a step of its own; the required checks `Tree size` and `signoff` report two of them; the engine's
+# lint without default features and its WebAssembly build beside it, lint-nodefault), Build & Test (the
 # codec, the store and the glyd-gpu crate) and the engine's Linux x86_64 tests (development build, in parts side by side), each where the change reaches its
 # crates (.github/scripts/crates.sh: a crate's files, a Cargo.lock entry among its dependencies, a crate it depends on); and where a change touches their
 # files: the kernels' compile (nvcc and HIP), the installers, the site (deployed from main), the container images, the CPU pack, the release signing, the
@@ -526,13 +527,11 @@ jobs:
         run: cargo fmt --all -- --check
       # (the guide's fit calculator is the engine's library built for WebAssembly, scripts/build_fitcalc.sh: a change the target does not build stops here, not
       # on the site's build after it is merged)
-      - name: Lint (clippy, both feature sets of the engine, and the WebAssembly build)
+      # (the engine without its default features and the WebAssembly build: the job lint-nodefault, side by side with this one)
+      - name: Lint (clippy, the workspace)
         id: clippy
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p glyd-engine --no-default-features --all-targets -- -D warnings
-          cargo check -p glyd-engine --lib --no-default-features --target wasm32-unknown-unknown
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Dependency policy (cargo-deny)
         id: deny
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
@@ -610,6 +609,41 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           # (the syntax and the expressions; the shell and Python style checks of the scripts inside are off)
           "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes= -color
+
+  # The rest of Checks' lint, side by side with it (Checks was about 4 minutes, its lint 3.3 of them, the longest job of a small batch): clippy with warnings
+  # denied on the engine without its default features, and the WebAssembly build of the guide's fit calculator (the engine's library, scripts/build_fitcalc.sh).
+  lint-nodefault:
+    name: Lint (the engine without default features, and the WebAssembly build)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(needs.changes.outputs.code == 'true' && vars.AWS_CI == 'on' && '["self-hosted","aws-linux-x64"]' || vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as check)
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - id: job
+        uses: ./.github/actions/pc-job
+        with:
+          keep-target: lint-nodefault
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97.1"
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
+        with:
+          shared-key: lint-nodefault
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Lint (clippy, the engine without default features)
+        run: cargo clippy -p glyd-engine --no-default-features --all-targets -- -D warnings
+      - name: The engine's library for WebAssembly (the guide's fit calculator)
+        if: ${{ !cancelled() }}
+        run: cargo check -p glyd-engine --lib --no-default-features --target wasm32-unknown-unknown
 
   # The required check `Tree size`: the tree step of `check`, on every run but a task by hand, whatever it changes (and failing, not skipped, where `changes`
   # did not pass).
@@ -2085,7 +2119,7 @@ jobs:
   gate:
     name: Fast gate
     if: always()
-    needs: [changes, check, codec, engine, engine-slow, plans, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, gpu, gpu-bench, metal]
+    needs: [changes, check, lint-nodefault, codec, engine, engine-slow, plans, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, gpu, gpu-bench, metal]
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
