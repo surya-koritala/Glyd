@@ -1611,10 +1611,23 @@ fn production_route(mode: &str) {
     chat.max_tokens = BoundedU32::new(4).unwrap();
     let mut unsupported = serde_json::to_value(&chat).unwrap();
     unsupported["tools"] = serde_json::json!([]);
-    assert!(send(&unsupported).starts_with("HTTP/1.1 400"));
+    let refused = send(&unsupported);
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    // (#1316: the refusal names the field)
+    assert!(
+        refused.contains("`tools` is not taken by this cluster"),
+        "{refused}"
+    );
     let mut wrong_model = chat.clone();
     wrong_model.model = byte_digest(b"different model").to_string();
-    assert!(request(&wrong_model).starts_with("HTTP/1.1 403"));
+    let refused = request(&wrong_model);
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    assert!(refused.contains("`model` must be "), "{refused}");
+    let mut no_seed = serde_json::to_value(&chat).unwrap();
+    no_seed.as_object_mut().unwrap().remove("seed");
+    let refused = send(&no_seed);
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    assert!(refused.contains("`seed` is required here"), "{refused}");
     mutation_once(
         &authority.state,
         &["cluster", "revoke-token", token_file.to_str().unwrap()],

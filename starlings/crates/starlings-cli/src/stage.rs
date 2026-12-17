@@ -142,21 +142,33 @@ fn supervise(
             Err(e)
         }
     };
-    let Some(mut warm) = launch()? else {
-        return Ok(());
-    };
-    // #1316: when the engine was started again for an engine that stopped, within RESTARTS_FOR.
-    let mut restarts: Vec<std::time::Instant> = Vec::new();
-    let control = PeerListener::bind(route.listen, ListenerBudget::default()).map_err(security)?;
+    // #1316: the stage's ports are taken before its engine loads (minutes for a release), so a
+    // port another program holds is said at once, and the first machine can try its path to this
+    // one meanwhile. Nothing connected is served before the engine is ready.
+    let control = PeerListener::bind(route.listen, ListenerBudget::default())
+        .map_err(security)
+        .inspect_err(|e| eprintln!("STAGE_PORT: {} ({e})", route.listen))?;
     // One data listener for each session slot (GLY-190).
     let data = std::iter::once(route.data_listen)
         .chain(route.more_data_listen.iter().copied())
         .map(|address| {
             let listener = PeerListener::bind(address, ListenerBudget::default());
-            listener.map(|l| (address, l, AtomicBool::new(false)))
+            listener
+                .map(|l| (address, l, AtomicBool::new(false)))
+                .inspect_err(|e| eprintln!("STAGE_PORT: {address} ({e:?})"))
         })
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(security)?;
+    let Some(mut warm) = launch()? else {
+        return Ok(());
+    };
+    // (what connected while the engine loaded was for nobody: no request is sent to a stage
+    // before its sample says ready)
+    while let Ok(Some(early)) = control.try_accept() {
+        drop(early);
+    }
+    // #1316: when the engine was started again for an engine that stopped, within RESTARTS_FOR.
+    let mut restarts: Vec<std::time::Instant> = Vec::new();
     {
         let mut report = status.lock().map_err(|_| "STAGE_STATE_FAILED")?;
         report.device = warm.device.clone();
