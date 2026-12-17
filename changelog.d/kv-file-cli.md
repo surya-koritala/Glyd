@@ -1,1 +1,2 @@
 - `glyd kv save NAME` and `glyd kv restore NAME`: save a conversation's KV blocks to a file of `glyd serve --kv-file-dir`, and restore them, from the command line (the routes `POST /v1/glyd/kv/save` and `/restore`, signed as `glyd stop` is).
+- `glyd kv` sends the API key and the conversation only to a `glyd serve` of this account: it first asks `/health` for a proof of the account's secret, which `glyd serve` now gives, and refuses any other program on the port (an older `glyd serve` too: restart it with this version).
