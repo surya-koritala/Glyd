@@ -377,16 +377,74 @@ fn caller_secret() -> Option<String> {
     account_secret()
 }
 
-/// Whether what answers on `addr` is the service of the account that has `secret`: it is asked for the proof of a challenge made now.
-fn verified_with(addr: (&str, u16), secret: &str) -> bool {
-    let challenge = random_hex(16);
-    match get(addr, &format!("/health?challenge={challenge}"), None, Duration::from_millis(800)) {
-        Ok((200, body)) => serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v["proof"].as_str().map(str::to_string))
-            .is_some_and(|p| p == proof(secret, addr.1, &challenge)),
-        _ => false,
+/// The challenge in a `/health` request's query (`challenge=...`), where it has one of a sane length.
+fn challenge_of(query: &str) -> Option<&str> {
+    query.split('&').find_map(|kv| kv.strip_prefix("challenge=")).filter(|c| !c.is_empty() && c.len() <= 128)
+}
+
+/// The proof `glyd serve` gives (#594), in a domain of its own: under a key derived from the account's secret (never the secret itself), over the role, the
+/// address the connection reached and the port, so that a server's proof never passes for the service's (`proof`) nor the other way round, and a proof
+/// the real server gave on another address or port (to a program that holds the dialled one and passed the challenge on) is not the one asked for.
+fn serve_proof_of(secret: &str, local: std::net::IpAddr, port: u16, challenge: &str) -> String {
+    let derived = hmac_sha256(secret.as_bytes(), b"glyd-serve-health-key");
+    hex(&hmac_sha256(&derived, format!("glyd-serve-health\0{}\0{port}\0{challenge}", local.to_canonical()).as_bytes()))
+}
+
+/// What `glyd serve` on `port` puts in its `/health` answer for a request whose query is `query` (#594): its proof (`serve_proof_of`) for the challenge
+/// it names, so that `glyd kv` sends its key and its text to this account's own server alone. Only for a request from this computer's own address (`peer`),
+/// that reached the server on `local`, that names the server's own port (`port=`), and that did not come through the service (`via_service`: it carried a
+/// caller line). None otherwise, or with no challenge or no secret.
+pub(crate) fn serve_proof(port: u16, query: &str, peer: Option<std::net::IpAddr>, local: Option<std::net::IpAddr>, via_service: bool) -> Option<String> {
+    let c = challenge_of(query)?;
+    let asked: u16 = query.split('&').find_map(|kv| kv.strip_prefix("port="))?.parse().ok()?;
+    if asked != port || via_service || !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
+        return None;
     }
+    Some(serve_proof_of(&caller_secret()?, local?, port, c))
+}
+
+/// Whose proof a challenge asks for: the service's (`proof`) or a `glyd serve`'s (`serve_proof_of`); each is taken for its own alone.
+#[derive(Clone, Copy)]
+enum Role {
+    Service,
+    Serve,
+}
+
+/// What answers on a port to a challenge made now.
+enum Answer {
+    /// It proved the account's secret, in the role asked for, for the address and port dialled.
+    Proved,
+    /// Something answered, without that proof (another program, another account's glyd, a glyd of the other role, or one older than the challenge).
+    Unproved,
+    /// Nothing answered: why.
+    Silent(String),
+}
+
+/// Asks what answers on `addr` (an IP address and a port) for the proof of `secret` in `role` for a challenge made now: nothing but `GET /health?...` is sent.
+fn challenge(addr: (&str, u16), secret: &str, role: Role) -> Answer {
+    let c = random_hex(16);
+    let (path, want) = match role {
+        Role::Service => (format!("/health?challenge={c}"), proof(secret, addr.1, &c)),
+        Role::Serve => {
+            let Ok(ip) = addr.0.parse::<std::net::IpAddr>() else { return Answer::Silent(format!("{}: not an address", addr.0)) };
+            (format!("/health?challenge={c}&port={}", addr.1), serve_proof_of(secret, ip, addr.1, &c))
+        }
+    };
+    match get(addr, &path, None, Duration::from_millis(800)) {
+        Ok((200, body)) => match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(v) if v["proof"].as_str().is_some_and(|p| p.len() == want.len() && p.bytes().zip(want.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0) => {
+                Answer::Proved
+            }
+            _ => Answer::Unproved,
+        },
+        Ok(_) => Answer::Unproved,
+        Err(e) => Answer::Silent(e),
+    }
+}
+
+/// Whether what answers on `addr` is the service of the account that has `secret`: it is asked for the service's proof of a challenge made now.
+fn verified_with(addr: (&str, u16), secret: &str) -> bool {
+    matches!(challenge(addr, secret, Role::Service), Answer::Proved)
 }
 
 /// Whether the service of this account answers on `port`.
@@ -2707,11 +2765,7 @@ impl Server {
         match (req.method.as_str(), path.as_str()) {
             ("GET", "/health") => {
                 // (a challenge is answered with the proof of the secret: `glyd ps`, `stop` and `run` ask before they send a key or a prompt)
-                let proof = query
-                    .split('&')
-                    .find_map(|kv| kv.strip_prefix("challenge="))
-                    .filter(|c| !c.is_empty() && c.len() <= 128)
-                    .map(|c| proof(&self.secret, self.port, c));
+                let proof = challenge_of(query).map(|c| proof(&self.secret, self.port, c));
                 // (its connections: `full` where this one took the last place; past it a connection is answered 503 `too many connections`)
                 let (open, most) = (self.conns.open(), self.conns.limits().open);
                 let conns = serde_json::json!({"open": open, "most": most, "full": open >= most});
@@ -2908,13 +2962,29 @@ fn autoload_of(query: &str) -> Option<bool> {
     query.split('&').find_map(|kv| kv.strip_prefix("autoload=")).map(|v| v == "true" || v == "1")
 }
 
+/// `path` with no `challenge=` in its query: the service passes no challenge on to a model's server, whose proof is for callers on this computer that dial it
+/// themselves (`serve_proof`).
+fn unchallenged(path: &str) -> String {
+    match path.split_once('?') {
+        Some((p, q)) if q.split('&').any(|kv| kv.starts_with("challenge=")) => {
+            let kept: Vec<&str> = q.split('&').filter(|kv| !kv.starts_with("challenge=")).collect();
+            if kept.is_empty() {
+                p.to_string()
+            } else {
+                format!("{p}?{}", kept.join("&"))
+            }
+        }
+        _ => path.to_string(),
+    }
+}
+
 /// The request passed to the worker on `port` and its answer streamed back to the end (the connection is closed after it on both sides, so a server-sent stream is passed as it comes).
 /// `caller`: the value of `CALLER_HEADER` that tells the worker who the client is (`caller_value`), where the service knows it.
 fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) {
     let Ok(mut up) = TcpStream::connect(("127.0.0.1", port)) else { return error(client, 503, "the model's program is not answering") };
     // (the request's id, the client's or the service's own, which the model's server echoes; the caller's trace context, traceparent and tracestate, passes as
     // the client sent it, so that the model's spans are the caller's span's children)
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{}", req.method, req.path, id_line());
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{}", req.method, unchallenged(&req.path), id_line());
     if let Some(c) = caller {
         head.push_str(&format!("{CALLER_HEADER}: {c}\r\n"));
     }
@@ -3582,6 +3652,129 @@ pub fn stop(a: &Args) -> i32 {
     }
 }
 
+/// The port `glyd serve` answers on where `--port` does not say another: its own default (the KV files' routes are a model server's, not the service's).
+const SERVE_PORT: u16 = 8000;
+
+/// `glyd kv save NAME` and `glyd kv restore NAME` (#594): the path and the JSON body of the request to `glyd serve`'s KV files' routes. A save names its
+/// conversation as the routes take it: `--prompt TEXT` (the completions route's prompt), or `--messages FILE` (a JSON array of chat messages, `-` the
+/// standard input), with `--cache-salt S` where its requests had one. Err: what is missing, in words.
+fn kv_request(a: &Args, read: &dyn Fn(&str) -> std::io::Result<String>) -> Result<(&'static str, String), String> {
+    let (word, name) = match (a.pos.get(1).map(String::as_str), a.pos.get(2)) {
+        (Some(w @ ("save" | "restore")), Some(n)) => (w, n),
+        _ => return Err("save NAME or restore NAME (the file NAME.glydkv in the directory glyd serve --kv-file-dir names)".into()),
+    };
+    let mut body = serde_json::json!({ "name": name });
+    if word == "restore" {
+        if a.has("prompt") || a.has("messages") || a.has("cache-salt") {
+            return Err("restore takes a name only: the file says its conversation and its scope".into());
+        }
+        return Ok(("/v1/glyd/kv/restore", body.to_string()));
+    }
+    match (a.flag("prompt"), a.flag("messages")) {
+        (Some(p), None) => body["prompt"] = p.into(),
+        (None, Some(f)) => {
+            let text = read(f).map_err(|e| format!("--messages {f}: {e}"))?;
+            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("--messages {f}: not JSON: {e}"))?;
+            // (a file of the chat route's whole request is taken too: its messages)
+            let m = if v.is_array() { v } else { v.get("messages").cloned().unwrap_or(serde_json::Value::Null) };
+            if !m.is_array() {
+                return Err(format!("--messages {f}: a JSON array of chat messages (or a chat request with \"messages\")"));
+            }
+            body["messages"] = m;
+        }
+        _ => {
+            return Err(
+                "save names its conversation: --prompt TEXT, or --messages FILE (a JSON array of chat messages; - reads them from the standard input)".into()
+            )
+        }
+    }
+    if let Some(salt) = a.flag("cache-salt") {
+        body["cache_salt"] = salt.into();
+    }
+    Ok(("/v1/glyd/kv/save", body.to_string()))
+}
+
+/// `glyd kv save NAME` and `glyd kv restore NAME [--port N]`: a conversation's KV blocks saved by `glyd serve` on this computer to its `--kv-file-dir`, or
+/// restored from there into its host tier (docs/serve-api.md, A conversation's KV blocks in a file). The request carries this account's secret, as
+/// `glyd stop`'s.
+pub fn kv(a: &Args) -> i32 {
+    let read = |f: &str| if f == "-" { std::io::read_to_string(std::io::stdin()) } else { std::fs::read_to_string(f) };
+    let (path, body) = match kv_request(a, &read) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("glyd kv: {e}");
+            return 1;
+        }
+    };
+    let port = match a.flag("port") {
+        Some(p) => match p.parse::<u16>() {
+            Ok(p) => p,
+            Err(_) => {
+                eprintln!("glyd kv: --port {p}: not a port");
+                return 1;
+            }
+        },
+        None => SERVE_PORT,
+    };
+    let Some(secret) = read_secret() else {
+        eprintln!("glyd kv: this account has no secret yet (glyd service makes it); the KV files' routes are the account's own");
+        return 1;
+    };
+    match kv_send(port, &secret, api_key().as_deref(), path, &body) {
+        Ok((200, b)) => {
+            let v: serde_json::Value = serde_json::from_str(&b).unwrap_or_default();
+            let n = |k: &str| v[k].as_u64().unwrap_or(0);
+            if path.ends_with("save") {
+                println!(
+                    "Saved {} of the conversation's {} tokens ({} blocks, {} bytes, {}) as {}",
+                    n("tokens"),
+                    n("of_tokens"),
+                    n("blocks"),
+                    n("bytes"),
+                    v["form"].as_str().unwrap_or("?"),
+                    v["name"].as_str().unwrap_or("?")
+                );
+            } else {
+                println!(
+                    "Restored {} tokens ({} blocks) from {}: a request that begins with them finds them",
+                    n("tokens"),
+                    n("blocks"),
+                    v["name"].as_str().unwrap_or("?")
+                );
+            }
+            0
+        }
+        Ok((code, b)) => {
+            eprintln!("glyd kv: the server answered {code}: {}", b.trim());
+            1
+        }
+        Err(e) => {
+            eprintln!("glyd kv: {e}");
+            1
+        }
+    }
+}
+
+/// `glyd kv`'s request (`path`, `body`) to `glyd serve` on `port`, with the API key `key` and the MAC of `secret`: sent only once the program on the port has
+/// proved this account's secret as a `glyd serve` for 127.0.0.1 and that port (`challenge`); until then nothing but the challenge goes to it. Err: why nothing was sent, or the request
+/// failed, in words.
+fn kv_send(port: u16, secret: &str, key: Option<&str>, path: &str, body: &str) -> Result<(u16, String), String> {
+    let addr = ("127.0.0.1", port);
+    match challenge(addr, secret, Role::Serve) {
+        Answer::Proved => {}
+        Answer::Unproved => {
+            return Err(format!(
+                "something answers on port {port}, but it does not prove this account's secret ({}): a glyd serve of another account, a glyd serve older than this glyd (restart it with this one), or another program. Nothing was sent to it",
+                secret_path().display()
+            ))
+        }
+        Answer::Silent(e) => return Err(format!("no glyd serve answered on port {port} ({e}); --port N names another")),
+    }
+    let auth = control_auth(secret, port, "POST", path, body, now_secs());
+    send_as(addr, "POST", path, Some(body), key, Some(&auth), Duration::from_secs(600))
+        .map_err(|e| format!("the request to glyd serve on port {port} failed: {e}"))
+}
+
 /// `glyd service pin MODEL` and `glyd service unpin MODEL [--port N]`: the model kept loaded once it is loaded (not unloaded when idle, nor to make room), or let go
 /// of again, for as long as the service runs; the config file's `pin` is what holds from its start. The request carries this account's secret, as `glyd stop`'s.
 fn pin(a: &Args, on: bool) -> i32 {
@@ -3861,16 +4054,19 @@ fn run_entry_delete(name: &str) -> bool {
 #[cfg(windows)]
 fn start_detached(exe: &str, flags: &[String]) -> bool {
     use std::os::windows::process::CommandExt;
-    // (DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP: no console, and no Ctrl-C of this one's)
-    std::process::Command::new(exe)
-        .args(["service", "--background"])
-        .args(flags)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x0000_0008 | 0x0000_0200)
-        .spawn()
-        .is_ok()
+    // (DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP: no console, and no Ctrl-C of this one's; and not this one's pipes either, or a caller
+    // reading this command's output to its end waits for the service)
+    crate::os::win::without_inherited_std(|| {
+        std::process::Command::new(exe)
+            .args(["service", "--background"])
+            .args(flags)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0000_0008 | 0x0000_0200)
+            .spawn()
+            .is_ok()
+    })
 }
 
 #[cfg(not(windows))]
@@ -3984,6 +4180,8 @@ fn install(a: &Args) -> i32 {
         }
     }
     let port = port_of(a).unwrap_or(DEFAULT_PORT);
+    // (on Windows: whether the service was started from the Run key, so the messages below name the right way to look at it)
+    let mut from_run_key = false;
     let ok = if cfg!(windows) {
         // (a scheduled task of this user, at this user's logon, and started now; where Task Scheduler refuses it, this user's Run key and a process started now)
         match task_create(TASK, &exe, &flags) {
@@ -4007,6 +4205,7 @@ fn install(a: &Args) -> i32 {
                     );
                     return 1;
                 }
+                from_run_key = true;
                 start_detached(&exe, &flags)
             }
         }
@@ -4022,7 +4221,13 @@ fn install(a: &Args) -> i32 {
     if !ok {
         eprintln!(
             "glyd service install: {} is written, but the system's service manager would not start it (no systemd user session here?). Run it with: glyd service{}",
-            if cfg!(windows) { format!("the scheduled task {TASK}") } else { path.display().to_string() },
+            if from_run_key {
+                format!("the value {TASK} of {RUN_KEY}")
+            } else if cfg!(windows) {
+                format!("the scheduled task {TASK}")
+            } else {
+                path.display().to_string()
+            },
             flags.iter().map(|f| format!(" {f}")).collect::<String>()
         );
         return 1;
@@ -4042,12 +4247,14 @@ fn install(a: &Args) -> i32 {
         Some(who) if !who.contains("glyd") => eprintln!("glyd service install: the service did not come up: port {port} is in use by {who}. Stop it, or install on another port: glyd service install --port N"),
         _ => eprintln!(
             "glyd service install: the service did not answer on port {port} yet: {}",
-            if cfg!(windows) {
-                "schtasks /Query /TN GlydService /V /FO LIST"
+            if from_run_key {
+                format!("its log is in {} (glyd service runs it here instead)", crate::os::tilde(&log_dir()))
+            } else if cfg!(windows) {
+                "schtasks /Query /TN GlydService /V /FO LIST".to_string()
             } else if cfg!(target_os = "macos") {
-                "launchctl print gui/$(id -u)/com.getglyd.glyd"
+                "launchctl print gui/$(id -u)/com.getglyd.glyd".to_string()
             } else {
-                "systemctl --user status glyd.service"
+                "systemctl --user status glyd.service".to_string()
             }
         ),
     }
@@ -4350,6 +4557,98 @@ fn chat_stream(port: u16, body: &str, key: Option<&str>, each: &mut dyn FnMut(Pa
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `glyd kv` (#594): the request each word makes, signed as the server checks it, and what is refused before anything is sent.
+    #[test]
+    fn glyd_kv_makes_the_routes_requests() {
+        let args = |s: &str| Args::from(s.split(' ').map(String::from));
+        let no_file = |_: &str| Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let (path, body) = kv_request(&args("kv save chat1 --prompt hello --cache-salt s1"), &no_file).unwrap();
+        assert_eq!(path, "/v1/glyd/kv/save");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap(), serde_json::json!({"name": "chat1", "prompt": "hello", "cache_salt": "s1"}));
+        let msgs = |_: &str| Ok(r#"{"model": "m", "messages": [{"role": "user", "content": "hi"}]}"#.to_string());
+        let (_, body) = kv_request(&args("kv save chat1 --messages m.json"), &msgs).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["messages"][0]["content"], "hi");
+        let (path, body) = kv_request(&args("kv restore chat1"), &no_file).unwrap();
+        assert_eq!((path, body.as_str()), ("/v1/glyd/kv/restore", r#"{"name":"chat1"}"#));
+        // (the MAC the command sends is the one the routes' check takes)
+        let auth = control_auth(SECRET, 8000, "POST", path, &body, now_secs());
+        assert!(mac_ok(SECRET, 8000, "POST", path, body.as_bytes(), Some(&auth)));
+        assert!(!mac_ok(SECRET, 8001, "POST", path, body.as_bytes(), Some(&auth)), "for its port alone");
+        for (line, why) in [
+            ("kv save chat1", "--prompt TEXT"),
+            ("kv save", "save NAME"),
+            ("kv load chat1", "save NAME"),
+            ("kv restore chat1 --prompt x", "a name only"),
+            ("kv save chat1 --messages m.json", "--messages m.json"),
+        ] {
+            let e = kv_request(&args(line), &no_file).unwrap_err();
+            assert!(e.contains(why), "{line}: {e}");
+        }
+        let not_list = |_: &str| Ok(r#"{"prompt": "x"}"#.to_string());
+        assert!(kv_request(&args("kv save c --messages m.json"), &not_list).unwrap_err().contains("array of chat messages"));
+    }
+
+    /// `glyd kv` sends its key and its conversation only to a program that proved the account's secret for the port (the review of #1276): a stand-in on the
+    /// port (one that answers /health as an older glyd serve does, and one that answers with another account's proof) gets the challenge and nothing else.
+    #[test]
+    fn glyd_kv_sends_nothing_but_the_challenge_to_another_program() {
+        // what the stand-ins answer to a challenge: as an older glyd serve; another account's proof; this account's SERVICE's proof (a proof of another role)
+        let answers: [fn(&str, u16) -> String; 3] = [
+            |_, _| r#"{"status":"ok"}"#.to_string(),
+            |c, p| format!(r#"{{"status":"ok","proof":"{}"}}"#, serve_proof_of("another-accounts-secret-another-accounts", "127.0.0.1".parse().unwrap(), p, c)),
+            |c, p| format!(r#"{{"status":"ok","service":"glyd","proof":"{}"}}"#, proof(SECRET, p, c)),
+        ];
+        for answer in answers {
+            let squat = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = squat.local_addr().unwrap().port();
+            let got = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let seen = got.clone();
+            std::thread::spawn(move || {
+                for c in squat.incoming().flatten() {
+                    let mut c = Stream::Plain(c);
+                    let mut body = String::from("{}");
+                    if let Ok(r) = read_request(&mut c, &crate::server::Times::default()) {
+                        let mut g = seen.lock().unwrap();
+                        g.extend_from_slice(format!("{} {} {:?}\n", r.method, r.path, r.headers).as_bytes());
+                        g.extend_from_slice(&r.body);
+                        let q = r.path.split_once('?').map_or("", |(_, q)| q).to_string();
+                        body = answer(challenge_of(&q).unwrap_or(""), port);
+                    }
+                    respond(&mut c, 200, "application/json", &body);
+                }
+            });
+            let text = r#"{"name":"c1","prompt":"my private conversation"}"#;
+            let e = kv_send(port, SECRET, Some("sk-key-of-this-account"), "/v1/glyd/kv/save", text).unwrap_err();
+            assert!(e.contains("does not prove this account's secret") && e.contains("Nothing was sent"), "{e}");
+            let got = String::from_utf8_lossy(&got.lock().unwrap()).to_string();
+            assert!(got.starts_with("GET /health?challenge="), "{got}");
+            for secret in ["sk-key-of-this-account", "my private conversation", "/v1/glyd/kv", SECRET] {
+                assert!(!got.contains(secret), "{secret} reached the stand-in: {got}");
+            }
+            assert!(!got.to_ascii_lowercase().contains("x-glyd-auth") && !got.to_ascii_lowercase().contains("authorization"), "{got}");
+        }
+        // nothing on the port: said so, and nothing to send to
+        let e = kv_send(free_port().unwrap(), SECRET, None, "/v1/glyd/kv/save", "{}").unwrap_err();
+        assert!(e.contains("no glyd serve answered"), "{e}");
+        // the server's proof: to this computer's own address alone, for its own port named, not through the service, and never the service's
+        let lo: Option<std::net::IpAddr> = Some("127.0.0.1".parse().unwrap());
+        let mine = Some(serve_proof_of(SECRET, "127.0.0.1".parse().unwrap(), 9, "abc"));
+        assert_eq!(serve_proof(9, "challenge=abc&port=9", lo, lo, false), mine);
+        assert_eq!(serve_proof(9, "challenge=abc&port=9", Some("::ffff:127.0.0.1".parse().unwrap()), lo, false), mine);
+        assert_eq!(serve_proof(9, "challenge=abc&port=9", Some("192.168.1.2".parse().unwrap()), lo, false), None);
+        assert_eq!(serve_proof(9, "challenge=abc&port=9", None, lo, false), None);
+        assert_eq!(serve_proof(9, "challenge=abc&port=9", lo, lo, true), None, "through the service");
+        assert_eq!(serve_proof(9, "challenge=abc&port=8", lo, lo, false), None, "another port");
+        assert_eq!(serve_proof(9, "challenge=abc", lo, lo, false), None);
+        assert_eq!(serve_proof(9, "x=1&port=9", lo, lo, false), None);
+        assert_ne!(mine, Some(proof(SECRET, 9, "abc")), "a server's proof is not the service's");
+        assert_ne!(mine, Some(serve_proof_of(SECRET, "::1".parse().unwrap(), 9, "abc")), "for the address reached");
+        // the service passes no challenge on
+        assert_eq!(unchallenged("/v1/health?challenge=abc&port=9"), "/v1/health?port=9");
+        assert_eq!(unchallenged("/v1/health?challenge=abc"), "/v1/health");
+        assert_eq!(unchallenged("/v1/models?x=1"), "/v1/models?x=1");
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -5733,6 +6032,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) const SECRET: &str = "s3cret-s3cret-s3cret-s3cret-s3cret-s3cret";
+
+    /// `kv_send` with the tests' secret and a key, for the KV routes' own tests (src/server/kvfile.rs).
+    pub(crate) fn kv_send_for_test(port: u16, path: &str, body: &str) -> Result<(u16, String), String> {
+        kv_send(port, SECRET, Some("sk-test"), path, body)
+    }
+
+    /// `verified_with` with the tests' secret.
+    pub(crate) fn verified_for_test(port: u16) -> bool {
+        verified_with(("127.0.0.1", port), SECRET)
+    }
 
     #[test]
     fn the_service_proves_it_has_the_secret_and_another_listener_cannot() {

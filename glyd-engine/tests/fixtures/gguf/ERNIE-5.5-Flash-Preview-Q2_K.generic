@@ -1,0 +1,2 @@
+outcome: refused: config keys n_shared_experts, first_k_dense_replace
+why: the config ERNIE 5.5's GGUF row makes of the file's metadata: residual streams, two attentions and experts in a latent, keys of the family's own, and the key of the converter's merged form (the heads' mix held whole)

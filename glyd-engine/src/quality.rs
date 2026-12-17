@@ -594,7 +594,15 @@ pub fn fit_block_of(model: &str, levels_shown: &[&str], recognised: bool) -> (St
     // (a directory made of a quantized GGUF file or a quantized checkpoint, `quantized::lossy_source`: its lossless level keeps the file's quantized
     // weights, not the release's)
     let quantized = crate::quantized::lossy_source(model);
+    // (a GGUF file in a converter's merged form, `gguf::merged_of`: its lossless level is the file's weights in that form, not the release's)
+    let merged = crate::gguf::merged_of(model);
     for &l in levels_shown {
+        if let (Some(m), true) = (&merged, levels::by_name(l).is_some_and(|x| x.lossless)) {
+            let q = quantized.as_ref().map_or(String::new(), |(q, _)| format!(", quantized ({q}) and decoded,"));
+            s += &format!("  {l:<12} every weight is the GGUF file's{q} {}\n", crate::gguf::merged_words(m));
+            j.insert(l.into(), json!({"lossless": false, "gguf_merged": m, "gguf_quantized": quantized.as_ref().map(|(q, _)| q.clone())}));
+            continue;
+        }
         if let (Some((q, kind)), true) = (&quantized, levels::by_name(l).is_some_and(|x| x.lossless)) {
             let what = if *kind == "GGUF file" { "file" } else { "checkpoint" };
             s += &format!(

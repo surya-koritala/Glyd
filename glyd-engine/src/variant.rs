@@ -676,6 +676,11 @@ pub fn show_cmd(a: &crate::args::Args) -> i32 {
                 level.map(|l| format!(" at level {l}")).unwrap_or_default(),
                 if here { "downloaded" } else { "not downloaded (glyd pull downloads it)" }
             );
+            // (a repo of GGUF files in a converter's merged form: said, with where the release is)
+            let at = crate::hub::hub_cache().join(format!("models--{}", repo.replace('/', "--")));
+            if let Some(m) = crate::models::gguf_merged(&at) {
+                println!("{name}: {}", crate::gguf::merged_words(m));
+            }
             0
         }
         Err((_, why)) => {

@@ -366,6 +366,52 @@ jobs:
             rm -rf "$d" "$RUNNER_TEMP/cluster.log"
           done
           [ -z "$failed" ] || { echo "the cluster's stages differ from the whole model for:$failed"; exit 1; }
+      - name: glyd cluster up on three machines through real engine processes (#200; up --machines 3 and two joins on loopback, each process's GPU sized so that the engine's planner cuts the model in three; random models of the Qwen3.5 layout without and with experts, Kimi-K3's and GLM-5.3-Flash's; starlings-cli tests/daemon.rs real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model) the plan's cuts fit --machine's, the answer's tokens the whole model's in one process
+        if: matrix.part == 1
+        run: |
+          # (the test runs where STARLINGS_UP_ENGINE and STARLINGS_UP_MODEL are set, and prints its record: a run whose record does not say the tokens are equal fails; every case runs, the failed ones are named at the end)
+          cargo test --locked -p starlings-cli --features test-backend --test daemon --no-run
+          failed=""
+          for c in qwen35 qwen35moe kimi glm; do
+            d="$RUNNER_TEMP/up-$c"
+            "$E" logitsmodel "$c" "$d" --servable > /dev/null || { failed="$failed $c(model)"; continue; }
+            STARLINGS_UP_ENGINE="$E" STARLINGS_UP_MODEL="$d" STARLINGS_UP_NEW=16 \
+              cargo test --locked -p starlings-cli --features test-backend --test daemon real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model -- --nocapture \
+              > "$RUNNER_TEMP/up.log" 2>&1 && grep -q '"tokens_equal":true' "$RUNNER_TEMP/up.log" || { tail -n 60 "$RUNNER_TEMP/up.log"; failed="$failed $c"; }
+            rm -rf "$d" "$RUNNER_TEMP/up.log"
+          done
+          [ -z "$failed" ] || { echo "glyd cluster up on three machines differs from the whole model for:$failed"; exit 1; }
+      - name: glyd cluster at each level through real engine processes (#200; random models of the Qwen3.5 layout, the described layers without and with experts; the pipeline at kestrel, linnet, wren and penguin coded in two and three stages, linnet with two users at once; up and join on two machines at kestrel, linnet and wren, and at the level the planner chooses; starlings-cli tests/daemon.rs) the answer's tokens the same level's whole model's in one process
+        if: matrix.part == 2
+        run: |
+          # (every case runs, the failed ones are named at the end; a record that does not say the tokens are equal fails)
+          cargo test --locked -p starlings-cli --features test-backend --test daemon --no-run
+          failed=""
+          for c in qwen35 granite mellum; do
+            d="$RUNNER_TEMP/levels-$c"
+            "$E" logitsmodel "$c" "$d" --servable > /dev/null || { failed="$failed $c(model)"; continue; }
+            n=$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(c.get("text_config", c)["num_hidden_layers"])' "$d/config.json")
+            for layout in i6 i5 i4 mma; do
+              for cuts in 2 1,2; do
+                STARLINGS_RANGE_ENGINE="$E" STARLINGS_RANGE_MODEL="$d" STARLINGS_RANGE_CUTS="$cuts" STARLINGS_RANGE_LAYERS="$n" STARLINGS_RANGE_NEW=16 STARLINGS_RANGE_LAYOUT="$layout" \
+                  cargo test --locked -p starlings-cli --features test-backend --test daemon real_pipeline_daemons_generate_through_two_stages_like_the_whole_model -- --nocapture \
+                  > "$RUNNER_TEMP/levels.log" 2>&1 && grep -q '"tokens_equal":true' "$RUNNER_TEMP/levels.log" || { tail -n 40 "$RUNNER_TEMP/levels.log"; failed="$failed $c:$layout($cuts)"; }
+              done
+            done
+            # (two users at once at a lossy level: each answer the same prompt's alone)
+            STARLINGS_RANGE_ENGINE="$E" STARLINGS_RANGE_MODEL="$d" STARLINGS_RANGE_CUTS=2 STARLINGS_RANGE_LAYERS="$n" STARLINGS_RANGE_NEW=16 STARLINGS_RANGE_LAYOUT=i5 STARLINGS_RANGE_SESSIONS=2 \
+              cargo test --locked -p starlings-cli --features test-backend --test daemon real_pipeline_daemons_generate_through_two_stages_like_the_whole_model -- --nocapture \
+              > "$RUNNER_TEMP/levels.log" 2>&1 && grep -q '"answers_equal":true' "$RUNNER_TEMP/levels.log" || { tail -n 40 "$RUNNER_TEMP/levels.log"; failed="$failed $c:i5(two users)"; }
+            if [ "$c" = qwen35 ]; then
+              for level in kestrel linnet wren auto; do
+                STARLINGS_UP_ENGINE="$E" STARLINGS_UP_MODEL="$d" STARLINGS_UP_NEW=16 STARLINGS_UP_MACHINES=2 STARLINGS_UP_LEVEL="$level" \
+                  cargo test --locked -p starlings-cli --features test-backend --test daemon real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model -- --nocapture \
+                  > "$RUNNER_TEMP/levels.log" 2>&1 && grep -q '"tokens_equal":true' "$RUNNER_TEMP/levels.log" || { tail -n 60 "$RUNNER_TEMP/levels.log"; failed="$failed up:$level"; }
+              done
+            fi
+            rm -rf "$d" "$RUNNER_TEMP/levels.log"
+          done
+          [ -z "$failed" ] || { echo "glyd cluster at a level differs from the same level's whole model for:$failed"; exit 1; }
       - name: Several sequences at once on the description executor (random Gemma 4, Qwen3.5-layout in both its shapes, plain dense, Muse Spark, Kimi-K3, GLM-5.3-Flash and GLM-5.3 models, GLM-5.3's also in FP8 as released, each reply against the one-at-a-time reply; logits.rs usercheck)
         if: matrix.part == 2
         run: |

@@ -703,6 +703,10 @@ pub fn residual_gate(g: &[f32], temperature: f32) -> (Vec<f32>, Vec<f32>) {
 /// `ErgoResidualGate`): w = g / T, b = sigmoid(w), a = sqrt(1 + b) exp(-softplus(w) / 2), as the family's reader writes it (sqrt(1 - b^2), with no
 /// cancellation where b is near 1).
 pub fn residual_gate_of(g: &[f32], p: crate::runtime::kinds::GateP) -> (Vec<f32>, Vec<f32>) {
+    // (the gate the GGUF converter folded: the residual's factor as stored, the output's factor 1, b being in the output norm's weight)
+    if p.merged {
+        return (g.to_vec(), vec![1.0; g.len()]);
+    }
     if p.unfloored {
         return g
             .iter()
@@ -776,6 +780,22 @@ pub fn head_mix(u: &[f32], v: &[f32], heads: usize, rank: usize, o: &mut [f32]) 
         for ch in 0..w {
             let add: f64 = (0..rank).map(|r| v[h * rank + r] as f64 * low[r * w + ch]).sum();
             o[h * w + ch] = (o[h * w + ch] as f64 + add) as f32;
+        }
+    }
+    Ok(())
+}
+
+/// The heads' mix held whole (`Comp::mix_whole`, `Mla::mix_whole`: the GGUF converter's I + V U^T): `o` [heads, width] becomes m o over the head axis,
+/// o_h <- sum_g m[h][g] o_g channel by channel, `m` [heads, heads] row-major, in f64 as `head_mix`.
+pub fn head_mix_whole(m: &[f32], heads: usize, o: &mut [f32]) -> Result<()> {
+    let w = o.len() / heads.max(1);
+    if heads == 0 || m.len() != heads * heads || w * heads != o.len() {
+        return err(format!("a mix of the heads' outputs held whole: {} values for {heads} heads, on {} values", m.len(), o.len()));
+    }
+    let old = o.to_vec();
+    for h in 0..heads {
+        for ch in 0..w {
+            o[h * w + ch] = (0..heads).map(|g| m[h * heads + g] as f64 * old[g * w + ch] as f64).sum::<f64>() as f32;
         }
     }
     Ok(())
@@ -1582,6 +1602,18 @@ mod tests {
         assert!(
             head_mix(&u[..5], &v, h, r, &mut same).is_err() && head_mix(&u, &v, h, 0, &mut same).is_err() && head_mix(&u, &v, h, r, &mut same[..14]).is_err()
         );
+        // (the mix held whole, as the GGUF converter stores it: the matrix I + V U^T made and rounded to f32, the same outputs within a few ulps)
+        let whole: Vec<f32> = m.iter().map(|&x| x as f32).collect();
+        let mut held = x.clone();
+        head_mix_whole(&whole, h, &mut held).unwrap();
+        for (a, b) in held.iter().zip(&got) {
+            assert!((a - b).abs() <= 8.0 * f32::EPSILON * b.abs().max(1.0), "{a} {b}");
+        }
+        // (by hand: two heads swapped and the second halved)
+        let mut o = vec![1.0f32, 2.0, 3.0, 4.0];
+        head_mix_whole(&[0.0, 1.0, 0.5, 0.0], 2, &mut o).unwrap();
+        assert_eq!(o, [3.0, 4.0, 0.5, 1.0]);
+        assert!(head_mix_whole(&whole[..8], h, &mut held).is_err() && head_mix_whole(&whole, h, &mut held[..14]).is_err());
     }
 
     /// Ibis's gated residual by hand on one token of two streams of 4 (a rank of 3): each stream normed with its own part of the weight, the
@@ -1641,7 +1673,7 @@ mod tests {
         use super::testing::fill;
         use crate::runtime::kinds::{GateP, Mlp};
         let w = [-3.0f32, -0.5, 0.0, 0.7, 2.0, 10.0];
-        let ergo = GateP { temperature: 1.0, unfloored: true };
+        let ergo = GateP { temperature: 1.0, unfloored: true, merged: false };
         let (a, b) = residual_gate_of(&w, ergo);
         for (i, &g) in w.iter().enumerate() {
             let s = 1.0 / (1.0 + (-g as f64).exp());

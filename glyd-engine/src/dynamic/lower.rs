@@ -1352,10 +1352,13 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                         forms.extend([(alpha, SmallForm::Const(keep, m.hidden)), (beta, SmallForm::Const(add, m.hidden))]);
                         Ok((alpha, beta))
                     }
-                    Residual::Gated(crate::runtime::kinds::GateP { temperature, unfloored: true }) => {
+                    Residual::Gated(crate::runtime::kinds::GateP { temperature, unfloored: true, merged }) => {
                         let g = one(roles, "res_gate")?;
                         let (alpha, beta) = (name(&mut small, g.clone()), name(&mut small, g));
-                        forms.extend([(alpha, SmallForm::ResGate { beta: false, temperature }), (beta, SmallForm::ResGate { beta: true, temperature })]);
+                        forms.extend([
+                            (alpha, SmallForm::ResGate { beta: false, temperature, merged }),
+                            (beta, SmallForm::ResGate { beta: true, temperature, merged }),
+                        ]);
                         Ok((alpha, beta))
                     }
                     ref r => err(format!("{what}: layer {l}'s residual is {r:?} beside blocks of two factors")),
@@ -7483,7 +7486,10 @@ mod tests {
                     (d.small[alpha].as_str(), d.small[beta].as_str()),
                     (format!("layers.{l}.{p}.scale").as_str(), format!("layers.{l}.{p}.scale").as_str())
                 );
-                assert!(matches!((form(alpha), form(beta)), (Some(ResGate { beta: false, temperature: 1.0 }), Some(ResGate { beta: true, temperature: 1.0 }))));
+                assert!(matches!(
+                    (form(alpha), form(beta)),
+                    (Some(ResGate { beta: false, temperature: 1.0, merged: false }), Some(ResGate { beta: true, temperature: 1.0, merged: false }))
+                ));
             }
             assert_eq!(ops.iter().filter(|o| matches!(o, Op::RmsNorm { x: Slot::O, y: Slot::O, .. })).count(), 2, "layer {l}");
             let bodies = super::super::entry::runs(ops).iter().filter(|(k, _)| *k == super::super::entry::Run::Body).count();

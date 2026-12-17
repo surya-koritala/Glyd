@@ -614,6 +614,22 @@ pub struct Life {
 /// One request in flight: it counts for as long as this is held (it goes with the request to the thread that answers it).
 pub struct Inflight(Arc<Life>);
 
+/// One user's request counted in `Context::users` for as long as this is held (it goes with the request, as `Inflight` does).
+pub struct Present(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Present {
+    pub fn enter(users: &Arc<std::sync::atomic::AtomicUsize>) -> Present {
+        users.fetch_add(1, Relaxed);
+        Present(users.clone())
+    }
+}
+
+impl Drop for Present {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 impl Drop for Inflight {
     fn drop(&mut self) {
         self.0.inflight.fetch_sub(1, Relaxed);

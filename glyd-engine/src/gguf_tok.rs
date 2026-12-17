@@ -209,6 +209,25 @@ pub fn spm_merges(pieces: &[&str], scores: &[f64]) -> Vec<(String, String)> {
     all.into_iter().map(|(l, r, _, _, _)| (l.to_string(), r.to_string())).collect()
 }
 
+/// The normal pieces of a SentencePiece vocabulary that no merge of two pieces makes and that hold a character no piece is (`spm_merges` makes merges
+/// of pieces alone): a tokenizer of merges never gives them, llama.cpp's gives them by merging characters, and a release that has them holds them as
+/// added tokens. Their ids, in order.
+fn unreachable(pieces: &[&str], ty: &dyn Fn(usize) -> u64) -> Vec<usize> {
+    let have: std::collections::HashSet<&str> = pieces.iter().copied().collect();
+    let mut out = Vec::new();
+    for (i, p) in pieces.iter().enumerate() {
+        if ty(i) != 1 || p.chars().count() < 2 || p.starts_with("<0x") {
+            continue;
+        }
+        let lone = p.char_indices().any(|(a, c)| !have.contains(&p[a..a + c.len_utf8()]));
+        let made = p.char_indices().skip(1).any(|(c, _)| have.contains(&p[..c]) && have.contains(&p[c..]));
+        if lone && !made {
+            out.push(i);
+        }
+    }
+    out
+}
+
 /// SentencePiece (llama.cpp's `llama`): the pieces with merges derived from their scores, a space written as ▁ (and a ▁ put before the text where the file says `add_space_prefix`, which a
 /// Llama or Mistral does and a Gemma does not), the bytes no piece has as the byte pieces `<0xNN>`.
 fn spm(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64) -> Done<J> {
@@ -233,11 +252,25 @@ fn spm(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64) -> Done<J> {
     if prefix {
         decoders.push(obj(vec![("type", s("Strip")), ("content", s(" ")), ("start", n(1)), ("stop", n(0))]));
     }
+    // (the pieces no merge of two pieces makes, of a character no piece is: matched whole, as the release's tokenizer holds them among its added tokens,
+    // which a converter that writes them as normal pieces (Ergo's: two tabs, `<s>`, HTML tags) does not say; llama.cpp makes them of the characters)
+    let mut added_tokens = added(pieces, ty, true);
+    added_tokens.extend(unreachable(pieces, ty).into_iter().map(|i| {
+        obj(vec![
+            ("id", n(i)),
+            ("content", s(pieces[i])),
+            ("single_word", J::Bool(false)),
+            ("lstrip", J::Bool(false)),
+            ("rstrip", J::Bool(false)),
+            ("normalized", J::Bool(true)),
+            ("special", J::Bool(false)),
+        ])
+    }));
     Ok(obj(vec![
         ("version", s("1.0")),
         ("truncation", J::Null),
         ("padding", J::Null),
-        ("added_tokens", J::Array(added(pieces, ty, true))),
+        ("added_tokens", J::Array(added_tokens)),
         ("normalizer", normalizer),
         ("pre_tokenizer", pre),
         ("post_processor", template(g, pieces, true).unwrap_or(J::Null)),

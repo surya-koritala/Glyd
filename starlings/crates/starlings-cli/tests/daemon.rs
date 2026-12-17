@@ -3595,6 +3595,11 @@ fn pipeline_stages_with(
                 head_rows: starlings_protocol::MAX_DECODE_ROWS.min(chunk),
                 sessions,
                 more_data_listen: (1..sessions).map(|_| port()).collect(),
+                // #200: STARLINGS_RANGE_LAYOUT, the level every stage loads (i6 kestrel, i5
+                // linnet, i4 wren, mma or mma12 penguin); STARLINGS_RANGE_FP8_CODED=1, an FP8
+                // release's matrices coded. The whole-model reference takes the same.
+                layout: std::env::var("STARLINGS_RANGE_LAYOUT").unwrap_or_default(),
+                fp8_coded: std::env::var("STARLINGS_RANGE_FP8_CODED").is_ok_and(|v| v == "1"),
             };
             let (process, mut stdout, mut stdin) = glyd::RangeProcess::spawn(
                 engine,
@@ -3607,6 +3612,14 @@ fn pipeline_stages_with(
             .unwrap();
             let d = glyd::describe(&mut stdout, &mut stdin).unwrap();
             process.stop();
+            // (the engine says it loads the layout asked)
+            if !stage.layout.is_empty() {
+                assert_eq!(
+                    d["model"]["weights"]["layout"],
+                    stage.layout.as_str(),
+                    "{d}"
+                );
+            }
             stage.descriptor = glyd::descriptor_digest(&d).unwrap();
             descriptors.push(d);
             stage
@@ -4574,7 +4587,6 @@ fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
 #[cfg(feature = "test-backend")]
 #[test]
 fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
-    use starlings_adapters::partial::glyd::{self, Event, Output};
     use starlings_protocol::*;
     let (Ok(engine), Ok(model)) = (
         std::env::var("STARLINGS_RANGE_ENGINE"),
@@ -4770,13 +4782,82 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     // Free the GPU before the whole-model reference.
     cluster.stop();
 
-    let mut whole = stages[0].clone();
+    let (prompt, reference, whole_ms) = whole_model_reference(
+        &stages[0],
+        layers,
+        &text,
+        new,
+        (temperature, top_p, seed),
+        &stop_tokens,
+    );
+    let digest =
+        |ids: &[u32]| byte_digest(&ids.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<_>>());
+    assert_eq!(head["prompt_sha256"], serde_json::json!(digest(&prompt)));
+    let equal = head["tokens_sha256"] == serde_json::json!(digest(&reference))
+        && tokens as usize == reference.len();
+    let record = serde_json::json!({
+        "test": "real_pipeline_daemons_generate_through_two_stages_like_the_whole_model",
+        "engine_sha256": build,
+        "model": model,
+        "layout": stages[0].layout,
+        "fp8_coded": stages[0].fp8_coded,
+        "ranges": ranges,
+        "sessions": sessions,
+        "manifest": manifest,
+        "prompt_text": text,
+        "prompt_tokens": prompt_len,
+        "chunk_tokens": chunk,
+        "max_tokens": new,
+        "temperature": temperature,
+        "top_p": top_p,
+        "seed": seed,
+        "stop_tokens": stop_tokens,
+        "pipeline_tokens": tokens,
+        "pipeline_tokens_sha256": head["tokens_sha256"],
+        "whole_tokens": reference.len(),
+        "whole_tokens_sha256": digest(&reference),
+        "tokens_equal": equal,
+        "answer": answer,
+        "client_stream_ms": elapsed.as_secs_f64() * 1e3,
+        "whole_model_ms": whole_ms,
+        "pipeline_reports": reports,
+        "two_at_once": together,
+    });
+    println!("{record}");
+    if let Ok(path) = std::env::var("STARLINGS_RANGE_RECORD") {
+        fs::write(path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    }
+    assert!(equal, "pipeline tokens differ from the whole model");
+}
+
+/// The whole model's tokens for `text` in one process: one session of `stage`'s engine over all
+/// `layers` (the cluster's stages' reference), greedy or sampled as given, ending at a stop
+/// token or `new` tokens. Also the prompt's ids and the run's milliseconds.
+#[cfg(all(feature = "test-backend", unix))]
+fn whole_model_reference(
+    stage: &starlings_cli::routes::StageRoute,
+    layers: u32,
+    text: &str,
+    new: u32,
+    (temperature, top_p, seed): (f64, f64, u32),
+    stop_tokens: &[u32],
+) -> (Vec<u32>, Vec<u32>, f64) {
+    use starlings_adapters::partial::glyd::{self, Event, Output};
+    use starlings_protocol::*;
+    let (engine, build) = (&stage.executable, &stage.executable_sha256);
+    let (context, chunk, max_prompt, max_output) = (
+        stage.context_tokens,
+        stage.chunk_tokens,
+        stage.max_prompt_tokens,
+        stage.max_output_tokens,
+    );
+    let mut whole = stage.clone();
     whole.layers = [0, layers];
     // The reference is one session of the whole model.
     (whole.sessions, whole.more_data_listen) = (1, vec![]);
     let (process, mut stdout, mut stdin) = glyd::RangeProcess::spawn(
-        &engine,
-        &build,
+        engine,
+        build,
         &whole.arguments(),
         &whole.environment,
         whole.gpu_library_sha256.as_ref(),
@@ -4793,7 +4874,7 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     };
     let (contract, first, last, vocabulary) = glyd::range_boundary(
         &d,
-        &build,
+        build,
         "glyd-range",
         "qwen35-residual-mlp-bf16",
         workload,
@@ -4821,13 +4902,10 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     assert!(matches!(worker.receive().unwrap(), Event::Prepared(_)));
     worker.commit().unwrap();
     assert!(matches!(worker.receive().unwrap(), Event::Committed));
-    worker.tokenize(&text).unwrap();
+    worker.tokenize(text).unwrap();
     let Event::Tokens(prompt) = worker.receive().unwrap() else {
         panic!("tokenize");
     };
-    let digest =
-        |ids: &[u32]| byte_digest(&ids.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<_>>());
-    assert_eq!(head["prompt_sha256"], serde_json::json!(digest(&prompt)));
     let mut template: TensorHeader = decode(
         include_bytes!("../../../examples/tensor-header.json"),
         FixtureMode::Simulation,
@@ -4899,37 +4977,7 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     }
     let whole_ms = started.elapsed().as_secs_f64() * 1e3;
     process.stop();
-    let equal = head["tokens_sha256"] == serde_json::json!(digest(&reference))
-        && tokens as usize == reference.len();
-    let record = serde_json::json!({
-        "test": "real_pipeline_daemons_generate_through_two_stages_like_the_whole_model",
-        "engine_sha256": build,
-        "model": model,
-        "manifest": manifest,
-        "prompt_text": text,
-        "prompt_tokens": prompt_len,
-        "chunk_tokens": chunk,
-        "max_tokens": new,
-        "temperature": temperature,
-        "top_p": top_p,
-        "seed": seed,
-        "stop_tokens": stop_tokens,
-        "pipeline_tokens": tokens,
-        "pipeline_tokens_sha256": head["tokens_sha256"],
-        "whole_tokens": reference.len(),
-        "whole_tokens_sha256": digest(&reference),
-        "tokens_equal": equal,
-        "answer": answer,
-        "client_stream_ms": elapsed.as_secs_f64() * 1e3,
-        "whole_model_ms": whole_ms,
-        "pipeline_reports": reports,
-        "two_at_once": together,
-    });
-    println!("{record}");
-    if let Ok(path) = std::env::var("STARLINGS_RANGE_RECORD") {
-        fs::write(path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-    }
-    assert!(equal, "pipeline tokens differ from the whole model");
+    (prompt, reference, whole_ms)
 }
 
 /// GLY-366: a stage that dies mid-request. Two requests decode through a 50 ms relay (40 tokens,
@@ -5208,6 +5256,15 @@ fn pipeline_fake_engine_two_machine_up_join_and_saved_restart() {
     onboarding(2);
 }
 
+/// Three machines (#200): `up --machines 3` and two `join`s, each pasting its own join code and
+/// the plan code; the stand-in engine's plan cuts the model in three.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; three interactive processes and saved restart"]
+fn pipeline_fake_engine_three_machine_up_join_and_saved_restart() {
+    onboarding(3);
+}
+
 #[cfg(all(feature = "test-backend", unix))]
 fn onboarding(machines: u32) {
     use std::io::Write;
@@ -5226,9 +5283,11 @@ fn onboarding(machines: u32) {
     fs::create_dir_all(&model).unwrap();
     fs::create_dir(repo.join("refs")).unwrap();
     fs::write(repo.join("refs/main"), revision).unwrap();
+    // (the stand-in engine describes and plans the layers config.json says)
+    let layer_count = machines.max(2);
     fs::write(
         model.join("config.json"),
-        br#"{"num_hidden_layers":2,"num_key_value_heads":1,"head_dim":4}"#,
+        format!(r#"{{"num_hidden_layers":{layer_count},"num_key_value_heads":1,"head_dim":4}}"#),
     )
     .unwrap();
     fs::write(model.join("tokenizer.json"), b"{}").unwrap();
@@ -5248,7 +5307,7 @@ fn onboarding(machines: u32) {
     // while that child lives fails with "Text file busy" (ETXTBSY).
     let wrote = Command::new("/bin/sh")
         .arg("-c")
-        .arg(r#"printf '#!/bin/sh\nprintf "16384, 580.0\\n"\n' > "$1" && chmod 755 "$1""#)
+        .arg(r#"printf '#!/bin/sh\nprintf "Fake GPU, 8.9, 16384, 16384, 580.0\\n"\n' > "$1" && chmod 755 "$1""#)
         .arg("sh")
         .arg(&driver)
         .status()
@@ -5256,7 +5315,7 @@ fn onboarding(machines: u32) {
     assert!(wrote.success());
     assert_eq!(
         fs::read_to_string(&driver).unwrap(),
-        "#!/bin/sh\nprintf \"16384, 580.0\\n\"\n"
+        "#!/bin/sh\nprintf \"Fake GPU, 8.9, 16384, 16384, 580.0\\n\"\n"
     );
     let path = std::env::join_paths(
         std::iter::once(root.clone())
@@ -5264,7 +5323,22 @@ fn onboarding(machines: u32) {
     )
     .unwrap();
     let state = root.join("missing/parents/state");
-    let peer_state = root.join("peer/state");
+    let peer_state = |k: u32| root.join(format!("peer{k}/state"));
+    // #200: three machines at a level the first names (the second names it too, the third
+    // takes it from the plan code); the others at the planner's choice
+    let (named, joined): (&str, &[&str]) = if machines == 3 {
+        (
+            "fixture/model:wren",
+            &["fixture/model:wren", "fixture/model"],
+        )
+    } else {
+        ("fixture/model", &["fixture/model"; 7])
+    };
+    let level = if machines == 3 {
+        "level wren (four-bit codes)"
+    } else {
+        "level penguin"
+    };
     let command = || {
         let mut cmd = Command::new(BIN);
         cmd.env("PATH", &path)
@@ -5273,7 +5347,7 @@ fn onboarding(machines: u32) {
             .args(["--state-dir"])
             .arg(&state)
             // The stand-in has no fetch command: this succeeds only by reusing the cached pin.
-            .args(["up", "--model", "fixture/model"])
+            .args(["up", "--model", named])
             .args(["--machines", &machines.to_string(), "--host", "127.0.0.1"])
             .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"]);
         cmd
@@ -5301,11 +5375,15 @@ fn onboarding(machines: u32) {
             .stderr(log)
             .spawn()
             .unwrap());
-        let peer = if machines == 2 {
-            let fresh = !peer_state.join("join.json").exists();
+        // Each other machine: its join code, then its approval code and check typed into `up`,
+        // then the plan code `up` prints once all are approved.
+        let fresh = machines > 1 && !peer_state(1).join("join.json").exists();
+        let mut peers = Vec::new();
+        for k in 1..machines {
+            let code_file = state.join(format!("join-code-{k}.json"));
             if fresh {
                 let deadline = Instant::now() + Duration::from_secs(30);
-                while !state.join("join-code.json").exists() {
+                while !code_file.exists() {
                     assert!(
                         up.0.try_wait().unwrap().is_none(),
                         "{}",
@@ -5315,18 +5393,18 @@ fn onboarding(machines: u32) {
                     thread::sleep(Duration::from_millis(100));
                 }
             }
-            let peer_log_path = root.join("join.log");
+            let peer_log_path = root.join(format!("join{k}.log"));
             let peer_log = fs::File::create(&peer_log_path).unwrap();
             let mut peer = Up(Command::new(BIN)
                 .env("PATH", &path)
                 .env("STARLINGS_TEST_PORT_BASE", &base)
                 .env("HF_HUB_CACHE", &cache)
                 .arg("--state-dir")
-                .arg(&peer_state)
+                .arg(peer_state(k))
                 .args([
                     "join",
                     "--model",
-                    "fixture/model",
+                    joined[k as usize - 1],
                     "--engine",
                     BIN,
                     "--host",
@@ -5339,13 +5417,17 @@ fn onboarding(machines: u32) {
                 .spawn()
                 .unwrap());
             if fresh {
-                let code: String =
-                    serde_json::from_slice(&fs::read(state.join("join-code.json")).unwrap())
-                        .unwrap();
+                let code: String = serde_json::from_slice(&fs::read(&code_file).unwrap()).unwrap();
                 writeln!(peer.0.stdin.as_mut().unwrap(), "{code}").unwrap();
+            }
+            peers.push((peer, peer_log_path));
+        }
+        if fresh {
+            // (the approval codes in reverse order: each says its own place)
+            for (peer, peer_log_path) in peers.iter_mut().rev() {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
-                    let text = fs::read_to_string(&peer_log_path).unwrap();
+                    let text = fs::read_to_string(&*peer_log_path).unwrap();
                     if let Some(check) = text.lines().find_map(|l| {
                         l.strip_prefix("It then asks for this check; type it there: ")
                     }) {
@@ -5367,18 +5449,45 @@ fn onboarding(machines: u32) {
                     thread::sleep(Duration::from_millis(100));
                 }
             }
-            Some(peer)
-        } else {
-            None
-        };
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let plan = loop {
+                let text = fs::read_to_string(&log_path).unwrap();
+                if let Some(rest) = text.split("paste this plan code when it asks").nth(1)
+                    && let Some(code) = rest.lines().skip(1).find(|l| !l.trim().is_empty())
+                    && text.contains("Waiting for them to join")
+                {
+                    break code.trim().to_owned();
+                }
+                assert!(up.0.try_wait().unwrap().is_none(), "{text}");
+                assert!(Instant::now() < deadline, "no plan code: {text}");
+                thread::sleep(Duration::from_millis(100));
+            };
+            for (peer, _) in &mut peers {
+                writeln!(peer.0.stdin.as_mut().unwrap(), "{plan}").unwrap();
+            }
+        }
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             let text = fs::read_to_string(&log_path).unwrap();
             if text.contains("READY: open ") {
+                // (every machine says the level it loads)
+                assert!(text.contains(level), "{text}");
+                for (_, peer_log) in &peers {
+                    let said = fs::read_to_string(peer_log).unwrap();
+                    assert!(said.contains(level), "{said}");
+                }
                 break;
             }
             assert!(up.0.try_wait().unwrap().is_none(), "{text}");
-            assert!(Instant::now() < deadline, "up did not become ready: {text}");
+            assert!(
+                Instant::now() < deadline,
+                "up did not become ready: {text}\n{}",
+                peers
+                    .iter()
+                    .map(|(_, l)| fs::read_to_string(l).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\n== another machine\n")
+            );
             thread::sleep(Duration::from_millis(100));
         }
         let coordinator = state.join("coordinator");
@@ -5402,9 +5511,43 @@ fn onboarding(machines: u32) {
         socket.write_all(&body).unwrap();
         let mut reply = String::new();
         socket.read_to_string(&mut reply).unwrap();
-        assert!(reply.trim_end().ends_with("data: [DONE]"), "{reply}");
+        // (the daemons' logs, where the answer is not whole)
+        let logs = || {
+            let mut dirs = vec![
+                coordinator.clone(),
+                state.join("stage0"),
+                state.join("stage1"),
+            ];
+            dirs.extend((1..machines).map(|k| peer_state(k).join("stage")));
+            dirs.iter()
+                .map(|d| {
+                    let log = fs::read_to_string(d.join("daemon.log")).unwrap_or_default();
+                    let tail: Vec<&str> = log.lines().rev().take(30).collect();
+                    format!(
+                        "== {}\n{}",
+                        d.display(),
+                        tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            reply.trim_end().ends_with("data: [DONE]"),
+            "{reply}\n{}",
+            logs()
+        );
         assert_eq!(sse_text(&reply), "ffffffff");
-        drop(peer);
+        let planned: serde_json::Value =
+            serde_json::from_slice(&fs::read(state.join("up.json")).unwrap()).unwrap();
+        let stages = machines.max(2) as usize;
+        assert_eq!(
+            planned["ranges"].as_array().unwrap().len(),
+            stages,
+            "{planned}"
+        );
+        assert_eq!(planned["ranges"][stages - 1][1], layer_count, "{planned}");
+        drop(peers);
         drop(up);
         let names: &[&str] = if machines == 1 {
             &["coordinator", "stage0", "stage1"]
@@ -5415,9 +5558,9 @@ fn onboarding(machines: u32) {
             assert!(!state.join(name).join("admin.cap").exists());
             assert!(state.join(name).join("config.json").exists());
         }
-        if machines == 2 {
-            assert!(!peer_state.join("stage/admin.cap").exists());
-            assert!(peer_state.join("stage/config.json").exists());
+        for k in 1..machines {
+            assert!(!peer_state(k).join("stage/admin.cap").exists());
+            assert!(peer_state(k).join("stage/config.json").exists());
         }
     }
     let original = fs::read(model.join("model.safetensors")).unwrap();
@@ -5430,11 +5573,469 @@ fn onboarding(machines: u32) {
     fs::write(model.join("model.safetensors"), original).unwrap();
     let mut saved: serde_json::Value =
         serde_json::from_slice(&fs::read(state.join("up.json")).unwrap()).unwrap();
-    saved["cut"] = 99.into();
+    saved["ranges"][0] = serde_json::json!([0, 99]);
     fs::write(state.join("up.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
     let refused = command().output().unwrap();
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("saved split is outside"));
+}
+
+/// #200: `up` refuses before it starts anything, in words: a GPU report past what a GPU has (a
+/// machine's numbers are bounded before the planner), a plan the engine's planner refuses (its
+/// own words), and a model one GPU holds whole.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+fn up_refuses_absurd_gpus_and_plans_the_cluster_does_not_run() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let model = root.join("model");
+    fs::create_dir(&model).unwrap();
+    fs::write(model.join("config.json"), br#"{"num_hidden_layers":4}"#).unwrap();
+    fs::write(model.join("tokenizer.json"), b"{}").unwrap();
+    let header =
+        br#"{"model.embed_tokens.weight":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+    let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+    weights.extend(header);
+    weights.push(0);
+    fs::write(model.join("model.safetensors"), weights).unwrap();
+    for (k, (gpus, words)) in [
+        (
+            "Fake GPU, 8.9, 16384, 99999999, 580.0",
+            "outside what a GPU has",
+        ),
+        (
+            "Fake GPU, 8.9, 18446744073709551615, 1024, 580.0",
+            "unreadable",
+        ),
+        (
+            "Fake\u{1b}[2J, 8.9, 16384, 16384, 580.0",
+            "outside what a GPU has",
+        ),
+        (
+            "Fake GPU, 8.9, 16384, 1024, 580.0",
+            "the engine's planner refuses it: it does not fit these GPUs",
+        ),
+        (
+            "Fake GPU, 8.9, 1048576, 1048000, 580.0\nFake GPU, 8.9, 1048576, 1048000, 580.0",
+            "fits one of these GPUs whole",
+        ),
+        // #200: a level a stage does not load; this machine's files a pack of another level
+        (
+            "Fake GPU, 8.9, 16384, 8000, 580.0|:hummingbird",
+            "hummingbird is not served across machines",
+        ),
+        (
+            "Fake GPU, 8.9, 16384, 8000, 580.0|:kestrel|linnet",
+            "the plan is kestrel (six-bit codes), and this machine's engine would load its files \
+             (a glyd-v7 pack at linnet) at linnet",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut parts = gpus.split('|');
+        let gpus = parts.next().unwrap();
+        let (tag, pack) = (parts.next().unwrap_or(""), parts.next());
+        let dir = root.join(format!("gpu{k}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("lines"), format!("{gpus}\n")).unwrap();
+        let wrote = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"printf '#!/bin/sh\ncat "%s"\n' "$2" > "$1" && chmod 755 "$1""#)
+            .arg("sh")
+            .arg(dir.join("nvidia-smi"))
+            .arg(dir.join("lines"))
+            .status()
+            .unwrap();
+        assert!(wrote.success());
+        let path = std::env::join_paths(
+            std::iter::once(dir.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        // (a saved pack of `pack`'s level: the model's files and its glyd.json)
+        let model = match pack {
+            Some(level) => {
+                let packed = root.join(format!("pack{k}"));
+                fs::create_dir(&packed).unwrap();
+                for f in ["config.json", "tokenizer.json", "model.safetensors"] {
+                    fs::copy(model.join(f), packed.join(f)).unwrap();
+                }
+                fs::write(
+                    packed.join("glyd.json"),
+                    format!(r#"{{"format": "glyd-v7", "level": "{level}"}}"#),
+                )
+                .unwrap();
+                packed
+            }
+            None => model.clone(),
+        };
+        let mut tagged = model.into_os_string();
+        tagged.push(tag);
+        let out = Command::new(BIN)
+            .env("PATH", path)
+            .arg("--state-dir")
+            .arg(root.join(format!("s{k}/state")))
+            .args(["up", "--model"])
+            .arg(&tagged)
+            .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{k}: {said}");
+        assert!(said.contains(words), "{k}: {said}");
+        assert!(!said.contains('\u{1b}'), "{k}: {said}");
+        // (nothing was started: no coordinator)
+        assert!(
+            !root.join(format!("s{k}/state/coordinator")).exists(),
+            "{k}"
+        );
+    }
+}
+
+/// #200: `up --machines 3` and two `join`s with the real engine, as three processes on loopback
+/// (one GPU stands for three machines: each process's nvidia-smi gives the sizes at which the
+/// engine's planner cuts the model in three, found here with `fit --machine`). The plan's stages
+/// are the cuts `fit --machine` gives for the machines the coordinator described, and the answer's
+/// tokens are the whole model's in one process. Runs where STARLINGS_UP_ENGINE and
+/// STARLINGS_UP_MODEL are set (CI's GPU job), and prints its record: `"tokens_equal":true`.
+/// STARLINGS_UP_MACHINES: 2 or 3 (3); STARLINGS_UP_LEVEL: the level `--model DIR:LEVEL` names
+/// (penguin), or `auto`: none named, the planner's choice, which every machine prints and loads.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
+    use std::io::Write;
+    let (Ok(engine), Ok(model)) = (
+        std::env::var("STARLINGS_UP_ENGINE"),
+        std::env::var("STARLINGS_UP_MODEL"),
+    ) else {
+        return;
+    };
+    let engine = PathBuf::from(engine).canonicalize().unwrap();
+    let model = PathBuf::from(model).canonicalize().unwrap();
+    let new: u32 = std::env::var("STARLINGS_UP_NEW").map_or(16, |v| v.parse().unwrap());
+    let machines: usize = std::env::var("STARLINGS_UP_MACHINES").map_or(3, |v| v.parse().unwrap());
+    assert!((2..=3).contains(&machines));
+    let level = std::env::var("STARLINGS_UP_LEVEL").unwrap_or_else(|_| "penguin".into());
+    // (the model as `up`, `join` and `fit` are given it: tagged with the level, or not at all)
+    let tagged = if level == "auto" {
+        model.display().to_string()
+    } else {
+        format!("{}:{level}", model.display())
+    };
+    let text = "Explain in three sentences why the sky is blue.";
+    let context = 1024;
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    // (this computer's free memory, as `up` describes each machine's)
+    let ram_gib = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| {
+            m.lines()
+                .find_map(|l| l.strip_prefix("MemAvailable:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok())
+        })
+        .map_or(16.0, |kib| kib / f64::from(1u32 << 20));
+    // The engine's plan of `frees` (MiB) GPUs of 24 GiB: its answer, where it gives a plan.
+    let machine_file = root.join("search.json");
+    let fit = |machine: &Path| -> Option<serde_json::Value> {
+        let out = Command::new(&engine)
+            .arg("fit")
+            .arg(&tagged)
+            .arg("--machine")
+            .arg(machine)
+            .args(["--json", "--context", &context.to_string(), "--users", "1"])
+            .env("GLYD_NO_PROBE", "1")
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        out.status.success().then_some(j)
+    };
+    let plan_of = |frees: &[u64]| {
+        let gpus: Vec<_> = frees
+            .iter()
+            .map(|f| {
+                serde_json::json!({"name": "NVIDIA L4", "vendor": "nvidia", "cc": [8, 9],
+                "total_gib": 24.0, "free_gib": *f as f64 / 1024.0, "cublas": true})
+            })
+            .collect();
+        fs::write(
+            &machine_file,
+            serde_json::to_vec(&serde_json::json!({"name": "search", "peer": false,
+                "ram_free_gib": ram_gib, "gpus": gpus}))
+            .unwrap(),
+        )
+        .unwrap();
+        fit(&machine_file)
+    };
+    // The least free memory one GPU holds the model whole in, then three sizes below it at which
+    // the plan has three stages of layers each.
+    let (mut lo, mut hi) = (256u64, 65536u64);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if plan_of(&[mid]).is_some() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let whole = hi;
+    let staged = |j: &serde_json::Value| {
+        let cuts: Vec<u64> = j["spread"]["cuts"]
+            .as_array()
+            .map(|c| c.iter().filter_map(|c| c.as_u64()).collect())
+            .unwrap_or_default();
+        j["spread"]["devices"] == serde_json::json!((0..machines).collect::<Vec<_>>())
+            && cuts.len() == machines - 1
+            && cuts[0] > 0
+            && cuts.windows(2).all(|w| w[0] < w[1])
+    };
+    // (the first GPU somewhat larger than the middle ones, the last nearly whole; else all alike,
+    // where a level's stages need about the same room each)
+    let frees = (0..=256)
+        .step_by(16)
+        .flat_map(|d| (1..60).map(move |i| (d, i)))
+        .map(|(d, i)| {
+            let a = whole.saturating_sub(4 * i - 3);
+            let mut f = vec![a + d];
+            f.extend(vec![a; machines - 2]);
+            f.push(whole - 1);
+            f
+        })
+        .chain((1..256).map(|i| vec![whole.saturating_sub(2 * i); machines]))
+        .find(|f| plan_of(f).is_some_and(|j| staged(&j)))
+        .expect("no sizes at which the engine plans a stage a machine of this model");
+
+    // Each process's GPU, as its nvidia-smi says.
+    let paths: Vec<std::ffi::OsString> = frees
+        .iter()
+        .enumerate()
+        .map(|(k, free)| {
+            let dir = root.join(format!("gpu{k}"));
+            fs::create_dir(&dir).unwrap();
+            let smi = dir.join("nvidia-smi");
+            let wrote = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    r#"printf '#!/bin/sh\nprintf "NVIDIA L4, 8.9, 24576, {free}, 580.0\\n"\n' > "$1" && chmod 755 "$1""#
+                ))
+                .arg("sh")
+                .arg(&smi)
+                .status()
+                .unwrap();
+            assert!(wrote.success());
+            std::env::join_paths(
+                std::iter::once(dir)
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            )
+            .unwrap()
+        })
+        .collect();
+    static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _ports = PORTS.lock().unwrap();
+    let base = test_ports(40).to_string();
+    let state = root.join("up/state");
+    let lib: Vec<String> = std::env::var("GLYD_GPU_LIB")
+        .map(|l| vec!["--gpu-lib".to_owned(), l])
+        .unwrap_or_default();
+    let command = |k: usize, words: &[&str], dir: &Path| {
+        let mut cmd = Command::new(BIN);
+        cmd.env("PATH", &paths[k])
+            .env("STARLINGS_TEST_PORT_BASE", &base)
+            .arg("--state-dir")
+            .arg(dir)
+            .args(words)
+            .arg("--model")
+            .arg(&tagged)
+            .arg("--engine")
+            .arg(&engine)
+            .args(&lib)
+            .args(["--host", "127.0.0.1", "--yes"])
+            .stdin(std::process::Stdio::piped());
+        cmd
+    };
+    struct Run(Child);
+    impl Drop for Run {
+        fn drop(&mut self) {
+            let _ = Command::new("kill")
+                .args(["-INT", &self.0.id().to_string()])
+                .output();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while self.0.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let spawn = |mut cmd: Command, log: &Path| {
+        let file = fs::File::create(log).unwrap();
+        Run(cmd
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .spawn()
+            .unwrap())
+    };
+    let up_log = root.join("up.log");
+    let mut up = spawn(
+        command(
+            0,
+            &[
+                "up",
+                "--machines",
+                &machines.to_string(),
+                "--ctx",
+                &context.to_string(),
+            ],
+            &state,
+        ),
+        &up_log,
+    );
+    let wait_for =
+        |log: &Path, run: &mut Run, what: &str, seconds: u64, done: &dyn Fn(&str) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            loop {
+                let text = fs::read_to_string(log).unwrap_or_default();
+                if done(&text) {
+                    return text;
+                }
+                assert!(run.0.try_wait().unwrap().is_none(), "{what}: {text}");
+                assert!(Instant::now() < deadline, "{what}: {text}");
+                thread::sleep(Duration::from_millis(200));
+            }
+        };
+    let mut joins = Vec::new();
+    for k in 1..machines {
+        let code_file = state.join(format!("join-code-{k}.json"));
+        wait_for(&up_log, &mut up, "join code", 120, &|_| code_file.exists());
+        let code: String = serde_json::from_slice(&fs::read(&code_file).unwrap()).unwrap();
+        let log = root.join(format!("join{k}.log"));
+        let mut join = spawn(
+            command(k, &["join"], &root.join(format!("m{k}/state"))),
+            &log,
+        );
+        writeln!(join.0.stdin.as_mut().unwrap(), "{code}").unwrap();
+        joins.push((join, log));
+    }
+    for (join, log) in &mut joins {
+        let text = wait_for(log, join, "approval code", 120, &|t| {
+            t.contains("It then asks for this check")
+        });
+        let check = text
+            .lines()
+            .find_map(|l| l.strip_prefix("It then asks for this check; type it there: "))
+            .unwrap();
+        let code = text
+            .split("Paste this on the first machine:")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        writeln!(up.0.stdin.as_mut().unwrap(), "{code}\n{check}").unwrap();
+    }
+    let printed = wait_for(&up_log, &mut up, "plan code", 300, &|t| {
+        t.contains("Waiting for them to join")
+    });
+    let plan_code = printed
+        .split("paste this plan code when it asks")
+        .nth(1)
+        .and_then(|r| r.lines().skip(1).find(|l| !l.trim().is_empty()))
+        .unwrap()
+        .trim()
+        .to_owned();
+    for (join, _) in &mut joins {
+        writeln!(join.0.stdin.as_mut().unwrap(), "{plan_code}").unwrap();
+    }
+    wait_for(&up_log, &mut up, "ready", 900, &|t| {
+        t.contains("READY: open ")
+    });
+
+    // The plan's stages are the cuts `fit --machine` gives for the machines `up` described.
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join("up.json")).unwrap()).unwrap();
+    let ranges: Vec<[u32; 2]> = serde_json::from_value(saved["ranges"].clone()).unwrap();
+    let fitted = fit(&state.join("plan/machine.json")).expect("fit of up's machines");
+    let cuts: Vec<u32> = ranges[1..].iter().map(|r| r[0]).collect();
+    assert_eq!(serde_json::json!(cuts), fitted["spread"]["cuts"], "{saved}");
+    // (the level the planner gave is the one every machine saved, printed and loads)
+    assert_eq!(saved["form"]["level"], fitted["level"], "{saved}");
+    if level != "auto" {
+        assert_eq!(saved["form"]["level"], level.as_str(), "{saved}");
+    }
+    let words = format!("level {}", fitted["level"].as_str().unwrap());
+    assert!(fs::read_to_string(&up_log).unwrap().contains(&words));
+    for (_, log) in &joins {
+        assert!(fs::read_to_string(log).unwrap().contains(&words), "{log:?}");
+    }
+    let layers = ranges.last().unwrap()[1];
+
+    // One answer through the three processes.
+    let coordinator = state.join("coordinator");
+    let token = starlings_security::ClientToken::load(
+        &starlings_security::PrivateDir::open(&coordinator).unwrap(),
+        "token.json",
+    )
+    .unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({"model": saved["manifest"],
+        "messages": [{"role": "user", "content": text}], "max_tokens": new,
+        "temperature": 0.0, "top_p": 1.0, "seed": 7, "stream": true}))
+    .unwrap();
+    let chat = format!("127.0.0.1:{}", base.parse::<u16>().unwrap() + 9);
+    let mut socket = TcpStream::connect(&chat).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {chat}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", token.bearer(), body.len()).unwrap();
+    socket.write_all(&body).unwrap();
+    let mut reply = String::new();
+    socket.read_to_string(&mut reply).unwrap();
+    assert!(
+        reply.trim_end().ends_with("data: [DONE]"),
+        "{reply}\n{}",
+        fs::read_to_string(coordinator.join("daemon.log")).unwrap_or_default()
+    );
+    let report: serde_json::Value = fs::read_to_string(coordinator.join("daemon.log"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.strip_prefix("PIPELINE_REPORT "))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .next()
+        .expect("a pipeline report");
+    let head = report["stages"][0].clone();
+    let stage: starlings_cli::routes::StageRoute =
+        serde_json::from_slice(&fs::read(state.join("stage0/launch.json")).unwrap()).unwrap();
+    let pipeline: serde_json::Value =
+        serde_json::from_slice(&fs::read(coordinator.join("launch.json")).unwrap()).unwrap();
+    let stop_tokens: Vec<u32> = serde_json::from_value(pipeline["stop_tokens"].clone()).unwrap();
+    // Free the GPU before the whole-model reference.
+    drop(joins);
+    drop(up);
+    let (prompt, reference, _) =
+        whole_model_reference(&stage, layers, text, new, (0.0, 1.0, 7), &stop_tokens);
+    let digest = |ids: &[u32]| {
+        starlings_protocol::byte_digest(
+            &ids.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<_>>(),
+        )
+    };
+    let equal = head["prompt_sha256"] == serde_json::json!(digest(&prompt))
+        && head["tokens_sha256"] == serde_json::json!(digest(&reference))
+        && head["tokens"].as_u64() == Some(reference.len() as u64);
+    let record = serde_json::json!({
+        "test": "real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model",
+        "model": model, "frees_mib": frees, "whole_mib": whole, "ranges": ranges,
+        "level_named": level, "form": saved["form"], "stage_layout": stage.layout,
+        "fit_cuts": fitted["spread"]["cuts"], "answer": sse_text(&reply),
+        "pipeline_tokens": head["tokens"], "whole_tokens": reference.len(),
+        "tokens_equal": equal,
+    });
+    println!("{record}");
+    assert!(
+        equal,
+        "the cluster's tokens differ from the whole model's: {record}"
+    );
 }
 
 /// Starts a killed or stopped daemon again from its approved launch record.
