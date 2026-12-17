@@ -862,8 +862,9 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      # (the older copies of the engine's incremental build state are deleted once the new one is saved: the repository's caches hold 10 GB)
-      actions: write
+    outputs:
+      # (the key of the incremental build state saved here, on main and GitHub's runners: engine-cache-prune keeps it and deletes the older ones)
+      saved: ${{ steps.saved.outputs.key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -925,14 +926,31 @@ jobs:
         with:
           path: target/ci/incremental
           key: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
-      - name: Delete the older copies of it
+      - id: saved
         if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main'
         env:
+          KEY: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+        run: echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+  # The older copies of the engine's incremental build state, deleted once engine-slow saved a new one on main (the repository's caches hold 10 GB). A job
+  # of its own: the only one with `actions: write`, no checkout, nothing built or run but these calls; in no result job's needs, so its failure leaves main
+  # green.
+  engine-cache-prune:
+    name: The engine's older incremental build states deleted (main)
+    needs: engine-slow
+    if: ${{ !cancelled() && needs.engine-slow.result == 'success' && needs.engine-slow.outputs.saved != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
           GH_TOKEN: ${{ github.token }}
-          KEEP: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          GH_REPO: ${{ github.repository }}
+          KEEP: ${{ needs.engine-slow.outputs.saved }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=engine-incr-&per_page=100" --jq '.actions_caches[] | "\(.id) \(.key)"' |
-            while read -r id key; do [ "$key" = "$KEEP" ] || gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" > /dev/null || true; done
+          gh api "repos/$GH_REPO/actions/caches?key=engine-incr-&per_page=100" --jq '.actions_caches[] | "\(.id) \(.key)"' |
+            while read -r id key; do [ "$key" = "$KEEP" ] || gh api -X DELETE "repos/$GH_REPO/actions/caches/$id" > /dev/null || true; done
 
   # The engine's CUDA kernels as a development build has them (kernels/engine.cu, and Qwen3.5's in kernels/qwen35.cu) compiled by nvcc 13 for every architecture a build
   # takes, with no GPU: a kernel that does not compile never reaches one, and a kernel past 64 registers a thread must name its block size (cargo xtask kernel-regs). ptxas's
