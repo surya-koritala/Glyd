@@ -1,16 +1,18 @@
-//! A range of a model's layers as a process (GLY-235): `glyd-engine rangeworker` holds one stage (`Dyn::new_stage`'s: layers a..b of a model, the embedding on the first stage, the final
-//! norm, the LM head and the greedy pick on the last) and speaks a small framed protocol on its standard input and output, `glyd-range/1` (docs/range-worker.md: the frames, the
+//! A range of a model's layers as a process (GLY-235): `glyd-engine rangeworker` holds one stage (layers a..b of a model, the embedding on the first stage, the final
+//! norm, the LM head and the greedy pick on the last), loaded by the stage loader `serve --split` cuts the model over GPUs with (`split::ranged`: every description
+//! a loader of the dynamic route or the dense lowering cuts into stages; another is refused, in words, before a weight is read), and speaks a small framed protocol on its standard input and output, `glyd-range/1` (docs/range-worker.md: the frames, the
 //! operations, the boundary tensors, the handles). `rangecheck` proves the stages chained equal the whole model bit for bit: in one process through `split::Split`, then across worker
 //! processes through the protocol. The worker ships in a release build; rangecheck and its client are a development build's.
 
+use super::split::MakeStage;
 #[cfg(feature = "dev")]
 use super::split::Run;
-use super::{Dyn, Opts, Slot, Stage, VERIFY_ROWS};
+use super::{Dyn, ModelDesc, Opts, Slot, Stage, VERIFY_ROWS};
 use crate::args::Args;
 use crate::chat::{Chat, Message};
 use crate::conv::Gen;
 use crate::ffi::{err, Error, Result};
-use crate::qwen35::{Config35, Kind};
+use crate::runtime::config::ModelConfig;
 use crate::sampler::{Params, Sampler, DRAWS};
 use crate::tok::Tok;
 use crate::weights::{lossless_manifest, v7_manifest, Layout};
@@ -270,10 +272,66 @@ struct Session {
     seq: usize,
 }
 
+/// What a worker (and rangecheck) knows of the model before it loads a weight (`split::ranged`): its layers, end tokens, the stage loader `serve --split` cuts it
+/// with, and its description lowered from the config (the boundary's slots and widths, the vocabulary, each layer's caches).
+struct Model {
+    layers: usize,
+    /// (rangecheck's whole model's, a development build's)
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
+    eos: Vec<i64>,
+    make: MakeStage,
+    desc: ModelDesc,
+    /// The layers a stage may begin at (`sizing::stage_starts`: not inside a group of layers one stage keeps together); empty: every one.
+    starts: Vec<bool>,
+}
+
+impl Model {
+    /// The model of `dir` for sequences of up to `ctx` positions; refused in words where no loader cuts its description into stages.
+    fn load(dir: &Path, ctx: usize) -> Result<Model> {
+        let m = ModelConfig::load(dir)?;
+        let (layers, eos, make, desc) = super::split::ranged(dir, &m, ctx)
+            .map_err(|e| Error(format!("{}: {} (a range worker holds the stages `serve --split` cuts; this model's are not cut)", dir.display(), e.msg)))?;
+        let starts = crate::plan::sizing::stage_starts(&m, layers);
+        Ok(Model { layers, eos, make, desc, starts })
+    }
+
+    /// Layer `l`'s caches as a name: keys and values (attention), a state (a recurrent mixer's), both, or neither.
+    fn kind(&self, l: usize) -> &'static str {
+        let ops = self.desc.layers.get(l).map_or(&[][..], |v| &v[..]);
+        let (rings, states) = (ops.iter().any(|o| !o.rings().is_empty()), ops.iter().any(|o| !o.states().is_empty()));
+        match (rings, states) {
+            (true, false) => "full_attention",
+            (false, true) => "linear_attention",
+            (true, true) => "attention_and_state",
+            (false, false) => "no_cache",
+        }
+    }
+
+    /// The boundary a stage of this model hands the next: each slot's name (the residual X and the MLP's output D by those names), slot and width (bf16 words a row).
+    fn boundary(&self) -> Vec<(String, Slot, usize)> {
+        super::boundary_of(&self.desc)
+            .into_iter()
+            .map(|(sl, w)| {
+                let name = match sl {
+                    Slot::X => "residual".to_string(),
+                    Slot::D => "mlp_out".to_string(),
+                    other => format!("{other:?}").to_lowercase(),
+                };
+                (name, sl, w)
+            })
+            .collect()
+    }
+}
+
 /// What a worker is given on its command line, and what it knows of the model before it loads it.
 struct Setup {
     dir: PathBuf,
-    cfg: Config35,
+    model: Model,
+    /// The boundary (`Model::boundary`) and its bytes a row.
+    boundary: Vec<(String, Slot, usize)>,
+    bytes_per_row: usize,
+    /// A stage after the first whose layers read the pass's token ids (`dynamic::reads_tokens`): its run_chunk carries them beside the boundary.
+    tokens_in: bool,
     level: String,
     st: Stage,
     o: Opts,
@@ -288,19 +346,21 @@ struct Setup {
 }
 
 impl Setup {
-    /// The boundary's tensors for the model (Qwen3.5's pair: the residual X and the MLP's output D, `hidden` wide each).
-    fn boundary(&self) -> Vec<(&'static str, Slot, usize)> {
-        vec![("residual", Slot::X, self.cfg.hidden), ("mlp_out", Slot::D, self.cfg.hidden)]
-    }
-
     fn boundary_json(&self) -> Value {
-        let b = self.boundary();
+        let b = &self.boundary;
         obj(vec![
             ("dtype", text("bf16")),
             ("byte_layout", text("each tensor [rows, width] row-major, little-endian u16 (bf16 bits), the tensors one after the other in this order; rows = the chunk's tokens")),
-            ("bytes_per_row", num(b.iter().map(|x| 2 * x.2).sum::<usize>())),
+            ("bytes_per_row", num(self.bytes_per_row)),
             ("tensors", list(b.iter().map(|(name, slot, w)| obj(vec![("name", text(name)), ("slot", text(&format!("{slot:?}"))), ("shape", list([text("rows"), num(*w)]))])))),
-            ("in", text(if self.st.first { "token ids (the first stage embeds them)" } else { "the boundary tensors of the stage before" })),
+            ("tokens", Value::Bool(self.tokens_in)),
+            ("in", text(if self.st.first {
+                "token ids (the first stage embeds them)"
+            } else if self.tokens_in {
+                "the boundary tensors of the stage before, and the chunk's token ids as run_chunk's tokens (this stage's layers read them)"
+            } else {
+                "the boundary tensors of the stage before"
+            })),
             ("out", text(if self.st.last { "the token (greedy, or drawn where sampling is asked) and its logit; the greedy token of each of the last head_rows rows; their bf16 logits [rows, vocab] as the body where asked" } else { "the boundary tensors for the stage after" })),
             ("positions", text("explicit: position_start of each chunk; row i is position_start + i; the stage holds the rotary tables and applies them itself")),
         ])
@@ -313,7 +373,7 @@ impl Setup {
             ("build", obj(vec![("version", text(env!("CARGO_PKG_VERSION"))), ("commit", option_env!("GLYD_SOURCE_COMMIT").filter(|c| !c.is_empty()).map_or(Value::Null, Value::from)), ("development", Value::Bool(cfg!(feature = "dev")))])),
             ("incarnation", text(&format!("{:016x}", self.inc))),
             ("pid", num(std::process::id())),
-            ("model", obj(vec![("dir", text(&self.dir.display().to_string())), ("family", text("Qwen3.5")), ("layers", num(self.cfg.layers)), ("hidden", num(self.cfg.hidden)), ("vocab", num(self.cfg.vocab)), ("level", text(&self.level))])),
+            ("model", obj(vec![("dir", text(&self.dir.display().to_string())), ("family", text(self.model.desc.family)), ("layers", num(self.model.layers)), ("hidden", num(self.model.desc.hidden)), ("vocab", num(self.model.desc.vocab)), ("level", text(&self.level))])),
             ("stage", obj(vec![("layers", list([num(a), num(b)])), ("first", Value::Bool(self.st.first)), ("last", Value::Bool(self.st.last)), ("embedding", Value::Bool(self.st.first)), ("final_norm", Value::Bool(self.st.last)), ("lm_head", Value::Bool(self.st.last)), ("sampling", text(if self.st.last { "greedy (argmax of the bf16 logits); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step)" } else { "none" }))])),
             ("boundary", self.boundary_json()),
             ("state", obj(vec![
@@ -366,42 +426,9 @@ fn layers_arg(a: &Args, nl: usize) -> Result<(usize, usize)> {
 
 /// `worker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--no-graph]`: the stage on its standard input and output until `exit` or the end of the input.
 pub fn worker(a: &Args) -> Result<()> {
-    let spec = a.flag("model").ok_or_else(|| Error("--model MODEL[:level] (a directory, or a Hub id in the cache)".into()))?;
-    let (dir, layout) = resolve(spec)?;
-    let layout = a.layout()?.or(layout);
-    let cfg = Config35::load(&dir).map_err(|e| Error(format!("{}: {e} (the worker runs Qwen3.5 models)", dir.display())))?;
-    let nl = cfg.layers;
-    let (la, lb) = layers_arg(a, nl)?;
-    let st = Stage { layers: (la, lb), first: la == 0, last: lb == nl };
-    // (--no-graph: a development build's)
-    let o = Opts {
-        ctx: a.num("ctx", 4096usize)?,
-        chunk: a.num("chunk", 1024usize)?,
-        graph: !(cfg!(feature = "dev") && a.has("no-graph")),
-        device: a.num("device", 0i32)?,
-        layout,
-    };
-    let head_rows = a.num("head-rows", 1usize)?;
-    if head_rows == 0 || head_rows > o.chunk.min(64) {
-        return err(format!("--head-rows {head_rows}: 1 to {} (the chunk, and 64)", o.chunk.min(64)));
-    }
-    let sessions = a.num("sessions", 1usize)?;
-    if !(1..=MAX_SESSIONS).contains(&sessions) {
-        return err(format!("--sessions {sessions}: 1 to {MAX_SESSIONS}"));
-    }
-    let max_body = (o.chunk * 4 * cfg.hidden).max(cfg.vocab * 2 * head_rows).min(MAX_BODY);
-    let setup = Arc::new(Setup {
-        level: level_name(&dir, layout)?,
-        max_body,
-        defaults: crate::sampler::generation_defaults(&dir),
-        dir,
-        cfg,
-        st,
-        o,
-        inc: incarnation(),
-        head_rows,
-        sessions,
-    });
+    let setup = Arc::new(setup_of(a)?);
+    let nl = setup.model.layers;
+    let (la, lb) = setup.st.layers;
     let live = Arc::new(Mutex::new(Live::default()));
     let store = Arc::new(Mutex::new(Store::default()));
     let (tx, rx) = mpsc::channel::<Job>();
@@ -482,6 +509,66 @@ pub fn worker(a: &Args) -> Result<()> {
     drop(tx);
     let _ = exec.join();
     Ok(())
+}
+
+/// A worker's setup from its command line (`worker`'s flags): the model as its stages are cut (`Model::load`, refused in words where they are not), the stage,
+/// the limits. Nothing is loaded and no GPU is asked.
+fn setup_of(a: &Args) -> Result<Setup> {
+    let spec = a.flag("model").ok_or_else(|| Error("--model MODEL[:level] (a directory, or a Hub id in the cache)".into()))?;
+    let (dir, layout) = resolve(spec)?;
+    let layout = a.layout()?.or(layout);
+    // (--no-graph: a development build's)
+    let o = Opts {
+        ctx: a.num("ctx", 4096usize)?,
+        chunk: a.num("chunk", 1024usize)?,
+        graph: !(cfg!(feature = "dev") && a.has("no-graph")),
+        device: a.num("device", 0i32)?,
+        layout,
+    };
+    let model = Model::load(&dir, o.ctx)?;
+    let nl = model.layers;
+    let (la, lb) = layers_arg(a, nl)?;
+    // (a stage begins where the planner may cut: not inside layers that one stage keeps together, as `serve --split` cuts them)
+    if let Some(&c) = [la, lb].iter().find(|&&c| c > 0 && c < nl && !model.starts.get(c).copied().unwrap_or(true)) {
+        return err(format!(
+            "--layers {la}..{lb}: a stage cannot begin at layer {c} of this model (it reads a part of the layer before it, which one stage keeps)"
+        ));
+    }
+    let st = Stage { layers: (la, lb), first: la == 0, last: lb == nl };
+    let head_rows = a.num("head-rows", 1usize)?;
+    if head_rows == 0 || head_rows > o.chunk.min(64) {
+        return err(format!("--head-rows {head_rows}: 1 to {} (the chunk, and 64)", o.chunk.min(64)));
+    }
+    let sessions = a.num("sessions", 1usize)?;
+    if !(1..=MAX_SESSIONS).contains(&sessions) {
+        return err(format!("--sessions {sessions}: 1 to {MAX_SESSIONS}"));
+    }
+    let boundary = model.boundary();
+    let bytes_per_row: usize = boundary.iter().map(|x| 2 * x.2).sum();
+    if o.chunk * bytes_per_row > MAX_BODY {
+        return err(format!(
+            "--chunk {}: a chunk's boundary takes {} bytes ({bytes_per_row} a row), more than a frame's {MAX_BODY}",
+            o.chunk,
+            o.chunk * bytes_per_row
+        ));
+    }
+    let max_body = (o.chunk * bytes_per_row).max(model.desc.vocab * 2 * head_rows).min(MAX_BODY);
+    let tokens_in = !st.first && super::reads_tokens(&model.desc, st.layers);
+    Ok(Setup {
+        level: level_name(&dir, layout)?,
+        max_body,
+        defaults: crate::sampler::generation_defaults(&dir),
+        dir,
+        model,
+        boundary,
+        bytes_per_row,
+        tokens_in,
+        st,
+        o,
+        inc: incarnation(),
+        head_rows,
+        sessions,
+    })
 }
 
 /// The model's tokenizer and chat template, loaded at the first `tokenize` or `detokenize` (they need the directory, not the weights).
@@ -702,13 +789,13 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 return err("prepared already (unload first)");
             }
             let t0 = Instant::now();
-            let mut e = super::qwen35::load_stage(&s.dir, &s.o, s.st)?;
+            let mut e = (s.model.make)(s.st, &s.o)?;
             if s.st.last {
                 e.set_head_rows(s.head_rows)?;
             }
             // (each session more: its own keys and values, states and graph)
             e.add_seqs(s.sessions - 1)?;
-            let want: Vec<(Slot, usize)> = s.boundary().iter().map(|x| (x.1, x.2)).collect();
+            let want: Vec<(Slot, usize)> = s.boundary.iter().map(|x| (x.1, x.2)).collect();
             if e.boundary() != want {
                 return err(format!("the engine's boundary {:?} is not the one described {want:?}", e.boundary()));
             }
@@ -739,13 +826,7 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 .map(|(l, &(w, kv, st))| {
                     obj(vec![
                         ("layer", num(l)),
-                        (
-                            "kind",
-                            text(match s.cfg.kinds[l] {
-                                Kind::Linear => "linear_attention",
-                                Kind::Full => "full_attention",
-                            }),
-                        ),
+                        ("kind", text(s.model.kind(l))),
                         ("weights_bytes", num(w)),
                         ("kv_bytes_per_token", num(kv)),
                         ("state_bytes", num(st)),
@@ -761,7 +842,7 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 ("small_tensors_bytes", num(small)),
                 ("kv_bytes_per_token", num(per_token)),
                 ("state_bytes", num(h.e.state_bytes())),
-                ("boundary_bytes_per_token", num(s.boundary().iter().map(|x| 2 * x.2).sum::<usize>())),
+                ("boundary_bytes_per_token", num(s.bytes_per_row)),
             ];
             pairs.extend(allocated(&h.e));
             Ok((pairs, Vec::new()))
@@ -861,9 +942,23 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 (t, n)
             } else {
                 let n = get_u64(&f.head, "rows").ok_or_else(|| Error("a later stage's run_chunk needs rows".into()))? as usize;
-                (vec![0u32; n], n)
+                // (the chunk's token ids where this stage's layers read them, exactly its rows of them, each in the vocabulary; none where they do not)
+                let given = f.head.get("tokens").filter(|v| !matches!(v, Value::Null));
+                let t = match (s.tokens_in, given) {
+                    (true, Some(v)) => {
+                        let t: Vec<u32> = v.as_u64s().ok_or_else(|| Error("tokens: token ids".into()))?.into_iter().map(|x| x as u32).collect();
+                        if t.len() != n || t.iter().any(|&x| x as usize >= s.model.desc.vocab) {
+                            return err(format!("tokens: the chunk's {n} token ids, each below the vocabulary's {}", s.model.desc.vocab));
+                        }
+                        t
+                    }
+                    (true, None) => return err("this stage's layers read the chunk's token ids: its run_chunk needs tokens"),
+                    (false, Some(_)) => return err("a later stage whose layers read no token ids takes none (rows and the boundary)"),
+                    (false, None) => vec![0u32; n],
+                };
+                (t, n)
             };
-            let bpr: usize = s.boundary().iter().map(|x| 2 * x.2).sum();
+            let bpr = s.bytes_per_row;
             let verify_rows = VERIFY_ROWS.min(s.o.chunk);
             if n == 0 || n > s.o.chunk || (phase == "decode" && n > if verify { verify_rows } else { 1 }) {
                 return err(format!("{n} rows: a prefill chunk has 1 to {} tokens, a decode step one, a verify chunk 1 to {verify_rows}", s.o.chunk));
@@ -929,7 +1024,13 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             if logits {
                 pairs.push((
                     "body",
-                    obj(vec![("what", text("logits")), ("dtype", text("bf16")), ("rows", num(rows)), ("width", num(s.cfg.vocab)), ("bytes", num(w.len() * 2))]),
+                    obj(vec![
+                        ("what", text("logits")),
+                        ("dtype", text("bf16")),
+                        ("rows", num(rows)),
+                        ("width", num(s.model.desc.vocab)),
+                        ("bytes", num(w.len() * 2)),
+                    ]),
                 ));
                 return Ok((pairs, words_bytes(&w)));
             }
@@ -974,6 +1075,8 @@ pub struct Client {
     pub session: String,
     /// The last request sent, as sent (a repeat is this frame again).
     pub last: Option<Frame>,
+    /// A later stage whose layers read the chunk's token ids (its describe's `boundary.tokens`): each run_chunk carries them.
+    pub tokens_in: bool,
 }
 
 #[cfg(feature = "dev")]
@@ -1016,6 +1119,7 @@ impl Client {
             instance: String::new(),
             session: String::new(),
             last: None,
+            tokens_in: false,
         })
     }
 
@@ -1209,9 +1313,10 @@ fn chain_with(ws: &mut [Client], tokens: &[u32], at: usize, head: bool, every: &
             ("head", Value::Bool(head)),
         ];
         pairs.extend(every.iter().cloned());
-        if k == 0 {
+        if k == 0 || w.tokens_in {
             pairs.push(("tokens", list(tokens.iter().map(|&t| num(t)))));
-        } else {
+        }
+        if k > 0 {
             pairs.push(("rows", num(tokens.len())));
         }
         if k + 1 == n {
@@ -1597,9 +1702,11 @@ fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((V
 pub fn rangecheck(a: &Args) -> Result<()> {
     let spec = a.need(1, "MODEL[:level]")?;
     let (dir, layout) = resolve(spec)?;
-    let cfg = Config35::load(&dir).map_err(|e| Error(format!("{}: {e} (rangecheck runs Qwen3.5 models)", dir.display())))?;
-    let nl = cfg.layers;
     let (np, new) = (a.num("prompt", 1024usize)?, a.num("new", 256usize)?.max(1));
+    let ctx = a.num("ctx", (np + new + 16).div_ceil(16) * 16)?;
+    let model = Model::load(&dir, ctx)?;
+    let (nl, vocab) = (model.layers, model.desc.vocab);
+    let bpr: usize = model.boundary().iter().map(|x| 2 * x.2).sum();
     let cuts: Vec<usize> = match (a.flag("cuts"), a.flag("cut")) {
         (Some(v), _) => v.split(',').map(|x| x.trim().parse::<usize>().map_err(|_| Error(format!("--cuts {v}: layer numbers")))).collect::<Result<_>>()?,
         (None, Some(v)) => vec![v.trim().parse::<usize>().map_err(|_| Error(format!("--cut {v}: a layer number")))?],
@@ -1608,29 +1715,22 @@ pub fn rangecheck(a: &Args) -> Result<()> {
     if cuts.windows(2).any(|w| w[0] >= w[1]) || cuts.iter().any(|&c| c == 0 || c >= nl) {
         return err(format!("cuts {cuts:?}: ascending, inside 1..{nl}"));
     }
-    let o = Opts {
-        ctx: a.num("ctx", (np + new + 16).div_ceil(16) * 16)?,
-        chunk: a.num("chunk", 1024usize)?,
-        graph: !a.has("no-graph"),
-        device: a.num("device", 0i32)?,
-        layout,
-    };
+    let o = Opts { ctx, chunk: a.num("chunk", 1024usize)?, graph: !a.has("no-graph"), device: a.num("device", 0i32)?, layout };
     let level = level_name(&dir, layout)?;
     let sessions = a.num("sessions", 1usize)?;
     if !(1..=MAX_SESSIONS).contains(&sessions) {
         return err(format!("--sessions {sessions}: 1 to {MAX_SESSIONS}"));
     }
-    let prompt = crate::report::random_prompt(np, cfg.vocab);
+    let prompt = crate::report::random_prompt(np, vocab);
     // (a second session's prompt: the first's backwards, a quarter shorter, so the two sessions sit at other positions)
     let prompt_b: Vec<u32> = prompt.iter().rev().take((np - np / 4).max(1)).copied().collect();
     println!("rangecheck: {} at {level}, {nl} layers, prompt {np} random tokens (report::random_prompt), {new} greedy tokens, ctx {}, chunk {}, GPU {}, graph {}; cuts {cuts:?}", dir.display(), o.ctx, o.chunk, o.device, o.graph);
     let bounds = stage_bounds(&cuts, nl);
-    let d = dir.clone();
-    let make: super::split::MakeStage = Arc::new(move |st: Stage, o: &Opts| super::qwen35::load_stage(&d, o, st));
+    let make = model.make.clone();
 
     // 1. the whole model
     let t0 = Instant::now();
-    let mut r = Run::new(nl, cfg.eos.clone(), &[], &[o.device], &o, make.clone())?;
+    let mut r = Run::new(nl, model.eos.clone(), &[], &[o.device], &o, make.clone())?;
     println!("whole model: loaded in {:.1} s: {}", t0.elapsed().as_secs_f64(), r.describe());
     if let Run::One(e) = &r {
         let (layers, embed, head, small) = e.layer_costs();
@@ -1639,16 +1739,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
         println!("whole model: weights {} bytes = layers {} + embedding {} + lm_head {} + small tensors {}; kv {} bytes ({} a token), states {} bytes, scratch {} bytes, engine {} bytes", fmt_bytes(h.weights as usize), fmt_bytes(layers.iter().map(|x| x.0).sum()), fmt_bytes(embed), fmt_bytes(head), fmt_bytes(small), fmt_bytes(h.kv as usize), fmt_bytes(layers.iter().map(|x| x.1).sum()), fmt_bytes(h.state as usize), fmt_bytes((live as usize).saturating_sub((h.weights + h.kv + h.state) as usize)), fmt_bytes(live as usize));
         println!("layer  kind              weights_bytes  kv_bytes_per_token  state_bytes");
         for (l, &(w, kv, st)) in layers.iter().enumerate() {
-            println!(
-                "{l:>5}  {:<16} {:>14}  {:>18}  {:>11}",
-                match cfg.kinds[l] {
-                    Kind::Linear => "linear_attention",
-                    Kind::Full => "full_attention",
-                },
-                fmt_bytes(w),
-                fmt_bytes(kv),
-                fmt_bytes(st)
-            );
+            println!("{l:>5}  {:<16} {:>14}  {:>18}  {:>11}", model.kind(l), fmt_bytes(w), fmt_bytes(kv), fmt_bytes(st));
         }
         println!("boundary: {:?} ({} bytes a token)", e.boundary(), e.boundary().iter().map(|x| 2 * x.1).sum::<usize>());
     }
@@ -1668,7 +1759,8 @@ pub fn rangecheck(a: &Args) -> Result<()> {
         (Vec::new(), Vec::new())
     };
     // the head on the last hk rows of a chunk (a draft's check): the prompt, then the first hk greedy tokens as one chunk; each row's token and logits, for the workers' below
-    let hk = (new - 1).min(8).min(o.chunk);
+    // (a draft's rows and verify chunks where the level's verify pass is checked bit for bit, linnet's: elsewhere the workers refuse verify, and the head is on one row)
+    let hk = if verified_level(&level) { (new - 1).min(8).min(o.chunk) } else { 1 };
     let rows_ref = match &mut r {
         Run::One(e) if hk > 1 => {
             e.set_head_rows(hk)?;
@@ -1741,7 +1833,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
     let (mut refs, mut ref_b) = (Vec::new(), (Vec::new(), Vec::new()));
     if a.has("workers") {
         let t0 = Instant::now();
-        let mut r = Run::new(nl, cfg.eos.clone(), &[], &[o.device], &o, make.clone())?;
+        let mut r = Run::new(nl, model.eos.clone(), &[], &[o.device], &o, make.clone())?;
         let mut reads = 0;
         for d in &SAMPLED {
             let (one, read) = served(&mut r, &prompt, d.params(&defaults), m)?;
@@ -1763,7 +1855,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
 
     // 2. the stages in this process
     let t0 = Instant::now();
-    let mut r = Run::new(nl, cfg.eos.clone(), &cuts, &vec![o.device; cuts.len() + 1], &o, make.clone())?;
+    let mut r = Run::new(nl, model.eos.clone(), &cuts, &vec![o.device; cuts.len() + 1], &o, make.clone())?;
     println!("stages {:?} in one process: loaded in {:.1} s: {}", bounds, t0.elapsed().as_secs_f64(), r.describe());
     let split = greedy(&mut r, &prompt, new)?;
     println!("stages: prompt {:.1} ms, a step {:.2} ms; sha256 {}", split.2, split.3, digest(&split.0, &split.1));
@@ -1783,6 +1875,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
         for w in &mut ws {
             let d = w.call("describe", vec![], vec![])?;
             println!("{}: describe: {}", w.tag, json::to_compact(&d.head));
+            w.tokens_in = d.head.get("boundary").and_then(|b| get_bool(b, "tokens")).unwrap_or(false);
             let before = w.call("inspect", vec![], vec![])?;
             println!("{}: inspect before prepare: {}", w.tag, json::to_compact(&before.head));
         }
@@ -1844,7 +1937,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
         let want = get_u64(&req.head, "position_start").unwrap_or(0) + 1;
         if get_bool(&again.head, "ok") != Some(true)
             || get_u64(&again.head, "position_end") != Some(want)
-            || again.body.len() != cfg.vocab * 2
+            || again.body.len() != vocab * 2
             || get_u64(&st0.head, "tokens") != get_u64(&st1.head, "tokens")
         {
             return err(format!(
@@ -1875,7 +1968,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
         let r = ws[k].call_raw(
             "run_chunk",
             vec![("session", text(&ses)), ("phase", text("decode")), ("position_start", num(want - 1)), ("rows", num(1))],
-            vec![0u8; 4 * cfg.hidden],
+            vec![0u8; bpr],
         )?;
         let e = get_str(&r.head, "error").unwrap_or("");
         if get_bool(&r.head, "ok") != Some(false) || !e.contains("position_start") {
@@ -1886,7 +1979,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
         let r = ws[k].call_raw(
             "run_chunk",
             vec![("session", text(&foreign)), ("phase", text("decode")), ("position_start", num(want)), ("rows", num(1))],
-            vec![0u8; 4 * cfg.hidden],
+            vec![0u8; bpr],
         )?;
         let e = get_str(&r.head, "error").unwrap_or("");
         if get_bool(&r.head, "ok") != Some(false) || !e.contains("incarnation") {
@@ -2001,8 +2094,17 @@ pub fn rangecheck(a: &Args) -> Result<()> {
             w0.call("tokenize", vec![("text", text(say)), ("chat", Value::Bool(true))], vec![])?.head.get("ids").and_then(Value::as_u64s).unwrap_or_default();
         let shown = w0.call("detokenize", vec![("ids", list(chat.iter().map(|&x| num(x)))), ("skip_special", Value::Bool(false))], vec![])?;
         let shown = get_str(&shown.head, "text").unwrap_or("").to_string();
-        if !(chat.len() > ids.len() && shown.contains(say) && shown.contains("user")) {
-            return err(format!("tokenize as a chat: {} ids, {shown:?}", chat.len()));
+        // (the prompt glyd serve makes of one user message: the model's template with its generation prompt, or serve's lines where it has none)
+        let tok = Tok::load(&dir)?;
+        let want: Vec<u64> = match Chat::load(&dir)? {
+            Some(c) => tok.encode_with(&c.render(&[Message::new("user", say)], true, None)?, false)?,
+            None => tok.encode(&format!("user: {say}\nassistant:"))?,
+        }
+        .into_iter()
+        .map(u64::from)
+        .collect();
+        if !(chat == want && shown.contains(say)) {
+            return err(format!("tokenize as a chat: {} ids, where serve's prompt is {}: {shown:?}", chat.len(), want.len()));
         }
         println!(
             "{}: tokenize {say:?}: {} ids ({t_first:.1} ms, the tokenizer loaded); detokenize: the same text back; as a chat: {} ids, {shown:?}",
@@ -2114,7 +2216,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
                 ("head", Value::Bool(true)),
                 ("sampling", penalty),
             ],
-            vec![0u8; 4 * cfg.hidden],
+            vec![0u8; bpr],
         )?;
         let e = get_str(&r.head, "error").unwrap_or("");
         let st2 = ws[k].call("status", vec![], vec![])?;
@@ -2157,11 +2259,11 @@ pub fn rangecheck(a: &Args) -> Result<()> {
             fresh(&mut ws)?;
             let mut l = Lane::new(&prompt, hk);
             while !l.prompted() {
-                lane_step(&mut ws, &mut l, o.chunk, None, new, cfg.vocab)?;
+                lane_step(&mut ws, &mut l, o.chunk, None, new, vocab)?;
             }
             let t = Instant::now();
             while l.toks.len() < new {
-                lane_step(&mut ws, &mut l, o.chunk, Some((&whole.0, hk)), new, cfg.vocab)?;
+                lane_step(&mut ws, &mut l, o.chunk, Some((&whole.0, hk)), new, vocab)?;
             }
             let ms = t.elapsed().as_secs_f64() * 1e3;
             let (keep, p0, rounds) = (l.keep, l.p0, l.rounds);
@@ -2231,7 +2333,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
             println!("workers: {sessions} sessions open on each; one more: refused");
             // 1. plain both, a pass each in turn; at half the tokens A is cancelled and ended, B goes on; a session C on A's room runs the prompt again from 0
             let (mut la, mut lb) = (Lane::new(&prompt, hk), Lane::new(&prompt_b, hk));
-            let (ms, turns) = interleave(&mut ws, &mut hb, &mut la, None, half, &mut lb, None, half, o.chunk, new, cfg.vocab)?;
+            let (ms, turns) = interleave(&mut ws, &mut hb, &mut la, None, half, &mut lb, None, half, o.chunk, new, vocab)?;
             println!("workers, two sessions a pass each in turn: {:.2} ms a step ({turns} turns of two steps)", ms / (2 * turns.max(1)) as f64);
             for (w, b) in ws.iter_mut().zip(&hb) {
                 let a = w.session.clone();
@@ -2264,7 +2366,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
             if get_bool(&r.head, "ok") != Some(false) || !get_str(&r.head, "error").unwrap_or("").contains("cancelled") {
                 return err(format!("a chunk of the cancelled session was not refused: {}", json::to_compact(&r.head)));
             }
-            on(&mut ws, &mut hb, |ws| (0..4).try_for_each(|_| lane_step(ws, &mut lb, o.chunk, None, new, cfg.vocab)))?;
+            on(&mut ws, &mut hb, |ws| (0..4).try_for_each(|_| lane_step(ws, &mut lb, o.chunk, None, new, vocab)))?;
             for w in ws.iter_mut() {
                 let e = w.call("end_session", vec![("session", text(&w.session.clone()))], vec![])?;
                 if get_bool(&e.head, "cancelled") != Some(true) {
@@ -2277,7 +2379,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
                 w.session = c;
             }
             let mut lc = Lane::new(&prompt, hk);
-            interleave(&mut ws, &mut hb, &mut lc, None, new, &mut lb, None, new, o.chunk, new, cfg.vocab)?;
+            interleave(&mut ws, &mut hb, &mut lc, None, new, &mut lb, None, new, o.chunk, new, vocab)?;
             println!("{}", same("session A cancelled at half; session C on its room, a pass each in turn with B", &whole, &(lc.toks, lc.lg))?);
             println!("{}", same("session B, a pass each in turn with A, then 4 steps alone, then with C", &whole_b, &(lb.toks, lb.lg))?);
             // 2. A drafted (verify chunks, keep_previous) and B plain, a pass each in turn; 3. both drafted
@@ -2288,7 +2390,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
                     hb = begin_all(&mut ws)?;
                     let (mut la, mut lb) = (Lane::new(&prompt, hk), Lane::new(&prompt_b, hk));
                     let db = if both { Some((&whole_b.0[..], hk)) } else { None };
-                    let (ms, turns) = interleave(&mut ws, &mut hb, &mut la, Some((&whole.0, hk)), new, &mut lb, db, new, o.chunk, new, cfg.vocab)?;
+                    let (ms, turns) = interleave(&mut ws, &mut hb, &mut la, Some((&whole.0, hk)), new, &mut lb, db, new, o.chunk, new, vocab)?;
                     let what = if both { "both drafted" } else { "A drafted, B plain" };
                     println!(
                         "{}",
@@ -2319,7 +2421,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
             hb = begin_all(&mut ws)?;
             let (mut la, mut lb) = (Lane::new(&prompt, hk).drawing(&SAMPLED[0]), Lane::new(&prompt_b, hk).drawing(&SAMPLED[2]));
             let before = drew(&mut ws)?;
-            interleave(&mut ws, &mut hb, &mut la, None, m, &mut lb, None, m, o.chunk, new, cfg.vocab)?;
+            interleave(&mut ws, &mut hb, &mut la, None, m, &mut lb, None, m, o.chunk, new, vocab)?;
             let after = drew(&mut ws)?;
             println!("{}", like_one_gpu(&format!("session A sampled ({}), a pass each in turn with B", SAMPLED[0].what), &refs[0], &(la.toks, la.lg), &[])?);
             println!("{}", like_one_gpu(&format!("session B sampled ({}), on the second prompt", SAMPLED[2].what), &ref_b, &(lb.toks, lb.lg), &[])?);
@@ -2397,6 +2499,54 @@ mod tests {
         ] {
             assert!(chat_messages(&bad).is_err(), "{}", json::to_compact(&bad));
         }
+    }
+
+    /// A worker's model is the stage loader `serve --split` cuts it with, for every description that loader cuts (#200): before a weight is read it describes its
+    /// boundary, the slots the engine hands the next stage and their widths, and whether a later stage reads the chunk's token ids; a model whose description
+    /// no loader cuts does not start, and says why by the loader's words. Random models of the Qwen3.5 layout, the plain dense kind, the described layers
+    /// (Granite's), the described layers with experts (Mellum's), Kimi-K3's depth mix and Hunyuan's latent attention on streams beside an n-gram memory; Gemma 4 refused.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_worker_describes_every_cut_layouts_boundary_before_a_weight_is_read() {
+        let made = |case: &str| {
+            let dir = std::env::temp_dir().join(format!("glyd-range-{}-{case}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            crate::logits::make_model(&Args::from(["logitsmodel".to_string(), case.to_string(), dir.display().to_string()]))
+                .unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            dir
+        };
+        let setup = |dir: &Path, layers: &str| {
+            setup_of(&Args::from(["rangeworker", "--model", &dir.display().to_string(), "--layers", layers, "--ctx", "256", "--chunk", "64"].map(String::from)))
+        };
+        for (case, family, widths, tokens) in [
+            ("qwen35", "Qwen3.5", vec![("residual", 1024), ("mlp_out", 1024)], false),
+            ("dense", "plain dense", vec![("residual", 1024), ("mlp_out", 1024)], false),
+            ("granite", "plain dense", vec![("residual", 512), ("h", 512), ("mlp_out", 512), ("o", 512)], false),
+            ("mellum", "plain dense", vec![("residual", 512), ("mlp_out", 512)], false),
+            ("kimi", "Kimi-K3", vec![("residual", 256), ("blk", 768)], false),
+            ("hunyuan", "Hunyuan", vec![("residual", 256), ("h", 256), ("o", 256), ("s", 1024)], true),
+        ] {
+            let dir = made(case);
+            let first = setup(&dir, "0..2").unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let nl = first.model.layers;
+            let later = setup(&dir, &format!("2..{nl}")).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let d = obj(later.describe());
+            let s = |path: &[&str]| path.iter().fold(Some(&d), |v, k| v.and_then(|v| v.get(k))).map(json::to_compact).unwrap_or_default();
+            let want = list(widths.iter().map(|&(n, w)| text(&format!("{n} {w}"))));
+            let got = list(later.boundary.iter().map(|(n, _, w)| text(&format!("{n} {w}"))));
+            assert_eq!(json::to_compact(&got), json::to_compact(&want), "{case}");
+            assert_eq!(s(&["model", "family"]), json::to_compact(&text(family)), "{case}");
+            assert_eq!(s(&["boundary", "bytes_per_row"]), (2 * widths.iter().map(|x| x.1).sum::<usize>()).to_string(), "{case}");
+            assert_eq!(s(&["boundary", "tokens"]), tokens.to_string(), "{case}: a later stage reads the token ids");
+            assert_eq!((first.tokens_in, s(&["stage", "last"])), (false, "true".to_string()), "{case}: the first stage embeds them");
+            // (every stage of a model hands over the same slots: the engine's own boundary, which prepare compares with the one described)
+            assert_eq!(first.boundary, later.boundary, "{case}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let dir = made("gemma4");
+        let e = setup(&dir, "0..1").err().expect("Gemma 4's layers are not cut into stages").msg;
+        assert!(e.contains("no loader of the dynamic route lowers its layer kinds") && e.contains("this model's are not cut"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A frame is written as its two lengths, its head and its body, and read back the same; an empty body too; the stream's clean end is None, a cut-off frame an error.
