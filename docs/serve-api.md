@@ -232,8 +232,27 @@ and 2,048 tokens below it: the more sequences of that many tokens, prompt and re
 by name and held by no sequence, or held only by a finished sequence kept for a next turn, which gives them up when room is wanted; in every group of the
 cache, a sliding window's group for its window and a chunk) and the scheduler's places allow (`--users` less those running). Waiting sequences take that
 room first. A sliding window's count is a floor, never more than can run. `/metrics` says the
-same as `glyd_capacity_sequences{tokens}`. Not here yet: the prefill rate and the decode step's time by rows and context as a profile of this machine and
-model (the step figures above are the raw input for one), a self-benchmark run on request, and the token-level API's registration with capacity (#260).
+same as `glyd_capacity_sequences{tokens}`.
+
+`capacity.profile` is what a step costs on this server and model, fitted from its own steps (Dynamo's planner fits a forward pass's time to its load the
+same way), for a planner that sizes a fleet (#599) or a token-level front end (#260):
+
+```json
+"profile": {"decode_steps": 812, "decode_step_ms": {"base": 9.8, "per_row": 0.41, "per_1k_kv_tokens": 0.07},
+            "prefill_steps": 64, "prefill_tokens_per_second": 5210.4,
+            "decode": [{"rows": 1, "context": 32768, "step_ms": 12.5, "tokens_per_second": 80.0},
+                       {"rows": 8, "context": 32768, "step_ms": 31.4, "tokens_per_second": 254.8}, ...]}
+```
+
+- A step that only decodes takes about `base + per_row × rows + per_1k_kv_tokens × (the KV tokens its rows read, in thousands)` ms: least squares over
+  the steps that only decoded (`decode_steps`, each step's weight decaying by 1/4,096 a step, so it follows about the last 4,096). Where the rows have not
+  varied (one user), their cost is in `base`; a term fitted below zero is taken as zero.
+- `prefill_tokens_per_second`: the prompt tokens of the steps that ran some (`prefill_steps`) over those steps' time less what their decode rows took by
+  the fit; null before 8 such steps.
+- `decode`: a decode step's time and tokens a second for one row and for the most rows at once (`sequences_most`), at each length of `by_length`
+  (every row that long): what the fit predicts, not a measurement of that load.
+- Null before 8 steps that only decode. It is this server's own record: a server that has served nothing has none. Not here yet: a self-benchmark run on
+  request to fill it before traffic, and the token-level API's registration with capacity (#260).
 
 SIGTERM drains: with `--drain-delay SECS` (0 by default; Dynamo's front end waits 5 s), `/ready` first answers `503 draining` for SECS while every request is still served, so that a load balancer that polls it stops sending before any request is refused (a Kubernetes chart's preStop wait does the same before the kubelet's SIGTERM). Then the server stops taking requests (every new one for an API is `503` with `Retry-After: 1`; `/health`, the model list and `/metrics` still answer), lets the requests in flight end, and exits 0 when the last has ended, or 1 when `--drain-timeout SECS` (default 30) passes with some still running (they end with the process). From the delay on, every answer says `Connection: close`, and when the drain begins the kept connections that wait for their next request are closed (as Go's `Server.Shutdown` closes idle ones): a client opens its next connection to a ready replica instead of meeting 503 on one it kept. A second SIGTERM exits at once (143). Ctrl-C is not a drain. `glyd service` drains the same way and then unloads its models. Not done yet: the experts' cache usage.
 
