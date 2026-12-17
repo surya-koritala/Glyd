@@ -786,7 +786,8 @@ jobs:
           key: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
       - if: runner.environment == 'github-hosted'
-        run: echo "CARGO_PROFILE_CI_INCREMENTAL=true" >> "$GITHUB_ENV"
+        # (dtolnay/rust-toolchain sets CARGO_INCREMENTAL=0 for the job, which overrides the profile: main's first save, 2026-12-17, held 197 bytes)
+        run: printf 'CARGO_INCREMENTAL=1\nCARGO_PROFILE_CI_INCREMENTAL=true\n' >> "$GITHUB_ENV"
       # (the tests of minutes run after the merge, glyd-engine/tests/after-merge.txt: each part skips them by name)
       - run: |
           { printf 'AFTER_MERGE_SKIP='; grep -v '^#' glyd-engine/tests/after-merge.txt | grep . | sed 's/^/--skip /' | xargs; } >> "$GITHUB_ENV"
@@ -924,7 +925,8 @@ jobs:
           key: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: engine-incr-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
       - if: runner.environment == 'github-hosted'
-        run: echo "CARGO_PROFILE_CI_INCREMENTAL=true" >> "$GITHUB_ENV"
+        # (dtolnay/rust-toolchain sets CARGO_INCREMENTAL=0 for the job, which overrides the profile: main's first save, 2026-12-17, held 197 bytes)
+        run: printf 'CARGO_INCREMENTAL=1\nCARGO_PROFILE_CI_INCREMENTAL=true\n' >> "$GITHUB_ENV"
       - name: The engine's ignored tests that hold a rule (the noise floors, the references' agreement)
         timeout-minutes: 25
         run: bash scripts/test_ignored.sh
