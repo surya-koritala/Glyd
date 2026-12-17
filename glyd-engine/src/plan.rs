@@ -54,6 +54,9 @@ pub struct Device {
     /// described machine's own word, so that its plan never turns on the computer that plans it; None for a GPU of this computer, whose loader is asked
     /// (`Blas::present`) when a plan needs it.
     pub cublas: Option<bool>,
+    /// The free memory of the computer this GPU is in, where a described machine says it of the GPU (`"ram_free_gib"` of a GPU: a cluster of Macs, each
+    /// member a computer of its own, #1316); None: the machine's (`Machine::ram_free`).
+    pub ram_free: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -213,6 +216,7 @@ impl Device {
             prior: prior_for(cc),
             unified: is_unified(&name, vendor),
             cublas: None,
+            ram_free: None,
             name,
             vendor,
             cc,
@@ -277,6 +281,7 @@ fn gpu(name: &str, vendor: Vendor, cc: (i32, i32), total_gib: f64, free_gib: f64
         driver,
         unified: is_unified(name, vendor),
         cublas: Some(false),
+        ram_free: None,
     }
 }
 
@@ -328,7 +333,7 @@ impl Machine {
     ];
 
     /// A machine described in JSON: {"name", "ram_free_gib", "ram_bandwidth", "cores", "peer", "gpus": [{"name", "vendor", "cc": [8, 9], "total_gib", "free_gib", "bandwidth", "driver",
-    /// "unified", "cublas"}]} ("cublas": whether it has NVIDIA's cuBLAS, false where it does not say; "peer": whether its GPUs reach each other directly, its
+    /// "unified", "cublas", "ram_free_gib"}]} (a GPU's "ram_free_gib": the free memory of its own computer, where the GPUs are of several, `Device::ram_free`) ("cublas": whether it has NVIDIA's cuBLAS, false where it does not say; "peer": whether its GPUs reach each other directly, its
     /// GPUs' class's word where it does not say, `peer_by_class`).
     pub fn from_json(text: &str) -> Result<Machine, String> {
         let v = json::parse(text)?;
@@ -357,6 +362,7 @@ impl Machine {
             if let Some(b) = g.get("cublas").and_then(Value::as_bool) {
                 d.cublas = Some(b);
             }
+            d.ram_free = num(g, "ram_free_gib").map(|r| (r * GIB) as u64);
             devices.push(d);
         }
         Ok(Machine {
@@ -387,6 +393,11 @@ impl Machine {
         });
         if self.ram_total != total_of_free(self.ram_free) {
             v["ram_total_gib"] = gib(self.ram_total).into();
+        }
+        for (k, d) in self.devices.iter().enumerate() {
+            if let Some(r) = d.ram_free {
+                v["gpus"][k]["ram_free_gib"] = gib(r).into();
+            }
         }
         v
     }

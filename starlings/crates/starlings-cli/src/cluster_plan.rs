@@ -134,6 +134,9 @@ pub fn machine(members: &[Member]) -> Result<serde_json::Value> {
         );
     }
     let g = |b: u64| b as f64 / GIB as f64;
+    // (the least computer free memory of any member, for what the planner counts of the
+    // machine as one; and each member's own beside its GPU, #1316: a Mac's GPU memory is its own
+    // computer's, and the least for all gave unequal Macs equal shares)
     let ram = members.iter().map(|m| m.ram).min().unwrap_or(0);
     Ok(serde_json::json!({
         "name": "glyd cluster",
@@ -142,6 +145,7 @@ pub fn machine(members: &[Member]) -> Result<serde_json::Value> {
         "gpus": members.iter().map(|m| serde_json::json!({
             "name": m.gpu, "vendor": m.vendor.word(), "cc": m.cc, "total_gib": g(m.total),
             "free_gib": g(m.free), "cublas": m.vendor == Vendor::Nvidia, "unified": m.unified,
+            "ram_free_gib": g(m.ram),
         })).collect::<Vec<_>>(),
     }))
 }
@@ -662,6 +666,14 @@ mod tests {
         assert_eq!(m["peer"], false);
         assert_eq!(m["ram_free_gib"], 8.0);
         assert_eq!(m["gpus"][1]["free_gib"], 10.0);
+        // (#1316: each member's own computer's free memory beside its GPU)
+        assert_eq!(
+            (
+                m["gpus"][0]["ram_free_gib"].as_f64(),
+                m["gpus"][1]["ram_free_gib"].as_f64()
+            ),
+            (Some(64.0), Some(8.0))
+        );
         assert_eq!(m["gpus"].as_array().unwrap().len(), 2);
     }
 
