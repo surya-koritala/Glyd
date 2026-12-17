@@ -74,7 +74,11 @@ stages and never put across the GPUs.
 ## Starlings, one model across machines
 
 Starlings is a beta. One model across two GPUs in one machine, or two machines on one LAN, NVIDIA on Linux, Qwen3.5, 3.6 and 3.8
-models. Each GPU holds a contiguous range of layers and the output is the same tokens the whole model gives on one card.
+models. Each GPU holds a contiguous range of layers. At a lossless level (penguin) the answer is the whole model's in one
+process at the same prompt chunks: the rows handed between stages are the bf16 rows the engine keeps there on one card too,
+so nothing is rounded that one process does not round (the GPU job checks the tokens equal, two and three stages). It is not
+always bit for bit one card's `glyd serve` answer: the cluster reads a prompt in chunks of 32 tokens, `serve` in its own, and
+a greedy answer can part at a near tie (seen once in 128 tokens on two L4s against one).
 
 Build it (from the repository root; the binary is `target/release/starlings`):
 

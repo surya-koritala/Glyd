@@ -1557,8 +1557,16 @@ fn validate_ranges(ranges: &[[u32; 2]], stages: usize, layers: u32) -> Result<()
 
 /// The plan's lines: its level, then a stage each: its machine, layers and what it holds of the
 /// GPU's free.
+/// What lossless means across machines (#1316), printed under a lossless level's plan.
+const LOSSLESS_WORDS: &str = "  lossless: every stage holds the release's own weights, and the rows handed from \
+     stage to stage are the bf16 rows one process holds there, so the answer is the whole model's \
+     in one process at the cluster's prompt chunks of 32 tokens; one card's `glyd serve` reads a \
+     prompt in other chunks, and its greedy answer can part from this one at a near tie";
 fn print_plan(plan: &cluster_plan::Plan, members: &[Member], places: &[String]) {
     println!("  level {} on every machine", plan.form.words());
+    if plan.form.layout.starts_with("mma") {
+        println!("{LOSSLESS_WORDS}");
+    }
     for (k, range) in plan.ranges.iter().enumerate() {
         println!(
             "  stage {k} on {}: layers {}..{}, about {} of {} free ({})",
