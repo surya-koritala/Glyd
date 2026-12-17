@@ -1,1 +1,2 @@
 - `GET /v1/glyd/status`'s `capacity` has a `profile`: what a step costs on this server and model, fitted from its own steps (a decode step's time by rows and KV tokens, the prompt tokens a second), and a decode step's time at one row and at the most rows for each length, for a fleet planner.
+- `POST /v1/glyd/capacity/benchmark`: a short self-benchmark, the account's own route, that fills the capacity profile before users' requests come (refused while requests run unless forced).

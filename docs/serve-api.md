@@ -251,8 +251,13 @@ same way), for a planner that sizes a fleet (#599) or a token-level front end (#
   the fit; null before 8 such steps.
 - `decode`: a decode step's time and tokens a second for one row and for the most rows at once (`sequences_most`), at each length of `by_length`
   (every row that long): what the fit predicts, not a measurement of that load.
-- Null before 8 steps that only decode. It is this server's own record: a server that has served nothing has none. Not here yet: a self-benchmark run on
-  request to fill it before traffic, and the token-level API's registration with capacity (#260).
+- Null before 8 steps that only decode. It is this server's own record: a server that has served nothing has none until the self-benchmark below runs.
+- `POST /v1/glyd/capacity/benchmark` (`{}`, or `{"force": true}`) fills it before users' requests come: rounds of made-up sequences through the
+  scheduler as any request's run (one sequence, then as many as it runs at once, each at a prompt of 256 tokens and of up to 4,096, at most half the
+  context, each writing 32 tokens; each round 120 s at most), answered as `{"rounds": [{"rows", "prompt_tokens", "tokens", "ended", "seconds"}], "profile"}`.
+  It is the account's own, as the KV files' routes are (this computer's own address, the account's secret in `X-Glyd-Auth`; else 403). Refused (409)
+  while users' sequences run or wait, unless `force`, and while another runs. Its prompts are random tokens in a cache scope of their own: they find
+  nothing in the cache and leave nothing a request finds. Not here yet: the token-level API's registration with capacity (#260).
 
 SIGTERM drains: with `--drain-delay SECS` (0 by default; Dynamo's front end waits 5 s), `/ready` first answers `503 draining` for SECS while every request is still served, so that a load balancer that polls it stops sending before any request is refused (a Kubernetes chart's preStop wait does the same before the kubelet's SIGTERM). Then the server stops taking requests (every new one for an API is `503` with `Retry-After: 1`; `/health`, the model list and `/metrics` still answer), lets the requests in flight end, and exits 0 when the last has ended, or 1 when `--drain-timeout SECS` (default 30) passes with some still running (they end with the process). From the delay on, every answer says `Connection: close`, and when the drain begins the kept connections that wait for their next request are closed (as Go's `Server.Shutdown` closes idle ones): a client opens its next connection to a ready replica instead of meeting 503 on one it kept. A second SIGTERM exits at once (143). Ctrl-C is not a drain. `glyd service` drains the same way and then unloads its models. Not done yet: the experts' cache usage.
 
@@ -314,6 +319,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
 | `GET /v1/glyd/status` | yes | the chat pages' live numbers: what the engine is doing, the requests running and waiting, the tokens written a second, the GPU, CPU and RAM (see The chat page); and `capacity`, how many more sequences fit now (see Operations) |
 | `POST /v1/glyd/kv/save`, `/v1/glyd/kv/restore` | yes | a conversation's KV blocks saved to a file and restored from one; the account's own (this computer's address and its secret in X-Glyd-Auth; see A conversation's KV blocks in a file) |
+| `POST /v1/glyd/capacity/benchmark` | yes | a self-benchmark that fills the capacity profile (`capacity.profile` in `/v1/glyd/status`); the account's own (see Capacity) |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
 | `GET /stats` | no | the scheduler's counts, its steps' figures (`step`) and the sequences sent back by why (`sent_back`): see Operations |
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
