@@ -945,6 +945,14 @@ impl MetalModel {
         Ok(())
     }
 
+    /// The sequence in `slot` put back to its first `n` tokens (its later positions are written over by the next pass): a chunk refused after some of its
+    /// passes ran leaves the slot where the chunk began (#1311). Nothing where it holds `n` or fewer.
+    pub fn back_to(&mut self, slot: usize, n: usize) -> Result<()> {
+        let s = self.seqs.get_mut(slot).ok_or_else(|| Error(format!("no slot {slot}")))?;
+        s.held = s.held.min(n);
+        Ok(())
+    }
+
     /// The sequences it has room for (`set_users`), a slot each.
     pub fn users(&self) -> usize {
         self.seqs.len()

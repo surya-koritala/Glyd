@@ -11,6 +11,32 @@ use crate::runtime::kinds::{Body, Mixer};
 use crate::ui::{gib, Refusal};
 use std::path::Path;
 
+/// The most a GPU of a machine file may hold, in all or free: 1 TiB (as a cluster member's report is bounded).
+pub const MAX_GPU_BYTES: u64 = 1 << 40;
+/// The most a machine file's computer may have free: 64 TiB.
+pub const MAX_RAM_BYTES: u64 = 64 << 40;
+/// The longest context planned: positions are u32 on the Apple GPU.
+pub const MAX_CONTEXT: usize = u32::MAX as usize;
+/// The most sessions planned at once.
+pub const MAX_USERS: usize = 1 << 16;
+
+/// A machine file's numbers as a plan may take them: each GPU's total at most `MAX_GPU_BYTES` and its free at most its total; the computer's free memory at
+/// most `MAX_RAM_BYTES` (a hand-written file may say anything; one `glyd cluster` writes is bounded so already).
+pub fn bounded(m: &Machine) -> Result<(), String> {
+    for (k, g) in m.devices.iter().enumerate() {
+        if g.total > MAX_GPU_BYTES {
+            return Err(format!("GPU {k} says {} in all, past the {} a GPU may have", gib(g.total), gib(MAX_GPU_BYTES)));
+        }
+        if g.free > g.total {
+            return Err(format!("GPU {k} says {} free of {} in all", gib(g.free), gib(g.total)));
+        }
+    }
+    if m.ram_free > MAX_RAM_BYTES {
+        return Err(format!("the computer says {} of memory free, past the {} planned for", gib(m.ram_free), gib(MAX_RAM_BYTES)));
+    }
+    Ok(())
+}
+
 /// What the Metal backend holds of a model: each layer's weights' bytes and its keys' and values' bytes a token (f32), the embedding's bytes, and the
 /// rest's (the head and the final norm) on the last stage; with a tied head the last stage holds the embedding as its head too.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,8 +57,9 @@ pub struct Stage {
 }
 
 impl Stage {
+    /// Its bytes in all (saturated: a sum past u64's range is more than any GPU has, never a small wrapped number).
     pub fn need(&self) -> u64 {
-        self.weights + self.kv + self.own
+        self.weights.saturating_add(self.kv).saturating_add(self.own)
     }
 }
 
@@ -122,14 +149,15 @@ pub fn stages(h: &Held, room: &[u64], ctx: usize, users: usize, starts: &[bool])
     let (n, nl) = (room.len(), h.layers.len());
     let per = (ctx as u64).saturating_mul(users.max(1) as u64);
     let stage = |a: usize, b: usize| {
-        let mut w: u64 = h.layers[a..b].iter().map(|x| x.0).sum();
+        // (every sum saturates: a huge context or count of sessions is a stage that does not fit, never one that wraps to fitting)
+        let mut w: u64 = h.layers[a..b].iter().fold(0u64, |s, x| s.saturating_add(x.0));
         if a == 0 {
-            w += h.embed;
+            w = w.saturating_add(h.embed);
         }
         if b == nl {
-            w += h.rest + if h.tied && a > 0 { h.embed } else { 0 };
+            w = w.saturating_add(h.rest).saturating_add(if h.tied && a > 0 { h.embed } else { 0 });
         }
-        let kv = h.layers[a..b].iter().map(|x| x.1.saturating_mul(per)).sum();
+        let kv = h.layers[a..b].iter().fold(0u64, |s, x| s.saturating_add(x.1.saturating_mul(per)));
         Stage { layers: (a, b), weights: w, kv, own: host_own(w) }
     };
     if n == 0 {
@@ -138,7 +166,9 @@ pub fn stages(h: &Held, room: &[u64], ctx: usize, users: usize, starts: &[bool])
     // (the GPU of the most room, the first of equals)
     let main = (0..n).max_by_key(|&k| (room[k], std::cmp::Reverse(k))).unwrap_or(0);
     let whole = stage(0, nl);
-    if whole.need() <= room[main] {
+    // (a saturated need is past every GPU, whatever its room says)
+    let fits = |s: &Stage, r: u64| s.need() < u64::MAX && s.need() <= r;
+    if fits(&whole, room[main]) {
         return Ok((vec![main], vec![whole]));
     }
     if n > nl {
@@ -146,8 +176,9 @@ pub fn stages(h: &Held, room: &[u64], ctx: usize, users: usize, starts: &[bool])
     }
     let may = |c: usize| starts.get(c).copied().unwrap_or(true);
     // (each layer's bytes as a stage holds them, the embedding with the first and the head with the last)
-    let cost = |l: usize| h.layers[l].0 + h.layers[l].1.saturating_mul(per);
-    let total: u64 = (0..nl).map(cost).sum::<u64>() + h.embed + h.rest + if h.tied { h.embed } else { 0 };
+    let cost = |l: usize| h.layers[l].0.saturating_add(h.layers[l].1.saturating_mul(per));
+    let total: u64 =
+        (0..nl).fold(0u64, |s, l| s.saturating_add(cost(l))).saturating_add(h.embed).saturating_add(h.rest).saturating_add(if h.tied { h.embed } else { 0 });
     let all: u128 = room.iter().map(|&r| r as u128).sum::<u128>().max(1);
     let mut cuts = Vec::new();
     let (mut at, mut sum, mut share) = (0usize, h.embed as u128, 0u128);
@@ -168,7 +199,7 @@ pub fn stages(h: &Held, room: &[u64], ctx: usize, users: usize, starts: &[bool])
     }
     let bounds: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain([nl]).collect();
     let out: Vec<Stage> = bounds.windows(2).map(|w| stage(w[0], w[1])).collect();
-    if let Some((k, s)) = out.iter().enumerate().find(|(k, s)| s.need() > room[*k]) {
+    if let Some((k, s)) = out.iter().enumerate().find(|(k, s)| !fits(s, room[*k])) {
         return Err(format!(
             "stage {k} (layers {}..{}) needs {} ({} of weights, {} of keys and values, {} the process's own), where its GPU has {}",
             s.layers.0,
@@ -238,6 +269,16 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
     if ctx == 0 || users == 0 {
         return Err(Refusal::new("--context and --users: 1 or more", "--context 4096 --users 1"));
     }
+    // (a position is a u32 on the Apple GPU; sessions past what any machine holds are refused here, not summed)
+    if ctx > MAX_CONTEXT || users > MAX_USERS {
+        return Err(Refusal::new(
+            format!("--context {ctx} --users {users}: the Metal backend takes a context of at most {MAX_CONTEXT} tokens and at most {MAX_USERS} sessions"),
+            "--context 4096 --users 1",
+        ));
+    }
+    bounded(&m).map_err(|why| {
+        Refusal::new(format!("{file}: {why}"), "Give each GPU's total_gib (at most 1024) and free_gib (at most its total), and ram_free_gib up to 65536")
+    })?;
     let _margin = MarginFor::machine(&m, a)?;
     let margin = host_margin();
     let room = rooms(&m, margin);
@@ -342,6 +383,39 @@ mod tests {
         let (_, t) = stages(&tied, &[5 * GIB, 5 * GIB], 4096, 1, &[]).unwrap();
         assert_eq!(t[1].weights, (t[1].layers.1 - t[1].layers.0) as u64 * (100 << 20) + (800 << 20));
         assert!(stages(&h, &[GIB; 41], 16, 1, &[]).unwrap_err().contains("41 GPUs for 40 layers"));
+    }
+
+    /// A context or count of sessions so large that the plan's sums pass u64 is a stage that does not fit, refused in words: never a panic (a debug build)
+    /// nor a sum wrapped to a small number that fits (a release one).
+    #[test]
+    fn huge_contexts_and_sessions_saturate_to_no_fit() {
+        let h = model(40, 100 << 20, 4 << 10);
+        for (ctx, users) in [(1usize << 62, 1usize), (4096, 1 << 40), (usize::MAX, usize::MAX)] {
+            let e = stages(&h, &[4 * GIB, 4 * GIB], ctx, users, &[]).unwrap_err();
+            assert!(e.contains("needs"), "{ctx} {users}: {e}");
+        }
+        let big = Held { layers: vec![(u64::MAX / 2, u64::MAX / 2); 4], embed: u64::MAX, rest: u64::MAX, tied: true };
+        assert!(stages(&big, &[u64::MAX, u64::MAX], 2, 2, &[]).unwrap_err().contains("needs"));
+        let s = Stage { layers: (0, 1), weights: u64::MAX, kv: 5, own: 7 };
+        assert_eq!(s.need(), u64::MAX);
+    }
+
+    /// A hand-written machine file that says a GPU has more free than in all, a GPU past 1 TiB, or 1e30 GiB of the computer's memory free is refused in
+    /// words; one within the bounds is taken.
+    #[test]
+    fn a_machine_file_past_any_machine_is_refused() {
+        let file = |total: f64, free: f64, ram: f64| {
+            let g = serde_json::json!({"name": "Apple M4", "vendor": "apple", "total_gib": total, "free_gib": free, "unified": true});
+            Machine::from_json(&serde_json::json!({"name": "c", "ram_free_gib": ram, "gpus": [g]}).to_string()).unwrap()
+        };
+        assert!(bounded(&file(17.76, 12.0, 20.0)).is_ok());
+        assert!(bounded(&file(1024.0, 1024.0, 65536.0)).is_ok());
+        let e = bounded(&file(17.76, 1000.0, 20.0)).unwrap_err();
+        assert!(e.contains("free of"), "{e}");
+        for (total, free, ram) in [(1e30, 1.0, 20.0), (1025.0, 1.0, 20.0), (1e300, 1e300, 20.0)] {
+            assert!(bounded(&file(total, free, ram)).unwrap_err().contains("past the"), "{total} {free}");
+        }
+        assert!(bounded(&file(17.76, 12.0, 1e30)).unwrap_err().contains("memory free"));
     }
 
     /// A tensor as the Metal backend holds it: bf16 as stored, f16 and f32 as f32, a save's codes as saved.

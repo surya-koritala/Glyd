@@ -624,6 +624,11 @@ pub(crate) struct Target {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Served {
     pub name: String,
+    /// The engine's number of this version of the adapter (1-based), which a request that names it runs with; 0 for its place in the set's list (the
+    /// adapters given at start). A version loaded while the server runs has a number of its own, never one another version had.
+    pub k: u32,
+    /// Its version: 1 for an adapter given at start, one more for each load of that name while the server runs (`Registry::load`).
+    pub version: u32,
     pub source: String,
     pub dir: String,
     pub rank: usize,
@@ -644,14 +649,197 @@ pub struct Set {
 }
 
 impl Set {
-    /// The adapter a request's `model` selects: the adapter of that name (1-based), else the default.
-    pub fn select(&self, model: Option<&str>) -> u32 {
-        model.and_then(|m| self.list.iter().position(|a| a.name == m)).map_or(self.default, |k| k as u32 + 1)
+    /// The engine's number of the adapter at place `i` of the list: its own (`Served::k`), else its place (1-based).
+    pub fn k_at(&self, i: usize) -> u32 {
+        self.list.get(i).map_or(0, |a| if a.k > 0 { a.k } else { i as u32 + 1 })
     }
 
-    /// The name of adapter `k` (1-based), where there is one.
+    /// The adapter a request's `model` selects: the adapter of that name, else the default.
+    pub fn select(&self, model: Option<&str>) -> u32 {
+        model.and_then(|m| self.list.iter().position(|a| a.name == m)).map_or(self.default, |i| self.k_at(i))
+    }
+
+    /// The name of adapter `k` (the engine's number), where the list has it.
     pub fn name(&self, k: u32) -> Option<&str> {
-        (k > 0).then(|| self.list.get(k as usize - 1)).flatten().map(|a| a.name.as_str())
+        (k > 0).then(|| (0..self.list.len()).find(|&i| self.k_at(i) == k)).flatten().map(|i| self.list[i].name.as_str())
+    }
+}
+
+/// The engine's number a request runs with whose `model` names an adapter that was unloaded while the server runs: the engine refuses it in words
+/// (`Lora::set_slot`), never the base model's answer in its place.
+pub const UNLOADED: u32 = u32::MAX;
+
+/// The most adapters a server serves by name at once, those given at start among them, and the most versions it loads while it runs (each a number of
+/// its own, never given again): past either a load is refused in words.
+pub const MOST_SERVED: usize = 256;
+pub const MOST_LOADS: u32 = 4096;
+
+/// The adapters a server serves (`runtime::context::Context::adapters`), as they change while it runs (`POST /v1/load_lora_adapter` and
+/// `/v1/unload_lora_adapter`, src/server/adapters.rs): the set served now, the names unloaded (a request that names one is refused, not answered by the
+/// base model), the versions replaced or unloaded that the engine still holds (let go once no sequence runs with them), each version's name (a reply
+/// names the version its request began with), and the engine's next number.
+#[derive(Default)]
+pub struct Registry {
+    inner: std::sync::RwLock<Option<Reg>>,
+}
+
+#[derive(Clone, Default)]
+struct Reg {
+    set: Set,
+    unloaded: std::collections::BTreeSet<String>,
+    retired: Vec<u32>,
+    names: std::collections::BTreeMap<u32, String>,
+    next: u32,
+}
+
+impl Reg {
+    /// Every adapter's number made its own (`Served::k`), so that a change to the list moves none to another's number.
+    fn fix(&mut self) {
+        for i in 0..self.set.list.len() {
+            let k = self.set.k_at(i);
+            self.set.list[i].k = k;
+        }
+    }
+}
+
+impl Registry {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Option<Reg>> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Option<Reg>> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The adapters given at start (once; later calls change nothing). Err: it was set already.
+    pub fn set(&self, set: Set) -> std::result::Result<(), Set> {
+        let mut g = self.write();
+        if g.is_some() {
+            return Err(set);
+        }
+        let names = (0..set.list.len()).map(|i| (set.k_at(i), set.list[i].name.clone())).collect::<std::collections::BTreeMap<_, _>>();
+        let next = names.keys().max().copied().unwrap_or(0) + 1;
+        *g = Some(Reg { set, names, next, ..Reg::default() });
+        Ok(())
+    }
+
+    /// The set served now, where the server serves adapters.
+    pub fn get(&self) -> Option<Set> {
+        self.read().as_ref().map(|r| r.set.clone())
+    }
+
+    /// The engine's number a request's `model` runs with: the adapter of that name served now; `UNLOADED` for a name unloaded while the server runs; else
+    /// the default (the base model, or a variant's own adapter).
+    pub fn select(&self, model: Option<&str>) -> u32 {
+        let g = self.read();
+        let Some(r) = g.as_ref() else { return 0 };
+        match model {
+            Some(m) if !r.set.list.iter().any(|a| a.name == m) && r.unloaded.contains(m) => UNLOADED,
+            _ => r.set.select(model),
+        }
+    }
+
+    /// The name of the adapter version `k` (the engine's number), served now or not: a reply names the version its request began with.
+    pub fn name(&self, k: u32) -> Option<String> {
+        self.read().as_ref().and_then(|r| r.names.get(&k).cloned())
+    }
+
+    /// The number the next version loaded takes, and whether one may be loaded under `name` (Err: why not, in words, with the status). `inplace`: a version
+    /// of a name served replaces it (vLLM's `load_inplace`); without it a name served is refused.
+    pub fn next(&self, name: &str, inplace: bool) -> std::result::Result<u32, (u16, String)> {
+        let g = self.read();
+        let Some(r) = g.as_ref() else {
+            return Err((
+                404,
+                "this server serves no LoRA adapters: adapters are loaded beside those it started with (glyd serve MODEL --lora-dir DIR)".into(),
+            ));
+        };
+        let served = r.set.list.iter().any(|a| a.name == name);
+        if served && !inplace {
+            return Err((400, format!("adapter {name} is loaded: load_inplace true loads a new version of it in its place")));
+        }
+        if !served && r.set.list.len() >= MOST_SERVED {
+            return Err((409, format!("{MOST_SERVED} adapters are served, the most a server serves: unload one first")));
+        }
+        if r.next > MOST_LOADS {
+            return Err((409, format!("{MOST_LOADS} versions were loaded while this server ran, the most it loads: start it again")));
+        }
+        Ok(r.next)
+    }
+
+    /// Version `s` (the engine's number `s.k`, which `next` gave) served under its name from now on: a request that names it runs with it; the version it
+    /// replaces is retired (the requests that began with it run on with it). Its version number is one more than the one it replaces. Returns it and the
+    /// retired version's number.
+    pub fn load(&self, mut s: Served) -> (u32, Option<u32>) {
+        let mut g = self.write();
+        let r = g.get_or_insert_with(Reg::default);
+        r.fix();
+        let at = r.set.list.iter().position(|a| a.name == s.name);
+        s.version = at.map_or(1, |i| r.set.list[i].version + 1);
+        let version = s.version;
+        r.next = r.next.max(s.k + 1);
+        r.names.insert(s.k, s.name.clone());
+        r.unloaded.remove(&s.name);
+        let old = match at {
+            Some(i) => {
+                let old = r.set.k_at(i);
+                r.set.list[i] = s;
+                r.retired.push(old);
+                Some(old)
+            }
+            None => {
+                r.set.list.push(s);
+                None
+            }
+        };
+        (version, old)
+    }
+
+    /// Adapter `name` unloaded: no request runs with it from now on (one that names it is refused in words); the engine's number of the version that was
+    /// served, retired. None: no adapter of that name is served. A variant's own adapter, a request's default, is not unloaded.
+    pub fn unload(&self, name: &str) -> std::result::Result<u32, (u16, String)> {
+        let mut g = self.write();
+        let Some(r) = g.as_mut() else { return Err((404, format!("no adapter {name} is served"))) };
+        let Some(i) = r.set.list.iter().position(|a| a.name == name) else { return Err((404, format!("no adapter {name} is served"))) };
+        let k = r.set.k_at(i);
+        if r.set.default == k {
+            return Err((400, format!("adapter {name} is what every request to this server runs with (a variant's adapter): it is not unloaded")));
+        }
+        r.fix();
+        r.set.list.remove(i);
+        r.unloaded.insert(name.to_string());
+        r.retired.push(k);
+        Ok(k)
+    }
+
+    /// Adapter `name` served again as it was (an unload that could not finish: its requests ran on past the wait), at its number `k`.
+    pub fn restore(&self, s: Served) {
+        let mut g = self.write();
+        let Some(r) = g.as_mut() else { return };
+        r.retired.retain(|&x| x != s.k);
+        r.unloaded.remove(&s.name);
+        r.set.list.push(s);
+    }
+
+    /// The adapter served under `name` now, as it is listed.
+    pub fn served(&self, name: &str) -> Option<Served> {
+        let g = self.read();
+        let r = g.as_ref()?;
+        let i = r.set.list.iter().position(|a| a.name == name)?;
+        let mut s = r.set.list[i].clone();
+        s.k = r.set.k_at(i);
+        Some(s)
+    }
+
+    /// The versions retired that the engine still holds; `done` takes out those it let go.
+    pub fn retired(&self) -> Vec<u32> {
+        self.read().as_ref().map_or_else(Vec::new, |r| r.retired.clone())
+    }
+
+    pub fn let_go(&self, done: &[u32]) {
+        if let Some(r) = self.write().as_mut() {
+            r.retired.retain(|k| !done.contains(k));
+        }
     }
 }
 
@@ -659,6 +847,8 @@ impl Served {
     pub fn of(a: &Adapter) -> Served {
         Served {
             name: a.name.clone(),
+            k: 0,
+            version: 1,
             source: a.source.clone(),
             dir: a.dir.display().to_string(),
             rank: a.config.rank,
@@ -681,6 +871,8 @@ pub struct Pool {
     pub gpu: usize,
     pub host: usize,
     pub hold: std::time::Duration,
+    /// Adapters are loaded while the server runs (`--lora-dir`): the slots and copies asked for are not cut to the adapters given at start.
+    pub more: bool,
 }
 
 /// `--lora-min-slot-ms` where it is not given.
@@ -692,13 +884,21 @@ impl Pool {
     pub fn of(a: &crate::args::Args) -> std::result::Result<Pool, String> {
         let n = |k: &str| a.num::<usize>(k, 0).map_err(|e| e.to_string());
         let hold = a.num::<u64>("lora-min-slot-ms", HOLD_MS).map_err(|e| e.to_string())?;
-        Ok(Pool { gpu: n("max-loras")?, host: n("max-cpu-loras")?, hold: std::time::Duration::from_millis(hold) })
+        Ok(Pool { gpu: n("max-loras")?, host: n("max-cpu-loras")?, hold: std::time::Duration::from_millis(hold), more: a.flag("lora-dir").is_some() })
     }
 
     /// The slots on the GPU and the copies in host memory for `n` adapters: each at most `n` and at least 1, and the host holding at least the GPU's slots
     /// (vLLM's rule: --max-cpu-loras is never fewer than --max-loras).
+    /// Where adapters are loaded while the server runs (`more`), a number given is taken as it is (at most `MOST_SERVED`), not cut to `n`.
     pub fn sized(self, n: usize) -> (usize, usize) {
-        let all = |x: usize| if x == 0 { n } else { x.min(n) }.max(1);
+        let all = |x: usize| {
+            match (x, self.more) {
+                (0, _) => n,
+                (x, true) => x.min(MOST_SERVED),
+                (x, false) => x.min(n),
+            }
+            .max(1)
+        };
         let gpu = all(self.gpu);
         (gpu, all(self.host).max(gpu))
     }
@@ -936,6 +1136,11 @@ pub(crate) struct Lora {
     failed: std::collections::HashMap<u32, crate::ffi::Error>,
     loader: Loader,
     tick: u64,
+    /// The shapes of every product's members as the model's files hold them, read at start: where an adapter loaded while the server runs lands
+    /// (`add`).
+    dims: std::collections::HashMap<String, Vec<usize>>,
+    /// Adapter versions let go (`drop_version`): a sequence let in with one is refused in words.
+    gone: std::collections::HashSet<u32>,
     /// Adapters copied into a GPU slot since the engine began, and read again from their directories.
     pub loads: usize,
     pub reads: usize,
@@ -955,6 +1160,21 @@ impl Lora {
     ) -> Result<Lora> {
         let n = set.len();
         let (gpu, host_cap) = pool.sized(n);
+        // (every product's members' shapes, as `land` asks for them: an adapter loaded later lands where these say)
+        let mut seen: std::collections::HashMap<String, Vec<usize>> = Default::default();
+        {
+            let cell = std::cell::RefCell::new(&mut seen);
+            let rec = |name: &str| {
+                let v = dims(name);
+                if let Some(v) = &v {
+                    cell.borrow_mut().insert(name.to_string(), v.clone());
+                }
+                v
+            };
+            for item in &d.mats {
+                let _ = member_rows(item, &rec);
+            }
+        }
         // (each adapter's landings, by (layer, op, column))
         let mut by: std::collections::BTreeMap<(usize, usize, usize), (usize, usize, usize)> = Default::default();
         let mut known = Vec::with_capacity(n);
@@ -1022,6 +1242,8 @@ impl Lora {
             }))
             .map_err(Error)?,
             tick: 0,
+            dims: seen,
+            gone: Default::default(),
             loads: 0,
             reads: 0,
         };
@@ -1084,7 +1306,7 @@ impl Lora {
     /// Whether a sequence of adapter `k` (1-based; 0 the base) may be let in now: its adapter in a GPU slot; or its host copy made and a slot it may take
     /// (`free_slot`); or its reading failed (it is refused as it is let in). Where its copy is not made, the loader is asked for it, one adapter at a time.
     pub fn ready(&self, k: u32) -> bool {
-        if k == 0 || self.gpu_slot_of(k).is_some() || self.failed.contains_key(&k) {
+        if k == 0 || k == UNLOADED || self.gone.contains(&k) || self.gpu_slot_of(k).is_some() || self.failed.contains_key(&k) {
             return true;
         }
         let Some(kn) = self.known.get(k as usize - 1) else { return true };
@@ -1159,6 +1381,14 @@ impl Lora {
     /// that runs alone, which no admission's order holds back) has it read on this thread. Err: no such adapter; one whose reading failed (`refusal`);
     /// every GPU slot's adapter run by a sequence (the scheduler lets in none that would be: `sched::ModelStep::adapter_slots`).
     pub fn set_slot(&mut self, slot: usize, k: u32, idle: &dyn Fn() -> Result<()>) -> Result<()> {
+        if k == UNLOADED || self.gone.contains(&k) {
+            let what =
+                self.known.get((k as usize).wrapping_sub(1)).map_or("the adapter the request's model names".to_string(), |kn| format!("adapter {}", kn.name));
+            return Err(crate::ffi::Error::of(
+                crate::ffi::Kind::Refused(404),
+                format!("{what}: it was unloaded from this server (POST /v1/load_lora_adapter loads it again)"),
+            ));
+        }
         if k as usize > self.adapters {
             return err(format!("adapter {k} of a model served with {}", self.adapters));
         }
@@ -1212,6 +1442,64 @@ impl Lora {
         Ok(())
     }
 
+    /// Adapter `a`, read while the server runs (`POST /v1/load_lora_adapter`), served from now on as the engine's adapter `k`, which is the next number
+    /// (the registry's, `Registry::next`): its modules landed where the model's products are (`land`, with the shapes read at start), each on a product
+    /// the stacks were made for at start, of the same rows and columns, at a rank the stack holds; packed and kept in host memory (the copy used longest
+    /// ago let go for it), copied into a GPU slot when a sequence runs with it. Err: what does not fit, in words; nothing is changed then.
+    pub fn add(&mut self, d: &crate::dynamic::ModelDesc, a: &Adapter, k: u32) -> std::result::Result<(), String> {
+        if k as usize != self.known.len() + 1 {
+            return Err(format!("adapter {}: number {k}, where the engine's next is {}", a.name, self.known.len() + 1));
+        }
+        let dims = |n: &str| self.dims.get(n).cloned();
+        let lands = land(&d.layers, &d.mats, &dims, &a.pairs)?;
+        let layout = self.order_layout();
+        for l in &lands {
+            let p = &a.pairs[l.pair];
+            let Some(&(_, _, _, rows, cols, rank)) = layout.iter().find(|t| (t.0, t.1, t.2) == (l.layer, l.op, l.col)) else {
+                return Err(format!(
+                    "{}: this server's adapter stacks hold no update of layer {}'s product there (they are made at start, for the modules of the adapters it started with): start the server with an adapter of these modules",
+                    p.matrix, l.layer
+                ));
+            };
+            if rows != l.rows || cols != l.cols || p.rank > rank {
+                return Err(format!(
+                    "{}: rank {} on [{}, {}], where this server's stack there holds rank {rank} on [{rows}, {cols}] (made at start from the adapters it started with)",
+                    p.matrix, p.rank, l.rows, l.cols
+                ));
+            }
+        }
+        let packed = pack(&layout, &lands, a)?;
+        self.known.push(std::sync::Arc::new(Known {
+            name: a.name.clone(),
+            source: a.source.clone(),
+            dir: a.dir.clone(),
+            seal: a.seal.clone(),
+            shapes: shapes(a),
+            lands,
+        }));
+        self.host.push(None);
+        self.adapters = self.known.len();
+        self.keep(k, packed);
+        Ok(())
+    }
+
+    /// Adapter version `k` let go (unloaded, or replaced by a newer one, once no sequence runs with it): its host copy, and its GPU slot where no slot's
+    /// sequence runs with it; a sequence let in with it later is refused in words (`set_slot`). Its number is never given again.
+    pub fn drop_version(&mut self, k: u32) {
+        if k == 0 || k as usize > self.known.len() {
+            return;
+        }
+        self.gone.insert(k);
+        self.host[k as usize - 1] = None;
+        self.failed.remove(&k);
+        if !self.slots.contains(&k) {
+            for g in self.gpu.iter_mut().filter(|g| g.0 == k) {
+                *g = (0, 0, std::time::Instant::now());
+            }
+        }
+        crate::os::trim_heap();
+    }
+
     /// The targets' layout for packing (`Layout`), from the stacks.
     fn order_layout(&self) -> Layout {
         self.order
@@ -1243,6 +1531,63 @@ impl Lora {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn served(name: &str) -> Served {
+        Served {
+            name: name.into(),
+            k: 0,
+            version: 1,
+            source: name.into(),
+            dir: name.into(),
+            rank: 2,
+            alpha: 4.0,
+            rslora: false,
+            scale: 2.0,
+            modules: 1,
+            targets: Vec::new(),
+            bytes: 64,
+        }
+    }
+
+    /// The adapters served as they change while the server runs (#179): those given at start keep their numbers; a load takes the next number, never
+    /// one given before; a new version of a name only in place, a number of its own, the one it replaced retired (named still, for the requests that
+    /// began with it); an unload makes the name refused (`UNLOADED`), not the base model; one restored is served again; the bounds are said in words.
+    #[test]
+    fn the_registry_versions_adapters_and_refuses_unloaded_names() {
+        let r = Registry::default();
+        assert_eq!(r.select(Some("a")), 0);
+        assert!(r.next("a", false).unwrap_err().0 == 404, "no adapters at start: none loaded later");
+        r.set(Set { list: vec![served("a"), served("b")], default: 0 }).unwrap();
+        assert!(r.set(Set::default()).is_err(), "set once");
+        assert_eq!((r.select(Some("a")), r.select(Some("b")), r.select(Some("x")), r.select(None)), (1, 2, 0, 0));
+        assert_eq!(r.next("c", false), Ok(3));
+        assert_eq!(r.load(Served { k: 3, ..served("c") }), (1, None));
+        assert_eq!(r.select(Some("c")), 3);
+        assert!(r.next("c", false).unwrap_err().1.contains("load_inplace"));
+        assert_eq!(r.next("c", true), Ok(4));
+        assert_eq!(r.load(Served { k: 4, ..served("c") }), (2, Some(3)));
+        assert_eq!((r.select(Some("c")), r.name(3).as_deref(), r.name(4).as_deref()), (4, Some("c"), Some("c")));
+        assert_eq!(r.retired(), vec![3]);
+        r.let_go(&[3]);
+        assert!(r.retired().is_empty());
+        // (an unload: refused by name from now on, the numbers of the others as they were)
+        assert_eq!(r.unload("a"), Ok(1));
+        assert_eq!((r.select(Some("a")), r.select(Some("b")), r.select(Some("c"))), (UNLOADED, 2, 4));
+        assert_eq!(r.unload("a").unwrap_err().0, 404);
+        assert_eq!(r.next("a", false), Ok(5));
+        // (restored: served again at its number)
+        r.restore(Served { k: 1, ..served("a") });
+        assert_eq!(r.select(Some("a")), 1);
+        // (a variant's own adapter, every request's default, is not unloaded)
+        let v = Registry::default();
+        v.set(Set { list: vec![served("v")], default: 1 }).unwrap();
+        assert_eq!(v.unload("v").unwrap_err().0, 400);
+        // (the bounds)
+        let many = Registry::default();
+        many.set(Set { list: (0..MOST_SERVED).map(|i| served(&format!("x{i}"))).collect(), default: 0 }).unwrap();
+        assert_eq!(many.next("one-more", false).unwrap_err().0, 409);
+        assert!(many.next("x0", true).is_ok(), "a new version of one served is no more served");
+    }
 
     /// A random number in [-1, 1) from a 64-bit state (xorshift).
     fn rnd(s: &mut u64) -> f32 {

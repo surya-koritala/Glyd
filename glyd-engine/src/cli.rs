@@ -2467,6 +2467,41 @@ fn lora_asked(a: &Args, served: &str) -> Done<(Vec<crate::lora::Adapter>, crate:
             "As --max-loras N, --max-cpu-loras N and --lora-min-slot-ms MS: how many adapters the GPU and the host hold, and how long one stays in its slot",
         )
     })?;
+    let mut asked = asked;
+    // (the directory adapters are loaded from while the server runs, by name, #179: those in it as the server starts are served from the start, and the
+    // adapters' stacks on the GPU are made for their modules and ranks)
+    if let Some(d) = a.flag("lora-dir") {
+        let fix = "Give the directory that holds the adapters, each as NAME/adapter_config.json and NAME/adapter_model.safetensors";
+        if served.is_empty() {
+            return Err(Refusal::new(
+                "--lora-dir: adapters are served (glyd serve), where a request names one as its model",
+                "glyd serve MODEL --lora-dir DIR",
+            ));
+        }
+        let dir = std::fs::canonicalize(d).ok().filter(|p| p.is_dir()).ok_or_else(|| Refusal::new(format!("--lora-dir {d}: not a directory"), fix))?;
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .map_err(|e| Refusal::new(format!("--lora-dir {d}: {e}"), fix))?
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| crate::server::kvfile::valid_name(n) && [crate::lora::CONFIG, crate::lora::WEIGHTS].iter().all(|f| dir.join(n).join(f).is_file()))
+            .collect();
+        names.sort();
+        for n in names {
+            if !asked.iter().any(|x| x.name == n) {
+                asked.push(crate::lora::Asked { source: dir.join(&n).display().to_string(), name: n });
+            }
+        }
+        if asked.is_empty() {
+            return Err(Refusal::new(
+                format!("--lora-dir {d}: no adapter in it, and none given with --lora: the adapters' stacks on the GPU are made as the server starts, for the modules and ranks of the adapters it starts with"),
+                "Put an adapter in the directory (NAME/adapter_config.json and NAME/adapter_model.safetensors) before the server starts, or give one with --lora",
+            ));
+        }
+        if asked.len() > crate::lora::MOST_SERVED {
+            return Err(Refusal::new(format!("--lora-dir {d}: {} adapters, past the {} a server serves", asked.len(), crate::lora::MOST_SERVED), fix));
+        }
+        let _ = crate::runtime::context::Context::current().lora_dir.set(dir);
+    }
     if asked.is_empty() {
         return Ok((Vec::new(), pool));
     }

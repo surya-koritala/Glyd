@@ -572,6 +572,7 @@ mod tests {
         let (st, b) = crate::service::tests::kv_send_for_test(addr.port(), "/v1/glyd/kv/restore", r#"{"name":"none-such"}"#).unwrap();
         assert!(st == 404 && b.contains("no KV file is named none-such"), "{st} {b}");
         assert!(!crate::service::tests::verified_for_test(addr.port()), "a serve's proof is not the service's");
+        assert!(crate::service::tests::proof_kept_for_test(addr.port(), true), "the request goes on the connection the proof came on (#1295)");
         let health = |path: &str, extra: &str| {
             use std::io::{Read, Write};
             let mut c = std::net::TcpStream::connect(addr).unwrap();
@@ -613,10 +614,14 @@ mod tests {
                     let answered = answered.clone();
                     std::thread::spawn(move || {
                         use std::io::Read;
-                        let mut all = Vec::new();
-                        let _ = up2.read_to_end(&mut all);
-                        answered.lock().unwrap().extend_from_slice(&all);
-                        let _ = std::io::Write::write_all(&mut c2, &all);
+                        // (passed on as it comes: a server that keeps the connection for a request after its proof sends no end)
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n @ 1..) = up2.read(&mut buf) {
+                            answered.lock().unwrap().extend_from_slice(&buf[..n]);
+                            if std::io::Write::write_all(&mut c2, &buf[..n]).is_err() {
+                                break;
+                            }
+                        }
                         let _ = c2.shutdown(std::net::Shutdown::Write);
                     });
                     let (mut c, mut up) = (c, up);

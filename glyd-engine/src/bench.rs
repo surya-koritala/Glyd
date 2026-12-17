@@ -589,11 +589,6 @@ fn private_dir() -> Result<std::path::PathBuf> {
     Ok(dir)
 }
 
-fn free_port() -> Result<u16> {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| Error(e.to_string()))?;
-    l.local_addr().map(|a| a.port()).map_err(|e| Error(e.to_string()))
-}
-
 /// Whether another process was on the GPU before a run: its median utilization past 10%, or more memory in use than a desktop takes
 /// (`used_mib` past 2,500). Where the server measured is one that was already running (`outside`: --against), the memory in use is that
 /// server's own model and says nothing: only the utilization counts.
@@ -603,9 +598,11 @@ fn busy_before(utilization_pct: Option<f64>, used_mib: f64, outside: bool) -> bo
 
 /// `serve MODEL` of this program on a port of its own, up when /v1/models answers (the first start downloads and packs the model).
 pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server> {
-    let port = match a.flag("port") {
+    // (with no --port the server binds a port of the system's choosing itself (`--port 0`) and says it in its log: no port is chosen here and let go, which
+    // another program could take before the server, and be sent the prompts, #1295)
+    let mut port = match a.flag("port") {
         Some(p) => p.parse::<u16>().map_err(|_| Error(format!("--port {p}: not a port")))?,
-        None => free_port()?,
+        None => 0,
     };
     let exe = std::env::current_exe().map_err(|e| Error(e.to_string()))?;
     let dir = private_dir()?;
@@ -639,6 +636,35 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
     let mut server = Server { child, url: format!("http://127.0.0.1:{port}"), dir };
     let up = Instant::now();
     loop {
+        if port == 0 {
+            // (the port the server bound, once its log says it; until then there is nothing to ask)
+            match crate::service::served_port(&std::fs::read_to_string(&log).unwrap_or_default()) {
+                Some(p) => {
+                    port = p;
+                    server.url = format!("http://127.0.0.1:{p}");
+                }
+                None => {
+                    if let Ok(Some(status)) = server.child.try_wait() {
+                        let tail: String = std::fs::read_to_string(&log)
+                            .unwrap_or_default()
+                            .lines()
+                            .rev()
+                            .take(8)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        return err(format!("serve {model} stopped ({status}):\n{tail}"));
+                    }
+                    if up.elapsed() > Duration::from_secs(1800) {
+                        return err(format!("serve {model}: not up after 30 minutes (log: {})", log.display()));
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            }
+        }
         if let Ok(Some(status)) = server.child.try_wait() {
             let tail: String =
                 std::fs::read_to_string(&log).unwrap_or_default().lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
