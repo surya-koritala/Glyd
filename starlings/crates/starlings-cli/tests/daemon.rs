@@ -3595,6 +3595,11 @@ fn pipeline_stages_with(
                 head_rows: starlings_protocol::MAX_DECODE_ROWS.min(chunk),
                 sessions,
                 more_data_listen: (1..sessions).map(|_| port()).collect(),
+                // #200: STARLINGS_RANGE_LAYOUT, the level every stage loads (i6 kestrel, i5
+                // linnet, i4 wren, mma or mma12 penguin); STARLINGS_RANGE_FP8_CODED=1, an FP8
+                // release's matrices coded. The whole-model reference takes the same.
+                layout: std::env::var("STARLINGS_RANGE_LAYOUT").unwrap_or_default(),
+                fp8_coded: std::env::var("STARLINGS_RANGE_FP8_CODED").is_ok_and(|v| v == "1"),
             };
             let (process, mut stdout, mut stdin) = glyd::RangeProcess::spawn(
                 engine,
@@ -3607,6 +3612,14 @@ fn pipeline_stages_with(
             .unwrap();
             let d = glyd::describe(&mut stdout, &mut stdin).unwrap();
             process.stop();
+            // (the engine says it loads the layout asked)
+            if !stage.layout.is_empty() {
+                assert_eq!(
+                    d["model"]["weights"]["layout"],
+                    stage.layout.as_str(),
+                    "{d}"
+                );
+            }
             stage.descriptor = glyd::descriptor_digest(&d).unwrap();
             descriptors.push(d);
             stage
@@ -4786,6 +4799,10 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
         "test": "real_pipeline_daemons_generate_through_two_stages_like_the_whole_model",
         "engine_sha256": build,
         "model": model,
+        "layout": stages[0].layout,
+        "fp8_coded": stages[0].fp8_coded,
+        "ranges": ranges,
+        "sessions": sessions,
         "manifest": manifest,
         "prompt_text": text,
         "prompt_tokens": prompt_len,
@@ -5307,6 +5324,21 @@ fn onboarding(machines: u32) {
     .unwrap();
     let state = root.join("missing/parents/state");
     let peer_state = |k: u32| root.join(format!("peer{k}/state"));
+    // #200: three machines at a level the first names (the second names it too, the third
+    // takes it from the plan code); the others at the planner's choice
+    let (named, joined): (&str, &[&str]) = if machines == 3 {
+        (
+            "fixture/model:wren",
+            &["fixture/model:wren", "fixture/model"],
+        )
+    } else {
+        ("fixture/model", &["fixture/model"; 7])
+    };
+    let level = if machines == 3 {
+        "level wren (four-bit codes)"
+    } else {
+        "level penguin"
+    };
     let command = || {
         let mut cmd = Command::new(BIN);
         cmd.env("PATH", &path)
@@ -5315,7 +5347,7 @@ fn onboarding(machines: u32) {
             .args(["--state-dir"])
             .arg(&state)
             // The stand-in has no fetch command: this succeeds only by reusing the cached pin.
-            .args(["up", "--model", "fixture/model"])
+            .args(["up", "--model", named])
             .args(["--machines", &machines.to_string(), "--host", "127.0.0.1"])
             .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"]);
         cmd
@@ -5372,7 +5404,7 @@ fn onboarding(machines: u32) {
                 .args([
                     "join",
                     "--model",
-                    "fixture/model",
+                    joined[k as usize - 1],
                     "--engine",
                     BIN,
                     "--host",
@@ -5438,10 +5470,24 @@ fn onboarding(machines: u32) {
         loop {
             let text = fs::read_to_string(&log_path).unwrap();
             if text.contains("READY: open ") {
+                // (every machine says the level it loads)
+                assert!(text.contains(level), "{text}");
+                for (_, peer_log) in &peers {
+                    let said = fs::read_to_string(peer_log).unwrap();
+                    assert!(said.contains(level), "{said}");
+                }
                 break;
             }
             assert!(up.0.try_wait().unwrap().is_none(), "{text}");
-            assert!(Instant::now() < deadline, "up did not become ready: {text}");
+            assert!(
+                Instant::now() < deadline,
+                "up did not become ready: {text}\n{}",
+                peers
+                    .iter()
+                    .map(|(_, l)| fs::read_to_string(l).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\n== another machine\n")
+            );
             thread::sleep(Duration::from_millis(100));
         }
         let coordinator = state.join("coordinator");
@@ -5573,10 +5619,23 @@ fn up_refuses_absurd_gpus_and_plans_the_cluster_does_not_run() {
             "Fake GPU, 8.9, 1048576, 1048000, 580.0\nFake GPU, 8.9, 1048576, 1048000, 580.0",
             "fits one of these GPUs whole",
         ),
+        // #200: a level a stage does not load; this machine's files a pack of another level
+        (
+            "Fake GPU, 8.9, 16384, 8000, 580.0|:hummingbird",
+            "hummingbird is not served across machines",
+        ),
+        (
+            "Fake GPU, 8.9, 16384, 8000, 580.0|:kestrel|linnet",
+            "the plan is kestrel (six-bit codes), and this machine's engine would load its files \
+             (a glyd-v7 pack at linnet) at linnet",
+        ),
     ]
     .into_iter()
     .enumerate()
     {
+        let mut parts = gpus.split('|');
+        let gpus = parts.next().unwrap();
+        let (tag, pack) = (parts.next().unwrap_or(""), parts.next());
         let dir = root.join(format!("gpu{k}"));
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("lines"), format!("{gpus}\n")).unwrap();
@@ -5594,12 +5653,31 @@ fn up_refuses_absurd_gpus_and_plans_the_cluster_does_not_run() {
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
+        // (a saved pack of `pack`'s level: the model's files and its glyd.json)
+        let model = match pack {
+            Some(level) => {
+                let packed = root.join(format!("pack{k}"));
+                fs::create_dir(&packed).unwrap();
+                for f in ["config.json", "tokenizer.json", "model.safetensors"] {
+                    fs::copy(model.join(f), packed.join(f)).unwrap();
+                }
+                fs::write(
+                    packed.join("glyd.json"),
+                    format!(r#"{{"format": "glyd-v7", "level": "{level}"}}"#),
+                )
+                .unwrap();
+                packed
+            }
+            None => model.clone(),
+        };
+        let mut tagged = model.into_os_string();
+        tagged.push(tag);
         let out = Command::new(BIN)
             .env("PATH", path)
             .arg("--state-dir")
             .arg(root.join(format!("s{k}/state")))
             .args(["up", "--model"])
-            .arg(&model)
+            .arg(&tagged)
             .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"])
             .stdin(std::process::Stdio::null())
             .output()
@@ -5622,6 +5700,8 @@ fn up_refuses_absurd_gpus_and_plans_the_cluster_does_not_run() {
 /// are the cuts `fit --machine` gives for the machines the coordinator described, and the answer's
 /// tokens are the whole model's in one process. Runs where STARLINGS_UP_ENGINE and
 /// STARLINGS_UP_MODEL are set (CI's GPU job), and prints its record: `"tokens_equal":true`.
+/// STARLINGS_UP_MACHINES: 2 or 3 (3); STARLINGS_UP_LEVEL: the level `--model DIR:LEVEL` names
+/// (penguin), or `auto`: none named, the planner's choice, which every machine prints and loads.
 #[cfg(all(feature = "test-backend", unix))]
 #[test]
 fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
@@ -5635,6 +5715,15 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
     let engine = PathBuf::from(engine).canonicalize().unwrap();
     let model = PathBuf::from(model).canonicalize().unwrap();
     let new: u32 = std::env::var("STARLINGS_UP_NEW").map_or(16, |v| v.parse().unwrap());
+    let machines: usize = std::env::var("STARLINGS_UP_MACHINES").map_or(3, |v| v.parse().unwrap());
+    assert!((2..=3).contains(&machines));
+    let level = std::env::var("STARLINGS_UP_LEVEL").unwrap_or_else(|_| "penguin".into());
+    // (the model as `up`, `join` and `fit` are given it: tagged with the level, or not at all)
+    let tagged = if level == "auto" {
+        model.display().to_string()
+    } else {
+        format!("{}:{level}", model.display())
+    };
     let text = "Explain in three sentences why the sky is blue.";
     let context = 1024;
     let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -5653,7 +5742,7 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
     let fit = |machine: &Path| -> Option<serde_json::Value> {
         let out = Command::new(&engine)
             .arg("fit")
-            .arg(format!("{}:penguin", model.display()))
+            .arg(&tagged)
             .arg("--machine")
             .arg(machine)
             .args(["--json", "--context", &context.to_string(), "--users", "1"])
@@ -5693,25 +5782,31 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
         }
     }
     let whole = hi;
-    let three = |j: &serde_json::Value| {
+    let staged = |j: &serde_json::Value| {
         let cuts: Vec<u64> = j["spread"]["cuts"]
             .as_array()
             .map(|c| c.iter().filter_map(|c| c.as_u64()).collect())
             .unwrap_or_default();
-        j["spread"]["devices"] == serde_json::json!([0, 1, 2])
-            && cuts.len() == 2
+        j["spread"]["devices"] == serde_json::json!((0..machines).collect::<Vec<_>>())
+            && cuts.len() == machines - 1
             && cuts[0] > 0
-            && cuts[0] < cuts[1]
+            && cuts.windows(2).all(|w| w[0] < w[1])
     };
+    // (the first GPU somewhat larger than the middle ones, the last nearly whole; else all alike,
+    // where a level's stages need about the same room each)
     let frees = (0..=256)
         .step_by(16)
         .flat_map(|d| (1..60).map(move |i| (d, i)))
         .map(|(d, i)| {
             let a = whole.saturating_sub(4 * i - 3);
-            [a + d, a, whole - 1]
+            let mut f = vec![a + d];
+            f.extend(vec![a; machines - 2]);
+            f.push(whole - 1);
+            f
         })
-        .find(|f| plan_of(f).is_some_and(|j| three(&j)))
-        .expect("no sizes at which the engine plans three stages of this model");
+        .chain((1..256).map(|i| vec![whole.saturating_sub(2 * i); machines]))
+        .find(|f| plan_of(f).is_some_and(|j| staged(&j)))
+        .expect("no sizes at which the engine plans a stage a machine of this model");
 
     // Each process's GPU, as its nvidia-smi says.
     let paths: Vec<std::ffi::OsString> = frees
@@ -5753,7 +5848,7 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
             .arg(dir)
             .args(words)
             .arg("--model")
-            .arg(&model)
+            .arg(&tagged)
             .arg("--engine")
             .arg(&engine)
             .args(&lib)
@@ -5787,7 +5882,13 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
     let mut up = spawn(
         command(
             0,
-            &["up", "--machines", "3", "--ctx", &context.to_string()],
+            &[
+                "up",
+                "--machines",
+                &machines.to_string(),
+                "--ctx",
+                &context.to_string(),
+            ],
             &state,
         ),
         &up_log,
@@ -5806,7 +5907,7 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
             }
         };
     let mut joins = Vec::new();
-    for k in 1..3usize {
+    for k in 1..machines {
         let code_file = state.join(format!("join-code-{k}.json"));
         wait_for(&up_log, &mut up, "join code", 120, &|_| code_file.exists());
         let code: String = serde_json::from_slice(&fs::read(&code_file).unwrap()).unwrap();
@@ -5859,6 +5960,16 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
     let fitted = fit(&state.join("plan/machine.json")).expect("fit of up's machines");
     let cuts: Vec<u32> = ranges[1..].iter().map(|r| r[0]).collect();
     assert_eq!(serde_json::json!(cuts), fitted["spread"]["cuts"], "{saved}");
+    // (the level the planner gave is the one every machine saved, printed and loads)
+    assert_eq!(saved["form"]["level"], fitted["level"], "{saved}");
+    if level != "auto" {
+        assert_eq!(saved["form"]["level"], level.as_str(), "{saved}");
+    }
+    let words = format!("level {}", fitted["level"].as_str().unwrap());
+    assert!(fs::read_to_string(&up_log).unwrap().contains(&words));
+    for (_, log) in &joins {
+        assert!(fs::read_to_string(log).unwrap().contains(&words), "{log:?}");
+    }
     let layers = ranges.last().unwrap()[1];
 
     // One answer through the three processes.
@@ -5915,6 +6026,7 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
     let record = serde_json::json!({
         "test": "real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model",
         "model": model, "frees_mib": frees, "whole_mib": whole, "ranges": ranges,
+        "level_named": level, "form": saved["form"], "stage_layout": stage.layout,
         "fit_cuts": fitted["spread"]["cuts"], "answer": sse_text(&reply),
         "pipeline_tokens": head["tokens"], "whole_tokens": reference.len(),
         "tokens_equal": equal,
