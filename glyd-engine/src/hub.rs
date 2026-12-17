@@ -496,8 +496,8 @@ impl Hub {
     pub fn fetch(&self, remote: &Remote, wanted: &[Entry], progress: &dyn Fn(u64, u64)) -> Res<PathBuf> {
         let root = self.repo_dir(&remote.repo);
         let (blobs, snap) = (root.join("blobs"), root.join("snapshots").join(&remote.commit));
-        std::fs::create_dir_all(&blobs).map_err(other)?;
-        std::fs::create_dir_all(&snap).map_err(other)?;
+        own_dirs(&blobs).map_err(other)?;
+        own_dirs(&snap).map_err(other)?;
         let total: u64 = wanted.iter().map(|e| e.size).sum();
         let done = AtomicU64::new(0);
         for e in wanted {
@@ -512,7 +512,7 @@ impl Hub {
             progress(done.load(Ordering::Relaxed), total);
             let blob = self.fetch_blob(remote, e, &blobs, &done, total, progress)?;
             if let Some(dir) = link.parent() {
-                std::fs::create_dir_all(dir).map_err(other)?;
+                own_dirs(dir).map_err(other)?;
             }
             let _ = std::fs::remove_file(&link);
             let depth = e.path.matches('/').count() + 2;
@@ -533,7 +533,7 @@ impl Hub {
     pub fn pin(&self, remote: &Remote) -> Res<()> {
         if remote.revision != remote.commit {
             let refs = self.repo_dir(&remote.repo).join("refs");
-            std::fs::create_dir_all(&refs).map_err(other)?;
+            own_dirs(&refs).map_err(other)?;
             std::fs::write(refs.join(&remote.revision), &remote.commit).map_err(other)?;
         }
         Ok(())
@@ -606,6 +606,11 @@ impl Hub {
                 return Err(err);
             }
         }
+        // (#1316: only rights taken away, on the open file before it has its name: no write for
+        // the group or others, as an umask of 002 gave; a umask of 077 or 027 stays as it made it.
+        // A cluster's machines keep a file's digest by its stamp only where nobody else may
+        // write it: with the group's write every file was read in full three times at start-up.)
+        without_others_write(&file).map_err(other)?;
         file.sync_all().map_err(other)?;
         drop(file);
         if let Some(want) = &e.sha256 {
@@ -1190,6 +1195,39 @@ pub fn save_token(token: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Take the group's and others' write away from a file or folder this program has just made, on
+/// its open handle (fchmod): only rights taken away, never one added, so a umask of 077 or 027
+/// stays as it made it, and 002's 0664 and 0775 become 0644 and 0755.
+fn without_others_write(handle: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = handle.metadata()?.permissions().mode();
+        if mode & 0o022 != 0 {
+            handle.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777 & !0o022))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = handle;
+    Ok(())
+}
+
+/// Make `dir` and its missing parents; each folder made here loses the group's and others' write
+/// (`without_others_write`). A folder that is there already, or that another program makes
+/// meanwhile, is not touched.
+fn own_dirs(dir: &Path) -> std::io::Result<()> {
+    let mut missing: Vec<&Path> = dir.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).collect();
+    missing.reverse();
+    for d in missing {
+        match std::fs::create_dir(d) {
+            Ok(()) => without_others_write(&std::fs::File::open(d)?)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    std::fs::create_dir_all(dir)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1380,6 +1418,43 @@ pub(crate) mod tests {
         (m, hub, dir)
     }
 
+    /// #1316: what a download makes loses only the group's and others' write, never gains a
+    /// right: as made under umask 002 a file 0664 -> 0644 and a folder 0775 -> 0755; under 077
+    /// they stay 0600 and 0700, under 027 0640 and 0750. (Each case starts from the mode that umask
+    /// gives, set here: the process's umask is not changed, as other tests run beside this one.)
+    /// The folders `own_dirs` makes lose the same, and a folder that was there keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_takes_only_the_write_of_others_from_what_it_makes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("glyd-engine-own-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        for (made_file, made_folder, file, folder) in [(0o664, 0o775, 0o644, 0o755), (0o600, 0o700, 0o600, 0o700), (0o640, 0o750, 0o640, 0o750)] {
+            let dir = root.join(format!("f{made_file:o}"));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("f");
+            let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+            set(&path, made_file);
+            without_others_write(&made).unwrap();
+            set(&dir, made_folder);
+            without_others_write(&std::fs::File::open(&dir).unwrap()).unwrap();
+            assert_eq!((mode(&path), mode(&dir)), (file, folder), "made {made_file:o} {made_folder:o}");
+        }
+        set(&root, 0o775);
+        own_dirs(&root.join("a/b")).unwrap();
+        assert_eq!(mode(&root), 0o775, "a folder that was there keeps its mode");
+        assert_eq!(mode(&root.join("a")) & 0o022, 0);
+        assert_eq!(mode(&root.join("a/b")) & 0o022, 0);
+        set(&root.join("a"), 0o775);
+        own_dirs(&root.join("a/b/c")).unwrap();
+        assert_eq!(mode(&root.join("a")), 0o775);
+        assert_eq!(mode(&root.join("a/b/c")) & 0o022, 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_repo_listed_downloaded_resumed_and_checked() {
         let (m, hub, dir) = mock();
@@ -1399,6 +1474,16 @@ pub(crate) mod tests {
         #[cfg(unix)]
         assert!(std::fs::symlink_metadata(snap.join("config.json")).unwrap().file_type().is_symlink());
         assert_eq!(seen.lock().unwrap().last().copied(), Some((10_008, 10_008)));
+        // (#1316: what the download makes is writable by nobody else, whatever the umask)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            let repo = dir.join("models--org--model");
+            for p in [snap.join("model.safetensors"), snap.join("config.json"), repo.clone(), repo.join("blobs"), repo.join("snapshots"), snap.clone()] {
+                assert_eq!(mode(&p) & 0o022, 0, "{}", p.display());
+            }
+        }
         assert_eq!(hub.missing(&remote, &want), 0);
         assert!(!dir.join("models--org--model").join("refs").join("main").exists(), "the name points at the commit only once pinned");
         hub.pin(&remote).unwrap();
