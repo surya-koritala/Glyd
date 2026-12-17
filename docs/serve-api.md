@@ -169,8 +169,12 @@ For programs on this computer that are the account's own (a gateway or a sidecar
 used (a line says so where one is given), and `--with` and TLS are refused, before the model loads.
 
 - The socket is the owner's alone: it is made with mode 0600 from the moment it exists (the process's umask is 0o177 for the one call that creates it, so there is no
-  moment in which another account could open it, and it is checked at once), in a folder that others cannot write to (a folder the group or others can write is refused
-  unless it has the sticky bit, as `/tmp`: another account could take the socket's place there).
+  moment in which another account could open it, and it is checked at once), and each connection's account is checked to be the server's (or root's) beside the mode.
+- Its folder is resolved first (links followed, once) and the socket is made at the resolved path. That folder and every folder above it up to `/` must be the
+  account's own or root's, and none may be writable by the group or others unless it has the sticky bit (as `/tmp`, where the entry below must be the account's or
+  root's): another account that owns or can write one of them could rename the folder, or put a socket of its own in the socket's place, and a client would send its
+  API key there. The start is refused in words that name the folder and why, and say what to do (`mkdir -m 700 ~/.glyd`; `chmod go-w FOLDER`). The chain is looked at
+  before anything is asked of what is in the folder, again right before the socket is made, and after, where it must be the same folder.
 - What is at the path first is looked at without following a link. Nothing: the socket is made. A socket of the account's own that nobody answers on (what a server that was
   killed leaves) is replaced. A socket somebody answers on is a server that runs, and this one does not start. Anything else (a file, a link, a folder, another account's
   socket) is refused in words and left as it was: the server never removes it. The path may be at most as long as the system's socket address holds (107 bytes on Linux, 103
