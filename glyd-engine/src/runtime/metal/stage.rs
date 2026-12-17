@@ -186,10 +186,19 @@ impl StageEngine for MetalStage {
                 true => StageIn::Tokens(&tokens[a..b]),
                 false => StageIn::Rows(&io[a * d..b * d]),
             };
-            match self.m.stage(self.slot, input, at + a, h.min(b - a))? {
-                StageOut::Rows(r) => rows.extend(r),
-                StageOut::Logits(l) if head > 0 && b == t => self.head = l,
-                StageOut::Logits(_) => {}
+            match self.m.stage(self.slot, input, at + a, h.min(b - a)) {
+                Ok(StageOut::Rows(r)) => rows.extend(r),
+                Ok(StageOut::Logits(l)) if head > 0 && b == t => self.head = l,
+                Ok(StageOut::Logits(_)) => {}
+                Err(e) => {
+                    // (a later pass refused after earlier ones ran: the slot put back where the chunk began, as the worker's session still is, so a retry
+                    // at that position runs (#1311); a lost pass leaves the model unusable and the worker ends)
+                    if a > 0 {
+                        self.m.back_to(self.slot, at)?;
+                    }
+                    self.head.clear();
+                    return Err(e);
+                }
             }
         }
         if !self.m.cut.last {
@@ -281,6 +290,18 @@ mod tests {
         b1.stage_rows(&[], 0, &mut ib, 3).unwrap();
         let bits = |e: &MetalStage| e.head.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!((b1.head.len(), bits(&a1)), (3, bits(&b1)), "the head in passes of 4, the last of 3 rows at least");
+        // (a later pass refused after the first ran, a token past the vocabulary in the second pass of 3: the slot is put back where the chunk began, so
+        // the chunk at that position runs again, and gives what it gives on a stage that never saw the refused one (#1311))
+        let (mut c0, mut d0) = (MetalStage::load(&dir, None, st(0, 1), 256, 16, 1).unwrap(), MetalStage::load(&dir, None, st(0, 1), 256, 16, 1).unwrap());
+        c0.m.set_chunk(3);
+        d0.m.set_chunk(3);
+        let (mut ic, mut id) = (Vec::new(), Vec::new());
+        let e = c0.stage_rows(&[1, 2, 3, 4, 600, 6], 0, &mut ic, 0).unwrap_err();
+        assert!(e.msg.contains("600"), "{}", e.msg);
+        assert_eq!(c0.m.held_at(0), 0, "the slot put back where the chunk began");
+        c0.stage_rows(&[1, 2, 3, 4, 5, 6], 0, &mut ic, 0).unwrap();
+        d0.stage_rows(&[1, 2, 3, 4, 5, 6], 0, &mut id, 0).unwrap();
+        assert_eq!((c0.m.held_at(0), &ic), (6, &id), "the retry is the chunk as if the refused one never ran");
         // (and on: one more token each)
         a0.stage_rows(&[7], 11, &mut ia, 0).unwrap();
         b0.stage_rows(&[7], 11, &mut ib, 0).unwrap();
