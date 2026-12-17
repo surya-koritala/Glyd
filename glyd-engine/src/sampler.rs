@@ -242,11 +242,15 @@ pub struct Params {
     /// The tokens a reply's log-probabilities list at each place in place of the likeliest (vLLM's `logprob_token_ids`), after the chosen token's; empty: the
     /// likeliest. Not a sampling parameter either.
     pub logprob_ids: Vec<u32>,
+    /// The request's own steps are plain ones, a token each: no drafted tokens checked in a round (src/draft.rs). Not a sampling parameter: how the reply is made,
+    /// whose tokens are the same either way (greedy), or drawn from the same distribution (sampled).
+    pub no_draft: bool,
 }
 
 impl Default for Params {
     fn default() -> Params {
         Params {
+            no_draft: false,
             prompt_logprobs: None,
             bad_words: Vec::new(),
             end_token: None,

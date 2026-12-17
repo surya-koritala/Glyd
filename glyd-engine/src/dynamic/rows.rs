@@ -2106,8 +2106,10 @@ impl Dyn {
         self.reset()?;
         // (no more than the plan's sequences, where a plan sized this engine: `take_plan`)
         let users = self.planned.map_or(users, |p| users.min(p.0)).clamp(1, self.chunk.min(64));
-        if users > 1 {
-            self.set_head_rows(users)?;
+        // (prompt lookup's verify pass reads a head row for each of its rows: room for VERIFY_ROWS, `lookup_round`)
+        let head = if self.lookup.is_some() { users.max(super::VERIFY_ROWS).min(self.chunk.min(64)) } else { users };
+        if head > 1 {
+            self.set_head_rows(head)?;
         }
         // (a model with recurrent states and no latent cache keeps each sequence's states at its prompt's end too: a second copy of them a sequence)
         let marks = ModelStep::keeps(self) && self.can_mark();
@@ -3416,9 +3418,10 @@ impl ModelStep for Dyn {
     fn keeps(&self) -> bool {
         marks_kept() && !self.exact_one && self.draft.is_none() && !super::keeps_prompt(&self.big.d)
     }
-    /// A drafted model's decode of its one sequence: a drafting round (`spec_round`), as a reply alone runs it.
-    fn draft(&mut self, row: &Row, sampler: Option<&mut crate::sampler::Sampler>) -> Result<Option<Vec<u32>>> {
-        if self.draft.is_none() {
+    /// A drafted model's decode of its one sequence: a drafting round (`spec_round`), as a reply alone runs it; else, where prompt lookup is on (`set_lookup`), a
+    /// round of its drafts where it finds any (`lookup_round`).
+    fn draft(&mut self, row: &Row, ctx: &[u32], sampler: Option<&mut crate::sampler::Sampler>) -> Result<Option<Vec<u32>>> {
+        if self.draft.is_none() && self.lookup.is_none() {
             return Ok(None);
         }
         self.select(row.pages[0] as usize)?;
@@ -3426,9 +3429,16 @@ impl ModelStep for Dyn {
             return err(format!("a token at {} of a sequence that holds {}", row.pos, self.n));
         }
         let (p, timed) = (StepProf::begin(), super::prof::begin());
-        // (a round of drafts writes the blocks it grows into itself: what the host tier is owed is copied first, #569)
-        self.host_out()?;
-        let toks = self.spec_round(row.token, sampler)?;
+        let toks = if self.draft.is_some() {
+            // (a round of drafts writes the blocks it grows into itself: what the host tier is owed is copied first, #569)
+            self.host_out()?;
+            self.spec_round(row.token, sampler)?
+        } else {
+            match self.lookup_round(row.pages[0] as usize, row.token, ctx, sampler)? {
+                Some(t) => t,
+                None => return Ok(None),
+            }
+        };
         self.step_times(p, 1, 0, None);
         self.cands.fresh(0);
         self.end_expert_step()?;

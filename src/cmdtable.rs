@@ -306,7 +306,7 @@ const SPLIT: Flag =
     Flag::new("split", "CUTS", "the layers a model is cut at to run over several GPUs, --devices naming the GPU of each part (docs/guide/src/multi-gpu.md)");
 const DRAFT: Flag = Flag::new("draft", "DIR", "a draft model's directory for speculative decoding, in place of the one found beside the model");
 const DRAFT_TOKENS: Flag = Flag::new("draft-tokens", "N", "the tokens the draft model proposes a round (8)");
-const NO_DRAFT: Flag = Flag::new("no-draft", "", "no speculative decoding where the model has a draft model");
+const NO_DRAFT: Flag = Flag::new("no-draft", "", "no speculative decoding: no draft model, no prompt lookup");
 const EXPERT_CACHE: Flag =
     Flag::new("expert-cache", "GIB", "the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds");
 const CPU_THREADS: Flag = Flag::new(
@@ -907,6 +907,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("load").but(&["stackcheck"]),
     DevFlag::value("logprobs"),
     DevFlag::value("long"),
+    DevFlag::switch("lookup"),
     DevFlag::value("lora").but(&["kindcheck"]),
     DevFlag::value("m"),
     DevFlag::value("max"),
