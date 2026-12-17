@@ -153,6 +153,9 @@ glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem -
 - The flags have environment forms (`GLYD_TLS_CERT`, ...) and config-file keys in `[global]` (`tls_cert`, ...; a path that is not absolute is from the file's
   own directory). The key file is a secret: keep it readable by the account that runs the server only.
 - `glyd service` takes the same flags ([its page](service.md)); the model servers it starts listen on loopback without TLS.
+- `glyd connect --tls-ca FILE` looks for the server over HTTPS, trusting the authorities in FILE alone and checking the certificate for the address asked
+  (`--host`, 127.0.0.1 by default: the certificate must hold it); its lines then say `https://`, and `SSL_CERT_FILE` (curl: `--cacert`) names FILE. Without it a
+  server with `--tls-cert` is not found (a plain request is not answered), and it says so.
 
 ## Operations: metrics, readiness and drain
 
