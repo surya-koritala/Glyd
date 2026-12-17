@@ -253,8 +253,16 @@ pub fn boundary_widths(descriptor: &Value) -> Result<Vec<BoundedU32<1, 1048576>>
     if number(b, "bytes_per_row")? != 2 * words {
         return Err(Error::Invalid);
     }
+    // The pipeline carries the boundary as one tensor [rows, words]: its width is a header's
+    // dimension, at most 2^20, refused here at start rather than in every request.
+    if words > MAX_BOUNDARY_WIDTH {
+        return Err(Error::Unsupported);
+    }
     Ok(widths)
 }
+
+/// A header dimension's limit (`BoundedU32<1, 1048576>`): the most the boundary's total width is.
+pub const MAX_BOUNDARY_WIDTH: u64 = 1 << 20;
 
 /// The boundary tensors' patterns: the residual, then the rest, each bf16 [rows, width].
 fn boundary_patterns(widths: &[BoundedU32<1, 1048576>]) -> Vec<TensorPattern> {
@@ -292,6 +300,15 @@ pub fn range_boundary(
             .ok_or(Error::Invalid)?,
     );
     let widths = boundary_widths(descriptor)?;
+    // A prefill chunk's boundary is one tensor of a data message: at most DATA_TENSOR_LIMIT
+    // (64 MiB), in checked arithmetic, refused at start rather than in every request.
+    let words: u64 = widths.iter().map(|w| u64::from(w.get())).sum();
+    if u64::from(workload.prefill_chunk_tokens.get())
+        .checked_mul(2 * words)
+        .is_none_or(|b| b > starlings_protocol::DATA_TENSOR_LIMIT)
+    {
+        return Err(Error::Unsupported);
+    }
     let vocabulary =
         u32::try_from(number(&descriptor["model"], "vocab")?).map_err(|_| Error::Invalid)?;
     let pair = || boundary_patterns(&widths);
@@ -1537,6 +1554,39 @@ mod tests {
             boundary_widths(&json!({"boundary":{"dtype":"bf16","bytes_per_row":16}})),
             Err(Error::Invalid)
         );
+        // A total width past a header's dimension (2^20) is refused at start, though each
+        // tensor is within it; 2^20 itself is taken.
+        let wide = json!([t("residual", 1 << 19), t("h", (1 << 19) + 1)]);
+        assert_eq!(
+            boundary_widths(&d(wide, 2 * ((1 << 20) + 1), false)),
+            Err(Error::Unsupported)
+        );
+        let widest = json!([t("residual", 1 << 19), t("h", 1 << 19)]);
+        assert!(boundary_widths(&d(widest, 2 << 20, false)).is_ok());
+        // A prefill chunk whose boundary passes a data message's tensor (64 MiB) is refused at
+        // start: 32 rows of 2^20 words are exactly 64 MiB, 33 are past it.
+        let full = |chunk: u32| {
+            let mut v = d(json!([t("residual", 1 << 20)]), 2 << 20, false);
+            v["stage"] = json!({"first": false, "last": false});
+            v["model"] = json!({"vocab": 32});
+            let workload = starlings_protocol::ProfileWorkload {
+                context_tokens: starlings_protocol::BoundedU32::new(4096).unwrap(),
+                prompt_tokens: starlings_protocol::BoundedU32::new(2048).unwrap(),
+                output_tokens: starlings_protocol::BoundedU32::new(64).unwrap(),
+                prefill_chunk_tokens: starlings_protocol::BoundedU32::new(chunk).unwrap(),
+                sessions: starlings_protocol::BoundedU32::new(1).unwrap(),
+            };
+            range_boundary(
+                &v,
+                &Digest::try_from("0".repeat(64)).unwrap(),
+                "p",
+                "b",
+                workload,
+            )
+            .map(|_| ())
+        };
+        assert_ne!(full(32), Err(Error::Unsupported));
+        assert_eq!(full(33), Err(Error::Unsupported));
     }
     #[test]
     fn reply_ready_waits_for_a_frame_without_reading_it() {
