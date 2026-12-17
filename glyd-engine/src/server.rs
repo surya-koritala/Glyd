@@ -48,6 +48,8 @@ pub(crate) use rerank::PATHS as RANK_PATHS;
 /// A listener's bounds on connections and on the bodies one address holds (src/server/conns.rs).
 pub mod conns;
 mod kvfile;
+/// The self-benchmark that fills the capacity profile (#589: src/server/capacity.rs).
+mod capacity;
 /// What the server says of each request on the standard error: the access log, and the requests' and answers' bodies where turned on (src/server/logs.rs).
 pub mod logs;
 mod overflow;
@@ -4522,6 +4524,16 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
             }
         }
+        ("POST", p @ "/v1/glyd/capacity/benchmark") => {
+            if let Err(why) = crate::service::manage_check_of("a self-benchmark", req.peer, ctx.port, "POST", p, &req.body, req.control.as_deref()) {
+                ctx.rt.figures.refused_for(403, "secret");
+                return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
+            }
+            if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
+                respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+            }
+        }
+        (_, "/v1/glyd/capacity/benchmark") => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
         (_, "/v1/glyd/kv/save" | "/v1/glyd/kv/restore") => {
             respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
         }
@@ -5495,6 +5507,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                     Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
                     Some("/health_generate") => health_generate(&sh, &tx, s, &req),
                     Some(p @ ("/v1/glyd/kv/save" | "/v1/glyd/kv/restore")) => kvfile::handle(&sh, &tx, s, &req, p.ends_with("restore")),
+                    Some("/v1/glyd/capacity/benchmark") => capacity::handle(&sh, &tx, s, &req),
                     Some(p @ ("/parse_function_call" | "/separate_reasoning")) => {
                         match body_of(&req).map_err(|e| e.1).and_then(|b| read_text(&sh, &b, p == "/parse_function_call")) {
                             Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),

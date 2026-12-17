@@ -76,7 +76,7 @@ fn capacity(rt: &Context, running: u64, waiting: u64) -> String {
 
 /// What a step costs on this server and model, fitted from its own steps (#589, `ops::Steps::profile`): the fit's terms, the prompt tokens a second, and
 /// a decode step's time and tokens a second for one row and for the most rows at once, at each length `capacity` gives. Null before enough steps.
-fn profile(rt: &Context, users: u64, lengths: &[(u64, u64)]) -> String {
+pub(crate) fn profile(rt: &Context, users: u64, lengths: &[(u64, u64)]) -> String {
     let Some(p) = rt.figures.steps.profile() else { return "null".into() };
     let num = |x: f64| if x.is_finite() { format!("{x:.4}") } else { "null".into() };
     let mut rows = vec![1, users.max(1)];
