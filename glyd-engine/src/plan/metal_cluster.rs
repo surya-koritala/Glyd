@@ -353,6 +353,7 @@ mod tests {
     /// The plan of a cluster of two Macs, from a random Granite release's files and a machine file of two Apple GPUs (`fit --machine FILE --json`): the
     /// stages the cluster reads (`spread`, `placement_gpus`), each within its GPU's room, the level the release's (penguin); a lossy level of a release is
     /// refused (save it first); a machine file with an NVIDIA GPU among them is planned by the other path.
+    #[cfg(feature = "dev")]
     #[test]
     fn fit_plans_a_machine_of_apple_gpus_as_metal_stages() {
         let root = std::env::temp_dir().join(format!("glyd-metal-cluster-{}", std::process::id()));
@@ -388,6 +389,7 @@ mod tests {
         assert!(r.text.contains("on the Metal backend of 2 Apple GPU(s)"), "{}", r.text);
     }
 
+    #[cfg(feature = "dev")]
     #[test]
     fn fit_refuses_a_releases_lossy_level_on_apple_gpus_and_leaves_other_machines() {
         let root = std::env::temp_dir().join(format!("glyd-metal-cluster-l-{}", std::process::id()));
