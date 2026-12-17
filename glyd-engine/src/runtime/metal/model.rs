@@ -944,6 +944,26 @@ impl MetalModel {
         self.seqs.len()
     }
 
+    /// The keys and values of the sequence in `slot` (every attention layer the model holds, the whole context), made where they are not yet: at its
+    /// first pass, or before it (`make_all_caches`).
+    fn make_caches(&mut self, slot: usize) -> Result<()> {
+        if self.seqs[slot].kv.is_empty() {
+            let mut kv = Vec::new();
+            for l in &self.layers {
+                if let Layer::Attn { kv: n, hd, vd, .. } = l {
+                    kv.push((self.gpu.buffer(4 * self.ctx * n * hd)?, self.gpu.buffer(4 * self.ctx * n * vd)?));
+                }
+            }
+            self.seqs[slot].kv = kv;
+        }
+        Ok(())
+    }
+
+    /// Every slot's keys and values made now, not at its first pass (a range worker's `prepare` makes its sessions' room, which it then reports).
+    pub fn make_all_caches(&mut self) -> Result<()> {
+        (0..self.seqs.len()).try_for_each(|s| self.make_caches(s))
+    }
+
     /// The tokens the sequence in `slot` holds.
     pub fn held_at(&self, slot: usize) -> usize {
         self.seqs.get(slot).map_or(0, |s| s.held)
@@ -984,15 +1004,7 @@ impl MetalModel {
             return err(format!("{t} tokens after {start}, where the context holds {}", self.ctx));
         }
         // (the slot's keys and values, made the first time it runs)
-        if self.seqs[slot].kv.is_empty() {
-            let mut kv = Vec::new();
-            for l in &self.layers {
-                if let Layer::Attn { kv: n, hd, vd, .. } = l {
-                    kv.push((self.gpu.buffer(4 * self.ctx * n * hd)?, self.gpu.buffer(4 * self.ctx * n * vd)?));
-                }
-            }
-            self.seqs[slot].kv = kv;
-        }
+        self.make_caches(slot)?;
         let s = &mut self.scratch;
         let mut x = Vec::with_capacity(t * d);
         match (input, self.cut.first, &self.embed) {

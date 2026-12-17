@@ -559,6 +559,11 @@ pub fn run(
         return Err("LEFT_LOCAL: use a new state directory to enroll again".into());
     }
     let config = Config::load(lock.directory())?;
+    // The digest a link probe reports of this program, of the program that runs: taken now, not
+    // when the first probe comes after the file may have been replaced (an upgrade on disk).
+    thread::spawn(|| {
+        let _ = starlings_security::probes::take_program_digest();
+    });
     if ui.is_some() && config.role != Role::Coordinator {
         return Err("COORDINATOR_REQUIRED: --ui is the coordinator's".into());
     }

@@ -18,7 +18,9 @@ use uuid::Uuid;
 #[cfg(test)]
 mod tests;
 mod token;
-pub use token::{GapBasis, TokenProfile, TokenProfileReport, TokenProfileSnapshot};
+pub use token::{
+    GapBasis, TokenProfile, TokenProfileReport, TokenProfileSnapshot, take_program_digest,
+};
 
 pub(crate) const ALPN: &[u8] = b"starlings-probe/1";
 const BATCH_TIME: Duration = Duration::from_secs(5);

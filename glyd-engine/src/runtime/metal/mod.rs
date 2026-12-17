@@ -3,7 +3,8 @@
 //!
 //! What is here: the GPU as the planner and the doctor see it (`probe`: its name, whether its memory is the computer's, and the working set Metal
 //! recommends, the most a program should keep on it); the device, its buffers in the memory the CPU and the GPU share and a pass of kernels (`gpu`);
-//! the backend behind the layer-kind seam (`seam`); a dense model run whole on the GPU, or a range of its layers as a stage of a pipeline (`model`).
+//! the backend behind the layer-kind seam (`seam`); a dense model run whole on the GPU, or a range of its layers as a stage of a pipeline (`model`); a range
+//! worker's stage on it (`stage`: `glyd-engine rangeworker` on a Mac).
 
 #[cfg(target_os = "macos")]
 pub mod gpu;
@@ -15,6 +16,8 @@ pub mod quant;
 pub mod saved;
 #[cfg(target_os = "macos")]
 pub mod seam;
+#[cfg(target_os = "macos")]
+pub mod stage;
 
 /// The computer's Apple GPU as Metal says it.
 #[derive(Clone, Debug, PartialEq)]
