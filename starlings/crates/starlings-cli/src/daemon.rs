@@ -34,8 +34,9 @@ pub enum Launch {
 struct Pipeline {
     config: crate::routes::PipelineRoute,
     listener: starlings_security::ClientListener,
-    /// One flag per session slot the stages offer (GLY-190): set while a request holds it.
-    slots: Arc<Vec<AtomicBool>>,
+    /// The sessions the stages offer (GLY-190), each held by one request, and the requests
+    /// waiting for one (#1308).
+    sessions: Arc<crate::pipeline::Sessions>,
     /// Each stage's control request sequence: increasing across requests and restarts (it
     /// starts at the clock's microseconds), one request applied at a time.
     sequences: Arc<Vec<std::sync::Mutex<u64>>>,
@@ -559,6 +560,11 @@ pub fn run(
         return Err("LEFT_LOCAL: use a new state directory to enroll again".into());
     }
     let config = Config::load(lock.directory())?;
+    // The digest a link probe reports of this program, of the program that runs: taken now, not
+    // when the first probe comes after the file may have been replaced (an upgrade on disk).
+    thread::spawn(|| {
+        let _ = starlings_security::probes::take_program_digest();
+    });
     if ui.is_some() && config.role != Role::Coordinator {
         return Err("COORDINATOR_REQUIRED: --ui is the coordinator's".into());
     }
@@ -776,11 +782,9 @@ fn serve(
                     ListenerBudget::default(),
                 )
                 .map_err(security)?,
-                slots: Arc::new(
-                    (0..=route.stages[0].more_data.len())
-                        .map(|_| AtomicBool::new(false))
-                        .collect(),
-                ),
+                sessions: Arc::new(crate::pipeline::Sessions::new(
+                    route.stages[0].more_data.len() + 1,
+                )),
                 sequences: Arc::new(
                     route
                         .stages
@@ -1066,13 +1070,14 @@ fn serve(
                 {
                     let admission = authority.client_admission();
                     let config = pipeline.config.clone();
-                    let (slots, sequences) = (pipeline.slots.clone(), pipeline.sequences.clone());
+                    let (sessions, sequences) =
+                        (pipeline.sessions.clone(), pipeline.sequences.clone());
                     workers.push(
                         thread::Builder::new()
                             .name("pipeline-generation".into())
                             .spawn(move || {
                                 let _ = crate::pipeline::dispatch(
-                                    incoming, &admission, &reader, &config, epoch, &slots,
+                                    incoming, &admission, &reader, &config, epoch, &sessions,
                                     &sequences,
                                 )
                                 .inspect_err(|error| {

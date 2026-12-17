@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Clone, serde::Serialize)]
@@ -24,7 +24,16 @@ pub struct Status {
     /// The engine's device report at prepare: name, free and total bytes.
     device: Option<(String, u64, u64)>,
     family: Option<String>,
+    /// #1310: the places of `StageRoute::reach` this stage has not reached yet.
+    unreached: Vec<std::net::SocketAddr>,
 }
+/// How long a try to reach a place of `StageRoute::reach` waits, and the wait between rounds.
+const REACH_TRY: Duration = Duration::from_secs(2);
+const REACH_AGAIN: Duration = Duration::from_secs(1);
+/// How long the tries go on from the stage's load (the 15 minutes `up` waits for every stage to
+/// load): one try of each place left a round, so at most one connection a second to each; a
+/// place not reached by then stays named unreached.
+const REACH_FOR: Duration = Duration::from_secs(900);
 pub struct Owner {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
@@ -40,6 +49,7 @@ impl Owner {
             failed_requests: 0,
             device: None,
             family: None,
+            unreached: Vec::new(),
         }));
         let (stopped, report) = (stop.clone(), status.clone());
         let thread = thread::Builder::new()
@@ -97,15 +107,22 @@ fn supervise(
     status: &Mutex<Status>,
 ) -> Result<()> {
     let online = || fence.status().is_ok_and(|(_, s)| s == NodeStatus::Online);
-    let until = Instant::now() + Duration::from_secs(15);
-    while !stop.load(Ordering::Relaxed) && !online() && Instant::now() < until {
+    // The registry may be another machine's, started after this one (a saved cluster's machines
+    // start in any order, and its first machine describes its model before its coordinator
+    // runs): the stage waits for it as long as the daemon runs, as a loaded stage waits for its
+    // return. A fixed wait failed the stage of a machine started earlier, or of a slow start
+    // (#1297). Only a registry that has revoked this node ends it.
+    while !online() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if fence.status().is_ok_and(|(_, s)| s == NodeStatus::Revoked) {
+            return Err("REGISTRY_REVOKED".into());
+        }
         thread::sleep(Duration::from_millis(20));
     }
     if stop.load(Ordering::Relaxed) {
         return Ok(());
-    }
-    if !online() {
-        return Err("REGISTRY_UNAVAILABLE".into());
     }
     let directory = PrivateDir::open(state).map_err(|_| "PRIVATE_STATE_REQUIRED")?;
     let pin = Invitation::load(&directory, "bootstrap.json").map_err(security)?;
@@ -126,6 +143,7 @@ fn supervise(
         let mut report = status.lock().map_err(|_| "STAGE_STATE_FAILED")?;
         report.device = warm.device.clone();
         report.family = Some(warm.family.clone());
+        report.unreached = route.reach.clone();
         report.state = "ready";
     }
     // Requests in flight: at most the route's sessions, each on its own thread and engine session.
@@ -134,6 +152,32 @@ fn supervise(
     // none is in flight.
     let mut runtime: Option<(u64, Arc<starlings_security::StageRuntime>)> = None;
     thread::scope(|threads| -> Result<()> {
+        // #1310: the places this stage's requests connect to, each tried until it answers (a
+        // plain connection, closed at once: a data listener drops what is not a stage's), so
+        // that a closed path is named before the first request, not by every request failing.
+        threads.spawn(|| {
+            let left = || {
+                status
+                    .lock()
+                    .map(|s| s.unreached.clone())
+                    .unwrap_or_default()
+            };
+            let until = std::time::Instant::now() + REACH_FOR;
+            while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+                let unreached = left();
+                if unreached.is_empty() {
+                    return;
+                }
+                for address in unreached {
+                    if std::net::TcpStream::connect_timeout(&address, REACH_TRY).is_ok()
+                        && let Ok(mut report) = status.lock()
+                    {
+                        report.unreached.retain(|a| *a != address);
+                    }
+                }
+                thread::sleep(REACH_AGAIN);
+            }
+        });
         while !stop.load(Ordering::Relaxed) {
             // Offline, the warm stage takes no connection; it stays loaded for the coordinator's
             // return.
@@ -185,7 +229,7 @@ fn supervise(
                             continue;
                         }
                         runtime = None;
-                        let worker = starlings_core::Worker::new(
+                        let mut worker = starlings_core::Worker::new(
                             identity.node(),
                             identity.cluster(),
                             route.engine_bytes_limit.0,
@@ -193,6 +237,11 @@ fn supervise(
                             starlings_protocol::FixtureMode::Reject,
                         )
                         .map_err(|_| "STAGE_RUNTIME_FAILED")?;
+                        // #1308: the stage's own memory, once, for every session; a request
+                        // reserves only its own (within what is left of the limit).
+                        worker
+                            .place(route.stage_bytes.0)
+                            .map_err(|_| "STAGE_PLACEMENT_FAILED")?;
                         // The last epoch's runtime may outlive its requests for a moment: this
                         // connection is then dropped and the coordinator's next one finds it gone.
                         let Ok(made) = starlings_security::StageRuntime::new(
@@ -256,6 +305,34 @@ fn supervise(
     Ok(())
 }
 
+/// How a stage's sample says the places of its `StageRoute::reach` it has not reached (#1310).
+pub fn reach_profile(unreached: &[std::net::SocketAddr]) -> String {
+    if unreached.is_empty() {
+        return crate::routes::REACH_PROFILE.into();
+    }
+    let places: Vec<String> = unreached.iter().map(ToString::to_string).collect();
+    format!("{}{}", crate::routes::UNREACHED_PROFILE, places.join(","))
+}
+/// How a stage's sample names the plan it serves (`StageRoute::plan`) and what it loaded: its
+/// layers, layout and whether FP8 matrices are held coded (#1297).
+pub fn plan_profiles(
+    plan: &starlings_protocol::Digest,
+    layers: [u32; 2],
+    layout: &str,
+    fp8_coded: bool,
+) -> [String; 2] {
+    [
+        format!("{}{}", crate::routes::PLAN_PROFILE, plan.as_str()),
+        format!(
+            "{}{}..{}:{}{}",
+            crate::routes::SERVES_PROFILE,
+            layers[0],
+            layers[1],
+            if layout.is_empty() { "-" } else { layout },
+            if fp8_coded { ":fp8-coded" } else { "" }
+        ),
+    ]
+}
 /// Advertise the warm stage only while it can take a request: its backend, its layer
 /// sharding and the device memory the engine reported at prepare.
 // ponytail: device bytes are the engine's prepare-time report, not a live NVML sample.
@@ -289,11 +366,25 @@ pub fn qualify_sample(
         reserved_bytes: Decimal(0),
         device_ids: vec![route.device_id.clone()],
     });
+    // (#1297: and the plan it serves, and what it loaded, for the first machine to compare)
+    let mut profiles = vec![route.execution_profile.clone()];
+    // (#1310: and whether it reached where its requests connect)
+    if !route.reach.is_empty() {
+        profiles.push(reach_profile(&report.unreached));
+    }
+    if let Some(plan) = &route.plan {
+        profiles.extend(plan_profiles(
+            plan,
+            route.layers,
+            &route.layout,
+            route.fp8_coded,
+        ));
+    }
     sample.backends = vec![Backend {
         backend_id: route.backend_id.clone(),
         build_digest: route.executable_sha256.clone(),
         architectures: vec![family.clone()],
-        execution_profiles: vec![route.execution_profile.clone()],
+        execution_profiles: profiles,
         boundary_profiles: vec![route.boundary_profile.clone()],
         task_types: vec![BackendTaskTypes::Generate],
         layer_sharding: true,

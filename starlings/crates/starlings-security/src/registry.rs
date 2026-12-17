@@ -369,6 +369,30 @@ impl Registry {
                     })
             })
     }
+    /// `eligible`, and the node's current sample names every one of `profiles` among its
+    /// backends' execution profiles (#1297: a pipeline stage's word of the plan it serves). The
+    /// sample is the node's own word over its authenticated heartbeat, nothing more.
+    pub fn eligible_saying(
+        &self,
+        node: NodeId,
+        epoch: Decimal,
+        now: Instant,
+        profiles: &[String],
+    ) -> bool {
+        self.eligible(node, epoch, now)
+            && self
+                .nodes
+                .get(&node)
+                .and_then(|o| o.sample.as_ref())
+                .is_some_and(|(s, _)| {
+                    profiles.iter().all(|p| {
+                        s.capabilities
+                            .backends
+                            .iter()
+                            .any(|b| b.execution_profiles.contains(p))
+                    })
+                })
+    }
 }
 fn fresh(now: Instant, received: Observed, age_ms: u32) -> bool {
     received

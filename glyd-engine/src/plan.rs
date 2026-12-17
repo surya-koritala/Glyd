@@ -4414,6 +4414,10 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
 
 /// `fit`'s words for its arguments, both forms (the guide's calculator shows both: src/calculator.rs).
 pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal> {
+    // (a machine of Apple GPUs alone, a cluster of Macs: each a stage on the Metal backend)
+    if let Some(r) = metal_cluster::report(a)? {
+        return Ok(r);
+    }
     let mode = crate::load_mode::of(a)?;
     let f = planned(a)?;
     let (model, p) = (f.model.as_str(), &f.plan);
@@ -4574,6 +4578,8 @@ fn index_total(model: &str) -> Option<f64> {
 // ---- the plan each path loads ------------------------------------------------------------------------------------------------------------------------------------------------------
 
 /// The loaders' sizing (P2f): the plan `run`, `serve`, `preflight` and `fit` load and print.
+pub mod metal_cluster;
+
 pub mod sizing {
     use super::{reserve_of, Kind, LoadPlan, Target, LOSSY_CTX, LOSSY_MIN_CTX, LOSSY_WORK, QWEN3_WORK};
     use crate::args::Args;

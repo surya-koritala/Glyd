@@ -71,6 +71,17 @@ fn stage_port(stage: usize) -> u16 {
     base() + 19 + 10 * stage as u16
 }
 const CHUNK: u32 = 32;
+/// The plan stage's budgets beside what the engine plans of a stage's GPU (`cluster_plan::Plan`'s
+/// bytes, every session's keys and values in it): a state budget and a safety reserve, held once
+/// for the stage with those bytes (`held`), and a scratch budget, the inputs one request holds at
+/// once, which is all a request reserves of its own (#1308).
+const STATE_BUDGET: u64 = 256 << 20;
+const SCRATCH_BUDGET: u64 = 64 << 20;
+const SAFETY_RESERVE: u64 = 512 << 20;
+/// What a stage the engine plans `bytes` of holds once, for every session (#1308).
+fn held(bytes: u64) -> u64 {
+    bytes.saturating_add(STATE_BUDGET + SAFETY_RESERVE)
+}
 
 struct Options {
     model: PathBuf,
@@ -83,6 +94,8 @@ struct Options {
     drafts: u32,
     yes: bool,
     model_files: Digest,
+    /// The files `model_files` is the digest of (#1297: a mismatch names the files that differ).
+    assets: crate::model_files::Assets,
     /// The level `--model NAME:LEVEL` names; None: the engine's planner chooses.
     level: Option<String>,
     /// What this model's files are (`model_files::kind`), to name them beside another machine's.
@@ -104,6 +117,7 @@ impl Options {
             drafts: 7,
             yes: false,
             model_files: starlings_protocol::byte_digest(b"not resolved"),
+            assets: Default::default(),
             level: None,
             files: String::new(),
             form: cluster_plan::Form::default(),
@@ -165,11 +179,20 @@ impl Options {
             options.gpu_lib = beside("libglyd_gpu_cuda13.so");
         }
         options.model = model_dir(&options.model, &options.engine, options.yes)?;
-        options.model_files = crate::model_files::digest(&options.model)?;
+        options.assets = crate::model_files::assets(&options.model)?;
+        options.model_files = crate::model_files::identity(&options.assets)?;
         options.files = crate::model_files::kind(&options.model);
         Ok(options)
     }
     fn validate_workload(&self) -> Result<()> {
+        // (#1297: a join code's count is refused as it is read, not at the plan)
+        if !(1..=cluster_plan::MAX_MEMBERS as u32).contains(&self.machines) {
+            return Err(format!(
+                "a cluster of {} machines: glyd cluster runs 2 to {}",
+                self.machines,
+                cluster_plan::MAX_MEMBERS
+            ));
+        }
         if !(1..=2).contains(&self.sessions)
             || self.context < CHUNK + self.max_output()
             || self.drafts >= starlings_protocol::MAX_DECODE_ROWS.min(CHUNK)
@@ -266,6 +289,10 @@ struct JoinCode {
     /// machine's differ.
     #[serde(default)]
     files: String,
+    /// Its model files, a tag of each (`model_files::listing`), so another machine names the
+    /// files that differ.
+    #[serde(default)]
+    listing: String,
 }
 /// From another machine back: what the first approves and plans with. Its numbers are its own
 /// word: bounded (`Member::validate`) before they are planned with.
@@ -290,6 +317,9 @@ struct ApprovalCode {
     /// What its model files are (`model_files::kind`).
     #[serde(default)]
     files: String,
+    /// Its model files, a tag of each (`model_files::listing`).
+    #[serde(default)]
+    listing: String,
 }
 /// From the first machine to all the others, once every one is approved: every machine's node,
 /// address and GPU in stage order, and the boundary the first machine's engine describes. Each
@@ -304,6 +334,84 @@ struct PlanCode {
     /// refuses another.
     #[serde(default)]
     form: cluster_plan::Form,
+    /// #1297: each stage's layers in the first machine's plan; each machine compares its own
+    /// engine's plan with them before it serves.
+    #[serde(default)]
+    ranges: Vec<[u32; 2]>,
+}
+/// The digest of a cluster's plan: its level and form, every stage's layers and the model files.
+/// Every stage reports it back in its samples (`routes::PLAN_PROFILE`) and the first machine
+/// refuses to serve where one differs from its own (#1297).
+fn plan_check(form: &cluster_plan::Form, ranges: &[[u32; 2]], files: &Digest) -> Result<Digest> {
+    starlings_protocol::content_hash(&serde_json::json!({
+        "form": form, "ranges": ranges, "files": files,
+    }))
+    .map_err(|e| format!("{e:?}"))
+}
+/// A plan's digest as operators read it: 16 hex digits in groups of four.
+fn short(digest: &Digest) -> String {
+    let h = &digest.as_str()[..16];
+    format!("{}-{}-{}-{}", &h[..4], &h[4..8], &h[8..12], &h[12..])
+}
+/// What stage `k`'s sample says it serves (`routes::PLAN_PROFILE`, `SERVES_PROFILE`), against the
+/// plan this machine made: refused, both named, where its plan differs.
+fn same_plan(
+    sample: &serde_json::Value,
+    planned: (&Digest, [u32; 2], &cluster_plan::Form),
+    place: &str,
+) -> Result<()> {
+    let profiles: Vec<&str> = sample["backends"][0]["execution_profiles"]
+        .as_array()
+        .map(|p| p.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let said = |prefix: &str| {
+        profiles
+            .iter()
+            .find_map(|p| p.strip_prefix(prefix))
+            .map(|v| cluster_plan::shown(v, 80))
+    };
+    let (theirs, serves) = (
+        said(crate::routes::PLAN_PROFILE),
+        said(crate::routes::SERVES_PROFILE),
+    );
+    let (check, range, form) = planned;
+    // (what it says it loaded is compared too, not only printed)
+    let [_, loaded] = crate::stage::plan_profiles(check, range, &form.layout, form.fp8_coded);
+    let loaded = cluster_plan::shown(&loaded[crate::routes::SERVES_PROFILE.len()..], 80);
+    if theirs.as_deref() == Some(check.as_str()) && serves.as_deref() == Some(loaded.as_str()) {
+        return Ok(());
+    }
+    let ours = format!(
+        "this machine planned layers {}..{} there at {} (plan check {})",
+        range[0],
+        range[1],
+        form.words(),
+        short(check)
+    );
+    Err(match (theirs, serves) {
+        (Some(theirs), serves) if theirs == check.as_str() => format!(
+            "{place} says it serves this machine's plan but loaded {}, and {ours} (layers \
+             {loaded}): start it again with the plan code this machine shows",
+            serves.map_or("what it does not say".into(), |s| format!("layers {s}")),
+        ),
+        (Some(theirs), serves) => format!(
+            "{place} serves another plan than this machine's: it loaded {} (plan check {}), and \
+             {ours}. Its plan code was changed on the way, or its engine plans otherwise: start \
+             it again with the plan code this machine shows",
+            serves.map_or("what it does not say".into(), |s| format!("layers {s}")),
+            theirs.get(..16).map_or(theirs.clone(), |h| format!(
+                "{}-{}-{}-{}",
+                &h[..4],
+                &h[4..8],
+                &h[8..12],
+                &h[12..]
+            )),
+        ),
+        (None, _) => format!(
+            "{place} sent no plan check (a stage saved before the check, or another program), \
+             and {ours}: start it again with a new --state-dir"
+        ),
+    })
 }
 /// Byte arrays (as the invitation record writes them) become base64 strings, and back, so a join
 /// code fits one pasted terminal line (at most 4095 bytes there).
@@ -412,24 +520,31 @@ fn node_name(text: &str) -> bool {
 
 /// Two machines whose model files differ, each named with what its files are and their digest:
 /// another release, another pack (another level or pack version), or the same files changed.
-fn different_files(a: (&str, &str, &Digest), b: (&str, &str, &Digest)) -> String {
+/// `which`: the files that differ (`model_files::which_differ`); where they cannot be named (no
+/// listing came), each side's whole digest is (#1297: not a prefix, which can look the same).
+fn different_files(
+    a: (&str, &str, &Digest),
+    b: (&str, &str, &Digest),
+    which: Option<String>,
+) -> String {
     let side = |(name, files, digest): (&str, &str, &Digest)| {
         let files = cluster_plan::shown(files, 120);
-        format!(
-            "{name} has {} (sha256 {}...)",
-            if files.is_empty() {
-                "files of an older release"
-            } else {
-                &files
-            },
-            &digest.as_str()[..12]
-        )
+        let files = if files.is_empty() {
+            "files of an older release"
+        } else {
+            &files
+        };
+        match which {
+            Some(_) => format!("{name} has {files}"),
+            None => format!("{name} has {files} (sha256 {})", digest.as_str()),
+        }
     };
     format!(
-        "the machines hold different model files: {}; {}. Every machine needs the same files \
+        "the machines hold different model files: {}; {}{}. Every machine needs the same files \
          (the same release, or the same pack of the same level)",
         side(a),
-        side(b)
+        side(b),
+        which.as_ref().map_or(String::new(), |w| format!(" ({w})"))
     )
 }
 /// The cluster's check, from the CA certificate its invitation pins: 128 bits (32 hex digits in
@@ -687,10 +802,64 @@ impl Drop for Daemons {
     }
 }
 
+/// This machine's GPUs as members: a Mac's Apple GPU as its engine describes it (`device`, the
+/// Metal backend's view in `describe`), else each NVIDIA GPU as its driver reports it.
+fn gpus(device: &serde_json::Value) -> Result<Vec<Member>> {
+    match cfg!(target_os = "macos") {
+        true => apple_gpu(device, mac_available()).map(|m| vec![m]),
+        false => nvidia_gpus(),
+    }
+}
+
+/// A Mac's Apple GPU as its engine's `describe` says it (`device`): its name, its memory the
+/// computer's, Metal's working-set limit as its memory in all; free, what a stage may take now:
+/// the computer's available memory (`available`) within the working set, as the engine's own
+/// Metal plan takes it. Bounded as an NVIDIA GPU's numbers are.
+fn apple_gpu(device: &serde_json::Value, available: u64) -> Result<Member> {
+    if device["backend"] != "metal" || device["unified_memory"] != true {
+        return Err(
+            "this Mac's engine describes no Apple GPU with the computer's memory \
+                    (Metal)"
+                .into(),
+        );
+    }
+    let working_set = device["working_set_bytes"].as_u64().ok_or(
+        "this Mac's engine does not describe its Apple GPU's working set (an engine of an \
+         older release, or Metal names no GPU here)",
+    )?;
+    let gpu = Member {
+        gpu: device["name"].as_str().unwrap_or("").to_owned(),
+        cc: [0, 0],
+        total: working_set,
+        free: available.min(working_set),
+        ram: available.min(cluster_plan::MAX_RAM_BYTES),
+        vendor: cluster_plan::Vendor::Apple,
+        unified: true,
+    };
+    gpu.validate()?;
+    Ok(gpu)
+}
+
+/// A Mac's available memory as the system says it, the engine's reading (hw.memsize times the
+/// share kern.memorystatus_level gives); 0 where it is not said.
+fn mac_available() -> u64 {
+    let number = |key: &str| -> Option<u64> {
+        let out = Command::new("/usr/sbin/sysctl")
+            .args(["-n", key])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    };
+    match (number("hw.memsize"), number("kern.memorystatus_level")) {
+        (Some(total), Some(level)) if level <= 100 => total / 100 * level,
+        _ => 0,
+    }
+}
+
 /// Each NVIDIA GPU of this machine, in index order, as the driver reports it, with this
 /// computer's free memory. The engine needs a driver for CUDA 13 (580 or newer); an older one is
 /// named here rather than failing later at load.
-fn gpus() -> Result<Vec<Member>> {
+fn nvidia_gpus() -> Result<Vec<Member>> {
     let out = Command::new("nvidia-smi")
         .args([
             "--query-gpu=name,compute_cap,memory.total,memory.free,driver_version",
@@ -733,6 +902,7 @@ fn gpus() -> Result<Vec<Member>> {
             total: mib(total)?,
             free: mib(free)?,
             ram,
+            ..Member::default()
         };
         gpu.validate()?;
         found.push(gpu);
@@ -823,6 +993,8 @@ fn stage_route(
         // The core's bookkeeping limit: what the plan gives the stage on its GPU (the engine's
         // plan counts every session).
         engine_bytes_limit: starlings_protocol::Decimal(bytes.max(1)),
+        // (set where the stage is placed: `local_stage`)
+        stage_bytes: starlings_protocol::Decimal(0),
         environment,
         gpu_library_sha256: o.gpu_lib.as_deref().map(digest).transpose()?,
         head_rows: if last { (o.drafts() + 1).min(CHUNK) } else { 0 },
@@ -830,6 +1002,9 @@ fn stage_route(
         more_data_listen: (1..o.sessions as u16).map(|s| at(port + 1 + s)).collect(),
         layout: o.form.layout.clone(),
         fp8_coded: o.form.fp8_coded,
+        plan: None,
+        // (set where the stage is placed, once the next stage's addresses are known)
+        reach: Vec::new(),
     })
 }
 
@@ -849,9 +1024,12 @@ fn describe(stage: &StageRoute, describe_dir: &Path) -> Result<serde_json::Value
     described.map_err(|e| format!("engine describe: {e:?}"))
 }
 
-/// The model as this machine's engine describes it: its layers, and the boundary its stages
-/// hand on (`boundary_of`).
-fn model_of(o: &Options, describe_dir: &Path) -> Result<(u32, serde_json::Value)> {
+/// The model as this machine's engine describes it: its layers, the boundary its stages hand on
+/// (`boundary_of`), and the device its stages run on (a Mac's Apple GPU: `gpus`).
+fn model_of(
+    o: &Options,
+    describe_dir: &Path,
+) -> Result<(u32, serde_json::Value, serde_json::Value)> {
     o.validate_workload()?;
     let probe = stage_route(
         o,
@@ -870,7 +1048,11 @@ fn model_of(o: &Options, describe_dir: &Path) -> Result<(u32, serde_json::Value)
         .as_u64()
         .filter(|n| (2..=4096).contains(n))
         .ok_or("the engine describes no layer count of 2 to 4096 for this model")?;
-    Ok((layers as u32, boundary_of(&described, &o.model)?))
+    Ok((
+        layers as u32,
+        boundary_of(&described, &o.model)?,
+        described["device"].clone(),
+    ))
 }
 
 /// This machine's engine loads the model's files in the plan's form (`o.form`), or nothing is
@@ -896,8 +1078,9 @@ fn check_form(o: &Options, describe_dir: &Path) -> Result<()> {
 /// wide as the model's config says (`hidden_size`) where it says.
 fn boundary_of(described: &serde_json::Value, model: &Path) -> Result<serde_json::Value> {
     let b = &described["boundary"];
+    // (with the backend its stages run on: an Apple GPU's Metal, an NVIDIA GPU's CUDA)
     let boundary = serde_json::json!({"bytes_per_row": b["bytes_per_row"], "tensors": b["tensors"],
-        "tokens": b["tokens"]});
+        "tokens": b["tokens"], "backend": described["device"]["backend"]});
     let config = read_json(&model.join("config.json"));
     let hidden = config
         .get("text_config")
@@ -914,6 +1097,27 @@ fn boundary_of(described: &serde_json::Value, model: &Path) -> Result<serde_json
         ));
     }
     Ok(boundary)
+}
+
+/// A member's kind is what its own engine describes its stages on (`backend` in its boundary): an
+/// Apple GPU's on Metal, an NVIDIA GPU's not. A machine that says one and describes the other is
+/// refused, by name, before it is approved or planned with.
+fn same_kind(member: &Member, boundary: &serde_json::Value, name: &str) -> Result<()> {
+    let metal = boundary["backend"] == "metal";
+    if metal == (member.vendor == cluster_plan::Vendor::Apple) {
+        return Ok(());
+    }
+    Err(format!(
+        "{name} says its GPU is {} ({}), and its engine describes its stages on {}: not the \
+         same machine",
+        member.vendor.word(),
+        member.gpu.escape_default(),
+        if metal {
+            "an Apple GPU (Metal)"
+        } else {
+            "an NVIDIA GPU (CUDA)"
+        }
+    ))
 }
 
 /// Every machine's engine describes the same boundary between stages, or none is started: a
@@ -973,15 +1177,32 @@ fn local_stage(
     o: &Options,
     total: u32,
     range: [u32; 2],
-    bytes: u64,
+    (limit, planned): (u64, u64),
     addresses: (IpAddr, IpAddr, u16, usize),
     describe_dir: &Path,
+    plan: Option<&Digest>,
 ) -> Result<(StageRoute, serde_json::Value)> {
     o.validate_workload()?;
     if range[0] >= range[1] || range[1] > total {
         return Err("stage layers are outside this model".into());
     }
-    let mut stage = stage_route(o, Some(total), range, bytes, addresses)?;
+    let mut stage = stage_route(o, Some(total), range, limit, addresses)?;
+    // (#1308: the stage's memory once, for every session, and each session's own beside it)
+    stage.stage_bytes = starlings_protocol::Decimal(held(planned));
+    let most = u64::from(o.sessions)
+        .saturating_mul(SCRATCH_BUDGET)
+        .saturating_add(stage.stage_bytes.0);
+    if most > limit {
+        return Err(format!(
+            "layers {}..{} need about {} here with {} session(s) (the plan's {}, its margins and              each session's inputs), where this GPU had {} free: less context, fewer sessions,              or another machine",
+            range[0],
+            range[1],
+            gib(most),
+            o.sessions,
+            gib(planned),
+            gib(limit)
+        ));
+    }
     let described = describe(&stage, describe_dir)?;
     if described["model"]["layers"].as_u64() != Some(u64::from(total)) {
         return Err("the engine reads a different layer count for this stage".into());
@@ -989,6 +1210,7 @@ fn local_stage(
     let boundary = boundary_of(&described, &o.model)?;
     same_weights(&o.form, &described, &o.files)?;
     stage.descriptor = glyd::descriptor_digest(&described).map_err(|e| format!("{e:?}"))?;
+    stage.plan = plan.cloned();
     let check = starlings_protocol::content_hash(&stage).map_err(|e| format!("{e:?}"))?;
     stage
         .validate(&check)
@@ -1013,6 +1235,84 @@ fn launch<T: serde::Serialize>(
         .chain(extra.iter().copied())
         .collect();
     daemons.start(dir, &args)
+}
+
+/// #1310: how long `up` waits for each stage to say it reached the next stage, once all are
+/// loaded (each tries every second), and for this machine to reach another's stage.
+const REACH_WAIT: Duration = Duration::from_secs(60);
+
+/// TCP ports `first..=first + count - 1` as words: one port, or a range.
+fn port_words(first: u16, count: u32) -> String {
+    match count {
+        0 | 1 => first.to_string(),
+        n => format!("{first}-{}", u32::from(first) + n - 1),
+    }
+}
+
+/// #1310: the ports each machine of a cluster on `hosts` (machine 1's first) accepts, and from
+/// which machine, for `sessions` sessions: the first machine the cluster's port from every other
+/// and its stage's data ports from the last machine; every other machine its stage's port from
+/// the first (each request) and its data ports from the machine before it. A line a machine.
+fn ports(hosts: &[IpAddr], sessions: u32) -> Vec<String> {
+    let n = hosts.len();
+    let name = |k: usize| format!("machine {} ({})", k + 1, hosts[k]);
+    let data = |k: usize| port_words(stage_port(k) + 1, sessions);
+    (0..n)
+        .map(|k| match k {
+            0 => format!(
+                "{}: TCP {} from every other machine (the cluster), {} from {} (stage 0's data)",
+                name(0),
+                registry_port(),
+                data(0),
+                name(n - 1)
+            ),
+            k => format!(
+                "{}: TCP {} from {} (requests), {} from {} (stage {k}'s data)",
+                name(k),
+                stage_port(k),
+                name(0),
+                data(k),
+                name(k - 1)
+            ),
+        })
+        .collect()
+}
+
+/// Prints `ports`, for a cluster of more than one machine.
+fn print_ports(hosts: &[IpAddr], sessions: u32) {
+    if hosts.len() < 2 {
+        return;
+    }
+    println!("  ports each machine accepts (a firewall between them must let these through):");
+    for line in ports(hosts, sessions) {
+        println!("    {line}");
+    }
+}
+
+/// A stage's sample (`cluster resources NODE`), as the first machine's registry holds it.
+fn sample_of(coordinator: &Path, node: &str) -> serde_json::Value {
+    cli(coordinator, &["cluster", "resources", node])
+        .ok()
+        .and_then(|v| {
+            serde_json::from_str::<serde_json::Value>(v.strip_prefix("RESOURCES: ")?.trim()).ok()
+        })
+        .map(|v| v["sample"]["capabilities"].clone())
+        .unwrap_or_default()
+}
+
+/// What a stage's sample says of its `StageRoute::reach` (#1310): None where it says nothing
+/// (it was given none), else whether it reached every one. Only that is read: the places named
+/// when one is not reached are this machine's own (the plan's), never the other machine's words.
+fn reached(sample: &serde_json::Value) -> Option<bool> {
+    let profiles = sample["backends"][0]["execution_profiles"].as_array()?;
+    profiles.iter().filter_map(|p| p.as_str()).find_map(|p| {
+        if p == crate::routes::REACH_PROFILE {
+            Some(true)
+        } else {
+            p.starts_with(crate::routes::UNREACHED_PROFILE)
+                .then_some(false)
+        }
+    })
 }
 
 /// Waits, a step at a time, until `ready` says so; `what` names it in the error.
@@ -1206,6 +1506,13 @@ struct SavedJoin {
     /// The plan's level and form (absent in a record before levels: penguin as the engine chose).
     #[serde(default)]
     form: cluster_plan::Form,
+    /// The cluster plan's digest (`plan_check`), reported back to the first machine (#1297).
+    #[serde(default)]
+    plan: Option<Digest>,
+    /// Where this stage's requests connect (`StageRoute::reach`, #1310); absent in a record
+    /// before it (then not tried).
+    #[serde(default)]
+    reach: Vec<SocketAddr>,
 }
 
 /// The stages of `--machines N`: two on one machine, else one a machine.
@@ -1256,7 +1563,6 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         (true, Some(host)) => host,
         (true, None) => address_toward((Ipv4Addr::new(192, 0, 2, 1), 9).into())?,
     };
-    let gpus = gpus()?;
     let saved = read_json(&state.join("up.json"));
     if coordinator.exists() && saved["machines"] != o.machines {
         return Err(format!(
@@ -1266,7 +1572,11 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         ));
     }
     let describe_dir = state.join("describe");
-    let (layers, boundary) = model_of(&o, &describe_dir)?;
+    let (layers, boundary, device) = model_of(&o, &describe_dir)?;
+    let gpus = gpus(&device)?;
+    for g in &gpus {
+        same_kind(g, &boundary, "this machine")?;
+    }
     let manifest = o.model_files.clone();
     let environment: BTreeMap<String, String> = o
         .gpu_lib
@@ -1425,6 +1735,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 manifest: manifest.clone(),
                 release: release.clone(),
                 files: o.files.clone(),
+                listing: crate::model_files::listing(&o.assets),
             })?;
             write(state, &format!("join-code-{k}.json"), &code)?;
             invitations.push(invitation);
@@ -1446,9 +1757,11 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             }
             same_release(&release, &peer.release)?;
             if peer.manifest != manifest {
+                let here = format!("this machine ({host})");
                 return Err(different_files(
-                    (&format!("this machine ({host})"), &o.files, &manifest),
+                    (&here, &o.files, &manifest),
                     (&name, &peer.files, &peer.manifest),
+                    crate::model_files::which_differ(&o.assets, &peer.listing, &here, &name),
                 ));
             }
             peer.member.validate().map_err(|e| format!("{name}: {e}"))?;
@@ -1457,6 +1770,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 &peer.boundary,
                 (&format!("this machine ({host})"), &name),
             )?;
+            same_kind(&peer.member, &peer.boundary, &name)?;
             if !node_name(&peer.node) || !node_name(&peer.fingerprint) {
                 return Err(format!("{name}: not a code from the other machine"));
             }
@@ -1504,6 +1818,14 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             .collect();
         println!("The plan:");
         print_plan(&plan, &members, &places);
+        println!(
+            "  plan check {} (each machine shows it)",
+            short(&plan_check(&plan.form, &plan.ranges, &manifest)?)
+        );
+        let hosts: Vec<IpAddr> = std::iter::once(host)
+            .chain(peers.iter().map(|p| p.host))
+            .collect();
+        print_ports(&hosts, o.sessions);
         let plan_code = encode(&PlanCode {
             nodes: std::iter::once(nodes[0].clone())
                 .chain(peers.iter().map(|p| p.node.clone()))
@@ -1514,6 +1836,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             members: plan_members,
             boundary: boundary.clone(),
             form: plan.form.clone(),
+            ranges: plan.ranges.clone(),
         })?;
         let plan_file = write(state, "plan-code.json", &plan_code)?;
         println!(
@@ -1552,6 +1875,8 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         (plan.ranges, plan.bytes, limits, nodes, remotes, plan.form)
     };
     o.form = form;
+    // (#1297: what every stage reports back before the first request)
+    let check = plan_check(&o.form, &ranges, &manifest)?;
     if !daemons.0.is_empty() {
         let config: serde_json::Value =
             crate::cluster::read(&private(coordinator)?, "config.json")?;
@@ -1593,9 +1918,10 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             &o,
             layers,
             ranges[k],
-            limits[k],
+            (limits[k], bytes[k]),
             (control, host, stage_port(k), gpu),
             &describe_dir,
+            Some(&check),
         )?;
         same_boundary(&boundary, &described, ("the model", &format!("stage {k}")))?;
         locals.push((stage_dir(k), stage));
@@ -1616,6 +1942,13 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             },
         })
         .collect();
+    // (#1310: each stage here tries where its requests connect, the next stage's data listeners)
+    for (k, (_, stage)) in locals.iter_mut().enumerate() {
+        let next = &endpoints[(k + 1) % stages];
+        stage.reach = std::iter::once(next.data)
+            .chain(next.more_data.iter().copied())
+            .collect();
+    }
     let engines: Vec<Digest> = (0..stages)
         .map(|k| match k.checked_sub(1).and_then(|i| remotes.get(i)) {
             Some(r) => r.engine.clone(),
@@ -1639,9 +1972,9 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 "owns_embedding": i == 0, "owns_final_norm_and_head": i + 1 == stages,
                 "memory_pool_id": "cuda:0",
                 "resident_bytes": bytes[i].to_string(),
-                "state_budget_bytes": (256u64 << 20).to_string(),
-                "scratch_budget_bytes": (64u64 << 20).to_string(),
-                "safety_reserve_bytes": (512u64 << 20).to_string(),
+                "state_budget_bytes": STATE_BUDGET.to_string(),
+                "scratch_budget_bytes": SCRATCH_BUDGET.to_string(),
+                "safety_reserve_bytes": SAFETY_RESERVE.to_string(),
             })
         })
         .collect();
@@ -1664,12 +1997,19 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         version: Version,
         listen: chat_address().parse().map_err(|_| "chat address")?,
         plan,
-        stages: endpoints,
+        stages: endpoints.clone(),
         chunk_tokens: CHUNK,
         max_output_tokens: o.max_output(),
         lifetime_ms: 60_000,
         stop_tokens: stop_tokens(&o.model),
         draft_tokens: o.drafts(),
+        // (#1297: the coordinator issues a stage only while its sample says this plan)
+        stage_profiles: ranges
+            .iter()
+            .map(|&r| {
+                crate::stage::plan_profiles(&check, r, &o.form.layout, o.form.fp8_coded).to_vec()
+            })
+            .collect(),
     };
 
     // The approved launches: each daemon gets exactly the record built above.
@@ -1720,23 +2060,15 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             Some(r) => format!("machine {} ({})", k + 1, r.host),
             None => "this machine".into(),
         };
+        let mut sample = serde_json::Value::Null;
         wait(
             &stop,
             Duration::from_secs(900),
             &format!("stage {k}'s ready sample from {place}"),
             || {
-                let state = cli(coordinator, &["cluster", "resources", node])
-                    .ok()
-                    .and_then(|v| {
-                        serde_json::from_str::<serde_json::Value>(
-                            v.strip_prefix("RESOURCES: ")?.trim(),
-                        )
-                        .ok()
-                    })
-                    .map(|v| v["sample"]["capabilities"]["state"].clone())
-                    .unwrap_or_default();
-                failed = state == "failed";
-                failed || state == "ready"
+                sample = sample_of(coordinator, node);
+                failed = sample["state"] == "failed";
+                failed || sample["state"] == "ready"
             },
         )?;
         if failed {
@@ -1746,7 +2078,105 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 ranges[k][0], ranges[k][1]
             ));
         }
+        // (#1297: each stage says it serves this plan, over the cluster's own channel, or `up`
+        // refuses with both named; the coordinator holds the same words on every request. They
+        // are the stage's own word: an honest stage given another plan, or an older one without
+        // them, is caught; one that says what it does not run is not.)
+        same_plan(&sample, (&check, ranges[k], &o.form), &place)?;
     }
+    // (#1310) Every path a request takes is tried before READY, and one that is closed is named:
+    // this machine's requests to each other machine's stage, and each stage's connection to the
+    // next (the last stage's to the first, which a firewall closed on the first run over two
+    // machines: both said READY, and every request failed).
+    let place_of = |k: usize| match k.checked_sub(1).and_then(|i| remotes.get(i)) {
+        Some(r) => format!("machine {} ({})", k + 1, r.host),
+        None if many => format!("this machine ({host})"),
+        None => "this machine".into(),
+    };
+    let hosts: Vec<IpAddr> = std::iter::once(host)
+        .chain(remotes.iter().map(|r| r.host))
+        .collect();
+    let opened = |what: String| {
+        if many {
+            let table: Vec<String> = ports(&hosts, o.sessions)
+                .into_iter()
+                .map(|l| format!("\n  {l}"))
+                .collect();
+            format!(
+                "{what}: every request would fail. Let it through (a firewall rule), then start \
+                 again; each machine accepts:{}",
+                table.concat()
+            )
+        } else {
+            format!("{what}: every request would fail")
+        }
+    };
+    for (k, stage) in endpoints.iter().enumerate().skip(1) {
+        if k.checked_sub(1).and_then(|i| remotes.get(i)).is_none() {
+            continue;
+        }
+        let endpoint = stage.endpoint;
+        wait(&stop, REACH_WAIT, "", || {
+            std::net::TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)).is_ok()
+        })
+        .map_err(|_| {
+            opened(format!(
+                "this machine ({host}) cannot reach {} at {endpoint} (TCP {}, where stage {k} \
+                 takes this machine's requests)",
+                place_of(k),
+                endpoint.port()
+            ))
+        })?;
+    }
+    for (k, node) in nodes[..stages].iter().enumerate() {
+        let next = (k + 1) % stages;
+        // (a stage given no places to try says nothing)
+        wait(&stop, REACH_WAIT, "", || {
+            reached(&sample_of(coordinator, node)).unwrap_or(true)
+        })
+        .map_err(|_| {
+            let at = &endpoints[next];
+            let places: Vec<String> = std::iter::once(at.data)
+                .chain(at.more_data.iter().copied())
+                .map(|a| a.to_string())
+                .collect();
+            opened(format!(
+                "{} cannot reach {} at {} (TCP {}, where stage {next} takes the data of stage \
+                 {k})",
+                place_of(k),
+                place_of(next),
+                places.join(", "),
+                port_words(stage_port(next) + 1, o.sessions)
+            ))
+        })?;
+    }
+    // (#1297) Every stage at once, as the coordinator issues a request: each restarted worker's
+    // first heartbeat starts a new registry epoch (one each six seconds), which withdraws every
+    // other stage's standing until its next heartbeat. Seen one at a time, the stages seen first
+    // could be withdrawn by a later one's restart, and the first request then failed (a saved
+    // restart of three machines, now and then). So READY waits for one view in which the
+    // registry would schedule every stage.
+    let mut waiting = Vec::new();
+    wait(
+        &stop,
+        Duration::from_secs(900),
+        "every stage's standing in one view of the registry",
+        || {
+            let view: Option<serde_json::Value> = cli(coordinator, &["cluster", "nodes"])
+                .ok()
+                .and_then(|v| serde_json::from_str(v.strip_prefix("NODES: ")?.trim()).ok());
+            waiting = (0..stages)
+                .filter(|&k| {
+                    !view.as_ref().and_then(|v| v.as_array()).is_some_and(|all| {
+                        all.iter()
+                            .any(|n| n["node"] == nodes[k].as_str() && n["schedulable"] == true)
+                    })
+                })
+                .collect();
+            waiting.is_empty()
+        },
+    )
+    .map_err(|e| format!("{e} (stages {waiting:?} not schedulable)"))?;
     // A one-hour token for API clients on this machine (the UI holds its own).
     let token = coordinator.join("token.json");
     let _ = fs::remove_file(&token);
@@ -1808,7 +2238,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         (o.context, o.sessions, o.drafts, o.machines) =
             (saved.context, saved.sessions, saved.drafts, saved.machines);
         o.validate_workload()?;
-        let (layers, _) = model_of(&o, &describe_dir)?;
+        let (layers, _, _) = model_of(&o, &describe_dir)?;
         o.form = saved.form.clone();
         if saved.range[0] >= saved.range[1]
             || saved.range[1] > layers
@@ -1843,6 +2273,12 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         return Err(different_files(
             ("the first machine", &code.files, &code.manifest),
             ("this machine", &o.files, &o.model_files),
+            crate::model_files::which_differ(
+                &o.assets,
+                &code.listing,
+                "this machine",
+                "the first machine",
+            ),
         ));
     }
     let invitation_value = unpack(code.invitation)?;
@@ -1852,8 +2288,8 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         .map_err(|e| format!("invitation: {e:?}"))?
         .endpoint();
     let host = o.host.map_or_else(|| address_toward(endpoint), Ok)?;
-    let me = gpus()?.swap_remove(0);
-    let (layers, boundary) = model_of(&o, &describe_dir)?;
+    let (layers, boundary, device) = model_of(&o, &describe_dir)?;
+    let me = gpus(&device)?.swap_remove(0);
     println!(
         "Starlings: this machine joins the cluster at {endpoint} as machine {} of {}",
         index + 1,
@@ -1896,6 +2332,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         boundary: boundary.clone(),
         release,
         files: o.files.clone(),
+        listing: crate::model_files::listing(&o.assets),
     })?;
     println!("\nPaste this on the first machine:\n\n{approval}\n");
     println!(
@@ -1915,6 +2352,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         "Approved. Paste the plan code the first machine shows: ",
     )?)?;
     if plan.members.len() != stages
+        || plan.ranges.len() != stages
         || !plan.nodes.iter().all(|n| node_name(n))
         || plan.nodes.len() != stages
         || plan.hosts.len() != stages
@@ -1927,6 +2365,11 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     for (k, m) in plan.members.iter().enumerate() {
         m.validate()
             .map_err(|e| format!("machine {} ({}): {e}", k + 1, plan.hosts[k]))?;
+        same_kind(
+            m,
+            &plan.boundary,
+            &format!("machine {} ({})", k + 1, plan.hosts[k]),
+        )?;
     }
     same_boundary(
         &plan.boundary,
@@ -1982,10 +2425,48 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
             planned.form.words()
         ));
     }
+    // (#1297: the layers the first machine planned, compared at once)
+    if planned.ranges != plan.ranges {
+        let words = |r: &[[u32; 2]]| {
+            r.iter()
+                .map(|r| format!("{}..{}", r[0], r[1]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return Err(format!(
+            "machine 1 ({}) planned layers {} for the stages, and this machine's engine plans {} \
+             for the same machines: the plan code was changed on its way, or the engines plan \
+             otherwise",
+            plan.hosts[0],
+            words(&plan.ranges),
+            words(&planned.ranges)
+        ));
+    }
     o.form = planned.form.clone();
     check_form(&o, &describe_dir)?;
+    let check = plan_check(&planned.form, &planned.ranges, &o.model_files)?;
     println!("The plan:");
     print_plan(&planned, &plan.members, &places);
+    println!(
+        "  plan check {} (the first machine shows it)",
+        short(&check)
+    );
+    print_ports(&plan.hosts, o.sessions);
+    // (#1310: where this stage's requests connect: the next stage's data listeners, at the ports
+    // the stage's place gives. The last stage's next is the first machine's, whose address is
+    // the one this machine enrolled with; any other is refused before anything is tried.)
+    let next = (index + 1) % stages;
+    if next == 0 && plan.hosts[0] != endpoint.ip() {
+        return Err(format!(
+            "the plan code names {} as the first machine, which this machine joined at {}: it is \
+             not this cluster's plan code",
+            plan.hosts[0],
+            endpoint.ip()
+        ));
+    }
+    let reach = (0..o.sessions as u16)
+        .map(|s| SocketAddr::from((plan.hosts[next], stage_port(next) + 1 + s)))
+        .collect();
     let range = planned.ranges[index];
     confirm(
         &format!("Serve layers {}..{} here?", range[0], range[1]),
@@ -2003,6 +2484,8 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         drafts: o.drafts,
         manifest: o.model_files.clone(),
         form: o.form.clone(),
+        plan: Some(check),
+        reach,
     };
     write(state, "join.json", &saved)?;
     serve(&o, state, &worker, &saved, layers, stop)
@@ -2016,14 +2499,16 @@ fn serve(
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     let [start, end] = saved.range;
-    let (stage, _) = local_stage(
+    let (mut stage, _) = local_stage(
         o,
         layers,
         saved.range,
-        saved.limit,
+        (saved.limit, saved.bytes),
         (saved.host, saved.host, stage_port(saved.index as usize), 0),
         &state.join("describe"),
+        saved.plan.as_ref(),
     )?;
+    stage.reach = saved.reach.clone();
     let mut daemons = Daemons(Vec::new());
     launch(
         &mut daemons,
@@ -2054,7 +2539,138 @@ fn serve(
 
 #[cfg(test)]
 mod tests {
+    /// #1310: the ports each machine accepts, and from which, as `up` and `join` print them: the
+    /// first machine the cluster's port from every other and stage 0's data ports from the last
+    /// (the path the first run over two machines found closed); every other machine its stage's
+    /// port from the first and its data ports from the one before it.
+    #[test]
+    fn the_ports_each_machine_accepts_are_named_with_their_sources() {
+        if std::env::var_os("STARLINGS_TEST_PORT_BASE").is_some() {
+            return;
+        }
+        let hosts: Vec<std::net::IpAddr> = ["10.0.0.4", "10.0.0.5", "10.0.0.6"]
+            .iter()
+            .map(|h| h.parse().unwrap())
+            .collect();
+        assert_eq!(
+            super::ports(&hosts[..2], 2),
+            [
+                "machine 1 (10.0.0.4): TCP 9741 from every other machine (the cluster), \
+                 9761-9762 from machine 2 (10.0.0.5) (stage 0's data)",
+                "machine 2 (10.0.0.5): TCP 9770 from machine 1 (10.0.0.4) (requests), 9771-9772 \
+                 from machine 1 (10.0.0.4) (stage 1's data)",
+            ]
+        );
+        let three = super::ports(&hosts, 1);
+        assert!(three[0].ends_with("9761 from machine 3 (10.0.0.6) (stage 0's data)"));
+        assert_eq!(
+            three[2],
+            "machine 3 (10.0.0.6): TCP 9780 from machine 1 (10.0.0.4) (requests), 9781 from \
+             machine 2 (10.0.0.5) (stage 2's data)"
+        );
+    }
+    /// #1310: what a stage's sample says of the places it tries: every one reached, not every
+    /// one, or nothing (none given); the places it names are not read.
+    #[test]
+    fn a_stage_says_whether_it_reached_its_places() {
+        let sample =
+            |words: &[&str]| serde_json::json!({"backends": [{"execution_profiles": words}]});
+        assert_eq!(super::reached(&sample(&["glyd-range"])), None);
+        assert_eq!(
+            super::reached(&sample(&["glyd-range", "glyd-reach:ok"])),
+            Some(true)
+        );
+        assert_eq!(
+            super::reached(&sample(&[
+                "glyd-range",
+                "glyd-unreached:10.0.0.4:9761\u{1b}[2J"
+            ])),
+            Some(false)
+        );
+        let places: Vec<std::net::SocketAddr> = vec![
+            "10.0.0.4:9761".parse().unwrap(),
+            "[fd00::1]:9762".parse().unwrap(),
+        ];
+        assert_eq!(
+            crate::stage::reach_profile(&places),
+            "glyd-unreached:10.0.0.4:9761,[fd00::1]:9762"
+        );
+        assert_eq!(crate::stage::reach_profile(&[]), "glyd-reach:ok");
+    }
     use super::*;
+
+    /// A member is the kind its own engine describes its stages on: a machine whose code says
+    /// Apple and whose engine describes CUDA stages is refused by name, and the other way round.
+    #[test]
+    fn a_member_is_the_kind_its_engine_describes() {
+        let device = serde_json::json!({"backend": "metal", "name": "Apple M4", "unified_memory": true,
+            "working_set_bytes": 19_069_665_280u64, "memory_bytes": 25_769_803_776u64});
+        let mac = apple_gpu(&device, 8 << 30).unwrap();
+        let nvidia = Member {
+            gpu: "NVIDIA L4".into(),
+            cc: [8, 9],
+            total: 24 << 30,
+            free: 20 << 30,
+            ram: 64 << 30,
+            ..Member::default()
+        };
+        let on = |b: serde_json::Value| serde_json::json!({"bytes_per_row": 512, "backend": b});
+        let (metal, cuda, older) = (
+            on("metal".into()),
+            on("cuda".into()),
+            on(serde_json::Value::Null),
+        );
+        assert!(same_kind(&mac, &metal, "m").is_ok());
+        assert!(same_kind(&nvidia, &cuda, "m").is_ok() && same_kind(&nvidia, &older, "m").is_ok());
+        // (an NVIDIA machine whose code says Apple, and the other way round)
+        let liar = Member {
+            vendor: cluster_plan::Vendor::Apple,
+            unified: true,
+            cc: [0, 0],
+            ..nvidia.clone()
+        };
+        assert!(liar.validate().is_ok());
+        let e = same_kind(&liar, &cuda, "machine 2 (10.0.0.2)").unwrap_err();
+        assert!(
+            e.contains("machine 2 (10.0.0.2)") && e.contains("CUDA") && !e.contains("  "),
+            "{e}"
+        );
+        assert!(same_kind(&nvidia, &metal, "m").is_err());
+    }
+
+    /// A Mac's member is its engine's description of its Apple GPU (`describe`'s `device`, as the
+    /// Metal backend's worker gives it): the working set as its memory in all, what a stage may
+    /// take as free, the available memory as the computer's. A device that is not Metal's, or
+    /// whose memory is its own, or that leaves a number out, is no member.
+    #[test]
+    fn a_macs_member_is_its_engines_apple_gpu() {
+        let device = serde_json::json!({"backend": "metal", "name": "Apple M4", "unified_memory": true,
+            "working_set_bytes": 19_069_665_280u64, "memory_bytes": 25_769_803_776u64});
+        let m = apple_gpu(&device, 20_000_000_000).unwrap();
+        assert_eq!(
+            (m.gpu.as_str(), m.vendor, m.unified, m.cc),
+            ("Apple M4", cluster_plan::Vendor::Apple, true, [0, 0])
+        );
+        assert_eq!(
+            (m.total, m.free, m.ram),
+            (19_069_665_280, 19_069_665_280, 20_000_000_000)
+        );
+        // (what a stage may take: the available memory, within the working set)
+        assert_eq!(apple_gpu(&device, 8 << 30).unwrap().free, 8 << 30);
+        for (k, v) in [
+            ("backend", serde_json::json!("cuda")),
+            ("unified_memory", serde_json::json!(false)),
+            ("working_set_bytes", serde_json::Value::Null),
+            ("working_set_bytes", serde_json::json!(u64::MAX)),
+        ] {
+            let mut d = device.clone();
+            d[k] = v;
+            assert!(apple_gpu(&d, 1 << 30).is_err(), "{k}");
+        }
+        if cfg!(target_os = "macos") {
+            assert!(mac_available() > 0);
+        }
+    }
 
     fn options() -> Options {
         Options {
@@ -2068,6 +2684,7 @@ mod tests {
             drafts: 7,
             yes: true,
             model_files: starlings_protocol::byte_digest(b"checkpoint"),
+            assets: Default::default(),
             level: None,
             files: "a release of 1 weight file (0.0 GB)".into(),
             form: cluster_plan::Form::default(),
@@ -2375,21 +2992,37 @@ mod tests {
                 "a glyd-v7 pack at \u{1b}[2Jwren",
                 &b,
             ),
+            None,
         );
         assert!(
             e.contains("machine 1 has a glyd-v7 pack at linnet (sha256 "),
             "{e}"
         );
-        assert!(
-            e.contains(&a.as_str()[..12]) && e.contains(&b.as_str()[..12]),
-            "{e}"
+        // (#1297: where no file can be named, the whole digests, not a prefix that can look the
+        // same)
+        assert!(e.contains(a.as_str()) && e.contains(b.as_str()), "{e}");
+        let named = super::different_files(
+            ("this machine", "a release", &a),
+            ("the first machine", "a release", &b),
+            Some("different bytes in model-00002.safetensors".into()),
         );
+        assert!(
+            named.contains(
+                "this machine has a release; the first machine has a release \
+                 (different bytes in model-00002.safetensors)"
+            ),
+            "{named}"
+        );
+        assert!(!named.contains(&a.as_str()[..12]), "{named}");
         assert!(
             e.contains("machine 2 (10.0.0.2) has a glyd-v7 pack at \\u{1b}[2Jwren"),
             "{e}"
         );
         assert!(!e.contains('\u{1b}'), "{e}");
-        assert!(super::different_files(("a", "", &a), ("b", "x", &b)).contains("an older release"));
+        assert!(
+            super::different_files(("a", "", &a), ("b", "x", &b), None)
+                .contains("an older release")
+        );
     }
 
     /// A plan code whose form is not one a stage loads, or whose nodes or hosts are not names
@@ -2434,5 +3067,96 @@ mod tests {
         assert!(!super::node_name(""));
         assert!(!super::node_name(&"a".repeat(129)));
         assert!(super::node_name("5f0e-11:ab"));
+    }
+
+    /// #1297: the plan's digest covers its level and form, every stage's layers and the model
+    /// files; a stage whose sample names another plan, or none, is refused with both named.
+    #[test]
+    fn a_stage_serving_another_plan_is_refused_with_both_named() {
+        let files = starlings_protocol::byte_digest(b"files");
+        let wren = cluster_plan::Form::of("wren", false, false).unwrap();
+        let kestrel = cluster_plan::Form::of("kestrel", false, false).unwrap();
+        let ranges = [[0, 3], [3, 6], [6, 8]];
+        let check = super::plan_check(&wren, &ranges, &files).unwrap();
+        assert_eq!(check, super::plan_check(&wren, &ranges, &files).unwrap());
+        for other in [
+            super::plan_check(&kestrel, &ranges, &files).unwrap(),
+            super::plan_check(&wren, &[[0, 4], [4, 6], [6, 8]], &files).unwrap(),
+            super::plan_check(&wren, &ranges, &starlings_protocol::byte_digest(b"x")).unwrap(),
+        ] {
+            assert_ne!(other, check);
+        }
+        let sample = |profiles: &[String]| serde_json::json!({"state": "ready", "backends": [{"execution_profiles": profiles}]});
+        let profiles = |form: &cluster_plan::Form, plan: &Digest, layers: [u32; 2]| {
+            let mut p = vec!["glyd-range".to_owned()];
+            p.extend(crate::stage::plan_profiles(
+                plan,
+                layers,
+                &form.layout,
+                form.fp8_coded,
+            ));
+            p
+        };
+        let place = "machine 3 (10.0.0.3)";
+        let ours = (&check, [6, 8], &wren);
+        super::same_plan(&sample(&profiles(&wren, &check, [6, 8])), ours, place).unwrap();
+        // (the plan code that machine got was changed to kestrel: it planned and loaded kestrel)
+        let theirs = super::plan_check(&kestrel, &ranges, &files).unwrap();
+        let e = super::same_plan(&sample(&profiles(&kestrel, &theirs, [6, 8])), ours, place)
+            .unwrap_err();
+        assert!(
+            e.contains(&format!(
+                "machine 3 (10.0.0.3) serves another plan than this machine's: it loaded layers \
+                 6..8:i6 (plan check {})",
+                super::short(&theirs)
+            )),
+            "{e}"
+        );
+        assert!(
+            e.contains(&format!(
+                "this machine planned layers 6..8 there at wren (four-bit codes) (plan check {})",
+                super::short(&check)
+            )),
+            "{e}"
+        );
+        // (the same plan check, other layers loaded: compared, not only printed)
+        let e =
+            super::same_plan(&sample(&profiles(&wren, &check, [5, 8])), ours, place).unwrap_err();
+        assert!(
+            e.contains(
+                "machine 3 (10.0.0.3) says it serves this machine's plan but loaded layers 5..8"
+            ),
+            "{e}"
+        );
+        let e = super::same_plan(&sample(&profiles(&kestrel, &check, [6, 8])), ours, place)
+            .unwrap_err();
+        assert!(e.contains("but loaded layers 6..8:i6"), "{e}");
+        let e = super::same_plan(&sample(&["glyd-range".into()]), ours, place).unwrap_err();
+        assert!(e.contains("sent no plan check"), "{e}");
+        // (what another machine says is printed escaped)
+        let e = super::same_plan(
+            &sample(&[format!("{}\u{1b}[2J", crate::routes::PLAN_PROFILE)]),
+            ours,
+            place,
+        )
+        .unwrap_err();
+        assert!(!e.contains('\u{1b}'), "{e}");
+    }
+
+    /// #1297: a join code's machine count past eight is refused as it is read.
+    #[test]
+    fn a_join_codes_machine_count_past_eight_is_refused_as_read() {
+        let mut o = options();
+        o.context = 1024;
+        o.drafts = 0;
+        for machines in [1, 2, 8] {
+            o.machines = machines;
+            o.validate_workload().unwrap();
+        }
+        for machines in [0, 9, u32::MAX] {
+            o.machines = machines;
+            let e = o.validate_workload().unwrap_err();
+            assert!(e.contains("glyd cluster runs 2 to 8"), "{e}");
+        }
     }
 }

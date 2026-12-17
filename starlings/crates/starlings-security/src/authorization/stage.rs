@@ -586,8 +586,8 @@ impl Drop for StageWorker {
 /// GLY-190: a stage daemon's one runtime, registered with the registry fence once, which the
 /// registry maintains and revokes as a whole. Each request's `StageWorker` shares it with its
 /// own plan, at most `slots` at once.
-// ponytail: each plan reserves its stage's bytes (weights included), so the engine-bytes
-// limit must allow `slots` of them; a shared-weights reservation would be exact.
+/// A placed stage's runtime (`Worker::place`, #1308) holds the stage's own bytes once, and each
+/// plan only its own; an unplaced one has each plan reserve the stage's whole figure.
 pub struct StageRuntime {
     inner: Arc<Mutex<RuntimeWorker>>,
 }
@@ -645,6 +645,22 @@ pub struct StageIssuer {
     id: RequestId,
 }
 impl EnrollmentReader {
+    /// Whether the registry would schedule `node` in `epoch` now and its current sample names
+    /// each of `profiles` (#1297: the plan a pipeline stage says it serves). False without a
+    /// registry.
+    pub fn stage_says(
+        &self,
+        node: NodeId,
+        epoch: starlings_protocol::Decimal,
+        profiles: &[String],
+    ) -> Result<bool> {
+        Ok(self
+            .access
+            .lock()?
+            .registry
+            .as_ref()
+            .is_some_and(|r| r.eligible_saying(node, epoch, std::time::Instant::now(), profiles)))
+    }
     pub fn stage_issuer(
         &self,
         token: &ClientToken,
