@@ -487,7 +487,7 @@ impl Setup {
             ("incarnation", text(&format!("{:016x}", self.inc))),
             ("pid", num(std::process::id())),
             ("model", obj(vec![("dir", text(&self.dir.display().to_string())), ("family", text(self.model.desc.family)), ("layers", num(self.model.layers)), ("hidden", num(self.model.desc.hidden)), ("vocab", num(self.model.desc.vocab)), ("level", text(&self.level)), ("weights", self.weights())])),
-            ("stage", obj(vec![("layers", list([num(a), num(b)])), ("first", Value::Bool(self.st.first)), ("last", Value::Bool(self.st.last)), ("embedding", Value::Bool(self.st.first)), ("final_norm", Value::Bool(self.st.last)), ("lm_head", Value::Bool(self.st.last)), ("sampling", text(match (self.st.last, METAL) { (true, false) => "greedy (argmax of the bf16 logits); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step)", (true, true) => "greedy (argmax of the logits, f32 on the Apple GPU); no sampling on the Metal backend yet (ask for the logits and draw on your side)", (false, _) => "none" }))])),
+            ("stage", obj(vec![("layers", list([num(a), num(b)])), ("first", Value::Bool(self.st.first)), ("last", Value::Bool(self.st.last)), ("embedding", Value::Bool(self.st.first)), ("final_norm", Value::Bool(self.st.last)), ("lm_head", Value::Bool(self.st.last)), ("sampling", text(match (self.st.last, METAL) { (true, false) => "greedy (argmax of the bf16 logits); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step)", (true, true) => "greedy (argmax of the logits, f32 on the Apple GPU); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step), drawn on the host from the row's f32 logits", (false, _) => "none" }))])),
             ("boundary", self.boundary_json()),
             ("state", obj(vec![
                 ("kv", text(if METAL { "the stage's attention layers' keys and values, f32 (the Metal backend's), for context_tokens positions a session: made at prepare, overwritten by position" } else { "the stage's full-attention layers' keys and values, bf16, for context_tokens positions: the stage's, made at prepare, overwritten by position" })),
@@ -1156,9 +1156,6 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             // (checked before the chunk runs: a refused request leaves the session as it was)
             let mut sampler = match f.head.get("sampling") {
                 Some(v) if s.st.last && !matches!(v, Value::Null) => {
-                    if METAL {
-                        return err("sampling: not on the Metal backend yet (greedy; ask for the logits with logits true and draw on your side)");
-                    }
                     if rows != 1 {
                         return err("sampling draws the last row's token: head true, head_rows 1 (the rows' logits come back for a draw on your side)");
                     }
@@ -1903,7 +1900,9 @@ fn rel(got: &[f32], want: &[f32]) -> f32 {
 /// holding its own layers, the boundary bf16 rows between them), then with `--workers` one `rangeworker` process a stage through `glyd-range/1`. A
 /// random prompt of `--prompt` tokens (64), `--new` greedy tokens (16). Held: the stages give the whole model's greedy tokens, their logits within 5e-2 of
 /// the largest (the boundary rounded to bf16 where the whole model keeps it f32: printed each step); the workers give the stages' tokens, the same
-/// `logit` to the bit and the same bf16 logits. Prints the tokens a second of each.
+/// `logit` to the bit and the same bf16 logits. Prints the tokens a second of each. `--sessions 2`: each worker holds two sessions, and a second one,
+/// on the prompt reversed, is drawn by serve's sampler (`MAC_SAMPLED`) step by step between the first's steps; its tokens and each logit are the stages' in
+/// this process drawn by the same sampler, to the bit.
 #[cfg(all(feature = "dev", target_os = "macos"))]
 fn rangecheck_metal(a: &Args) -> Result<()> {
     use crate::runtime::metal::gpu::Gpu;
@@ -1997,6 +1996,36 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
         }
     }
     println!("stages in one process: the whole model's {new} greedy tokens; the largest distance from its logits {worst:.2e} of the largest (the boundary in bf16); {:.2} tokens a second", rate(new, t));
+    // (--sessions 2: a second session drawn by serve's sampler (`MAC_SAMPLED`, its step the tokens before), on another prompt: its tokens and logits in one process,
+    // which the workers' second session must give to the bit)
+    let sessions = a.num("sessions", 1usize)?;
+    if !(1..=MAX_SESSIONS).contains(&sessions) {
+        return err(format!("--sessions {sessions}: 1 to {MAX_SESSIONS}"));
+    }
+    let defaults = crate::sampler::generation_defaults(&dir);
+    let sampled = |step: usize| obj(MAC_SAMPLED.iter().map(|&(k, v)| (k, num(v))).chain([("step", num(step))]).collect());
+    let prompt2: Vec<u32> = prompt.iter().rev().copied().collect();
+    let mut drawn: Vec<(u32, f32)> = Vec::new();
+    if sessions == 2 {
+        for m in st.iter_mut() {
+            m.reset(0)?;
+        }
+        for (i, ch) in prompt2.chunks(chunk).enumerate() {
+            l = pass(&mut st, ch, i * chunk)?;
+        }
+        for i in 0..new {
+            let tok = sampler_of(&sampled(i), &defaults, ctx)?.sample(&l);
+            drawn.push((tok, l[tok as usize]));
+            if i + 1 < new {
+                l = pass(&mut st, &[tok], np + i)?;
+            }
+        }
+        println!(
+            "stages in one process, a second prompt drawn by serve's sampler {}: tokens {:?}",
+            json::to_compact(&sampled(0)),
+            drawn.iter().map(|x| x.0).collect::<Vec<_>>()
+        );
+    }
     drop(st);
 
     // 3. one worker process a stage
@@ -2007,7 +2036,7 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
         };
         let o = Opts { ctx, chunk, graph: true, device: 0, layout };
         let t0 = Instant::now();
-        let mut ws: Vec<Client> = bounds.iter().enumerate().map(|(k, &b)| Client::spawn(&exe, &dir, b, &o, 1, 1, k)).collect::<Result<_>>()?;
+        let mut ws: Vec<Client> = bounds.iter().enumerate().map(|(k, &b)| Client::spawn(&exe, &dir, b, &o, 1, sessions, k)).collect::<Result<_>>()?;
         for w in &mut ws {
             let d = w.call("describe", vec![], vec![])?;
             println!(
@@ -2023,16 +2052,60 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
             let s = w.call("begin_session", vec![("instance", text(&w.instance.clone()))], vec![])?;
             w.session = get_str(&s.head, "session").unwrap_or("").to_string();
         }
-        println!("workers: {} processes ready in {:.1} s", ws.len(), t0.elapsed().as_secs_f64());
+        // (the second session's handle on each worker, begun after the first's)
+        let mut second: Vec<String> = Vec::new();
+        if sessions == 2 {
+            for w in &mut ws {
+                let s = w.call("begin_session", vec![("instance", text(&w.instance.clone()))], vec![])?;
+                second.push(get_str(&s.head, "session").unwrap_or("").to_string());
+            }
+        }
+        let first: Vec<String> = ws.iter().map(|w| w.session.clone()).collect();
+        let on = |ws: &mut [Client], hs: &[String]| ws.iter_mut().zip(hs).for_each(|(w, h)| w.session = h.clone());
+        println!("workers: {} processes ready in {:.1} s, {sessions} session(s) each", ws.len(), t0.elapsed().as_secs_f64());
+        // (the second session's prompt, a chunk after each of the first's, and its first draw)
+        let mut at2 = 0;
+        let mut r2 = None;
+        let step2 = |ws: &mut [Client], toks: &[u32], at2: &mut usize, last: bool, i: usize| -> Result<Option<Frame>> {
+            on(ws, &second);
+            let pairs = if last { vec![("sampling", sampled(i)), ("logits", Value::Bool(false))] } else { vec![] };
+            let r = chain(ws, toks, *at2, last, pairs)?;
+            *at2 += toks.len();
+            on(ws, &first);
+            Ok(last.then_some(r))
+        };
         let mut at = 0;
         let mut out = None;
+        let mut chunks2 = prompt2.chunks(chunk);
         for ch in prompt.chunks(chunk) {
             out = Some(chain(&mut ws, ch, at, at + ch.len() == prompt.len(), vec![])?);
             at += ch.len();
+            if let (2, Some(c2)) = (sessions, chunks2.next()) {
+                let last = at2 + c2.len() == prompt2.len();
+                r2 = step2(&mut ws, c2, &mut at2, last, 0)?.or(r2);
+            }
+        }
+        for c2 in chunks2.filter(|_| sessions == 2) {
+            let last = at2 + c2.len() == prompt2.len();
+            r2 = step2(&mut ws, c2, &mut at2, last, 0)?.or(r2);
         }
         let mut r = out.ok_or_else(|| Error("no token after the prompt".into()))?;
         let t = Instant::now();
         for i in 0..new {
+            // (the second session's step i: drawn as in one process, its logit to the bit)
+            if let Some(f) = r2.as_ref() {
+                let (tok, lo) = (get_u64(&f.head, "token").unwrap_or(u64::MAX) as u32, logit_of(f));
+                if (tok, lo.to_bits()) != (drawn[i].0, drawn[i].1.to_bits()) {
+                    return err(format!(
+                        "workers, the second session's draw {i}: {tok} (logit {lo}) where the stages in one process drew {} ({})",
+                        drawn[i].0, drawn[i].1
+                    ));
+                }
+                r2 = match i + 1 < new {
+                    true => step2(&mut ws, &[tok], &mut at2, true, i + 1)?,
+                    false => None,
+                };
+            }
             let (tok, words) = picked(&r)?;
             let want: Vec<f32> = stl[i].iter().map(|&v| crate::runtime::reference::bf16(v)).collect();
             let lo = logit_of(&r);
@@ -2050,11 +2123,15 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
             }
         }
         println!(
-            "workers: the stages' {new} greedy tokens, each logit to the bit and the bf16 logits the same; {:.2} tokens a second through the pipes",
+            "workers: the stages' {new} greedy tokens, each logit to the bit and the bf16 logits the same{}; {:.2} tokens a second through the pipes",
+            if sessions == 2 { "; the second session's draws the same, each logit to the bit" } else { "" },
             rate(new, t)
         );
-        for mut w in ws {
+        for (k, mut w) in ws.into_iter().enumerate() {
             let (ses, inst) = (w.session.clone(), w.instance.clone());
+            if let Some(h) = second.get(k) {
+                w.call("end_session", vec![("session", text(h))], vec![])?;
+            }
             w.call("end_session", vec![("session", text(&ses))], vec![])?;
             w.call("unload", vec![("instance", text(&inst))], vec![])?;
             w.call("exit", vec![], vec![])?;
@@ -2068,6 +2145,10 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
     println!("all checks passed");
     Ok(())
 }
+
+/// A Mac's rangecheck's second session's sampling: serve's sampler at these settings (the step added a draw).
+#[cfg(all(target_os = "macos", feature = "dev"))]
+const MAC_SAMPLED: [(&str, f64); 4] = [("temperature", 0.8), ("top_p", 0.95), ("top_k", 40.0), ("seed", 7.0)];
 
 /// rangecheck on an NVIDIA GPU: the whole model, the stages in one process and the workers, bit for bit (above).
 #[cfg(feature = "dev")]
@@ -2933,7 +3014,7 @@ mod tests {
     }
 
     /// A Mac's worker (#200): its stage is the Metal backend's, whose boundary is the residual alone, one bf16 tensor [rows, hidden] (every add made), the
-    /// same on every stage; its device is the Apple GPU; sampling and verify are not offered. A model the Metal backend does not run (Qwen3.5's linear
+    /// same on every stage; its device is the Apple GPU; it samples on the host, and verify is not offered. A model the Metal backend does not run (Qwen3.5's linear
     /// attention) does not start, and says so before a weight is read; a pass longer than the Apple GPU's is refused.
     #[cfg(all(feature = "dev", target_os = "macos"))]
     #[test]
@@ -2972,7 +3053,7 @@ mod tests {
         let device = || obj(later.describe()).get("device").map(json::to_compact).unwrap_or_default();
         assert_eq!(device(), device());
         assert_eq!(s(&["limits", "verify_rows"]), "0");
-        assert!(s(&["stage", "sampling"]).contains("no sampling on the Metal backend"), "{}", s(&["stage", "sampling"]));
+        assert!(s(&["stage", "sampling"]).contains("drawn on the host from the row's f32 logits"), "{}", s(&["stage", "sampling"]));
         assert!(too_long.contains("at most 512"), "{too_long}");
         let dir = made("qwen35");
         let e = setup(&dir, "0..1", "64").err().map(|e| e.msg).unwrap_or_default();

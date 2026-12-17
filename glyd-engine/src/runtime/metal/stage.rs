@@ -1,7 +1,9 @@
 //! A range worker's stage on the Apple GPU (M5a, #200): `glyd-engine rangeworker` on a Mac holds its layers as a `MetalModel` cut to them (`model::Cut`)
 //! and answers `glyd-range/1` with it. The boundary is one bf16 tensor, the residual [rows, hidden] with every add made; the last stage's head gives the
-//! greedy token of each of its last rows (argmax of the f32 logits) and the logits as bf16 words where asked. Not on Metal yet, refused in words before a
-//! chunk runs: sampling, verify chunks and their rewind.
+//! greedy token of each of its last rows (argmax of the f32 logits) and the logits as bf16 words where asked; where a chunk asks for sampling, glyd serve's
+//! sampler draws the last row's token on the host from its f32 logits (`Sampler::sample`, the token a GPU's view of the row gives seed for seed). A stage
+//! holds a slot a session (`--sessions`), each its own keys and values. Not on Metal yet, refused in words before a chunk runs: verify chunks and their
+//! rewind.
 use super::gpu::Gpu;
 use super::model::{Cut, MetalModel, StageIn, StageOut, Weights, HEAD_ROWS};
 use crate::dynamic::range::StageEngine;
@@ -28,7 +30,8 @@ impl MetalStage {
     pub fn load(dir: &Path, layout: Option<Layout>, st: crate::dynamic::Stage, ctx: usize, chunk: usize, sessions: usize) -> Result<MetalStage> {
         let weights = match (dir.join("glyd.json").exists(), layout) {
             (true, _) => Weights::Saved,
-            (false, None) => Weights::Release,
+            // (penguin's layouts are lossless: on the Apple GPU the release's own tensors, as stored; `glyd cluster` names penguin's layout)
+            (false, None | Some(Layout::Tiered | Layout::Compact | Layout::Twelve)) => Weights::Release,
             (false, Some(l)) => {
                 return err(format!(
                     "{}: packed at {} as it loads: the Metal backend runs a release's own tensors or a save's packs (save it at that level first)",
@@ -48,9 +51,12 @@ impl MetalStage {
         if m.cut != (Cut { layers: st.layers, first: st.first, last: st.last }) {
             return err(format!("layers {}..{}: the Metal backend counts the model's layers otherwise ({:?})", st.layers.0, st.layers.1, m.cut));
         }
-        if m.chunk_tokens() < chunk {
+        // (a chunk longer than a pass of these layers at this context (`MetalModel::chunk_tokens`, sized under the GPU's deadline) runs as several
+        // passes, `stage_rows`; the head's rows are one pass's)
+        if chunk > super::model::CHUNK || m.chunk_tokens() < HEAD_ROWS.min(chunk) {
             return err(format!(
-                "--chunk {chunk}: a pass of these layers on this Apple GPU is sized to {} tokens at {ctx} positions (a shorter --chunk or --ctx)",
+                "--chunk {chunk}: a chunk on this Apple GPU is at most {} tokens, and a pass of these layers at {ctx} positions is sized to {} (a shorter --ctx)",
+                super::model::CHUNK,
                 m.chunk_tokens()
             ));
         }
@@ -155,17 +161,39 @@ impl StageEngine for MetalStage {
     }
 
     fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
-        let input = match self.m.cut.first {
-            true => StageIn::Tokens(tokens),
-            false => StageIn::Rows(io),
-        };
+        let d = self.m.desc.hidden;
+        let t = if self.m.cut.first { tokens.len() } else { io.len() / d.max(1) };
         // (the last stage runs its head on at least its last row; `head` 0 asks for none, whose logits are then not kept)
-        let out = self.m.stage(self.slot, input, at, head.clamp(1, HEAD_ROWS))?;
+        let h = head.clamp(1, HEAD_ROWS);
+        // (passes of at most `chunk_tokens` tokens, the last of at least the head's rows: a pass is sized under the GPU's deadline at the context's end)
+        let most = self.m.chunk_tokens().max(1);
+        if h > most {
+            return err(format!("the head's {h} rows, where a pass of these layers is {most} tokens"));
+        }
+        let mut cuts: Vec<usize> = (0..t).step_by(most).chain([t]).collect();
+        if let [.., a, b] = cuts[..] {
+            if b - a < h && b >= h {
+                let n = cuts.len();
+                cuts[n - 2] = b - h;
+            }
+        }
+        cuts.dedup();
         self.head.clear();
-        match out {
-            StageOut::Rows(r) => *io = r,
-            StageOut::Logits(l) if head > 0 => self.head = l,
-            StageOut::Logits(_) => {}
+        let mut rows: Vec<u16> = Vec::new();
+        for w in cuts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let input = match self.m.cut.first {
+                true => StageIn::Tokens(&tokens[a..b]),
+                false => StageIn::Rows(&io[a * d..b * d]),
+            };
+            match self.m.stage(self.slot, input, at + a, h.min(b - a))? {
+                StageOut::Rows(r) => rows.extend(r),
+                StageOut::Logits(l) if head > 0 && b == t => self.head = l,
+                StageOut::Logits(_) => {}
+            }
+        }
+        if !self.m.cut.last {
+            *io = rows;
         }
         Ok(())
     }
@@ -189,8 +217,13 @@ impl StageEngine for MetalStage {
         Ok((picks, w))
     }
 
-    fn draw(&mut self, _row: usize, _sm: &mut crate::sampler::Sampler) -> Result<(u32, f32)> {
-        Err(Error("sampling: not on the Metal backend yet".into()))
+    fn draw(&mut self, row: usize, sm: &mut crate::sampler::Sampler) -> Result<(u32, f32)> {
+        let l = self.head.get(row).ok_or_else(|| Error(format!("row {row} of the head's {}", self.head.len())))?;
+        // (the row read and drawn on the host by serve's sampler, as one GPU's scheduler draws where it reads a row: `sched::draw_row`)
+        crate::sampler::DRAWS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let t = sm.sample(l);
+        let logit = l.get(t as usize).copied().ok_or_else(|| Error(format!("the sampler drew token {t} of a row of {}", l.len())))?;
+        Ok((t, logit))
     }
 }
 
@@ -233,6 +266,27 @@ mod tests {
         let mut s1 = MetalStage::load(&dir, None, st(1, 3), 256, 16, 1).unwrap();
         let refused = MetalStage::load(&dir, Some(Layout::Int6), st(0, 1), 256, 16, 1).err().map(|e| e.msg).unwrap_or_default();
         let too_long = MetalStage::load(&dir, None, st(0, 1), 256, 1024, 1).err().map(|e| e.msg).unwrap_or_default();
+        // (a chunk longer than a pass of the stage runs as several passes, the last of at least the head's rows: the boundary and the head's logits are
+        // one pass's, to the bit)
+        let (mut a0, mut a1) = (MetalStage::load(&dir, None, st(0, 1), 256, 16, 1).unwrap(), MetalStage::load(&dir, None, st(1, 3), 256, 16, 1).unwrap());
+        let (mut b0, mut b1) = (MetalStage::load(&dir, None, st(0, 1), 256, 16, 1).unwrap(), MetalStage::load(&dir, None, st(1, 3), 256, 16, 1).unwrap());
+        b0.m.set_chunk(3);
+        b1.m.set_chunk(4);
+        let toks: Vec<u32> = (0..11).map(|i| (i * 37 + 5) % 512).collect();
+        let (mut ia, mut ib) = (Vec::new(), Vec::new());
+        a0.stage_rows(&toks, 0, &mut ia, 0).unwrap();
+        b0.stage_rows(&toks, 0, &mut ib, 0).unwrap();
+        assert_eq!(ia, ib, "the boundary in passes of 3");
+        a1.stage_rows(&[], 0, &mut ia, 3).unwrap();
+        b1.stage_rows(&[], 0, &mut ib, 3).unwrap();
+        let bits = |e: &MetalStage| e.head.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!((b1.head.len(), bits(&a1)), (3, bits(&b1)), "the head in passes of 4, the last of 3 rows at least");
+        // (and on: one more token each)
+        a0.stage_rows(&[7], 11, &mut ia, 0).unwrap();
+        b0.stage_rows(&[7], 11, &mut ib, 0).unwrap();
+        a1.stage_rows(&[], 11, &mut ia, 1).unwrap();
+        b1.stage_rows(&[], 11, &mut ib, 1).unwrap();
+        assert_eq!(bits(&a1), bits(&b1));
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(refused.contains("save it at that level first"), "{refused}");
         assert!(too_long.contains("--chunk 1024"), "{too_long}");
@@ -254,8 +308,26 @@ mod tests {
             assert!(row.iter().all(|&v| v <= row[tok as usize]), "row {r}");
         }
         assert!(s1.head_out(4, false).is_err());
-        let mut sm = crate::sampler::Sampler::new(crate::sampler::Params::default(), &[1]);
-        assert!(s1.draw(0, &mut sm).unwrap_err().msg.contains("Metal backend"));
+        // (a draw is serve's sampler's on the row: greedy at temperature 0, else `Sampler::sample`'s token for the seed, and that token's logit)
+        let row_of = |r: usize| -> Vec<f32> { w[r * 512..(r + 1) * 512].iter().map(|&h| f32::from_bits((h as u32) << 16)).collect() };
+        let greedy = crate::sampler::Params { temperature: 0.0, ..crate::sampler::Params::default() };
+        let (t, l) = s1.draw(2, &mut crate::sampler::Sampler::new(greedy, &[])).unwrap();
+        assert_eq!((t, l), picks[2]);
+        let warm = crate::sampler::Params { temperature: 0.9, top_p: 0.95, seed: 7, ..crate::sampler::Params::default() };
+        let mut drawn = Vec::new();
+        for step in 0..6 {
+            let mut sm = crate::sampler::Sampler::new(warm.clone(), &[]);
+            sm.skip(step);
+            let (t, l) = s1.draw(2, &mut sm).unwrap();
+            let mut want = crate::sampler::Sampler::new(warm.clone(), &[]);
+            want.skip(step);
+            assert_eq!(t, want.sample(&s1.head[2]), "step {step}");
+            assert_eq!(l.to_bits(), s1.head[2][t as usize].to_bits());
+            assert_eq!(crate::runtime::reference::bf16(l), row_of(2)[t as usize]);
+            drawn.push(t);
+        }
+        assert!(drawn.iter().any(|&t| t != picks[2].0), "a warm draw is not always the greedy token: {drawn:?}");
+        assert!(s1.draw(3, &mut crate::sampler::Sampler::new(warm, &[])).is_err());
         assert!(s1.verify_rows(&[1], 4, &mut io, 1).unwrap_err().msg.contains("Metal backend"));
         assert!(s1.rewind(1).unwrap_err().msg.contains("Metal backend"));
         assert_eq!(s1.verified(), None);
