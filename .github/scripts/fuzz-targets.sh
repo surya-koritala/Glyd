@@ -21,6 +21,7 @@ targets_of() {
     glyd-engine/src/tok.rs) echo "tokenizer" ;;
     glyd-engine/src/tools.rs) echo "tool_calls chat_request" ;;
     glyd-engine/src/audio.rs) echo "wav" ;;
+    glyd-engine/src/vision.rs) echo "image_grid" ;;
     glyd-engine/src/weights.rs) echo "config pack_dir" ;;
     glyd-engine/src/plan.rs) echo "config machine" ;;
     glyd-engine/src/glm.rs | glyd-engine/src/kimi.rs | glyd-engine/src/nemotron.rs | glyd-engine/src/qwen35.rs | glyd-engine/src/qwen4x.rs | glyd-engine/src/deepseek_v4.rs) echo "config" ;;
@@ -52,6 +53,7 @@ if [ "${1:-}" = "--selftest" ]; then
   check "gguf" glyd-engine/src/gguf.rs
   check "wav" glyd-engine/src/audio.rs
   check "kv_file" glyd-engine/src/server/kvfile.rs
+  check "image_grid" glyd-engine/src/vision.rs
   check "strftime" fuzz/fuzz_targets/strftime.rs
   check "all" glyd-engine/src/plan.rs fuzz/Cargo.toml
   check "all" glyd-gpu/src/json.rs

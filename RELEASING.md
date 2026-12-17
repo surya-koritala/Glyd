@@ -65,8 +65,10 @@ while. The rule of what may serve side by side:
 - **Packs and the cache volume**: a release reads every pack format the releases before it wrote (`packcheck`, and the codec's formats in
   `tests/format_compat.rs`); the release before need not read a format the new one writes. Replicas of two releases that share one cache volume
   (ReadWriteMany) are safe where the new release's notes name no new pack format; otherwise give the new release its own volume for the roll.
-- **One `glyd cluster` or Starlings group, and range workers**: one release across the group. Nothing refuses a pair of releases there yet (the
-  handshake that names both versions is open work): upgrade a group whole.
+- **One `glyd cluster` or Starlings group, and range workers**: one release across the group. `glyd cluster up` and `join` carry each machine's
+  release in the join code and the approval code, and refuse two releases at the start, naming both (a machine on a release before this check
+  is refused as such). The cluster's lower-level commands (`invite`, `join` with an invitation file, `approve`) do not check it: upgrade a group
+  whole. A range worker is its own machine's engine, so it is that machine's release.
 
 Each release's full CI run (the one `release_ready.sh` requires on its commit) serves the latest published release beside the commit's engine on a
 small random model on the CPU, one after the other, and fails on a broken rule (`scripts/release_skew_check.sh OLDER NEWER`): `api` the same, every
