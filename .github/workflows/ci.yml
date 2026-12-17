@@ -227,8 +227,9 @@ jobs:
         run: |
           if [ "$GITHUB_HOSTED" != true ] && [[ "$CPU" == *glyd-aws-heavy* ]]; then
             # (an AWS CPU machine: three parts on three of its runners, each from its own copy of the warm build. Measured there on 2026-12-17: the
-            # engine's test build from the warm incremental state 139 s, the library's tests at 48 threads in one job 310 s, so one part was 7.5 minutes)
-            parts='[{"part":"a","lib":"logits:: costs::"},{"part":"b","lib":"plan:: runtime::"},{"part":"c","rest":true,"targets":true,"glyd":true,"pack":true,"route":true,"linked":true,"skew":true}]'
+            # engine's test build from the warm incremental state 139 s, the library's tests at 48 threads in one job 310 s, so one part was 7.5 minutes;
+            # batch 1362: part c with the rest of the library, the programs' and the linked glyd's builds was 7.8 minutes, so they are two parts)
+            parts='[{"part":"a","lib":"logits:: costs::"},{"part":"b","lib":"plan:: runtime::"},{"part":"c","rest":true},{"part":"d","targets":true,"glyd":true,"pack":true,"route":true,"linked":true,"skew":true}]'
           elif [ "$GITHUB_HOSTED" = true ]; then
             parts='[{"part":"logits","lib":"logits::"},{"part":"plan-fit","lib":"plan::tests::fit::"},{"part":"plan","lib":"plan:: runtime:: costs::","skip":"plan::tests::fit::"},{"part":"rest","rest":true},{"part":"targets","targets":true},{"part":"glyd-pack","pack":true,"skew":true},{"part":"glyd-route","route":true},{"part":"glyd-linked","linked":true}]'
           else
@@ -1855,11 +1856,16 @@ jobs:
   # dependency policy of the whole workspace and of the fuzz crate. The gate's where a change touches starlings/ (a pull request's or main's). Every OS, the Windows partitions and the daemon lifecycle
   # run nightly and on a pull request labeled full-ci (starlings-ci.yml).
   starlings:
-    name: Starlings (tests, lint, dependency policy)
+    name: Starlings (${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.starlings == 'true'
     runs-on: ${{ (vars.CI_RUNNER || vars.AWS_RUNNERS) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.AWS_CI == 'on' && vars.CI_RUNNER || needs.changes.outputs.pccpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the PC's runners only: its tests need the PC's systemd; never for a fork)
     timeout-minutes: 20
+    # (two jobs side by side: it was one of 7.8 minutes in batch 1362, the longest of a five-minute gate; every step runs in exactly one)
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["tests, lint, dependency policy", "every feature"]
     env:
       RUSTFLAGS: -D warnings
       RUSTDOCFLAGS: -D warnings
@@ -1896,6 +1902,7 @@ jobs:
           shared-key: starlings
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Dependency policy
+        if: matrix.part == 'tests, lint, dependency policy'
         run: |
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
             https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz -o "$RUNNER_TEMP/cargo-deny.tar.gz"
@@ -1905,18 +1912,22 @@ jobs:
           "$deny" --workspace --locked check --deny warnings
           "$deny" --manifest-path starlings/fuzz/Cargo.toml --config starlings/fuzz/deny.toml --locked check --deny warnings
       - name: Formatting
+        if: matrix.part == 'tests, lint, dependency policy'
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path starlings/fuzz/Cargo.toml --all -- --check
       - name: Lint (default features, then every feature)
+        if: matrix.part == 'tests, lint, dependency policy'
         run: |
           cargo clippy -p 'starlings-*' --all-targets --locked -- -D warnings
           cargo clippy -p 'starlings-*' --all-targets --all-features --locked -- -D warnings
       - name: Tests
+        if: matrix.part == 'tests, lint, dependency policy'
         run: |
           umask 077  # (the directories the tests make are private whatever the runner's umask)
           cargo test -p 'starlings-*' --locked -- --nocapture
       - name: Tests with every feature (the development backend), the daemon with the stand-in engine
+        if: matrix.part == 'every feature'
         run: |
           umask 077
           cargo test -p starlings-cli -p starlings-adapters --all-features --lib --bins --test cli --locked -- --nocapture
