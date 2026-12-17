@@ -173,6 +173,14 @@ impl ClientResponse {
     /// One terminal error before headers, through the same live authorization gate.
     /// Callers supply a redacted message, never backend diagnostics or request data.
     pub fn fail(self, error: &starlings_protocol::WireError) -> Result<()> {
+        self.fail_after(error, None)
+    }
+    /// As `fail`, telling the client when to send the request again (`Retry-After: SECONDS`):
+    /// a queue that was full, or a wait that ran out (#1308).
+    pub fn fail_retry(self, error: &starlings_protocol::WireError, seconds: u32) -> Result<()> {
+        self.fail_after(error, Some(seconds))
+    }
+    fn fail_after(self, error: &starlings_protocol::WireError, retry: Option<u32>) -> Result<()> {
         use starlings_protocol::ErrorDetailCode::*;
         let status = match error.error.code {
             InvalidRequest | UnsupportedModel | UnsupportedProfile | UnsupportedFeature => {
@@ -185,18 +193,23 @@ impl ClientResponse {
             DeadlineExceeded => "504 Gateway Timeout",
             Internal => "500 Internal Server Error",
         };
-        self.json_status(
+        let retry = retry.map_or_else(String::new, |s| format!("Retry-After: {s}\r\n"));
+        self.json_headers(
             status,
+            &retry,
             &starlings_protocol::encode(error, starlings_protocol::FixtureMode::Reject)?,
         )
     }
-    fn json_status(mut self, status: &'static str, bytes: &[u8]) -> Result<()> {
+    fn json_status(self, status: &'static str, bytes: &[u8]) -> Result<()> {
+        self.json_headers(status, "", bytes)
+    }
+    fn json_headers(mut self, status: &'static str, more: &str, bytes: &[u8]) -> Result<()> {
         if bytes.len() > starlings_protocol::MAX_JSON_BYTES {
             return Err(Error::Capacity);
         }
         starlings_protocol::parse_json(bytes)?;
         let header = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{more}\r\n",
             bytes.len()
         );
         self.output.send(&[header.as_bytes(), bytes])?;
@@ -403,6 +416,48 @@ mod tests {
             reader.read_to_end(&mut bytes).unwrap();
             assert!(bytes.is_empty());
         }
+    }
+    /// #1308: a request refused for want of a session is answered 503 with Retry-After.
+    #[test]
+    fn a_retryable_refusal_says_when_to_send_again() {
+        use std::{io::Read, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let grant = Arc::new(
+            Grant::new(
+                String::new(),
+                "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+                Scope {
+                    model: starlings_protocol::byte_digest(b"synthetic"),
+                    action: Action::Infer,
+                },
+                now().unwrap() + 60,
+            )
+            .unwrap(),
+        );
+        let response = ClientResponse::new(listener.accept().unwrap().0, grant).unwrap();
+        response
+            .fail_retry(
+                &starlings_protocol::WireError {
+                    error: starlings_protocol::ErrorDetail {
+                        code: starlings_protocol::ErrorDetailCode::CapacityUnavailable,
+                        message: "Busy".into(),
+                        request_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+                        retryable: true,
+                    },
+                },
+                1,
+            )
+            .unwrap();
+        let mut reply = String::new();
+        reader.read_to_string(&mut reply).unwrap();
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
+        assert!(head.contains("\r\nRetry-After: 1"), "{head}");
+        assert!(body.contains("CAPACITY_UNAVAILABLE"), "{body}");
     }
     #[test]
     fn invalid_events_capacity_and_deadlines_close_output_permanently() {

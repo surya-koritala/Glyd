@@ -71,6 +71,17 @@ fn stage_port(stage: usize) -> u16 {
     base() + 19 + 10 * stage as u16
 }
 const CHUNK: u32 = 32;
+/// The plan stage's budgets beside what the engine plans of a stage's GPU (`cluster_plan::Plan`'s
+/// bytes, every session's keys and values in it): a state budget and a safety reserve, held once
+/// for the stage with those bytes (`held`), and a scratch budget, the inputs one request holds at
+/// once, which is all a request reserves of its own (#1308).
+const STATE_BUDGET: u64 = 256 << 20;
+const SCRATCH_BUDGET: u64 = 64 << 20;
+const SAFETY_RESERVE: u64 = 512 << 20;
+/// What a stage the engine plans `bytes` of holds once, for every session (#1308).
+fn held(bytes: u64) -> u64 {
+    bytes.saturating_add(STATE_BUDGET + SAFETY_RESERVE)
+}
 
 struct Options {
     model: PathBuf,
@@ -982,6 +993,8 @@ fn stage_route(
         // The core's bookkeeping limit: what the plan gives the stage on its GPU (the engine's
         // plan counts every session).
         engine_bytes_limit: starlings_protocol::Decimal(bytes.max(1)),
+        // (set where the stage is placed: `local_stage`)
+        stage_bytes: starlings_protocol::Decimal(0),
         environment,
         gpu_library_sha256: o.gpu_lib.as_deref().map(digest).transpose()?,
         head_rows: if last { (o.drafts() + 1).min(CHUNK) } else { 0 },
@@ -990,6 +1003,8 @@ fn stage_route(
         layout: o.form.layout.clone(),
         fp8_coded: o.form.fp8_coded,
         plan: None,
+        // (set where the stage is placed, once the next stage's addresses are known)
+        reach: Vec::new(),
     })
 }
 
@@ -1162,7 +1177,7 @@ fn local_stage(
     o: &Options,
     total: u32,
     range: [u32; 2],
-    bytes: u64,
+    (limit, planned): (u64, u64),
     addresses: (IpAddr, IpAddr, u16, usize),
     describe_dir: &Path,
     plan: Option<&Digest>,
@@ -1171,7 +1186,23 @@ fn local_stage(
     if range[0] >= range[1] || range[1] > total {
         return Err("stage layers are outside this model".into());
     }
-    let mut stage = stage_route(o, Some(total), range, bytes, addresses)?;
+    let mut stage = stage_route(o, Some(total), range, limit, addresses)?;
+    // (#1308: the stage's memory once, for every session, and each session's own beside it)
+    stage.stage_bytes = starlings_protocol::Decimal(held(planned));
+    let most = u64::from(o.sessions)
+        .saturating_mul(SCRATCH_BUDGET)
+        .saturating_add(stage.stage_bytes.0);
+    if most > limit {
+        return Err(format!(
+            "layers {}..{} need about {} here with {} session(s) (the plan's {}, its margins and              each session's inputs), where this GPU had {} free: less context, fewer sessions,              or another machine",
+            range[0],
+            range[1],
+            gib(most),
+            o.sessions,
+            gib(planned),
+            gib(limit)
+        ));
+    }
     let described = describe(&stage, describe_dir)?;
     if described["model"]["layers"].as_u64() != Some(u64::from(total)) {
         return Err("the engine reads a different layer count for this stage".into());
@@ -1204,6 +1235,84 @@ fn launch<T: serde::Serialize>(
         .chain(extra.iter().copied())
         .collect();
     daemons.start(dir, &args)
+}
+
+/// #1310: how long `up` waits for each stage to say it reached the next stage, once all are
+/// loaded (each tries every second), and for this machine to reach another's stage.
+const REACH_WAIT: Duration = Duration::from_secs(60);
+
+/// TCP ports `first..=first + count - 1` as words: one port, or a range.
+fn port_words(first: u16, count: u32) -> String {
+    match count {
+        0 | 1 => first.to_string(),
+        n => format!("{first}-{}", u32::from(first) + n - 1),
+    }
+}
+
+/// #1310: the ports each machine of a cluster on `hosts` (machine 1's first) accepts, and from
+/// which machine, for `sessions` sessions: the first machine the cluster's port from every other
+/// and its stage's data ports from the last machine; every other machine its stage's port from
+/// the first (each request) and its data ports from the machine before it. A line a machine.
+fn ports(hosts: &[IpAddr], sessions: u32) -> Vec<String> {
+    let n = hosts.len();
+    let name = |k: usize| format!("machine {} ({})", k + 1, hosts[k]);
+    let data = |k: usize| port_words(stage_port(k) + 1, sessions);
+    (0..n)
+        .map(|k| match k {
+            0 => format!(
+                "{}: TCP {} from every other machine (the cluster), {} from {} (stage 0's data)",
+                name(0),
+                registry_port(),
+                data(0),
+                name(n - 1)
+            ),
+            k => format!(
+                "{}: TCP {} from {} (requests), {} from {} (stage {k}'s data)",
+                name(k),
+                stage_port(k),
+                name(0),
+                data(k),
+                name(k - 1)
+            ),
+        })
+        .collect()
+}
+
+/// Prints `ports`, for a cluster of more than one machine.
+fn print_ports(hosts: &[IpAddr], sessions: u32) {
+    if hosts.len() < 2 {
+        return;
+    }
+    println!("  ports each machine accepts (a firewall between them must let these through):");
+    for line in ports(hosts, sessions) {
+        println!("    {line}");
+    }
+}
+
+/// A stage's sample (`cluster resources NODE`), as the first machine's registry holds it.
+fn sample_of(coordinator: &Path, node: &str) -> serde_json::Value {
+    cli(coordinator, &["cluster", "resources", node])
+        .ok()
+        .and_then(|v| {
+            serde_json::from_str::<serde_json::Value>(v.strip_prefix("RESOURCES: ")?.trim()).ok()
+        })
+        .map(|v| v["sample"]["capabilities"].clone())
+        .unwrap_or_default()
+}
+
+/// What a stage's sample says of its `StageRoute::reach` (#1310): None where it says nothing
+/// (it was given none), else whether it reached every one. Only that is read: the places named
+/// when one is not reached are this machine's own (the plan's), never the other machine's words.
+fn reached(sample: &serde_json::Value) -> Option<bool> {
+    let profiles = sample["backends"][0]["execution_profiles"].as_array()?;
+    profiles.iter().filter_map(|p| p.as_str()).find_map(|p| {
+        if p == crate::routes::REACH_PROFILE {
+            Some(true)
+        } else {
+            p.starts_with(crate::routes::UNREACHED_PROFILE)
+                .then_some(false)
+        }
+    })
 }
 
 /// Waits, a step at a time, until `ready` says so; `what` names it in the error.
@@ -1400,6 +1509,10 @@ struct SavedJoin {
     /// The cluster plan's digest (`plan_check`), reported back to the first machine (#1297).
     #[serde(default)]
     plan: Option<Digest>,
+    /// Where this stage's requests connect (`StageRoute::reach`, #1310); absent in a record
+    /// before it (then not tried).
+    #[serde(default)]
+    reach: Vec<SocketAddr>,
 }
 
 /// The stages of `--machines N`: two on one machine, else one a machine.
@@ -1709,6 +1822,10 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             "  plan check {} (each machine shows it)",
             short(&plan_check(&plan.form, &plan.ranges, &manifest)?)
         );
+        let hosts: Vec<IpAddr> = std::iter::once(host)
+            .chain(peers.iter().map(|p| p.host))
+            .collect();
+        print_ports(&hosts, o.sessions);
         let plan_code = encode(&PlanCode {
             nodes: std::iter::once(nodes[0].clone())
                 .chain(peers.iter().map(|p| p.node.clone()))
@@ -1801,7 +1918,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             &o,
             layers,
             ranges[k],
-            limits[k],
+            (limits[k], bytes[k]),
             (control, host, stage_port(k), gpu),
             &describe_dir,
             Some(&check),
@@ -1825,6 +1942,13 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             },
         })
         .collect();
+    // (#1310: each stage here tries where its requests connect, the next stage's data listeners)
+    for (k, (_, stage)) in locals.iter_mut().enumerate() {
+        let next = &endpoints[(k + 1) % stages];
+        stage.reach = std::iter::once(next.data)
+            .chain(next.more_data.iter().copied())
+            .collect();
+    }
     let engines: Vec<Digest> = (0..stages)
         .map(|k| match k.checked_sub(1).and_then(|i| remotes.get(i)) {
             Some(r) => r.engine.clone(),
@@ -1848,9 +1972,9 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 "owns_embedding": i == 0, "owns_final_norm_and_head": i + 1 == stages,
                 "memory_pool_id": "cuda:0",
                 "resident_bytes": bytes[i].to_string(),
-                "state_budget_bytes": (256u64 << 20).to_string(),
-                "scratch_budget_bytes": (64u64 << 20).to_string(),
-                "safety_reserve_bytes": (512u64 << 20).to_string(),
+                "state_budget_bytes": STATE_BUDGET.to_string(),
+                "scratch_budget_bytes": SCRATCH_BUDGET.to_string(),
+                "safety_reserve_bytes": SAFETY_RESERVE.to_string(),
             })
         })
         .collect();
@@ -1873,7 +1997,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         version: Version,
         listen: chat_address().parse().map_err(|_| "chat address")?,
         plan,
-        stages: endpoints,
+        stages: endpoints.clone(),
         chunk_tokens: CHUNK,
         max_output_tokens: o.max_output(),
         lifetime_ms: 60_000,
@@ -1942,16 +2066,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             Duration::from_secs(900),
             &format!("stage {k}'s ready sample from {place}"),
             || {
-                sample = cli(coordinator, &["cluster", "resources", node])
-                    .ok()
-                    .and_then(|v| {
-                        serde_json::from_str::<serde_json::Value>(
-                            v.strip_prefix("RESOURCES: ")?.trim(),
-                        )
-                        .ok()
-                    })
-                    .map(|v| v["sample"]["capabilities"].clone())
-                    .unwrap_or_default();
+                sample = sample_of(coordinator, node);
                 failed = sample["state"] == "failed";
                 failed || sample["state"] == "ready"
             },
@@ -1968,6 +2083,72 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         // are the stage's own word: an honest stage given another plan, or an older one without
         // them, is caught; one that says what it does not run is not.)
         same_plan(&sample, (&check, ranges[k], &o.form), &place)?;
+    }
+    // (#1310) Every path a request takes is tried before READY, and one that is closed is named:
+    // this machine's requests to each other machine's stage, and each stage's connection to the
+    // next (the last stage's to the first, which a firewall closed on the first run over two
+    // machines: both said READY, and every request failed).
+    let place_of = |k: usize| match k.checked_sub(1).and_then(|i| remotes.get(i)) {
+        Some(r) => format!("machine {} ({})", k + 1, r.host),
+        None if many => format!("this machine ({host})"),
+        None => "this machine".into(),
+    };
+    let hosts: Vec<IpAddr> = std::iter::once(host)
+        .chain(remotes.iter().map(|r| r.host))
+        .collect();
+    let opened = |what: String| {
+        if many {
+            let table: Vec<String> = ports(&hosts, o.sessions)
+                .into_iter()
+                .map(|l| format!("\n  {l}"))
+                .collect();
+            format!(
+                "{what}: every request would fail. Let it through (a firewall rule), then start \
+                 again; each machine accepts:{}",
+                table.concat()
+            )
+        } else {
+            format!("{what}: every request would fail")
+        }
+    };
+    for (k, stage) in endpoints.iter().enumerate().skip(1) {
+        if k.checked_sub(1).and_then(|i| remotes.get(i)).is_none() {
+            continue;
+        }
+        let endpoint = stage.endpoint;
+        wait(&stop, REACH_WAIT, "", || {
+            std::net::TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)).is_ok()
+        })
+        .map_err(|_| {
+            opened(format!(
+                "this machine ({host}) cannot reach {} at {endpoint} (TCP {}, where stage {k} \
+                 takes this machine's requests)",
+                place_of(k),
+                endpoint.port()
+            ))
+        })?;
+    }
+    for (k, node) in nodes[..stages].iter().enumerate() {
+        let next = (k + 1) % stages;
+        // (a stage given no places to try says nothing)
+        wait(&stop, REACH_WAIT, "", || {
+            reached(&sample_of(coordinator, node)).unwrap_or(true)
+        })
+        .map_err(|_| {
+            let at = &endpoints[next];
+            let places: Vec<String> = std::iter::once(at.data)
+                .chain(at.more_data.iter().copied())
+                .map(|a| a.to_string())
+                .collect();
+            opened(format!(
+                "{} cannot reach {} at {} (TCP {}, where stage {next} takes the data of stage \
+                 {k})",
+                place_of(k),
+                place_of(next),
+                places.join(", "),
+                port_words(stage_port(next) + 1, o.sessions)
+            ))
+        })?;
     }
     // (#1297) Every stage at once, as the coordinator issues a request: each restarted worker's
     // first heartbeat starts a new registry epoch (one each six seconds), which withdraws every
@@ -2270,6 +2451,22 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         "  plan check {} (the first machine shows it)",
         short(&check)
     );
+    print_ports(&plan.hosts, o.sessions);
+    // (#1310: where this stage's requests connect: the next stage's data listeners, at the ports
+    // the stage's place gives. The last stage's next is the first machine's, whose address is
+    // the one this machine enrolled with; any other is refused before anything is tried.)
+    let next = (index + 1) % stages;
+    if next == 0 && plan.hosts[0] != endpoint.ip() {
+        return Err(format!(
+            "the plan code names {} as the first machine, which this machine joined at {}: it is \
+             not this cluster's plan code",
+            plan.hosts[0],
+            endpoint.ip()
+        ));
+    }
+    let reach = (0..o.sessions as u16)
+        .map(|s| SocketAddr::from((plan.hosts[next], stage_port(next) + 1 + s)))
+        .collect();
     let range = planned.ranges[index];
     confirm(
         &format!("Serve layers {}..{} here?", range[0], range[1]),
@@ -2288,6 +2485,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         manifest: o.model_files.clone(),
         form: o.form.clone(),
         plan: Some(check),
+        reach,
     };
     write(state, "join.json", &saved)?;
     serve(&o, state, &worker, &saved, layers, stop)
@@ -2301,15 +2499,16 @@ fn serve(
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     let [start, end] = saved.range;
-    let (stage, _) = local_stage(
+    let (mut stage, _) = local_stage(
         o,
         layers,
         saved.range,
-        saved.limit,
+        (saved.limit, saved.bytes),
         (saved.host, saved.host, stage_port(saved.index as usize), 0),
         &state.join("describe"),
         saved.plan.as_ref(),
     )?;
+    stage.reach = saved.reach.clone();
     let mut daemons = Daemons(Vec::new());
     launch(
         &mut daemons,
@@ -2340,6 +2539,64 @@ fn serve(
 
 #[cfg(test)]
 mod tests {
+    /// #1310: the ports each machine accepts, and from which, as `up` and `join` print them: the
+    /// first machine the cluster's port from every other and stage 0's data ports from the last
+    /// (the path the first run over two machines found closed); every other machine its stage's
+    /// port from the first and its data ports from the one before it.
+    #[test]
+    fn the_ports_each_machine_accepts_are_named_with_their_sources() {
+        if std::env::var_os("STARLINGS_TEST_PORT_BASE").is_some() {
+            return;
+        }
+        let hosts: Vec<std::net::IpAddr> = ["10.0.0.4", "10.0.0.5", "10.0.0.6"]
+            .iter()
+            .map(|h| h.parse().unwrap())
+            .collect();
+        assert_eq!(
+            super::ports(&hosts[..2], 2),
+            [
+                "machine 1 (10.0.0.4): TCP 9741 from every other machine (the cluster), \
+                 9761-9762 from machine 2 (10.0.0.5) (stage 0's data)",
+                "machine 2 (10.0.0.5): TCP 9770 from machine 1 (10.0.0.4) (requests), 9771-9772 \
+                 from machine 1 (10.0.0.4) (stage 1's data)",
+            ]
+        );
+        let three = super::ports(&hosts, 1);
+        assert!(three[0].ends_with("9761 from machine 3 (10.0.0.6) (stage 0's data)"));
+        assert_eq!(
+            three[2],
+            "machine 3 (10.0.0.6): TCP 9780 from machine 1 (10.0.0.4) (requests), 9781 from \
+             machine 2 (10.0.0.5) (stage 2's data)"
+        );
+    }
+    /// #1310: what a stage's sample says of the places it tries: every one reached, not every
+    /// one, or nothing (none given); the places it names are not read.
+    #[test]
+    fn a_stage_says_whether_it_reached_its_places() {
+        let sample =
+            |words: &[&str]| serde_json::json!({"backends": [{"execution_profiles": words}]});
+        assert_eq!(super::reached(&sample(&["glyd-range"])), None);
+        assert_eq!(
+            super::reached(&sample(&["glyd-range", "glyd-reach:ok"])),
+            Some(true)
+        );
+        assert_eq!(
+            super::reached(&sample(&[
+                "glyd-range",
+                "glyd-unreached:10.0.0.4:9761\u{1b}[2J"
+            ])),
+            Some(false)
+        );
+        let places: Vec<std::net::SocketAddr> = vec![
+            "10.0.0.4:9761".parse().unwrap(),
+            "[fd00::1]:9762".parse().unwrap(),
+        ];
+        assert_eq!(
+            crate::stage::reach_profile(&places),
+            "glyd-unreached:10.0.0.4:9761,[fd00::1]:9762"
+        );
+        assert_eq!(crate::stage::reach_profile(&[]), "glyd-reach:ok");
+    }
     use super::*;
 
     /// A member is the kind its own engine describes its stages on: a machine whose code says
