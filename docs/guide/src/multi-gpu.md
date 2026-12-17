@@ -93,6 +93,8 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
 - It opens a web UI and an OpenAI-style `/v1/chat/completions` on loopback (port 9750).
 - It answers as many requests at once as `--sessions` (1 or 2); each stage's memory is held once for all of them. One more
   request waits its turn (at most 16 waiting, for at most 60 s); past that it is answered 503 with `Retry-After`.
+- Every session has its own keys and values on every stage, for the whole context. Where the sessions asked do not all fit
+  beside the layers (a long `--ctx` at a lossy level), `up` refuses before any stage loads and says how many fit.
 - The machines need one LAN with private addresses, and a request crosses every machine in a ring: the last stage sends to the
   first. The first machine accepts TCP 9741 (the cluster) from every other machine and its stage's data ports (9761, and 9762
   with two sessions) from the last machine; machine k+1 accepts its stage's port (9760 + 10k) from the first machine and its
