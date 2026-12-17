@@ -2930,6 +2930,17 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
     if draft.is_none() {
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
+        // (no draft model: prompt lookup drafts a reply that runs alone, where the model's state can be gone back in; --no-draft runs without it)
+        if !a.has("no-draft") {
+            let line = match e.set_lookup(Some(crate::draft::PromptLookup::default())) {
+                Ok(()) => format!(
+                    "Drafting by prompt lookup while one reply runs alone (up to {} tokens a round, each checked by the model; --no-draft runs without it).",
+                    crate::dynamic::VERIFY_ROWS - 1
+                ),
+                Err(why) => format!("Not drafted: {why}."),
+            };
+            ui.borrow_mut().line(&line);
+        }
     }
     let (bytes, vocab) = (e.weights_bytes(), e.desc().vocab);
     let mut e: Box<dyn Gen> = Box::new(e);

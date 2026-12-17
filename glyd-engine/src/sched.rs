@@ -616,10 +616,11 @@ pub trait ModelStep {
     fn row_choices(&self, _slot: i32, _pos: usize) -> Option<Vec<crate::dynamic::RowRoute>> {
         None
     }
-    /// A drafting step's decode of the one sequence that decodes (a draft model proposes tokens and the model checks them in one pass: src/dynamic/mod.rs `spec_round`): the
-    /// tokens after the row's, 1 to the draft's length and one more, as steps one at a time would choose them (drawn by `sampler` where given, else the largest logits); the
-    /// cache then holds the row's token and each of them but the last. None: the step does not draft (its decode is one token a row).
-    fn draft(&mut self, _row: &Row, _sampler: Option<&mut Sampler>) -> Result<Option<Vec<u32>>> {
+    /// A drafting step's decode of the one sequence that decodes (a drafter proposes tokens and the model checks them in one pass: src/draft.rs, src/dynamic/mod.rs
+    /// `spec_round`): the tokens after the row's, 1 to the draft's length and one more, as steps one at a time would choose them (drawn by `sampler` where given, else the
+    /// largest logits); the cache then holds the row's token and each of them but the last. `ctx` is the sequence's tokens, the row's token the last (what prompt lookup
+    /// reads). None: the step does not draft this row (its decode is then one token, a plain step).
+    fn draft(&mut self, _row: &Row, _ctx: &[u32], _sampler: Option<&mut Sampler>) -> Result<Option<Vec<u32>>> {
         Ok(None)
     }
     /// What the draws of the rows the next `decode`, `prefill_many` or `round` samples put on their rows (one for each, in order; None: nothing, `Sampler::proc`), for a backend
@@ -1056,8 +1057,8 @@ impl ModelStep for &mut dyn ModelStep {
     fn draws(&mut self, asks: &[Option<Sum>]) {
         (**self).draws(asks)
     }
-    fn draft(&mut self, row: &Row, sampler: Option<&mut Sampler>) -> Result<Option<Vec<u32>>> {
-        (**self).draft(row, sampler)
+    fn draft(&mut self, row: &Row, ctx: &[u32], sampler: Option<&mut Sampler>) -> Result<Option<Vec<u32>>> {
+        (**self).draft(row, ctx, sampler)
     }
     fn procs(&mut self, procs: Vec<Option<crate::sampler::Proc>>) {
         (**self).procs(procs)
@@ -4598,6 +4599,18 @@ impl<B: ModelStep> Sched<B> {
             let f = self.flight.take().expect("a step in flight");
             self.land(f)?;
         }
+        // (one sequence alone, decoding, with no step in flight and no prompt to run or let in: its step may be a drafting round, `draft_step`)
+        let lone = match &self.active[..] {
+            [s] if self.flight.is_none() && self.waiting.is_empty() && self.loading.is_empty() && !s.prefilling && !held(s, 0) => Some((s.id, s.done + 1)),
+            _ => None,
+        };
+        if let Some((id, upto)) = lone {
+            let tb = std::time::Instant::now();
+            self.ensure_pages(id, upto)?;
+            if self.active.len() == 1 && self.active[0].id == id && self.draft_step(0, tb)? {
+                return Ok(());
+            }
+        }
         let Some(plan) = self.plan()? else {
             if let Some(f) = self.flight.take() {
                 self.land(f)?;
@@ -4912,11 +4925,14 @@ impl<B: ModelStep> Sched<B> {
 
     /// The decode step of the one sequence `i` that decodes, where the step drafts (`ModelStep::draft`): the tokens a drafting round gives, each sent and added as a step's
     /// would be, up to the sequence's end. Not for a sequence that asks for log-probabilities or a least length (the round reads no row's whole logits), nor for one
-    /// whose thinking has a budget (the closing mark is put a token a step), nor for a counted reply (`AHEAD`: a round makes several tokens at once): its step is
-    /// the plain one. False: the step does not draft.
+    /// whose thinking has a budget (the closing mark is put a token a step), nor for a counted reply (`AHEAD`: a round makes several tokens at once), nor for one whose
+    /// request turned drafting off (`Params::no_draft`), nor one with an adapter (a verify pass runs the model's own weights): its step is the plain one. False: the
+    /// step does not draft.
     fn draft_step(&mut self, i: usize, tb: std::time::Instant) -> Result<bool> {
         let s = &mut self.active[i];
         if reads_lp(s)
+            || s.reply.params.no_draft
+            || s.reply.adapter != 0
             || s.reply.params.min_tokens > 0
             || s.reply.params.counted.is_some()
             || s.reply.params.thinking.as_ref().is_some_and(|t| t.budget.is_some())
@@ -4925,16 +4941,18 @@ impl<B: ModelStep> Sched<B> {
         }
         let row = Row::new(s.tokens[s.done], s.done, &s.pages);
         let (t, kv) = (std::time::Instant::now(), row.pos as u64 + 1);
-        let Some(toks) = self.be.draft(&row, if s.greedy { None } else { Some(&mut s.sampler) })? else { return Ok(false) };
+        let Some(toks) = self.be.draft(&row, &s.tokens[..=s.done], if s.greedy { None } else { Some(&mut s.sampler) })? else { return Ok(false) };
         self.stats.before_ns += t.duration_since(tb).as_nanos() as u64;
         self.stepped(t.elapsed().as_nanos() as u64, 0, 1, kv);
         self.stats.decode_ns += t.elapsed().as_nanos() as u64;
         (self.stats.steps, self.stats.rows) = (self.stats.steps + 1, self.stats.rows + 1);
         self.stats.by_rows[1] += 1;
-        // (the cache holds the row's token and every token of the round but its last, which the next round takes)
-        self.active[i].done += toks.len();
-        self.publish(i)?;
-        for tok in toks {
+        // (the cache holds the row's token and every token of the round but its last, which the next round takes: each token taken as a plain step's is, the
+        // tokens the cache holds counted one more before it, so that what is published (named) never runs past the tokens the sequence has)
+        let base = self.active[i].done;
+        for (j, tok) in toks.into_iter().enumerate() {
+            self.active[i].done = base + j + 1;
+            self.publish(i)?;
             if let Some(f) = self.accept(i, tok, None) {
                 return self.finish(i, f).map(|_| true);
             }
@@ -6080,6 +6098,35 @@ pub(crate) mod tests {
         assert_eq!(s.be.steps.len(), 8);
         assert!(s.be.rounds > 0 && s.be.rounds < 24 + stop + 10, "{} rounds", s.be.rounds);
         assert!(s.be.drawn_rounds > 0 && s.be.rooms[0].is_empty() && s.be.emptied == 4);
+    }
+
+    /// #145: where a round is one step of the rows that decode and the prompts (`one_step`), a sequence that decodes alone has its decode steps drafted
+    /// (`ModelStep::draft`: prompt lookup on the executor), its reply its own; sequences that decode together step plainly, their replies their own; a request
+    /// that turns drafting off (`Params::no_draft`) steps plainly when alone too.
+    #[test]
+    fn a_sequence_that_decodes_alone_in_one_step_rounds_is_drafted_unless_its_request_says_no() {
+        let mut f = SlotFake::new(4, 256, 16);
+        (f.drafts, f.one_step, f.batch) = (3, true, 4);
+        let mut s = Sched::new(f, 4);
+        let p = prompt(5, 9);
+        let rx = add(&mut s, p.clone(), 20).0;
+        run(&mut s);
+        assert_eq!(collect(&rx), (reference(&p, 20), Finish::Length));
+        let alone = s.be.rounds;
+        assert!(alone > 0 && alone < 19, "{alone} rounds");
+        // (turned off by the request: no round)
+        let rx = add_reply(&mut s, p.clone(), Reply { params: Params { no_draft: true, ..Params::default() }, ..reply(20) });
+        run(&mut s);
+        assert_eq!(collect(&rx), (reference(&p, 20), Finish::Length));
+        assert_eq!(s.be.rounds, alone);
+        // (four at once: each its own reply; rounds only where one is left decoding)
+        let ps: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 21, 5 + 4 * k as usize)).collect();
+        let rx: Vec<_> = ps.iter().enumerate().map(|(k, p)| add(&mut s, p.clone(), 6 + 5 * k).0).collect();
+        run(&mut s);
+        for (k, r) in rx.iter().enumerate() {
+            assert_eq!(collect(r), (reference(&ps[k], 6 + 5 * k), Finish::Length), "request {k}");
+        }
+        assert!(s.be.rounds > alone, "the last sequence left decoding drafts");
     }
 
     /// #179: with fewer GPU slots for LoRA adapters than the adapters the requests ask for (`ModelStep::adapter_slots`, vLLM's `max_loras`), the
@@ -8631,7 +8678,7 @@ pub(crate) mod tests {
         fn quiet(&self) -> bool {
             self.quiet
         }
-        fn draft(&mut self, row: &Row, sampler: Option<&mut Sampler>) -> Result<Option<Vec<u32>>> {
+        fn draft(&mut self, row: &Row, _ctx: &[u32], sampler: Option<&mut Sampler>) -> Result<Option<Vec<u32>>> {
             if self.drafts == 0 {
                 return Ok(None);
             }
