@@ -36,6 +36,10 @@ httparse = "1.10.1"
 [lints.rust]
 unsafe_code = "forbid"
 
+# (#1316: a model file's filesystem, read from its open handle, before its stamp is trusted)
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.5", features = ["fs"] }
+
 [dependencies.starlings-core]
 workspace = true
 

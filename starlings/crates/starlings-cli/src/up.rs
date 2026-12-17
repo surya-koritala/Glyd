@@ -38,9 +38,9 @@ use std::{
 type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "usage: starlings up --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
-                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1|2] [--drafts N] [--yes]\n\
+                     [--machines 1-8] [--host IP] [--ctx N] [--sessions 1|2] [--drafts N] [--verify-files] [--yes]\n\
                      \x20      starlings join --model DIR|HUB_NAME[:LEVEL] [--engine FILE] [--gpu-lib FILE] \
-                     [--host IP] [--yes]\n\
+                     [--host IP] [--verify-files] [--yes]\n\
                      LEVEL: penguin, kestrel, linnet or wren (none: the best the machines hold together)";
 // ponytail: fixed ports; flags when two of these run on one machine.
 const BASE: u16 = 9741;
@@ -96,6 +96,11 @@ struct Options {
     model_files: Digest,
     /// The files `model_files` is the digest of (#1297: a mismatch names the files that differ).
     assets: crate::model_files::Assets,
+    /// Their stamps when read (#1316): a stage's daemon reads again only a file whose stamp
+    /// differs, and so does the next `up` or `join` of this state directory.
+    seal: crate::model_files::Seal,
+    /// `--verify-files`: every model file hashed in full at every check, none kept by its stamp.
+    verify_files: bool,
     /// The level `--model NAME:LEVEL` names; None: the engine's planner chooses.
     level: Option<String>,
     /// What this model's files are (`model_files::kind`), to name them beside another machine's.
@@ -105,7 +110,9 @@ struct Options {
     form: cluster_plan::Form,
 }
 impl Options {
-    fn parse(args: &[OsString]) -> Result<Self> {
+    /// The options of `args`; a model file whose stamp is the one in the seal of `state` (the
+    /// state directory of an earlier `up` or `join`) is not read again (#1316).
+    fn parse_in(args: &[OsString], state: Option<&Path>) -> Result<Self> {
         let mut options = Self {
             model: PathBuf::new(),
             engine: PathBuf::new(),
@@ -118,6 +125,8 @@ impl Options {
             yes: false,
             model_files: starlings_protocol::byte_digest(b"not resolved"),
             assets: Default::default(),
+            seal: Default::default(),
+            verify_files: false,
             level: None,
             files: String::new(),
             form: cluster_plan::Form::default(),
@@ -126,6 +135,10 @@ impl Options {
         while let Some(flag) = args.next() {
             if flag == "--yes" {
                 options.yes = true;
+                continue;
+            }
+            if flag == "--verify-files" {
+                options.verify_files = true;
                 continue;
             }
             let value = args.next().ok_or(USAGE)?;
@@ -179,7 +192,11 @@ impl Options {
             options.gpu_lib = beside("libglyd_gpu_cuda13.so");
         }
         options.model = model_dir(&options.model, &options.engine, options.yes)?;
-        options.assets = crate::model_files::assets(&options.model)?;
+        let known = state
+            .filter(|_| !options.verify_files)
+            .and_then(|s| crate::model_files::read_seal(s, &options.model, None).0);
+        let found = crate::model_files::sealed(&options.model, known.as_ref())?;
+        (options.assets, options.seal) = (found.assets, found.seal);
         options.model_files = crate::model_files::identity(&options.assets)?;
         options.files = crate::model_files::kind(&options.model);
         Ok(options)
@@ -339,12 +356,19 @@ struct PlanCode {
     #[serde(default)]
     ranges: Vec<[u32; 2]>,
 }
-/// The digest of a cluster's plan: its level and form, every stage's layers and the model files.
-/// Every stage reports it back in its samples (`routes::PLAN_PROFILE`) and the first machine
-/// refuses to serve where one differs from its own (#1297).
-fn plan_check(form: &cluster_plan::Form, ranges: &[[u32; 2]], files: &Digest) -> Result<Digest> {
+/// The digest of a cluster's plan: its level and form, every stage's layers, every machine's
+/// address in stage order (#1316: a changed one in the plan code gives another check, not a false
+/// READY or a false "cannot reach") and the model files. Every stage reports it back in its
+/// samples (`routes::PLAN_PROFILE`) and the first machine refuses to serve where one differs from
+/// its own (#1297).
+fn plan_check(
+    form: &cluster_plan::Form,
+    ranges: &[[u32; 2]],
+    hosts: &[IpAddr],
+    files: &Digest,
+) -> Result<Digest> {
     starlings_protocol::content_hash(&serde_json::json!({
-        "form": form, "ranges": ranges, "files": files,
+        "form": form, "ranges": ranges, "hosts": hosts, "files": files,
     }))
     .map_err(|e| format!("{e:?}"))
 }
@@ -1581,7 +1605,7 @@ fn print_plan(plan: &cluster_plan::Plan, members: &[Member], places: &[String]) 
 }
 
 pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
-    let mut o = Options::parse(args)?;
+    let mut o = Options::parse_in(args, Some(state))?;
     state_root(state)?;
     let stages = stages_of(o.machines);
     let coordinator = &state.join("coordinator");
@@ -1745,11 +1769,21 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         let mut invitations = Vec::new();
         let mut cluster = String::new();
         println!(
-            "\nOn each other machine, within five minutes, run\n  glyd cluster join --model {}",
+            "\nOn each other machine, run\n  glyd cluster join --model {}",
             o.model.display()
         );
+        // (#1316: a join code is good for five minutes from when it is made, and a machine reads
+        // all of its model files, minutes for a large release, before it asks for one: the codes
+        // are made once the operator says every machine is asking, so their five minutes are
+        // the machines' own; with --yes, at once, as before)
+        if !o.yes {
+            read_line(
+                "Each reads its model files first, then asks for its join code. When every one \
+                 asks, press Enter here for the codes (each is good for five minutes): ",
+            )?;
+        }
         println!(
-            "and paste its own join code when it asks (each is also in {}):",
+            "Paste each machine's own join code when it asks (each is also in {}):",
             state.display()
         );
         for k in 1..stages {
@@ -1846,23 +1880,21 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         let places: Vec<String> = std::iter::once(format!("this machine ({host})"))
             .chain(peers.iter().map(|p| p.host.to_string()))
             .collect();
+        let hosts: Vec<IpAddr> = std::iter::once(host)
+            .chain(peers.iter().map(|p| p.host))
+            .collect();
         println!("The plan:");
         print_plan(&plan, &members, &places);
         println!(
             "  plan check {} (each machine shows it)",
-            short(&plan_check(&plan.form, &plan.ranges, &manifest)?)
+            short(&plan_check(&plan.form, &plan.ranges, &hosts, &manifest)?)
         );
-        let hosts: Vec<IpAddr> = std::iter::once(host)
-            .chain(peers.iter().map(|p| p.host))
-            .collect();
         print_ports(&hosts, o.sessions);
         let plan_code = encode(&PlanCode {
             nodes: std::iter::once(nodes[0].clone())
                 .chain(peers.iter().map(|p| p.node.clone()))
                 .collect(),
-            hosts: std::iter::once(host)
-                .chain(peers.iter().map(|p| p.host))
-                .collect(),
+            hosts,
             members: plan_members,
             boundary: boundary.clone(),
             form: plan.form.clone(),
@@ -1906,7 +1938,10 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
     };
     o.form = form;
     // (#1297: what every stage reports back before the first request)
-    let check = plan_check(&o.form, &ranges, &manifest)?;
+    let hosts: Vec<IpAddr> = std::iter::once(host)
+        .chain(remotes.iter().map(|r| r.host))
+        .collect();
+    let check = plan_check(&o.form, &ranges, &hosts, &manifest)?;
     if !daemons.0.is_empty() {
         let config: serde_json::Value =
             crate::cluster::read(&private(coordinator)?, "config.json")?;
@@ -2056,7 +2091,14 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             nodes.last().ok_or("no client")?,
         ],
     )?;
+    // (#1316: the stamps of the files just read, so that each stage's daemon, and the next `up`,
+    // reads again only a file that changed)
+    let seal = |dir: &Path| {
+        crate::model_files::write_seal(dir, &o.model, &o.model_files, &o.seal, o.verify_files)
+    };
+    let _ = seal(state);
     for (dir, stage) in &locals {
+        seal(dir)?;
         launch(
             &mut daemons,
             dir,
@@ -2246,7 +2288,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
 /// plan code are pasted at prompts, never given on the command line (the join code carries a
 /// one-time invitation).
 pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
-    let mut o = Options::parse(args)?;
+    let mut o = Options::parse_in(args, Some(state))?;
     state_root(state)?;
     let worker = state.join("stage");
     let describe_dir = state.join("describe");
@@ -2288,7 +2330,12 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         confirm("Serve the saved stage again?", o.yes)?;
         return serve(&o, state, &worker, &saved, layers, stop_flag()?);
     }
-    let code: JoinCode = decode(&read_line("Paste the join code from the first machine: ")?)?;
+    // (#1316: the model files were read above, before the code is asked for: its five minutes go
+    // to joining, not to reading)
+    let code: JoinCode = decode(&read_line(
+        "This machine's model files are read. Paste the join code from the first machine (it \
+         is good for five minutes from when the first machine made it): ",
+    )?)?;
     let release = engine_release(&o.engine)?;
     same_release(&release, &code.release)?;
     (o.context, o.sessions, o.drafts, o.machines) =
@@ -2474,7 +2521,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     }
     o.form = planned.form.clone();
     check_form(&o, &describe_dir)?;
-    let check = plan_check(&planned.form, &planned.ranges, &o.model_files)?;
+    let check = plan_check(&planned.form, &planned.ranges, &plan.hosts, &o.model_files)?;
     println!("The plan:");
     print_plan(&planned, &plan.members, &places);
     println!(
@@ -2540,6 +2587,13 @@ fn serve(
     )?;
     stage.reach = saved.reach.clone();
     let mut daemons = Daemons(Vec::new());
+    // (#1316: as `up`'s stages: the stamps of the files read, for the stage's daemon and the next
+    // `join`)
+    let seal = |dir: &Path| {
+        crate::model_files::write_seal(dir, &o.model, &o.model_files, &o.seal, o.verify_files)
+    };
+    let _ = seal(state);
+    seal(worker)?;
     launch(
         &mut daemons,
         worker,
@@ -2715,6 +2769,8 @@ mod tests {
             yes: true,
             model_files: starlings_protocol::byte_digest(b"checkpoint"),
             assets: Default::default(),
+            seal: Default::default(),
+            verify_files: false,
             level: None,
             files: "a release of 1 weight file (0.0 GB)".into(),
             form: cluster_plan::Form::default(),
@@ -2827,7 +2883,7 @@ mod tests {
     fn machines_are_one_to_eight() {
         for n in ["0", "9", "x"] {
             let args = ["--model", "org/model", "--machines", n].map(OsString::from);
-            assert_eq!(Options::parse(&args).err().unwrap(), USAGE);
+            assert_eq!(Options::parse_in(&args, None).err().unwrap(), USAGE);
         }
     }
 
@@ -2871,7 +2927,7 @@ mod tests {
         ] {
             let args = ["--model", "org/model", args[0], args[1]].map(OsString::from);
             assert!(
-                Options::parse(&args)
+                Options::parse_in(&args, None)
                     .err()
                     .unwrap()
                     .contains("invalid context")
@@ -3099,20 +3155,37 @@ mod tests {
         assert!(super::node_name("5f0e-11:ab"));
     }
 
-    /// #1297: the plan's digest covers its level and form, every stage's layers and the model
-    /// files; a stage whose sample names another plan, or none, is refused with both named.
+    /// #1297: the plan's digest covers its level and form, every stage's layers, every machine's
+    /// address (#1316) and the model files; a stage whose sample names another plan, or none, is refused with both named.
     #[test]
     fn a_stage_serving_another_plan_is_refused_with_both_named() {
         let files = starlings_protocol::byte_digest(b"files");
         let wren = cluster_plan::Form::of("wren", false, false).unwrap();
         let kestrel = cluster_plan::Form::of("kestrel", false, false).unwrap();
         let ranges = [[0, 3], [3, 6], [6, 8]];
-        let check = super::plan_check(&wren, &ranges, &files).unwrap();
-        assert_eq!(check, super::plan_check(&wren, &ranges, &files).unwrap());
+        let hosts: Vec<std::net::IpAddr> = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+            .iter()
+            .map(|h| h.parse().unwrap())
+            .collect();
+        let check = super::plan_check(&wren, &ranges, &hosts, &files).unwrap();
+        assert_eq!(
+            check,
+            super::plan_check(&wren, &ranges, &hosts, &files).unwrap()
+        );
+        // (#1316: a machine's address changed in the plan code is another plan check)
+        let mut moved = hosts.clone();
+        moved[2] = "10.0.0.9".parse().unwrap();
         for other in [
-            super::plan_check(&kestrel, &ranges, &files).unwrap(),
-            super::plan_check(&wren, &[[0, 4], [4, 6], [6, 8]], &files).unwrap(),
-            super::plan_check(&wren, &ranges, &starlings_protocol::byte_digest(b"x")).unwrap(),
+            super::plan_check(&kestrel, &ranges, &hosts, &files).unwrap(),
+            super::plan_check(&wren, &[[0, 4], [4, 6], [6, 8]], &hosts, &files).unwrap(),
+            super::plan_check(&wren, &ranges, &moved, &files).unwrap(),
+            super::plan_check(
+                &wren,
+                &ranges,
+                &hosts,
+                &starlings_protocol::byte_digest(b"x"),
+            )
+            .unwrap(),
         ] {
             assert_ne!(other, check);
         }
@@ -3131,7 +3204,7 @@ mod tests {
         let ours = (&check, [6, 8], &wren);
         super::same_plan(&sample(&profiles(&wren, &check, [6, 8])), ours, place).unwrap();
         // (the plan code that machine got was changed to kestrel: it planned and loaded kestrel)
-        let theirs = super::plan_check(&kestrel, &ranges, &files).unwrap();
+        let theirs = super::plan_check(&kestrel, &ranges, &hosts, &files).unwrap();
         let e = super::same_plan(&sample(&profiles(&kestrel, &theirs, [6, 8])), ours, place)
             .unwrap_err();
         assert!(

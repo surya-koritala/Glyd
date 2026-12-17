@@ -51,8 +51,7 @@ const TEXT: usize = 8 * 1024;
 const LOAD_LIMIT: Duration = Duration::from_secs(600);
 /// One request ends inside its lease (at most 60 s); this bounds every engine call in it.
 const REQUEST_LIMIT: Duration = Duration::from_secs(75);
-/// After the control side fails, steps get at least this long (or four times the longest
-/// chunk so far) to unwind before the engine is killed.
+/// The coordinator gives up on a request this long after its stages' leases end.
 const GRACE: Duration = Duration::from_secs(3);
 /// After a failed request, the coordinator's slot waits this long for the stages to unwind.
 const TEARDOWN: Duration = Duration::from_secs(5);
@@ -409,14 +408,26 @@ pub struct Warm {
 impl Warm {
     /// Launch the approved engine, compare its `describe` with the approved digest, then load
     /// and commit the stage. A load past LOAD_LIMIT, or a stop, kills the engine.
-    /// `private` is a daemon-owned directory for the engine's checked copies.
+    /// `private` is a daemon-owned directory for the engine's checked copies; `sealed`, the
+    /// daemon's state directory, holds the model files' stamps (`model_files::SEAL_FILE`, #1316):
+    /// the files are verified against the approved digest before the engine starts, each read
+    /// only where its stamp is not the one kept (written by `up` or `join`, which read them, or
+    /// by this stage's last start), and again once it has loaded, by the stamps of the same open
+    /// files (`model_files::recheck`). With `--verify-files` every check hashes every file.
     pub fn launch(
         route: &StageRoute,
         private: &std::path::Path,
+        sealed: &std::path::Path,
         stop: &AtomicBool,
     ) -> Result<Self> {
-        crate::model_files::verify(&route.model, &route.model_files_sha256)
-            .map_err(|_| Error::Denied)?;
+        let (known, verify_files) =
+            crate::model_files::read_seal(sealed, &route.model, Some(&route.model_files_sha256));
+        let found = crate::model_files::verify_sealed(
+            &route.model,
+            &route.model_files_sha256,
+            known.as_ref(),
+        )
+        .map_err(|_| Error::Denied)?;
         let (process, stdout, stdin) = glyd::RangeProcess::spawn(
             &route.executable,
             &route.executable_sha256,
@@ -432,7 +443,24 @@ impl Warm {
         if killed {
             return Err(Error::Expired);
         }
-        loaded
+        let loaded = loaded?;
+        // (the files as loaded are the files approved: the same open files' stamps compared
+        // before and after the engine read them; any difference, or --verify-files, is a full
+        // hash, and a refusal where it differs from the approved digest)
+        let found = if verify_files {
+            crate::model_files::verify_sealed(&route.model, &route.model_files_sha256, None)
+        } else {
+            crate::model_files::recheck(&route.model, &route.model_files_sha256, found)
+        }
+        .map_err(|_| Error::Denied)?;
+        let _ = crate::model_files::write_seal(
+            sealed,
+            &route.model,
+            &route.model_files_sha256,
+            &found.seal,
+            verify_files,
+        );
+        Ok(loaded)
     }
     fn load(
         route: &StageRoute,
@@ -516,8 +544,6 @@ impl Warm {
                 return Err(Error::Invalid);
             };
         }
-        crate::model_files::verify(&route.model, &route.model_files_sha256)
-            .map_err(|_| Error::Denied)?;
         Ok(Self {
             manifest: contract.key.manifest_digest.clone(),
             worker: std::sync::Mutex::new(worker),
@@ -541,12 +567,21 @@ impl Warm {
             profile: route.execution_profile.clone(),
         }
     }
+    /// Stop this engine and wait (at most 10 s) for its process to end, so that its GPU memory is
+    /// free before another engine loads.
+    pub fn stop_engine(&self) {
+        self.process.stop();
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.process.alive() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
     pub fn usable(&self) -> bool {
         !self.broken.load(Ordering::Acquire) && self.process.alive()
     }
     /// One request on one coordinator connection, every engine call in it bounded by
     /// REQUEST_LIMIT and the daemon's stop. An engine reply that leaves its state unknown, or a
-    /// killed engine, makes the stage unusable until an operator restarts the daemon.
+    /// killed engine, makes this engine unusable: the stage starts it again (`stage.rs`).
     pub fn serve(&self, stage: &Stage<'_>, mut channel: GenerationStream) -> Result<Report> {
         let process = self.process.clone();
         let calls = Calls::new();
@@ -561,6 +596,9 @@ impl Warm {
             channel.watch().cancel();
         }
         // A poisoned engine lock is as unknown as an ambiguous reply.
+        if killed {
+            eprintln!("PIPELINE_STEP_FAILED step=engine_killed reason=Expired");
+        }
         if killed || lock(&self.worker).map_or(true, |w| w.is_ambiguous()) {
             self.broken.store(true, Ordering::Release);
             self.process.stop();
@@ -892,8 +930,7 @@ impl Warm {
         calls: &Calls,
     ) -> (Result<Ran>, Option<String>) {
         let (text, texts) = mpsc::sync_channel::<String>(1024);
-        let process = self.process.clone();
-        let (abort, longest) = (AtomicBool::new(false), std::sync::atomic::AtomicU64::new(0));
+        let abort = AtomicBool::new(false);
         let mut engine = Engine {
             worker: &self.worker,
             session: None,
@@ -902,7 +939,6 @@ impl Warm {
             ms: 0.0,
             rows: 0,
             abort: &abort,
-            longest: &longest,
             calls,
         };
         let (first, last) = (self.first, self.last);
@@ -985,24 +1021,14 @@ impl Warm {
             })();
             drop(texts);
             if control.is_err() {
-                // Data waits end with the grants. A running chunk is cancelled, and a call not
-                // yet made is not made; only this request's own call still running well past
-                // the longest chunk so far gets the (shared) engine killed, never a wait for
-                // another request's call.
+                // The request is torn down (its client left, its lease ended, the daemon
+                // stops): data waits end with the grants, a call not yet made is not made, and a
+                // running chunk is cancelled through the engine's protocol: the engine finishes
+                // it (a chunk is bounded) and withdraws it. The engine is never killed for a
+                // request that ends; only one silent past REQUEST_LIMIT is (`serve`'s
+                // watchdog), and then the stage starts it again (#1316).
                 channel.watch().cancel();
                 abort.store(true, Ordering::Release);
-                let longest = Duration::from_millis(longest.load(Ordering::Relaxed));
-                let (grace, teardown) = (GRACE.max(longest.saturating_mul(4)), Instant::now());
-                while !steps.is_finished() {
-                    // From the later of the teardown and the call's start.
-                    let running = calls.running_for().map(|d| d.min(teardown.elapsed()));
-                    if running.is_some_and(|d| d >= grace) {
-                        eprintln!("PIPELINE_STEP_FAILED step=engine_killed reason=Expired");
-                        process.stop();
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
             }
             match steps.join() {
                 Ok((ran, session)) => (control.and(ran), session),
@@ -1061,8 +1087,6 @@ struct Engine<'a> {
     /// Set when the request is torn down: a running chunk is cancelled, not waited out.
     #[cfg_attr(not(unix), allow(dead_code))]
     abort: &'a AtomicBool,
-    /// The longest chunk so far, in ms: the teardown grace scales with it.
-    longest: &'a std::sync::atomic::AtomicU64,
     /// This request's engine call in progress, for the watchdogs.
     calls: &'a Calls,
 }
@@ -1153,10 +1177,6 @@ impl Engine<'_> {
         drop(worker);
         let elapsed = started.elapsed();
         self.ms += elapsed.as_secs_f64() * 1e3;
-        self.longest.fetch_max(
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
         self.rows += rows;
         match event {
             Event::Chunk { output, .. } => Ok(output),

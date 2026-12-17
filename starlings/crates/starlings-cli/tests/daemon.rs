@@ -4602,6 +4602,63 @@ fn pipeline_fake_engine_a_request_past_the_sessions_waits_and_a_client_that_leav
     cluster.stop();
 }
 
+/// #1316 with the stand-in engine: a client that leaves 0.1 s, 3 s or 6 s into a long engine
+/// call (a prompt's chunk of 10 s) ends only its own request. The call is let finish and its
+/// session given back; the engine is never killed for it, and the next request, another
+/// client's, is answered as alone.
+#[cfg(feature = "test-backend")]
+#[test]
+fn pipeline_fake_engine_a_client_that_leaves_a_long_call_ends_only_its_own_request() {
+    use std::io::Write;
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (128, 4, 32, 40),
+        1,
+    );
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 0);
+    let (alone, _) = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
+    assert!(alone.trim_end().ends_with("data: [DONE]"), "{alone}");
+    let open = |text: &str| {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": cluster.manifest, "messages": [{"role": "user", "content": text}],
+            "max_tokens": 8, "temperature": 0.0, "top_p": 1.0, "seed": 1, "stream": true,
+        }))
+        .unwrap();
+        let address = &cluster.address;
+        let mut socket = TcpStream::connect(address).unwrap();
+        write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", cluster.token.bearer(), body.len()).unwrap();
+        socket.write_all(&body).unwrap();
+        socket
+    };
+    for leave in [100, 3_000, 6_000] {
+        let leaving = open("LONG");
+        thread::sleep(Duration::from_millis(leave));
+        drop(leaving);
+        let (next, waited) = cluster.chat("REPEAT abc abd", 12, (0.0, 1.0, 1), true);
+        let logs = cluster.logs();
+        assert!(
+            next.trim_end().ends_with("data: [DONE]"),
+            "left at {leave} ms: {next}\n{logs}"
+        );
+        assert_eq!(sse_text(&next), sse_text(&alone), "left at {leave} ms");
+        assert!(
+            waited < Duration::from_secs(20),
+            "left at {leave} ms: {waited:?}"
+        );
+        assert!(
+            !logs.contains("engine_killed"),
+            "left at {leave} ms: the engine was killed\n{logs}"
+        );
+    }
+    cluster.stop();
+}
+
 /// #1310 with the stand-in engine: each stage tries where its requests connect (the next
 /// stage's data listeners) and says in its samples, which the first machine reads before it
 /// says READY, the places it has not reached: here the second stage's is a closed port, named
@@ -4721,7 +4778,9 @@ fn pipeline_fake_engine_decodes_at_one_round_trip_a_token() {
 /// GLY-188 with a stand-in engine (`starlings rangeworker` in test-backend builds): a request
 /// streams through both stage daemons; a chunk that outlives the lease is cancelled and the
 /// stage keeps serving; a request whose first stage hangs inside run_chunk fails within its
-/// lease, the hung engine is killed, the stage stops advertising, and every daemon still stops.
+/// lease, the hung engine is killed once it is silent past the bound of an engine call (75 s),
+/// the stage starts a new one by itself (#1316) and serves the next request, and every daemon
+/// still stops.
 #[cfg(feature = "test-backend")]
 #[test]
 fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
@@ -4796,32 +4855,29 @@ fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
         elapsed < Duration::from_millis(u64::from(lifetime_ms) + 3000),
         "failed after {elapsed:?}"
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while stage_state(&cluster.workers[0])["state"] != "failed" {
+    // Silent past the bound of an engine call, the hung engine is killed and the stage starts a
+    // new one by itself; the next request is served with no daemon restarted.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !cluster.logs().contains("STAGE_ENGINE_RESTART layers=0..1")
+        || stage_state(&cluster.workers[0])["state"] != "ready"
+    {
         assert!(
             Instant::now() < deadline,
-            "{}",
-            stage_state(&cluster.workers[0])
+            "{}\n{}",
+            stage_state(&cluster.workers[0]),
+            cluster.logs()
         );
         thread::sleep(Duration::from_millis(250));
     }
-    assert_eq!(
-        stage_state(&cluster.workers[0])["error"],
-        "STAGE_ENGINE_UNUSABLE: restart the daemon"
+    assert!(cluster.logs().contains("step=engine_killed"));
+    thread::sleep(Duration::from_secs(1));
+    let (after, _) = cluster.chat("hello after", 8, (0.0, 1.0, 1), true);
+    assert!(
+        after.trim_end().ends_with("data: [DONE]"),
+        "{after}\n{}",
+        cluster.logs()
     );
-    assert_eq!(stage_state(&cluster.workers[1])["state"], "ready");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let view = cluster
-            .authority
-            .admin(&["cluster", "resources", &cluster.nodes[0]]);
-        let view: serde_json::Value =
-            serde_json::from_str(view.strip_prefix("RESOURCES: ").unwrap().trim()).unwrap();
-        if view["sample"]["capabilities"]["state"] != "ready" {
-            break;
-        }
-        assert!(Instant::now() < deadline, "failed stage still advertised");
-    }
+    assert_eq!(sse_text(&after), "ffffffff");
     cluster.stop();
 }
 
@@ -5229,8 +5285,9 @@ fn whole_model_reference(
 /// GLY-366: a stage that dies mid-request. Two requests decode through a 50 ms relay (40 tokens,
 /// about 2 s each) when the second stage's daemon is killed: both fail within their lease.
 /// Restarted from its approved launch, the stage serves again. Then its engine is killed
-/// mid-request: that request fails, the stage reports failed and takes nothing more (it cannot
-/// account for that engine), and a restart serves again. The first stage serves throughout.
+/// mid-request: that request fails, and the stage starts a new engine by itself (#1316: the
+/// dead one is never used again) and serves the next request with no restart of its daemon.
+/// The first stage serves throughout.
 #[cfg(all(feature = "test-backend", unix))]
 #[test]
 fn pipeline_fake_engine_a_killed_stage_or_engine_fails_its_requests_and_serves_after_restart() {
@@ -5325,16 +5382,35 @@ fn pipeline_fake_engine_a_killed_stage_or_engine_fails_its_requests_and_serves_a
         run.join().unwrap()
     });
     failed_in_time(&reply);
-    // The stage takes nothing more with an engine it cannot account for; its operator restarts it.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while stage_state(&cluster.workers[1])["state"] != "failed" {
-        assert!(Instant::now() < deadline, "the stage kept a dead engine");
+    // The dead engine is never used again: the stage starts another by itself, and its daemon
+    // is not restarted.
+    let daemon = cluster.workers[1].child.id();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let pids = Command::new("pgrep")
+            .args(["-P", &daemon.to_string()])
+            .output()
+            .unwrap();
+        let now: Vec<u32> = String::from_utf8_lossy(&pids.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect();
+        if !now.is_empty()
+            && !now.contains(&engine)
+            && stage_state(&cluster.workers[1])["state"] == "ready"
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stage did not start a new engine\n{}",
+            cluster.logs()
+        );
         thread::sleep(Duration::from_millis(200));
     }
-    mutation_once(&cluster.workers[1].state, &["cluster", "stop"]);
-    cluster.workers[1].wait();
-    restart(&mut cluster);
-    thread::sleep(Duration::from_secs(4));
+    assert!(cluster.logs().contains("STAGE_ENGINE_RESTART layers=1..2"));
+    assert_eq!(cluster.workers[1].child.id(), daemon);
+    thread::sleep(Duration::from_secs(1));
     let (last, _) = cluster.chat("hello at last", 8, (0.0, 1.0, 1), true);
     assert!(
         last.trim_end().ends_with("data: [DONE]"),

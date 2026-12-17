@@ -1,0 +1,1 @@
+- `glyd cluster`: the plan check each machine shows covers every machine's address, so a plan code whose addresses were changed shows another check and is refused, not a READY that fails later or a false "cannot reach".
