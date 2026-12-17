@@ -3481,16 +3481,29 @@ fn test_ports(count: u32) -> u16 {
     assert!((1..=MOST).contains(&count));
     static CLAIM: OnceLock<(u32, TcpListener)> = OnceLock::new();
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    // Every block held by other test processes (more of them at once than BLOCKS, on a shared
+    // machine): this one waits for a block to be given back, for up to 20 minutes, rather than
+    // failing at once. A first loop of a test run 8 at once beside another loop of 8 failed 196
+    // of 200 so in milliseconds, which is not the test's own outcome.
     let (block, _held) = CLAIM.get_or_init(|| {
         let start = std::process::id() % BLOCKS;
-        (0..BLOCKS)
-            .map(|i| (start + i) % BLOCKS)
-            .find_map(|b| {
+        let until = std::time::Instant::now() + Duration::from_secs(1200);
+        loop {
+            let claimed = (0..BLOCKS).map(|i| (start + i) % BLOCKS).find_map(|b| {
                 TcpListener::bind(("127.0.0.1", (FIRST + b * BLOCK) as u16))
                     .ok()
                     .map(|claim| (b, claim))
-            })
-            .expect("every block of test ports is held by another process")
+            });
+            match claimed {
+                Some(claim) => break claim,
+                None if std::time::Instant::now() < until => {
+                    thread::sleep(Duration::from_millis(250 + u64::from(start) * 20))
+                }
+                None => {
+                    panic!("every block of test ports was held by other processes for 20 minutes")
+                }
+            }
+        }
     });
     for _ in 0..BLOCK {
         let first = FIRST
