@@ -16,6 +16,8 @@ pub struct Host {
     pub prefix: &'static [&'static str],
     /// This program is the engine too (`glyd rangeworker`), so a stage's default engine is this program; else `glyd-engine` beside it.
     pub engine_is_self: bool,
+    /// This program's release, which its invitations and join requests name (#591).
+    pub release: &'static str,
 }
 
 impl Host {
@@ -24,18 +26,34 @@ impl Host {
         name: "starlings",
         prefix: &[],
         engine_is_self: false,
+        release: env!("CARGO_PKG_VERSION"),
     };
     /// `glyd cluster`, in a `glyd` with or without its engine linked in.
-    pub const fn glyd(engine_is_self: bool) -> Host {
+    pub const fn glyd(engine_is_self: bool, release: &'static str) -> Host {
         Host {
             name: "glyd cluster",
             prefix: &["cluster"],
             engine_is_self,
+            release,
         }
     }
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
+
+/// This program's release (`Host::release`), which its invitations and join requests name
+/// (#591). A test build takes STARLINGS_TEST_RELEASE instead where it is set, to stand for another
+/// release.
+pub(crate) fn release() -> &'static str {
+    #[cfg(feature = "test-backend")]
+    {
+        static TEST: OnceLock<Option<String>> = OnceLock::new();
+        if let Some(release) = TEST.get_or_init(|| std::env::var("STARLINGS_TEST_RELEASE").ok()) {
+            return release;
+        }
+    }
+    host().release
+}
 
 /// The program these commands run in (`starlings` where `run` was not called, as in a test of a module).
 pub(crate) fn host() -> Host {
@@ -489,7 +507,10 @@ mod tests {
     #[test]
     fn the_hosts_start_this_program_with_their_prefix() {
         assert_eq!(Host::STARLINGS.prefix, &[] as &[&str]);
-        assert_eq!(Host::glyd(true).prefix, &["cluster"]);
-        assert!(Host::glyd(true).engine_is_self && !Host::glyd(false).engine_is_self);
+        assert_eq!(Host::glyd(true, "0.41.0").prefix, &["cluster"]);
+        assert!(
+            Host::glyd(true, "0.41.0").engine_is_self
+                && !Host::glyd(false, "0.41.0").engine_is_self
+        );
     }
 }
