@@ -2472,6 +2472,8 @@ fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
         // (`rewind` goes back in their states: the delta rule's and its convolution's, the n-gram embedding's last tokens and convolution, the compressors' open
         // windows (their rows pooled again over the kept rows' products))
         Op::GdnConv { .. } | Op::GdnDelta { .. } | Op::NgramRows(_) | Op::NgramAdd(_) | Op::Compress { .. } => false,
+        // (Kimi delta attention: its convolution and recurrence run row after row as steps in a verify pass, and again over the kept rows' inputs (`rewind`))
+        Op::KdaConv { .. } | Op::KdaDelta { .. } => false,
         // (an attention, the sparse one's indexer and its pick: each row's keys and values written first, then its own queries over the positions it sees; what the
         // rows past the kept ones wrote is written again before a row reads it)
         Op::Attn(_) | Op::IdxMean { .. } | Op::IdxRegions(_) | Op::IdxDash(_) => false,
@@ -2498,6 +2500,13 @@ fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
         Op::MoeEarly { .. } => true,
         _ => !rows::row_wise(op) || !op.rings().is_empty() || !op.states().is_empty(),
     })
+}
+
+/// A Kimi delta attention layer's (`ops`) convolution input's row width and heads, where it has one: what a verify pass keeps of each row for `rewind`.
+fn kda_room(ops: &[Op]) -> Option<(usize, usize)> {
+    let row = ops.iter().find_map(|op| if let Op::KdaConv { row, .. } = *op { Some(row) } else { None })?;
+    let heads = ops.iter().find_map(|op| if let Op::KdaDelta { heads, .. } = *op { Some(heads) } else { None })?;
+    Some((row, heads))
 }
 
 /// The per-sequence states' number types as `held` reports them (an engine that holds some): the gated delta rule's where its operations hold every state
@@ -2642,6 +2651,9 @@ fn decodes_by(m: usize, twelve: bool, from: Option<usize>, route: &dyn Fn(i64) -
 struct Verify {
     snap: Vec<Buf>,
     keep: Vec<Option<Buf>>,
+    /// Each Kimi delta attention layer's inputs of a verify pass's rows, for `rewind` (`kda_room`): the convolution's input rows, then the forget gate's
+    /// product rows and the input gate's.
+    kda: Vec<Option<Buf>>,
     ngram: Vec<Option<Buf>>,
     comp: Vec<Option<Buf>>,
     tokens: Vec<u32>,
@@ -4339,6 +4351,11 @@ impl Dyn {
                 Ok(())
             }
             Op::KdaConv { w, state, c, row, w32 } => {
+                if self.verifying.get() {
+                    // (a verify pass: this layer's convolution input rows kept for `rewind`)
+                    let k = self.verify.as_ref().and_then(|v| v.kda[l].as_ref()).ok_or_else(|| Error(format!("layer {l}: no room kept for a verify pass")))?;
+                    copy_d2d_async(k.ptr, p.slot(Slot::Mix), n * row * 2, s)?;
+                }
                 let (x, y) = (p.slot(Slot::Mix) + self.rows_before(row), p.slot(Slot::Xc) + self.rows_before(c));
                 self.kglm.conv(s, x, row as i32, p.small[w].ptr, w32, self.state(state), y, n as i32, c as i32)?;
                 self.mark("linear attention: convolution")
@@ -4346,9 +4363,18 @@ impl Dyn {
             Op::KdaDelta { a_log, dt_bias, state, heads, bound, ba } => {
                 // (in a step of several sequences the gates' rows are the copied slot's (Op::Parts ran on all the rows), the sequence's at its offset)
                 let bb = if self.at.get().is_some() { p.slot(ba.slot) + self.rows_before(heads) } else { p.view(ba, n) };
+                let verifying = self.verifying.get();
+                if verifying {
+                    // (a verify pass: the gates' product rows kept for `rewind`, after the convolution's input)
+                    let k = self.verify.as_ref().and_then(|v| v.kda[l].as_ref()).ok_or_else(|| Error(format!("layer {l}: no room kept for a verify pass")))?;
+                    let row = kda_room(&p.d.layers[l]).map_or(0, |r| r.0);
+                    copy_d2d_async(k.ptr + (VERIFY_ROWS * row * 2) as u64, p.slot(Slot::Qo), n * heads * 128 * 2, s)?;
+                    copy_d2d_async(k.ptr + (VERIFY_ROWS * (row + heads * 128) * 2) as u64, bb, n * heads * 2, s)?;
+                }
+                // (a verify pass's rows one after another, as steps)
                 self.kglm.delta(
                     s,
-                    self.chunked && n > 1,
+                    self.chunked && n > 1 && !verifying,
                     p.slot(Slot::Xc) + self.rows_before(3 * heads * 128),
                     p.slot(Slot::Qo) + self.rows_before(heads * 128),
                     p.small[dt_bias].ptr,
@@ -5274,6 +5300,33 @@ impl Dyn {
                         }
                     }
                 }
+                // (Kimi delta attention: its convolution and delta rule again over the kept rows' inputs, one row after another, from the states before the pass)
+                for (l, k) in v.kda.iter().enumerate() {
+                    let Some(k) = k else { continue };
+                    let Some((row, heads)) = kda_room(&p.d.layers[l]) else { continue };
+                    for op in &p.d.layers[l] {
+                        match *op {
+                            Op::KdaConv { w, state, c, w32, .. } => {
+                                self.kglm.conv(s, k.ptr, row as i32, p.small[w].ptr, w32, self.states[state].ptr, p.slot(Slot::Xc), keep as i32, c as i32)?
+                            }
+                            Op::KdaDelta { a_log, dt_bias, state, bound, .. } => self.kglm.delta(
+                                s,
+                                false,
+                                p.slot(Slot::Xc),
+                                k.ptr + (VERIFY_ROWS * row * 2) as u64,
+                                p.small[dt_bias].ptr,
+                                p.small[a_log].ptr,
+                                k.ptr + (VERIFY_ROWS * (row + heads * 128) * 2) as u64,
+                                self.states[state].ptr,
+                                p.slot(Slot::Core),
+                                keep as i32,
+                                heads as i32,
+                                bound,
+                            )?,
+                            _ => {}
+                        }
+                    }
+                }
                 // (the n-gram embedding: its convolution's last inputs those before the pass and the kept rows' (`qx_ple_conv`: oldest first), its last ids the
                 // `order` - 1 before the pass and the kept rows' (`qx_ngram_hist`: each token's id, its compressed one where the form maps it, + 1, oldest first);
                 // this stage's layers', another stage holds the others' states)
@@ -5367,12 +5420,21 @@ impl Dyn {
             .collect::<Result<_>>()?;
         // (each of this stage's compressors: VERIFY_ROWS rows of its two products, fp32 [2 W] a row, W its windows' width)
         let mut comp: Vec<Option<Buf>> = (0..d.states.len()).map(|_| None).collect();
-        for op in d.layers[mine].iter().flatten() {
+        for op in d.layers[mine.clone()].iter().flatten() {
             if let Op::Compress { d: w, overlap, state, .. } = *op {
                 comp[state] = Some(Buf::new(VERIFY_ROWS * 2 * (1 + overlap as usize) * w * 4)?);
             }
         }
-        Ok(Verify { snap, keep, ngram, comp, tokens: Vec::new() })
+        let kda = d
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(l, ops)| match kda_room(ops) {
+                Some((row, heads)) if mine.contains(&l) => Buf::new(VERIFY_ROWS * (row + heads * 128 + heads) * 2).map(Some),
+                _ => Ok(None),
+            })
+            .collect::<Result<_>>()?;
+        Ok(Verify { snap, keep, kda, ngram, comp, tokens: Vec::new() })
     }
 
     /// Room for `k` more sequences beside the one in use (each its own keys and values for the context, its states, its graph captured on them; the
