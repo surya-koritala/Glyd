@@ -286,7 +286,10 @@ fn check(text: &str) -> String {
 fn cluster_check(invitation: &serde_json::Value) -> String {
     let digest = starlings_protocol::byte_digest(invitation["ca"].to_string().as_bytes());
     let h = &digest.as_str()[..32];
-    (0..8).map(|i| &h[4 * i..4 * i + 4]).collect::<Vec<_>>().join("-")
+    (0..8)
+        .map(|i| &h[4 * i..4 * i + 4])
+        .collect::<Vec<_>>()
+        .join("-")
 }
 /// What runs here: the engine and the GPU library (path and digest), and the model.
 fn summary(o: &Options, layers: u32) -> Result<()> {
@@ -1547,8 +1550,14 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, dir.path().join("link")).unwrap();
         let state = dir.path().join("link/new/deeper/state");
-        assert!(super::state_root(&state).is_err(), "a state directory under a symlink is refused");
-        assert!(!target.join("new").exists(), "the folders made for it are taken out again");
+        assert!(
+            super::state_root(&state).is_err(),
+            "a state directory under a symlink is refused"
+        );
+        assert!(
+            !target.join("new").exists(),
+            "the folders made for it are taken out again"
+        );
         let good = dir.path().join("fresh/state");
         super::state_root(&good).unwrap();
         assert!(good.is_dir());
@@ -1584,7 +1593,10 @@ mod tests {
         let cluster = super::cluster_check(&ca);
         assert_eq!((cluster.len(), cluster.split('-').count()), (39, 8));
         assert_eq!(cluster, super::cluster_check(&ca));
-        assert_ne!(cluster, super::cluster_check(&serde_json::json!({"ca": [1, 2, 4]})));
+        assert_ne!(
+            cluster,
+            super::cluster_check(&serde_json::json!({"ca": [1, 2, 4]}))
+        );
     }
     #[test]
     fn codes_round_trip_and_refuse_junk() {
