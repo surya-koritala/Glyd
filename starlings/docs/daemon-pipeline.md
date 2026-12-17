@@ -33,22 +33,27 @@ An existing cached revision is reused without fetching a newer `main`.
 default in the download: without it the stage's engine runs its own kernels. A library named with
 it (or found beside starlings) is passed on as the engine's `GLYD_GPU_LIB`.
 
-Two machines on one LAN:
+Two to eight machines on one LAN, one stage each:
 
-    first:   starlings up --model glyd/Qwen3.8-27B-linnet --machines 2 [--host LAN_IP]
-    second:  starlings join --model glyd/Qwen3.8-27B-linnet [--host LAN_IP]   (then paste the join code)
+    first:   starlings up --model glyd/Qwen3.8-27B-linnet --machines N [--host LAN_IP]
+    others:  starlings join --model glyd/Qwen3.8-27B-linnet [--host LAN_IP]   (then paste the codes)
 
 `up` enrolls a coordinator, its stage worker(s) and a client with the steps below, run as this
 binary's own commands. It prints the web UI link and the API address. Both machines need the
 same model files and the same engine.
 
-With two machines, two codes are copied by hand:
+With several machines, three kinds of code are copied by hand:
 
-- The join code goes from the first machine to the second. It holds the cluster's one-time
-  worker invitation (valid five minutes), the context, sessions and drafts, and the first GPU's
-  free memory.
-- The approval code goes from the second machine back to the first. It holds the second
-  machine's node, fingerprint, LAN address, engine digest, model digest and free GPU memory.
+- A join code goes from the first machine to each other one (the first prints one a machine). It
+  holds that machine's one-time worker invitation (valid five minutes), its place (stage k of N),
+  and the context, sessions and drafts.
+- An approval code goes from each other machine back to the first, in any order. It holds that
+  machine's place, node, fingerprint, LAN address, engine digest, model digest, GPU (name, compute
+  capability, memory in all and free), the computer's free memory, and the boundary between
+  stages its engine describes.
+- Once every machine is approved, the first prints one plan code, pasted on each other machine.
+  It holds every machine's node, address and GPU in stage order, and the first machine's
+  boundary.
 
 Both codes also carry their machine's Glyd release (its engine's `--version`). A cluster runs one
 release: the second machine refuses a join code of another release, and the first refuses an
@@ -69,19 +74,40 @@ is on loopback, and every stage drops a control connection that does not come fr
 coordinator's address (or loopback) before its handshake, which gets 2 s. Every run prints the
 engine (and the GPU library, if one is named) with their digest prefixes, and the model, before it asks.
 
-From the same numbers both machines compute the same split (`split::cut`: it fits both GPUs with
-1 GiB to spare and leaves the two equally full). The second machine shows its layers and asks
-before it sends its code (`--yes` skips that). The first machine shows both stages and always asks
-before it approves the other node. Each machine then runs only the stage its own operator
-confirmed.
+The plan is the engine's own. Every machine writes the machines as one made-up machine of one
+GPU each, which do not reach each other directly, and asks its approved engine
+`glyd-engine fit MODEL --machine FILE --json --context N --users S`; the plan's stages
+(`spread.cuts`, one GPU each, in order) are the machines' layers. With one release on every
+machine, the same numbers give every machine the same plan. A plan the cluster does not run yet is
+refused in words: experts or layers kept in the computer's memory, every layer split across the
+GPUs, matrices held in a smaller form than released, a plan on fewer machines than were started,
+or a model one GPU holds whole (serve it there). `--machines 1` plans two stages on this
+machine's GPUs (two GPUs, or two halves of one) the same way.
+
+A machine's numbers are its own word: each is bounded (a GPU of 1 GiB to 1 TiB, at most that free,
+a name of 64 printable characters, at most 64 TiB of the computer's memory free) before the
+planner sees it. A machine that overstates its memory is given more layers, and its own stage
+then fails to load: its `join` says which layers did not load, and the first machine names the
+stage that did not become ready.
+
+Every stage's engine must describe the same boundary (`boundary.tensors` and `bytes_per_row`),
+whose first tensor is as wide as the model's `hidden_size`. The first machine compares each
+approval code's boundary with its own before it approves, and each other machine compares the
+plan code's with its own; a mismatch (another build, or another config, on one machine) is
+refused with both machines named, before any stage starts.
+
+Each other machine shows its GPU and asks before it sends its code, then shows the plan and asks
+before it serves its layers (`--yes` skips both). The first machine always asks for each other
+node's check before it approves it. Each machine runs only the stage its own operator confirmed.
+A pipeline of more than two stages drafts nothing.
 
 A rerun of either command reuses its saved enrollment and split after checking the checkpoint
-contents and split bounds. `up` also checks the context, sessions, drafts, host and number of
+contents and the saved layers. `up` also checks the context, sessions, drafts, host and number of
 selected GPUs. Incompatible or older saved records require a new `--state-dir`; they are never
 silently reapproved. The ports are fixed:
 - registry 9741, on the first machine's LAN address;
 - API 9750 and UI 9751, loopback;
-- stages 9760 and 9770, plus one port per extra session.
+- stage k at 9760 + 10k (and the port after it), plus one port per extra session.
 
 Stage addresses must be private LAN addresses. Machines on public addresses, such as cloud pods,
 need a private network first.
@@ -95,7 +121,7 @@ Limits (GLY-366 review):
 - The download has SHA256SUMS for corruption but is not signed yet.
 - The UI's secret link is recorded in the browser's history when it is opened.
 
-`starlings model split MODEL FREE0_GIB FREE1_GIB [--ctx N] [--sessions N]` prints the split
+`glyd-engine fit MODEL --machine FILE --json` prints the plan of any machines described in FILE
 without starting anything.
 
 ## Processes
