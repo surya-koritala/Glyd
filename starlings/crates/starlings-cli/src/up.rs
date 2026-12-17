@@ -1599,14 +1599,26 @@ mod tests {
     /// machine on a release before the check), is refused with both named.
     #[test]
     fn a_cluster_of_two_releases_is_refused_with_both_named() {
-        assert_eq!(super::release_in("glyd-engine 0.40.0\n").as_deref(), Some("0.40.0"));
-        assert_eq!(super::release_in("glyd 0.41.0-rc.1 (abc123)").as_deref(), Some("0.41.0-rc.1"));
+        assert_eq!(
+            super::release_in("glyd-engine 0.40.0\n").as_deref(),
+            Some("0.40.0")
+        );
+        assert_eq!(
+            super::release_in("glyd 0.41.0-rc.1 (abc123)").as_deref(),
+            Some("0.41.0-rc.1")
+        );
         assert_eq!(super::release_in("no number\n0.1"), None);
         assert!(super::same_release("0.40.0", "0.40.0").is_ok());
         let e = super::same_release("0.40.0", "0.39.2").unwrap_err();
-        assert!(e.contains("Glyd 0.40.0") && e.contains("Glyd 0.39.2"), "{e}");
+        assert!(
+            e.contains("Glyd 0.40.0") && e.contains("Glyd 0.39.2"),
+            "{e}"
+        );
         let e = super::same_release("0.40.0", "").unwrap_err();
-        assert!(e.contains("Glyd 0.40.0") && e.contains("before this check"), "{e}");
+        assert!(
+            e.contains("Glyd 0.40.0") && e.contains("before this check"),
+            "{e}"
+        );
         // (a code from a release before the field reads with none)
         let old: super::ApprovalCode = serde_json::from_value(serde_json::json!({"node": "n",
             "fingerprint": "f", "host": "10.0.0.2", "engine": "0".repeat(64),
