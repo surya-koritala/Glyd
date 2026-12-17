@@ -54,7 +54,7 @@ The join code is pasted at the second machine's prompt, never given on its comma
 arrays in it are base64, so it fits one terminal line (about 2 KB).
 
 Two checks guard the hand-carried codes:
-- The cluster check is 16 hex digits of the coordinator's CA certificate. The first machine prints
+- The cluster check is 32 hex digits (128 bits) of the coordinator's CA certificate. The first machine prints
   it with the join code; the second shows the one its code carries, and the two must match.
 - The approval check is 16 hex digits of the second machine's node and key. The second machine
   prints it, and the first machine's operator must type it to approve. A code swapped on the way
