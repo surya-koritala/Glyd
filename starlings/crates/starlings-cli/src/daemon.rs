@@ -855,7 +855,10 @@ fn serve(
                 .name("registry-heartbeat".into())
                 .spawn(move || {
                     let mut sample_sequence = 0u64;
+                    // (#1316: whether the last sample advertised the stage; a change is sent at once)
+                    let advertised = || stage_report.as_deref().map(crate::stage::advertised);
                     while !stopped.load(Ordering::Relaxed) {
+                        let said = advertised();
                         let sample = if let Some((node, cluster)) = resource_identity {
                             let floor = registry.sampling_floor();
                             let Some(next) = sample_sequence
@@ -915,7 +918,10 @@ fn serve(
                         }
                         let delay = heartbeat_delay();
                         let next = next_heartbeat(began, Instant::now(), delay, heartbeat.is_err());
-                        while Instant::now() < next && !stopped.load(Ordering::Relaxed) {
+                        while Instant::now() < next
+                            && !stopped.load(Ordering::Relaxed)
+                            && advertised() == said
+                        {
                             thread::sleep(POLL);
                         }
                     }

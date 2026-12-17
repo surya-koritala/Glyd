@@ -57,7 +57,7 @@ pub fn admit(
     binding: &GenerationBinding,
 ) -> Result<(ChatRequest, ClientResponse)> {
     let mut chat = None;
-    let (_, response) = incoming.prepare_with_errors(
+    let (_, response) = incoming.prepare_with_reasons(
         admission,
         &Scope {
             model: binding.model.clone(),
@@ -65,24 +65,103 @@ pub fn admit(
         },
         |request| {
             if request.method != "POST" || request.path != "/v1/chat/completions" {
-                return Err(Error::Invalid);
+                return Err((Error::Invalid, None));
+            }
+            // #1316: a field missing or not taken is named (a bare 403 before)
+            if let Some((error, why)) = refused_field(&request.body, binding.model.as_str()) {
+                return Err((error, Some(why)));
             }
             let validated: ChatRequest = starlings_protocol::decode(
-                &serde_json::to_vec(&request.body)?,
+                &serde_json::to_vec(&request.body).map_err(|e| (Error::from(e), None))?,
                 FixtureMode::Reject,
-            )?;
-            if validated.model != binding.model.as_str()
-                || validated.temperature.is_none()
-                || validated.top_p.is_none()
-                || validated.seed.is_none()
-            {
-                return Err(Error::Denied);
-            }
+            )
+            .map_err(|e| {
+                (
+                    Error::from(e),
+                    Some(format!(
+                        "a field's value is not one this cluster takes ({FIELDS})"
+                    )),
+                )
+            })?;
             chat = Some(validated);
             Ok(())
         },
     )?;
     Ok((chat.ok_or(Error::Invalid)?, response))
+}
+
+/// The fields a cluster's chat request takes, in words.
+const FIELDS: &str = "it takes model, messages (each a role and its content), max_tokens, temperature, top_p, \
+seed and stream";
+/// Why a chat request's body is refused, naming the field (#1316), where its fields are not the
+/// ones a cluster takes: a field it does not take, one it needs that is missing, or another
+/// model. Only field names the server knows, or one of the request's own if it is a plain short
+/// name, are said; never a value. None where the fields are right (their values are decoded
+/// after).
+pub(crate) fn refused_field(body: &serde_json::Value, served: &str) -> Option<(Error, String)> {
+    let named = |key: &str| {
+        if !key.is_empty()
+            && key.len() <= 64
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            format!("`{key}`")
+        } else {
+            "a field".to_owned()
+        }
+    };
+    let Some(fields) = body.as_object() else {
+        return Some((Error::Invalid, "the body is not a JSON object".into()));
+    };
+    const TAKEN: [&str; 7] = [
+        "model",
+        "messages",
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "seed",
+        "stream",
+    ];
+    if let Some(key) = fields.keys().find(|k| !TAKEN.contains(&k.as_str())) {
+        return Some((
+            Error::Invalid,
+            format!("{} is not taken by this cluster: {FIELDS}", named(key)),
+        ));
+    }
+    for (key, what) in [
+        ("model", "the model this cluster serves"),
+        ("messages", "the conversation"),
+        ("max_tokens", "the most tokens to answer with"),
+        ("temperature", "0 for the most likely tokens"),
+        ("top_p", "1 for all of them"),
+        ("seed", "any number, for a sampled answer to repeat"),
+    ] {
+        if fields.get(key).is_none_or(serde_json::Value::is_null) {
+            return Some((Error::Invalid, format!("`{key}` is required here ({what})")));
+        }
+    }
+    if fields["model"].as_str() != Some(served) {
+        return Some((
+            Error::Denied,
+            format!("`model` must be {served}, the model this cluster serves"),
+        ));
+    }
+    for (i, message) in fields["messages"].as_array()?.iter().enumerate() {
+        if let Some(key) = message.as_object().and_then(|m| {
+            m.keys()
+                .find(|k| !["role", "content"].contains(&k.as_str()))
+        }) {
+            return Some((
+                Error::Invalid,
+                format!(
+                    "messages[{i}]: {} is not taken by this cluster: {FIELDS}",
+                    named(key)
+                ),
+            ));
+        }
+    }
+    None
 }
 
 /// Count on the selected worker before building its lease/session controls. Keep

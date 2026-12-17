@@ -5,7 +5,8 @@
 //! engine's layouts of more tensors and other widths hand over.
 //! A prompt containing "HANG" makes the first stage hang inside that run_chunk; "SLOW" makes
 //! it take 6.5 s, and "LONG" 10 s (a long prompt's chunk), after which it reads a pending cancel
-//! like the real engine. "REPEAT" switches
+//! like the real engine. A model directory's `fixture-prepare-ms` makes prepare (the load) take
+//! that long. "REPEAT" switches
 //! the sampled token to `repeat` of the tokens the session holds (the first stage writes each
 //! row's token into its boundary row), so drafts sometimes miss and a wrong rewind shows.
 use serde_json::{Value, json};
@@ -253,6 +254,17 @@ pub fn run() {
         if let Some(s) = at.and_then(|i| open.get_mut(i)) {
             (position, cancelled, rewind) = (s.position, s.cancelled, s.rewind);
             held = std::mem::take(&mut s.held);
+        }
+        // A model directory with a file `fixture-prepare-ms` (a number) takes that long to
+        // prepare, as the engine takes to load a release's layers.
+        if request["op"] == "prepare"
+            && let Some(ms) = std::fs::read_to_string(
+                std::path::Path::new(&value("--model")).join("fixture-prepare-ms"),
+            )
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
         }
         let reply = match request["op"].as_str().unwrap_or("") {
             "describe" => json!({"protocol": "glyd-range/1", "build": {"version": "fixture"},
