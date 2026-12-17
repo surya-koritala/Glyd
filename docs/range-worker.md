@@ -299,18 +299,25 @@ nothing on the command line changes. What differs from a stage on an NVIDIA GPU:
   the same way (its residual rounded to bf16 where a stage begins), the random models' logits agree within 5e-6 of the
   largest but where a value lies within the two sides' last-bit difference of half a bf16 step and rounds the other way
   (2.2e-4 seen once).
-- Keys and values are f32 (the backend's), every session's made at `prepare`; passes of at most 512 tokens (`--chunk`),
-  sized down where a long context would make a pass too long for its deadline (`prepare` refuses a `--chunk` past it);
-  the head on at most 8 rows (`--head-rows`).
-- Not on Metal yet, refused in words before a chunk runs: `sampling` (greedy only: ask for the logits and draw on your
-  side), `verify` chunks and `keep_previous`. `describe` says `verify_rows` 0 and that sampling is not offered.
+- Keys and values are f32 (the backend's), every session's made at `prepare`; chunks of at most 512 tokens (`--chunk`).
+  A pass of the stage's layers is sized under the GPU's deadline at the context's end; a chunk longer than that runs as
+  several passes (the last of at least the head's rows), with the same boundary and logits as one pass. The head on at
+  most 8 rows (`--head-rows`).
+- Sampling: a chunk's `sampling` is drawn as on an NVIDIA GPU, by glyd serve's sampler on the last row, from the row's
+  f32 logits read on the host (the token a GPU's view of the row gives, seed for seed). Two sessions a stage
+  (`--sessions 2`), each its own f32 keys and values.
+- Not on Metal yet, refused in words before a chunk runs: `verify` chunks and `keep_previous`. `describe` says
+  `verify_rows` 0.
+- A release given with penguin's layout (`--layout mma` or `mma12`, as `glyd cluster` names penguin) runs as stored: the
+  lossless level is the release's own tensors on the Apple GPU.
 - A pass that fails or does not end by its deadline is a lost GPU: the worker answers that chunk with the error and
   ends with status 75, so the pipeline sees a lost worker (and starts it again) rather than a stage that refuses every
   later chunk. On every system a later stage's boundary that holds an infinity or a NaN is refused before the pass, and a
   head whose logit is not finite is refused in words, never written into a reply.
 - `rangecheck` on a Mac checks the whole model on the Apple GPU, the stages in one process (each its own model of its own
   layers) and, with `--workers`, a worker process a stage: the workers give the in-process stages' tokens, each reply's
-  `logit` to the bit and the same bf16 logits.
+  `logit` to the bit and the same bf16 logits. With `--sessions 2` each worker holds a second session, on another prompt,
+  drawn by serve's sampler between the first's steps: its draws are the in-process stages' to the bit.
 
 ## Against Compute's proposal (partial-worker-contract.md)
 
