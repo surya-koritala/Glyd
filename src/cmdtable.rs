@@ -305,7 +305,11 @@ const PACK: Flag =
     Flag::new("pack", "MODE|DIR", "the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory");
 const SPLIT: Flag =
     Flag::new("split", "CUTS", "the layers a model is cut at to run over several GPUs, --devices naming the GPU of each part (docs/guide/src/multi-gpu.md)");
-const DRAFT: Flag = Flag::new("draft", "DIR", "a draft model's directory for speculative decoding, in place of the one found beside the model");
+const DRAFT: Flag = Flag::new(
+    "draft",
+    "DIR",
+    "a draft model's directory for speculative decoding: a smaller model with the served model's tokenizer, of any family glyd runs, in place of the one found beside the model",
+);
 const DRAFT_TOKENS: Flag = Flag::new("draft-tokens", "N", "the tokens the draft model proposes a round (8)");
 const NO_DRAFT: Flag = Flag::new("no-draft", "", "no speculative decoding: no draft model, no prompt lookup");
 const EXPERT_CACHE: Flag =
@@ -667,6 +671,7 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("bits", "B", "the bits a weight of the level, for the record"),
             Flag::new("cc", "M.m", "with --bar, the GPU's compute capability where the result does not say it"),
             Flag::new("compare", "", "BASE CAND: the regression gate, CAND's results against BASE's"),
+            DRAFT,
             Flag::new("draft-compare", "", "each load measured with speculative decoding and with --no-draft, and the speedup"),
             Flag::new("engine", "NAME", "the engine --against's server is, for the record (glyd for the server the bench starts)"),
             Flag::new("eval", "SUITE", "a quality suite run with the loads (gsm8k, gsm8k:N)"),
@@ -847,6 +852,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("dense"),
     DevFlag::value("depth"),
     DevFlag::value("dirs"),
+    DevFlag::switch("draft-model"),
     DevFlag::value("dump"),
     DevFlag::value("eff"),
     DevFlag::switch("encode"),

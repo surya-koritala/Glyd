@@ -6129,6 +6129,36 @@ pub(crate) mod tests {
         assert!(s.be.rounds > alone, "the last sequence left decoding drafts");
     }
 
+    /// #145: a drafted reply alone that ends mid-round: at a stop token a round made (the tokens after it in the round not sent), and aborted between rounds
+    /// (what it sent a prefix of its own reply); the next request in the slot is drafted from its own first token and its reply is its own.
+    #[test]
+    fn a_drafted_reply_alone_stops_or_is_aborted_mid_round_and_the_next_is_its_own() {
+        let mut f = SlotFake::new(4, 256, 16);
+        (f.drafts, f.one_step, f.batch) = (3, true, 4);
+        let mut s = Sched::new(f, 4);
+        let p = prompt(7, 11);
+        let full = reference(&p, 30);
+        let rx = add_reply(&mut s, p.clone(), Reply { stop_ids: vec![full[13]], ..reply(30) });
+        run(&mut s);
+        let stop = full.iter().position(|&t| t == full[13]).expect("the stop");
+        assert_eq!(collect(&rx), (full[..stop].to_vec(), Finish::Stop));
+        let rounds = s.be.rounds;
+        assert!(rounds > 0, "drafted");
+        let (rx, abort) = add(&mut s, p.clone(), 30);
+        for _ in 0..6 {
+            s.tick().expect("a tick");
+        }
+        abort.store(true, Relaxed);
+        run(&mut s);
+        let (got, end) = collect(&rx);
+        assert!(end == Finish::Stopped && got.len() < 30 && got[..] == full[..got.len()], "{got:?} {end:?}");
+        let q = prompt(9, 6);
+        let rx = add(&mut s, q.clone(), 20).0;
+        run(&mut s);
+        assert_eq!(collect(&rx), (reference(&q, 20), Finish::Length));
+        assert!(s.be.rounds > rounds);
+    }
+
     /// #179: with fewer GPU slots for LoRA adapters than the adapters the requests ask for (`ModelStep::adapter_slots`, vLLM's `max_loras`), the
     /// scheduler lets in no request whose adapter would take the running sequences past the slots: it waits, and a request behind it whose adapter is
     /// running already, or the base model's, goes first. Every reply is the one it gives alone, and never more adapters run at once than the slots; with
