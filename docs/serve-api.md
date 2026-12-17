@@ -343,8 +343,8 @@ A method an API path does not take is 405 (the health, readiness, metrics, stats
 A route another server has and Glyd will not is 501, behind the key as the API is, with one sentence of why and what to use instead (`NOT_HERE` in
 `glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): raw pooling and generative scoring
 (`/embeddings`, `/pooling`, `/encode`, `/generative_scoring`, `/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters
-loaded or unloaded while the server runs (they are given as it starts: see LoRA adapters), weight updates, sleep and memory release (vLLM's and SGLang's
-`load_lora_adapter` and `unload_lora_adapter`, `/update_weights...`, `/sleep`, `/wake_up`,
+given as tensors in a request (SGLang's `/load_lora_adapter_from_tensors`: an adapter is loaded by name from `--lora-dir`, see LoRA adapters), weight
+updates, sleep and memory release (`/update_weights...`, `/sleep`, `/wake_up`,
 `/is_sleeping`, `/release_memory...`, `/resume_memory...`, `/checkpoint/...`); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
 `/reset_encoder_cache`, `/flush_cache`); sessions (`/open_session`, `/close_session`); pausing (`/pause_generation`, `/continue_generation`, `/pause`,
 `/resume`); profiling (`/start_profile`, `/stop_profile`); render (`/v1/chat/completions/render`, `/v1/completions/render`, `/v1/messages/render`,
@@ -1677,8 +1677,25 @@ adapter yet. A GGUF adapter (llama.cpp's form) is not read.
 
 `/v1/glyd/info`'s `adapters` (`info_version` 19) lists each adapter: `name`, `source` (as given), `root` (the directory read), `rank`, `alpha`,
 `rslora`, `scale`, `modules` (the products it adapts), `target_modules` (its config's), `bytes` (its A and B on the GPU, bf16) and `default` (true for
-a variant's adapter that every request runs with); empty where none is served. Adapters are given as the server starts: vLLM's and SGLang's
-routes that load and unload one while it runs answer 501.
+a variant's adapter that every request runs with) and `version` (1 for an adapter the server started with, one more for each load of its name while it
+runs); empty where none is served.
+
+Loaded and unloaded while the server runs: `glyd serve MODEL --lora-dir DIR` names the one directory adapters are loaded from, each by its name
+(`DIR/NAME`, a PEFT adapter's directory); those in it as the server starts are served from the start. `POST /v1/load_lora_adapter` with
+`{"lora_name": "NAME"}` reads `DIR/NAME` and serves it at once (a request whose `model` is NAME runs with it), and `POST /v1/unload_lora_adapter` with
+`{"lora_name": "NAME"}` stops serving it (vLLM's routes and field names; SGLang's `/load_lora_adapter` and `/unload_lora_adapter` are the same). They
+are the account's own, as the KV files' routes: from this computer's own address, with the account's secret in `X-Glyd-Auth`. A path is never taken from
+the request (`lora_path` is refused): NAME is 1 to 64 letters, digits, `.`, `_` and `-`, and an adapter directory or file that is a link out of DIR is
+refused. `adapter_config.json` is read up to 1 MiB and `adapter_model.safetensors` up to 8 GiB (past either: 413); at most 256 adapters are served at
+once and 4,096 versions loaded in a server's life (past either: 409); one load or unload runs at a time (another: 429). Each load is a version of its
+own: loading a NAME that is served is refused unless `"load_inplace": true`, which serves the new version to the requests that come after it, while the
+requests that began with the old version end on it (it is let go once none waits or runs with it). An unload stops new requests at once (a request
+that names the adapter is then refused with 404 and the adapter's name, not answered by the model itself), waits up to 30 s for the requests that run
+with it, and is refused (409, the adapter served on) where they have not ended by then. The answers: `{"lora_name", "version", "replaced"}` and
+`{"lora_name", "unloaded": true}`. The adapters' stacks on the GPU are made as the server starts, for the modules and ranks of the adapters it starts
+with (so `--lora-dir` needs one adapter in DIR, or one `--lora`, at start): a version loaded later lands only on the modules those adapt, at a rank they
+hold, and is refused in words otherwise. `--max-loras` and `--max-cpu-loras` with `--lora-dir` are taken as given, not cut to the adapters given at
+start.
 
 How many are on the GPU: every adapter given, unless `--max-loras N` says fewer (vLLM's flag). The GPU then has N slots for adapters, and the rows
 of one pass run with at most N of them. An adapter is copied into a slot when a request that runs with it begins: an empty slot, else the slot of the
@@ -1692,7 +1709,7 @@ adapter stays in its slot `--lora-min-slot-ms` at least once copied there (500 m
 whatever the requests ask; with per-key fairness (`--key-policy`), a request that makes a copy into a slot is charged 2,048 prompt tokens for it.
 `--max-loras` and `--max-cpu-loras` are every adapter given where they are not set.
 
-What is not done yet: adapters loaded or unloaded at run time, GGUF adapters, the
+What is not done yet: an adapter loaded while the server runs on modules or at a rank the adapters it started with do not have, GGUF adapters, the
 adapters' memory in the plan (`glyd fit` does not count it), metrics of the adapters in use, and a check of exact replies with adapters. The update
 is computed by kernels of its own after the product, a pass's rows of all its adapters at once; they are not tuned for speed.
 

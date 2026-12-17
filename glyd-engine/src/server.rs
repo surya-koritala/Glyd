@@ -24,6 +24,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod adapters;
 mod anthropic;
 mod embeddings;
 #[cfg(not(target_arch = "wasm32"))]
@@ -146,6 +147,8 @@ pub enum Job {
     Embed(crate::sched::Embed),
     /// A conversation's KV blocks saved for a file, or a file's put back (#594: `kvfile`), between the scheduler's rounds.
     Kv(kvfile::KvJob),
+    /// A LoRA adapter loaded, or one's requests counted or a version let go (#179: `adapters`), between the scheduler's rounds.
+    Lora(adapters::LoraJob),
     /// The engine's thread returns.
     Stop,
 }
@@ -2441,14 +2444,14 @@ fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request, held_in_reason
 /// The LoRA adapter a request runs with (`sched::Reply::adapter`): the served adapter its `model` names (src/lora.rs `Set::select`: vLLM's way, an
 /// adapter is a model's name), else the server's default (a variant served by its own name runs with its adapter, Ollama's way; else the base model).
 fn adapter_of(sh: &Shared, v: &Value) -> u32 {
-    sh.rt.adapters.get().map_or(0, |set| set.select(v.get("model").and_then(Value::as_str)))
+    sh.rt.adapters.select(v.get("model").and_then(Value::as_str))
 }
 
 /// The name a reply gives as its `model`: the LoRA adapter the request `v` runs with (`adapter_of`), as vLLM's replies name it; else the model served. Every
 /// API's reply says it so: chat and completions, Anthropic's Messages, the Responses API and Ollama's chat and generate.
-pub(crate) fn reply_name<'a>(sh: &'a Shared, v: &Value) -> &'a str {
+pub(crate) fn reply_name(sh: &Shared, v: &Value) -> String {
     let adapter = adapter_of(sh, v);
-    sh.rt.adapters.get().and_then(|a| a.name(adapter)).unwrap_or(sh.name.as_str())
+    sh.rt.adapters.name(adapter).unwrap_or_else(|| sh.name.clone())
 }
 
 /// `o`, an OpenAI-shaped request another API's request `v` was turned into (Anthropic's, Ollama's, the Responses API's), with `v`'s `model` where `o` has none:
@@ -3168,7 +3171,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let mut fault = 400;
     // (the reply names the adapter it ran with as its model, as vLLM's does; else the model served)
     let adapter = adapter_of(sh, &v);
-    let (name, tok) = (reply_name(sh, &v), &sh.tok);
+    let named = reply_name(sh, &v);
+    let (name, tok) = (named.as_str(), &sh.tok);
     // the whole of a reply, where it is not streamed: each choice's log-probabilities, and how it ended with its thinking and its text
     let mut acc: Vec<Whole> = (0..api.total).map(|_| Whole::default()).collect();
     let (kind, stream_kind) = if chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
@@ -4160,7 +4164,7 @@ const POOLING: &str = "Glyd serves an embedding model's vectors at POST /v1/embe
      reranker's scores at POST /v1/rerank, /score and /classify: it has no raw pooling or generative scoring route.";
 const AUDIO: &str = "Glyd serves text and images in: it has no audio, transcription or realtime API.";
 const PICTURES: &str = "Glyd writes text: it makes no images or videos.";
-const ADAPTERS: &str = "Glyd loads LoRA adapters as it starts (glyd serve MODEL --lora NAME=PATH, or a variant's ADAPTER), not while it runs: start the server again with the adapter.";
+const ADAPTERS: &str = "Glyd loads a LoRA adapter while it runs from its own adapter directory by name (POST /v1/load_lora_adapter with lora_name, glyd serve MODEL --lora-dir DIR), not from tensors in a request.";
 const WEIGHTS: &str = "Glyd's weights are the model's it was started with: start the server again for others (glyd service loads and unloads models by name).";
 const MEMORY: &str = "Glyd does not sleep or give its memory back while it runs: stop the server (glyd service unloads an idle model) to free the GPU.";
 const CACHE: &str = "Glyd's prefix cache lets go of what is not used as room is needed: it has no route that empties it.";
@@ -4186,11 +4190,7 @@ const NOT_HERE: &[(&str, &str)] = &[
     ("/v1/realtime", AUDIO),
     ("/v1/images/", PICTURES),
     ("/v1/videos", PICTURES),
-    ("/v1/load_lora_adapter", ADAPTERS),
-    ("/v1/unload_lora_adapter", ADAPTERS),
-    ("/load_lora_adapter", ADAPTERS),
     ("/load_lora_adapter_from_tensors", ADAPTERS),
-    ("/unload_lora_adapter", ADAPTERS),
     ("/update_weights", WEIGHTS),
     ("/update_weights_from_disk", WEIGHTS),
     ("/update_weights_from_tensor", WEIGHTS),
@@ -4547,6 +4547,22 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             }
         }
         (_, "/v1/glyd/capacity/benchmark") => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
+        // (LoRA adapters loaded and unloaded while the server runs, #179: they read files and change what requests run with, so they are the account's own,
+        // as the KV files' routes are: this computer's own address and the account's secret in X-Glyd-Auth)
+        ("POST", p @ ("/v1/load_lora_adapter" | "/v1/unload_lora_adapter" | "/load_lora_adapter" | "/unload_lora_adapter")) => {
+            if let Err(why) =
+                crate::service::manage_check_of("a request that loads or unloads an adapter", req.peer, ctx.port, "POST", p, &req.body, req.control.as_deref())
+            {
+                ctx.rt.figures.refused_for(403, "secret");
+                return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
+            }
+            if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
+                respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+            }
+        }
+        (_, "/v1/load_lora_adapter" | "/v1/unload_lora_adapter" | "/load_lora_adapter" | "/unload_lora_adapter") => {
+            respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
+        }
         (_, "/v1/glyd/kv/save" | "/v1/glyd/kv/restore") => {
             respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
         }
@@ -4656,7 +4672,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET", "/v1/models") => {
             // (the model, then its LoRA adapters, each with the model as its `parent`: vLLM's list)
             let cards = adapter_cards(&ctx.rt, name);
-            let last = ctx.rt.adapters.get().and_then(|a| a.list.iter().rfind(|x| x.name != name)).map_or(name, |a| a.name.as_str());
+            let set = ctx.rt.adapters.get();
+            let last = set.as_ref().and_then(|a| a.list.iter().rfind(|x| x.name != name)).map_or(name, |a| a.name.as_str());
             let data = std::iter::once(model_json(name, window)).chain(cards).collect::<Vec<_>>().join(",");
             let body = format!("{{\"object\":\"list\",\"data\":[{data}],\"has_more\":false,\"first_id\":{},\"last_id\":{}}}", jstr(name), jstr(last));
             respond_with(&mut *s, 200, "application/json", &cors, body.as_bytes());
@@ -5164,7 +5181,8 @@ fn adapters_info(rt: &crate::runtime::context::Context) -> Value {
                     ("modules", Value::from(a.modules as u64)),
                     ("target_modules", names(a.targets.iter().map(String::as_str))),
                     ("bytes", Value::from(a.bytes as u64)),
-                    ("default", Value::Bool(set.default == k as u32 + 1)),
+                    ("default", Value::Bool(set.default == set.k_at(k))),
+                    ("version", Value::from(a.version as u64)),
                 ])
             })
             .collect(),
@@ -5529,6 +5547,9 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                     Some("/health_generate") => health_generate(&sh, &tx, s, &req),
                     Some(p @ ("/v1/glyd/kv/save" | "/v1/glyd/kv/restore")) => kvfile::handle(&sh, &tx, s, &req, p.ends_with("restore")),
                     Some("/v1/glyd/capacity/benchmark") => capacity::handle(&sh, &tx, s, &req),
+                    Some(p @ ("/v1/load_lora_adapter" | "/v1/unload_lora_adapter" | "/load_lora_adapter" | "/unload_lora_adapter")) => {
+                        adapters::handle(&sh, &tx, s, &req, p.ends_with("/load_lora_adapter"))
+                    }
                     Some(p @ ("/parse_function_call" | "/separate_reasoning")) => {
                         match body_of(&req).map_err(|e| e.1).and_then(|b| read_text(&sh, &b, p == "/parse_function_call")) {
                             Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),
@@ -5671,6 +5692,21 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                             }
                             kvfile::KvJob::Restore { form, blocks, out } => {
                                 let _ = out.send(sched.kv_restore(&form, blocks));
+                            }
+                        }
+                    }
+                    // (an adapter's packed copy kept, its requests counted, versions let go: each one round of the watchdog, bounded by the adapter's bytes)
+                    Job::Lora(j) => {
+                        let _timed = rt.watch.round();
+                        match j {
+                            adapters::LoraJob::Load { adapter, k, out } => {
+                                let _ = out.send(sched.adapter_add(&adapter, k).map_err(|e| e.to_string()));
+                            }
+                            adapters::LoraJob::Users { k, out } => {
+                                let _ = out.send(sched.adapter_users(k));
+                            }
+                            adapters::LoraJob::LetGo { ks, out } => {
+                                let _ = out.send(sched.adapter_let_go(&ks));
                             }
                         }
                     }
@@ -5915,6 +5951,8 @@ pub(crate) mod tests {
             modules: 7,
             targets: vec!["q_proj".into(), "v_proj".into()],
             bytes: 1024,
+            k: 0,
+            version: 1,
         };
         let _ = rt.adapters.set(crate::lora::Set { list: vec![served("sql"), served("fr")], default: 2 });
         // (a variant served by its name: its adapter is the model listed, not a second card)
@@ -5949,6 +5987,8 @@ pub(crate) mod tests {
             modules: 4,
             targets: vec!["q_proj".into()],
             bytes: 1024,
+            k: 0,
+            version: 1,
         };
         let _ = rt.adapters.set(crate::lora::Set { list: vec![served], default: 0 });
         let mut f = Fake::new(64, 32);

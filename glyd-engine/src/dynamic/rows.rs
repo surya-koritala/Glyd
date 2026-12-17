@@ -3100,6 +3100,21 @@ impl ModelStep for Dyn {
     fn adapter_resident(&self, k: u32) -> bool {
         self.lora.as_ref().is_none_or(|lo| lo.resident(k))
     }
+    fn adapter_add(&mut self, a: &crate::lora::Adapter, k: u32) -> Result<()> {
+        match self.lora.as_mut() {
+            Some(lo) => lo.add(&self.big.d, a, k).map_err(|e| crate::ffi::Error::of(crate::ffi::Kind::Request, format!("adapter {}: {e}", a.name))),
+            None => Err(crate::ffi::Error::of(
+                crate::ffi::Kind::Request,
+                "this model serves no LoRA adapters: adapters are loaded while it runs beside those it started with (glyd serve MODEL --lora-dir DIR)"
+                    .to_string(),
+            )),
+        }
+    }
+    fn adapter_drop(&mut self, k: u32) {
+        if let Some(lo) = self.lora.as_mut() {
+            lo.drop_version(k);
+        }
+    }
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
         let slot = pages[0] as usize;
         if self.seq_n(slot) != start {

@@ -180,6 +180,8 @@ Flags:
 .br
 \-\-lora NAME=PATH
 .br
+\-\-lora\-dir DIR
+.br
 \-\-lora\-min\-slot\-ms MS
 .br
 \-\-max\-body\-bytes N
@@ -1234,6 +1236,9 @@ with \-\-long\-prefill\-token\-threshold, the bound is at least an equal share o
 .TP
 .B \-\-lora NAME=PATH
 a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)
+.TP
+.B \-\-lora\-dir DIR
+the directory LoRA adapters are loaded from while the server runs, each by its name (POST /v1/load_lora_adapter with lora_name, the account's own; DIR/NAME a PEFT adapter's directory); those in it as the server starts are served from the start
 .TP
 .B \-\-lora\-min\-slot\-ms MS
 with \-\-max\-loras below the adapters given, the least time an adapter stays in its GPU slot once copied there, so that the slots change at most \-\-max\-loras times in that time whatever the requests ask (500 where it is not set)

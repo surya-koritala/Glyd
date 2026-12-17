@@ -58,9 +58,13 @@ pub struct Context {
     /// The rate this model's prompts ran at on this GPU in tokens a second, as its plan's kept runs measured it (#150: `plan::recorded_prefill`), set where
     /// its server starts: what a first-token target (`ops::Admission::first_token_target`) is read at until the server's own passes have run enough.
     pub recorded_prefill: OnceLock<f64>,
-    /// The LoRA adapters the model is served with (src/lora.rs: `serve --lora`, a variant's `ADAPTER`), set once where its server starts: what a request's
-    /// `model` selects (`lora::Set::select`), what `/v1/models` lists beside the model and `/v1/glyd/info` names. Unset: none.
-    pub adapters: OnceLock<crate::lora::Set>,
+    /// The LoRA adapters the model is served with (src/lora.rs: `serve --lora`, a variant's `ADAPTER`), set where its server starts and changed by the
+    /// load and unload routes while it runs (`--lora-dir`, src/server/adapters.rs): what a request's `model` selects (`lora::Registry::select`), what
+    /// `/v1/models` lists beside the model and `/v1/glyd/info` names. Unset: none.
+    pub adapters: crate::lora::Registry,
+    /// The one directory adapters are loaded from while the server runs, each by its name (`--lora-dir`, made absolute where its server starts): none,
+    /// the load and unload routes are off.
+    pub lora_dir: OnceLock<std::path::PathBuf>,
     /// What the model is as an embedding model (src/embed.rs: its pooling, as its release says), set where it loads; unset: a model that writes text. An
     /// embedding model answers `/v1/embeddings` and Ollama's `/api/embed` and refuses a request for text; a model that writes text the reverse.
     pub embedding: OnceLock<crate::embed::Spec>,
@@ -286,7 +290,8 @@ impl Context {
             kv_files: Default::default(),
             pressure: Mutex::new(Pressure::default()),
             recorded_prefill: OnceLock::new(),
-            adapters: OnceLock::new(),
+            adapters: Default::default(),
+            lora_dir: OnceLock::new(),
             embedding: OnceLock::new(),
             watch: Default::default(),
             users: Default::default(),
