@@ -45,11 +45,11 @@ mod rerank;
 pub(crate) use ollama::version_json as ollama_version_json;
 /// The reranking, scoring and classification routes (src/server/rerank.rs), which the service passes to the model named as it passes /v1's.
 pub(crate) use rerank::PATHS as RANK_PATHS;
+/// The self-benchmark that fills the capacity profile (#589: src/server/capacity.rs).
+mod capacity;
 /// A listener's bounds on connections and on the bodies one address holds (src/server/conns.rs).
 pub mod conns;
 mod kvfile;
-/// The self-benchmark that fills the capacity profile (#589: src/server/capacity.rs).
-mod capacity;
 /// What the server says of each request on the standard error: the access log, and the requests' and answers' bodies where turned on (src/server/logs.rs).
 pub mod logs;
 mod overflow;

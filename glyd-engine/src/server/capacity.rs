@@ -43,7 +43,10 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         return answer(
             s,
             409,
-            error_body(&format!("{running} sequences run and {waiting} wait: the benchmark would share the steps with them ({{\"force\": true}} runs it anyway)"), 409),
+            error_body(
+                &format!("{running} sequences run and {waiting} wait: the benchmark would share the steps with them ({{\"force\": true}} runs it anyway)"),
+                409,
+            ),
         );
     }
     if RUNNING.swap(true, Ordering::AcqRel) {
@@ -103,10 +106,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
                 }
             }
         }
-        ran.push(format!(
-            "{{\"rows\":{rows},\"prompt_tokens\":{prompt},\"tokens\":{TOKENS},\"ended\":{done},\"seconds\":{:.3}}}",
-            t0.elapsed().as_secs_f64()
-        ));
+        ran.push(format!("{{\"rows\":{rows},\"prompt_tokens\":{prompt},\"tokens\":{TOKENS},\"ended\":{done},\"seconds\":{:.3}}}", t0.elapsed().as_secs_f64()));
         if done < rows || s.gone() {
             for (_, abort) in &ends {
                 abort.store(true, Ordering::Release);
@@ -130,7 +130,8 @@ mod tests {
         let mac = crate::service::control_auth(crate::service::tests::SECRET, addr.port(), "POST", path, body, crate::service::now_secs());
         let auth = if auth { format!("X-Glyd-Auth: {mac}\r\n") } else { String::new() };
         let mut c = std::net::TcpStream::connect(addr).unwrap();
-        let head = format!("POST {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let head =
+            format!("POST {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
         c.write_all(format!("{head}{body}").as_bytes()).unwrap();
         let mut raw = String::new();
         c.read_to_string(&mut raw).unwrap();
