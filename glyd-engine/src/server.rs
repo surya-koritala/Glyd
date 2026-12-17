@@ -1129,6 +1129,8 @@ pub fn request_with(v: &Value, window: usize, defaults: &Params, op: &Operator) 
     r.include_stop = v.get("include_stop_str_in_output").and_then(Value::as_bool) == Some(true);
     r.skip_special = v.get("skip_special_tokens").and_then(Value::as_bool) != Some(false);
     p.min_tokens = num(v, "min_tokens").map_or(0, |x| x.max(0.0) as usize);
+    // (`draft: false`: no speculative decoding for this request, its tokens made a step each; the same tokens greedy, the same distribution sampled)
+    p.no_draft = v.get("draft").and_then(Value::as_bool) == Some(false);
     p.allowed = ids_of(v, "allowed_token_ids");
     samplers_into(v, p);
     // the operator's default arguments first: whatever the request gives goes over them (`enable_thinking` is the engine's own flag, as below)
@@ -1801,6 +1803,10 @@ fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
         }
     }
     check_samplers(v)?;
+    // (the engine's own field: false makes the request's steps plain ones, no speculative decoding)
+    if !matches!(v.get("draft"), None | Some(Value::Null) | Some(Value::Bool(_))) {
+        return Err("`draft` must be true or false.".to_string());
+    }
     let max = match (int_field(v, "max_completion_tokens")?, int_field(v, "max_tokens")?) {
         (Some(m), _) | (None, Some(m)) => Some(m),
         _ => None,
@@ -3857,6 +3863,7 @@ const DONE: &[&str] = &[
     "best_of",
     "suffix",
     "cache_salt",
+    "draft",
     "cache_pin_seconds",
     "truncate_prompt_tokens",
     "truncation_side",
@@ -6426,6 +6433,13 @@ pub(crate) mod tests {
         assert_eq!((d.max_new, d.params.temperature, d.ignore_eos), (4096, 1.0, false));
         // vLLM's ignore_eos: a reply of the length asked for
         assert!(request_of(&json::parse(r#"{"prompt":"p","ignore_eos":true,"max_tokens":8}"#).unwrap(), 4096, &Params::default()).ignore_eos);
+        // #145: `draft: false` turns speculative decoding off for the request; true or absent leaves it on; another value is refused in words
+        assert!(request_of(&json::parse(r#"{"prompt":"p","draft":false}"#).unwrap(), 4096, &Params::default()).params.no_draft);
+        for on in [r#"{"prompt":"p","draft":true}"#, r#"{"prompt":"p"}"#, r#"{"prompt":"p","draft":null}"#] {
+            assert!(!request_of(&json::parse(on).unwrap(), 4096, &Params::default()).params.no_draft, "{on}");
+            assert_eq!(check_values(&json::parse(on).unwrap(), 100), Ok(()), "{on}");
+        }
+        assert_eq!(check_values(&json::parse(r#"{"prompt":"p","draft":"no"}"#).unwrap(), 100), Err("`draft` must be true or false.".to_string()));
         assert!(tools::template_messages(&json::parse(r#"{"messages":[]}"#).unwrap()).is_err());
     }
 
