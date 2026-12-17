@@ -394,15 +394,20 @@ fn same_release(here: &str, there: &str) -> Result<()> {
     ))
 }
 
+/// A node's name or key fingerprint as a code carries it: 1 to 128 letters, digits, '-' or ':'
+/// (a UUID, a hex digest), so it is printed and passed on as it is.
+fn node_name(text: &str) -> bool {
+    (1..=128).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':')
+}
+
 /// Two machines whose model files differ, each named with what its files are and their digest:
 /// another release, another pack (another level or pack version), or the same files changed.
 fn different_files(a: (&str, &str, &Digest), b: (&str, &str, &Digest)) -> String {
     let side = |(name, files, digest): (&str, &str, &Digest)| {
-        let files: String = files
-            .chars()
-            .take(120)
-            .flat_map(char::escape_default)
-            .collect();
+        let files = cluster_plan::shown(files, 120);
         format!(
             "{name} has {} (sha256 {}...)",
             if files.is_empty() {
@@ -936,14 +941,8 @@ fn same_weights(
     if w["level"] == form.level.as_str() && w["layout"] == form.layout.as_str() && w["fp8"] == fp8 {
         return Ok(());
     }
-    let shown = |v: &serde_json::Value| {
-        v.as_str()
-            .unwrap_or("?")
-            .chars()
-            .take(24)
-            .flat_map(char::escape_default)
-            .collect::<String>()
-    };
+    let shown = |v: &serde_json::Value| cluster_plan::shown(v.as_str().unwrap_or("?"), 24);
+    let files = cluster_plan::shown(files, 120);
     Err(format!(
         "the plan is {}, and this machine's engine would load its files ({files}) at {} \
          (layout {}, FP8 {}): every machine needs the same files at the same level",
@@ -1428,6 +1427,9 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 &peer.boundary,
                 (&format!("this machine ({host})"), &name),
             )?;
+            if !node_name(&peer.node) || !node_name(&peer.fingerprint) {
+                return Err(format!("{name}: not a code from the other machine"));
+            }
             println!(
                 "{name}: node {}, {} with {} of {} free",
                 peer.node,
@@ -1883,6 +1885,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         "Approved. Paste the plan code the first machine shows: ",
     )?)?;
     if plan.members.len() != stages
+        || !plan.nodes.iter().all(|n| node_name(n))
         || plan.nodes.len() != stages
         || plan.hosts.len() != stages
         || plan.nodes[index] != node
@@ -2321,5 +2324,49 @@ mod tests {
         );
         assert!(!e.contains('\u{1b}'), "{e}");
         assert!(super::different_files(("a", "", &a), ("b", "x", &b)).contains("an older release"));
+    }
+
+    /// A plan code whose form is not one a stage loads, or whose nodes or hosts are not names
+    /// and addresses, is refused as it is read, in words that hold nothing of it.
+    #[test]
+    fn a_plan_code_of_another_form_node_or_host_is_refused_as_read() {
+        let good = serde_json::json!({"nodes": ["0b1c-ff", "a2"], "hosts": ["10.0.0.1", "10.0.0.2"],
+            "members": [], "boundary": {}, "form": {"level": "kestrel", "layout": "i6"}});
+        let code = |v: &serde_json::Value| super::encode(v).unwrap();
+        let plan: PlanCode = super::decode(&code(&good)).unwrap();
+        assert_eq!(
+            plan.form,
+            cluster_plan::Form::of("kestrel", false, false).unwrap()
+        );
+        assert!(plan.nodes.iter().all(|n| super::node_name(n)));
+        for (key, value) in [
+            ("form", serde_json::json!({"level": "owl", "layout": "i6"})),
+            (
+                "form",
+                serde_json::json!({"level": "kestrel\u{1b}[2J", "layout": "i6"}),
+            ),
+            (
+                "form",
+                serde_json::json!({"level": "kestrel", "layout": "i6\u{1b}]0;x\u{7}"}),
+            ),
+            (
+                "form",
+                serde_json::json!({"level": "kestrel", "layout": "--fp8-coded"}),
+            ),
+            (
+                "hosts",
+                serde_json::json!(["10.0.0.1\u{1b}[2J", "10.0.0.2"]),
+            ),
+        ] {
+            let mut bad = good.clone();
+            bad[key] = value;
+            let e = super::decode::<PlanCode>(&code(&bad)).err().unwrap();
+            assert_eq!(e, "not a code from the other machine");
+        }
+        // (node names are checked where the code is used: a name with an escape is none)
+        assert!(!super::node_name("a\u{1b}[2J"));
+        assert!(!super::node_name(""));
+        assert!(!super::node_name(&"a".repeat(129)));
+        assert!(super::node_name("5f0e-11:ab"));
     }
 }

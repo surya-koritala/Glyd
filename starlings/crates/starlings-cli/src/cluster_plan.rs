@@ -117,13 +117,55 @@ pub const LEVELS: [&str; 4] = ["penguin", "kestrel", "linnet", "wren"];
 /// --layout L [--fp8-coded]`) and every machine compares: the level, its layout (`i6`, `i5`,
 /// `i4`; penguin's `mma`, or `mma12` where the plan holds bf16 matrices 12-bit), and whether an
 /// FP8 release's matrices are held coded (penguin's, where only that fits).
+///
+/// A form read from a pasted code or a saved record is one `Form::of` makes, or none: the level
+/// one of `LEVELS`, the layout the one of that level, as the record is parsed.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "FormRecord")]
 pub struct Form {
     pub level: String,
     pub layout: String,
     #[serde(default)]
     pub fp8_coded: bool,
+}
+
+/// A form as a code or record carries it, before it is checked (`Form`'s `TryFrom`).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FormRecord {
+    level: String,
+    layout: String,
+    #[serde(default)]
+    fp8_coded: bool,
+}
+
+impl TryFrom<FormRecord> for Form {
+    type Error = String;
+    /// Only a form `Form::of` makes (or the default of a record before levels); the words name
+    /// nothing of what came.
+    fn try_from(r: FormRecord) -> Result<Self> {
+        if r.level == "penguin" && r.layout.is_empty() && !r.fp8_coded {
+            return Ok(Self::default());
+        }
+        let refused = || "a level and form no stage loads".to_string();
+        if !LEVELS.contains(&r.level.as_str()) {
+            return Err(refused());
+        }
+        let form = Self::of(&r.level, r.layout == "mma12", r.fp8_coded).map_err(|_| refused())?;
+        if form.layout != r.layout || form.fp8_coded != r.fp8_coded {
+            return Err(refused());
+        }
+        Ok(form)
+    }
+}
+
+/// Text that came from another machine, a pasted code or an engine, as it is printed: at most
+/// `most` characters, each control or non-ASCII character escaped.
+pub fn shown(text: &str, most: usize) -> String {
+    text.chars()
+        .take(most)
+        .flat_map(char::escape_default)
+        .collect()
 }
 
 impl Default for Form {
@@ -153,7 +195,7 @@ impl Form {
             other => {
                 return Err(format!(
                     "the engine plans a level glyd cluster does not know ({})",
-                    other.chars().take(40).collect::<String>().escape_default()
+                    shown(other, 40)
                 ));
             }
         };
@@ -250,8 +292,9 @@ pub fn plan(
     let plan = read(&answer, &said, members, layers)?;
     match level {
         Some(named) if named != plan.form.level => Err(format!(
-            "the engine plans {} where {named} was named",
-            plan.form.words()
+            "the engine plans {} where {} was named",
+            plan.form.words(),
+            shown(named, 16)
         )),
         _ => Ok(plan),
     }
@@ -613,5 +656,39 @@ mod tests {
                 .unwrap_err()
                 .contains("not served")
         );
+    }
+
+    /// A form read from a code is one `Form::of` makes, or the record is refused in words that
+    /// hold nothing of it.
+    #[test]
+    fn a_form_from_a_code_is_one_a_stage_loads() {
+        let read = |v: serde_json::Value| serde_json::from_value::<Form>(v);
+        for level in LEVELS {
+            for (twelve, coded) in [(false, false), (true, false), (false, true)] {
+                let f = Form::of(level, twelve, coded).unwrap();
+                assert_eq!(read(serde_json::to_value(&f).unwrap()).unwrap(), f);
+            }
+        }
+        assert_eq!(
+            read(serde_json::json!({"level": "penguin", "layout": ""})).unwrap(),
+            Form::default()
+        );
+        for bad in [
+            serde_json::json!({"level": "owl", "layout": "i6"}),
+            serde_json::json!({"level": "hummingbird", "layout": "hb"}),
+            serde_json::json!({"level": "kestrel\u{1b}[2J", "layout": "i6"}),
+            serde_json::json!({"level": "kestrel", "layout": "i6\u{1b}[2J"}),
+            serde_json::json!({"level": "kestrel", "layout": "i5"}),
+            serde_json::json!({"level": "kestrel", "layout": "--model /x"}),
+            serde_json::json!({"level": "kestrel", "layout": "i6", "fp8_coded": true}),
+            serde_json::json!({"level": "penguin", "layout": "i4"}),
+            serde_json::json!({"level": "kestrel", "layout": "i6", "more": 1}),
+        ] {
+            let e = read(bad.clone()).unwrap_err().to_string();
+            assert!(!e.chars().any(char::is_control), "{bad}: {e}");
+            assert!(!e.contains("2J") && !e.contains("owl"), "{bad}: {e}");
+        }
+        assert_eq!(shown("a\u{1b}[2Jb\n", 40), "a\\u{1b}[2Jb\\n");
+        assert_eq!(shown(&"x".repeat(50), 8), "xxxxxxxx");
     }
 }
