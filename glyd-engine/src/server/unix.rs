@@ -574,6 +574,13 @@ pub(crate) mod tests {
     fn the_process_whose_socket_is_taken_away_at_its_end() {
         let (Ok(how), Ok(p)) = (std::env::var("GLYD_UDS_CHILD"), std::env::var("GLYD_UDS_PATH")) else { return };
         let (_l, path) = bind(Path::new(&p)).unwrap();
+        // (a test run started in the background has these two ignored, as a shell leaves them, and `remove_at_exit` leaves an ignored signal ignored: this process is
+        // the one the test ends with them, so they are what a server started in the foreground has)
+        // SAFETY: signal sets the default action of two signals, in a process that is about to make its own handlers.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        }
         remove_at_exit(&path);
         println!("READY");
         let _ = std::io::stdout().flush();
@@ -612,7 +619,19 @@ pub(crate) mod tests {
                 // SAFETY: kill sends a signal to the child process this test started.
                 unsafe { libc::kill(child.id() as libc::pid_t, signal) };
             }
-            let status = child.wait().unwrap();
+            // (bounded: a process that does not end is a failure of the test, not a wait for ever)
+            let t = std::time::Instant::now();
+            let status = loop {
+                if let Some(s) = child.try_wait().unwrap() {
+                    break s;
+                }
+                if t.elapsed() > Duration::from_secs(30) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the process did not end ({how}, signal {signal})");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
             let left = std::fs::symlink_metadata(&p).is_ok();
             if signal == libc::SIGKILL {
                 assert!(left, "a process that is killed cannot take its socket away");
