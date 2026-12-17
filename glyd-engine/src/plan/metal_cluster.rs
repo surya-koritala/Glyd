@@ -335,7 +335,7 @@ mod tests {
         let (_, st) = stages(&h, &[4 * GIB, 4 * GIB, 4 * GIB], 4096, 1, &starts).unwrap();
         assert!(st.iter().all(|s| s.layers.0 % 2 == 0), "{st:?}");
         let tied = Held { tied: true, ..h.clone() };
-        let (_, t) = stages(&tied, &[4 * GIB, 4 * GIB], 4096, 1, &[]).unwrap();
+        let (_, t) = stages(&tied, &[5 * GIB, 5 * GIB], 4096, 1, &[]).unwrap();
         assert_eq!(t[1].weights, (t[1].layers.1 - t[1].layers.0) as u64 * (100 << 20) + (800 << 20));
         assert!(stages(&h, &[GIB; 41], 16, 1, &[]).unwrap_err().contains("41 GPUs for 40 layers"));
     }
