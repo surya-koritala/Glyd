@@ -7,7 +7,8 @@
 //! (the one a server that was killed left) is replaced; a socket somebody answers on is a server that runs, and the start is refused; anything else (a file, a link, a
 //! folder, another account's socket) is refused and left as it is, never deleted. The folder the socket is in is
 //! resolved (links followed, once) and the socket is made at the resolved path; that folder and every folder above it up to `/` must be this account's or root's, and
-//! none may be one the group or others can write unless it is sticky (as `/tmp`, where the entry below must be this account's or root's): another account that owns or
+//! none may be one the group or others can write unless it is sticky and above the socket's own folder (as `/tmp`, where the entry below must be this account's or root's; the
+//! socket's own folder is the account's alone, sticky or not, so a socket is made in a folder of one's own in `/tmp`, not in `/tmp`): another account that owns or
 //! can write one could rename the folder or put a socket of its own in the socket's place, and a client would send its API key there. The chain is looked at before
 //! anything is asked of what is in the folder, again right before the socket is made, and once more after, where the folder must be the same one. The node is removed when the process ends (`remove_ours`: on exit, and on SIGINT and SIGHUP), and only if it is still the
 //! node this process made (its device and inode), a socket.
@@ -99,17 +100,25 @@ enum Fault {
     Writable,
     /// Sticky, so that its entries are their owners' to rename, and the entry below it is another account's.
     Entry,
+    /// The socket's own folder, writable by the group or others although it is sticky: the sticky bit is for a folder many share (`/tmp`) that holds a folder of one's
+    /// own, not for the socket's folder, where the other accounts that can write could put files of their own beside the socket and a client's key is only as safe as
+    /// that folder is private.
+    Shared,
 }
 
 /// Whether a folder of `owner` and `mode` (the file's full mode) may be in the chain of a socket's folder for the account `me`, where the entry below it is owned
 /// by `below` (None: there is none yet, the socket is being made). Root's own, and this account's; and not one the group or others can write, unless it is sticky
-/// (`/tmp`), where only an entry's owner may rename it, so that the entry below must be this account's or root's.
-fn folder_fault(owner: u32, mode: u32, me: u32, below: Option<u32>) -> Option<Fault> {
+/// (`/tmp`), where only an entry's owner may rename it, so that the entry below must be this account's or root's. The socket's own folder (`own`) is not let be
+/// writable by the group or others even where it is sticky: the sticky rule is for the folders above it.
+fn folder_fault(owner: u32, mode: u32, me: u32, below: Option<u32>, own: bool) -> Option<Fault> {
+    let shared = mode & 0o022 != 0;
     if owner != me && owner != 0 {
         Some(Fault::Owner)
-    } else if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+    } else if shared && mode & 0o1000 == 0 {
         Some(Fault::Writable)
-    } else if mode & 0o022 != 0 && below.is_some_and(|b| b != me && b != 0) {
+    } else if shared && own {
+        Some(Fault::Shared)
+    } else if shared && below.is_some_and(|b| b != me && b != 0) {
         Some(Fault::Entry)
     } else {
         None
@@ -117,7 +126,8 @@ fn folder_fault(owner: u32, mode: u32, me: u32, below: Option<u32>) -> Option<Fa
 }
 
 /// The folder `dir` the socket is made in, resolved (links followed once, here: the socket is made at the resolved path), and looked at as far as `/`: it and every
-/// folder above it must be this account's or root's, and none may be one the group or others can write unless it is sticky (`folder_fault`). Another account that
+/// folder above it must be this account's or root's, and none may be one the group or others can write unless it is sticky and above the socket's own folder
+/// (`folder_fault`: the socket's own folder is the account's alone, sticky or not). Another account that
 /// owns or can write a folder of the chain can rename it, or put a socket of its own where this one is expected, and a client would send its key there. Returns the
 /// resolved folder and its device and inode (looked at again right before the socket is made, and after). Err: which folder and why, and what to do.
 fn checked_folder(dir: &Path) -> Result<(PathBuf, (u64, u64)), String> {
@@ -129,7 +139,7 @@ fn checked_folder(dir: &Path) -> Result<(PathBuf, (u64, u64)), String> {
         if !m.is_dir() {
             return Err(format!("{}: not a folder", d.display()));
         }
-        if let Some(f) = folder_fault(m.uid(), m.permissions().mode(), me, below) {
+        if let Some(f) = folder_fault(m.uid(), m.permissions().mode(), me, below, d == real) {
             let which = if d == real { "the socket's folder".to_string() } else { format!("a folder above the socket's, {}", real.display()) };
             let (why, fix) = match f {
                 Fault::Owner => (
@@ -141,6 +151,11 @@ fn checked_folder(dir: &Path) -> Result<(PathBuf, (u64, u64)), String> {
                     "writable by the group or others, with no sticky bit".to_string(),
                     "they could rename what is in it or put a socket of their own where this one is expected, and a client would send the API key there. Take the write bit \
                      away (chmod go-w FOLDER), or use a folder only you can write (mkdir -m 700 ~/.glyd)",
+                ),
+                Fault::Shared => (
+                    "writable by the group or others (its sticky bit does not make it the socket's alone)".to_string(),
+                    "the socket's own folder must be one only you can write: others who can write it could put files of their own beside the socket. Make a folder of your \
+                     own in it (mkdir -m 700 FOLDER/glyd) and give the socket's path there, or take the write bit away (chmod go-w FOLDER)",
                 ),
                 Fault::Entry => (
                     "sticky, with an entry below it that is another account's".to_string(),
@@ -403,38 +418,46 @@ pub(crate) mod tests {
     }
 
     /// What may be in the chain of a socket's folder, by made-up owners and modes (so that every case runs whoever runs the test): this account's folder and root's;
-    /// not another's, whatever its mode; not one the group or others can write, unless it is sticky, and then the entry below it is this account's or root's.
+    /// not another's, whatever its mode; not one the group or others can write, unless it is sticky and above the socket's own folder, and then the entry below it is
+    /// this account's or root's; the socket's own folder is not writable by the group or others, sticky or not.
     #[test]
-    fn a_folder_of_the_chain_is_the_accounts_or_roots_and_not_writable_by_others_unless_sticky() {
+    fn a_folder_of_the_chain_is_the_accounts_or_roots_and_not_writable_by_others_unless_sticky_and_above() {
         let (me, other) = (1000, 1001);
-        // (owner, mode, the entry below's owner) -> the fault, if any
-        for (owner, mode, below, want) in [
-            (me, 0o40700, None, None),
-            (me, 0o40755, Some(me), None),
-            (0, 0o40755, Some(me), None),
-            (0, 0o41777, Some(me), None),
-            (0, 0o41777, None, None),
-            (0, 0o41777, Some(0), None),
-            (me, 0o41777, Some(me), None),
-            (other, 0o40755, Some(me), Some(Fault::Owner)),
-            (other, 0o40700, None, Some(Fault::Owner)),
-            (other, 0o41777, Some(me), Some(Fault::Owner)),
-            (me, 0o40775, Some(me), Some(Fault::Writable)),
-            (me, 0o40757, Some(me), Some(Fault::Writable)),
-            (0, 0o40777, Some(me), Some(Fault::Writable)),
-            (0, 0o41777, Some(other), Some(Fault::Entry)),
-            (me, 0o41770, Some(other), Some(Fault::Entry)),
+        // (owner, mode, the entry below's owner, the socket's own folder) -> the fault, if any
+        for (owner, mode, below, own, want) in [
+            (me, 0o40700, None, true, None),
+            (me, 0o40755, Some(me), false, None),
+            (me, 0o40755, None, true, None),
+            (0, 0o40755, Some(me), false, None),
+            (0, 0o41777, Some(me), false, None),
+            (0, 0o41777, Some(0), false, None),
+            (me, 0o41777, Some(me), false, None),
+            (other, 0o40755, Some(me), false, Some(Fault::Owner)),
+            (other, 0o40700, None, true, Some(Fault::Owner)),
+            (other, 0o41777, Some(me), false, Some(Fault::Owner)),
+            (me, 0o40775, Some(me), false, Some(Fault::Writable)),
+            (me, 0o40757, Some(me), false, Some(Fault::Writable)),
+            (0, 0o40777, Some(me), false, Some(Fault::Writable)),
+            (0, 0o41777, Some(other), false, Some(Fault::Entry)),
+            (me, 0o41770, Some(other), false, Some(Fault::Entry)),
+            // (the socket's own folder: /tmp itself, a sticky folder of the account's, a group's: none)
+            (0, 0o41777, None, true, Some(Fault::Shared)),
+            (me, 0o41777, None, true, Some(Fault::Shared)),
+            (me, 0o41770, None, true, Some(Fault::Shared)),
+            (me, 0o41707, None, true, Some(Fault::Shared)),
+            (me, 0o40777, None, true, Some(Fault::Writable)),
+            (me, 0o40775, None, true, Some(Fault::Writable)),
         ] {
-            assert_eq!(folder_fault(owner, mode, me, below), want, "owner {owner}, mode {mode:o}, below {below:?}");
+            assert_eq!(folder_fault(owner, mode, me, below, own), want, "owner {owner}, mode {mode:o}, below {below:?}, own {own}");
         }
     }
 
-    /// The folder the socket is made in is refused where the group or others can write it (the sticky bit, as /tmp has, lets it be), and it is the same for a folder
-    /// above it, which another account could rename.
+    /// The folder the socket is made in is refused where the group or others can write it, the sticky bit or not; a folder above it is refused the same unless it is
+    /// sticky (as /tmp), which another account could rename the folder in otherwise.
     #[test]
-    fn a_folder_or_an_ancestor_others_can_write_to_is_refused_unless_it_is_sticky() {
+    fn a_folder_others_can_write_to_is_refused_and_an_ancestor_too_unless_it_is_sticky() {
         let d = private_dir("folder");
-        for (m, ok) in [(0o777, false), (0o770, false), (0o707, false), (0o755, true), (0o1777, true), (0o1770, true)] {
+        for (m, ok) in [(0o777, false), (0o770, false), (0o707, false), (0o755, true), (0o1777, false), (0o1770, false), (0o1707, false)] {
             std::fs::set_permissions(&d, std::fs::Permissions::from_mode(m)).unwrap();
             let p = d.join("s.sock");
             let r = bind(&p);
@@ -456,7 +479,7 @@ pub(crate) mod tests {
         let e = bind(&inner.join("s.sock")).map(|_| ()).unwrap_err();
         assert!(e.contains(&format!("{}: a folder above the socket's", open.display())) && e.contains("writable by the group or others"), "{e}");
         assert!(!inner.join("s.sock").exists(), "nothing was made");
-        // (sticky, as /tmp: the same chain is let be)
+        // (sticky, as /tmp: the same chain is let be, the socket's own folder being private)
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o1777)).unwrap();
         assert!(bind(&inner.join("s.sock")).is_ok());
         let _ = std::fs::remove_dir_all(&d);
@@ -485,14 +508,24 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// The system's own temporary folder (root's, sticky) is a folder a socket may be in, and so is a folder of the account's own: the usual places.
+    /// The system's own temporary folder (root's, sticky) is above a socket's folder, not the socket's folder: a socket made in `/tmp` itself is refused, in words, and a
+    /// folder of the account's own in it, or any private folder, is where a socket may be.
     #[test]
-    fn the_temporary_folder_and_a_private_folder_are_where_a_socket_may_be() {
+    fn the_temporary_folder_is_above_the_sockets_folder_and_a_private_folder_is_where_it_is() {
         let p = PathBuf::from(format!("/tmp/glyd-uds-tmp-{}.sock", std::process::id()));
-        let (l, at) = bind(&p).expect("/tmp is root's and sticky");
+        let e = bind(&p).map(|_| ()).unwrap_err();
+        assert!(
+            e.contains("/tmp: the socket's folder is") && e.contains("sticky bit does not make it the socket's alone") && e.contains("mkdir -m 700"),
+            "{e}"
+        );
+        assert!(!p.exists(), "nothing was made in it");
+        let d = std::path::PathBuf::from(format!("/tmp/glyd-uds-mine-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (l, at) = bind(&d.join("s.sock")).expect("a folder of the account's own in /tmp, which is root's and sticky");
         assert_eq!(mode(&at), 0o600);
         drop(l);
-        let _ = std::fs::remove_file(&at);
+        let _ = std::fs::remove_dir_all(&d);
         let d = private_dir("usual");
         assert!(bind(&d.join("s.sock")).is_ok());
         let _ = std::fs::remove_dir_all(&d);
