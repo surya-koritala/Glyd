@@ -65,8 +65,14 @@ An A.X-K2 GGUF holds the product of the queries and their gate as its two blocks
 normed query latent in the query rows and the raw one in the gate rows); they are put back in their columns of the release's product, zeros
 between them, and the latent attention's kv_b is joined back as GLM-5.3's is.
 
+Ergo's and ERNIE 5.5's GGUF files are read as the converter wrote them, which is not the release: Ergo's converter folds each residual gate
+into the norm after its block, and ERNIE 5.5's stores each layer's mix of the attention heads as one matrix, neither of which can be split back.
+Glyd runs the model as the file holds it and says so wherever the weights are named (`glyd fit`, `glyd run`, `glyd ls`, `glyd show` and the
+server's `/v1/glyd/info`), with where the release's own weights are. Its outputs are the release's to a small rounding (each merged factor computed
+in f32 by the converter), and as lossy as the file's quantized types.
+
 A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark and Mistral Large's GGUFs hold values the converter changed past
-undoing; the GGUF forms of Hy4, Ergo and ERNIE 5.5 are refused by name as not read yet, each saying what is missing, and AliceAI's
+undoing; the GGUF form of Hy4 is refused by name as not read yet, saying what is missing, and AliceAI's
 files written under the name `aliceai` (another converter's) as not holding the release's tensors.
 MiniCPM5's mixture of experts is refused by name: the engine does not run that family. Run their Hugging Face checkpoints instead.
 
@@ -91,7 +97,7 @@ form mapped (such a file is refused as an architecture of no family).
 | LFM | read: `lfm3` |
 | MiMo | refused: `mimo2` |
 | MiniMax | read: `minimax-m3` |
-| ERNIE | refused: `ernie5_5` |
+| ERNIE | read, as the converter's merged form (not the release's weights): `ernie5_5` |
 | Hunyuan | refused: `hy_v4`, `hyv4`, `hy_v4_flash` |
 | Ling | read: `bailingmoe3` |
 | Flint | read: `flint` |
@@ -109,7 +115,7 @@ form mapped (such a file is refused as an architecture of no family).
 | dots | refused: `dots3note` |
 | MiniCPM | refused: `minicpm5_moe` |
 | Alpamayo | no GGUF form mapped |
-| Ergo | refused: `ergo` |
+| Ergo | read, as the converter's merged form (not the release's weights): `ergo` |
 | Intern | no GGUF form mapped |
 | Unlimited OCR | no GGUF form mapped |
 | Step | no GGUF form mapped |

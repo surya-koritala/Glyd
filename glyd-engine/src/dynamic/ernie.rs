@@ -283,7 +283,11 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
                 let sink = small.tensor(one(a, "sinks", ab)?);
                 ops.push(Op::CompAttn { ring, cache, ratio: c.ratio, picked: false, sink, rope: COMP_TABLE, heads: nh, hpg });
                 // (the heads' mix over the head axis, before the grouped low rank reads them)
-                if c.head_mix > 0 {
+                // (held whole, the GGUF converter's I + V U^T: the one matrix as V, rank 0)
+                if c.mix_whole {
+                    let m = small.tensor(one(a, "mix", ab)?);
+                    ops.push(Op::HeadMix { u: m, v: m, heads: nh, rank: 0, width: HEAD, hpg });
+                } else if c.head_mix > 0 {
                     let (u, v) = (small.tensor(one(a, "mix_u", ab)?), small.tensor(one(a, "mix_v", ab)?));
                     ops.push(Op::HeadMix { u, v, heads: nh, rank: c.head_mix, width: HEAD, hpg });
                 }
@@ -341,7 +345,9 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
                 }
                 // (the sinks after them, then ERNIE's parts' tensors, in the operation's order: the gate of the query latent, the heads' mix's U and V)
                 let parts = &op.parts;
-                let names = op.sinks.map(|_| "sinks").into_iter().chain(parts.gate.map(|_| "g")).chain(parts.mix.iter().flat_map(|_| ["mix_u", "mix_v"]));
+                // (a mix held whole, rank 0, is its one matrix twice: U unread, V the matrix)
+                let mix = |r: usize| if r == 0 { ["mix", "mix"] } else { ["mix_u", "mix_v"] };
+                let names = op.sinks.map(|_| "sinks").into_iter().chain(parts.gate.map(|_| "g")).chain(parts.mix.iter().flat_map(|m| mix(m.2)));
                 for r in names {
                     small.tensor(one(a, r, ab)?);
                 }

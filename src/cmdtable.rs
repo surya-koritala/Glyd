@@ -961,7 +961,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("read"),
     DevFlag::value("reads"),
     DevFlag::switch("real"),
-    DevFlag::switch("record").but(&["intake", "usercheck"]),
+    DevFlag::switch("record").but(&["ggufmap", "intake", "usercheck"]),
     DevFlag::value("records"),
     DevFlag::switch("ref"),
     DevFlag::value("ref-dir"),

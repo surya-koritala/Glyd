@@ -71,6 +71,21 @@ pub const PRE: &[(&[&str], &[&str], bool, bool)] = &[
         false,
         false,
     ),
+    // (ERNIE 5.5's, of the llama.cpp converter its GGUF files were made with: the release's tokenizer.json's splits. Its digits are runs, cut into groups
+    // of three from the right (the release does it in three splits: runs of 510 from the right, then a head of one or two before a whole number of
+    // threes, then threes; 510 being a multiple of three, one split with a lookahead to the run's end is the same); then runs of CJK ideographs and kana;
+    // then DeepSeek-V3's words)
+    (
+        &["ernie5"],
+        &[
+            r#"\p{N}+"#,
+            r#"\p{Nd}{1,3}(?=(?:\p{Nd}{3})*(?!\p{Nd}))"#,
+            r#"[一-龥぀-ゟ゠-ヿ]+"#,
+            r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##,
+        ],
+        false,
+        false,
+    ),
     (&["exaone"], &[r#"\p{N}"#, r#"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)"#], false, false),
     (
         &["exaone-moe"],
