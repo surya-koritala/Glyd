@@ -2,9 +2,10 @@
 //! compute capability, memory in all and free) and the computer's free memory; the members are
 //! written as one made-up machine of one GPU each, which do not reach each other directly, and
 //! the approved engine is asked `fit MODEL --machine FILE --json`. Its stages (`spread.cuts`, one
-//! GPU each) are the members' layers. A plan the cluster cannot run is refused in words: experts
-//! or layers kept in the computer's memory, one layer split across GPUs, weights held in another
-//! form than the stage loads, or a plan that leaves a member out.
+//! GPU each) are the members' layers, at the level it plans (the one named, else the best that
+//! fits the members together; hummingbird only where named, and then refused: a stage does not
+//! load it). A plan the cluster cannot run is refused in words: experts or layers kept in the
+//! computer's memory, one layer split across GPUs, or a plan that leaves a member out.
 //!
 //! A Mac is a member as its engine describes its Apple GPU (the Metal backend's view): its name,
 //! its memory the computer's, and Metal's working-set limit as the GPU's memory in all, what a
@@ -152,19 +153,150 @@ pub fn machine(members: &[Member]) -> Result<serde_json::Value> {
 pub struct Plan {
     pub ranges: Vec<[u32; 2]>,
     pub bytes: Vec<u64>,
+    /// The form every stage loads the weights in.
+    pub form: Form,
 }
 
-/// The level a stage loads (`rangeworker --model DIR`): the model as released. The plan is asked
-/// of that level alone, so the planner does not choose a smaller level one GPU holds.
-pub const LEVEL: &str = "penguin";
+/// Why `:hummingbird` is not planned: its experts come from a calibration a stage does not load.
+const NO_HUMMINGBIRD: &str =
+    "hummingbird is not served across machines: a stage loads penguin, kestrel, linnet or wren";
 
-/// Asks the engine for the plan of `model` (of `layers` layers) over `members` (`context`
-/// tokens, `sessions` at once), writing the machine description in `dir` (private).
+/// The levels a stage loads, as `--model NAME:LEVEL` names them.
+pub const LEVELS: [&str; 4] = ["penguin", "kestrel", "linnet", "wren"];
+
+/// The form a plan holds the weights in, which every stage loads (the engine's `rangeworker
+/// --layout L [--fp8-coded]`) and every machine compares: the level, its layout (`i6`, `i5`,
+/// `i4`; penguin's `mma`, or `mma12` where the plan holds bf16 matrices 12-bit), and whether an
+/// FP8 release's matrices are held coded (penguin's, where only that fits).
+///
+/// A form read from a pasted code or a saved record is one `Form::of` makes, or none: the level
+/// one of `LEVELS`, the layout the one of that level, as the record is parsed.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "FormRecord")]
+pub struct Form {
+    pub level: String,
+    pub layout: String,
+    #[serde(default)]
+    pub fp8_coded: bool,
+}
+
+/// A form as a code or record carries it, before it is checked (`Form`'s `TryFrom`).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FormRecord {
+    level: String,
+    layout: String,
+    #[serde(default)]
+    fp8_coded: bool,
+}
+
+impl TryFrom<FormRecord> for Form {
+    type Error = String;
+    /// Only a form `Form::of` makes (or the default of a record before levels); the words name
+    /// nothing of what came.
+    fn try_from(r: FormRecord) -> Result<Self> {
+        if r.level == "penguin" && r.layout.is_empty() && !r.fp8_coded {
+            return Ok(Self::default());
+        }
+        let refused = || "a level and form no stage loads".to_string();
+        if !LEVELS.contains(&r.level.as_str()) {
+            return Err(refused());
+        }
+        let form = Self::of(&r.level, r.layout == "mma12", r.fp8_coded).map_err(|_| refused())?;
+        if form.layout != r.layout || form.fp8_coded != r.fp8_coded {
+            return Err(refused());
+        }
+        Ok(form)
+    }
+}
+
+/// Text that came from another machine, a pasted code or an engine, as it is printed: at most
+/// `most` characters, each control or non-ASCII character escaped.
+pub fn shown(text: &str, most: usize) -> String {
+    text.chars()
+        .take(most)
+        .flat_map(char::escape_default)
+        .collect()
+}
+
+impl Default for Form {
+    /// Penguin as the loader chooses it (the records of a cluster before levels).
+    fn default() -> Self {
+        Self {
+            level: "penguin".into(),
+            layout: String::new(),
+            fp8_coded: false,
+        }
+    }
+}
+
+impl Form {
+    /// The form of a plan at `level` (`twelve`: penguin's bf16 matrices 12-bit; `coded`: an FP8
+    /// release's matrices coded), or why a stage does not load it.
+    pub fn of(level: &str, twelve: bool, coded: bool) -> Result<Self> {
+        let layout = match level {
+            "penguin" if twelve => "mma12",
+            "penguin" => "mma",
+            "kestrel" => "i6",
+            "linnet" => "i5",
+            "wren" => "i4",
+            "hummingbird" => {
+                return Err(NO_HUMMINGBIRD.into());
+            }
+            other => {
+                return Err(format!(
+                    "the engine plans a level glyd cluster does not know ({})",
+                    shown(other, 40)
+                ));
+            }
+        };
+        Ok(Self {
+            level: level.into(),
+            layout: layout.into(),
+            fp8_coded: coded && level == "penguin",
+        })
+    }
+
+    /// The form as a person reads it: the level and what it holds.
+    pub fn words(&self) -> String {
+        let held = match self.layout.as_str() {
+            "i6" => "six-bit codes",
+            "i5" => "five-bit codes",
+            "i4" => "four-bit codes",
+            "mma12" => "lossless, bf16 matrices in the 12-bit layout",
+            "mma" => "lossless, coded",
+            _ => "lossless",
+        };
+        let fp8 = if self.fp8_coded {
+            "; FP8 matrices coded"
+        } else {
+            ""
+        };
+        format!("{} ({held}{fp8})", self.level)
+    }
+}
+
+/// `--model NAME[:LEVEL]`: the model and the level named, where one of `LEVELS` (or hummingbird,
+/// refused) ends it; a name with another colon is all model.
+pub fn level_tag(model: &str) -> Result<(&str, Option<&str>)> {
+    match model.rsplit_once(':') {
+        Some((name, "hummingbird")) if !name.is_empty() => Err(NO_HUMMINGBIRD.into()),
+        Some((name, level)) if !name.is_empty() && LEVELS.contains(&level) => {
+            Ok((name, Some(level)))
+        }
+        _ => Ok((model, None)),
+    }
+}
+
+/// Asks the engine for the plan of `model` (of `layers` layers) at `level` (None: the best that
+/// fits) over `members` (`context` tokens, `sessions` at once), writing the machine description
+/// in `dir` (private).
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
     engine: &Path,
     environment: &std::collections::BTreeMap<String, String>,
     model: &Path,
+    level: Option<&str>,
     members: &[Member],
     context: u32,
     sessions: u32,
@@ -178,7 +310,9 @@ pub fn plan(
         .map_err(|e| format!("{}: {e:?}", dir.display()))?;
     let file = dir.join("machine.json");
     let mut tagged = model.as_os_str().to_owned();
-    tagged.push(format!(":{LEVEL}"));
+    if let Some(level) = level {
+        tagged.push(format!(":{level}"));
+    }
     let mut command = Command::new(engine);
     command
         .arg("fit")
@@ -206,7 +340,15 @@ pub fn plan(
     let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
     // (a refusal's words are on its standard error: its first lines)
     let said = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).into_owned();
-    read(&answer, &said, members, layers)
+    let plan = read(&answer, &said, members, layers)?;
+    match level {
+        Some(named) if named != plan.form.level => Err(format!(
+            "the engine plans {} where {} was named",
+            plan.form.words(),
+            shown(named, 16)
+        )),
+        _ => Ok(plan),
+    }
 }
 
 /// The engine's words for a plan it does not give (`said`: its standard error, else its JSON's
@@ -272,9 +414,11 @@ pub fn read(
     if spread["host_bytes"].as_u64().unwrap_or(0) > 0 || spread.get("dense_layers").is_some() {
         return not_yet("layers or experts kept in the computer's memory");
     }
-    if spread["coded"] == true || spread["twelve"] == true {
-        return not_yet("its matrices held in a smaller form than released");
-    }
+    let form = Form::of(
+        p["level"].as_str().unwrap_or_default(),
+        spread["twelve"] == true,
+        spread["coded"] == true,
+    )?;
     let numbers = |v: &serde_json::Value| -> Option<Vec<u64>> {
         v.as_array()?
             .iter()
@@ -332,7 +476,11 @@ pub fn read(
             }
         })
         .collect::<Result<Vec<u64>>>()?;
-    Ok(Plan { ranges, bytes })
+    Ok(Plan {
+        ranges,
+        bytes,
+        form,
+    })
 }
 
 #[cfg(test)]
@@ -509,7 +657,7 @@ mod tests {
                     "bytes": (5 - k as u64) * GIB})
             })
             .collect();
-        serde_json::json!({"experts": null, "spread": spread,
+        serde_json::json!({"level": "penguin", "experts": null, "spread": spread,
             "placement_gpus": {"peer": false, "devices": devices}})
     }
     fn stages(cuts: &[u64]) -> serde_json::Value {
@@ -525,6 +673,10 @@ mod tests {
         let plan = read(&answer(stages(&[3, 7])), "", &three, 12).unwrap();
         assert_eq!(plan.ranges, [[0, 3], [3, 7], [7, 12]]);
         assert_eq!(plan.bytes, [5 * GIB, 4 * GIB, 3 * GIB]);
+        assert_eq!(
+            (plan.form.level.as_str(), plan.form.layout.as_str()),
+            ("penguin", "mma")
+        );
         let refused = |a: serde_json::Value, said: &str, words: &str| {
             let e = read(&a, said, &three, 12).unwrap_err();
             assert!(e.contains(words), "{e}");
@@ -558,9 +710,12 @@ mod tests {
         s["across"] = true.into();
         s["devices"] = serde_json::json!([0, 1, 2]);
         refused(answer(s), "", "split across the GPUs");
-        let mut s = stages(&[3, 7]);
-        s["coded"] = true.into();
-        refused(answer(s), "", "smaller form");
+        let mut a = answer(stages(&[3, 7]));
+        a["level"] = "hummingbird".into();
+        refused(a, "", "hummingbird is not served across machines");
+        let mut a = answer(stages(&[3, 7]));
+        a["level"] = "\u{1b}[2Jowl".into();
+        refused(a, "", "does not know");
         refused(answer(stages(&[6])), "", "on 2 of the 3 machines");
         refused(answer(stages(&[7, 3])), "", "within the model's 12 layers");
         refused(
@@ -586,5 +741,85 @@ mod tests {
         );
         refused(no_plan, "", "refuses it: nothing fits this machine");
         refused(serde_json::json!("nonsense"), "", "gave no plan");
+    }
+
+    /// Every level a stage loads is planned in its own form, penguin's coded and 12-bit forms
+    /// too; the level of `--model NAME:LEVEL` is read off the name.
+    #[test]
+    fn each_level_is_planned_in_the_form_its_stages_load() {
+        let three = [member(10), member(10), member(10)];
+        for (level, twelve, coded, layout, fp8) in [
+            ("penguin", false, false, "mma", false),
+            ("penguin", true, false, "mma12", false),
+            ("penguin", false, true, "mma", true),
+            ("kestrel", false, false, "i6", false),
+            ("linnet", false, false, "i5", false),
+            ("wren", false, false, "i4", false),
+            // (an FP8 release's coding is penguin's: a block level codes every matrix itself)
+            ("wren", false, true, "i4", false),
+        ] {
+            let mut s = stages(&[3, 7]);
+            (s["twelve"], s["coded"]) = (twelve.into(), coded.into());
+            let mut a = answer(s);
+            a["level"] = level.into();
+            let plan = read(&a, "", &three, 12).unwrap();
+            assert_eq!(plan.ranges, [[0, 3], [3, 7], [7, 12]]);
+            assert_eq!(
+                plan.form,
+                Form {
+                    level: level.into(),
+                    layout: layout.into(),
+                    fp8_coded: fp8
+                }
+            );
+            assert!(plan.form.words().starts_with(level));
+        }
+        assert_eq!(level_tag("glyd/M").unwrap(), ("glyd/M", None));
+        assert_eq!(
+            level_tag("/m/Q:kestrel").unwrap(),
+            ("/m/Q", Some("kestrel"))
+        );
+        assert_eq!(level_tag("/m/Q:wren").unwrap(), ("/m/Q", Some("wren")));
+        assert_eq!(level_tag("/m/a:b").unwrap(), ("/m/a:b", None));
+        assert_eq!(level_tag(":linnet").unwrap(), (":linnet", None));
+        assert!(
+            level_tag("/m/Q:hummingbird")
+                .unwrap_err()
+                .contains("not served")
+        );
+    }
+
+    /// A form read from a code is one `Form::of` makes, or the record is refused in words that
+    /// hold nothing of it.
+    #[test]
+    fn a_form_from_a_code_is_one_a_stage_loads() {
+        let read = |v: serde_json::Value| serde_json::from_value::<Form>(v);
+        for level in LEVELS {
+            for (twelve, coded) in [(false, false), (true, false), (false, true)] {
+                let f = Form::of(level, twelve, coded).unwrap();
+                assert_eq!(read(serde_json::to_value(&f).unwrap()).unwrap(), f);
+            }
+        }
+        assert_eq!(
+            read(serde_json::json!({"level": "penguin", "layout": ""})).unwrap(),
+            Form::default()
+        );
+        for bad in [
+            serde_json::json!({"level": "owl", "layout": "i6"}),
+            serde_json::json!({"level": "hummingbird", "layout": "hb"}),
+            serde_json::json!({"level": "kestrel\u{1b}[2J", "layout": "i6"}),
+            serde_json::json!({"level": "kestrel", "layout": "i6\u{1b}[2J"}),
+            serde_json::json!({"level": "kestrel", "layout": "i5"}),
+            serde_json::json!({"level": "kestrel", "layout": "--model /x"}),
+            serde_json::json!({"level": "kestrel", "layout": "i6", "fp8_coded": true}),
+            serde_json::json!({"level": "penguin", "layout": "i4"}),
+            serde_json::json!({"level": "kestrel", "layout": "i6", "more": 1}),
+        ] {
+            let e = read(bad.clone()).unwrap_err().to_string();
+            assert!(!e.chars().any(char::is_control), "{bad}: {e}");
+            assert!(!e.contains("2J") && !e.contains("owl"), "{bad}: {e}");
+        }
+        assert_eq!(shown("a\u{1b}[2Jb\n", 40), "a\\u{1b}[2Jb\\n");
+        assert_eq!(shown(&"x".repeat(50), 8), "xxxxxxxx");
     }
 }
