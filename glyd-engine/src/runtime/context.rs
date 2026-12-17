@@ -66,7 +66,7 @@ pub struct Context {
     pub embedding: OnceLock<crate::embed::Spec>,
     /// The step watchdog's timer on the scheduler's rounds, and the deep probe's kept answer (src/server/watchdog.rs).
     pub watch: crate::server::watchdog::Watch,
-    /// The users' requests this server has accepted and not yet answered (a request that runs sequences or is counted as one: `server::dispatch`), from the
+    /// The users' requests this server has accepted and not yet answered (a request that generates: `server::dispatch`'s `generating`), from the
     /// moment it is accepted, before its first step: what the self-benchmark yields to (#1287).
     pub users: Arc<std::sync::atomic::AtomicUsize>,
 }
