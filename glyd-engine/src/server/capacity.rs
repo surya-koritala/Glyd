@@ -152,7 +152,7 @@ mod tests {
     #[test]
     fn the_self_benchmark_fills_the_capacity_profile() {
         let rt = crate::runtime::context::Context::new();
-        let addr = crate::server::tests::serve_fake_in(Fake::new(64, 32), None, 2, true, None, &[], rt.clone());
+        let addr = crate::server::tests::serve_fake_in(Fake::new(64, 32), None, 2, false, None, &[], rt.clone());
         assert_eq!(rt.figures.steps.profile(), None, "nothing served yet");
         assert_eq!(post(addr, "", false).0, 403, "the account's own route");
         assert_eq!(post(addr, r#"{"force":"yes"}"#, true).0, 400);
