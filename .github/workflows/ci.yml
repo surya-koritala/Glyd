@@ -368,7 +368,7 @@ jobs:
               fi
               # (the push of a batch's merge builds and tests nothing again: the batch's gate ran them on this tree; where the range holds any other
               # push, a pull request merged by its author, everything by its paths)
-              if git log --first-parent --format=%s "$base..HEAD" 2> /dev/null | grep -q . && ! git log --first-parent --format=%s "$base..HEAD" | grep -Evq '^Merge pull request #[0-9]+ from [^ ]+/land/'; then
+              if [ "$base" != "$empty" ] && git log --first-parent --format=%s "$base..HEAD" 2> /dev/null | grep -q . && ! git log --first-parent --format=%s "$base..HEAD" | grep -Evq '^Merge pull request #[0-9]+ from [^ ]+/land/'; then
                 batched="tests kernels ibis starlings"
                 echo "::notice::landing batches' merges alone: their builds and tests ran on the batches; the slow checks run here"
               fi ;;
@@ -417,7 +417,10 @@ jobs:
           if [ "$pr" = true ] && has '^\.github/actions/sign-release/'; then out sign true; else out sign false; fi
           if [ "$pr" = true ] && has '^(winget/|scripts/winget_manifest\.sh$|scripts/check_winget\.sh$)'; then out winget true; else out winget false; fi
           # (the fuzz targets' build: on a push to main too, after a batch's merge, where it moved from the batch's gate)
-          if [ -n "$(grep -v '\.md$' "$RUNNER_TEMP/changed" | bash .github/scripts/fuzz-targets.sh)" ]; then out fuzz true; else out fuzz false; fi
+          # (fails closed: the script's own status is read, no pipe; where it fails, the build runs)
+          grep -v '\.md$' "$RUNNER_TEMP/changed" > "$RUNNER_TEMP/changed-code" || true
+          ft=$(bash .github/scripts/fuzz-targets.sh < "$RUNNER_TEMP/changed-code") || ft=all
+          if [ -n "$ft" ]; then out fuzz true; else out fuzz false; fi
           # The GPU tests: a same-repository pull request labeled `gpu` (label it before a push), a push to main that changes the engine, the kernels, the GPU
           # library or what builds and runs them; where GPU_RUNNER names the GPU machine. (A path rule on pull requests would start them for most pull requests:
           # one 13 to 18 minute job each on one GPU.)
