@@ -516,6 +516,11 @@ mod tests {
 
     /// A server of the fake model with the host tier on and its KV files in `dir`: its address.
     fn serve(dir: &std::path::Path) -> std::net::SocketAddr {
+        serve_on(dir, "127.0.0.1:0")
+    }
+
+    /// `serve` on the address `at` (`[::1]:0`: the other loopback family).
+    fn serve_on(dir: &std::path::Path, at: &str) -> std::net::SocketAddr {
         use crate::sched::{tests::Fake, Sched};
         let rt = crate::runtime::context::Context::new();
         let _ = rt.kv_files.set(super::super::kv_file_dir(dir.to_str().unwrap()).unwrap());
@@ -536,7 +541,7 @@ mod tests {
         });
         let (tx, rx) = std::sync::mpsc::channel();
         let loading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let addr = super::super::listen_in("127.0.0.1:0", "fake", window, None, false, tx.clone(), loading, crate::ops::Life::global(), rt.clone()).unwrap();
+        let addr = super::super::listen_in(at, "fake", window, None, false, tx.clone(), loading, crate::ops::Life::global(), rt.clone()).unwrap();
         std::thread::spawn(move || super::super::work_with(&mut Sched::new(f, 1).in_context(rt).host_tier(1 << 20), shared, &rx, &tx));
         addr
     }
@@ -554,6 +559,115 @@ mod tests {
         c.read_to_string(&mut raw).unwrap();
         let (head, rest) = raw.split_once("\r\n\r\n").unwrap();
         (head.split_whitespace().nth(1).unwrap().parse().unwrap(), rest.to_string())
+    }
+
+    /// `glyd kv` against a real `glyd serve` (#594, the review of #1276): the server answers the challenge with its proof of the account's secret for the
+    /// address and port dialled, so the command's request goes and is answered; that proof is not the service's (`glyd stop`, `ps` and `run` do not take a
+    /// serve for it); no proof is given on /v1/health (a path the service passes on), to a request that came through the service, or for another port.
+    #[test]
+    fn glyd_kv_is_answered_by_a_real_server_that_proves_the_secret() {
+        let dir = std::env::temp_dir().join(format!("glyd-kvproof-{}", crate::service::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let addr = serve(&dir);
+        let (st, b) = crate::service::tests::kv_send_for_test(addr.port(), "/v1/glyd/kv/restore", r#"{"name":"none-such"}"#).unwrap();
+        assert!(st == 404 && b.contains("no KV file is named none-such"), "{st} {b}");
+        assert!(!crate::service::tests::verified_for_test(addr.port()), "a serve's proof is not the service's");
+        let health = |path: &str, extra: &str| {
+            use std::io::{Read, Write};
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            c.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n{extra}Connection: close\r\n\r\n").as_bytes()).unwrap();
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).unwrap();
+            raw
+        };
+        let p = addr.port();
+        assert!(health(&format!("/health?challenge=abc&port={p}"), "").contains("\"proof\""), "the server's own port: a proof");
+        for (path, extra) in [
+            (format!("/v1/health?challenge=abc&port={p}"), ""),
+            (format!("/health?challenge=abc&port={}", p ^ 1), ""),
+            ("/health?challenge=abc".to_string(), ""),
+            (format!("/health?challenge=abc&port={p}"), "X-Glyd-Caller: 127.0.0.1 - 1 00\r\n"),
+        ] {
+            let raw = health(&path, extra);
+            assert!(raw.contains("200 OK") && !raw.contains("proof"), "{path} {extra}: {raw}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program that holds the port `glyd kv` dials and passes everything on to the real server elsewhere (another port; the other loopback family on the
+    /// same port, where both can be held): the proof that comes back is for the real server's address and port, not the dialled ones, so the command is
+    /// refused, and the relay sees the challenge alone, neither the key nor the conversation.
+    #[test]
+    fn glyd_kv_refuses_a_relay_to_the_real_server() {
+        let dir = std::env::temp_dir().join(format!("glyd-kvrelay-{}", crate::service::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let relay = |listener: std::net::TcpListener, to: std::net::SocketAddr| {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let back = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let got = seen.clone();
+            let answered = back.clone();
+            std::thread::spawn(move || {
+                for c in listener.incoming().flatten() {
+                    let Ok(up) = std::net::TcpStream::connect(to) else { continue };
+                    let (mut c2, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+                    let answered = answered.clone();
+                    std::thread::spawn(move || {
+                        use std::io::Read;
+                        let mut all = Vec::new();
+                        let _ = up2.read_to_end(&mut all);
+                        answered.lock().unwrap().extend_from_slice(&all);
+                        let _ = std::io::Write::write_all(&mut c2, &all);
+                        let _ = c2.shutdown(std::net::Shutdown::Write);
+                    });
+                    let (mut c, mut up) = (c, up);
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        use std::io::{Read, Write};
+                        match c.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                got.lock().unwrap().extend_from_slice(&buf[..n]);
+                                if up.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = up.shutdown(std::net::Shutdown::Write);
+                }
+            });
+            (seen, back)
+        };
+        let body = r#"{"name":"c1","prompt":"my private conversation"}"#;
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+        let check = |port: u16, (seen, back): &(Seen, Seen), proved: bool| {
+            let e = crate::service::tests::kv_send_for_test(port, "/v1/glyd/kv/save", body).unwrap_err();
+            assert!(e.contains("does not prove this account's secret"), "{e}");
+            let got = String::from_utf8_lossy(&seen.lock().unwrap()).to_string();
+            assert!(got.starts_with("GET /health?challenge="), "{got}");
+            for secret in ["sk-test", "my private conversation", "kv/save"] {
+                assert!(!got.contains(secret), "{secret} reached the relay: {got}");
+            }
+            // (across families the real server did answer with its proof: for the address it was reached on, not the one dialled)
+            let back = String::from_utf8_lossy(&back.lock().unwrap()).to_string();
+            assert_eq!(back.contains("\"proof\""), proved, "{back}");
+        };
+        // another port
+        let real = serve(&dir);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = l.local_addr().unwrap().port();
+        let seen = relay(l, real);
+        check(p, &seen, false);
+        // the same port in the other family: the real server on [::1]:P, the relay on 127.0.0.1:P (where IPv6 is there)
+        if std::net::TcpListener::bind("[::1]:0").is_ok() {
+            let real6 = serve_on(&dir, "[::1]:0");
+            let l = std::net::TcpListener::bind(("127.0.0.1", real6.port())).unwrap();
+            let seen = relay(l, real6);
+            check(real6.port(), &seen, true);
+        } else {
+            eprintln!("no IPv6 loopback here: the same-port relay across families was not run");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The routes end to end on the fake model: a conversation run, saved (the account's secret needed), the server restarted (another server, the same

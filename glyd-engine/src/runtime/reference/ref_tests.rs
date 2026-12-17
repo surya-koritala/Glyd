@@ -111,6 +111,7 @@ fn kimi_k3_mixers_against_kimi_ref() {
         absorbed: false,
         indexer: None,
         head_mix: 0,
+        mix_whole: false,
         sinks: false,
         window: None,
         pos_scale: false,

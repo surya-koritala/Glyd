@@ -76,39 +76,6 @@ pub fn run(mut paths: Paths, args: &[OsString]) -> Result<()> {
             .map_err(|_| "INVALID_ROUTE")?;
             return print(&serde_json::json!({"configuration":digest, "approval_granted":false}));
         }
-        // GLY-362: where to cut MODEL between two GPUs with these free GiB (it approves nothing).
-        [command, model, free0, free1, rest @ ..] if command == "split" => {
-            let gib = |v: &std::ffi::OsString| -> std::result::Result<u64, String> {
-                let v = v.to_string_lossy();
-                let g: f64 = v.parse().map_err(|_| format!("{v}: free GiB"))?;
-                Ok((g * f64::from(1u32 << 30)) as u64)
-            };
-            let flag = |name: &str, default: u32| {
-                rest.windows(2)
-                    .find(|w| w[0] == name)
-                    .map_or(Ok(default), |w| {
-                        (w[1].to_string_lossy().parse()).map_err(|_| format!("{name}: a number"))
-                    })
-            };
-            let (context, sessions) = (flag("--ctx", 4096)?, flag("--sessions", 1)?);
-            let shape = crate::split::read(Path::new(model), context, sessions)?;
-            let reserve = crate::split::RESERVE;
-            let free = [gib(free0)?, gib(free1)?];
-            let cut = crate::split::cut(&shape, free, reserve);
-            let need = |range: std::ops::Range<usize>, extra: u64| {
-                shape.layers[range].iter().sum::<u64>() + extra + reserve
-            };
-            let layers = shape.layers.len();
-            return print(&serde_json::json!({
-                "layers": layers, "context": context, "sessions": sessions,
-                "cut": cut,
-                "stages": cut.map(|c| {
-                    let c = c as usize;
-                    [serde_json::json!({"layers": [0, c], "bytes": need(0..c, shape.first), "free": free[0]}),
-                     serde_json::json!({"layers": [c, layers], "bytes": need(c..layers, shape.last), "free": free[1]})]
-                }),
-            }));
-        }
         [command, file] if command == "service-digest" => {
             let (directory, name) = crate::cluster::private_parent(Path::new(file))?;
             let config: starlings_adapters::service::ServiceConfig =

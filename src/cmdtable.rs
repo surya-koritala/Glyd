@@ -262,7 +262,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none").on(&["serve"]),
     Flag::new("platform-answer-bytes", "N", "the most bytes one request on a managed platform's route (a Vertex prediction, a KServe inference) may hold of its answers, counted as they are made: past it 400, and a client's requests hold at most 4 times it, all of them 16 times").model("33554432 (32 MiB)").on(&["serve"]),
     Flag::new("platform-routes", "LIST", "a managed platform's routes beside the API, between commas: vertex (its prediction and health routes, and its port: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on").model("none").on(&["serve"]),
-    Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service").on(&["run", "serve", "ps", "stop", "service", "bench", "connect"]),
+    Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service").on(&["run", "serve", "ps", "stop", "kv", "service", "bench", "connect"]),
     Flag::new("prefill-schedule-interval", "N", "prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token").model("1 (every round)").on(&["serve", "service"]),
     Flag::new("presence-penalty", "X", "the default presence_penalty of a request that names none").model("0").on(&["run", "serve", "batch", "service"]),
     Flag::new("priority-scheduling-preemption-threshold", "N", "with --scheduling-policy priority, a request that finds no place has the least preferred running one sent back for it (to go on later, its stream whole) where its priority is lower by more than N (SGLang's flag)").model("none (only for room)").on(&["serve", "service"]),
@@ -473,6 +473,22 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd { name: "stop", args: "MODEL | --all", summary: "unload a model from the service now", detail: "The service stays. glyd service stop ends the service itself.", flags: &[],
         own: &[] },
+    Cmd {
+        name: "kv",
+        args: "save NAME | restore NAME",
+        summary: "save a conversation's KV blocks to a file of glyd serve's --kv-file-dir, or restore them",
+        detail: "save NAME asks glyd serve on this computer (--port, 8000 by default) to write the longest start of a conversation it holds to NAME.glydkv in its \
+                 --kv-file-dir: the conversation is --prompt TEXT or --messages FILE (a JSON array of chat messages, or a chat request; - is the standard input), \
+                 with --cache-salt where its requests had one. restore NAME puts the file's blocks back in the server's host tier, so a request that begins with \
+                 them, after a restart too, has them copied back instead of run again. A file of another model, revision or level is refused. The request carries \
+                 this account's secret, as glyd stop's.",
+        flags: &[],
+        own: &[
+            Flag::new("cache-salt", "S", "the cache_salt the conversation's requests had: its blocks are named in that scope"),
+            Flag::new("messages", "FILE", "the conversation as a JSON array of chat messages, or a chat request (- reads it from the standard input)"),
+            Flag::new("prompt", "TEXT", "the conversation as a completions prompt"),
+        ],
+    },
     Cmd {
         name: "service",
         args: "[install | uninstall | status | stop | pin MODEL | unpin MODEL]",
@@ -945,7 +961,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("read"),
     DevFlag::value("reads"),
     DevFlag::switch("real"),
-    DevFlag::switch("record").but(&["intake", "usercheck"]),
+    DevFlag::switch("record").but(&["ggufmap", "intake", "usercheck"]),
     DevFlag::value("records"),
     DevFlag::switch("ref"),
     DevFlag::value("ref-dir"),
@@ -1119,6 +1135,7 @@ pub const WORDS: &[(&str, &[&str])] = &[
     ("config", &["show", "path", "schema", "page"]),
     ("completion", SHELLS),
     ("names", &["update"]),
+    ("kv", &["save", "restore"]),
 ];
 
 /// The shells `glyd completion` writes a script for.
@@ -1572,11 +1589,11 @@ mod tests {
         }
         assert!(refuse_flag("glyd", "ps", &["machine"]).unwrap().contains("Those that take it: fit, doctor, bench."));
         for (command, f, takes) in [
-            ("fit", "port", "run, serve, ps, stop, service, bench, connect"),
+            ("fit", "port", "run, serve, ps, stop, kv, service, bench, connect"),
             ("run", "users", "serve, service, fit, bench, batch"),
             ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch"),
             ("ls", "lora", "serve, batch"),
-            ("serve", "prompt", "run, preflight, costs"),
+            ("serve", "prompt", "run, kv, preflight, costs"),
         ] {
             let e = refuse_flag("glyd", command, &[f]).unwrap_or_default();
             assert!(e.starts_with(&format!("glyd {command}: --{f} is not a flag of this command (")), "{e}");

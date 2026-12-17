@@ -13,11 +13,12 @@ pub mod pipeline;
 pub mod planning;
 pub mod routes;
 pub mod scoreboard;
-pub mod split;
+
 pub mod ui;
 
 // The commands' own modules (the `starlings` program's before they were this library's, so that `glyd cluster` runs them too).
 mod cluster;
+mod cluster_plan;
 mod daemon;
 mod discovery;
 mod links;

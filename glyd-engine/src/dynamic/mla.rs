@@ -329,7 +329,7 @@ pub struct MlaOp {
 /// indexer is the operation's own `window`); the indexer's rotary in halves (`kinds::Indexer::rope_style`: channels j and j + rope / 2, the attention's
 /// channels all); the output gate of the normed query latent (`GateFrom::Latent`: the small tensor [heads v, q_rank], each channel of the heads' outputs
 /// times the sigmoid of its product); the low-rank mix of the heads' outputs before that gate (`kinds::Mla::head_mix`: U and V, fp32 [heads, rank], and the
-/// rank). Their small tensors follow every other of the operation's (the sinks too), in the order gate, U, V. The sinks are the operation's own (`sinks`).
+/// rank; rank 0: the mix held whole, `kinds::Mla::mix_whole`, its matrix [heads, heads] as V and U unread). Their small tensors follow every other of the operation's (the sinks too), in the order gate, U, V. The sinks are the operation's own (`sinks`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MlaParts {
     pub window: usize,
@@ -424,7 +424,7 @@ impl MlaOp {
         // where they are taken: the window beside the picks of an indexer of the layer's own of a key a token, the indexer's rotary in halves alone)
         let own_keys = k.indexer.as_ref().is_some_and(|x| !x.shared && x.block <= 1 && matches!(x.form, kinds::IndexForm::Gated { .. }));
         let not_run = [
-            (k.head_mix != 0 && !parts, kinds::HEAD_MIX_NOT_RUN),
+            ((k.head_mix != 0 || k.mix_whole) && !parts, kinds::HEAD_MIX_NOT_RUN),
             // (a window alone is the attention's own; beside an indexer's picks it is ERNIE's part)
             (k.window.is_some() && k.indexer.is_some() && !(parts && own_keys), kinds::Mla::WINDOW_NOT_RUN),
             (k.indexer.as_ref().is_some_and(|x| x.rope_style.is_some_and(|st| !halves || st != kinds::RopeStyle::Half)), kinds::Indexer::ROPE_STYLE_NOT_RUN),
@@ -604,7 +604,7 @@ impl MlaOp {
             window: k.window.filter(|_| beside).unwrap_or(0),
             index_half: k.indexer.as_ref().is_some_and(|x| x.rope_style == Some(kinds::RopeStyle::Half)),
             gate: latent_gate.then_some(0),
-            mix: (k.head_mix > 0).then_some((0, 0, k.head_mix)),
+            mix: if k.mix_whole { Some((0, 0, 0)) } else { (k.head_mix > 0).then_some((0, 0, k.head_mix)) },
         }
         .at(scaled + 2 * k.pos_scale as usize + k.sinks as usize);
         // (the shared key part's own norm before its rotary, dots3.note's: an RMS norm with a weight, rounded as transformers' bf16 one, of a layer that makes
@@ -826,9 +826,9 @@ impl MlaOp {
         if self.parts.window > 0 && self.indexer.as_ref().is_none_or(|x| x.pooled() || x.groups.is_some()) {
             return err("a latent attention's window beside the picks of no indexer of its own of a key a token");
         }
-        if self.parts.mix.is_some_and(|(_, _, r)| self.heads > 64 || r == 0 || r > 16) {
+        if self.parts.mix.is_some_and(|(_, _, r)| self.heads > 64 || r > 16) {
             return err(format!(
-                "a mix of {} heads' outputs at rank {:?}: the kernel mixes up to 64 heads at a rank up to 16",
+                "a mix of {} heads' outputs at rank {:?}: the kernel mixes up to 64 heads at a rank up to 16 (or held whole, rank 0)",
                 self.heads,
                 self.parts.mix.map(|m| m.2)
             ));
@@ -1656,9 +1656,9 @@ impl Dyn {
 
     /// `Op::HeadMix` on n rows of Att: `heads` heads of `width` channels, `hpg` a group in the grouped low rank's order, mixed at `rank` by the small U and V.
     pub(super) unsafe fn head_mix(&self, p: &Part, (u, v): (usize, usize), (heads, rank, width, hpg): (usize, usize, usize, usize), n: usize) -> Result<()> {
-        if heads == 0 || heads > 64 || rank == 0 || rank > 16 || hpg == 0 || !heads.is_multiple_of(hpg) || p.d.width(Slot::Att) < heads * width {
+        if heads == 0 || heads > 64 || rank > 16 || hpg == 0 || !heads.is_multiple_of(hpg) || p.d.width(Slot::Att) < heads * width {
             return err(format!(
-                "a mix of {heads} heads of {width} at rank {rank}, {hpg} a group: the kernel mixes up to 64 heads at a rank up to 16, in Att of {}",
+                "a mix of {heads} heads of {width} at rank {rank}, {hpg} a group: the kernel mixes up to 64 heads at a rank up to 16 (or held whole, rank 0), in Att of {}",
                 p.d.width(Slot::Att)
             ));
         }
@@ -1807,6 +1807,7 @@ mod tests {
                 key_eps_other: None,
             }),
             head_mix: 0,
+            mix_whole: false,
             sinks: false,
             window: None,
             pos_scale: false,
@@ -1866,6 +1867,7 @@ mod tests {
         let k = kinds::Mla {
             gate: Some(OutGate { act: kinds::Act::Sigmoid, from: kinds::GateFrom::Latent, norm: None }),
             head_mix: 1,
+            mix_whole: false,
             sinks: true,
             window: Some(16),
             ..k
@@ -2384,6 +2386,7 @@ mod tests {
         let ernie = kinds::Mla {
             gate: Some(OutGate { act: kinds::Act::Sigmoid, from: kinds::GateFrom::Latent, norm: None }),
             head_mix: 1,
+            mix_whole: false,
             sinks: true,
             window: Some(16),
             indexer: Some(Indexer { block: 1, ..base.clone() }),

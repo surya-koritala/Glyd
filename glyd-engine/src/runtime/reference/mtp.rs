@@ -298,6 +298,7 @@ mod tests {
             share: None,
             gate: None,
             head_mix: 0,
+            mix_whole: false,
         };
         let mlp = Mlp {
             act: Act::Silu,

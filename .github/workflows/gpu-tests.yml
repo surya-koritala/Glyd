@@ -366,6 +366,21 @@ jobs:
             rm -rf "$d" "$RUNNER_TEMP/cluster.log"
           done
           [ -z "$failed" ] || { echo "the cluster's stages differ from the whole model for:$failed"; exit 1; }
+      - name: glyd cluster up on three machines through real engine processes (#200; up --machines 3 and two joins on loopback, each process's GPU sized so that the engine's planner cuts the model in three; random models of the Qwen3.5 layout without and with experts, Kimi-K3's and GLM-5.3-Flash's; starlings-cli tests/daemon.rs real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model) the plan's cuts fit --machine's, the answer's tokens the whole model's in one process
+        if: matrix.part == 1
+        run: |
+          # (the test runs where STARLINGS_UP_ENGINE and STARLINGS_UP_MODEL are set, and prints its record: a run whose record does not say the tokens are equal fails; every case runs, the failed ones are named at the end)
+          cargo test --locked -p starlings-cli --features test-backend --test daemon --no-run
+          failed=""
+          for c in qwen35 qwen35moe kimi glm; do
+            d="$RUNNER_TEMP/up-$c"
+            "$E" logitsmodel "$c" "$d" --servable > /dev/null || { failed="$failed $c(model)"; continue; }
+            STARLINGS_UP_ENGINE="$E" STARLINGS_UP_MODEL="$d" STARLINGS_UP_NEW=16 \
+              cargo test --locked -p starlings-cli --features test-backend --test daemon real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model -- --nocapture \
+              > "$RUNNER_TEMP/up.log" 2>&1 && grep -q '"tokens_equal":true' "$RUNNER_TEMP/up.log" || { tail -n 60 "$RUNNER_TEMP/up.log"; failed="$failed $c"; }
+            rm -rf "$d" "$RUNNER_TEMP/up.log"
+          done
+          [ -z "$failed" ] || { echo "glyd cluster up on three machines differs from the whole model for:$failed"; exit 1; }
       - name: Several sequences at once on the description executor (random Gemma 4, Qwen3.5-layout in both its shapes, plain dense, Muse Spark, Kimi-K3, GLM-5.3-Flash and GLM-5.3 models, GLM-5.3's also in FP8 as released, each reply against the one-at-a-time reply; logits.rs usercheck)
         if: matrix.part == 2
         run: |

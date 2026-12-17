@@ -1786,6 +1786,7 @@ fn longcat_flash(c: &ModelConfig) -> Result<Described> {
         absorbed: false,
         indexer: None,
         head_mix: 0,
+        mix_whole: false,
         sinks: false,
         window: None,
         pos_scale: false,
@@ -4640,6 +4641,10 @@ fn granite_dense(
 /// run of 32 values of a row (`X_scale`, U8 `[experts, out, in / 32]`); the description gives each stack its matrices' shape, `[experts, out, in]`. `moe_expert_output_rms_norm`, `moe_latent_size`, `moe_load_balance_strategy` and `source_tp_size`, which no
 /// reader reads (the second builds no latent, the third is the training's), are held to the released values; `model_flavor` and `intermediate_size`
 /// name nothing the readers compute. The defaults are the configuration class's.
+///
+/// `residual_gates_folded` (no release has it: the reading of a GGUF file writes it, `gguf_arch`'s `ergo` row) describes the file as llama.cpp's
+/// converter writes it, which is not the release: each residual gate folded into its block, the output norm's weight times b (`*_norm.folded_weight`)
+/// and the residual's factor a stored as the converter computed it (`*_residual.factor`), x = a x + norm(o) (`GateP::merged`).
 fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, quant: Option<&Value>) -> Result<Described> {
     let k = Keys::new(tc, mt);
     let d = k.opt_usize("hidden_size")?.unwrap_or(8192);
@@ -4807,7 +4812,19 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
         conv: None,
         out_norm: Some(once),
     };
-    let residual = Residual::Gated(GateP { temperature: 1.0, unfloored: true });
+    // (the gate as the GGUF converter folds it, `GateP::merged`: a key the release's config does not have, which the reading of such a file writes; the
+    // tensors are then not the release's, and are named so: the folded weight of the output norm, and the residual's factor stored)
+    let folded = k.bool("residual_gates_folded", false)?;
+    let residual = Residual::Gated(GateP { temperature: 1.0, unfloored: true, merged: folded });
+    let fold = |roles: &mut Vec<(String, Source)>| {
+        if folded {
+            for (role, src) in roles.iter_mut() {
+                if let (Source::Tensor(n), "norm_out" | "res_gate") = (&mut *src, role.as_str()) {
+                    *n = n.replace("_norm.weight", "_norm.folded_weight").replace("_residual.scale", "_residual.factor");
+                }
+            }
+        }
+    };
     let (q, kvw) = (heads * hd, kv * hd);
     let (mut blocks, mut roles, mut shapes, mut scales) = (Vec::new(), Vec::new(), BTreeMap::new(), BTreeMap::new());
     for l in 0..layers {
@@ -4853,6 +4870,7 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
         ar.extend(
             [("q", (0, q)), ("k", (q, q + kvw)), ("v", (q + kvw, q + 2 * kvw))].map(|(role, cut)| (role.to_string(), Source::RowsOf(w.clone(), vec![cut]))),
         );
+        fold(&mut ar);
         shapes.insert(w, vec![q + 2 * kvw, d]);
         shape_roles(
             &mut shapes,
@@ -4862,7 +4880,8 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
         blocks.push(Block { norm_in: once, body: Body::Mixer(Mixer::Attention(a)), norm_out: Some(Norm::rms(eps)), residual: residual.clone() });
         roles.push(ar);
         let (body, fr) = if !sparse[l] {
-            let fr = names::roles(part::ERGO_MLP, &p, 0, all);
+            let mut fr = names::roles(part::ERGO_MLP, &p, 0, all);
+            fold(&mut fr);
             shape_roles(
                 &mut shapes,
                 &fr,
@@ -4870,7 +4889,8 @@ fn ergo(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
             );
             (Ffn::Mlp(relu2), fr)
         } else {
-            let fr = names::roles(if coded { part::ERGO_MOE_FP8 } else { part::ERGO_MOE }, &p, 0, all);
+            let mut fr = names::roles(if coded { part::ERGO_MOE_FP8 } else { part::ERGO_MOE }, &p, 0, all);
+            fold(&mut fr);
             shape_roles(
                 &mut shapes,
                 &fr,
@@ -9627,6 +9647,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
                 absorbed: true,
                 indexer,
                 head_mix: 0,
+                mix_whole: false,
                 sinks: false,
                 window: None,
                 pos_scale: false,
@@ -10014,6 +10035,7 @@ fn dots3_note(c: &ModelConfig) -> Result<Described> {
             absorbed: true,
             indexer,
             head_mix: 0,
+            mix_whole: false,
             sinks: false,
             window: indexed[l].is_none().then_some(window),
             pos_scale: false,
@@ -10455,6 +10477,7 @@ fn axk2(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
             key_eps_other: None,
         }),
         head_mix: 0,
+        mix_whole: false,
         sinks: false,
         window: None,
         pos_scale: false,
@@ -10744,6 +10767,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         absorbed: true,
         indexer: None,
         head_mix: 0,
+        mix_whole: false,
         sinks: false,
         window: None,
         pos_scale: false,
@@ -11242,6 +11266,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
         absorbed: true,
         indexer: None,
         head_mix: 0,
+        mix_whole: false,
         sinks: false,
         window: None,
         pos_scale: false,
@@ -11808,6 +11833,7 @@ fn mistral_large4(c: &ModelConfig) -> Result<Described> {
             rope_learned: turns,
             q_raw: false,
             head_mix: 0,
+            mix_whole: false,
             sinks: false,
             window: None,
             lora_scales: None,
@@ -12742,6 +12768,7 @@ fn deepseek_v4(tc: &Map<String, Value>) -> Result<Described> {
             share: None,
             gate: None,
             head_mix: 0,
+            mix_whole: false,
         };
         comp_template = Some(c.clone());
         blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Mixer(Mixer::Compressed(c)), norm_out: None, residual: Residual::Streams(streams) });
@@ -13173,6 +13200,7 @@ fn deepseek_v41(c: &ModelConfig) -> Result<Described> {
             share,
             gate: None,
             head_mix: 0,
+            mix_whole: false,
         };
         comp_template = Some(comp.clone());
         blocks.push(Block { norm_in: rn, body: Body::Mixer(Mixer::Compressed(comp)), norm_out: None, residual: Residual::Streams(streams) });
@@ -13394,6 +13422,10 @@ fn shape_sources(shapes: &mut BTreeMap<String, Vec<usize>>, r: &[(String, Source
 /// the released value, so that a release that changes one is stopped here. Nothing here is held to a run of the release: the CPU reference of each part
 /// is its formula as that reader computes it, in f32 (the reader rounds to bf16 between operations in places the kinds do not say: the gate's sigmoid,
 /// the heads' mix, the routers' weights).
+///
+/// `head_mix_whole` (no release has it: the reading of a GGUF file writes it, `gguf_arch`'s `ernie5_5` row) describes the file as llama.cpp's converter
+/// writes it, which is not the release: each layer's heads' mix held as the one matrix I + V U^T the converter computed (`self_attn.vha_mix` [heads,
+/// heads], `Comp::mix_whole`, `Mla::mix_whole`), which cannot be split back into U and V.
 fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
     let mt = "ernie5_5_moe";
     let k = Keys::new(tc, mt);
@@ -13569,6 +13601,9 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
             "{mt}: index_topk = {itop} is not above sliding_window ({window}): a latent layer reads its window and the tokens before it its indexer keeps"
         ));
     }
+    // (the heads' mix held whole, `Comp::mix_whole`: a key the release's config does not have, which the reading of a GGUF file writes, whose converter
+    // stores I + V U^T as one matrix a layer; that matrix is then the tensor read, `self_attn.vha_mix`, not the release's U and V)
+    let whole = k.bool("head_mix_whole", false)?;
     let cv = &names::ERNIE;
     let norm = Norm::rms(eps);
     let gate = Some(OutGate { act: Act::Sigmoid, from: GateFrom::Latent, norm: None });
@@ -13600,6 +13635,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         share: None,
         gate,
         head_mix: heads / 4,
+        mix_whole: whole,
     };
     let main_rope = Rope { style: RopeStyle::Interleaved, ..Rope::plain(theta, mrd) };
     let mla = Mla {
@@ -13630,6 +13666,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
             key_eps_other: None,
         }),
         head_mix: mh / 4,
+        mix_whole: whole,
         sinks: true,
         window: Some(window),
         pos_scale: false,
@@ -13695,6 +13732,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
             ("g", vec![o_groups * o_lora, q_lora]),
             ("mix_u", vec![heads, heads / 4]),
             ("mix_v", vec![heads, heads / 4]),
+            ("mix", vec![heads, heads]),
             ("sinks", vec![heads]),
         ];
         if ratio > 0 {
@@ -13714,6 +13752,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         ("g", vec![mh * mvd, mq]),
         ("mix_u", vec![mh, mh / 4]),
         ("mix_v", vec![mh, mh / 4]),
+        ("mix", vec![mh, mh]),
         ("sinks", vec![mh]),
         ("indexer_wq_b", vec![ih * idim, mq]),
         ("indexer_wk", vec![idim, d]),
@@ -13737,8 +13776,16 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
     ];
     let mlp_shapes = [("norm_in", vec![d]), ("gate", vec![inter, d]), ("up", vec![inter, d]), ("down", vec![d, inter])];
     // (a layer's attention block at `at`: the compressed attention of `ratio`, a compressor where it compresses)
+    // (a mix held whole: its one matrix in place of U and V)
+    let held = |r: &mut Vec<(String, Source)>, at: &str| {
+        if whole {
+            r.retain(|(role, _)| role != "mix_u" && role != "mix_v");
+            r.push(("mix".into(), Source::Tensor(format!("{at}.self_attn.vha_mix"))));
+        }
+    };
     let comp_roles = |at: &str, ratio: usize, shapes: &mut BTreeMap<String, Vec<usize>>| {
         let mut r = names::roles(part::ERNIE_COMP_ATTN, at, 0, all);
+        held(&mut r, at);
         if ratio > 0 {
             r.extend(names::roles(part::ERNIE_COMP, at, 0, all));
         }
@@ -13758,6 +13805,7 @@ fn ernie5_5(tc: &Map<String, Value>) -> Result<Described> {
         let p = cv.layer("model.", l);
         if ratio == -2 {
             let mut r = names::roles(part::ERNIE_MLA, &p, 0, all);
+            held(&mut r, &p);
             r.extend(names::roles(part::ERNIE_HC_ATTN, &p, 0, all));
             shape_sources(&mut shapes, &r, &[mla_shapes.to_vec(), hc_shapes.to_vec()].concat());
             blocks.push(block(Body::Mixer(Mixer::Mla(mla.clone()))));
@@ -13861,6 +13909,7 @@ fn hy4_mla(w: (usize, usize, usize, usize), lora: (usize, usize), rope: Rope, ep
         absorbed: true,
         indexer,
         head_mix: 0,
+        mix_whole: false,
         sinks: true,
         window,
         pos_scale: false,

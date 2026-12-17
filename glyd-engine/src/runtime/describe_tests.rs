@@ -2709,7 +2709,7 @@ fn ergo_describes_from_its_released_header() {
     assert_eq!((d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()), ("tok_embeddings.weight", "norm.weight", Some("output.weight")));
     assert!(d.scales.is_empty() && d.experts_stacked() && d.unread.is_empty());
     let rope = Rope { style: RopeStyle::Interleaved, ..Rope::plain(1e6, 128) };
-    let gate = Residual::Gated(GateP { temperature: 1.0, unfloored: true });
+    let gate = Residual::Gated(GateP { temperature: 1.0, unfloored: true, merged: false });
     let (mut global, mut experts) = (0, 0);
     for (i, b) in d.desc.blocks.iter().enumerate() {
         let l = i / 2;

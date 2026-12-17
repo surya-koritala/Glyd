@@ -608,6 +608,7 @@ pub enum Op {
     /// The low-rank mix of an attention's heads' outputs over the head axis, in place (`kinds::Comp::head_mix`, ERNIE's; kernels/mla.cu `head_mix`): Att's
     /// `heads` heads of `width` channels in the grouped low rank's order (`hpg` heads a group, a group's rows of the pass then the next group's: a compressed
     /// attention's output, `Op::CompAttn`), each channel of head h plus sum_r V[h][r] sum_g U[g][r] of head g's, by the small `u` and `v` (fp32 [heads, rank]).
+    /// Rank 0: the mix held whole (`kinds::Comp::mix_whole`), head h's channel sum_g V[h][g] of head g's, `v` fp32 [heads, heads] (`u` the same, unread).
     HeadMix {
         u: usize,
         v: usize,
@@ -1148,6 +1149,8 @@ pub enum SmallForm {
     ResGate {
         beta: bool,
         temperature: f32,
+        /// The gate the GGUF converter folded (`kinds::GateP::merged`): alpha the parameter as stored (fp32), beta 1.
+        merged: bool,
     },
     /// A tensor of bf16 or fp32 values as bf16 (an fp32 one rounded once): a norm's weight the release stores fp32 where its operation reads bf16 (Ergo's).
     Rounded,
@@ -1686,8 +1689,8 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
         SmallForm::PlusOne => crate::muse::plus_one(&vals()?),
         SmallForm::GateAlpha(t) => crate::runtime::reference::residual_gate(&vals()?, t).0,
         SmallForm::GateBeta(t) => crate::runtime::reference::residual_gate(&vals()?, t).1,
-        SmallForm::ResGate { beta, temperature } => {
-            let (a, b) = crate::runtime::reference::residual_gate_of(&vals()?, crate::runtime::kinds::GateP { temperature, unfloored: true });
+        SmallForm::ResGate { beta, temperature, merged } => {
+            let (a, b) = crate::runtime::reference::residual_gate_of(&vals()?, crate::runtime::kinds::GateP { temperature, unfloored: true, merged });
             if beta {
                 b
             } else {

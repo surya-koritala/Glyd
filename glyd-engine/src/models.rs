@@ -758,11 +758,34 @@ fn gguf_level(dir: &Path) -> Option<String> {
     }
     quants.sort();
     let lossy = quants.iter().any(|q| !matches!(q.as_str(), "bf16" | "f16" | "f32"));
+    let merged = if gguf_merged(dir).is_some() { ", the converter's merged form" } else { "" };
     any.then(|| match (quants.is_empty(), lossy) {
-        (true, _) => "gguf".to_string(),
-        (false, false) => format!("gguf {}", quants.join(",")),
-        (false, true) => format!("gguf {}, lossy", quants.join(",")),
+        (true, _) => format!("gguf{merged}"),
+        (false, false) => format!("gguf {}{merged}", quants.join(",")),
+        (false, true) => format!("gguf {}, lossy{merged}", quants.join(",")),
     })
+}
+
+/// What the converter merged in the GGUF files of the Hub cache directory `dir` (`gguf_arch::Row::merged`, in words), read from the first file's header
+/// (a split file's first part); None where none is in such a form or none is read.
+pub fn gguf_merged(dir: &Path) -> Option<&'static str> {
+    for snap in std::fs::read_dir(dir.join("snapshots")).ok()?.flatten() {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(snap.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|f| f.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "gguf") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mmproj")))
+            .collect();
+        files.sort();
+        for f in files {
+            let Ok(file) = crate::gguf::File::open(&f) else { continue };
+            if let Some(m) = crate::gguf_arch::row_for(&file.gguf).ok().map(|r| r.merged).filter(|m| !m.is_empty()) {
+                return Some(m);
+            }
+        }
+    }
+    None
 }
 
 /// Whether `dir` (a name in the cache of packed copies) is the packed copy of `repo`: `ORG--NAME`, the revision's first eight characters where it has one, and the layout

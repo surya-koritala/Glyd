@@ -588,7 +588,9 @@ pub fn step_with(m: &Mla, p: &Params, c: &mut LatentCache, shared: Option<&Laten
         out.extend(o.into_iter().map(|v| v as f32));
     }
     // (the heads' outputs mixed with each other where the kind says, before the gate)
-    if m.head_mix > 0 {
+    if m.mix_whole {
+        super::head_mix_whole(p.vec("mix")?, nh, &mut out)?;
+    } else if m.head_mix > 0 {
         super::head_mix(p.vec("mix_u")?, p.vec("mix_v")?, nh, m.head_mix, &mut out)?;
     }
     if let (Some(g), Some(gv)) = (m.gate, &gate) {
@@ -684,6 +686,7 @@ mod tests {
             absorbed: true,
             indexer: Some(ix),
             head_mix: 0,
+            mix_whole: false,
             sinks: false,
             window: None,
             pos_scale: false,
@@ -1029,6 +1032,7 @@ mod tests {
             absorbed: true,
             indexer: None,
             head_mix: 0,
+            mix_whole: false,
             sinks: false,
             window: None,
             pos_scale: false,
@@ -1094,6 +1098,7 @@ mod tests {
             absorbed: true,
             indexer: None,
             head_mix: 0,
+            mix_whole: false,
             sinks: false,
             window: None,
             pos_scale: false,
@@ -1544,6 +1549,7 @@ mod tests {
             rope_learned: false,
             q_raw: false,
             head_mix: 0,
+            mix_whole: false,
             sinks: false,
             window: None,
             lora_scales: None,

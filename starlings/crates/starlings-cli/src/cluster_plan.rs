@@ -1,0 +1,459 @@
+//! The cluster's plan, from the engine's own planner (#200). Each member reports its GPU (name,
+//! compute capability, memory in all and free) and the computer's free memory; the members are
+//! written as one made-up machine of one GPU each, which do not reach each other directly, and
+//! the approved engine is asked `fit MODEL --machine FILE --json`. Its stages (`spread.cuts`, one
+//! GPU each) are the members' layers. A plan the cluster cannot run is refused in words: experts
+//! or layers kept in the computer's memory, one layer split across GPUs, weights held in another
+//! form than the stage loads, or a plan that leaves a member out.
+//!
+//! A member's numbers are untrusted input: each is bounded before it reaches the planner (the
+//! fuzzer once overflowed the planner with an absurd free memory). A member that overstates its
+//! memory gets a larger share; its own stage then fails to load, which `up` says by name.
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+};
+
+type Result<T> = std::result::Result<T, String>;
+
+const GIB: u64 = 1 << 30;
+/// The most a member's GPU may report, in all or free: 1 TiB (no GPU has half of it).
+pub const MAX_GPU_BYTES: u64 = 1 << 40;
+/// The least a member's GPU may report in all: 1 GiB.
+pub const MIN_GPU_BYTES: u64 = GIB;
+/// The most a member's computer may report free: 64 TiB.
+pub const MAX_RAM_BYTES: u64 = 1 << 46;
+/// Members of one cluster plan: one stage each (the pipeline's `MAX_STAGES`).
+pub const MAX_MEMBERS: usize = crate::pipeline::MAX_STAGES;
+/// The most of the engine's answer read.
+const MAX_ANSWER: usize = 4 << 20;
+
+/// One member as it reports itself: its GPU and its computer's free memory, in bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Member {
+    pub gpu: String,
+    pub cc: [u32; 2],
+    pub total: u64,
+    pub free: u64,
+    pub ram: u64,
+}
+
+impl Member {
+    /// The numbers within the bounds the planner is given: a GPU name of 1 to 64 printable
+    /// characters, a compute capability below 100.0, 1 GiB to 1 TiB in all, at most that free,
+    /// and at most 64 TiB of the computer's memory free.
+    pub fn validate(&self) -> Result<()> {
+        let name = !self.gpu.is_empty()
+            && self.gpu.len() <= 64
+            && self.gpu.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
+        if !name
+            || self.cc.iter().any(|&c| c > 99)
+            || !(MIN_GPU_BYTES..=MAX_GPU_BYTES).contains(&self.total)
+            || self.free > self.total
+            || self.ram > MAX_RAM_BYTES
+        {
+            return Err(format!(
+                "a machine reports numbers outside what a GPU has ({}, {} of {} free): not planned",
+                self.gpu.escape_default(),
+                gib(self.free),
+                gib(self.total)
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Bytes as GiB, to a tenth.
+pub fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / GIB as f64)
+}
+
+/// The made-up machine of the members, in order: one GPU each, no peer access between them, and
+/// the least free computer memory of any (`glyd-engine fit --machine FILE`'s description).
+pub fn machine(members: &[Member]) -> Result<serde_json::Value> {
+    if !(2..=MAX_MEMBERS).contains(&members.len()) {
+        return Err(format!(
+            "a cluster plan is of 2 to {MAX_MEMBERS} machines, not {}",
+            members.len()
+        ));
+    }
+    for m in members {
+        m.validate()?;
+    }
+    let g = |b: u64| b as f64 / GIB as f64;
+    let ram = members.iter().map(|m| m.ram).min().unwrap_or(0);
+    Ok(serde_json::json!({
+        "name": "glyd cluster",
+        "peer": false,
+        "ram_free_gib": g(ram),
+        "gpus": members.iter().map(|m| serde_json::json!({
+            "name": m.gpu, "vendor": "nvidia", "cc": m.cc, "total_gib": g(m.total),
+            "free_gib": g(m.free), "cublas": true,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// The plan the cluster runs: each member's layers, in member order, and what the engine plans
+/// each to hold on its GPU (its layers' weights and their share of the context: the engine's own
+/// work and reserve come on top, within the GPU's free memory).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub ranges: Vec<[u32; 2]>,
+    pub bytes: Vec<u64>,
+}
+
+/// The level a stage loads (`rangeworker --model DIR`): the model as released. The plan is asked
+/// of that level alone, so the planner does not choose a smaller level one GPU holds.
+pub const LEVEL: &str = "penguin";
+
+/// Asks the engine for the plan of `model` (of `layers` layers) over `members` (`context`
+/// tokens, `sessions` at once), writing the machine description in `dir` (private).
+#[allow(clippy::too_many_arguments)]
+pub fn plan(
+    engine: &Path,
+    environment: &std::collections::BTreeMap<String, String>,
+    model: &Path,
+    members: &[Member],
+    context: u32,
+    sessions: u32,
+    layers: u32,
+    dir: &Path,
+) -> Result<Plan> {
+    let description = machine(members)?;
+    let bytes = serde_json::to_vec_pretty(&description).map_err(|e| e.to_string())?;
+    starlings_security::PrivateDir::open(dir)
+        .and_then(|d| d.write_atomic_durable("machine.json", &bytes))
+        .map_err(|e| format!("{}: {e:?}", dir.display()))?;
+    let file = dir.join("machine.json");
+    let mut tagged = model.as_os_str().to_owned();
+    tagged.push(format!(":{LEVEL}"));
+    let mut command = Command::new(engine);
+    command
+        .arg("fit")
+        .arg(tagged)
+        .arg("--machine")
+        .arg(&file)
+        .args(["--json", "--context", &context.to_string()])
+        .args(["--users", &sessions.to_string()])
+        .env_clear()
+        .envs(environment)
+        .env("GLYD_NO_PROBE", "1")
+        .stdin(Stdio::null());
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        command.env("HOME", home);
+    }
+    let out = command
+        .output()
+        .map_err(|e| format!("{} fit: {e}", engine.display()))?;
+    if out.stdout.len() > MAX_ANSWER {
+        return Err("the engine's plan is too long to read".into());
+    }
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    // (a refusal's words are on its standard error: its first lines)
+    let said = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).into_owned();
+    read(&answer, &said, members, layers)
+}
+
+/// The engine's words for a plan it does not give (`said`: its standard error, else its JSON's
+/// notes), escaped and cut short.
+fn refusal(answer: &serde_json::Value, said: &str) -> String {
+    let words = said
+        .lines()
+        .map(|l| l.trim().trim_start_matches("glyd:").trim())
+        .filter(|l| !l.is_empty())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let words = if words.is_empty() {
+        answer["notes"][0].as_str().unwrap_or("").to_owned()
+    } else {
+        words
+    };
+    match words.chars().take(400).collect::<String>() {
+        w if w.is_empty() => "the engine's planner gave no plan".into(),
+        w => format!("the engine's planner refuses it: {}", w.escape_debug()),
+    }
+}
+
+/// The plan of the engine's answer (`fit --json`; `said`, its standard error), or why the
+/// cluster cannot run it.
+pub fn read(
+    answer: &serde_json::Value,
+    said: &str,
+    members: &[Member],
+    layers: u32,
+) -> Result<Plan> {
+    let n = members.len();
+    let p = answer;
+    if !p.is_object() || (p["spread"].is_null() && p["placement_gpus"].is_null()) {
+        return Err(refusal(answer, said));
+    }
+    let not_yet = |what: &str| {
+        Err(format!(
+            "the engine plans this model with {what}, which glyd cluster does not run across \
+             machines yet; add a machine, or a GPU with more memory"
+        ))
+    };
+    if !p["experts"].is_null() {
+        return not_yet("experts kept in the computer's memory");
+    }
+    let spread = &p["spread"];
+    let whole = spread["cuts"].as_array().is_some_and(Vec::is_empty)
+        && spread["devices"].as_array().is_some_and(|d| d.len() == 1);
+    if spread.is_null() || whole {
+        return Err(format!(
+            "the model fits one of these GPUs whole ({}): serve it there with `glyd serve`; \
+             a cluster is for a model no one machine holds",
+            members
+                .iter()
+                .map(|m| m.gpu.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if spread["across"] == true {
+        return not_yet("every layer split across the GPUs");
+    }
+    if spread["host_bytes"].as_u64().unwrap_or(0) > 0 || spread.get("dense_layers").is_some() {
+        return not_yet("layers or experts kept in the computer's memory");
+    }
+    if spread["coded"] == true || spread["twelve"] == true {
+        return not_yet("its matrices held in a smaller form than released");
+    }
+    let numbers = |v: &serde_json::Value| -> Option<Vec<u64>> {
+        v.as_array()?
+            .iter()
+            .map(serde_json::Value::as_u64)
+            .collect()
+    };
+    let cuts = numbers(&spread["cuts"]).ok_or("the engine's plan has no cuts")?;
+    let devices = numbers(&spread["devices"]).ok_or("the engine's plan names no GPUs")?;
+    if devices.len() < n || cuts.len() + 1 < n {
+        return Err(format!(
+            "the engine plans this model on {} of the {n} machines: start the cluster with \
+             --machines {}",
+            devices.len().max(1),
+            devices.len().max(2)
+        ));
+    }
+    if devices != (0..n as u64).collect::<Vec<_>>() || cuts.len() + 1 != n {
+        return Err("the engine's plan does not give each machine one stage in order".into());
+    }
+    let bounds: Vec<u64> = std::iter::once(0)
+        .chain(cuts)
+        .chain([u64::from(layers)])
+        .collect();
+    if bounds.windows(2).any(|w| w[0] > w[1]) || bounds.last() != Some(&u64::from(layers)) {
+        return Err(format!(
+            "the engine's cuts are not within the model's {layers} layers"
+        ));
+    }
+    // (a GPU the planner gives the embedding or the head alone: a stage serves layers)
+    if let Some(k) = bounds.windows(2).position(|w| w[0] == w[1]) {
+        return Err(format!(
+            "the engine's plan leaves machine {} without layers of its own (its GPU holds only \
+             the embedding or the head): give it more free memory, or start fewer machines",
+            k + 1
+        ));
+    }
+    let ranges: Vec<[u32; 2]> = bounds
+        .windows(2)
+        .map(|w| [w[0] as u32, w[1] as u32])
+        .collect();
+    // (what each GPU holds of the model: `placement_gpus.devices[].bytes`, its layers the cut's)
+    let parts = p["placement_gpus"]["devices"].as_array();
+    let bytes = (0..n)
+        .map(|k| {
+            let part = parts.and_then(|d| d.iter().find(|x| x["gpu"].as_u64() == Some(k as u64)));
+            let held = part
+                .and_then(|x| x["bytes"].as_u64())
+                .filter(|&b| b > 0 && b <= members[k].free);
+            let layers = part.map(|x| x["layers"].clone());
+            match (held, layers) {
+                (Some(b), Some(l)) if l == serde_json::json!([ranges[k]]) => Ok(b),
+                _ => Err(format!(
+                    "the engine's plan does not say what stage {k} holds"
+                )),
+            }
+        })
+        .collect::<Result<Vec<u64>>>()?;
+    Ok(Plan { ranges, bytes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn member(free_gib: u64) -> Member {
+        Member {
+            gpu: "NVIDIA L4".into(),
+            cc: [8, 9],
+            total: 24 * GIB,
+            free: free_gib * GIB,
+            ram: 64 * GIB,
+        }
+    }
+
+    /// A member's numbers are bounded before the planner sees them: an absurd free memory, a
+    /// free past the total, a GPU of no memory, a name with control characters.
+    #[test]
+    fn a_members_numbers_are_bounded_before_the_planner() {
+        assert!(member(20).validate().is_ok());
+        let bad = [
+            Member {
+                free: u64::MAX,
+                ..member(1)
+            },
+            Member {
+                total: u64::MAX,
+                free: u64::MAX,
+                ..member(1)
+            },
+            Member {
+                free: 25 * GIB,
+                ..member(1)
+            },
+            Member {
+                total: 0,
+                free: 0,
+                ..member(1)
+            },
+            Member {
+                ram: u64::MAX,
+                ..member(1)
+            },
+            Member {
+                gpu: "x\u{1b}[2J".into(),
+                ..member(1)
+            },
+            Member {
+                gpu: String::new(),
+                ..member(1)
+            },
+            Member {
+                gpu: "g".repeat(65),
+                ..member(1)
+            },
+            Member {
+                cc: [100, 0],
+                ..member(1)
+            },
+        ];
+        for m in bad {
+            let e = m.validate().unwrap_err();
+            assert!(!e.contains('\u{1b}'), "{e}");
+            assert!(machine(&[member(20), m]).is_err());
+        }
+        assert!(machine(&[member(20)]).is_err());
+        assert!(machine(&vec![member(20); MAX_MEMBERS + 1]).is_err());
+        let m = machine(&[
+            member(20),
+            Member {
+                ram: 8 * GIB,
+                ..member(10)
+            },
+        ])
+        .unwrap();
+        assert_eq!(m["peer"], false);
+        assert_eq!(m["ram_free_gib"], 8.0);
+        assert_eq!(m["gpus"][1]["free_gib"], 10.0);
+        assert_eq!(m["gpus"].as_array().unwrap().len(), 2);
+    }
+
+    /// An answer of `fit --json` (its fields this reads), the GPUs holding `layers` and `bytes`.
+    fn answer(spread: serde_json::Value) -> serde_json::Value {
+        let cuts: Vec<u64> = spread["cuts"]
+            .as_array()
+            .map(|c| c.iter().filter_map(|c| c.as_u64()).collect())
+            .unwrap_or_default();
+        let bounds: Vec<u64> = std::iter::once(0).chain(cuts).chain([12]).collect();
+        let devices: Vec<serde_json::Value> = bounds
+            .windows(2)
+            .enumerate()
+            .map(|(k, w)| {
+                serde_json::json!({"gpu": k, "holds": "stages", "layers": [[w[0], w[1]]],
+                    "bytes": (5 - k as u64) * GIB})
+            })
+            .collect();
+        serde_json::json!({"experts": null, "spread": spread,
+            "placement_gpus": {"peer": false, "devices": devices}})
+    }
+    fn stages(cuts: &[u64]) -> serde_json::Value {
+        serde_json::json!({"cuts": cuts, "devices": (0..=cuts.len()).collect::<Vec<_>>(),
+            "across": false, "coded": false, "twelve": false, "host_bytes": 0})
+    }
+
+    /// The engine's cuts are the members' layers; a plan the cluster does not run is refused in
+    /// words.
+    #[test]
+    fn the_engines_cuts_are_the_stages_and_other_plans_are_refused() {
+        let three = [member(10), member(10), member(10)];
+        let plan = read(&answer(stages(&[3, 7])), "", &three, 12).unwrap();
+        assert_eq!(plan.ranges, [[0, 3], [3, 7], [7, 12]]);
+        assert_eq!(plan.bytes, [5 * GIB, 4 * GIB, 3 * GIB]);
+        let refused = |a: serde_json::Value, said: &str, words: &str| {
+            let e = read(&a, said, &three, 12).unwrap_err();
+            assert!(e.contains(words), "{e}");
+            assert!(!e.contains('\u{1b}'), "{e}");
+        };
+        // (no size for a stage, or one past its GPU's free memory, or of other layers)
+        let mut bare = answer(stages(&[3, 7]));
+        bare["placement_gpus"] = serde_json::Value::Null;
+        refused(bare, "", "does not say what stage 0 holds");
+        let mut big = answer(stages(&[3, 7]));
+        big["placement_gpus"]["devices"][1]["bytes"] = (11 * GIB).into();
+        refused(big, "", "does not say what stage 1 holds");
+        let mut other = answer(stages(&[3, 7]));
+        other["placement_gpus"]["devices"][2]["layers"] = serde_json::json!([[6, 12]]);
+        refused(other, "", "does not say what stage 2 holds");
+        // (the model whole on one GPU, as the engine says it)
+        refused(answer(stages(&[])), "", "fits one of these GPUs");
+        let mut whole = answer(stages(&[]));
+        whole["spread"] = serde_json::Value::Null;
+        refused(whole, "", "fits one of these GPUs");
+        let mut experts = answer(stages(&[3, 7]));
+        experts["experts"] = serde_json::json!({"ram": 1});
+        refused(experts, "", "experts kept in the computer's memory");
+        let mut s = stages(&[3, 7]);
+        s["host_bytes"] = (1u64 << 30).into();
+        refused(answer(s), "", "computer's memory");
+        let mut s = stages(&[3, 7]);
+        s["dense_layers"] = 2.into();
+        refused(answer(s), "", "computer's memory");
+        let mut s = stages(&[]);
+        s["across"] = true.into();
+        s["devices"] = serde_json::json!([0, 1, 2]);
+        refused(answer(s), "", "split across the GPUs");
+        let mut s = stages(&[3, 7]);
+        s["coded"] = true.into();
+        refused(answer(s), "", "smaller form");
+        refused(answer(stages(&[6])), "", "on 2 of the 3 machines");
+        refused(answer(stages(&[7, 3])), "", "within the model's 12 layers");
+        refused(
+            answer(stages(&[3, 12])),
+            "",
+            "leaves machine 3 without layers",
+        );
+        refused(
+            answer(stages(&[0, 3])),
+            "",
+            "leaves machine 1 without layers",
+        );
+        refused(answer(stages(&[3, 13])), "", "within the model's 12 layers");
+        let mut s = stages(&[3, 7]);
+        s["devices"] = serde_json::json!([2, 1, 0]);
+        refused(answer(s), "", "one stage in order");
+        // A refusal: the engine's words from its standard error, escaped; else its notes.
+        let no_plan = serde_json::json!({"plan": null, "notes": ["nothing fits this machine"]});
+        refused(
+            no_plan.clone(),
+            "glyd: m needs about 0.1 GiB\u{1b}[2J\n  A machine with more runs it\n",
+            "refuses it: m needs about 0.1 GiB\\u{1b}[2J A machine with more runs it",
+        );
+        refused(no_plan, "", "refuses it: nothing fits this machine");
+        refused(serde_json::json!("nonsense"), "", "gave no plan");
+    }
+}

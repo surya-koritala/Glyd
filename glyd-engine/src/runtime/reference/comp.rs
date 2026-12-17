@@ -222,7 +222,9 @@ pub fn attend(c: &Comp, p: &Params, qr: &[f32], q: &[f32], keys: &[&[f32]], pos:
         out.extend(o);
     }
     // (the heads' outputs mixed with each other where the kind says, then each rotated back)
-    if c.head_mix > 0 {
+    if c.mix_whole {
+        super::head_mix_whole(p.vec("mix")?, nh, &mut out)?;
+    } else if c.head_mix > 0 {
         super::head_mix(p.vec("mix_u")?, p.vec("mix_v")?, nh, c.head_mix, &mut out)?;
     }
     for o in out.chunks_mut(hd) {
@@ -355,6 +357,7 @@ mod tests {
             share: Some(share),
             gate: None,
             head_mix: 0,
+            mix_whole: false,
         }
     }
 

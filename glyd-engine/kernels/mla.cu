@@ -851,12 +851,21 @@ extern "C" __global__ void mla_dense_cnt(const int* pos, int* cnt, int n) {
 // sum_g U[g][r] o[t][g][c] (r < R), then o[t][h][c] + sum_r V[h][r] low_r, fp32 sums of the bf16 outputs, one rounding (`runtime::reference::head_mix`, in
 // f64 there). Head h of row t at (h / hpg) gs + t rs + (h % hpg) hs + c: a compressed attention's grouped order (a group's rows of the pass, then the next
 // group's: gs n hpg W, rs hpg W, hs W), or heads side by side (hpg NH, gs 0, rs NH W, hs W). U and V fp32 [NH, R]. A thread a channel of a row (grid
-// ceil(W / 256) x n), every head's value of it in registers: NH at most 64, R at most 16.
+// ceil(W / 256) x n), every head's value of it in registers: NH at most 64, R at most 16. R 0: the mix held whole (`kinds::Comp::mix_whole`, the GGUF
+// converter's I + V U^T), V fp32 [NH, NH] and o[t][h][c] = sum_g V[h][g] o[t][g][c], the fp32 sum rounded once (`runtime::reference::head_mix_whole`).
 extern "C" __global__ void head_mix(bf16* o, const float* U, const float* V, int NH, int R, int W, int hpg, long long gs, long long rs, int hs, int n) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (c >= W || t >= n) return;
     float x[64], low[16];
     for (int h = 0; h < NH; h++) x[h] = b2f(o[(size_t)(h / hpg) * gs + (size_t)t * rs + (size_t)(h % hpg) * hs + c]);
+    if (R == 0) {
+        for (int h = 0; h < NH; h++) {
+            float a = 0.f;
+            for (int g = 0; g < NH; g++) a = fmaf(V[h * NH + g], x[g], a);
+            o[(size_t)(h / hpg) * gs + (size_t)t * rs + (size_t)(h % hpg) * hs + c] = f2b(a);
+        }
+        return;
+    }
     for (int r = 0; r < R; r++) {
         float s = 0.f;
         for (int g = 0; g < NH; g++) s = fmaf(U[g * R + r], x[g], s);
