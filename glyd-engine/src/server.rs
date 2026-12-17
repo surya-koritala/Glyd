@@ -4446,7 +4446,10 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             let body = error_body("the server is answering as many requests as it takes: try again", 503);
             return respond_with(&mut *s, 503, "application/json", &format!("{cors}Retry-After: 1\r\n"), body.as_bytes());
         }
-        req.present = Some(crate::ops::Present::enter(&ctx.rt.users));
+        // (a user, for the self-benchmark, is a request that generates: a client asking for the model list or a count of tokens is none, #1287)
+        if generating {
+            req.present = Some(crate::ops::Present::enter(&ctx.rt.users));
+        }
         match life.enter() {
             Some(g) => req.inflight = Some(g),
             None => {

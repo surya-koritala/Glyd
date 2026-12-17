@@ -207,6 +207,55 @@ mod tests {
         assert_eq!(user.join().unwrap().0, 200);
     }
 
+    /// A client that only asks for the model list, the Ollama routes' list and a count of tokens is no user: the benchmark runs every round beside it,
+    /// without `force` (#1287).
+    #[test]
+    fn a_client_that_only_lists_models_does_not_end_the_benchmark() {
+        use std::io::{Read, Write};
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = crate::runtime::context::Context::new();
+        let mut f = Fake::new(64, 32);
+        f.decode_delay = std::time::Duration::from_millis(5);
+        let addr = crate::server::tests::serve_fake_in(f, None, 2, false, None, &[], rt.clone());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lister = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for (m, path, body) in [
+                        ("GET", "/v1/models", ""),
+                        ("GET", "/api/tags", ""),
+                        ("POST", "/api/show", r#"{"model":"x"}"#),
+                        ("POST", "/v1/messages/count_tokens", r#"{"model":"x","messages":[{"role":"user","content":"hi"}]}"#),
+                    ] {
+                        let mut c = std::net::TcpStream::connect(addr).unwrap();
+                        let head = format!(
+                            "{m} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        c.write_all(format!("{head}{body}").as_bytes()).unwrap();
+                        let mut raw = Vec::new();
+                        let _ = c.read_to_end(&mut raw);
+                        n += 1;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                n
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (code, body) = post(addr, "", true);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let listed = lister.join().unwrap();
+        assert_eq!(code, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let rounds = v["rounds"].as_array().unwrap();
+        assert!(rounds.len() == 4 && rounds.iter().all(|r| r["yielded"] != true && r["ended"] == r["rows"]), "{body}");
+        assert!(listed >= 8, "the lister asked {listed} times");
+        assert_eq!(rt.users.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
     /// A user who arrives while the benchmark runs ends it at once (its sequences stopped, the rounds it measured answered, the last marked yielded), and
     /// is answered as soon as it would be with no benchmark, not after the benchmark's rounds (#1287).
     #[test]
