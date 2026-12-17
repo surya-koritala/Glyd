@@ -85,6 +85,81 @@ pub struct Steps {
     /// The last step's: its time (ns), its prompt tokens, its rows that decode, their tokens in the KV cache, and the sequences waiting and their prompt
     /// tokens the cache does not hold as it ended.
     last: [AtomicU64; 6],
+    /// The sums the capacity profile is fitted from (`Steps::profile`).
+    fit: Fit,
+}
+
+/// The sums the capacity profile's fit reads (#589), each step's weight decaying by `DECAY` a step so that the fit follows the recent steps (about the
+/// last 4,096): over the steps that only decode, their count, rows, KV tokens and time (ms) and the products a least-squares fit of the time to the rows
+/// and the KV tokens needs (Dynamo's planner fits a forward pass's time to its load); over the steps with prompt tokens, their count, prompt tokens, time,
+/// rows and KV tokens. Written by the scheduler's thread alone as a step lands, with no lock: a version word, odd while the sums are being written,
+/// that a reader reads before and after and reads again where it moved.
+struct Fit {
+    version: AtomicU64,
+    /// n, Σr, Σk, Σt, Σrr, Σrk, Σkk, Σrt, Σkt (f64 bits; k in thousands of tokens, t in ms)
+    decode: [AtomicU64; 9],
+    /// n, Σprompt tokens, Σt (ms), Σr, Σk (thousands)
+    prompt: [AtomicU64; 5],
+}
+
+/// The weight a step keeps a step later in the capacity profile's sums.
+const DECAY: f64 = 1.0 - 1.0 / 4096.0;
+/// The steps (by weight) of each kind before the profile says anything of it.
+const PROFILE_LEAST: f64 = 8.0;
+
+impl Fit {
+    const fn new() -> Fit {
+        Fit { version: AtomicU64::new(0), decode: [const { AtomicU64::new(0) }; 9], prompt: [const { AtomicU64::new(0) }; 5] }
+    }
+
+    fn add(&self, s: &Step) {
+        let (r, k, t) = (s.decode_rows as f64, s.decode_kv_tokens as f64 / 1000.0, s.ns as f64 / 1e6);
+        let bump = |sums: &[AtomicU64], add: &[f64]| {
+            for (a, x) in sums.iter().zip(add) {
+                a.store((f64::from_bits(a.load(Relaxed)) * DECAY + x).to_bits(), Relaxed);
+            }
+        };
+        self.version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if s.prefill_tokens == 0 && s.decode_rows > 0 {
+            bump(&self.decode, &[1.0, r, k, t, r * r, r * k, k * k, r * t, k * t]);
+        } else if s.prefill_tokens > 0 {
+            bump(&self.prompt, &[1.0, s.prefill_tokens as f64, t, r, k]);
+        }
+        self.version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The sums as one step left them (read again while the scheduler was writing them).
+    fn read(&self) -> ([f64; 9], [f64; 5]) {
+        loop {
+            let v = self.version.load(std::sync::atomic::Ordering::Acquire);
+            let d = std::array::from_fn(|i| f64::from_bits(self.decode[i].load(Relaxed)));
+            let p = std::array::from_fn(|i| f64::from_bits(self.prompt[i].load(Relaxed)));
+            if v % 2 == 0 && self.version.load(std::sync::atomic::Ordering::Acquire) == v {
+                return (d, p);
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// What a step of this server and model costs, fitted from its own steps (#589's capacity answer): a step that only decodes takes about
+/// `base_ms + per_row_ms × rows + per_1k_kv_tokens_ms × (its rows' tokens in the KV cache, in thousands)`, and a prompt's tokens run at
+/// `prefill_tokens_per_second` (their steps' time less what the decode rows in them took). None of a kind before `PROFILE_LEAST` of its steps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Profile {
+    pub decode_steps: f64,
+    pub base_ms: f64,
+    pub per_row_ms: f64,
+    pub per_1k_kv_tokens_ms: f64,
+    pub prefill_steps: f64,
+    pub prefill_tokens_per_second: Option<f64>,
+}
+
+impl Profile {
+    /// A step's time (ms) that decodes `rows` sequences of `context` tokens each.
+    pub fn step_ms(&self, rows: u64, context: u64) -> f64 {
+        self.base_ms + self.per_row_ms * rows as f64 + self.per_1k_kv_tokens_ms * (rows * context) as f64 / 1000.0
+    }
 }
 
 /// One step's figures (`Steps::step`).
@@ -107,6 +182,7 @@ impl Steps {
             decode_rows: AtomicU64::new(0),
             decode_kv_tokens: AtomicU64::new(0),
             last: [const { AtomicU64::new(0) }; 6],
+            fit: Fit::new(),
         }
     }
 
@@ -120,6 +196,44 @@ impl Steps {
         for (a, v) in self.last.iter().zip([s.ns, s.prefill_tokens, s.decode_rows, s.decode_kv_tokens, s.queued, s.queued_uncached]) {
             a.store(v, Relaxed);
         }
+        self.fit.add(&s);
+    }
+
+    /// The capacity profile fitted from the steps so far (`Profile`), None before `PROFILE_LEAST` steps that only decode. The fit is least squares on the
+    /// rows and the KV tokens; where one of them has not varied (one user: one row a step) its cost is folded into the other's and the base, and a cost
+    /// fitted below zero (noise) is taken as zero.
+    pub fn profile(&self) -> Option<Profile> {
+        let ([n, sr, sk, st, srr, srk, skk, srt, skt], [pn, pt, ptt, pr, pk]) = self.fit.read();
+        if n < PROFILE_LEAST {
+            return None;
+        }
+        let (mr, mk, mt) = (sr / n, sk / n, st / n);
+        // (the centred sums: the rows' and the KV tokens' spread, and each against the time)
+        let (vrr, vrk, vkk, vrt, vkt) = (srr / n - mr * mr, srk / n - mr * mk, skk / n - mk * mk, srt / n - mr * mt, skt / n - mk * mt);
+        let tiny = |v: f64, m: f64| v <= 1e-9 * (1.0 + m * m);
+        let det = vrr * vkk - vrk * vrk;
+        let (mut b, mut c) = if !tiny(vrr, mr) && !tiny(vkk, mk) && det > 1e-6 * vrr * vkk {
+            ((vrt * vkk - vkt * vrk) / det, (vkt * vrr - vrt * vrk) / det)
+        } else if !tiny(vkk, mk) {
+            (0.0, vkt / vkk)
+        } else if !tiny(vrr, mr) {
+            (vrt / vrr, 0.0)
+        } else {
+            (0.0, 0.0)
+        };
+        // (a cost below zero is noise: that term is dropped and the other fitted alone)
+        if b < 0.0 {
+            (b, c) = (0.0, if tiny(vkk, mk) { 0.0 } else { (vkt / vkk).max(0.0) });
+        }
+        if c < 0.0 {
+            (b, c) = (if tiny(vrr, mr) { 0.0 } else { (vrt / vrr).max(0.0) }, 0.0);
+        }
+        let a = (mt - b * mr - c * mk).max(0.0);
+        let prefill = (pn >= PROFILE_LEAST).then(|| {
+            let ms = ptt - (b * pr + c * pk);
+            (ms > 0.0).then(|| pt / ms * 1000.0)
+        });
+        Some(Profile { decode_steps: n, base_ms: a, per_row_ms: b, per_1k_kv_tokens_ms: c, prefill_steps: pn, prefill_tokens_per_second: prefill.flatten() })
     }
 
     /// The steps so far, their time (s), prompt tokens, rows that decode and those rows' KV tokens.
@@ -499,6 +613,22 @@ pub struct Life {
 
 /// One request in flight: it counts for as long as this is held (it goes with the request to the thread that answers it).
 pub struct Inflight(Arc<Life>);
+
+/// One user's request counted in `Context::users` for as long as this is held (it goes with the request, as `Inflight` does).
+pub struct Present(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Present {
+    pub fn enter(users: &Arc<std::sync::atomic::AtomicUsize>) -> Present {
+        users.fetch_add(1, Relaxed);
+        Present(users.clone())
+    }
+}
+
+impl Drop for Present {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
 
 impl Drop for Inflight {
     fn drop(&mut self) {
@@ -1274,6 +1404,56 @@ pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The capacity profile (#589) is the least-squares fit of the steps' time: steps made from a known cost give that cost back; one user's steps (a row
+    /// each) put the rows' cost in the base and fit the KV tokens'; the prompt tokens' rate is their steps' time less the decode rows in them; nothing is
+    /// said before eight steps of a kind.
+    #[test]
+    fn the_capacity_profile_is_the_fit_of_the_steps() {
+        let cost = |rows: u64, kv: u64| 2.0 + 0.5 * rows as f64 + 0.25 * kv as f64 / 1000.0;
+        let step = |prefill: u64, rows: u64, kv: u64, ms: f64| Step {
+            ns: (ms * 1e6) as u64,
+            prefill_tokens: prefill,
+            decode_rows: rows,
+            decode_kv_tokens: kv,
+            queued: 0,
+            queued_uncached: 0,
+        };
+        let s = Steps::new();
+        for i in 0..7u64 {
+            s.step(step(0, 1 + i % 4, 1000 * (1 + i), cost(1 + i % 4, 1000 * (1 + i))));
+        }
+        assert_eq!(s.profile(), None, "seven steps say nothing");
+        for i in 0..200u64 {
+            let (rows, kv) = (1 + i % 8, 500 * (1 + i % 13) * (1 + i % 8));
+            s.step(step(0, rows, kv, cost(rows, kv)));
+        }
+        // (prompt steps: 512 tokens at 10,000 a second, beside 2 rows of 4,000 KV tokens)
+        for _ in 0..10 {
+            s.step(step(512, 2, 4000, 51.2 + 0.5 * 2.0 + 0.25 * 4.0));
+        }
+        let p = s.profile().unwrap();
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6 * (1.0 + b.abs());
+        assert!(near(p.base_ms, 2.0) && near(p.per_row_ms, 0.5) && near(p.per_1k_kv_tokens_ms, 0.25), "{p:?}");
+        assert!(near(p.step_ms(4, 8192), cost(4, 4 * 8192)));
+        let rate = p.prefill_tokens_per_second.unwrap();
+        assert!((rate - 10_000.0).abs() < 0.5, "{rate}");
+        // one user: a row a step; the rows' cost is in the base, the KV tokens' still fitted
+        let one = Steps::new();
+        for i in 0..50u64 {
+            one.step(step(0, 1, 1000 + 100 * i, cost(1, 1000 + 100 * i)));
+        }
+        let q = one.profile().unwrap();
+        assert!(near(q.per_row_ms, 0.0) && near(q.per_1k_kv_tokens_ms, 0.25) && near(q.base_ms, 2.5), "{q:?}");
+        assert_eq!(q.prefill_tokens_per_second, None, "no prompt steps");
+        // a cost fitted below zero is noise: none is said below zero
+        let noisy = Steps::new();
+        for i in 0..50u64 {
+            noisy.step(step(0, 1 + i % 3, 2000, 3.0 - 0.01 * (i % 3) as f64));
+        }
+        let r = noisy.profile().unwrap();
+        assert!(r.per_row_ms >= 0.0 && r.per_1k_kv_tokens_ms >= 0.0 && r.base_ms > 0.0, "{r:?}");
+    }
 
     #[test]
     fn a_histogram_is_cumulative_and_has_its_sum_and_count() {

@@ -153,6 +153,9 @@ glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem -
 - The flags have environment forms (`GLYD_TLS_CERT`, ...) and config-file keys in `[global]` (`tls_cert`, ...; a path that is not absolute is from the file's
   own directory). The key file is a secret: keep it readable by the account that runs the server only.
 - `glyd service` takes the same flags ([its page](service.md)); the model servers it starts listen on loopback without TLS.
+- `glyd connect --tls-ca FILE` looks for the server over HTTPS, trusting the authorities in FILE alone and checking the certificate for the address asked
+  (`--host`, 127.0.0.1 by default: the certificate must hold it); its lines then say `https://`, and `SSL_CERT_FILE` (curl: `--cacert`) names FILE. Without it a
+  server with `--tls-cert` is not found (a plain request is not answered), and it says so.
 
 ## Operations: metrics, readiness and drain
 
@@ -232,8 +235,32 @@ and 2,048 tokens below it: the more sequences of that many tokens, prompt and re
 by name and held by no sequence, or held only by a finished sequence kept for a next turn, which gives them up when room is wanted; in every group of the
 cache, a sliding window's group for its window and a chunk) and the scheduler's places allow (`--users` less those running). Waiting sequences take that
 room first. A sliding window's count is a floor, never more than can run. `/metrics` says the
-same as `glyd_capacity_sequences{tokens}`. Not here yet: the prefill rate and the decode step's time by rows and context as a profile of this machine and
-model (the step figures above are the raw input for one), a self-benchmark run on request, and the token-level API's registration with capacity (#260).
+same as `glyd_capacity_sequences{tokens}`.
+
+`capacity.profile` is what a step costs on this server and model, fitted from its own steps (Dynamo's planner fits a forward pass's time to its load the
+same way), for a planner that sizes a fleet (#599) or a token-level front end (#260):
+
+```json
+"profile": {"decode_steps": 812, "decode_step_ms": {"base": 9.8, "per_row": 0.41, "per_1k_kv_tokens": 0.07},
+            "prefill_steps": 64, "prefill_tokens_per_second": 5210.4,
+            "decode": [{"rows": 1, "context": 32768, "step_ms": 12.5, "tokens_per_second": 80.0},
+                       {"rows": 8, "context": 32768, "step_ms": 31.4, "tokens_per_second": 254.8}, ...]}
+```
+
+- A step that only decodes takes about `base + per_row × rows + per_1k_kv_tokens × (the KV tokens its rows read, in thousands)` ms: least squares over
+  the steps that only decoded (`decode_steps`, each step's weight decaying by 1/4,096 a step, so it follows about the last 4,096). Where the rows have not
+  varied (one user), their cost is in `base`; a term fitted below zero is taken as zero.
+- `prefill_tokens_per_second`: the prompt tokens of the steps that ran some (`prefill_steps`) over those steps' time less what their decode rows took by
+  the fit; null before 8 such steps.
+- `decode`: a decode step's time and tokens a second for one row and for the most rows at once (`sequences_most`), at each length of `by_length`
+  (every row that long): what the fit predicts, not a measurement of that load.
+- Null before 8 steps that only decode. It is this server's own record: a server that has served nothing has none until the self-benchmark below runs.
+- `POST /v1/glyd/capacity/benchmark` (`{}`, or `{"force": true}`) fills it before users' requests come: rounds of made-up sequences through the
+  scheduler as any request's run (one sequence, then as many as it runs at once, each at a prompt of 256 tokens and of up to 4,096, at most half the
+  context, each writing 32 tokens; each round 120 s at most), answered as `{"rounds": [{"rows", "prompt_tokens", "tokens", "ended", "seconds"}], "profile"}`.
+  It is the account's own, as the KV files' routes are (this computer's own address, the account's secret in `X-Glyd-Auth`; else 403). Refused (409)
+  while users' sequences run or wait, unless `force`, and while another runs. Its prompts are random tokens in a cache scope of their own: they find
+  nothing in the cache and leave nothing a request finds. Not here yet: the token-level API's registration with capacity (#260).
 
 SIGTERM drains: with `--drain-delay SECS` (0 by default; Dynamo's front end waits 5 s), `/ready` first answers `503 draining` for SECS while every request is still served, so that a load balancer that polls it stops sending before any request is refused (a Kubernetes chart's preStop wait does the same before the kubelet's SIGTERM). Then the server stops taking requests (every new one for an API is `503` with `Retry-After: 1`; `/health`, the model list and `/metrics` still answer), lets the requests in flight end, and exits 0 when the last has ended, or 1 when `--drain-timeout SECS` (default 30) passes with some still running (they end with the process). From the delay on, every answer says `Connection: close`, and when the drain begins the kept connections that wait for their next request are closed (as Go's `Server.Shutdown` closes idle ones): a client opens its next connection to a ready replica instead of meeting 503 on one it kept. A second SIGTERM exits at once (143). Ctrl-C is not a drain. `glyd service` drains the same way and then unloads its models. Not done yet: the experts' cache usage.
 
@@ -269,7 +296,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 
 | | key | |
 | :--- | :--- | :--- |
-| `GET /health` | no | `{"status":"ok"}`: the process is up (a load balancer's liveness probe) |
+| `GET /health` | no | `{"status":"ok"}`: the process is up (a load balancer's liveness probe). With `?challenge=C&port=P`, from this computer's own address, for the server's own port, and not passed on by `glyd service`: also `"proof"`, a MAC of the account's secret (under a key of the server's own, over the address the connection reached, the port and C) that `glyd kv` checks |
 | `GET /ready` | no | `{"status":"ready"}` where the model is loaded and the server takes requests; 503 `{"status":"loading"}` while it loads (`qwenserve`, which listens while it loads; `serve` binds its port after the load), 503 `{"status":"draining"}` after SIGTERM, 503 `{"status":"stuck"}` once the step watchdog fired (readiness probe) |
 | `GET /version` | no | `{"version", "commit", "api"}`: the build's version (vLLM's route and key), the commit it was built from (null where the build was given none) and the API's version |
 | `GET /metrics` | with a key | Prometheus text (version 0.0.4): see Operations |
@@ -295,6 +322,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
 | `GET /v1/glyd/status` | yes | the chat pages' live numbers: what the engine is doing, the requests running and waiting, the tokens written a second, the GPU, CPU and RAM (see The chat page); and `capacity`, how many more sequences fit now (see Operations) |
 | `POST /v1/glyd/kv/save`, `/v1/glyd/kv/restore` | yes | a conversation's KV blocks saved to a file and restored from one; the account's own (this computer's address and its secret in X-Glyd-Auth; see A conversation's KV blocks in a file) |
+| `POST /v1/glyd/capacity/benchmark` | yes | a self-benchmark that fills the capacity profile (`capacity.profile` in `/v1/glyd/status`); the account's own (see Capacity) |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
 | `GET /stats` | no | the scheduler's counts, its steps' figures (`step`) and the sequences sent back by why (`sent_back`): see Operations |
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
@@ -1925,6 +1953,11 @@ that tier, so that a request that begins with them after a restart has them copi
 - What a file holds is as private as the conversation: its token ids are its text (with the model's tokenizer), beside its keys and values. Keep the
   directory the account's alone. A restore trusts the file's author with the replies to every request that begins with its tokens in its scope: its
   SHA-256 is a check against damage, not a signature; restore only files this account wrote.
+- From the command line: `glyd kv save NAME --prompt TEXT | --messages FILE [--cache-salt S]` and `glyd kv restore NAME`, to `glyd serve` on this
+  computer (`--port`, 8000 by default), signed with the account's secret as `glyd stop` is. Before it sends anything else (the API key, the
+  conversation), it asks `GET /health?challenge=C&port=P` and goes on only when the answer proves the account's secret for 127.0.0.1 and that port;
+  a program on the port that does not (another account's server, a `glyd serve` older than this command, any other listener) is refused with
+  nothing sent. `--messages FILE` or `-` keeps a private conversation out of the process list, where `--prompt TEXT` is seen by every account.
 - `POST /v1/glyd/kv/restore {"name"}`: every block of the file is read against the engine (its layout, its name, the engine's fingerprint) before any
   enters the host tier, and a file with one this engine cannot read is refused whole (400) with nothing kept; then its blocks are put in the host tier
   under their names, the least recently used of the tier's going for their

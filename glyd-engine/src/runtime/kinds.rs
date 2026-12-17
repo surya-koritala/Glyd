@@ -969,6 +969,10 @@ pub struct Mla {
     /// The rank of the low-rank mix of the heads' outputs with each other, before the gate and the output product: o <- (I + V U^T) o over the head
     /// axis, each head's output plus sum_r V[h][r] (sum_g U[g][r] o_g), channel by channel (ERNIE's `vha_postmix_U`, `vha_postmix_V`); 0: none.
     pub head_mix: usize,
+    /// The heads' mix held whole, as the GGUF converter stores it (ERNIE 5.5's GGUF files, `gguf_arch::Row::merged`): role `mix` [heads, heads], the
+    /// matrix I + V U^T the converter computed, o_h <- sum_g mix[h][g] o_g, in place of `mix_u` and `mix_v` (which cannot be had back from it). With
+    /// `head_mix` the release's rank, which it no longer bounds.
+    pub mix_whole: bool,
     /// A learned logit a head that takes part in the softmax and attends to nothing (role `sinks`; ERNIE's `softmax_offset`): the value itself beside
     /// the scaled scores, as `Attn::sinks`.
     pub sinks: bool,
@@ -1022,6 +1026,9 @@ impl std::fmt::Debug for Mla {
         s.field("indexer", &self.indexer);
         if self.head_mix != 0 {
             s.field("head_mix", &self.head_mix);
+        }
+        if self.mix_whole {
+            s.field("mix_whole", &self.mix_whole);
         }
         if self.sinks {
             s.field("sinks", &self.sinks);
@@ -1129,6 +1136,8 @@ pub struct Comp {
     /// The rank of the low-rank mix of the heads' outputs with each other (`Mla::head_mix`: the same rule), on the heads' outputs before they are
     /// rotated back and grouped (the mix is over the heads and the rotation is each head's own, the same for all: the two commute); 0: none.
     pub head_mix: usize,
+    /// The heads' mix held whole (`Mla::mix_whole`: role `mix` [heads, heads], the GGUF converter's I + V U^T, in place of `mix_u` and `mix_v`).
+    pub mix_whole: bool,
 }
 
 /// Where a V4.1 compressed attention's parts come from: None, the layer's own; Some(b), block b's of the description (the most recent source
@@ -1175,6 +1184,9 @@ impl std::fmt::Debug for Comp {
         }
         if self.head_mix != 0 {
             s.field("head_mix", &self.head_mix);
+        }
+        if self.mix_whole {
+            s.field("mix_whole", &self.mix_whole);
         }
         s.finish()
     }
@@ -1838,12 +1850,16 @@ pub struct GateP {
     /// The residual's factor with no floor under (1 - b)(1 + b): a = sqrt(1 - b^2) whatever b is (Ergo's `ErgoResidualGate`, which writes it
     /// sqrt(1 + sigmoid(w)) exp(-softplus(w) / 2), the same function). False: Muse's floor of 1e-3.
     pub unfloored: bool,
+    /// The gate as the GGUF converter folds it into the block (Ergo's GGUF files, `gguf_arch::Row::merged`): role `res_gate` holds the residual's factor
+    /// a itself (sqrt(1 - b^2), computed and stored by the converter), and b is already in the weight of the block's output norm (w b): x = a x +
+    /// norm(o). The release's w and b cannot be had back from the file; this is the file's model, not the release's.
+    pub merged: bool,
 }
 
 impl GateP {
     /// Muse's gated residual at `temperature`: its residual's factor floored.
     pub const fn muse(temperature: f32) -> GateP {
-        GateP { temperature, unfloored: false }
+        GateP { temperature, unfloored: false, merged: false }
     }
 }
 
@@ -1855,6 +1871,9 @@ impl std::fmt::Debug for GateP {
         s.field("temperature", &self.temperature);
         if self.unfloored {
             s.field("unfloored", &self.unfloored);
+        }
+        if self.merged {
+            s.field("merged", &self.merged);
         }
         s.finish()
     }

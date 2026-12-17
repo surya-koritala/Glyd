@@ -57,6 +57,7 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                         // waited longest is told to give way and this one waits for its place, a moment at most; past the share, or full with none
                         // giving way, 503 at once, written only as far as the socket takes it without a wait, and the connection let go)
                         let peer = Some(from.ip());
+                        let local = sock.local_addr().ok().map(|a| a.ip());
                         let slot = match ctx.conns.admit_within(peer, super::conns::GIVE_WAY).await {
                             Ok(slot) => slot,
                             Err(why) => {
@@ -83,7 +84,7 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                                     Some(tls) => match tls.accept(sock, ctx.times.handshake).await {
                                         Ok(s) => {
                                             let (rd, wr) = tokio::io::split(s);
-                                            connection(rd, wr, peer, ctx, place).await;
+                                            connection(rd, wr, peer, local, ctx, place).await;
                                         }
                                         Err(e) => {
                                             if super::logs::of(&ctx.rt).access {
@@ -94,7 +95,7 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                                     },
                                     None => {
                                         let (rd, wr) = sock.into_split();
-                                        connection(rd, wr, peer, ctx, place).await;
+                                        connection(rd, wr, peer, local, ctx, place).await;
                                     }
                                 }
                             };
@@ -216,6 +217,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut rd: R,
     mut wr: W,
     peer: Option<std::net::IpAddr>,
+    local: Option<std::net::IpAddr>,
     ctx: Ctx,
     slot: &mut super::conns::Slot,
 ) {
@@ -376,6 +378,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let mut req = req_of(h, body);
         req.most = most;
         req.peer = peer;
+        req.local = local;
         req.client = client;
         let id = next_id();
         // (the id its answer carries: the client's X-Request-Id where it is one to echo, else the server's own number for it, which a reply's id has; its

@@ -1544,6 +1544,63 @@ mod tests {
         assert_eq!(blks(&runs(vec![at(u32::MAX, 0), at(u32::MAX - 1, 1)], 64)), vec![vec![u32::MAX - 1, u32::MAX]]);
     }
 
+    /// A KV file's bytes a token against the plan's KV bytes a token (#594), for a plain-attention model in bf16 pages: the file holds each block as the host
+    /// tier does (`encode`), so the plan's bytes and the file's differ only by the file's and the blocks' heads, the token ids and the names: under 5% from
+    /// one block on, and under 0.1% at a thousand tokens. (Not held here: 12-bit pages, whose page bytes are what the GPU's compression made, and a save
+    /// from a real model's GPU pages.)
+    #[test]
+    fn a_kv_file_holds_the_plans_kv_bytes_a_token() {
+        use crate::server::kvfile::{write_bytes, Block, Header, KvFile};
+        // (an 8B-class plain-attention model: 32 layers of 8 KV heads of 128 channels)
+        let cfg = crate::weights::Config {
+            hidden: 4096,
+            layers: 32,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            inter: 14336,
+            vocab: 128256,
+            eps: 1e-5,
+            rope_theta: 5e5,
+            max_pos: 131072,
+            tie: false,
+            eos: vec![2],
+        };
+        let plan = crate::plan::sizing::kv_per_token(&cfg, false) as f64;
+        let per = cfg.kv_heads * cfg.head_dim * 2 * BLOCK;
+        let shape = Shape {
+            fingerprint: fingerprint(&[b"plain attention"]),
+            groups: vec![(1, (0..cfg.layers).map(|r| (r, RingForm::Bf16 { per, values: true })).collect())],
+            states: Vec::new(),
+        };
+        let header = Header {
+            model: "org/plain-attention-8b".into(),
+            revision: "0123456789abcdef0123456789abcdef01234567".into(),
+            level: "penguin".into(),
+            engine: "0".repeat(32),
+            form: "bf16".into(),
+            block_tokens: BLOCK as u32,
+            scope: "0".repeat(32),
+            saved_at: 1_765_000_000,
+        };
+        for n in [1usize, 4, 64] {
+            let blocks: Vec<Block> = (0..n as u128)
+                .map(|key| {
+                    let b = encode(&shape, key, &[(0, (0..cfg.layers).map(|_| vec![7u8; 2 * per]).collect())], None);
+                    assert_eq!(b.bytes.len(), shape.block_bytes(), "a block as the tier prices it");
+                    Block { key, bytes: b.bytes, states: None }
+                })
+                .collect();
+            let file = KvFile { header: header.clone(), tokens: vec![1; n * BLOCK], blocks };
+            let per_token = write_bytes(&file).len() as f64 / (n * BLOCK) as f64;
+            let off = (per_token - plan).abs() / plan;
+            assert!(off < 0.05, "{n} blocks: {per_token:.0} bytes a token against the plan's {plan}");
+            if n == 64 {
+                assert!(off < 0.001, "{n} blocks: {per_token:.1} against {plan}");
+            }
+        }
+    }
+
     /// Several blocks are read together and each is then the bytes a copy of it alone gives (`encode`'s, a bf16 ring's keys then its values): the blocks
     /// next to one another in a ring's pool one copy, the copies one after another in the staging memory, a block that holds one group alone among
     /// blocks that hold both.

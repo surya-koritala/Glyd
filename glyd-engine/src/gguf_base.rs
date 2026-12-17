@@ -307,6 +307,7 @@ pub fn reads(get: &Get) -> Vec<&'static str> {
         | Get::FirstF(k)
         | Get::Max(k)
         | Get::Floats(k)
+        | Get::Ints(k, _)
         | Get::S(k)
         | Get::OneBased(k)
         | Get::Flag(k)

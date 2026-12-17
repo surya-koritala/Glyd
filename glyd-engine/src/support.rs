@@ -742,7 +742,7 @@ pub static GGUF: [GgufForms; 38] = [
     gguf("LFM", &["lfm3"], &[]),
     gguf("MiMo", &[], &["mimo2"]),
     gguf("MiniMax", &["minimax-m3"], &[]),
-    gguf("ERNIE", &[], &["ernie5_5"]),
+    gguf("ERNIE", &["ernie5_5"], &[]),
     gguf("Hunyuan", &[], &["hy_v4", "hyv4", "hy_v4_flash"]),
     gguf("Ling", &["bailingmoe3"], &[]),
     gguf("Flint", &["flint"], &[]),
@@ -760,21 +760,24 @@ pub static GGUF: [GgufForms; 38] = [
     gguf("dots", &[], &["dots3note"]),
     gguf("MiniCPM", &[], &["minicpm5_moe"]),
     gguf("Alpamayo", &[], &[]),
-    gguf("Ergo", &[], &["ergo"]),
+    gguf("Ergo", &["ergo"], &[]),
     gguf("Intern", &[], &[]),
     gguf("Unlimited OCR", &[], &[]),
     gguf("Step", &[], &[]),
 ];
 
 impl GgufForms {
-    /// The column's words for the family: the architectures read, those refused, or none mapped.
+    /// The column's words for the family: the architectures read, those refused, or none mapped; a form read as the converter merged it
+    /// (`gguf_arch::Row::merged`) said so.
     pub fn says(&self) -> String {
         let list = |a: &[&str]| a.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", ");
+        let merged = self.reads.iter().any(|a| crate::gguf_arch::row(a).is_ok_and(|r| !r.merged.is_empty()));
+        let read = if merged { "read, as the converter's merged form (not the release's weights)" } else { "read" };
         match (self.reads, self.refused) {
             ([], []) => "no GGUF form mapped".to_string(),
-            (r, []) => format!("read: {}", list(r)),
+            (r, []) => format!("{read}: {}", list(r)),
             ([], f) => format!("refused: {}", list(f)),
-            (r, f) => format!("read: {}; refused: {}", list(r), list(f)),
+            (r, f) => format!("{read}: {}; refused: {}", list(r), list(f)),
         }
     }
 }

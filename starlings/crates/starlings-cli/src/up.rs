@@ -345,10 +345,17 @@ fn same_release(here: &str, there: &str) -> Result<()> {
     if here == there {
         return Ok(());
     }
+    // (the other machine's words, printed escaped and cut short: a code from elsewhere does not
+    // write to this terminal)
     let theirs = if there.is_empty() {
         "a release from before this check".to_owned()
     } else {
-        format!("Glyd {there}")
+        let shown: String = there
+            .chars()
+            .take(40)
+            .flat_map(char::escape_default)
+            .collect();
+        format!("Glyd {shown}")
     };
     Err(format!(
         "this machine runs Glyd {here} and the other machine {theirs}: a cluster runs one \
@@ -357,9 +364,16 @@ fn same_release(here: &str, there: &str) -> Result<()> {
     ))
 }
 
-/// The cluster's check, from the CA certificate its invitation pins.
+/// The cluster's check, from the CA certificate its invitation pins: 128 bits (32 hex digits in
+/// groups of four), since the cluster's identity lives as long as the cluster does and is only
+/// read, never typed (the approval check, typed once for one machine, keeps 64).
 fn cluster_check(invitation: &serde_json::Value) -> String {
-    check(&invitation["ca"].to_string())
+    let digest = starlings_protocol::byte_digest(invitation["ca"].to_string().as_bytes());
+    let h = &digest.as_str()[..32];
+    (0..8)
+        .map(|i| &h[4 * i..4 * i + 4])
+        .collect::<Vec<_>>()
+        .join("-")
 }
 /// What runs here: the engine and the GPU library (path and digest), and the model.
 fn summary(o: &Options, layers: u32) -> Result<()> {
@@ -1027,18 +1041,34 @@ fn permit(coordinator: &Path, node: &str, manifest: &Digest, action: &str) -> Re
 
 /// The state directory, private. On a fresh machine its parents (`~/.local/state`) may not exist
 /// yet: they are made private too, since a group-writable parent is refused.
+/// A state directory that is refused leaves no folder this made behind it (one made under a
+/// symlinked parent included): the parents it made are taken out again, deepest first, where
+/// they are still empty.
 fn state_root(state: &Path) -> Result<()> {
-    if let Some(parent) = state.parent().filter(|p| !p.exists()) {
+    // (the parents that are not there yet, deepest first)
+    let made: Vec<&Path> = state
+        .ancestors()
+        .skip(1)
+        .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
+        .collect();
+    let undo = || {
+        for p in &made {
+            let _ = fs::remove_dir(p);
+        }
+    };
+    if let Some(parent) = made.first() {
         let mut dirs = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-        dirs.recursive(true)
-            .create(parent)
-            .map_err(|e| format!("{}: {e}", parent.display()))?;
+        if let Err(e) = dirs.recursive(true).create(parent) {
+            undo();
+            return Err(format!("{}: {e}", parent.display()));
+        }
     }
-    PrivateDir::ensure(state)
-        .map(|_| ())
-        .map_err(|e| format!("{}: {e:?}", state.display()))
+    PrivateDir::ensure(state).map(|_| ()).map_err(|e| {
+        undo();
+        format!("{}: {e:?}", state.display())
+    })
 }
 
 /// Another machine's stage, for the plan.
@@ -2091,6 +2121,29 @@ mod tests {
         options().validate_workload().unwrap();
     }
 
+    /// A state directory refused behind a symlink leaves no empty folder where the link points
+    /// (#1192), and one that is taken keeps its parents.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_state_dir_leaves_no_folder_behind() {
+        let dir = crate::private_tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("link")).unwrap();
+        let state = dir.path().join("link/new/deeper/state");
+        assert!(
+            super::state_root(&state).is_err(),
+            "a state directory under a symlink is refused"
+        );
+        assert!(
+            !target.join("new").exists(),
+            "the folders made for it are taken out again"
+        );
+        let good = dir.path().join("fresh/state");
+        super::state_root(&good).unwrap();
+        assert!(good.is_dir());
+    }
+
     #[test]
     fn stop_tokens_are_the_end_of_text_and_turn_ids() {
         let dir = crate::private_tempdir().unwrap();
@@ -2117,6 +2170,14 @@ mod tests {
         assert_eq!(super::check("a"), super::check("a"));
         assert_ne!(super::check("a b"), super::check("a c"));
         assert_eq!(super::check("x").len(), 19);
+        let ca = serde_json::json!({"ca": [1, 2, 3]});
+        let cluster = super::cluster_check(&ca);
+        assert_eq!((cluster.len(), cluster.split('-').count()), (39, 8));
+        assert_eq!(cluster, super::cluster_check(&ca));
+        assert_ne!(
+            cluster,
+            super::cluster_check(&serde_json::json!({"ca": [1, 2, 4]}))
+        );
     }
 
     /// One release across a cluster (#591): the same release passes; another, or none said (a
@@ -2143,6 +2204,11 @@ mod tests {
             e.contains("Glyd 0.40.0") && e.contains("before this check"),
             "{e}"
         );
+        // (the other machine's string is printed escaped and cut short: no terminal control)
+        let e = super::same_release("0.40.0", &format!("0.39\u{1b}[2J{}", "9".repeat(100)))
+            .unwrap_err();
+        assert!(!e.contains('\u{1b}') && e.contains("\\u{1b}"), "{e}");
+        assert!(!e.contains(&"9".repeat(40)), "{e}");
         // (a code from a release before the field reads with none)
         let old: super::ApprovalCode = serde_json::from_value(serde_json::json!({"node": "n",
             "fingerprint": "f", "host": "10.0.0.2", "engine": "0".repeat(64),

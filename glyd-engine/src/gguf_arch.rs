@@ -114,6 +114,9 @@ pub enum Get {
     Period(&'static str),
     /// A list of numbers, one a layer, as the file gives it (a limit a layer).
     Floats(&'static str),
+    /// A list of signed counts, one a layer, each the release's value for the file's where the pairs (the file's, the release's) name it, else as the
+    /// file gives it (ERNIE 5.5's `compress_ratios`: 128 for a compressed layer, and the converter's 0 for a latent layer the release's -2).
+    Ints(&'static str, &'static [(i64, i64)]),
     /// A letter a layer, as many as the layers: the first of `letters` where the list of counts `a` is not 0, else the second where the list of counts
     /// `b` is not 0, else the third (Nemotron-H's `hybrid_override_pattern` from each layer's KV heads and feed-forward width: attention, experts, Mamba-2).
     Letters(&'static str, &'static str, &'static str),
@@ -220,6 +223,13 @@ pub struct Row {
     /// The release's int64 tensors the converter writes as lists of the metadata (Qwen 4's hash constants, which a tensor of the file could not hold
     /// exactly): the metadata key (the architecture's), the release's name, and the config's one-based list of layers whose one layer is `{L}` in it.
     pub ints: &'static [(&'static str, &'static str, &'static str)],
+    /// The release's float tensors the converter writes as a list of the metadata (ERNIE 5.5's logits correction, two tensors of four in one list of
+    /// eight): the metadata key (the architecture's), the release's name, and the run of the list it is (the first value's place and the count).
+    pub floats: &'static [(&'static str, &'static str, usize, usize)],
+    /// Where the converter merged some of the release's tensors past undoing, what it merged, in words (empty: the file holds the release's tensors). The
+    /// row then reads the file as the converter wrote it: its description is of that form, not the release's, and every command that reads the file says
+    /// so (`gguf::merged_of`).
+    pub merged: &'static str,
 }
 
 /// Config keys and where they are read from.
@@ -473,6 +483,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Llama and Mistral's dense decoders (`llama`: llama.cpp writes both so): the queries' and keys' rows turned for its rotary, the rest as released. A
     // Mistral release's sliding window is not in the file (the converter does not write it), nor the parameters of Llama 3's rope scaling.
@@ -497,6 +509,8 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.ffn_gate_exps.weight", "a mixture of experts of the Mixtral kind, which is not a family of the engine"),
         ],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Gemma 4 (dense): the release's tensors, nothing changed (Gemma 4's norms are not stored as 1 + w); the converter makes the full layers' table of
     // rotary frequencies, which gives their rotated share.
@@ -532,6 +546,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[&[("rope_freqs.weight", "", &[])]],
         refuse: &[("blk.{L}.ffn_gate_inp.weight", "Gemma 4's mixture of experts (26B-A4B), which the engine does not run")],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // The Qwen3.5 layout, dense (Qwen3.8's dense releases): the draft layer the converter counts with the layers is left, as the description leaves it.
     Row {
@@ -545,6 +561,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[QWEN35_TENSORS, &[]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // The Qwen3.5 layout with experts (Qwen3.8's releases with experts): the experts stacked a layer, a tensor an expert again.
     Row {
@@ -558,6 +576,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[QWEN35_TENSORS, &[]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Granite, dense (`granite`: Granite 4.1 and 4.2): Llama's layer, the queries' and keys' rows turned as Llama's, and the family's four scales, each read
     // from the file where it holds one (the converter writes a scale that is not 0; one the file does not say is the configuration class's, 1). The
@@ -573,6 +593,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[LLAMA_QK],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Granite Swash with experts (`granite_swa` with routers): the queries' and keys' rows turned as Llama's, the experts and the shared MLP as released
     // (stacked, the shared MLP's gate and up products one tensor under the converter's "up" name). Before the dense row, which has the same architecture.
@@ -598,6 +620,8 @@ pub const ROWS: &[Row] = &[
         ],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Granite Swash (dense): Llama's layer with attention sinks and the family's scales.
     Row {
@@ -611,6 +635,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[LLAMA_QK, GRANITE_SINKS],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Domyn Edge: a norm before and after each part, its layers of two sorts (rotary and windowed, or neither and whole), their head widths, as released.
     Row {
@@ -633,6 +659,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[&[]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Mellum: sliding and full layers with a mixture of experts each (the converter cannot write a dense layer), the experts stacked; its draft layers,
     // which the converter counts with the layers, left as the description leaves them.
@@ -659,6 +687,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[&[]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Aion: Qwen3's attention (the rows as released, q and k normed a head) and a gated MLP in every layer; sliding and full layers, YaRN on the full ones
     // and the plain rotary on the sliding ones, each at its own base.
@@ -682,6 +712,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Dory: the release's tensors under GGUF names, nothing changed; a block is an attention or an MLP, numbered as the release numbers them, and the
     // residual's rate a block, one stored name, is the attention's or the MLP's by the block's kind. The recurrent loops are the file's count, which the
@@ -724,6 +756,8 @@ pub const ROWS: &[Row] = &[
         ]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Nanbeige: Llama's layer (its queries' and keys' rows turned) and the passes over the layers.
     Row {
@@ -740,6 +774,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[LLAMA_QK],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Ricursive: a norm before and after each part, sliding layers with the rotary and full ones without, the output gate and the value residual where the
     // file has their tensors (the converter writes no key for them).
@@ -762,6 +798,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[&[]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Beam: a norm before and after each part, sliding layers with the rotary and full ones with none (llama.cpp writes the sliding layers' rotary for both),
     // the output gate with its bias, its leading dense layers and its experts (stacked, chosen in groups, their routers f32 as released).
@@ -786,6 +824,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[&[]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Flint: Qwen's layer with attention sinks, sliding layers, layers with no rotary, its leading dense layers and its experts (stacked) with a shared
     // expert, sigmoid-routed.
@@ -819,6 +859,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[&[("blk.{L}.attn_sinks.weight", "model.layers.{L}.self_attn.softmax_offset", &[])]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Bienenelfe (its maker's name since December 2026; the architecture is still `kolibri1`): a norm after each part besides the one before it,
     // sliding layers, its experts (stacked) with a shared expert, sigmoid-routed with a choice bias.
@@ -841,6 +883,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[&[]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // LFM3: layers of short convolutions and of attention (sliding or full, gated), a norm after each part besides the one before it, the final norm under
     // the release's name of it; the converter makes the full layers' table of rotary frequencies, which gives their rotated share.
@@ -870,6 +914,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[&[("rope_freqs.weight", "", &[]), ("output_norm.weight", "model.embedding_norm.weight", &[])]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Cohere's mixture of experts (`cohere2moe`: North Mini Code): a parallel block, sliding and full layers, a dense prefix of its own width, then the
     // experts (stacked) with the shared ones where the file has them. The converter writes the prefix's width as the feed-forward's and the experts' as
@@ -902,6 +948,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[&[]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // MiniMax M3 (`minimax-m3`): the text model of the release's wrapper, its norms stored as 1 + w, per-head norms of the queries and keys, its leading
     // dense layers and its experts (stacked, with a choice bias and a shared expert), and the indexer of its sparse layers, which chooses blocks and adds
@@ -951,6 +999,8 @@ pub const ROWS: &[Row] = &[
         ]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Muse Glimmer (`muse-glimmer`): the text model of the release's wrapper. A norm before and after each part, the four stored as 1 + w; sliding layers,
     // which turn positions, and full ones, which have none (llama.cpp turns the sliding layers and no others, by the one base the file gives); the
@@ -990,6 +1040,8 @@ pub const ROWS: &[Row] = &[
         ]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // GLM-5.3 (`glm-dsa`): DeepSeek's latent attention with an indexer (its own a layer, or the picks of the layer before), the leading dense layers, the
     // experts (stacked; sigmoid-routed with a choice bias; a shared expert), and the draft layer, which the description reads as a draft head of the
@@ -1028,6 +1080,169 @@ pub const ROWS: &[Row] = &[
         ]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
+    },
+    // Ergo (`ergo`, llama.cpp's converter; the Hub's files of the family are of this form): the release's names but for the parts the converter folds.
+    // It folds each residual gate into its block: the norm after the block stored as its weight times sigmoid(s), and the residual's factor
+    // sqrt(1 - sigmoid(s)^2) stored beside it (`attn_resid_scale`, `ffn_resid_scale`), from which the release's gate s and norm cannot be had back
+    // apart; the file is read as that form (`residual_gates_folded`: `GateP::merged`, the tensors named for it). The queries, keys and values are one
+    // product, as released; the router and the shared expert's products are stored turned from the release's, and each routed expert of a stack
+    // (`Op::Turn` of a stack); the release's f32 embedding is stored in bf16, as the description reads it. The Hub's files hold the routed experts as
+    // MXFP4 (ggml-org's, from the MXFP4 release) or Q2_K and Q3_K (DevQuasar's, from the bf16 release).
+    Row {
+        archs: &["ergo"],
+        when: None,
+        family: "Ergo",
+        architecture: "ErgoForCausalLM",
+        model_type: "ergo",
+        keys: &[&[
+            ("first_dense_intermediate_size", Get::U("feed_forward_length")),
+            ("intermediate_size", Get::U("expert_feed_forward_length")),
+            ("moe_intermediate_size", Get::U("expert_feed_forward_length")),
+            ("shared_intermediate_size", Get::U("expert_shared_feed_forward_length")),
+            ("num_dense_blocks", Get::U("leading_dense_block_count")),
+            ("moe_routed_scaling_factor", Get::F("expert_weights_scale")),
+            ("moe_routing_method", Get::Named("expert_gating_func", &[(2, "sigmoid_topk")])),
+            ("local_attention_window", Get::U("attention.sliding_window")),
+            ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+            ("residual_gates_folded", Get::Lit("true")),
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("blk.{L}.post_attention_norm.weight", "layers.{L}.post_attention_norm.folded_weight", &[]),
+            ("blk.{L}.post_ffw_norm.weight", "layers.{L}.post_ffn_norm.folded_weight", &[]),
+            ("blk.{L}.attn_resid_scale.weight", "layers.{L}.post_attention_residual.factor", &[]),
+            ("blk.{L}.ffn_resid_scale.weight", "layers.{L}.post_ffn_residual.factor", &[]),
+            ("blk.{L}.ffn_up.weight", "layers.{L}.feed_forward.up.weight", &[]),
+            ("blk.{L}.ffn_down.weight", "layers.{L}.feed_forward.down.weight", &[]),
+            ("blk.{L}.ffn_gate_inp.weight", "layers.{L}.feed_forward.gate_kernel", &[Op::Turn { flip: false }]),
+            ("blk.{L}.exp_probs_b.bias", "layers.{L}.feed_forward.router_bias", &[]),
+            ("blk.{L}.ffn_up_exps.weight", "layers.{L}.feed_forward.up_proj", &[Op::Turn { flip: false }]),
+            ("blk.{L}.ffn_down_exps.weight", "layers.{L}.feed_forward.down_proj", &[Op::Turn { flip: false }]),
+            ("blk.{L}.ffn_post_exp_norm.weight", "layers.{L}.feed_forward.expert_output_norm.scale", &[]),
+            ("blk.{L}.ffn_up_shexp.weight", "layers.{L}.feed_forward.shared_up_proj", &[Op::Turn { flip: false }]),
+            ("blk.{L}.ffn_down_shexp.weight", "layers.{L}.feed_forward.shared_down_proj", &[Op::Turn { flip: false }]),
+            ("blk.{L}.ffn_post_shexp_norm.weight", "layers.{L}.feed_forward.shared_expert_output_norm.scale", &[]),
+        ]],
+        refuse: &[],
+        ints: &[],
+        floats: &[],
+        merged: "llama.cpp's converter folds each residual gate into the norm after its block (that norm's weight times sigmoid(s), the residual's factor \
+                 sqrt(1 - sigmoid(s)^2) stored beside it), which cannot be split back into the release's gate and norm; the release's own weights are \
+                 Amazon-FMR/Ergo-bf16 (and its MXFP8 and MXFP4 forms) on the Hugging Face Hub",
+    },
+    // ERNIE 5.5 (`ernie5_5`, llama.cpp's converter as the Hub's files of the family were made): DeepSeek-V4's names for its compressed layers and its
+    // residual streams, DeepSeek-V3.2's for its latent layers (kv_b stored as two, joined back as GLM-5.3's), and a few of its own. The converter stores
+    // each layer's heads' mix as the one matrix I + V U^T (`attn_vha`), from which the release's U and V cannot be had back: the file is read as that
+    // form (`head_mix_whole`: `Comp::mix_whole`, `Mla::mix_whole`). It joins each stream mix's three scales into one tensor (split back), stacks the two
+    // routers into one (split back), writes the logits' correction's eight numbers as metadata (`Row::floats`), and holds the release's experts stacked.
+    // No drafter is written, and none is read.
+    Row {
+        archs: &["ernie5_5"],
+        when: None,
+        family: "ERNIE 5.5",
+        architecture: "Ernie5_5_MoeForCausalLM",
+        model_type: "ernie5_5_moe",
+        keys: &[&[
+            ("activation_situ_beta", Get::F("activation.situ_beta")),
+            ("activation_situ_linear_beta", Get::F("activation.situ_linear_beta")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("head_dim", Get::U("attention.value_length")),
+            ("kv_lora_rank", Get::U("attention.value_length")),
+            ("q_lora_rank", Get::U("attention.q_lora_rank")),
+            ("qk_rope_head_dim", Get::U("rope.dimension_count")),
+            ("o_lora_rank", Get::U("attention.output_lora_rank")),
+            ("o_groups", Get::U("attention.output_group_count")),
+            ("compress_rope_theta", Get::F("attention.compress_rope_freq_base")),
+            ("compress_ratios", Get::Ints("attention.compress_ratios", &[(0, -2)])),
+            ("hybrid_mla_num_attention_heads", Get::U("attention.head_count")),
+            ("hybrid_mla_qk_nope_head_dim", Get::Less("attention.key_length_mla", "rope.dimension_count")),
+            ("hybrid_mla_qk_rope_head_dim", Get::U("rope.dimension_count")),
+            ("hybrid_mla_v_head_dim", Get::U("attention.value_length_mla")),
+            ("hybrid_mla_q_lora_rank", Get::U("attention.q_lora_rank")),
+            ("hybrid_mla_kv_lora_rank", Get::U("attention.kv_lora_rank")),
+            ("index_n_heads", Get::U("attention.indexer.head_count")),
+            ("index_head_dim", Get::U("attention.indexer.key_length")),
+            ("index_topk", Get::U("attention.indexer.top_k")),
+            ("hc_mult", Get::U("hyper_connection.count")),
+            ("hc_sinkhorn_iters", Get::U("hyper_connection.sinkhorn_iterations")),
+            ("hc_eps", Get::F("hyper_connection.epsilon")),
+            ("moe_latent_size", Get::U("expert_latent_length")),
+            ("n_routed_experts", Get::U("expert_count")),
+            ("num_nextn_predict_layers", Get::Lit("0")),
+            ("head_mix_whole", Get::Lit("true")),
+        ]],
+        splits: &[
+            ("blk.{L}.ffn_gate_inp.weight", &[("blk.{L}.ffn_gate_inp_a.weight", &["n_routed_experts"]), ("blk.{L}.ffn_gate_inp_b.weight", &[])]),
+            (
+                "blk.{L}.hc_attn_scale.weight",
+                &[("blk.{L}.hc_attn_pre.weight", &["1"]), ("blk.{L}.hc_attn_post.weight", &["1"]), ("blk.{L}.hc_attn_res.weight", &[])],
+            ),
+            (
+                "blk.{L}.hc_ffn_scale.weight",
+                &[("blk.{L}.hc_ffn_pre.weight", &["1"]), ("blk.{L}.hc_ffn_post.weight", &["1"]), ("blk.{L}.hc_ffn_res.weight", &[])],
+            ),
+        ],
+        tensors: &[&[
+            // (the compressed layers', each of which has a compressor: named apart from the latent layers' by it)
+            ("blk.{L}.attn_q_a.weight", "model.layers.{L}.self_attn.linear_q_down_proj.weight", &[Op::With("attn_compressor_kv.weight")]),
+            ("blk.{L}.attn_q_a_norm.weight", "model.layers.{L}.self_attn.q_layernorm.weight", &[Op::With("attn_compressor_kv.weight")]),
+            ("blk.{L}.attn_q_b.weight", "model.layers.{L}.self_attn.linear_q_up_proj.weight", &[Op::With("attn_compressor_kv.weight")]),
+            ("blk.{L}.attn_kv_a_norm.weight", "model.layers.{L}.self_attn.kv_layernorm.weight", &[Op::With("attn_compressor_kv.weight")]),
+            ("blk.{L}.attn_sinks.weight", "model.layers.{L}.self_attn.core_attention.attn_sink", &[Op::With("attn_compressor_kv.weight")]),
+            ("blk.{L}.attn_sinks.weight", "model.layers.{L}.self_attn.core_attention.softmax_offset", &[]),
+            ("blk.{L}.attn_kv.weight", "model.layers.{L}.self_attn.linear_kv_proj.weight", &[]),
+            ("blk.{L}.attn_output_a.weight", "model.layers.{L}.self_attn.linear_o_group_proj", &[]),
+            ("blk.{L}.attn_output_b.weight", "model.layers.{L}.self_attn.o_proj.weight", &[]),
+            ("blk.{L}.attn_compressor_ape.weight", "model.layers.{L}.self_attn.core_attention.compressor.ape", &[]),
+            ("blk.{L}.attn_compressor_gate.weight", "model.layers.{L}.self_attn.core_attention.compressor.linear_wgate.weight", &[]),
+            ("blk.{L}.attn_compressor_kv.weight", "model.layers.{L}.self_attn.core_attention.compressor.linear_wkv.weight", &[]),
+            ("blk.{L}.attn_compressor_norm.weight", "model.layers.{L}.self_attn.core_attention.compressor.norm.weight", &[]),
+            ("blk.{L}.attn_vha.weight", "model.layers.{L}.self_attn.vha_mix", &[]),
+            // (the latent layers': kv_b stored as two, its indexer under the core attention)
+            ("blk.{L}.attn_k_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: &["hybrid_mla_qk_nope_head_dim"], turned: true }]),
+            ("blk.{L}.attn_v_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: &["hybrid_mla_v_head_dim"], turned: false }]),
+            ("blk.{L}.indexer.attn_q_b.weight", "model.layers.{L}.self_attn.core_attention.indexer.wq_b.weight", &[]),
+            ("blk.{L}.indexer.attn_k.weight", "model.layers.{L}.self_attn.core_attention.indexer.wk.weight", &[]),
+            ("blk.{L}.indexer.k_norm.weight", "model.layers.{L}.self_attn.core_attention.indexer.k_norm.weight", &[]),
+            ("blk.{L}.indexer.k_norm.bias", "model.layers.{L}.self_attn.core_attention.indexer.k_norm.bias", &[]),
+            ("blk.{L}.indexer.proj.weight", "model.layers.{L}.self_attn.core_attention.indexer.weights_proj.weight", &[]),
+            // (the residual streams' mixes, their products stored turned and their three scales one tensor)
+            ("blk.{L}.hc_attn_fn.weight", "model.layers.{L}.self_attention_hyper_connection.mapping_proj.weight", &[Op::Turn { flip: false }]),
+            ("blk.{L}.hc_attn_base.weight", "model.layers.{L}.self_attention_hyper_connection.bias", &[]),
+            ("blk.{L}.hc_attn_pre.weight", "model.layers.{L}.self_attention_hyper_connection.alpha_pre", &[]),
+            ("blk.{L}.hc_attn_post.weight", "model.layers.{L}.self_attention_hyper_connection.alpha_post", &[]),
+            ("blk.{L}.hc_attn_res.weight", "model.layers.{L}.self_attention_hyper_connection.alpha_res", &[]),
+            ("blk.{L}.hc_ffn_fn.weight", "model.layers.{L}.mlp_hyper_connection.mapping_proj.weight", &[Op::Turn { flip: false }]),
+            ("blk.{L}.hc_ffn_base.weight", "model.layers.{L}.mlp_hyper_connection.bias", &[]),
+            ("blk.{L}.hc_ffn_pre.weight", "model.layers.{L}.mlp_hyper_connection.alpha_pre", &[]),
+            ("blk.{L}.hc_ffn_post.weight", "model.layers.{L}.mlp_hyper_connection.alpha_post", &[]),
+            ("blk.{L}.hc_ffn_res.weight", "model.layers.{L}.mlp_hyper_connection.alpha_res", &[]),
+            ("output_hc_fn.weight", "model.mhc_contract.hc_head_fn", &[Op::Turn { flip: false }]),
+            ("output_hc_base.weight", "model.mhc_contract.hc_head_base", &[]),
+            ("output_hc_scale.weight", "model.mhc_contract.hc_head_scale", &[]),
+            // (the experts in a latent: two routers, a learned scale an expert, the projections down and up and the latent's norm, the shared expert)
+            ("blk.{L}.ffn_gate_inp_a.weight", "model.layers.{L}.block_sparse_moe.gate.weight", &[]),
+            ("blk.{L}.ffn_gate_inp_b.weight", "model.layers.{L}.block_sparse_moe.gate.weight_1", &[]),
+            ("blk.{L}.exp_probs_b.bias", "model.layers.{L}.block_sparse_moe.e_score_correction_bias", &[]),
+            ("blk.{L}.exp_scale.weight", "model.layers.{L}.block_sparse_moe.gate.routed_scaling_factor_param", &[]),
+            ("blk.{L}.ffn_routed_down.weight", "model.layers.{L}.block_sparse_moe.fc1_latent_proj.weight", &[]),
+            ("blk.{L}.ffn_routed_up.weight", "model.layers.{L}.block_sparse_moe.fc2_latent_proj.weight", &[]),
+            ("blk.{L}.ffn_routed_norm.weight", "model.layers.{L}.block_sparse_moe.latent_norm.weight", &[]),
+            ("blk.{L}.ffn_gate_shexp.weight", "model.layers.{L}.block_sparse_moe.shared_experts.w1.weight", &[]),
+            ("blk.{L}.ffn_up_shexp.weight", "model.layers.{L}.block_sparse_moe.shared_experts.w3.weight", &[]),
+            ("blk.{L}.ffn_down_shexp.weight", "model.layers.{L}.block_sparse_moe.shared_experts.w2.weight", &[]),
+            ("blk.{L}.ffn_gate_exps.weight", "model.layers.{L}.block_sparse_moe.experts.{E}.w1.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_up_exps.weight", "model.layers.{L}.block_sparse_moe.experts.{E}.w3.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_down_exps.weight", "model.layers.{L}.block_sparse_moe.experts.{E}.w2.weight", &[Op::Experts]),
+        ]],
+        refuse: &[],
+        ints: &[],
+        floats: &[("logit_multimax", "model.lm_head.multimax_ranges", 0, 4), ("logit_multimax", "model.lm_head.multimax_ts", 4, 4)],
+        merged: "llama.cpp's converter stores each layer's mix of the attention heads' outputs as the one matrix I + V U^T, which cannot be split back \
+                 into the release's U and V; the release's own weights are baidu/ERNIE-5.5-Flash-Preview-BF16 and baidu/ERNIE-5.5-Flash-Base-BF16 on the \
+                 Hugging Face Hub",
     },
     // A.X-K2 (`axk2`, its maker's own llama.cpp converter): DeepSeek-V3.2's latent attention with an indexer, the leading dense layer and the experts
     // (stacked; sigmoid-routed in groups with a choice bias; a shared expert), with a gated RMS norm (the norm and its two low-rank products) before the
@@ -1076,6 +1291,8 @@ pub const ROWS: &[Row] = &[
         ]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // GLM-5.3-Flash (`glm5-next`): the text model of the release's wrapper on residual streams (hyper-connections, their mixes a block), its
     // layers the Kimi delta attention or a latent attention with no rotary and an indexer over pools of keys, the leading dense layers and the experts
@@ -1134,6 +1351,8 @@ pub const ROWS: &[Row] = &[
         ]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Ling (`bailingmoe3`): the text model alone (`bailing_hybrid`), groups of layers of the Kimi delta attention each closed by a latent attention with
     // a head-wise output gate, the leading dense layers and the experts (stacked; sigmoid-routed in groups with a choice bias; a shared MLP; a limit a
@@ -1183,6 +1402,8 @@ pub const ROWS: &[Row] = &[
         ]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Nemotron 3 (`nemotron_h_moe`): layers of Mamba-2, of attention with no positions, and of experts (relu2, not gated; sigmoid-routed with a choice
     // bias; a shared expert; a latent projection around them where the release has one). The converter writes the layers' kinds as their KV heads and
@@ -1221,6 +1442,8 @@ pub const ROWS: &[Row] = &[
         ]],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     // Qwen 4 (`qwen4exp`: Qwen3.8-Flash-Next, the preview, and Qwen4, the release, under one architecture, told apart by the name of their tokenizer the
     // converter writes, `qwen4` for Qwen4's): the Qwen3.5 layout's Gated DeltaNet and gated attention with an indexer, every block in gated residuals over
@@ -1362,6 +1585,8 @@ pub const ROWS: &[Row] = &[
             ("ple.head_vocab_sizes", "model.language_model.layers.{L}.ple.ple_embedding.ngram_heads_vocab_sizes", "ple_layer_ids"),
             ("ple.head_offsets", "model.language_model.layers.{L}.ple.ple_embedding.ngram_heads_offsets", "ple_layer_ids"),
         ],
+        floats: &[],
+        merged: "",
     },
     Row {
         archs: &["alice_ai"],
@@ -1374,6 +1599,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[ALICE_TENSORS],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     Row {
         archs: &["inkling2"],
@@ -1386,6 +1613,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[INKLING2_TENSORS],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
     Row {
         archs: &["inkling2_loop"],
@@ -1398,6 +1627,8 @@ pub const ROWS: &[Row] = &[
         tensors: &[INKLING2_TENSORS, INKLING2_LOOP_TENSORS],
         refuse: &[],
         ints: &[],
+        floats: &[],
+        merged: "",
     },
 ];
 
@@ -1456,20 +1687,6 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
     ),
     // (forms written by converters outside the llama.cpp this reading follows: what their files on the Hub hold, read from their headers)
     (
-        &["ergo"],
-        "Ergo",
-        "its GGUF form is not mapped yet: no row reads its names (the queries, keys and values one product, the router turned, the release's f32 \
-         embedding stored in bf16), and the files on the Hub hold the routed experts as MXFP4, which the engine does not decode from GGUF, or as \
-         Q2_K and Q3_K blocks",
-    ),
-    (
-        &["ernie5_5"],
-        "ERNIE 5.5",
-        "its GGUF form is not mapped yet: no row reads its names (residual streams, a compressor of the keys, an indexer, sinks, the output \
-         product in two), and the files on the Hub hold the routed experts as MXFP4 blocks, which the engine does not decode from GGUF, or as IQ, \
-         Q2_K and Q3_K blocks",
-    ),
-    (
         &["aliceai"],
         "AliceAI",
         "this converter's form (not the `alice_ai` one, which is read) holds no weights of the depth mix's norms (`attn_res_norm`, `ffn_res_norm`, \
@@ -1477,6 +1694,25 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
          tensors",
     ),
 ];
+
+/// Ergo's residual gate folded as llama.cpp's converter folds it (the `ergo` row's merged form), in f32 as the Hub's files hold it: of the gate's
+/// parameter `s` and the weight `w` of the norm after the block, b = sigmoid(s), the norm's weight w b and the residual's factor sqrt(1 - b^2). For the
+/// tests' and the logits checks' models of that form, made of a release.
+pub fn fold_ergo_gate(s: &[f32], w: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let b: Vec<f32> = s.iter().map(|&s| 1.0 / (1.0 + (-s).exp())).collect();
+    (w.iter().zip(&b).map(|(w, b)| w * b).collect(), b.iter().map(|b| (1.0 - b * b).sqrt()).collect())
+}
+
+/// ERNIE 5.5's heads' mix held whole as llama.cpp's converter holds it (the `ernie5_5` row's merged form): I + V U^T of U and V [heads, rank], computed
+/// in f64 and stored in f32, row-major [heads, heads]. For the tests' and the logits checks' models of that form, made of a release.
+pub fn whole_head_mix(u: &[f32], v: &[f32], heads: usize, rank: usize) -> Vec<f32> {
+    (0..heads * heads)
+        .map(|i| {
+            let (h, g) = (i / heads, i % heads);
+            ((h == g) as u32 as f64 + (0..rank).map(|k| v[h * rank + k] as f64 * u[g * rank + k] as f64).sum::<f64>()) as f32
+        })
+        .collect()
+}
 
 /// The row of the file `g`: its architecture's, the first whose stored name it has where a row asks one; else the refusal (`row`).
 pub fn row_for(g: &Gguf) -> Done<&'static Row> {
@@ -1492,8 +1728,20 @@ pub fn row_for(g: &Gguf) -> Done<&'static Row> {
 
 /// The row of an architecture no row names: no exceptions, the release's model type its name (`config`), its family its name in words. What it reads is
 /// the base's (`gguf_base`) aligned to the description of that model type; where that does not align, the refusal names what did not.
-pub const GENERIC: Row =
-    Row { archs: &[], when: None, family: "", architecture: "", model_type: "", keys: &[], splits: &[], tensors: &[], refuse: &[], ints: &[] };
+pub const GENERIC: Row = Row {
+    archs: &[],
+    when: None,
+    family: "",
+    architecture: "",
+    model_type: "",
+    keys: &[],
+    splits: &[],
+    tensors: &[],
+    refuse: &[],
+    ints: &[],
+    floats: &[],
+    merged: "",
+};
 
 /// Whether `row` is `GENERIC` (an architecture no row names).
 pub fn is_generic(row: &Row) -> bool {
@@ -1889,6 +2137,20 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     Some(serde_json::from_str(text).map_err(|e| Refusal::new(format!("{path}: {e}"), ""))?)
                 }
                 Get::Ngram { sizes, offsets, mults, table } => Some(ngram_keys(g, arch, &Value::Object(cfg.clone()), [sizes, offsets, mults, table])?),
+                Get::Ints(k, pairs) => match key(k) {
+                    Some(M::Array(a)) if a.len() as u64 <= listed()? => Some(Value::Array(
+                        a.iter()
+                            .map(|x| match x {
+                                M::I(i) => Ok(*i),
+                                M::U(u) => i64::try_from(*u).map_err(|_| Refusal::new(format!("{arch}.{k}: {u} is past a count"), "")),
+                                _ => Err(Refusal::new(format!("{arch}.{k}: not a list of counts"), "")),
+                            })
+                            .map(|i| i.map(|i| Value::from(pairs.iter().find(|p| p.0 == i).map_or(i, |p| p.1))))
+                            .collect::<Done<_>>()?,
+                    )),
+                    Some(_) => return Err(Refusal::new(format!("{arch}.{k}: not a list of counts, one a layer"), "")),
+                    None => None,
+                },
                 Get::Floats(k) => match key(k) {
                     Some(M::Array(a)) => Some(Value::Array(
                         a.iter()
@@ -2201,8 +2463,13 @@ pub struct Out {
     pub join: Vec<Piece>,
     /// Where it is a list of the file's metadata (`Row::ints`): its int64 values, written as they are (`src` names no tensor of it).
     pub ints: Option<Vec<i64>>,
-    /// Where the file stores it turned (`Op::Turn`): its row `i` is the stored tensor's column `i` (`rows - 1 - i` where true), read whole.
+    /// Where it is a run of a list of the file's metadata (`Row::floats`): its values, written as they are (in bf16 where every one is a bf16 value).
+    pub floats: Option<Vec<f32>>,
+    /// Where the file stores it turned (`Op::Turn`): its row `i` is the stored tensor's column `i` (`rows - 1 - i` where true), read whole; a stack of
+    /// `batch` matrices each turned, read a matrix at a time.
     pub turn: Option<bool>,
+    /// The matrices it is a stack of, each turned (`turn`): 1 for one matrix.
+    pub batch: u64,
     /// Where the file spreads its rows over several tensors (`Op::Spread`): each row's stored tensor (an index of the file's table) and its row there.
     pub gather: Vec<(usize, u64)>,
 }
@@ -2221,7 +2488,9 @@ impl Out {
             values: Values::Stored,
             join: Vec::new(),
             ints: None,
+            floats: None,
             turn: None,
+            batch: 1,
             gather: Vec::new(),
         }
     }
@@ -2405,11 +2674,13 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
         let mut views: Vec<View> = Vec::new();
         match row.splits.iter().find_map(|(p, parts)| matches(p, &t.name).map(|l| (l, parts))) {
             Some((layer, parts)) => {
+                // (a merged matrix along its rows; a vector of scalars joined end to end along its one dimension)
                 let n = shape.len();
-                if n < 2 {
-                    return Err(Refusal::new(format!("{}: {shape:?}, where a merged matrix is", t.name), ""));
+                if n == 0 {
+                    return Err(Refusal::new(format!("{}: {shape:?}, where a merged matrix or vector is", t.name), ""));
                 }
-                let rows = shape[n - 2];
+                let axis = n.saturating_sub(2);
+                let rows = shape[axis];
                 let mut at = 0u64;
                 for (i, (name, dim)) in parts.iter().enumerate() {
                     let r = if i + 1 == parts.len() {
@@ -2422,7 +2693,7 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                         return Err(Refusal::new(format!("{}: its {rows} rows are not its parts' as the config makes them", t.name), ""));
                     };
                     let mut s = shape.clone();
-                    s[n - 2] = r;
+                    s[axis] = r;
                     let name = layer.map_or(name.to_string(), |l| name.replace("{L}", &l.to_string()));
                     views.push(View { name, layer, src, shape: s, steps: vec![Step::Part { rows, from: at, to: at + r }] });
                     at += r;
@@ -2503,8 +2774,12 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                     Op::With(_) | Op::Spread { .. } => {}
                     Op::Conv => conv = true,
                     Op::Turn { flip } => {
-                        if v.shape.len() != 2 || !steps.is_empty() {
-                            return Err(Refusal::new(format!("{}: {:?}, where a matrix stored turned is [columns, rows]", v.name, v.shape), ""));
+                        // (a matrix, or matrices stacked (an expert a matrix): each turned)
+                        if !matches!(v.shape.len(), 2 | 3) || !steps.is_empty() || (v.shape.len() == 3 && flip) {
+                            return Err(Refusal::new(
+                                format!("{}: {:?}, where a matrix stored turned is [columns, rows] (or a stack of them, not flipped)", v.name, v.shape),
+                                "",
+                            ));
                         }
                         turn = Some(flip);
                     }
@@ -2589,7 +2864,11 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                 continue;
             }
             if let Some(flip) = turn {
-                // (the release's [R, C], its rows the stored columns)
+                // (the release's [R, C], its rows the stored columns; a stack's [E, R, C], each matrix's rows its stored columns)
+                if let [e, c, r] = v.shape[..] {
+                    out.push(Out { values, turn: Some(false), batch: e, ..Out::of(name, vec![e, r, c], v.src, e * r, c) });
+                    continue;
+                }
                 let (r, c) = (v.shape[1], v.shape[0]);
                 out.push(Out { values, turn: Some(flip), ..Out::of(name, vec![r, c], v.src, r, c) });
                 continue;
@@ -2681,6 +2960,21 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
         }
         let n = ints.len() as u64;
         out.push(Out { ints: Some(ints), ..Out::of(hf.replace("{L}", &(l - 1).to_string()), vec![n], 0, n, 1) });
+    }
+    // the release's float tensors the file holds as runs of a list of its metadata
+    for &(key, hf, from, len) in row.floats {
+        let list = g.get(&format!("{arch}.{key}")).ok_or_else(|| no(arch, key))?;
+        let vals: Vec<f32> = list
+            .as_array()
+            .filter(|a| a.len() <= 1 << 16)
+            .and_then(|a| a.iter().map(|x| x.as_f64().map(|f| f as f32)).collect())
+            .ok_or_else(|| Refusal::new(format!("{arch}.{key}: not a list of numbers"), ""))?;
+        let run = from.checked_add(len).and_then(|end| vals.get(from..end)).filter(|r| !r.is_empty());
+        let Some(run) = run else {
+            return Err(Refusal::new(format!("{arch}.{key}: {} values, where {hf} is its {len} from the {from}th", vals.len()), ""));
+        };
+        let n = len as u64;
+        out.push(Out { floats: Some(run.to_vec()), ..Out::of(hf.to_string(), vec![n], 0, n, 1) });
     }
     // the stored tensors no name aligned: each to the one tensor of the description at its layer (of no layer: of none) that nothing gave and that has its
     // shape, where there is one
@@ -2951,6 +3245,7 @@ mod tests {
             || name.contains("ssm_conv1d")
             || name.contains(".indexer.")
             || name.contains(".hc_")
+            || name.contains(".attn_vha")
             // (Inkling 2's: the converter keeps its convolutions, clips, depth mix's and loop's tensors in f32)
             || name.ends_with("_conv.weight")
             || name.ends_with("_clip.weight")
@@ -3047,6 +3342,17 @@ mod tests {
                 m.insert(key.to_string(), Meta::U64s(t.ints.as_ref().unwrap().iter().map(|&x| x as u64).collect()));
             }
         }
+        // (the release's float tensors the converter writes as runs of one list of the metadata: `Row::floats`)
+        for &(key, hf, from, len) in row.floats {
+            if let Some(t) = ts.get(hf) {
+                let list = match m.entry(key.to_string()).or_insert_with(|| Meta::F32s(Vec::new())) {
+                    Meta::F32s(l) => l,
+                    _ => unreachable!(),
+                };
+                list.resize(list.len().max(from + len), 0.0);
+                list[from..from + len].copy_from_slice(&t.v);
+            }
+        }
         // (two passes: a value at the layers of a kind needs the kinds)
         for pass in 0..2 {
             for (path, get) in &keys {
@@ -3104,6 +3410,12 @@ mod tests {
                     (Get::Floats(k), 0) => {
                         if let Some(a) = v.and_then(Value::as_array) {
                             m.insert(k.into(), Meta::F32s(a.iter().map(|x| x.as_f64().unwrap() as f32).collect()));
+                        }
+                    }
+                    (Get::Ints(k, pairs), 0) => {
+                        if let Some(a) = v.and_then(Value::as_array) {
+                            let file = |i: i64| pairs.iter().find(|p| p.1 == i).map_or(i, |p| p.0) as i32;
+                            m.insert(k.into(), Meta::Ints(a.iter().map(|x| file(x.as_i64().unwrap())).collect()));
                         }
                     }
                     (Get::Period(k), 0) => {
@@ -3449,6 +3761,20 @@ mod tests {
                                 }
                             }
                             v = w;
+                        }
+                        Op::Turn { .. } if shape.len() == 3 => {
+                            // (a stack's matrices each turned: the release's [E, R, C] stored [E, C, R])
+                            let (e, r, c) = (shape[0] as usize, shape[1] as usize, shape[2] as usize);
+                            let mut w = vec![0.0; v.len()];
+                            for x in 0..e {
+                                for i in 0..r {
+                                    for j in 0..c {
+                                        w[x * r * c + j * r + i] = v[x * r * c + i * c + j];
+                                    }
+                                }
+                            }
+                            v = w;
+                            shape = vec![e as u64, c as u64, r as u64];
                         }
                         Op::Turn { flip } => {
                             // (the release's [R, C] stored [C, R], its rows reversed where flipped)
@@ -3841,6 +4167,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A family whose GGUF form is the converter's merged one (`Row::merged`): its release (`cfg`, random weights) and the file the converter makes of
+    /// it, which `merge` makes of the release as the converter does (the merged config, with the key the reading writes, and the merged tensors under
+    /// the names the description of that form reads, the others as released). The file reads to that form: the config it makes describes as the merged
+    /// config does, its tensors are the merged ones bit for bit, and its row of the support table is the release's; and the reference backend's logits
+    /// of the file are the release's within `bound`, a model's whole difference coming from the merge alone. The largest difference, and the largest
+    /// logit, are returned.
+    #[allow(clippy::type_complexity)]
+    fn merged_round_trip(arch: &str, cfg: Value, merge: &dyn Fn(&Value, &BTreeMap<String, T>) -> (Value, BTreeMap<String, T>), bound: f32) -> (f32, f32) {
+        let row = row(arch).unwrap();
+        assert!(!row.merged.is_empty(), "{arch}: a row of a merged form");
+        let dir = temp(&format!("merged-{arch}"));
+        let ts = release(&cfg, &[], 0x5eed_0000 + arch.len() as u64);
+        write_release(&dir.join("release"), &cfg, &ts);
+        let (mcfg, mts) = merge(&cfg, &ts);
+        let (meta, tensors) = convert(row, &mcfg, &mts, &[], false);
+        let file = dir.join(format!("{arch}-BF16.gguf"));
+        std::fs::write(&file, gguf_bytes(&meta, &tensors)).unwrap();
+        let said = std::cell::RefCell::new(Vec::new());
+        let out = crate::gguf::materialize(&file, &dir.join("cache"), &|l| said.borrow_mut().push(l.to_string())).unwrap_or_else(|e| panic!("{arch}: {e}"));
+        // (said when it is read, and kept for every command that names the weights)
+        assert!(said.borrow().iter().any(|l| l.contains("the converter's merged form, not the release's weights")), "{arch}: {:?}", said.borrow());
+        assert_eq!(crate::gguf::merged_of(&out.to_string_lossy()).as_deref(), Some(row.merged), "{arch}");
+        // the description: the merged form's
+        let mine: Value = serde_json::from_str(&std::fs::read_to_string(out.join("config.json")).unwrap()).unwrap();
+        let (a, b) =
+            (crate::runtime::describe::describe(&mcfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{arch}: {}", e.msg)));
+        assert_eq!(text(&b), text(&a), "{arch}: the GGUF's description is not the merged form's");
+        assert_ne!(text(&b), text(&crate::runtime::describe::describe(&cfg).unwrap()), "{arch}: the merged form is described as the release");
+        assert_eq!(
+            crate::support::family(&mine.to_string(), "m").map_err(|r| r.what),
+            crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what),
+            "{arch}"
+        );
+        // the tensors: the merged ones, bit for bit
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&out).unwrap();
+        let names: std::collections::BTreeSet<&str> = ck.names().collect();
+        assert_eq!(names, mts.keys().map(String::as_str).collect(), "{arch}: the tensors");
+        for (n, t) in &mts {
+            let (_, info) = ck.get(n).unwrap();
+            assert_eq!((&info.shape, info.dtype.as_str()), (&t.shape, if t.wide { "F32" } else { "BF16" }), "{arch}: {n}");
+            assert!(crate::formats::tensor(&ck, n).unwrap().1 == t.v, "{arch}: {n}: its values are not the merged form's");
+        }
+        // the logits: the release's within the bound
+        let (x, y) = (logits(&dir.join("release")), logits(&out));
+        let worst = x.iter().flatten().zip(y.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let top = x.iter().flatten().map(|a| a.abs()).fold(0.0f32, f32::max);
+        assert!(worst <= bound, "{arch}: the logits differ by {worst} (the largest {top}), past {bound}");
+        assert!(x.iter().zip(&y).all(|(a, b)| argmax(a) == argmax(b)), "{arch}: a likeliest token differs");
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("{arch}: the merged form's logits within {worst:e} of the release's (the largest {top})");
+        (worst, top)
+    }
+
+    fn argmax(v: &[f32]) -> usize {
+        v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0
+    }
+
+    /// An f32 tensor of the merged form.
+    fn wide(shape: Vec<u64>, v: Vec<f32>) -> T {
+        T { shape, wide: true, v, ints: None }
+    }
+
+    /// Ergo's GGUF (`ergo`), as llama.cpp's converter writes it: each residual gate folded into the norm after its block. The converter's arithmetic in
+    /// f32 (b = sigmoid(s); the norm's weight w b; the residual's factor sqrt(1 - b^2)), as the Hub's file holds it (its values are these, to 1.3e-7
+    /// relative, read by range reads against the release's). The file's model is the release's within f32 rounding of those two factors: the bound,
+    /// 1e-4 on logits of about 1 (a few ulps of each factor through four layers; the measured difference is printed), and the likeliest token of each
+    /// position the same.
+    #[test]
+    fn an_ergo_gguf_is_the_release_folded() {
+        let mut cfg = manifest("ergo");
+        // (the layers' sorts as a list, as the file's sliding window's pattern says them: the same as the release's every second layer)
+        let layers = cu(&cfg, "num_hidden_layers");
+        let every = cu(&cfg, "global_attention_every_n_layers");
+        cfg["layer_types"] = (0..layers).map(|l| if (l + 1) % every != 0 { "sliding_attention" } else { "full_attention" }).collect();
+        let fold = |cfg: &Value, ts: &BTreeMap<String, T>| {
+            let mut c = cfg.clone();
+            c["residual_gates_folded"] = true.into();
+            let mut out = BTreeMap::new();
+            for (n, t) in ts {
+                let Some(p) = n.strip_suffix("_residual.scale") else {
+                    if !(n.ends_with("post_attention_norm.weight") || n.ends_with("post_ffn_norm.weight")) {
+                        out.insert(n.clone(), T { shape: t.shape.clone(), wide: t.wide, v: t.v.clone(), ints: None });
+                    }
+                    continue;
+                };
+                let w = &ts[&format!("{p}_norm.weight")];
+                let (folded, factor) = fold_ergo_gate(&t.v, &w.v);
+                out.insert(format!("{p}_residual.factor"), wide(t.shape.clone(), factor));
+                out.insert(format!("{p}_norm.folded_weight"), wide(w.shape.clone(), folded));
+            }
+            (c, out)
+        };
+        merged_round_trip("ergo", cfg, &fold, 1e-4);
+    }
+
+    /// ERNIE 5.5's GGUF (`ernie5_5`), as llama.cpp's converter writes it: each layer's heads' mix held as the one matrix I + V U^T, computed and stored
+    /// in f32 (the Hub's file holds these values, to 6e-8, read by range reads against the release's U and V). The file's model is the release's within
+    /// f32 rounding of that matrix: the bound, 1e-4 on logits of about 1 (the measured difference is printed), the likeliest token the same. The
+    /// release's drafter is not written by the converter and not read.
+    #[test]
+    fn an_ernie_gguf_is_the_release_with_its_heads_mix_whole() {
+        let mut cfg = manifest("ernie");
+        for k in ["dspark_block_size", "dspark_markov_rank", "dspark_noise_token_id", "dspark_target_layer_ids"] {
+            cfg.as_object_mut().unwrap().remove(k);
+        }
+        // (one kv_lora_rank in the file for both sorts of layer, as the release's are)
+        cfg["hybrid_mla_kv_lora_rank"] = cfg["kv_lora_rank"].clone();
+        let whole = |cfg: &Value, ts: &BTreeMap<String, T>| {
+            let mut c = cfg.clone();
+            c["head_mix_whole"] = true.into();
+            let mut out = BTreeMap::new();
+            for (n, t) in ts {
+                if n.ends_with("vha_postmix_V") {
+                    continue;
+                }
+                let Some(p) = n.strip_suffix("vha_postmix_U") else {
+                    out.insert(n.clone(), T { shape: t.shape.clone(), wide: t.wide, v: t.v.clone(), ints: None });
+                    continue;
+                };
+                let (h, r) = (t.shape[0] as usize, t.shape[1] as usize);
+                let m = whole_head_mix(&t.v, &ts[&format!("{p}vha_postmix_V")].v, h, r);
+                out.insert(format!("{p}vha_mix"), wide(vec![h as u64, h as u64], m));
+            }
+            (c, out)
+        };
+        merged_round_trip("ernie5_5", cfg, &whole, 1e-4);
+    }
+
     fn runtime_config(name: &str) -> Value {
         crate::runtime::reference::testing::Fixture::load(name).j["config"].clone()
     }
@@ -4074,6 +4528,84 @@ mod tests {
         let release = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
         let of = |t: &crate::sizes::Table| t.rows.iter().map(|r| (r.name.clone(), r.shape.clone())).collect::<BTreeMap<_, _>>();
         assert_eq!(of(&crate::sizes::Table::from_gguf(&outs)), of(&release), "{gguf}: the tensors");
+    }
+
+    /// A released GGUF in a converter's merged form (`Row::merged`), its recorded header read by its family's row, against the recorded header of the
+    /// release: the config its metadata makes describes as the release's config in that form does (`change`: the key the reading writes, and what the
+    /// file does not hold), it runs under the same row of the support table, and its tensors are the release's as `rename` makes them of that form,
+    /// name for name at their shapes.
+    #[allow(clippy::type_complexity)]
+    fn a_recorded_gguf_is_its_merged_release(
+        gguf: &str,
+        release: &str,
+        family: &str,
+        change: &dyn Fn(&mut Value),
+        rename: &dyn Fn(BTreeMap<String, Vec<u64>>) -> BTreeMap<String, Vec<u64>>,
+    ) {
+        let (g, record) = recorded_gguf_with(gguf);
+        let (row, mine, outs) = crate::gguf::read(&g, &|t| Gguf::recorded_values(&record, &t.name)).unwrap_or_else(|e| panic!("{gguf}: {}", e.what));
+        assert_eq!(row.family, family, "{gguf}");
+        assert!(!row.merged.is_empty(), "{gguf}");
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{release}.json"));
+        let h: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let mut cfg: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        change(&mut cfg);
+        let (a, b) =
+            (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{gguf}: {}", e.msg)));
+        assert!(text(&b) == text(&a), "{gguf}: the GGUF's description is not the release's merged form's:\n{mine:#}");
+        assert_eq!(
+            crate::support::family(&mine.to_string(), "m").map_err(|r| r.what),
+            crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what),
+            "{gguf}"
+        );
+        let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+        let of = |t: &crate::sizes::Table| t.rows.iter().map(|r| (r.name.clone(), r.shape.clone())).collect::<BTreeMap<_, _>>();
+        assert_eq!(of(&crate::sizes::Table::from_gguf(&outs)), rename(of(&table)), "{gguf}: the tensors");
+    }
+
+    /// ggml-org's Ergo GGUF (MXFP4, seven parts, made by llama.cpp's converter from the MXFP4 release), its header recorded: read as the bf16 release
+    /// in the converter's merged form (each residual gate folded into the norm after its block: `residual_gates_folded`), every tensor the release's at
+    /// its shape but the two a block the fold replaces (the folded weight of the norm after it and the residual's factor, at the release's shapes), its
+    /// routed experts' MXFP4 stacks each turned back to the release's [in, out].
+    #[test]
+    fn the_released_ergo_gguf_is_its_release_folded() {
+        let fold = |c: &mut Value| c["residual_gates_folded"] = true.into();
+        let rename = |t: BTreeMap<String, Vec<u64>>| -> BTreeMap<String, Vec<u64>> {
+            t.into_iter()
+                .map(|(n, s)| match (n.strip_suffix("_residual.scale"), n.strip_suffix("_norm.weight")) {
+                    (Some(p), _) => (format!("{p}_residual.factor"), s),
+                    (_, Some(p)) if p.ends_with(".post_attention") || p.ends_with(".post_ffn") => (format!("{p}_norm.folded_weight"), s),
+                    _ => (n, s),
+                })
+                .collect()
+        };
+        a_recorded_gguf_is_its_merged_release("Ergo-MXFP4", "Ergo-bf16", "Ergo", &fold, &rename);
+        // (DevQuasar's Q2_K file, made by the same converter from the bf16 release: its experts Q2_K and Q3_K, read the same)
+        a_recorded_gguf_is_its_merged_release("Ergo-bf16-Q2_K", "Ergo-bf16", "Ergo", &fold, &rename);
+    }
+
+    /// Xylolabs' ERNIE 5.5 GGUF (Q2_K, five parts), its header recorded: read as the release in the converter's merged form (each layer's heads' mix
+    /// held whole, I + V U^T: `head_mix_whole`), every tensor of the release's text model at its shape but each layer's U and V, which are one matrix of
+    /// the heads by the heads; the release's drafter, which the file does not hold, is not read.
+    #[test]
+    fn the_released_ernie_gguf_is_its_release_with_its_heads_mix_whole() {
+        let whole = |c: &mut Value| {
+            for k in ["dspark_block_size", "dspark_markov_rank", "dspark_noise_token_id", "dspark_target_layer_ids"] {
+                c.as_object_mut().unwrap().remove(k);
+            }
+            c["head_mix_whole"] = true.into();
+        };
+        let rename = |t: BTreeMap<String, Vec<u64>>| -> BTreeMap<String, Vec<u64>> {
+            let heads = |s: &[u64]| vec![s[0], s[0]];
+            t.into_iter()
+                .filter(|(n, _)| !n.starts_with("model.mtp.") && !n.ends_with("vha_postmix_V"))
+                .map(|(n, s)| match n.strip_suffix("vha_postmix_U") {
+                    Some(p) => (format!("{p}vha_mix"), heads(&s)),
+                    None => (n, s),
+                })
+                .collect()
+        };
+        a_recorded_gguf_is_its_merged_release("ERNIE-5.5-Flash-Preview-Q2_K", "ERNIE-5.5-Flash-Preview-BF16", "ERNIE 5.5", &whole, &rename);
     }
 
     #[test]

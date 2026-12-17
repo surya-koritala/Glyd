@@ -5483,6 +5483,16 @@ pub(crate) mod tests {
         run(&mut s);
         collect(&rx);
         assert_eq!(c.lengths(), [(1024, 1)], "all given back");
+        // (the profile fitted from the run's own steps: a step's terms, and a step's time for one row and for the most rows at the length above)
+        let status = crate::monitor::json("m", 1024, false, &rt);
+        let v: serde_json::Value = serde_json::from_str(&status).unwrap();
+        let p = &v["capacity"]["profile"];
+        assert!(p["decode_steps"].as_f64().unwrap() >= 8.0 && p["decode_step_ms"]["base"].as_f64().is_some(), "{status}");
+        assert_eq!(
+            p["decode"].as_array().unwrap().iter().map(|d| (d["rows"].as_u64(), d["context"].as_u64())).collect::<Vec<_>>(),
+            [(Some(1), Some(1024)), (Some(4), Some(1024))],
+            "{status}"
+        );
     }
 
     /// The tokens a request got and how its sequence ended.
