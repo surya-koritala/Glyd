@@ -586,8 +586,8 @@ impl Drop for StageWorker {
 /// GLY-190: a stage daemon's one runtime, registered with the registry fence once, which the
 /// registry maintains and revokes as a whole. Each request's `StageWorker` shares it with its
 /// own plan, at most `slots` at once.
-// ponytail: each plan reserves its stage's bytes (weights included), so the engine-bytes
-// limit must allow `slots` of them; a shared-weights reservation would be exact.
+/// A placed stage's runtime (`Worker::place`, #1308) holds the stage's own bytes once, and each
+/// plan only its own; an unplaced one has each plan reserve the stage's whole figure.
 pub struct StageRuntime {
     inner: Arc<Mutex<RuntimeWorker>>,
 }

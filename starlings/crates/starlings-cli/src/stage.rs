@@ -192,7 +192,7 @@ fn supervise(
                             continue;
                         }
                         runtime = None;
-                        let worker = starlings_core::Worker::new(
+                        let mut worker = starlings_core::Worker::new(
                             identity.node(),
                             identity.cluster(),
                             route.engine_bytes_limit.0,
@@ -200,6 +200,11 @@ fn supervise(
                             starlings_protocol::FixtureMode::Reject,
                         )
                         .map_err(|_| "STAGE_RUNTIME_FAILED")?;
+                        // #1308: the stage's own memory, once, for every session; a request
+                        // reserves only its own (within what is left of the limit).
+                        worker
+                            .place(route.stage_bytes.0)
+                            .map_err(|_| "STAGE_PLACEMENT_FAILED")?;
                         // The last epoch's runtime may outlive its requests for a moment: this
                         // connection is then dropped and the coordinator's next one finds it gone.
                         let Ok(made) = starlings_security::StageRuntime::new(

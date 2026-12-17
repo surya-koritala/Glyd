@@ -1389,3 +1389,83 @@ fn whole_request_has_one_invocation_and_retains_capacity_until_trusted_drain() {
         );
     }
 }
+
+/// #1308: a placed stage holds its own memory once; each request's lease holds only its own (the
+/// plan stage's scratch), so two requests fit where the stage takes more than half of what the
+/// machine has, and the bound on what a peer can make the machine reserve stays.
+#[test]
+fn a_placed_stage_holds_its_memory_once_and_each_lease_only_its_own() {
+    const MIB: u64 = 1 << 20;
+    // The example plan's stage: 1 MiB each of resident, state, scratch and safety (4 MiB).
+    let with = |n: u64, bytes: u64| Lease {
+        lease_id: id(500 + n),
+        reserved_bytes: Decimal(bytes),
+        ..lease()
+    };
+    let commit = |w: &mut Worker, n: u64, l: &Lease| {
+        w.apply(
+            &request(
+                n,
+                Operation::Commit {
+                    lease_id: l.lease_id,
+                },
+            ),
+            0,
+        )
+    };
+    // Before: each lease reserves the stage's whole figure; the second of two does not fit.
+    let mut w = Worker::new(id(1), plan().cluster_id, 5 * MIB, 1, MODE).unwrap();
+    w.apply(&request(2000, prepare(with(1, 4 * MIB))), 0)
+        .unwrap();
+    assert_eq!(
+        w.apply(&request(2001, prepare(with(2, 4 * MIB))), 0),
+        Err(CoreError::Capacity)
+    );
+    // Placed: the stage's 3 MiB once, 1 MiB a request.
+    let mut w = Worker::new(id(1), plan().cluster_id, 5 * MIB, 1, MODE).unwrap();
+    assert_eq!(w.place(6 * MIB), Err(CoreError::Capacity));
+    w.place(3 * MIB).unwrap();
+    assert_eq!(w.place(3 * MIB), Err(CoreError::State));
+    assert_eq!((w.placed_bytes(), w.reserved_bytes()), (3 * MIB, 0));
+    // A lease of the stage's whole figure, or a plan that says another figure for the stage, is
+    // refused.
+    assert_eq!(
+        w.apply(&request(2010, prepare(with(3, 4 * MIB))), 0),
+        Err(CoreError::Invalid)
+    );
+    let mut other = plan();
+    other.stages[0].resident_bytes = Decimal(MIB / 2);
+    other.plan_digest =
+        canonical_digest(&serde_json::to_value(&other).unwrap(), "plan_digest").unwrap();
+    let mut l = with(4, MIB);
+    l.plan_digest = other.plan_digest.clone();
+    let asked = Operation::Prepare {
+        plan: Box::new(other),
+        lease: Box::new(l),
+    };
+    assert_eq!(w.apply(&request(2011, asked), 0), Err(CoreError::Invalid));
+    // Two requests at once, each its own 1 MiB; a third is past the machine's 5 MiB.
+    for n in [5, 6] {
+        w.apply(&request(2020 + n, prepare(with(n, MIB))), 0)
+            .unwrap();
+        commit(&mut w, 2030 + n, &with(n, MIB)).unwrap();
+    }
+    assert_eq!(w.reserved_bytes(), 2 * MIB);
+    assert_eq!(
+        w.apply(&request(2040, prepare(with(7, MIB))), 0),
+        Err(CoreError::Capacity)
+    );
+    // A request that ends gives its own back; the stage's stays.
+    w.apply(
+        &request(
+            2041,
+            Operation::Release {
+                lease_id: with(5, MIB).lease_id,
+            },
+        ),
+        0,
+    )
+    .unwrap();
+    assert_eq!((w.placed_bytes(), w.reserved_bytes()), (3 * MIB, MIB));
+    w.apply(&request(2042, prepare(with(7, MIB))), 0).unwrap();
+}
