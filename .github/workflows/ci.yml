@@ -371,7 +371,7 @@ jobs:
               fi
               # (the push of a batch's merge builds and tests nothing again: the batch's gate ran them on this tree; where the range holds any other
               # push, a pull request merged by its author, everything by its paths)
-              if git log --first-parent --format=%s "$base..HEAD" 2> /dev/null | grep -q . && ! git log --first-parent --format=%s "$base..HEAD" | grep -Evq '^Merge pull request #[0-9]+ from [^ ]+/land/'; then
+              if [ "$base" != "$empty" ] && git log --first-parent --format=%s "$base..HEAD" 2> /dev/null | grep -q . && ! git log --first-parent --format=%s "$base..HEAD" | grep -Evq '^Merge pull request #[0-9]+ from [^ ]+/land/'; then
                 batched="tests codec engine kernels ibis starlings"
                 echo "::notice::landing batches' merges alone: their builds and tests ran on the batches; the slow checks run here"
               fi ;;
