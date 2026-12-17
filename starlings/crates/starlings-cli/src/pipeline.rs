@@ -266,6 +266,20 @@ impl Steps {
 fn at<T>(step: &'static str, result: Result<T>) -> Result<T> {
     result.inspect_err(|error| eprintln!("PIPELINE_STEP_FAILED step={step} reason={error:?}"))
 }
+/// A stage engine's reply while it loads; where the engine refused the request, its own words go
+/// to the daemon's log (`STAGE_ENGINE_REFUSED`), so a stage that does not load says why.
+fn refused<R: std::io::Read, W: std::io::Write>(
+    reply: std::result::Result<Event, partial::Error>,
+    worker: &glyd::Worker<R, W>,
+    step: &str,
+) -> Result<Event> {
+    reply.map_err(|error| {
+        if let Some(words) = worker.last_error() {
+            eprintln!("STAGE_ENGINE_REFUSED step={step} error=\"{words}\"");
+        }
+        engine_error(error)
+    })
+}
 fn engine_error(error: partial::Error) -> Error {
     match error {
         partial::Error::Invalid => Error::Invalid,
@@ -484,21 +498,21 @@ impl Warm {
         )
         .map_err(engine_error)?;
         worker.describe().map_err(engine_error)?;
-        let Event::Described = worker.receive().map_err(engine_error)? else {
+        let Event::Described = refused(worker.receive(), &worker, "describe")? else {
             return Err(Error::Invalid);
         };
         worker.prepare().map_err(engine_error)?;
-        let Event::Prepared(allocation) = worker.receive().map_err(engine_error)? else {
+        let Event::Prepared(allocation) = refused(worker.receive(), &worker, "prepare")? else {
             return Err(Error::Invalid);
         };
         worker.commit().map_err(engine_error)?;
-        let Event::Committed = worker.receive().map_err(engine_error)? else {
+        let Event::Committed = refused(worker.receive(), &worker, "commit")? else {
             return Err(Error::Invalid);
         };
         if first {
             // The first tokenize loads the tokenizer; keep that out of a request's Count.
             worker.tokenize("").map_err(engine_error)?;
-            let Event::Tokens(_) = worker.receive().map_err(engine_error)? else {
+            let Event::Tokens(_) = refused(worker.receive(), &worker, "tokenize")? else {
                 return Err(Error::Invalid);
             };
         }

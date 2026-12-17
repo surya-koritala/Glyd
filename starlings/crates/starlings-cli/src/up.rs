@@ -1036,14 +1036,36 @@ fn wait(
 }
 fn stage_ready(dir: &Path) -> Result<bool> {
     let service = cli(dir, &["cluster", "service"]).unwrap_or_default();
-    let state = service
+    let service = service
         .strip_prefix("SERVICE: ")
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim()).ok())
-        .map(|s| s["state"].as_str().unwrap_or_default().to_owned())
         .unwrap_or_default();
+    let state = service["state"].as_str().unwrap_or_default();
     if state == "failed" {
+        // (the engine's own words, where it refused, are the log's STAGE_ENGINE_REFUSED line)
+        let why = std::fs::read_to_string(dir.join("daemon.log"))
+            .unwrap_or_default()
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("STAGE_ENGINE_REFUSED "))
+            .map(str::to_owned)
+            .or_else(|| service["error"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        // (the line is this machine's own, its engine's words escaped there; control characters
+        // are escaped again in case, and it is cut short)
+        let why: String = why
+            .chars()
+            .flat_map(|c| {
+                if c.is_control() {
+                    c.escape_debug().collect::<Vec<_>>()
+                } else {
+                    vec![c]
+                }
+            })
+            .take(400)
+            .collect();
         return Err(format!(
-            "stage in {} did not load; see its daemon.log",
+            "stage in {} did not load ({why}); see its daemon.log",
             dir.display()
         ));
     }
