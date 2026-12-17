@@ -585,7 +585,7 @@ mod tests {
         for (path, extra) in [
             (format!("/v1/health?challenge=abc&port={p}"), ""),
             (format!("/health?challenge=abc&port={}", p ^ 1), ""),
-            (format!("/health?challenge=abc"), ""),
+            ("/health?challenge=abc".to_string(), ""),
             (format!("/health?challenge=abc&port={p}"), "X-Glyd-Caller: 127.0.0.1 - 1 00\r\n"),
         ] {
             let raw = health(&path, extra);

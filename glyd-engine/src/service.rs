@@ -394,13 +394,7 @@ fn serve_proof_of(secret: &str, local: std::net::IpAddr, port: u16, challenge: &
 /// it names, so that `glyd kv` sends its key and its text to this account's own server alone. Only for a request from this computer's own address (`peer`),
 /// that reached the server on `local`, that names the server's own port (`port=`), and that did not come through the service (`via_service`: it carried a
 /// caller line). None otherwise, or with no challenge or no secret.
-pub(crate) fn serve_proof(
-    port: u16,
-    query: &str,
-    peer: Option<std::net::IpAddr>,
-    local: Option<std::net::IpAddr>,
-    via_service: bool,
-) -> Option<String> {
+pub(crate) fn serve_proof(port: u16, query: &str, peer: Option<std::net::IpAddr>, local: Option<std::net::IpAddr>, via_service: bool) -> Option<String> {
     let c = challenge_of(query)?;
     let asked: u16 = query.split('&').find_map(|kv| kv.strip_prefix("port="))?.parse().ok()?;
     if asked != port || via_service || !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
@@ -2974,7 +2968,11 @@ fn unchallenged(path: &str) -> String {
     match path.split_once('?') {
         Some((p, q)) if q.split('&').any(|kv| kv.starts_with("challenge=")) => {
             let kept: Vec<&str> = q.split('&').filter(|kv| !kv.starts_with("challenge=")).collect();
-            if kept.is_empty() { p.to_string() } else { format!("{p}?{}", kept.join("&")) }
+            if kept.is_empty() {
+                p.to_string()
+            } else {
+                format!("{p}?{}", kept.join("&"))
+            }
         }
         _ => path.to_string(),
     }
