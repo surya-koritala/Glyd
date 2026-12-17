@@ -525,6 +525,14 @@ pub fn worker(a: &Args) -> Result<()> {
 
 /// A worker's setup from its command line (`worker`'s flags): the model as its stages are cut (`Model::load`, refused in words where they are not), the stage,
 /// the limits. Nothing is loaded and no GPU is asked.
+/// A run_chunk's token ids, each below the vocabulary's `vocab`: refused, not cut to 32 bits (an id of 2^32 + 5 is not 5).
+fn token_ids(ids: &[u64], vocab: usize) -> Result<Vec<u32>> {
+    ids.iter()
+        .map(|&x| u32::try_from(x).ok().filter(|&t| (t as usize) < vocab))
+        .collect::<Option<Vec<u32>>>()
+        .ok_or_else(|| Error(format!("tokens: token ids, each below the vocabulary's {vocab}")))
+}
+
 fn setup_of(a: &Args) -> Result<Setup> {
     let spec = a.flag("model").ok_or_else(|| Error("--model MODEL[:level] (a directory, or a Hub id in the cache)".into()))?;
     let (dir, layout) = resolve(spec)?;
@@ -557,14 +565,13 @@ fn setup_of(a: &Args) -> Result<Setup> {
     }
     let boundary = model.boundary();
     let bytes_per_row: usize = boundary.iter().map(|x| 2 * x.2).sum();
-    if o.chunk * bytes_per_row > MAX_BODY {
-        return err(format!(
-            "--chunk {}: a chunk's boundary takes {} bytes ({bytes_per_row} a row), more than a frame's {MAX_BODY}",
-            o.chunk,
-            o.chunk * bytes_per_row
-        ));
-    }
-    let max_body = (o.chunk * bytes_per_row).max(model.desc.vocab * 2 * head_rows).min(MAX_BODY);
+    // (in checked arithmetic: a product that wraps would pass the check)
+    let chunk_bytes = o
+        .chunk
+        .checked_mul(bytes_per_row)
+        .filter(|&b| b <= MAX_BODY)
+        .ok_or_else(|| Error(format!("--chunk {}: a chunk's boundary takes more than a frame's {MAX_BODY} bytes ({bytes_per_row} a row)", o.chunk)))?;
+    let max_body = chunk_bytes.max(model.desc.vocab.saturating_mul(2).saturating_mul(head_rows)).min(MAX_BODY);
     let tokens_in = !st.first && super::reads_tokens(&model.desc, st.layers);
     Ok(Setup {
         level: level_name(&dir, layout)?,
@@ -947,14 +954,8 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 (true, Some(v)) => v.as_u64().ok_or_else(|| Error("head_rows: a number of rows".into()))? as usize,
             };
             let (tokens, n) = if s.st.first {
-                let t: Vec<u32> = f
-                    .head
-                    .get("tokens")
-                    .and_then(Value::as_u64s)
-                    .ok_or_else(|| Error("the first stage's run_chunk needs tokens".into()))?
-                    .into_iter()
-                    .map(|x| x as u32)
-                    .collect();
+                let t = f.head.get("tokens").and_then(Value::as_u64s).ok_or_else(|| Error("the first stage's run_chunk needs tokens".into()))?;
+                let t = token_ids(&t, s.model.desc.vocab)?;
                 let n = t.len();
                 (t, n)
             } else {
@@ -963,8 +964,8 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
                 let given = f.head.get("tokens").filter(|v| !matches!(v, Value::Null));
                 let t = match (s.tokens_in, given) {
                     (true, Some(v)) => {
-                        let t: Vec<u32> = v.as_u64s().ok_or_else(|| Error("tokens: token ids".into()))?.into_iter().map(|x| x as u32).collect();
-                        if t.len() != n || t.iter().any(|&x| x as usize >= s.model.desc.vocab) {
+                        let t = token_ids(&v.as_u64s().ok_or_else(|| Error("tokens: token ids".into()))?, s.model.desc.vocab)?;
+                        if t.len() != n {
                             return err(format!("tokens: the chunk's {n} token ids, each below the vocabulary's {}", s.model.desc.vocab));
                         }
                         t
@@ -2494,6 +2495,16 @@ mod tests {
 
     fn frame(id: &str, op: &str, body: &[u8]) -> Frame {
         Frame { head: obj(vec![("op", text(op)), ("id", text(id))]), body: body.to_vec() }
+    }
+
+    /// A run_chunk's token ids are refused past the vocabulary and past 32 bits, never cut to them (2^32 + 5 is not 5).
+    #[test]
+    fn token_ids_past_the_vocabulary_or_32_bits_are_refused() {
+        assert_eq!(token_ids(&[0, 5, 99], 100).unwrap(), vec![0, 5, 99]);
+        assert!(token_ids(&[100], 100).is_err());
+        assert!(token_ids(&[(1u64 << 32) + 5], 100).is_err());
+        assert!(token_ids(&[u64::MAX], usize::MAX).is_err());
+        assert!(token_ids(&[], 100).unwrap().is_empty());
     }
 
     /// A tokenize's messages: system, user and assistant turns, the last a user's; any other role, a missing content, no turns or a last turn not the user's

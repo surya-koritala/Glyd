@@ -7,6 +7,12 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+/// The client side of TLS that `--tls-ca` makes (none on WebAssembly, where nothing connects).
+#[cfg(not(target_arch = "wasm32"))]
+pub type TlsClient = std::sync::Arc<rustls::ClientConfig>;
+#[cfg(target_arch = "wasm32")]
+pub type TlsClient = ();
+
 /// The port `glyd serve` listens on where it is not told another: 8000, or the next free one up to 8020 (`cli::listen`).
 pub const DEFAULT_PORT: u16 = 8000;
 
@@ -28,19 +34,70 @@ const TOOLS: &[(&str, &str)] = &[
 pub struct Found {
     pub host: String,
     pub port: u16,
+    /// Found over TLS (`--tls-ca`): the file of the authority that signed the server's certificate, which the lines name for the programs to trust.
+    pub tls_ca: Option<String>,
     pub model: String,
 }
 
 /// A request's answer: (the status, the body).
-fn get(addr: SocketAddr, host: &str, path: &str, key: Option<&str>) -> Option<(u16, String)> {
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(400)).ok()?;
+fn get(addr: SocketAddr, host: &str, path: &str, key: Option<&str>, tls: Option<&TlsClient>) -> Option<(u16, String)> {
+    let s = TcpStream::connect_timeout(&addr, Duration::from_millis(400)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    let auth = key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n"));
-    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n").as_bytes()).ok()?;
-    let mut out = String::new();
-    s.read_to_string(&mut out).ok()?;
+    s.set_write_timeout(Some(Duration::from_secs(3))).ok()?;
+    let req =
+        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{}Connection: close\r\n\r\n", key.map_or(String::new(), |k| format!("Authorization: Bearer {k}\r\n")));
+    let mut out = Vec::new();
+    match tls {
+        None => {
+            let mut s = s;
+            s.write_all(req.as_bytes()).ok()?;
+            s.read_to_end(&mut out).ok()?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        Some(()) => return None,
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(cfg) => {
+            // (the server's certificate checked against the authority given, for the name or address asked: never less)
+            // (`host` is the Host header's `name:port`: the name alone, an IPv6 address out of its brackets)
+            let bare = host.rsplit_once(':').map_or(host, |(h, _)| h).trim_start_matches('[').trim_end_matches(']');
+            let name = rustls::pki_types::ServerName::try_from(bare.to_string()).ok()?;
+            let mut t = rustls::StreamOwned::new(rustls::ClientConnection::new(cfg.clone(), name).ok()?, s);
+            t.write_all(req.as_bytes()).ok()?;
+            t.flush().ok()?;
+            // (a server that closes without TLS's close_notify still gave its whole answer: Connection: close)
+            let _ = t.read_to_end(&mut out);
+        }
+    }
+    let out = String::from_utf8_lossy(&out).into_owned();
     let (head, body) = out.split_once("\r\n\r\n")?;
     Some((head.split_whitespace().nth(1)?.parse().ok()?, body.to_string()))
+}
+
+/// The client side of TLS for `--tls-ca FILE`: the authorities in FILE (PEM) and no other, so a server is found over HTTPS only where its certificate is one
+/// of theirs for the name asked. Err: why the file does not do, in words.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn tls_client(file: &str) -> Result<TlsClient, String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let mut roots = rustls::RootCertStore::empty();
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_file_iter(file).and_then(|i| i.collect::<Result<_, _>>()).map_err(|e| format!("--tls-ca {file}: {e}"))?;
+    for c in certs {
+        roots.add(c).map_err(|e| format!("--tls-ca {file}: {e}"))?;
+    }
+    if roots.is_empty() {
+        return Err(format!("--tls-ca {file}: no certificate in it (PEM)"));
+    }
+    let cfg = rustls::ClientConfig::builder_with_provider(crate::server::tls::provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(std::sync::Arc::new(cfg))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn tls_client(file: &str) -> Result<TlsClient, String> {
+    Err(format!("--tls-ca {file}: no TLS here"))
 }
 
 /// What the server's refusal of a missing key says (`server::error_body`'s 401): the mark of a Glyd server among the programs on these ports.
@@ -59,13 +116,19 @@ fn plain_name(s: &str) -> bool {
 /// The server on `host`: at `port`, or where none is given at the first of 8000 to 8020, then 11434, that answers as Glyd does (`/v1/models` with `owned_by` glyd). `None` where there is none. Each port is asked without
 /// the key first, and the key goes only to a port whose refusal is a Glyd server's, on this computer's own address: another program on these ports is never sent it.
 pub fn find(host: &str, port: Option<u16>, key: Option<&str>) -> Option<Found> {
+    find_with(host, port, key, None)
+}
+
+/// `find`, over TLS where `tls` is given (`--tls-ca`: its file and its client side), else plain HTTP.
+pub fn find_with(host: &str, port: Option<u16>, key: Option<&str>, tls: Option<(&str, &TlsClient)>) -> Option<Found> {
+    let cfg = tls.map(|t| t.1);
     let ports: Vec<u16> = port.map_or((DEFAULT_PORT..=DEFAULT_PORT + 20).chain([OLLAMA_PORT]).collect(), |p| vec![p]);
     for p in ports {
         let Some(addr) = (host, p).to_socket_addrs().ok().and_then(|mut a| a.next()) else { continue };
         let at = format!("{host}:{p}");
-        let body = match get(addr, &at, "/v1/models", None) {
+        let body = match get(addr, &at, "/v1/models", None, cfg) {
             Some((200, body)) => body,
-            Some((401, refusal)) if refusal.contains(KEY_REFUSAL) && is_loopback(host) => match key.and_then(|k| get(addr, &at, "/v1/models", Some(k))) {
+            Some((401, refusal)) if refusal.contains(KEY_REFUSAL) && is_loopback(host) => match key.and_then(|k| get(addr, &at, "/v1/models", Some(k), cfg)) {
                 Some((200, body)) => body,
                 _ => continue,
             },
@@ -76,7 +139,7 @@ pub fn find(host: &str, port: Option<u16>, key: Option<&str>) -> Option<Found> {
         if let Some(m) = first.filter(|m| m.get("owned_by").and_then(|o| o.as_str()) == Some("glyd")) {
             // (a name that is not plain is the server's to say, not a shell's to read: the lines then say MODEL)
             let model = m.get("id").and_then(|i| i.as_str()).filter(|n| plain_name(n)).unwrap_or("").to_string();
-            return Some(Found { host: host.to_string(), port: p, model });
+            return Some(Found { host: host.to_string(), port: p, tls_ca: tls.map(|t| t.0.to_string()), model });
         }
     }
     None
@@ -85,19 +148,25 @@ pub fn find(host: &str, port: Option<u16>, key: Option<&str>) -> Option<Found> {
 /// The lines for `tool` against `f` (the server found, or the default address where none runs). `key`: the server has a key (the lines name the variable, never the key); `linux`: Docker on Linux, whose containers
 /// do not reach a server on this computer's own address except on the host's network.
 pub fn settings(tool: &str, f: &Found, key: bool, linux: bool) -> Option<String> {
-    let base = format!("http://{}:{}", f.host, f.port);
+    let scheme = if f.tls_ca.is_some() { "https" } else { "http" };
+    let base = format!("{scheme}://{}:{}", f.host, f.port);
+    // (over TLS: the programs trust the authority's file; a path that is not plain is the user's to give, as FILE)
+    let ca = f.tls_ca.as_deref().map(|c| if plain_name(c) { c } else { "FILE" });
+    let trust = ca.map_or(String::new(), |c| {
+        format!("# the server's certificate is signed by the authority in {c}: Python (httpx, requests) and curl read SSL_CERT_FILE, Node NODE_EXTRA_CA_CERTS\nexport SSL_CERT_FILE={c}\n")
+    });
     let k = if key { "$GLYD_API_KEY" } else { "none" };
     let model = if f.model.is_empty() { "MODEL" } else { f.model.as_str() };
     let name = model.rsplit('/').next().unwrap_or(model);
     Some(match tool {
         "openai" => format!(
-            "# OpenAI SDKs, LangChain (ChatOpenAI), aider, and the rest that read these:\nexport OPENAI_BASE_URL={base}/v1\nexport OPENAI_API_KEY={k}\n# the model name is any: the server answers with the one it runs ({model})\n# Python:  OpenAI(base_url=\"{base}/v1\", api_key=\"{k}\")\n"
+            "# OpenAI SDKs, LangChain (ChatOpenAI), aider, and the rest that read these:\n{trust}export OPENAI_BASE_URL={base}/v1\nexport OPENAI_API_KEY={k}\n# the model name is any: the server answers with the one it runs ({model})\n# Python:  OpenAI(base_url=\"{base}/v1\", api_key=\"{k}\")\n"
         ),
         "anthropic" => format!(
-            "# Claude Code and the Anthropic SDKs:\nexport ANTHROPIC_BASE_URL={base}\nexport ANTHROPIC_API_KEY={k}\nexport ANTHROPIC_MODEL={name}\nexport ANTHROPIC_SMALL_FAST_MODEL={name}\nclaude\n# Python:  Anthropic(base_url=\"{base}\", api_key=\"{k}\")\n"
+            "# Claude Code and the Anthropic SDKs:\n{trust}export ANTHROPIC_BASE_URL={base}\nexport ANTHROPIC_API_KEY={k}\nexport ANTHROPIC_MODEL={name}\nexport ANTHROPIC_SMALL_FAST_MODEL={name}\nclaude\n# Python:  Anthropic(base_url=\"{base}\", api_key=\"{k}\")\n"
         ),
         "ollama" => format!(
-            "# the ollama libraries and programs that read OLLAMA_HOST:\nexport OLLAMA_HOST={base}\n# Python:  ollama.Client(host=\"{base}\"{})\n# LangChain: ChatOllama(base_url=\"{base}\", model=\"{model}\")\n# (a program that wants Ollama's own port: glyd serve ... --ollama-port 11434)\n",
+            "# the ollama libraries and programs that read OLLAMA_HOST:\n{trust}export OLLAMA_HOST={base}\n# Python:  ollama.Client(host=\"{base}\"{})\n# LangChain: ChatOllama(base_url=\"{base}\", model=\"{model}\")\n# (a program that wants Ollama's own port: glyd serve ... --ollama-port 11434)\n",
             if key { ", headers={\"Authorization\": \"Bearer \" + os.environ[\"GLYD_API_KEY\"]}" } else { "" }
         ),
         "open-webui" => {
@@ -109,7 +178,7 @@ pub fn settings(tool: &str, f: &Found, key: bool, linux: bool) -> Option<String>
                 )
             } else {
                 format!(
-                    "# Open WebUI at http://localhost:3000 (Docker Desktop reaches this computer's own address as host.docker.internal):\ndocker run -d -p 3000:8080 --add-host=host.docker.internal:host-gateway -e OLLAMA_BASE_URL=http://host.docker.internal:{p} -e OPENAI_API_BASE_URL=http://host.docker.internal:{p}/v1{keys} -v open-webui:/app/backend/data --name open-webui ghcr.io/open-webui/open-webui:main\n",
+                    "# Open WebUI at http://localhost:3000 (Docker Desktop reaches this computer's own address as host.docker.internal):\ndocker run -d -p 3000:8080 --add-host=host.docker.internal:host-gateway -e OLLAMA_BASE_URL={scheme}://host.docker.internal:{p} -e OPENAI_API_BASE_URL={scheme}://host.docker.internal:{p}/v1{keys} -v open-webui:/app/backend/data --name open-webui ghcr.io/open-webui/open-webui:main\n",
                     p = f.port
                 )
             }
@@ -119,7 +188,8 @@ pub fn settings(tool: &str, f: &Found, key: bool, linux: bool) -> Option<String>
             if key { "YOUR_GLYD_API_KEY" } else { "none" }
         ),
         "curl" => format!(
-            "curl -s {base}/v1/chat/completions -H 'Content-Type: application/json'{} -d '{{\"model\":\"{name}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Say hi\"}}]}}'\n",
+            "curl -s{} {base}/v1/chat/completions -H 'Content-Type: application/json'{} -d '{{\"model\":\"{name}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Say hi\"}}]}}'\n",
+            ca.map_or(String::new(), |c| format!(" --cacert {c}")),
             if key { " -H \"Authorization: Bearer $GLYD_API_KEY\"" } else { "" }
         ),
         _ => return None,
@@ -156,7 +226,15 @@ pub fn connect(a: &Args) -> i32 {
         "openwebui" => "open-webui",
         t => t,
     });
-    let found = find(&host, port, key.as_deref());
+    let tls = match a.flag("tls-ca").map(|f| (f, tls_client(f))) {
+        None => None,
+        Some((f, Ok(cfg))) => Some((f.to_string(), cfg)),
+        Some((_, Err(e))) => {
+            eprintln!("glyd: connect {e}");
+            return 1;
+        }
+    };
+    let found = find_with(&host, port, key.as_deref(), tls.as_ref().map(|(f, c)| (f.as_str(), c)));
     let f = match &found {
         Some(f) => f.clone(),
         None => {
@@ -165,11 +243,16 @@ pub fn connect(a: &Args) -> i32 {
                 "glyd: no Glyd server answers at {host}:{} (start one: glyd serve MODEL). The lines below are for that address.",
                 port.map_or(format!("{DEFAULT_PORT}-{} or {OLLAMA_PORT}", DEFAULT_PORT + 20), |p| p.to_string())
             );
-            Found { host, port: port.unwrap_or(DEFAULT_PORT), model: String::new() }
+            if tls.is_none() {
+                eprintln!(
+                    "glyd: a server with --tls-cert does not answer plain HTTP: give glyd connect --tls-ca FILE, the authority that signed its certificate"
+                );
+            }
+            Found { host, port: port.unwrap_or(DEFAULT_PORT), tls_ca: tls.as_ref().map(|t| t.0.clone()), model: String::new() }
         }
     };
     if found.is_some() {
-        eprintln!("glyd: the server at http://{}:{} serves {}", f.host, f.port, f.model);
+        eprintln!("glyd: the server at {}://{}:{} serves {}", if f.tls_ca.is_some() { "https" } else { "http" }, f.host, f.port, f.model);
     }
     let linux = cfg!(target_os = "linux");
     let tools: Vec<&str> = tool.map_or(TOOLS.iter().map(|(n, _)| *n).collect(), |t| vec![t]);
@@ -186,7 +269,7 @@ mod tests {
     use super::*;
 
     fn found() -> Found {
-        Found { host: "127.0.0.1".into(), port: 8001, model: "Qwen/Qwen3-8B".into() }
+        Found { host: "127.0.0.1".into(), port: 8001, tls_ca: None, model: "Qwen/Qwen3-8B".into() }
     }
 
     #[test]
@@ -227,7 +310,10 @@ mod tests {
         // a listener of the server's own answers /v1/models without an engine: `owned_by` glyd is what marks it
         let (tx, _rx) = std::sync::mpsc::channel();
         let addr = crate::server::listen("127.0.0.1:0", "Qwen/Qwen3-8B", 4096, Some("k".to_string()), true, tx).unwrap();
-        assert_eq!(find("127.0.0.1", Some(addr.port()), Some("k")), Some(Found { host: "127.0.0.1".into(), port: addr.port(), model: "Qwen/Qwen3-8B".into() }));
+        assert_eq!(
+            find("127.0.0.1", Some(addr.port()), Some("k")),
+            Some(Found { host: "127.0.0.1".into(), port: addr.port(), tls_ca: None, model: "Qwen/Qwen3-8B".into() })
+        );
         // wrong key, none given, or nothing there: none
         assert_eq!(find("127.0.0.1", Some(addr.port()), Some("wrong")), None);
         assert_eq!(find("127.0.0.1", Some(addr.port()), None), None);

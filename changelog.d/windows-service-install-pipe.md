@@ -1,0 +1,1 @@
+- Windows: `glyd service install` returns when its output is piped (`| Out-File`) after it falls back to the Run key; the service it starts no longer holds the caller's pipe. Its "did not answer" message names the service's log there, not `schtasks`.

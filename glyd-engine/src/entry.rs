@@ -204,6 +204,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
             None => return err(format!("completion: one of {}", crate::cmdtable::SHELLS.join(", "))),
         },
         Some("stop") => std::process::exit(crate::service::stop(&a)),
+        // a conversation's KV blocks saved by glyd serve to a file of its --kv-file-dir, or restored from one (docs/serve-api.md)
+        Some("kv") => std::process::exit(crate::service::kv(&a)),
         Some("verify") => std::process::exit(crate::cli::verify(&a)),
         // one benchmark harness over HTTP, its regression gate and the speed bar (docs/bench.md)
         Some("bench") => std::process::exit(crate::bench::cmd(&a)),

@@ -11,7 +11,8 @@
 //! block type the engine does not decode is said as such, not as a failure to map).
 //!
 //! GGUF is a file (any part of a split one; a file of its header alone reads as far as its header) or `ORG/REPO[@REVISION]/PATH.gguf` on the Hub;
-//! RELEASE a Hub repo (`--revision R`). `--rows N`: the rows of each tensor read (4).
+//! RELEASE a Hub repo (`--revision R`). `--rows N`: the rows of each tensor read (4). `--record DIR`: the GGUF's header recorded there as well
+//! (DIR/NAME.json, `Gguf::record`: its metadata and tensor table, a split file's parts as one, no weights), the fixture tests/fixtures/gguf holds.
 
 use crate::args::Args;
 use crate::ffi::{err, Error, Result};
@@ -223,8 +224,6 @@ enum Found {
     Near(f64, f64),
     /// Not compared: the stored type, or the release's stored form, is not decoded here.
     Unread(String),
-    /// The same values under a change no `Op` undoes yet (each expert of a stack turned), the stored type's rounding allowed.
-    NoOp(&'static str),
     /// Not the release tensor's size: a part of it, or several of it in one (a split or a join, which a row writes by hand).
     Size(String),
     /// No change the tool knows makes them equal.
@@ -1132,9 +1131,7 @@ fn judge(src: &Source, rel: &Release, cfg: &Value, rows: u64, p: &mut Pair) {
                         rc.push(b[(i * rcols + j) as usize]);
                     }
                 }
-                if matches!(compare(&gc, &rc, quantized), Found::Same { .. } | Found::Near(..)) {
-                    tried.push((p.ops.clone(), Found::NoOp("each expert of the stack turned, which no Op undoes yet")));
-                }
+                tried.push((vec![Op::Turn { flip: false }], compare(&gc, &rc, quantized)));
             }
         }
         // (an expert's gate and up rows in two halves, where the release interleaves them)
@@ -1149,11 +1146,7 @@ fn judge(src: &Source, rel: &Release, cfg: &Value, rows: u64, p: &mut Pair) {
                 tried.push((vec![Op::Interleave("moe_intermediate_size")], compare(&inter, r, quantized)));
             }
         }
-        let best = tried
-            .iter()
-            .find(|(_, f)| matches!(f, Found::Same { .. }))
-            .or_else(|| tried.iter().find(|(_, f)| matches!(f, Found::Near(..))))
-            .or_else(|| tried.iter().find(|(_, f)| matches!(f, Found::NoOp(_))));
+        let best = tried.iter().find(|(_, f)| matches!(f, Found::Same { .. })).or_else(|| tried.iter().find(|(_, f)| matches!(f, Found::Near(..))));
         match best {
             Some((ops, f)) => {
                 let mut ops = ops.clone();
@@ -1201,7 +1194,7 @@ fn render(src: &Source, rel_name: &str, rel: &Release, r: &Report) -> String {
     let same = r.pairs.iter().filter(|p| matches!(p.found, Found::Same { .. })).count();
     let near = r.pairs.iter().filter(|p| matches!(p.found, Found::Near(..))).count();
     let unread = r.pairs.iter().filter(|p| matches!(p.found, Found::Unread(_))).count();
-    let nothing: Vec<&Pair> = r.pairs.iter().filter(|p| matches!(p.found, Found::Nothing | Found::NoOp(_) | Found::Size(_))).collect();
+    let nothing: Vec<&Pair> = r.pairs.iter().filter(|p| matches!(p.found, Found::Nothing | Found::Size(_))).collect();
     o += &format!(
         "tensors: {} aligned ({} by the shared names), {same} the release's bit for bit, {near} near (a quantized type's rounding, or another copy of the weights), {unread} not compared, {} matching nothing; {} aligned to nothing; {} of the release joined from parts\n",
         r.pairs.len(),
@@ -1301,7 +1294,6 @@ fn describe_found(f: &Found) -> String {
             format!("near, not the same bits (a quantized type's rounding, or a file made from another copy): relative error {e:.3}, correlation {c:.4}")
         }
         Found::Unread(w) => format!("not compared: {w}"),
-        Found::NoOp(w) => format!("equal under a change: {w}"),
         Found::Size(w) => format!("not its size: {w} (a part or a join)"),
         Found::Nothing => "matches nothing".into(),
     }
@@ -1323,6 +1315,23 @@ pub fn run(a: &Args) -> Result<()> {
     let rows = a.num("rows", 4u64)?.max(1);
     let hub = Hub::from_env();
     let src = Source::open(&hub, spec)?;
+    if let Some(dir) = a.flag("record").filter(|d| !d.is_empty()) {
+        // (the file's name without its part's numbers: a split file is recorded as one)
+        let base = src.name.rsplit('/').next().unwrap_or(&src.name).to_string();
+        let name = gguf::split_of(&base).map_or(base.trim_end_matches(".gguf").to_string(), |(prefix, _, _)| prefix.to_string());
+        let file = Path::new(dir).join(format!("{name}.json"));
+        let data = |t: &Tensor| -> Option<Vec<f32>> { src.rows(t, 0, t.elements() / t.dims.first().copied().unwrap_or(1)).ok() };
+        let mut v = src.g.record(&format!("{name}.gguf"), &data);
+        // (a split file's tensors are at offsets in their own parts: the record's data is as long as the longest part's, so that each is in it)
+        if let Bytes::Hub { parts, .. } = &src.bytes {
+            if let Some(longest) = parts.iter().map(|(_, at, size)| size.saturating_sub(*at)).max() {
+                v["bytes"] = serde_json::json!(src.g.data_offset + longest);
+            }
+        }
+        std::fs::create_dir_all(dir).map_err(|e| Error(format!("{dir}: {e}")))?;
+        std::fs::write(&file, serde_json::to_string(&v).map_err(|e| Error(e.to_string()))?).map_err(|e| Error(format!("{}: {e}", file.display())))?;
+        println!("Recorded {}", file.display());
+    }
     let rel = Release::open(&hub, release, rev)?;
     let r = map(&src, &rel, rows)?;
     print!("{}", render(&src, release, &rel, &r));

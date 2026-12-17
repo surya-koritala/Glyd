@@ -858,6 +858,13 @@ fn about(
         Some((q, kind)) => format!("{level} level: {}", crate::quantized::lossy_words(q, kind)),
         None => weights.to_string(),
     };
+    // (a GGUF file in a converter's merged form: said too, with what was merged and where the release is)
+    let merged = crate::gguf::merged_of(&dir.to_string_lossy()).or_else(|| crate::gguf::merged_of(served));
+    let lossless = lossless && merged.is_none();
+    let weights = &match &merged {
+        Some(m) => format!("{weights}; {}", crate::gguf::merged_words(m)),
+        None => weights.to_string(),
+    };
     let of_kind = |k: &str| source.as_ref().filter(|(_, kind)| *kind == k).map(|(q, _)| q.clone());
     let manifest = std::fs::read_to_string(dir.join("glyd.json")).ok().and_then(|t| json::parse(&t).ok());
     let repo = snapshot_repo(dir);
@@ -2348,6 +2355,13 @@ fn load_lossy(
     let lossy = source.as_ref().map(|(_, kind)| {
         format!("every weight is the quantized {kind}'s, decoded: as lossy as the {}", if *kind == "GGUF file" { "file" } else { "checkpoint" })
     });
+    // (a GGUF file in a converter's merged form: its weights are the file's, in that form, never the release's)
+    let merged = crate::gguf::merged_of(&dir.to_string_lossy()).or_else(|| crate::gguf::merged_of(&model));
+    let lossy = match (&merged, lossy) {
+        (Some(m), Some(l)) => Some(format!("{l}; {}", crate::gguf::merged_words(m))),
+        (Some(m), None) => Some(format!("every weight is the GGUF file's; {}", crate::gguf::merged_words(m))),
+        (None, l) => l,
+    };
     let exact = match layout {
         Layout::Tiered if lossy.is_some() => lossy.as_deref().unwrap_or_default(),
         // (a model recognised from its files: its weights are the release's, and nothing more is claimed of what is computed with them)

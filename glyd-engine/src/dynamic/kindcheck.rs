@@ -291,6 +291,7 @@ fn residual_label(b: Option<&Block>) -> String {
         Residual::AddScaled(s) => format!("add times {s}"),
         Residual::Mixed { keep, add } => format!("{keep} times the residual plus {add} times the output"),
         Residual::AddThenScale => "add, then the layer's scalar".into(),
+        Residual::Gated(g) if g.merged => "gated a channel, the gate folded into the output norm (the GGUF converter's form)".into(),
         Residual::Gated(g) if g.unfloored => "gated a channel, no floor".into(),
         Residual::Gated(_) => "gated".into(),
         Residual::Streams(s) if s.apart.is_some() => format!("{} streams that do not mix", s.streams),
@@ -1399,6 +1400,7 @@ pub const CASES: &[&str] = &[
     "alpamayo-edge",
     "alpamayo-super",
     "ergo",
+    "ergo-gguf",
     "nemotron-h",
     "nemotron-puzzle",
     "muse",
@@ -1429,6 +1431,7 @@ pub const CASES: &[&str] = &[
     "qwen4x-s2",
     "qwen4",
     "ernie",
+    "ernie-gguf",
 ];
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--ctx N] [--chunk N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.

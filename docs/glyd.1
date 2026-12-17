@@ -402,6 +402,21 @@ Flags:
 .br
 \-\-port N
 .TP
+.B glyd kv save NAME | restore NAME
+Save a conversation's KV blocks to a file of glyd serve's \-\-kv\-file\-dir, or restore them.
+.br
+save NAME asks glyd serve on this computer (\-\-port, 8000 by default) to write the longest start of a conversation it holds to NAME.glydkv in its \-\-kv\-file\-dir: the conversation is \-\-prompt TEXT or \-\-messages FILE (a JSON array of chat messages, or a chat request; \- is the standard input), with \-\-cache\-salt where its requests had one. restore NAME puts the file's blocks back in the server's host tier, so a request that begins with them, after a restart too, has them copied back instead of run again. A file of another model, revision or level is refused. The request carries this account's secret, as glyd stop's.
+.br
+Flags:
+.br
+\-\-port N
+.br
+\-\-cache\-salt S: the cache_salt the conversation's requests had: its blocks are named in that scope
+.br
+\-\-messages FILE: the conversation as a JSON array of chat messages, or a chat request (\- reads it from the standard input)
+.br
+\-\-prompt TEXT: the conversation as a completions prompt
+.TP
 .B glyd service [install | uninstall | status | stop | pin MODEL | unpin MODEL]
 The background service: models load on request and unload when idle.
 .br
@@ -1048,13 +1063,15 @@ Flags:
 .B glyd connect [TOOL]
 What to give a program so that it talks to the server on this computer.
 .br
-Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed.
+Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed. A server with \-\-tls\-cert is found over HTTPS with \-\-tls\-ca FILE, the authority that signed its certificate (it is checked for the address asked); the lines then say https and name the file to trust.
 .br
 Flags:
 .br
 \-\-host ADDRESS
 .br
 \-\-port N
+.br
+\-\-tls\-ca FILE: the authority (PEM) that signed the server's certificate: the server is looked for over HTTPS
 .TP
 .B glyd verify MODEL | PATH
 Check a model's packed weights bit for bit.

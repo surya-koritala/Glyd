@@ -33,7 +33,7 @@ if-addrs = { version = "0.15.0", features = ["link-local"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 # the Hub client's proxy, certificate authorities and offline switch (the one client of the repository's programs)
 glyd-net.workspace = true
-cap-std = "4.0"
+cap-std = "=4.0.3"
 
 [dev-dependencies]
 # a proxy that inspects TLS, made in the test (catalog/hub.rs)
