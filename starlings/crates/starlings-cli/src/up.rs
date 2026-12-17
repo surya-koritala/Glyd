@@ -217,6 +217,10 @@ struct JoinCode {
     sessions: u32,
     drafts: u32,
     manifest: Digest,
+    /// The Glyd release of the first machine's engine (`engine_release`); none from a release
+    /// before this check.
+    #[serde(default)]
+    release: String,
 }
 /// From the second machine back: what the first approves and plans with.
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -227,6 +231,9 @@ struct ApprovalCode {
     engine: Digest,
     manifest: Digest,
     free: u64,
+    /// The Glyd release of the second machine's engine; none from a release before this check.
+    #[serde(default)]
+    release: String,
 }
 /// Byte arrays (as the invitation record writes them) become base64 strings, and back, so a join
 /// code fits one pasted terminal line (at most 4095 bytes there).
@@ -280,6 +287,43 @@ fn check(text: &str) -> String {
     let h = &digest.as_str()[..16];
     format!("{}-{}-{}-{}", &h[..4], &h[4..8], &h[8..12], &h[12..])
 }
+/// The Glyd release of the engine at `engine`: the first number its `--version` line says
+/// (`glyd-engine 0.40.0`).
+fn engine_release(engine: &Path) -> Result<String> {
+    let out = Command::new(engine)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("{}: {e}", engine.display()))?;
+    release_in(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| format!("{}: its --version names no release", engine.display()))
+}
+
+fn release_in(text: &str) -> Option<String> {
+    text.lines()
+        .next()?
+        .split_whitespace()
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+        .map(str::to_owned)
+}
+
+/// The rule of RELEASING.md (Two releases side by side): one release across a cluster. Refused
+/// at the start of `up` and `join`, with both releases named.
+fn same_release(here: &str, there: &str) -> Result<()> {
+    if here == there {
+        return Ok(());
+    }
+    let theirs = if there.is_empty() {
+        "a release from before this check".to_owned()
+    } else {
+        format!("Glyd {there}")
+    };
+    Err(format!(
+        "this machine runs Glyd {here} and the other machine {theirs}: a cluster runs one \
+         release (RELEASING.md, Two releases side by side). Install the same release on both and \
+         start again"
+    ))
+}
+
 /// The cluster's check, from the CA certificate its invitation pins.
 fn cluster_check(invitation: &serde_json::Value) -> String {
     check(&invitation["ca"].to_string())
@@ -990,6 +1034,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         }
         let invitation = invite(coordinator, "worker", stage1)?;
         let cluster = cluster_check(&read_json(&invitation));
+        let release = engine_release(&o.engine)?;
         let code = encode(&JoinCode {
             invitation: pack(read_json(&invitation)),
             free: free[0],
@@ -997,6 +1042,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             sessions: o.sessions,
             drafts: o.drafts,
             manifest: manifest.clone(),
+            release: release.clone(),
         })?;
         let code_file = write(state, "join-code.json", &code)?;
         println!("\nOn the other machine, within five minutes, run");
@@ -1008,6 +1054,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         println!("{code}\n");
         println!("It shows this cluster check; it must read the same there: {cluster}\n");
         let peer: ApprovalCode = decode(&read_line("Then paste the code it shows here: ")?)?;
+        same_release(&release, &peer.release)?;
         if peer.manifest != manifest {
             return Err("the other machine has a different model".into());
         }
@@ -1298,6 +1345,8 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         (saved.cut, saved.host)
     } else {
         let code: JoinCode = decode(&read_line("Paste the join code from the first machine: ")?)?;
+        let release = engine_release(&o.engine)?;
+        same_release(&release, &code.release)?;
         (o.context, o.sessions, o.drafts) = (code.context, code.sessions, code.drafts);
         o.validate_workload()?;
         if code.manifest != o.model_files {
@@ -1358,6 +1407,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
             engine: stage.executable_sha256.clone(),
             manifest,
             free,
+            release,
         })?;
         println!("\nPaste this on the first machine:\n\n{approval}\n");
         println!(
@@ -1543,6 +1593,38 @@ mod tests {
         assert_eq!(super::check("a"), super::check("a"));
         assert_ne!(super::check("a b"), super::check("a c"));
         assert_eq!(super::check("x").len(), 19);
+    }
+
+    /// One release across a cluster (#591): the same release passes; another, or none said (a
+    /// machine on a release before the check), is refused with both named.
+    #[test]
+    fn a_cluster_of_two_releases_is_refused_with_both_named() {
+        assert_eq!(
+            super::release_in("glyd-engine 0.40.0\n").as_deref(),
+            Some("0.40.0")
+        );
+        assert_eq!(
+            super::release_in("glyd 0.41.0-rc.1 (abc123)").as_deref(),
+            Some("0.41.0-rc.1")
+        );
+        assert_eq!(super::release_in("no number\n0.1"), None);
+        assert!(super::same_release("0.40.0", "0.40.0").is_ok());
+        let e = super::same_release("0.40.0", "0.39.2").unwrap_err();
+        assert!(
+            e.contains("Glyd 0.40.0") && e.contains("Glyd 0.39.2"),
+            "{e}"
+        );
+        let e = super::same_release("0.40.0", "").unwrap_err();
+        assert!(
+            e.contains("Glyd 0.40.0") && e.contains("before this check"),
+            "{e}"
+        );
+        // (a code from a release before the field reads with none)
+        let old: super::ApprovalCode = serde_json::from_value(serde_json::json!({"node": "n",
+            "fingerprint": "f", "host": "10.0.0.2", "engine": "0".repeat(64),
+            "manifest": "0".repeat(64), "free": 1}))
+        .unwrap();
+        assert_eq!(old.release, "");
     }
     #[test]
     fn codes_round_trip_and_refuse_junk() {

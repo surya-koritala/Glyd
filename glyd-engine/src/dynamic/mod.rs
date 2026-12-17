@@ -2557,6 +2557,19 @@ pub(crate) fn state_words(d: &ModelDesc) -> String {
 /// D, O, S and lagged mHC's weights (Lag) where the model has them (what a layer may read first: its own first operation reads one of them; a lagged block
 /// collapses the streams by the weights of the block before it, on the stage before); and with them the value source (Blk) of a model with a value residual
 /// (`Op::EmbedKeep`), which every layer reads and none writes, and a looped run's entry (Blk) of a model whose passes start from it (`dynamic::ngpt`).
+/// The slots a stage of `d` hands the next and their widths (bf16 words a row), as `Dyn::boundary` says once a stage is loaded: what a range worker
+/// (src/dynamic/range.rs) describes before it loads a weight.
+pub fn boundary_of(d: &ModelDesc) -> Vec<(Slot, usize)> {
+    handed_over(d)
+}
+
+/// Whether a stage of `d` holding `layers`, after the first, reads the pass's token ids (`stage_rows`: an n-gram embedding's rows, a hash-routed block of
+/// experts), which one process hands every stage: a range worker's stage is given them beside the boundary (src/dynamic/range.rs).
+pub fn reads_tokens(d: &ModelDesc, layers: (usize, usize)) -> bool {
+    let (a, b) = (layers.0.min(d.layers.len()), layers.1.min(d.layers.len()));
+    d.layers[a..b].iter().flatten().any(|op| matches!(op, Op::NgramRows(_)) || matches!(op, Op::Moe(m) if m.hash.is_some()))
+}
+
 fn handed_over(d: &ModelDesc) -> Vec<(Slot, usize)> {
     let mut slots: Vec<Slot> = if d.layers.iter().flatten().any(|op| matches!(op, Op::DepthMix(_))) {
         vec![Slot::X, Slot::Blk]

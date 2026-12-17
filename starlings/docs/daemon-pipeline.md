@@ -50,6 +50,10 @@ With two machines, two codes are copied by hand:
 - The approval code goes from the second machine back to the first. It holds the second
   machine's node, fingerprint, LAN address, engine digest, model digest and free GPU memory.
 
+Both codes also carry their machine's Glyd release (its engine's `--version`). A cluster runs one
+release: the second machine refuses a join code of another release, and the first refuses an
+approval code of another, each naming both releases.
+
 The join code is pasted at the second machine's prompt, never given on its command line. Byte
 arrays in it are base64, so it fits one terminal line (about 2 KB).
 
@@ -126,9 +130,22 @@ each request opens and ends one engine session.
 While warm, the heartbeat sample advertises the backend with `layer_sharding`, so the
 coordinator's plan check sees the stage as eligible.
 
-`PipelineRoute` (coordinator): the loopback client listener, a two-stage
-`layer_pipeline` plan template, each stage's generation and data address, the prefill
+`PipelineRoute` (coordinator): the loopback client listener, a `layer_pipeline` plan
+template of two to eight stages, each stage's generation and data address, the prefill
 chunk, the output maximum, the lease lifetime (<= 60 s) and the stop token IDs.
+
+## Middle stages
+
+With three or more stages, each stage between the first and the last takes the boundary
+from the stage before it and sends its own to the next; the last stage's tokens go to the
+first only. A middle stage sees no tokens, so it works out every step from the plan alone:
+the prompt in chunks, then one row a decode step at the next position (a pipeline with a
+middle stage does not draft; `draft_tokens` must be 0). It admits, for each step, exactly
+that step's header: its sequence, phase, position and rows, and the plan's width (the
+model's hidden size), type (bf16) and route (the stage before it to this one), all checked
+before anything is allocated. At most `prefill + max_output - 1` steps are taken, none past
+the context. The answer's end is the stage before closing its connection where a decode
+step would begin; a wait for data is at most 10 s, and anything else fails the request.
 
 ## One request
 
@@ -233,7 +250,8 @@ machine reaches neither the listener nor the token, and the client listener stil
 
 ## Limits
 
-- Two stages only, with one or two concurrent sessions according to the approved route.
+- Two to eight stages (`up` still sets up one or two machines), with one or two concurrent
+  sessions according to the approved route; only a pipeline of two stages drafts.
 - A stage must connect from the IP of its own data listener; one handshake is tried at a
   time, so a connection from that IP that speaks and then stalls holds the wait for up
   to a second.

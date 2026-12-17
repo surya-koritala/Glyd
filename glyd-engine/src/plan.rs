@@ -1950,6 +1950,59 @@ pub enum RunsOn {
     Cpu,
     /// A GPU (NVIDIA's, or AMD's in a development build).
     Gpu,
+    /// The Apple GPU (src/runtime/metal): a Mac's, planned in the computer's memory as the CPU backend is, within the GPU's working-set limit.
+    Metal,
+}
+
+/// Whether the Apple GPU runs the model of config `c` (`--device` as `a` says; `lossless`: at the lossless level, the release's own weights): the GPU where
+/// it does, None where the run is another backend's (`--device cpu` or `gpu`, no Apple GPU, a model or level the Metal backend does not run), and the
+/// refusal where `--device metal` asks for what it does not run.
+pub fn metal_choice(
+    a: &crate::args::Args,
+    c: &crate::runtime::config::ModelConfig,
+    lossless: bool,
+) -> Result<Option<crate::runtime::metal::AppleGpu>, crate::ui::Refusal> {
+    let asked = device_asked(a)?;
+    if matches!(asked, Some(RunsOn::Cpu | RunsOn::Gpu)) {
+        return Ok(None);
+    }
+    let fix = "Run it on the CPU backend: --device cpu";
+    let g = match crate::runtime::metal::probe() {
+        Some(g) => g,
+        None if asked == Some(RunsOn::Metal) => return Err(crate::ui::Refusal::unsupported("--device metal: Metal names no GPU on this computer", fix)),
+        None => return Ok(None),
+    };
+    let why = match (lossless, crate::runtime::metal::runs(c)) {
+        (true, Ok(())) => return Ok(Some(g)),
+        (false, _) => "the Metal backend runs the lossless level (the release's own weights) alone yet".to_string(),
+        (true, Err(e)) => e.msg,
+    };
+    match asked {
+        Some(RunsOn::Metal) => Err(crate::ui::Refusal::unsupported(format!("--device metal: {why}"), fix)),
+        _ => Ok(None),
+    }
+}
+
+/// `sh` as the Metal backend holds it: a 16-bit release's matrices as bf16 where they are bf16 (two bytes a weight), else as f32 (four: an f16 release, whose
+/// values are not bf16's; `runtime::metal::seam::Mat`). Its keys and values are f32 as the CPU backend's are (`cpu_bytes`). The release's tensors say
+/// which where its files are at `dir` (any matrix stored F16 or F32), else its config's `torch_dtype`.
+pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Option<&std::path::Path>) -> Shape {
+    let dtype = |m: &serde_json::Map<String, serde_json::Value>| m.get("torch_dtype").or(m.get("dtype")).and_then(|v| v.as_str()).map(str::to_string);
+    let bf16 = match dir.and_then(crate::runtime::metal::wide_matrices) {
+        Some(wide) => !wide,
+        None => dtype(&c.text).or_else(|| dtype(&c.top)).is_some_and(|d| d == "bfloat16"),
+    };
+    match bf16 || sh.release_bits > 16.0 {
+        true => sh.clone(),
+        false => Shape { release_bits: 32.0, ..sh.clone() },
+    }
+}
+
+impl RunsOn {
+    /// Planned in the computer's memory, not a GPU's of its own: the CPU backend and the Apple GPU's (unified memory).
+    pub fn in_host(self) -> bool {
+        matches!(self, RunsOn::Cpu | RunsOn::Metal)
+    }
 }
 
 /// `--device cpu|gpu`: where a model runs; None where it is not given (a GPU where one is found, else the CPU backend: `cli::on_cpu`). Another value is refused.
@@ -1958,9 +2011,10 @@ pub fn device_asked(a: &crate::args::Args) -> Result<Option<RunsOn>, crate::ui::
         None => Ok(None),
         Some(v) if v == "cpu" => Ok(Some(RunsOn::Cpu)),
         Some(v) if v == "gpu" || v == "cuda" => Ok(Some(RunsOn::Gpu)),
+        Some(v) if v == "metal" => Ok(Some(RunsOn::Metal)),
         Some(v) => Err(crate::ui::Refusal::new(
-            format!("--device {v}: cpu or gpu"),
-            "--device cpu runs the model on the CPU backend (correct and slow); --device gpu on a GPU; with neither, a GPU where one is found, else the CPU",
+            format!("--device {v}: cpu, gpu or metal"),
+            "--device cpu runs the model on the CPU backend (correct and slow); --device gpu on a GPU; --device metal on a Mac's GPU; with neither, a GPU where one is found (on a Mac, its GPU for a model the Metal backend runs), else the CPU",
         )),
     }
 }
@@ -3930,7 +3984,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let described = given_release(None).and_then(|g| g.machine.clone());
     let machine = match a.flag("machine") {
         // (the CPU backend asked for: this computer's memory and cores, no GPU looked at)
-        None if device_asked(a)? == Some(RunsOn::Cpu) => Machine::cpu_only(),
+        None if device_asked(a)?.is_some_and(RunsOn::in_host) => Machine::cpu_only(),
         None => Machine::probe(),
         Some(n) if described.is_some() => Machine::from_json(described.as_deref().unwrap_or_default()).map_err(|e| Refusal::new(format!("{n}: {e}"), ""))?,
         Some(n) => match Machine::preset(n) {
@@ -3942,7 +3996,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         },
     };
     // (--device cpu: the CPU backend's plan, the machine's GPUs set aside, as `run --device cpu` loads it)
-    let machine = if device_asked(a)? == Some(RunsOn::Cpu) { Machine { devices: Vec::new(), ..machine } } else { machine };
+    let machine = if device_asked(a)?.is_some_and(RunsOn::in_host) { Machine { devices: Vec::new(), ..machine } } else { machine };
     // (the margin of the machine planned for, for every plan made here: `--host-margin`, else by its memory in all)
     let margin_for = MarginFor::machine(&machine, a)?;
     let margin = host_margin();
@@ -3974,19 +4028,56 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let users: usize = a.num("users", 1usize)?;
     let positions = crate::tune!("GLYD_FIT_POSITIONS").and_then(|v| v.parse().ok()).unwrap_or(0);
     let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions };
-    let mut p = plan(&sh, &machine, ask);
-    // (this computer's Apple GPU, as Metal says it: its unified memory and working-set limit, its backend planned; the plan is the CPU backend's)
-    if let Some(g) = a.flag("machine").is_none().then(crate::runtime::metal::probe).flatten() {
-        if p.backend.starts_with("CPU") {
-            p.backend = format!("CPU (the reference arithmetic of the layer kinds); Metal on the {}: planned", g.name);
-            p.notes.retain(|n| !n.starts_with("no GPU found"));
-            p.notes.insert(0, format!("the {}'s backend (Metal) is not built yet: the CPU backend runs the model (correct and slow: the engine's reference arithmetic, not tuned)", g.name));
+    // (this computer's Apple GPU where it runs the model: planned in the computer's memory, within the GPU's working-set limit)
+    let metal = match a.flag("machine") {
+        None => metal_choice(a, &config, level.is_none_or(|l| l == "penguin"))?,
+        Some(_) => None,
+    };
+    let machine = match &metal {
+        Some(g) => Machine { devices: Vec::new(), ram_free: crate::runtime::metal::budget(g, machine.ram_free), ..machine },
+        None => machine,
+    };
+    let sh = if metal.is_some() { metal_shape(&sh, &config, Some(std::path::Path::new(model)).filter(|p| p.is_dir())) } else { sh };
+    // (a pass bounded by construction: a model and context whose one-token pass is too long on the Apple GPU is refused, as `run` refuses it)
+    if let (Some(_), Some(d)) = (&metal, &described) {
+        let ctx = context.unwrap_or(crate::runtime::cpu::CPU_CTX).min(sh.max_ctx);
+        if let Err(e) = crate::runtime::metal::PassCost::of_shape(&d.desc, &sh).chunk(ctx, 512) {
+            return Err(Refusal::unsupported(format!("{name} on the Metal backend: {}", e.msg), "A shorter context (--context), or --device cpu"));
         }
-        p.notes.push(format!(
-            "{}: the Metal backend is planned (ROADMAP V3); until it runs models they run on the CPU backend, in the same memory ({})",
-            g.line(Some(machine.ram_total)),
-            crate::runtime::metal::RAISE
-        ));
+    }
+    let mut p = plan(&sh, &machine, ask);
+    if let Some(g) = &metal {
+        p.backend = format!("Metal on the {} (its own kernels; correct first, nothing tuned yet)", g.name);
+        p.notes.retain(|n| !n.starts_with("no GPU found"));
+        p.notes.insert(
+            0,
+            format!(
+                "{}: the model runs on the Metal backend, every weight and the keys and values in the memory the CPU and the GPU share, within the \
+                 working-set limit ({}); --device cpu runs it on the CPU backend",
+                g.line(Some(machine.ram_total)),
+                crate::runtime::metal::RAISE
+            ),
+        );
+    }
+    // (this computer's Apple GPU where the Metal backend does not run this model: said, and the plan is the CPU backend's)
+    if let Some(g) = a
+        .flag("machine")
+        .is_none()
+        .then(crate::runtime::metal::probe)
+        .flatten()
+        .filter(|_| metal.is_none() && device_asked(a).ok().flatten() != Some(RunsOn::Gpu))
+    {
+        if p.backend.starts_with("CPU") {
+            let why = match crate::runtime::metal::runs(&config) {
+                Err(e) if device_asked(a).ok().flatten() != Some(RunsOn::Cpu) => e.msg,
+                _ if device_asked(a).ok().flatten() == Some(RunsOn::Cpu) => "--device cpu".to_string(),
+                _ => "the Metal backend runs the lossless level alone yet".to_string(),
+            };
+            p.backend = format!("CPU (the reference arithmetic of the layer kinds); not Metal on the {}: {why}", g.name);
+            p.notes.retain(|n| !n.starts_with("no GPU found"));
+            p.notes.insert(0, format!("the CPU backend runs the model here (correct and slow: the engine's reference arithmetic, not tuned): {why}"));
+        }
+        p.notes.push(format!("{} ({})", g.line(Some(machine.ram_total)), crate::runtime::metal::RAISE));
     }
     // (a model no builder takes, recognised from its files: said first among the notes)
     if config.recognised() {

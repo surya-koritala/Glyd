@@ -302,6 +302,29 @@ impl Checkpoint {
         f.read(t)
     }
 
+    /// The checkpoint seen under other names: each tensor becomes the tensors `to` gives of its name and its info, none (left out), itself, or parts of
+    /// its bytes under names of their own (an MLX checkpoint's stacked experts an expert a tensor). A part must lie within its tensor; a name given
+    /// twice is refused.
+    pub fn remap(&mut self, to: &dyn Fn(&str, &TensorInfo) -> Vec<(String, TensorInfo)>) -> io::Result<()> {
+        self.names.clear();
+        for (i, f) in self.files.iter_mut().enumerate() {
+            let mut made = Vec::with_capacity(f.tensors.len());
+            for (name, t) in &f.tensors {
+                for (n, p) in to(name, t) {
+                    if p.offset < t.offset || p.offset + p.bytes > t.offset + t.bytes {
+                        return Err(bad(&f.path, format!("{n}: a part of {name} outside its bytes")));
+                    }
+                    if self.names.insert(n.clone(), (i, made.len())).is_some() {
+                        return Err(bad(&f.path, format!("{n}, made twice")));
+                    }
+                    made.push((n, p));
+                }
+            }
+            f.tensors = made;
+        }
+        Ok(())
+    }
+
     /// Every tensor's name, the shards' in turn.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.files.iter().flat_map(|f| f.tensors.iter().map(|(n, _)| n.as_str()))

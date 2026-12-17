@@ -38,6 +38,7 @@ fuzz             fuzz
 starlings        starlings
 gpu              gpu
 gpu-bench        gpubench
+metal            metal
 new-releases     nightly
 mac-route        platforms
 platform         platforms
@@ -129,6 +130,11 @@ selftest() {
     "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"false\", \"code\": \"false\", \"tests\": \"false\", \"site\": \"true\", \"deploy\": \"true\"}}, \"check\": {\"result\": \"skipped\"}, \"codec\": {\"result\": \"skipped\"}, \"site\": {\"result\": \"success\"}, \"site-deploy\": {\"result\": \"success\"}}"
   case_ 1 "a task by hand whose deploy was skipped" \
     "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"false\", \"site\": \"true\", \"deploy\": \"true\"}}, \"check\": {\"result\": \"skipped\"}, \"site\": {\"result\": \"success\"}, \"site-deploy\": {\"result\": \"skipped\"}}"
+  # (the Metal backend's job on GitHub's macOS: asked for where the backend or what it runs changed)
+  case_ 0 "a landing batch that does not reach the Metal backend: its job skipped by design" \
+    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\", \"tests\": \"true\", \"metal\": \"false\"}}, \"check\": {\"result\": \"success\"}, \"engine\": {\"result\": \"success\"}, \"metal\": {\"result\": \"skipped\"}}"
+  case_ 1 "a landing batch that reaches the Metal backend, its tests failed" \
+    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\", \"metal\": \"true\"}}, \"check\": {\"result\": \"success\"}, \"metal\": {\"result\": \"failure\"}}"
   # (every job of ci.yml that a result job waits for is in the table)
   local wf="$(dirname "$0")/../workflows/ci.yml" missing=""
   if [ -f "$wf" ]; then

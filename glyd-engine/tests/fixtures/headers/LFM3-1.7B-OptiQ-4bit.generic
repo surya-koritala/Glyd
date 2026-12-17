@@ -1,0 +1,2 @@
+outcome: refused: conv.conv: Some([2048, 7, 1])
+why: the MLX header as stored: its short convolutions in MLX's channels-last shape, which a run reads at the release's [C, 1, K] (quantized::mlx_layout); the generic reading of the raw header does not

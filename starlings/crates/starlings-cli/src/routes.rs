@@ -362,7 +362,7 @@ impl StageRoute {
     }
 }
 
-/// Coordinator route for one approved two-stage layer pipeline (GLY-188). The plan is a
+/// Coordinator route for one approved layer pipeline of two or more stages (GLY-188). The plan is a
 /// template: its epoch, ID, times and digest are replaced for each request.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -400,11 +400,14 @@ impl PipelineRoute {
     pub fn validate(&self, approved: &Digest) -> Result<()> {
         approved_record(self, approved)?;
         starlings_protocol::encode(&self.plan, FixtureMode::Reject)?;
-        // ponytail: two stages (first and last); a middle stage needs boundary routes both ways.
+        // Two stages to MAX_STAGES, one route entry a plan stage; only two stages draft (a middle
+        // stage predicts its steps from the plan alone).
+        let stages = self.plan.stages.len();
         if !self.listen.ip().is_loopback()
             || self.plan.mode != starlings_protocol::PlacementPlanMode::LayerPipeline
-            || self.plan.stages.len() != 2
-            || self.stages.len() != 2
+            || !(2..=crate::pipeline::MAX_STAGES).contains(&stages)
+            || self.stages.len() != stages
+            || (stages > 2 && self.draft_tokens != 0)
             || self.plan.max_sessions.get() != 1
             || self.stages.iter().any(|s| {
                 !starlings_security::network::local_address(s.endpoint, false)

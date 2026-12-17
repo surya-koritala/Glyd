@@ -40,7 +40,10 @@ type Result<T> = std::result::Result<T, Error>;
 const POLL_WAIT: Duration = Duration::from_millis(150);
 /// Grants last two seconds from the request that renewed them.
 const RENEW: Duration = Duration::from_millis(900);
+/// The longest a stage waits for its next step's data (a silent neighbour fails the request).
 const DATA_WAIT: Duration = Duration::from_secs(10);
+/// Stages in one pipeline: the route grants number stages 0 to 7.
+pub const MAX_STAGES: usize = 8;
 const PAYLOAD: u64 = 128 << 20;
 const TEXT: usize = 8 * 1024;
 /// Load bound for the engine; past it, or on stop, the watchdog kills the engine.
@@ -131,32 +134,56 @@ pub struct Report {
     pub accepted: u32,
 }
 
-/// The step plan both stages derive from the session: the prompt in chunks, then one token
-/// at a time. Step k has sequence k and the derived invocation ID on every stage.
+/// The step plan every stage derives from the session: the prompt in chunks, then one token
+/// at a time. Step k has sequence k and the derived invocation ID on every stage. A step's
+/// input goes to stage `to`: token IDs to stage 0 (from the last stage), the boundary to every
+/// other stage (from the one before it).
 struct Steps {
     plan: Digest,
     epoch: Decimal,
     session: SessionId,
     generation: GenerationId,
     boundary_profile: String,
-    leases: [LeaseId; 2],
+    /// One a stage, in plan order.
+    leases: Vec<LeaseId>,
     hidden: u32,
     prompt: u32,
     chunk: u32,
+    /// The plan's context: no step reaches past it.
+    context: u32,
 }
 impl Steps {
     fn prefill(&self) -> u64 {
         self.prompt.div_ceil(self.chunk).into()
     }
-    /// Prompt chunk k's input (k < prefill()).
-    fn header(&self, k: u64, tokens: bool) -> Result<TensorHeader> {
+    /// The most steps an undrafted answer of `output` tokens has: its prompt's chunks, then a
+    /// decode step for each token after the first.
+    fn most(&self, output: u32) -> u64 {
+        self.prefill() + u64::from(output.saturating_sub(1))
+    }
+    /// Step k's input to stage `to` where no step drafts (every pipeline with a middle stage):
+    /// a prompt chunk, else one row at the next position. The only header a middle stage
+    /// admits for step k.
+    fn undrafted(&self, k: u64, to: u32) -> Result<TensorHeader> {
+        let prefill = self.prefill();
+        if k < prefill {
+            return self.header(k, to);
+        }
+        let position = u32::try_from(k - prefill)
+            .ok()
+            .and_then(|d| self.prompt.checked_add(d))
+            .ok_or(Error::Invalid)?;
+        self.header_at(k, TensorHeaderPhase::Decode, position, 1, to)
+    }
+    /// Prompt chunk k's input to stage `to` (k < prefill()).
+    fn header(&self, k: u64, to: u32) -> Result<TensorHeader> {
         let position = u32::try_from(k)
             .ok()
             .and_then(|k| k.checked_mul(self.chunk))
             .filter(|&p| p < self.prompt)
             .ok_or(Error::Invalid)?;
         let rows = self.chunk.min(self.prompt - position);
-        self.header_at(k, TensorHeaderPhase::Prefill, position, rows, tokens)
+        self.header_at(k, TensorHeaderPhase::Prefill, position, rows, to)
     }
     /// Step k's input: token IDs into the first stage (a prompt chunk, or the last stage's
     /// tokens for the step before), the bf16 residual/MLP-output pair, as one
@@ -167,8 +194,20 @@ impl Steps {
         phase: TensorHeaderPhase,
         position: u32,
         rows: u32,
-        tokens: bool,
+        to: u32,
     ) -> Result<TensorHeader> {
+        let stages = u32::try_from(self.leases.len()).map_err(|_| Error::Invalid)?;
+        if stages < 2
+            || to >= stages
+            || rows == 0
+            || position
+                .checked_add(rows)
+                .is_none_or(|end| end > self.context)
+        {
+            return Err(Error::Invalid);
+        }
+        let tokens = to == 0;
+        let from = if tokens { stages - 1 } else { to - 1 };
         let bounded = |n: u32| BoundedU32::new(n).map_err(|_| Error::Invalid);
         let (role, dtype, shape) = if tokens {
             (
@@ -192,15 +231,15 @@ impl Steps {
         let header = TensorHeader {
             kind: "TensorChunk".into(),
             protocol_version: Version,
-            lease_id: self.leases[usize::from(!tokens)],
+            lease_id: self.leases[to as usize],
             plan_digest: self.plan.clone(),
             authority_epoch: self.epoch,
             session_id: self.session,
             generation_id: self.generation,
             invocation_id: step_invocation(self.generation, k)?,
             sequence: Decimal(k),
-            source_stage: BoundedU32::new(u32::from(tokens)).map_err(|_| Error::Invalid)?,
-            destination_stage: BoundedU32::new(u32::from(!tokens)).map_err(|_| Error::Invalid)?,
+            source_stage: BoundedU32::new(from).map_err(|_| Error::Invalid)?,
+            destination_stage: BoundedU32::new(to).map_err(|_| Error::Invalid)?,
             phase,
             position_start: BoundedU32::new(position).map_err(|_| Error::Invalid)?,
             token_count: bounded(rows)?,
@@ -580,10 +619,19 @@ impl Warm {
             return Err(Error::Expired);
         }
         let owner = at("assign", StageWorker::assign(stage.runtime, channel))?;
-        let index = usize::from(!self.first);
         let plan = owner.plan().clone();
+        // This stage's place in the plan: its layers. The first stage holds layer 0, the last the
+        // final norm and head; any other is a middle stage (three or more stages).
+        let index = plan
+            .stages
+            .iter()
+            .position(|s| [s.layer_start.get(), s.layer_end_exclusive.get()] == route.layers)
+            .ok_or(Error::Denied)?;
+        let stages = plan.stages.len();
         let local = plan.stages.get(index).ok_or(Error::Denied)?;
-        if plan.stages.len() != 2
+        if !(2..=MAX_STAGES).contains(&stages)
+            || self.first != (index == 0)
+            || self.last != (index + 1 == stages)
             || local.node_id != node
             || [local.layer_start.get(), local.layer_end_exclusive.get()] != route.layers
             || local.backend_build_digest != route.executable_sha256
@@ -654,8 +702,10 @@ impl Warm {
         };
         // A drafted request (greedy only: the engine draws only a chunk's last row) brings the
         // prompt the first stage counted, which the last drafts from and the first checks;
-        // any other brings none.
+        // any other brings none. Only a pipeline of two stages drafts: a middle stage predicts
+        // each next step from the plan alone (one row a decode step).
         if drafts >= MAX_DECODE_ROWS
+            || drafts > 0 && stages != 2
             || if drafts > 0 {
                 session.sampling.temperature != 0.0
                     || ids.len() != session.prompt_token_count.get() as usize
@@ -667,20 +717,24 @@ impl Warm {
         {
             return Err(Error::Invalid);
         }
-        let (Ok(leases), Ok(data)) = (
-            <[LeaseId; 2]>::try_from(leases),
-            <[SocketAddr; 2]>::try_from(data),
-        ) else {
+        if leases.len() != stages || data.len() != stages {
             return Err(Error::Invalid);
-        };
+        }
         if leases[index] != lease || chunk == 0 || chunk > route.chunk_tokens || stop.len() > 64 {
             return Err(Error::Invalid);
         }
         let renewed = Instant::now();
-        let (zero, one) = (bounded(0)?, bounded(1)?);
+        // This stage's two routes: in from the stage before it (the last stage's tokens, for
+        // the first), out to the next (the first stage, for the last).
+        let (here, before, after) = (
+            u32::try_from(index).map_err(|_| Error::Invalid)?,
+            u32::try_from((index + stages - 1) % stages).map_err(|_| Error::Invalid)?,
+            u32::try_from((index + 1) % stages).map_err(|_| Error::Invalid)?,
+        );
+        let links = [(before, here), (here, after)];
         let grants = [
-            owner.refresh_grant(channel, lease, zero, one)?,
-            owner.refresh_grant(channel, lease, one, zero)?,
+            owner.refresh_grant(channel, lease, bounded(before)?, bounded(here)?)?,
+            owner.refresh_grant(channel, lease, bounded(here)?, bounded(after)?)?,
         ];
         let steps = Steps {
             plan: plan.plan_digest.clone(),
@@ -692,9 +746,10 @@ impl Warm {
             hidden: self.hidden,
             prompt: session.prompt_token_count.get(),
             chunk,
+            context: plan.context_limit.get(),
         };
         let output = session.max_output_tokens.get();
-        let peer = data[1 - index];
+        let (from, to) = (data[before as usize], data[after as usize]);
         // This request's slot: its data listener, held until the request ends.
         let (_, listener, held) = stage.data.get(slot as usize).ok_or(Error::Invalid)?;
         if held.swap(true, Ordering::AcqRel) {
@@ -721,6 +776,7 @@ impl Warm {
                 owner: &owner,
                 backend,
                 routes: grants,
+                links,
                 lease,
                 lease_end,
                 renewed,
@@ -730,7 +786,9 @@ impl Warm {
                 output,
                 stop: &stop,
                 prompt: if self.first { &prompt } else { &ids },
-                peer,
+                index: here,
+                from,
+                to,
                 sampling: self.last.then(|| session.sampling.clone()),
                 scratch: local.scratch_budget_bytes.0,
                 drafts,
@@ -817,11 +875,12 @@ impl Warm {
             longest: &longest,
             calls,
         };
-        let first = self.first;
+        let (first, last) = (self.first, self.last);
         let Grants {
             owner,
             backend,
             routes,
+            links,
             lease,
             lease_end,
             mut renewed,
@@ -843,8 +902,10 @@ impl Warm {
                     engine.begin(&plan).and_then(|()| {
                         if first {
                             data.first(&mut engine, &plan, &text)
-                        } else {
+                        } else if last {
                             data.last(&mut engine, &plan)
+                        } else {
+                            data.middle(&mut engine, &plan)
                         }
                     }),
                 )
@@ -858,8 +919,8 @@ impl Warm {
                 (ran, engine.session)
             });
             let control = (|| -> Result<()> {
-                let zero = bounded(0)?;
-                let one = bounded(1)?;
+                let links = links.map(|(a, b)| Ok::<_, Error>((bounded(a)?, bounded(b)?)));
+                let [(a, b), (c, d)] = [links[0]?, links[1]?];
                 loop {
                     // The request ends with its lease, or when the daemon stops.
                     if Instant::now() >= lease_end || stage.stop.load(Ordering::Relaxed) {
@@ -871,8 +932,8 @@ impl Warm {
                     if renewed.elapsed() >= RENEW {
                         at("renew", channel.send_record(&Reply::Renew))?;
                         let started = Instant::now();
-                        at("refresh", owner.refresh_grant(channel, lease, zero, one))?;
-                        at("refresh", owner.refresh_grant(channel, lease, one, zero))?;
+                        at("refresh", owner.refresh_grant(channel, lease, a, b))?;
+                        at("refresh", owner.refresh_grant(channel, lease, c, d))?;
                         renewed = started;
                         continue;
                     }
@@ -924,8 +985,10 @@ impl Warm {
 struct Grants<'a> {
     owner: &'a StageWorker,
     backend: &'a StageBackend,
-    /// The 0→1 boundary route and the 1→0 token route, renewed by the control loop.
+    /// The route into this stage and the route out of it, renewed by the control loop.
     routes: [StageGrant; 2],
+    /// Their (source, destination) stages.
+    links: [(u32, u32); 2],
     lease: LeaseId,
     lease_end: Instant,
     renewed: Instant,
@@ -935,7 +998,10 @@ struct Plan<'a> {
     output: u32,
     stop: &'a [u32],
     prompt: &'a [u32],
-    peer: SocketAddr,
+    /// This stage's place, and the data addresses of the stages before and after it.
+    index: u32,
+    from: SocketAddr,
+    to: SocketAddr,
     sampling: Option<Sampling>,
     /// This stage's scratch budget: the received inputs it holds at once must fit in it.
     scratch: u64,
@@ -980,7 +1046,7 @@ impl Engine<'_> {
         let _call = self.calls.begin();
         worker
             .begin_session(
-                DataScope::from(&plan.steps.header(0, self.first)?),
+                DataScope::from(&plan.steps.header(0, plan.index)?),
                 plan.steps.prompt,
                 plan.output,
                 plan.sampling.clone(),
@@ -1163,38 +1229,56 @@ impl<'a> Data<'a> {
             grant.clone(),
         )
     }
-    /// Data connections in route order on both stages: 0→1 first, then 1→0.
-    fn connect(&self, steps: &Steps, peer: SocketAddr, first: bool) -> Result<[DataStream; 2]> {
-        let [forward, back] = self.routes;
-        let (boundary, token) = (
-            steps.header(0, false)?,
+    /// This stage's data connections, [in, out]. The pipeline connects in route order: the
+    /// first stage connects to the second, each middle stage takes its connection from the
+    /// stage before it and then connects to the next, and the last stage takes its connection
+    /// and then connects back to the first, which takes it.
+    fn connect(&self, steps: &Steps, plan: &Plan<'_>) -> Result<[DataStream; 2]> {
+        let [input, output] = self.routes;
+        let stages = steps.leases.len() as u32;
+        let next = (plan.index + 1) % stages;
+        // the first step's headers on each route: they name the route's scope
+        let into = if plan.index == 0 {
             steps.header_at(
                 steps.prefill(),
                 TensorHeaderPhase::Decode,
                 steps.prompt,
                 1,
-                true,
-            )?,
-        );
-        let forward = if first {
-            let peer = self.outgoing(peer, forward)?;
-            let admission = self.owner.data_admission(&peer, forward, boundary)?;
-            DataStream::connect(peer, &admission)?
+                0,
+            )?
         } else {
-            let peer = self.incoming(peer, forward)?;
-            let admission = self.owner.data_admission(&peer, forward, boundary)?;
-            DataStream::accept(peer, &admission)?
+            steps.header(0, plan.index)?
         };
-        let back = if first {
-            let peer = self.incoming(peer, back)?;
-            let admission = self.owner.data_admission(&peer, back, token)?;
-            DataStream::accept(peer, &admission)?
+        let onto = if next == 0 {
+            steps.header_at(
+                steps.prefill(),
+                TensorHeaderPhase::Decode,
+                steps.prompt,
+                1,
+                0,
+            )?
         } else {
-            let peer = self.outgoing(peer, back)?;
-            let admission = self.owner.data_admission(&peer, back, token)?;
-            DataStream::connect(peer, &admission)?
+            steps.header(0, next)?
         };
-        Ok([forward, back])
+        let take = |grant: &StageGrant, header: TensorHeader| -> Result<DataStream> {
+            let peer = self.incoming(plan.from, grant)?;
+            let admission = self.owner.data_admission(&peer, grant, header)?;
+            DataStream::accept(peer, &admission)
+        };
+        let make = |grant: &StageGrant, header: TensorHeader| -> Result<DataStream> {
+            let peer = self.outgoing(plan.to, grant)?;
+            let admission = self.owner.data_admission(&peer, grant, header)?;
+            DataStream::connect(peer, &admission)
+        };
+        if plan.index == 0 {
+            let out = make(output, onto)?;
+            let inp = take(input, into)?;
+            Ok([inp, out])
+        } else {
+            let inp = take(input, into)?;
+            let out = make(output, onto)?;
+            Ok([inp, out])
+        }
     }
     /// Open the next receive on `input`: admit it and grant its whole credit, so the peer can
     /// send as soon as it has the data.
@@ -1286,10 +1370,10 @@ impl<'a> Data<'a> {
         let Some(Output::Boundary { bytes, .. }) = at("run", engine.run(&chunk, false))? else {
             return Err(Error::Invalid);
         };
-        let receive = (&self.routes[1], receive, budget);
+        let receive = (&self.routes[0], receive, budget);
         let opened = self.send(
             out,
-            &self.routes[0],
+            &self.routes[1],
             boundary,
             &chunk,
             &bytes,
@@ -1310,7 +1394,7 @@ impl<'a> Data<'a> {
         text: &mpsc::SyncSender<String>,
     ) -> Result<Ran> {
         let steps = plan.steps;
-        let [mut out, mut input] = at("connect", self.connect(steps, plan.peer, true))?;
+        let [mut input, mut out] = at("connect", self.connect(steps, plan))?;
         let (queue, queued) = mpsc::sync_channel(1);
         // The tokens in hand and the next ones.
         let most = 8 * u64::from(MAX_DECODE_ROWS);
@@ -1318,7 +1402,7 @@ impl<'a> Data<'a> {
         let mut ran = Ran::default();
         let mut slot = None;
         let mut prompt = |k: u64| -> Result<()> {
-            let header = steps.header(k, true)?;
+            let header = steps.header(k, 0)?;
             let start = header.position_start.get() as usize;
             let ids = plan
                 .prompt
@@ -1327,20 +1411,20 @@ impl<'a> Data<'a> {
             let bytes = ids.iter().flat_map(|t| t.to_le_bytes()).collect();
             ran.prefill += 1;
             self.owner
-                .enqueue_prompt(&self.routes[1], self.backend, header, bytes, &queue)
+                .enqueue_prompt(&self.routes[0], self.backend, header, bytes, &queue)
         };
         let (prefill, decode) = (steps.prefill(), TensorHeaderPhase::Decode);
         for k in 0..prefill - 1 {
             prompt(k)?;
-            let boundary = steps.header(k, false)?;
-            let unused = steps.header(k, true)?;
+            let boundary = steps.header(k, 1)?;
+            let unused = steps.header(k, 0)?;
             self.forward(engine, &mut out, &queued, boundary, unused, &budget, None)?;
         }
         prompt(prefill - 1)?;
         // The last stage's token for the prompt: one row at its end.
-        let mut message = steps.header_at(prefill, decode, steps.prompt, 1, true)?;
+        let mut message = steps.header_at(prefill, decode, steps.prompt, 1, 0)?;
         let next = Some((&mut input, &mut slot));
-        let boundary = steps.header(prefill - 1, false)?;
+        let boundary = steps.header(prefill - 1, 1)?;
         let mut flow = self
             .forward(
                 engine,
@@ -1387,7 +1471,7 @@ impl<'a> Data<'a> {
             at(
                 "enqueue_decode",
                 self.owner.enqueue_decode(
-                    &self.routes[1],
+                    &self.routes[0],
                     self.backend,
                     &received,
                     kept,
@@ -1397,8 +1481,8 @@ impl<'a> Data<'a> {
             )?;
             drop(received);
             let rows = 1 + drafts.len() as u32;
-            let boundary = steps.header_at(k, decode, start, rows, false)?;
-            message = steps.header_at(k + 1, decode, start + 1, rows, true)?;
+            let boundary = steps.header_at(k, decode, start, rows, 1)?;
+            message = steps.header_at(k + 1, decode, start + 1, rows, 0)?;
             let next = Some((&mut input, &mut slot));
             flow = self
                 .forward(
@@ -1422,7 +1506,7 @@ impl<'a> Data<'a> {
     /// out (when both inputs fit in scratch), or after a prompt chunk has run and drained.
     fn last(&self, engine: &mut Engine<'_>, plan: &Plan<'_>) -> Result<Ran> {
         let steps = plan.steps;
-        let [mut input, mut out] = at("connect", self.connect(steps, plan.peer, false))?;
+        let [mut input, mut out] = at("connect", self.connect(steps, plan))?;
         let (queue, queued) = mpsc::sync_channel(1);
         // The largest boundary is the first prompt chunk or a drafted step (at most a chunk and
         // MAX_DECODE_ROWS rows); two can be held at once.
@@ -1436,7 +1520,7 @@ impl<'a> Data<'a> {
         let mut slot = None;
         let mut decoder = Decoder::new(plan, plan.prompt);
         let decode = TensorHeaderPhase::Decode;
-        let mut header = steps.header(0, false)?;
+        let mut header = steps.header(0, plan.index)?;
         let mut flow = self.open(
             &mut input,
             &mut slot,
@@ -1457,7 +1541,7 @@ impl<'a> Data<'a> {
                 engine.run(&chunk, false)?;
                 ran.prefill += 1;
                 chunk.drained()?;
-                header = steps.header(k + 1, false)?;
+                header = steps.header(k + 1, plan.index)?;
                 flow = self.open(
                     &mut input,
                     &mut slot,
@@ -1477,14 +1561,14 @@ impl<'a> Data<'a> {
             let done = decoder.done();
             // The tokens are for positions end - len + 1 ..= end.
             let message_start = start + rows + 1 - tokens.len() as u32;
-            let back = steps.header_at(k + 1, decode, message_start, tokens.len() as u32, true)?;
+            let back = steps.header_at(k + 1, decode, message_start, tokens.len() as u32, 0)?;
             let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
             let next = if done {
                 None
             } else {
                 let start = message_start + kept;
                 let rows = 1 + decoder.next().len() as u32;
-                Some(steps.header_at(k + 1, decode, start, rows, false)?)
+                Some(steps.header_at(k + 1, decode, start, rows, plan.index)?)
             };
             // Early only while this step's input and the next one fit in scratch together.
             let early = next
@@ -1531,6 +1615,88 @@ impl<'a> Data<'a> {
         }
         decoder.finish(&mut ran);
         Ok(ran)
+    }
+    /// A middle stage (three or more stages): each step's boundary from the stage before,
+    /// through this stage's layers, to the next. It sees no tokens, so it predicts every step
+    /// from the plan alone: the prompt's chunks, then one row a decode step (a pipeline with a
+    /// middle stage does not draft). Each receive is admitted for exactly that step's header,
+    /// so the stage before can send nothing else: no other rows, positions, width or type. The
+    /// answer's end is the stage before closing its connection at a step's start, once the
+    /// prompt has gone through; there are at most `prefill + output - 1` steps, and each waits at
+    /// most DATA_WAIT. Anything else fails the request.
+    fn middle(&self, engine: &mut Engine<'_>, plan: &Plan<'_>) -> Result<Ran> {
+        let steps = plan.steps;
+        let [mut input, mut out] = at("connect", self.connect(steps, plan))?;
+        let (queue, queued) = mpsc::sync_channel(1);
+        let rows = steps.prompt.min(steps.chunk).max(1);
+        let largest = 2 * 4 * u64::from(rows) * u64::from(steps.hidden);
+        let budget = ReceiveBudget::new(largest, largest, largest)?;
+        let prefill = steps.prefill();
+        let most = steps.most(plan.output);
+        let step = |k: u64, to: u32| steps.undrafted(k, to);
+        let mut ran = Ran::default();
+        let mut slot = None;
+        for k in 0..most {
+            let header = step(k, plan.index)?;
+            let total = header.total_tensor_bytes.0;
+            let waited = Instant::now();
+            let opened = self.open(
+                &mut input,
+                &mut slot,
+                (&self.routes[0], header.clone(), &budget),
+            );
+            // (a decode step that never begins because the stage before closed: the answer's end;
+            // a wait that ran out is not an end)
+            let ended = |error: &Error| {
+                k >= prefill && matches!(error, Error::Transport) && waited.elapsed() < DATA_WAIT
+            };
+            let flow = match opened {
+                Ok(flow) => flow,
+                Err(error) if ended(&error) => break,
+                Err(error) => return Err(error),
+            };
+            let received = match Self::drain_or_end(flow, total) {
+                Ok(Some(received)) => received,
+                Ok(None) if ended(&Error::Transport) => break,
+                Ok(None) => return at("receive_chunk", Err(Error::Transport)),
+                Err(error) => return Err(error),
+            };
+            self.owner
+                .enqueue_chunk(&self.routes[0], self.backend, received, &queue)?;
+            let chunk = Queued::take(&queued)?;
+            let Some(Output::Boundary { bytes, .. }) = at("run", engine.run(&chunk, false))? else {
+                return Err(Error::Invalid);
+            };
+            if k < prefill {
+                ran.prefill += 1;
+            } else {
+                ran.decode += 1;
+            }
+            let onward = step(k, plan.index + 1)?;
+            let unused = (&self.routes[0], header, &budget);
+            self.send(
+                &mut out,
+                &self.routes[1],
+                onward,
+                &chunk,
+                &bytes,
+                None,
+                unused,
+            )?;
+            chunk.drained()?;
+        }
+        Ok(ran)
+    }
+    /// `drain`, or None where the stage before closed its connection before the step's first
+    /// piece (its answer is over).
+    fn drain_or_end(mut flow: FlowReceiver<'_, '_>, total: u64) -> Result<Option<ReceivedTensors>> {
+        for piece in 0..total.div_ceil(DATA_PAYLOAD_LIMIT as u64) {
+            match flow.receive_chunk() {
+                Err(Error::Transport) if piece == 0 => return Ok(None),
+                result => at("receive_chunk", result)?,
+            }
+        }
+        at("finish_receive", flow.finish()).map(Some)
     }
 }
 
@@ -1728,7 +1894,10 @@ fn relay_pipeline(
             ids: drafting,
         })?;
         let counted = first.receive_record()?;
-        let mut streams = [first, connect(1)?];
+        let mut streams = vec![first];
+        for i in 1..route.stages.len() {
+            streams.push(connect(i)?);
+        }
         let (prompt, ids) = match counted {
             Reply::Counted {
                 request,
@@ -1813,10 +1982,9 @@ fn relay_pipeline(
             issuer.respond(stream)?;
             issuer.respond(stream)?;
         }
-        let issuers = <[StageIssuer; 2]>::try_from(issuers).map_err(|_| Error::Invalid)?;
         Ok((streams, issuers, prompt, plan))
     })();
-    let ([mut first, mut last], [first_issuer, last_issuer], prompt, plan) = match setup {
+    let (mut streams, issuers, prompt, plan) = match setup {
         Ok(setup) => setup,
         Err(error) => {
             let _ = response.fail(&crate::inference::failure(error, request_id));
@@ -1824,7 +1992,11 @@ fn relay_pipeline(
         }
     };
     let setup_ms = begun.elapsed().as_secs_f64() * 1e3;
-    let (watch, tail_watch) = (response.watch()?, response.watch()?);
+    let watch = response.watch()?;
+    let mut tail_watches = Vec::new();
+    for _ in 1..streams.len() {
+        tail_watches.push(response.watch()?);
+    }
     let session = plan.plan_id.to_string();
     let created = time::OffsetDateTime::now_utc().unix_timestamp();
     let chunk = |delta: serde_json::Value, finish: Option<&str>| {
@@ -1844,18 +2016,26 @@ fn relay_pipeline(
     let mut content = String::new();
     let mut first_text = None;
     let started = Instant::now();
+    // stage 0 here; every later stage polled on a thread of its own
+    let (first, rest) = streams.split_first_mut().ok_or(Error::Invalid)?;
+    let (first_issuer, rest_issuers) = issuers.split_first().ok_or(Error::Invalid)?;
     let relayed = thread::scope(|threads| {
-        let (watches, last) = (&watches, &mut last);
-        let tail = threads.spawn(move || {
-            let report = poll(last, &last_issuer, &tail_watch, deadline, |_| {
-                Err(Error::Invalid)
-            });
-            if report.is_err() {
-                watches.cancel();
-            }
-            report
-        });
-        let head = poll(&mut first, &first_issuer, &watch, deadline, |text| {
+        let watches = &watches;
+        let tails: Vec<_> = rest
+            .iter_mut()
+            .zip(rest_issuers)
+            .zip(&tail_watches)
+            .map(|((stream, issuer), watch)| {
+                threads.spawn(move || {
+                    let report = poll(stream, issuer, watch, deadline, |_| Err(Error::Invalid));
+                    if report.is_err() {
+                        watches.cancel();
+                    }
+                    report
+                })
+            })
+            .collect();
+        let head = poll(first, first_issuer, &watch, deadline, |text| {
             first_text.get_or_insert_with(|| begun.elapsed().as_secs_f64() * 1e3);
             if let Some(sse) = &mut sse {
                 let role = content.is_empty().then_some("assistant");
@@ -1873,11 +2053,23 @@ fn relay_pipeline(
         if head.is_err() {
             watches.cancel();
         }
-        let tail = tail.join().map_err(|_| Error::Transport)?;
-        let (head, tail) = (head?, tail?);
-        // Usage and the finish reason come from stage 0; the last stage must agree with it.
+        let mut reports = Vec::new();
+        for tail in tails {
+            reports.push(tail.join().map_err(|_| Error::Transport)?);
+        }
+        let head = head?;
+        let mut middles = Vec::new();
+        for report in reports {
+            middles.push(report?);
+        }
+        let tail = middles.pop().ok_or(Error::Invalid)?;
+        // Usage and the finish reason come from stage 0; the last stage must agree with it, and
+        // a middle stage saw the prompt and no tokens.
         if !head.first
             || !tail.last
+            || middles.iter().any(|m| {
+                m.first || m.last || m.prompt_tokens != prompt || m.tokens != 0 || m.drafted != 0
+            })
             || head.tokens != tail.tokens
             || head.stopped != tail.stopped
             || head.tokens_sha256 != tail.tokens_sha256
@@ -1888,9 +2080,9 @@ fn relay_pipeline(
         {
             return Err(Error::Invalid);
         }
-        Ok((head, tail))
+        Ok((head, middles, tail))
     });
-    let (head, tail) = match relayed {
+    let (head, middles, tail) = match relayed {
         Ok(reports) => reports,
         Err(error) => {
             if let Some(sse) = &mut sse {
@@ -1904,7 +2096,12 @@ fn relay_pipeline(
     let finish = if head.stopped { "stop" } else { "length" };
     let usage = serde_json::json!({"prompt_tokens": prompt, "completion_tokens": head.tokens,
         "total_tokens": prompt + head.tokens});
-    let mut stages = serde_json::json!([head, tail]);
+    let mut stages = serde_json::json!(
+        std::iter::once(&head)
+            .chain(&middles)
+            .chain(std::iter::once(&tail))
+            .collect::<Vec<_>>()
+    );
     // Token digests would confirm a guessed prompt or answer: only test builds log them.
     if !cfg!(feature = "test-backend") {
         for stage in stages.as_array_mut().into_iter().flatten() {
@@ -1938,7 +2135,7 @@ fn relay_pipeline(
     let _ = writeln!(std::io::stdout(), "PIPELINE_REPORT {report}");
     // Both stages close their connections once their sessions have ended and their owners
     // are gone; hold the slot until then.
-    for stream in [&mut first, &mut last] {
+    for stream in &mut streams {
         let _ = stream.receive_record::<Reply>();
     }
     let _ = writeln!(
@@ -2079,20 +2276,21 @@ mod tests {
             session: id().unwrap(),
             generation: id().unwrap(),
             boundary_profile: "qwen35-residual-mlp-bf16".into(),
-            leases: [id().unwrap(), id().unwrap()],
+            leases: vec![id().unwrap(), id().unwrap()],
             hidden: 4096,
             prompt: 70,
             chunk: 32,
+            context: 2048,
         };
         assert_eq!(steps.prefill(), 3);
         let at = |k| {
-            let h = steps.header(k, true).unwrap();
+            let h = steps.header(k, 0).unwrap();
             (h.phase, h.position_start.get(), h.token_count.get())
         };
         assert_eq!(at(0), (TensorHeaderPhase::Prefill, 0, 32));
         assert_eq!(at(2), (TensorHeaderPhase::Prefill, 64, 6));
-        assert!(steps.header(3, true).is_err(), "decode steps are explicit");
-        let boundary = steps.header(2, false).unwrap();
+        assert!(steps.header(3, 0).is_err(), "decode steps are explicit");
+        let boundary = steps.header(2, 1).unwrap();
         assert_eq!(boundary.lease_id, steps.leases[1]);
         assert_eq!(boundary.total_tensor_bytes.0, 4 * 6 * 4096);
         assert_eq!(
@@ -2104,7 +2302,7 @@ mod tests {
         );
         // The token after the prompt is one row at its end, step 3's first-stage input.
         let token = steps
-            .header_at(3, TensorHeaderPhase::Decode, 70, 1, true)
+            .header_at(3, TensorHeaderPhase::Decode, 70, 1, 0)
             .unwrap();
         assert_eq!(token.lease_id, steps.leases[0]);
         assert_eq!(
@@ -2122,9 +2320,95 @@ mod tests {
         let mut big = steps;
         big.prompt = 1024;
         big.chunk = 1024;
-        let h = big.header(0, false).unwrap();
+        let h = big.header(0, 1).unwrap();
         assert_eq!(h.total_tensor_bytes.0, 16 << 20);
         assert!(!h.end_of_tensor && h.chunk_bytes.0 == DATA_PAYLOAD_LIMIT as u64);
+    }
+    /// A middle stage admits, for each step, the one header the plan fixes; these are the bounds
+    /// on what the stage before can make it do.
+    fn three_stages() -> Steps {
+        Steps {
+            plan: starlings_protocol::byte_digest(b"plan"),
+            epoch: Decimal(3),
+            session: id().unwrap(),
+            generation: id().unwrap(),
+            boundary_profile: "qwen35-residual-mlp-bf16".into(),
+            leases: vec![id().unwrap(), id().unwrap(), id().unwrap()],
+            hidden: 64,
+            prompt: 10,
+            chunk: 4,
+            context: 32,
+        }
+    }
+    #[test]
+    fn a_middle_stage_admits_one_row_a_decode_step_and_whole_prompt_chunks() {
+        let steps = three_stages();
+        assert_eq!(steps.prefill(), 3);
+        let rows: Vec<u32> = (0..6)
+            .map(|k| steps.undrafted(k, 1).unwrap().token_count.get())
+            .collect();
+        // the prompt's chunks (4, 4, 2 rows), then one row a step: never more
+        assert_eq!(rows, [4, 4, 2, 1, 1, 1]);
+    }
+    #[test]
+    fn a_middle_stage_admits_positions_that_only_go_forward() {
+        let steps = three_stages();
+        let mut end = 0;
+        for k in 0..steps.most(20) {
+            let h = steps.undrafted(k, 1).unwrap();
+            assert_eq!(
+                h.position_start.get(),
+                end,
+                "step {k} starts where the last ended"
+            );
+            assert_eq!(h.sequence.0, k);
+            end += h.token_count.get();
+        }
+        assert_eq!(end, 10 + 19);
+    }
+    #[test]
+    fn a_middle_stage_admits_no_step_past_the_context() {
+        let steps = three_stages();
+        // positions 10.. are decode steps: position 31 is the context's last, 32 is past it
+        assert!(steps.undrafted(3 + 21, 1).is_ok());
+        assert!(steps.undrafted(3 + 22, 1).is_err());
+    }
+    #[test]
+    fn a_middle_stage_admits_the_plans_width_and_type_only() {
+        let steps = three_stages();
+        for to in [1, 2] {
+            for k in 0..5 {
+                let h = steps.undrafted(k, to).unwrap();
+                let rows = u64::from(h.token_count.get());
+                assert_eq!(h.dtype, starlings_protocol::TensorHeaderDtype::Bf16);
+                assert_eq!(
+                    h.shape.iter().map(|d| d.get()).collect::<Vec<_>>(),
+                    [2, h.token_count.get(), 64]
+                );
+                assert_eq!(h.total_tensor_bytes.0, 4 * rows * 64);
+                assert_eq!(
+                    (h.source_stage.get(), h.destination_stage.get(), h.lease_id),
+                    (to - 1, to, steps.leases[to as usize])
+                );
+            }
+        }
+        // stage 0 takes token IDs, and only from the last stage
+        let t = steps.undrafted(3, 0).unwrap();
+        assert_eq!(t.dtype, starlings_protocol::TensorHeaderDtype::U32);
+        assert_eq!((t.source_stage.get(), t.destination_stage.get()), (2, 0));
+        assert!(
+            steps.undrafted(3, 3).is_err(),
+            "no stage 3 in a pipeline of three"
+        );
+    }
+    #[test]
+    fn a_middle_stage_takes_at_most_the_answers_steps() {
+        let steps = three_stages();
+        // an answer of 5 tokens: 3 prompt chunks, then 4 decode steps (the first token is the
+        // prompt's)
+        assert_eq!(steps.most(5), 7);
+        assert_eq!(steps.most(1), 3);
+        assert_eq!(steps.most(0), 3);
     }
     #[test]
     fn both_stages_accept_the_same_drafts_and_stop_at_the_same_token() {
@@ -2134,17 +2418,20 @@ mod tests {
             session: id().unwrap(),
             generation: id().unwrap(),
             boundary_profile: "qwen35-residual-mlp-bf16".into(),
-            leases: [id().unwrap(), id().unwrap()],
+            leases: vec![id().unwrap(), id().unwrap()],
             hidden: 4,
             prompt: 6,
             chunk: 6,
+            context: 64,
         };
         let plan = |output, drafts| Plan {
             steps: &steps,
             output,
             stop: &[99],
             prompt: &[],
-            peer: "127.0.0.1:1".parse().unwrap(),
+            index: 0,
+            from: "127.0.0.1:1".parse().unwrap(),
+            to: "127.0.0.1:1".parse().unwrap(),
             sampling: None,
             scratch: 0,
             drafts,

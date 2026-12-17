@@ -57,9 +57,8 @@
 //!
 //! Refused, by name: AWQ at other than 4 bits, in another layout than GEMM or without zero points; GPTQ at 3 bits or in the Marlin layout;
 //! compressed-tensors' other forms (integers other than 8 bits unpacked, blocks that are not square), sparsity and transforms (its quantized
-//! activations are not applied: the weights are decoded and the activations run in bf16, as a weight-only reading does); MLX's other modes (mxfp4, mxfp8, nvfp4), its experts
-//! stacked as mlx-lm's switch layers and mlx-vlm's names of a vision-language release (`language_model.model.`), which are not mapped to the release's;
-//! bitsandbytes' 4-bit codes stored in another type than bytes (`bnb_4bit_quant_storage`) or a module whose quant_state is not read; and any tensor
+//! activations are not applied: the weights are decoded and the activations run in bf16, as a weight-only reading does); MLX's other modes (mxfp4, mxfp8, nvfp4)
+//! (an MLX checkpoint is read under its release's names, `mlx_layout`: mlx-vlm's names and mlx-lm's switch layers included); bitsandbytes' 4-bit codes stored in another type than bytes (`bnb_4bit_quant_storage`) or a module whose quant_state is not read; and any tensor
 //! left over that is not a float one.
 
 use crate::args::Args;
@@ -492,6 +491,240 @@ fn mlx_overrides(config: &J) -> Overrides {
         .collect()
 }
 
+/// The model types of the text models whose MLX readers store a norm the release keeps as an offset from one (`1 + w`) as the sum itself: mlx-lm's
+/// and mlx-vlm's readers of the Qwen3.5 layout and of Qwen3-Next add the one when they convert, where the others add it as they run.
+const MLX_ONE_PLUS: [&str; 5] = ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_next"];
+
+/// The norms of those text models that are such offsets (the input, post-attention, final, query and key norms; a gated linear attention's own norm
+/// is not one), by the end of their names.
+const MLX_ONE_PLUS_NORMS: [&str; 5] =
+    [".input_layernorm.weight", ".post_attention_layernorm.weight", "language_model.norm.weight", ".q_norm.weight", ".k_norm.weight"];
+
+/// A tensor of an MLX checkpoint under the name its release gives it (`mlx_layout`): the stored tensor's name, the part of it it is (`(e, n)`: the
+/// e-th of n equal parts of its bytes, an expert of a stack) and its shape as the release holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlxName {
+    pub from: String,
+    pub part: Option<(u64, u64)>,
+    pub shape: Vec<u64>,
+}
+
+/// An MLX checkpoint as its release names it (`mlx_layout`).
+#[derive(Clone, Debug, Default)]
+pub struct MlxLayout {
+    /// Each tensor read, by the release's name.
+    pub names: BTreeMap<String, MlxName>,
+    /// The norms stored as `1 + w` where the release keeps `w` (`MLX_ONE_PLUS`), by the release's names.
+    pub plus_one: Vec<String>,
+    /// The parts of an mlx-vlm checkpoint left unread (its towers and projectors, by the first part of their names).
+    pub towers: Vec<String>,
+}
+
+/// An MLX checkpoint's tensors `t` (its config `config`) under the names of its release, by the rules mlx-lm and mlx-vlm convert by, read backwards:
+/// mlx-vlm's text model `language_model.model.X` is the release's `model.language_model.X` and its head `language_model.lm_head` the release's
+/// `lm_head` (transformers' wrapper of a vision-language model), its towers and projectors (every tensor not under `language_model.`) left unread; a
+/// stack of experts `P.switch_mlp.M.{weight,scales,biases}` [E, ...] is the release's experts one by one, `P.experts.{e}.M.*`, each the e-th part of
+/// the stack's bytes (as mlx-lm stacks them from transformers' names); a depthwise convolution `conv1d.weight` [C, K, 1] (MLX's channels last) is
+/// [C, 1, K], the same bytes; and a Qwen3.5-layout text model's offset norms are said (`plus_one`: `MLX_ONE_PLUS`). Every other name is the release's.
+/// A stack's count of experts is held before anything is made of it (`mlx_experts`): refused, naming the tensor, where it is not the config's count,
+/// is more than `MLX_MOST_EXPERTS`, or the stack's shape is not one of whole experts.
+pub fn mlx_layout(config: &J, t: &Tensors) -> Result<MlxLayout, String> {
+    let vlm = t.keys().any(|n| n.starts_with("language_model.model."));
+    let text = config.get("text_config").and_then(|c| c.get("model_type")).or_else(|| config.get("model_type")).and_then(J::as_str).unwrap_or("");
+    let mut l = MlxLayout::default();
+    for (name, (_, shape)) in t {
+        let n = match (vlm, name.strip_prefix("language_model.")) {
+            (false, _) => name.clone(),
+            (true, Some(r)) => r.strip_prefix("model.").map_or_else(|| r.to_string(), |m| format!("model.language_model.{m}")),
+            (true, None) => {
+                let first = name.split('.').next().unwrap_or("").to_string();
+                if !l.towers.contains(&first) {
+                    l.towers.push(first);
+                }
+                continue;
+            }
+        };
+        if let (Some((at, m)), [e, rest @ ..]) = (n.split_once(".switch_mlp."), &shape[..]) {
+            if rest.len() == 2 {
+                mlx_experts(config, name, *e, rest, &t[name].0)?;
+                for x in 0..*e {
+                    l.names.insert(format!("{at}.experts.{x}.{m}"), MlxName { from: name.clone(), part: Some((x, *e)), shape: rest.to_vec() });
+                }
+                continue;
+            }
+        }
+        let shape = match &shape[..] {
+            [c, k, 1] if n.ends_with("conv1d.weight") && *k > 1 => vec![*c, 1, *k],
+            _ => shape.clone(),
+        };
+        if MLX_ONE_PLUS.contains(&text) && (MLX_ONE_PLUS_NORMS.iter().any(|s| n.ends_with(s)) || n == "model.norm.weight") {
+            l.plus_one.push(n.clone());
+        }
+        l.names.insert(n, MlxName { from: name.clone(), part: None, shape });
+    }
+    Ok(l)
+}
+
+/// The most experts a stack of switch layers may hold where the config does not say its count: more than any release has (the largest
+/// have a few hundred a layer), so that a header's number cannot make the engine name billions of tensors.
+pub const MLX_MOST_EXPERTS: u64 = 4096;
+
+/// A stack `name` of `e` experts, each of shape `rest`, stored as `dtype`, held before its experts are named: `e` is the config's count of experts
+/// where the config (or its text model's) gives one (`num_experts`, `num_local_experts`, `n_routed_experts`, `moe_num_experts`), and at most
+/// `MLX_MOST_EXPERTS` in any case; every dimension is more than zero; and its bytes, e x the rest's elements x the element's size, are a number
+/// (checked arithmetic). The bytes against the file's are held where the checkpoint is read (`MlxLayout::remap`).
+fn mlx_experts(config: &J, name: &str, e: u64, rest: &[u64], dtype: &str) -> Result<(), String> {
+    let said = ["num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts"]
+        .iter()
+        .find_map(|k| config.get("text_config").and_then(|t| t.get(k)).or_else(|| config.get(k)).and_then(J::as_i64));
+    if let Some(n) = said {
+        if n != e as i64 {
+            return Err(format!("{name}: a stack of {e} experts, where the config says {n}"));
+        }
+    }
+    if e == 0 || e > MLX_MOST_EXPERTS {
+        return Err(format!("{name}: a stack of {e} experts, where a stack holds 1 to {MLX_MOST_EXPERTS}"));
+    }
+    let size: u64 = match dtype {
+        "U32" | "F32" | "I32" => 4,
+        "BF16" | "F16" => 2,
+        _ => return Err(format!("{name}: a stack stored as {dtype}, where MLX stores codes as U32 and scales and biases as floats")),
+    };
+    let bytes = rest.iter().try_fold(e.checked_mul(size), |b, d| if *d == 0 { None } else { b?.checked_mul(*d).map(Some) }).flatten();
+    if bytes.is_none() {
+        return Err(format!("{name}: a stack of {e} experts of shape {rest:?}, which is no stack of whole experts"));
+    }
+    Ok(())
+}
+
+impl MlxLayout {
+    /// The tensors under the release's names (`t` the checkpoint's).
+    fn tensors(&self, t: &Tensors) -> Tensors {
+        self.names.iter().filter_map(|(n, m)| Some((n.clone(), (t.get(&m.from)?.0.clone(), m.shape.clone())))).collect()
+    }
+
+    /// The modules the block names with their own setting (`own`, by the checkpoint's names) by the release's: a stack's setting each expert's. A
+    /// block's name is a module's stored path, or its path in the text model where the checkpoint keeps the text model inside a wrapper (`model.X`
+    /// for `model.language_model.X` or `language_model.model.X`: GLM-5.3's MLX conversion names `model.layers.0.mlp.down_proj` for its tensor
+    /// `model.language_model.layers.0.mlp.down_proj`); a stack's name `P.switch_mlp.M` names each expert's `P.experts.{e}.M` where the checkpoint
+    /// holds them one by one (GLM-5.3's again).
+    fn overrides(&self, own: &Overrides) -> Overrides {
+        let mut by: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+        for (n, m) in &self.names {
+            by.entry(m.from.as_str()).or_default().push(n);
+        }
+        let mut out = Overrides::new();
+        for (module, setting) in own {
+            let mut stored = vec![format!("{module}.weight")];
+            if let Some(r) = module.strip_prefix("model.") {
+                stored.extend([format!("model.language_model.{r}.weight"), format!("language_model.model.{r}.weight")]);
+            }
+            for n in stored.iter().filter_map(|x| by.get(x.as_str())).flatten() {
+                out.insert(n.strip_suffix(".weight").unwrap_or(n).to_string(), *setting);
+            }
+            // (a stack's setting where the checkpoint holds its experts one by one: `P.switch_mlp.M` names each `P.experts.{e}.M`)
+            for x in &stored {
+                let Some((at, m)) = x.split_once(".switch_mlp.") else { continue };
+                let (from, sfx) = (format!("{at}.experts."), format!(".{m}"));
+                for (f, names) in by.range(from.as_str()..).take_while(|(f, _)| f.starts_with(&from)) {
+                    let e = f[from.len()..].strip_suffix(&sfx);
+                    if e.is_some_and(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())) {
+                        for n in names {
+                            out.insert(n.strip_suffix(".weight").unwrap_or(n).to_string(), *setting);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The config of the directory made: without the towers' configs where the towers are left unread (the text model is described alone), and
+    /// without the generation config mlx-vlm copies into it (`generation_config`, and its keys at the top: the sampling defaults, the end tokens),
+    /// which is the repository's generation_config.json.
+    fn config(&self, config: &J) -> J {
+        let J::Object(o) = config else { return config.clone() };
+        let copied: Vec<String> = match config.get("generation_config") {
+            Some(J::Object(g)) => g.iter().map(|(k, _)| k.clone()).chain(["generation_config".to_string()]).collect(),
+            _ => Vec::new(),
+        };
+        let towers = !self.towers.is_empty();
+        J::Object(o.iter().filter(|(k, _)| !copied.contains(k) && !(towers && matches!(k.as_str(), "vision_config" | "audio_config"))).cloned().collect())
+    }
+
+    /// The checkpoint `ck` seen under the release's names (`Checkpoint::remap`).
+    fn remap(&self, ck: &mut Checkpoint) -> std::io::Result<()> {
+        let mut by: BTreeMap<&str, Vec<(&String, &MlxName)>> = BTreeMap::new();
+        for (n, m) in &self.names {
+            by.entry(m.from.as_str()).or_default().push((n, m));
+        }
+        // (a stack's bytes, held to the file's: the experts times each one's elements times the element's size, exactly)
+        for (n, m) in &self.names {
+            if let (Some((_, of)), Some((_, t))) = (m.part, ck.get(&m.from)) {
+                let size = match t.dtype.as_str() {
+                    "U32" | "F32" | "I32" => Some(4u64),
+                    "BF16" | "F16" => Some(2),
+                    _ => None,
+                };
+                let want = m.shape.iter().try_fold(of, |b, d| b.checked_mul(*d)).and_then(|x| x.checked_mul(size?));
+                if want != Some(t.bytes) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{n}: {} holds {} bytes ({}), which are not {of} experts of shape {:?}", m.from, t.bytes, t.dtype, m.shape),
+                    ));
+                }
+            }
+        }
+        ck.remap(&|name, t| {
+            by.get(name)
+                .map(|v| {
+                    v.iter()
+                        .map(|(n, m)| {
+                            let (offset, bytes) = match m.part {
+                                Some((e, of)) => (t.offset + e * (t.bytes / of), t.bytes / of),
+                                None => (t.offset, t.bytes),
+                            };
+                            ((*n).clone(), glyd_gpu::safetensors::TensorInfo { dtype: t.dtype.clone(), shape: m.shape.clone(), offset, bytes })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+}
+
+/// The checkpoint of `s` whose config is `config` and whose tensors are `t`, as the directory made reads it: an MLX checkpoint under its release's
+/// names (`mlx_layout`), with its config, its tensors, its modules' own settings and its layout; another as it is.
+fn viewed(s: &Scheme, config: &J, t: &Tensors, label: &str) -> Done<(J, Tensors, Overrides, Option<MlxLayout>)> {
+    if s.method != Method::Mlx {
+        return Ok((config.clone(), t.clone(), Overrides::new(), None));
+    }
+    let l = mlx_layout(config, t).map_err(|e| refused(label, e))?;
+    Ok((l.config(config), l.tensors(t), l.overrides(&mlx_overrides(config)), Some(l)))
+}
+
+/// `outs_with` of a checkpoint as `viewed` reads it, an MLX offset norm (`MlxLayout::plus_one`) made `From::LessOne`.
+fn outs_viewed(s: &Scheme, t: &Tensors, label: &str, own: &Overrides, l: Option<&MlxLayout>) -> Done<Option<Vec<Out>>> {
+    let Some(mut o) = outs_with(s, t, label, own)? else { return Ok(None) };
+    for x in o.iter_mut() {
+        if x.from == From::Copy && l.is_some_and(|l| l.plus_one.contains(&x.name)) {
+            x.from = From::LessOne;
+        }
+    }
+    Ok(Some(o))
+}
+
+/// What a command says of the parts of an MLX checkpoint `label` left unread (`MlxLayout::towers`), where there are some.
+fn towers_said(label: &str, l: Option<&MlxLayout>) -> Option<String> {
+    let t = l.filter(|l| !l.towers.is_empty())?;
+    Some(format!(
+        "glyd: {label} is mlx-vlm's conversion of a vision-language release: its text model is read under the release's names, and its {} ({}) are \
+         not read (they are held in MLX's own layout), so the model takes text only",
+        if t.towers.len() == 1 { "tower" } else { "towers and projectors" },
+        t.towers.join(", ")
+    ))
+}
+
 /// MLX's mode in words where it is not the affine one this module decodes, of the block or of a module's own setting: None where every one is affine.
 fn mlx_mode_refused(q: &J) -> Option<String> {
     let mode = |v: &J| v.get("mode").and_then(J::as_str).map(str::to_ascii_lowercase).filter(|m| m != "affine");
@@ -697,6 +930,8 @@ pub enum From {
     Nvfp4Amax,
     Mxfp8Stack,
     Packed,
+    /// A norm an MLX checkpoint stores as `1 + w` where the release keeps `w` (`MlxLayout::plus_one`): the stored values less one, in f32 (exact).
+    LessOne,
     /// An MLX affine matrix of its own bits and group.
     Mlx {
         bits: u32,
@@ -801,15 +1036,6 @@ pub fn outs(s: &Scheme, t: &Tensors, label: &str) -> Done<Option<Vec<Out>>> {
 /// `outs`, the modules an MLX block names with their own setting `own` (`mlx_overrides`).
 pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<Option<Vec<Out>>> {
     let sfx = suffixes(s.method);
-    // (mlx-vlm's names of a vision-language release: its text model under `language_model.model.`, which no description reads)
-    if s.method == Method::Mlx {
-        if let Some(n) = t.keys().find(|n| n.starts_with("language_model.model.")) {
-            return Err(refused(
-                label,
-                format!("{n}: mlx-vlm's names of a vision-language release (language_model.model.), which are not mapped to the release's names yet"),
-            ));
-        }
-    }
     let dims = |name: &str| t.get(name).map(|(d, shape)| (d.as_str(), shape.as_slice()));
     let bad = |x: &str, what: String| refused(label, format!("{x}: {what}"));
     let mut out = Vec::new();
@@ -897,7 +1123,7 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
                 let [n, words] = shape[..] else {
                     return Err(bad(
                         x,
-                        format!("MLX codes of shape {shape:?}: experts stacked as mlx-lm's switch layers are not mapped to the release's names yet"),
+                        format!("MLX codes of shape {shape:?}, which are not one matrix's (a stack of experts is read as mlx-lm's switch layers name it)"),
                     ));
                 };
                 let k = words * 32 / bits as u64;
@@ -1104,10 +1330,12 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
 
 /// The config.json of the 16-bit directory a quantized checkpoint whose config is `config` is decoded into (`config_made`: without its quantization);
 /// None for a config that names none of this module's stored forms, or one refused. The fixture configs of the recorded quantized releases (MLX's,
-/// bitsandbytes') are held as it (src/addfamily.rs).
+/// bitsandbytes') are held as it (src/addfamily.rs); an MLX config's tower is kept here, where no tensors say it is left.
 pub fn made_config(config: &serde_json::Value) -> Option<serde_json::Value> {
     let c = json::parse(&config.to_string()).ok()?;
-    scheme_of(&c, None, "config.json").ok()??;
+    let s = scheme_of(&c, None, "config.json").ok()??;
+    // (an MLX config without the generation config mlx-vlm copies in: `MlxLayout::config`, with no tensors to say a tower is left)
+    let c = if s.method == Method::Mlx { MlxLayout::default().config(&c) } else { c };
     serde_json::from_str(&config_made(&c)).ok()
 }
 
@@ -1132,14 +1360,20 @@ pub fn decoded_with(config: &serde_json::Value, hf_quant: Option<&serde_json::Va
     let c = json::parse(&config.to_string()).ok()?;
     let hf = hf_quant.and_then(|h| json::parse(&h.to_string()).ok());
     let s = scheme_of(&c, hf.as_ref(), "config.json").ok()??;
-    let o = outs_with(&s, t, "config.json", &mlx_overrides(&c)).ok()??;
+    let (c, t, own, l) = viewed(&s, &c, t, "config.json").ok()?;
+    let o = outs_viewed(&s, &t, "config.json", &own, l.as_ref()).ok()??;
     let made = serde_json::from_str(&config_made(&c)).ok()?;
-    Some((made, o.into_iter().map(|o| (o.name.clone(), if o.from == From::Copy { t[&o.name].clone() } else { ("BF16".to_string(), o.shape) })).collect()))
+    let dtype = |o: Out| match o.from {
+        From::Copy => t[&o.name].clone(),
+        From::LessOne => ("F32".to_string(), o.shape),
+        _ => ("BF16".to_string(), o.shape),
+    };
+    Some((made, o.into_iter().map(|o| (o.name.clone(), dtype(o))).collect()))
 }
 
 /// What a command says the checkpoint holds (`AWQ INT4 (168 matrices)`).
 fn held(s: &Scheme, outs: &[Out]) -> String {
-    format!("{} ({} matrices)", s.name(), outs.iter().filter(|o| o.from != From::Copy).count())
+    format!("{} ({} matrices)", s.name(), outs.iter().filter(|o| !matches!(o.from, From::Copy | From::LessOne)).count())
 }
 
 /// What the form `s` stores for each matrix, in words: the parts its readers compute a weight from (`said`).
@@ -1493,6 +1727,7 @@ struct Read {
     scheme: Scheme,
     ck: Checkpoint,
     outs: Vec<Out>,
+    layout: Option<MlxLayout>,
 }
 
 fn read_dir(dir: &Path, label: &str) -> Done<Option<Read>> {
@@ -1501,8 +1736,12 @@ fn read_dir(dir: &Path, label: &str) -> Done<Option<Read>> {
     let hf = std::fs::read_to_string(dir.join("hf_quant_config.json")).ok().and_then(|t| json::parse(&t).ok());
     // (a directory this module made is a 16-bit checkpoint: its config has no quantization)
     let Some(scheme) = scheme_of(&config, hf.as_ref(), label)? else { return Ok(None) };
-    let Ok(ck) = Checkpoint::open(dir) else { return Ok(None) };
-    Ok(outs_with(&scheme, &tensors_of(&ck), label, &mlx_overrides(&config))?.map(|outs| Read { config, text, scheme, ck, outs }))
+    let Ok(mut ck) = Checkpoint::open(dir) else { return Ok(None) };
+    let (config, _, own, layout) = viewed(&scheme, &config, &tensors_of(&ck), label)?;
+    if let Some(l) = &layout {
+        l.remap(&mut ck).map_err(|e| refused(label, e))?;
+    }
+    Ok(outs_viewed(&scheme, &tensors_of(&ck), label, &own, layout.as_ref())?.map(|outs| Read { config, text, scheme, ck, outs, layout }))
 }
 
 fn sanitized(name: &str) -> String {
@@ -1526,6 +1765,9 @@ pub fn materialize(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> 
     let Some(r) = read_dir(dir, label)? else { return Ok(None) };
     let types = held(&r.scheme, &r.outs);
     log(&said(label, &r.scheme, &types));
+    if let Some(t) = towers_said(label, r.layout.as_ref()) {
+        log(&t);
+    }
     let stamp: Vec<String> =
         r.ck.files
             .iter()
@@ -1609,6 +1851,7 @@ fn write_safetensors(r: &Read, out: &Path, label: &str) -> Done<()> {
                 let (d, b) = copied(&t.dtype, o.shape.len(), get(&o.name)?);
                 (d, b.len() as u64)
             }
+            (From::LessOne, _) => ("F32", n * 4),
             _ => ("BF16", n * 2),
         };
         entries.push((
@@ -1639,6 +1882,10 @@ fn write_safetensors(r: &Read, out: &Path, label: &str) -> Done<()> {
         }
         let bytes = match (&o.from, r.ck.get(&o.name)) {
             (From::Copy, Some((_, t))) => copied(&t.dtype.clone(), o.shape.len(), get(&o.name)?).1,
+            (From::LessOne, Some((_, t))) => {
+                let v = floats(&t.dtype, &get(&o.name)?).ok_or_else(|| refused(label, format!("{}: a norm stored as {}", o.name, t.dtype)))?;
+                v.iter().flat_map(|x| (x - 1.0).to_le_bytes()).collect()
+            }
             _ => decode(&r.ck, &r.scheme, o, label)?.iter().flat_map(|v| bf16_nearest(*v).to_le_bytes()).collect(),
         };
         w.write_all(&bytes).map_err(io)?;
@@ -1661,15 +1908,22 @@ pub fn plan_dir(
     let Ok(config) = json::parse(config_text) else { return Ok(None) };
     let hf = hf_quant.and_then(|t| json::parse(t).ok());
     let Some(scheme) = scheme_of(&config, hf.as_ref(), label)? else { return Ok(None) };
-    let Some(outs) = outs_with(&scheme, tensors, label, &mlx_overrides(&config))? else { return Ok(None) };
+    let (config, tensors, own, layout) = viewed(&scheme, &config, tensors, label)?;
+    let Some(outs) = outs_viewed(&scheme, &tensors, label, &own, layout.as_ref())? else { return Ok(None) };
     let types = held(&scheme, &outs);
     log(&said(label, &scheme, &types));
+    if let Some(t) = towers_said(label, layout.as_ref()) {
+        log(&t);
+    }
     let source = json::to_python(&J::Object(vec![("model".into(), J::String(label.to_string())), ("quantized".into(), J::String(types))]), 2);
     let made = config_made(&config);
     let table = crate::sizes::Table {
         rows: outs
             .iter()
-            .map(|o| crate::sizes::Row { name: o.name.clone(), dtype: "BF16".to_string(), shape: o.shape.clone(), bytes: o.shape.iter().product::<u64>() * 2 })
+            .map(|o| {
+                let (dtype, size) = if o.from == From::LessOne { ("F32", 4) } else { ("BF16", 2) };
+                crate::sizes::Row { name: o.name.clone(), dtype: dtype.to_string(), shape: o.shape.clone(), bytes: o.shape.iter().product::<u64>() * size }
+            })
             .collect(),
     };
     let mut h = Sha256::new();
@@ -2419,7 +2673,7 @@ mod tests {
 
     /// An MLX checkpoint's tensors as the directory made holds them: each module's codes, scales and biases one matrix `X.weight` [outputs, inputs] at
     /// the module's own bits where the block names them, its norms as they are; refused in words a module without biases, codes whose scales are not one
-    /// matrix's, experts stacked as mlx-lm's switch layers, mlx-vlm's names, a module the block leaves in 16 bits stored in codes, and stray scales.
+    /// matrix's, codes of three dimensions that are no stack of switch layers, a module the block leaves in 16 bits stored in codes, and stray scales.
     #[test]
     fn mlx_modules_become_one_matrix_each() {
         let s = Scheme { method: Method::Mlx, bits: 4, group_size: 64 };
@@ -2455,14 +2709,13 @@ mod tests {
         refused(&|x| drop(x.remove("model.layers.0.mlp.down_proj.biases")), &own, "without its biases");
         refused(
             &|x| {
-                x.insert("model.layers.0.mlp.switch_mlp.up_proj.weight".into(), ("U32".into(), vec![8, 512, 96]));
-                x.insert("model.layers.0.mlp.switch_mlp.up_proj.scales".into(), ("BF16".into(), vec![8, 512, 12]));
-                x.insert("model.layers.0.mlp.switch_mlp.up_proj.biases".into(), ("BF16".into(), vec![8, 512, 12]));
+                x.insert("model.layers.0.mlp.experts.up_proj.weight".into(), ("U32".into(), vec![8, 512, 96]));
+                x.insert("model.layers.0.mlp.experts.up_proj.scales".into(), ("BF16".into(), vec![8, 512, 12]));
+                x.insert("model.layers.0.mlp.experts.up_proj.biases".into(), ("BF16".into(), vec![8, 512, 12]));
             },
             &own,
-            "switch layers",
+            "not one matrix's (a stack of experts is read as mlx-lm's switch layers name it)",
         );
-        refused(&|x| drop(x.insert("language_model.model.norm.weight".into(), ("BF16".into(), vec![512]))), &own, "mlx-vlm's names");
         let off: Overrides = [("model.embed_tokens".to_string(), None)].into_iter().collect();
         refused(&|_| {}, &off, "leaves in 16 bits");
         refused(&|x| drop(x.insert("model.layers.1.mlp.up_proj.scales".into(), ("BF16".into(), vec![4, 4]))), &own, "model.layers.1.mlp.up_proj.scales");
@@ -2970,5 +3223,301 @@ mod tests {
         let e = materialize(&lost, "lost", &root.join("cache"), &|_| {}).unwrap_err().what;
         assert!(e.contains("is of another stored form than bitsandbytes NF4"), "{e}");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An MLX checkpoint on Apple hardware against MLX itself, on the same checkpoint: GLYD_MLX_MODEL (its directory) is made the 16-bit directory a run
+    /// loads and run on the CPU backend, teacher-forced through the tokens of GLYD_MLX_REF (`REF.json`: the ids, the prompt's length; `REF.f32`: MLX's
+    /// logits from the prompt's last position on, as mlx-lm or mlx-vlm computed them on the GPU with the checkpoint's own codes). Each position's
+    /// largest distance from MLX's logits, over MLX's largest logit, is at most GLYD_MLX_BOUND (default 5e-2), and the greedy token is MLX's wherever
+    /// MLX's first two logits are further apart than twice that distance. GLYD_MLX_RELEASE, where it is given: the release's own directory on the
+    /// CPU backend through the same tokens, its distance from the checkpoint's said (what the quantization costs; not bounded). Needs the
+    /// checkpoints and MLX's logits on disk (skip in the gate).
+    #[test]
+    #[ignore]
+    fn an_mlx_checkpoint_is_mlxs_logits() {
+        use crate::runtime::config::ModelConfig;
+        use crate::runtime::cpu::CpuModel;
+        use crate::sched::{ModelStep, Row, Sample};
+        // (a row's largest logit, the first of equals)
+        let largest = |l: &[f32]| {
+            let (token, logit) = l.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b });
+            Sample { token: token as u32, logit, logprob: None }
+        };
+        let env = |k: &str| std::env::var(k).ok();
+        crate::runtime::reference::set_threads(env("GLYD_MLX_THREADS").and_then(|t| t.parse().ok()).unwrap_or(0));
+        let dir = PathBuf::from(env("GLYD_MLX_MODEL").expect("GLYD_MLX_MODEL: an MLX checkpoint's directory"));
+        let refp = env("GLYD_MLX_REF").expect("GLYD_MLX_REF: MLX's logits (REF.json, REF.f32)");
+        let bound: f32 = env("GLYD_MLX_BOUND").and_then(|b| b.parse().ok()).unwrap_or(5e-2);
+        let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{refp}.json")).unwrap()).unwrap();
+        let ids: Vec<u32> = meta["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+        let prompt = meta["prompt"].as_u64().unwrap() as usize;
+        let raw = std::fs::read(format!("{refp}.f32")).unwrap();
+        let mlx: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let vocab = meta["shape"][1].as_u64().unwrap() as usize;
+        let root = std::env::temp_dir().join(format!("glyd-mlx-logits-{}", std::process::id()));
+        let made = materialize(&dir, &dir.to_string_lossy(), &root, &|x| println!("{x}")).unwrap().expect("an MLX checkpoint");
+        // (each position's logits from the prompt's last on, the sequence's tokens fed as they are)
+        let steps = |d: &Path| -> Vec<Vec<f32>> {
+            let c = ModelConfig::load(d).unwrap();
+            let t0 = std::time::Instant::now();
+            let mut m = CpuModel::load(d, &c, ids.len() + 8).unwrap();
+            println!("{}: loaded in {:.1} s", d.display(), t0.elapsed().as_secs_f64());
+            m.prefill(&[0], 0, &ids[..prompt], true).unwrap();
+            let mut out = vec![m.logits(0).unwrap()];
+            for at in prompt..ids.len() - 1 {
+                m.decode(&[Row::new(ids[at], at, &[0])]).unwrap();
+                out.push(m.logits(0).unwrap());
+            }
+            out
+        };
+        let dist = |a: &[f32], b: &[f32]| {
+            let top = b.iter().fold(0f32, |m, x| m.max(x.abs()));
+            a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / top
+        };
+        let ours = steps(&made);
+        assert_eq!(ours.len() * vocab, mlx.len(), "positions of MLX's logits");
+        let (mut worst, mut same) = (0f32, 0);
+        for (i, g) in ours.iter().enumerate() {
+            let m = &mlx[i * vocab..(i + 1) * vocab];
+            assert_eq!(g.len(), vocab, "the vocabulary");
+            let d = dist(g, m);
+            let (a, b) = (largest(g), largest(m));
+            let second = m.iter().enumerate().filter(|(t, _)| *t as u32 != b.token).fold(f32::NEG_INFINITY, |x, (_, y)| x.max(*y));
+            let top = m.iter().fold(0f32, |x, y| x.max(y.abs()));
+            println!(
+                "position {}: off by {d:.2e} of MLX's largest logit; ours {} ({:.3}), MLX's {} ({:.3}), its second {second:.3}",
+                prompt - 1 + i,
+                a.token,
+                a.logit,
+                b.token,
+                b.logit
+            );
+            assert!(d <= bound, "position {}: off by {d:.2e}, over {bound:.0e}", prompt - 1 + i);
+            if b.logit - second > 2.0 * d * top {
+                assert_eq!(a.token, b.token, "position {}: the greedy token", prompt - 1 + i);
+            }
+            (worst, same) = (worst.max(d), same + usize::from(a.token == b.token));
+        }
+        println!("{} positions: largest distance {worst:.2e} of MLX's largest logit (bound {bound:.0e}); greedy token MLX's at {same}", ours.len());
+        if let Some(rel) = env("GLYD_MLX_RELEASE") {
+            let theirs = steps(Path::new(&rel));
+            let (mut worst, mut same) = (0f32, 0);
+            for (g, r) in ours.iter().zip(&theirs) {
+                (worst, same) = (worst.max(dist(g, r)), same + usize::from(largest(g).token == largest(r).token));
+            }
+            println!(
+                "the release {rel}: the checkpoint's logits at most {worst:.2e} of the release's largest from its; greedy token the release's at {same} of {}",
+                ours.len()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An MLX checkpoint's names read backwards (`mlx_layout`): mlx-vlm's text model and head under the release's names and its tower left (with its
+    /// config, and the generation config mlx-vlm copies in); a stack of switch-layer experts one tensor an expert, each the stack's e-th part, the
+    /// block's own setting of the stack each expert's; a depthwise convolution's channels-last shape the release's; the offset norms of the Qwen3.5
+    /// layout's text model said (its linear attention's own norm not), and none of another text model's. An mlx-lm text model's names are its own.
+    #[test]
+    fn mlx_layouts_are_read_under_the_releases_names() {
+        let mut t: Tensors = BTreeMap::new();
+        let mut put = |name: &str, d: &str, shape: &[u64]| t.insert(name.to_string(), (d.to_string(), shape.to_vec()));
+        put("language_model.model.embed_tokens.weight", "BF16", &[100, 64]);
+        put("language_model.lm_head.weight", "BF16", &[100, 64]);
+        put("language_model.model.norm.weight", "BF16", &[64]);
+        put("language_model.model.layers.0.input_layernorm.weight", "BF16", &[64]);
+        put("language_model.model.layers.0.linear_attn.norm.weight", "BF16", &[16]);
+        put("language_model.model.layers.0.linear_attn.conv1d.weight", "BF16", &[96, 4, 1]);
+        put("language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight", "U32", &[4, 32, 8]);
+        put("language_model.model.layers.0.mlp.switch_mlp.gate_proj.scales", "BF16", &[4, 32, 1]);
+        put("language_model.model.layers.0.mlp.switch_mlp.gate_proj.biases", "BF16", &[4, 32, 1]);
+        put("vision_tower.patch_embed.weight", "BF16", &[8, 3, 2, 2]);
+        put("merger.mlp.0.weight", "BF16", &[64, 32]);
+        let block = r#"{"group_size": 64, "bits": 4, "language_model.model.layers.0.mlp.switch_mlp.gate_proj": {"group_size": 32, "bits": 8}}"#;
+        let config = json::parse(&format!(
+            r#"{{"model_type": "minicpmv4_7", "text_config": {{"model_type": "qwen3_5_moe_text"}}, "vision_config": {{"hidden_size": 8}}, "quantization": {block},
+                "generation_config": {{"top_k": 20, "eos_token_id": [1]}}, "top_k": 20, "eos_token_id": [1]}}"#
+        ))
+        .unwrap();
+        let l = mlx_layout(&config, &t).unwrap();
+        let at = |n: &str| l.names.get(n).map(|m| (m.from.as_str(), m.part, m.shape.clone()));
+        assert_eq!(at("model.language_model.embed_tokens.weight"), Some(("language_model.model.embed_tokens.weight", None, vec![100, 64])));
+        assert_eq!(at("lm_head.weight"), Some(("language_model.lm_head.weight", None, vec![100, 64])));
+        assert_eq!(at("model.language_model.layers.0.linear_attn.conv1d.weight").map(|x| x.2), Some(vec![96, 1, 4]));
+        assert_eq!(
+            at("model.language_model.layers.0.mlp.experts.3.gate_proj.scales"),
+            Some(("language_model.model.layers.0.mlp.switch_mlp.gate_proj.scales", Some((3, 4)), vec![32, 1]))
+        );
+        assert_eq!(l.names.keys().filter(|n| n.contains(".experts.")).count(), 12);
+        assert!(!l.names.keys().any(|n| n.contains("switch_mlp") || n.starts_with("language_model.")));
+        assert_eq!(l.towers, ["merger", "vision_tower"]);
+        assert_eq!(l.plus_one, ["model.language_model.layers.0.input_layernorm.weight", "model.language_model.norm.weight"]);
+        let c = l.config(&config);
+        assert!(["vision_config", "generation_config", "top_k", "eos_token_id"].iter().all(|k| c.get(k).is_none()) && c.get("text_config").is_some());
+        let own = l.overrides(&mlx_overrides(&config));
+        assert_eq!(own.len(), 4);
+        assert_eq!(own.get("model.language_model.layers.0.mlp.experts.2.gate_proj"), Some(&Some((8, 32))));
+        // (each expert one matrix at the stack's own 8 bits: 8 words of 4 codes, one group of 32 inputs)
+        let s = Scheme { method: Method::Mlx, bits: 4, group_size: 64 };
+        let o = outs_viewed(&s, &l.tensors(&t), "m", &own, Some(&l)).unwrap().unwrap();
+        let of = |n: &str| o.iter().find(|x| x.name == n).map(|x| (x.shape.clone(), x.from.clone()));
+        assert_eq!(of("model.language_model.layers.0.mlp.experts.3.gate_proj.weight"), Some((vec![32, 32], From::Mlx { bits: 8, group: 32 })));
+        assert_eq!(of("model.language_model.norm.weight"), Some((vec![64], From::LessOne)));
+        assert_eq!(of("model.language_model.layers.0.linear_attn.norm.weight"), Some((vec![16], From::Copy)));
+        // (another text model's norms are its own; an mlx-lm text model's names are the release's)
+        let other = json::parse(r#"{"model_type": "llama"}"#).unwrap();
+        let mut plain: Tensors = BTreeMap::new();
+        plain.insert("model.layers.0.input_layernorm.weight".into(), ("BF16".into(), vec![64]));
+        plain.insert("model.norm.weight".into(), ("BF16".into(), vec![64]));
+        let l = mlx_layout(&other, &plain).unwrap();
+        assert!(l.plus_one.is_empty() && l.towers.is_empty() && l.names.keys().eq(plain.keys()));
+    }
+
+    /// A stack's count of experts is a number of the header's: held before any expert is named. A header that says four billion experts is refused at
+    /// once (the count over `MLX_MOST_EXPERTS`), as is a count that is not the config's, a stack with a dimension of zero, and one whose shape
+    /// overflows; a stack whose file holds other bytes than its experts' is refused where the checkpoint is read.
+    #[test]
+    fn a_stack_of_experts_is_held_to_its_config_and_its_bytes() {
+        let stack = |e: u64, rest: [u64; 2]| -> Tensors {
+            [("model.layers.0.mlp.switch_mlp.up_proj.weight".to_string(), ("U32".to_string(), vec![e, rest[0], rest[1]]))].into_iter().collect()
+        };
+        let plain = json::parse(r#"{"model_type": "qwen3_5_moe_text"}"#).unwrap();
+        let t0 = std::time::Instant::now();
+        let e = mlx_layout(&plain, &stack(4_000_000_000, [512, 256])).unwrap_err();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100) && e.contains("4000000000 experts"), "{e}");
+        let said = json::parse(r#"{"model_type": "x", "text_config": {"model_type": "qwen3_5_moe_text", "num_experts": 256}}"#).unwrap();
+        assert!(mlx_layout(&said, &stack(255, [512, 256])).unwrap_err().contains("the config says 256"));
+        assert_eq!(mlx_layout(&said, &stack(256, [512, 256])).unwrap().names.len(), 256);
+        assert!(mlx_layout(&plain, &stack(8, [0, 256])).unwrap_err().contains("no stack of whole experts"));
+        assert!(mlx_layout(&plain, &stack(4096, [u64::MAX / 2, 4])).unwrap_err().contains("no stack of whole experts"));
+        // (the file: a stack whose bytes are two experts' where the layout reads three; the file's own header is held to its bytes on opening)
+        let root = std::env::temp_dir().join(format!("glyd-quantized-mlxstack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_st(&root.join("model.safetensors"), &[("model.layers.0.mlp.switch_mlp.up_proj.weight", "U32", vec![2u64, 2, 8], vec![0u8; 2 * 2 * 8 * 4])]);
+        let mut l = MlxLayout::default();
+        for x in 0..3 {
+            l.names.insert(
+                format!("model.layers.0.mlp.experts.{x}.up_proj.weight"),
+                MlxName { from: "model.layers.0.mlp.switch_mlp.up_proj.weight".into(), part: Some((x, 3)), shape: vec![2, 8] },
+            );
+        }
+        let mut ck = Checkpoint::open(&root).unwrap();
+        assert!(l.remap(&mut ck).unwrap_err().to_string().contains("not 3 experts"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An MLX directory of mlx-vlm's names with a stack of switch-layer experts at 4 bits, an offset norm and a depthwise convolution, made a 16-bit one
+    /// under the release's names: each expert's matrix `scale * q + bias` of its own part of the stack, worked out here; the norm less one in f32 (its
+    /// stored `1 + w` exactly less one); the convolution's bytes as stored at the release's shape; the tower not written, its config gone; and the
+    /// command said the tower is not read.
+    #[test]
+    fn an_mlx_vlm_directory_with_switch_layers_is_made_the_releases() {
+        let root = std::env::temp_dir().join(format!("glyd-quantized-mlxvlm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut r = Rng(17);
+        let bf = |v: &[f32]| v.iter().flat_map(|x| bf16_nearest(*x).to_le_bytes()).collect::<Vec<u8>>();
+        // (three experts of 2 rows of 64 inputs at 4 bits: a group a row, 32 bytes of codes a row)
+        let codes: Vec<u8> = (0..3 * 2 * 32).map(|_| r.next(256) as u8).collect();
+        let sc: Vec<f32> = (0..6).map(|i| 0.125 * (i as f32 + 1.0)).collect();
+        let bi: Vec<f32> = (0..6).map(|i| -0.5 + 0.25 * i as f32).collect();
+        let conv: Vec<f32> = (0..8 * 4).map(|i| i as f32 * 0.0625).collect();
+        write_st(
+            &src.join("model.safetensors"),
+            &[
+                ("language_model.lm_head.weight", "BF16", vec![4, 64], bf(&[0.5; 256])),
+                ("language_model.model.layers.0.linear_attn.conv1d.weight", "BF16", vec![8, 4, 1], bf(&conv)),
+                ("language_model.model.layers.0.mlp.switch_mlp.up_proj.biases", "BF16", vec![3, 2, 1], bf(&bi)),
+                ("language_model.model.layers.0.mlp.switch_mlp.up_proj.scales", "BF16", vec![3, 2, 1], bf(&sc)),
+                ("language_model.model.layers.0.mlp.switch_mlp.up_proj.weight", "U32", vec![3, 2, 8], codes.clone()),
+                ("language_model.model.norm.weight", "BF16", vec![4], bf(&[1.75, 0.5, 2.0, 1.0078125])),
+                ("vision_tower.blocks.0.weight", "BF16", vec![2], bf(&[1.0, 2.0])),
+            ],
+        );
+        let q = r#"{"group_size": 64, "bits": 4, "mode": "affine"}"#;
+        let config = format!(
+            r#"{{"model_type": "minicpmv4_7", "text_config": {{"model_type": "qwen3_5_text"}}, "vision_config": {{}}, "quantization": {q}, "quantization_config": {q}}}"#
+        );
+        std::fs::write(src.join("config.json"), config).unwrap();
+        let said = std::cell::RefCell::new(Vec::new());
+        let made = materialize(&src, "src", &root.join("cache"), &|s: &str| said.borrow_mut().push(s.to_string())).unwrap().unwrap();
+        assert!(said.borrow()[0].contains("MLX affine INT4 (groups of 64) (3 matrices)"), "{:?}", said.borrow());
+        assert!(said.borrow()[1].contains("mlx-vlm's conversion") && said.borrow()[1].contains("(vision_tower) are not read"), "{:?}", said.borrow());
+        let c = json::parse(&std::fs::read_to_string(made.join("config.json")).unwrap()).unwrap();
+        assert!(c.get("vision_config").is_none() && c.get("quantization").is_none());
+        let ck = Checkpoint::open(&made).unwrap();
+        let mut names: Vec<&str> = ck.names().collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "lm_head.weight",
+                "model.language_model.layers.0.linear_attn.conv1d.weight",
+                "model.language_model.layers.0.mlp.experts.0.up_proj.weight",
+                "model.language_model.layers.0.mlp.experts.1.up_proj.weight",
+                "model.language_model.layers.0.mlp.experts.2.up_proj.weight",
+                "model.language_model.norm.weight",
+            ]
+        );
+        let halves = |name: &str| ck.read(name).unwrap().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>();
+        for e in 0..3 {
+            let want: Vec<u16> = (0..2 * 64)
+                .map(|i| {
+                    let (row, col) = (i / 64, i % 64);
+                    let byte = codes[e * 64 + row * 32 + col / 2];
+                    let code = if col % 2 == 0 { byte & 15 } else { byte >> 4 };
+                    bf16_nearest(sc[e * 2 + row] * code as f32 + bi[e * 2 + row])
+                })
+                .collect();
+            assert_eq!(halves(&format!("model.language_model.layers.0.mlp.experts.{e}.up_proj.weight")), want, "expert {e}");
+        }
+        let (_, norm) = ck.get("model.language_model.norm.weight").unwrap();
+        assert_eq!(norm.dtype, "F32");
+        let less: Vec<f32> =
+            ck.read("model.language_model.norm.weight").unwrap().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert_eq!(less, [0.75, -0.5, 1.0, 0.0078125]);
+        assert_eq!(ck.get("model.language_model.layers.0.linear_attn.conv1d.weight").unwrap().1.shape, vec![8, 1, 4]);
+        assert_eq!(halves("model.language_model.layers.0.linear_attn.conv1d.weight"), conv.iter().map(|x| bf16_nearest(*x)).collect::<Vec<u16>>());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// MLX releases at 4 bits (their recorded headers, tests/fixtures/headers). MiniCPM-V 4.7's (mlx-vlm's conversions): the 1B's dense text model and
+    /// the 35B-A3B's of 256 experts a layer in switch layers (the routers at 8 bits, as the block names them: each layer's 768 expert matrices, its
+    /// router, its shared expert's three and its gate; the 10 full-attention layers' four products; the linear attention's are bf16 as converted)
+    /// decode under the release's names to what the description of the text model reads, every tensor; the towers are left. GLM-5.3-Flash's (the
+    /// text model in transformers' wrapper, its experts one by one, the block naming modules by their path in the text model and a stack as
+    /// `switch_mlp`, mixed 4, 5 and 6 bits) likewise.
+    #[test]
+    fn mlx_releases_decode_to_their_text_models() {
+        for (f, matrices, experts) in [
+            ("MiniCPM-V-4.7-1B-4bit", 96, 0),
+            ("MiniCPM-V-4.7-35B-A3B-4bit", 40 * (3 * 256 + 5) + 10 * 4, 256),
+            ("GLM-5.3-Flash-4bit", 37338, 0),
+            ("LFM3-1.7B-OptiQ-4bit", 154, 0),
+            ("Mellum2.1-12B-A2.5B-Thinking-6bit", 5518, 0),
+        ] {
+            let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{f}.json"));
+            let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+            let config: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+            let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+            let t: Tensors = table.rows.iter().map(|r| (r.name.clone(), (r.dtype.clone(), r.shape.clone()))).collect();
+            let c = json::parse(h["config"].as_str().unwrap()).unwrap();
+            let s = scheme_of(&c, None, f).unwrap().unwrap();
+            let (_, vt, own, l) = viewed(&s, &c, &t, f).unwrap();
+            let o = outs_viewed(&s, &vt, f, &own, l.as_ref()).unwrap().unwrap();
+            println!("{f}: {}", held(&s, &o));
+            assert_eq!(o.iter().filter(|x| matches!(x.from, From::Mlx { .. })).count(), matrices, "{f}");
+            if experts > 0 {
+                assert_eq!(o.iter().filter(|x| x.name.ends_with(".experts.0.down_proj.weight")).count(), 40, "{f}");
+            }
+            let (made, t16) = decoded(&config, &t).unwrap();
+            // (mlx-vlm's towers are left with their config; GLM-5.3's conversion keeps its tower under the release's names, which its builder leaves)
+            let towers = l.as_ref().is_some_and(|l| !l.towers.is_empty());
+            assert!(made.get("generation_config").is_none() && (!towers || made.get("vision_config").is_none()), "{f}");
+            let have: std::collections::BTreeSet<String> = t16.into_keys().collect();
+            let d = crate::runtime::describe::describe_held(&made, &have).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
+            d.check(&have, true).unwrap_or_else(|e| panic!("{f}: {}", e.msg));
+        }
     }
 }

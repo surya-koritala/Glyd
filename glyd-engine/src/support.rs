@@ -788,6 +788,99 @@ pub fn gguf_table() -> String {
     t
 }
 
+/// Whether a family's MLX checkpoints load (#1090): the Hub's MLX conversions (mlx-lm's and mlx-vlm's, `quantized::mlx_layout` reads them under the
+/// release's names), each family as README.md's table names it. A state is held by the files that show it: the recorded headers of its MLX releases
+/// (tests/fixtures/headers, each decoded to what the family's description reads by `quantized`'s tests). The guide shows the column
+/// (docs/guide/src/first-run.md, `mlx_table`).
+#[derive(Clone, Copy, Debug)]
+pub enum MlxState {
+    /// Run on Apple hardware: the CPU backend's logits of the checkpoint against MLX's own of the same checkpoint (`quantized`'s
+    /// `an_mlx_checkpoint_is_mlxs_logits`); the recorded headers of its releases.
+    Runs(&'static [&'static str]),
+    /// The recorded headers of its MLX releases decode to what its description reads; not run.
+    Decodes(&'static [&'static str]),
+    /// Its MLX releases are refused, and why.
+    Refused(&'static str),
+    /// No MLX release of it checked.
+    NotChecked,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MlxForms {
+    pub family: &'static str,
+    pub state: MlxState,
+}
+
+const fn mlx(family: &'static str, state: MlxState) -> MlxForms {
+    MlxForms { family, state }
+}
+
+/// The MLX column, in README.md's order.
+pub static MLX: [MlxForms; 38] = {
+    use MlxState::*;
+    [
+        mlx("Gemma", NotChecked),
+        mlx("Qwen", NotChecked),
+        mlx("Llama", NotChecked),
+        mlx("Mistral", NotChecked),
+        mlx("Nemotron", NotChecked),
+        mlx("Kimi", NotChecked),
+        mlx("GLM", Decodes(&["GLM-5.3-Flash-4bit"])),
+        mlx("DeepSeek", NotChecked),
+        mlx("Muse", NotChecked),
+        mlx("Domyn Edge", NotChecked),
+        mlx("Granite", NotChecked),
+        mlx("Mellum", Decodes(&["Mellum2.1-12B-A2.5B-Thinking-6bit"])),
+        mlx("Aion", NotChecked),
+        mlx("LFM", Decodes(&["LFM3-1.7B-OptiQ-4bit"])),
+        mlx("MiMo", NotChecked),
+        mlx("MiniMax", NotChecked),
+        mlx("ERNIE", NotChecked),
+        mlx("Hunyuan", NotChecked),
+        mlx("Ling", NotChecked),
+        mlx("Flint", NotChecked),
+        mlx("Cosmos", NotChecked),
+        mlx("Cohere", NotChecked),
+        mlx("Bienenelfe", NotChecked),
+        mlx("Beam", NotChecked),
+        mlx("A.X", NotChecked),
+        mlx("AliceAI", NotChecked),
+        mlx("Ricursive", NotChecked),
+        mlx("Nanbeige", NotChecked),
+        mlx("Dory", Refused("its MLX conversion joins the attention's four products and the MLP's two into one matrix each, which are not split back yet")),
+        mlx("LongCat", NotChecked),
+        mlx("Inkling", Refused("its MLX conversions store the stacked experts without biases, which is not MLX's affine mode")),
+        mlx("dots", NotChecked),
+        mlx("MiniCPM", Runs(&["MiniCPM5-2B-mlx-4Bit", "MiniCPM-V-4.7-1B-4bit", "MiniCPM-V-4.7-35B-A3B-4bit"])),
+        mlx("Alpamayo", NotChecked),
+        mlx("Ergo", NotChecked),
+        mlx("Intern", NotChecked),
+        mlx("Unlimited OCR", NotChecked),
+        mlx("Step", NotChecked),
+    ]
+};
+
+impl MlxForms {
+    /// The column's words for the family.
+    pub fn says(&self) -> String {
+        match self.state {
+            MlxState::Runs(_) => "loads; run on an Apple M4, its logits MLX's own within 1.5% of the largest".to_string(),
+            MlxState::Decodes(_) => "its MLX releases decode to what its description reads (not run yet)".to_string(),
+            MlxState::Refused(why) => format!("refused: {why}"),
+            MlxState::NotChecked => "no MLX release checked".to_string(),
+        }
+    }
+}
+
+/// The MLX column as the guide's table: a family a line, what of its MLX checkpoints loads.
+pub fn mlx_table() -> String {
+    let mut t = String::from("| Family | MLX checkpoints |\n| :--- | :--- |\n");
+    for m in &MLX {
+        t.push_str(&format!("| {} | {} |\n", m.family, m.says()));
+    }
+    t
+}
+
 /// The row by the name the table gives it (`Support::name`: "Kimi-K3", "Gemma 4").
 pub fn row_named(name: &str) -> Option<&'static Support> {
     TABLE.iter().find(|s| s.name == name)
@@ -1039,6 +1132,24 @@ mod tests {
         }
         let guide = std::fs::read_to_string(root.join("docs/guide/src/first-run.md")).unwrap();
         assert!(guide.contains(&gguf_table()), "docs/guide/src/first-run.md shows the GGUF column as it is:\n{}", gguf_table());
+    }
+
+    /// The MLX column (`MLX`) says, for every family README.md's table lists and in its order, what of its MLX checkpoints loads; every state but
+    /// "not checked" names recorded headers that are there, and a family that runs or decodes names at least one. The guide shows the column as it is.
+    #[test]
+    fn the_mlx_column_says_for_every_family_what_loads() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        assert_eq!(MLX.iter().map(|m| m.family).collect::<Vec<_>>(), GGUF.iter().map(|g| g.family).collect::<Vec<_>>(), "README.md's families, in its order");
+        for m in &MLX {
+            if let MlxState::Runs(f) | MlxState::Decodes(f) = m.state {
+                assert!(!f.is_empty(), "{}: names no recorded header", m.family);
+                for h in f {
+                    assert!(root.join(format!("glyd-engine/tests/fixtures/headers/{h}.json")).exists(), "{}: no recorded header {h}", m.family);
+                }
+            }
+        }
+        let guide = std::fs::read_to_string(root.join("docs/guide/src/first-run.md")).unwrap();
+        assert!(guide.contains(&mlx_table()), "docs/guide/src/first-run.md shows the MLX column as it is:\n{}", mlx_table());
     }
 
     use super::*;

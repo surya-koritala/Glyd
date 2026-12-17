@@ -1295,6 +1295,17 @@ pub fn open_tp_of(dir: &Path, m: &ModelConfig, o: &Opts, devices: &[i32]) -> Res
     Ok(Run::Tp(super::tp::Tp::with(nl, eos, devices, o, make)?))
 }
 
+/// What a stage of the model of `dir` in a process of its own (src/dynamic/range.rs, `glyd-engine rangeworker`) is loaded with, the same for every description
+/// `open` cuts into stages: its layers, end tokens and stage loader (`maker`: every expert on the stage's GPU, as its level holds it), and its description
+/// lowered from the config as that loader lowers it (`lowered_described`: the boundary's slots and widths, the vocabulary), before a weight is read. A
+/// description no loader cuts into stages is refused in words, by the loader's reason.
+pub fn ranged(dir: &Path, m: &ModelConfig, max_pos: usize) -> Result<(usize, Vec<i64>, MakeStage, ModelDesc)> {
+    let (nl, eos, make) = maker(dir, m)?;
+    let (d, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
+    let low = lowered_described(&d, nl, max_pos).map_err(|e| e.context(&label))?;
+    Ok((nl, eos, make, low))
+}
+
 /// The layers, end tokens and loader of a stage of the model of `dir` (its description's loader's, every expert as the stage's level holds it).
 fn maker(dir: &Path, m: &ModelConfig) -> Result<(usize, Vec<i64>, MakeStage)> {
     let (nl, eos, load) = cached_stage(dir, m)?;
