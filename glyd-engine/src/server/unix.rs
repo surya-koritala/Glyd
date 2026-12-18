@@ -159,6 +159,8 @@ pub(crate) fn bind(path: &Path) -> Result<(UnixListener, PathBuf), String> {
     let dir = path.parent().ok_or_else(|| format!("{}: no folder to make it in", path.display()))?;
     // (the folder resolved and looked at before anything is asked of what is in it, and the socket made at the resolved path: a link in the path is followed here, once)
     let (dir, ident) = checked_folder(dir)?;
+    // (the private folders a start killed in its bind left there, ours and empty: taken away)
+    clear_left(&dir);
     let path = dir.join(name);
     let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).len();
     if bytes > longest() {
@@ -256,6 +258,90 @@ fn private_folder(dir: &Path, final_bytes: usize) -> Result<PathBuf, String> {
         }
     }
     Err(format!("{}: no private folder for the socket could be made", dir.display()))
+}
+
+/// How old a private folder (`private_folder`) must be before a start takes it for one a killed start left: a start that runs holds its own for a moment.
+const LEFT_AGE: Duration = Duration::from_secs(60);
+
+/// Whether `name` is a private folder's (`private_folder`): a dot, `g` and 8 lowercase hex digits.
+fn private_name(name: &std::ffi::OsStr) -> bool {
+    let b = std::os::unix::ffi::OsStrExt::as_bytes(name);
+    b.len() == 10 && b.starts_with(b".g") && b[2..].iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The private folders (`private_folder`) a start that was killed in its bind left in the socket's folder `dir` (checked) taken away (#1329): only one of a
+/// private folder's name, a folder (looked at without following a link), this account's, mode 0700, older than `LEFT_AGE` (so never a start's that runs),
+/// and empty (`rmdir`, which takes away nothing else: a folder that holds anything, or a link, is left). Nothing else in `dir` is touched.
+fn clear_left(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        if !private_name(&e.file_name()) {
+            continue;
+        }
+        let path = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
+        let old = m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= LEFT_AGE);
+        if m.file_type().is_dir() && m.uid() == me() && m.permissions().mode() & 0o777 == 0o700 && old {
+            take_left_socket(&path);
+            let _ = std::fs::remove_dir(&path);
+        }
+    }
+}
+
+/// In a private folder a killed start left (`clear_left`), the socket it was making (`SOCKET`), taken away where it is the folder's one entry and a socket of
+/// this account's that nobody answers on (`stale`): the folder opened once without following a link and checked on that handle (a folder, ours, 0700), the
+/// socket looked at and taken away through it, and only if it is still the node that was asked: a start killed after its bind leaves it so, and the
+/// folder is then not empty. Anything else in the folder, or another entry beside it, is left (and so is the folder).
+fn take_left_socket(work: &Path) {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // (the folder opened once without following a link, and checked on that handle: a folder, ours, 0700; what is in it is then looked at and taken away
+    // through the handle, so that a folder swapped for a link cannot make a start take a socket elsewhere away)
+    let Ok(c) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(work.as_os_str())) else { return };
+    // SAFETY: a C string that lives through the call; the descriptor returned is owned by the File made of it alone.
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: `fd` was just opened and nothing else holds it.
+    let dir = unsafe { std::fs::File::from_raw_fd(fd) };
+    let Ok(dm) = dir.metadata() else { return };
+    if !dm.is_dir() || dm.uid() != me() || dm.permissions().mode() & 0o777 != 0o700 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(work) else { return };
+    let names: Vec<_> = entries.flatten().take(2).map(|e| e.file_name()).collect();
+    if names.len() != 1 || names[0] != SOCKET {
+        return;
+    }
+    let name = std::ffi::CString::new(SOCKET).expect("a plain name");
+    // (the socket's node as the handle's folder holds it, without following a link)
+    let at = |out: &mut libc::stat| {
+        // SAFETY: the folder's descriptor is open, `name` lives through the call, `out` is a stat to fill.
+        unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), out, libc::AT_SYMLINK_NOFOLLOW) == 0 }
+    };
+    // SAFETY: a zeroed stat is a valid value to be filled.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    #[allow(clippy::unnecessary_cast)]
+    let is_ours = |st: &libc::stat| (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFSOCK as u32 && st.st_uid as u32 == me();
+    if !at(&mut st) || !is_ours(&st) {
+        return;
+    }
+    let s = work.join(SOCKET);
+    // (nobody answers on it, asked by its path: the node asked is the handle's, before and after)
+    #[allow(clippy::unnecessary_cast)]
+    let node_of = |st: &libc::stat| (st.st_dev as u64, st.st_ino as u64);
+    if node(&s) != Some(node_of(&st)) || !matches!(stale(&s), Ok(true)) {
+        return;
+    }
+    // SAFETY: a zeroed stat is a valid value to be filled.
+    let mut again: libc::stat = unsafe { std::mem::zeroed() };
+    if !at(&mut again) || node_of(&again) != node_of(&st) || node(&s) != Some(node_of(&st)) {
+        return;
+    }
+    // SAFETY: the folder's descriptor is open and `name` lives through the call; the entry is taken away from that folder alone.
+    unsafe {
+        libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0);
+    }
 }
 
 /// The socket bound in the private folder `work`, given mode 0600 there and checked (a socket, ours, 0600), and then given its name `path`, which it takes by a hard
@@ -521,6 +607,70 @@ pub(crate) mod tests {
     }
 
     /// A connection from the account itself, or root, is let in; another account's is not.
+    /// A start takes away the private folders a start killed in its bind left beside the socket (#1329): ours, of that name, older than a running start's,
+    /// empty or holding only its socket that nobody answers on; one that holds anything else, a socket answered on, a younger one, one of another mode, a
+    /// link of that name and a file of that name are left.
+    #[test]
+    fn a_start_takes_away_the_empty_private_folders_a_killed_start_left() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = private_dir("left");
+        let make = |name: &str, mode: u32, age: Duration| {
+            let p = dir.join(name);
+            std::fs::DirBuilder::new().mode(mode).create(&p).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            std::fs::File::open(&p).unwrap().set_modified(std::time::SystemTime::now() - age).unwrap();
+            p
+        };
+        let hour = Duration::from_secs(3600);
+        let left = [make(".g0123abcd", 0o700, hour), make(".gffffffff", 0o700, hour)];
+        let full = make(".g00000001", 0o700, hour);
+        std::fs::write(full.join("keep"), b"x").unwrap();
+        std::fs::File::open(&full).unwrap().set_modified(std::time::SystemTime::now() - hour).unwrap();
+        let young = make(".g00000002", 0o700, Duration::ZERO);
+        let open = make(".g00000003", 0o755, hour);
+        let other = make(".gABCDEF01", 0o700, hour);
+        let long = make(".g000000001", 0o700, hour);
+        // (what a start killed after its bind leaves: its socket, which nobody answers on, the folder's one entry; one answered on, one beside a file,
+        // and a file of the socket's name are left)
+        let killed = make(".g00000006", 0o700, hour);
+        drop(UnixListener::bind(killed.join(SOCKET)).unwrap());
+        std::fs::File::open(&killed).unwrap().set_modified(std::time::SystemTime::now() - hour).unwrap();
+        let alive = make(".g00000007", 0o700, hour);
+        let _answers = UnixListener::bind(alive.join(SOCKET)).unwrap();
+        std::fs::File::open(&alive).unwrap().set_modified(std::time::SystemTime::now() - hour).unwrap();
+        let beside = make(".g00000008", 0o700, hour);
+        drop(UnixListener::bind(beside.join(SOCKET)).unwrap());
+        std::fs::write(beside.join("other"), b"x").unwrap();
+        std::fs::File::open(&beside).unwrap().set_modified(std::time::SystemTime::now() - hour).unwrap();
+        let plain = make(".g00000009", 0o700, hour);
+        std::fs::write(plain.join(SOCKET), b"x").unwrap();
+        std::fs::File::open(&plain).unwrap().set_modified(std::time::SystemTime::now() - hour).unwrap();
+        let target = make("target", 0o700, hour);
+        std::os::unix::fs::symlink(&target, dir.join(".g00000004")).unwrap();
+        std::fs::write(dir.join(".g00000005"), b"").unwrap();
+        let (l, at) = bind(&dir.join("s.sock")).unwrap();
+        drop(l);
+        // (the removal itself, given a name that is a link to such a folder elsewhere, as a swap between the look and the removal would make it: it opens
+        // nothing through the link, and the socket there stays)
+        let elsewhere = make("elsewhere", 0o700, hour);
+        drop(UnixListener::bind(elsewhere.join(SOCKET)).unwrap());
+        std::os::unix::fs::symlink(&elsewhere, dir.join(".g0000000a")).unwrap();
+        take_left_socket(&dir.join(".g0000000a"));
+        assert!(std::fs::symlink_metadata(elsewhere.join(SOCKET)).is_ok(), "a socket was taken away through a link");
+        for p in left.iter().chain([&killed]) {
+            assert!(std::fs::symlink_metadata(p).is_err(), "{} left", p.display());
+        }
+        for p in [alive.join(SOCKET), beside.join(SOCKET), beside.join("other"), plain.join(SOCKET)] {
+            assert!(std::fs::symlink_metadata(&p).is_ok(), "{} taken", p.display());
+        }
+        for p in [&full, &young, &open, &other, &long, &target, &dir.join(".g00000004"), &dir.join(".g00000005")] {
+            assert!(std::fs::symlink_metadata(p).is_ok(), "{} taken", p.display());
+        }
+        assert!(full.join("keep").exists() && target.is_dir());
+        discard(&at);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn only_the_account_and_root_are_let_in() {
         let me = me();
