@@ -5,8 +5,14 @@ use crate::runtime::config::ModelConfig;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
+/// The bytes of a piece a long text's tokens are counted in (`Tok::within_most`).
+const PIECE: usize = 64 << 10;
+
 pub struct Tok {
     t: Tokenizer,
+    /// The most tokens one text is tokenized to whole (`set_most`; 0: no bound): a longer text is refused after a count in pieces (`within_most`), so that
+    /// what tokenizing it holds (some hundreds of bytes a token) is bounded by this, not by the text (#1156).
+    most: std::sync::atomic::AtomicUsize,
     /// The end-of-sequence ids of the model's generation_config.json and config.json, and the tokenizer's own end token (`own_end`).
     ends: Vec<u32>,
     /// The tokenizer's own end token, as tokenizer_config.json names it (`eos_token`), where it has one in the vocabulary: a reply ends at it whatever
@@ -76,6 +82,7 @@ impl Tok {
         let segmented = class.as_deref() == Some(SEGMENTED_CLASS);
         Ok(Tok {
             t,
+            most: std::sync::atomic::AtomicUsize::new(0),
             ends,
             own_end,
             grammars: std::sync::OnceLock::new(),
@@ -95,6 +102,7 @@ impl Tok {
     /// `text`'s ids as text alone: a special token's name in it is its characters, not the token (Qwen4's data segments: tiktoken's encoding of a text
     /// that allows no special token).
     pub fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
+        self.within_most(text)?;
         let plain = self.plain.get_or_init(|| {
             let mut v: serde_json::Value = serde_json::from_str(&self.t.to_string(false).ok()?).ok()?;
             v["added_tokens"] = serde_json::Value::Array(Vec::new());
@@ -218,8 +226,53 @@ impl Tok {
         self.encode_with(text, true)
     }
 
-    /// `text`'s ids, with the tokenizer's special tokens added (a chat template's text takes none: its own are in it).
+    /// The most tokens one text is tokenized to whole from now on (the server's: twice its context, at least 131,072; 0: no bound).
+    pub fn set_most(&self, tokens: usize) {
+        self.most.store(tokens, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Ok where `text` may be tokenized whole: it is no longer in bytes than the bound in tokens (a token is a byte of the text at least), or a count of
+    /// its tokens in pieces of `PIECE` bytes (each cut before a space where there is one near, so that a piece ends where a word does) stays within the bound
+    /// and an eighth. Else the refusal, in words, once the count has passed it: what the count holds at once is a piece's, not the text's.
+    fn within_most(&self, text: &str) -> Result<()> {
+        let most = self.most.load(std::sync::atomic::Ordering::Relaxed);
+        if most == 0 || text.len() <= most.saturating_sub(8) {
+            return Ok(());
+        }
+        let over = most + most / 8 + 64;
+        let (mut at, mut counted) = (0, 0);
+        while at < text.len() {
+            let mut end = (at + PIECE).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end < text.len() {
+                // (before a space within the piece's last 256 bytes, where there is one)
+                if let Some(sp) = text[at..end].as_bytes().iter().rev().take(256).position(|b| b.is_ascii_whitespace()) {
+                    end -= sp + 1;
+                }
+                if end <= at {
+                    end = (at + PIECE).min(text.len());
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                }
+            }
+            counted += self.t.encode(&text[at..end], false).map_err(|e| Error(e.to_string()))?.len();
+            if counted > over {
+                return Err(Error(format!(
+                    "the text has more than {most} tokens, the most this server tokenizes of one text (twice its context, at least 131072): send a shorter one"
+                )));
+            }
+            at = end;
+        }
+        Ok(())
+    }
+
+    /// `text`'s ids, with the tokenizer's special tokens added (a chat template's text takes none: its own are in it). A text past the bound is refused
+    /// (`within_most`).
     pub fn encode_with(&self, text: &str, special: bool) -> Result<Vec<u32>> {
+        self.within_most(text)?;
         let e = self.t.encode(text, special).map_err(|e| Error(e.to_string()))?;
         Ok(e.get_ids().to_vec())
     }
@@ -227,6 +280,7 @@ impl Tok {
     /// `text`'s ids as `encode_with(text, false)` has them, each with the bytes of `text` it stands for (start, end): None where the tokenizer gives no range for
     /// every id.
     pub fn encode_offsets(&self, text: &str) -> Option<Vec<(u32, usize, usize)>> {
+        self.within_most(text).ok()?;
         let e = self.t.encode(text, false).ok()?;
         let (ids, offsets) = (e.get_ids(), e.get_offsets());
         (ids.len() == offsets.len()).then(|| ids.iter().zip(offsets).map(|(&id, &(a, b))| (id, a, b)).collect())
@@ -723,6 +777,27 @@ pub(crate) mod tests {
     /// `toy` whose words in `specials` are special tokens too (a family whose tokenizer has its marks as special tokens).
     pub(crate) fn toy_with(words: &[&str], specials: &[&str]) -> Tok {
         toy_added(words, specials, &[])
+    }
+
+    /// A text past the bound is refused after a count in pieces, not tokenized whole (#1156): within the bound (and an eighth) it is tokenized as it was,
+    /// past it refused in words; a text of two million words is refused at once, its count holding a piece at a time.
+    #[test]
+    fn a_text_past_the_bound_is_refused_before_it_is_tokenized_whole() {
+        let tok = toy(&["a", "b"]);
+        let words = |n: usize| vec!["a"; n].join(" ");
+        assert_eq!(tok.encode_with(&words(500), false).unwrap().len(), 500, "no bound");
+        tok.set_most(100);
+        assert_eq!(tok.encode_with(&words(99), false).unwrap().len(), 99);
+        assert_eq!(tok.encode_with(&words(110), false).unwrap().len(), 110, "within the bound and an eighth: as it was");
+        let e = tok.encode_with(&words(500), false).unwrap_err();
+        assert!(e.msg.contains("more than 100 tokens"), "{e}");
+        assert!(tok.encode_text(&words(500)).is_err() && tok.encode_offsets(&words(500)).is_none());
+        tok.set_most(131_072);
+        let t = std::time::Instant::now();
+        assert!(tok.encode_with(&words(2_000_000), false).is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(60), "{:?}", t.elapsed());
+        // (pieces cut where words end: a long text within the bound counts as it tokenizes)
+        assert_eq!(tok.encode_with(&words(120_000), false).unwrap().len(), 120_000);
     }
 
     /// `toy_with` whose words in `plain` are added tokens that are not special (MiniCPM5's `<think>` and `</think>`).

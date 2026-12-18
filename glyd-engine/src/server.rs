@@ -5790,6 +5790,8 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
     let alive = Alive(Arc::new(AtomicBool::new(true)));
     // (its bound sized from the longest pass one round may hold: a prompt chunk, or an embedding's input, neither past the context)
     rt.watch.set_longest_pass(shared.window);
+    // (a text longer than a request for its tokens takes is refused after a count in pieces, not tokenized whole: what tokenizing holds is bounded, #1156)
+    shared.tok.set_most(max_tokenize(&shared));
     rt.watch.resize(rt.prefill_rate());
     watchdog::watch(rt.clone(), alive.0.clone());
     std::thread::scope(|scope| {
