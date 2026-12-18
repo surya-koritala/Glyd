@@ -175,14 +175,13 @@ impl ListenerBudget {
             });
         }
         let (active, rate) = s.peers.get(&ip).copied().unwrap_or_default();
-        // An address's share of the second's admissions: the window divided among the addresses admitted in it, this one counted, never
-        // more than ADMISSIONS_PER_ADDRESS and never less than one. So four addresses cannot use the whole window between them and leave a
-        // fifth none; and an address's first admission of a second is let past the window, up to NEWCOMER_ADMISSIONS more for all newcomers.
-        let others = s.peers.iter().filter(|(a, (_, r))| **a != ip && *r > 0).count();
-        let share = (ADMISSIONS_A_SECOND / (others + 1)).clamp(1, ADMISSIONS_PER_ADDRESS);
+        // A second's admissions: ADMISSIONS_A_SECOND for all addresses and ADMISSIONS_PER_ADDRESS for one, as before. What is new (#1192): an
+        // address that has had none this second is let past a window the others have used up, NEWCOMER_ADMISSIONS such admissions a second
+        // in all. So a few addresses at their own count can no longer leave every other address none. (A smaller count for each address as
+        // more of them come would starve the enrolment's own second call, which is the same address taking the place held for it.)
         if s.active >= MAX_CONNECTIONS
             || active >= s.per_ip
-            || rate >= share
+            || rate >= ADMISSIONS_PER_ADDRESS
             || (s.admitted >= ADMISSIONS_A_SECOND && rate > 0)
             || s.admitted >= ADMISSIONS_A_SECOND + NEWCOMER_ADMISSIONS
             || (handshake && s.handshakes >= MAX_HANDSHAKES)
@@ -944,8 +943,7 @@ mod tests {
         }
     }
 
-    /// #1192: a few addresses cannot use the whole second's admissions and leave a newcomer none; and an address's share shrinks as more
-    /// addresses come in the same second.
+    /// #1192: a few addresses cannot use the whole second's admissions and leave a newcomer none.
     #[test]
     fn a_seconds_admissions_are_shared_among_the_addresses_and_a_newcomer_has_one() {
         let budget = ListenerBudget::default();
@@ -967,20 +965,6 @@ mod tests {
         let later: usize = (6..=40).map(take).sum();
         assert_eq!(later, NEWCOMER_ADMISSIONS - 1);
         assert_eq!(take(41), 0);
-        // a share shrinks with the addresses of the second: eight of them get four each
-        let budget = ListenerBudget::default();
-        let mut got = [0usize; 8];
-        for round in 0..8 {
-            for (i, g) in got.iter_mut().enumerate() {
-                if budget.acquire(IpAddr::from([10, 1, 0, i as u8 + 1]), false).is_ok() {
-                    *g += 1;
-                }
-            }
-            let _ = round;
-        }
-        assert_eq!(got.iter().sum::<usize>(), ADMISSIONS_A_SECOND, "{got:?}");
-        assert!(got.iter().all(|g| (1..=ADMISSIONS_PER_ADDRESS).contains(g)), "{got:?}");
-        assert!(got.iter().max().unwrap() - got.iter().min().unwrap() <= 4, "{got:?}");
     }
 
     /// #1192: a full address table has room for a newcomer where an address in it has nothing open: that address's row, kept only for
