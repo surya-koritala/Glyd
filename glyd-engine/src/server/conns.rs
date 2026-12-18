@@ -767,15 +767,15 @@ mod tests {
     #[test]
     fn what_a_request_holds_is_counted_in_the_servers_whole_too() {
         let c = Conns::new(Limits { open: 64, per_address: 0, body_per_address: 1000 });
-        let mut h = c.hold_or(Some(ip("10.0.0.1")), 800).unwrap();
+        let mut h = c.hold_or(ip("10.0.0.1"), 800).unwrap();
         assert_eq!((h.bytes(), h.server_bytes()), (800, 800));
-        assert_eq!(c.hold_or(Some(ip("10.0.0.1")), 300).err(), Some(NoRoom::Address));
+        assert_eq!(c.hold_or(ip("10.0.0.1"), 300).err(), Some(NoRoom::Address));
         h.shrink(500);
         assert_eq!((h.bytes(), h.server_bytes()), (500, 500));
-        let k = c.hold_or(Some(ip("10.0.0.1")), 300).expect("room again after the shrink");
+        let k = c.hold_or(ip("10.0.0.1"), 300).expect("room again after the shrink");
         drop((h, k));
         let none = Conns::new(Limits { open: 64, per_address: 0, body_per_address: 0 });
-        let h = none.hold_or(Some(ip("10.0.0.1")), 5000).unwrap();
+        let h = none.hold_or(ip("10.0.0.1"), 5000).unwrap();
         assert_eq!(h.server_bytes(), 5000, "no share: the whole still counts it");
         assert_eq!(none.hold_or(None, BODIES_BYTES + 1).err(), Some(NoRoom::Server), "past the whole: never");
         assert_eq!((NoRoom::Address.reason(), NoRoom::Server.reason()), ("address_bodies", "bodies"));
