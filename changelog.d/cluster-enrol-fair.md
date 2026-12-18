@@ -1,0 +1,1 @@
+- `glyd cluster`: the first machine shares a second's new connections among the addresses that ask, so a few addresses cannot leave a new machine none; a full table of addresses makes room for a newcomer; and `cluster join` asks a busy first machine again by itself for up to a minute, saying so.
