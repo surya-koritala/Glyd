@@ -1671,6 +1671,100 @@ fn hunyuan_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     boxed(crate::dynamic::hunyuan::load(dir, &dyn_opts(level_layout(level)?)))
 }
 
+/// EmbeddingGemma 2's text encoder on the description executor, as `serve` loads it (`dynamic::gemma4::load_of`: Gemma 4's lowering with per-layer
+/// inputs of the projection alone, three blocks a layer). Its logits are the tied head's on a pass read in order, where the two-sided window is the plain
+/// one; its embedding pass, read both ways, is `embeddinggemma2_also`'s.
+fn embeddinggemma2_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
+    let m = crate::runtime::config::ModelConfig::load(dir)?;
+    boxed(crate::dynamic::gemma4::load_of(dir, &m, None, &dyn_opts(level_layout(level)?)))
+}
+
+/// The random EmbeddingGemma 2 (`embeddinggemma2_random`): three sliding layers of a two-sided window of 9 (a radius of 8) and a global one of heads of 512
+/// over one key-value head of its own, per-layer inputs of 256 values of the projection alone, a tied head.
+pub(crate) const EMBEDDINGGEMMA2_RANDOM_CONFIG: &str = r#"{"architectures": ["EmbeddingGemma2Model"], "model_type": "embedding_gemma2",
+        "text_config": {"model_type": "embedding_gemma2_text", "hidden_size": 512, "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "head_dim": 256, "per_layer_config": {"3": {"head_dim": 512, "num_key_value_heads": 1}}, "intermediate_size": 1024, "vocab_size": 4096,
+        "rms_norm_eps": 1e-6, "sliding_window": 8, "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        "hidden_size_per_layer_input": 256, "embedding_dim": 768, "max_position_embeddings": 4096, "hidden_activation": "gelu_pytorch_tanh",
+        "bos_token_id": 2, "eos_token_id": 1, "pad_token_id": 0,
+        "rope_parameters": {"sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}, "full_attention": {"rope_theta": 1000000.0, "rope_type": "default"}}}}"#;
+
+/// A small EmbeddingGemma 2 at random (a fixed seed), drawn as `gemma4_random` is (its final norm's weights in `GEMMA4_HEAD`).
+pub fn embeddinggemma2_random(out: &Path) -> Result<()> {
+    gemma4_drawn(out, EMBEDDINGGEMMA2_RANDOM_CONFIG, 0x2026_1218_0e92_0002, (0.1, 0.3), None, GEMMA4_HEAD)
+}
+
+/// The cosine of two rows, in f64.
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        (ab, aa, bb) = (ab + x as f64 * y as f64, aa + x as f64 * x as f64, bb + y as f64 * y as f64);
+    }
+    ab / (aa.sqrt() * bb.sqrt()).max(1e-300)
+}
+
+/// The lowest cosine of a token's final normed hidden state, the engine's to the reference's, that `embeddinggemma2_also` holds on the random model's
+/// passes read both ways; and of their mean-pooled vectors (an embedding's, before its projection).
+pub const EMBEDDINGGEMMA2_ROW_COSINE: f64 = 0.999;
+pub const EMBEDDINGGEMMA2_POOLED_COSINE: f64 = 0.9999;
+
+/// EmbeddingGemma 2's case's second part: its embedding pass, read both ways (`ModelStep::hidden`: every row's keys within the two-sided window of its own
+/// position in the sliding layers, every key in the global one), against the CPU reference's (`RefModel::hidden_rows`), on the fixture's prompt and on the
+/// first 60 tokens of its long prompt (a pass of the engine's chunk of 64 at most): each row's cosine and the mean-pooled rows' (`EMBEDDINGGEMMA2_ROW_COSINE`,
+/// `EMBEDDINGGEMMA2_POOLED_COSINE`), and the first row moved by a later token (read both ways, not in order).
+fn embeddinggemma2_also(dir: &Path, fx: &Fixture, lb: &LevelBound) -> Result<bool> {
+    use crate::sched::ModelStep;
+    let m = crate::runtime::config::ModelConfig::load(dir)?;
+    let mut e = crate::dynamic::gemma4::load_of(dir, &m, None, &dyn_opts(level_layout(&lb.level)?))?;
+    let d = crate::runtime::describe::describe_dir(dir)?.0;
+    let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
+    let mut r = crate::runtime::reference::model::RefModel::load(&d, &|n: &str| crate::runtime::reference::model::checkpoint_tensor(&ck, n))?;
+    let h = d.desc.hidden;
+    let mut ok = true;
+    let long: Vec<u32> = fx.long.iter().copied().take(60).collect();
+    for (what, toks) in [("the prompt", fx.prompt.clone()), ("60 tokens of the long prompt", long)] {
+        let got = e.hidden(&toks, true)?;
+        let want = r.hidden_rows(&toks, true)?;
+        if got.len() != toks.len() * h || want.len() != toks.len() {
+            return err(format!("{what}: {} values and {} rows for {} tokens", got.len(), want.len(), toks.len()));
+        }
+        let rows: Vec<f64> = want.iter().enumerate().map(|(t, w)| cosine(&got[t * h..(t + 1) * h], w)).collect();
+        let low = rows.iter().cloned().fold(1.0, f64::min);
+        let mean = |v: &mut dyn Iterator<Item = &[f32]>| -> Vec<f32> {
+            let mut s = vec![0f32; h];
+            let mut n = 0;
+            for row in v {
+                s.iter_mut().zip(row).for_each(|(a, b)| *a += b);
+                n += 1;
+            }
+            s.iter().map(|x| x / n as f32).collect()
+        };
+        let pooled = cosine(&mean(&mut got.chunks(h)), &mean(&mut want.iter().map(|w| &w[..])));
+        let held = low >= EMBEDDINGGEMMA2_ROW_COSINE && pooled >= EMBEDDINGGEMMA2_POOLED_COSINE;
+        println!(
+            "     {} read both ways, {what} ({} tokens): the engine's final hidden rows against the reference's, lowest cosine {low:.6} (bound {EMBEDDINGGEMMA2_ROW_COSINE}), mean-pooled {pooled:.7} (bound {EMBEDDINGGEMMA2_POOLED_COSINE})",
+            if held { "ok  " } else { "FAIL" },
+            toks.len()
+        );
+        ok &= held;
+    }
+    // (read both ways: the first token's row moves with a later token's, where a pass in order leaves it)
+    let toks = fx.prompt.clone();
+    let mut later = toks.clone();
+    let last = later.len() - 1;
+    later[last] = if later[last] == 3 { 4 } else { 3 };
+    let (a, b) = (e.hidden(&toks, true)?, e.hidden(&later, true)?);
+    let moved = a[..h] != b[..h];
+    let (c, dd) = (e.hidden(&toks, false)?, e.hidden(&later, false)?);
+    let kept = c[..h] == dd[..h];
+    println!(
+        "     {} the first row moves with the last token read both ways ({moved}) and not in order ({})",
+        if moved && kept { "ok  " } else { "FAIL" },
+        !kept
+    );
+    Ok(ok && moved && kept)
+}
+
 /// Gemma 4 on the description executor, as `serve` runs it (no draft model).
 fn gemma4_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     gemma4_at(dir, level_layout(level)?)
@@ -5395,6 +5489,16 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             on_choices: None,
             also: None,
+        },
+        Case {
+            id: "embeddinggemma2",
+            family: "EmbeddingGemma 2 (Gemma 4's layers, a two-sided sliding window, per-layer inputs of the projection alone)",
+            weights: Weights::Random(embeddinggemma2_random),
+            engine: embeddinggemma2_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: Some(embeddinggemma2_also),
         },
         Case {
             id: "gemma4-kv",
@@ -10215,6 +10319,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             let c = crate::gemma4::ConfigG4::load(dir)?;
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
+        "embeddinggemma2" => crate::dynamic::gemma4::load_of(dir, &crate::runtime::config::ModelConfig::load(dir)?, None, o)?,
         "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen38moe" | "minicpm" | "intern" => crate::dynamic::qwen35::load(dir, o)?,
         "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "lfm3-vl" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"

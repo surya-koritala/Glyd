@@ -63,6 +63,9 @@ struct AttnArgs {
                         // the score of a key of the block (position / bblock) that is behind the row's last `blocal` positions; null: none. The warp kernels alone
                         // read it, beside `pick`'s masks of the keys the row reads.
     int bblock, bnb, blocal;
+    int two;            // the window reaches as far after a row's position (qpos) as before it, the keys up to kpos (`kinds::Attn::two_sided`, EmbeddingGemma 2's
+                        // sliding layers in a pass that reads both ways): row t reads the keys kp with |qpos[t] - kp| < window and kp <= kpos[t]. The warp kernels
+                        // alone read it; 0: the window is behind the row's last key (kpos), as a causal row's is
 };
 
 // A key's place: through the block table where the sequence has one (src/dynamic/pages.rs), else the ring's slot p % cap.
@@ -256,7 +259,8 @@ extern "C" __global__ void __launch_bounds__(256) attn_prep512(AttnArgs a, NextP
 // ---- the attention, a warp a query head ------------------------------------------------------------------------------------------------------------------------------
 #define AT_KB 32  // keys a tile
 
-// Causal attention of the n rows of qo over the ring: row t sees keys lo_t .. kpos[t], lo_t = kpos[t] - window + 1 (0 for window 0, and at least 0). A block takes R rows
+// Causal attention of the n rows of qo over the ring: row t sees keys lo_t .. kpos[t], lo_t = kpos[t] - window + 1 (0 for window 0, and at least 0); with `two` the window
+// is centred on the row's own position qpos[t] instead: keys qpos[t] - window + 1 .. min(kpos[t], qpos[t] + window - 1). A block takes R rows
 // and the G = nq / nk query heads of one key-value head (a warp each), the keys AT_KB at a time through shared memory: lane j scores key j, then each lane sums D / 32 output
 // dims (of the ring's D: a value head of dv < D is zeros past dv, and the output's head is its first dv dims, dv apart). Dynamic shared memory:
 // (AT_KB (D/2 + 1) + AT_KB D/2 + R G D/2) * 4 bytes.
@@ -284,8 +288,9 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
         for (int i = 0; i < R; i++) {
             const int tt = blockIdx.x * R + i;
             if (tt < n) {
-                hi = max(hi, a.kpos[tt] + 1);
-                lo = min(lo, window > 0 ? max(0, a.kpos[tt] - window + 1) : 0);
+                const int c = a.two && window > 0 ? a.qpos[tt] : a.kpos[tt];
+                hi = max(hi, a.two && window > 0 ? min(a.kpos[tt] + 1, c + window) : a.kpos[tt] + 1);
+                lo = min(lo, window > 0 ? max(0, c - window + 1) : 0);
             }
         }
         if (lo > hi) lo = hi;
@@ -300,7 +305,10 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
     }
     __syncthreads();
     const int k_lo = s_k0, kmax = s_k1;
-    const int my_hi = live ? a.kpos[t] + 1 : 0, my_lo = live && window > 0 ? max(0, a.kpos[t] - window + 1) : 0;
+    // (a two-sided window: centred on the row's own position, its keys after it up to the row's last key)
+    const bool two = a.two && window > 0;
+    const int my_c = live ? (two ? a.qpos[t] : a.kpos[t]) : 0;
+    const int my_hi = live ? (two ? min(a.kpos[t] + 1, my_c + window) : a.kpos[t] + 1) : 0, my_lo = live && window > 0 ? max(0, my_c - window + 1) : 0;
     // (the row's temperature, which its relative bias takes: the query's position is its last key's)
     const float tau = at_tau(a, my_hi - 1);
     float m_run = -INFINITY, l_run = 0.f, acc[PER];

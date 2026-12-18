@@ -19,7 +19,7 @@ pub fn is_dense(text: &str) -> bool {
 }
 
 /// The end tokens (generation_config.json's, else the config's) and the longest context of the model in `dir`, whose config.json is `c`.
-fn ends(dir: &Path, c: &ModelConfig) -> (Vec<i64>, usize) {
+pub(crate) fn ends(dir: &Path, c: &ModelConfig) -> (Vec<i64>, usize) {
     let generation = ModelConfig::generation(dir);
     (crate::weights::eos_ids(&c.top, generation.as_deref()), c.shared.max_position_embeddings.unwrap_or(crate::support::DEFAULT_CTX))
 }
