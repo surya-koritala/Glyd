@@ -85,9 +85,9 @@ mod tests {
         assert!(due(true, false, MOST));
     }
 
-    /// On glibc, memory a thread freed is given back: in a process of its own (this test binary again, so that no other test's memory moves the figures), a
-    /// thread allocates and frees 200 MB in pieces of 64 KiB (below the size glibc maps on its own), and the process's resident size falls by most of it once
-    /// `trim` has run.
+    /// On glibc, memory a thread freed is given back: in a process of its own (this test binary again, so that no other test's memory moves the figures),
+    /// under the allocator settings the program starts with, a thread allocates 400 MB in pieces of 64 KiB (below the size glibc maps on its own) and frees
+    /// every other piece; the process's resident size falls by most of the 200 MB freed once `trim` has run, and the pieces in use are as they were.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn freed_memory_is_given_back_on_glibc() {
@@ -114,10 +114,15 @@ mod tests {
             let s = std::fs::read_to_string("/proc/self/statm").unwrap();
             s.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 4096
         }
-        // (on a thread of its own, as a request's handler: its arena keeps what it freed)
-        std::thread::spawn(|| {
-            let v: Vec<Vec<u8>> = (0..3200).map(|i| vec![(i % 251) as u8; 64 << 10]).collect();
-            std::hint::black_box(&v);
+        // (the allocator told what the program tells it at start, never to give the top of a heap back: else it gives what this frees back by itself)
+        crate::entry::keep_buffers();
+        // (on a thread of its own, as a request's handler: 400 MB in pieces of 64 KiB, every other piece freed and the rest kept, so that the freed memory
+        // is in holes between pieces in use, which the allocator never gives back by itself, whatever its settings)
+        let kept = std::thread::spawn(|| {
+            let mut v: Vec<Vec<u8>> = (0..6400).map(|i| vec![(i % 251) as u8; 64 << 10]).collect();
+            let kept: Vec<Vec<u8>> = v.drain(..).enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, p)| p).collect();
+            std::hint::black_box(&kept);
+            kept
         })
         .join()
         .unwrap();
@@ -125,6 +130,7 @@ mod tests {
         trim();
         let after = rss();
         println!("given back: {before} -> {after}");
-        assert!(before.saturating_sub(after) > 150 << 20, "{before} -> {after}");
+        assert!(before.saturating_sub(after) > 120 << 20, "{before} -> {after}");
+        assert_eq!(kept.iter().map(|p| p[0] as usize).sum::<usize>(), (0..6400).step_by(2).map(|i| i % 251).sum::<usize>(), "what is in use is untouched");
     }
 }
