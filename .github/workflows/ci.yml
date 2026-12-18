@@ -604,7 +604,12 @@ jobs:
             https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz -o "$RUNNER_TEMP/cargo-deny.tar.gz"
           echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny" --locked check
+          # (the advisory list is fetched from GitHub: tried three times, since one failed fetch turned main red on 2026-12-18; a finding fails each time)
+          for try in 1 2 3; do
+            "$RUNNER_TEMP/cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny" --locked check && exit 0
+            [ "$try" = 3 ] || { echo "::notice::cargo-deny did not pass (try $try): once more in 20 s"; sleep 20; }
+          done
+          exit 1
       # One version in Cargo's spelling (0.27.0-rc.1) and Python's (0.27.0rc1), in every file that has it; and the route tables: gpu/route_tables.h against its
       # record, compiled by g++ where there is one (xtask/src/route_tables.rs)
       - name: Versions agree
