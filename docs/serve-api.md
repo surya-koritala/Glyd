@@ -329,6 +329,25 @@ Through `glyd service`, each caller has its own share at the model's server, not
 
 Behind a proxy or load balancer that is every client's one address (a reverse proxy on the same computer is 127.0.0.1), give `--max-connections-per-address 0 --max-body-bytes-per-address 0`: no share, the proxy's own limits stand for its clients. A request to a route that needs the key, without it, is answered 401 before its body is read, and one with another Host or Origin is refused before its body too: neither holds any of the budget. A request with a repeated or non-numeric `Content-Length`, or with a `Transfer-Encoding`, is refused 400. A client that disconnects while its reply is being made ends the sequence: the engine does not go on generating for nobody. A client that reads slowly holds back the thread that writes its answer (a pipe of 64 chunks sits between them), not memory.
 
+What a request holds in memory, and the whole-server bound. A request's body is counted as it arrives, in its address's share (`--max-body-bytes-per-address`,
+256 MiB) and in the server's whole (1 GiB, whatever the number of addresses: the shares add up with the addresses, the whole does not). A JSON body is
+bounded before any route parses it: at most 2,097,152 values (every number, string, key, array and object counts one; a prompt of token ids is a value a
+token), else 413; nested at most 128 deep, else 400. Its parsed form is counted beside it at 128 bytes a value, where that is 1 MiB or more, in the same
+share and the same whole, until the request is answered (503 `address_bodies` or `bodies` where either is full). What else a request holds beside its body
+and is counted (an embedding's answer, a platform's request) is counted in the whole too. A text is tokenized whole only up to twice the context (at least
+131,072 tokens, the bound of a request for its tokens): a longer one is refused (400) after a count in pieces of 64 KiB, so tokenizing never holds more than
+that bound's worth, whatever the text (it holds some hundreds of bytes a token). Measured on the CPU backend with a small random model, eight requests at once
+on main before these bounds: five million tiny values reached 5.2 GB, a 14 MB prompt text 37 GB, 400,000 message parts 13 GB; with them, 0.2 GB, 0.6 GB and
+0.5 GB (refused 413, 400 and 400). Long streams and streams the client left held nothing that stayed.
+
+Memory freed after requests is given back to the system once the server is idle: on Linux with glibc the allocator keeps what a thread frees for that thread,
+and Glyd tells it at start not to give the top of its heaps back (for the load's speed), so after large requests the process would look as large as at their
+peak until requests used that memory again (11.7 GB after the requests above, on main). A thread looks every 2 s and, where requests were served since and
+none is being answered now (or 30 s have passed with requests throughout), asks the allocator to give the free pages of every arena back (`malloc_trim`): the
+same requests then left 0.2 GB. `MALLOC_ARENA_MAX=2` is not needed and does not do this (4.9 GB stayed with it, and the requests ran slower). An operator
+sees the resident size rise during large requests and fall within a few seconds of the server going idle; a few hundred MB above the size at start can stay
+(memory the allocator cannot give back in whole pages). macOS's and Windows' allocators give memory back themselves.
+
 Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Responses, Ollama's) sends its sequences to the scheduler through `server::Remote`; `glyd-engine/src/engine_api.rs` names that as one request-level interface (`submit` a request, read its `Stream`, `cancel` it, `stats`), which no handler calls yet. The load test (`a_thousand_streaming_connections_all_end_without_an_error`) holds 1,000 streaming connections at once on a scheduler over a CPU fake model: all are answered 200 with their events and their `[DONE]`.
 
 ## Endpoints

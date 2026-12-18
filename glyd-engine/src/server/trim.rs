@@ -85,11 +85,31 @@ mod tests {
         assert!(due(true, false, MOST));
     }
 
-    /// On glibc, memory a thread freed is given back: a thread allocates and frees 200 MB in pieces of 64 KiB (below the size glibc maps on its own), and
-    /// the process's resident size falls once `trim` has run.
+    /// On glibc, memory a thread freed is given back: in a process of its own (this test binary again, so that no other test's memory moves the figures), a
+    /// thread allocates and frees 200 MB in pieces of 64 KiB (below the size glibc maps on its own), and the process's resident size falls by most of it once
+    /// `trim` has run.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn freed_memory_is_given_back_on_glibc() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "server::trim::tests::child_gives_freed_memory_back", "--nocapture", "--test-threads", "1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && said.contains("given back:"), "{said}");
+    }
+
+    /// The child of the test above (nothing where it is not that child).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const CHILD: &str = "GLYD_TRIM_CHILD";
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn child_gives_freed_memory_back() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
         fn rss() -> u64 {
             let s = std::fs::read_to_string("/proc/self/statm").unwrap();
             s.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 4096
@@ -104,7 +124,7 @@ mod tests {
         let before = rss();
         trim();
         let after = rss();
-        // (other tests run beside this one: the fall is held to half of what was freed)
-        assert!(before.saturating_sub(after) > 100 << 20 || before < 150 << 20, "{before} -> {after}");
+        println!("given back: {before} -> {after}");
+        assert!(before.saturating_sub(after) > 150 << 20, "{before} -> {after}");
     }
 }
