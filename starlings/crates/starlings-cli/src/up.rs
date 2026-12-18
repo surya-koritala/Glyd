@@ -1432,12 +1432,16 @@ fn stage_ready(dir: &Path) -> Result<bool> {
         .unwrap_or_default();
     let state = service["state"].as_str().unwrap_or_default();
     if state == "failed" {
-        // (the engine's own words, where it refused, are the log's STAGE_ENGINE_REFUSED line)
+        // (the engine's own words, where it refused, are the log's STAGE_ENGINE_REFUSED line;
+        // the model files' check's, where a file is not the approved one, STAGE_MODEL_FILES's)
         let why = std::fs::read_to_string(dir.join("daemon.log"))
             .unwrap_or_default()
             .lines()
             .rev()
-            .find_map(|l| l.strip_prefix("STAGE_ENGINE_REFUSED "))
+            .find_map(|l| {
+                l.strip_prefix("STAGE_ENGINE_REFUSED ")
+                    .or_else(|| l.strip_prefix("STAGE_MODEL_FILES: "))
+            })
             .map(str::to_owned)
             .or_else(|| service["error"].as_str().map(str::to_owned))
             .unwrap_or_default();

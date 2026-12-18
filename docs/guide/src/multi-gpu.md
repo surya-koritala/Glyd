@@ -111,11 +111,14 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
   the other way. `up` and `join` print this table for the machines at hand. Before it says READY, `up` tries every path a
   request takes, both ways, and a closed one stops it, naming the machine, the address and the port.
 - Each machine reads in full only the weight files of its own layers, once the plan is known, where the model came from the
-  Hugging Face cache (`glyd-engine fetch`, or a Hub name): there a weight file's name is the SHA-256 of its bytes. Before
-  the codes each machine reads the small files (config, tokenizer, index) and every weight file's header, and counts each
-  weight file by that name; after the plan each stage reads its own files in full, and its engine reads no other file's
-  tensors. The files the engine names are in its `describe` (`files`). A model in a plain folder is read whole on every
-  machine, as before; `--verify-files` reads every file at every check.
+  Hugging Face cache (`glyd-engine fetch`, or a Hub name) and that cache's `blobs` folder and files only your account (or
+  root) can write, on Linux: there a weight file's name is the SHA-256 of its bytes. This changes what approving a machine
+  means. A machine is approved on the release's names, sizes, small files (config, tokenizer, index) and every weight
+  file's header; the bytes of the layers it runs are checked on that machine after the plan, before they load, and a file
+  whose bytes are wrong is refused then, after the approval, by its name ("the bytes of FILE are not the release's"), and
+  that stage does not start. Its engine reads no other file's tensors. The files the engine names are in its `describe`
+  (`files`). A model in a plain folder, or on macOS or Windows, is read whole on every machine before the codes, as
+  before; `--verify-files` reads every file at every check.
 - Each GPU needs about half the model free (the 27B: about 10 GB) plus 1 GiB.
 - Measurements are in [starlings/benchmarks](https://github.com/surya-koritala/Glyd/tree/main/starlings/benchmarks).
 - One GPU for both halves works and is slower than the whole model: it proves the setup.
