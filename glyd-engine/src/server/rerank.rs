@@ -74,7 +74,8 @@ fn pair_tokens(sh: &Shared, spec: &Pooled, query: &str, doc: &str, truncate: boo
     let Some(PairForm::Messages) = spec.rank.as_ref().map(|r| &r.pairs) else { return Err((500, "the model lays out no pairs".to_string())) };
     let chat = sh.chat.as_ref().ok_or((500, format!("{} has no chat template, which lays out its query and document", sh.name)))?;
     let text = chat.render(&[Message::new("query", query), Message::new("document", doc)], false, None).map_err(|e| (400, e.msg))?;
-    let mut t = if truncate { sh.tok.encode_kept(&text, false, spec.most(), false).map(|k| k.0) } else { sh.tok.encode_with(&text, false) }.map_err(|e| (400, e.msg))?;
+    let mut t = if truncate { sh.tok.encode_kept(&text, false, spec.most(), false).map(|k| k.0) } else { sh.tok.encode_with(&text, false) }
+        .map_err(|e| (400, e.msg))?;
     held(&mut t, spec.most(), truncate)?;
     Ok(t)
 }
@@ -103,7 +104,8 @@ fn held(t: &mut Vec<u32>, most: usize, truncate: bool) -> std::result::Result<()
 /// The tokens of a text an embedding model reads alone (its prompt before it, the tokenizer's special tokens added, as `/v1/embeddings` reads it).
 fn text_tokens(sh: &Shared, spec: &Pooled, text: &str, truncate: bool) -> std::result::Result<Vec<u32>, (u16, String)> {
     let text = format!("{}{text}", spec.prompt);
-    let mut t = if truncate { sh.tok.encode_kept(&text, true, spec.most(), false).map(|k| k.0) } else { sh.tok.encode_with(&text, true) }.map_err(|e| (400, e.msg))?;
+    let mut t =
+        if truncate { sh.tok.encode_kept(&text, true, spec.most(), false).map(|k| k.0) } else { sh.tok.encode_with(&text, true) }.map_err(|e| (400, e.msg))?;
     held(&mut t, spec.most(), truncate)?;
     Ok(t)
 }

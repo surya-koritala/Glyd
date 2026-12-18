@@ -2234,12 +2234,20 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
         if let Some(cut) = api.cut.filter(|_| sh.tok.over_most(t)) {
             let keep = overflow::keep_of(cut, v, sh.window);
             let (ids, total) = sh.tok.encode_kept(t, special, keep, !cut.right)?;
-            return Ok(Prompt { text: sh.tok.decode(&ids)?, dropped: total.saturating_sub(ids.len()), ids, in_thinking: false, prefix: String::new(), images: Vec::new() });
+            return Ok(Prompt {
+                text: sh.tok.decode(&ids)?,
+                dropped: total.saturating_sub(ids.len()),
+                ids,
+                in_thinking: false,
+                prefix: String::new(),
+                images: Vec::new(),
+            });
         }
         Ok(Prompt { ids: sh.tok.encode_with(t, special)?, text: t.to_string(), in_thinking: false, prefix: String::new(), images: Vec::new(), dropped: 0 })
     };
-    let from_ids =
-        |ids: Vec<u32>| -> Result<Prompt> { Ok(Prompt { text: sh.tok.decode(&ids)?, ids, in_thinking: false, prefix: String::new(), images: Vec::new(), dropped: 0 }) };
+    let from_ids = |ids: Vec<u32>| -> Result<Prompt> {
+        Ok(Prompt { text: sh.tok.decode(&ids)?, ids, in_thinking: false, prefix: String::new(), images: Vec::new(), dropped: 0 })
+    };
     let wrong = || Error("`prompt` must be a string, a list of strings, a list of token ids or a list of lists of token ids".into());
     // `suffix`: the text that comes after the completion, for an editor's fill in the middle: the prompt is the text before it, and the model's own fill-in-the-middle tokens put the two in order
     match v.get("suffix") {

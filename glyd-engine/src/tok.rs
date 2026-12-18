@@ -877,7 +877,13 @@ pub(crate) mod tests {
         let whole = |t: &str, special: bool, keep: usize, from_end: bool| {
             let ids = tok.encode_raw(t, special).unwrap();
             let n = ids.len();
-            let kept = if n <= keep { ids } else if from_end { ids[n - keep..].to_vec() } else { ids[..keep].to_vec() };
+            let kept = if n <= keep {
+                ids
+            } else if from_end {
+                ids[n - keep..].to_vec()
+            } else {
+                ids[..keep].to_vec()
+            };
             (kept, n)
         };
         let text = |n: usize| (0..n).map(|i| ["a", "b", "ab", "é", "aé", "zz"][i * 7 % 6]).collect::<Vec<_>>().join(if n % 2 == 0 { " " } else { "  " });
@@ -885,7 +891,11 @@ pub(crate) mod tests {
         for n in [1_000, 140_000, 2_000_000] {
             let t = text(n);
             for (keep, from_end, special) in [(500, false, true), (500, true, false), (4096, true, true), (131_071, false, false), (3_000_000, true, true)] {
-                assert_eq!(tok.encode_kept(&t, special, keep, from_end).unwrap(), whole(&t, special, keep, from_end), "{n} tokens, keep {keep}, end {from_end}");
+                assert_eq!(
+                    tok.encode_kept(&t, special, keep, from_end).unwrap(),
+                    whole(&t, special, keep, from_end),
+                    "{n} tokens, keep {keep}, end {from_end}"
+                );
             }
         }
         // (multi-byte words, no space near the cut, and none at all)
