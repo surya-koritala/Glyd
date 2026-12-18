@@ -66,7 +66,7 @@ name: CI
 # image's build of main (.github/actions/pc-job).
 # The check to require on main is `CI result` (with `Tree size` and `signoff`): it passes when every job it waits for passed, or was skipped by design, which
 # is what a pull request that changes only docs gets in seconds.
-run-name: ${{ inputs.task && inputs.task != 'full' && format('CI task={0} (by hand)', inputs.task) || inputs.commit && format('CI of {0} (by hand)', inputs.commit) || '' }}
+run-name: ${{ inputs.aws_soak && 'CI soak (by hand)' || inputs.task && inputs.task != 'full' && format('CI task={0} (by hand)', inputs.task) || inputs.commit && format('CI of {0} (by hand)', inputs.commit) || '' }}
 on:
   # (every push to main, whatever it changes: the `changes` job decides, and a run that touches only docs reports in seconds)
   push:
@@ -274,6 +274,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # (a run by hand that names a commit names the whole of it: the run's title says it, and the release's check reads the title, .github/scripts/ci-passed.sh)
+          # (a soak of the AWS machine is never a full run's proof: its own run name, no commit, no task but full)
+          if [ "$SOAK" = true ] && { [ -n "$COMMIT" ] || [ "${TASK:-full}" != full ]; }; then echo "::error::aws_soak: no commit and no task"; exit 1; fi
           if [ -n "$COMMIT" ] && { ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$(git rev-parse HEAD)" != "$COMMIT" ]; }; then
             echo "::error::commit: name the whole commit, 40 hex digits as git rev-parse gives them"; exit 1
           fi
