@@ -8809,7 +8809,9 @@ mod tests {
     /// `batchable` said already); a verify pass for Gemma 4 and the plain dense models (attention rings and row-wise operations alone; the range worker,
     /// verify's caller with Qwen3.5), for Qwen3.8-Flash-Next (its draft head's rounds, src/dynamic/head.rs: its sparse attention, its plain experts held on
     /// the GPU, its n-gram embedding's states, which `rewind` goes back in) and for DeepSeek-V4 (its DSpark drafter's rounds: the compressed attention, whose
-    /// compressors' open windows `rewind` pools again over the kept rows, its weighed experts held on the GPU).
+    /// compressors' open windows `rewind` pools again over the kept rows, its weighed experts held on the GPU), and for Kimi-K3 and GLM-5.3-Flash (#145: their
+    /// Kimi delta attention run row after row in the pass and again over the kept rows by `rewind`; Kimi-K3's experts not all on the GPU are refused apart,
+    /// `Dyn::lookup_refusal`).
     #[cfg(feature = "dev")]
     #[test]
     fn decisions_by_operation_give_the_family_lists_answers() {
@@ -8823,7 +8825,7 @@ mod tests {
             assert_eq!(rows::one_sequence_op(d).is_none(), listed || f == QX, "{f}: more sequences than one");
             assert_eq!(
                 unverifiable_op(d).is_none(),
-                matches!(f, "Qwen3.5" | "Gemma 4" | DENSE | QX | "DeepSeek-V4"),
+                matches!(f, "Qwen3.5" | "Gemma 4" | DENSE | QX | "DeepSeek-V4" | "Kimi-K3" | "GLM-5.3-Flash"),
                 "{f}: a verify pass ({:?})",
                 unverifiable_op(d).map(rows::op_name)
             );

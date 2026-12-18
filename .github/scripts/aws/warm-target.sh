@@ -14,7 +14,8 @@ set -euo pipefail
 name=${1:?the name of the build (pc-job keep-target)}
 warm=${GLYD_WARM_DIR:-/home/runner/warm}
 if [ -n "${GLYD_WARM_COPY:-}" ]; then
-  src=$GLYD_WARM_COPY
+  # (resolved once: the machine may swap a newer build of main in under the name (a link) while this job copies; every file below is then of one build)
+  src=$(readlink -f "$GLYD_WARM_COPY")
   # (an earlier job's copy is never used: it holds that job's build of its own sources)
   rm -rf "${warm:?}/$name" "$warm/sources" "$warm/t0"
   if [ -d "$src/$name" ] && [ -s "$src/sources" ] && [ -s "$src/t0" ]; then

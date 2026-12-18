@@ -168,8 +168,11 @@ For programs on this computer that are the account's own (a gateway or a sidecar
 `--uds PATH` (`GLYD_UDS`; Linux and macOS: on Windows it is refused in words) serves the socket in place of a port; `--host`, `--port` and `--ollama-port` are not
 used (a line says so where one is given), and `--with` and TLS are refused, before the model loads.
 
-- The socket is the owner's alone: it is made with mode 0600 from the moment it exists (the process's umask is 0o177 for the one call that creates it, so there is no
-  moment in which another account could open it, and it is checked at once), and each connection's account is checked to be the server's (or root's) beside the mode.
+- The socket is the owner's alone from the first moment it exists at its path, and the process's umask is never changed (a folder or a file another thread makes
+  keeps the mode its umask gives). The socket is made inside a fresh folder of mode 0700 in its own folder, which only the account can enter; it is bound there, given
+  mode 0600 and checked (a socket, the account's, 0600), and then given its name by a hard link, which takes a name that is not there and never replaces one that is; the
+  private name and folder are taken away. A file system that takes no hard link to a socket is refused in words. Each connection's account is checked to be the
+  server's (or root's) beside the mode.
 - Its folder is resolved first (links followed, once) and the socket is made at the resolved path. That folder and every folder above it up to `/` must be the
   account's own or root's, and none may be writable by the group or others unless it has the sticky bit and is above the socket's own folder (as `/tmp`, where the
   entry below must be the account's or root's). The socket's own folder is the account's alone, sticky or not: a socket is made in a folder of one's own in `/tmp`
@@ -660,9 +663,11 @@ encoders (BERT-style models).
   a name the release does not give is 400 with the names it does. The answer is OpenAI's (`object` `list`, `data` with each `embedding` and its `index`,
   `model`, `usage` with `prompt_tokens` and `total_tokens`). An input past what the model takes is 400 with the count.
 - `/v2/embed` (Cohere's form, as vLLM serves it): `texts` (a list of strings) or `inputs` (a list of `{"content": [{"type": "text", "text": ...}, ...]}`,
-  at most 64 parts an input, rendered by the model's chat template as a user message, with a system message of the named prompt); `images` and image
-  parts are 400 (no embedding model here reads images). `input_type` names one of the release's prompts as above: with `texts`, a named prompt is a system
-  message where the model has a chat template, typed before the text otherwise, as vLLM does. `embedding_types`, at most four of `float` (the default),
+  at most 64 parts an input, rendered by the model's chat template as a user message, with a system message of the named prompt, then the tokenizer's
+  special tokens where the template wrote none of its own); `images` and image parts are 400 (no embedding model here reads images). `input_type` names one
+  of the release's prompts as above: with `texts`, the prompt is typed before each text and the tokenizer's special tokens added, as `/v1/embeddings` and
+  the release's sentence-transformers recipe make it, so a text's vector is the same on both routes (vLLM renders the chat template there, which gives
+  EmbeddingGemma 2's prompt and text without its `<bos>` and `<eos>`). `embedding_types`, at most four of `float` (the default),
   `base64`, `binary` and `ubinary` (one bit a dimension, 1 where the value is not negative, eight to a byte from the highest bit; `binary` each byte less
   128; the width a multiple of 8); `output_dimension` as `dimensions` above; `truncate` `END` (the default: the first tokens kept), `START` (the last kept)
   or `NONE` (400 past what the model takes, or past `max_tokens`); `max_tokens` the most tokens kept. The answer is `{"id", "embeddings": {TYPE: [...]},

@@ -38,6 +38,8 @@ ibis             ibis
 fuzz-build       fuzz
 fuzz             fuzz
 starlings        starlings
+starlings-os     starlingsos
+windows-paths    winpaths
 gpu              gpu
 gpu-bench        gpubench
 metal            metal

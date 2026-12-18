@@ -1,9 +1,13 @@
 //! The Unix socket listener (`glyd serve --uds PATH`, #586): the API on a socket in the file system, for programs on this computer that are the account's own
 //! (a gateway beside it, a sidecar, a script), with no port.
 //!
-//! The socket is the owner's alone: it is made with the process's umask set to 0o177 for the one call that creates it, so that it is a node of mode 0600 from the
-//! moment it exists (no `chmod` after, in the moment of which another account could open it), and it is checked at once (a socket, ours, 0600) before the listener is
-//! used. What is at the path first is looked at without following a link (`symlink_metadata`): nothing there is the common case; a socket of ours that nobody answers on
+//! The socket is the owner's alone, from the first moment it exists at its path, and the process's umask is never touched (it is the process's: a folder or a file
+//! another thread makes in that moment must get the mode its umask gives, #1383). The socket is made inside a fresh folder of mode 0700, made in the socket's own
+//! (checked) folder with `mkdir`'s own mode argument, which only this account can enter: it is bound there, given mode 0600 (`chmod` on the path inside that folder,
+//! where no other account can reach it), checked (a socket, ours, 0600), and only then given its name in the socket's folder, by a hard link (`link` takes a name
+//! that is not there and never replaces what is: a file or a socket put at the path since is not overwritten, which a `rename` would do). The private name and folder
+//! are then taken away; the one node has its name at the path alone, and was never connectable by another account under any name. The socket is checked at once
+//! (a socket, ours, 0600) before the listener is used. What is at the path first is looked at without following a link (`symlink_metadata`): nothing there is the common case; a socket of ours that nobody answers on
 //! (the one a server that was killed left) is replaced; a socket somebody answers on is a server that runs, and the start is refused; anything else (a file, a link, a
 //! folder, another account's socket) is refused and left as it is, never deleted. The folder the socket is in is
 //! resolved (links followed, once) and the socket is made at the resolved path; that folder and every folder above it up to `/` must be this account's or root's, and
@@ -21,37 +25,11 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::time::Duration;
 
 /// How long a socket found at the path is given to answer a connection before it is taken for one that runs (a server whose queue of connections is full does not
 /// answer in time, and it is not one nobody answers on).
 const PROBE: Duration = Duration::from_secs(2);
-
-/// One call's worth of umask at a time: the mask is the process's, and two binds that set and restore it would leave the wrong one.
-static UMASK: Mutex<()> = Mutex::new(());
-
-/// The process's umask, set to 0o177 (the owner's read and write only) and set back as this is dropped.
-struct Private {
-    old: libc::mode_t,
-    _only: std::sync::MutexGuard<'static, ()>,
-}
-
-impl Private {
-    fn new() -> Private {
-        let only = UMASK.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: umask takes a mode and returns the old one; it cannot fail.
-        let old = unsafe { libc::umask(0o177) };
-        Private { old, _only: only }
-    }
-}
-
-impl Drop for Private {
-    fn drop(&mut self) {
-        // SAFETY: as above.
-        unsafe { libc::umask(self.old) };
-    }
-}
 
 /// The longest path (in bytes) the system's socket address holds, with the end mark.
 fn longest() -> usize {
@@ -220,29 +198,89 @@ pub(crate) fn bind(path: &Path) -> Result<(UnixListener, PathBuf), String> {
     if again != (dir.clone(), ident) {
         return Err(format!("{}: the folder changed as it was looked at: glyd does not make the socket there", dir.display()));
     }
-    let listener = {
-        // (the node is made with no bit for the group or others: there is no moment in which another account could open it)
-        let _private = Private::new();
-        UnixListener::bind(&path).map_err(|e| match e.kind() {
-            io::ErrorKind::AddrInUse => format!("{}: something was made there as the socket was: glyd does not remove it", path.display()),
-            _ => format!("{}: {e}", path.display()),
-        })?
-    };
-    // (and looked at before it is used: the folder is still the one that was looked at, and the socket is a socket, ours, the owner's alone; a folder that was
-    // swapped, or a file system that gives other bits, is refused, the node that was made taken away)
+    // (the socket is made inside a private folder of its own, and takes its name in the socket's folder once it is private and checked: the process's umask is not touched)
+    let work = private_folder(&dir, bytes)?;
+    let made = make_in(&work, &path);
+    // (the private name and folder go whatever came of it: the socket has its name at the path now, or is not made)
+    let _ = std::fs::remove_file(work.join(SOCKET));
+    let _ = std::fs::remove_dir(&work);
+    let listener = made?;
+    // (and the folder is still the one that was looked at: a folder that was swapped as the socket was made is refused, the node taken away)
     if checked_folder(&dir).map(|(d, i)| (d, i)).ok() != Some((dir.clone(), ident)) {
         discard(&path);
         return Err(format!("{}: the folder changed as the socket was made: glyd does not use it", dir.display()));
     }
-    let m = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((listener, path))
+}
+
+/// The name of the socket inside the private folder it is first made in.
+const SOCKET: &str = "s";
+
+/// What a private folder's name takes beyond the folder it is made in: `/` and its name (a dot, `g` and 8 hex digits), then `/` and `SOCKET`.
+const PRIVATE_NAME: usize = 1 + 10 + 1 + SOCKET.len();
+
+/// A fresh folder in `dir` (the socket's own folder, checked) that only this account can enter: made by `mkdir` with mode 0700 as its own argument (never a
+/// `chmod` after, and never the process's umask changed), with a name of 32 random bits tried again where it is taken, and looked at (a folder, ours, 0700: a
+/// umask that takes the owner's bits away is put right on the new folder, which nobody else can reach before). `final_bytes`: the length of the socket's path,
+/// which with the private folder in it is `PRIVATE_NAME` more. Err: why not, in words.
+fn private_folder(dir: &Path, final_bytes: usize) -> Result<PathBuf, String> {
+    use std::io::Read;
+    use std::os::unix::fs::DirBuilderExt;
+    let dir_bytes = std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()).len();
+    if dir_bytes + PRIVATE_NAME > longest() {
+        return Err(format!(
+            "{}: {final_bytes} bytes, and the socket is first made in a private folder beside it, which takes {PRIVATE_NAME} more: a socket's path may be at most {} on this system: give a shorter one",
+            dir.display(),
+            longest()
+        ));
+    }
+    for _ in 0..16 {
+        let mut r = [0u8; 4];
+        std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut r)).map_err(|e| format!("/dev/urandom: {e}"))?;
+        let work = dir.join(format!(".g{:08x}", u32::from_le_bytes(r)));
+        match std::fs::DirBuilder::new().mode(0o700).create(&work) {
+            Ok(()) => {
+                let mut m = std::fs::symlink_metadata(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+                if m.is_dir() && m.uid() == me() && m.permissions().mode() & 0o777 != 0o700 {
+                    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", work.display()))?;
+                    m = std::fs::symlink_metadata(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+                }
+                if !m.is_dir() || m.uid() != me() || m.permissions().mode() & 0o777 != 0o700 {
+                    let _ = std::fs::remove_dir(&work);
+                    return Err(format!("{}: the private folder for the socket was not made as a folder of the account's alone, mode 700", work.display()));
+                }
+                return Ok(work);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", work.display())),
+        }
+    }
+    Err(format!("{}: no private folder for the socket could be made", dir.display()))
+}
+
+/// The socket bound in the private folder `work`, given mode 0600 there and checked (a socket, ours, 0600), and then given its name `path`, which it takes by a hard
+/// link: `link` fails where the name is taken and never replaces what is there. Another account cannot reach `work`, so the socket is connectable by none but this account
+/// under every name it has. Err: why not, in words (the socket taken away from `path` where it got there and cannot be used).
+fn make_in(work: &Path, path: &Path) -> Result<UnixListener, String> {
+    let private = work.join(SOCKET);
+    let listener = UnixListener::bind(&private).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let m = std::fs::symlink_metadata(&private).map_err(|e| format!("{}: {e}", path.display()))?;
     if !m.file_type().is_socket() || m.uid() != me() || m.permissions().mode() & 0o777 != 0o600 {
         let mode = m.permissions().mode() & 0o777;
-        if m.file_type().is_socket() && m.uid() == me() {
-            let _ = std::fs::remove_file(&path);
-        }
         return Err(format!("{}: the socket was made with mode {mode:o}, not 600: this file system does not keep a socket private", path.display()));
     }
-    Ok((listener, path))
+    std::fs::hard_link(&private, path).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => format!("{}: something was made there as the socket was: glyd does not remove it", path.display()),
+        _ => format!("{}: the socket cannot be given its name there ({e}): this file system takes no hard link to a socket", path.display()),
+    })?;
+    // (the name at the path is the node that was made, a socket, ours, 0600)
+    let n = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !n.file_type().is_socket() || n.uid() != me() || n.permissions().mode() & 0o777 != 0o600 || (n.dev(), n.ino()) != (m.dev(), m.ino()) {
+        discard(path);
+        return Err(format!("{}: what is at the path is not the socket that was made: glyd does not use it", path.display()));
+    }
+    Ok(listener)
 }
 
 /// The socket at `path`, which this process has just made and cannot use, taken away: only where it is a socket of the account's own.
@@ -341,25 +379,91 @@ pub(crate) mod tests {
         std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
     }
 
-    /// The socket is the owner's alone whatever the process's umask is, and the mask is the process's again after the call.
+    /// The forced race of #1383, run in a process of its own (the umask is the process's: the cases below start this test again with `GLYD_UDS_CHILD=umask`, the mask
+    /// and a folder set). Sockets are bound in a loop, each watched from the first moment it exists at its path: it is a socket, ours, mode 600, whatever the mask is.
+    /// Meanwhile threads make folders and files in a loop, and each has the mode the process's umask gives, never that of a mask a bind put on for its own sake;
+    /// and the umask is the process's, unchanged, at the end.
+    fn forced_race(base: &Path, mask: u32) {
+        use std::sync::atomic::AtomicBool;
+        // SAFETY: umask takes a mode and returns the old one; this is the child process's own.
+        unsafe { libc::umask(mask as libc::mode_t) };
+        let (made, sockets) = (base.join("m"), base.join("s"));
+        for d in [&made, &sockets] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (stop, count) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let makers: Vec<_> = (0..4)
+            .map(|t| {
+                let (made, stop, count) = (made.clone(), stop.clone(), count.clone());
+                std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        n += 1;
+                        let (d, f) = (made.join(format!("d{t}-{n}")), made.join(format!("f{t}-{n}")));
+                        std::fs::create_dir(&d).unwrap();
+                        let dm = mode(&d);
+                        std::fs::write(&f, b"x").unwrap();
+                        let fm = mode(&f);
+                        assert_eq!(
+                            (dm, fm),
+                            (0o777 & !mask, 0o666 & !mask),
+                            "a folder and a file made while sockets are bound have the modes the umask {mask:o} gives"
+                        );
+                        std::fs::remove_dir(&d).unwrap();
+                        std::fs::remove_file(&f).unwrap();
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for i in 0..300 {
+            let p = sockets.join(format!("{i}.s"));
+            // (a watcher that looks at the path as fast as it can, and says what it first finds there)
+            let watcher = {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    let t = std::time::Instant::now();
+                    loop {
+                        if let Ok(m) = std::fs::symlink_metadata(&p) {
+                            return (m.file_type().is_socket(), m.uid() == me(), m.permissions().mode() & 0o777);
+                        }
+                        assert!(t.elapsed() < Duration::from_secs(20), "the socket never came");
+                        std::hint::spin_loop();
+                    }
+                })
+            };
+            let (l, at) = bind(&p).unwrap();
+            assert_eq!(watcher.join().unwrap(), (true, true, 0o600), "the socket as it was first found at its path (umask {mask:o})");
+            assert_eq!(at, p);
+            drop(l);
+        }
+        stop.store(true, Ordering::Relaxed);
+        for m in makers {
+            m.join().unwrap();
+        }
+        assert!(count.load(Ordering::Relaxed) > 100, "the folders and files were made beside the binds: {}", count.load(Ordering::Relaxed));
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::umask(mask as libc::mode_t) } as u32, mask, "the umask is the process's, as it was, after the binds");
+        // (and no private folder was left beside the sockets)
+        assert!(std::fs::read_dir(&sockets).unwrap().all(|e| e.unwrap().file_name().to_string_lossy().ends_with(".s")));
+    }
+
+    /// The forced race, for the masks a user has (0o022, and 0 where a file is made for everyone): in a process of its own, as the umask is the process's.
     #[test]
-    fn the_socket_is_private_from_its_first_moment_whatever_the_umask() {
-        let d = private_dir("mode");
-        let p = d.join("s.sock");
-        let set = |m: libc::mode_t| {
-            let _g = UMASK.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: umask takes a mode and returns the old one.
-            unsafe { libc::umask(m) }
-        };
-        let before = set(0);
-        let made = bind(&p);
-        let after = set(before);
-        let (_l, got) = made.unwrap();
-        assert_eq!(got, p);
-        assert_eq!(after, 0, "the umask is as it was after the call");
-        assert_eq!(mode(&p), 0o600, "no bit for the group or others");
-        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_socket());
-        let _ = std::fs::remove_dir_all(&d);
+    fn a_bind_never_changes_what_other_threads_make_and_the_socket_is_private_from_its_first_moment() {
+        for mask in ["22", "0"] {
+            let d = private_dir("r");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::unix::tests::the_process_whose_socket_is_taken_away_at_its_end", "--nocapture", "--test-threads=1"])
+                .env("GLYD_UDS_CHILD", "umask")
+                .env("GLYD_UDS_PATH", &d)
+                .env("GLYD_UDS_UMASK", mask)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "umask {mask}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     /// What a server that was killed leaves is replaced; one that runs is not, and is not disturbed.
@@ -369,6 +473,13 @@ pub(crate) mod tests {
         let p = d.join("s.sock");
         // (a listener dropped leaves its node: what a process that was killed leaves)
         drop(UnixListener::bind(&p).unwrap());
+        // (a process another test starts in this moment holds a copy of the dropped listener's file until it has exec'd, and the socket answers until then: the case here is
+        // the one nobody answers on, so it is waited for)
+        let t = std::time::Instant::now();
+        while UnixStream::connect(&p).is_ok() {
+            assert!(t.elapsed() < Duration::from_secs(20), "a listener that was dropped still answers");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let old = std::fs::symlink_metadata(&p).unwrap().ino();
         let (live, _) = bind(&p).expect("a socket nobody answers on is replaced");
         assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_socket());
@@ -606,6 +717,10 @@ pub(crate) mod tests {
     #[test]
     fn the_process_whose_socket_is_taken_away_at_its_end() {
         let (Ok(how), Ok(p)) = (std::env::var("GLYD_UDS_CHILD"), std::env::var("GLYD_UDS_PATH")) else { return };
+        if how == "umask" {
+            let mask = u32::from_str_radix(&std::env::var("GLYD_UDS_UMASK").unwrap(), 8).unwrap();
+            return forced_race(Path::new(&p), mask);
+        }
         let (_l, path) = bind(Path::new(&p)).unwrap();
         // (a test run started in the background has these two ignored, as a shell leaves them, and `remove_at_exit` leaves an ignored signal ignored: this process is
         // the one the test ends with them, so they are what a server started in the foreground has)
