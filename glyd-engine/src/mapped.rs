@@ -38,6 +38,10 @@ unsafe impl Sync for Mapping {}
 
 impl Mapping {
     pub fn open(path: &Path) -> Result<Mapping> {
+        // (a cluster's stage maps only the weight files its machine verified: `glyd_gpu::safetensors::only`)
+        if !glyd_gpu::safetensors::allowed(path) {
+            return err(format!("{}: a weight file this stage's machine did not verify (not of its layers)", path.display()));
+        }
         let f = std::fs::File::open(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
         let len = f.metadata().map_err(|e| Error(format!("{}: {e}", path.display())))?.len() as usize;
         if len == 0 {

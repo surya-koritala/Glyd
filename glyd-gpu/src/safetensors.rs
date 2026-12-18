@@ -53,6 +53,8 @@ pub struct File {
     pub path: PathBuf,
     pub tensors: Vec<(String, TensorInfo)>,
     pub metadata: Vec<(String, String)>,
+    /// A weight file this process may not read the tensors of (`only`): its header is read, its tensors' bytes never.
+    pub withheld: bool,
 }
 
 impl File {
@@ -61,6 +63,11 @@ impl File {
     /// shape; the tensors back to back from the data's start to the file's
     /// end (no gap, overlap or byte past the last).
     pub fn open(path: &Path) -> io::Result<File> {
+        Self::open_within(path, ONLY.get())
+    }
+
+    /// `open`, where `only` (where given) says whether its tensors may be read (`File::withheld`).
+    pub fn open_within(path: &Path, only: Option<&Only>) -> io::Result<File> {
         let mut f = std::fs::File::open(path).map_err(at(path))?;
         let size = f.metadata().map_err(at(path))?.len();
         let mut n8 = [0u8; 8];
@@ -74,7 +81,7 @@ impl File {
         let h = std::str::from_utf8(&h).map_err(|_| bad(path, "a header not UTF-8"))?;
         let header = json::parse(h).map_err(|e| bad(path, e))?;
         let data = size - 8 - n;
-        let mut out = File { path: path.to_path_buf(), tensors: Vec::new(), metadata: Vec::new() };
+        let mut out = File { path: path.to_path_buf(), tensors: Vec::new(), metadata: Vec::new(), withheld: only.is_some_and(|o| !o.allows(path)) };
         let mut spans = Vec::new();
         for (name, t) in header.as_object().ok_or_else(|| bad(path, "a header not an object"))? {
             if name == "__metadata__" {
@@ -123,8 +130,25 @@ impl File {
         Ok(out)
     }
 
+    /// Refused where this file's tensors may not be read (`withheld`), which is noted (`withheld_asked`).
+    fn readable(&self) -> io::Result<()> {
+        if !self.withheld {
+            return Ok(());
+        }
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        let name = self.path.display().to_string();
+        if asked.len() < 64 && !asked.contains(&name) {
+            asked.push(name);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: a weight file this stage's machine did not verify (not of its layers)", self.path.display()),
+        ))
+    }
+
     /// A tensor's bytes into `out` (its length): through the program's reader past the page cache where it has set one (`set_uncached`).
     pub fn read_into(&self, t: &TensorInfo, out: &mut [u8]) -> io::Result<()> {
+        self.readable()?;
         if let Some(read) = uncached() {
             return read(&self.path, t.offset, out);
         }
@@ -136,6 +160,7 @@ impl File {
     /// `read_into`, then its bytes dropped from the page cache: a load that pins most of the computer's memory (Kimi-K3's 1.35 TB of experts) keeps the
     /// cache from holding the rest, which every pinned allocation would otherwise have to reclaim and compact first.
     pub fn read_into_uncached(&self, t: &TensorInfo, out: &mut [u8]) -> io::Result<()> {
+        self.readable()?;
         if let Some(read) = uncached() {
             return read(&self.path, t.offset, out);
         }
@@ -183,6 +208,70 @@ fn drop_range(f: &std::fs::File, at: u64, len: u64) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (f, at, len);
+}
+
+/// The weight files of a model whose tensors this process may read, where it is a stage of a cluster whose machine verified in full only the files of
+/// its own layers, and every file's header (`only`): the files given, canonical, and every weight file of the model's directory (`.safetensors`, in it
+/// or in a folder inside it), canonical. Of a weight file of the model not given only the header is read: its tensors' names, dtypes and shapes are
+/// there as any file's, their bytes are never read (`File::withheld`), nor mapped (`allowed`).
+#[derive(Debug, Default)]
+pub struct Only {
+    given: std::collections::HashSet<PathBuf>,
+    weights: std::collections::HashSet<PathBuf>,
+}
+
+impl Only {
+    /// The weight files `names` (paths under `dir`, as its index names them) of the model in `dir`; refused where one is not a weight file there.
+    pub fn of(dir: &Path, names: &[String]) -> io::Result<Only> {
+        let mut weights = std::collections::HashSet::new();
+        let mut folders = vec![(dir.to_path_buf(), 0)];
+        while let Some((folder, depth)) = folders.pop() {
+            for e in std::fs::read_dir(&folder).map_err(at(&folder))? {
+                let e = e.map_err(at(&folder))?;
+                let path = e.path();
+                let meta = std::fs::metadata(&path).map_err(at(&path))?;
+                if meta.is_dir() && depth < 2 {
+                    folders.push((path, depth + 1));
+                } else if meta.is_file() && path.extension().is_some_and(|x| x == "safetensors") {
+                    weights.insert(path.canonicalize().map_err(at(&path))?);
+                }
+                if weights.len() > 1 << 16 {
+                    return Err(bad(dir, "more than 65536 weight files"));
+                }
+            }
+        }
+        let mut given = std::collections::HashSet::new();
+        for n in names {
+            let real = shard_path(n).map(|s| dir.join(s)).and_then(|p| p.canonicalize().ok()).filter(|p| weights.contains(p));
+            given.insert(real.ok_or_else(|| bad(dir, format!("{n}: not a weight file of this model")))?);
+        }
+        Ok(Only { given, weights })
+    }
+
+    /// Whether `path` may be opened: it is not a weight file of the model, or it is one given.
+    pub fn allows(&self, path: &Path) -> bool {
+        path.canonicalize().map_or(true, |p| self.given.contains(&p) || !self.weights.contains(&p))
+    }
+}
+
+static ONLY: std::sync::OnceLock<Only> = std::sync::OnceLock::new();
+/// The withheld files whose tensors were asked to be read in this process (`File::withheld`), in the order asked (the first 64).
+static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// From here on this process reads the tensors of no weight file of the model in `dir` but `names`, and of the others their headers alone (once a
+/// process; a second call is refused): a cluster's stage whose machine verified in full only the files of its layers (`glyd-engine rangeworker`).
+pub fn only(dir: &Path, names: &[String]) -> io::Result<()> {
+    ONLY.set(Only::of(dir, names)?).map_err(|_| bad(dir, "the files this process may open are set once"))
+}
+
+/// Whether this process may read the bytes of `path` past a safetensors header (map it, or read it whole: `only`): always where nothing was set.
+pub fn allowed(path: &Path) -> bool {
+    ONLY.get().is_none_or(|o| o.allows(path))
+}
+
+/// The withheld files (`Only`) whose tensors this process was asked to read: none where every tensor read was in a file it may read.
+pub fn withheld_asked() -> Vec<String> {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The names a checkpoint's index of its shards takes in its directory, in the order they are looked for: transformers'
@@ -254,6 +343,11 @@ fn fp8_block(dir: &Path) -> Option<[usize; 2]> {
 
 impl Checkpoint {
     pub fn open(dir: &Path) -> io::Result<Checkpoint> {
+        Self::open_within(dir, ONLY.get())
+    }
+
+    /// `open`, where `only` (where given) says which weight files' tensors may be read: of another file the header alone (`File::withheld`).
+    pub fn open_within(dir: &Path, only: Option<&Only>) -> io::Result<Checkpoint> {
         let mut shards: Vec<String> = Vec::new();
         let mut map = None;
         if let Some(index) = index_of(dir) {
@@ -279,7 +373,7 @@ impl Checkpoint {
                 c.absent.push(s);
                 continue;
             };
-            let f = File::open(&path)?;
+            let f = File::open_within(&path, only)?;
             for (j, (name, _)) in f.tensors.iter().enumerate() {
                 if c.names.insert(name.clone(), (c.files.len(), j)).is_some() {
                     return Err(bad(&f.path, format!("{name}, in two of the shards")));
@@ -290,7 +384,7 @@ impl Checkpoint {
         Ok(c)
     }
 
-    /// Tensor `name`: its file and where it is there.
+    /// Tensor `name`: its file and where it is there (a withheld file's too: its bytes are not read, `File::withheld`).
     pub fn get(&self, name: &str) -> Option<(&File, &TensorInfo)> {
         let &(f, t) = self.names.get(name)?;
         Some((&self.files[f], &self.files[f].tensors[t].1))

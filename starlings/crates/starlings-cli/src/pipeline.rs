@@ -362,6 +362,26 @@ fn watched<T>(
         (out, watchdog.join().unwrap_or(true))
     })
 }
+/// The weight files a stage's engine says its layers are in (its `describe`'s `files`, #1316):
+/// None where it names every file (`all`), or says nothing of them (then every file is read).
+/// Bounded: at most 65,536 names of at most 4,096 bytes each.
+fn stage_files(d: &serde_json::Value) -> Result<Option<std::collections::BTreeSet<String>>> {
+    let files = &d["files"];
+    if files.is_null() || files["all"] == true {
+        return Ok(None);
+    }
+    let read = files["read"].as_array().ok_or(Error::Invalid)?;
+    if files["all"] != false || read.len() > 1 << 16 {
+        return Err(Error::Invalid);
+    }
+    read.iter()
+        .map(|f| match f["name"].as_str() {
+            Some(n) if !n.is_empty() && n.len() <= 4096 => Ok(n.to_owned()),
+            _ => Err(Error::Invalid),
+        })
+        .collect::<Result<_>>()
+        .map(Some)
+}
 fn digest_ids(ids: &[u32]) -> Digest {
     starlings_protocol::byte_digest(&ids.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<_>>())
 }
@@ -406,14 +426,24 @@ pub struct Warm {
     broken: AtomicBool,
 }
 impl Warm {
-    /// Launch the approved engine, compare its `describe` with the approved digest, then load
-    /// and commit the stage. A load past LOAD_LIMIT, or a stop, kills the engine.
+    /// Launch the approved engine, compare its `describe` with the approved digest, verify the
+    /// model files its layers are in, then load and commit the stage. A load past LOAD_LIMIT, or
+    /// a stop, kills the engine.
     /// `private` is a daemon-owned directory for the engine's checked copies; `sealed`, the
-    /// daemon's state directory, holds the model files' stamps (`model_files::SEAL_FILE`, #1316):
-    /// the files are verified against the approved digest before the engine starts, each read
-    /// only where its stamp is not the one kept (written by `up` or `join`, which read them, or
-    /// by this stage's last start), and again once it has loaded, by the stamps of the same open
-    /// files (`model_files::recheck`). With `--verify-files` every check hashes every file.
+    /// daemon's state directory, holds the model files' stamps (`model_files::SEAL_FILE`, #1316).
+    /// What is verified, when (#1316):
+    /// - Before the engine loads a weight (after its `describe`, which reads the config and the
+    ///   index alone): every file of the model but the weight files the Hub's cache names by
+    ///   their SHA-256 (`model_files::Read`), and of those the ones the engine's `files` says its
+    ///   layers are in (`stage_files`). The engine opens no other weight file (it refuses to:
+    ///   glyd-engine's `files_of`). The digests together must be the approved digest: a weight
+    ///   file not read counts by its blob's name, which is its SHA-256, and the machine whose
+    ///   layers are in it reads it. A file is read only where its stamp is not the one kept
+    ///   (written by `up` or `join`, or by this stage's last start).
+    /// - Once it has loaded: the same, by the stamps of the same open files
+    ///   (`model_files::recheck`), each other weight file still the same blob.
+    ///
+    /// With `--verify-files` every check hashes every file.
     pub fn launch(
         route: &StageRoute,
         private: &std::path::Path,
@@ -422,12 +452,25 @@ impl Warm {
     ) -> Result<Self> {
         let (known, verify_files) =
             crate::model_files::read_seal(sealed, &route.model, Some(&route.model_files_sha256));
-        let found = crate::model_files::verify_sealed(
-            &route.model,
-            &route.model_files_sha256,
-            known.as_ref(),
-        )
-        .map_err(|_| Error::Denied)?;
+        let mut checked = None;
+        let verify = |d: &serde_json::Value| -> Result<()> {
+            let files = if verify_files { None } else { stage_files(d)? };
+            let read = files
+                .as_ref()
+                .map_or(crate::model_files::Read::All, crate::model_files::Read::Own);
+            let found = crate::model_files::verify_sealed(
+                &route.model,
+                &route.model_files_sha256,
+                known.as_ref(),
+                read,
+            )
+            .map_err(|e| {
+                eprintln!("STAGE_MODEL_FILES: {}", crate::cluster_plan::shown(&e, 300));
+                Error::Denied
+            })?;
+            checked = Some((files, found));
+            Ok(())
+        };
         let (process, stdout, stdin) = glyd::RangeProcess::spawn(
             &route.executable,
             &route.executable_sha256,
@@ -438,19 +481,23 @@ impl Warm {
         )
         .map_err(engine_error)?;
         let (loaded, killed) = watched(&process, Instant::now() + LOAD_LIMIT, stop, None, || {
-            Self::load(route, process.clone(), stdout, stdin)
+            Self::load(route, process.clone(), stdout, stdin, verify)
         });
         if killed {
             return Err(Error::Expired);
         }
         let loaded = loaded?;
+        let (own, found) = checked.ok_or(Error::Invalid)?;
         // (the files as loaded are the files approved: the same open files' stamps compared
         // before and after the engine read them; any difference, or --verify-files, is a full
-        // hash, and a refusal where it differs from the approved digest)
+        // hash of the same files, and a refusal where it differs from the approved digest)
+        let read = own
+            .as_ref()
+            .map_or(crate::model_files::Read::All, crate::model_files::Read::Own);
         let found = if verify_files {
-            crate::model_files::verify_sealed(&route.model, &route.model_files_sha256, None)
+            crate::model_files::verify_sealed(&route.model, &route.model_files_sha256, None, read)
         } else {
-            crate::model_files::recheck(&route.model, &route.model_files_sha256, found)
+            crate::model_files::recheck(&route.model, &route.model_files_sha256, found, read)
         }
         .map_err(|_| Error::Denied)?;
         let _ = crate::model_files::write_seal(
@@ -467,6 +514,7 @@ impl Warm {
         process: glyd::RangeProcess,
         mut stdout: ChildStdout,
         mut stdin: ChildStdin,
+        verify: impl FnOnce(&serde_json::Value) -> Result<()>,
     ) -> Result<Self> {
         let d = glyd::describe(&mut stdout, &mut stdin).map_err(engine_error)?;
         let observed = glyd::descriptor_digest(&d).map_err(engine_error)?;
@@ -477,6 +525,9 @@ impl Warm {
         if d["stage"]["layers"] != serde_json::json!(route.layers) {
             return Err(Error::Denied);
         }
+        // (#1316: the files of this stage's layers, as its approved description names them,
+        // verified before it loads a weight)
+        verify(&d)?;
         let workload = ProfileWorkload {
             context_tokens: bounded(route.context_tokens)?,
             prompt_tokens: bounded(route.max_prompt_tokens)?,
