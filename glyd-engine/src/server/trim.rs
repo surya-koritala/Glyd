@@ -1,0 +1,110 @@
+//! Memory freed after requests given back to the system (#1156). glibc's allocator keeps what a thread frees in that thread's arena for the thread's next
+//! allocations, and the program tells it at start never to give the top of its heaps back (`entry::keep_buffers`, for the load's speed). So after large
+//! requests the process looks as large as at their peak (its resident size), though that memory is free inside it, until the requests that come use it
+//! again. Here a thread looks every `EVERY`: where requests were served since it last looked and none is in flight now (no request being answered, no body
+//! held), or where `MOST` has passed with requests served, it asks the allocator to give the free pages of every arena back (`malloc_trim(0)`: whole
+//! pages, by `madvise`, the memory in use untouched). Elsewhere (macOS, Windows, another C library) nothing is done: their allocators give memory back.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+/// How often the thread looks.
+pub const EVERY: Duration = Duration::from_secs(2);
+
+/// The longest the memory freed is kept while requests are served without a pause.
+pub const MOST: Duration = Duration::from_secs(30);
+
+/// Requests dispatched since the process began (`touch`).
+static SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Pages given back so far (the times the allocator was asked).
+pub static TRIMS: AtomicU64 = AtomicU64::new(0);
+
+/// A request came: the thread trims once the server is idle again.
+pub fn touch() {
+    SEEN.fetch_add(1, Relaxed);
+}
+
+/// Whether the thread asks the allocator now: `seen` requests came since its last ask, `idle` none is in flight, `since` the time since its last ask.
+pub fn due(seen: bool, idle: bool, since: Duration) -> bool {
+    seen && (idle || since >= MOST)
+}
+
+/// Whether no request is being answered and no body is held now.
+fn idle() -> bool {
+    crate::ops::Life::global().inflight() == 0 && super::conns::BODIES.available_permits() == super::conns::BODIES_BYTES
+}
+
+/// The free pages of every arena given back to the system.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn trim() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: malloc_trim takes the allocator's own locks and only gives back pages no allocation is using.
+    unsafe {
+        malloc_trim(0);
+    }
+    TRIMS.fetch_add(1, Relaxed);
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn trim() {}
+
+/// The thread (once a process).
+pub fn start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+        return;
+    }
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("glyd-trim".into()).spawn(|| {
+            let (mut last, mut at) = (SEEN.load(Relaxed), Instant::now());
+            loop {
+                std::thread::sleep(EVERY);
+                let now = SEEN.load(Relaxed);
+                if due(now != last, idle(), at.elapsed()) {
+                    trim();
+                    (last, at) = (now, Instant::now());
+                }
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rule: only after requests came, and then once the server is idle, or after `MOST` with requests served throughout.
+    #[test]
+    fn memory_is_given_back_once_idle_after_requests_or_after_a_while() {
+        assert!(!due(false, true, Duration::from_secs(3600)), "no request since: nothing to give back");
+        assert!(due(true, true, Duration::ZERO));
+        assert!(!due(true, false, MOST - Duration::from_secs(1)));
+        assert!(due(true, false, MOST));
+    }
+
+    /// On glibc, memory a thread freed is given back: a thread allocates and frees 200 MB in pieces of 64 KiB (below the size glibc maps on its own), and
+    /// the process's resident size falls once `trim` has run.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn freed_memory_is_given_back_on_glibc() {
+        fn rss() -> u64 {
+            let s = std::fs::read_to_string("/proc/self/statm").unwrap();
+            s.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 4096
+        }
+        // (on a thread of its own, as a request's handler: its arena keeps what it freed)
+        std::thread::spawn(|| {
+            let v: Vec<Vec<u8>> = (0..3200).map(|i| vec![(i % 251) as u8; 64 << 10]).collect();
+            std::hint::black_box(&v);
+        })
+        .join()
+        .unwrap();
+        let before = rss();
+        trim();
+        let after = rss();
+        // (other tests run beside this one: the fall is held to half of what was freed)
+        assert!(before.saturating_sub(after) > 100 << 20 || before < 150 << 20, "{before} -> {after}");
+    }
+}
