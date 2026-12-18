@@ -391,7 +391,7 @@ fn note(
          the modes of the model's files and their folders yourself."
     );
     // (each path to name: the folders, and the files whose folder is not one to name)
-    let mut named: Vec<String> = Vec::new();
+    let mut named: Vec<(String, bool)> = Vec::new();
     // (the folders whose own regular files are then taken: each a folder of a failing file)
     let mut searched: Vec<String> = Vec::new();
     for (path, folder) in &paths {
@@ -407,14 +407,14 @@ fn note(
                 let Some(f) = quoted(parent) else {
                     return unsayable;
                 };
-                if !named.contains(&f) {
-                    named.push(f.clone());
+                if !named.iter().any(|(n, _)| *n == f) {
+                    named.push((f.clone(), true));
                 }
                 if !searched.contains(&f) {
                     searched.push(f);
                 }
             }
-            None if !named.contains(&q) => named.push(q),
+            None if !named.iter().any(|(n, _)| *n == q) => named.push((q, *folder)),
             None => {}
         }
     }
@@ -429,10 +429,23 @@ fn note(
             searched.join(" ")
         )
     };
+    // Each path checked in the command itself to be what it was (a real folder, or a regular
+    // file) and not a link: `chmod` follows a link, so a path swapped for one before the command
+    // is run would take the write from what the link leads to.
+    let guard: String = named
+        .iter()
+        .map(|(q, folder)| {
+            format!(
+                "[ {} {q} ] && [ ! -L {q} ] && ",
+                if *folder { "-d" } else { "-f" }
+            )
+        })
+        .collect();
+    let all: Vec<&str> = named.iter().map(|(q, _)| q.as_str()).collect();
     format!(
         "{said} If nobody else should write them, this takes the write away from every path that \
-         may be written: chmod g-w,o-w -- {}{find}",
-        named.join(" ")
+         may be written: {guard}chmod g-w,o-w -- {}{find}",
+        all.join(" ")
     )
 }
 
@@ -865,11 +878,31 @@ mod tests {
         let said = note(&snap, None, &found.writable, found.writable.len(), bytes);
         let q = format!("'{}'", blobs.display());
         assert!(said.starts_with("22 model file(s)"), "{said}");
-        let ran = said
-            .split_once(": chmod")
-            .map(|(_, c)| format!("chmod{c}"))
+        let ran = said.split_once("may be written: ").unwrap().1.to_string();
+        // (the folder checked in the command itself to be a real folder, not a link: #1329)
+        assert_eq!(
+            ran,
+            format!("[ -d {q} ] && [ ! -L {q} ] && {}", command(&q, &q))
+        );
+        // (the blobs folder swapped for a link to another folder before the command is run:
+        // the command stops at its check, and the folder the link leads to is not touched)
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("f"), b"x").unwrap();
+        set(&elsewhere.join("f"), 0o664);
+        set(&elsewhere, 0o775);
+        let kept = repo.join("blobs-kept");
+        fs::rename(&blobs, &kept).unwrap();
+        symlink(&elsewhere, &blobs).unwrap();
+        let swapped = std::process::Command::new("/bin/sh")
+            .args(["-c", &ran])
+            .status()
             .unwrap();
-        assert_eq!(ran, command(&q, &q));
+        assert!(!swapped.success(), "the command ran through a link");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&elsewhere), mode(&elsewhere.join("f"))), (0o775, 0o664));
+        fs::remove_file(&blobs).unwrap();
+        fs::rename(&kept, &blobs).unwrap();
         // (between the note and its command: a link in the blobs to a file outside, which is not
         // touched, and a file of this account, which is)
         let outside = root.join("outside");
@@ -887,7 +920,6 @@ mod tests {
             .status()
             .unwrap();
         assert!(ran.success());
-        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             mode(&outside.join("theirs")),
             0o664,

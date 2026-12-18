@@ -4,7 +4,9 @@
 //!
 //! An adapter is read only from the one directory the operator named (`--lora-dir DIR`), by its name: `DIR/NAME`, a PEFT adapter's directory. A path
 //! is never taken from the request (`lora_path` is refused), the name is plain (letters, digits, '.', '_' and '-'), and a directory or a file that is a
-//! link out of DIR is refused. Each file's size is bounded before it is read (`MOST_CONFIG`, `MOST_WEIGHTS`), the adapters served at once and the
+//! link out of DIR is refused: the folder and each file are opened once by name from the folder above, never through a link, without waiting, and each file is
+//! checked on that handle (a regular file, of at most `MOST_CONFIG` or `MOST_WEIGHTS` bytes) and read through it, within `lora::READ_TIME` (`lora::read_in`):
+//! a link, a pipe or a device swapped in after a check is refused, not read or waited on. The adapters served at once and the
 //! versions loaded are counted and bounded (`lora::MOST_SERVED`, `lora::MOST_LOADS`), and one load or unload runs at a time (another is 429).
 //!
 //! Versions: each load is a version of its own, a number the engine never gives again. A request runs with the version its `model` named when it was
@@ -22,9 +24,9 @@ use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
 
 /// The most bytes of an adapter's `adapter_config.json` read.
-pub const MOST_CONFIG: u64 = 1 << 20;
-/// The most bytes of an adapter's `adapter_model.safetensors` read (an adapter of rank 512 on every product of a 70B model is about 3 GiB).
-pub const MOST_WEIGHTS: u64 = 8 << 30;
+pub const MOST_CONFIG: u64 = crate::lora::MOST_CONFIG;
+/// The most bytes of an adapter's `adapter_model.safetensors` read.
+pub const MOST_WEIGHTS: u64 = crate::lora::MOST_WEIGHTS;
 /// How long an unload waits for the requests that run with the adapter.
 pub const UNLOAD_WAIT: Duration = Duration::from_secs(30);
 
@@ -59,8 +61,8 @@ fn let_go(sh: &Shared, tx: &Sender<Job>) {
     }
 }
 
-/// The adapter directory `DIR/name` of `--lora-dir` (`dir`, absolute, links resolved at start), each of its two files within DIR and of a bounded size.
-/// Err: (status, why), never naming the server's paths.
+/// The adapter directory `DIR/name` of `--lora-dir` (`dir`, absolute, links resolved at start), refused early where it is a link out of DIR or not there.
+/// What is read is held again by `lora::read_in`, on the handles it reads through. Err: (status, why), never naming the server's paths.
 fn place(dir: &std::path::Path, name: &str) -> Result<std::path::PathBuf, (u16, String)> {
     let missing = || {
         (
@@ -76,17 +78,43 @@ fn place(dir: &std::path::Path, name: &str) -> Result<std::path::PathBuf, (u16, 
     if !at.is_dir() || at.parent() != Some(dir) {
         return Err((400, format!("adapter {name}: not a directory of the server's adapter directory itself (a link out of it is not followed)")));
     }
-    for (file, most) in [(crate::lora::CONFIG, MOST_CONFIG), (crate::lora::WEIGHTS, MOST_WEIGHTS)] {
-        let f = std::fs::canonicalize(at.join(file)).map_err(|_| missing())?;
-        if f.parent() != Some(at.as_path()) {
-            return Err((400, format!("adapter {name}: its {file} is a link out of its directory, which is not followed")));
-        }
-        let len = std::fs::metadata(&f).map_err(|_| missing())?.len();
-        if len > most {
-            return Err((413, format!("adapter {name}: its {file} is {len} bytes, past the {most} an adapter's is read to")));
-        }
-    }
     Ok(at)
+}
+
+/// A reading of an adapter's files that passed its deadline and has not ended yet: no other is begun while it runs (one stuck thread at most).
+static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Adapter `name` of `dir` read by `lora::read_in` on a thread of its own, its answer waited for at most `within` (and a second): a file system that does not
+/// answer is a 504 and the route goes on. Err: (status, why).
+fn read_within(dir: &std::path::Path, name: &str, within: Duration) -> Result<crate::lora::Adapter, (u16, String)> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if READING.swap(true, SeqCst) {
+        return Err((429, "an earlier reading of an adapter's files has not ended (its file system does not answer): try again later".into()));
+    }
+    let (out, back) = channel();
+    let (d, n, until) = (dir.to_path_buf(), name.to_string(), Instant::now() + within);
+    let spawned = std::thread::Builder::new().name("glyd-adapter-read".into()).spawn(move || {
+        let r = crate::lora::read_in(&d, &n, until);
+        READING.store(false, SeqCst);
+        let _ = out.send(r);
+    });
+    if let Err(e) = spawned {
+        READING.store(false, SeqCst);
+        return Err((503, format!("a thread to read it: {e}")));
+    }
+    match back.recv_timeout(within + Duration::from_secs(1)) {
+        Ok(r) => r.map_err(|e| {
+            let code = if e.contains(" bytes, past the ") || e.contains(" grew past the ") {
+                413
+            } else if e.contains(" not read within ") {
+                504
+            } else {
+                400
+            };
+            (code, e)
+        }),
+        Err(_) => Err((504, format!("its files were not read within {} s (the file system is slow or does not answer)", within.as_secs()))),
+    }
 }
 
 /// `POST /v1/load_lora_adapter` (`load`) and `POST /v1/unload_lora_adapter`, on the request's own thread; `dispatch` made the management check.
@@ -135,14 +163,15 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(p) => p,
         Err((code, why)) => return fail(s, code, &why),
     };
-    // (read on this thread, its files hashed as read; the server's paths kept out of what the client is told)
+    // (read on a thread of its own, within `lora::READ_TIME`: a file system that stops answering does not hold the route; the server's paths kept out of
+    // what the client is told)
     let shown = at.display().to_string();
-    let adapter = match crate::lora::read_dir(name, name, &at) {
+    let adapter = match read_within(dir, name, crate::lora::READ_TIME) {
         Ok(a) if a.seal.files.iter().all(|f| f.parent() == Some(at.as_path())) => a,
         Ok(_) => return fail(s, 400, &format!("adapter {name}: a file of it is a link out of its directory, which is not followed")),
-        Err(e) => {
+        Err((code, e)) => {
             eprintln!("glyd: adapter {name}: {e}");
-            return fail(s, 400, &format!("adapter {name}: {}", e.replace(&shown, name)));
+            return fail(s, code, &format!("adapter {name}: {}", e.replace(&shown, name)));
         }
     };
     let served = crate::lora::Served { k, ..crate::lora::Served::of(&adapter) };
@@ -234,6 +263,50 @@ mod tests {
         c.read_to_string(&mut raw).unwrap();
         let (head, rest) = raw.split_once("\r\n\r\n").unwrap();
         (head.split_whitespace().nth(1).unwrap().parse().unwrap(), rest.to_string())
+    }
+
+    /// The files of an adapter loaded while the server runs are opened once, never through a link, without waiting, and read through that handle (#1329): a
+    /// weights file that is a link (to a file outside, or one beside it) is refused, a pipe in its place is refused at once (not waited on: the route answers
+    /// and the next load runs), and neither answer names the server's paths.
+    #[cfg(unix)]
+    #[test]
+    fn an_adapters_file_that_is_a_link_or_a_pipe_is_refused_at_once() {
+        let root = std::env::temp_dir().join(format!("glyd-lora-handle-{}", crate::service::random_hex(6)));
+        let dir = root.join("adapters");
+        adapter(&dir.join("ok"), 2, 1);
+        adapter(&root.join("outside"), 2, 2);
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let shown = dir.display().to_string();
+        // (the weights a link to a file outside; another whose weights link to the file beside it)
+        std::fs::create_dir(dir.join("linked")).unwrap();
+        std::fs::copy(root.join("outside").join(crate::lora::CONFIG), dir.join("linked").join(crate::lora::CONFIG)).unwrap();
+        std::os::unix::fs::symlink(root.join("outside").join(crate::lora::WEIGHTS), dir.join("linked").join(crate::lora::WEIGHTS)).unwrap();
+        std::fs::create_dir(dir.join("beside")).unwrap();
+        std::fs::copy(dir.join("ok").join(crate::lora::CONFIG), dir.join("beside").join(crate::lora::CONFIG)).unwrap();
+        std::fs::copy(dir.join("ok").join(crate::lora::WEIGHTS), dir.join("beside").join("w")).unwrap();
+        std::os::unix::fs::symlink("w", dir.join("beside").join(crate::lora::WEIGHTS)).unwrap();
+        // (a pipe in the weights' place, which nothing ever writes)
+        std::fs::create_dir(dir.join("piped")).unwrap();
+        std::fs::copy(dir.join("ok").join(crate::lora::CONFIG), dir.join("piped").join(crate::lora::CONFIG)).unwrap();
+        let fifo = std::ffi::CString::new(dir.join("piped").join(crate::lora::WEIGHTS).to_str().unwrap()).unwrap();
+        // SAFETY: a C string that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let rt = crate::runtime::context::Context::new();
+        let _ = rt.lora_dir.set(dir.clone());
+        let mut f = Fake::new(64, 32);
+        f.adapters = 1;
+        let addr = serve_fake_in(f, None, 1, false, None, &[], rt.clone());
+        let load = "/v1/load_lora_adapter";
+        for (name, words) in [("linked", "a link"), ("beside", "a link"), ("piped", "not a regular file")] {
+            let t = std::time::Instant::now();
+            let (c, b) = manage(addr, load, &format!(r#"{{"lora_name":"{name}"}}"#), true);
+            assert!(c == 400 && b.contains(words) && !b.contains(&shown), "{name}: {c} {b}");
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "{name}: {:?}", t.elapsed());
+        }
+        // (the route is not held: the next load is read and served)
+        let (c, b) = manage(addr, load, r#"{"lora_name":"ok"}"#, true);
+        assert!(c == 200 && b.contains(r#""version":1"#), "{c} {b}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn model_of(body: &str) -> String {
