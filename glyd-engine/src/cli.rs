@@ -1750,7 +1750,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                     return fail(ui, &cannot(format!("{name}, an embedding model: {err}")));
                 }
             }
-            (s.as_ref().map(|(k, _)| *k), s.as_ref().map(|(_, st)| st.window()), s.map(|(_, st)| st.chunk()))
+            (s.as_ref().map(|(k, _)| *k), s.as_ref().map(|(_, st)| st.window()), s.map(|(_, st)| st.both_most()))
         }
         Err(err) => return fail(ui, &cannot(err)),
     };
@@ -2843,13 +2843,8 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
             }
         },
     };
-    // (an embedding model's vectors are the GPU's path alone: src/embed.rs)
-    if crate::embed::Spec::read(&dir).map_err(cannot)?.is_some() {
-        return Err(Refusal::unsupported(
-            format!("{name} is an embedding model or a reranker: the CPU backend writes text and gives no vectors or scores yet"),
-            "Serve it on an NVIDIA GPU and ask for its vectors or scores: glyd serve MODEL, then POST /v1/embeddings or /v1/rerank",
-        ));
-    }
+    // (an embedding model or a reranker: its pooling from the release's files, its inputs run whole by the reference, read both ways where it reads so)
+    embedding_of(&model, &dir, served)?;
     let cd = dir_config(&dir, &name)?;
     ui.borrow_mut().status(&loading_status(&name, false));
     crate::runtime::reference::set_threads(threads);
