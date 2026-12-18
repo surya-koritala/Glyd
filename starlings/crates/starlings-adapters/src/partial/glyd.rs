@@ -1619,7 +1619,6 @@ mod tests {
         assert_ne!(full(32), Err(Error::Unsupported));
         assert_eq!(full(33), Err(Error::Unsupported));
     }
-    #[cfg(unix)]
     #[test]
     fn an_engine_that_refuses_to_load_says_why_in_its_own_words() {
         // (what an L4 stage of a real 8B model at kestrel, 128k context, answered on prepare)
@@ -1673,6 +1672,8 @@ mod tests {
         }
     }
 
+    // (Unix only, as `Worker::reply_ready` is: it polls the engine's pipe)
+    #[cfg(unix)]
     #[test]
     fn reply_ready_waits_for_a_frame_without_reading_it() {
         let b = boundary();

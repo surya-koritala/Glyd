@@ -73,6 +73,19 @@ fn save(
     }
 }
 
+/// The device the stand-in describes, as the engine does on this platform: on a Mac its Apple GPU
+/// on Metal (unified memory, a working set of 16 GiB), which `glyd cluster up` and `join` read for
+/// a Mac's member; elsewhere a GPU named "fixture" (an NVIDIA machine's member comes from its
+/// driver, `nvidia-smi`, which the tests stand in for).
+fn device() -> Value {
+    if cfg!(target_os = "macos") {
+        json!({"name": "Apple fixture", "backend": "metal", "unified_memory": true,
+            "working_set_bytes": 16u64 << 30, "memory_bytes": 24u64 << 30})
+    } else {
+        json!({"name": "fixture"})
+    }
+}
+
 /// A model directory's layer count, as its config.json says (`num_hidden_layers`, at its top or
 /// in its `text_config`).
 pub fn config_layers(model: &std::path::Path) -> Option<u64> {
@@ -280,7 +293,7 @@ pub fn run() {
                     "max_head_bytes": 1 << 20, "max_body_bytes": 1 << 20},
                 "ops": ["describe", "prepare", "commit", "begin_session", "run_chunk",
                     "status", "end_session", "tokenize", "detokenize"],
-                "device": {"name": "fixture"}}),
+                "device": device()}),
             // A model directory with a file `fixture-prepare-error` is refused at prepare in its
             // words (as the engine refuses an allocation the GPU does not have).
             "prepare"
