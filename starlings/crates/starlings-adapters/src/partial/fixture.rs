@@ -279,6 +279,35 @@ pub fn run() {
         {
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
+        // A model directory with a file `fixture-hang-up-N` (a number of milliseconds), where N
+        // is this stage's first layer, ends this engine at its next session call as an engine
+        // killed on a GPU ends: its pipes close at once, and the process lingers that long (the
+        // driver giving back the card's memory) before it exits. Once: the file is removed.
+        #[cfg(unix)]
+        if !matches!(
+            request["op"].as_str(),
+            Some("describe" | "prepare" | "commit" | "tokenize")
+        ) {
+            let trigger = std::path::Path::new(&value("--model")).join(format!(
+                "fixture-hang-up-{}",
+                layers.first().copied().unwrap_or(0)
+            ));
+            if let Ok(ms) = std::fs::read_to_string(&trigger) {
+                let _ = std::fs::remove_file(&trigger);
+                if let Ok(null) = std::fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/null")
+                {
+                    let _ = rustix::stdio::dup2_stdin(&null);
+                    let _ = rustix::stdio::dup2_stdout(&null);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(
+                    ms.trim().parse().unwrap_or(0),
+                ));
+                std::process::exit(9);
+            }
+        }
         let reply = match request["op"].as_str().unwrap_or("") {
             "describe" => json!({"protocol": "glyd-range/1", "build": {"version": "fixture"},
                 "incarnation": incarnation, "pid": std::process::id(),

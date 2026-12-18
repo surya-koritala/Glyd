@@ -4189,6 +4189,14 @@ impl PipelineCluster {
         }
     }
 }
+/// A request that failed: after some text an error event in its stream, before any an error
+/// status of its own (#1316: a stream's head goes with its first text).
+#[cfg(feature = "test-backend")]
+fn failed_before_or_after_text(reply: &str) -> bool {
+    !reply.trim_end().ends_with("data: [DONE]")
+        && (reply.contains("event: error")
+            || (reply.starts_with("HTTP/1.1 5") && reply.contains(r#""error":{"#)))
+}
 #[cfg(feature = "test-backend")]
 fn sse_text(sse: &str) -> String {
     sse.lines()
@@ -4347,7 +4355,7 @@ fn pipeline_fake_engine_three_and_four_stages_answer_as_two() {
             // the first stage stalls inside its prompt chunk: the middle stage's wait for it ends
             thread::sleep(Duration::from_millis(200));
             let (failed, elapsed) = cluster.chat("SLOW", 8, (0.0, 1.0, 1), true);
-            assert!(failed.contains("event: error"), "{failed}");
+            assert!(failed_before_or_after_text(&failed), "{failed}");
             assert!(
                 elapsed < Duration::from_millis(u64::from(lifetime_ms) + 3000),
                 "failed after {elapsed:?}"
@@ -4997,7 +5005,7 @@ fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
     // cancelled rather than killed, and the warm stage serves the next request.
     thread::sleep(Duration::from_millis(200));
     let (failed, elapsed) = cluster.chat("SLOW", 8, (0.0, 1.0, 1), true);
-    assert!(failed.contains("event: error"), "{failed}");
+    assert!(failed_before_or_after_text(&failed), "{failed}");
     assert!(
         elapsed < Duration::from_millis(u64::from(lifetime_ms) + 3000),
         "failed after {elapsed:?}"
@@ -5021,7 +5029,7 @@ fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
     // The first stage's engine hangs in its prompt chunk.
     thread::sleep(Duration::from_millis(200));
     let (failed, elapsed) = cluster.chat("HANG", 8, (0.0, 1.0, 1), true);
-    assert!(failed.contains("event: error"), "{failed}");
+    assert!(failed_before_or_after_text(&failed), "{failed}");
     assert!(
         elapsed < Duration::from_millis(u64::from(lifetime_ms) + 3000),
         "failed after {elapsed:?}"
@@ -5687,6 +5695,82 @@ fn pipeline_fake_engine_a_request_while_a_stage_loads_again_is_refused_as_not_re
     assert!(!logs.contains("STAGE_LAUNCH"), "{logs}");
     assert_eq!(cluster.workers[1].child.id(), daemon);
     assert!(!children().contains(&engine));
+    cluster.stop();
+}
+
+/// #1316, the third run: the first request right after a stage's engine was killed while the
+/// stage was idle got `WORKER_LOST` (not to be tried again) in 3 of 4 kills. A killed engine on a
+/// GPU lingers for seconds after its pipes close (the driver gives back the card's memory), so
+/// the stage still took the request and learnt of the kill only at its first engine call. Here
+/// the stand-in ends so at the second stage's next session call (its pipes closed, the process
+/// gone 3 s later), and its new engine takes seconds to load: the request that finds it is
+/// refused as not ready (503, to be tried again) like the ones after it, and once the new engine
+/// has loaded the next is served, the stage's daemon never restarted.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+fn pipeline_fake_engine_the_first_request_after_an_idle_engine_stops_is_refused_as_not_ready() {
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let load = Duration::from_secs(5);
+    fs::create_dir_all(model.join("fixture-model")).unwrap();
+    fs::write(
+        model.join("fixture-model/fixture-prepare-ms"),
+        load.as_millis().to_string(),
+    )
+    .unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (128, 4, 32, 40),
+        2,
+    );
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 5000, vec![], None, 0);
+    let (first, _) = cluster.chat("hello one", 8, (0.0, 1.0, 1), true);
+    assert!(
+        first.trim_end().ends_with("data: [DONE]"),
+        "{first}\n{}",
+        cluster.logs()
+    );
+    let daemon = cluster.workers[1].child.id();
+    // (the second stage's engine, idle, ends at its next call)
+    fs::write(model.join("fixture-model/fixture-hang-up-1"), "3000").unwrap();
+    let stopped = Instant::now();
+    let mut refused = Vec::new();
+    let served = loop {
+        let (reply, elapsed) = cluster.chat("hello again", 8, (0.0, 1.0, 1), true);
+        if reply.trim_end().ends_with("data: [DONE]") {
+            break reply;
+        }
+        assert!(
+            reply.starts_with("HTTP/1.1 503")
+                && reply.contains(r#""retryable":true"#)
+                && reply.contains("Not ready: a stage of the cluster does not serve its plan yet"),
+            "request {} after the engine stopped: {reply}\n{}",
+            refused.len() + 1,
+            cluster.logs()
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "refused after {elapsed:?}: {reply}"
+        );
+        refused.push(elapsed);
+        assert!(
+            stopped.elapsed() < load + Duration::from_secs(40),
+            "not served after the restart\n{}",
+            cluster.logs()
+        );
+        thread::sleep(Duration::from_millis(500));
+    };
+    assert_eq!(sse_text(&served), "ffffffff");
+    assert!(!refused.is_empty(), "served by the engine that stopped");
+    assert!(!model.join("fixture-model/fixture-hang-up-1").exists());
+    let logs = cluster.logs();
+    assert!(logs.contains("STAGE_ENGINE_RESTART layers=1..2"), "{logs}");
+    assert!(!logs.contains("STAGE_LAUNCH"), "{logs}");
+    assert_eq!(cluster.workers[1].child.id(), daemon);
     cluster.stop();
 }
 

@@ -1843,6 +1843,10 @@ pub const WAIT_LIMIT: Duration = Duration::from_secs(60);
 pub const RETRY_AFTER_SECONDS: u32 = 1;
 /// How often a waiting request looks whether its client is still there.
 const WAIT_LOOK: Duration = Duration::from_millis(100);
+/// How long a request that a stage dropped before any engine started waits for that stage's
+/// next sample to say whether it still serves (#1316: a stage whose engine was killed hears it
+/// only at its next engine call, as the run's first request after a kill found).
+const STOP_HEARD: Duration = Duration::from_secs(2);
 
 /// #1308: the pipeline's sessions, the count the plan gave (the same on every stage). A request
 /// takes one for its whole life and gives it back on every end, whatever ended it (done, failed,
@@ -2071,6 +2075,32 @@ fn serves_plan(reader: &EnrollmentReader, route: &PipelineRoute, epoch: Decimal)
                     .unwrap_or(false)
             })
 }
+/// Whether a stage of `route` stops being scheduled within `wait`: the registry no longer holds
+/// a current sample of it that says the words the route expects of it (`serves_plan`), or that
+/// says it is ready at all where the route expects none. Looked at every 20 ms.
+fn stops_serving(
+    reader: &EnrollmentReader,
+    route: &PipelineRoute,
+    epoch: Decimal,
+    wait: Duration,
+) -> bool {
+    let until = Instant::now() + wait;
+    loop {
+        let serving = route.plan.stages.iter().enumerate().all(|(i, stage)| {
+            let words = route.stage_profiles.get(i).map_or(&[][..], Vec::as_slice);
+            reader
+                .stage_says(stage.node_id, epoch, words)
+                .unwrap_or(false)
+        });
+        if !serving {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
 /// A request that came before every stage serves the cluster's plan: refused, nothing run.
 fn not_ready(request_id: RequestId) -> starlings_protocol::WireError {
     starlings_protocol::WireError {
@@ -2249,6 +2279,18 @@ fn relay_pipeline(
             let _ = response.fail_retry(&not_ready(request_id), RETRY_AFTER_SECONDS);
             return Err(Error::Capacity);
         }
+        // #1316: a stage that took the connection and then dropped it before any stage started
+        // (its engine had stopped, as one killed while the stage was idle: the stage learns it
+        // only at the request's first engine call, and on a GPU the killed process lingers for
+        // seconds after its pipes close). Nothing was generated; where that stage's next sample
+        // says it no longer serves (it loads its engine again), the answer is the same "not
+        // ready" as for the requests after it.
+        Err(Error::Transport | Error::Expired)
+            if !*started && stops_serving(reader, route, epoch.number, STOP_HEARD) =>
+        {
+            let _ = response.fail_retry(&not_ready(request_id), RETRY_AFTER_SECONDS);
+            return Err(Error::Capacity);
+        }
         Err(error) => {
             let _ = response.fail(&crate::inference::failure(error, request_id));
             return Err(error);
@@ -2271,11 +2313,9 @@ fn relay_pipeline(
     };
     let streaming = chat.stream == Some(true);
     let mut response = Some(response);
-    let mut sse = if streaming {
-        Some(response.take().ok_or(Error::Invalid)?.stream()?)
-    } else {
-        None
-    };
+    // #1316: a stream's head is sent with its first text, so that a request a stage drops before
+    // any text (its engine had stopped) is still answered with a status of its own.
+    let mut sse: Option<starlings_security::ClientStream> = None;
     let mut content = String::new();
     let mut first_text = None;
     let started = Instant::now();
@@ -2300,6 +2340,9 @@ fn relay_pipeline(
             .collect();
         let head = poll(first, first_issuer, &watch, deadline, |text| {
             first_text.get_or_insert_with(|| begun.elapsed().as_secs_f64() * 1e3);
+            if streaming && sse.is_none() {
+                sse = Some(response.take().ok_or(Error::Invalid)?.stream()?);
+            }
             if let Some(sse) = &mut sse {
                 let role = content.is_empty().then_some("assistant");
                 sse.event(&serde_json::to_vec(&chunk(
@@ -2319,6 +2362,11 @@ fn relay_pipeline(
         let mut reports = Vec::new();
         for tail in tails {
             reports.push(tail.join().map_err(|_| Error::Transport)?);
+        }
+        // (#1316: where stage 0 gave up waiting because a later stage's connection was lost,
+        // the loss is the request's error: the stage that stopped is the one to look at)
+        if head.is_err() && reports.iter().any(|r| matches!(r, Err(Error::Transport))) {
+            return Err(Error::Transport);
         }
         let head = head?;
         let mut middles = Vec::new();
@@ -2351,6 +2399,18 @@ fn relay_pipeline(
             if let Some(sse) = &mut sse {
                 let _ = sse.fail(&crate::inference::failure(error, request_id));
             } else if let Some(response) = response {
+                // #1316: no text was sent, and a stage dropped the request because its engine
+                // had stopped (one killed while the stage was idle, which the stage learns only
+                // at its first engine call): where that stage's next sample says it no longer
+                // serves (it loads its engine again), the answer is the same "not ready", to be
+                // sent again, as for the requests after it.
+                if error == Error::Transport
+                    && content.is_empty()
+                    && stops_serving(reader, route, epoch.number, STOP_HEARD)
+                {
+                    let _ = response.fail_retry(&not_ready(request_id), RETRY_AFTER_SECONDS);
+                    return Err(Error::Capacity);
+                }
                 let _ = response.fail(&crate::inference::failure(error, request_id));
             }
             return Err(error);
@@ -2381,6 +2441,9 @@ fn relay_pipeline(
         "setup_ms": setup_ms, "first_text_ms": first_text, "prompt_tokens": prompt,
         "finish": finish, "stages": stages});
     remember(report.clone());
+    if streaming && sse.is_none() {
+        sse = Some(response.take().ok_or(Error::Invalid)?.stream()?);
+    }
     if let Some(sse) = &mut sse {
         let mut last = chunk(serde_json::json!({}), Some(finish));
         last["usage"] = usage;
