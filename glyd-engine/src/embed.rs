@@ -183,7 +183,8 @@ pub struct Spec {
     /// The prompts the release names (config_sentence_transformers.json's `prompts`, sorted by name: Nemotron 3.5 Embed's `query` and `document`), one of
     /// which a request may ask for by name in place of the default (`prompt_named`).
     pub prompts: Vec<(String, String)>,
-    /// The pooling reads the prompt's tokens too (the Pooling module's `include_prompt`; a release that leaves them out is served without its prompts).
+    /// The pooling reads the prompt's tokens too (the Pooling module's `include_prompt`); false: an input's first tokens, as many as its prompt's
+    /// (`prompt_skip`), are left out of the pooling, as sentence-transformers leaves them out (the attention reads them all the same).
     pub include_prompt: bool,
     /// Where the pooling was read: `1_Pooling/config.json` (the module's folder) or `config.json`.
     pub from: String,
@@ -299,9 +300,6 @@ impl Spec {
             Some(_) => return err("config_sentence_transformers.json: prompts is not an object of names and texts"),
         };
         prompts.sort();
-        if !include_prompt && !prompt.is_empty() {
-            return err(format!("{from}: include_prompt false with a default prompt: a pooling that leaves the prompt's tokens out is not read yet"));
-        }
         let matryoshka = match (key("matryoshka_dimensions"), key("is_matryoshka").and_then(Value::as_bool)) {
             (Some(d), _) => Some(
                 d.as_array()
@@ -540,11 +538,6 @@ impl Spec {
     /// that name; None: the default prompt. Err: a name the release does not give, in vLLM's words.
     pub fn prompt_named(&self, name: Option<&str>) -> std::result::Result<&str, String> {
         let Some(n) = name else { return Ok(&self.prompt) };
-        if !self.include_prompt {
-            return Err(format!(
-                "input_type {n:?}: this model's pooling leaves a prompt's tokens out (include_prompt false), which is not read yet; send the text alone"
-            ));
-        }
         if self.prompts.is_empty() {
             return Err(format!("Unsupported input_type {n:?}. This model does not define any input_type task instructions."));
         }
@@ -555,6 +548,18 @@ impl Spec {
             None => {
                 Err(format!("Unsupported input_type {n:?}. Supported values: {}", self.prompts.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", ")))
             }
+        }
+    }
+
+    /// How many of an input's first tokens the pooling leaves out, where the input is a text with `prompt` before it whose tokens alone, as the input's
+    /// are made, are `prompt_tokens`, `trailing` saying whether the last of them is a special token the tokenizer added after the text: none where the
+    /// pooling reads the prompt (`include_prompt`) or there is none; else sentence-transformers' count (`Transformer._get_prompt_length`): the prompt's
+    /// tokens, less that trailing special token (the input has its own after its text).
+    pub fn prompt_skip(&self, prompt: &str, prompt_tokens: usize, trailing: bool) -> usize {
+        match self.include_prompt || prompt.is_empty() {
+            true => 0,
+            false if trailing => prompt_tokens.saturating_sub(1),
+            false => prompt_tokens,
         }
     }
 
@@ -577,11 +582,21 @@ impl Spec {
     /// One vector of `rows` (each token's final hidden state, `width` values a token, in order), as the release pools them, through its Dense modules,
     /// normalised where it says so. A reranker's: its raw scores, one a label (the activation is the request's to ask: `Rank::act`).
     pub fn pool(&self, rows: &[f32]) -> Result<Vec<f32>> {
+        self.pool_after(rows, 0)
+    }
+
+    /// `pool` with the first `skip` tokens left out of the pooling (`prompt_skip`: a prompt the release's pooling does not read), as sentence-transformers'
+    /// Pooling masks them: the mean, its square-root form, the weighted mean (each token's weight its place in the input) and the max of the tokens after
+    /// them; the first token's state (`cls`) and the last's as they are. An input with no token past them gives no vector.
+    pub fn pool_after(&self, rows: &[f32], skip: usize) -> Result<Vec<f32>> {
         let w = self.width;
         if w == 0 || rows.is_empty() || rows.len() % w != 0 {
             return err(format!("{} values of hidden states, where a token has {w}", rows.len()));
         }
-        let mut v = pool(self.pooling, rows, w);
+        if skip > 0 && skip >= rows.len() / w && !matches!(self.pooling, Pooling::Cls | Pooling::LastToken) {
+            return err(format!("an input of {} tokens, all of them its prompt's, which the pooling leaves out: give text after the prompt", rows.len() / w));
+        }
+        let mut v = pool_from(self.pooling, rows, w, skip);
         for d in &self.dense {
             v = d.apply(&v);
         }
@@ -625,22 +640,28 @@ impl Spec {
 
 /// One vector of `rows` (`w` values a row) by `mode`, in f64 sums rounded once to f32.
 pub fn pool(mode: Pooling, rows: &[f32], w: usize) -> Vec<f32> {
+    pool_from(mode, rows, w, 0)
+}
+
+/// `pool` of the tokens from `skip` on (`Spec::pool_after`); the first token's state and the last's as they are.
+pub fn pool_from(mode: Pooling, rows: &[f32], w: usize, skip: usize) -> Vec<f32> {
     let n = rows.len() / w;
     let row = |i: usize| &rows[i * w..(i + 1) * w];
+    let skip = skip.min(n.saturating_sub(1));
     match mode {
         Pooling::Cls => row(0).to_vec(),
         Pooling::LastToken => row(n - 1).to_vec(),
-        Pooling::Max => (0..w).map(|j| (0..n).map(|i| rows[i * w + j]).fold(f32::NEG_INFINITY, f32::max)).collect(),
+        Pooling::Max => (0..w).map(|j| (skip..n).map(|i| rows[i * w + j]).fold(f32::NEG_INFINITY, f32::max)).collect(),
         Pooling::Mean | Pooling::MeanSqrtLen | Pooling::WeightedMean => {
             let (mut sum, mut total) = (vec![0f64; w], 0f64);
-            for i in 0..n {
+            for i in skip..n {
                 let k = if mode == Pooling::WeightedMean { (i + 1) as f64 } else { 1.0 };
                 total += k;
                 for (s, &x) in sum.iter_mut().zip(row(i)) {
                     *s += k * x as f64;
                 }
             }
-            let by = if mode == Pooling::MeanSqrtLen { (n as f64).sqrt() } else { total };
+            let by = if mode == Pooling::MeanSqrtLen { ((n - skip) as f64).sqrt() } else { total };
             sum.iter().map(|s| (s / by) as f32).collect()
         }
     }
@@ -860,8 +881,8 @@ pub(crate) mod tests {
         assert_eq!(Spec::read(&release(&[("config.json", r#"{"hidden_size":8}"#)])).unwrap(), None);
     }
 
-    /// What is not read yet is refused by name: a Dense module, two modes side by side, a width that is not the model's, a pooling that leaves the prompt
-    /// out beside a prompt, a config that reads both ways and says no pooling, a folder that leaves the release.
+    /// What is not read yet is refused by name: a Dense module, two modes side by side, a width that is not the model's, a config that reads both ways
+    /// and says no pooling, a folder that leaves the release. (A pooling that leaves the prompt out beside a prompt is read.)
     #[test]
     fn what_is_not_read_is_refused_in_words() {
         let pooling = r#"{"word_embedding_dimension":4,"pooling_mode_mean_tokens":true}"#;
@@ -873,19 +894,49 @@ pub(crate) mod tests {
         assert!(e.msg.contains("2 pooling modes"), "{e}");
         let e = Spec::read(&release(&[("config.json", r#"{"hidden_size":5}"#), ("modules.json", MODULES), ("1_Pooling/config.json", pooling)])).unwrap_err();
         assert!(e.msg.contains("hidden width is 5"), "{e}");
-        let e = Spec::read(&release(&[
+        // (a pooling that leaves the prompt out beside a default prompt: read, its prompt's tokens left out of the pooling)
+        let s = Spec::read(&release(&[
             ("config.json", r#"{"hidden_size":4}"#),
             ("modules.json", MODULES),
             ("1_Pooling/config.json", r#"{"word_embedding_dimension":4,"pooling_mode":"mean","include_prompt":false}"#),
             ("config_sentence_transformers.json", r#"{"prompts":{"q":"q: "},"default_prompt_name":"q"}"#),
         ]))
-        .unwrap_err();
-        assert!(e.msg.contains("include_prompt false"), "{e}");
+        .unwrap()
+        .unwrap();
+        assert!(!s.include_prompt && s.prompt == "q: " && s.prompt_named(Some("q")) == Ok("q: "));
         let e = Spec::read(&release(&[("config.json", r#"{"hidden_size":4,"is_causal":false}"#)])).unwrap_err();
         assert!(e.msg.contains("is_causal false") && e.msg.contains("no pooling"), "{e}");
         let away = MODULES.replace("1_Pooling", "../x");
         let e = Spec::read(&release(&[("config.json", r#"{"hidden_size":4}"#), ("modules.json", &away)])).unwrap_err();
         assert!(e.msg.contains("not a folder of the release"), "{e}");
+    }
+
+    /// A prompt left out of the pooling (sentence-transformers' `include_prompt` false): the first tokens, the prompt's tokens less the special token a
+    /// tokenizer adds after a text (none less where it adds none after, a tokenizer of a beginning-of-text token alone), are not in the mean, its square-root form, the weighted mean (whose weights are the
+    /// tokens' places in the input) or the max; the first token's state and the last's are as they are; an input of the prompt alone gives no vector.
+    #[test]
+    fn a_prompt_left_out_of_the_pooling() {
+        let rows: Vec<f32> = (0..5).flat_map(|i| [i as f32, 10.0 * i as f32]).collect();
+        assert_eq!(pool_from(Pooling::Mean, &rows, 2, 2), vec![3.0, 30.0]);
+        assert_eq!(pool_from(Pooling::MeanSqrtLen, &rows, 2, 2), vec![(9.0 / 3f64.sqrt()) as f32, (90.0 / 3f64.sqrt()) as f32]);
+        // (weights 3, 4 and 5 on tokens 2, 3 and 4)
+        assert_eq!(pool_from(Pooling::WeightedMean, &rows, 2, 2), vec![(6.0 + 12.0 + 20.0) / 12.0, (60.0 + 120.0 + 200.0) / 12.0]);
+        assert_eq!(pool_from(Pooling::Max, &rows, 2, 2), vec![4.0, 40.0]);
+        assert_eq!((pool_from(Pooling::Cls, &rows, 2, 2), pool_from(Pooling::LastToken, &rows, 2, 2)), (vec![0.0, 0.0], vec![4.0, 40.0]));
+        assert_eq!(pool_from(Pooling::Mean, &rows, 2, 0), pool(Pooling::Mean, &rows, 2));
+        let d = release(&[
+            ("config.json", r#"{"hidden_size":2}"#),
+            ("modules.json", MODULES_NO_NORMALIZE),
+            ("1_Pooling/config.json", r#"{"word_embedding_dimension":2,"pooling_mode":"mean","include_prompt":false}"#),
+            ("config_sentence_transformers.json", r#"{"prompts":{"q":"q: "},"default_prompt_name":null}"#),
+        ]);
+        let s = Spec::read(&d).unwrap().unwrap();
+        assert_eq!((s.prompt_skip("q: ", 4, true), s.prompt_skip("q: ", 4, false), s.prompt_skip("", 4, true)), (3, 4, 0));
+        assert_eq!(s.pool_after(&rows, 3).unwrap(), vec![3.5, 35.0]);
+        assert!(s.pool_after(&rows, 5).unwrap_err().msg.contains("all of them its prompt's"));
+        let mut kept = s.clone();
+        kept.include_prompt = true;
+        assert_eq!(kept.prompt_skip("q: ", 4, true), 0);
     }
 
     /// A safetensors file of f32 tensors (name, shape, values), as sentence-transformers saves a Dense module's weights.
