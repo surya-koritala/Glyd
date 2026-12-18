@@ -356,8 +356,6 @@ impl Tok {
     fn encode_raw(&self, text: &str, special: bool) -> Result<Vec<u32>> {
         Ok(self.t.encode(text, special).map_err(|e| Error(e.to_string()))?.get_ids().to_vec())
     }
-        Ok(())
-    }
 
     /// `text`'s ids, with the tokenizer's special tokens added (a chat template's text takes none: its own are in it). A text past the bound is refused
     /// (`within_most`).
