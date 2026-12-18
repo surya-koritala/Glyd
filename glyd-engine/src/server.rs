@@ -60,13 +60,13 @@ pub(crate) mod stored;
 /// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
+/// Memory freed after requests given back to the system once the server is idle (src/server/trim.rs).
+pub(crate) mod trim;
 /// The Unix socket listener (`glyd serve --uds PATH`): made owner-only, an old one replaced, taken away at the end (src/server/unix.rs).
 #[cfg(unix)]
 pub(crate) mod unix;
 /// The step watchdog: a timer on the scheduler's rounds, and the deep probe's kept answer (src/server/watchdog.rs).
 pub mod watchdog;
-/// Memory freed after requests given back to the system once the server is idle (src/server/trim.rs).
-pub(crate) mod trim;
 /// (WebAssembly, the guide's calculator: no server listens there, so none serves TLS)
 #[cfg(target_arch = "wasm32")]
 pub mod tls {
@@ -558,7 +558,9 @@ fn json_hold(req: &Req) -> std::result::Result<Option<conns::Held>, (u16, &'stat
     }
     conns::process().hold_or(req.caller(), n).map(Some).map_err(|why| {
         let words = match why {
-            conns::NoRoom::Address => "this address's requests hold their share of bodies (--max-body-bytes-per-address), the parsed form of this one counted: try again",
+            conns::NoRoom::Address => {
+                "this address's requests hold their share of bodies (--max-body-bytes-per-address), the parsed form of this one counted: try again"
+            }
             conns::NoRoom::Server => "the server holds as many request bodies as it takes, the parsed form of this one counted: try again",
         };
         (503, why.reason(), words.to_string())
