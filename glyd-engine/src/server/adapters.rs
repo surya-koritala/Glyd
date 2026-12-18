@@ -5,7 +5,7 @@
 //! An adapter is read only from the one directory the operator named (`--lora-dir DIR`), by its name: `DIR/NAME`, a PEFT adapter's directory. A path
 //! is never taken from the request (`lora_path` is refused), the name is plain (letters, digits, '.', '_' and '-'), and a directory or a file that is a
 //! link out of DIR is refused: the folder and each file are opened once by name from the folder above, never through a link, without waiting, and each file is
-//! checked on that handle (a regular file, of at most `MOST_CONFIG` or `MOST_WEIGHTS` bytes) and read through it, within `lora::READ_TIME` (`lora::read_in`):
+//! checked on that handle (a regular file, of at most `lora::MOST_CONFIG` or `lora::MOST_WEIGHTS` bytes) and read through it, within `lora::READ_TIME` (`lora::read_in`):
 //! a link, a pipe or a device swapped in after a check is refused, not read or waited on. The adapters served at once and the
 //! versions loaded are counted and bounded (`lora::MOST_SERVED`, `lora::MOST_LOADS`), and one load or unload runs at a time (another is 429).
 //!
@@ -23,10 +23,6 @@ use glyd_gpu::json::{self, Value};
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
 
-/// The most bytes of an adapter's `adapter_config.json` read.
-pub const MOST_CONFIG: u64 = crate::lora::MOST_CONFIG;
-/// The most bytes of an adapter's `adapter_model.safetensors` read.
-pub const MOST_WEIGHTS: u64 = crate::lora::MOST_WEIGHTS;
 /// How long an unload waits for the requests that run with the adapter.
 pub const UNLOAD_WAIT: Duration = Duration::from_secs(30);
 
@@ -228,6 +224,9 @@ mod tests {
     use std::io::{Read, Write};
     use std::path::Path;
 
+    /// The route's tests one at a time: one load or unload runs at a time in a process (`ONE`, `READING`), so two tests' loads would refuse each other.
+    static ROUTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A small random PEFT adapter in `dir`: one q_proj pair at rank `r`, F32, its values from `seed`.
     fn adapter(dir: &Path, r: u64, seed: u64) {
         std::fs::create_dir_all(dir).unwrap();
@@ -271,6 +270,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_adapters_file_that_is_a_link_or_a_pipe_is_refused_at_once() {
+        let _one = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("glyd-lora-handle-{}", crate::service::random_hex(6)));
         let dir = root.join("adapters");
         adapter(&dir.join("ok"), 2, 1);
@@ -293,6 +293,8 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         let rt = crate::runtime::context::Context::new();
         let _ = rt.lora_dir.set(dir.clone());
+        let start = crate::lora::read_dir("ok", "ok", &dir.join("ok")).unwrap();
+        let _ = rt.adapters.set(crate::lora::Set { list: vec![crate::lora::Served::of(&start)], default: 0 });
         let mut f = Fake::new(64, 32);
         f.adapters = 1;
         let addr = serve_fake_in(f, None, 1, false, None, &[], rt.clone());
@@ -304,7 +306,11 @@ mod tests {
             assert!(t.elapsed() < std::time::Duration::from_secs(10), "{name}: {:?}", t.elapsed());
         }
         // (the route is not held: the next load is read and served)
-        let (c, b) = manage(addr, load, r#"{"lora_name":"ok"}"#, true);
+        std::fs::create_dir(dir.join("next")).unwrap();
+        for f in [crate::lora::CONFIG, crate::lora::WEIGHTS] {
+            std::fs::copy(dir.join("ok").join(f), dir.join("next").join(f)).unwrap();
+        }
+        let (c, b) = manage(addr, load, r#"{"lora_name":"next"}"#, true);
         assert!(c == 200 && b.contains(r#""version":1"#), "{c} {b}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -320,6 +326,7 @@ mod tests {
     /// the base model.
     #[test]
     fn adapters_load_and_unload_while_the_server_runs() {
+        let _one = ROUTE.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("glyd-lora-live-{}", crate::service::random_hex(6)));
         let dir = root.join("adapters");
         adapter(&dir.join("start"), 2, 1);
@@ -357,7 +364,7 @@ mod tests {
             assert!(c == 400 && b.contains("link out of") && !b.contains(&shown), "{c} {b}");
         }
         adapter(&dir.join("big"), 2, 4);
-        std::fs::OpenOptions::new().write(true).open(dir.join("big").join(crate::lora::CONFIG)).unwrap().set_len(super::MOST_CONFIG + 1).unwrap();
+        std::fs::OpenOptions::new().write(true).open(dir.join("big").join(crate::lora::CONFIG)).unwrap().set_len(crate::lora::MOST_CONFIG + 1).unwrap();
         let (c, b) = manage(addr, load, r#"{"lora_name":"big"}"#, true);
         assert!(c == 413 && !b.contains(&shown), "{c} {b}");
         // (loaded: listed, a request that names it runs with it)
