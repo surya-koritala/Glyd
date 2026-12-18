@@ -1712,7 +1712,8 @@ pub const EMBEDDINGGEMMA2_BATCH_COSINE: f64 = 0.9999;
 
 /// EmbeddingGemma 2's case's second part: its embedding pass, read both ways (`ModelStep::hidden`: every row's keys within the two-sided window of its own
 /// position in the sliding layers, every key in the global one), against the CPU reference's (`RefModel::hidden_rows`), on the fixture's prompt and on the
-/// first 60 tokens of its long prompt (a pass of the engine's chunk of 64 at most): each row's cosine and the mean-pooled rows' (`EMBEDDINGGEMMA2_ROW_COSINE`,
+/// first 60 tokens of its long prompt (a pass of the engine's chunk of 64 at most), and on the long prompt whole (past a pass: layer by layer over its
+/// chunks, `Dyn::hidden_long`): each row's cosine and the mean-pooled rows' (`EMBEDDINGGEMMA2_ROW_COSINE`,
 /// `EMBEDDINGGEMMA2_POOLED_COSINE`), and the first row moved by a later token (read both ways, not in order).
 fn embeddinggemma2_also(dir: &Path, fx: &Fixture, lb: &LevelBound) -> Result<bool> {
     use crate::sched::ModelStep;
@@ -1724,7 +1725,9 @@ fn embeddinggemma2_also(dir: &Path, fx: &Fixture, lb: &LevelBound) -> Result<boo
     let h = d.desc.hidden;
     let mut ok = true;
     let long: Vec<u32> = fx.long.iter().copied().take(60).collect();
-    for (what, toks) in [("the prompt", fx.prompt.clone()), ("60 tokens of the long prompt", long)] {
+    // (and the long prompt whole, past a pass of 64 tokens: its chunks layer by layer, `Dyn::hidden_long`)
+    let whole = format!("the long prompt whole, past a pass of {}", dyn_opts(None).chunk);
+    for (what, toks) in [("the prompt", fx.prompt.clone()), ("60 tokens of the long prompt", long), (whole.as_str(), fx.long.clone())] {
         let got = e.hidden(&toks, true)?;
         let want = r.hidden_rows(&toks, true)?;
         if got.len() != toks.len() * h || want.len() != toks.len() {
