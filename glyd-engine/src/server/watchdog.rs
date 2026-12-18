@@ -499,7 +499,9 @@ mod tests {
         let rt = crate::runtime::context::Context::new();
         rt.watch.set_bound(Duration::from_millis(200));
         let mut f = Fake::new(64, 32);
-        f.stages = vec![(rt.watch.stage(0, 2, 0, (0, 12)), Duration::from_millis(1)), (rt.watch.stage(1, 2, 1, (12, 24)), S(3))];
+        // (held here too: the made-up engine that holds them may be let go once the watchdog has failed it, and a stage let go is no longer watched)
+        let held = [rt.watch.stage(0, 2, 0, (0, 12)), rt.watch.stage(1, 2, 1, (12, 24))];
+        f.stages = vec![(held[0].clone(), Duration::from_millis(1)), (held[1].clone(), S(3))];
         let addr = serve_fake_in(f, None, 1, false, None, &[], rt.clone());
         let began = Instant::now();
         std::thread::spawn(move || call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2}"#));
