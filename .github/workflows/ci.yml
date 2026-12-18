@@ -1043,9 +1043,9 @@ jobs:
   # green.
   engine-cache-prune:
     name: The engine's older incremental build states deleted (main)
-    needs: engine-slow
+    needs: [changes, engine-slow]
     if: ${{ !cancelled() && needs.engine-slow.result == 'success' && needs.engine-slow.outputs.saved != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 5
     permissions:
       actions: write
@@ -1183,7 +1183,7 @@ jobs:
     name: Installers parse
     needs: changes
     if: needs.changes.outputs.installers == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1377,7 +1377,7 @@ jobs:
     name: Signing (a test tarball signed and verified)
     needs: changes
     if: needs.changes.outputs.sign == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 10
     permissions:
       contents: read
@@ -1426,7 +1426,7 @@ jobs:
     name: Winget manifests (regenerated and checked)
     needs: changes
     if: needs.changes.outputs.winget == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1460,7 +1460,7 @@ jobs:
     name: Ibis (scripts parse, the flowchart renderer)
     needs: changes
     if: needs.changes.outputs.ibis == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-24.04"') || 'ubuntu-24.04' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 10
     defaults:
       run:
@@ -1485,7 +1485,7 @@ jobs:
     name: Fuzz targets build
     needs: changes
     if: needs.changes.outputs.fuzz == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 45
     env:
       NIGHTLY: nightly-2026-07-20
@@ -1585,7 +1585,7 @@ jobs:
   fuzz:
     name: Fuzz ${{ matrix.target }}
     needs: [changes, fuzz-build]
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -1653,7 +1653,7 @@ jobs:
     name: Nightly fuzz result (the rolling issue)
     needs: [changes, fuzz-build, fuzz]
     if: always() && needs.changes.outputs.nightly == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 5
     permissions:
       actions: read
@@ -1718,7 +1718,7 @@ jobs:
     name: The new releases on the Hub (what loads)
     needs: changes
     if: needs.changes.outputs.nightly == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 90
     permissions:
       contents: write # (the branch day0 alone: its record)
@@ -2019,7 +2019,7 @@ jobs:
     if: needs.changes.outputs.platforms == 'true'
     # (GitHub's: seconds of work at a full run's start, when Checks and the site hold the PC's two light runners for minutes, and the three systems wait
     # for this)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 5
     outputs:
       runs-on: ${{ steps.route.outputs.runs-on }}
@@ -2400,9 +2400,9 @@ jobs:
   # a later commit's gate has passed.
   main-gate:
     name: Main's fast gate failed (the rolling issue)
-    needs: gate
+    needs: [changes, gate]
     if: ${{ !cancelled() && needs.gate.result == 'failure' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 5
     permissions:
       actions: read
@@ -2428,7 +2428,7 @@ jobs:
     name: Main's full run (the rolling issue)
     needs: [changes, gate, full]
     if: ${{ !cancelled() && needs.changes.outputs.full == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && !inputs.commit }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 5
     permissions:
       actions: read
@@ -2453,9 +2453,9 @@ jobs:
   # the GPU job's failure alone closes here, and one with other failures notes the pass, which the full run's close waits for where the GPU job failed.
   main-gpu:
     name: Main's GPU job passed (the rolling issue)
-    needs: [gate, gpu]
+    needs: [changes, gate, gpu]
     if: ${{ !cancelled() && needs.gpu.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.task == 'gpu')) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 5
     permissions:
       actions: read
