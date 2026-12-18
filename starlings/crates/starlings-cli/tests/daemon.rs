@@ -116,7 +116,7 @@ fn silent_enrolments_while_machines_join(
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     fs::set_permissions(
         temp.path(),
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
@@ -242,7 +242,7 @@ fn stalled_enrolment_handshakes_from_several_addresses_do_not_stop_an_approved_j
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     // (private whatever the umask: a state directory's parent may not be group-writable)
     fs::set_permissions(
         temp.path(),
@@ -4304,7 +4304,7 @@ fn pipeline_fake_engine_drafts_give_the_plain_answer() {
 #[cfg(feature = "test-backend")]
 #[test]
 fn pipeline_fake_engine_three_and_four_stages_answer_as_two() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let model = temp.path().canonicalize().unwrap();
     let engine = PathBuf::from(BIN).canonicalize().unwrap();
     let environment: std::collections::BTreeMap<String, String> =
@@ -4382,7 +4382,7 @@ fn pipeline_fake_engine_three_and_four_stages_answer_as_two() {
 #[cfg(feature = "test-backend")]
 #[test]
 fn pipeline_fake_engine_a_boundary_of_other_tensors_answers_as_the_pair() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::private_tempdir().unwrap();
     let model = temp.path().canonicalize().unwrap();
     let engine = PathBuf::from(BIN).canonicalize().unwrap();
     let mut answers = Vec::new();
@@ -7327,10 +7327,39 @@ fn pipeline_fake_engine_a_killed_first_stage_or_coordinator_recovers_after_resta
 
 /// A temporary directory that only its owner can write, whatever the umask: a state directory's checks refuse a group-writable parent, and
 /// `tempfile::tempdir()` makes one under an umask of 002 (a desktop Linux user's default).
+/// On Linux it is made in memory (`memory_dir`) where that can be had: every state directory,
+/// registry and log of these tests is written durably (each write synced), and on a disk other
+/// jobs keep busy one sync waited past 12 s, so a `cluster join` ran out its time in the
+/// kernel's journal commit and its coordinator dropped the others' enrolments (#1316: 9 of 200
+/// runs of one test, the same that turned main red). What the tests check is the cluster's
+/// logic, not the disk's speed.
 fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    #[cfg(target_os = "linux")]
+    if let Some(memory) = memory_dir() {
+        return builder.tempdir_in(memory);
+    }
     builder.tempdir()
+}
+/// `/dev/shm` where it is a memory filesystem with at least 2 GiB free and this account may make
+/// a folder in it, unless STARLINGS_TEST_ON_DISK is set (then the temporary folder, as before).
+/// Decided once a process.
+#[cfg(target_os = "linux")]
+fn memory_dir() -> Option<&'static Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        const TMPFS: u64 = 0x0102_1994;
+        let dir = PathBuf::from("/dev/shm");
+        if std::env::var_os("STARLINGS_TEST_ON_DISK").is_some() {
+            return None;
+        }
+        let kind = rustix::fs::statfs(&dir).ok()?.f_type as u64;
+        let space = rustix::fs::statvfs(&dir).ok()?;
+        let free = space.f_bavail.saturating_mul(space.f_frsize);
+        (kind == TMPFS && free >= 2 << 30 && tempfile::tempdir_in(&dir).is_ok()).then_some(dir)
+    })
+    .as_deref()
 }
