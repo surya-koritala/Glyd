@@ -6567,7 +6567,7 @@ pub(crate) mod tests {
             let held = std::sync::Mutex::new(Vec::new());
             let (at, _sv2, l, starts) =
                 crate::server::tests::beside("127.0.0.2", || live_service(&f, None, Some("sk-k"), true), crate::server::tests::clash_once("127.0.0.2", &held));
-            assert_eq!(starts, 2);
+            assert!(starts >= 2, "the forced clash was met");
             check("127.0.0.2", at.port(), &relay_to(l, at));
         }
         // (the real service, dialled where it listens: proved)

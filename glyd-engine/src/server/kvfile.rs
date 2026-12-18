@@ -669,7 +669,7 @@ mod tests {
             let held = std::sync::Mutex::new(Vec::new());
             let (real6, (), l, starts) =
                 crate::server::tests::beside("127.0.0.1", || (serve_on(&dir, "[::1]:0"), ()), crate::server::tests::clash_once("127.0.0.1", &held));
-            assert_eq!(starts, 2);
+            assert!(starts >= 2, "the forced clash was met");
             let seen = relay(l, real6);
             check(real6.port(), &seen, true);
         } else {
