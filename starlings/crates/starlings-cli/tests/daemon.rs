@@ -1554,11 +1554,7 @@ fn production_route(mode: &str) {
                     !status.success(),
                     "unqualified failure drain must be explicit"
                 );
-                assert!(
-                    fs::read_to_string(&worker.log)
-                        .unwrap()
-                        .contains("DRAIN_INCOMPLETE")
-                );
+                assert!(log_text(&worker.log).contains("DRAIN_INCOMPLETE"));
                 break;
             }
             assert!(Instant::now() < deadline);
@@ -2360,7 +2356,7 @@ fn ok(state: &Path, args: &[&str]) -> String {
         output.status.success(),
         "command {args:?}: {}; daemon log: {}",
         String::from_utf8_lossy(&output.stderr),
-        fs::read_to_string(state.join("test-daemon.log")).unwrap_or_default()
+        log_text(state.join("test-daemon.log"))
     );
     let expected = if cfg!(any(debug_assertions, feature = "test-backend"))
         && args.starts_with(&["cluster", "init"])
@@ -2388,6 +2384,80 @@ fn ok(state: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(output.stdout).unwrap()
 }
+/// A daemon's log as far as its last whole line: a line still being written (a daemon writes
+/// while a test reads) is left out until its newline is there. Every read of a log here goes
+/// through this, so no test parses half a line (#1371: a report read at its 979th byte).
+#[cfg_attr(not(feature = "test-backend"), allow(dead_code))]
+fn log_text(path: impl AsRef<Path>) -> String {
+    whole_lines(&fs::read_to_string(path).unwrap_or_default()).to_owned()
+}
+/// `text` up to and with its last newline.
+fn whole_lines(text: &str) -> &str {
+    text.rfind('\n').map_or("", |end| &text[..=end])
+}
+/// The JSON records after `marker` in a log's whole lines (anywhere in a line: another thread's
+/// line may have begun before it). A whole line whose record does not parse is read again, every
+/// 20 ms, for up to 10 s, then the test fails naming it.
+#[cfg_attr(not(feature = "test-backend"), allow(dead_code))]
+fn log_records(path: impl AsRef<Path>, marker: &str) -> Vec<serde_json::Value> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = log_text(&path);
+        let parsed: Result<Vec<serde_json::Value>, String> = text
+            .lines()
+            .filter_map(|l| l.split_once(marker).map(|(_, r)| r))
+            .map(|r| serde_json::from_str(r).map_err(|e| format!("{e}: {r}")))
+            .collect();
+        match parsed {
+            Ok(records) => return records,
+            Err(e) if Instant::now() >= deadline => {
+                panic!("a record in the log does not parse: {e}")
+            }
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// #1371: a writer that pauses in the middle of a record's line (at the byte the gate's run read
+/// it at): the reader takes nothing of that line until its newline is written, then the whole
+/// record. A whole line whose record is broken is read again and, still broken, named.
+#[test]
+fn a_log_line_is_read_only_when_whole() {
+    use std::io::Write;
+    let temp = crate::private_tempdir().unwrap();
+    let path = temp.path().join("daemon.log");
+    let record =
+        serde_json::json!({"id": "x", "stages": [{"tokens": 16}], "pad": "p".repeat(2000)});
+    let line = format!("PIPELINE_REPORT {record}\n");
+    let mut file = fs::File::create(&path).unwrap();
+    file.write_all(b"DAEMON_READY: role=coordinator\n").unwrap();
+    let (first, rest) = line.split_at(979);
+    let rest = rest.to_owned();
+    file.write_all(first.as_bytes()).unwrap();
+    file.flush().unwrap();
+    // (half the line is on disk: neither the text nor the records hold any of it)
+    assert_eq!(log_text(&path), "DAEMON_READY: role=coordinator\n");
+    assert!(log_records(&path, "PIPELINE_REPORT ").is_empty());
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        file.write_all(rest.as_bytes()).unwrap();
+        file.flush().unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let records = loop {
+        let records = log_records(&path, "PIPELINE_REPORT ");
+        if !records.is_empty() || Instant::now() > deadline {
+            break records;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    writer.join().unwrap();
+    assert_eq!(records, vec![record]);
+    fs::write(&path, "PIPELINE_REPORT {\"id\": DAEMON_READY\n").unwrap();
+    let broken = std::panic::catch_unwind(|| log_records(&path, "PIPELINE_REPORT "));
+    assert!(broken.is_err());
+}
+
 fn value(text: &str, field: &str) -> String {
     text.split_whitespace()
         .find_map(|word| word.strip_prefix(field))
@@ -2430,7 +2500,7 @@ impl Daemon {
         };
         let start = Instant::now();
         loop {
-            let text = fs::read_to_string(&daemon.log).unwrap();
+            let text = log_text(&daemon.log);
             if state.join("admin.cap").exists()
                 && command(state, &["cluster", "status"]).status.success()
             {
@@ -2478,20 +2548,13 @@ impl Daemon {
             );
             (command, reply.map(|reply| (reply.code, reply.message)))
         });
-        format!(
-            "reports={reports:?}; log={}",
-            fs::read_to_string(&self.log).unwrap_or_default()
-        )
+        format!("reports={reports:?}; log={}", log_text(&self.log))
     }
     fn wait(&mut self) {
         let start = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "{}",
-                    fs::read_to_string(&self.log).unwrap()
-                );
+                assert!(status.success(), "{}", log_text(&self.log));
                 break;
             }
             assert!(
@@ -2613,7 +2676,7 @@ fn the_lower_level_commands_refuse_two_releases() {
     // The invitation's release changed to the joiner's: refused where the coordinator approves.
     let (joined, said) = enrolled("changed", Some(Some("99.0.0")), Some("99.0.0"));
     assert!(!joined, "{said}");
-    let log = fs::read_to_string(&daemon.log).unwrap();
+    let log = log_text(&daemon.log);
     assert!(
         log.contains(&format!(
             "this machine runs Glyd {ours} and the joining machine Glyd 99.0.0"
@@ -2643,7 +2706,7 @@ fn real_processes_enroll_roles_drain_leave_restart_and_preserve_data() {
     let duplicate = command(&coordinator, &["daemon"]);
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("PROFILE_IN_USE"));
-    let ready = fs::read_to_string(&daemon.log).unwrap();
+    let ready = log_text(&daemon.log);
     let endpoint = value(&ready, "enrollment=");
     let slow = TcpStream::connect(&endpoint).unwrap();
     let start = Instant::now();
@@ -2861,16 +2924,13 @@ fn windows_console_events_preserve_ordered_cleanup() {
         let deadline = Instant::now() + Duration::from_secs(75);
         loop {
             if let Some(status) = launcher.try_wait().unwrap() {
-                assert!(status.success(), "{}", fs::read_to_string(&log).unwrap());
+                assert!(status.success(), "{}", log_text(&log));
                 return;
             }
             if Instant::now() >= deadline {
                 launcher.kill().unwrap();
                 launcher.wait().unwrap();
-                panic!(
-                    "console launcher timed out: {}",
-                    fs::read_to_string(&log).unwrap()
-                );
+                panic!("console launcher timed out: {}", log_text(&log));
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -2911,14 +2971,11 @@ fn windows_console_events_preserve_ordered_cleanup() {
             if Instant::now() >= deadline {
                 helper.kill().unwrap();
                 helper.wait().unwrap();
-                panic!(
-                    "console helper exceeded deadline: {}",
-                    fs::read_to_string(&log).unwrap()
-                );
+                panic!("console helper exceeded deadline: {}", log_text(&log));
             }
             thread::sleep(Duration::from_millis(20));
         };
-        assert!(status.success(), "{}", fs::read_to_string(&log).unwrap());
+        assert!(status.success(), "{}", log_text(&log));
         eprintln!("waiting for ordered shutdown after native console signal {signal}");
         daemon.wait();
         assert!(!state.join("admin.cap").exists());
@@ -3987,8 +4044,7 @@ fn pipeline_cluster(
         }
     }
     let address = value(&authority.admin(&["cluster", "status"]), "inference=");
-    let ui = fs::read_to_string(&authority.log)
-        .unwrap()
+    let ui = log_text(&authority.log)
         .lines()
         .find_map(|l| l.strip_prefix("UI_READY: http://"))
         .and_then(|l| l.split_once("/#k="))
@@ -4111,18 +4167,12 @@ impl PipelineCluster {
         self.workers
             .iter()
             .chain(std::iter::once(&self.authority))
-            .map(|w| fs::read_to_string(&w.log).unwrap_or_default())
+            .map(|w| log_text(&w.log))
             .collect::<Vec<_>>()
             .join("\n---\n")
     }
     fn reports(&self) -> Vec<serde_json::Value> {
-        fs::read_to_string(&self.authority.log)
-            .unwrap()
-            .lines()
-            // (anywhere in its line: another thread's line may have begun before it)
-            .filter_map(|l| l.split_once("PIPELINE_REPORT ").map(|(_, r)| r))
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        log_records(&self.authority.log, "PIPELINE_REPORT ")
     }
     /// Stop every daemon; each must exit.
     fn stop(self) {
@@ -5867,8 +5917,7 @@ impl Asker {
             while !flag.load(Relaxed) {
                 thread::sleep(Duration::from_millis(200));
                 if ui.is_none() {
-                    ui = fs::read_to_string(coordinator.join("daemon.log"))
-                        .unwrap_or_default()
+                    ui = log_text(coordinator.join("daemon.log"))
                         .lines()
                         .rev()
                         .find_map(|l| l.strip_prefix("UI_READY: http://"))
@@ -6027,7 +6076,7 @@ fn lone_restart<P>(
             assert!(
                 Instant::now() < deadline,
                 "{what}: not schedulable: {}",
-                fs::read_to_string(&log).unwrap_or_default()
+                log_text(&log)
             );
         }
     };
@@ -6215,7 +6264,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                     assert!(
                         up.as_mut().unwrap().0.try_wait().unwrap().is_none(),
                         "{}",
-                        fs::read_to_string(&log_path).unwrap()
+                        log_text(&log_path)
                     );
                     assert!(Instant::now() < deadline, "join code not published");
                     thread::sleep(Duration::from_millis(100));
@@ -6254,12 +6303,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             let deadline = Instant::now() + Duration::from_secs(60);
             for k in 1..machines {
                 let log = peer_state(k).join("stage/daemon.log");
-                while fs::read_to_string(&log)
-                    .unwrap_or_default()
-                    .matches("DAEMON_READY")
-                    .count()
-                    < 2
-                {
+                while log_text(&log).matches("DAEMON_READY").count() < 2 {
                     assert!(
                         Instant::now() < deadline,
                         "machine {k}'s stage did not start"
@@ -6276,7 +6320,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             for (peer, peer_log_path) in peers.iter_mut().rev() {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
-                    let text = fs::read_to_string(&*peer_log_path).unwrap();
+                    let text = log_text(&*peer_log_path);
                     if let Some(check) = text.lines().find_map(|l| {
                         l.strip_prefix("It then asks for this check; type it there: ")
                     }) {
@@ -6300,7 +6344,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             }
             let deadline = Instant::now() + Duration::from_secs(60);
             let plan = loop {
-                let text = fs::read_to_string(&log_path).unwrap();
+                let text = log_text(&log_path);
                 if let Some(rest) = text.split("paste this plan code when it asks").nth(1)
                     && let Some(code) = rest.lines().skip(1).find(|l| !l.trim().is_empty())
                     && text.contains("Waiting for them to join")
@@ -6368,14 +6412,10 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 };
                 let deadline = Instant::now() + Duration::from_secs(90);
                 while process.0.try_wait().unwrap().is_none() {
-                    assert!(
-                        Instant::now() < deadline,
-                        "not refused: {}",
-                        fs::read_to_string(log).unwrap()
-                    );
+                    assert!(Instant::now() < deadline, "not refused: {}", log_text(log));
                     thread::sleep(Duration::from_millis(100));
                 }
-                let said = fs::read_to_string(log).unwrap();
+                let said = log_text(log);
                 for w in words {
                     assert!(said.contains(w), "{said}");
                 }
@@ -6389,12 +6429,12 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         }
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            let text = fs::read_to_string(&log_path).unwrap();
+            let text = log_text(&log_path);
             if text.contains("READY: open ") {
                 // (every machine says the level it loads)
                 assert!(text.contains(level), "{text}");
                 for (_, peer_log) in &peers {
-                    let said = fs::read_to_string(peer_log).unwrap();
+                    let said = log_text(peer_log);
                     assert!(said.contains(level), "{said}");
                 }
                 break;
@@ -6411,11 +6451,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 (1..machines)
                     .map(|k| peer_state(k).join("stage"))
                     .chain([state.join("coordinator"), state.join("stage0")])
-                    .map(|d| format!(
-                        "== {}\n{}",
-                        d.display(),
-                        fs::read_to_string(d.join("daemon.log")).unwrap_or_default()
-                    ))
+                    .map(|d| format!("== {}\n{}", d.display(), log_text(d.join("daemon.log"))))
                     .collect::<Vec<_>>()
                     .join("\n")
             );
@@ -6452,7 +6488,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             dirs.extend((1..machines).map(|k| peer_state(k).join("stage")));
             dirs.iter()
                 .map(|d| {
-                    let log = fs::read_to_string(d.join("daemon.log")).unwrap_or_default();
+                    let log = log_text(d.join("daemon.log"));
                     let tail: Vec<&str> = log.lines().rev().take(30).collect();
                     format!(
                         "== {}\n{}",
@@ -6709,8 +6745,8 @@ fn up_says_in_the_engines_words_why_a_stage_did_not_load() {
         !said.contains('\u{1b}') && said.contains("\\u{1b}"),
         "{said}"
     );
-    let log = fs::read_to_string(state.join("stage0/daemon.log")).unwrap_or_default()
-        + &fs::read_to_string(state.join("stage1/daemon.log")).unwrap_or_default();
+    let log =
+        log_text(state.join("stage0/daemon.log")) + &log_text(state.join("stage1/daemon.log"));
     assert!(log.contains("STAGE_ENGINE_REFUSED step=prepare"), "{log}");
     assert!(log.contains("STAGE_LAUNCH: Transport"), "{log}");
 }
@@ -6918,7 +6954,7 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
         |log: &Path, run: &mut Run, what: &str, seconds: u64, done: &dyn Fn(&str) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(seconds);
             loop {
-                let text = fs::read_to_string(log).unwrap_or_default();
+                let text = log_text(log);
                 if done(&text) {
                     return text;
                 }
@@ -6987,9 +7023,9 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
         assert_eq!(saved["form"]["level"], level.as_str(), "{saved}");
     }
     let words = format!("level {}", fitted["level"].as_str().unwrap());
-    assert!(fs::read_to_string(&up_log).unwrap().contains(&words));
+    assert!(log_text(&up_log).contains(&words));
     for (_, log) in &joins {
-        assert!(fs::read_to_string(log).unwrap().contains(&words), "{log:?}");
+        assert!(log_text(log).contains(&words), "{log:?}");
     }
     let layers = ranges.last().unwrap()[1];
 
@@ -7016,13 +7052,10 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
     assert!(
         reply.trim_end().ends_with("data: [DONE]"),
         "{reply}\n{}",
-        fs::read_to_string(coordinator.join("daemon.log")).unwrap_or_default()
+        log_text(coordinator.join("daemon.log"))
     );
-    let report: serde_json::Value = fs::read_to_string(coordinator.join("daemon.log"))
-        .unwrap()
-        .lines()
-        .filter_map(|l| l.strip_prefix("PIPELINE_REPORT "))
-        .map(|l| serde_json::from_str(l).unwrap())
+    let report: serde_json::Value = log_records(coordinator.join("daemon.log"), "PIPELINE_REPORT ")
+        .into_iter()
         .next()
         .expect("a pipeline report");
     let head = report["stages"][0].clone();
