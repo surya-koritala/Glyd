@@ -492,7 +492,7 @@ mod tests {
     }
 
     /// Several GPUs on the made-up model (#588): a model of two stages, the second's part of a decode step made to hang (3 s against a bound of 0.2 s). The
-    /// watchdog fires within the bound and a tick, and its words name the second stage, its GPU and its layers; `/metrics` has each stage's step.
+    /// watchdog fires within the bound and a tick, and its words name the second stage, its GPU and its layers; `/metrics` has each stage's step in flight.
     #[test]
     fn a_hung_stage_fires_the_watchdog_and_is_named() {
         use crate::server::tests::{call, serve_fake_in, Fake};
@@ -517,7 +517,8 @@ mod tests {
             metrics.lines().find(|l| l.starts_with(&at)).and_then(|l| l.rsplit(' ').next()).unwrap_or_else(|| panic!("{metrics}")).parse().unwrap()
         };
         assert!(metrics.contains(r#"glyd_stage_step_seconds{stage="1",device="1",layers="12..24"}"#), "{metrics}");
-        assert!(stage("1") >= 0.2 && stage("0") == 0.0, "{metrics}");
+        // (the second stage's step in flight, the first's ended; the round, begun before the second stage's step, is what reached the bound first)
+        assert!(stage("1") > 0.0 && stage("0") == 0.0, "{metrics}");
     }
 
     /// The process ends: a child (this test binary again) serves the made-up model with a step made to hang (30 s) against a bound of 0.3 s. The watchdog ends
