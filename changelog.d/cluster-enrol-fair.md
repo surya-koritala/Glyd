@@ -1,0 +1,1 @@
+- `glyd cluster`: an address that has had no connection this second is let in even where others have used the second up, so a few addresses cannot leave a new machine none; a full table of addresses makes room for a newcomer; `glyd cluster join` says for how long it asks the first machine again by itself (5 minutes).
