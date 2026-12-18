@@ -335,8 +335,13 @@ bounded before any route parses it: at most 2,097,152 values (every number, stri
 token), else 413; nested at most 128 deep, else 400. Its parsed form is counted beside it at 128 bytes a value, where that is 1 MiB or more, in the same
 share and the same whole, until the request is answered (503 `address_bodies` or `bodies` where either is full). What else a request holds beside its body
 and is counted (an embedding's answer, a platform's request) is counted in the whole too. A text is tokenized whole only up to twice the context (at least
-131,072 tokens, the bound of a request for its tokens): a longer one is refused (400) after a count in pieces of 64 KiB, so tokenizing never holds more than
-that bound's worth, whatever the text (it holds some hundreds of bytes a token). Measured on the CPU backend with a small random model, eight requests at once
+131,072 tokens, the bound of a request for its tokens) and four bytes a token of that: a longer one is refused (400), after a count in pieces of 64 KiB, or
+unread where it is past the bytes, so that tokenizing never holds more than that bound's worth, whatever the text (it holds some hundreds of bytes a token).
+A request that asks for its prompt or input to be truncated (`truncate_prompt_tokens`, `truncation_side`, an embedding's `truncate`) is served past that
+bound: only the side it keeps is tokenized, from a slice of the text that holds the kept tokens and 256 more (cut before a space, grown up to the bound's
+bytes), so the tokens kept are the ones the whole text's tokenization keeps, and a chat drops its oldest turns as before. A text whose slice of the bound's
+bytes holds fewer tokens than are kept (long runs one token covers) is cut by bytes first: what that slice gives is kept. For such a text the count of
+tokens dropped (`truncated.tokens`) is estimated from the slice. Measured on the CPU backend with a small random model, eight requests at once
 on main before these bounds: five million tiny values took the process to 5.1 GiB, a 14 MB prompt text to 36.2 GiB, 400,000 message parts to 12.7 GiB; with them,
 219 MiB, 595 MiB and 549 MiB (refused 413, 400 and 400). Long streams and streams the client left held nothing that stayed.
 
