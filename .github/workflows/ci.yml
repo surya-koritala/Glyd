@@ -487,24 +487,8 @@ jobs:
           if [ "$star" = true ] || has '^glyd-engine/src/dynamic/range\.rs$'; then cluster=true; fi
           gatecluster=false
           if [ "$batch" = true ] && [ "$cluster" = true ]; then out starlingsos true; gatecluster=true; else out starlingsos false; fi
-          winwords=""
-          if has '^(glyd-engine/src/(hub|gguf[a-z_]*|quantized|net)\.rs|glyd-net/src/)'; then winwords="hub:: gguf quantized:: net::"; fi
-          while IFS= read -r f; do
-            case "$f" in glyd-engine/src/*.rs | src/*.rs | glyd-net/src/*.rs) ;; *) continue ;; esac
-            # (fails closed: a diff that cannot be read counts as one with the line)
-            if d=$(git diff --no-renames -U0 "$base" HEAD -- "$f" 2> /dev/null) && ! grep -Eq '^[-+].*cfg!?\(.*\b(windows|unix)\b' <<< "$d"; then continue; fi
-            case "$f" in
-              glyd-engine/src/lib.rs | glyd-engine/src/main.rs) winwords="$winwords all" ;;
-              glyd-engine/src/*)
-                m=${f#glyd-engine/src/}; m=${m%.rs}; m=${m%/mod}
-                winwords="$winwords ${m//\//::}::" ;;
-              glyd-net/src/*) winwords="$winwords hub:: net::" ;;
-              # (the program's own code: its unit tests run in the job whatever the words)
-              src/*) winwords="$winwords none" ;;
-            esac
-          done < "$RUNNER_TEMP/changed"
-          winwords=$(tr ' ' '\n' <<< "$winwords" | grep . | sort -u | xargs)
-          case " $winwords " in *" all "*) winwords=all ;; "  ") ;; *) [ "$winwords" = none ] || winwords=$(tr ' ' '\n' <<< "$winwords" | grep -vx none | xargs) ;; esac
+          # (.github/scripts/winwords.sh: the filters, `all`, `none`, or nothing; a path the author chose never becomes a word of its own; fails closed: all)
+          winwords=$(bash .github/scripts/winwords.sh "$base" < "$RUNNER_TEMP/changed") || winwords=all
           if [ "$batch" = true ] && [ -n "$winwords" ]; then
             out winpaths true; echo "winwords=$winwords" >> "$GITHUB_OUTPUT"; echo "winwords=$winwords"
           else
@@ -683,6 +667,7 @@ jobs:
           bash .github/scripts/ci-result.sh --selftest
           bash .github/scripts/main-checks.sh selftest
           bash .github/scripts/crates.sh --selftest
+          bash .github/scripts/winwords.sh --selftest
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
@@ -2184,12 +2169,15 @@ jobs:
         env:
           WORDS: ${{ needs.changes.outputs.winwords }}
         run: |
-          if [ "$WORDS" = all ]; then
+          # (each word a filter of its own, as an array with globbing off; a word that is not a module path's filter runs everything: winwords.sh never
+          # gives one, and nothing here lets one become an option)
+          set -f
+          read -r -a words <<< "$WORDS"
+          for w in "${words[@]}"; do [[ "$w" =~ ^[a-z0-9_]+(::[a-z0-9_]+)*(::)?$ ]] || { echo "::warning::a filter '$w' that is not a module's: all"; words=(); WORDS=all; break; done
+          if [ "$WORDS" = all ] || [ "${#words[@]}" -eq 0 ]; then
             cargo test --profile ci -p glyd-engine --no-default-features --lib
           else
-            # (WORDS unquoted: each word a filter of its own)
-            # shellcheck disable=SC2086
-            cargo test --profile ci -p glyd-engine --no-default-features --lib -- $WORDS
+            cargo test --profile ci -p glyd-engine --no-default-features --lib -- "${words[@]}"
           fi
 
   # A landing batch that changes Starlings or the cluster's files (`changes`: starlingsos): Starlings built (clippy of every target, default features and
