@@ -168,8 +168,11 @@ For programs on this computer that are the account's own (a gateway or a sidecar
 `--uds PATH` (`GLYD_UDS`; Linux and macOS: on Windows it is refused in words) serves the socket in place of a port; `--host`, `--port` and `--ollama-port` are not
 used (a line says so where one is given), and `--with` and TLS are refused, before the model loads.
 
-- The socket is the owner's alone: it is made with mode 0600 from the moment it exists (the process's umask is 0o177 for the one call that creates it, so there is no
-  moment in which another account could open it, and it is checked at once), and each connection's account is checked to be the server's (or root's) beside the mode.
+- The socket is the owner's alone from the first moment it exists at its path, and the process's umask is never changed (a folder or a file another thread makes
+  keeps the mode its umask gives). The socket is made inside a fresh folder of mode 0700 in its own folder, which only the account can enter; it is bound there, given
+  mode 0600 and checked (a socket, the account's, 0600), and then given its name by a hard link, which takes a name that is not there and never replaces one that is; the
+  private name and folder are taken away. A file system that takes no hard link to a socket is refused in words. Each connection's account is checked to be the
+  server's (or root's) beside the mode.
 - Its folder is resolved first (links followed, once) and the socket is made at the resolved path. That folder and every folder above it up to `/` must be the
   account's own or root's, and none may be writable by the group or others unless it has the sticky bit and is above the socket's own folder (as `/tmp`, where the
   entry below must be the account's or root's). The socket's own folder is the account's alone, sticky or not: a socket is made in a folder of one's own in `/tmp`
