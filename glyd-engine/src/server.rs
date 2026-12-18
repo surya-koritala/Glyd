@@ -6888,6 +6888,32 @@ pub(crate) mod tests {
         assert!(code == 400 && b.contains("ask for it to be truncated"), "{code} {b}");
     }
 
+    #[test]
+    fn a_text_past_the_tokenizing_bound_is_refused_as_over_the_context_on_every_route() {
+        // (#1432: refused before it is counted, with the over-context refusal's code, as each shape's client knows it; this fake serves no embeddings)
+        let addr = serve_fake(Fake::new(64, 32), None, 1);
+        let longer = " w1 w2".repeat(100_000);
+        let said = format!(r#"[{{"role":"user","content":"{longer}"}}]"#);
+        for (path, body) in [
+            ("/v1/completions", format!(r#"{{"prompt":"{longer}","max_tokens":1}}"#)),
+            ("/v1/chat/completions", format!(r#"{{"messages":{said},"max_tokens":1}}"#)),
+            ("/v1/responses", format!(r#"{{"input":"{longer}","max_output_tokens":16}}"#)),
+        ] {
+            let (code, b) = call(addr, path, &body);
+            let v = json::parse(&b).unwrap_or_else(|_| panic!("{path}: {code} {b}"));
+            assert_eq!((code, at(&v, &["error", "code"]).as_str()), (400, Some("context_length_exceeded")), "{path}: {b}");
+            assert_eq!(at(&v, &["error", "type"]).as_str(), Some("invalid_request_error"), "{path}: {b}");
+        }
+        for (path, body) in [
+            ("/v1/messages", format!(r#"{{"messages":{said},"max_tokens":1}}"#)),
+            ("/api/chat", format!(r#"{{"messages":{said},"stream":false}}"#)),
+            ("/api/generate", format!(r#"{{"prompt":"{longer}","stream":false}}"#)),
+        ] {
+            let (code, b) = call(addr, path, &body);
+            assert!(code == 400 && b.contains("maximum context length"), "{path}: {code} {}", &b[..b.len().min(300)]);
+        }
+    }
+
     pub(crate) fn call(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
