@@ -6833,7 +6833,11 @@ pub(crate) mod tests {
             assert!(dropped.abs_diff(140_000 - 8) < 1_400, "{side}: {dropped}");
             assert_eq!(at(&v, &["usage", "prompt_tokens"]).as_u64(), Some(8), "{b}");
         }
+        // (not asked: refused, here for its context; and a text past the bytes tokenizing takes, unread)
         let (code, b) = call(addr, "/v1/completions", &format!(r#"{{"prompt":"{text}","max_tokens":1}}"#));
+        assert!(code == 400 && b.contains("maximum context length"), "{code} {b}");
+        let longer = " w1 w2".repeat(100_000);
+        let (code, b) = call(addr, "/v1/completions", &format!(r#"{{"prompt":"{longer}","max_tokens":1}}"#));
         assert!(code == 400 && b.contains("ask for it to be truncated"), "{code} {b}");
     }
 
