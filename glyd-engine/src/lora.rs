@@ -280,8 +280,16 @@ fn open_no_wait(path: &Path) -> std::io::Result<std::fs::File> {
     o.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, NO_WAIT);
+    // (Windows: a link or a junction at the name, a reparse point, is opened as itself, not followed (FILE_FLAG_OPEN_REPARSE_POINT): the handle then says
+    // it is no regular file, and it is refused; a pipe is no file of a folder there, and a folder is not opened as a file)
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut o, OPEN_REPARSE_POINT);
     o.open(path)
 }
+
+/// Windows' FILE_FLAG_OPEN_REPARSE_POINT.
+#[cfg(windows)]
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// What a file's open failed with, in words: a link that is not followed, a file that is not there, or the system's word.
 fn open_words(shown: &str, e: &std::io::Error) -> String {
@@ -365,6 +373,17 @@ pub fn read_in(dir: &Path, name: &str, until: std::time::Instant) -> std::result
 #[cfg(not(unix))]
 pub fn read_in(dir: &Path, name: &str, until: std::time::Instant) -> std::result::Result<Adapter, String> {
     let at = dir.join(name);
+    // (the folder looked at without following a link or a junction; each file is then opened as itself, a reparse point refused on its handle,
+    // `open_no_wait`. Windows has no open relative to a folder's handle here, so the folder is checked by its path, once)
+    match std::fs::symlink_metadata(&at) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{name}: a link (or not a folder), which is not followed: an adapter loaded while the server runs is read only from within its directory"
+            ))
+        }
+        Err(e) => return Err(open_words(name, &e)),
+    }
     let mut read = Vec::new();
     for (file, most) in [(CONFIG, MOST_CONFIG), (WEIGHTS, MOST_WEIGHTS)] {
         let shown = format!("{name}/{file}");
@@ -1893,7 +1912,12 @@ mod tests {
         let open = |p: &Path| open_no_wait(p).unwrap();
         assert_eq!(read_handle(open(&d.join("f")), "f", 10, later).unwrap(), b"0123456789");
         assert!(read_handle(open(&d.join("f")), "f", 9, later).unwrap_err().contains("10 bytes, past the 9"));
-        assert!(read_handle(open(&d.join("a")), "a", 9, later).unwrap_err().contains("not a regular file"));
+        // (a folder: refused on its handle, or, where the system does not open a folder as a file (Windows), by the open itself)
+        match open_no_wait(&d.join("a")) {
+            Ok(f) => assert!(read_handle(f, "a", 9, later).unwrap_err().contains("not a regular file")),
+            Err(e) if cfg!(windows) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}"),
+            Err(e) => panic!("a folder's open: {e}"),
+        }
         let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
         assert!(read_handle(open(&d.join("f")), "f", 10, past).unwrap_err().contains("not read within"));
         #[cfg(unix)]
