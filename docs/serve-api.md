@@ -172,7 +172,8 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
   keeps the mode its umask gives). The socket is made inside a fresh folder of mode 0700 in its own folder, which only the account can enter; it is bound there, given
   mode 0600 and checked (a socket, the account's, 0600), and then given its name by a hard link, which takes a name that is not there and never replaces one that is; the
   private name and folder are taken away. A start that was killed in that moment can leave its private folder (`.g` and 8 hex digits, empty, mode 0700) beside the
-  socket: a later start takes away such folders of the account's that are empty and over a minute old, following no link and touching nothing else. A file
+  socket: a later start takes away such folders of the account's that are over a minute old and empty, or hold only their socket that nobody answers on
+  (taken away first, as a stale socket at the path is), following no link and touching nothing else. A file
   system that takes no hard link to a socket is refused in words. Each connection's account is checked to be the
   server's (or root's) beside the mode.
 - Its folder is resolved first (links followed, once) and the socket is made at the resolved path. That folder and every folder above it up to `/` must be the
