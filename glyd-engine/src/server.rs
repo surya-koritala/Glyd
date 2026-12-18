@@ -6818,6 +6818,25 @@ pub(crate) mod tests {
         assert!(code != 413 && code != 503, "{code} {body}");
     }
 
+    /// A text past the tokenizing bound is served where the request asks for it to be truncated, and refused where it does not (#1156): 140,000 words with
+    /// `truncate_prompt_tokens` 8, kept from the end (the default) and from the start, each answered 200 with the words dropped said.
+    #[test]
+    fn a_long_text_asked_to_be_truncated_is_served_and_one_that_is_not_refused() {
+        let addr = serve_fake(Fake::new(64, 32), None, 1);
+        let text = " w1 w2".repeat(70_000);
+        for side in ["left", "right"] {
+            let body = format!(r#"{{"prompt":"{text}","max_tokens":1,"truncate_prompt_tokens":8,"truncation_side":"{side}"}}"#);
+            let (code, b) = call(addr, "/v1/completions", &body);
+            assert!(code == 200, "{side}: {code} {}", &b[..b.len().min(300)]);
+            let v = json::parse(&b).unwrap();
+            let dropped = at(&v, &["truncated", "tokens"]).as_u64().unwrap_or(0);
+            assert!(dropped.abs_diff(140_000 - 8) < 1_400, "{side}: {dropped}");
+            assert_eq!(at(&v, &["usage", "prompt_tokens"]).as_u64(), Some(8), "{b}");
+        }
+        let (code, b) = call(addr, "/v1/completions", &format!(r#"{{"prompt":"{text}","max_tokens":1}}"#));
+        assert!(code == 400 && b.contains("ask for it to be truncated"), "{code} {b}");
+    }
+
     pub(crate) fn call(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
