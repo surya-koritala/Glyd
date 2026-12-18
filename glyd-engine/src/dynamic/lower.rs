@@ -136,7 +136,9 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         // (a layer that shares an earlier layer's keys and values reads that layer's ring and writes none: its product is the queries alone)
         let ring = match a.kv_from {
             None => {
-                rings.push(Ring::kv(dh, nk, a.window.unwrap_or(0)));
+                // (a two-sided window's ring holds every position: an input read both ways longer than a pass has every chunk's keys there before its rows
+                // read them, `Dyn::hidden_long`)
+                rings.push(Ring::kv(dh, nk, if a.two_sided { 0 } else { a.window.unwrap_or(0) }));
                 ring_of.insert(per * l, rings.len() - 1);
                 rings.len() - 1
             }
