@@ -2466,20 +2466,55 @@ impl std::fmt::Debug for TowerDesc {
 /// number of `block` pixels (rounded half to even, a block at least); an image of more than `scale` x `scale` pixels is also cut into a grid of up to
 /// `most` slices (of the counts about its area over `scale` squared, the grid whose shape is nearest the image's, the more rows of two alike), the
 /// image resized so that each slice is such a crop of its own, the slices in row order. Each crop (the thumbnail first) is read by the tower alone,
-/// its patches of `Patches::patch` pixels cut in blocks of `block` x `block` pixels in row order, a block's in its quarters in row order (each
-/// quarter `Patches::merge` patches a side, a window of the window merge: `TowerMixer::WindowMerge`), a quarter's patches in theirs.
+/// its patches of `Patches::patch` pixels cut in blocks of `block` x `block` pixels in row order. A block is a token's patches (`Slices::cell` a
+/// side): with a window merge (`TowerMixer::WindowMerge`, the processor's "16x" mode) 4 x 4 patches, a block's in its quarters in row order (each
+/// quarter `Patches::merge` patches a side, a window of the merge), a quarter's patches in theirs; with none (the "4x" mode, MiniCPM-OCR's) 2 x 2
+/// patches, the projector's block, in their row order.
 ///
 /// In the text an image is `image[0]`, the thumbnail's tokens, `image[1]`; then each row of slices, rows apart by `newline`, a slice `slice[0]`, its
-/// tokens, `slice[1]`; a crop's tokens are its patches over 16 (the window merge's and the projector's blocks), each `Splice::image_token`. Before
-/// it, where the processor says so, the image's number in its prompt between the tokenizer's image id marks.
-#[derive(Clone, Debug, PartialEq)]
+/// tokens, `slice[1]`; a crop's tokens are its blocks, each `Splice::image_token`. Before it, where the processor says so, the image's number in its
+/// prompt between the tokenizer's image id marks. The marks are the config's (MiniCPM-V 4.7's) or, where it says none (`marks` None), the
+/// tokenizer's, which the image processor's loader reads (`vision::Prep`).
+#[derive(Clone, PartialEq)]
 pub struct Slices {
     pub scale: usize,
     pub most: usize,
     pub block: usize,
+    pub marks: Option<SliceMarks>,
+}
+
+/// The marks of an image of slices in the text (`Slices`): the thumbnail's two, a slice's two and the newline between rows of slices.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliceMarks {
     pub image: [u32; 2],
     pub slice: [u32; 2],
     pub newline: u32,
+}
+
+/// The derived form of the struct before its marks could be the tokenizer's (the digests of tests/fixtures/descriptions.json are of this text): the
+/// marks' fields where the config said them.
+impl std::fmt::Debug for Slices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Slices");
+        d.field("scale", &self.scale).field("most", &self.most).field("block", &self.block);
+        match &self.marks {
+            Some(m) => d.field("image", &m.image).field("slice", &m.slice).field("newline", &m.newline),
+            None => d.field("marks", &"tokenizer"),
+        };
+        d.finish()
+    }
+}
+
+impl Slices {
+    /// A token's patches a side (`block` over a patch's pixels): 4 where a window merge halves the rows' sides before the projector's 2 x 2, else 2.
+    pub fn cell(&self, patch: usize) -> usize {
+        self.block / patch.max(1)
+    }
+
+    /// The marks, where they are known (the config's, or the tokenizer's once the loader has read them).
+    pub fn marks(&self) -> crate::ffi::Result<SliceMarks> {
+        self.marks.ok_or_else(|| crate::ffi::Error("an image of slices whose marks were not read from the tokenizer".into()))
+    }
 }
 
 /// How an image is cut for a tower: patches of `channels` x `frames` x `patch` x `patch` pixels (a still image's pixels `frames` times over), in blocks of

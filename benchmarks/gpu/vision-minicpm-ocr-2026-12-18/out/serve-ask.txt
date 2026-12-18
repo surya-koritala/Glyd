@@ -1,0 +1,8 @@
+== glyd-penguin 2026-12-18T14:36:47Z: target/release/glyd-engine serve /home/ubuntu/glyd-scratch/vis/ocr:penguin --port 8391 --users 1 --ctx 8192 --no-draft
+gpu at the start: 0 MiB; load 2.02 4.31 15.75; containers: 
+seconds to the first answer of /v1/models: 6; gpu with the model loaded: 1802 MiB
+served as: /home/ubuntu/glyd-scratch/vis/ocr:penguin
+client rc=0
+gpu after the prompts: 1802 MiB; load 2.45 4.33 15.64
+gpu at the end: 0 MiB; containers: 
+== end 2026-12-18T14:36:56Z

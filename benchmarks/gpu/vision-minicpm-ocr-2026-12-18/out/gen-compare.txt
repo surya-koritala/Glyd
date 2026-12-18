@@ -1,0 +1,7 @@
+note: 803 prompt tokens; the class made 64, the engine 64; the same for the first 64
+shapes: 277 prompt tokens; the class made 37, the engine 37; the same for the first 37
+photo: 1334 prompt tokens; the class made 34, the engine 34; the same for the first 34
+two-images: 1063 prompt tokens; the class made 6, the engine 6; the same for the first 6
+later-turn: 828 prompt tokens; the class made 9, the engine 9; the same for the first 9
+text-only: 21 prompt tokens; the class made 17, the engine 17; the same for the first 17
+page: 1745 prompt tokens; the class made 64, the engine 64; the same for the first 64
