@@ -2206,7 +2206,7 @@ jobs:
           # gives one, and nothing here lets one become an option)
           set -f
           read -r -a words <<< "$WORDS"
-          for w in "${words[@]}"; do [[ "$w" =~ ^[a-z0-9_]+(::[a-z0-9_]+)*(::)?$ ]] || { echo "::warning::a filter '$w' that is not a module's: all"; words=(); WORDS=all; break; done
+          for w in "${words[@]}"; do [[ "$w" =~ ^[a-z0-9_]+(::[a-z0-9_]+)*(::)?$ ]] || { echo "::warning::a filter '$w' that is not a module's: all"; words=(); WORDS=all; break; }; done
           if [ "$WORDS" = all ] || [ "${#words[@]}" -eq 0 ]; then
             cargo test --profile ci -p glyd-engine --no-default-features --lib
           else
