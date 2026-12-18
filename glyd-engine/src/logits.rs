@@ -1707,6 +1707,8 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 /// passes read both ways; and of their mean-pooled vectors (an embedding's, before its projection).
 pub const EMBEDDINGGEMMA2_ROW_COSINE: f64 = 0.999;
 pub const EMBEDDINGGEMMA2_POOLED_COSINE: f64 = 0.9999;
+/// The lowest cosine of a row of an input in a pass of several (`ModelStep::hidden_batch`) to its row alone, which `embeddinggemma2_also` holds.
+pub const EMBEDDINGGEMMA2_BATCH_COSINE: f64 = 0.9999;
 
 /// EmbeddingGemma 2's case's second part: its embedding pass, read both ways (`ModelStep::hidden`: every row's keys within the two-sided window of its own
 /// position in the sliding layers, every key in the global one), against the CPU reference's (`RefModel::hidden_rows`), on the fixture's prompt and on the
@@ -1748,6 +1750,33 @@ fn embeddinggemma2_also(dir: &Path, fx: &Fixture, lb: &LevelBound) -> Result<boo
         );
         ok &= held;
     }
+    // (several inputs in one pass, `ModelStep::hidden_batch`: each input's rows its own alone, within the kernels' sums of more rows; and the time of a pass
+    // of one short input against one of eight, which the scheduler's wait to fill a pass is set from, `sched::EMBED_WAIT`)
+    // (seven more sequences, a slot each, as a server of eight users holds)
+    e.add_seqs(7)?;
+    let batch: Vec<Vec<u32>> = vec![fx.prompt.clone(), fx.long[..30].to_vec(), fx.prompt[..7].to_vec()];
+    let together = e.hidden_batch(&batch, true)?;
+    let mut low = 1f64;
+    for (t, rows) in batch.iter().zip(&together) {
+        let alone = e.hidden(t, true)?;
+        low = rows.chunks(h).zip(alone.chunks(h)).map(|(a, b)| cosine(a, b)).fold(low, f64::min);
+    }
+    let held = low >= EMBEDDINGGEMMA2_BATCH_COSINE;
+    println!(
+        "     {} three inputs in one pass: each row against the input's alone, lowest cosine {low:.7} (bound {EMBEDDINGGEMMA2_BATCH_COSINE})",
+        if held { "ok  " } else { "FAIL" }
+    );
+    ok &= held;
+    let short: Vec<Vec<u32>> = (0..8).map(|k| fx.long[k * 8..k * 8 + 8].to_vec()).collect();
+    let time = |e: &mut crate::dynamic::Dyn, inputs: &[Vec<u32>]| -> Result<f64> {
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            e.hidden_batch(inputs, true)?;
+        }
+        Ok(t.elapsed().as_secs_f64() / 20.0 * 1e3)
+    };
+    let (one, eight) = (time(&mut e, &short[..1])?, time(&mut e, &short)?);
+    println!("     (information) a pass of one input of 8 tokens {one:.2} ms, of eight such inputs {eight:.2} ms");
     // (read both ways: the first token's row moves with a later token's, where a pass in order leaves it)
     let toks = fx.prompt.clone();
     let mut later = toks.clone();
