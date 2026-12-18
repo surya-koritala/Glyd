@@ -235,6 +235,7 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 | `glyd_gpu_memory_used_bytes{gpu}`, `glyd_gpu_memory_total_bytes{gpu}` | gauge | the computer's GPU memory by `nvidia-smi` (read at most every 5 s; left out where there is none) |
 | `glyd_ready`, `glyd_draining`, `glyd_uptime_seconds`, `glyd_build_info{version,model}` | gauge | the server's own state |
 | `glyd_step_seconds`, `glyd_watchdog_bound_seconds` | gauge | how long the scheduler's round in flight has run (0: none runs), and the step watchdog's bound past which the server ends (0: off) |
+| `glyd_stage_step_seconds` | gauge | a model split across GPUs: how long each stage's step in flight has run (0: none runs), by `stage`, `device` and `layers`; watched against the same bound |
 | `glyd_grammar_compiles_total{outcome}`, `glyd_grammar_cache_hits_total` | counter | grammars of replies compiled (`compiled`, `failed`), and those found in the cache and not compiled again (from the first grammar on) |
 
 `glyd service` answers `/ready` and `/metrics` with its own state (`glyd_service_models_loaded`, requests, refusals, in flight); a model's tokens and latencies are on that model's own `glyd serve`.
@@ -249,8 +250,12 @@ have read 2,048 tokens, else the plan's kept runs on this GPU, else an assumed 2
 turns it off. No request a healthy server takes can make a round pass it: a scheduler's round reads at most a prompt chunk, an embedding request's inputs are
 each a round of their own (and at most `--max-client-batch-size` of them, 2,048, and `--max-client-batch-tokens` tokens, 300,000, in one request), and
 neither a chunk nor an input is longer than the context. The timer runs only around the scheduler's rounds, which begin after the load and the graphs its
-start captures: neither is timed. Each round of a model split across GPUs in one process is timed whole, every stage in it; a model's ranges served by
-processes of their own (`rangeworker`) are not watched. Not run yet: an hour of long prompts on a large node with no watchdog exit.
+start captures: neither is timed. A model split across GPUs in one process (`--split`) runs each stage on a thread of its own, and each stage's step is
+timed there too, against the same bound: the watchdog fires on whichever stage's step passes it, its words and the crash record name that stage (`stage 2 of 4
+(GPU 1, layers 12..24) has run its step 312 s and has not ended it`), and `/metrics` has each stage's step as `glyd_stage_step_seconds{stage,device,layers}`.
+A stage's load is not timed. A model's ranges served by processes of their own under `glyd cluster` are watched by their stage's daemon: each engine call of a
+request is bounded (75 s), and an engine silent past it is ended and started again. Not run yet: an hour of long prompts on a large node with no watchdog
+exit, and a stage stuck on a machine with several GPUs (the stage timers are held by the tests on the made-up model).
 
 Steps. Each step of the scheduler is one model pass: the rows that decode (a token of a sequence each) and the prompt chunks that run with them. Its
 figures are what a fleet planner fits a model of a step's time to (Dynamo's planner reads the same of each step: its time, its prompt tokens and the

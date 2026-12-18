@@ -1313,9 +1313,6 @@ impl MoeLayer {
             }
             Ok(())
         };
-        if w.up.tp_rows > 0 && cfg.fused() != 0 {
-            return err("experts sliced across GPUs with the activation in the first product: its gate and up rows are on different GPUs");
-        }
         shape(&w.up, "first matrix", up_rows, hidden)?;
         match &w.down {
             Down::Block(d) => shape(d, "second matrix", hidden, inter)?,
@@ -2823,9 +2820,12 @@ unsafe fn moe_tp(
         return lib.moe(&st.pack, e, x, t, k, first, plan, act, wts, ids, y, ws.ptr, ws.bytes, sc.done.ptr, s, whole);
     }
     let c = crate::dynamic::tp::comm().ok_or_else(|| crate::ffi::Error("experts sliced across GPUs, on a thread of no group of them".into()))?;
-    let tmp = c.temp(s, rows * st.rows * 2)?;
+    // (the first product with the activation in it: this GPU holds its rows of the gate's half and the same of the up's (src/dynamic/experts.rs), so it
+    // writes its slice of the activation's rows, half its rows wide, gathered into the activation's whole rows)
+    let (mine, all) = if first && act != 0 { (st.rows / 2, st.tp_rows / 2) } else { (st.rows, st.tp_rows) };
+    let tmp = c.temp(s, rows * mine * 2)?;
     lib.moe(&st.pack, e, x, t, k, first, plan, act, wts, ids, tmp, ws.ptr, ws.bytes, sc.done.ptr, s, whole)?;
-    c.gather(s, tmp, rows, st.rows, y, st.tp_rows)
+    c.gather(s, tmp, rows, mine, y, all)
 }
 
 /// `MoeLayer::route` for a layer whose router is given apart from its experts (the Hummingbird layer's, src/moe_hb.rs): the router `router` [experts, router_hidden] bf16 and its selection bias and per-expert scale where there are

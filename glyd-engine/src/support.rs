@@ -431,7 +431,9 @@ pub static TABLE: [Support; 18] = [
         experts_in_ram_levels: PENGUIN,
         drafts: false,
         // (the dense layout's loader keeps its last layers' matrices in the computer's memory: src/dynamic/qwen35.rs `stage`)
-        route: Route { bf16_twelve: true, expert_cache: ExpertCache::Release, dense_in_ram: true, ..ONE_GPU },
+        // (every layer across GPUs where a development build asks for it, GLYD_TP=1: its loader slices its matrices; held on small random models, each reply
+        // the one-GPU reply, its logits not to the bit)
+        route: Route { bf16_twelve: true, expert_cache: ExpertCache::Release, dense_in_ram: true, across: Across::Asked, ..ONE_GPU },
         saves: Some(SAVED),
         lossy: Some(Lossy { kind: Kind::Qwen35, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: described, lossless_experts: false }),
     },
