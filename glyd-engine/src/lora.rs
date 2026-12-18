@@ -1915,7 +1915,8 @@ mod tests {
         // (a folder: refused on its handle, or, where the system does not open a folder as a file (Windows), by the open itself)
         match open_no_wait(&d.join("a")) {
             Ok(f) => assert!(read_handle(f, "a", 9, later).unwrap_err().contains("not a regular file")),
-            Err(e) => assert!(cfg!(windows), "{e}"),
+            Err(e) if cfg!(windows) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}"),
+            Err(e) => panic!("a folder's open: {e}"),
         }
         let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
         assert!(read_handle(open(&d.join("f")), "f", 10, past).unwrap_err().contains("not read within"));
