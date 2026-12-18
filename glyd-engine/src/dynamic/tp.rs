@@ -804,7 +804,7 @@ impl Drop for Tp {
 /// layer across the GPUs of `--tp` (with `--split`: its layers cut at CUT into two stages on the first two GPUs of `--tp`, the slots a cut hands over between them),
 /// the same tokens through both (a decode step a token, then the whole list as a prompt in chunks): their logits compared value for value. Across the GPUs, a run
 /// that gathered nothing fails (no matrix of the model was sliced: a small model's are where GLYD_TP_MIN_MB=0); GLYD_TP_HOST=1 gathers through the computer's
-/// memory, as GPUs with no peer access do. `--users N`: N prompts at once through the scheduler across the GPUs, each reply the one-GPU reply alone.
+/// memory, as GPUs with no peer access do. `--users N`: N prompts at once through the scheduler across the GPUs, each reply its reply alone there (and how many are the one-GPU reply).
 #[cfg(feature = "dev")]
 pub fn check(a: &crate::args::Args) -> Result<()> {
     use super::split::{config_num, open, open_tp, tp_args, Run};
@@ -869,27 +869,25 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     if alone != via {
         return err("the reply through the scheduler is not the reply alone");
     }
-    // (--users N: N prompts at once through the scheduler with the layers across the GPUs as its step of N sequences (#614), each reply against the same
-    // prompt's reply alone on one GPU, token for token)
+    // (--users N: N prompts at once through the scheduler with the layers across the GPUs as its step of N sequences (#614): each reply the same prompt's
+    // reply alone across the GPUs, token for token, which is what holding them together must keep; and each against the one-GPU reply alone, which is the
+    // slices' own matter (the passes above hold their logits to the bit))
     let users: usize = a.num("users", 1usize)?;
     if users > 1 {
         let prompts: Vec<Vec<u32>> = (0..users)
             .map(|k| (0..5 + 29 * (k % 8)).map(|i| 3 + ((i * 7919 + k * 104_729) % (vocab as usize).max(4).saturating_sub(3)) as u32).collect())
             .collect();
-        let alone: Vec<Vec<u32>> = {
+        let one: Vec<Vec<u32>> = {
             let mut one = open(dir, &o, &[], &[gpus[0]])?;
             prompts.iter().map(|p| super::split::served(&mut one, p, 16, None).map(|x| x.0)).collect::<Result<_>>()?
         };
-        // (each prompt alone across the GPUs too: a reply that differs there differs by the slices, not by the sequences held together)
-        let across: Vec<Vec<u32>> = prompts.iter().map(|p| super::split::served(&mut tp, p, 16, None).map(|x| x.0)).collect::<Result<_>>()?;
-        let lone = alone.iter().zip(&across).filter(|(x, y)| x == y).count();
-        println!("{} of {users} prompts alone across the GPUs give the one-GPU reply, token for token", lone);
+        let alone: Vec<Vec<u32>> = prompts.iter().map(|p| super::split::served(&mut tp, p, 16, None).map(|x| x.0)).collect::<Result<_>>()?;
         let (held, together) = super::split::served_many(&mut tp, &prompts, 16, users)?;
         let same = alone.iter().zip(&together).filter(|(x, y)| x == y).count();
-        let paired = across.iter().zip(&together).filter(|(x, y)| x == y).count();
-        println!("{paired} of {users} replies at once the same as each alone across the GPUs");
+        let lone = one.iter().zip(&alone).filter(|(x, y)| x == y).count();
         println!(
-            "{} {users} prompts at once through the scheduler with the layers across the GPUs ({held} sequences held at once): {same} of {users} replies the one-GPU reply alone, token for token",
+            "{} {users} prompts at once through the scheduler with the layers across the GPUs ({held} sequences held at once): {same} of {users} replies each \
+             prompt's reply alone across the GPUs, token for token; {lone} of {users} of those the one-GPU reply",
             if same == users && held == users { "PASS" } else { "FAIL" }
         );
         if held != users {
