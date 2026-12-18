@@ -6000,7 +6000,7 @@ pub(crate) mod tests {
 
     /// The first call of a `between` for `beside` that takes `host` at the port given and holds it, on a thread of its own as another program would: the
     /// clash a test forces. The ports taken are kept in `held` (so that they stay taken).
-    pub(crate) fn clash_once(host: &'static str, held: &std::sync::Mutex<Vec<std::net::TcpListener>>) -> impl FnMut(u16) + '_ {
+    pub(crate) fn clash_once<'a>(host: &'static str, held: &'a std::sync::Mutex<Vec<std::net::TcpListener>>) -> impl FnMut(u16) + 'a {
         let mut first = true;
         move |port| {
             if std::mem::take(&mut first) {
