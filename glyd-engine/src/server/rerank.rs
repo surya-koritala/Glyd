@@ -252,32 +252,48 @@ fn rerank(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(Stri
     // (the highest first; equal scores in the documents' order)
     order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
     order.truncate(top);
-    if tei {
-        let text = tei_text;
-        let list: Vec<String> = order
-            .iter()
-            .map(|&i| {
-                let t = if text { format!(",\"text\":{}", jstr(&docs[i])) } else { String::new() };
-                format!("{{\"index\":{i},\"score\":{}{t}}}", num(scores[i]))
-            })
-            .collect();
-        return Ok((format!("[{}]", list.join(",")), c));
+    let id = jstr(&next_id("rerank"));
+    Ok((rerank_body(tei, if tei { tei_text } else { with_docs }, &docs, &scores, &order, &model, &id, used), c))
+}
+
+/// The rerank answer, written once into one string of the room it takes (#1156): each document echoed is written into it as it is quoted, one at a
+/// time, so that what the answer holds while it is made is the answer and one document, as it is counted (`echo`), not each result and their join
+/// beside it. `tei`: TEI's list (its `text` where `echo`), else vLLM's and Jina's object (each `document` where `echo`).
+#[allow(clippy::too_many_arguments)]
+fn rerank_body(tei: bool, echo: bool, docs: &[String], scores: &[f32], order: &[usize], model: &str, id: &str, used: usize) -> String {
+    use std::fmt::Write;
+    let quoted: usize = if echo { order.iter().map(|&i| docs[i].len() + 2).sum() } else { 0 };
+    let mut out = String::with_capacity(quoted + order.len() * (ITEM + FLOAT_BYTES) + model.len() + id.len() + 160);
+    if !tei {
+        let _ = write!(out, "{{\"id\":{id},\"object\":\"list\",\"model\":{model},\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used}}},\"results\":");
     }
-    let results: Vec<String> = order
-        .iter()
-        .map(|&i| {
-            let d = if with_docs { format!(",\"document\":{{\"text\":{}}}", jstr(&docs[i])) } else { String::new() };
-            format!("{{\"index\":{i}{d},\"relevance_score\":{}}}", num(scores[i]))
-        })
-        .collect();
-    Ok((
-        format!(
-            "{{\"id\":{},\"object\":\"list\",\"model\":{model},\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used}}},\"results\":[{}]}}",
-            jstr(&next_id("rerank")),
-            results.join(",")
-        ),
-        c,
-    ))
+    out.push('[');
+    for (n, &i) in order.iter().enumerate() {
+        if n > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"index\":{i}");
+        if tei {
+            let _ = write!(out, ",\"score\":{}", num(scores[i]));
+            if echo {
+                out.push_str(",\"text\":");
+                out.push_str(&jstr(&docs[i]));
+            }
+        } else {
+            if echo {
+                out.push_str(",\"document\":{\"text\":");
+                out.push_str(&jstr(&docs[i]));
+                out.push('}');
+            }
+            let _ = write!(out, ",\"relevance_score\":{}", num(scores[i]));
+        }
+        out.push('}');
+    }
+    out.push(']');
+    if !tei {
+        out.push('}');
+    }
+    out
 }
 
 /// vLLM's `/score`: pairs of the two sides (one against each of the other, or each with its own), each pair's score in order.
@@ -665,6 +681,26 @@ mod tests {
         let w: Vec<f32> = (0..WIDE * FAKE_WIDTH).map(|i| (i % 13) as f32 * 0.37 - 2.1).collect();
         let dense = crate::embed::tests::safetensors(&[("linear.weight", &[WIDE as u64, FAKE_WIDTH as u64], &w)]);
         serve_release(&files, &[("2_Dense/model.safetensors", dense)], 64, None)
+    }
+
+    /// The rerank answer is written once into a string of the room it takes (#1156): three documents of 4 MiB echoed make one answer whose room is
+    /// what it holds (no growing, no copies of each result beside it), in vLLM's and TEI's forms, each the same JSON as the results' list says.
+    #[test]
+    fn a_rerank_answer_that_echoes_long_documents_is_made_once() {
+        let docs: Vec<String> = (0..3).map(|k| format!("{k}").repeat(4 << 20)).collect();
+        let (scores, order) = (vec![0.5f32, 0.9, 0.1], vec![1usize, 0, 2]);
+        for tei in [false, true] {
+            let body = rerank_body(tei, true, &docs, &scores, &order, "\"m\"", "\"id\"", 7);
+            assert!(body.capacity() >= body.len() && body.capacity() < body.len() + 4096, "room {} for {}", body.capacity(), body.len());
+            let v = parse(&body);
+            let list = if tei { v.clone() } else { v.get("results").unwrap().clone() };
+            let first = &list.as_array().unwrap()[0];
+            assert_eq!(first.get("index").and_then(Value::as_u64), Some(1));
+            let text = if tei { first.get("text") } else { first.get("document").and_then(|d| d.get("text")) };
+            assert_eq!(text.and_then(Value::as_str).map(str::len), Some(4 << 20));
+        }
+        let plain = rerank_body(false, false, &docs, &scores, &order, "\"m\"", "\"id\"", 7);
+        assert!(plain.len() < 1024 && !plain.contains("document"), "{plain}");
     }
 
     /// The reviewer's first case on `path`: one request of 2,048 short texts (`body`) to a client that reads nothing. While it does not read, its address's

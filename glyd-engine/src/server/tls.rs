@@ -975,7 +975,13 @@ pub(crate) mod tests {
 
     /// The times of the slow peers' servers: a handshake of 0.5 s, a request's head and body of 1.5 s each.
     pub(crate) fn short_times() -> crate::server::Times {
-        crate::server::Times { handshake: Duration::from_millis(500), head: Duration::from_millis(1500), body: Duration::from_millis(1500), idle: S(5) }
+        crate::server::Times {
+            handshake: Duration::from_millis(500),
+            head: Duration::from_millis(1500),
+            body: Duration::from_millis(1500),
+            idle: S(5),
+            write: crate::server::WRITE_TIMEOUT,
+        }
     }
 
     const S: fn(u64) -> Duration = Duration::from_secs;

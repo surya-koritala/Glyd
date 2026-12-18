@@ -95,14 +95,27 @@ fn tokens_of(sh: &Shared, spec: &Spec, inputs: Vec<Input>, prompt: &str, special
 pub(super) fn vectors(sh: &Shared, tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32>>) -> std::result::Result<Vec<Vec<f32>>, (u16, String)> {
     held_to(sh.rt.admission(), &inputs)?;
     let (out, back) = std::sync::mpsc::channel();
-    tx.send(Job::Embed(crate::sched::Embed { inputs, both_ways: spec.both_ways, out })).map_err(|_| (503, "the engine is not running".to_string()))?;
-    let rows = match back.recv() {
-        Ok(Ok(rows)) => rows,
-        Ok(Err(e)) => return Err((failure_status(&e), e.msg)),
-        Err(_) => return Err((500, "the engine dropped the request".to_string())),
-    };
-    rows.iter().map(|r| spec.pool(r).map_err(|e| (500, e.msg))).collect()
+    // (each input pooled on the engine's thread as soon as its pass gives its rows (`server::embed_each`): the request holds its vectors while its other
+    // inputs run, not every token's row, #1156; the model's own spec read from its context, not copied with its Dense modules for each request; another
+    // (a test's) copied; a pooling that fails is the server's own fault, 500)
+    let rt = sh.rt.clone();
+    let own = (!rt.embedding.get().is_some_and(|s| std::ptr::eq(s, spec))).then(|| spec.clone());
+    let pool: crate::sched::Pool = Box::new(move |_, rows| {
+        let spec = own.as_ref().or(rt.embedding.get()).ok_or_else(|| crate::ffi::Error(format!("{POOL_FAILED}the model's pooling is not set")))?;
+        spec.pool(&rows).map_err(|e| crate::ffi::Error(format!("{POOL_FAILED}{}", e.msg)))
+    });
+    tx.send(Job::Embed(crate::sched::Embed { inputs, both_ways: spec.both_ways, out, pool: Some(pool) }))
+        .map_err(|_| (503, "the engine is not running".to_string()))?;
+    match back.recv() {
+        Ok(Ok(vectors)) => Ok(vectors),
+        Ok(Err(e)) if e.msg.starts_with(POOL_FAILED) => Err((500, e.msg[POOL_FAILED.len()..].to_string())),
+        Ok(Err(e)) => Err((failure_status(&e), e.msg)),
+        Err(_) => Err((500, "the engine dropped the request".to_string())),
+    }
 }
+
+/// How a pooling's failure is told apart from the engine's on its way back (`vectors`).
+const POOL_FAILED: &str = "pool failed: ";
 
 /// The operator's bounds of one request's inputs (`ops::Admission::max_inputs`, `max_input_tokens`): 413 in words past either. Each input is its own pass
 /// (and its own round of the step watchdog), bounded by the context; these bound how long one request holds the engine.

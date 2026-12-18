@@ -27,6 +27,16 @@ static REQUESTS: AtomicU64 = AtomicU64::new(0);
 const BODY_BUDGET_BYTES: usize = 1 << 30;
 static BODY_BUDGET: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(BODY_BUDGET_BYTES)));
 
+/// The slowest a client may read an answer of a stated length (bytes a second), past a write's time: its whole write's deadline (`whole_write`).
+pub(crate) const READ_RATE_LEAST: u64 = 1 << 20;
+
+/// The time an answer of `len` bytes is written in whole from its head (#1156): a write's time (`least`, `WRITE_TIMEOUT`), or the time to read it at
+/// `READ_RATE_LEAST` where that is longer. A client that reads one byte a second holds the answer no longer than this, not a write's time for each piece
+/// it takes.
+pub(crate) fn whole_write(least: Duration, len: usize) -> Duration {
+    least.max(Duration::from_secs(len as u64 / READ_RATE_LEAST))
+}
+
 /// How much a client may send while its answer is made (the beginning of its next request): past it the connection is let go.
 const PIPELINE_CAP: usize = MAX_HEAD;
 
@@ -248,6 +258,8 @@ struct Framing {
     length: Option<usize>,
     /// The head, with its `Connection: close` made `keep-alive` where the connection is kept.
     head: Vec<u8>,
+    /// The length the answer states, kept or not (its whole write's deadline is from it: `whole_write`).
+    stated: Option<usize>,
 }
 
 /// The head of an answer (up to and including its blank line) read for how its body is framed; `keep` says the request wanted the connection kept.
@@ -267,7 +279,7 @@ fn framing(head: &[u8], keep: bool, head_request: bool) -> Framing {
     // (an answer to HEAD says a length and sends none)
     let length = if head_request { Some(0) } else { length.filter(|_| !chunked) };
     let head = if kept { text.replacen("Connection: close", "Connection: keep-alive", 1).into_bytes() } else { head.to_vec() };
-    Framing { length: length.filter(|_| kept), head }
+    Framing { length: length.filter(|_| kept), stated: length, head }
 }
 
 /// One connection, for as many requests as it keeps: its socket's halves (or its TLS stream's), the address it came from, and the client its requests are counted
@@ -466,6 +478,9 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let mut tmp = [0u8; 4096];
         let mut keep = false;
         let mut client_ok = true;
+        // (an answer of a stated length is written whole by a deadline from its head, `whole_write`: a client that reads a byte at a time does not hold it,
+        // its thread and its counted bytes past that; an answer that streams is held to each write's time, as it is paced by what makes it)
+        let mut until: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
                 chunk = rx.recv() => {
@@ -479,6 +494,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                             let f = framing(&all[..e], !wants_close && !ctx.life.leaving(), head_request);
                             keep = f.length.is_some();
                             body_left = f.length.map(|l| l.saturating_sub(all.len() - e));
+                            until = f.stated.map(|l| tokio::time::Instant::now() + whole_write(ctx.times.write, l));
                             status = std::str::from_utf8(&all[..e]).ok().and_then(|h| h.split(' ').nth(1)).and_then(|c| c.parse().ok());
                             if keep_out > 0 {
                                 out_chunked = String::from_utf8_lossy(&all[..e]).to_ascii_lowercase().contains("\r\ntransfer-encoding: chunked");
@@ -503,7 +519,14 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                             chunk
                         }
                     };
-                    if timeout(WRITE_TIMEOUT, wr.write_all(&out)).await.map_or(true, |r| r.is_err()) {
+                    // (past the whole write's deadline, nothing more is written: a write that the socket takes at once would not time out)
+                    if until.is_some_and(|u| tokio::time::Instant::now() >= u) {
+                        client_ok = false;
+                        break;
+                    }
+                    let each = tokio::time::Instant::now() + ctx.times.write;
+                    let by = until.map_or(each, |u| u.min(each));
+                    if tokio::time::timeout_at(by, wr.write_all(&out)).await.map_or(true, |r| r.is_err()) {
                         client_ok = false;
                         break;
                     }

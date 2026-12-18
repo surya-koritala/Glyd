@@ -422,6 +422,48 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
     }
 }
 
+/// An embedding request's inputs, each its own pass and its own round of the watchdog (a request of many inputs is many rounds, none longer than one
+/// input's pass, which the context bounds), each input's rows made into what is kept of them (`Embed::pool`: its pooled vector) as soon as its pass gives
+/// them, so that the request holds its earlier inputs' vectors while its later ones run, not every token's row (#1156). The first failure ends it.
+pub(crate) fn embed_each<M: crate::sched::ModelStep>(sched: &mut crate::sched::Sched<M>, rt: &crate::runtime::context::Context, e: crate::sched::Embed) {
+    let mut kept = Vec::with_capacity(e.inputs.len());
+    let mut failed = None;
+    for (i, input) in e.inputs.into_iter().enumerate() {
+        let (one, back) = std::sync::mpsc::channel();
+        {
+            let _timed = rt.watch.round();
+            sched.embed(crate::sched::Embed { inputs: vec![input], both_ways: e.both_ways, out: one, pool: None });
+        }
+        let rows = match back.recv() {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                failed = Some(err);
+                break;
+            }
+            Err(_) => {
+                failed = Some(crate::ffi::Error("the engine dropped the input".into()));
+                break;
+            }
+        };
+        for r in rows {
+            match &e.pool {
+                Some(pool) => match pool(i, r) {
+                    Ok(v) => kept.push(v),
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
+                },
+                None => kept.push(r),
+            }
+        }
+        if failed.is_some() {
+            break;
+        }
+    }
+    let _ = e.out.send(failed.map_or(Ok(kept), Err));
+}
+
 /// A body's bound in words, as a refusal says it: MiB where it is a whole number of them, else bytes.
 pub(crate) fn body_bound(most: usize) -> String {
     if most % (1 << 20) == 0 {
@@ -4183,11 +4225,13 @@ pub(crate) struct Times {
     pub head: Duration,
     pub body: Duration,
     pub idle: Duration,
+    /// An answer's write: each piece's, and the least an answer of a stated length is written in whole by (`frontend::whole_write`).
+    pub write: Duration,
 }
 
 impl Default for Times {
     fn default() -> Times {
-        Times { handshake: HANDSHAKE_TIMEOUT, head: HEAD_TIMEOUT, body: BODY_TIMEOUT, idle: IDLE }
+        Times { handshake: HANDSHAKE_TIMEOUT, head: HEAD_TIMEOUT, body: BODY_TIMEOUT, idle: IDLE, write: WRITE_TIMEOUT }
     }
 }
 
@@ -5722,29 +5766,7 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                     Job::Seq(sub) => sched.submit(sub),
                     // (an embedding request's inputs, each its own pass and its own round of the watchdog: a request of many inputs is many rounds, none
                     // longer than one input's pass, which the context bounds)
-                    Job::Embed(e) => {
-                        let mut rows = Vec::with_capacity(e.inputs.len());
-                        let mut failed = None;
-                        for input in e.inputs {
-                            let (one, back) = std::sync::mpsc::channel();
-                            {
-                                let _timed = rt.watch.round();
-                                sched.embed(crate::sched::Embed { inputs: vec![input], both_ways: e.both_ways, out: one });
-                            }
-                            match back.recv() {
-                                Ok(Ok(mut r)) => rows.append(&mut r),
-                                Ok(Err(err)) => {
-                                    failed = Some(err);
-                                    break;
-                                }
-                                Err(_) => {
-                                    failed = Some(crate::ffi::Error("the engine dropped the input".into()));
-                                    break;
-                                }
-                            }
-                        }
-                        let _ = e.out.send(failed.map_or(Ok(rows), Err));
-                    }
+                    Job::Embed(e) => embed_each(&mut sched, &rt, e),
                     // (a save copies the blocks of one conversation, a restore puts a file's in the host tier: each one round of the watchdog, bounded by the
                     // context and the tier's bytes)
                     Job::Kv(k) => {
@@ -6705,6 +6727,33 @@ pub(crate) mod tests {
     }
 
     /// A request and its whole answer: (status, the body, with a chunked body put together).
+    /// An embedding request's inputs are made into their vectors as their passes give their rows (#1156, `embed_each`): each input is pooled once, in
+    /// order, as soon as its own pass is done (before the next input runs), so that what is kept is the vectors; a pooling that fails ends the request.
+    #[test]
+    fn an_embedding_requests_inputs_are_pooled_as_their_passes_give_them() {
+        let rt = crate::runtime::context::Context::new();
+        let mut s = crate::sched::Sched::new(Fake::new(64, 32), 1);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inputs: Vec<Vec<u32>> = (0..4u32).map(|k| (1..=10 + k).collect()).collect();
+        let (out, back) = std::sync::mpsc::channel();
+        let log = seen.clone();
+        let pool: crate::sched::Pool = Box::new(move |i, rows: Vec<f32>| {
+            log.lock().unwrap().push((i, rows.len()));
+            Ok(vec![i as f32, rows.len() as f32])
+        });
+        embed_each(&mut s, &rt, crate::sched::Embed { inputs: inputs.clone(), both_ways: true, out, pool: Some(pool) });
+        let got = back.try_recv().unwrap().unwrap();
+        let width = crate::sched::tests::hidden_of(&inputs[0], true).len() / inputs[0].len();
+        assert_eq!(got, (0..4).map(|i| vec![i as f32, (inputs[i].len() * width) as f32]).collect::<Vec<_>>());
+        let order: Vec<usize> = seen.lock().unwrap().iter().map(|x| x.0).collect();
+        assert_eq!(order, vec![0, 1, 2, 3], "each input pooled once, in order");
+        // (a pooling that fails ends the request with its error)
+        let (out, back) = std::sync::mpsc::channel();
+        let pool: crate::sched::Pool = Box::new(|i, rows: Vec<f32>| if i == 1 { Err(crate::ffi::Error("no pooling".into())) } else { Ok(rows) });
+        embed_each(&mut s, &rt, crate::sched::Embed { inputs, both_ways: true, out, pool: Some(pool) });
+        assert!(back.try_recv().unwrap().unwrap_err().msg.contains("no pooling"));
+    }
+
     pub(crate) fn call(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
@@ -7590,7 +7639,7 @@ pub(crate) mod tests {
             tx,
             loading: Arc::new(AtomicBool::new(false)),
             life: Arc::default(),
-            times: Times { handshake: HANDSHAKE_TIMEOUT, head: long, body: long, idle: long },
+            times: Times { handshake: HANDSHAKE_TIMEOUT, head: long, body: long, idle: long, write: WRITE_TIMEOUT },
             rt: crate::runtime::context::Context::new(),
             tls: None,
             conns,
@@ -8143,7 +8192,13 @@ pub(crate) mod tests {
     fn a_slow_request_is_timed_out_as_a_whole() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let addr = listen_timed(
-            Times { handshake: HANDSHAKE_TIMEOUT, head: Duration::from_millis(300), body: Duration::from_millis(300), idle: Duration::from_secs(5) },
+            Times {
+                handshake: HANDSHAKE_TIMEOUT,
+                head: Duration::from_millis(300),
+                body: Duration::from_millis(300),
+                idle: Duration::from_secs(5),
+                write: WRITE_TIMEOUT,
+            },
             tx,
         );
         // a head that never ends
@@ -8210,7 +8265,7 @@ pub(crate) mod tests {
         raise_fd_limit(8192);
         let (tx, _rx) = std::sync::mpsc::channel();
         let long = Duration::from_secs(600);
-        let addr = listen_timed(Times { handshake: HANDSHAKE_TIMEOUT, head: long, body: long, idle: long }, tx.clone());
+        let addr = listen_timed(Times { handshake: HANDSHAKE_TIMEOUT, head: long, body: long, idle: long, write: WRITE_TIMEOUT }, tx.clone());
         let idle = idle_connections(addr, 1000);
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
@@ -8223,8 +8278,16 @@ pub(crate) mod tests {
         }
         drop(idle);
         // a connection that sent nothing is let go by its time, answered 408 or with no word
-        let addr =
-            listen_timed(Times { handshake: HANDSHAKE_TIMEOUT, head: Duration::from_secs(1), body: Duration::from_secs(1), idle: Duration::from_secs(1) }, tx);
+        let addr = listen_timed(
+            Times {
+                handshake: HANDSHAKE_TIMEOUT,
+                head: Duration::from_secs(1),
+                body: Duration::from_secs(1),
+                idle: Duration::from_secs(1),
+                write: WRITE_TIMEOUT,
+            },
+            tx,
+        );
         let mut closed = 0;
         for mut i in idle_connections(addr, 100) {
             i.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
@@ -8373,6 +8436,55 @@ pub(crate) mod tests {
             c.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n{bad}\r\n\r\n{{}}").as_bytes()).unwrap();
             assert_eq!(raw_status(&mut c).0, 400, "{bad}");
         }
+    }
+
+    /// An answer of a stated length is written in whole by its deadline from its head (#1156): a client that reads 256 KiB a second, so that each of the
+    /// server's writes goes on within its own time (10 s here), holds an answer of 24 MiB no longer than `frontend::whole_write` (24 s: 24 MiB at the least
+    /// rate of 1 MiB a second), where it would have held it 96 s; then the thread that wrote it is free and the answer is cut. The deadline itself: a write's
+    /// time, or the answer's length at the least rate.
+    #[test]
+    fn a_slow_reader_holds_an_answer_of_a_stated_length_no_longer_than_its_whole_write() {
+        assert_eq!(frontend::whole_write(Duration::from_secs(60), 1 << 20), Duration::from_secs(60));
+        assert_eq!(frontend::whole_write(Duration::from_secs(60), 128 << 20), Duration::from_secs(128));
+        assert_eq!(frontend::whole_write(Duration::from_secs(2), 8 << 20), Duration::from_secs(8));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let times = Times { write: Duration::from_secs(10), ..Times::default() };
+        let addr = listen_timed(times, tx);
+        let len = 24usize << 20;
+        let writer = std::thread::spawn(move || {
+            let Ok(Job::Http { mut s, .. }) = rx.recv_timeout(Duration::from_secs(30)) else { panic!("no request came") };
+            // (in pieces of 64 KiB, as an answer that is counted is written: `embeddings::send_counted`)
+            let _ = s.write_all(response_head(200, "application/json", "", len).as_bytes());
+            let piece = vec![b'x'; 64 << 10];
+            for _ in 0..len / piece.len() {
+                if s.write_all(&piece).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        // (64 KiB every quarter of a second: each of the server's writes goes on within its own time, the whole would take 96 s, and what the sockets hold
+        // between the two ends, some MiB, is less than what the client has not read by the deadline)
+        let t = std::time::Instant::now();
+        let mut got = 0usize;
+        let mut b = vec![0u8; 64 << 10];
+        while !writer.is_finished() {
+            match c.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+            assert!(t.elapsed() < Duration::from_secs(60), "the writer is still held after {:?}, {got} bytes read", t.elapsed());
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let took = t.elapsed();
+        assert!(took >= Duration::from_secs(22) && took < Duration::from_secs(40), "the writer was let go after {took:?}");
+        // (the rest of what reached the client read at once: the answer was cut, not written whole)
+        while let Ok(n @ 1..) = c.read(&mut b) {
+            got += n;
+        }
+        assert!(got < len, "{got} of {len} bytes came");
     }
 
     /// A client that sends more than the beginning of a next request while its answer is being made is let go, and its sequence with it (what it sent is not held without bound).

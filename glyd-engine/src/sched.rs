@@ -1136,7 +1136,13 @@ pub struct Embed {
     pub inputs: Vec<Vec<u32>>,
     pub both_ways: bool,
     pub out: Sender<Result<Vec<Vec<f32>>>>,
+    /// What each input's rows are made into as soon as its pass gives them (input `i`'s rows to its vector: the release's pooling), so that a request
+    /// holds its inputs' vectors while its other inputs run, not every token's row (#1156). None: the rows themselves are answered.
+    pub pool: Option<Pool>,
 }
+
+/// An input's rows made into what is kept of them (`Embed::pool`): its number in the request, its rows.
+pub type Pool = Box<dyn Fn(usize, Vec<f32>) -> Result<Vec<f32>> + Send>;
 
 /// The tokens of a counted reply (`sampler::Params::counted`) the scheduler makes before the request has counted them: the token of the step that runs as
 /// the count passes its budget, and the one already made when it does. A sequence that many ahead of its count is left out of the steps (`held`) until the
