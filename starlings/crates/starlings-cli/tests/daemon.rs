@@ -4107,8 +4107,9 @@ fn delay_proxy(target: std::net::SocketAddr, one_way: Duration) -> std::net::Soc
     });
     address
 }
-/// STARLINGS_RANGE_LINK_MS: a round trip added to the stages' data connections.
-#[cfg(feature = "test-backend")]
+/// STARLINGS_RANGE_LINK_MS: a round trip added to the stages' data connections (for the
+/// real-engine pipeline test, Unix only).
+#[cfg(all(feature = "test-backend", unix))]
 fn link_delay() -> Option<Duration> {
     let ms: u64 = std::env::var("STARLINGS_RANGE_LINK_MS")
         .ok()?
