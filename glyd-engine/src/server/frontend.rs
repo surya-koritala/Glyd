@@ -22,8 +22,10 @@ use tokio::time::timeout;
 /// Requests answered by the process so far: a reply's id names one of them (/v1/glyd/requests/ID finds it).
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
-/// What the server holds of requests' bodies at once (`conns::BODIES`): the bytes of a body that arrive take their share of it, held until the answer ends.
-use super::conns::BODIES as BODY_BUDGET;
+/// What the server holds of requests' bodies at once, in bytes: the bytes of a body that arrive take their share of it (held until the answer ends), so that connections without a cap do not
+/// hold more memory than this between them (the server this replaces held at most 64 connections' worth).
+const BODY_BUDGET_BYTES: usize = 1 << 30;
+static BODY_BUDGET: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(BODY_BUDGET_BYTES)));
 
 /// How much a client may send while its answer is made (the beginning of its next request): past it the connection is let go.
 const PIPELINE_CAP: usize = MAX_HEAD;
@@ -46,8 +48,6 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
     })?;
     let bound = listener.local_addr()?;
     let ctx = make(bound.port());
-    // (memory freed after requests given back once the server is idle: src/server/trim.rs)
-    super::trim::start();
     std::thread::Builder::new().name("glyd-http-accept".into()).spawn(move || {
         rt.block_on(async move {
             loop {
@@ -128,7 +128,6 @@ pub(crate) fn serve_unix(listener: std::os::unix::net::UnixListener, make: impl 
     listener.set_nonblocking(true)?;
     let listener = rt.block_on(async { tokio::net::UnixListener::from_std(listener) })?;
     let ctx = make();
-    super::trim::start();
     std::thread::Builder::new().name("glyd-http-accept".into()).spawn(move || {
         rt.block_on(async move {
             loop {

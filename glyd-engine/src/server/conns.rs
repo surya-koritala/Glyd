@@ -42,33 +42,6 @@ pub fn default_per_address(open: usize) -> usize {
 /// The bytes of request bodies one address may hold at once where the operator says no other number: a quarter of the server's 1 GiB.
 pub const BODY_PER_ADDRESS: usize = 256 << 20;
 
-/// What the server holds of requests at once, in bytes, whatever the addresses (#1156): each body's bytes as they arrive (the front end), and what a request
-/// holds beside its body that is counted (`Conns::hold`: its parsed form, what a platform's request makes of it, an embedding's answer). The shares of the
-/// addresses add up with their number; this does not. Past it a request is refused 503 (`bodies`) until others end.
-pub const BODIES_BYTES: usize = 1 << 30;
-
-/// The server's whole of `BODIES_BYTES`, a permit a byte.
-pub static BODIES: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(BODIES_BYTES)));
-
-/// Why `Conns::hold_or` found no room.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NoRoom {
-    /// The address's share of bodies (`--max-body-bytes-per-address`).
-    Address,
-    /// The server's whole (`BODIES_BYTES`).
-    Server,
-}
-
-impl NoRoom {
-    /// The refusal's reason in `glyd_requests_refused_total`.
-    pub fn reason(self) -> &'static str {
-        match self {
-            NoRoom::Address => "address_bodies",
-            NoRoom::Server => "bodies",
-        }
-    }
-}
-
 /// The connections a listener holds where its open-file limit is `files`: what is left after `KEPT_FILES`, at most `most` (and at least 16).
 pub fn open_of(files: u64, most: usize) -> usize {
     (files.saturating_sub(KEPT_FILES) as usize).clamp(16, most.max(16))
@@ -554,35 +527,23 @@ pub struct Held {
     conns: Arc<Conns>,
     key: Option<IpAddr>,
     n: usize,
-    /// The bytes taken from the server's whole (`BODIES`), given back with the share.
-    whole: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Conns {
-    /// `n` bytes held for a request from `peer` beside its body, where its address's share of bodies (`--max-body-bytes-per-address`) has room for them
-    /// and the server's whole (`BODIES`) too: None where either has not. The address's share is not counted where there is none.
+    /// `n` bytes held for a request from `peer` beside its body, where its address's share of bodies (`--max-body-bytes-per-address`) has room for them:
+    /// None where it has not. Nothing is counted where there is no share.
     pub fn hold(self: &Arc<Self>, peer: Option<IpAddr>, n: usize) -> Option<Held> {
-        self.hold_or(peer, n).ok()
-    }
-
-    /// `hold`, and where there is no room, which bound has none.
-    pub fn hold_or(self: &Arc<Self>, peer: Option<IpAddr>, n: usize) -> Result<Held, NoRoom> {
-        let whole = match u32::try_from(n) {
-            Ok(0) => None,
-            Ok(k) => Some(BODIES.clone().try_acquire_many_owned(k).map_err(|_| NoRoom::Server)?),
-            Err(_) => return Err(NoRoom::Server),
-        };
         let share = self.limits.body_per_address;
         let key = peer.map(address_of).filter(|_| share > 0);
         if let Some(k) = key {
             let mut s = self.state();
             let held = s.body_by_address.entry(k).or_insert(0);
             if held.saturating_add(n) > share {
-                return Err(NoRoom::Address);
+                return None;
             }
             *held += n;
         }
-        Ok(Held { conns: self.clone(), key, n, whole })
+        Some(Held { conns: self.clone(), key, n })
     }
 }
 
@@ -591,9 +552,6 @@ impl Held {
     pub fn shrink(&mut self, n: usize) {
         if n >= self.n {
             return;
-        }
-        if let Some(p) = self.whole.as_mut() {
-            drop(p.split(self.n - n));
         }
         if let Some(k) = self.key {
             let mut s = self.conns.state();
@@ -607,11 +565,6 @@ impl Held {
     /// The bytes counted now.
     pub fn bytes(&self) -> usize {
         self.n
-    }
-
-    /// The bytes of the server's whole (`BODIES`) this holds now.
-    pub fn server_bytes(&self) -> usize {
-        self.whole.as_ref().map_or(0, |p| p.num_permits())
     }
 }
 
@@ -760,25 +713,6 @@ mod tests {
         let t = std::time::Instant::now();
         rt.block_on(async { tokio::time::timeout(GIVE_WAY + Duration::from_secs(2), tell.closed_after()).await }).expect("ended within the bound");
         assert!(t.elapsed() >= GIVE_WAY - Duration::from_millis(50), "{:?}", t.elapsed());
-    }
-
-    /// What a request holds beside its body is counted in its address's share and in the server's whole too (#1156): the shares of many addresses add up,
-    /// the whole does not. Shrunk, both come down; with no share for the address (behind a proxy), the whole still counts it.
-    #[test]
-    fn what_a_request_holds_is_counted_in_the_servers_whole_too() {
-        let c = Conns::new(Limits { open: 64, per_address: 0, body_per_address: 1000 });
-        let mut h = c.hold_or(ip("10.0.0.1"), 800).unwrap();
-        assert_eq!((h.bytes(), h.server_bytes()), (800, 800));
-        assert_eq!(c.hold_or(ip("10.0.0.1"), 300).err(), Some(NoRoom::Address));
-        h.shrink(500);
-        assert_eq!((h.bytes(), h.server_bytes()), (500, 500));
-        let k = c.hold_or(ip("10.0.0.1"), 300).expect("room again after the shrink");
-        drop((h, k));
-        let none = Conns::new(Limits { open: 64, per_address: 0, body_per_address: 0 });
-        let h = none.hold_or(ip("10.0.0.1"), 5000).unwrap();
-        assert_eq!(h.server_bytes(), 5000, "no share: the whole still counts it");
-        assert_eq!(none.hold_or(None, BODIES_BYTES + 1).err(), Some(NoRoom::Server), "past the whole: never");
-        assert_eq!((NoRoom::Address.reason(), NoRoom::Server.reason()), ("address_bodies", "bodies"));
     }
 
     /// The shares count one IPv6 client by its /64 (or the operator's prefix), and an IPv4 address mapped into IPv6 as its IPv4 address: many addresses of
