@@ -93,36 +93,6 @@ fn tokens_of(sh: &Shared, spec: &Spec, inputs: Vec<Input>, prompt: &str, special
 /// The inputs' vectors as the release makes them (`Spec::pool`): the hidden states of each from the engine's thread, pooled here (a reranker's: its raw
 /// scores).
 pub(super) fn vectors(sh: &Shared, tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32>>) -> std::result::Result<Vec<Vec<f32>>, (u16, String)> {
-    let none = vec![0; inputs.len()];
-    vectors_after(sh, tx, spec, inputs, &none)
-}
-
-/// How many of each text input's first tokens the pooling leaves out (`Spec::prompt_skip`: its prompt's, where the release's pooling does not read a
-/// prompt), `texts` saying which inputs are texts with `prompt` before them (token ids have none); the prompt's tokens alone as the inputs' are made.
-fn skips_of(sh: &Shared, spec: &Spec, texts: &[bool], prompt: &str, special: bool) -> std::result::Result<Vec<usize>, (u16, String)> {
-    let skip = match spec.include_prompt || prompt.is_empty() {
-        true => 0,
-        false => {
-            // (the prompt's tokens as the input's are made; the last a special token the tokenizer added after it where the plain tokens end otherwise)
-            let made = sh.tok.encode_with(prompt, special).map_err(|e| (400, e.msg))?;
-            let plain = sh.tok.encode_with(prompt, false).map_err(|e| (400, e.msg))?;
-            let trailing = special && made.len() > plain.len() && made.last() != plain.last();
-            spec.prompt_skip(prompt, made.len(), trailing)
-        }
-    };
-    Ok(texts.iter().map(|&t| if t { skip } else { 0 }).collect())
-}
-
-/// `vectors` with each input's first `skips` tokens left out of the pooling (`Spec::pool_after`); an input of no token past them is 400.
-fn vectors_after(sh: &Shared, tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32>>, skips: &[usize]) -> std::result::Result<Vec<Vec<f32>>, (u16, String)> {
-    for (t, &k) in inputs.iter().zip(skips) {
-        if k > 0 && k >= t.len() && !matches!(spec.pooling, crate::embed::Pooling::Cls | crate::embed::Pooling::LastToken) {
-            return Err((
-                400,
-                format!("an input of {} tokens, all of them its prompt's, which the model's pooling leaves out: give text after the prompt", t.len()),
-            ));
-        }
-    }
     held_to(sh.rt.admission(), &inputs)?;
     let (out, back) = std::sync::mpsc::channel();
     tx.send(Job::Embed(crate::sched::Embed { inputs, both_ways: spec.both_ways, out })).map_err(|_| (503, "the engine is not running".to_string()))?;
@@ -131,7 +101,7 @@ fn vectors_after(sh: &Shared, tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32
         Ok(Err(e)) => return Err((failure_status(&e), e.msg)),
         Err(_) => return Err((500, "the engine dropped the request".to_string())),
     };
-    rows.iter().zip(skips).map(|(r, &k)| spec.pool_after(r, k).map_err(|e| (500, e.msg))).collect()
+    rows.iter().map(|r| spec.pool(r).map_err(|e| (500, e.msg))).collect()
 }
 
 /// The operator's bounds of one request's inputs (`ops::Admission::max_inputs`, `max_input_tokens`): 413 in words past either. Each input is its own pass
@@ -293,14 +263,12 @@ fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
         Some(_) => return Err((400, "input_type must be a string: the name of one of the model's prompts".to_string())),
     };
     let prompt = spec.prompt_named(named).map_err(|m| (400, m))?;
-    let texts: Vec<bool> = inputs.iter().map(|i| matches!(i, Input::Text(_))).collect();
-    let skips = skips_of(sh, spec, &texts, prompt, special)?;
     let tokens = tokens_of(sh, spec, inputs, prompt, special, false)?;
     let used: usize = tokens.iter().map(Vec::len).sum();
     let width = dims.unwrap_or_else(|| spec.dims());
     let each = ITEM + vector_bytes(width, b64);
     let c = count_answer(sh, req, tokens.len().saturating_mul(each), tokens.len().saturating_mul(spec.dims() * 4))?;
-    let found = vectors_after(sh, tx, spec, tokens, &skips)?;
+    let found = vectors(sh, tx, spec, tokens)?;
     let mut out = String::with_capacity(found.len() * each + ENVELOPE);
     out.push_str("{\"object\":\"list\",\"data\":[");
     for (i, e) in found.into_iter().enumerate() {
@@ -467,21 +435,7 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
     }
     let mut tokens = Vec::with_capacity(list.len());
     let mut texts = Vec::new();
-    // (a prompt the release's pooling leaves out: its tokens before a text's typed after it; one a template renders is not found among the input's)
-    let skip = skips_of(sh, spec, &[true], prompt, true)?[0];
-    let rendered = || {
-        (
-            400,
-            "this model's pooling leaves a prompt's tokens out (include_prompt false), which a chat template's rendering does not mark: send texts".to_string(),
-        )
-    };
-    let mut skips = Vec::with_capacity(list.len());
     for (i, x) in list.iter().enumerate() {
-        skips.push(match (kind, named_prompt, &sh.chat) {
-            (_, Some(_), _) if !spec.include_prompt && kind != "texts" => return Err(rendered()),
-            ("texts", _, _) => skip,
-            _ => 0,
-        });
         let t = match kind {
             "texts" => {
                 let text = x.as_str().ok_or((400, format!("texts[{i}] must be a string")))?;
@@ -493,14 +447,9 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
         tokens.push(t);
     }
     let most = spec.most();
-    for (t, skip) in tokens.iter_mut().zip(skips.iter_mut()) {
+    for t in tokens.iter_mut() {
         if t.is_empty() {
             return Err((400, "an input of no tokens".to_string()));
-        }
-        // (the first tokens dropped by START are the prompt's first)
-        if truncate == "START" {
-            let keep = max_tokens.unwrap_or(most).min(most);
-            *skip = skip.saturating_sub(t.len().saturating_sub(keep));
         }
         let n = t.len();
         match (truncate, max_tokens) {
@@ -532,7 +481,7 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
     let each = cohere_each(width, &types);
     let echoed: usize = texts.iter().map(|t| t.len() + 1).sum();
     let c = count_answer(sh, req, tokens.len().saturating_mul(each).saturating_add(echoed), tokens.len().saturating_mul(spec.dims() * 4))?;
-    let found: Vec<Vec<f32>> = vectors_after(sh, tx, spec, tokens, &skips)?.into_iter().map(|e| dims.map_or(e.clone(), |d| spec.cut(e, d))).collect();
+    let found: Vec<Vec<f32>> = vectors(sh, tx, spec, tokens)?.into_iter().map(|e| dims.map_or(e.clone(), |d| spec.cut(e, d))).collect();
     let mut out = String::with_capacity(found.len() * each + echoed + ENVELOPE);
     out.push_str(&format!("{{\"id\":{},\"embeddings\":{{", jstr(&next_embed_id())));
     for (k, t) in types.iter().enumerate() {
@@ -616,10 +565,9 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
         if text.is_empty() {
             return Ok(("{\"embedding\":[]}".to_string(), None));
         }
-        let skips = skips_of(sh, spec, &[true], &spec.prompt, true)?;
         let tokens = tokens_of(sh, spec, vec![Input::Text(text.to_string())], &spec.prompt, true, true)?;
         let c = count_answer(sh, req, vector_bytes(spec.dims(), false), spec.dims() * 4)?;
-        let e = vectors_after(sh, tx, spec, tokens, &skips)?.pop().unwrap_or_default();
+        let e = vectors(sh, tx, spec, tokens)?.pop().unwrap_or_default();
         return Ok((format!("{{\"embedding\":{}}}", json_floats(&e)), Some(c)));
     }
     let inputs: Vec<Input> = match v.get("input") {
@@ -636,14 +584,13 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
         Some(d) => Some(spec.cut_check(d, &model).map_err(|m| (400, m))?),
     };
     let truncate = v.get("truncate").and_then(Value::as_bool).unwrap_or(true);
-    let skips = skips_of(sh, spec, &vec![true; inputs.len()], &spec.prompt, true)?;
     let tokens = tokens_of(sh, spec, inputs, &spec.prompt, true, truncate)
         .map_err(|(c, m)| (c, if m.contains("maximum context length") { "the input length exceeds the context length".into() } else { m }))?;
     let used: usize = tokens.iter().map(Vec::len).sum();
     let each = vector_bytes(dims.unwrap_or_else(|| spec.dims()), false) + 1;
     let model = jstr(&model);
     let c = count_answer(sh, req, tokens.len().saturating_mul(each).saturating_add(model.len()), tokens.len().saturating_mul(spec.dims() * 4))?;
-    let found = if tokens.is_empty() { Vec::new() } else { vectors_after(sh, tx, spec, tokens, &skips)? };
+    let found = if tokens.is_empty() { Vec::new() } else { vectors(sh, tx, spec, tokens)? };
     let mut out = String::with_capacity(found.len() * each + model.len() + ENVELOPE);
     out.push_str(&format!("{{\"model\":{model},\"embeddings\":["));
     for (i, mut e) in found.into_iter().enumerate() {
@@ -717,50 +664,6 @@ pub(super) mod tests {
         spec.set_most(most);
         let _ = rt.embedding.set(spec);
         serve_fake_in(fake, template, 2, false, None, &[], rt)
-    }
-
-    /// A release whose pooling leaves the prompt out (`include_prompt` false): its default prompt's tokens, less a special token a tokenizer adds after a
-    /// text (sentence-transformers' count; the made-up tokenizer adds none, so both of the prompt's tokens are left out), are not pooled on
-    /// `/v1/embeddings`, Ollama's routes and `/v2/embed`'s texts, and a named prompt the same way; token ids have no prompt.
-    #[test]
-    fn a_prompt_left_out_of_the_pooling_is_not_pooled() {
-        let dir = std::env::temp_dir().join(format!("glyd-embed-noprompt-{}-{}", std::process::id(), rand_tag()));
-        let _ = std::fs::create_dir_all(dir.join("1_Pooling"));
-        std::fs::write(dir.join("config.json"), format!("{{\"hidden_size\":{FAKE_WIDTH}}}")).unwrap();
-        std::fs::write(
-            dir.join("modules.json"),
-            r#"[{"path":"","type":"sentence_transformers.models.Transformer"},{"path":"1_Pooling","type":"sentence_transformers.models.Pooling"}]"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("1_Pooling/config.json"),
-            format!("{{\"embedding_dimension\":{FAKE_WIDTH},\"pooling_mode\":\"mean\",\"include_prompt\":false}}"),
-        )
-        .unwrap();
-        std::fs::write(dir.join("config_sentence_transformers.json"), r#"{"prompts":{"query":" w7 w8","document":" w9 w10"},"default_prompt_name":"query"}"#)
-            .unwrap();
-        let spec = Spec::read(&dir).unwrap().unwrap();
-        spec.set_most(32);
-        let rt = crate::runtime::context::Context::new();
-        let _ = rt.embedding.set(spec);
-        let addr = serve_embedding_in(Pooling::Mean, false, false, None, 32, rt, Fake::new(64, 32));
-        let after = |text: &str, skip: usize| crate::embed::pool_from(Pooling::Mean, &hidden_of(&toks(text), false), FAKE_WIDTH, skip);
-        let first = |b: &str, path: &[&str]| floats(at(&json::parse(b).unwrap(), path));
-        let (st, b) = call(addr, "/v1/embeddings", r#"{"input":[" w3 w5"]}"#);
-        assert_eq!(st, 200, "{b}");
-        assert_eq!(first(&b, &["data", "0", "embedding"]), after(" w7 w8 w3 w5", 2));
-        let (_, b) = call(addr, "/v1/embeddings", r#"{"input":[" w3 w5"],"input_type":"document"}"#);
-        assert_eq!(first(&b, &["data", "0", "embedding"]), after(" w9 w10 w3 w5", 2));
-        let (_, b) = call(addr, "/v1/embeddings", &format!("{{\"input\":[{:?}]}}", toks(" w3 w5")));
-        assert_eq!(first(&b, &["data", "0", "embedding"]), after(" w3 w5", 0), "token ids: no prompt");
-        let (_, b) = call(addr, "/v2/embed", r#"{"texts":[" w3 w5"]}"#);
-        assert_eq!(first(&b, &["embeddings", "float", "0"]), after(" w7 w8 w3 w5", 2));
-        let (_, b) = call(addr, "/api/embeddings", r#"{"prompt":" w3 w5"}"#);
-        let mut want = after(" w7 w8 w3 w5", 2);
-        assert_eq!(first(&b, &["embedding"]), want);
-        let (_, b) = call(addr, "/api/embed", r#"{"input":" w3 w5"}"#);
-        normalize(&mut want);
-        assert_eq!(first(&b, &["embeddings", "0"]), want);
     }
 
     /// One request of eight inputs, each pass 0.1 s, against a step watchdog of 0.3 s: each input is a round of its own (the longest 0.1 s and some), so the
