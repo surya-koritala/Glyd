@@ -337,14 +337,14 @@ share and the same whole, until the request is answered (503 `address_bodies` or
 and is counted (an embedding's answer, a platform's request) is counted in the whole too. A text is tokenized whole only up to twice the context (at least
 131,072 tokens, the bound of a request for its tokens): a longer one is refused (400) after a count in pieces of 64 KiB, so tokenizing never holds more than
 that bound's worth, whatever the text (it holds some hundreds of bytes a token). Measured on the CPU backend with a small random model, eight requests at once
-on main before these bounds: five million tiny values reached 5.2 GB, a 14 MB prompt text 37 GB, 400,000 message parts 13 GB; with them, 0.2 GB, 0.6 GB and
-0.5 GB (refused 413, 400 and 400). Long streams and streams the client left held nothing that stayed.
+on main before these bounds: five million tiny values took the process to 5.1 GiB, a 14 MB prompt text to 36.2 GiB, 400,000 message parts to 12.7 GiB; with them,
+219 MiB, 595 MiB and 549 MiB (refused 413, 400 and 400). Long streams and streams the client left held nothing that stayed.
 
 Memory freed after requests is given back to the system once the server is idle: on Linux with glibc the allocator keeps what a thread frees for that thread,
 and Glyd tells it at start not to give the top of its heaps back (for the load's speed), so after large requests the process would look as large as at their
-peak until requests used that memory again (11.7 GB after the requests above, on main). A thread looks every 2 s and, where requests were served since and
+peak until requests used that memory again (11.4 GiB after the requests above, on main). A thread looks every 2 s and, where requests were served since and
 none is being answered now (or 30 s have passed with requests throughout), asks the allocator to give the free pages of every arena back (`malloc_trim`): the
-same requests then left 0.2 GB. `MALLOC_ARENA_MAX=2` is not needed and does not do this (4.9 GB stayed with it, and the requests ran slower). An operator
+same requests then left 197 MiB. `MALLOC_ARENA_MAX=2` is not needed and does not do this (4.7 GiB stayed with it, and the requests ran slower). An operator
 sees the resident size rise during large requests and fall within a few seconds of the server going idle; a few hundred MB above the size at start can stay
 (memory the allocator cannot give back in whole pages). macOS's and Windows' allocators give memory back themselves.
 
