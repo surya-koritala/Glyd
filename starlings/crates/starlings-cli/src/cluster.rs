@@ -747,41 +747,6 @@ pub(crate) fn same_release(
         )),
     }
 }
-/// How long `cluster join` goes on asking a coordinator that did not take its connection, and the pause between two tries (#1192).
-const JOIN_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
-const JOIN_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// `enroll` tried again while the coordinator does not take the connection (it is at its count of connections or admissions, or the link
-/// dropped: `Capacity` and `Transport`), for `window` in all, saying so once on standard error. Any other answer is final at once: a
-/// refusal, an expired or spent invitation, another release. The coordinator spends an invitation only for a request it received and
-/// answered, so asking again with the same request is what the operator would do by hand.
-fn enroll_retrying(
-    window: std::time::Duration,
-    pause: std::time::Duration,
-    mut enroll: impl FnMut() -> std::result::Result<(), starlings_security::Error>,
-) -> std::result::Result<(), starlings_security::Error> {
-    let start = std::time::Instant::now();
-    let mut said = false;
-    loop {
-        match enroll() {
-            Err(
-                e @ (starlings_security::Error::Capacity | starlings_security::Error::Transport),
-            ) if start.elapsed() + pause < window => {
-                if !said {
-                    eprintln!(
-                        "JOIN_RETRY: the coordinator did not take the connection ({e}); trying again every {} s for up to {} s",
-                        pause.as_secs(),
-                        window.as_secs()
-                    );
-                    said = true;
-                }
-                std::thread::sleep(pause);
-            }
-            other => return other,
-        }
-    }
-}
-
 fn join(paths: Paths, invite: &Path, via: Option<SocketAddr>) -> Result<()> {
     let (input, name) = private_parent(invite)?;
     let mut invitation = Invitation::load(&input, &name).map_err(security)?;
@@ -810,10 +775,9 @@ fn join(paths: Paths, invite: &Path, via: Option<SocketAddr>) -> Result<()> {
         id
     } else {
         let mut id = pending;
-        enroll_retrying(JOIN_RETRY, JOIN_RETRY_PAUSE, || {
-            invitation.enroll_with(&mut id, Some(crate::app::release()))
-        })
-        .map_err(security)?;
+        invitation
+            .enroll_with(&mut id, Some(crate::app::release()))
+            .map_err(security)?;
         id.save(lock.directory(), "identity.json")
             .map_err(security)?;
         id
@@ -958,48 +922,5 @@ mod parent_tests {
         );
         // a state directory under the made parents is accepted as private
         starlings_security::PrivateDir::ensure(open.join("a/b/state")).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod join_retry_tests {
-    use super::enroll_retrying;
-    use starlings_security::Error;
-    use std::time::Duration;
-
-    /// #1192: a busy coordinator is asked again until it answers; a refusal is final at once; and the tries end with the window.
-    #[test]
-    fn join_asks_a_busy_coordinator_again_and_takes_a_refusal_at_once() {
-        let pause = Duration::from_millis(10);
-        let mut calls = 0;
-        let r = enroll_retrying(Duration::from_secs(5), pause, || {
-            calls += 1;
-            match calls {
-                1 => Err(Error::Capacity),
-                2 => Err(Error::Transport),
-                _ => Ok(()),
-            }
-        });
-        assert!(r.is_ok());
-        assert_eq!(calls, 3);
-        for refusal in [Error::Denied, Error::Expired, Error::Invalid, Error::Replay] {
-            let mut calls = 0;
-            let r = enroll_retrying(Duration::from_secs(5), pause, || {
-                calls += 1;
-                Err(refusal)
-            });
-            assert_eq!((r, calls), (Err(refusal), 1));
-        }
-        let mut calls = 0;
-        let start = std::time::Instant::now();
-        let r = enroll_retrying(Duration::from_millis(100), pause, || {
-            calls += 1;
-            Err(Error::Capacity)
-        });
-        assert_eq!(r, Err(Error::Capacity));
-        assert!(
-            calls >= 3 && start.elapsed() < Duration::from_secs(2),
-            "{calls} tries"
-        );
     }
 }
