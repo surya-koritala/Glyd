@@ -8793,20 +8793,24 @@ pub mod sizing {
             on.iter().all(|&(d, b)| room.iter().any(|r| r.0 == d && b <= r.1))
         };
         let staged_users = staged_users && cache.is_none() && !across && (!chosen || chosen_holds) && !whole;
-        // (every layer across the GPUs holds a server's users where each GPU holds its share of the weights and every user's sequence whole beside it (#614:
-        // attention is not sliced, so each GPU keeps each sequence's keys, values and states), and the engine can hold several; else one sequence, as a run's.
-        // Not with the expert cache across them, whose places are planned for one)
-        let across_users = across
-            && cache.is_none()
-            && serving
-            && users > 1
-            && !row.drafts
-            && crate::dynamic::one_sequence_op(low).is_none()
-            && devices.iter().all(|d| room.iter().any(|r| r.0 == *d && total / devices.len().max(1) as u64 + users as u64 * one_seq <= r.1));
+        // (every layer across the GPUs holds a server's users, as many as every GPU holds beside its share of the weights (#614: attention is not sliced, so
+        // each GPU keeps each sequence's keys, values and states whole), where the engine can hold several; else one sequence, as a run's. Not with the expert
+        // cache across them, whose places are planned for one)
+        let across_users = if across && cache.is_none() && serving && users > 1 && !row.drafts && crate::dynamic::one_sequence_op(low).is_none() {
+            let share = total / devices.len().max(1) as u64;
+            devices
+                .iter()
+                .map(|d| room.iter().find(|r| r.0 == *d).map_or(0, |r| r.1.saturating_sub(share) / one_seq.max(1)))
+                .min()
+                .unwrap_or(0)
+                .min(users as u64) as usize
+        } else {
+            0
+        };
         let (users, kv) = if staged_users {
             (users, kv_layers.iter().sum::<u64>())
-        } else if across_users {
-            (users, one_seq * users as u64 * devices.len() as u64)
+        } else if across_users > 1 {
+            (across_users, one_seq * across_users as u64 * devices.len() as u64)
         } else if let Some(seq) = seq.as_ref().filter(|_| whole && served) {
             let gpu = devs.iter().find(|t| t.ordinal == devices[0]);
             let left = gpu.map_or(0, |t| crate::plan::dynamic_room_for(t.free, work_users, ctx)).saturating_sub(total + tower);
@@ -8859,7 +8863,7 @@ pub mod sizing {
         // (each GPU's bytes: across, its share of the weights and its sequence's bytes whole; one GPU, all of them; stages, each its layers' (with their
         // places of the experts, where the expert cache holds them) and its share of the sequence, as the cut counted them)
         let stage_bytes = if across {
-            vec![total / devices.len().max(1) as u64 + one_seq * if across_users { users as u64 } else { 1 }; devices.len()]
+            vec![total / devices.len().max(1) as u64 + one_seq * across_users.max(1) as u64; devices.len()]
         } else if devices.len() == 1 {
             vec![total + held]
         } else {
