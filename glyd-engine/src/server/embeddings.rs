@@ -336,8 +336,10 @@ fn content_of(x: &Value, i: usize) -> std::result::Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-/// The tokens of one input of `/v2/embed`: `user` (a chat's user content) after a system message of `prompt` where one is named, rendered by the model's
-/// chat template and tokenized with no special tokens added, as vLLM renders Cohere's inputs.
+/// The tokens of one input of `/v2/embed`'s `inputs`: `user` (a chat's user content) after a system message of `prompt` where one is named, rendered by
+/// the model's chat template, as vLLM renders Cohere's inputs; then the tokenizer's special tokens where the template wrote none of its own
+/// (`template_specials`): a release's tokenizer adds them to every text its own recipe embeds (EmbeddingGemma 2's `<bos>` and `<eos>`, which its
+/// template, a system message's text and the user's parts typed one after another, leaves out). vLLM adds none here.
 fn chat_tokens(sh: &Shared, prompt: Option<&str>, user: Value) -> std::result::Result<Vec<u32>, (u16, String)> {
     let chat = sh.chat.as_ref().ok_or((400, format!("{} has no chat template to render an input's parts by: send \"texts\"", sh.name)))?;
     let mut m = Vec::with_capacity(2);
@@ -347,7 +349,21 @@ fn chat_tokens(sh: &Shared, prompt: Option<&str>, user: Value) -> std::result::R
     m.push(format!("{{\"role\":\"user\",\"content\":{}}}", json::to_compact(&user)));
     let m = json::parse(&format!("[{}]", m.join(","))).map_err(|e| (500, e.to_string()))?;
     let text = chat.render_json(&m, &crate::chat::Options::new(false)).map_err(|e| (400, e.msg))?;
-    sh.tok.encode_with(&text, false).map_err(|e| (400, e.msg))
+    let plain = sh.tok.encode_with(&text, false).map_err(|e| (400, e.msg))?;
+    let with = sh.tok.encode_with(&text, true).map_err(|e| (400, e.msg))?;
+    Ok(template_specials(plain, with))
+}
+
+/// A rendered template's tokens (`plain`, none added) with the tokens the tokenizer adds around a text (`with`, the same text with them): `with` where it
+/// is `plain` between tokens added before and after it and the template did not write those before it itself (a template that begins with the
+/// beginning-of-text token, as a chat model's does); `plain` otherwise, the template's text as it is.
+pub(super) fn template_specials(plain: Vec<u32>, with: Vec<u32>) -> Vec<u32> {
+    let Some(at) = (0..=with.len().saturating_sub(plain.len())).find(|&k| with[k..].starts_with(&plain)) else { return plain };
+    let before = &with[..at];
+    if with.len() == plain.len() || plain.starts_with(before) && !before.is_empty() {
+        return plain;
+    }
+    with
 }
 
 fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(String, Counted), (u16, String)> {
@@ -378,8 +394,9 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
         Some(_) => return Err((400, "input_type must be a string: the name of one of the model's prompts".to_string())),
     };
     let prompt = spec.prompt_named(named).map_err(|m| (400, m))?;
-    // (vLLM's: a named prompt is a system message where the model has a template, else typed before the text; no prompt named: the text alone, with the
-    // tokenizer's special tokens, or the release's default prompt)
+    // (a text's prompt typed before it and the tokenizer's special tokens added, as `/v1/embeddings` and the release's sentence-transformers recipe make
+    // it: the prompts are config_sentence_transformers.json's, which that recipe types before the text; an input's parts through the chat template, the
+    // named prompt a system message, as vLLM renders them)
     let named_prompt = named.map(|_| prompt).filter(|p| !p.is_empty());
     let truncate = match v.get("truncate") {
         None | Some(Value::Null) => "END",
@@ -423,13 +440,7 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
             "texts" => {
                 let text = x.as_str().ok_or((400, format!("texts[{i}] must be a string")))?;
                 texts.push(jstr(text));
-                match (named_prompt, &sh.chat) {
-                    (Some(p), Some(_)) => {
-                        let part = json::parse(&format!("[{{\"type\":\"text\",\"text\":{}}}]", jstr(text))).map_err(|e| (500, e.to_string()))?;
-                        chat_tokens(sh, Some(p), part)?
-                    }
-                    _ => sh.tok.encode_with(&format!("{prompt}{text}"), true).map_err(|e| (400, e.msg))?,
-                }
+                sh.tok.encode_with(&format!("{prompt}{text}"), true).map_err(|e| (400, e.msg))?
             }
             _ => chat_tokens(sh, named_prompt, content_of(x, i).map_err(|m| (400, m))?)?,
         };
@@ -898,9 +909,10 @@ pub(super) mod tests {
         }
     }
 
-    /// `inputs` through the model's chat template: a system message of the named prompt and the user's text parts, rendered and tokenized with no special
-    /// tokens added (vLLM's); `texts` with a prompt named the same where the model has a template. An image part, and more parts than the bound, are
-    /// refused in words; so are more inputs than the server takes.
+    /// `inputs` through the model's chat template: a system message of the named prompt and the user's text parts, rendered and tokenized (vLLM's; the
+    /// made-up tokenizer adds no special tokens); `texts` with a prompt named, where the model has a template too, the prompt typed before the text with
+    /// the tokenizer's special tokens, as `/v1/embeddings` makes it (the release's own recipe), not the template's rendering. An image part, and more parts
+    /// than the bound, are refused in words; so are more inputs than the server takes.
     #[test]
     fn cohere_v2_embed_renders_inputs_by_the_template() {
         let template = "{% for m in messages %}{% if m.role == 'system' %}{{ m.content[0].text }}{% else %}{% for p in m.content %} {{ p.text }}{% endfor %}{% endif %}{% endfor %}";
@@ -914,7 +926,11 @@ pub(super) mod tests {
         };
         let want = expected(Pooling::Mean, &toks(" w7 w3 w5"), false, true);
         assert_eq!(vector(r#"{"input_type":"query","inputs":[{"content":[{"type":"text","text":"w3"},{"type":"text","text":"w5"}]}]}"#), want);
-        assert_eq!(vector(r#"{"input_type":"query","texts":["w3 w5"]}"#), want);
+        let typed = expected(Pooling::Mean, &toks(" w7w3 w5"), false, true);
+        assert_eq!(vector(r#"{"input_type":"query","texts":["w3 w5"]}"#), typed);
+        let (st, b) = call(addr, "/v1/embeddings", r#"{"input_type":"query","input":["w3 w5"]}"#);
+        assert_eq!(st, 200, "{b}");
+        assert_eq!(floats(at(&json::parse(&b).unwrap(), &["data", "0", "embedding"])), typed, "/v2/embed's texts are /v1/embeddings' inputs");
         assert_eq!(vector(r#"{"inputs":[{"content":[{"type":"text","text":"w3"}]}]}"#), expected(Pooling::Mean, &toks(" w3"), false, true));
         let many: Vec<String> = (0..=MOST_PARTS).map(|_| r#"{"type":"text","text":"w1"}"#.to_string()).collect();
         for (body, code, said) in [
@@ -927,6 +943,19 @@ pub(super) mod tests {
             let m = at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().unwrap_or("").to_string();
             assert!(st == code && m.contains(&said), "{body}: {st} {b}");
         }
+    }
+
+    /// A rendered template's tokens take the tokenizer's special tokens where the template wrote none of its own: EmbeddingGemma 2's (`<bos>` 2 and
+    /// `<eos>` 1 around the text, which its template leaves out), not a chat model's that begins with the beginning-of-text token itself, nor a tokenizer's
+    /// that adds none (Nemotron 3.5 Embed's), nor one whose tokens do not hold the template's as they are.
+    #[test]
+    fn a_rendered_input_takes_the_special_tokens_its_template_left_out() {
+        assert_eq!(template_specials(vec![10, 11], vec![2, 10, 11, 1]), vec![2, 10, 11, 1]);
+        assert_eq!(template_specials(vec![10, 11], vec![10, 11, 1]), vec![10, 11, 1]);
+        assert_eq!(template_specials(vec![2, 10, 11], vec![2, 2, 10, 11]), vec![2, 10, 11]);
+        assert_eq!(template_specials(vec![10, 11], vec![10, 11]), vec![10, 11]);
+        assert_eq!(template_specials(vec![10, 11], vec![2, 12, 1]), vec![10, 11]);
+        assert_eq!(template_specials(Vec::new(), vec![2, 1]), vec![2, 1]);
     }
 
     /// What OpenAI's route refuses, in words: a malformed input, an unknown encoding, a cut the release does not allow, an input past what the model takes;
