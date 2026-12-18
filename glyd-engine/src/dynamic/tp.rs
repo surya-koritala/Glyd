@@ -880,8 +880,14 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
             let mut one = open(dir, &o, &[], &[gpus[0]])?;
             prompts.iter().map(|p| super::split::served(&mut one, p, 16, None).map(|x| x.0)).collect::<Result<_>>()?
         };
+        // (each prompt alone across the GPUs too: a reply that differs there differs by the slices, not by the sequences held together)
+        let across: Vec<Vec<u32>> = prompts.iter().map(|p| super::split::served(&mut tp, p, 16, None).map(|x| x.0)).collect::<Result<_>>()?;
+        let lone = alone.iter().zip(&across).filter(|(x, y)| x == y).count();
+        println!("{} of {users} prompts alone across the GPUs give the one-GPU reply, token for token", lone);
         let (held, together) = super::split::served_many(&mut tp, &prompts, 16, users)?;
         let same = alone.iter().zip(&together).filter(|(x, y)| x == y).count();
+        let paired = across.iter().zip(&together).filter(|(x, y)| x == y).count();
+        println!("{paired} of {users} replies at once the same as each alone across the GPUs");
         println!(
             "{} {users} prompts at once through the scheduler with the layers across the GPUs ({held} sequences held at once): {same} of {users} replies the one-GPU reply alone, token for token",
             if same == users && held == users { "PASS" } else { "FAIL" }
