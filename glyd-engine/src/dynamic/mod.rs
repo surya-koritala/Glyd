@@ -2385,6 +2385,11 @@ pub struct Dyn {
     /// The pass being made reads every key of its sequence's input, those after a row too (an embedding model whose attention is not causal: `Dyn::hidden`,
     /// whose rows' last keys are the input's last): its attention is the warp kernels', which bound a row's keys by that alone (`attn_read`).
     pub(crate) both: std::cell::Cell<bool>,
+    /// An embedding pass (`rows::Dyn::hidden_of`, `hidden_batch_of`, `hidden_long`): its products as exact replies' are (`lin_exact`, the prompt kernel's
+    /// tile at every row count), so that an input's rows are the same bits alone or in a pass beside others; the tile's workspace, made the first time
+    /// where the engine's own is smaller and the mode is off (`exact_ws`).
+    pub(crate) exact_pass: std::cell::Cell<bool>,
+    exact_ws: std::cell::OnceCell<Option<Buf>>,
     pmode: std::cell::Cell<pieces::Mode>,
     pcap: std::cell::RefCell<Vec<pieces::Piece>>,
     popen: std::cell::Cell<bool>,
@@ -3553,6 +3558,8 @@ impl Dyn {
             rows_lost: std::cell::Cell::new(0),
             pieces: Default::default(),
             both: std::cell::Cell::new(false),
+            exact_pass: std::cell::Cell::new(false),
+            exact_ws: std::cell::OnceCell::new(),
             pmode: std::cell::Cell::new(pieces::Mode::Eager),
             pcap: Default::default(),
             popen: std::cell::Cell::new(false),
@@ -3830,6 +3837,7 @@ impl Dyn {
         if p.tp_rows > 0 {
             return err(rows::EXACT_ONE_GPU);
         }
+        let (wp, wb) = self.exact_ws()?;
         let (s, xs, ys) = (self.dev.stream, (p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
         let dec = self.dec.get().min(m);
         let tiles = crate::fold::tile_takes(&p.pack);
@@ -3840,10 +3848,10 @@ impl Dyn {
             let n = most.min(if at < dec { dec - at } else { m - at });
             let (xa, ya) = (x + at as u64 * xs, y + at as u64 * ys);
             if prompt {
-                if !crate::fold::tile_linear(&p.pack, xa, n as i64, ya, self.ws.ptr, self.ws.bytes, self.done.ptr, s)? {
+                if !crate::fold::tile_linear(&p.pack, xa, n as i64, ya, wp, wb, self.done.ptr, s)? {
                     return err(format!(
                         "exact replies: a product of {} by {} was not taken by the prompt kernel's tile ({n} rows, a workspace of {} bytes)",
-                        p.pack.rows, p.pack.cols, self.ws.bytes
+                        p.pack.rows, p.pack.cols, wb
                     ));
                 }
             } else if self.skinny_takes(p, n) {
@@ -3854,6 +3862,23 @@ impl Dyn {
             at += n;
         }
         Ok(())
+    }
+
+    /// The workspace of `lin_exact`'s tiles: the engine's own where exact replies are on (sized for them at the start), else the larger of it and what the
+    /// model's matrices' tiles take, made once (an embedding pass's, `exact_pass`).
+    fn exact_ws(&self) -> Result<(u64, usize)> {
+        if rows::exact() {
+            return Ok((self.ws.ptr, self.ws.bytes));
+        }
+        if let Some(b) = self.exact_ws.get() {
+            return Ok(b.as_ref().map_or((self.ws.ptr, self.ws.bytes), |b| (b.ptr, b.bytes)));
+        }
+        let mut need = 0;
+        for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
+            need = need.max(crate::fold::tile_workspace(&p.pack)?.unwrap_or(0));
+        }
+        let _ = self.exact_ws.set(if need > self.ws.bytes { Some(Buf::zeroed(need)?) } else { None });
+        self.exact_ws()
     }
 
     /// `lin` of a packed matrix as it is (a slice of one: its rows alone).

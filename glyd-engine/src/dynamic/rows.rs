@@ -708,7 +708,7 @@ impl Dyn {
 
     /// Whether this engine's passes take the batched way's kernels (`exact`, `ExactWay::Batched`): a row's products, attention and pieces by what the row is.
     pub(crate) fn exact_rows(&self) -> bool {
-        exact() && !self.exact_one
+        (exact() && !self.exact_one) || self.exact_pass.get()
     }
 
     /// Whether prompts that arrive together run in one pass and finished sequences are kept (`batch_prefill`): not with GLYD_ENGINE_BATCH_PREFILL=0, nor where
@@ -1799,9 +1799,11 @@ impl Dyn {
         self.lead.set(0);
         self.dec.set(0);
         self.both.set(both_ways);
+        self.exact_pass.set(true);
         // SAFETY: live buffers of the engine and of each sequence, the pass's rows within a chunk's; `lb` holds a last key for each row.
         let r = unsafe { self.embed(&tokens) }.and_then(|_| unsafe { self.forward(&self.big, n, (pp, lb.ptr), 0) });
         self.both.set(false);
+        self.exact_pass.set(false);
         self.dec.set(usize::MAX);
         self.parts.clear();
         r?;
@@ -1880,6 +1882,7 @@ impl Dyn {
             Ok(())
         };
         self.both.set(true);
+        self.exact_pass.set(true);
         self.dec.set(0);
         let run = (|| -> Result<Vec<f32>> {
             for &(a, n) in &chunks {
@@ -1929,6 +1932,7 @@ impl Dyn {
             Ok(out)
         })();
         self.both.set(false);
+        self.exact_pass.set(false);
         self.dec.set(usize::MAX);
         let out = run?;
         self.n = total;
@@ -1967,9 +1971,11 @@ impl Dyn {
             unsafe { self.embed(chunk)? };
             self.dec.set(0);
             self.both.set(both_ways);
+            self.exact_pass.set(true);
             // SAFETY: as above.
             let r = unsafe { self.forward(&self.big, n, (pp, last.as_ref().map_or(pp, |b| b.ptr)), 0) };
             self.both.set(false);
+            self.exact_pass.set(false);
             self.dec.set(usize::MAX);
             r?;
             self.n += n;
