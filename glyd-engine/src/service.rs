@@ -4959,7 +4959,7 @@ pub(crate) mod tests {
             assert!(!got.to_ascii_lowercase().contains("x-glyd-auth") && !got.to_ascii_lowercase().contains("authorization"), "{got}");
         }
         // nothing on the port: said so, and nothing to send to
-        let e = kv_send(free_port().unwrap(), SECRET, None, "/v1/glyd/kv/save", "{}").unwrap_err();
+        let e = kv_send(silent_port().unwrap(), SECRET, None, "/v1/glyd/kv/save", "{}").unwrap_err();
         assert!(e.contains("no glyd serve answered"), "{e}");
         // the server's proof: to this computer's own address alone, for its own port named, not through the service, and never the service's
         let lo: Option<std::net::IpAddr> = Some("127.0.0.1".parse().unwrap());
@@ -6357,8 +6357,13 @@ pub(crate) mod tests {
         );
     }
 
-    fn free_port() -> std::io::Result<u16> {
-        Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+    /// A port of 127.0.0.1 nothing answers on: held by a listener of the test's own that closes each connection at once, for as long as the process
+    /// runs, so that no other program can take the number between the test's look and its use.
+    fn silent_port() -> std::io::Result<u16> {
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        let port = l.local_addr()?.port();
+        std::thread::spawn(move || l.incoming().for_each(drop));
+        Ok(port)
     }
 
     pub(crate) const SECRET: &str = "s3cret-s3cret-s3cret-s3cret-s3cret-s3cret";
@@ -6426,7 +6431,7 @@ pub(crate) mod tests {
         assert!(!again, "one request more, then the connection ends");
         // (another program's answer is never kept for a request: nothing but the challenge went to it)
         assert!(matches!(
-            send_proved(("127.0.0.1", free_port().unwrap()), SECRET, Role::Service, "GET", "/", None, None, None, Duration::from_secs(1)),
+            send_proved(("127.0.0.1", silent_port().unwrap()), SECRET, Role::Service, "GET", "/", None, None, None, Duration::from_secs(1)),
             Err(NotSent::Silent(_))
         ));
     }
@@ -6499,7 +6504,8 @@ pub(crate) mod tests {
     fn a_relay_of_the_services_proof_gets_nothing() {
         let f = Fakes::new();
         let (addr, _sv) = live_service(&f, None, Some("sk-k"), true);
-        let relay = |l: TcpListener| {
+        // (a relay on `l` to the service at `addr`)
+        let relay_to = |l: TcpListener, addr: SocketAddr| {
             let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
             let got = seen.clone();
             std::thread::spawn(move || {
@@ -6528,6 +6534,7 @@ pub(crate) mod tests {
             });
             seen
         };
+        let relay = |l: TcpListener| relay_to(l, addr);
         fn l_port(c: &TcpStream) -> u16 {
             c.local_addr().map_or(0, |a| a.port())
         }
@@ -6554,10 +6561,14 @@ pub(crate) mod tests {
         let p = l.local_addr().unwrap().port();
         check("127.0.0.1", p, &relay(l));
         // (another loopback address on the service's own port, where the system lets both be held)
+        // (a service of its own for it, started again where 127.0.0.2 at its port is another's: `beside`, its first clash forced)
         #[cfg(target_os = "linux")]
         {
-            let l = TcpListener::bind(("127.0.0.2", addr.port())).unwrap();
-            check("127.0.0.2", addr.port(), &relay(l));
+            let held = std::sync::Mutex::new(Vec::new());
+            let (at, _sv2, l, starts) =
+                crate::server::tests::beside("127.0.0.2", || live_service(&f, None, Some("sk-k"), true), crate::server::tests::clash_once("127.0.0.2", &held));
+            assert!(starts >= 2, "the forced clash was met");
+            check("127.0.0.2", at.port(), &relay_to(l, at));
         }
         // (the real service, dialled where it listens: proved)
         assert!(
@@ -6597,7 +6608,7 @@ pub(crate) mod tests {
             }
         });
         assert!(!verified_with(("127.0.0.1", sp), SECRET));
-        assert!(!verified_with(("127.0.0.1", free_port().unwrap()), SECRET), "nothing listens");
+        assert!(!verified_with(("127.0.0.1", silent_port().unwrap()), SECRET), "nothing listens");
         // the secret is only ever a hash on the wire
         let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         let (_, body) = http(addr, "GET", &format!("/health?challenge=abc&port={}", addr.port()), &[], "");
