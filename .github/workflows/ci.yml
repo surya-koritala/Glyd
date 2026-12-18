@@ -1230,8 +1230,10 @@ jobs:
           # (the guide's fit calculator: the engine's planner built for WebAssembly, scripts/build_fitcalc.sh)
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines and the AWS runners, which have no build of the site: on the PC target/ is kept by pc-job)
-        if: runner.environment == 'github-hosted' || startsWith(runner.name, 'aws-')
+        # (GitHub's machines, and an AWS runner without the machine's warm build of the site: on the PC target/ is kept by pc-job. Never where target/ is
+        # the warm build, a link: main's cache then saved the link, and a later job without the warm build restored it, "failed to create directory
+        # .../target: Not a directory" (issue of 2026-12-18 10:05))
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: site
           save-if: ${{ github.ref == 'refs/heads/main' }}
