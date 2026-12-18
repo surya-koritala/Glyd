@@ -663,10 +663,13 @@ mod tests {
         let p = l.local_addr().unwrap().port();
         let seen = relay(l, real);
         check(p, &seen, false);
-        // the same port in the other family: the real server on [::1]:P, the relay on 127.0.0.1:P (where IPv6 is there)
+        // the same port in the other family: the real server on [::1]:P, the relay on 127.0.0.1:P (where IPv6 is there). The server binds port 0 and
+        // is started again where 127.0.0.1 at its port is another's (`beside`); the first such clash is forced here, so the test meets it every run.
         if std::net::TcpListener::bind("[::1]:0").is_ok() {
-            let real6 = serve_on(&dir, "[::1]:0");
-            let l = std::net::TcpListener::bind(("127.0.0.1", real6.port())).unwrap();
+            let held = std::sync::Mutex::new(Vec::new());
+            let (real6, (), l, starts) =
+                crate::server::tests::beside("127.0.0.1", || (serve_on(&dir, "[::1]:0"), ()), crate::server::tests::clash_once("127.0.0.1", &held));
+            assert_eq!(starts, 2);
             let seen = relay(l, real6);
             check(real6.port(), &seen, true);
         } else {
