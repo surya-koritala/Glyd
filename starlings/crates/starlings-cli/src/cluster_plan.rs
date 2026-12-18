@@ -350,24 +350,49 @@ pub fn plan(
         let said = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).into_owned();
         Ok((answer, said))
     };
+    plan_with(ask, level, members, context, sessions, layers)
+}
+
+/// `plan`'s reading of the engine's answers (`ask`: its `fit` at a level and a context).
+fn plan_with(
+    ask: impl Fn(Option<&str>, u32) -> Result<(serde_json::Value, String)>,
+    level: Option<&str>,
+    members: &[Member],
+    context: u32,
+    sessions: u32,
+    layers: u32,
+) -> Result<Plan> {
     let (answer, said) = ask(level, context)?;
     let plan = read(&answer, &said, members, layers)?;
     if let Err(words) = sessions_held(&answer, sessions) {
         // #1316: and the longest context at which the same level holds every session, where
-        // there is one (the engine's own plan, asked again at shorter contexts)
+        // there is one (the engine's own plan, asked again at shorter contexts). Only whether the
+        // sessions are held is searched: at a short context the engine may plan the model whole
+        // on one GPU, which is no cluster's plan but holds them (the third run: 8B at kestrel,
+        // 128k, two sessions, was refused with no context named for that). The context found is
+        // then planned as `up` will plan it, and named only where that plan is taken.
         let level = plan.form.level.clone();
         let holds = |context: u32| {
-            ask(Some(&level), context).is_ok_and(|(answer, said)| {
-                read(&answer, &said, members, layers).is_ok()
+            ask(Some(&level), context).is_ok_and(|(answer, _)| {
+                (answer["spread"].is_object() || answer["placement_gpus"].is_object())
                     && sessions_held(&answer, sessions).is_ok()
             })
         };
         return Err(match longest(context, holds) {
-            Some(fits) => format!(
-                "{words}; at {} the longest context that holds all {sessions} is {fits} tokens \
-                 (--ctx {fits})",
-                plan.form.words()
-            ),
+            Some(fits) => match ask(Some(&level), fits)
+                .and_then(|(answer, said)| read(&answer, &said, members, layers))
+            {
+                Ok(_) => format!(
+                    "{words}; at {} the longest context that holds all {sessions} is {fits} \
+                     tokens (--ctx {fits})",
+                    plan.form.words()
+                ),
+                Err(why) => format!(
+                    "{words}; at {} all {sessions} are held at {fits} tokens of context or \
+                     fewer, where the engine's plan is not one this cluster runs: {why}",
+                    plan.form.words()
+                ),
+            },
             None => words,
         });
     }
@@ -775,6 +800,54 @@ mod tests {
             longest(1024, up_to(4096)),
             None,
             "only contexts below the one asked"
+        );
+    }
+
+    /// #1316, the third run: 8B at kestrel, 128k tokens, two sessions on two machines was refused
+    /// with no context named. The engine plans that model whole on one GPU at a short context, so
+    /// the search, which took only a cluster's plan as holding, found none. Now the sessions alone
+    /// are searched, the context found is planned again, and the one named loads in the plan.
+    #[test]
+    fn the_longest_context_named_is_one_the_cluster_plans() {
+        let two = [member(20), member(20)];
+        // (whole on one GPU up to 16k; two stages holding both sessions up to 96k; above, one)
+        let engine = |whole: u32, both: u32| {
+            move |_: Option<&str>, context: u32| {
+                let mut a = if context <= whole {
+                    answer(stages(&[]))
+                } else {
+                    answer(stages(&[6]))
+                };
+                a["users"] = (if context <= both { 2 } else { 1 }).into();
+                a["context"] = context.into();
+                Ok((a, String::new()))
+            }
+        };
+        let e = plan_with(
+            engine(16_384, 98_304),
+            Some("penguin"),
+            &two,
+            131_072,
+            2,
+            12,
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("holds 1 session(s) at once at 131072 tokens of context, not the 2 asked")
+                && e.contains("the longest context that holds all 2 is 98304 tokens (--ctx 98304)"),
+            "{e}"
+        );
+        // (the one named loads: the plan at it is the cluster's two stages, both sessions held)
+        for level in [Some("penguin"), None] {
+            let plan = plan_with(engine(16_384, 98_304), level, &two, 98_304, 2, 12).unwrap();
+            assert_eq!(plan.ranges, [[0, 6], [6, 12]]);
+        }
+        // (where every context that holds both is one the engine plans on one GPU, that is said)
+        let e = plan_with(engine(16_384, 8_192), None, &two, 131_072, 2, 12).unwrap_err();
+        assert!(
+            e.contains("all 2 are held at 8192 tokens of context or fewer")
+                && e.contains("fits one of these GPUs"),
+            "{e}"
         );
     }
 

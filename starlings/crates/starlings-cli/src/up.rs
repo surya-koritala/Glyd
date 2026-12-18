@@ -1271,6 +1271,55 @@ fn launch<T: serde::Serialize>(
 /// loaded (each tries every second), and for this machine to reach another's stage.
 const REACH_WAIT: Duration = Duration::from_secs(60);
 
+/// What a connection to a place says of the path to it (#1316).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    /// Taken: the path is open and a program listens.
+    Open,
+    /// Refused at once: the machine answered, nothing listens there yet.
+    Closed,
+    /// No answer in time, or no route: a firewall that drops it, or a machine not there.
+    Silent,
+}
+/// How long one try to a place waits.
+const PROBE_TRY: Duration = Duration::from_secs(2);
+/// Tries in a row with no answer at all after which a place whose stage has started is named
+/// closed at once (#1316: it was tried for the whole REACH_WAIT, a blocked port named 66 s
+/// after the plan, and 93 s after `up`).
+const SILENT_TRIES: u32 = 3;
+fn probe(place: std::net::SocketAddr) -> Probe {
+    match std::net::TcpStream::connect_timeout(&place, PROBE_TRY) {
+        Ok(_) => Probe::Open,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Probe::Closed,
+        Err(_) => Probe::Silent,
+    }
+}
+/// Until `probe` says open (Ok), or says nothing SILENT_TRIES times in a row, or `limit` passes
+/// (Err, with what it said last). A place refused is tried again: its stage is still taking its
+/// ports.
+fn reach(
+    stop: &AtomicBool,
+    limit: Duration,
+    mut probe: impl FnMut() -> Probe,
+) -> std::result::Result<(), Probe> {
+    let deadline = Instant::now() + limit;
+    let mut silent = 0;
+    loop {
+        let said = probe();
+        match said {
+            Probe::Open => return Ok(()),
+            Probe::Silent => silent += 1,
+            Probe::Closed => silent = 0,
+        }
+        if silent >= SILENT_TRIES || stop.load(Ordering::Relaxed) || Instant::now() > deadline {
+            return Err(said);
+        }
+        if said == Probe::Closed {
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 /// TCP ports `first..=first + count - 1` as words: one port, or a range.
 fn port_words(first: u16, count: u32) -> String {
     match count {
@@ -1863,6 +1912,20 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 coordinator,
                 &["cluster", "approve", &peer.node, &peer.fingerprint],
             )?;
+            // #1316: the path to the port its stage will take this machine's requests on, tried
+            // as soon as it is approved, before any stage reads its files: nothing listens
+            // there yet, so a machine that answers refuses at once; one that does not answer at
+            // all is behind a firewall that drops it (or one that drops every port nothing
+            // listens on: it is tried again once that stage has started, and named then).
+            let port = std::net::SocketAddr::new(peer.host, stage_port(k));
+            if probe(port) == Probe::Silent && probe(port) == Probe::Silent {
+                println!(
+                    "{name} does not answer on TCP {} (where stage {k} will take this machine's \
+                     requests) from this machine: a firewall may drop it. Let it through, or the \
+                     start stops once that stage has started.",
+                    port.port()
+                );
+            }
             peers[k - 1] = Some(peer);
         }
         let peers: Vec<ApprovalCode> = peers.into_iter().flatten().collect();
@@ -2153,10 +2216,9 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             &format!("{}'s stage to start", place_of(k)),
             || !sample_of(coordinator, &nodes[k]).is_null(),
         )?;
-        wait(&stop, REACH_WAIT, "", || {
-            std::net::TcpStream::connect_timeout(&endpoint, Duration::from_secs(2)).is_ok()
-        })
-        .map_err(|_| {
+        // (its ports are taken as its daemon starts: a place that refuses is tried again, one
+        // that does not answer at all is named at once)
+        reach(&stop, REACH_WAIT, || probe(endpoint)).map_err(|_| {
             opened(format!(
                 "this machine ({host}) cannot reach {} at {endpoint} (TCP {}, where stage {k} \
                  takes this machine's requests)",
@@ -2699,6 +2761,53 @@ mod tests {
         assert_eq!(crate::stage::reach_profile(&[]), "glyd-reach:ok");
     }
     use super::*;
+
+    /// #1316, the third run: a blocked stage port was named 93 s after `up`, the path tried for
+    /// the whole minute. A place that does not answer three times in a row is named at once; one
+    /// that refuses (its stage still taking its ports) is tried again until it is taken.
+    #[test]
+    fn a_place_that_does_not_answer_is_named_at_once() {
+        let stop = AtomicBool::new(false);
+        let script = |said: Vec<Probe>| {
+            let mut said = said.into_iter();
+            move || said.next().unwrap_or(Probe::Open)
+        };
+        let begun = Instant::now();
+        assert_eq!(
+            reach(&stop, REACH_WAIT, script(vec![Probe::Silent; 5])),
+            Err(Probe::Silent)
+        );
+        assert!(begun.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            reach(
+                &stop,
+                REACH_WAIT,
+                script(vec![
+                    Probe::Closed,
+                    Probe::Silent,
+                    Probe::Closed,
+                    Probe::Silent
+                ])
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            reach(&stop, Duration::ZERO, script(vec![Probe::Closed; 3])),
+            Err(Probe::Closed)
+        );
+        // (real places: one listening, one this machine refuses)
+        let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(probe(listening.local_addr().unwrap()), Probe::Open);
+        // (Windows tries a refused connection again for about two seconds before it says so)
+        #[cfg(not(windows))]
+        {
+            let closed = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap()
+            };
+            assert_eq!(probe(closed), Probe::Closed);
+        }
+    }
 
     /// A member is the kind its own engine describes its stages on: a machine whose code says
     /// Apple and whose engine describes CUDA stages is refused by name, and the other way round.

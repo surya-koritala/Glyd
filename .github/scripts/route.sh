@@ -25,6 +25,12 @@ decide() {
      aws=$(jq '[.runners[]? | select(.status == "online" and ([.labels[].name] | index("glyd-aws-heavy")))] | length' <<< "$list" 2> /dev/null) && [ "${aws:-0}" -gt 0 ]; then
     light='["self-hosted","glyd-aws-light"]'; cpu='["self-hosted","glyd-aws-heavy"]'; build=$cpu
     why="AWS_RUNNERS: $aws runners of the AWS CPU machines online"
+    # (main's runs (a push, a timer, by hand) on the second machine alone where it is up (its runners carry glyd-aws-after too): its slow checks then never
+    # share a machine with a landing batch's gate; a batch may still use the second machine's runners when the first's are all busy)
+    if [ "${EVENT:-}" != pull_request ] && [ "${EVENT:-}" != merge_group ] && \
+       [ "$(jq '[.runners[]? | select(.status == "online" and ([.labels[].name] | index("glyd-aws-after")))] | length' <<< "$list" 2> /dev/null || echo 0)" -gt 0 ]; then
+      cpu='["self-hosted","glyd-aws-after"]'; build=$cpu; why="$why; main's run on the second machine (glyd-aws-after)"
+    fi
   elif [ "${FORK:-false}" != false ]; then why="a fork's pull request: GitHub's"
   elif [ -z "${CI_RUNNER:-}" ]; then why="CI_RUNNER is not set: GitHub's"
   elif ! want=$(jq -ce 'select(type == "array" and length > 0 and all(.[]; type == "string")) | map(ascii_downcase)' <<< "$CI_RUNNER" 2> /dev/null); then
@@ -89,6 +95,11 @@ selftest() {
   check "AWS machines online, a fork" FORK=true CI_RUNNER= AWS_RUNNERS=on RUNNERS="$t/aws" "$GH" "$GH"
   check "AWS machines offline" FORK=false CI_RUNNER= AWS_RUNNERS=on RUNNERS="$t/awsoff" "$GH" "$GH"
   check "AWS machines online, AWS_RUNNERS unset" FORK=false CI_RUNNER= AWS_RUNNERS= RUNNERS="$t/aws" "$GH" "$GH"
+  local AA='["self-hosted","glyd-aws-after"]'
+  { jq '.runners[]' "$t/aws"; r online false aws-glyd-cpu-2-heavy-1 self-hosted Linux X64 glyd-aws-heavy glyd-aws-after; } | jq -s '{runners: .}' > "$t/aws2"
+  check "two AWS machines, a push to main: the second" FORK=false AWS_RUNNERS=on EVENT=push RUNNERS="$t/aws2" "$AL" "$AA"
+  check "two AWS machines, a landing batch: any" FORK=false AWS_RUNNERS=on EVENT=pull_request RUNNERS="$t/aws2" "$AL" "$AH"
+  check "one AWS machine, a push to main: it" FORK=false AWS_RUNNERS=on EVENT=push RUNNERS="$t/aws" "$AL" "$AH"
   b=$(FORK=false AWS_RUNNERS=on RUNNERS="$t/aws" bash "$0" decide 2> /dev/null | sed -n 's/^build=//p')
   [ "$b" = "$AH" ] || { echo "route selftest: on AWS, build is $b, not the heavy runners"; fail=1; }
   b=$(FORK=false CI_RUNNER="$pc" RUNNERS="$t/free" bash "$0" decide 2> /dev/null | sed -n 's/^build=//p')
