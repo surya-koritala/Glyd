@@ -177,8 +177,11 @@ impl Split {
         }
         let bounds: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain(std::iter::once(nl)).collect();
         let mut w = Vec::new();
+        // (each stage's step watched by the step watchdog of the model this thread serves: server/watchdog.rs)
+        let rt = crate::runtime::context::Context::current();
         for (k, &device) in devices.iter().enumerate() {
             let st = Stage { layers: (bounds[k], bounds[k + 1]), first: k == 0, last: k + 1 == devices.len() };
+            let timer = rt.watch.stage(k, devices.len(), device, st.layers);
             let (tx, crx) = channel::<Cmd>();
             let (otx, rx) = channel::<Out>();
             let (make, mut o) = (make.clone(), o.clone());
@@ -196,6 +199,8 @@ impl Split {
                     };
                     let _ = otx.send(Out::Done(Ok(())));
                     while let Ok(c) = crx.recv() {
+                        // (the stage's step, timed while it runs: the watchdog names this stage where it passes the bound)
+                        let step = timer.step();
                         let out = match c {
                             Cmd::Reset(slot) => Out::Done(e.select(slot).and_then(|_| e.reset())),
                             Cmd::Rows { slot, tokens, at, mut io, head, chunk, keep } => {
@@ -224,6 +229,7 @@ impl Split {
                             Cmd::Describe => Out::Text(e.describe()),
                             Cmd::Images(slot, prompt, images) => Out::Done(e.select(slot).and_then(|_| e.set_images(&prompt, &images))),
                         };
+                        drop(step);
                         if otx.send(out).is_err() {
                             break;
                         }

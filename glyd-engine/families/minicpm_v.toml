@@ -1,6 +1,7 @@
-# MiniCPM-V 4.6 and MiniCPM-OCR (their text model is qwen3_5.toml's): the parts the text model does not run. MiniCPM-V 4.7's tower is read, by its builder.
+# MiniCPM-V 4.6 (its text model is qwen3_5.toml's): the parts the text model does not run. MiniCPM-V 4.7's and MiniCPM-OCR's towers are read, by
+# their builder.
 
-model_types = ["minicpm_ocr", "minicpmv4_6"]
+model_types = ["minicpmv4_6"]
 
 [unread]
 is = ["model.vision_tower.", "model.merger."]

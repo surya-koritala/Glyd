@@ -5700,12 +5700,9 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
         loop {
             if next.is_none() {
                 if sched.idle() {
-                    // (nothing runs: a job is waited for, a second at most, and what other programs hold of the GPU is read between, `Sched::read_idle`;
-                    // embedding inputs that wait for others to fill a pass with them, until their pass is due)
-                    let due = sched.embed_due();
-                    match wrx.recv_timeout(due.unwrap_or(crate::sched::MEMORY_READ).min(crate::sched::MEMORY_READ)) {
+                    // (nothing runs: a job is waited for, a second at most, and what other programs hold of the GPU is read between, `Sched::read_idle`)
+                    match wrx.recv_timeout(crate::sched::MEMORY_READ) {
                         Ok(job) => next = Some(job),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if due.is_some() => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             sched.read_idle();
                             continue;
@@ -5723,8 +5720,31 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                         return;
                     }
                     Job::Seq(sub) => sched.submit(sub),
-                    // (an embedding request's inputs wait in the scheduler for a pass with others' (`Sched::embed_round`, below))
-                    Job::Embed(e) => sched.embed(e),
+                    // (an embedding request's inputs, each its own pass and its own round of the watchdog: a request of many inputs is many rounds, none
+                    // longer than one input's pass, which the context bounds)
+                    Job::Embed(e) => {
+                        let mut rows = Vec::with_capacity(e.inputs.len());
+                        let mut failed = None;
+                        for input in e.inputs {
+                            let (one, back) = std::sync::mpsc::channel();
+                            {
+                                let _timed = rt.watch.round();
+                                sched.embed(crate::sched::Embed { inputs: vec![input], both_ways: e.both_ways, out: one });
+                            }
+                            match back.recv() {
+                                Ok(Ok(mut r)) => rows.append(&mut r),
+                                Ok(Err(err)) => {
+                                    failed = Some(err);
+                                    break;
+                                }
+                                Err(_) => {
+                                    failed = Some(crate::ffi::Error("the engine dropped the input".into()));
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = e.out.send(failed.map_or(Ok(rows), Err));
+                    }
                     // (a save copies the blocks of one conversation, a restore puts a file's in the host tier: each one round of the watchdog, bounded by the
                     // context and the tier's bytes)
                     Job::Kv(k) => {
@@ -5756,12 +5776,6 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                     _ => {} // (the requests' own jobs went to their threads at the dispatcher)
                 }
                 next = wrx.try_recv().ok();
-            }
-            // (one pass of the embedding inputs that wait, where it is due, its own round of the watchdog: a pass of at most a chunk's tokens or one input,
-            // which the context bounds; then the sequences' round, so that neither waits on the other for more than a pass)
-            if sched.embeds_waiting() {
-                let _timed = rt.watch.round();
-                sched.embed_round();
             }
             let round = {
                 let _timed = rt.watch.round();
@@ -5976,6 +5990,67 @@ fn device_lost(err: &crate::ffi::Error) {
 pub(crate) mod tests {
     use super::*;
     use std::io::BufReader;
+
+    /// A listener on `host` at the port of a server `start` makes, for the tests that need one port on two addresses (a relay beside the real server): the
+    /// server binds port 0 itself and says its address, and where `host` at that port is another's, the server is started again on another port; a port
+    /// number is never let go and bound again. `between` runs between the server's start and the listener's bind (a test's forced clash). (the server's
+    /// address, what `start` keeps, the listener, the starts it took)
+    pub(crate) fn beside<T>(
+        host: &str,
+        mut start: impl FnMut() -> (std::net::SocketAddr, T),
+        mut between: impl FnMut(u16),
+    ) -> (std::net::SocketAddr, T, std::net::TcpListener, usize) {
+        for n in 1..=50 {
+            let (addr, keep) = start();
+            between(addr.port());
+            match std::net::TcpListener::bind((host, addr.port())) {
+                Ok(l) => return (addr, keep, l, n),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(e) => panic!("{host}:{}: {e}", addr.port()),
+            }
+        }
+        panic!("{host}: no port beside a server was free in 50 starts")
+    }
+
+    /// The first call of a `between` for `beside` that takes `host` at the port given and holds it, on a thread of its own as another program would: the
+    /// clash a test forces. The ports taken are kept in `held` (so that they stay taken).
+    pub(crate) fn clash_once<'a>(host: &'static str, held: &'a std::sync::Mutex<Vec<std::net::TcpListener>>) -> impl FnMut(u16) + 'a {
+        let mut first = true;
+        move |port| {
+            if std::mem::take(&mut first) {
+                // (taken already by another program: the clash is there without this one)
+                if let Ok(l) = std::thread::spawn(move || std::net::TcpListener::bind((host, port))).join().unwrap() {
+                    held.lock().unwrap().push(l);
+                }
+            }
+        }
+    }
+
+    /// `beside` with a clash forced (a thread takes the port between the server's start and the listener's bind): the server is started again on
+    /// another port and the listener takes that one; the port another holds stays its own.
+    #[test]
+    fn a_port_taken_beside_a_server_starts_it_again_on_another() {
+        // (another family where there is one, else another loopback address where the system has them)
+        let (server, host) = if std::net::TcpListener::bind("[::1]:0").is_ok() {
+            ("[::1]:0", "127.0.0.1")
+        } else if cfg!(target_os = "linux") {
+            ("127.0.0.1:0", "127.0.0.2")
+        } else {
+            return eprintln!("no second loopback address here: not run");
+        };
+        let held = std::sync::Mutex::new(Vec::new());
+        let (addr, _keep, l, starts) = beside(
+            host,
+            || {
+                let l = std::net::TcpListener::bind(server).unwrap();
+                (l.local_addr().unwrap(), l)
+            },
+            clash_once(host, &held),
+        );
+        assert!(starts >= 2, "the clash was met and the server started again");
+        let taken: Vec<u16> = held.lock().unwrap().iter().map(|h| h.local_addr().unwrap().port()).collect();
+        assert!(!taken.contains(&addr.port()) && l.local_addr().unwrap().port() == addr.port());
+    }
 
     #[test]
     fn json_strings() {

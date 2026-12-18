@@ -480,12 +480,15 @@ impl RefTower {
                 return err("a patch stage of a resampled table: its image's grid is wanted (`embed_grid`)")
             }
             PatchEmbed::BiasPositions { side } => (0..n).map(|i| i % (side * side)).collect(),
-            PatchEmbed::BiasBuckets { side } => crops
-                .iter()
-                .flat_map(|&(gh, gw)| {
-                    crate::vision::slice_places(gh, gw).into_iter().map(move |(row, col)| bucket(row, gh, side) * side + bucket(col, gw, side))
-                })
-                .collect(),
+            PatchEmbed::BiasBuckets { side } => {
+                let cell = self.cell();
+                crops
+                    .iter()
+                    .flat_map(|&(gh, gw)| {
+                        crate::vision::slice_places(gh, gw, cell).into_iter().map(move |(row, col)| bucket(row, gh, side) * side + bucket(col, gw, side))
+                    })
+                    .collect()
+            }
         };
         if table.len() != n || patches.len() != n * pd {
             return err(format!("{} values of patches of {pd} for crops of {crops:?}", patches.len()));
@@ -560,12 +563,18 @@ impl RefTower {
         .concat())
     }
 
+    /// A token's patches a side of a tower of slices (`kinds::Slices::cell`; 4 where the description says no slices, the first tower of slices').
+    fn cell(&self) -> usize {
+        self.t.slices.as_ref().map_or(4, |s| s.cell(self.t.patches.patch))
+    }
+
     /// An image of crops (`crops`, each its patches' rows and columns; `patches`: bf16 values [patches, patch dim], a crop after a crop, each in the cut
     /// of `kinds::Slices`) through the tower of slices, rounded at `r`'s points: each crop's rows after the projector one crop after another (a crop's
     /// in its blocks' row order).
     pub fn run_crops(&self, patches: &[f32], crops: &[(usize, usize)], r: Rounding) -> Result<TowerRows> {
-        if crops.iter().any(|&(gh, gw)| gh == 0 || gw == 0 || gh % 4 != 0 || gw % 4 != 0) {
-            return err(format!("crops of {crops:?} patches, where a tower of slices takes whole blocks of 4 x 4"));
+        let cell = self.cell();
+        if crops.iter().any(|&(gh, gw)| gh == 0 || gw == 0 || gh % cell != 0 || gw % cell != 0) {
+            return err(format!("crops of {crops:?} patches, where a tower of slices takes whole blocks of {cell} x {cell}"));
         }
         let mut x = self.embed_crops(patches, crops, r)?;
         let embedded = x.clone();
@@ -1583,7 +1592,7 @@ pub(crate) mod tests {
     /// and its roles.
     pub(crate) fn tiny_slices() -> (TowerDesc, VisionRoles) {
         use crate::runtime::describe::Source;
-        use crate::runtime::kinds::Slices;
+        use crate::runtime::kinds::{SliceMarks, Slices};
         use crate::runtime::names::{part, roles};
         let plain = TowerLayer { mixer: TowerMixer::Plain { heads: 2, act: Act::GeluTanh }, inter: 40, eps: 1e-6 };
         let merge = TowerLayer { mixer: TowerMixer::WindowMerge { heads: 2, window: 2, act: Act::GeluTanh }, inter: 64, eps: 1e-6 };
@@ -1595,7 +1604,7 @@ pub(crate) mod tests {
             projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 48, act: Act::Gelu, out: 24, bias: true, merged_norm: Some(1e-6), merging: false }),
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Canvas, marks: None },
             tiles: None,
-            slices: Some(Slices { scale: 8, most: 4, block: 8, image: [1, 2], slice: [3, 4], newline: 5 }),
+            slices: Some(Slices { scale: 8, most: 4, block: 8, marks: Some(SliceMarks { image: [1, 2], slice: [3, 4], newline: 5 }) }),
         };
         let mut own = roles(part::TILE_TOWER, "t", 0, |_| true);
         own.extend(roles(part::SLICE_TOWER_NORM, "t", 0, |_| true));

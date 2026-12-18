@@ -137,7 +137,7 @@ pub fn load_stage_hb(
             })
             .collect()
     };
-    Dyn::new_placed(dir, m, d, None, st, o, &blocks, &super::Placing::default())
+    Dyn::new_placed(dir, m, d, None, st, o, &blocks, &super::Placing { across: true, ..Default::default() })
 }
 
 /// The one-GPU route's loader of the family (src/dynamic/split.rs `one_gpu`: Qwen4's lossy levels, from the release): the whole model with its matrices at
@@ -185,7 +185,7 @@ pub fn stage_held(
             })
             .collect()
     };
-    Dyn::new_placed(dir, m, d, None, st, o, &blocks, &super::Placing::default())
+    Dyn::new_placed(dir, m, d, None, st, o, &blocks, &super::Placing { across: true, ..Default::default() })
 }
 
 /// The draft head of the model in `dir` (its MTP layers: `lower::draft_head` of the family's lowering) for sequences of up to `ctx` positions; None where its
@@ -278,7 +278,7 @@ pub fn load_stage(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: impl
             Some(super::DraftSpec { dir, desc: h, k, experts: Some(&head) })
         }
     };
-    Dyn::new_placed(dir, m, d, spec, st, o, &blocks, &super::Placing::default())
+    Dyn::new_placed(dir, m, d, spec, st, o, &blocks, &super::Placing { across: true, ..Default::default() })
 }
 
 /// The model in `dir` at `level` with its layers cut before each of `cuts` over `devices` (one more than the cuts; a GPU named twice: two stages on it, the

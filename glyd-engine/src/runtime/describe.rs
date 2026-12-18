@@ -8061,8 +8061,8 @@ pub const MINICPM_V: &[&str] = &["minicpmv4_6", "minicpmv4_7", "minicpm_ocr"];
 /// from `text_config` by its own type (`AutoModel`: the Qwen3.5 layout, `qwen3_5_text` dense or `qwen3_5_moe_text` with experts) and put the head beside
 /// it (`lm_head`, tied as `tie_word_embeddings` says), so the text model is read as the Qwen3.5 layout's builder reads it, under `model.language_model.`
 /// (`names::MINICPM`). A text token's three M-RoPE positions are its one position (the canvas positions, `mrope_mode`, are an image's tokens'), at which
-/// M-RoPE is the plain rotary. MiniCPM-V 4.7's vision tower is read (`minicpm_v_tower`); MiniCPM-V 4.6's and MiniCPM-OCR's are left unread, by name: the
-/// SigLIP vision tower with its window-attention merger after layer `insert_layer_id` and the merger into the text model's width (`vision_config`,
+/// M-RoPE is the plain rotary. MiniCPM-V 4.7's and MiniCPM-OCR's vision towers are read (`minicpm_v_tower`); MiniCPM-V 4.6's is left unread, by name:
+/// the SigLIP vision tower with its window-attention merger after layer `insert_layer_id` and the merger into the text model's width (`vision_config`,
 /// `image_size`, `downsample_mode`, `merge_kernel_size`, `merger_times`, `drop_vision_last_layer`); the image, slice and newline ids are the
 /// processor's, `version` the release's number.
 fn minicpm_v(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
@@ -8076,27 +8076,34 @@ fn minicpm_v(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Describ
     top_keys(&c.top, top, &known)?;
     let mut d = qwen35(&c.text, c.prefix(), mt, c.top.get("tie_word_embeddings").and_then(Value::as_bool), have)?;
     (d.convention, d.unread) = (names::MINICPM.name, names::MINICPM.unread());
-    if top == "minicpmv4_7" {
+    if matches!(top, "minicpmv4_7" | "minicpm_ocr") {
         return minicpm_v_tower(d, c);
     }
     Ok(d)
 }
 
-/// MiniCPM-V 4.7's vision tower and merger (`kinds::TowerDesc` of slices; transformers' modeling_minicpmv4_7.py, vLLM's minicpmv4_6.py and
-/// minicpmv4_7.py) added to its text model's description `d`: an image read as a thumbnail and slices (`kinds::Slices`, the processor class's
-/// `scale_resolution` 448 and `max_slice_nums` 9, the config's marks); a SigLIP vision transformer over each crop (a patch product with a bias, the
-/// learned row of the patch's bucketed place, `kinds::PatchEmbed::BiasBuckets`), its plain layers with the window merge (`vit_merger`) after layer
-/// `insert_layer_id`; the tower's last norm and the merger (blocks of `merge_kernel_size`, a LayerNorm of the block's row, two products with a GELU
-/// between) into the text's width; the image's tokens at canvas M-RoPE positions (`mrope_mode` "canvas"). Refused in words: the "4x" mode (the
-/// window merge skipped), a merger of more than one round, a window or a block other than 2 x 2, a text rotary that is not interleaved M-RoPE, a
-/// mark that is not a token of the vocabulary. `d` as it is where the config says no vision tower, or leaves out one of the image's marks.
+/// MiniCPM-V 4.7's and MiniCPM-OCR's vision tower and merger (`kinds::TowerDesc` of slices; transformers' modeling_minicpmv4_6.py, modeling_minicpmv4_7.py
+/// and modular_minicpm_ocr.py, vLLM's minicpmv4_6.py and minicpmv4_7.py) added to its text model's description `d`: an image read as a thumbnail and
+/// slices (`kinds::Slices`, the processor class's `scale_resolution` 448 and `max_slice_nums` 9); a SigLIP vision transformer over each crop (a patch
+/// product with a bias, the learned row of the patch's bucketed place, `kinds::PatchEmbed::BiasBuckets`), its plain layers, in the "16x" mode
+/// (`downsample_mode`; MiniCPM-V's class's default) with the window merge (`vit_merger`) after layer `insert_layer_id`, in the "4x" mode (MiniCPM-OCR's
+/// class's default) with none, the window merge's tensors left by name; the tower's last norm and the merger (blocks of `merge_kernel_size`, a LayerNorm
+/// of the block's row, two products with a GELU between) into the text's width. MiniCPM-V 4.7's image takes canvas M-RoPE positions (`mrope_mode`
+/// "canvas") and its marks are the config's: where one is not said, `d` as it is; MiniCPM-OCR's (the 4.6 class's) takes its places in the sequence on
+/// the text's plain rotary, its marks the config's where it says all of them, else the tokenizer's. Refused in words: a mode other than these two, a
+/// merger of more than one round, a window or a block other than 2 x 2, a 4.7 text rotary that is not interleaved M-RoPE, an OCR text rotary with
+/// M-RoPE sections, a mark that is not a token of the vocabulary. `d` as it is where the config says no vision tower.
 fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
-    use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Projector, Slices, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
+    use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Projector, SliceMarks, Slices, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
     let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
     let Some(Value::Object(v)) = top("vision_config") else { return Ok(d) };
-    // (an image's marks are the config's: where one is not said, no image can be placed, and the text model is read alone)
-    let marks = ["image_token_id", "image_start_id", "image_end_id", "slice_start_id", "slice_end_id", "newline_id"];
-    if marks.iter().any(|m| top(m).is_none()) {
+    // (MiniCPM-V 4.7's class: canvas positions, the config's marks; the 4.6 class's, MiniCPM-OCR's: positions in the sequence, the tokenizer's marks
+    // where the config does not say them)
+    let canvas = c.model_type == "minicpmv4_7";
+    // (an image's marks are the config's: where 4.7's does not say one, no image can be placed, and the text model is read alone)
+    let marks = ["image_start_id", "image_end_id", "slice_start_id", "slice_end_id", "newline_id"];
+    let said = marks.iter().all(|m| top(m).is_some());
+    if top("image_token_id").is_none() || (canvas && !said) {
         return Ok(d);
     }
     let k = Keys::new(v, "vision_config");
@@ -8119,27 +8126,47 @@ fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             "vision_config: a tower of {n} layers of {heads} heads over {hidden}, a table of {size} pixels in patches of {patch}: not a tower of this kind"
         ));
     }
+    // (the class's default: MiniCPM-OCR's "4x", MiniCPM-V's "16x")
+    let window = match top("downsample_mode").map_or(Some(if c.model_type == "minicpm_ocr" { "4x" } else { "16x" }), Value::as_str) {
+        Some("16x") => true,
+        Some("4x") => false,
+        m => return err(format!("downsample_mode {m:?}: only \"16x\" (the window merge) and \"4x\" (none) are supported")),
+    };
+    // (where the window merge goes: read in the "16x" mode alone, which runs it)
     let at = match top("insert_layer_id").map_or(Some(6), Value::as_u64) {
-        Some(l) if (l as usize) < n => l as usize,
+        Some(l) if (l as usize) < n || !window => l as usize,
         l => return err(format!("insert_layer_id {l:?}: the window merge goes after one of the tower's {n} layers")),
     };
-    match top("downsample_mode").map_or(Some("16x"), Value::as_str) {
-        Some("16x") => {}
-        m => return err(format!("downsample_mode {m:?}: only \"16x\" is supported (\"4x\" skips the window merge)")),
-    }
     if !two(top("merge_kernel_size")) {
         return err("merge_kernel_size other than [2, 2]: only blocks of 2 x 2 are supported");
     }
     if top("merger_times").map_or(Some(1), Value::as_u64) != Some(1) {
         return err(format!("merger_times {:?}: only one round of the merger is supported", top("merger_times")));
     }
-    if top("mrope_mode").and_then(Value::as_str) != Some("canvas") {
-        return err(format!("mrope_mode {:?}: only \"canvas\" positions are supported", top("mrope_mode")));
-    }
-    let interleaved = ["rope_parameters", "rope_scaling"].iter().find_map(|r| c.text.get(*r)?.get("mrope_interleaved")?.as_bool()) == Some(true);
-    if !d.desc.rope.as_ref().is_some_and(|r| r.mrope.is_some()) || !interleaved {
-        return err(format!("text_config: a rotary of {:?}, where an image's tokens take canvas positions of interleaved M-RoPE sections", d.desc.rope));
-    }
+    let positions = if canvas {
+        if top("mrope_mode").and_then(Value::as_str) != Some("canvas") {
+            return err(format!("mrope_mode {:?}: only \"canvas\" positions are supported", top("mrope_mode")));
+        }
+        if !window {
+            return err("downsample_mode \"4x\" beside canvas positions: only the \"16x\" mode's canvas (blocks of 4 x 4 patches a token) is supported");
+        }
+        let interleaved = ["rope_parameters", "rope_scaling"].iter().find_map(|r| c.text.get(*r)?.get("mrope_interleaved")?.as_bool()) == Some(true);
+        if !d.desc.rope.as_ref().is_some_and(|r| r.mrope.is_some()) || !interleaved {
+            return err(format!("text_config: a rotary of {:?}, where an image's tokens take canvas positions of interleaved M-RoPE sections", d.desc.rope));
+        }
+        ImagePositions::Canvas
+    } else {
+        // (the 4.6 class: every token at its place in the sequence, which the text's rotary turns as a text's)
+        if top("mrope_mode").is_some() || d.desc.rope.as_ref().is_some_and(|r| r.mrope.is_some()) {
+            return err(format!(
+                "{}: a rotary of {:?} (mrope_mode {:?}), where the class puts an image's tokens at their places in the sequence on the plain rotary",
+                c.model_type,
+                d.desc.rope,
+                top("mrope_mode")
+            ));
+        }
+        ImagePositions::Sequence
+    };
     let vocab = d.desc.vocab;
     let id = |key: &str| -> Result<u32> {
         match top(key).and_then(Value::as_u64) {
@@ -8147,8 +8174,16 @@ fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             t => err(format!("{key} {t:?}: an image's mark must be one of the vocabulary's {vocab} tokens")),
         }
     };
-    let (image_token, image, slice, newline) =
-        (id("image_token_id")?, [id("image_start_id")?, id("image_end_id")?], [id("slice_start_id")?, id("slice_end_id")?], id("newline_id")?);
+    let image_token = id("image_token_id")?;
+    let slice_marks = if said {
+        Some(SliceMarks {
+            image: [id("image_start_id")?, id("image_end_id")?],
+            slice: [id("slice_start_id")?, id("slice_end_id")?],
+            newline: id("newline_id")?,
+        })
+    } else {
+        None
+    };
     let scale = match top("image_size").map_or(Some(448), Value::as_u64) {
         Some(s) if s > 0 => s as usize,
         s => return err(format!("image_size {s:?}: not a side in pixels")),
@@ -8189,7 +8224,7 @@ fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         }
         shape_roles(&mut shapes, &r, &want);
         (layers.push(plain), roles.push(r));
-        if l == at {
+        if window && l == at {
             let r = names::roles(part::WINDOW_MERGE, part::SLICE_WINDOW_AT, 0, all);
             let mut want: Vec<(&str, Vec<usize>)> = vec![
                 ("norm_ffn", vec![merged]),
@@ -8214,12 +8249,16 @@ fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         embed: PatchEmbed::BiasBuckets { side },
         layers,
         projector: TowerOut::Mlp(Projector { norm_eps: eps, hidden: merged, act: Act::Gelu, out, bias: true, merged_norm: Some(1e-6), merging: false }),
-        splice: Splice { image_token, place: "<|image_pad|>\n", positions: ImagePositions::Canvas, marks: None },
+        splice: Splice { image_token, place: "<|image_pad|>\n", positions, marks: None },
         tiles: None,
-        slices: Some(Slices { scale, most: 9, block: patch * 4, image, slice, newline }),
+        slices: Some(Slices { scale, most: 9, block: patch * if window { 4 } else { 2 }, marks: slice_marks }),
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| u != "model.vision_tower." && u != "model.merger.");
+    // (the window merge the "4x" mode skips: its tensors in the release, read by no stage)
+    if !window {
+        d.unread.push(format!("{}.", part::SLICE_WINDOW_AT));
+    }
     Ok(d)
 }
 

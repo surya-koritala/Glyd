@@ -555,11 +555,27 @@ impl Runtime {
             eprintln!("ENROLLMENT_REFUSED node={}: {words}", pending.node());
             return None;
         }
-        let (fingerprint, _) = self.approvals.remove(&pending.node())?;
-        self.authority
+        let node = pending.node();
+        let (fingerprint, expires) = self.approvals.remove(&node)?;
+        match self
+            .authority
             .as_mut()?
             .approve_for_delivery(pending, &fingerprint)
-            .ok()
+        {
+            Ok(approved) => Some(approved),
+            // (#1316: saved after the joining machine stopped waiting, as on a slow disk: taken
+            // back unsent; the approval stands for its next try)
+            Err(starlings_security::Error::Busy) => {
+                eprintln!(
+                    "ENROLLMENT_SLOW_DISK node={node}: this machine's disk took longer to save \
+                     the approval than a join waits for its answer; nothing was sent, the \
+                     invitation and the approval are kept, and the machine's next try joins"
+                );
+                self.approvals.insert(node, (fingerprint, expires));
+                None
+            }
+            Err(_) => None,
+        }
     }
 }
 

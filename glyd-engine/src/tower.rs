@@ -555,18 +555,20 @@ fn takes_glm(t: &TowerDesc, g: &crate::runtime::kinds::Downsample) -> Result<()>
 }
 
 /// Whether the kernels run the tower of slices `t` (`takes`'s): RGB patches of a bias and bucketed places, cut as `kinds::Slices` says (a window merge
-/// of 2 x 2 and a projector of blocks of 2 x 2), plain layers of heads of up to 80 channels (a multiple of 8) and an MLP of GELU, one window merge of
-/// the same heads, a projector with its blocks' norm, its biases and a GELU, every product's widths multiples of 128 (an MLP's neurons and the patch
-/// padded to it).
+/// of 2 x 2 and a projector of blocks of 2 x 2, or the projector's blocks alone), plain layers of heads of up to 80 channels (a multiple of 8) and an
+/// MLP of GELU, one window merge of the same heads or none, a projector with its blocks' norm, its biases and a GELU, every product's widths multiples
+/// of 128 (an MLP's neurons and the patch padded to it).
 fn takes_slices(t: &TowerDesc, s: &crate::runtime::kinds::Slices) -> Result<()> {
     let h = t.hidden;
     let (PatchEmbed::BiasBuckets { .. }, Some(p)) = (t.embed, t.projector.mlp()) else {
         return err("a vision tower of slices whose patch stage has no bucketed places, or with no MLP projector: not this engine's");
     };
-    if t.patches.channels != 3 || t.patches.frames != 1 || t.patches.merge != 2 || s.block != 4 * t.patches.patch {
+    let merges = t.layers.iter().filter(|l| matches!(l.mixer, TowerMixer::WindowMerge { .. })).count();
+    // (a token's patches a side: the window merge's 2 times the projector's 2, or the projector's alone)
+    let cell = if merges > 0 { 4 } else { 2 };
+    if t.patches.channels != 3 || t.patches.frames != 1 || t.patches.merge != 2 || s.block != cell * t.patches.patch {
         return err(format!("a vision tower of slices in blocks of {} pixels over patches of {:?}: not this engine's", s.block, t.patches));
     }
-    let merges = t.layers.iter().filter(|l| matches!(l.mixer, TowerMixer::WindowMerge { .. })).count();
     for (l, layer) in t.layers.iter().enumerate() {
         let (heads, act) = match layer.mixer {
             TowerMixer::Plain { heads, act } => (heads, act),
@@ -580,8 +582,8 @@ fn takes_slices(t: &TowerDesc, s: &crate::runtime::kinds::Slices) -> Result<()> 
             ));
         }
     }
-    if merges != 1 || p.merged_norm.is_none() || !p.bias || !matches!(p.act, Act::GeluTanh | Act::Gelu) {
-        return err(format!("a vision tower of slices with {merges} window merges and a projector of {p:?}: one merge and a projector with its blocks' norm and biases are this engine's"));
+    if merges > 1 || p.merged_norm.is_none() || !p.bias || !matches!(p.act, Act::GeluTanh | Act::Gelu) {
+        return err(format!("a vision tower of slices with {merges} window merges and a projector of {p:?}: one merge or none and a projector with its blocks' norm and biases are this engine's"));
     }
     let widths: Vec<usize> = [h, 3 * h, 4 * h, p.hidden, p.out].into_iter().filter(|&x| x == 0 || x % STEP != 0).collect();
     if !widths.is_empty() {
@@ -784,16 +786,28 @@ fn wide(t: &TowerDesc) -> usize {
 /// The f32 sums a tower of slices' products leave, a patch: a row of the tower's width, or of a window merge's MLP a row a window.
 fn sums(t: &TowerDesc) -> usize {
     // (GLM-5.3's: a layer's q, k and v and its MLP's gate and up, the merger's convolution a row a block)
-    let projector = match t.projector.downsample() {
+    let glm = match t.projector.downsample() {
         Some(g) => t.layers.iter().map(|l| (3 * t.hidden).max(2 * l.inter)).fold(g.out.div_ceil(4), usize::max),
         None => 0,
     };
+    // (a tower of slices' projector: its two products' sums of a block's row, a block of 2 x 2 rows at the least)
+    let slices = match (&t.slices, t.projector.mlp()) {
+        (Some(_), Some(p)) => p.hidden.max(p.out).div_ceil(4),
+        _ => 0,
+    };
+    let projector = glm.max(slices);
     t.layers
         .iter()
         .filter_map(
             |l| if let TowerMixer::WindowMerge { window, .. } = l.mixer { Some(l.inter.next_multiple_of(STEP).div_ceil(window * window)) } else { None },
         )
         .fold(t.hidden.max(projector), usize::max)
+}
+
+/// A row of H of a tower of slices, in elements: a patch's row as read or the tower's, or the projector's row for the text of a block of 2 x 2 rows
+/// at the least.
+fn slice_row(t: &TowerDesc) -> usize {
+    t.hidden.max(t.patches.dim()).max(t.projector.mlp().map_or(0, |p| p.out.div_ceil(4)))
 }
 
 /// Elements of the weights' buffer: the largest step's tensors, each from a multiple of 256 bytes.
@@ -956,7 +970,7 @@ impl Stages {
             let plain = t.layers.iter().filter_map(|l| if let TowerMixer::Plain { heads, .. } = l.mixer { Some(heads) } else { None }).max().unwrap_or(0);
             return 2 * weight_elems(t)
                 + (256 << 10)
-                + patches * (2 * (2 * h + h.max(t.patches.dim()) + wide(t)) + 4 * sums(t) + 16)
+                + patches * (2 * (2 * h + slice_row(t) + wide(t)) + 4 * sums(t) + 16)
                 + 3 * plain * patches * MAX_HEAD * 2
                 + (1 << 20);
         }
@@ -1238,15 +1252,16 @@ impl Stages {
         let (hid, pd) = (t.hidden, t.patches.dim());
         let pdp = pd.next_multiple_of(STEP);
         let n: usize = g.crops.iter().map(|c| c.0 * c.1).sum();
-        if n == 0 || img.patches.len() != n * pd || g.crops.iter().any(|c| c.0 % 4 != 0 || c.1 % 4 != 0) {
+        let cell = g.cell;
+        if n == 0 || img.patches.len() != n * pd || !matches!(cell, 2 | 4) || g.crops.iter().any(|c| c.0 % cell != 0 || c.1 % cell != 0) {
             return err("an image whose patches are not its crops', or not this tower's");
         }
         let s = dev.stream;
         let heads_most = t.layers.iter().filter_map(|l| if let TowerMixer::Plain { heads, .. } = l.mixer { Some(heads) } else { None }).max().unwrap_or(1);
         let crop_most = g.crops.iter().map(|c| c.0 * c.1).max().unwrap_or(0);
         let wb = Buf::new(2 * weight_elems(t) + (256 << 10))?;
-        // (H holds the patches as read, before they are padded)
-        let (x, h, mid) = (Buf::new(n * hid * 2)?, Buf::new(n * hid.max(pd) * 2)?, Buf::new(n * hid * 2)?);
+        // (H holds the patches as read, before they are padded, and the projector's rows for the text)
+        let (x, h, mid) = (Buf::new(n * hid * 2)?, Buf::new(n * slice_row(t) * 2)?, Buf::new(n * hid * 2)?);
         let big = Buf::new(n * wide(t) * 2)?;
         // (the f32 sums of the patch product and of the projector's two: a patch's row at most)
         let sums = Buf::new(n * self::sums(t) * 4)?;
@@ -1256,7 +1271,7 @@ impl Stages {
             .crops
             .iter()
             .flat_map(|&(gh, gw)| {
-                crate::vision::slice_places(gh, gw)
+                crate::vision::slice_places(gh, gw, cell)
                     .into_iter()
                     .flat_map(move |(r, c)| [(crate::runtime::kinds::bucket(r, gh, side) * side + crate::runtime::kinds::bucket(c, gw, side)) as i32])
             })
@@ -1276,9 +1291,6 @@ impl Stages {
         let grid_of = |total: usize| [(total as u64).div_ceil(256).min(8192) as u32, 1, 1];
         let code = |a: Act| if a == Act::GeluTanh { 1i32 } else { 2i32 };
         let ci = hid as i32;
-        if proj.out.div_ceil(16).max(proj.hidden.div_ceil(16)) > hid {
-            return err("a tower of slices whose projector's rows are wider than 16 of the tower's: not this engine's");
-        }
         let cur = std::cell::Cell::new(0usize);
         let room = |elems: usize| -> Result<u64> {
             let p = cur.get();
