@@ -918,7 +918,10 @@ jobs:
         run: |
           bash scripts/release_skew_check.sh --selftest
           cargo build --profile ci -p glyd-engine
-          latest=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          # (the API by curl, not gh: the project's AWS CPU machines have no gh)
+          latest=$(curl -fsS --retry 3 --max-time 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/latest" | jq -r .tag_name)
+          [[ "$latest" =~ ^v[0-9] ]] || { echo "::error::the latest release could not be read: $latest"; exit 1; }
           bash scripts/release_skew_check.sh "${latest#v}" target/ci/glyd-engine
 
   # The engine's one test of minutes, alone: plan::tests::the_plans_are_the_recorded_ones (every recorded release planned on the machines that bound it, against
