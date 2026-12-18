@@ -59,7 +59,15 @@ in nanoseconds, read from the open file, and only on a local Linux filesystem kn
 change times (ext4, XFS, Btrfs, ZFS, F2FS; not tmpfs) and for a file nobody else can write (owned
 by this account or root, not writable by group or others, in a directory of which the same holds). A write sets the change time to the clock's,
 and no user tool sets it back, so a file written since is read again, even with its modification
-time put back. A file changed less than two seconds before it was read is not kept; on any other
+time put back. Files that their group or others may write (an Ubuntu login's umask 002 makes every
+file it writes so) are read in full at every check; `up` and `join` say so once, naming the folder,
+what each start reads again for them, and a `chmod g-w,o-w --` naming exactly the files and
+folders that may be written (at most six, each quoted), which lets them be read once. No command is
+given where a path cannot be named safely: the root folder, a home folder, a folder holding the
+model's, one not this account's, or a path with a newline.
+Glyd's own downloads take the group's and others' write away from the files and folders they make
+(no right is added: a umask of 077 or 027 stays as it was); the modes of other files are never
+changed. A file changed less than two seconds before it was read is not kept; on any other
 filesystem, on macOS and on Windows every file is read every time. After a stage's engine has
 loaded, the same open files' stamps are compared again, and any difference reads every file.
 What this does not prove: that nobody with control of that machine's disk or clock (root, or the

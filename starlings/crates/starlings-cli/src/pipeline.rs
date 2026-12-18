@@ -2115,6 +2115,9 @@ fn relay_pipeline(
     let begun = Instant::now();
     let deadline = begun + Duration::from_millis(route.lifetime_ms.into()) + GRACE;
     let mut watches = Watches(Vec::new());
+    // (#1316: whether every stage took its connection, and whether the registry held a stage
+    // out when its grants were to be made)
+    let (mut connected, mut held_out) = (false, false);
     let setup = (|| -> Result<_> {
         // Each stage waits at most one record time for its next step: connect the last stage
         // only after the first has counted.
@@ -2143,6 +2146,7 @@ fn relay_pipeline(
         for i in 1..route.stages.len() {
             streams.push(connect(i)?);
         }
+        connected = true;
         let (prompt, ids) = match counted {
             Reply::Counted {
                 request,
@@ -2165,7 +2169,8 @@ fn relay_pipeline(
             let issuer = at(
                 "issuer",
                 reader.stage_issuer_for(&response, plan.clone(), lease.clone()),
-            )?;
+            )
+            .inspect_err(|e| held_out = *e == Error::Expired)?;
             at("assign", issuer.assign(stream))?;
             for operation in [
                 Operation::Prepare {
@@ -2235,6 +2240,15 @@ fn relay_pipeline(
     })();
     let (mut streams, issuers, prompt, plan) = match setup {
         Ok(setup) => setup,
+        // #1316: a stage that did not take the connection (one loading its engine again closes
+        // it at once): nothing was asked of any engine but the count, no lease was given, and
+        // the answer is the cluster's usual "not ready", which the client may try again.
+        // The same where the registry held a stage out as its grants were made (its sample
+        // says it does not serve: it loads its engine again).
+        Err(Error::Transport | Error::Expired) if !connected || held_out => {
+            let _ = response.fail_retry(&not_ready(request_id), RETRY_AFTER_SECONDS);
+            return Err(Error::Capacity);
+        }
         Err(error) => {
             let _ = response.fail(&crate::inference::failure(error, request_id));
             return Err(error);
@@ -2380,19 +2394,29 @@ fn relay_pipeline(
                 "message": {"role": "assistant", "content": content}}],
         }))?)?;
     }
-    use std::io::Write;
-    let _ = writeln!(std::io::stdout(), "PIPELINE_REPORT {report}");
+    log_line(&format!("PIPELINE_REPORT {report}"));
     // Both stages close their connections once their sessions have ended and their owners
     // are gone; hold the slot until then.
     for stream in &mut streams {
         let _ = stream.receive_record::<Reply>();
     }
-    let _ = writeln!(
-        std::io::stdout(),
+    log_line(&format!(
         "PIPELINE_CLOSED {}",
         serde_json::json!({"plan": plan.plan_digest, "ms": begun.elapsed().as_secs_f64() * 1e3})
-    );
+    ));
     Ok(())
+}
+
+/// One line of the log (this process's standard output), whole, in one write: `writeln!` of a
+/// formatted line writes its pieces one by one, and one longer than the output's buffer (a
+/// report is, at about 1 KB and more) reached the file in parts, so a reader saw half a line
+/// (#1371).
+fn log_line(line: &str) {
+    use std::io::Write;
+    let mut whole = String::with_capacity(line.len() + 1);
+    whole.push_str(line);
+    whole.push('\n');
+    let _ = std::io::stdout().lock().write_all(whole.as_bytes());
 }
 
 /// The last REPORTS_KEPT request reports, oldest first, for the web UI (one pipeline per

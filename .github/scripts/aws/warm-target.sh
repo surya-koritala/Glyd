@@ -7,9 +7,22 @@
 # did; a machine without the build (the plain Ubuntu image) changes nothing and the job builds from nothing.
 #
 #   warm-target.sh NAME          (in the checkout; GLYD_WARM_DIR: another place than /home/runner/warm)
+# GLYD_WARM_COPY (a machine of several runners, handoff's start-cpu.sh): the pristine builds are there, and NAME is first copied from it to
+# GLYD_WARM_DIR/NAME, the path it was built at, as a copy-on-write copy (XFS reflink: instant): each job builds in its own copy, so no job's build is
+# ever taken as another's, and the pristine build stays main's.
 set -euo pipefail
 name=${1:?the name of the build (pc-job keep-target)}
 warm=${GLYD_WARM_DIR:-/home/runner/warm}
+if [ -n "${GLYD_WARM_COPY:-}" ]; then
+  src=$GLYD_WARM_COPY
+  # (an earlier job's copy is never used: it holds that job's build of its own sources)
+  rm -rf "${warm:?}/$name" "$warm/sources" "$warm/t0"
+  if [ -d "$src/$name" ] && [ -s "$src/sources" ] && [ -s "$src/t0" ]; then
+    mkdir -p "$warm"
+    cp -a --reflink=always "$src/$name" "$warm/$name"
+    cp "$src/sources" "$src/t0" "$warm/"; cp "$src/commit" "$warm/" 2> /dev/null || true
+  fi
+fi
 if [ ! -d "$warm/$name" ] || [ ! -s "$warm/sources" ] || [ ! -s "$warm/t0" ]; then
   echo "no warm build '$name' on this machine: target/ is the checkout's own"
   exit 0

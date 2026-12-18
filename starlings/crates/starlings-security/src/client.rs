@@ -100,6 +100,8 @@ fn busy(socket: &TcpStream) -> Result<()> {
     socket.shutdown(std::net::Shutdown::Write)?;
     Ok(())
 }
+/// The most characters of a refusal's reason (`prepare_with_reasons`).
+const MAX_REASON: usize = 400;
 impl IncomingClient {
     /// Production HTTP admission reports bounded redacted failures. It never includes
     /// credentials/body fields, and authorizes before reading/allocating the body.
@@ -109,11 +111,28 @@ impl IncomingClient {
         scope: &Scope,
         validate: impl FnOnce(&ClientRequest) -> Result<()>,
     ) -> Result<(ClientRequest, crate::ClientResponse)> {
+        self.prepare_with_reasons(admission, scope, |request| {
+            validate(request).map_err(|e| (e, None))
+        })
+    }
+    /// `prepare_with_errors`, where `validate` may say why it refused, in words the server
+    /// chose (#1316: which field is missing or not taken, never a value of the request). The
+    /// words go only to a client that authenticated; anything else is refused as before.
+    pub fn prepare_with_reasons(
+        self,
+        admission: &ClientAdmission,
+        scope: &Scope,
+        validate: impl FnOnce(&ClientRequest) -> std::result::Result<(), (Error, Option<String>)>,
+    ) -> Result<(ClientRequest, crate::ClientResponse)> {
         let mut socket = self.socket.try_clone()?;
         let mut authenticated = false;
+        let mut reason = None;
         let result = self.prepare_with(admission, scope, |request| {
             authenticated = true;
-            validate(request)
+            validate(request).map_err(|(error, why)| {
+                reason = why;
+                error
+            })
         });
         if let Err(error) = &result {
             use starlings_protocol::ErrorDetailCode as Code;
@@ -137,7 +156,10 @@ impl IncomingClient {
             let body = serde_json::to_vec(&starlings_protocol::WireError {
                 error: starlings_protocol::ErrorDetail {
                     code,
-                    message: "Request refused".into(),
+                    message: reason
+                        .filter(|_| authenticated)
+                        .map(|why| why.chars().take(MAX_REASON).collect())
+                        .unwrap_or_else(|| "Request refused".into()),
                     request_id: id,
                     retryable: false,
                 },

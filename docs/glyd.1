@@ -98,7 +98,7 @@ Flags of development builds and scripts: \-\-cpu\-pin, \-\-device\-plan, \-\-off
 .B glyd serve MODEL[:LEVEL]
 The OpenAI\-compatible API and the chat page.
 .br
-Also the Anthropic and Ollama request shapes (docs/serve\-api.md). GLYD_API_KEY, in the environment, guards /v1. Every flag under Flags below has an environment variable (GLYD_ and its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.
+Also the Anthropic and Ollama request shapes (docs/serve\-api.md). GLYD_API_KEY, in the environment, guards /v1. GLYD_MODEL names the model where none is given on the command line (a managed platform runs the container with `serve` alone: docs/serve\-api.md, Managed platforms). Every flag under Flags below has an environment variable (GLYD_ and its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.
 .br
 Flags:
 .br
@@ -287,6 +287,8 @@ Flags:
 \-\-top\-k N
 .br
 \-\-top\-p X
+.br
+\-\-uds PATH
 .br
 \-\-users N
 .br
@@ -1335,7 +1337,7 @@ also listen on this port, where it is free (Ollama's own is 11434)
 the most bytes one request on a managed platform's route (a Vertex prediction, a KServe inference) may hold of its answers, counted as they are made: past it 400, and a client's requests hold at most 4 times it, all of them 16 times
 .TP
 .B \-\-platform\-routes LIST
-a managed platform's routes beside the API, between commas: vertex (its prediction and health routes, and its port: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on
+a managed platform's routes beside the API, between commas: vertex (its prediction and health routes: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on. A platform named gives the port the server listens on where \-\-port is not given: vertex AIP_HTTP_PORT, kserve PORT, SAGEMAKER_BIND_TO_PORT wherever it is set, else 8080
 .TP
 .B \-\-port N
 the port (a port in use is an error, not a move, where it is the service's)
@@ -1420,6 +1422,9 @@ the default top_k of a request that names none (0: no cut)
 .TP
 .B \-\-top\-p X
 the default top_p of a request that names none
+.TP
+.B \-\-uds PATH
+listen on a Unix socket at PATH, for this account's programs, in place of a port (vLLM's flag): the socket is the owner's alone (mode 0600, from the moment it exists), an old one nobody answers on is replaced, anything else at the path is left and refused, and it is taken away when the server ends; the API, its key and its bounds are as over a port, but a request that manages the server is not taken on it (it comes from no address); \-\-host, \-\-port and \-\-ollama\-port are not used, and TLS, \-\-with and Windows are refused
 .TP
 .B \-\-users N
 how many users the server holds at once

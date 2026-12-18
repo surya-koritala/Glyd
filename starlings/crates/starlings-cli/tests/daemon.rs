@@ -1554,11 +1554,7 @@ fn production_route(mode: &str) {
                     !status.success(),
                     "unqualified failure drain must be explicit"
                 );
-                assert!(
-                    fs::read_to_string(&worker.log)
-                        .unwrap()
-                        .contains("DRAIN_INCOMPLETE")
-                );
+                assert!(log_text(&worker.log).contains("DRAIN_INCOMPLETE"));
                 break;
             }
             assert!(Instant::now() < deadline);
@@ -1611,10 +1607,23 @@ fn production_route(mode: &str) {
     chat.max_tokens = BoundedU32::new(4).unwrap();
     let mut unsupported = serde_json::to_value(&chat).unwrap();
     unsupported["tools"] = serde_json::json!([]);
-    assert!(send(&unsupported).starts_with("HTTP/1.1 400"));
+    let refused = send(&unsupported);
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    // (#1316: the refusal names the field)
+    assert!(
+        refused.contains("`tools` is not taken by this cluster"),
+        "{refused}"
+    );
     let mut wrong_model = chat.clone();
     wrong_model.model = byte_digest(b"different model").to_string();
-    assert!(request(&wrong_model).starts_with("HTTP/1.1 403"));
+    let refused = request(&wrong_model);
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    assert!(refused.contains("`model` must be "), "{refused}");
+    let mut no_seed = serde_json::to_value(&chat).unwrap();
+    no_seed.as_object_mut().unwrap().remove("seed");
+    let refused = send(&no_seed);
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    assert!(refused.contains("`seed` is required here"), "{refused}");
     mutation_once(
         &authority.state,
         &["cluster", "revoke-token", token_file.to_str().unwrap()],
@@ -2347,7 +2356,7 @@ fn ok(state: &Path, args: &[&str]) -> String {
         output.status.success(),
         "command {args:?}: {}; daemon log: {}",
         String::from_utf8_lossy(&output.stderr),
-        fs::read_to_string(state.join("test-daemon.log")).unwrap_or_default()
+        log_text(state.join("test-daemon.log"))
     );
     let expected = if cfg!(any(debug_assertions, feature = "test-backend"))
         && args.starts_with(&["cluster", "init"])
@@ -2375,6 +2384,80 @@ fn ok(state: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(output.stdout).unwrap()
 }
+/// A daemon's log as far as its last whole line: a line still being written (a daemon writes
+/// while a test reads) is left out until its newline is there. Every read of a log here goes
+/// through this, so no test parses half a line (#1371: a report read at its 979th byte).
+#[cfg_attr(not(feature = "test-backend"), allow(dead_code))]
+fn log_text(path: impl AsRef<Path>) -> String {
+    whole_lines(&fs::read_to_string(path).unwrap_or_default()).to_owned()
+}
+/// `text` up to and with its last newline.
+fn whole_lines(text: &str) -> &str {
+    text.rfind('\n').map_or("", |end| &text[..=end])
+}
+/// The JSON records after `marker` in a log's whole lines (anywhere in a line: another thread's
+/// line may have begun before it). A whole line whose record does not parse is read again, every
+/// 20 ms, for up to 10 s, then the test fails naming it.
+#[cfg_attr(not(feature = "test-backend"), allow(dead_code))]
+fn log_records(path: impl AsRef<Path>, marker: &str) -> Vec<serde_json::Value> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = log_text(&path);
+        let parsed: Result<Vec<serde_json::Value>, String> = text
+            .lines()
+            .filter_map(|l| l.split_once(marker).map(|(_, r)| r))
+            .map(|r| serde_json::from_str(r).map_err(|e| format!("{e}: {r}")))
+            .collect();
+        match parsed {
+            Ok(records) => return records,
+            Err(e) if Instant::now() >= deadline => {
+                panic!("a record in the log does not parse: {e}")
+            }
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// #1371: a writer that pauses in the middle of a record's line (at the byte the gate's run read
+/// it at): the reader takes nothing of that line until its newline is written, then the whole
+/// record. A whole line whose record is broken is read again and, still broken, named.
+#[test]
+fn a_log_line_is_read_only_when_whole() {
+    use std::io::Write;
+    let temp = crate::private_tempdir().unwrap();
+    let path = temp.path().join("daemon.log");
+    let record =
+        serde_json::json!({"id": "x", "stages": [{"tokens": 16}], "pad": "p".repeat(2000)});
+    let line = format!("PIPELINE_REPORT {record}\n");
+    let mut file = fs::File::create(&path).unwrap();
+    file.write_all(b"DAEMON_READY: role=coordinator\n").unwrap();
+    let (first, rest) = line.split_at(979);
+    let rest = rest.to_owned();
+    file.write_all(first.as_bytes()).unwrap();
+    file.flush().unwrap();
+    // (half the line is on disk: neither the text nor the records hold any of it)
+    assert_eq!(log_text(&path), "DAEMON_READY: role=coordinator\n");
+    assert!(log_records(&path, "PIPELINE_REPORT ").is_empty());
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        file.write_all(rest.as_bytes()).unwrap();
+        file.flush().unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let records = loop {
+        let records = log_records(&path, "PIPELINE_REPORT ");
+        if !records.is_empty() || Instant::now() > deadline {
+            break records;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    writer.join().unwrap();
+    assert_eq!(records, vec![record]);
+    fs::write(&path, "PIPELINE_REPORT {\"id\": DAEMON_READY\n").unwrap();
+    let broken = std::panic::catch_unwind(|| log_records(&path, "PIPELINE_REPORT "));
+    assert!(broken.is_err());
+}
+
 fn value(text: &str, field: &str) -> String {
     text.split_whitespace()
         .find_map(|word| word.strip_prefix(field))
@@ -2417,7 +2500,7 @@ impl Daemon {
         };
         let start = Instant::now();
         loop {
-            let text = fs::read_to_string(&daemon.log).unwrap();
+            let text = log_text(&daemon.log);
             if state.join("admin.cap").exists()
                 && command(state, &["cluster", "status"]).status.success()
             {
@@ -2465,20 +2548,13 @@ impl Daemon {
             );
             (command, reply.map(|reply| (reply.code, reply.message)))
         });
-        format!(
-            "reports={reports:?}; log={}",
-            fs::read_to_string(&self.log).unwrap_or_default()
-        )
+        format!("reports={reports:?}; log={}", log_text(&self.log))
     }
     fn wait(&mut self) {
         let start = Instant::now();
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "{}",
-                    fs::read_to_string(&self.log).unwrap()
-                );
+                assert!(status.success(), "{}", log_text(&self.log));
                 break;
             }
             assert!(
@@ -2508,6 +2584,108 @@ impl Drop for Daemon {
     }
 }
 
+/// #591: `invite`, `join` with an invitation file and `approve` refuse two releases. The
+/// invitation names the coordinator's release and the join request the joiner's; `join` compares
+/// the invitation's with its own and the coordinator compares the request's when it approves,
+/// both named in each refusal. Same release: joined. An invitation of an older or a newer release:
+/// refused by `join`. One with no release (made by an older program): refused as that. One whose
+/// release was changed to the joiner's (another release than the coordinator's): `join` goes on,
+/// and the coordinator refuses the request at its approval, naming both.
+#[cfg(feature = "test-backend")]
+#[test]
+fn the_lower_level_commands_refuse_two_releases() {
+    let temp = crate::private_tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let coordinator = root.join("coordinator");
+    ok(
+        &coordinator,
+        &["cluster", "init", "--listen", "127.0.0.1:0"],
+    );
+    let daemon = Daemon::start(&coordinator);
+    let ours = env!("CARGO_PKG_VERSION");
+    // (a CLI run as a program of `release`, where one is given)
+    let run = |device: &Path, args: &[&str], release: Option<&str>| -> (bool, String) {
+        let mut process = Command::new(BIN);
+        process.arg("--state-dir").arg(device).args(args);
+        match release {
+            Some(r) => process.env("STARLINGS_TEST_RELEASE", r),
+            None => process.env_remove("STARLINGS_TEST_RELEASE"),
+        };
+        let out = process.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let edit = |file: &Path, release: Option<&str>| {
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(
+            v["release"], ours,
+            "the invitation names the coordinator's release"
+        );
+        match release {
+            Some(r) => v["release"] = r.into(),
+            None => {
+                v.as_object_mut().unwrap().remove("release");
+            }
+        }
+        fs::write(file, serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    let enrolled = |name: &str, file_release: Option<Option<&str>>, joiner: Option<&str>| {
+        let invite = coordinator.join(format!("invite-{name}.json"));
+        invitation_once(&daemon.state, "worker", &invite);
+        if let Some(release) = file_release {
+            edit(&invite, release);
+        }
+        let device = root.join(name);
+        let (prepared_ok, prepared) = run(
+            &device,
+            &["cluster", "prepare", invite.to_str().unwrap()],
+            joiner,
+        );
+        assert!(prepared_ok, "{prepared}");
+        let (node, fingerprint) = (value(&prepared, "node="), value(&prepared, "fingerprint="));
+        daemon.admin(&["cluster", "approve", &node, &fingerprint]);
+        run(
+            &device,
+            &["cluster", "join", invite.to_str().unwrap()],
+            joiner,
+        )
+    };
+    let (joined, said) = enrolled("same", None, None);
+    assert!(joined, "{said}");
+    for other in ["0.0.1", "99.0.0"] {
+        let (joined, said) = enrolled(&format!("other-{other}"), Some(Some(other)), None);
+        assert!(!joined, "{said}");
+        assert!(
+            said.contains(&format!(
+                "this machine runs Glyd {ours} and the invitation's coordinator Glyd {other}"
+            )),
+            "{said}"
+        );
+    }
+    let (joined, said) = enrolled("missing", Some(None), None);
+    assert!(!joined, "{said}");
+    assert!(
+        said.contains(
+            "the invitation's coordinator was made by an older glyd, which names no release"
+        ),
+        "{said}"
+    );
+    // The invitation's release changed to the joiner's: refused where the coordinator approves.
+    let (joined, said) = enrolled("changed", Some(Some("99.0.0")), Some("99.0.0"));
+    assert!(!joined, "{said}");
+    let log = log_text(&daemon.log);
+    assert!(
+        log.contains(&format!(
+            "this machine runs Glyd {ours} and the joining machine Glyd 99.0.0"
+        )),
+        "{log}"
+    );
+    assert!(log.contains("ENROLLMENT_REFUSED"), "{log}");
+}
+
 #[test]
 fn real_processes_enroll_roles_drain_leave_restart_and_preserve_data() {
     let temp = crate::private_tempdir().unwrap();
@@ -2528,7 +2706,7 @@ fn real_processes_enroll_roles_drain_leave_restart_and_preserve_data() {
     let duplicate = command(&coordinator, &["daemon"]);
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("PROFILE_IN_USE"));
-    let ready = fs::read_to_string(&daemon.log).unwrap();
+    let ready = log_text(&daemon.log);
     let endpoint = value(&ready, "enrollment=");
     let slow = TcpStream::connect(&endpoint).unwrap();
     let start = Instant::now();
@@ -2746,16 +2924,13 @@ fn windows_console_events_preserve_ordered_cleanup() {
         let deadline = Instant::now() + Duration::from_secs(75);
         loop {
             if let Some(status) = launcher.try_wait().unwrap() {
-                assert!(status.success(), "{}", fs::read_to_string(&log).unwrap());
+                assert!(status.success(), "{}", log_text(&log));
                 return;
             }
             if Instant::now() >= deadline {
                 launcher.kill().unwrap();
                 launcher.wait().unwrap();
-                panic!(
-                    "console launcher timed out: {}",
-                    fs::read_to_string(&log).unwrap()
-                );
+                panic!("console launcher timed out: {}", log_text(&log));
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -2796,14 +2971,11 @@ fn windows_console_events_preserve_ordered_cleanup() {
             if Instant::now() >= deadline {
                 helper.kill().unwrap();
                 helper.wait().unwrap();
-                panic!(
-                    "console helper exceeded deadline: {}",
-                    fs::read_to_string(&log).unwrap()
-                );
+                panic!("console helper exceeded deadline: {}", log_text(&log));
             }
             thread::sleep(Duration::from_millis(20));
         };
-        assert!(status.success(), "{}", fs::read_to_string(&log).unwrap());
+        assert!(status.success(), "{}", log_text(&log));
         eprintln!("waiting for ordered shutdown after native console signal {signal}");
         daemon.wait();
         assert!(!state.join("admin.cap").exists());
@@ -3872,8 +4044,7 @@ fn pipeline_cluster(
         }
     }
     let address = value(&authority.admin(&["cluster", "status"]), "inference=");
-    let ui = fs::read_to_string(&authority.log)
-        .unwrap()
+    let ui = log_text(&authority.log)
         .lines()
         .find_map(|l| l.strip_prefix("UI_READY: http://"))
         .and_then(|l| l.split_once("/#k="))
@@ -3936,8 +4107,9 @@ fn delay_proxy(target: std::net::SocketAddr, one_way: Duration) -> std::net::Soc
     });
     address
 }
-/// STARLINGS_RANGE_LINK_MS: a round trip added to the stages' data connections.
-#[cfg(feature = "test-backend")]
+/// STARLINGS_RANGE_LINK_MS: a round trip added to the stages' data connections (for the
+/// real-engine pipeline test, Unix only).
+#[cfg(all(feature = "test-backend", unix))]
 fn link_delay() -> Option<Duration> {
     let ms: u64 = std::env::var("STARLINGS_RANGE_LINK_MS")
         .ok()?
@@ -3996,18 +4168,12 @@ impl PipelineCluster {
         self.workers
             .iter()
             .chain(std::iter::once(&self.authority))
-            .map(|w| fs::read_to_string(&w.log).unwrap_or_default())
+            .map(|w| log_text(&w.log))
             .collect::<Vec<_>>()
             .join("\n---\n")
     }
     fn reports(&self) -> Vec<serde_json::Value> {
-        fs::read_to_string(&self.authority.log)
-            .unwrap()
-            .lines()
-            // (anywhere in its line: another thread's line may have begun before it)
-            .filter_map(|l| l.split_once("PIPELINE_REPORT ").map(|(_, r)| r))
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        log_records(&self.authority.log, "PIPELINE_REPORT ")
     }
     /// Stop every daemon; each must exit.
     fn stop(self) {
@@ -4808,6 +4974,11 @@ fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
         "ffffffff",
         "eight copies of the fixture's token 5"
     );
+    // (its report is logged after the answer has gone out: wait for it, bounded)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cluster.reports().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
     let report = &cluster.reports()[0];
     let [head, tail] = [&report["stages"][0], &report["stages"][1]];
     assert_eq!(report["finish"], "length");
@@ -4885,8 +5056,9 @@ fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
 /// serve one chat request through `glyd-engine rangeworker` stages, then the whole model runs the same prompt directly and
 /// must give the same tokens. Runs only with STARLINGS_RANGE_ENGINE and STARLINGS_RANGE_MODEL
 /// (GLYD_GPU_LIB is passed to the engine); the caller holds the GPU lock. Token digests are in
-/// the coordinator's log only in test-backend builds.
-#[cfg(feature = "test-backend")]
+/// the coordinator's log only in test-backend builds. Unix only, as its whole-model reference
+/// (`whole_model_reference`) is: the engine runs here on Linux and macOS.
+#[cfg(all(feature = "test-backend", unix))]
 #[test]
 fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     use starlings_protocol::*;
@@ -4992,6 +5164,12 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     let body: serde_json::Value =
         serde_json::from_str(json.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(body["choices"][0]["message"]["content"], answer.as_str());
+    // (the coordinator logs a request's report after its answer has gone out: a fast answer can
+    // be read here before its line is written, as glm(2) on an L4 was; wait for it, bounded)
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cluster.reports().len() < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
     let reports = cluster.reports();
     assert_eq!(reports.len(), 2, "{reports:?}");
     let report = reports[0].clone();
@@ -5422,6 +5600,96 @@ fn pipeline_fake_engine_a_killed_stage_or_engine_fails_its_requests_and_serves_a
     cluster.stop();
 }
 
+/// #1316: a stage's engine killed while the stage is idle, as on three machines: the stage starts
+/// a new one by itself, which takes longer to load than a connection's handshake waits (12 s
+/// here; a release's layers take that and more). A request asked at once, and every 0.5 s after,
+/// is refused as not ready (503, to be tried again) within moments, never lost after the
+/// handshake's 10 s (WORKER_LOST, as the run found); once the new engine has loaded the next is
+/// served, the stage's daemon never restarted and no launch reported as failed. (The stand-in
+/// that loads at once, and tests that asked only once the stage said "ready", did not show it.)
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+fn pipeline_fake_engine_a_request_while_a_stage_loads_again_is_refused_as_not_ready_then_served() {
+    let temp = crate::private_tempdir().unwrap();
+    let model = temp.path().canonicalize().unwrap();
+    let load = Duration::from_secs(12);
+    // (in the directory the stand-in's model is made in)
+    fs::create_dir_all(model.join("fixture-model")).unwrap();
+    fs::write(
+        model.join("fixture-model/fixture-prepare-ms"),
+        load.as_millis().to_string(),
+    )
+    .unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (stages, manifest, layers) = pipeline_stages_with(
+        &engine,
+        &model,
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (128, 4, 32, 40),
+        1,
+    );
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 5000, vec![], None, 0);
+    let (first, _) = cluster.chat("hello one", 8, (0.0, 1.0, 1), true);
+    assert!(
+        first.trim_end().ends_with("data: [DONE]"),
+        "{first}\n{}",
+        cluster.logs()
+    );
+    let daemon = cluster.workers[1].child.id();
+    let children = || -> Vec<u32> {
+        let pids = Command::new("pgrep")
+            .args(["-P", &daemon.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&pids.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    };
+    let engine = children()[0];
+    assert!(
+        Command::new("kill")
+            .args(["-9", &engine.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let killed = Instant::now();
+    let mut refused = 0;
+    let served = loop {
+        let (reply, elapsed) = cluster.chat("hello again", 8, (0.0, 1.0, 1), true);
+        if reply.trim_end().ends_with("data: [DONE]") {
+            break reply;
+        }
+        assert!(
+            reply.starts_with("HTTP/1.1 503") && reply.contains(r#""retryable":true"#),
+            "a request while the stage loads again: {reply}\n{}",
+            cluster.logs()
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "refused after {elapsed:?}: {reply}"
+        );
+        refused += 1;
+        assert!(
+            killed.elapsed() < load + Duration::from_secs(30),
+            "not served after the restart\n{}",
+            cluster.logs()
+        );
+        thread::sleep(Duration::from_millis(500));
+    };
+    assert_eq!(sse_text(&served), "ffffffff");
+    assert!(refused > 0, "served while the engine loaded");
+    assert!(killed.elapsed() >= load);
+    let logs = cluster.logs();
+    assert!(logs.contains("STAGE_ENGINE_RESTART layers=1..2"), "{logs}");
+    assert!(!logs.contains("STAGE_LAUNCH"), "{logs}");
+    assert_eq!(cluster.workers[1].child.id(), daemon);
+    assert!(!children().contains(&engine));
+    cluster.stop();
+}
+
 /// Machine-local checkpoint paths do not change the shared model identity.
 #[cfg(feature = "test-backend")]
 #[test]
@@ -5651,8 +5919,7 @@ impl Asker {
             while !flag.load(Relaxed) {
                 thread::sleep(Duration::from_millis(200));
                 if ui.is_none() {
-                    ui = fs::read_to_string(coordinator.join("daemon.log"))
-                        .unwrap_or_default()
+                    ui = log_text(coordinator.join("daemon.log"))
                         .lines()
                         .rev()
                         .find_map(|l| l.strip_prefix("UI_READY: http://"))
@@ -5811,7 +6078,7 @@ fn lone_restart<P>(
             assert!(
                 Instant::now() < deadline,
                 "{what}: not schedulable: {}",
-                fs::read_to_string(&log).unwrap_or_default()
+                log_text(&log)
             );
         }
     };
@@ -5999,7 +6266,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                     assert!(
                         up.as_mut().unwrap().0.try_wait().unwrap().is_none(),
                         "{}",
-                        fs::read_to_string(&log_path).unwrap()
+                        log_text(&log_path)
                     );
                     assert!(Instant::now() < deadline, "join code not published");
                     thread::sleep(Duration::from_millis(100));
@@ -6038,12 +6305,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             let deadline = Instant::now() + Duration::from_secs(60);
             for k in 1..machines {
                 let log = peer_state(k).join("stage/daemon.log");
-                while fs::read_to_string(&log)
-                    .unwrap_or_default()
-                    .matches("DAEMON_READY")
-                    .count()
-                    < 2
-                {
+                while log_text(&log).matches("DAEMON_READY").count() < 2 {
                     assert!(
                         Instant::now() < deadline,
                         "machine {k}'s stage did not start"
@@ -6060,7 +6322,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             for (peer, peer_log_path) in peers.iter_mut().rev() {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
-                    let text = fs::read_to_string(&*peer_log_path).unwrap();
+                    let text = log_text(&*peer_log_path);
                     if let Some(check) = text.lines().find_map(|l| {
                         l.strip_prefix("It then asks for this check; type it there: ")
                     }) {
@@ -6084,7 +6346,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             }
             let deadline = Instant::now() + Duration::from_secs(60);
             let plan = loop {
-                let text = fs::read_to_string(&log_path).unwrap();
+                let text = log_text(&log_path);
                 if let Some(rest) = text.split("paste this plan code when it asks").nth(1)
                     && let Some(code) = rest.lines().skip(1).find(|l| !l.trim().is_empty())
                     && text.contains("Waiting for them to join")
@@ -6152,14 +6414,10 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 };
                 let deadline = Instant::now() + Duration::from_secs(90);
                 while process.0.try_wait().unwrap().is_none() {
-                    assert!(
-                        Instant::now() < deadline,
-                        "not refused: {}",
-                        fs::read_to_string(log).unwrap()
-                    );
+                    assert!(Instant::now() < deadline, "not refused: {}", log_text(log));
                     thread::sleep(Duration::from_millis(100));
                 }
-                let said = fs::read_to_string(log).unwrap();
+                let said = log_text(log);
                 for w in words {
                     assert!(said.contains(w), "{said}");
                 }
@@ -6173,12 +6431,12 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         }
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            let text = fs::read_to_string(&log_path).unwrap();
+            let text = log_text(&log_path);
             if text.contains("READY: open ") {
                 // (every machine says the level it loads)
                 assert!(text.contains(level), "{text}");
                 for (_, peer_log) in &peers {
-                    let said = fs::read_to_string(peer_log).unwrap();
+                    let said = log_text(peer_log);
                     assert!(said.contains(level), "{said}");
                 }
                 break;
@@ -6195,11 +6453,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 (1..machines)
                     .map(|k| peer_state(k).join("stage"))
                     .chain([state.join("coordinator"), state.join("stage0")])
-                    .map(|d| format!(
-                        "== {}\n{}",
-                        d.display(),
-                        fs::read_to_string(d.join("daemon.log")).unwrap_or_default()
-                    ))
+                    .map(|d| format!("== {}\n{}", d.display(), log_text(d.join("daemon.log"))))
                     .collect::<Vec<_>>()
                     .join("\n")
             );
@@ -6236,7 +6490,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             dirs.extend((1..machines).map(|k| peer_state(k).join("stage")));
             dirs.iter()
                 .map(|d| {
-                    let log = fs::read_to_string(d.join("daemon.log")).unwrap_or_default();
+                    let log = log_text(d.join("daemon.log"));
                     let tail: Vec<&str> = log.lines().rev().take(30).collect();
                     format!(
                         "== {}\n{}",
@@ -6493,8 +6747,8 @@ fn up_says_in_the_engines_words_why_a_stage_did_not_load() {
         !said.contains('\u{1b}') && said.contains("\\u{1b}"),
         "{said}"
     );
-    let log = fs::read_to_string(state.join("stage0/daemon.log")).unwrap_or_default()
-        + &fs::read_to_string(state.join("stage1/daemon.log")).unwrap_or_default();
+    let log =
+        log_text(state.join("stage0/daemon.log")) + &log_text(state.join("stage1/daemon.log"));
     assert!(log.contains("STAGE_ENGINE_REFUSED step=prepare"), "{log}");
     assert!(log.contains("STAGE_LAUNCH: Transport"), "{log}");
 }
@@ -6702,7 +6956,7 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
         |log: &Path, run: &mut Run, what: &str, seconds: u64, done: &dyn Fn(&str) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(seconds);
             loop {
-                let text = fs::read_to_string(log).unwrap_or_default();
+                let text = log_text(log);
                 if done(&text) {
                     return text;
                 }
@@ -6771,9 +7025,9 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
         assert_eq!(saved["form"]["level"], level.as_str(), "{saved}");
     }
     let words = format!("level {}", fitted["level"].as_str().unwrap());
-    assert!(fs::read_to_string(&up_log).unwrap().contains(&words));
+    assert!(log_text(&up_log).contains(&words));
     for (_, log) in &joins {
-        assert!(fs::read_to_string(log).unwrap().contains(&words), "{log:?}");
+        assert!(log_text(log).contains(&words), "{log:?}");
     }
     let layers = ranges.last().unwrap()[1];
 
@@ -6800,13 +7054,10 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
     assert!(
         reply.trim_end().ends_with("data: [DONE]"),
         "{reply}\n{}",
-        fs::read_to_string(coordinator.join("daemon.log")).unwrap_or_default()
+        log_text(coordinator.join("daemon.log"))
     );
-    let report: serde_json::Value = fs::read_to_string(coordinator.join("daemon.log"))
-        .unwrap()
-        .lines()
-        .filter_map(|l| l.strip_prefix("PIPELINE_REPORT "))
-        .map(|l| serde_json::from_str(l).unwrap())
+    let report: serde_json::Value = log_records(coordinator.join("daemon.log"), "PIPELINE_REPORT ")
+        .into_iter()
         .next()
         .expect("a pipeline report");
     let head = report["stages"][0].clone();

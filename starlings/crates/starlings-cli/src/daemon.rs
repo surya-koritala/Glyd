@@ -92,7 +92,10 @@ impl Runtime {
             self.authority
                 .as_ref()
                 .ok_or("COORDINATOR_REQUIRED")?
-                .invitation_issuer(),
+                .invitation_issuer()
+                // (#591: each invitation names this program's release)
+                .naming(crate::app::release())
+                .map_err(security)?,
             endpoint,
         ))
     }
@@ -541,6 +544,17 @@ impl Runtime {
         if !valid {
             return None;
         }
+        // #591: one release across a cluster; a joining program of another release, or of one
+        // before releases were named, is refused here, both named, and its approval is spent.
+        if let Err(words) = crate::cluster::same_release(
+            crate::app::release(),
+            pending.release(),
+            "the joining machine",
+        ) {
+            self.approvals.remove(&pending.node());
+            eprintln!("ENROLLMENT_REFUSED node={}: {words}", pending.node());
+            return None;
+        }
         let (fingerprint, _) = self.approvals.remove(&pending.node())?;
         self.authority
             .as_mut()?
@@ -855,7 +869,10 @@ fn serve(
                 .name("registry-heartbeat".into())
                 .spawn(move || {
                     let mut sample_sequence = 0u64;
+                    // (#1316: whether the last sample advertised the stage; a change is sent at once)
+                    let advertised = || stage_report.as_deref().map(crate::stage::advertised);
                     while !stopped.load(Ordering::Relaxed) {
+                        let said = advertised();
                         let sample = if let Some((node, cluster)) = resource_identity {
                             let floor = registry.sampling_floor();
                             let Some(next) = sample_sequence
@@ -915,7 +932,10 @@ fn serve(
                         }
                         let delay = heartbeat_delay();
                         let next = next_heartbeat(began, Instant::now(), delay, heartbeat.is_err());
-                        while Instant::now() < next && !stopped.load(Ordering::Relaxed) {
+                        while Instant::now() < next
+                            && !stopped.load(Ordering::Relaxed)
+                            && advertised() == said
+                        {
                             thread::sleep(POLL);
                         }
                     }

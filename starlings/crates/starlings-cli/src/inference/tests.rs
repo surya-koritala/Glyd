@@ -962,3 +962,68 @@ fn accepted_count_or_existing_reservation_cannot_be_treated_as_an_idle_disconnec
         });
     }
 }
+
+/// #1316: a chat request's body refused for its fields says which field, and never a value: a
+/// field not taken (named where it is a plain short name), one missing, another model, a
+/// message's field not taken.
+#[test]
+fn a_refused_field_is_named() {
+    use serde_json::json;
+    let served = "m1";
+    let ok = json!({"model": "m1", "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 4, "temperature": 0.0, "top_p": 1.0, "seed": 7, "stream": false});
+    assert!(refused_field(&ok, served).is_none());
+    let words = |mut body: serde_json::Value,
+                 edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+        edit(body.as_object_mut().unwrap());
+        refused_field(&body, served)
+    };
+    let (e, w) = words(ok.clone(), &|b| {
+        b.insert("stream_options".into(), json!({}));
+    })
+    .unwrap();
+    assert_eq!(e, starlings_security::Error::Invalid);
+    assert!(
+        w.starts_with("`stream_options` is not taken by this cluster: it takes model"),
+        "{w}"
+    );
+    let (_, w) = words(ok.clone(), &|b| {
+        b.insert("secret value \u{1b}[2J".into(), json!(1));
+    })
+    .unwrap();
+    assert!(w.starts_with("a field is not taken"), "{w}");
+    for key in [
+        "model",
+        "messages",
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "seed",
+    ] {
+        let (e, w) = words(ok.clone(), &|b| {
+            b.remove(key);
+        })
+        .unwrap();
+        assert_eq!(e, starlings_security::Error::Invalid);
+        assert!(w.starts_with(&format!("`{key}` is required here")), "{w}");
+    }
+    let (e, w) = words(ok.clone(), &|b| {
+        b.insert("model".into(), json!("other"));
+    })
+    .unwrap();
+    assert_eq!(e, starlings_security::Error::Denied);
+    assert_eq!(w, "`model` must be m1, the model this cluster serves");
+    assert!(!w.contains("other"));
+    let (_, w) = words(ok.clone(), &|b| {
+        b.insert(
+            "messages".into(),
+            json!([{"role": "assistant", "content": "", "reasoning_content": "x"}]),
+        );
+    })
+    .unwrap();
+    assert!(
+        w.starts_with("messages[0]: `reasoning_content` is not taken"),
+        "{w}"
+    );
+    assert!(refused_field(&json!([1]), served).is_some());
+}

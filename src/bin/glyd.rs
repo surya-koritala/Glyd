@@ -310,7 +310,10 @@ fn take_secret(args: &mut Vec<String>, names: &[&str]) -> Option<String> {
 #[cfg(feature = "cluster")]
 fn cluster(words: &[String]) -> ! {
     use std::process::ExitCode;
-    let code = starlings_cli::app::run(starlings_cli::app::Host::glyd(cfg!(feature = "engine")), words.iter().map(std::ffi::OsString::from).collect());
+    let code = starlings_cli::app::run(
+        starlings_cli::app::Host::glyd(cfg!(feature = "engine"), env!("CARGO_PKG_VERSION")),
+        words.iter().map(std::ffi::OsString::from).collect(),
+    );
     std::process::exit(if code == ExitCode::SUCCESS {
         0
     } else if code == ExitCode::from(2) {

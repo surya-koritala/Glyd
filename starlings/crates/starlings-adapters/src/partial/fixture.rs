@@ -5,7 +5,8 @@
 //! engine's layouts of more tensors and other widths hand over.
 //! A prompt containing "HANG" makes the first stage hang inside that run_chunk; "SLOW" makes
 //! it take 6.5 s, and "LONG" 10 s (a long prompt's chunk), after which it reads a pending cancel
-//! like the real engine. "REPEAT" switches
+//! like the real engine. A model directory's `fixture-prepare-ms` makes prepare (the load) take
+//! that long. "REPEAT" switches
 //! the sampled token to `repeat` of the tokens the session holds (the first stage writes each
 //! row's token into its boundary row), so drafts sometimes miss and a wrong rewind shows.
 use serde_json::{Value, json};
@@ -69,6 +70,19 @@ fn save(
         s.held = std::mem::take(held);
         s.rewind = rewind;
         s.cancelled = cancelled;
+    }
+}
+
+/// The device the stand-in describes, as the engine does on this platform: on a Mac its Apple GPU
+/// on Metal (unified memory, a working set of 16 GiB), which `glyd cluster up` and `join` read for
+/// a Mac's member; elsewhere a GPU named "fixture" (an NVIDIA machine's member comes from its
+/// driver, `nvidia-smi`, which the tests stand in for).
+fn device() -> Value {
+    if cfg!(target_os = "macos") {
+        json!({"name": "Apple fixture", "backend": "metal", "unified_memory": true,
+            "working_set_bytes": 16u64 << 30, "memory_bytes": 24u64 << 30})
+    } else {
+        json!({"name": "fixture"})
     }
 }
 
@@ -254,6 +268,17 @@ pub fn run() {
             (position, cancelled, rewind) = (s.position, s.cancelled, s.rewind);
             held = std::mem::take(&mut s.held);
         }
+        // A model directory with a file `fixture-prepare-ms` (a number) takes that long to
+        // prepare, as the engine takes to load a release's layers.
+        if request["op"] == "prepare"
+            && let Some(ms) = std::fs::read_to_string(
+                std::path::Path::new(&value("--model")).join("fixture-prepare-ms"),
+            )
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         let reply = match request["op"].as_str().unwrap_or("") {
             "describe" => json!({"protocol": "glyd-range/1", "build": {"version": "fixture"},
                 "incarnation": incarnation, "pid": std::process::id(),
@@ -268,7 +293,7 @@ pub fn run() {
                     "max_head_bytes": 1 << 20, "max_body_bytes": 1 << 20},
                 "ops": ["describe", "prepare", "commit", "begin_session", "run_chunk",
                     "status", "end_session", "tokenize", "detokenize"],
-                "device": {"name": "fixture"}}),
+                "device": device()}),
             // A model directory with a file `fixture-prepare-error` is refused at prepare in its
             // words (as the engine refuses an allocation the GPU does not have).
             "prepare"

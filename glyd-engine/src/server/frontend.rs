@@ -84,7 +84,7 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                                     Some(tls) => match tls.accept(sock, ctx.times.handshake).await {
                                         Ok(s) => {
                                             let (rd, wr) = tokio::io::split(s);
-                                            connection(rd, wr, peer, local, ctx, place).await;
+                                            connection(rd, wr, peer, local, peer, ctx, place).await;
                                         }
                                         Err(e) => {
                                             if super::logs::of(&ctx.rt).access {
@@ -95,7 +95,7 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                                     },
                                     None => {
                                         let (rd, wr) = sock.into_split();
-                                        connection(rd, wr, peer, local, ctx, place).await;
+                                        connection(rd, wr, peer, local, peer, ctx, place).await;
                                     }
                                 }
                             };
@@ -113,6 +113,64 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
         })
     })?;
     Ok(bound)
+}
+
+/// The one client every connection of the Unix socket is, for the shares of one client (`conns`): an address no peer of a TCP listener has (0.0.0.0), so that the
+/// socket's connections hold the share of one client, as a client of one address does, and never another client's.
+#[cfg(unix)]
+pub(crate) const UNIX_CLIENT: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+
+/// Starts the front end on a Unix socket (`listener`, made by `server::unix::bind`): the same connections, bounds, times and answers as `serve`'s, for a client with no address.
+/// `make` builds what a request is answered under (no port, no TLS).
+#[cfg(unix)]
+pub(crate) fn serve_unix(listener: std::os::unix::net::UnixListener, make: impl FnOnce() -> Ctx) -> std::io::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("glyd-http").enable_io().enable_time().build()?;
+    listener.set_nonblocking(true)?;
+    let listener = rt.block_on(async { tokio::net::UnixListener::from_std(listener) })?;
+    let ctx = make();
+    std::thread::Builder::new().name("glyd-http-accept".into()).spawn(move || {
+        rt.block_on(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((sock, _)) => {
+                        // (a connection of another account is let go whatever the file system made of the socket's mode; one whose account is not known is too)
+                        if !sock.peer_cred().is_ok_and(|c| super::unix::same_account(c.uid())) {
+                            continue;
+                        }
+                        // (a place among the process's connections and the socket's share, as a TCP address has: past it 503 at once, written only as far as the socket
+                        // takes it without a wait, and the connection let go)
+                        let slot = match ctx.conns.admit_within(Some(UNIX_CLIENT), super::conns::GIVE_WAY).await {
+                            Ok(slot) => slot,
+                            Err(why) => {
+                                crate::ops::refused_for(503, why.reason());
+                                let extra = format!("Retry-After: 1\r\nX-Request-Id: {}\r\n", next_id());
+                                let out = response_bytes(503, "application/json", &extra, error_body(why.words(), 503).as_bytes());
+                                let _ = sock.try_write(&out);
+                                continue;
+                            }
+                        };
+                        let ctx = ctx.clone();
+                        tokio::spawn(async move {
+                            let tell = slot.tell();
+                            let mut slot = slot;
+                            let place = &mut slot;
+                            let work = async move {
+                                let (rd, wr) = sock.into_split();
+                                connection(rd, wr, None, None, Some(UNIX_CLIENT), ctx, place).await;
+                            };
+                            tokio::select! {
+                                _ = work => {}
+                                _ = tell.closed_after() => {}
+                            }
+                            drop(slot);
+                        });
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+    })?;
+    Ok(())
 }
 
 /// The first `\r\n\r\n` in `b`: where the head of a request ends.
@@ -212,12 +270,14 @@ fn framing(head: &[u8], keep: bool, head_request: bool) -> Framing {
     Framing { length: length.filter(|_| kept), head }
 }
 
-/// One connection, for as many requests as it keeps: its socket's halves (or its TLS stream's), and the address it came from.
+/// One connection, for as many requests as it keeps: its socket's halves (or its TLS stream's), the address it came from, and the client its requests are counted
+/// as in the shares (`counted`: its address; for a connection that has none, the Unix socket's, the one client every connection of the socket is: `UNIX_CLIENT`).
 async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut rd: R,
     mut wr: W,
     peer: Option<std::net::IpAddr>,
     local: Option<std::net::IpAddr>,
+    counted: Option<std::net::IpAddr>,
     ctx: Ctx,
     slot: &mut super::conns::Slot,
 ) {
@@ -306,7 +366,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if h.caller.is_some() {
             super::conns::CALLER_LINES[usize::from(client.is_none())].fetch_add(1, Ordering::Relaxed);
         }
-        if let Err(why) = slot.rekey(client.or(peer)) {
+        if let Err(why) = slot.rekey(client.or(counted)) {
             crate::ops::refused_for(503, why.reason());
             refused.answer(&mut wr, 503, "Retry-After: 1\r\n", &error_body(why.words(), 503), &h).await;
             return drain(&mut rd, &mut wr).await;
@@ -379,7 +439,9 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         req.most = most;
         req.peer = peer;
         req.local = local;
-        req.client = client;
+        // (a connection with no address is counted as its listener's one client everywhere the client is read: the shares of media, platform bytes and stored
+        // responses; `peer`, which the requests that manage the server read, stays none)
+        req.client = client.or(counted.filter(|_| peer.is_none()));
         let id = next_id();
         // (the id its answer carries: the client's X-Request-Id where it is one to echo, else the server's own number for it, which a reply's id has; its
         // spans and its log lines say it too)
