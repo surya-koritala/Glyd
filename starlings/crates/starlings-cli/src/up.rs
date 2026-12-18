@@ -195,7 +195,13 @@ impl Options {
         let known = state
             .filter(|_| !options.verify_files)
             .and_then(|s| crate::model_files::read_seal(s, &options.model, None).0);
-        let found = crate::model_files::sealed(&options.model, known.as_ref())?;
+        // (#1316: no machine knows its layers yet; a weight file the Hub's cache names by its
+        // SHA-256 counts by that name here, and is read by the stage whose layers are in it)
+        let read = match options.verify_files {
+            true => crate::model_files::Read::All,
+            false => crate::model_files::Read::Small,
+        };
+        let found = crate::model_files::sealed_reading(&options.model, known.as_ref(), read)?;
         // (#1316: once, where the files' own modes make every later check read them again)
         if !options.verify_files
             && let Some(note) = found.writable_note(&options.model)
@@ -996,6 +1002,11 @@ fn stage_route(
     let mut environment = BTreeMap::from([("CUDA_VISIBLE_DEVICES".to_owned(), gpu.to_string())]);
     if let Some(lib) = &o.gpu_lib {
         environment.insert("GLYD_GPU_LIB".into(), lib.to_string_lossy().into_owned());
+    }
+    // (#1316: `--verify-files` reads every file at every check, and the stage's engine may open
+    // every weight file, not only its layers')
+    if o.verify_files {
+        environment.insert("GLYD_RANGE_EVERY_FILE".into(), "1".into());
     }
     let digest = |path: &Path| {
         starlings_adapters::service::executable_digest(path).map_err(|e| format!("{e:?}"))

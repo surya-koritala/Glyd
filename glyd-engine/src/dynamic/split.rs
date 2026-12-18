@@ -1858,6 +1858,12 @@ enum OneGpuOwn {
 
 /// The one-GPU route's own kinds the description `d` holds (`OneGpuOwn`), in this order: attention whose layers end in a scalar after their add; the
 /// dense lowering's layers. None: kinds the dynamic route's lowerings tell apart (`lowering`).
+/// Whether a stage of the model `d` describes is loaded by a lowering of its own (`one_gpu_own`: the dense kind's, the described layers', Gemma 4's), which
+/// reads tensors of every layer (each layer's input norm) whatever the stage's layers: such a stage reads every weight file (#1316).
+pub(super) fn stage_reads_every_layer(d: &crate::runtime::describe::Described) -> bool {
+    one_gpu_own(d).is_some()
+}
+
 fn one_gpu_own(d: &crate::runtime::describe::Described) -> Option<OneGpuOwn> {
     use crate::runtime::kinds::{Body, Mixer, Residual};
     if d.desc.blocks.iter().any(|b| matches!(b.residual, Residual::AddThenScale)) {
