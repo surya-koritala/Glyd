@@ -1707,15 +1707,7 @@ impl Dyn {
     pub(super) fn hidden_of(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
         self.hidden_fits(both_ways)?;
         let (total, slot) = (tokens.len(), 0usize);
-        if total == 0 {
-            return err("an input of no tokens");
-        }
-        if both_ways && total > self.chunk {
-            return err(format!("an input of {total} tokens: a model that reads both ways takes its input in one pass, of at most {} tokens", self.chunk));
-        }
-        if total + 1 > self.ctx {
-            return err(format!("an input of {total} tokens, where the context holds {}", self.ctx));
-        }
+        input_fits(total, both_ways && self.long_both_not().is_some(), self.chunk, self.ctx)?;
         self.settle_slot(slot)?;
         if self.seq_n(slot) != 0 {
             return err("the engine holds a sequence in slot 0: an embedding pass runs on an engine that runs none");
@@ -1723,11 +1715,227 @@ impl Dyn {
         if !ModelStep::grow(self, slot as i32, total)? {
             return err(format!("the cache has no room for an input of {total} tokens"));
         }
-        let rows = self.hidden_passes(slot, tokens, both_ways);
+        let rows = match both_ways && total > self.chunk {
+            true => self.hidden_long(slot, tokens),
+            false => self.hidden_passes(slot, tokens, both_ways),
+        };
         let emptied = ModelStep::release(self, &[slot as i32]);
         let rows = rows?;
         emptied?;
         Ok(rows)
+    }
+
+    /// The most inputs, and their tokens together, one pass of `hidden_batch` takes: a sequence's slot each, a pass's rows in all.
+    pub(super) fn hidden_room(&self) -> (usize, usize) {
+        (self.seqs.len().max(1), self.chunk)
+    }
+
+    /// `ModelStep::hidden_batch` on this executor (`batch_fits` first: each input as `hidden_of` takes it, and the pass's room): several inputs in one pass (`hidden_room`: a slot each, from slot 0, a pass's rows in all), each a
+    /// sequence of its own in the pass's parts, its rows reading their own sequence's keys alone (each part's attention its own, as a pass of prompts runs
+    /// them), every key of its input where it reads both ways (each row's last key its input's last); the final normed rows read back and cut by input; the
+    /// slots emptied after, whatever the pass did. One input is `hidden_of`'s.
+    pub(super) fn hidden_batch_of(&mut self, inputs: &[Vec<u32>], both_ways: bool) -> Result<Vec<Vec<f32>>> {
+        if inputs.len() == 1 {
+            return Ok(vec![self.hidden_of(&inputs[0], both_ways)?]);
+        }
+        self.hidden_fits(both_ways)?;
+        let lens: Vec<usize> = inputs.iter().map(Vec::len).collect();
+        batch_fits(&lens, both_ways, self.hidden_room(), self.ctx)?;
+        let n: usize = lens.iter().sum();
+        for slot in 0..inputs.len() {
+            self.settle_slot(slot)?;
+            if self.seq_n(slot) != 0 {
+                return err(format!("the engine holds a sequence in slot {slot}: an embedding pass runs on an engine that runs none"));
+            }
+        }
+        let mut grown = Vec::with_capacity(inputs.len());
+        let mut r = Ok(());
+        for (slot, t) in inputs.iter().enumerate() {
+            match ModelStep::grow(self, slot as i32, t.len()) {
+                Ok(true) => grown.push(slot as i32),
+                Ok(false) => r = err(format!("the cache has no room for {} inputs of {n} tokens", inputs.len())),
+                Err(e) => r = Err(e),
+            }
+            if r.is_err() {
+                break;
+            }
+        }
+        let rows = r.and_then(|_| self.hidden_one_pass(inputs, both_ways));
+        let emptied = ModelStep::release(self, &grown);
+        let rows = rows?;
+        emptied?;
+        Ok(rows)
+    }
+
+    /// `hidden_batch_of`'s pass over its inputs, input i in slot i.
+    fn hidden_one_pass(&mut self, inputs: &[Vec<u32>], both_ways: bool) -> Result<Vec<Vec<f32>>> {
+        let n: usize = inputs.iter().map(Vec::len).sum();
+        let writes: Vec<(usize, usize, usize)> = inputs.iter().enumerate().map(|(s, t)| (s, 0, t.len())).collect();
+        self.host_before(&writes, false)?;
+        let (mut parts, mut pos, mut last, mut ropes, mut tokens) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (slot, t) in inputs.iter().enumerate() {
+            parts.push(self.part_of(slot, tokens.len(), t.len(), 0)?);
+            ropes.extend((0..t.len()).map(|i| (slot, i as i64)));
+            pos.extend(0..t.len() as i32);
+            // (both ways: each row's last key its own input's last; in order, its own position)
+            last.extend((0..t.len() as i32).map(|i| if both_ways { t.len() as i32 - 1 } else { i }));
+            tokens.extend_from_slice(t);
+        }
+        self.dev.sync()?;
+        self.rope_write(&ropes)?;
+        let pp = match self.paged.as_ref().and_then(|pg| pg.rows.as_ref()) {
+            Some(rt) => {
+                rt.write(&pos, &[], &[])?;
+                rt.pos_at()
+            }
+            None => {
+                self.pos.write(0, &pos)?;
+                self.pos.ptr
+            }
+        };
+        let lb = Buf::new(4 * n)?;
+        lb.write(0, &last)?;
+        (self.parts, self.head_rows) = (parts, Vec::new());
+        self.lead.set(0);
+        self.dec.set(0);
+        self.both.set(both_ways);
+        // SAFETY: live buffers of the engine and of each sequence, the pass's rows within a chunk's; `lb` holds a last key for each row.
+        let r = unsafe { self.embed(&tokens) }.and_then(|_| unsafe { self.forward(&self.big, n, (pp, lb.ptr), 0) });
+        self.both.set(false);
+        self.dec.set(usize::MAX);
+        self.parts.clear();
+        r?;
+        for (slot, t) in inputs.iter().enumerate() {
+            self.set_seq_n(slot, t.len());
+        }
+        let rows = self.final_rows(n)?;
+        self.host_window()?;
+        self.kv12_stepped();
+        self.end_expert_step()?;
+        let h = self.big.d.hidden;
+        let mut out = Vec::with_capacity(inputs.len());
+        let mut at = 0;
+        for t in inputs {
+            out.push(rows[at * h..(at + t.len()) * h].to_vec());
+            at += t.len();
+        }
+        Ok(out)
+    }
+
+    /// Why an input read both ways may not be longer than a pass on this engine (`hidden_long`), or None: it may, up to the context. Each layer is one
+    /// attention that writes its keys, after operations that read no other layer's keys (the products of the block's input), and each attention's ring
+    /// holds every position (a window's too: EmbeddingGemma 2's two-sided rings, `lower::gemma4`), so that every chunk's keys of a layer are there before
+    /// any of its rows reads them; its keys and values in bf16 (12-bit pages unpack a pass's rows alone), no images, one GPU.
+    pub(super) fn long_both_not(&self) -> Option<String> {
+        let d = &self.big.d;
+        if self.lossless.is_some() {
+            return Some("its keys and values in 12-bit pages".into());
+        }
+        if self.vis.is_some() {
+            return Some("a model with an image tower".into());
+        }
+        for (l, ops) in d.layers.iter().enumerate() {
+            let attns: Vec<&super::attn::AttnOp> = ops.iter().filter_map(|o| if let Op::Attn(a) = o { Some(a) } else { None }).collect();
+            match attns[..] {
+                [a] if a.writes && d.rings.get(a.ring).is_some_and(|r| r.window == 0 && r.ratio == 1) => {}
+                _ => return Some(format!("layer {l} is not one attention that writes its keys into a ring of every position")),
+            }
+        }
+        None
+    }
+
+    /// An input read both ways longer than a pass (`long_both_not`: None), layer by layer over its chunks: the embedding and the first operation of each
+    /// chunk, then for each layer every chunk's operations up to its attention and the attention's preparation (its keys and values into the ring, every
+    /// chunk's before any row reads them), then every chunk's whole layer, its rows reading every key of the input (`Dyn::both`, each row's last key the
+    /// input's last). What a chunk hands the next layer (`boundary`: the residual and the slots a layer reads first) is kept between, a buffer of the
+    /// input's rows a slot; the final normed rows read back a chunk at a time (`final_rows`). Each layer's products of a chunk's rows up to its attention run
+    /// twice (once for the keys, once in the layer), the cost of one pass's rows of activations.
+    fn hidden_long(&mut self, slot: usize, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.select(slot)?;
+        let (total, ch) = (tokens.len(), self.chunk.max(1));
+        self.host_before(&[(slot, 0, total)], false)?;
+        let bound = self.boundary();
+        let keep: Vec<(super::Slot, usize, Buf)> = bound.iter().map(|&(s, w)| Ok((s, w, Buf::new(total * w * 2)?))).collect::<Result<_>>()?;
+        let pos = Buf::new(4 * total)?;
+        pos.write(0, &(0..total as i32).collect::<Vec<i32>>())?;
+        let last = Buf::new(4 * total)?;
+        last.write(0, &vec![(total - 1) as i32; total])?;
+        let chunks: Vec<(usize, usize)> = (0..total).step_by(ch).map(|a| (a, ch.min(total - a))).collect();
+        let p = &self.big;
+        let at = |a: usize| (pos.ptr + 4 * a as u64, last.ptr + 4 * a as u64);
+        let s = self.dev.stream;
+        // (a chunk's handed slots kept, or put back)
+        let save = |a: usize, n: usize| -> Result<()> {
+            for (sl, w, b) in &keep {
+                // SAFETY: the slot holds a pass's rows, n of them here; the buffer the input's.
+                unsafe { copy_d2d_async(b.ptr + (a * w * 2) as u64, p.slot(*sl), n * w * 2, s)? };
+            }
+            Ok(())
+        };
+        let put = |a: usize, n: usize| -> Result<()> {
+            for (sl, w, b) in &keep {
+                // SAFETY: as `save`.
+                unsafe { copy_d2d_async(p.slot(*sl), b.ptr + (a * w * 2) as u64, n * w * 2, s)? };
+            }
+            Ok(())
+        };
+        self.both.set(true);
+        self.dec.set(0);
+        let run = (|| -> Result<Vec<f32>> {
+            for &(a, n) in &chunks {
+                self.start.set(a);
+                self.dev.sync()?;
+                // SAFETY: live buffers of the engine, a chunk's rows; `at` holds a position and a last key for each of the input's rows.
+                unsafe {
+                    self.embed(&tokens[a..a + n])?;
+                    self.pass_prepare(p, n, at(a))?;
+                    self.op(p, 0, 0, &p.d.first, n, at(a), 0)?;
+                }
+                save(a, n)?;
+            }
+            for (l, ops) in p.d.layers.iter().enumerate() {
+                let ai = ops.iter().position(|o| matches!(o, Op::Attn(_))).ok_or_else(|| crate::ffi::Error(format!("layer {l}: no attention")))?;
+                let Op::Attn(attn) = &ops[ai] else { unreachable!() };
+                for &(a, n) in &chunks {
+                    self.start.set(a);
+                    put(a, n)?;
+                    // SAFETY: as above.
+                    unsafe {
+                        self.pass_prepare(p, n, at(a))?;
+                        for (i, op) in ops[..ai].iter().enumerate() {
+                            self.op(p, l, i, op, n, at(a), 0)?;
+                        }
+                        self.attn_prep(p, l, ai, attn, n, at(a), 0)?;
+                    }
+                }
+                for &(a, n) in &chunks {
+                    self.start.set(a);
+                    put(a, n)?;
+                    // SAFETY: as above.
+                    unsafe {
+                        self.pass_prepare(p, n, at(a))?;
+                        for (i, op) in ops.iter().enumerate() {
+                            self.op(p, l, i, op, n, at(a), 0)?;
+                        }
+                    }
+                    save(a, n)?;
+                }
+            }
+            let mut out = Vec::with_capacity(total * p.d.hidden);
+            for &(a, n) in &chunks {
+                put(a, n)?;
+                out.extend(self.final_rows(n)?);
+            }
+            Ok(out)
+        })();
+        self.both.set(false);
+        self.dec.set(usize::MAX);
+        let out = run?;
+        self.n = total;
+        self.host_window()?;
+        self.kv12_stepped();
+        self.end_expert_step()?;
+        Ok(out)
     }
 
     /// `hidden_of`'s passes over the input in slot `slot`.
@@ -3375,6 +3583,19 @@ impl ModelStep for Dyn {
     fn hidden(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
         self.hidden_of(tokens, both_ways)
     }
+    fn hidden_batch(&mut self, inputs: &[Vec<u32>], both_ways: bool) -> Result<Vec<Vec<f32>>> {
+        self.hidden_batch_of(inputs, both_ways)
+    }
+    fn hidden_room(&self) -> (usize, usize) {
+        Dyn::hidden_room(self)
+    }
+    /// An input read both ways: up to the context where its layers take one longer than a pass (`hidden_long`), else a pass's.
+    fn both_most(&self) -> usize {
+        match self.long_both_not() {
+            None => self.ctx.saturating_sub(1),
+            Some(_) => self.chunk,
+        }
+    }
     fn lost(&mut self) -> crate::kv::Lost {
         // (a status that cannot be read: every running sequence's step taken back)
         self.kv12_lost().unwrap_or(crate::kv::Lost { overflow: true, ..Default::default() })
@@ -3859,5 +4080,60 @@ mod tests {
         assert!(b[0] >= 257 && b[1] >= 97 && b[0] * BLOCK * per[0] + b[1] * BLOCK * per[1] <= budget, "{b:?}");
         // (a budget that holds no sequence: as many tokens' blocks, as before)
         assert_eq!(pool_blocks(1 << 20, &per, &[BLOCK, BLOCK], &keep, &most, &one), pool_blocks(1 << 20, &per, &[BLOCK, BLOCK], &keep, &most, &[0, 0]));
+    }
+}
+
+/// Whether an input of `len` tokens runs as an embedding pass on an engine of `chunk` rows a pass and `ctx` positions (`Dyn::hidden_of`, and each input of
+/// `Dyn::hidden_batch_of`): some tokens, within the context, and within one pass where it reads both ways; else refused in these words.
+pub(super) fn input_fits(len: usize, both_ways: bool, chunk: usize, ctx: usize) -> Result<()> {
+    if len == 0 {
+        return err("an input of no tokens");
+    }
+    if both_ways && len > chunk {
+        return err(format!("an input of {len} tokens: a model that reads both ways takes its input in one pass, of at most {chunk} tokens"));
+    }
+    if len + 1 > ctx {
+        return err(format!("an input of {len} tokens, where the context holds {ctx}"));
+    }
+    Ok(())
+}
+
+/// Whether inputs of `lens` tokens run in one pass of `Dyn::hidden_batch_of` (`room`: the most inputs and tokens a pass takes): some inputs, each one
+/// `input_fits` takes, and the pass's room for them all.
+pub(super) fn batch_fits(lens: &[usize], both_ways: bool, room: (usize, usize), ctx: usize) -> Result<()> {
+    if lens.is_empty() {
+        return err("a pass of no inputs");
+    }
+    for &l in lens {
+        input_fits(l, both_ways, room.1, ctx)?;
+    }
+    let n: usize = lens.iter().sum();
+    if lens.len() > room.0 || n > room.1 {
+        return err(format!("a pass of {} inputs of {n} tokens, where a pass takes {} inputs of {} tokens", lens.len(), room.0, room.1));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod embed_pass_tests {
+    use super::{batch_fits, input_fits};
+
+    /// A pass of several inputs holds each to what one input alone is held to, in the same words: the third one token past the context is refused, one
+    /// at it is taken (a context of 33 holds 32 tokens and the next position); both ways, past a pass's rows; an empty batch, and an empty input, refused.
+    #[test]
+    fn a_batch_holds_each_input_as_one_alone() {
+        let (room, ctx) = ((8, 512), 33);
+        let alone = input_fits(33, false, 512, ctx).unwrap_err().msg;
+        let batch = batch_fits(&[3, 4, 33], false, room, ctx).unwrap_err().msg;
+        assert_eq!(batch, alone);
+        assert!(batch.contains("an input of 33 tokens, where the context holds 33"), "{batch}");
+        assert!(batch_fits(&[3, 4, 32], false, room, ctx).is_ok() && input_fits(32, false, 512, ctx).is_ok());
+        let both = batch_fits(&[3, 4, 20], true, (8, 16), 4096).unwrap_err().msg;
+        assert_eq!(both, input_fits(20, true, 16, 4096).unwrap_err().msg);
+        assert!(batch_fits(&[3, 4, 16], true, (8, 32), 4096).is_ok());
+        assert!(batch_fits(&[], false, room, ctx).unwrap_err().msg.contains("no inputs"));
+        assert_eq!(batch_fits(&[3, 0], false, room, ctx).unwrap_err().msg, "an input of no tokens");
+        assert!(batch_fits(&[10, 10], true, (8, 16), 4096).unwrap_err().msg.contains("a pass takes 8 inputs of 16 tokens"));
+        assert!(batch_fits(&[1; 9], false, room, ctx).unwrap_err().msg.contains("9 inputs"));
     }
 }
