@@ -5055,8 +5055,9 @@ fn pipeline_fake_engine_streams_then_a_hung_stage_fails_within_its_lease() {
 /// serve one chat request through `glyd-engine rangeworker` stages, then the whole model runs the same prompt directly and
 /// must give the same tokens. Runs only with STARLINGS_RANGE_ENGINE and STARLINGS_RANGE_MODEL
 /// (GLYD_GPU_LIB is passed to the engine); the caller holds the GPU lock. Token digests are in
-/// the coordinator's log only in test-backend builds.
-#[cfg(feature = "test-backend")]
+/// the coordinator's log only in test-backend builds. Unix only, as its whole-model reference
+/// (`whole_model_reference`) is: the engine runs here on Linux and macOS.
+#[cfg(all(feature = "test-backend", unix))]
 #[test]
 fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     use starlings_protocol::*;
