@@ -524,7 +524,7 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
         }
     };
     let o = Opts { layout: Some(o.layout.unwrap_or(Layout::Tiered)), ..o.clone() };
-    Dyn::new_placed_tables(dir, m, d, None, st, &o, &experts, &super::Placing::default(), &table).map_err(|e| e.context(&label))
+    Dyn::new_placed_tables(dir, m, d, None, st, &o, &experts, &super::Placing { across: true, ..Default::default() }, &table).map_err(|e| e.context(&label))
 }
 
 #[cfg(test)]

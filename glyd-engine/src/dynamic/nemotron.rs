@@ -90,7 +90,7 @@ pub fn load_cached_of(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, cach
             .collect()
     };
     let o = Opts { layout: o.layout.map(crate::nemotron::dense_layout), ..o.clone() };
-    Dyn::new_placed(dir, m, d, None, st, &o, &experts, &Placing::default())
+    Dyn::new_placed(dir, m, d, None, st, &o, &experts, &Placing { across: true, ..Default::default() })
 }
 
 /// A layer's matrices and small tensors as its operations index them: a Mamba-2 layer's in and out products, its norm, conv1d's weight and bias, A_log, D,

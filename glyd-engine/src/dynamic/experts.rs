@@ -1557,22 +1557,41 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         return with8(MoeLayer::new_f8(c, router, bias, x, shared)?, shared8);
     }
     let (up, down) = if lossless {
-        let stack = |s: &Stacked| -> Result<ExpertStack> {
+        // (a group of GPUs: each GPU its rows of each expert's matrices, a whole number of 64s each; where the first product applies the activation (its gate's
+        // rows paired with the up's, the first half's row block with the second half's), its rows of the gate's half and the same of the up's, so its product
+        // is its slice of the activation's rows. Where the rows of either matrix do not share out so, every GPU holds both whole: its products one GPU's)
+        let paired = c.fused() != 0;
+        let unit = |s: &Stacked, pairs: bool| -> Result<bool> {
+            let (rows, _) = s.dims(ck, v7, e)?;
+            Ok(across.is_some_and(|t| rows.is_multiple_of(if pairs { 128 } else { 64 } * t.n)))
+        };
+        let sliced = across.is_some() && unit(&up, paired)? && unit(&down, false)?;
+        let stack = |s: &Stacked, pairs: bool| -> Result<ExpertStack> {
             let (rows, cols) = s.dims(ck, v7, e)?;
-            let Some(t) = across else {
+            let Some(t) = across.filter(|_| sliced) else {
                 return ExpertStack::lossless(upload_packed(s.lossless(ck, e, level)?)?, e);
             };
-            // (a group of GPUs: this GPU's rows of each expert's, stacked, read alone)
-            if rows % (64 * t.n) != 0 {
-                return err(format!("{}: experts of {rows} rows across {} GPUs: each GPU's rows in 64s are wanted", s.name(), t.n));
-            }
-            let (r0, rn) = t.rows(rows);
-            let mine = s.rows_of_each(ck, e, (rows, cols), r0, rn)?;
+            // (this GPU's rows of each expert's, stacked, read alone)
+            let mine = if pairs {
+                let half = rows / 2;
+                let (g0, gn) = t.rows(half);
+                let (g, u) = (s.rows_of_each(ck, e, (rows, cols), g0, gn)?, s.rows_of_each(ck, e, (rows, cols), half + g0, gn)?);
+                let mut w = Vec::with_capacity(2 * g.len());
+                for (a, b) in g.chunks(gn * cols).zip(u.chunks(gn * cols)) {
+                    w.extend_from_slice(a);
+                    w.extend_from_slice(b);
+                }
+                w
+            } else {
+                let (r0, rn) = t.rows(rows);
+                s.rows_of_each(ck, e, (rows, cols), r0, rn)?
+            };
+            let rn = mine.len() / (e * cols).max(1);
             let mut st = ExpertStack::lossless(upload_packed(pack_words(&mine, e * rn, cols, level, &s.name())?)?, e)?;
             st.tp_rows = rows;
             Ok(st)
         };
-        (stack(&up)?, Down::Block(stack(&down)?))
+        (stack(&up, paired)?, Down::Block(stack(&down, false)?))
     } else {
         let (ju, jd) = blocks()?;
         (ExpertStack::upload(&ju)?, jd.upload()?)
