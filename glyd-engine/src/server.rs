@@ -5766,7 +5766,7 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                     Job::Seq(sub) => sched.submit(sub),
                     // (an embedding request's inputs, each its own pass and its own round of the watchdog: a request of many inputs is many rounds, none
                     // longer than one input's pass, which the context bounds)
-                    Job::Embed(e) => embed_each(&mut sched, &rt, e),
+                    Job::Embed(e) => embed_each(sched, &rt, e),
                     // (a save copies the blocks of one conversation, a restore puts a file's in the host tier: each one round of the watchdog, bounded by the
                     // context and the tier's bytes)
                     Job::Kv(k) => {
