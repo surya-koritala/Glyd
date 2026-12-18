@@ -145,7 +145,7 @@ fn queued(stages: usize) -> usize {
 
 /// A stage's job (`Cmd::Rows`) on its engine: the sequence's rows through it, and where it is the last and runs the head, the row's sample and its place.
 #[allow(clippy::too_many_arguments)]
-fn stage_job(e: &mut Dyn, slot: usize, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: bool, chunk: bool, keep: Option<usize>) -> Result<Option<Sample>> {
+pub(super) fn stage_job(e: &mut Dyn, slot: usize, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: bool, chunk: bool, keep: Option<usize>) -> Result<Option<Sample>> {
     e.select(slot)?;
     if chunk {
         e.stage_chunk(tokens, at, io, head as usize)?;
@@ -810,13 +810,13 @@ impl crate::conv::Gen for Run {
             Run::Split(_) | Run::Tp(_) => None,
         }
     }
-    /// One GPU: the engine's pools are the plan's (`Dyn::take_plan`); stages hold the plan's sequences at most (`as_step`), each its rings and states made
-    /// when the scheduler asks for them; layers across GPUs hold one sequence, its rings made at the load.
+    /// One GPU: the engine's pools are the plan's (`Dyn::take_plan`); stages and layers across GPUs hold the plan's sequences at most (`as_step`), each its
+    /// rings and states made when the scheduler asks for them.
     fn take_plan(&mut self, users: usize, kv: u64) {
         match self {
             Run::One(e) => e.take_plan(users, kv),
             Run::Split(e) => e.planned = Some(users.max(1)),
-            Run::Tp(_) => {}
+            Run::Tp(e) => e.planned = Some(users.max(1)),
         }
     }
     /// One GPU: the engine's adapters (src/dynamic/adapters.rs); stages and layers across GPUs serve none.
@@ -842,9 +842,9 @@ impl crate::conv::Gen for Run {
             Run::Tp(_) => err("a model with every layer across GPUs reads no images yet"),
         }
     }
-    /// One GPU: the engine's own step (src/dynamic/rows.rs); stages: a step of as many sequences as `users` asks, the plan's at most (`take_plan`; one where the
-    /// last stage drafts), layers across GPUs: of one sequence (`ModelStep for Run`); their slots empty (what a reply before this left in the cache is not a
-    /// scheduler's sequence, which begins at its first token: `serve_rows` empties the executor's the same way).
+    /// One GPU: the engine's own step (src/dynamic/rows.rs); stages and layers across GPUs: a step of as many sequences as `users` asks, the plan's at most
+    /// (`take_plan`; one where the model drafts with a head of its own, or keeps a sequence's data outside its rings and states); their slots empty (what a
+    /// reply before this left in the cache is not a scheduler's sequence, which begins at its first token: `serve_rows` empties the executor's the same way).
     fn as_step(&mut self, users: usize) -> Result<Option<(usize, &mut dyn crate::sched::ModelStep)>> {
         match self {
             Run::One(e) => crate::conv::Gen::as_step(e, users),
@@ -858,9 +858,13 @@ impl crate::conv::Gen for Run {
                 let k = e.seqs();
                 Ok(Some((k, self as &mut dyn crate::sched::ModelStep)))
             }
-            Run::Tp(_) => {
-                self.reset()?;
-                Ok(Some((1, self as &mut dyn crate::sched::ModelStep)))
+            Run::Tp(e) => {
+                e.hold(e.planned.map_or(users, |p| p.min(users)).max(1))?;
+                for slot in 0..e.seqs() {
+                    e.reset_slot(slot)?;
+                }
+                let k = e.seqs();
+                Ok(Some((k, self as &mut dyn crate::sched::ModelStep)))
             }
         }
     }
@@ -876,20 +880,20 @@ impl Run {
         }
     }
 
-    /// Tokens in the cache of sequence `slot` (stages hold several; one GPU and layers across GPUs, as a step of this kind, one).
+    /// Tokens in the cache of sequence `slot` (stages and layers across GPUs hold several; one GPU, as a step of this kind, one).
     fn held(&self, slot: usize) -> usize {
         match self {
             Run::One(e) => e.n,
             Run::Split(e) => e.held_of(slot),
-            Run::Tp(e) => e.held(),
+            Run::Tp(e) => e.held_of(slot),
         }
     }
 }
 
-/// Stages or layers across GPUs as a scheduler's step (R4a #138: every model is served by `Sched`, none by a loop of its own): stages hold as many sequences as
-/// `as_step` made them room for (#614), layers across GPUs one; a slot emptied at its sequence's end; a prompt in one call (the stages run it a chunk at a time,
-/// queued through them), a token a sequence a decode step (the stages' jobs, one a sequence, queued), a draw read from the last stage's logits rows. Across GPUs
-/// a step holds one sequence: the gathers take one.
+/// Stages or layers across GPUs as a scheduler's step (R4a #138: every model is served by `Sched`, none by a loop of its own): both hold as many sequences as
+/// `as_step` made them room for (#614); a slot emptied at its sequence's end; a prompt in one call (the stages run it a chunk at a time, queued through them;
+/// across GPUs every GPU a chunk at a time together), a token a sequence a decode step (the stages' jobs, one a sequence, queued; across GPUs a pass a
+/// sequence on every GPU at once), a draw read from the last stage's (the group's first GPU's) logits rows.
 impl crate::sched::ModelStep for Run {
     fn window(&self) -> usize {
         crate::conv::Gen::capacity(self)
@@ -903,7 +907,8 @@ impl crate::sched::ModelStep for Run {
     fn slots(&self) -> Option<usize> {
         Some(match self {
             Run::Split(e) => e.seqs(),
-            _ => 1,
+            Run::Tp(e) => e.seqs(),
+            Run::One(_) => 1,
         })
     }
     /// One GPU: its engine's context (it runs on this thread); stages and every layer across GPUs run on threads of their own, each its GPU's.
@@ -950,6 +955,10 @@ impl crate::sched::ModelStep for Run {
             e.set_held(slot, start + tokens.len());
             return Ok(s.filter(|_| last));
         }
+        if let Run::Tp(e) = self {
+            // (every GPU the sequence's prompt a chunk at a time, together: their gathers meet)
+            return e.prompt(slot, start, tokens, last);
+        }
         let s = Run::prefill(self, tokens)?;
         Ok(last.then_some(s))
     }
@@ -979,6 +988,10 @@ impl crate::sched::ModelStep for Run {
                 e.set_held(slot(r), r.pos + 1);
             }
             return out.into_iter().map(|s| s.ok_or_else(|| Error("a decode row with no sample from the last stage".into()))).collect();
+        }
+        if let Run::Tp(e) = self {
+            let slot = |r: &crate::sched::Row| r.pages.first().map_or(0, |&p| p.max(0) as usize);
+            return e.decode(&rows.iter().map(|r| (slot(r), r.token, r.pos)).collect::<Vec<_>>());
         }
         match rows {
             [r] if r.pos == self.held(0) => Ok(vec![Run::step(self, r.token)?]),
@@ -1051,7 +1064,8 @@ impl crate::sched::ModelStep for Run {
                 e.set_held(slot, 0);
                 Ok(())
             }
-            _ => self.reset(),
+            Run::Tp(e) => e.reset_slot(pages.first().map_or(0, |&p| p.max(0) as usize)),
+            Run::One(_) => self.reset(),
         }
     }
     /// Stages whose last drafts with a head of the model: the sequence's decode a drafting round (`Split::spec_round`), as a reply alone runs it.

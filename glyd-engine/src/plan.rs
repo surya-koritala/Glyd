@@ -4540,11 +4540,13 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
 }
 
 /// What `fit` says where the plan `lp` holds fewer sequences at once than the `asked` users (a plan never holds silently less than asked): a model in stages
-/// over GPUs where every user's sequence does not fit beside them (or its stages run one at a time), or with every layer across them, runs one sequence at a
-/// time.
+/// over GPUs, or with every layer across them, where every user's sequence does not fit beside them (or its stages run one at a time), runs one sequence at
+/// a time.
 fn users_note(asked: usize, lp: &LoadPlan) -> Option<String> {
     let why = match &lp.spread {
-        Some(s) if s.across => ": every layer across GPUs runs one sequence at a time",
+        Some(s) if s.across => {
+            ": every layer across GPUs holds one sequence here (every user's does not fit beside each GPU's share, or its experts are in the computer's memory)"
+        }
         Some(s) if !s.cuts.is_empty() => {
             ": its layers in stages over GPUs hold one sequence here (every user's does not fit beside them, or its stages run one sequence at a time)"
         }
@@ -8791,8 +8793,20 @@ pub mod sizing {
             on.iter().all(|&(d, b)| room.iter().any(|r| r.0 == d && b <= r.1))
         };
         let staged_users = staged_users && cache.is_none() && !across && (!chosen || chosen_holds) && !whole;
+        // (every layer across the GPUs holds a server's users where each GPU holds its share of the weights and every user's sequence whole beside it (#614:
+        // attention is not sliced, so each GPU keeps each sequence's keys, values and states), and the engine can hold several; else one sequence, as a run's.
+        // Not with the expert cache across them, whose places are planned for one)
+        let across_users = across
+            && cache.is_none()
+            && serving
+            && users > 1
+            && !row.drafts
+            && crate::dynamic::one_sequence_op(low).is_none()
+            && devices.iter().all(|d| room.iter().any(|r| r.0 == *d && total / devices.len().max(1) as u64 + users as u64 * one_seq <= r.1));
         let (users, kv) = if staged_users {
             (users, kv_layers.iter().sum::<u64>())
+        } else if across_users {
+            (users, one_seq * users as u64 * devices.len() as u64)
         } else if let Some(seq) = seq.as_ref().filter(|_| whole && served) {
             let gpu = devs.iter().find(|t| t.ordinal == devices[0]);
             let left = gpu.map_or(0, |t| crate::plan::dynamic_room_for(t.free, work_users, ctx)).saturating_sub(total + tower);
@@ -8845,7 +8859,7 @@ pub mod sizing {
         // (each GPU's bytes: across, its share of the weights and its sequence's bytes whole; one GPU, all of them; stages, each its layers' (with their
         // places of the experts, where the expert cache holds them) and its share of the sequence, as the cut counted them)
         let stage_bytes = if across {
-            vec![total / devices.len().max(1) as u64 + one_seq; devices.len()]
+            vec![total / devices.len().max(1) as u64 + one_seq * if across_users { users as u64 } else { 1 }; devices.len()]
         } else if devices.len() == 1 {
             vec![total + held]
         } else {
