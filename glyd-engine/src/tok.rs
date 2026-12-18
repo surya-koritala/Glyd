@@ -1005,8 +1005,12 @@ pub(crate) mod tests {
         tok.set_most(100);
         assert_eq!(tok.encode_with(&words(99), false).unwrap().len(), 99);
         assert_eq!(tok.encode_with(&words(110), false).unwrap().len(), 110, "within the bound and an eighth: as it was");
-        let e = tok.encode_with(&words(500), false).unwrap_err();
+        // (200 words, 399 bytes: within the cap of bytes, past the bound in tokens, refused after the count)
+        let e = tok.encode_with(&words(200), false).unwrap_err();
         assert!(e.msg.contains("more than 100 tokens"), "{e}");
+        // (500 words, 999 bytes: past the cap of bytes, 400, refused unread)
+        let e = tok.encode_with(&words(500), false).unwrap_err();
+        assert!(e.msg.contains("999 bytes, more than the 400"), "{e}");
         assert!(tok.encode_text(&words(500)).is_err() && tok.encode_offsets(&words(500)).is_none());
         tok.set_most(131_072);
         let t = std::time::Instant::now();
