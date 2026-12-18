@@ -218,6 +218,7 @@ jobs:
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           CI_RUNNER: ${{ vars.CI_RUNNER }}
           AWS_RUNNERS: ${{ vars.AWS_RUNNERS }}
+          EVENT: ${{ github.event_name }}
         run: RUNNERS="$RUNNER_TEMP/runners.json" bash .github/scripts/route.sh decide >> "$GITHUB_OUTPUT"
       # (the engine job's parts: three on the PC's runners (8 cores each) and on AWS's, six on GitHub's 4-core runners; the engine job says what each runs)
       - id: parts
@@ -1276,15 +1277,42 @@ jobs:
     name: CPU pack (the checkpoint against its description)
     needs: changes
     if: needs.changes.outputs.cpupack == 'true'
-    runs-on: ubuntu-latest
+    # (a pull request's plan mode on the builds' route, the AWS CPU machine's warm build of the engine where it is up: the engine's build was 9 of its 9
+    # minutes on GitHub's runner, the longest job of batch 1378; by hand (task=cpu-pack: a pack downloads and makes room with sudo) on GitHub's)
+    runs-on: ${{ inputs.task != 'cpu-pack' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as codec, by hand GitHub's)
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ inputs.commit }}
-      # (a pull request: LFM3 1.7B in plan mode; by hand: the inputs, `changes` having checked that a model comes with its revision)
-      - uses: ./.github/actions/cpu-pack
+      - id: job
+        if: inputs.task != 'cpu-pack'
+        uses: ./.github/actions/pc-job
+        with:
+          keep-target: engine
+      - if: inputs.task != 'cpu-pack'
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: inputs.task != 'cpu-pack' && (runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true'))
+        with:
+          shared-key: engine
+          save-if: false
+      # (the plan mode of .github/actions/cpu-pack: LFM3 1.7B's checkpoint against the engine's description, headers only, with the gate's build of the
+      # engine (--profile ci, the release build's code))
+      - name: The checkpoint against the engine's description (headers only)
+        if: inputs.task != 'cpu-pack'
+        env:
+          HF_HUB_DISABLE_TELEMETRY: "1"
+        run: |
+          cargo build --profile ci -p glyd-engine
+          mkdir -p out
+          target/ci/glyd-engine intake LiquidAI/LFM3-1.7B --revision f382538cba9c99c6706a608e91c567c7b530b751 | tee out/intake.txt
+      # (by hand: the inputs, `changes` having checked that a model comes with its revision)
+      - if: inputs.task == 'cpu-pack'
+        uses: ./.github/actions/cpu-pack
         with:
           model: ${{ inputs.model || 'LiquidAI/LFM3-1.7B' }}
           revision: ${{ inputs.revision || 'f382538cba9c99c6706a608e91c567c7b530b751' }}
