@@ -377,7 +377,11 @@ pub fn read_in(dir: &Path, name: &str, until: std::time::Instant) -> std::result
     // `open_no_wait`. Windows has no open relative to a folder's handle here, so the folder is checked by its path, once)
     match std::fs::symlink_metadata(&at) {
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
-        Ok(_) => return Err(format!("{name}: a link (or not a folder), which is not followed: an adapter loaded while the server runs is read only from within its directory")),
+        Ok(_) => {
+            return Err(format!(
+                "{name}: a link (or not a folder), which is not followed: an adapter loaded while the server runs is read only from within its directory"
+            ))
+        }
         Err(e) => return Err(open_words(name, &e)),
     }
     let mut read = Vec::new();
