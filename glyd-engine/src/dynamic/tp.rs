@@ -550,17 +550,8 @@ impl Tp {
             let pick = errs.iter().position(|e| !e.msg.contains("another GPU's thread")).unwrap_or(0);
             return Err(errs.swap_remove(pick));
         }
-        let mut tp = Tp {
-            w,
-            n: 0,
-            more: Vec::new(),
-            planned: None,
-            many: false,
-            chunk: o.chunk.max(1),
-            ctx: o.ctx.div_ceil(16) * 16,
-            eos,
-            host: g.through_host(),
-        };
+        let mut tp =
+            Tp { w, n: 0, more: Vec::new(), planned: None, many: false, chunk: o.chunk.max(1), ctx: o.ctx.div_ceil(16) * 16, eos, host: g.through_host() };
         tp.many = matches!(tp.one(Cmd::Many)?, Out::Flag(true));
         Ok(tp)
     }
@@ -882,7 +873,9 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     // prompt's reply alone on one GPU, token for token)
     let users: usize = a.num("users", 1usize)?;
     if users > 1 {
-        let prompts: Vec<Vec<u32>> = (0..users).map(|k| (0..5 + 29 * (k % 8)).map(|i| 3 + ((i * 7919 + k * 104_729) % (vocab as usize).max(4).saturating_sub(3)) as u32).collect()).collect();
+        let prompts: Vec<Vec<u32>> = (0..users)
+            .map(|k| (0..5 + 29 * (k % 8)).map(|i| 3 + ((i * 7919 + k * 104_729) % (vocab as usize).max(4).saturating_sub(3)) as u32).collect())
+            .collect();
         let alone: Vec<Vec<u32>> = {
             let mut one = open(dir, &o, &[], &[gpus[0]])?;
             prompts.iter().map(|p| super::split::served(&mut one, p, 16, None).map(|x| x.0)).collect::<Result<_>>()?

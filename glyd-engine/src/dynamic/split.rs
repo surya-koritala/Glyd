@@ -145,7 +145,16 @@ fn queued(stages: usize) -> usize {
 
 /// A stage's job (`Cmd::Rows`) on its engine: the sequence's rows through it, and where it is the last and runs the head, the row's sample and its place.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn stage_job(e: &mut Dyn, slot: usize, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: bool, chunk: bool, keep: Option<usize>) -> Result<Option<Sample>> {
+pub(super) fn stage_job(
+    e: &mut Dyn,
+    slot: usize,
+    tokens: &[u32],
+    at: usize,
+    io: &mut Vec<u16>,
+    head: bool,
+    chunk: bool,
+    keep: Option<usize>,
+) -> Result<Option<Sample>> {
     e.select(slot)?;
     if chunk {
         e.stage_chunk(tokens, at, io, head as usize)?;
