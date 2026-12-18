@@ -899,6 +899,9 @@ pub struct Admission {
     /// The most bytes one embedding, rerank, score or classify answer may come to (`--max-client-answer-bytes`), estimated before it runs at its widest:
     /// past it 413. What it holds is counted in its address's share of bodies (`--max-body-bytes-per-address`) until it is written or its client is gone.
     pub max_answer_bytes: usize,
+    /// The longest an embedding input waits for others to fill a pass with it (`--embed-batch-wait MS`; `sched::EMBED_WAIT` where it is not set; 0: a
+    /// pass of what waits at once).
+    pub embed_wait: Duration,
 }
 
 /// The bytes one such answer may come to where the operator says no other: 2,048 vectors of 2,048 dimensions as JSON numbers at their longest, and room.
@@ -931,6 +934,7 @@ impl Default for Admission {
             max_inputs: MAX_INPUTS,
             max_input_tokens: MAX_INPUT_TOKENS,
             max_answer_bytes: MAX_ANSWER_BYTES,
+            embed_wait: crate::sched::EMBED_WAIT,
         }
     }
 }

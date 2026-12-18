@@ -6,7 +6,7 @@ The fixture names the release and its revision, says how its vectors were made (
 each an input_type (the name of the release's prompt put before the text; null: none), the text, the reference's token count and its vector (little-endian
 f16, base64). Checked here, through glyd's routes:
   - each input alone on /v1/embeddings (input_type as the fixture says): cosine to the reference at least the bound, the same token count;
-  - the inputs of each input_type in one request: each vector the one it had alone (a batch changes nothing);
+  - the inputs of each input_type in one request: each vector the one it had alone, within the bound (a batch shares a GPU pass, whose products sum by its rows);
   - an input with no input_type through Ollama's /api/embed: the same vector;
   - each input through Cohere's /v2/embed (where the server has it): the same vector and token count;
   - the vector's width the reference's, and a request for text refused in words.
@@ -70,10 +70,11 @@ def main():
         idx = [i for i, x in enumerate(fx["inputs"]) if (x["input_type"] or "") == t]
         vs, _ = embed(url, [fx["inputs"][i]["text"] for i in idx], t or None)
         for i, v in zip(idx, vs):
-            d = max(abs(a - b) for a, b in zip(v, alone[i]))
-            if d > 1e-6:
+            # (a batch's inputs share a GPU pass, whose products sum by the pass's rows: each vector its alone within those sums)
+            c = cosine(v, alone[i])
+            if c < bound:
                 bad += 1
-                print(f"  {i} in a batch of {len(idx)}: differs from alone by {d}  FAIL")
+                print(f"  {i} in a batch of {len(idx)}: cosine {c} to alone  FAIL")
     # (Ollama's route, no prompt: the same vector)
     for i, x in enumerate(fx["inputs"]):
         if x["input_type"] is None:
