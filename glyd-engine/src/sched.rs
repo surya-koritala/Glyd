@@ -706,6 +706,11 @@ pub trait ModelStep {
     fn hidden(&mut self, _tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
         self.embeds(both_ways).and_then(|_| Err(Error("this engine gives no hidden states".into())))
     }
+    /// The most tokens an input read both ways may have (`hidden`): by default one pass's (`chunk`); a step that runs such an input whole however long
+    /// (the CPU backend's reference) says its context.
+    fn both_most(&self) -> usize {
+        self.chunk()
+    }
 }
 
 /// What the scheduler has done (read by the server's /stats): prompt tokens run or found in the cache, sequences sent back to wait for pages, steps and the rows in them.
@@ -1119,6 +1124,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn hidden(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
         (**self).hidden(tokens, both_ways)
+    }
+    fn both_most(&self) -> usize {
+        (**self).both_most()
     }
 }
 

@@ -1389,6 +1389,52 @@ impl RefLayer {
         Ok(())
     }
 
+    /// `forward_with` on one sequence's input read both ways (an embedding model's pass, `model::RefModel::hidden_rows`): an attention block's tokens
+    /// each read every key of the input, those after it too, within a two-sided window where it has one (`attention::KvCache::both`): every token's keys
+    /// and values are made first (a pass in order, whose outputs are dropped), then each token's query is run over the others' keys and its own. The
+    /// sequence's cache in the block is the input's alone and is let go after. Any other block runs as `forward_with` does.
+    pub fn forward_both(&mut self, positions: &[u32], seq: u32, tokens: &[u32], x: &mut [f32]) -> Result<()> {
+        let Body::Mixer(Mixer::Attention(a)) = &self.block.body else { return self.forward_with(None, positions, &vec![seq; positions.len()], tokens, x) };
+        if a.kv_from.is_some() || a.v_res || self.messages.is_some() || self.width() != self.hidden {
+            return err("a pass that reads both ways over an attention that shares another block's keys, blends a value source, reads messages or streams");
+        }
+        if x.len() != positions.len() * self.hidden {
+            return err(format!("a pass of {} values for {} tokens of width {}", x.len(), positions.len(), self.hidden));
+        }
+        let token = |t: usize| tokens.get(t).copied().unwrap_or(0);
+        let inputs: Vec<(Vec<f32>, Option<Hc>)> = x.chunks(self.hidden).map(|xt| self.pre(xt)).collect::<Result<_>>()?;
+        self.seqs.remove(&seq);
+        for (t, (input, _)) in inputs.iter().enumerate() {
+            self.output_with(None, seq, positions[t], token(t), input)?;
+        }
+        let plain = |c: &attention::KvCache| c.pos.len() == positions.len() && c.k.len() == c.pos.len() && c.v.len() == c.pos.len() && c.ikey.is_empty();
+        let mut c = match self.seqs.remove(&seq) {
+            Some(SeqState::Attention(c)) if plain(&c) => attention::KvCache { pos: c.pos, k: c.k, v: c.v, both: true, ..Default::default() },
+            _ => return err("a pass that reads both ways: the block's keys and values are not one plain entry a token"),
+        };
+        let mut outs = Vec::with_capacity(inputs.len());
+        for (t, (input, _)) in inputs.iter().enumerate() {
+            // (the other tokens' keys and values, in order; the token's own the step makes and adds after them, and it is put back at its place after)
+            let own = (c.pos.remove(t), c.k.remove(t), c.v.remove(t));
+            self.seqs.insert(seq, SeqState::Attention(c));
+            let o = self.output_with(None, seq, positions[t], token(t), input);
+            c = match self.seqs.remove(&seq) {
+                Some(SeqState::Attention(c)) if c.pos.len() == positions.len() || o.is_err() => c,
+                _ => return err("a pass that reads both ways: the step did not add its token's keys and values"),
+            };
+            let o = o?;
+            (c.pos.pop(), c.k.pop(), c.v.pop());
+            c.pos.insert(t, own.0);
+            c.k.insert(t, own.1);
+            c.v.insert(t, own.2);
+            outs.push(o);
+        }
+        for ((xt, (_, hc)), o) in x.chunks_mut(self.hidden).zip(inputs).zip(outs) {
+            self.post(xt, &o, hc)?;
+        }
+        Ok(())
+    }
+
     /// The block's output for one token's input (before the residual rule): pre-norm, body, post-norm.
     pub fn output(&mut self, seq: u32, pos: u32, token: u32, input: &[f32]) -> Result<Vec<f32>> {
         self.output_with(None, seq, pos, token, input)

@@ -2178,11 +2178,15 @@ mod tests {
             types.push(model_type);
         }
         let _ = std::fs::remove_dir_all(&root);
-        // (every family of the row has its case here but Aion's, and Unlimited OCR's second release's type, whose model no lowering takes yet: there is
-        // no loader's save of it to hold; Step5's case is its wrapper's type, its text model's alone has none; Alpamayo 2 Edge for Robotics' text model is
-        // Edge's, whose case it is)
+        // (every family of the row has its case here but Aion's, and Unlimited OCR's second release's type and EmbeddingGemma 2's, whose models no
+        // lowering takes yet (EmbeddingGemma 2 runs on the CPU backend): there is no loader's save of them to hold; Step5's case is its wrapper's type, its
+        // text model's alone has none; Alpamayo 2 Edge for Robotics' text model is Edge's, whose case it is)
         let unseen: Vec<&str> = crate::runtime::describe::LAYERS.iter().copied().filter(|t| !types.iter().any(|x| x == t)).collect();
-        assert_eq!(unseen, ["aion_instruct", "alpamayo2_edge_robotics", "unlimited-ocr", "step5"], "a family of the described layers' row with no case here");
+        assert_eq!(
+            unseen,
+            ["embedding_gemma2", "aion_instruct", "alpamayo2_edge_robotics", "unlimited-ocr", "step5"],
+            "a family of the described layers' row with no case here"
+        );
         assert!(differ.is_empty(), "saves that do not load as their sources:\n{}", differ.join("\n"));
         // (LFM's two attention layers at each block level, and LFM3-VL's, the same layers under the wrapper's names: q, k and v as saved, the gate and the
         // zero rows joined to them; and at penguin, whose save in the tiered layout is made from the description too (`plain_plan`), LFM's, LFM3-VL's and

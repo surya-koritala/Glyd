@@ -747,6 +747,12 @@ pub struct Attn {
     /// (`reference::attention::KvCache::prompt`; on the executor `Dyn::prompt_is`): until it is said, every token is the prompt's. The ring holds every
     /// key, as an attention's over the whole context does. Only with `window`. False elsewhere.
     pub prompt_kept: bool,
+    /// The window reaches as far after a query as before it (EmbeddingGemma 2's bidirectional sliding window, transformers'
+    /// `create_bidirectional_sliding_window_mask`): with `window` w, a query at position p attends to the key at position j where |p - j| < w (the
+    /// release's `sliding_window` is the inclusive radius, w - 1). The keys after a query are read only where the input is read both ways (an embedding
+    /// model's pass, `reference::model::RefModel::hidden_rows`); a pass that reads in order has none after it, and the window is the plain one. Only with
+    /// `window`. False elsewhere.
+    pub two_sided: bool,
 }
 
 /// Inkling 2's L2 clips (`Inkling2L2Clip`, `Inkling2ScaledL2Clip`): a vector v becomes v min(1, t / (|v| + 1e-6)), |v| its L2 length, in f32, the
@@ -880,7 +886,7 @@ impl Attn {
                                                     request's prompt's token reads, so each request runs its prompt whole";
 }
 
-/// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale`, `o_norm`, `rel`, `log_scale`, `conv`, `clip`, `kv_dyn`, `token_sinks`, `kv_in` and `prompt_kept` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
+/// The derived form, with `kv_from`, `q_pos_scale`, `v_res`, `q_chan`, `gate_scale`, `o_norm`, `rel`, `log_scale`, `conv`, `clip`, `kv_dyn`, `token_sinks`, `kv_in`, `prompt_kept` and `two_sided` said only where they are set and `v_scale` only where it is not 1: the other attentions' descriptions read as
 /// they did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Attn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -933,6 +939,9 @@ impl std::fmt::Debug for Attn {
         }
         if self.prompt_kept {
             s.field("prompt_kept", &self.prompt_kept);
+        }
+        if self.two_sided {
+            s.field("two_sided", &self.two_sided);
         }
         s.finish()
     }
@@ -1777,13 +1786,28 @@ impl std::fmt::Debug for Ngram {
 /// Per-layer inputs (Gemma 4's E2B and E4B, `hidden_size_per_layer_input`): beside its residual each token carries `layers` vectors of `dim` values, made at
 /// the embedding from the token and its scaled embedding e: the token's part `ple_embed`[token] (role [vocab, layers dim]) times sqrt(dim); the context's
 /// `ple_proj` e (role [layers dim, hidden]) times hidden^-0.5, each layer's `dim` values normed by `norm` (weight `ple_norm` [dim]); the input their sum
-/// times 2^-0.5. A token past `vocab` has no token's part (the context's alone). Roles of the model (`Described::extra`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// times 2^-0.5. A token past `vocab` has no token's part (the context's alone). Without `own` (EmbeddingGemma 2's projection-only inputs) there is no
+/// token's part and no table: the input is the context's part alone, not scaled (`vocab` is then the model's). Roles of the model (`Described::extra`).
+#[derive(Clone, Copy, PartialEq)]
 pub struct PerLayerIn {
     pub dim: usize,
     pub layers: usize,
     pub vocab: usize,
     pub norm: Norm,
+    /// The token's own part from its table `ple_embed` (Gemma 4's); false: the context's part alone (EmbeddingGemma 2's).
+    pub own: bool,
+}
+
+/// The derived form, `own` said only where it is false: Gemma 4's descriptions read as they did before the field.
+impl std::fmt::Debug for PerLayerIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("PerLayerIn");
+        s.field("dim", &self.dim).field("layers", &self.layers).field("vocab", &self.vocab).field("norm", &self.norm);
+        if !self.own {
+            s.field("own", &self.own);
+        }
+        s.finish()
+    }
 }
 
 /// The gated branch of a per-layer input: o = `proj` (act(`gate` x) input[`layer`]), x the block's input (its `norm_in` `NormKind::Identity`: the residual

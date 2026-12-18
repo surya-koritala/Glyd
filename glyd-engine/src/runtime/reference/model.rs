@@ -290,6 +290,14 @@ impl Depth {
     }
 }
 
+/// What `RefModel::forward_rows` gives of each token: its logits, the last token's logits alone, or its head input (the final normed hidden state).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    Logits,
+    Last,
+    Hidden,
+}
+
 pub struct RefModel {
     pub desc: ModelDesc,
     /// The embedding [vocab, hidden], held as `Held` holds a tensor (bf16 where its values are).
@@ -606,17 +614,45 @@ impl RefModel {
     /// check holds another backend's residual to, block by block, or rounds as another backend stores it. (A depth mix's residual is its sources and
     /// partial sums, which this does not show.)
     pub fn forward_seen(&mut self, tokens: &[u32], start: u32, seen: &mut dyn FnMut(&mut [f32])) -> Result<Vec<Vec<f32>>> {
-        self.forward_rows(tokens, start, false, seen)
+        self.forward_rows(tokens, start, Rows::Logits, false, seen)
     }
 
     /// `forward`'s logits of the last token alone (the same bits as its last row): the blocks run on every token, the head on the last. What a prompt's
     /// pass needs, where the head over every token would multiply the vocabulary's matrix once a token (the CPU backend's prompts, `runtime::cpu`).
     pub fn forward_last(&mut self, tokens: &[u32], start: u32) -> Result<Vec<f32>> {
-        self.forward_rows(tokens, start, true, &mut |_| {})?.pop().ok_or_else(|| Error("no token to run".into()))
+        self.forward_rows(tokens, start, Rows::Last, false, &mut |_| {})?.pop().ok_or_else(|| Error("no token to run".into()))
     }
 
-    /// `forward_seen`, the head on every token's row, or on the last alone (`last`).
-    fn forward_rows(&mut self, tokens: &[u32], start: u32, last: bool, seen: &mut dyn FnMut(&mut [f32])) -> Result<Vec<Vec<f32>>> {
+    /// An embedding model's input (the slot in use's sequence, which holds nothing before it and keeps nothing after): each token's final normed hidden
+    /// state, the head's input (`final_h`), in order. `both`: every token reads every other, those after it too (an encoder's attention, the release's
+    /// `is_causal: false`; EmbeddingGemma 2's), each attention's keys and values made for the whole input before its queries are run
+    /// (`RefLayer::forward_both`), within a two-sided window where the attention has one (`Attn::two_sided`). Only blocks of attention, feed-forward
+    /// and per-layer inputs on one residual stream read both ways; any other is refused by name.
+    pub fn hidden_rows(&mut self, tokens: &[u32], both: bool) -> Result<Vec<Vec<f32>>> {
+        if both {
+            let e = self.desc.embed;
+            if e.streams > 1 || e.ngram.is_some() {
+                return err("a pass that reads both ways over several residual streams or an n-gram embedding: each reads the tokens before a token alone");
+            }
+            for (b, blk) in self.desc.blocks.iter().enumerate() {
+                let plain_rule = !matches!(blk.residual, Residual::Streams(_) | Residual::GatedStreams(_) | Residual::DepthMix(_) | Residual::Parallel);
+                let plain_body = matches!(blk.body, Body::Mixer(Mixer::Attention(_)) | Body::Ffn(_) | Body::PerLayer(_));
+                if !plain_rule || !plain_body || self.layers[b].enters.is_some() || self.layers[b].input_of().is_some() {
+                    return err(format!(
+                        "block {b}: a pass that reads both ways runs blocks of attention, feed-forward and per-layer inputs on one residual stream alone"
+                    ));
+                }
+            }
+        }
+        let rows = self.forward_rows(tokens, 0, Rows::Hidden, both, &mut |_| {});
+        let at = self.slot.at;
+        self.release_slot(at);
+        rows
+    }
+
+    /// `forward_seen`, the head on every token's row, or on the last alone, or each token's head input with no head (`rows`); `both`: the input read both
+    /// ways (`hidden_rows`).
+    fn forward_rows(&mut self, tokens: &[u32], start: u32, rows: Rows, both: bool, seen: &mut dyn FnMut(&mut [f32])) -> Result<Vec<Vec<f32>>> {
         let (d, v, n) = (self.desc.hidden, self.desc.vocab, self.desc.embed.streams.max(1));
         let e = self.desc.embed;
         let mut x: Vec<f32> = Vec::with_capacity(tokens.len() * n * d);
@@ -757,7 +793,10 @@ impl RefModel {
                     }
                     l.v0 = x0.chunks(d).map(<[f32]>::to_vec).collect();
                 }
-                l.forward_with(store, &pos, &seqs, tokens, &mut x)?;
+                match both {
+                    true => l.forward_both(&pos, seqs[0], tokens, &mut x)?,
+                    false => l.forward_with(store, &pos, &seqs, tokens, &mut x)?,
+                }
                 if matches!(l.block.body, Body::Ffn(_)) {
                     if let Some(r) = self.record.as_mut() {
                         r.push(x.clone());
@@ -797,10 +836,10 @@ impl RefModel {
         }
         seen(&mut x);
         let mut out = Vec::with_capacity(tokens.len());
-        let from = if last { tokens.len().saturating_sub(1) } else { 0 };
+        let from = if rows == Rows::Last { tokens.len().saturating_sub(1) } else { 0 };
         for (t, xt) in x.chunks(n * d).enumerate().skip(from) {
             let y = self.final_h_with(xt, Some(&depth[t]), &lag[t])?;
-            out.push(self.logits_of(&y)?);
+            out.push(if rows == Rows::Hidden { y } else { self.logits_of(&y)? });
         }
         Ok(out)
     }
@@ -813,7 +852,8 @@ impl RefModel {
     }
 
     /// The token's per-layer inputs (`kinds::PerLayerIn`), every layer's in order (none where the model has none): its row of `ple_embed` times sqrt(dim),
-    /// plus its scaled embedding's product by `ple_proj` times hidden^-0.5 normed a layer at a time by `ple_norm`, the sum times 2^-0.5.
+    /// plus its scaled embedding's product by `ple_proj` times hidden^-0.5 normed a layer at a time by `ple_norm`, the sum times 2^-0.5; without a
+    /// token's own part (`PerLayerIn::own` false, EmbeddingGemma 2's) the normed product alone.
     pub fn per_layer_input(&self, token: u32) -> Result<Vec<f32>> {
         let (d, e) = (self.desc.hidden, &self.desc.embed);
         let Some(pl) = e.per_layer else { return Ok(Vec::new()) };
@@ -825,6 +865,9 @@ impl RefModel {
         let s = (d as f32).lpowf(-0.5);
         let ctx: Vec<f32> = super::matvec(self.p.vec("ple_proj")?, d, &row).into_iter().map(|v| v * s).collect();
         let w = self.p.vec("ple_norm")?;
+        if !pl.own {
+            return Ok(ctx.chunks(pl.dim).flat_map(|c| norm(&pl.norm, c, Some(w), None)).collect());
+        }
         let own = &self.p.vec("ple_embed")?[token as usize * n..][..n];
         let (r, k) = ((pl.dim as f32).sqrt(), std::f32::consts::FRAC_1_SQRT_2);
         Ok(ctx
@@ -1139,6 +1182,7 @@ mod tests {
             token_sinks: false,
             kv_in: false,
             prompt_kept: false,
+            two_sided: false,
         };
         let mut layers = Vec::new();
         for k in 0..2 {
