@@ -171,7 +171,9 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 - The socket is the owner's alone from the first moment it exists at its path, and the process's umask is never changed (a folder or a file another thread makes
   keeps the mode its umask gives). The socket is made inside a fresh folder of mode 0700 in its own folder, which only the account can enter; it is bound there, given
   mode 0600 and checked (a socket, the account's, 0600), and then given its name by a hard link, which takes a name that is not there and never replaces one that is; the
-  private name and folder are taken away. A file system that takes no hard link to a socket is refused in words. Each connection's account is checked to be the
+  private name and folder are taken away. A start that was killed in that moment can leave its private folder (`.g` and 8 hex digits, empty, mode 0700) beside the
+  socket: a later start takes away such folders of the account's that are empty and over a minute old, following no link and touching nothing else. A file
+  system that takes no hard link to a socket is refused in words. Each connection's account is checked to be the
   server's (or root's) beside the mode.
 - Its folder is resolved first (links followed, once) and the socket is made at the resolved path. That folder and every folder above it up to `/` must be the
   account's own or root's, and none may be writable by the group or others unless it has the sticky bit and is above the socket's own folder (as `/tmp`, where the
@@ -1740,8 +1742,10 @@ Loaded and unloaded while the server runs: `glyd serve MODEL --lora-dir DIR` nam
 `{"lora_name": "NAME"}` reads `DIR/NAME` and serves it at once (a request whose `model` is NAME runs with it), and `POST /v1/unload_lora_adapter` with
 `{"lora_name": "NAME"}` stops serving it (vLLM's routes and field names; SGLang's `/load_lora_adapter` and `/unload_lora_adapter` are the same). They
 are the account's own, as the KV files' routes: from this computer's own address, with the account's secret in `X-Glyd-Auth`. A path is never taken from
-the request (`lora_path` is refused): NAME is 1 to 64 letters, digits, `.`, `_` and `-`, and an adapter directory or file that is a link out of DIR is
-refused. `adapter_config.json` is read up to 1 MiB and `adapter_model.safetensors` up to 8 GiB (past either: 413); at most 256 adapters are served at
+the request (`lora_path` is refused): NAME is 1 to 64 letters, digits, `.`, `_` and `-`. The adapter's directory and its two files are opened by name, never
+through a link, and without waiting; each file is checked on that handle to be a regular file within its limit and read through it, within 2 minutes (past
+it: 504): a link, a pipe or a device in a file's place is refused (400). `adapter_config.json` is read up to 1 MiB and `adapter_model.safetensors` up to
+8 GiB (past either: 413); at most 256 adapters are served at
 once and 4,096 versions loaded in a server's life (past either: 409); one load or unload runs at a time (another: 429). Each load is a version of its
 own: loading a NAME that is served is refused unless `"load_inplace": true`, which serves the new version to the requests that come after it, while the
 requests that began with the old version end on it (it is let go once none waits or runs with it). An unload stops new requests at once (a request
