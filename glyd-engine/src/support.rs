@@ -28,8 +28,9 @@ pub enum Family {
     /// bank and its readers in one stage (`plan::sizing::stage_starts`); at the lossy levels a save holds each bank's experts a pack an expert, each
     /// expert's rows cut from the bank's stacks (`pack::walk`, read back as `Described::as_saved` names them), on the GPU or in the expert cache.
     /// MiniCPM-V (`minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr`: MiniCPM-V 4.6 and 4.7, MiniCPM-OCR) is in this row by its wrapper's model type, its text model
-    /// alone: the Qwen3.5 layout, dense or with experts, under `model.language_model.`, read as that layout is. Its vision tower and the merger into the
-    /// text model's width are left by name: it reads no images.
+    /// alone: the Qwen3.5 layout, dense or with experts, under `model.language_model.`, read as that layout is. MiniCPM-V 4.7's and MiniCPM-OCR's vision
+    /// towers and their mergers into the text model's width are read (`kinds::TowerDesc` with `kinds::Slices`: a thumbnail and slices, MiniCPM-OCR's
+    /// in the "4x" mode with no window merge): they read images. MiniCPM-V 4.6's are left by name: it reads no images.
     Qwen35,
     NemotronH,
     /// Gemma 4 dense (12B, 31B); the 26B-A4B mixture of experts and the E models are refused.

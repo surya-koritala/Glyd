@@ -2,7 +2,8 @@
 # Images on small random models made here (gpu-tests.yml): the three families whose vision towers are towers of described stages, LFM3-VL's
 # (the whole image in blocks of patches, gated convolutions and attention, an MLP projector), Granite Vision's (tiles, window projectors,
 # rows added before layers of the text model) and MiniCPM-V 4.7's (a thumbnail and slices, the window merge, canvas M-RoPE positions in the
-# text), North's (the Qwen-VL tower with deepstack mergers, whose rows are added after the text's first layers; M-RoPE positions of an
+# text), MiniCPM-OCR's (the same tower in the "4x" mode: no window merge, a token a block of 2 x 2 patches, the marks the tokenizer's, the image's
+# tokens at their places in the sequence), North's (the Qwen-VL tower with deepstack mergers, whose rows are added after the text's first layers; M-RoPE positions of an
 # image's rows and columns in a text model of parallel blocks), and Muse Spark's (a learned table resampled to the image, windowed layers turned by a
 # 2-D rotary, an adapter; the image's tokens between two marks, at their places in the sequence), and Muse Glimmer's (the same tower beside a dense
 # text model), and Hy4's (a learned table resized to the image, layers over the image with no rotary, a merger whose rows end each line with a
@@ -58,12 +59,12 @@ served() {
     fi
 }
 
-for c in lfm3-vl granite-vision minicpm-v north muse muse-glimmer hy4-vl mistral-vl nemotron-vl; do
+for c in lfm3-vl granite-vision minicpm-v minicpm-ocr north muse muse-glimmer hy4-vl mistral-vl nemotron-vl; do
     echo "== $c"
     "$E" logitsmodel "$c" "$tmp/$c" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
     pictures=("$tmp/img/wide.png" "$tmp/img/tall.png")
     # (a reader of slices: a picture it cuts into a thumbnail and slices too)
-    [ "$c" = minicpm-v ] && pictures+=("$tmp/img/large.png")
+    case $c in minicpm-v | minicpm-ocr) pictures+=("$tmp/img/large.png") ;; esac
     "$E" towercheck "$tmp/$c" "${pictures[@]}"
     # (Muse Spark's audio tower too: each step on a clip against its CPU reference, one clip at 16 kHz resampled to the tower's 24 kHz first)
     [ "$c" = muse ] && "$E" towercheck "$tmp/$c" "$tmp/img/tone.wav" "$tmp/img/low.wav"
