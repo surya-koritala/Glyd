@@ -446,6 +446,112 @@ struct Setup {
     sessions: usize,
     /// The model's sampling defaults (generation_config.json's, as glyd serve takes them): a `sampling` field not given.
     defaults: Params,
+    /// The weight files the stage's layers are in (`files_of`): the only ones its process opens.
+    files: Files,
+}
+
+/// The weight files a stage of a model reads (`files_of`): each by its name in the model's directory (as its index names it), its bytes, and the byte
+/// ranges of it the stage reads (its header and the stage's tensors, merged); `all` where every weight file is the stage's (one file, a saved
+/// directory, or layers the description does not place), and the files of the model that are not the stage's.
+#[derive(Clone, Debug, PartialEq)]
+struct Files {
+    all: bool,
+    read: Vec<(String, u64, Vec<(u64, u64)>)>,
+    withheld: Vec<String>,
+}
+
+impl Files {
+    fn json(&self) -> Value {
+        let file = |(name, bytes, ranges): &(String, u64, Vec<(u64, u64)>)| {
+            obj(vec![("name", text(name)), ("bytes", num(*bytes)), ("ranges", list(ranges.iter().map(|&(a, b)| list([num(a), num(b)]))))])
+        };
+        obj(vec![
+            ("all", Value::Bool(self.all)),
+            ("read", list(self.read.iter().map(file))),
+            ("withheld", list(self.withheld.iter().map(|n| text(n)))),
+            ("rule", text("the stage reads the tensors of the weight files of `read` alone: those holding a tensor of its layers, of the two layers either side or of the first, or one the description places in no layer (embedding, final norm, head, draft layers, towers); of `withheld` it reads the headers (names, dtypes, shapes); a tensor of `withheld` read refuses prepare")),
+        ])
+    }
+}
+
+/// The weight files whose tensors a stage of layers [a, b) of the model in `dir` reads (#1316: each machine of a cluster reads and verifies in full only
+/// those, and every file's header, which a loader reads for the whole model's names, dtypes and shapes). A tensor is the stage's unless the model's
+/// description places it only in layers outside [a - 2, b + 2) and not in layer 0 (a margin: a loader may read a tensor of a layer beside its own, or of
+/// the first; a tensor the description places in no layer is every stage's); a file is read where it holds one of the stage's tensors, by the index's
+/// weight map. A loader that reads another file's tensor does not load (`prepare` names the file): it is never read unverified. Every file where the
+/// stage's loader reads every layer's tensors (the dense kind's and the described layers' lowering: `split::stage_reads_every_layer`).
+/// `GLYD_RANGE_EVERY_FILE=1` (a cluster's `--verify-files`): every file.
+fn files_of(dir: &Path, m: &ModelConfig, (a, b): (usize, usize), nl: usize) -> Result<Files> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+        .map_err(|e| Error(format!("{}: {e}", dir.display())))?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".safetensors"))
+        .collect();
+    on_disk.sort();
+    let whole = |names: Vec<String>| -> Result<Files> {
+        let read = names
+            .into_iter()
+            .map(|n| {
+                let bytes = std::fs::metadata(dir.join(&n)).map_err(|e| Error(format!("{}: {e}", dir.join(&n).display())))?.len();
+                Ok((n, bytes, vec![(0, bytes)]))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Files { all: true, read, withheld: Vec::new() })
+    };
+    let index = glyd_gpu::safetensors::index_of(dir);
+    let (Some(index), false) = (index, dir.join("glyd.json").exists()) else { return whole(on_disk) };
+    let (d, _) = crate::runtime::describe::describe_dir_of(dir, m)?;
+    // (a layer is the same number of the description's blocks each, in order: its mixer's and its feed-forward's, as the loaders cut them)
+    if nl == 0 || d.blocks.is_empty() || !d.blocks.len().is_multiple_of(nl) || super::split::stage_reads_every_layer(&d) {
+        return whole(on_disk);
+    }
+    let per = d.blocks.len() / nl;
+    let v = json::parse(&std::fs::read_to_string(&index).map_err(|e| Error(format!("{}: {e}", index.display())))?)
+        .map_err(|e| Error(format!("{}: {e}", index.display())))?;
+    let map: Vec<(String, String)> = v
+        .get("weight_map")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error(format!("{}: no weight_map", index.display())))?
+        .iter()
+        .map(|(n, f)| (n.clone(), f.as_str().unwrap_or_default().to_string()))
+        .collect();
+    // (each layer's tensors, with the scales of its quantized matrices)
+    let of_block = |l: usize| -> BTreeSet<String> {
+        let names: Vec<String> = d.blocks[l * per..(l + 1) * per].iter().flatten().flat_map(|(_, src)| src.names()).collect();
+        names.iter().flat_map(|n| std::iter::once(n.clone()).chain(d.scales.get(n).cloned())).collect()
+    };
+    let near = |l: &usize| (l + 2 >= a && *l <= b + 1) || *l == 0;
+    let own: BTreeSet<String> = (0..nl).filter(near).flat_map(of_block).collect();
+    let others: BTreeSet<String> = (0..nl).filter(|l| !near(l)).flat_map(of_block).filter(|n| !own.contains(n)).collect();
+    let mut shards: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (n, f) in &map {
+        shards.entry(f.as_str()).or_default().extend((!others.contains(n)).then_some(n.as_str()));
+    }
+    let (mut read, mut withheld) = (Vec::new(), Vec::new());
+    for (f, mine) in shards {
+        if mine.is_empty() {
+            withheld.push(f.to_string());
+            continue;
+        }
+        let file = glyd_gpu::safetensors::File::open(&dir.join(f)).map_err(|e| Error(e.to_string()))?;
+        let bytes = std::fs::metadata(&file.path).map_err(|e| Error(format!("{}: {e}", file.path.display())))?.len();
+        let data = file.tensors.iter().map(|(_, t)| t.offset).min().unwrap_or(bytes);
+        let mut ranges = vec![(0, data)];
+        let mut spans: Vec<(u64, u64)> = mine.iter().filter_map(|n| file.get(n)).map(|t| (t.offset, t.offset + t.bytes)).collect();
+        spans.sort_unstable();
+        for (x, y) in spans {
+            match ranges.last_mut() {
+                Some(last) if x <= last.1 => last.1 = last.1.max(y),
+                _ => ranges.push((x, y)),
+            }
+        }
+        read.push((f.to_string(), bytes, ranges));
+    }
+    if withheld.is_empty() {
+        return whole(on_disk);
+    }
+    Ok(Files { all: false, read, withheld })
 }
 
 impl Setup {
@@ -497,6 +603,7 @@ impl Setup {
             ])),
             ("limits", obj(vec![("context_tokens", num(self.o.ctx)), ("chunk_tokens", num(self.o.chunk)), ("max_head_bytes", num(MAX_HEAD)), ("max_body_bytes", num(self.max_body)), ("sessions", num(self.sessions)), ("kept_replies", num(KEEP)), ("kept_reply_bytes", num(KEEP_BODY)), ("head_rows", num(if self.st.last { self.head_rows } else { 0 })), ("verify_rows", num(if verified_level(&self.level) && !METAL { VERIFY_ROWS.min(self.o.chunk) } else { 0 }))])),
             ("ops", list(OPS.map(text))),
+            ("files", self.files.json()),
             ("device", match METAL {
                 true => apple_device(),
                 false => obj(vec![("backend", text("cuda")), ("ordinal", num(self.o.device))]),
@@ -570,6 +677,11 @@ pub(crate) const METAL_HEAD_ROWS: usize = 8;
 /// `worker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--no-graph]`: the stage on its standard input and output until `exit` or the end of the input.
 pub fn worker(a: &Args) -> Result<()> {
     let setup = Arc::new(setup_of(a)?);
+    // (#1316: the process opens no weight file of the model but its layers': a cluster's machine verifies only those)
+    if !setup.files.all {
+        let names: Vec<String> = setup.files.read.iter().map(|f| f.0.clone()).collect();
+        glyd_gpu::safetensors::only(&setup.dir, &names).map_err(|e| Error(e.to_string()))?;
+    }
     let nl = setup.model.layers;
     let (la, lb) = setup.st.layers;
     let live = Arc::new(Mutex::new(Live::default()));
@@ -719,7 +831,12 @@ fn setup_of(a: &Args) -> Result<Setup> {
         (true, None, false) => "penguin (the release's tensors as stored)".to_string(),
         _ => level_name(&dir, layout)?,
     };
+    let files = match std::env::var("GLYD_RANGE_EVERY_FILE").is_ok_and(|v| v == "1") {
+        true => files_of(&dir, &ModelConfig::load(&dir)?, (0, nl), nl)?,
+        false => files_of(&dir, &ModelConfig::load(&dir)?, (la, lb), nl)?,
+    };
     Ok(Setup {
+        files,
         level,
         fp8_coded: a.has("fp8-coded"),
         max_body,
@@ -969,7 +1086,18 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
             if s.fp8_coded {
                 crate::fold::f8h_plain_set(Some(false));
             }
-            let e = engine_of(s)?;
+            // (a tensor of a file the stage was not given, read while loading: the load is not the stage's layers alone, refused by that file)
+            let outside = |why: &str| {
+                glyd_gpu::safetensors::withheld_asked().first().map(|n| {
+                    Error(format!(
+                        "{n}: the stage's loader read a tensor of a file outside its layers' (`files` in describe), whose tensors it does not read{why}"
+                    ))
+                })
+            };
+            let e = engine_of(s).map_err(|e| outside(&format!(" ({})", e.msg)).unwrap_or(e))?;
+            if let Some(e) = outside("") {
+                return Err(e);
+            }
             let want: Vec<(Slot, usize)> = s.boundary.iter().map(|x| (x.1, x.2)).collect();
             if e.boundary() != want {
                 return err(format!("the engine's boundary {:?} is not the one described {want:?}", e.boundary()));
@@ -2978,6 +3106,104 @@ mod tests {
         ] {
             assert!(chat_messages(&bad).is_err(), "{}", json::to_compact(&bad));
         }
+    }
+
+    /// The random model of `case` in `dir`, its tensors in one file a layer (`model-layer-N.safetensors`, by `layers.N.` in the name) and one for the rest,
+    /// with an index: a release's shards, as small.
+    #[cfg(all(feature = "dev", not(target_os = "macos")))]
+    fn sharded(case: &str, dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+        crate::logits::make_model(&Args::from(["logitsmodel".to_string(), case.to_string(), dir.display().to_string()])).unwrap();
+        let one = glyd_gpu::safetensors::File::open(&dir.join("model.safetensors")).unwrap();
+        let shard = |n: &str| match n.split_once("layers.").and_then(|(_, r)| r.split('.').next()?.parse::<usize>().ok()) {
+            Some(l) => format!("model-layer-{l}.safetensors"),
+            None => "model-rest.safetensors".to_string(),
+        };
+        let mut by: std::collections::BTreeMap<String, Vec<(String, glyd_gpu::safetensors::TensorInfo)>> = Default::default();
+        for (n, t) in &one.tensors {
+            by.entry(shard(n)).or_default().push((n.clone(), t.clone()));
+        }
+        let mut map = Vec::new();
+        for (f, ts) in &by {
+            let (mut head, mut data, mut at) = (Vec::new(), Vec::new(), 0u64);
+            for (n, t) in ts {
+                let shape: Vec<String> = t.shape.iter().map(u64::to_string).collect();
+                head.push(format!(r#""{n}":{{"dtype":"{}","shape":[{}],"data_offsets":[{at},{}]}}"#, t.dtype, shape.join(","), at + t.bytes));
+                data.extend(one.read(t).unwrap());
+                at += t.bytes;
+                map.push(format!(r#""{n}":"{f}""#));
+            }
+            let head = format!("{{{}}}", head.join(","));
+            let mut bytes = (head.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(head.as_bytes());
+            bytes.extend(data);
+            std::fs::write(dir.join(f), bytes).unwrap();
+        }
+        std::fs::remove_file(dir.join("model.safetensors")).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), format!(r#"{{"weight_map":{{{}}}}}"#, map.join(","))).unwrap();
+    }
+
+    /// #1316: a stage names the weight files of its layers, the two layers either side and the first (and of what no layer holds), each with the byte
+    /// ranges it reads, and withholds the others; a process given only those reads a tensor of its layers, sees another stage's by its header and is
+    /// refused its bytes, which is noted. One file, a stage of every layer, or a model whose stages' loader reads every layer (the plain dense kind's):
+    /// every file. Random models of the Qwen3.5 layout and Kimi-K3's, a file a layer.
+    #[cfg(all(feature = "dev", not(target_os = "macos")))]
+    #[test]
+    fn a_stage_reads_only_the_files_of_its_layers() {
+        for case in ["qwen35", "kimi"] {
+            let dir = std::env::temp_dir().join(format!("glyd-range-files-{}-{case}", std::process::id()));
+            sharded(case, &dir);
+            let files = |layers: &str| {
+                setup_of(&Args::from(
+                    ["rangeworker", "--model", &dir.display().to_string(), "--layers", layers, "--ctx", "256", "--chunk", "64"].map(String::from),
+                ))
+                .unwrap_or_else(|e| panic!("{case} {layers}: {}", e.msg))
+                .files
+            };
+            let nl = setup_of(&Args::from(["rangeworker", "--model", &dir.display().to_string()].map(String::from))).unwrap().model.layers;
+            assert!(nl >= 4, "{case}: {nl} layers");
+            let named = |f: &Files| f.read.iter().map(|r| r.0.clone()).collect::<Vec<_>>();
+            // (a stage's layers and the two either side)
+            let first = files("0..1");
+            let mut want: Vec<String> = (0..3).map(|l| format!("model-layer-{l}.safetensors")).chain(["model-rest.safetensors".to_string()]).collect();
+            want.sort();
+            assert_eq!((first.all, named(&first)), (false, want), "{case}");
+            assert_eq!(first.withheld.len(), nl - 3, "{case}");
+            for (name, bytes, ranges) in &first.read {
+                let real = std::fs::metadata(dir.join(name)).unwrap().len();
+                assert_eq!((*bytes, ranges.first().map(|r| r.0), ranges.last().map(|r| r.1)), (real, Some(0), Some(real)), "{case} {name}: {ranges:?}");
+            }
+            let last = files(&format!("{}..{nl}", nl - 1));
+            // (and the first layer's, which a loader may ask for)
+            for (file, read) in [(0, true), (nl - 4, nl - 4 == 0), (nl - 3, true), (nl - 1, true)] {
+                assert_eq!(named(&last).contains(&format!("model-layer-{file}.safetensors")), read, "{case} {file}: {last:?}");
+            }
+            assert!(files(&format!("0..{nl}")).all, "{case}");
+            let only = glyd_gpu::safetensors::Only::of(&dir, &named(&first)).unwrap();
+            let ck = glyd_gpu::safetensors::Checkpoint::open_within(&dir, Some(&only)).unwrap();
+            let theirs = format!("layers.{}.", nl - 1);
+            assert!(first.withheld.contains(&format!("model-layer-{}.safetensors", nl - 1)), "{case}");
+            let (mine, other) =
+                (ck.names().find(|n| n.contains("layers.0.")).unwrap().to_string(), ck.names().find(|n| n.contains(&theirs)).unwrap().to_string());
+            assert!(ck.get(&mine).is_some() && ck.read(&mine).is_ok(), "{case}");
+            // (another stage's tensor: its name, dtype and shape from its file's header, its bytes refused and noted)
+            assert!(ck.get(&other).is_some_and(|(f, _)| f.withheld), "{case}");
+            assert!(ck.read(&other).unwrap_err().to_string().contains("did not verify"), "{case}");
+            let theirs_file = ck.get(&other).unwrap().0.path.display().to_string();
+            assert!(glyd_gpu::safetensors::withheld_asked().contains(&theirs_file), "{case}");
+            assert!(!only.allows(&dir.join(format!("model-layer-{}.safetensors", nl - 1))) && only.allows(&dir.join("config.json")), "{case}");
+            assert_eq!(ck.names().count(), glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap().names().count(), "{case}: every name, a withheld file's too");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let one = std::env::temp_dir().join(format!("glyd-range-files-{}-one", std::process::id()));
+        let _ = std::fs::remove_dir_all(&one);
+        crate::logits::make_model(&Args::from(["logitsmodel", "dense", &one.display().to_string()].map(String::from))).unwrap();
+        let f = setup_of(&Args::from(["rangeworker", "--model", &one.display().to_string(), "--layers", "0..1"].map(String::from))).unwrap().files;
+        assert_eq!((f.all, f.read.len(), f.withheld.len()), (true, 1, 0));
+        sharded("dense", &one);
+        let f = setup_of(&Args::from(["rangeworker", "--model", &one.display().to_string(), "--layers", "0..1"].map(String::from))).unwrap().files;
+        assert!(f.all && f.withheld.is_empty() && f.read.len() > 2, "{f:?}");
+        let _ = std::fs::remove_dir_all(&one);
     }
 
     /// A worker's model is the stage loader `serve --split` cuts it with, for every description that loader cuts (#200): before a weight is read it describes its

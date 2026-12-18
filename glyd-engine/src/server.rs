@@ -60,6 +60,8 @@ pub(crate) mod stored;
 /// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
+/// Memory freed after requests given back to the system once the server is idle (src/server/trim.rs).
+pub(crate) mod trim;
 /// The Unix socket listener (`glyd serve --uds PATH`): made owner-only, an old one replaced, taken away at the end (src/server/unix.rs).
 #[cfg(unix)]
 pub(crate) mod unix;
@@ -119,6 +121,9 @@ pub struct Req {
     tracestate: Option<String>,
     /// The client's `X-Request-Id`, where it is one to echo: its answer carries it (else the server's own number for it).
     request_id: Option<String>,
+    /// What parsing its JSON body holds, counted in its client's share of bodies and the server's whole until the request is dropped with its answer
+    /// (`json_hold`, #1156).
+    parsed: Option<conns::Held>,
     /// The most bytes its body may be once inflated: the operator's bound of a body (`ops::Admission::max_body`).
     most: usize,
     /// Whether its bearer key is one the server verified (it has `--api-key`, and the key matched): what a share per key may be keyed by. A key a client
@@ -419,6 +424,7 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
         request_id: h.request_id,
         most: crate::ops::MAX_BODY,
         key_verified: false,
+        parsed: None,
     }
 }
 
@@ -459,6 +465,106 @@ fn json_type(req: &Req) -> Option<String> {
     let t = req.ctype.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     (!t.is_empty() && t != "application/json" && t != "application/x-www-form-urlencoded")
         .then(|| "Unsupported Media Type: Only 'application/json' is allowed".to_string())
+}
+
+/// The most values one JSON body may hold (#1156): every scalar, string, key, array and object counts one. A prompt of token ids is a value a token, so this
+/// takes a prompt of two million ids; a body of tiny values past it would make many times its size when parsed.
+pub const MAX_JSON_VALUES: usize = 1 << 21;
+
+/// The deepest a JSON body's arrays and objects may nest (the parsers' own bound).
+pub const MAX_JSON_DEPTH: usize = 128;
+
+/// What a JSON body's parsed form holds a value, counted before any route parses it (`json_hold`): a value's slot in its array or object (32 bytes), up
+/// to as much again for the array's room to grow, and the allocation a number or a string of its own takes (`glyd_gpu::json` keeps a number as its text).
+/// Five million values parsed hold about 550 MB, 110 bytes a value.
+pub const PARSED_VALUE_BYTES: usize = 128;
+
+/// A body whose parsed form is counted at less than this is not counted (an ordinary request: the count is for the bodies that parse to much).
+const PARSED_UNCOUNTED: usize = 1 << 20;
+
+/// What a JSON text holds, read without parsing it: its values (`MAX_JSON_VALUES`' count) and its deepest nesting. Bytes that are not JSON are read as
+/// JSON's tokens would be (the route refuses them after, in its own words).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shape {
+    pub values: usize,
+    pub depth: usize,
+}
+
+/// `Shape` of `body`, in one pass over its bytes, allocating nothing.
+pub fn json_shape(body: &[u8]) -> Shape {
+    let (mut sh, mut depth, mut in_string, mut escaped, mut in_scalar) = (Shape::default(), 0usize, false, false, false);
+    for &b in body {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                (in_string, in_scalar) = (true, false);
+                sh.values += 1;
+            }
+            b'[' | b'{' => {
+                in_scalar = false;
+                sh.values += 1;
+                depth += 1;
+                sh.depth = sh.depth.max(depth);
+            }
+            b']' | b'}' => {
+                in_scalar = false;
+                depth = depth.saturating_sub(1);
+            }
+            b',' | b':' | b' ' | b'\t' | b'\n' | b'\r' => in_scalar = false,
+            _ => {
+                if !in_scalar {
+                    sh.values += 1;
+                    in_scalar = true;
+                }
+            }
+        }
+    }
+    sh
+}
+
+/// What parsing a JSON request's body will hold, counted before any route parses it (#1156): a body nested past `MAX_JSON_DEPTH` is refused (400), one of
+/// more values than `MAX_JSON_VALUES` too (413), and the rest's parsed form (`PARSED_VALUE_BYTES` a value) is taken from the client's share of bodies and
+/// the server's whole, as its body was (`conns::Conns::hold_or`; 503 where either is full), held until the request is answered. None: nothing to count
+/// (not a JSON body, or a small one). Err: (status, the refusal's reason, its words).
+fn json_hold(req: &Req) -> std::result::Result<Option<conns::Held>, (u16, &'static str, String)> {
+    if req.method != "POST" || req.body.is_empty() || json_type(req).is_some() {
+        return Ok(None);
+    }
+    // (a body that does not inflate is the route's to refuse, in its own words)
+    let Ok(body) = body_of(req) else { return Ok(None) };
+    let sh = json_shape(&body);
+    if sh.depth > MAX_JSON_DEPTH {
+        return Err((400, "malformed", format!("the body's JSON nests {} deep, past the {MAX_JSON_DEPTH} a request may", sh.depth)));
+    }
+    if sh.values > MAX_JSON_VALUES {
+        return Err((
+            413,
+            "body_size",
+            format!("the body holds {} JSON values, past the {MAX_JSON_VALUES} a request may (a prompt of token ids is a value a token)", sh.values),
+        ));
+    }
+    let n = sh.values.saturating_mul(PARSED_VALUE_BYTES);
+    if n < PARSED_UNCOUNTED {
+        return Ok(None);
+    }
+    conns::process().hold_or(req.caller(), n).map(Some).map_err(|why| {
+        let words = match why {
+            conns::NoRoom::Address => {
+                "this address's requests hold their share of bodies (--max-body-bytes-per-address), the parsed form of this one counted: try again"
+            }
+            conns::NoRoom::Server => "the server holds as many request bodies as it takes, the parsed form of this one counted: try again",
+        };
+        (503, why.reason(), words.to_string())
+    })
 }
 
 /// A JSON request's body, read as `body_of` and `json_type` say: the bytes, or the status and the words it is refused with.
@@ -2073,12 +2179,20 @@ struct Prompt {
     prefix: String,
     /// Its images in order, where the model reads them (`vision::PREP`): each one's place in `ids` its tokens.
     images: Vec<Arc<crate::vision::Image>>,
+    /// The tokens a text too long to tokenize whole lost before `ids` were made, where the request asks for its prompt to be truncated
+    /// (`Tok::encode_kept`): a plain completion's cut side, or the whole of a chat's (`ids` none: its turns are dropped to fit, `overflow::fitted`).
+    dropped: usize,
 }
 
 /// The prompts of a request: a chat's one, or a plain completion's `prompt` as a string, a list of strings, a list of token ids or a list of those (each a prompt of its own, as vLLM takes them).
 fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Result<Vec<Prompt>> {
     if chat {
         let (text, in_thinking, prefix, urls, segmented) = chat_text_of(sh, v, api, r)?;
+        // (too long to tokenize whole, where the request asks for its prompt to be truncated: counted in pieces, its oldest turns then dropped to fit)
+        if segmented.is_none() && api.cut.is_some() && sh.tok.over_most(&text) {
+            let (_, total) = sh.tok.encode_kept(&text, api.add_special.unwrap_or(false), 0, true)?;
+            return Ok(vec![Prompt { ids: Vec::new(), text, in_thinking, prefix, images: Vec::new(), dropped: total }]);
+        }
         let mut ids = match segmented {
             Some(ids) => ids,
             None => sh.tok.encode_with(&text, api.add_special.unwrap_or(false))?,
@@ -2107,7 +2221,7 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
             let image_token = prep.map_or(u32::MAX, |p| p.image_token);
             (ids, images) = crate::vision::expand_media(&ids, image_token, hearing.map(|h| h.token), &pictures, &clips)?;
         }
-        return Ok(vec![Prompt { ids, text, in_thinking, prefix, images }]);
+        return Ok(vec![Prompt { ids, text, in_thinking, prefix, images, dropped: 0 }]);
     }
     let empty = || Error("Either prompt or prompt_embeds must be provided and non-empty.".into());
     let special = api.add_special.unwrap_or(true);
@@ -2116,10 +2230,24 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
         ids.ok_or_else(|| Error(format!("a prompt of token ids with one that is not a token of the vocabulary (size {})", sh.vocab)))
     };
     let from_text = |t: &str| -> Result<Prompt> {
-        Ok(Prompt { ids: sh.tok.encode_with(t, special)?, text: t.to_string(), in_thinking: false, prefix: String::new(), images: Vec::new() })
+        // (too long to tokenize whole, where the request asks for its prompt to be truncated: the kept side's tokens alone, `Tok::encode_kept`)
+        if let Some(cut) = api.cut.filter(|_| sh.tok.over_most(t)) {
+            let keep = overflow::keep_of(cut, v, sh.window);
+            let (ids, total) = sh.tok.encode_kept(t, special, keep, !cut.right)?;
+            return Ok(Prompt {
+                text: sh.tok.decode(&ids)?,
+                dropped: total.saturating_sub(ids.len()),
+                ids,
+                in_thinking: false,
+                prefix: String::new(),
+                images: Vec::new(),
+            });
+        }
+        Ok(Prompt { ids: sh.tok.encode_with(t, special)?, text: t.to_string(), in_thinking: false, prefix: String::new(), images: Vec::new(), dropped: 0 })
     };
-    let from_ids =
-        |ids: Vec<u32>| -> Result<Prompt> { Ok(Prompt { text: sh.tok.decode(&ids)?, ids, in_thinking: false, prefix: String::new(), images: Vec::new() }) };
+    let from_ids = |ids: Vec<u32>| -> Result<Prompt> {
+        Ok(Prompt { text: sh.tok.decode(&ids)?, ids, in_thinking: false, prefix: String::new(), images: Vec::new(), dropped: 0 })
+    };
     let wrong = || Error("`prompt` must be a string, a list of strings, a list of token ids or a list of lists of token ids".into());
     // `suffix`: the text that comes after the completion, for an editor's fill in the middle: the prompt is the text before it, and the model's own fill-in-the-middle tokens put the two in order
     match v.get("suffix") {
@@ -2140,6 +2268,7 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
                 in_thinking: false,
                 prefix: String::new(),
                 images: Vec::new(),
+                dropped: 0,
             }]);
         }
         Some(_) => return Err(Error("`suffix` must be a string".into())),
@@ -4448,6 +4577,7 @@ pub(crate) fn before_the_body(h: &Head, ctx: &Ctx) -> Option<(u16, String, Strin
 /// A request that was read, answered: the checks come in the order of the Python server's layers (the Host and the Origin where the server is on this computer's own address, everything is
 /// refused for them, a preflight too; the key for the API), then the request is answered here (the page, the health checks, the model list) or sent to the engine's thread with its connection.
 pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
+    trim::touch();
     let (name, window, key, (local_only, port), tx, loading, life) =
         (ctx.name.as_str(), ctx.window, &*ctx.key, (ctx.local_only, ctx.port), &ctx.tx, &*ctx.loading, &ctx.life);
     let tls = ctx.tls.is_some();
@@ -4470,6 +4600,15 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     }
     // (past the check, a key the server has was matched: the one key a share per key may be keyed by)
     req.key_verified = key.is_some() && guarded(&path) && req.method != "OPTIONS";
+    // (a JSON body's parsed form bounded and counted before any route parses it, held until this request is answered: #1156)
+    req.parsed = match json_hold(&req) {
+        Ok(h) => h,
+        Err((code, reason, why)) => {
+            ctx.rt.figures.refused_for(code, reason);
+            let extra = if code == 503 { format!("{cors}Retry-After: 1\r\n") } else { cors.clone() };
+            return respond_with(&mut *s, code, "application/json", &extra, error_body(&why, code).as_bytes());
+        }
+    };
     // SageMaker's one route: answered as the route its body stands for (a chat or a plain completion), from here on that route's request
     if req.method == "POST" && path == "/invocations" {
         // (the body as it inflates, where it came compressed: `body_of`)
@@ -5674,6 +5813,8 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
     let alive = Alive(Arc::new(AtomicBool::new(true)));
     // (its bound sized from the longest pass one round may hold: a prompt chunk, or an embedding's input, neither past the context)
     rt.watch.set_longest_pass(shared.window);
+    // (a text longer than a request for its tokens takes is refused after a count in pieces, not tokenized whole: what tokenizing holds is bounded, #1156)
+    shared.tok.set_most(max_tokenize(&shared));
     rt.watch.resize(rt.prefill_rate());
     watchdog::watch(rt.clone(), alive.0.clone());
     std::thread::scope(|scope| {
@@ -6691,6 +6832,62 @@ pub(crate) mod tests {
     }
 
     /// A request and its whole answer: (status, the body, with a chunked body put together).
+    /// A JSON text's values and depth, read without parsing it (#1156): strings (an escaped quote, brackets and commas inside one are its own), keys,
+    /// numbers, words and containers each one value.
+    #[test]
+    fn a_json_bodys_values_and_depth_are_read_without_parsing_it() {
+        assert_eq!(json_shape(br#"{"a":[1,2.5e3,-3],"b":"x\"]}[,","c":{"d":null,"e":true}}"#), Shape { values: 14, depth: 2 });
+        assert_eq!(json_shape(b"[]"), Shape { values: 1, depth: 1 });
+        assert_eq!(json_shape(b" 7 "), Shape { values: 1, depth: 0 });
+        assert_eq!(json_shape(format!("[{}]", vec!["0"; 1000].join(",")).as_bytes()), Shape { values: 1001, depth: 1 });
+        assert_eq!(json_shape(format!("{}{}", "[".repeat(300), "]".repeat(300)).as_bytes()).depth, 300);
+        assert_eq!(json_shape(br#""\\" 1"#), Shape { values: 2, depth: 0 }, "an escaped backslash ends no string early");
+    }
+
+    /// A JSON body is bounded before any route parses it (#1156): past `MAX_JSON_VALUES` values 413, nested past `MAX_JSON_DEPTH` 400, each in words,
+    /// at once; a prompt of half a million token ids (its parsed form counted, 64 MB) is served.
+    #[test]
+    fn a_json_body_of_too_many_values_or_too_deep_is_refused_before_it_is_parsed() {
+        let addr = serve_fake(Fake::new(64, 32), None, 1);
+        let many = format!(r#"{{"prompt":[{}],"max_tokens":1}}"#, vec!["1"; MAX_JSON_VALUES].join(","));
+        let t = std::time::Instant::now();
+        let (code, body) = call(addr, "/v1/completions", &many);
+        assert!(code == 413 && body.contains("JSON values, past the 2097152 a request may"), "{code} {body}");
+        let (code, body) = call(addr, "/v1/embeddings", &many.replace("prompt", "input"));
+        assert!(code == 413 && body.contains("JSON values"), "{code} {body}");
+        let deep = format!(r#"{{"prompt":"hi","x":{}1{}}}"#, "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1));
+        let (code, body) = call(addr, "/v1/completions", &deep);
+        assert!(code == 400 && body.contains("nests 130 deep"), "{code} {body}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(30), "{:?}", t.elapsed());
+        // (a long prompt of token ids: counted, and served where the share has room)
+        let ids = format!(r#"{{"prompt":[{}],"max_tokens":1,"truncate_prompt_tokens":8}}"#, vec!["1"; 500_000].join(","));
+        let (code, body) = call(addr, "/v1/completions", &ids);
+        assert!(code != 413 && code != 503, "{code} {body}");
+    }
+
+    /// A text past the tokenizing bound is served where the request asks for it to be truncated, and refused where it does not (#1156): 140,000 words with
+    /// `truncate_prompt_tokens` 8, kept from the end (the default) and from the start, each answered 200 with the words dropped said.
+    #[test]
+    fn a_long_text_asked_to_be_truncated_is_served_and_one_that_is_not_refused() {
+        let addr = serve_fake(Fake::new(64, 32), None, 1);
+        let text = " w1 w2".repeat(70_000);
+        for side in ["left", "right"] {
+            let body = format!(r#"{{"prompt":"{text}","max_tokens":1,"truncate_prompt_tokens":8,"truncation_side":"{side}"}}"#);
+            let (code, b) = call(addr, "/v1/completions", &body);
+            assert!(code == 200, "{side}: {code} {}", &b[..b.len().min(300)]);
+            let v = json::parse(&b).unwrap();
+            let dropped = at(&v, &["truncated", "tokens"]).as_u64().unwrap_or(0);
+            assert!(dropped.abs_diff(140_000 - 8) < 1_400, "{side}: {dropped}");
+            assert_eq!(at(&v, &["usage", "prompt_tokens"]).as_u64(), Some(8), "{b}");
+        }
+        // (not asked: refused, here for its context; and a text past the bytes tokenizing takes, unread)
+        let (code, b) = call(addr, "/v1/completions", &format!(r#"{{"prompt":"{text}","max_tokens":1}}"#));
+        assert!(code == 400 && b.contains("maximum context length"), "{code} {b}");
+        let longer = " w1 w2".repeat(100_000);
+        let (code, b) = call(addr, "/v1/completions", &format!(r#"{{"prompt":"{longer}","max_tokens":1}}"#));
+        assert!(code == 400 && b.contains("ask for it to be truncated"), "{code} {b}");
+    }
+
     pub(crate) fn call(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())

@@ -179,6 +179,38 @@ pub fn fit() {
     }
 }
 
+/// The weight files a stage of `layers` [a, b) reads, as the engine's `describe` says them
+/// (#1316): where the model has an index, a tensor named `...layers.N....` is layer N's and any
+/// other every stage's; a file is the stage's where it holds one of its tensors. None where there
+/// is no index (the engine then names every file, and the cluster reads them all).
+fn files(model: &std::path::Path, layers: &[u64]) -> Option<Value> {
+    let index = std::fs::read(model.join("model.safetensors.index.json")).ok()?;
+    let index: Value = serde_json::from_slice(&index).ok()?;
+    let (a, b) = (*layers.first()?, *layers.last()?);
+    let mut shards = std::collections::BTreeMap::<String, bool>::new();
+    for (name, file) in index["weight_map"].as_object()? {
+        let layer = name
+            .split_once("layers.")
+            .and_then(|(_, r)| r.split('.').next()?.parse::<u64>().ok());
+        let mine = layer.is_none_or(|l| (a..b).contains(&l));
+        *shards.entry(file.as_str()?.to_owned()).or_default() |= mine;
+    }
+    let read: Vec<Value> = shards
+        .iter()
+        .filter(|(_, mine)| **mine)
+        .map(|(f, _)| {
+            let bytes = std::fs::metadata(model.join(f)).map_or(0, |m| m.len());
+            json!({"name": f, "bytes": bytes, "ranges": [[0, bytes]]})
+        })
+        .collect();
+    let withheld: Vec<&String> = shards
+        .iter()
+        .filter(|(_, m)| !**m)
+        .map(|(f, _)| f)
+        .collect();
+    Some(json!({"all": withheld.is_empty(), "read": read, "withheld": withheld}))
+}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     let value = |flag: &str| {
@@ -322,6 +354,7 @@ pub fn run() {
                     "max_head_bytes": 1 << 20, "max_body_bytes": 1 << 20},
                 "ops": ["describe", "prepare", "commit", "begin_session", "run_chunk",
                     "status", "end_session", "tokenize", "detokenize"],
+                "files": files(std::path::Path::new(&value("--model")), &layers),
                 "device": device()}),
             // A model directory with a file `fixture-prepare-error` is refused at prepare in its
             // words (as the engine refuses an allocation the GPU does not have).

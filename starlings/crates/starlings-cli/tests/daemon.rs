@@ -5116,6 +5116,20 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
         ranges.last().unwrap()[1],
         "STARLINGS_RANGE_CUTS is for a model of another layer count"
     );
+    // STARLINGS_RANGE_SHARDED=1 (#1316): each stage on its own copy of the model in the Hub
+    // cache's layout, a file a layer, a byte changed in a file of another stage's layers on every
+    // copy; each stage reads and verifies the files of its layers alone, its engine opens no
+    // other, and the answer is still the whole model's (from the model as made). Then a byte
+    // changed in a stage's own file: that stage refuses to start.
+    let reference_stage = stages[0].clone();
+    // (Linux alone: elsewhere a blob's name is never taken, and every stage reads every file)
+    let sharded = cfg!(target_os = "linux")
+        && std::env::var("STARLINGS_RANGE_SHARDED").is_ok_and(|v| v == "1");
+    let shard_root = private_tempdir().unwrap();
+    let (stages, manifest) = match sharded {
+        true => sharded_stages(&engine, &model, stages, shard_root.path()),
+        false => (stages, manifest),
+    };
     let build = stages[0].executable_sha256.clone();
     // The model's end-of-text and end-of-turn IDs end an answer.
     let config: serde_json::Value =
@@ -5271,7 +5285,7 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     cluster.stop();
 
     let (prompt, reference, whole_ms) = whole_model_reference(
-        &stages[0],
+        &reference_stage,
         layers,
         &text,
         new,
@@ -5310,12 +5324,158 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
         "whole_model_ms": whole_ms,
         "pipeline_reports": reports,
         "two_at_once": together,
+        "sharded": sharded,
     });
     println!("{record}");
     if let Ok(path) = std::env::var("STARLINGS_RANGE_RECORD") {
         fs::write(path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
     }
     assert!(equal, "pipeline tokens differ from the whole model");
+    if sharded {
+        // (a byte of a stage's own file changed on its machine: refused before it loads)
+        for (k, stage) in stages.iter().enumerate() {
+            let own = format!("model-layer-{}.safetensors", stage.layers[0]);
+            change_blob(&stage.model, &own);
+            let state = shard_root.path().join(format!("launch{k}"));
+            fs::create_dir_all(&state).unwrap();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let started =
+                starlings_cli::pipeline::Warm::launch(stage, &state.join("engine"), &state, &stop)
+                    .map(|warm| warm.stop_engine());
+            assert!(
+                started.is_err(),
+                "stage {k} started with its own file changed"
+            );
+            change_blob(&stage.model, &own);
+        }
+        println!(
+            "{}",
+            serde_json::json!({"test": "own_file_changed", "refused": stages.len()})
+        );
+    }
+}
+
+/// #1316: `stages` each on its own copy of `model` (one file, as the engine's random models are)
+/// under `root`, in the Hub cache's layout: a file a layer (`model-layer-N.safetensors`, by
+/// `layers.N.` in a tensor's name) and one of the rest, each a blob named by its SHA-256, and an
+/// index. On each copy a byte changed in a file the stage's engine withholds (another stage's), where
+/// it withholds one (a stage of a small model may read every file: its layers, the two either side
+/// and the first; and a model whose stages' loader reads every layer, the plain dense kind's, reads
+/// every file on every stage). The stages, described again, and the copies' digest (as made).
+#[cfg(all(feature = "test-backend", unix))]
+fn sharded_stages(
+    engine: &Path,
+    model: &Path,
+    stages: Vec<starlings_cli::routes::StageRoute>,
+    root: &Path,
+) -> (
+    Vec<starlings_cli::routes::StageRoute>,
+    starlings_protocol::Digest,
+) {
+    use starlings_adapters::partial::glyd;
+    let bytes = fs::read(model.join("model.safetensors")).unwrap();
+    let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&bytes[8..8 + n]).unwrap();
+    let data = &bytes[8 + n..];
+    let mut shards: std::collections::BTreeMap<String, Vec<(&String, &serde_json::Value)>> =
+        Default::default();
+    for (name, t) in header.iter().filter(|(k, _)| *k != "__metadata__") {
+        let layer = name
+            .split_once("layers.")
+            .and_then(|(_, r)| r.split('.').next()?.parse::<u32>().ok());
+        let file = layer.map_or("model-rest.safetensors".into(), |l| {
+            format!("model-layer-{l}.safetensors")
+        });
+        shards.entry(file).or_default().push((name, t));
+    }
+    let copy = |at: &Path| -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let (blobs, snapshot) = (at.join("blobs"), at.join("snapshots/rev"));
+        fs::create_dir_all(&blobs).unwrap();
+        fs::set_permissions(&blobs, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(&snapshot).unwrap();
+        for e in fs::read_dir(model).unwrap() {
+            let e = e.unwrap();
+            let name = e.file_name().into_string().unwrap();
+            if e.file_type().unwrap().is_file() && !name.ends_with(".safetensors") {
+                fs::copy(e.path(), snapshot.join(&name)).unwrap();
+            }
+        }
+        let mut map = serde_json::Map::new();
+        for (file, tensors) in &shards {
+            let (mut head, mut body) = (serde_json::Map::new(), Vec::new());
+            for (name, t) in tensors {
+                let o = t["data_offsets"].as_array().unwrap();
+                let (a, b) = (
+                    o[0].as_u64().unwrap() as usize,
+                    o[1].as_u64().unwrap() as usize,
+                );
+                let mut t = (*t).clone();
+                t["data_offsets"] = serde_json::json!([body.len(), body.len() + b - a]);
+                body.extend_from_slice(&data[a..b]);
+                head.insert((*name).clone(), t);
+                map.insert((*name).clone(), file.as_str().into());
+            }
+            let head = serde_json::to_vec(&head).unwrap();
+            let mut out = (head.len() as u64).to_le_bytes().to_vec();
+            out.extend(head);
+            out.extend(body);
+            let sha = starlings_protocol::byte_digest(&out);
+            fs::write(blobs.join(sha.as_str()), out).unwrap();
+            fs::set_permissions(blobs.join(sha.as_str()), fs::Permissions::from_mode(0o644))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                format!("../../blobs/{}", sha.as_str()),
+                snapshot.join(file),
+            )
+            .unwrap();
+        }
+        fs::write(
+            snapshot.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({"weight_map": map})).unwrap(),
+        )
+        .unwrap();
+        snapshot
+    };
+    let copies: Vec<PathBuf> = (0..stages.len())
+        .map(|k| copy(&root.join(format!("machine{k}"))))
+        .collect();
+    let manifest = starlings_cli::model_files::digest(&copies[0]).unwrap();
+    let private = root.join("describe");
+    let mut withholding = 0;
+    let stages: Vec<_> = stages
+        .into_iter()
+        .zip(&copies)
+        .map(|(mut stage, copy)| {
+            stage.model = copy.clone();
+            stage.model_files_sha256 = manifest.clone();
+            let (process, mut stdout, mut stdin) = glyd::RangeProcess::spawn(
+                engine,
+                &stage.executable_sha256,
+                &stage.arguments(),
+                &stage.environment,
+                stage.gpu_library_sha256.as_ref(),
+                &private,
+            )
+            .unwrap();
+            let d = glyd::describe(&mut stdout, &mut stdin).unwrap();
+            process.stop();
+            let withheld = d["files"]["withheld"].as_array().unwrap();
+            assert_eq!(d["files"]["all"], withheld.is_empty(), "{d}");
+            if let Some(file) = withheld.first() {
+                change_blob(copy, file.as_str().unwrap());
+                withholding += 1;
+            }
+            stage.descriptor = glyd::descriptor_digest(&d).unwrap();
+            stage
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::json!({"test": "sharded_stages", "withholding": withholding})
+    );
+    (stages, manifest)
 }
 
 /// The whole model's tokens for `text` in one process: one session of `stage`'s engine over all
@@ -5807,6 +5967,145 @@ fn pipeline_fake_engine_identical_checkpoints_work_at_different_paths() {
     );
     assert_eq!(sse_text(&reply), "ffffffff");
     cluster.stop();
+}
+
+/// One release in the Hugging Face cache's layout under `root` (`blobs/` named by each weight
+/// file's SHA-256, `snapshots/rev/` linking to them): two layers, a file each, and a file of what
+/// no layer holds, named by an index as a release's shards are. The snapshot folder. The blobs and
+/// their folder only this account may write, whatever the umask (a blob's name is taken only
+/// there, and only on Linux).
+#[cfg(all(feature = "test-backend", target_os = "linux"))]
+fn hub_release(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let (blobs, snapshot) = (root.join("blobs"), root.join("snapshots/rev"));
+    fs::create_dir_all(&blobs).unwrap();
+    fs::set_permissions(&blobs, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::write(snapshot.join("config.json"), "{}").unwrap();
+    fs::write(snapshot.join("tokenizer.json"), "{}").unwrap();
+    fs::write(
+        snapshot.join("model.safetensors.index.json"),
+        r#"{"weight_map": {"model.embed_tokens.weight": "model-rest.safetensors",
+            "model.layers.0.mlp.weight": "model-layer-0.safetensors",
+            "model.layers.1.mlp.weight": "model-layer-1.safetensors"}}"#,
+    )
+    .unwrap();
+    for name in [
+        "model-layer-0.safetensors",
+        "model-layer-1.safetensors",
+        "model-rest.safetensors",
+    ] {
+        let bytes = format!("the weights of {name}");
+        let sha = starlings_protocol::byte_digest(bytes.as_bytes());
+        fs::write(blobs.join(sha.as_str()), bytes).unwrap();
+        fs::set_permissions(blobs.join(sha.as_str()), fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(format!("../../blobs/{}", sha.as_str()), snapshot.join(name))
+            .unwrap();
+    }
+    snapshot
+}
+
+/// A byte changed in the blob that `name` of the snapshot `model` links to (its last: a tensor's
+/// byte; its name and length kept: a file corrupted, or altered, on that machine).
+#[cfg(all(feature = "test-backend", unix))]
+fn change_blob(model: &Path, name: &str) {
+    let blob = fs::canonicalize(model.join(name)).unwrap();
+    let mut bytes = fs::read(&blob).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&blob, bytes).unwrap();
+}
+
+/// #1316: each machine of a cluster reads the weight files of its own layers alone, once the
+/// plan is known. Two machines, each with its own copy of one release in the Hub cache's layout
+/// (a file a layer and one of what no layer holds), and the stand-in engine naming the files of
+/// its stage's layers as the engine does:
+/// - a byte changed in machine 0's copy of the file of layer 1 (stage 1's): stage 0 does not
+///   read it, and the cluster answers as before;
+/// - the same in machine 1's copy: stage 1 reads it, and refuses before its engine loads (caught
+///   there); stage 0 still starts;
+/// - a byte changed in machine 0's copy of its own file (layer 0): stage 0 refuses (caught here).
+#[cfg(all(feature = "test-backend", target_os = "linux"))]
+#[test]
+fn pipeline_fake_engine_each_stage_reads_only_the_files_of_its_layers() {
+    use starlings_adapters::partial::glyd;
+    let temp = crate::private_tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let engine = PathBuf::from(BIN).canonicalize().unwrap();
+    let (stages, _, layers) = pipeline_stages(
+        &engine,
+        &root.join("first"),
+        &Default::default(),
+        &[[0, 1], [1, 2]],
+        (128, 4, 32, 8),
+    );
+    let models: Vec<PathBuf> = (0..2)
+        .map(|k| hub_release(&root.join(format!("machine{k}"))))
+        .collect();
+    let manifest = starlings_cli::model_files::digest(&models[0]).unwrap();
+    assert_eq!(
+        starlings_cli::model_files::digest(&models[1]).unwrap(),
+        manifest
+    );
+    let private = root.join("describe");
+    let stages: Vec<starlings_cli::routes::StageRoute> = stages
+        .into_iter()
+        .zip(&models)
+        .map(|(mut stage, model)| {
+            stage.model = model.clone();
+            stage.model_files_sha256 = manifest.clone();
+            let (process, mut stdout, mut stdin) = glyd::RangeProcess::spawn(
+                &engine,
+                &stage.executable_sha256,
+                &stage.arguments(),
+                &stage.environment,
+                None,
+                &private,
+            )
+            .unwrap();
+            let d = glyd::describe(&mut stdout, &mut stdin).unwrap();
+            process.stop();
+            let read: Vec<&str> = d["files"]["read"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["name"].as_str().unwrap())
+                .collect();
+            let own = format!("model-layer-{}.safetensors", stage.layers[0]);
+            assert_eq!(read, [own.as_str(), "model-rest.safetensors"], "{d}");
+            stage.descriptor = glyd::descriptor_digest(&d).unwrap();
+            stage
+        })
+        .collect();
+    // (a stage started alone, as its daemon starts it; Ok where it loaded)
+    let launch = |k: usize| {
+        let state = root.join(format!("launch{k}-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&state).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        starlings_cli::pipeline::Warm::launch(&stages[k], &state.join("engine"), &state, &stop)
+            .map(|warm| warm.stop_engine())
+    };
+    change_blob(&models[0], "model-layer-1.safetensors");
+    assert!(starlings_cli::model_files::verify(&models[0], &manifest).is_err());
+    let cluster = pipeline_cluster(&stages, &manifest, layers, 30_000, vec![], None, 0);
+    let (reply, _) = cluster.chat("own layers", 8, (0.0, 1.0, 1), true);
+    assert!(
+        reply.trim_end().ends_with("data: [DONE]"),
+        "{reply}\n{}",
+        cluster.logs()
+    );
+    assert_eq!(sse_text(&reply), "ffffffff");
+    cluster.stop();
+    change_blob(&models[1], "model-layer-1.safetensors");
+    assert!(
+        launch(1).is_err(),
+        "stage 1 loaded a file changed on its machine"
+    );
+    assert!(launch(0).is_ok());
+    change_blob(&models[0], "model-layer-0.safetensors");
+    assert!(launch(0).is_err(), "stage 0 loaded its own file changed");
+    change_blob(&models[0], "model-layer-0.safetensors");
+    change_blob(&models[1], "model-layer-1.safetensors");
+    assert!(launch(0).is_ok() && launch(1).is_ok());
 }
 
 /// Full phase matrix is opt-in so ordinary CI retains the smaller restart regressions.
