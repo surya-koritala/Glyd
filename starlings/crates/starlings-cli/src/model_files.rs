@@ -287,9 +287,6 @@ impl Sealed {
     }
 }
 
-/// The most paths `note` names (and puts in its command): the rest are counted.
-const MOST_NAMED: usize = 6;
-
 /// A path in single quotes for a POSIX shell (a quote in it as `'\''`), where that can be pasted
 /// safely: none where it has a control character (a newline would end the command) or is not
 /// UTF-8.
@@ -348,9 +345,13 @@ fn refusal(
     None
 }
 
-/// `Sealed::writable_note`'s words: `files` files of `bytes` read again, the paths of `failing`
-/// that fail the rule (named once each, at most MOST_NAMED), and a command for exactly those,
-/// each quoted after `--`; where one cannot be named safely, the reason and no command.
+/// `Sealed::writable_note`'s words: `files` files of `bytes` read again, and one command that
+/// takes the write away from every path of `failing` (#1316: naming at most six, the third run's
+/// note took four starts to clear 22 paths). The folders are named first (so nothing can be
+/// added to them), then `find` takes the write from each failing file's folder's regular files of
+/// this account, as they are when the command runs, following no link; a file whose folder is not
+/// one to name is named itself. Each path quoted, never recursive; where one cannot be named
+/// safely, the reason and no command.
 fn note(
     model: &Path,
     home: Option<&Path>,
@@ -378,33 +379,60 @@ fn note(
         gb(bytes),
         gb(2 * bytes)
     );
-    let mut words = Vec::new();
+    let refused = |why: &str| {
+        format!(
+            "{said} One of the paths that may be written is {why}, so no command is given here: \
+             check the modes of the model's files and their folders yourself."
+        )
+    };
+    let unsayable = format!(
+        "{said} A path that may be written has a character a shell line cannot carry (a newline \
+         or another control character, or it is not UTF-8), so no command is given here: check \
+         the modes of the model's files and their folders yourself."
+    );
+    // (each path to name: the folders, and the files whose folder is not one to name)
+    let mut named: Vec<String> = Vec::new();
+    // (the folders whose own regular files are then taken: each a folder of a failing file)
+    let mut searched: Vec<String> = Vec::new();
     for (path, folder) in &paths {
         if let Some(why) = not_ours(path, model, home, *folder) {
-            return format!(
-                "{said} One of the paths that may be written is {why}, so no command is given \
-                 here: check the modes of the model's files and their folders yourself."
-            );
+            return refused(why);
         }
         let Some(q) = quoted(path) else {
-            return format!(
-                "{said} A path that may be written has a character a shell line cannot carry \
-                 (a newline or another control character, or it is not UTF-8), so no command is \
-                 given here: check the modes of the model's files and their folders yourself."
-            );
+            return unsayable;
         };
-        words.push(q);
+        let parent = if *folder { None } else { path.parent() };
+        match parent.filter(|f| not_ours(f, model, home, true).is_none()) {
+            Some(parent) => {
+                let Some(f) = quoted(parent) else {
+                    return unsayable;
+                };
+                if !named.contains(&f) {
+                    named.push(f.clone());
+                }
+                if !searched.contains(&f) {
+                    searched.push(f);
+                }
+            }
+            None if !named.contains(&q) => named.push(q),
+            None => {}
+        }
     }
-    let rest = words.len().saturating_sub(MOST_NAMED);
-    words.truncate(MOST_NAMED);
-    let more = match rest {
-        0 => String::new(),
-        n => format!(" ({n} more like them are named when this runs again)"),
+    // The folders first, so nothing can be added to them, then their regular files of this
+    // account as they are when the command runs (a link, or another account's file, added since
+    // is not touched: `find` follows no link here).
+    let find = if searched.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " && find {} -maxdepth 1 -type f -user \"$(id -u)\" -exec chmod g-w,o-w -- {{}} +",
+            searched.join(" ")
+        )
     };
     format!(
-        "{said} If nobody else should write them, this takes the write away from the paths that \
-         may be written{more}: chmod g-w,o-w -- {}",
-        words.join(" ")
+        "{said} If nobody else should write them, this takes the write away from every path that \
+         may be written: chmod g-w,o-w -- {}{find}",
+        named.join(" ")
     )
 }
 
@@ -634,6 +662,14 @@ pub fn recheck(model: &Path, expected: &Digest, before: Sealed) -> Result<Sealed
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The command `note` gives for `named` paths and the folders whose files it takes.
+    #[cfg(target_os = "linux")]
+    fn command(named: &str, folders: &str) -> String {
+        format!(
+            "chmod g-w,o-w -- {named} && find {folders} -maxdepth 1 -type f -user \"$(id -u)\" \
+             -exec chmod g-w,o-w -- {{}} +"
+        )
+    }
 
     /// A model of three files, written more than SETTLED ago (so that they may be kept by their
     /// stamps), its directory, the digest of its files, and whether its filesystem keeps fine
@@ -771,16 +807,7 @@ mod tests {
         );
         // (exactly the folder and the three files, quoted, after `--`; never recursive)
         let q = |p: &Path| format!("'{}'", p.display());
-        assert!(
-            note.ends_with(&format!(
-                "chmod g-w,o-w -- {} {} {} {}",
-                q(&folder),
-                q(&folder.join("config.json")),
-                q(&folder.join("model.safetensors")),
-                q(&folder.join("tokenizer.json"))
-            )),
-            "{note}"
-        );
+        assert!(note.ends_with(&command(&q(&folder), &q(&folder))), "{note}");
         assert!(!note.contains("-R"), "{note}");
         fs::set_permissions(&model, fs::Permissions::from_mode(0o755)).unwrap();
         for name in ["config.json", "tokenizer.json", "model.safetensors"] {
@@ -790,6 +817,90 @@ mod tests {
         let again = verify_sealed(&model, &truth, None).unwrap();
         assert_eq!(again.seal.len(), 3);
         assert!(again.writable_note(&model).is_none());
+    }
+
+    /// #1316, the third run: a Hub cache of 21 weight files and its folders, group-writable,
+    /// was named six paths at a time, so its command had to be run four times. Now one command
+    /// covers every path (the blobs folder first, then its regular files of this account as they
+    /// are when it runs); run once through a shell, the next start reads none again, a link put
+    /// in the folder since is not followed, and a file added since is covered.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_command_takes_the_write_from_every_path() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let set = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let dir = crate::private_tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = root.join("hub/models--org--name");
+        let (blobs, snap) = (repo.join("blobs"), repo.join("snapshots/abc"));
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+        let mut names: Vec<String> = ["config.json", "tokenizer.json"].map(String::from).to_vec();
+        names.extend((1..=20).map(|k| format!("model-{k:05}-of-00020.safetensors")));
+        for (k, name) in names.iter().enumerate() {
+            // (a blob's name is its digest; one with a space and a quote here)
+            let blob = blobs.join(if k == 3 {
+                "a b'c".into()
+            } else {
+                format!("{k:040x}")
+            });
+            fs::write(&blob, b"{}").unwrap();
+            set(&blob, 0o664);
+            symlink(&blob, snap.join(name)).unwrap();
+        }
+        set(&blobs, 0o775);
+        set(&snap, 0o755);
+        let probe = blobs.join(format!("{:040x}", 0));
+        set(&probe, 0o644);
+        set(&blobs, 0o755);
+        if stamp(&fs::File::open(&probe).unwrap(), &probe).is_none() {
+            return;
+        }
+        set(&probe, 0o664);
+        set(&blobs, 0o775);
+        let repo_mode = fs::metadata(&repo).unwrap().permissions().mode();
+        let found = sealed(&snap, None).unwrap();
+        assert_eq!(found.writable.len(), 22);
+        let bytes = found.writable.iter().map(|(_, b)| b).sum();
+        let said = note(&snap, None, &found.writable, found.writable.len(), bytes);
+        let q = format!("'{}'", blobs.display());
+        assert!(said.starts_with("22 model file(s)"), "{said}");
+        let ran = said
+            .split_once(": chmod")
+            .map(|(_, c)| format!("chmod{c}"))
+            .unwrap();
+        assert_eq!(ran, command(&q, &q));
+        // (between the note and its command: a link in the blobs to a file outside, which is not
+        // touched, and a file of this account, which is)
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("theirs"), b"x").unwrap();
+        set(&outside.join("theirs"), 0o664);
+        symlink(outside.join("theirs"), blobs.join("zz-link")).unwrap();
+        fs::write(blobs.join("added later"), b"x").unwrap();
+        set(&blobs.join("added later"), 0o664);
+        let command = ran;
+        assert_eq!(said.matches(" more each start").count(), 1, "{said}");
+        assert!(!said.contains("-R") && !said.contains("again)"), "{said}");
+        let ran = std::process::Command::new("/bin/sh")
+            .args(["-c", &command])
+            .status()
+            .unwrap();
+        assert!(ran.success());
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode(&outside.join("theirs")),
+            0o664,
+            "a link's target is not touched"
+        );
+        assert_eq!(mode(&blobs.join("added later")), 0o644);
+        assert_eq!(mode(&blobs), 0o755);
+        std::thread::sleep(SETTLED + std::time::Duration::from_millis(200));
+        let again = sealed(&snap, None).unwrap();
+        assert!(again.writable.is_empty(), "{:?}", again.writable);
+        assert_eq!(again.seal.len(), 22);
+        // (nothing outside the blobs changed: the repository's folder is as it was)
+        assert_eq!(fs::metadata(&repo).unwrap().permissions().mode(), repo_mode);
     }
 
     /// #1316 (review): the command names only the paths that fail the rule, each quoted for a
@@ -844,16 +955,7 @@ mod tests {
             symlink(format!("../../blobs/{name}"), snap.join(name)).unwrap();
         }
         let said = note(&snap).unwrap();
-        assert!(
-            said.ends_with(&format!(
-                "chmod g-w,o-w -- {} {} {} {}",
-                q(&blobs),
-                q(&blobs.join("config.json")),
-                q(&blobs.join("model.safetensors")),
-                q(&blobs.join("tokenizer.json"))
-            )),
-            "{said}"
-        );
+        assert!(said.ends_with(&command(&q(&blobs), &q(&blobs))), "{said}");
         assert!(
             !said.contains(&format!("{} ", q(&repo))) && !said.contains("-R"),
             "{said}"
@@ -893,12 +995,8 @@ mod tests {
         files(&odd, 0o664);
         set(&odd, 0o755);
         let said = note(&odd).unwrap();
-        let expected =
-            format!("'{}'", odd.join("config.json").display()).replace("model's", r"model'\''s");
-        assert!(
-            said.contains(&format!("chmod g-w,o-w -- {expected}")),
-            "{said}"
-        );
+        let expected = format!("'{}'", odd.display()).replace("model's", r"model'\''s");
+        assert!(said.ends_with(&command(&expected, &expected)), "{said}");
         // A newline: no command.
         let newline = root.join("two\nlines");
         files(&newline, 0o664);
