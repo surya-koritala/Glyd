@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|minicpm-ocr|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
 refusal of an image by a model that reads text alone; clips of audio on the one whose family reads them too (Muse Spark's). The models' words are random
 characters: what is checked is what a client can rely on whatever the weights write. Each picture and clip is made here and sent as base64 or a data:
 URL, so nothing is fetched.
@@ -118,12 +118,14 @@ class Settings:
         self.marks = lambda w, h: 0
         # (the marks a picture's own grid adds to the prompt, beside its tokens: Pixtral's, a row's end each)
         self.row_marks = lambda w, h: 0
-        if config.get("model_type") == "minicpmv4_7":
-            # (a thumbnail and slices, MiniCPM-V's processor's arithmetic: its settings in preprocessor_config.json, the class's 448 a side)
+        if config.get("model_type") in ("minicpmv4_7", "minicpm_ocr"):
+            # (a thumbnail and slices, MiniCPM-V's processor's arithmetic: its settings in preprocessor_config.json, the class's 448 a side; a token a
+            # block of 4 x 4 patches in the "16x" mode (MiniCPM-V's), of 2 x 2 in the "4x" mode (MiniCPM-OCR's))
             pre = json.load(open(f"{directory}/preprocessor_config.json"))
             self.image_token = config["image_token_id"]
-            self.scale, self.most, self.block = pre.get("scale_resolution", 448), pre.get("max_slice_nums", 9), self.patch * 4
-            self.tokens = lambda w, h: sum(a * b for a, b in self.crops(w, h)) // (self.patch * self.patch * 16)
+            cell = 2 if pre.get("downsample_mode", config.get("downsample_mode", "16x")) == "4x" else 4
+            self.scale, self.most, self.block = pre.get("scale_resolution", 448), pre.get("max_slice_nums", 9), self.patch * cell
+            self.tokens = lambda w, h: sum(a * b for a, b in self.crops(w, h)) // (self.patch * self.patch * cell * cell)
             # (the marks beside its tokens: its number in the prompt, the thumbnail's two, a slice's two, a newline between rows of slices)
             self.marks = lambda w, h: 5 + 2 * (len(self.crops(w, h)) - 1) + max(0, self.grid(w, h)[0] - 1)
             return

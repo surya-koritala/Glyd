@@ -9124,7 +9124,7 @@ fn minicpm_v_describes_its_text_model_and_leaves_its_tower() {
     use super::kinds::{Body, Ffn, Mixer};
     for (name, layers, hidden, tied, experts, read, total) in [
         ("MiniCPM-V-4.7-1B", 24, 1024, false, 0, 780, 780),
-        ("MiniCPM-OCR-1.0", 24, 1024, true, 0, 320, 779),
+        ("MiniCPM-OCR-1.0", 24, 1024, true, 0, 763, 779),
         ("MiniCPM-V-4.7-35B-A3B", 40, 2048, false, 256, 1152, 1152),
     ] {
         let h = fixture(&format!("headers/{name}.json"));
@@ -9134,7 +9134,7 @@ fn minicpm_v_describes_its_text_model_and_leaves_its_tower() {
         let d = super::describe::describe_held(&cfg, &have).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
         assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.head.tied, d.convention), (2 * layers, hidden, tied, "MiniCPM-V"), "{name}");
         assert_eq!((d.embed.as_str(), d.head.as_deref()), ("model.language_model.embed_tokens.weight", (!tied).then_some("lm_head.weight")), "{name}");
-        let towered = name.starts_with("MiniCPM-V-4.7");
+        let towered = name.starts_with("MiniCPM-V-4.7") || name.starts_with("MiniCPM-OCR");
         assert!(d.desc.vision.is_none() && d.vision.is_some() == towered && d.tower.is_some() == towered && d.desc.mtp.is_empty(), "{name}");
         let count = |f: &dyn Fn(&Body) -> bool| d.desc.blocks.iter().filter(|b| f(&b.body)).count();
         assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.heads == 8 * hidden / 1024 && a.head_dim == 256)), layers / 4, "{name}");
@@ -9148,8 +9148,16 @@ fn minicpm_v_describes_its_text_model_and_leaves_its_tower() {
         d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
         let names = d.names();
         let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
-        let parts = |n: &&String| n.starts_with("model.vision_tower.") || n.starts_with("model.merger.");
-        assert!(left.len() == if towered { 0 } else { 459 } && left.iter().all(parts), "{name}: {left:?}");
+        // (MiniCPM-OCR's "4x" mode skips the window merge: its 16 tensors are left by name)
+        let ocr = name.starts_with("MiniCPM-OCR");
+        let want = match (ocr, towered) {
+            (true, _) => 16,
+            (false, true) => 0,
+            _ => 459,
+        };
+        let parts =
+            |n: &&String| (n.starts_with("model.vision_tower.") || n.starts_with("model.merger.")) && (!ocr || n.starts_with("model.vision_tower.vit_merger."));
+        assert!(left.len() == want && left.iter().all(parts), "{name}: {left:?}");
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Qwen35), "{name}");
     }
 }
@@ -9197,11 +9205,11 @@ fn minicpm_v_reads_its_wrapper_as_the_releases_code_does() {
 /// marks the config names), patches of 14 with a bias and a table of 70 x 70 bucketed places, 27 plain layers of 16 heads and 4,304 neurons with the
 /// window merge (16 heads, 17,216 neurons) after the seventh, the tower's last norm and the merger (blocks of 2 x 2, its own norm, 4,608 neurons, a
 /// GELU) into the text's 1,024; the image's tokens at canvas positions. Every tensor of it is the checkpoint's at its shape, and the kernels take it.
-/// Refused in words: the "4x" mode, two rounds of the merger, windows of 3, another positions mode, a mark past the vocabulary. A config that leaves
-/// out a mark is the text model alone, its tower left by name.
+/// Refused in words: the "4x" mode beside canvas positions, another mode, two rounds of the merger, windows of 3, another positions mode, a mark past
+/// the vocabulary. A config that leaves out a mark is the text model alone, its tower left by name.
 #[test]
 fn minicpm_v_describes_its_tower_of_slices() {
-    use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Slices, Splice, TowerLayer, TowerMixer, TowerOut};
+    use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, SliceMarks, Slices, Splice, TowerLayer, TowerMixer, TowerOut};
     let h = fixture("headers/MiniCPM-V-4.7-1B.json");
     let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
     let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
@@ -9219,7 +9227,10 @@ fn minicpm_v_describes_its_tower_of_slices() {
         TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4608, act: Act::Gelu, out: 1024, bias: true, merged_norm: Some(1e-6), merging: false })
     );
     assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Canvas, marks: None });
-    assert_eq!(t.slices, Some(Slices { scale: 448, most: 9, block: 56, image: [248_078, 248_079], slice: [248_088, 248_089], newline: 198 }));
+    assert_eq!(
+        t.slices,
+        Some(Slices { scale: 448, most: 9, block: 56, marks: Some(SliceMarks { image: [248_078, 248_079], slice: [248_088, 248_089], newline: 198 }) })
+    );
     assert_eq!((t.tiles.is_none(), t.shrunk_after(6), t.shrunk_after(7), t.shrunk_after(27)), (true, 1, 2, 2));
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
     let roles = d.vision.as_ref().expect("its roles");
@@ -9248,7 +9259,8 @@ fn minicpm_v_describes_its_tower_of_slices() {
         describe(&c).map_err(|e| e.msg)
     };
     for (e, word) in [
-        (with(&|c| c["downsample_mode"] = "4x".into()), "only \"16x\""),
+        (with(&|c| c["downsample_mode"] = "4x".into()), "\"4x\" beside canvas positions"),
+        (with(&|c| c["downsample_mode"] = "8x".into()), "only \"16x\" (the window merge) and \"4x\""),
         (with(&|c| c["merger_times"] = 2.into()), "one round"),
         (with(&|c| c["vision_config"]["window_kernel_size"] = serde_json::json!([3, 3])), "windows of 2 x 2"),
         (with(&|c| c["mrope_mode"] = "plain".into()), "only \"canvas\""),
@@ -9258,6 +9270,57 @@ fn minicpm_v_describes_its_tower_of_slices() {
     }
     let d = with(&|c| c["slice_start_id"] = serde_json::Value::Null).unwrap_or_else(|e| panic!("{e}"));
     assert!(d.tower.is_none() && d.vision.is_none() && d.unread.contains(&"model.vision_tower.".to_string()), "{:?}", d.unread);
+}
+
+/// MiniCPM-OCR's tower (its 1.0 release's recorded header): MiniCPM-V 4.6's class in the "4x" mode, the config's (`downsample_mode`, its class's
+/// default too): the same SigLIP tower of 27 plain layers with no window merge (its tensors left by name), the tower's last norm and the merger of
+/// blocks of 2 x 2 patches into the text's 1,024; crops in blocks of 28 pixels, the marks the tokenizer's (the config says none), the image's tokens
+/// at their places in the sequence on the text's plain rotary. Every tensor read is the checkpoint's at its shape, and the kernels take it. Refused
+/// in words: M-RoPE sections in the text's rotary, a positions mode; the "16x" mode reads the window merge after `insert_layer_id`.
+#[test]
+fn minicpm_ocr_describes_its_tower_of_slices_without_the_window_merge() {
+    use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Slices, Splice, TowerLayer, TowerMixer, TowerOut};
+    let h = fixture("headers/MiniCPM-OCR-1.0.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!(
+        (t.hidden, t.patches, t.embed),
+        (1152, Patches { channels: 3, patch: 14, frames: 1, merge: 2, frame_major: false }, PatchEmbed::BiasBuckets { side: 70 })
+    );
+    assert_eq!(t.layers, vec![TowerLayer { mixer: TowerMixer::Plain { heads: 16, act: Act::GeluTanh }, inter: 4304, eps: 1e-6 }; 27]);
+    assert_eq!(
+        t.projector,
+        TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4608, act: Act::Gelu, out: 1024, bias: true, merged_norm: Some(1e-6), merging: false })
+    );
+    assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Sequence, marks: None });
+    let s = t.slices.as_ref().expect("its slices");
+    assert_eq!((s, s.cell(14), t.shrunk_after(26)), (&Slices { scale: 448, most: 9, block: 28, marks: None }, 2, 1));
+    assert!(s.marks().is_err());
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(d.unread.contains(&"model.vision_tower.vit_merger.".to_string()), "{:?}", d.unread);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let read = d.names();
+    for r in table.rows.iter().filter(|r| read.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    let with = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = base.clone();
+        f(&mut c);
+        describe(&c).map_err(|e| e.msg)
+    };
+    for (e, word) in [
+        (with(&|c| c["mrope_mode"] = "canvas".into()), "at their places in the sequence on the plain rotary"),
+        (with(&|c| c["text_config"]["rope_parameters"]["mrope_section"] = serde_json::json!([11, 11, 10])), "at their places in the sequence"),
+    ] {
+        assert!(e.as_ref().is_err_and(|e| e.contains(word)), "{word}: {:?}", e.map(|_| ()));
+    }
+    // (the "16x" mode: the window merge after the configured layer, crops in blocks of 56)
+    let d = with(&|c| c["downsample_mode"] = "16x".into()).unwrap_or_else(|e| panic!("{e}"));
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!((t.layers.len(), t.slices.as_ref().map(|s| s.block), t.shrunk_after(6), t.shrunk_after(7)), (28, Some(56), 1, 2));
+    assert!(!d.unread.iter().any(|u| u.starts_with("model.vision_tower.")), "{:?}", d.unread);
 }
 
 /// Unlimited OCR's text model: baidu/Unlimited-OCR (its recorded header) describes as 12 layers of plain attention and a feed-forward under the

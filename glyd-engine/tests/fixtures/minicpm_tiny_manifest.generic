@@ -1,2 +1,2 @@
-outcome: equal
-why: the Qwen3.5 layout's text model with families/qwen3_5.toml, its vision tower and merger left unread by families/minicpm_v.toml, as the builder leaves them
+outcome: refused: unrecognised: model.merger.
+why: a tensor of the tower and one of the merger under the OCR wrapper, which no recogniser reads (families/minicpm_v.toml is MiniCPM-V 4.6's alone since the OCR tower is read by its builder); the builder leaves them, its config naming no image token
