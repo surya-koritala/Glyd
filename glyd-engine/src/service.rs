@@ -579,6 +579,31 @@ impl NotSent {
     }
 }
 
+/// What `glyd ps`, `glyd stop` and `glyd service pin` say of a service on `port` that proved the secret the way a glyd older than this one does (#1329): it is
+/// running, it is older, and it must be restarted with this glyd (nothing was sent to it).
+pub(crate) fn older_words(port: u16) -> String {
+    format!(
+        "the service on port {port} is running, but it is a glyd service older than this glyd, which this glyd sends nothing to: restart it with this glyd (glyd service stop, then glyd service install, or glyd service)"
+    )
+}
+
+/// What `glyd ps`, `glyd stop` and `glyd service pin|unpin` (`cmd`) say where their request to the service on `port` was not sent, or failed (`e`): an older
+/// service is running and must be restarted (`older_words`), not "not running".
+fn unsent_words(cmd: &str, port: u16, e: &NotSent) -> String {
+    match e {
+        NotSent::Older | NotSent::Closed => format!("{cmd}: {}", older_words(port)),
+        NotSent::Failed(e) => format!("{cmd}: {e}"),
+        NotSent::Unproved => format!(
+            "{cmd}: something answers on port {port}, but it is not the glyd service of this account (it does not prove the secret in {}): {}",
+            secret_path().display(),
+            port_owner(port).unwrap_or_else(|| "another program".into())
+        ),
+        NotSent::Silent(_) => {
+            format!("{cmd}: the service is not running on port {port}. glyd service install starts it at login (glyd service runs it here).")
+        }
+    }
+}
+
 /// The connection to `addr` on which what listens proved `secret` in `role` for a challenge made now, kept for the request that follows on it (#1295):
 /// the one way a key, a MAC, a prompt or a caller line goes to a program on this computer. A program that closes the connection after its proof (a glyd
 /// older than this one) is sent nothing: a new connection is proved by nothing.
@@ -1759,8 +1784,9 @@ impl Pool {
 
     pub fn status_json(&self, port: u16) -> String {
         // (what each model's own server says of GPU memory other programs took while it serves: asked outside the lock, briefly)
+        // (side by side, within MODEL_ASK in all: a server that does not answer is listed as such, and holds nobody's answer)
         let ports: Vec<(String, u16)> = self.lock().entries.iter().map(|e| (e.spec.arg.clone(), e.handle.port())).collect();
-        let pressure: std::collections::HashMap<String, serde_json::Value> = ports.into_iter().filter_map(|(key, p)| Some((key, model_pressure(p)?))).collect();
+        let asked = ask_side_by_side(ports, MODEL_ASK, model_pressure);
         let st = self.lock();
         let now = Instant::now();
         let models: Vec<serde_json::Value> = st
@@ -1777,7 +1803,8 @@ impl Pool {
                     "pinned": pinned, "keep_alive_secs": keep.filter(|_| !pinned).map(|k| k.as_secs()),
                     "unload_in_secs": unload_in.map(|d| d.as_secs()),
                     "expires_at": unload_in.map(|d| crate::server::rfc3339(now_secs() + d.as_secs())),
-                    "gpu_pressure": pressure.get(&e.spec.arg),
+                    "gpu_pressure": asked.get(&e.spec.arg).and_then(|a| a.clone().ok().flatten()),
+                    "answering": asked.get(&e.spec.arg).is_some_and(|a| a.is_ok()),
                     "context_reduced": e.reduced.map(|(from, to)| serde_json::json!({"from": from, "to": to})),
                 })
             })
@@ -1841,12 +1868,46 @@ impl Pool {
 
 /// What the model's server on `port` says of GPU memory other programs took while it serves (`/v1/glyd/info`'s `memory.pressure`); None where it does not answer
 /// soon or says nothing of it.
-fn model_pressure(port: u16) -> Option<serde_json::Value> {
-    let mut s = proved_child(port).ok()?;
-    let a = s.peer_addr().ok()?;
-    let (code, body) = send_on(&mut s, a, "GET", "/v1/glyd/info", None, api_key().as_deref(), None, Instant::now() + Duration::from_millis(500)).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&body).ok().filter(|_| code == 200)?;
-    Some(v["memory"]["pressure"].clone()).filter(|p| p.is_object())
+fn model_pressure(port: u16) -> Result<Option<serde_json::Value>, ()> {
+    let mut s = proved_child(port).map_err(|_| ())?;
+    let a = s.peer_addr().map_err(|_| ())?;
+    let (code, body) =
+        send_on(&mut s, a, "GET", "/v1/glyd/info", None, api_key().as_deref(), None, Instant::now() + Duration::from_millis(500)).map_err(|_| ())?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok().filter(|_| code == 200).ok_or(())?;
+    Ok(Some(v["memory"]["pressure"].clone()).filter(|p| p.is_object()))
+}
+
+/// How long the service's status waits for its model servers' answers, all of them asked at once (`glyd ps` waits 3 s for the status).
+const MODEL_ASK: Duration = Duration::from_millis(1500);
+
+/// `ask` of each `(key, port)` run side by side, a thread each, and the answers that came within `within`: Err(()) for a server that failed or did not answer
+/// by then (its thread ends by its own deadline). One server that hangs holds no other's answer, and the whole is bounded by `within`.
+fn ask_side_by_side<T: Send + 'static>(
+    ports: Vec<(String, u16)>,
+    within: Duration,
+    ask: fn(u16) -> Result<T, ()>,
+) -> std::collections::HashMap<String, Result<T, ()>> {
+    let until = Instant::now() + within;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut out: std::collections::HashMap<String, Result<T, ()>> = ports.iter().map(|(k, _)| (k.clone(), Err(()))).collect();
+    let mut waiting = 0;
+    for (key, port) in ports {
+        let tx = tx.clone();
+        if std::thread::Builder::new().name("glyd-ps-ask".into()).spawn(move || drop(tx.send((key, ask(port))))).is_ok() {
+            waiting += 1;
+        }
+    }
+    drop(tx);
+    while waiting > 0 {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok((key, r)) => {
+                out.insert(key, r);
+                waiting -= 1;
+            }
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 /// A request's `keep_alive` (Ollama's field, in any request that names a model): how long its model stays loaded when idle from this request on. A time as a
@@ -3811,14 +3872,7 @@ pub fn ps(a: &Args) -> i32 {
             return 1;
         }
         Err(e) => {
-            match e {
-                NotSent::Unproved => eprintln!(
-                    "glyd ps: something answers on port {port}, but it is not the glyd service of this account (it does not prove the secret in {}): {}",
-                    secret_path().display(),
-                    port_owner(port).unwrap_or_else(|| "another program".into())
-                ),
-                _ => eprintln!("glyd ps: the service is not running on port {port}. glyd service install starts it at login (glyd service runs it here)."),
-            }
+            eprintln!("{}", unsent_words("glyd ps", port, &e));
             if let Some(l) = crate::update_check::staged_line() {
                 eprintln!("{l}");
             }
@@ -3874,6 +3928,9 @@ pub fn ps(a: &Args) -> i32 {
     }
     // (GPU memory another program took while a model is served, as its server says it; and a model loaded at a shorter context than it was to have)
     for m in &models {
+        if m["answering"] == serde_json::Value::Bool(false) {
+            println!("{}: its server did not answer the service within {:.1} s (busy, or stuck)", m["name"].as_str().unwrap_or(""), MODEL_ASK.as_secs_f64());
+        }
         if let Some(w) = m["gpu_pressure"]["words"].as_str() {
             println!("{}: {w}", m["name"].as_str().unwrap_or(""));
         }
@@ -3940,8 +3997,8 @@ pub fn stop(a: &Args) -> i32 {
             eprintln!("glyd stop: the service answered {code}: {}", b.trim());
             1
         }
-        Err(_) => {
-            eprintln!("glyd stop: the service is not running on port {port}");
+        Err(e) => {
+            eprintln!("{}", unsent_words("glyd stop", port, &e));
             1
         }
     }
@@ -4111,8 +4168,8 @@ fn pin(a: &Args, on: bool) -> i32 {
             eprintln!("glyd service {word}: the service answered {code}: {}", b.trim());
             1
         }
-        Err(_) => {
-            eprintln!("glyd service {word}: the service is not running on port {port}");
+        Err(e) => {
+            eprintln!("{}", unsent_words(&format!("glyd service {word}"), port, &e));
             1
         }
     }
@@ -6589,6 +6646,51 @@ pub(crate) mod tests {
         });
         let e = send_proved(("127.0.0.1", op), SECRET, Role::Service, "GET", "/v1/glyd/service", None, Some("sk-k"), None, Duration::from_secs(3)).unwrap_err();
         assert!(matches!(e, NotSent::Older) && e.words("the service", op).contains("older than this glyd"), "{e:?}");
+        // (what glyd ps, glyd stop and glyd service pin say of it, and of one that proves the secret and closes the connection: running, older, to be
+        // restarted; never "not running")
+        for e in [e, NotSent::Closed] {
+            for cmd in ["glyd ps", "glyd stop", "glyd service pin"] {
+                let said = unsent_words(cmd, op, &e);
+                assert!(
+                    said.starts_with(&format!("{cmd}: the service on port {op} is running, but it is a glyd service older than this glyd"))
+                        && said.contains("restart it with this glyd")
+                        && !said.contains("not running"),
+                    "{said}"
+                );
+            }
+        }
+        let gone = unsent_words("glyd stop", op, &NotSent::Silent("refused".into()));
+        assert!(gone.starts_with(&format!("glyd stop: the service is not running on port {op}")), "{gone}");
+    }
+
+    /// `glyd ps`'s status asks the model servers side by side (#1329): one that hangs is listed as not answering once the bound has passed, the others are
+    /// answered, and the whole takes the bound, not a bound a server.
+    #[test]
+    fn the_model_servers_are_asked_side_by_side_and_one_that_hangs_is_listed_as_such() {
+        fn ask(port: u16) -> Result<u16, ()> {
+            match port {
+                1 | 2 => std::thread::sleep(Duration::from_secs(6)),
+                3 => return Err(()),
+                _ => {}
+            }
+            Ok(port * 10)
+        }
+        let ports: Vec<(String, u16)> = (1..=6).map(|p| (format!("m{p}"), p)).collect();
+        let t = Instant::now();
+        let got = ask_side_by_side(ports, Duration::from_secs(2), ask);
+        let took = t.elapsed();
+        assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(5), "{took:?}");
+        assert_eq!(got.len(), 6);
+        for p in 1..=3 {
+            assert!(got[&format!("m{p}")].is_err(), "m{p}");
+        }
+        for p in 4..=6 {
+            assert_eq!(got[&format!("m{p}")], Ok(p * 10));
+        }
+        // (none asked: at once)
+        let t = Instant::now();
+        assert!(ask_side_by_side(Vec::new(), Duration::from_secs(2), ask).is_empty());
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
