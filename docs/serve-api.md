@@ -650,9 +650,9 @@ it too: such an input runs in one pass of at most the prompt chunk's tokens on a
 normalisation and a cut are made on the host in f32. sentence-transformers' Dense modules after the pooling are read too (each its folder's `config.json`
 and `model.safetensors`: `in_features`, `out_features`, `bias`, `activation_function` Identity, Tanh (its default) or Sigmoid), run on the host in f32 with
 f64 sums; the vector's width is the last one's outputs. Releases read: the plain dense kind (Llama, Mistral, Qwen layouts, and Ministral 3 alone or inside
-Mistral 3's wrapper, its text model alone, where it reads both ways), and on the CPU backend EmbeddingGemma 2 (an encoder by its type: every token read
+Mistral 3's wrapper, its text model alone, where it reads both ways), and EmbeddingGemma 2 (an encoder by its type: every token read
 from every other, its sliding layers' window on both sides of a token, its per-layer inputs, and its projection after the final norm made after the mean
-pooling, before the Normalize module; its text alone; on a GPU it is refused by name for now). Not read yet: several modes side by side, a pooling that leaves a prompt's tokens out,
+pooling, before the Normalize module; its text alone). Not read yet: several modes side by side, a pooling that leaves a prompt's tokens out,
 encoders (BERT-style models).
 
 - `/v1/embeddings`: `input` a string, a list of strings, a list of token ids or a list of such lists; `encoding_format` `float` (the default) or `base64`

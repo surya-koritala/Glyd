@@ -39,6 +39,7 @@ pub(crate) fn attention(c: &ConfigG4, kind: KindG4, nq: usize, q_norm: usize, k_
         kept: None,
         prompt_kept: None,
         dash: None,
+        two_sided: false,
         sinks: None,
         v_scale: 1.0,
         q_pos_scale: None,
@@ -72,12 +73,28 @@ pub fn load_of(
     draft: Option<(&std::path::Path, usize)>,
     o: &super::Opts,
 ) -> crate::ffi::Result<super::Dyn> {
+    // (EmbeddingGemma 2's text encoder: Gemma 4's layers with per-layer inputs of the projection alone, which the family's reader of Gemma 4 does not take;
+    // its end tokens and context from the config as the dense loader reads them, and no draft model: it writes no tokens)
+    if is_embedding_gemma2(m) {
+        if draft.is_some() {
+            return crate::ffi::err("EmbeddingGemma 2 with a draft model: it writes no tokens to draft");
+        }
+        let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
+        let (eos, max_pos) = super::dense::ends(dir, m);
+        let d = super::lower::gemma4(&kinds, &|n: &str| kinds.shapes.get(n).cloned(), eos, max_pos).map_err(|e| e.context(&label))?;
+        return super::Dyn::new(dir, m, d, None, o);
+    }
     let c = ConfigG4::load_for_of(dir, m, false)?;
     let spec = match draft {
         Some((d, k)) => Some(super::DraftSpec { dir: d, desc: describe_draft(&ConfigG4::load_for(d, true)?, &c), k, experts: None }),
         None => None,
     };
     super::Dyn::new(dir, m, lowered_of(dir, m, &c)?, spec, o)
+}
+
+/// Whether the config is EmbeddingGemma 2's (its text model's type: `embed::ENCODERS`'s), which `load_of` lowers from its description alone.
+pub fn is_embedding_gemma2(m: &crate::runtime::config::ModelConfig) -> bool {
+    m.text_type == "embedding_gemma2_text"
 }
 
 #[cfg(test)]

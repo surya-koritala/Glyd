@@ -1,0 +1,1 @@
+- EmbeddingGemma 2 (`google/embeddinggemma-2`, its text) is served on an NVIDIA GPU as well as on the CPU backend: the GPU's attention reads its sliding layers' window on both sides of a token, and its per-layer inputs run on the GPU. An input is read in one pass of up to the prompt chunk's tokens.

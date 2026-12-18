@@ -1679,7 +1679,10 @@ impl Dyn {
         for (l, ops) in d.layers.iter().enumerate() {
             for op in ops {
                 match op {
-                    Op::Attn(a) if a.window > 0 || a.picked || a.kept.is_some() || a.prompt_kept.is_some() || a.dash.is_some() || a.rel.is_some() => {
+                    // (a two-sided window, EmbeddingGemma 2's sliding layers: each row's keys centred on its own position, `AttnOp::two_sided`)
+                    Op::Attn(a)
+                        if (a.window > 0 && !a.two_sided) || a.picked || a.kept.is_some() || a.prompt_kept.is_some() || a.dash.is_some() || a.rel.is_some() =>
+                    {
                         return err(format!(
                             "{}: layer {l}'s attention is over a window, a pick or relative positions, which the rows' last keys alone do not make both ways",
                             d.family

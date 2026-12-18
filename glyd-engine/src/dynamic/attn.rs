@@ -233,6 +233,11 @@ pub struct AttnOp {
     /// block's bias (`AttnArgs::pbias`, the pick's room, `picked::KeptRun`). The warp kernels alone read the masks and the biases (`warp_only`). None:
     /// none.
     pub dash: Option<(usize, usize)>,
+    /// The window reaches as far after a row's position as before it (`kinds::Attn::two_sided`, EmbeddingGemma 2's sliding layers): in a pass that reads
+    /// both ways (`Dyn::both`, each row's last key the input's last) a row reads the keys within `window` - 1 of its own position on either side, the
+    /// warp kernels' window centred on the row's position (kernels/attn.cu `AttnArgs::two`); a pass that reads in order has no key after a row, and the
+    /// window is the plain one. False elsewhere.
+    pub two_sided: bool,
 }
 
 /// Relative-position logits as an attention operation reads them (`AttnOp::rel`): the query's mix at column `off` of the projection's row, `dim` values a head,
@@ -299,6 +304,9 @@ impl std::fmt::Debug for AttnOp {
         if let Some(d) = &self.dash {
             s.field("dash", d);
         }
+        if self.two_sided {
+            s.field("two_sided", &self.two_sided);
+        }
         s.finish()
     }
 }
@@ -342,6 +350,15 @@ impl AttnOp {
         // (a window that keeps the prompt is `prompt_kept`'s operation, which the dense lowering of plain layers makes: any other lowering refuses it here)
         if a.prompt_kept {
             return err(format!("attention: {}", kinds::Attn::PROMPT_KEPT_NOT_RUN));
+        }
+        // (a two-sided window centres a row's keys on its position: relative logits and a row's own sink read the row's position as its last key's)
+        if a.two_sided && (a.window.is_none() || a.rel.is_some() || a.token_sinks) {
+            return err(format!(
+                "a two-sided window of {:?} with relative logits ({}) or a row's own sinks ({}): not an operation of this executor",
+                a.window,
+                a.rel.is_some(),
+                a.token_sinks
+            ));
         }
         if a.gate.is_some_and(|g| g.from == kinds::GateFrom::Latent) {
             return err(format!("attention: {}", kinds::GateFrom::LATENT_NOT_RUN));
@@ -461,6 +478,7 @@ impl AttnOp {
             sink_col,
             prompt_kept: None,
             dash: None,
+            two_sided: a.two_sided,
         })
     }
 
@@ -732,6 +750,7 @@ impl AttnOp {
             ls_alpha: self.log_scale.map_or(0.0, |x| x.0),
             ls_floor: self.log_scale.map_or(0.0, |x| x.1),
             sink_rs: self.sink_col.map_or(0, |_| self.stride as i64),
+            two: self.two_sided as i32,
             ..AttnArgs::default()
         }
     }
@@ -868,6 +887,8 @@ pub(crate) struct AttnArgs {
     pub bblock: i32,
     pub bnb: i32,
     pub blocal: i32,
+    /// The window centred on each row's position `qpos` (`AttnOp::two_sided`); 0: behind its last key.
+    pub two: i32,
 }
 
 /// kernels/attn.cu's attn_prompt_mask, line for line, for one word of one row's mask: the bits of positions 32 `word` on that the row at position `row`
@@ -1348,6 +1369,10 @@ impl Dyn {
         x.qo = p.slot(Slot::Qo) + self.rows_before(a.nq * a.d);
         x.out = p.slot(Slot::Att) + self.rows_before(a.nq * a.dv);
         x.kpos = pos.1;
+        // (a two-sided window: centred on each row's own position)
+        if a.two_sided {
+            x.qpos = pos.0;
+        }
         if let Some(g) = a.gate {
             x.gate = p.slot(a.src) + self.rows_before(a.stride) + (g.off * 2) as u64;
         }

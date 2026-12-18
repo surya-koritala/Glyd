@@ -62,21 +62,35 @@ fn bf16_round(x: f32) -> f32 {
 
 /// Gemma 4 (dense): pairs of blocks, sliding or global attention with sandwich norms, then the gated MLP with its sandwich norms and the per-layer scalar; the
 /// embedding scaled and normed into the first layer, the tied and soft-capped head. `eos` and `max_pos` are the generation config's and the config's.
+///
+/// Per-layer inputs of the projection alone (`PerLayerIn::own` false: EmbeddingGemma 2's text encoder) make each layer three blocks, the third the
+/// per-layer branch, whose residual takes the layer scalar (the MLP's then a plain sandwich add). The embedding's scaled rows are kept (`Op::EmbedKeep`, in
+/// Blk); a layer's branch makes its input from them, the layer's rows of the projection (`Mid`, [rows, dim]) normed a row at a time, the projection's
+/// scale hidden^-0.5 taken into the norm's eps (rms(c s) = rms(c) at eps / s^2); then gate's product of the residual as it is, beside the input in Gu
+/// (the gate's rows padded with zero rows to the input's place, the input's columns copied there), `Op::GeluMul` of the two, the projection back and its
+/// sandwich add with the scalar. Per-layer inputs with a table of their own (Gemma 4's E2B and E4B) are refused by name.
 pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     super::split::runs(d)?;
     let m = &d.desc;
-    if m.embed.per_layer.is_some() {
-        return err("Gemma 4: per-layer inputs (E2B, E4B): not an operation of the executor yet");
-    }
+    let ple = match m.embed.per_layer {
+        Some(p) if p.own => return err("Gemma 4: per-layer inputs (E2B, E4B): not an operation of the executor yet"),
+        Some(p) => Some(p),
+        None => None,
+    };
+    // (the blocks of a layer: attention and MLP, and the per-layer branch where there are per-layer inputs)
+    let per = if ple.is_some() { 3 } else { 2 };
     // (the executor's head: the product's bf16 output, then g4_softcap's three rounded operations)
     use crate::runtime::kinds::{Collapse, Rounding};
     if m.head.rounding != Rounding::Twice || m.head.scale != 1.0 || m.head.collapse != Collapse::None {
         return err(format!("Gemma 4: a head of {:?}, where the executor's rounds the logits to bf16 between operations, unscaled", m.head));
     }
-    if m.blocks.len() % 2 != 0 {
-        return err(format!("Gemma 4: {} blocks, where each layer is an attention block and an MLP block", m.blocks.len()));
+    if m.blocks.len() % per != 0 {
+        return err(format!("Gemma 4: {} blocks, where each layer is an attention block and an MLP block (and a per-layer branch)", m.blocks.len()));
     }
-    let layers = m.blocks.len() / 2;
+    let layers = m.blocks.len() / per;
+    if ple.is_some_and(|p| p.layers != layers || p.dim == 0) {
+        return err(format!("Gemma 4: per-layer inputs of {ple:?} for {layers} layers"));
+    }
     let one = |roles: &[(String, Source)], r: &str| -> Result<String> {
         match role(roles, r) {
             Some(Source::Tensor(n)) => Ok(n.clone()),
@@ -89,16 +103,21 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         small.len() - 1
     };
     // (the input norms of every layer first, then the final norm, as the executor's description of Gemma 4 holds them)
-    let in_norms: Vec<usize> = (0..layers).map(|l| one(&d.blocks[2 * l], "norm_in").map(&mut name)).collect::<Result<_>>()?;
+    let in_norms: Vec<usize> = (0..layers).map(|l| one(&d.blocks[per * l], "norm_in").map(&mut name)).collect::<Result<_>>()?;
     let final_norm = name(d.final_norm.clone());
     let (mut mats, mut rings, mut ropes, mut ops) = (Vec::new(), Vec::new(), Vec::<Rope>::new(), Vec::new());
     let (mut sliding_rope, mut global_rope) = (None, None);
     let (mut proj_w, mut q_w, mut inter_w) = (0, 0, 0);
     // (each attention block's ring, for the layers that share its keys and values: `Attn::kv_from`)
     let mut ring_of = std::collections::BTreeMap::new();
+    // (the per-layer inputs' projection and norm: the model's roles)
+    let ple_in = match ple {
+        Some(_) => Some((one(&d.extra, "ple_proj")?, name(one(&d.extra, "ple_norm")?))),
+        None => None,
+    };
     for l in 0..layers {
-        let (ab, fb) = (&m.blocks[2 * l], &m.blocks[2 * l + 1]);
-        let (ar, fr) = (&d.blocks[2 * l], &d.blocks[2 * l + 1]);
+        let (ab, fb) = (&m.blocks[per * l], &m.blocks[per * l + 1]);
+        let (ar, fr) = (&d.blocks[per * l], &d.blocks[per * l + 1]);
         let a = match &ab.body {
             Body::Mixer(Mixer::Attention(a)) => a,
             b => return err(format!("Gemma 4: layer {l}'s first block is {b:?}, not attention")),
@@ -118,7 +137,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         let ring = match a.kv_from {
             None => {
                 rings.push(Ring::kv(dh, nk, a.window.unwrap_or(0)));
-                ring_of.insert(2 * l, rings.len() - 1);
+                ring_of.insert(per * l, rings.len() - 1);
                 rings.len() - 1
             }
             Some(j) => {
@@ -144,7 +163,9 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         let q_norm = name(one(ar, "q_norm")?);
         let k_norm = if a.kv_from.is_none() { name(one(ar, "k_norm")?) } else { q_norm };
         let (post_attn, pre_ff) = (name(one(ar, "norm_out")?), name(one(fr, "norm_in")?));
-        let (post_ff, scalar) = (name(one(fr, "norm_out")?), name(one(fr, "res_scale")?));
+        let post_ff = name(one(fr, "norm_out")?);
+        // (the layer scalar: the MLP's residual's, or the per-layer branch's after it)
+        let scalar = if ple.is_some() { None } else { Some(name(one(fr, "res_scale")?)) };
         let next = if l + 1 < layers { in_norms[l + 1] } else { final_norm };
         let mut attn = AttnOp::of(a, Slot::Proj, ring, Some(r), Some((q_norm, k_norm)))?;
         if a.kv_from.is_some() {
@@ -153,7 +174,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         if attn.stride != stride {
             return err(format!("Gemma 4: layer {l}'s q, k and v product is {stride} wide, where its attention reads {}", attn.stride));
         }
-        ops.push(vec![
+        let mut layer = vec![
             Op::Linear { w, x: Slot::H, y: Slot::Proj, name: if sliding { "qkv (sliding)" } else { "qk (global)" } },
             Op::Attn(attn),
             Op::Linear { w: w + 1, x: Slot::Att, y: Slot::O, name: "o" },
@@ -161,8 +182,49 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
             Op::Linear { w: w + 2, x: Slot::H, y: Slot::Gu, name: "gate_up" },
             Op::GeluMul { inter },
             Op::Linear { w: w + 3, x: Slot::M, y: Slot::D, name: "down" },
-            Op::AddNorm { y: Slot::D, post: post_ff, scalar: Some(scalar), next },
-        ]);
+            // (with per-layer inputs the norm into H is the next layer's, made again after the branch: the branch reads the residual as it is)
+            Op::AddNorm { y: Slot::D, post: post_ff, scalar, next },
+        ];
+        if let (Some(p), Some((proj, norm))) = (ple, &ple_in) {
+            let (gb, gr) = (&m.blocks[per * l + 2], &d.blocks[per * l + 2]);
+            match gb.body {
+                Body::PerLayer(pl) if pl.layer == l && pl.act == crate::runtime::kinds::Act::GeluTanh => {}
+                ref b => return err(format!("Gemma 4: layer {l}'s third block is {b:?}, not the per-layer branch of layer {l} with gelu(tanh)")),
+            }
+            if gb.norm_in.kind != crate::runtime::kinds::NormKind::Identity || gb.residual != crate::runtime::kinds::Residual::AddThenScale {
+                return err(format!(
+                    "Gemma 4: layer {l}'s per-layer branch reads {:?} and adds by {:?}, where it reads the residual as it is and scales after",
+                    gb.norm_in, gb.residual
+                ));
+            }
+            let (dim, h) = (p.dim, m.hidden);
+            let w = mats.len();
+            // (the layer's rows of the inputs' projection; the gate padded with zero rows to the input's place in Gu; the branch's projection back)
+            mats.push(Item { members: vec![crate::weights::rows_member(proj, l * dim, (l + 1) * dim)], rows: dim, cols: h });
+            let gate = item(vec![one(gr, "gate")?], shape)?;
+            let up = item(vec![one(gr, "proj")?], shape)?;
+            if gate.rows != dim || gate.cols != h || up.rows != h || up.cols != dim {
+                return err(format!(
+                    "Gemma 4: layer {l}'s per-layer branch of {} x {} and {} x {}, where its input is {dim} wide",
+                    gate.rows, gate.cols, up.rows, up.cols
+                ));
+            }
+            mats.push(Item { members: vec![gate.members[0].clone(), crate::weights::ZERO_ROWS.to_string()], rows: 2 * dim, cols: h });
+            mats.push(up);
+            let (post, scale) = (name(one(gr, "norm_out")?), name(one(gr, "res_scale")?));
+            // (the projection's scale hidden^-0.5 in the norm's eps: rms(c / sqrt(h)) at eps is rms(c) at eps h)
+            layer.extend([
+                Op::Linear { w, x: Slot::Blk, y: Slot::Mid, name: "per-layer input" },
+                Op::RmsNorm { x: Slot::Mid, w: *norm, y: Slot::Mid, weight: NormW::Plain, eps: p.norm.eps * h as f32 },
+                Op::Linear { w: w + 1, x: Slot::X, y: Slot::Gu, name: "per-layer gate" },
+                Op::Cols { from: Slot::Mid, from_row: dim, from_at: 0, to: Slot::Gu, to_row: 2 * dim, to_at: dim, width: dim },
+                Op::GeluMul { inter: dim },
+                Op::Linear { w: w + 2, x: Slot::M, y: Slot::D, name: "per-layer projection" },
+                Op::AddNorm { y: Slot::D, post, scalar: Some(scale), next },
+            ]);
+            inter_w = inter_w.max(dim);
+        }
+        ops.push(layer);
         (proj_w, q_w, inter_w) = (proj_w.max(stride), q_w.max(a.heads * dh), inter_w.max(inter));
     }
     // (the executor's description holds the sliding table first, then the global one; a model of one kind of layer has the one)
@@ -179,6 +241,9 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         (Slot::Gu, 2 * inter_w),
         (Slot::M, inter_w),
         (Slot::D, m.hidden),
+        // (per-layer inputs: the embedding's scaled rows kept, and a layer's input)
+        (Slot::Blk, if ple.is_some() { m.hidden } else { 0 }),
+        (Slot::Mid, ple.map_or(0, |p| p.dim)),
     ] {
         widths[s as usize] = w;
     }
@@ -199,7 +264,15 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         ropes,
         rings,
         // (the scale in the activations' type, bf16, as transformers casts it: 62.0 for sqrt(3840), where the f32 reference keeps 61.97)
-        first: Op::EmbedNorm { scale: bf16_round(m.embed.scale), norm: in_norms.first().copied().ok_or_else(|| Error("Gemma 4: no layers".into()))? },
+        first: {
+            let (scale, norm) = (bf16_round(m.embed.scale), in_norms.first().copied().ok_or_else(|| Error("Gemma 4: no layers".into()))?);
+            // (per-layer inputs read the embedding's scaled rows in every layer: kept in Blk)
+            if ple.is_some() {
+                Op::EmbedKeep { scale, norm }
+            } else {
+                Op::EmbedNorm { scale, norm }
+            }
+        },
         layers: ops,
         states: Vec::new(),
         final_norm: None,
@@ -8602,6 +8675,62 @@ mod tests {
         let e = gemma4(&d, &|n: &str| d.shapes.get(n).cloned(), vec![1], 4096).unwrap_err().msg;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(e.contains("per-layer inputs"), "{e}");
+    }
+
+    /// EmbeddingGemma 2's released text encoder lowered (its config as the release has it, its shapes the description's): each layer the attention and the
+    /// MLP of Gemma 4's lowering and the per-layer branch, its input the layer's rows of the projection of the kept embedding normed at the projection's
+    /// scale; the sliding layers' attention two-sided over a window of 513, the global ones' heads of 512 over one key-value head with values of their own.
+    #[test]
+    fn embeddinggemma_2_lowers_with_its_per_layer_inputs() {
+        let sw = |i: usize| if i % 6 == 5 { "full_attention" } else { "sliding_attention" };
+        let types: Vec<&str> = (0..24).map(sw).collect();
+        let full = serde_json::json!({"head_dim": 512, "num_key_value_heads": 1});
+        let config = serde_json::json!({
+            "architectures": ["EmbeddingGemma2Model"], "model_type": "embedding_gemma2",
+            "text_config": {"attention_bias": false, "bos_token_id": 2, "embedding_dim": 768, "eos_token_id": 1, "head_dim": 256,
+                "hidden_activation": "gelu_pytorch_tanh", "hidden_size": 512, "hidden_size_per_layer_input": 512, "intermediate_size": 2048,
+                "layer_types": types, "max_position_embeddings": 262144, "model_type": "embedding_gemma2_text", "num_attention_heads": 4,
+                "num_hidden_layers": 24, "num_key_value_heads": 2, "pad_token_id": 0, "per_layer_config": {"05": full, "11": full, "17": full, "23": full},
+                "rms_norm_eps": 1e-06, "sliding_window": 512, "vocab_size": 262144,
+                "rope_parameters": {"full_attention": {"rope_theta": 1000000.0, "rope_type": "default"}, "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}}}
+        });
+        let d = crate::runtime::describe::describe(&config).unwrap();
+        let m = gemma4(&d, &|n: &str| d.shapes.get(n).cloned(), vec![1], 8192).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(m.layers.len(), 24);
+        assert!(matches!(m.first, Op::EmbedKeep { .. }), "{:?}", m.first);
+        assert_eq!((m.widths[Slot::Blk as usize], m.widths[Slot::Mid as usize]), (512, 512));
+        for (l, ops) in m.layers.iter().enumerate() {
+            assert_eq!(ops.len(), 15, "layer {l}");
+            let Op::Attn(a) = &ops[1] else { panic!("{:?}", ops[1]) };
+            match sw(l) {
+                "sliding_attention" => assert_eq!((a.window, a.two_sided, a.d, a.nk), (513, true, 256, 2)),
+                _ => assert_eq!((a.window, a.two_sided, a.d, a.nk, a.v_off.is_some()), (0, false, 512, 1, true)),
+            }
+            // (the MLP's add takes no scalar; the branch's does)
+            assert!(matches!(ops[7], Op::AddNorm { scalar: None, .. }) && matches!(ops[14], Op::AddNorm { scalar: Some(_), .. }));
+            let Op::Linear { w, x: Slot::Blk, y: Slot::Mid, .. } = ops[8] else { panic!("{:?}", ops[8]) };
+            let it = &m.mats[w];
+            assert_eq!(
+                (it.members.clone(), it.rows, it.cols),
+                (vec![crate::weights::rows_member("language_model.ple.per_layer_model_projection.weight", l * 512, (l + 1) * 512)], 512, 512)
+            );
+            assert!(matches!(ops[9], Op::RmsNorm { x: Slot::Mid, y: Slot::Mid, eps, .. } if eps == 1e-6 * 512.0));
+            let Op::Linear { w, x: Slot::X, y: Slot::Gu, .. } = ops[10] else { panic!("{:?}", ops[10]) };
+            assert_eq!((m.mats[w].rows, m.mats[w].members.last().map(String::as_str)), (1024, Some(crate::weights::ZERO_ROWS)));
+            assert!(matches!(ops[11], Op::Cols { from: Slot::Mid, to: Slot::Gu, to_row: 1024, to_at: 512, width: 512, .. }));
+            assert!(matches!(ops[12], Op::GeluMul { inter: 512 }));
+        }
+        // (Gemma 4's per-layer inputs, from a table of their own, stay refused by name)
+        let mut c = config.clone();
+        c["text_config"]["model_type"] = "gemma4_text".into();
+        c["model_type"] = "gemma4".into();
+        c["architectures"] = serde_json::json!(["Gemma4ForConditionalGeneration"]);
+        c["text_config"]["vocab_size_per_layer_input"] = 262144.into();
+        c["text_config"]["global_head_dim"] = 512.into();
+        c["text_config"]["enable_moe_block"] = false.into();
+        if let Ok(g) = crate::runtime::describe::describe(&c) {
+            assert!(gemma4(&g, &|n: &str| g.shapes.get(n).cloned(), vec![1], 8192).unwrap_err().msg.contains("per-layer inputs"));
+        }
     }
 
     /// Gemma 4 lowered from its released config's kinds, sized by the shapes the description gives, is to the last field the executor's own description of it
