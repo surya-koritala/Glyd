@@ -215,24 +215,163 @@ struct Files {
     weights: Vec<u8>,
 }
 
-/// The adapter files in `dir` read whole, each once, and hashed as read. Err: a file that cannot be read, in words.
+/// The most bytes of an adapter's `adapter_config.json` read.
+pub const MOST_CONFIG: u64 = 1 << 20;
+/// The most bytes of an adapter's `adapter_model.safetensors` read (an adapter of rank 512 on every product of a 70B model is about 3 GiB).
+pub const MOST_WEIGHTS: u64 = 8 << 30;
+/// How long the reading of an adapter's two files may take (`read_in`): a file system that stops answering does not hold the reader past it.
+pub const READ_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The bytes a file is read in, the deadline looked at between them.
+const READ_PIECE: u64 = 16 << 20;
+
+/// The file `f` (opened without waiting: a pipe or a device in a file's place is never waited on) read whole through that one handle: a regular file of at
+/// most `most` bytes, as the handle says, read to at most `most` bytes by `until`. `shown`: the file in words. Err: why not, in words.
+fn read_handle(f: std::fs::File, shown: &str, most: u64, until: std::time::Instant) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
+    let m = f.metadata().map_err(|e| format!("{shown}: {e}"))?;
+    if !m.is_file() {
+        return Err(format!("{shown}: not a regular file (a pipe, a device or a folder is not read)"));
+    }
+    if m.len() > most {
+        return Err(format!("{shown}: {} bytes, past the {most} an adapter's {} is read to", m.len(), shown.rsplit('/').next().unwrap_or(shown)));
+    }
+    let mut out = Vec::with_capacity(m.len() as usize);
+    let mut r = f.take(most + 1);
+    loop {
+        if std::time::Instant::now() > until {
+            return Err(format!("{shown}: not read within {} s (the file system is slow or does not answer)", READ_TIME.as_secs()));
+        }
+        match (&mut r).take(READ_PIECE).read_to_end(&mut out) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("{shown}: {e}")),
+        }
+    }
+    if out.len() as u64 > most {
+        return Err(format!("{shown}: it grew past the {most} bytes an adapter's file is read to as it was read"));
+    }
+    Ok(out)
+}
+
+/// The flags every adapter file is opened with: never waiting for a writer (a pipe) or a device; closed in a child.
+#[cfg(unix)]
+const NO_WAIT: i32 = libc::O_NONBLOCK | libc::O_CLOEXEC;
+
+/// `name` in the folder `dir` opened, a link at `name` never followed (`O_NOFOLLOW`), without waiting; a folder where `folder`. Err: the system's word.
+#[cfg(unix)]
+fn open_in(dir: &std::fs::File, name: &str, folder: bool) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let c = std::ffi::CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | NO_WAIT | if folder { libc::O_DIRECTORY } else { 0 };
+    // SAFETY: `c` is a C string that lives through the call, `dir`'s descriptor is open; the descriptor returned is owned by the File made of it alone.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and nothing else holds it.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// The file at `path` opened without waiting (a pipe or a device is then refused as no regular file, not waited on).
+fn open_no_wait(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, NO_WAIT);
+    o.open(path)
+}
+
+/// What a file's open failed with, in words: a link that is not followed, a file that is not there, or the system's word.
+fn open_words(shown: &str, e: &std::io::Error) -> String {
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::ELOOP) || e.raw_os_error() == Some(libc::ENOTDIR) {
+        return format!(
+            "{shown}: a link (or not a folder), which is not followed: an adapter loaded while the server runs is read only from within its directory"
+        );
+    }
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return format!("{shown}: no such file (a PEFT adapter's directory holds {CONFIG} and {WEIGHTS})");
+    }
+    format!("{shown}: {e}")
+}
+
+/// The adapter files in `dir` read whole, each once, and hashed as read: each opened without waiting and read through that handle, a regular file of a bounded
+/// size (`read_handle`). Err: a file that cannot be read, in words.
 fn read_files(dir: &Path) -> std::result::Result<Files, String> {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    let mut files = Vec::new();
-    let mut bytes = Vec::new();
-    for name in [CONFIG, WEIGHTS] {
+    // (no deadline of its own: a start's or a reading again of an adapter of the server's own folders; the load route's is `read_in`)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(365 * 24 * 3600);
+    let mut read = Vec::new();
+    for (name, most) in [(CONFIG, MOST_CONFIG), (WEIGHTS, MOST_WEIGHTS)] {
         let path = dir.join(name);
         let real = std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let b = std::fs::read(&real).map_err(|e| format!("{}: {e}", real.display()))?;
-        h.update((b.len() as u64).to_le_bytes());
-        h.update(&b);
-        files.push(real);
-        bytes.push(b);
+        let shown = real.display().to_string();
+        let f = open_no_wait(&real).map_err(|e| format!("{shown}: {e}"))?;
+        read.push((real, read_handle(f, &shown, most, until)?));
     }
-    let weights = bytes.pop().unwrap_or_default();
-    let config = bytes.pop().unwrap_or_default();
-    Ok(Files { seal: Seal { files, digest: h.finalize().iter().map(|b| format!("{b:02x}")).collect() }, config, weights })
+    Ok(sealed(read))
+}
+
+/// The two files' paths and bytes (the configuration's, then the weights'), sealed.
+fn sealed(mut read: Vec<(PathBuf, Vec<u8>)>) -> Files {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (_, b) in &read {
+        h.update((b.len() as u64).to_le_bytes());
+        h.update(b);
+    }
+    let (wpath, weights) = read.pop().unwrap_or_default();
+    let (cpath, config) = read.pop().unwrap_or_default();
+    Files { seal: Seal { files: vec![cpath, wpath], digest: h.finalize().iter().map(|b| format!("{b:02x}")).collect() }, config, weights }
+}
+
+/// Adapter `name` of the server's adapter directory `dir` (`--lora-dir`, its links resolved at start) read as the load route reads it (#1329): the folder
+/// `dir/name` and each of its two files opened by name from the handle of the folder above, never through a link (`O_NOFOLLOW`), and without waiting; each
+/// file checked on its handle (a regular file, of at most its size) and read through that one handle, both by `until`. So a name swapped for a link, a pipe
+/// or a device between a check and the read is refused, never read from outside `dir` and never waited on. The words name the adapter, not the server's
+/// paths.
+#[cfg(unix)]
+pub fn read_in(dir: &Path, name: &str, until: std::time::Instant) -> std::result::Result<Adapter, String> {
+    let top = {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_DIRECTORY | NO_WAIT);
+        o.open(dir).map_err(|e| format!("the adapter directory: {e}"))?
+    };
+    let folder = open_in(&top, name, true).map_err(|e| open_words(name, &e))?;
+    if !folder.metadata().map_err(|e| format!("{name}: {e}"))?.is_dir() {
+        return Err(format!("{name}: not a directory of the server's adapter directory"));
+    }
+    let at = dir.join(name);
+    let mut read = Vec::new();
+    for (file, most) in [(CONFIG, MOST_CONFIG), (WEIGHTS, MOST_WEIGHTS)] {
+        let shown = format!("{name}/{file}");
+        let f = match open_in(&folder, file, false) {
+            Ok(f) => f,
+            Err(e) if file == WEIGHTS && e.kind() == std::io::ErrorKind::NotFound && open_in(&folder, "adapter_model.bin", false).is_ok() => {
+                return Err(format!(
+                    "{name}/adapter_model.bin: a pickle, which Glyd does not read: save the adapter as {WEIGHTS} (PEFT's save_pretrained does by default)"
+                ))
+            }
+            Err(e) => return Err(open_words(&shown, &e)),
+        };
+        read.push((at.join(file), read_handle(f, &shown, most, until)?));
+    }
+    adapter_of(name, name, &at, sealed(read))
+}
+
+/// `read_in` where the system has no `openat` (Windows): each file opened by its path and checked and read through that handle.
+#[cfg(not(unix))]
+pub fn read_in(dir: &Path, name: &str, until: std::time::Instant) -> std::result::Result<Adapter, String> {
+    let at = dir.join(name);
+    let mut read = Vec::new();
+    for (file, most) in [(CONFIG, MOST_CONFIG), (WEIGHTS, MOST_WEIGHTS)] {
+        let shown = format!("{name}/{file}");
+        let f = open_no_wait(&at.join(file)).map_err(|e| open_words(&shown, &e))?;
+        read.push((at.join(file), read_handle(f, &shown, most, until)?));
+    }
+    adapter_of(name, name, &at, sealed(read))
 }
 
 impl Adapter {
@@ -342,7 +481,12 @@ pub fn read_dir(name: &str, source: &str, dir: &Path) -> std::result::Result<Ada
             format!("{}: no such file (a PEFT adapter's directory holds {CONFIG} and {WEIGHTS})", wpath.display())
         });
     }
-    let files = read_files(dir)?;
+    adapter_of(name, source, dir, read_files(dir)?)
+}
+
+/// The adapter `name` (`source` as it was given) of the files `files` read from `dir`, held as `read_dir` says.
+fn adapter_of(name: &str, source: &str, dir: &Path, files: Files) -> std::result::Result<Adapter, String> {
+    let (cfg_path, wpath) = (dir.join(CONFIG), dir.join(WEIGHTS));
     let text = std::str::from_utf8(&files.config).map_err(|_| format!("{}: not UTF-8", cfg_path.display()))?;
     let config = read_config(text)?;
     let tensors = tensors_in(&files.weights).map_err(|e| format!("{}: {e}", wpath.display()))?;
@@ -1735,6 +1879,42 @@ mod tests {
             default: 0,
         };
         assert_eq!((set.select(Some("a")), set.select(Some("base")), set.select(None), set.name(1), set.name(0)), (1, 0, 0, Some("a"), None));
+    }
+
+    /// One handle, checked and read (#1329): a regular file of at most its bound read whole; one past the bound, a folder, and a reading past its deadline
+    /// refused; on Unix, `read_in` opens the adapter's folder and files without following a link (a folder that is a link, a file that is one), and refuses
+    /// a pipe in a file's place at once rather than wait for a writer.
+    #[test]
+    fn an_adapters_files_are_checked_and_read_through_one_handle() {
+        let d = std::env::temp_dir().join(format!("glyd-lora-handle-{}", crate::service::random_hex(6)));
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::write(d.join("f"), b"0123456789").unwrap();
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let open = |p: &Path| open_no_wait(p).unwrap();
+        assert_eq!(read_handle(open(&d.join("f")), "f", 10, later).unwrap(), b"0123456789");
+        assert!(read_handle(open(&d.join("f")), "f", 9, later).unwrap_err().contains("10 bytes, past the 9"));
+        assert!(read_handle(open(&d.join("a")), "a", 9, later).unwrap_err().contains("not a regular file"));
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        assert!(read_handle(open(&d.join("f")), "f", 10, past).unwrap_err().contains("not read within"));
+        #[cfg(unix)]
+        {
+            let lora = d.join("lora");
+            std::fs::create_dir_all(lora.join("x")).unwrap();
+            std::fs::write(lora.join("x").join(CONFIG), r#"{"r":2}"#).unwrap();
+            std::os::unix::fs::symlink(d.join("f"), lora.join("x").join(WEIGHTS)).unwrap();
+            assert!(read_in(&lora, "x", later).unwrap_err().contains("x/adapter_model.safetensors: a link"));
+            std::os::unix::fs::symlink(lora.join("x"), lora.join("y")).unwrap();
+            assert!(read_in(&lora, "y", later).unwrap_err().starts_with("y: a link"));
+            std::fs::remove_file(lora.join("x").join(WEIGHTS)).unwrap();
+            let fifo = std::ffi::CString::new(lora.join("x").join(WEIGHTS).to_str().unwrap()).unwrap();
+            // SAFETY: a C string that lives through the call.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            let t = std::time::Instant::now();
+            assert!(read_in(&lora, "x", later).unwrap_err().contains("not a regular file"));
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "waited on the pipe: {:?}", t.elapsed());
+            assert!(read_in(&lora, "none", later).unwrap_err().contains("none: no such file"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// An adapter's directory as PEFT writes it, read: its pairs by module (an fp32 file's values held as bf16), its scale from its config; an A without its

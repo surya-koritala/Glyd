@@ -115,6 +115,11 @@ and `glyd ps --json` has each model's figures as `gpu_pressure` (the KV cache's 
 service's margin (`--models-memory-margin`, 768 MiB) normally keeps them from it. [The server's page](serve-api.md) (GPU memory another program takes) says
 which experts' places are made fewer and which are kept.
 
+The service asks its models' servers for these figures side by side, 1.5 s for all of them: one that does not answer in that time (busy, or stuck) is listed
+under the table as `NAME: its server did not answer the service within 1.5 s (busy, or stuck)`, and as `"answering": false` in `glyd ps --json`, while the
+others are shown as usual. A service started by an older glyd is said to be running and older, to be restarted with this glyd (`glyd service stop`, then
+`glyd service install` or `glyd service`), by `glyd ps`, `glyd stop` and `glyd service pin`; this glyd sends it nothing.
+
 ## Managing the models over HTTP
 
 A program on this computer (a tray app, a GUI) or, where the operator allows it, on another one, manages the models through the service: it pulls one with its
