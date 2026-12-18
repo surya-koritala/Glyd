@@ -478,7 +478,7 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
     let mut skips = Vec::with_capacity(list.len());
     for (i, x) in list.iter().enumerate() {
         skips.push(match (kind, named_prompt, &sh.chat) {
-            (_, Some(_), _) if !spec.include_prompt && (kind != "texts" || sh.chat.is_some()) => return Err(rendered()),
+            (_, Some(_), _) if !spec.include_prompt && kind != "texts" => return Err(rendered()),
             ("texts", _, _) => skip,
             _ => 0,
         });
