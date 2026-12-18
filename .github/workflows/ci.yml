@@ -10,7 +10,10 @@ name: CI
 # codec, the store and the glyd-gpu crate) and the engine's Linux x86_64 tests (development build, in parts side by side), each where the change reaches its
 # crates (.github/scripts/crates.sh: a crate's files, a Cargo.lock entry among its dependencies, a crate it depends on); and where a change touches their
 # files: the kernels' compile (nvcc and HIP), the installers, the site (deployed from main), the container images, the CPU pack, the release signing, the
-# winget manifests, Ibis and Starlings. `Fast gate` passes when each of these passed or was skipped by design.
+# winget manifests, Ibis and Starlings. A landing batch also runs, where it changes Starlings or the cluster's files, Starlings' build and unit tests on
+# Windows and macOS and the GPU job's checks of glyd cluster alone; where it changes the engine's download, file or path code (or a cfg(windows)/cfg(unix)
+# line), the Windows release build's tests of it (issue 1371: four faults the gate did not see). `Fast gate` passes when each of these passed or was
+# skipped by design.
 # ONCE a change: a same-repository pull request that is not a landing batch (a branch `land/...`) runs only the checks that read the tree; its builds and
 # tests run on its batch; and the push a batch's merge makes does not build or test them again (`batched` in the job `changes`).
 #
@@ -19,7 +22,8 @@ name: CI
 # of minutes (its #[ignore]d tests that hold a rule, and glyd-engine/tests/after-merge.txt's: job engine-slow, which then saves main's incremental build
 # state of the engine for the gate's parts), the recorded plans,
 # the Metal backend on GitHub's macOS and the fuzz targets' build (and a minute of each target that reads a changed parser). A landing batch does not wait
-# for them. Main's pushes run one at a time, a newer one superseding one still waiting; the GPU job waits for a GPU machine (it is never skipped because none
+# for them. Each push to main starts its run at once, beside a run of an earlier push still going (until 2026-12-18 one at a time: a merge's checks
+# started up to 90 minutes late); the GPU job waits for a GPU machine (it is never skipped because none
 # is online: the runner keeper starts one for a job that waits). A failure opens or adds to the issue "Main: slow checks failing", naming the pull requests
 # landed since main's last run that passed, and the lander stops until it closes. So what a batch changes reaches main checked by the gate alone and is
 # under these checks for the length of one such run (about 30 minutes with two GPU machines; longer while it waits for one).
@@ -121,11 +125,11 @@ on:
 permissions:
   contents: read
 
-# A pull request's older run is cancelled by its newer one. Main's pushes are one group: one run at a time, none stopped once it has started, and a newer
-# push supersedes one still waiting (GitHub cancels the waiting run; the newer run reads its changes against main's last push whose run passed, so it checks
-# them). Any other run is a group of its own (its run id): a timer's or one by hand (two by hand that need one machine, the GPU, wait for it in turn).
+# A pull request's older run is cancelled by its newer one. Every other run is a group of its own (its run id): a push to main starts at once, beside an
+# earlier push's run that is still going, and reads its changes against the newest earlier push whose run passed or is still going (`changes`), so each
+# commit is in one run's range; a timer's or one by hand (two by hand that need one machine, the GPU, wait for it in turn).
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-push' || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -168,6 +172,12 @@ jobs:
       gpulogits: ${{ steps.diff.outputs.gpulogits }}
       # (all, or cluster: the GPU job's three checks of glyd cluster alone, for a change that reaches Starlings and not the engine)
       gpuscope: ${{ steps.diff.outputs.gpuscope }}
+      # (a landing batch that changes Starlings or the cluster's files: Starlings built and unit-tested on Windows and macOS in its gate, job starlings-os)
+      starlingsos: ${{ steps.diff.outputs.starlingsos }}
+      # (a landing batch that changes the engine's download, file or path code: the Windows release build's tests of it in its gate, job windows-paths;
+      # winwords: the engine's test names it runs, `all`, or `none`)
+      winpaths: ${{ steps.diff.outputs.winpaths }}
+      winwords: ${{ steps.diff.outputs.winwords }}
       metal: ${{ steps.diff.outputs.metal }}
       platforms: ${{ steps.diff.outputs.platforms }}
       full: ${{ steps.diff.outputs.full }}
@@ -271,7 +281,7 @@ jobs:
               fuzz) [[ "$SECONDS_EACH" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::task=fuzz: seconds is a whole number from 1 to 9999"; exit 1; } ;;
               site) [ "$GITHUB_REF" = refs/heads/main ] || echo "::notice::task=site on $GITHUB_REF: the site is built, and deployed only from main" ;;
             esac
-            for k in checks code tests codec engine engineslow versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpulogits gpubench metal platforms full nightly; do
+            for k in checks code tests codec engine engineslow versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings starlingsos winpaths gpu gpulogits gpubench metal platforms full nightly; do
               v=false
               case "$task/$k" in
                 site/site | metal/metal | gpu/gpu | gpu/gpulogits | gpu-bench/gpubench | cpu-pack/cpupack | fuzz/fuzz) v=true ;;
@@ -287,6 +297,8 @@ jobs:
             case " code codec engine engineslow versions workflows chart installers plans kernels site sign ibis " in *" $1 "*) [ "${full:-false}" = true ] && v=true ;; esac
             # (the builds and tests run once, on the landing batch: `batched`, set below)
             case " $batched " in *" $1 "*) v=false ;; esac
+            # (but a landing batch that changes Starlings or the cluster's files runs the GPU job's cluster checks in its gate: `gatecluster`, below)
+            [ "$1" = gpu ] && [ "${gatecluster:-false}" = true ] && v=true
             # (the signing check needs the repository's token to sign with: never on a fork's pull request)
             [ "$1" = sign ] && [ "$FORK" = true ] && v=false
             echo "$1=$v" >> "$GITHUB_OUTPUT"; echo "$1=$v"
@@ -304,7 +316,7 @@ jobs:
           case "$GITHUB_EVENT_NAME" in
             pull_request)
               if [ "$FORK" != true ] && [ "$FULL_LABEL" != true ] && [[ "$HEAD_REF" != land/* ]]; then
-                batched="tests codec engine engineslow plans kernels site ibis starlings docker cpupack fuzz gpu platforms gpulogits metal"
+                batched="tests codec engine engineslow plans kernels site ibis starlings starlingsos winpaths docker cpupack fuzz gpu platforms gpulogits metal"
                 echo "::notice::a pull request outside a landing batch: the checks that read the tree; its builds and tests run on its batch"
               elif [ "$FORK" != true ] && [ "$FULL_LABEL" != true ]; then
                 batched=$slow
@@ -353,7 +365,7 @@ jobs:
           if [ "$diff" = false ]; then
             # (a full run: everything but the checks of files that only a pull request changes; a timer's run with nothing new: nothing)
             for k in code tests codec engine engineslow versions workflows chart installers plans kernels site sign ibis; do out "$k" "$full"; done
-            for k in deploy docker cpupack winget starlings; do out "$k" false; done
+            for k in deploy docker cpupack winget starlings starlingsos winpaths; do out "$k" false; done
             out fuzz "$nightly"; out platforms "$full"; out metal "$full"
             # The GPU job, every family's logits among it, in every full run (two-hourly where main changed, nightly, by hand): a landing batch runs it by its
             # paths and the logits by theirs (below), so nothing on main goes more than two hours unchecked on a GPU. Only where a machine of the GPU pool is
@@ -381,15 +393,17 @@ jobs:
               # (a push: what it brought, against main before it; its parent where that is not there to read)
               base=HEAD^1
               if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] && git fetch -q --no-tags --depth=1 origin "$BEFORE" 2> /dev/null; then base=$BEFORE; fi
-              # Main's pushes run one at a time and a newer one supersedes one still waiting (the workflow's `concurrency`), and a run that failed is
-              # followed by more: so a push to main is checked against the newest push to main whose run passed, where it is among main's last 300
-              # commits (else against main before it, as above). Every commit then lies in the range of a run that passed, or of the run that fails.
+              # Main's pushes each start at once (the workflow's `concurrency`), and a run that failed is followed by more: so a push to main is checked
+              # against the newest earlier push to main whose run passed or is still going (queued or in progress: its own range is its to check, and
+              # a failure there opens the issue), where it is among main's last 300 commits (else against main before it, as above). Every commit then
+              # lies in the range of a run that passed, of one still going, or of the run that fails. (A run cancelled after this one read it leaves its
+              # range to the next full run.)
               # Fails closed: where that push cannot be read or found (the API, an empty answer, a commit past the 300), the run reads every file as
               # changed (against the empty tree) and so runs every check its paths could ask for.
               empty=4b825dc642cb6eb9a060e54bf8d69288fbee4904
               if ! git fetch -q --no-tags --depth=300 origin "$GITHUB_SHA" 2> /dev/null; then
                 base=$empty; echo "::notice::main's history could not be fetched: every check by its paths"
-              elif ! green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2> /dev/null); then
+              elif ! green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=50" --jq "[.workflow_runs[] | select(.id < $GITHUB_RUN_ID and (.conclusion == \"success\" or .status != \"completed\"))][0].head_sha // empty" 2> /dev/null); then
                 base=$empty; echo "::notice::main's last push whose run passed could not be read: every check by its paths"
               elif ! [[ "$green" =~ ^[0-9a-f]{40}$ ]]; then
                 base=$empty; echo "::notice::no push to main whose run passed was found: every check by its paths"
@@ -461,6 +475,25 @@ jobs:
           star=false
           if has '^starlings/' || reach starlings-cli || reach starlings-core || reach starlings-adapters || reach starlings-protocol || reach starlings-security; then star=true; fi
           out starlings "$star"
+          # A landing batch's gate also runs what only showed on main after the merge before (issue 1371): where it changes Starlings or the cluster's
+          # files (Starlings' crates, and the engine's stage loader that glyd cluster's stage daemons run, glyd-engine/src/dynamic/range.rs), Starlings
+          # built and unit-tested on Windows and macOS (starlings-os) and the GPU job's checks of glyd cluster through real engine processes alone (scope
+          # cluster; the rest of the GPU job still runs after the merge); where it changes the engine's download, file or path code (hub.rs, gguf*.rs,
+          # quantized.rs, net.rs, glyd-net, or a line with cfg(windows) or cfg(unix) in the diff of a Rust file of the engine, the program or glyd-net), the
+          # Windows release build's tests of it (windows-paths). Not on a full run (it runs all of them) nor on a fork's pull request (gated whole).
+          batch=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$FORK" != true ] && [ "$full" != true ] && [[ "$HEAD_REF" == land/* ]]; then batch=true; fi
+          cluster=false
+          if [ "$star" = true ] || has '^glyd-engine/src/dynamic/range\.rs$'; then cluster=true; fi
+          gatecluster=false
+          if [ "$batch" = true ] && [ "$cluster" = true ]; then out starlingsos true; gatecluster=true; else out starlingsos false; fi
+          # (.github/scripts/winwords.sh: the filters, `all`, `none`, or nothing; a path the author chose never becomes a word of its own; fails closed: all)
+          winwords=$(bash .github/scripts/winwords.sh "$base" < "$RUNNER_TEMP/changed") || winwords=all
+          if [ "$batch" = true ] && [ -n "$winwords" ]; then
+            out winpaths true; echo "winwords=$winwords" >> "$GITHUB_OUTPUT"; echo "winwords=$winwords"
+          else
+            out winpaths false
+          fi
           # The checks of files a pull request changes, not repeated on main: the container images (built from the latest release's files), the CPU pack
           # (a release's checkpoint against the engine's description of it), the release signing, the winget manifests.
           pr=false; [ "$GITHUB_EVENT_NAME" != push ] && pr=true
@@ -484,18 +517,23 @@ jobs:
           case "$GITHUB_EVENT_NAME" in
             pull_request)
               if [ "$FORK" != true ] && [[ "$HEAD_REF" == land/* ]]; then
-                if has "$gpu_paths" || [ "$lock_engine" = true ]; then gpu=true; fi
+                # (a landing batch: the GPU job's cluster checks alone, where it changes Starlings or the cluster's files (gatecluster, above); the rest
+                # of the GPU job after the merge)
+                gpu=$gatecluster
               else
                 gpu=$GPU_LABEL
               fi ;;
-            push) if has "$gpu_paths" || [ "$lock_engine" = true ]; then gpu=true; fi ;;
+            push)
+              if has "$gpu_paths" || [ "$lock_engine" = true ]; then gpu=true
+              # (a change that reaches Starlings or the cluster's files and not the engine: the GPU job's checks of glyd cluster alone; not again where
+              # the range is landing batches' merges alone (`batched`): each batch's gate ran them on its tree)
+              elif [ "$cluster" = true ] && [ -z "$batched" ]; then gpu=true
+              fi ;;
           esac
-          # (a change that reaches Starlings and not the engine: the GPU job's checks of glyd cluster through real engine processes alone, after the merge
-          # as the rest; a change that reaches the engine runs them with everything else)
-          if [ "$gpu" = false ] && [ "$star" = true ] && { [ "$GITHUB_EVENT_NAME" = push ] || [[ "$HEAD_REF" == land/* ]]; }; then
-            gpu=true; echo "gpuscope=cluster" >> "$GITHUB_OUTPUT"; echo "gpuscope=cluster"
+          [ "$GPU_ON" = true ] || { gpu=false; gatecluster=false; }
+          if [ "$gpu" = true ] && { [ "$gatecluster" = true ] || ! { has "$gpu_paths" || [ "$lock_engine" = true ]; }; }; then
+            echo "gpuscope=cluster" >> "$GITHUB_OUTPUT"; echo "gpuscope=cluster"
           fi
-          [ "$GPU_ON" = true ] || gpu=false
           out gpu "$gpu"
           # (a pull request labeled `gpu` outside a batch runs them all, as by hand)
           if [ "$gpu" = true ] && { has "$logits_paths" || [ "$lock_engine" = true ] || { [ "$GITHUB_EVENT_NAME" = pull_request ] && [[ "$HEAD_REF" != land/* ]]; }; }; then out gpulogits true; else out gpulogits false; fi
@@ -629,6 +667,7 @@ jobs:
           bash .github/scripts/ci-result.sh --selftest
           bash .github/scripts/main-checks.sh selftest
           bash .github/scripts/crates.sh --selftest
+          bash .github/scripts/winwords.sh --selftest
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
@@ -2092,6 +2131,121 @@ jobs:
           exe=""; [ "$RUNNER_OS" = Windows ] && exe=.exe
           target/ci/glyd-engine$exe --version
 
+  # A landing batch that changes the engine's download, file or path code (`changes`: winpaths; hub.rs, gguf*.rs, quantized.rs, net.rs, glyd-net, or a
+  # cfg(windows)/cfg(unix) line in a Rust file's diff): the Windows release build's tests of that code in its gate, as the full run's Windows job runs them
+  # (the release build, --no-default-features), but of the changed modules' tests alone (`winwords`; the program's, the store's and glyd-gpu's unit tests
+  # always). Issue 1371: a download that made a folder failed on Windows only, found on main six hours after its batch merged. On GitHub's Windows machine
+  # (2026-12-18, a full run there: the engine's test build 8.6 minutes from main's cache, its 2,148 library tests 18 minutes; a module's tests a minute or two).
+  windows-paths:
+    name: Windows x86_64 (release build, the changed path code's tests)
+    needs: changes
+    if: needs.changes.outputs.winpaths == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97.1"
+      # (the full run's Windows cache, saved from main: the same build, so the dependencies come from it)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: platform-windows-latest-release
+          cache-bin: false
+          save-if: false
+      - name: Build the program and the store
+        shell: bash
+        run: cargo build --profile ci -p glyd --bin glyd && cargo build --profile ci -p glyd-store
+      - name: Unit tests of the codec, the store and glyd-gpu
+        timeout-minutes: 15
+        shell: bash
+        run: cargo test --profile ci -p glyd -p glyd-store -p glyd-gpu --lib --bins
+      - name: The engine's tests of the changed path code (the release build)
+        if: needs.changes.outputs.winwords != 'none'
+        timeout-minutes: 35
+        shell: bash
+        env:
+          WORDS: ${{ needs.changes.outputs.winwords }}
+        run: |
+          # (each word a filter of its own, as an array with globbing off; a word that is not a module path's filter runs everything: winwords.sh never
+          # gives one, and nothing here lets one become an option)
+          set -f
+          read -r -a words <<< "$WORDS"
+          for w in "${words[@]}"; do [[ "$w" =~ ^[a-z0-9_]+(::[a-z0-9_]+)*(::)?$ ]] || { echo "::warning::a filter '$w' that is not a module's: all"; words=(); WORDS=all; break; done
+          if [ "$WORDS" = all ] || [ "${#words[@]}" -eq 0 ]; then
+            cargo test --profile ci -p glyd-engine --no-default-features --lib
+          else
+            cargo test --profile ci -p glyd-engine --no-default-features --lib -- "${words[@]}"
+          fi
+
+  # A landing batch that changes Starlings or the cluster's files (`changes`: starlingsos): Starlings built (clippy of every target, default features and
+  # every feature: what failed to build on Windows in issue 1371) and its crates' unit tests run on Windows and macOS, on GitHub's machines, from the
+  # caches Starlings' nightly saves on main (starlings-ci.yml; the same flags, so its build is reused). The nightly still runs every OS in full, the
+  # daemon lifecycle and pipeline among it.
+  starlings-os:
+    name: Starlings on ${{ matrix.os }} (build and unit tests)
+    needs: changes
+    if: needs.changes.outputs.starlingsos == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    env:
+      RUSTFLAGS: -D warnings
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global init.defaultBranch main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The pinned Windows toolchain (Starlings' nightly's cache)
+        if: runner.os == 'Windows'
+        id: wintool
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: |
+            ~/.rustup/toolchains/1.97.1-x86_64-pc-windows-msvc
+            ~/.rustup/update-hashes/1.97.1-x86_64-pc-windows-msvc
+          key: toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+      - if: runner.os != 'Windows' || steps.wintool.outputs.cache-hit != 'true'
+        run: rustup toolchain install 1.97.1 --profile minimal --component clippy
+      # (restored only: a landing batch's cache would be its branch's alone)
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: core-v6-${{ runner.os }}-${{ runner.arch }}-gate-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'starlings/crates/**/Cargo.toml', 'rust-toolchain.toml', '.github/workflows/starlings-ci.yml') }}
+          restore-keys: |
+            core-v6-${{ runner.os }}-${{ runner.arch }}-
+      - name: Lint of every target, default features and every feature (the build)
+        run: |
+          rustup run 1.97.1 cargo clippy -p 'starlings-*' --all-targets --locked -- -D warnings
+          rustup run 1.97.1 cargo clippy -p 'starlings-*' --all-targets --all-features --locked -- -D warnings
+      - name: Unit tests (default features)
+        timeout-minutes: 20
+        run: |
+          umask 077
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # (as the nightly's Windows partitions: the disk does about 25 durable commits a second, so the registry's tests one at a time, and the one
+            # security case alone first)
+            security_case=generation::tests::enrolled_worker_applies_whole_requests_once_and_retains_buffers_until_local_drain
+            STARLINGS_TEST_GENERATION_GATE_TRACE=1 rustup run 1.97.1 cargo test -p starlings-protocol -p starlings-core -p starlings-adapters -p starlings-security --locked -- --exact "$security_case" --nocapture
+            STARLINGS_TEST_REGISTRY_TRACE=1 RUST_TEST_THREADS=1 rustup run 1.97.1 cargo test -p starlings-protocol -p starlings-core -p starlings-adapters -p starlings-security --locked -- --nocapture --skip "$security_case"
+            rustup run 1.97.1 cargo test -p starlings-cli --lib --bins --locked -- --nocapture --test-threads=1
+          else
+            rustup run 1.97.1 cargo test -p 'starlings-*' --locked -- --nocapture
+          fi
+
   # The Rust workspace on its minimum Rust (rust-version in every manifest): what compiles on 1.89 and no newer. The full run's, after the gate.
   msrv:
     name: Minimum Rust version
@@ -2158,7 +2312,7 @@ jobs:
   gate:
     name: Fast gate
     if: always()
-    needs: [changes, check, lint-nodefault, codec, engine, engine-slow, plans, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, gpu, gpu-bench, metal]
+    needs: [changes, check, lint-nodefault, codec, engine, engine-slow, plans, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, starlings-os, windows-paths, gpu, gpu-bench, metal]
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_RUNNER || vars.AWS_RUNNERS) && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-light"]' || needs.changes.outputs.light || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
