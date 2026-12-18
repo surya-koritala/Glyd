@@ -287,7 +287,9 @@ fn open_no_wait(path: &Path) -> std::io::Result<std::fs::File> {
 fn open_words(shown: &str, e: &std::io::Error) -> String {
     #[cfg(unix)]
     if e.raw_os_error() == Some(libc::ELOOP) || e.raw_os_error() == Some(libc::ENOTDIR) {
-        return format!("{shown}: a link (or not a folder), which is not followed: an adapter loaded while the server runs is read only from within its directory");
+        return format!(
+            "{shown}: a link (or not a folder), which is not followed: an adapter loaded while the server runs is read only from within its directory"
+        );
     }
     if e.kind() == std::io::ErrorKind::NotFound {
         return format!("{shown}: no such file (a PEFT adapter's directory holds {CONFIG} and {WEIGHTS})");

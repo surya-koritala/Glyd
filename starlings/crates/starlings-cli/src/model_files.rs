@@ -900,7 +900,10 @@ mod tests {
             .unwrap();
         assert!(!swapped.success(), "the command ran through a link");
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&elsewhere), mode(&elsewhere.join("f"))), (0o775, 0o664));
+        assert_eq!(
+            (mode(&elsewhere), mode(&elsewhere.join("f"))),
+            (0o775, 0o664)
+        );
         fs::remove_file(&blobs).unwrap();
         fs::rename(&kept, &blobs).unwrap();
         // (between the note and its command: a link in the blobs to a file outside, which is not
