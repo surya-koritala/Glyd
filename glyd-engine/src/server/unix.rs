@@ -907,8 +907,11 @@ pub(crate) mod tests {
         }
         let mut c = UnixStream::connect(&p).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        c.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4000\r\n\r\n").unwrap();
-        c.write_all(&[b' '; 2000]).unwrap();
+        // (the head and 1,200 bytes of the body, past the share of 1,000, in one write the socket takes whole, then the answer read: in two writes, under
+        // load, the server's refusal and close came between them and the second write found the socket closed)
+        let mut first = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4000\r\n\r\n".to_vec();
+        first.extend_from_slice(&[b' '; 1200]);
+        c.write_all(&first).unwrap();
         let mut out = String::new();
         let _ = c.read_to_string(&mut out);
         assert!(out.starts_with("HTTP/1.1 503") && out.contains("request bodies"), "{out}");
