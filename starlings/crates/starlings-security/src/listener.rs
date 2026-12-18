@@ -36,6 +36,12 @@ pub const MAX_HANDSHAKES: usize = 8;
 /// machine tries to join.
 pub const MAX_ENROLMENTS: usize = 16;
 pub const MAX_ENROLMENTS_PER_CLIENT: usize = 2;
+/// Admissions a second for all addresses, the most one address takes of them, the admissions kept beyond the window for addresses that
+/// have had none this second, and the addresses counted at once.
+pub const ADMISSIONS_A_SECOND: usize = 32;
+pub const ADMISSIONS_PER_ADDRESS: usize = 8;
+pub const NEWCOMER_ADMISSIONS: usize = 32;
+pub const TRACKED_ADDRESSES: usize = 64;
 /// An unauthenticated enrolment (its TLS handshake and its request) ends within this from its admission; one that stalls or goes
 /// silent is cut and its place freed. Where every place is taken, a client with fewer places may have one closed of the client holding
 /// the most (`ListenerBudget::admit`).
@@ -169,14 +175,35 @@ impl ListenerBudget {
             });
         }
         let (active, rate) = s.peers.get(&ip).copied().unwrap_or_default();
+        // An address's share of the second's admissions: the window divided among the addresses admitted in it, this one counted, never
+        // more than ADMISSIONS_PER_ADDRESS and never less than one. So four addresses cannot use the whole window between them and leave a
+        // fifth none; and an address's first admission of a second is let past the window, up to NEWCOMER_ADMISSIONS more for all newcomers.
+        let others = s.peers.iter().filter(|(a, (_, r))| **a != ip && *r > 0).count();
+        let share = (ADMISSIONS_A_SECOND / (others + 1)).clamp(1, ADMISSIONS_PER_ADDRESS);
         if s.active >= MAX_CONNECTIONS
             || active >= s.per_ip
-            || s.admitted >= 32
-            || rate >= 8
+            || rate >= share
+            || (s.admitted >= ADMISSIONS_A_SECOND && rate > 0)
+            || s.admitted >= ADMISSIONS_A_SECOND + NEWCOMER_ADMISSIONS
             || (handshake && s.handshakes >= MAX_HANDSHAKES)
-            || (!s.peers.contains_key(&ip) && s.peers.len() >= 64)
         {
             return Err(Error::Capacity);
+        }
+        // Room in the address table for a newcomer when it is full: an address with nothing open (it is kept only for its count of this
+        // second) gives its row up, the one with the fewest admissions first. A table full of addresses that each hold a connection has none.
+        if !s.peers.contains_key(&ip) && s.peers.len() >= TRACKED_ADDRESSES {
+            let idle = s
+                .peers
+                .iter()
+                .filter(|(_, (open, _))| *open == 0)
+                .min_by_key(|(_, (_, r))| *r)
+                .map(|(a, _)| *a);
+            match idle {
+                Some(a) => {
+                    s.peers.remove(&a);
+                }
+                None => return Err(Error::Capacity),
+            }
         }
         // An enrolment, every other limit passed: a place of the enrolment budget, or one closed for it.
         if enrolment.is_some() {
@@ -917,6 +944,72 @@ mod tests {
         }
     }
 
+    /// #1192: a few addresses cannot use the whole second's admissions and leave a newcomer none; and an address's share shrinks as more
+    /// addresses come in the same second.
+    #[test]
+    fn a_seconds_admissions_are_shared_among_the_addresses_and_a_newcomer_has_one() {
+        let budget = ListenerBudget::default();
+        let take = |n: u8| {
+            let mut got = 0;
+            while budget.acquire(IpAddr::from([10, 0, 0, n]), false).is_ok() {
+                got += 1;
+                assert!(got <= 64, "no bound");
+            }
+            got
+        };
+        // (each permit is dropped at once: only the rate is held)
+        assert_eq!([take(1), take(2), take(3), take(4)], [ADMISSIONS_PER_ADDRESS; 4]);
+        assert_eq!(budget.0.lock().unwrap().admitted, ADMISSIONS_A_SECOND);
+        // the window is used up: a fifth address still has its one admission, and no second one
+        assert_eq!(take(5), 1);
+        assert_eq!(take(1), 0);
+        // every newcomer after it too, up to the newcomers' own count
+        let later: usize = (6..=40).map(take).sum();
+        assert_eq!(later, NEWCOMER_ADMISSIONS - 1);
+        assert_eq!(take(41), 0);
+        // a share shrinks with the addresses of the second: eight of them get four each
+        let budget = ListenerBudget::default();
+        let mut got = [0usize; 8];
+        for round in 0..8 {
+            for (i, g) in got.iter_mut().enumerate() {
+                if budget.acquire(IpAddr::from([10, 1, 0, i as u8 + 1]), false).is_ok() {
+                    *g += 1;
+                }
+            }
+            let _ = round;
+        }
+        assert_eq!(got.iter().sum::<usize>(), ADMISSIONS_A_SECOND, "{got:?}");
+        assert!(got.iter().all(|g| (1..=ADMISSIONS_PER_ADDRESS).contains(g)), "{got:?}");
+        assert!(got.iter().max().unwrap() - got.iter().min().unwrap() <= 4, "{got:?}");
+    }
+
+    /// #1192: a full address table has room for a newcomer where an address in it has nothing open: that address's row, kept only for
+    /// its count of this second, is given up.
+    #[test]
+    fn a_full_address_table_makes_room_for_a_newcomer_from_an_idle_row() {
+        let budget = ListenerBudget::default();
+        // 31 addresses hold a connection from an earlier second
+        let held: Vec<_> = (1..=31)
+            .map(|n| budget.acquire(IpAddr::from([10, 0, 0, n]), false).unwrap())
+            .collect();
+        budget.0.lock().unwrap().window = Instant::now() - Duration::from_secs(2);
+        // 33 more come and go in this second: the table is full, 31 rows with a connection and 33 with none
+        for n in 1..=33u8 {
+            drop(budget.acquire(IpAddr::from([10, 0, 1, n]), false).unwrap());
+        }
+        assert_eq!(budget.usage().unwrap().tracked_addresses, TRACKED_ADDRESSES);
+        // a newcomer is let in, an idle row making room; the rows that hold a connection all stay
+        let newcomer = budget.acquire(IpAddr::from([10, 0, 2, 1]), false).unwrap();
+        let state = budget.0.lock().unwrap();
+        assert_eq!(state.peers.len(), TRACKED_ADDRESSES);
+        assert!((1..=31).all(|n| state.peers.contains_key(&IpAddr::from([10, 0, 0, n]))));
+        assert!(state.peers.contains_key(&IpAddr::from([10, 0, 2, 1])));
+        drop(state);
+        drop(newcomer);
+        drop(held);
+        assert_eq!(budget.usage().unwrap().connections, 0);
+    }
+
     #[test]
     fn admission_caps_and_release_are_shared() {
         let budget = ListenerBudget::default();
@@ -932,7 +1025,13 @@ mod tests {
         ));
         drop(held);
         assert_eq!(budget.usage().unwrap().connections, 0);
-        // Closing connections does not reset the rate budget.
+        // Closing connections does not reset the rate budget: an address that has had its admission of this second is refused, the
+        // window being used up; one that has had none is still let in (#1192).
+        assert!(matches!(
+            budget.acquire(IpAddr::from([10, 0, 0, 1]), false),
+            Err(Error::Capacity)
+        ));
+        assert!(budget.acquire(IpAddr::from([10, 0, 1, 1]), false).is_ok());
         assert!(matches!(
             budget.acquire(IpAddr::from([10, 0, 1, 1]), false),
             Err(Error::Capacity)
