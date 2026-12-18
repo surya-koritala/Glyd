@@ -1,0 +1,24 @@
+== shapes.png
+transformers 5.27.1 Glm5NextProcessor / Glm5NextImageProcessor: image 500 x 375 (PNG), pixel_values [1008, 1176], grid_thw [1, 28, 36]; the engine: grid [1, 28, 36], 252 tokens, 1185408 values
+values the same as the processor's rounded to bf16: 1185408 of 1185408 (100.0000%); largest difference from its f32 values 0.007543
+the image's tokens in the text: 252 from the processor, 252 from the engine (254 tokens with the marks)
+rc=0
+== photo.jpg
+transformers 5.27.1 Glm5NextProcessor / Glm5NextImageProcessor: image 1024 x 683 (JPEG), pixel_values [3700, 1176], grid_thw [1, 50, 74]; the engine: grid [1, 50, 74], 925 tokens, 4351200 values
+values the same as the processor's rounded to bf16: 4351200 of 4351200 (100.0000%); largest difference from its f32 values 0.007543
+the image's tokens in the text: 925 from the processor, 925 from the engine (927 tokens with the marks)
+rc=0
+== tall.png
+transformers 5.27.1 Glm5NextProcessor / Glm5NextImageProcessor: image 300 x 900 (PNG), pixel_values [1452, 1176], grid_thw [1, 66, 22]; the engine: grid [1, 66, 22], 363 tokens, 1707552 values
+values the same as the processor's rounded to bf16: 1707552 of 1707552 (100.0000%); largest difference from its f32 values 0.007543
+the image's tokens in the text: 363 from the processor, 363 from the engine (365 tokens with the marks)
+rc=0
+== shapes-photo.jpg
+transformers 5.27.1 Glm5NextProcessor / Glm5NextImageProcessor: image 1500 x 1125 (JPEG), pixel_values [8856, 1176], grid_thw [1, 82, 108]; the engine: grid [1, 62, 84], 1302 tokens, 6124608 values
+FAIL: the grids or the sizes differ
+rc=0
+== shapes-photo.jpg at 1337 tokens
+transformers 5.27.1 Glm5NextProcessor / Glm5NextImageProcessor: image 1500 x 1125 (JPEG), pixel_values [5208, 1176], grid_thw [1, 62, 84]; the engine: grid [1, 62, 84], 1302 tokens, 6124608 values
+values the same as the processor's rounded to bf16: 6124608 of 6124608 (100.0000%); largest difference from its f32 values 0.007543
+the image's tokens in the text: 1302 from the processor, 1302 from the engine (1304 tokens with the marks)
+rc=0

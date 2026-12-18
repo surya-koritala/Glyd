@@ -4206,6 +4206,78 @@ pub fn minicpm_v_random(out: &Path) -> Result<()> {
     head_scaled(out, "model.language_model.norm.weight", MINICPM_HEAD)
 }
 
+/// GLM-5.3's small model for its images (`logitsmodel glm-vl`, not a case of the logits checks): `glm::random`'s text model (the toy's shape, bf16)
+/// under the release's wrapper with a vision tower of GLM-5.3's kind after its text tensors: patches of 14 pixels two frames deep, two layers 128 wide
+/// (two heads of 64, an MLP of 256 clamped at 10), the 2 x 2 convolution into the text's 256 and the merger of 512; the image's marks and token at ids
+/// of the toy's vocabulary. The tower's weights U(+-sqrt(3 / columns)), its norms' 0.9 to 1.1 and its biases +-0.1, from a seed of its own.
+pub fn glm_vl_random(out: &Path) -> Result<()> {
+    let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", out.display())));
+    crate::glm::random(out, false, None)?;
+    let path = out.join("config.json");
+    let mut c: Value = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| Error(e.to_string()))?).map_err(|e| Error(e.to_string()))?;
+    let d = c["text_config"]["hidden_size"].as_u64().unwrap_or(256);
+    c["vision_config"] = json!({"attention_bias": true, "attention_dropout": 0.0, "depth": 2, "hidden_act": "silu", "hidden_size": 128, "image_size": 448,
+        "in_channels": 3, "initializer_range": 0.02, "intermediate_size": 256, "model_type": "glm5_next_vision", "num_heads": 2, "out_hidden_size": d,
+        "patch_size": 14, "projection_intermediate_size": 512, "rms_norm_eps": 1e-05, "spatial_merge_size": 2, "swiglu_limit": 10.0,
+        "temporal_patch_size": 2});
+    for (k, v) in [
+        ("image_token_id", 2040),
+        ("video_token_id", 2041),
+        ("image_start_token_id", 2042),
+        ("image_end_token_id", 2043),
+        ("video_start_token_id", 2044),
+        ("video_end_token_id", 2045),
+    ] {
+        c[k] = json!(v);
+    }
+    let text = serde_json::to_string_pretty(&c).map_err(|e| Error(e.to_string()))?;
+    let d = crate::runtime::describe::describe(&c)?;
+    let roles = d.vision.as_ref().ok_or_else(|| Error("the small GLM-5.3 model's config describes no tower".into()))?;
+    let ck = glyd_gpu::safetensors::Checkpoint::open(out).map_err(|e| Error(e.to_string()))?;
+    let mut tensors: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
+    for n in ck.names().map(str::to_string).collect::<Vec<_>>() {
+        let (_, t) = ck.get(&n).ok_or_else(|| Error(format!("no tensor {n}")))?;
+        let (dtype, shape) = (t.dtype.clone(), t.shape.clone());
+        tensors.push((n.clone(), dtype, shape, ck.read(&n).map_err(|e| Error(e.to_string()))?));
+    }
+    drop(ck);
+    let mut r = GLM_VL_SEED;
+    let mut uni = |a: f32, b: f32| {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        a + (b - a) * ((r >> 40) as f32 / (1u64 << 24) as f32)
+    };
+    for (_, src) in roles.own.iter().chain(roles.blocks.iter().flatten()) {
+        let crate::runtime::describe::Source::Tensor(name) = src else { return err(format!("{src:?}: not one tensor")) };
+        let shape = d.shapes.get(name).ok_or_else(|| Error(format!("{name}: no shape")))?;
+        let n: usize = shape.iter().product();
+        let cols = shape.iter().skip(1).product::<usize>().max(1);
+        let (lo, hi) =
+            if name.ends_with("norm.weight") || name.ends_with("layernorm.weight") || name.ends_with("q_norm.weight") || name.ends_with("k_norm.weight") {
+                (0.9, 1.1)
+            } else if name.ends_with(".bias") {
+                (-0.1, 0.1)
+            } else {
+                let a = (3.0 / cols as f32).sqrt();
+                (-a, a)
+            };
+        let w: Vec<u16> = (0..n)
+            .map(|_| {
+                let b = uni(lo, hi).to_bits();
+                ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
+            })
+            .collect();
+        tensors.push((name.clone(), "BF16".into(), shape.iter().map(|&x| x as u64).collect(), crate::weights::as_bytes(&w).to_vec()));
+    }
+    let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, t, s, b)| (n.as_str(), t.as_str(), s.clone(), &b[..])).collect();
+    crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?;
+    io(std::fs::write(&path, text))
+}
+
+/// The seed of `glm_vl_random`'s tower.
+pub const GLM_VL_SEED: u64 = 0x2026_1218_0000_0175;
+
 /// Intern-S2-Mobius's small model, its text model under its wrapper (`interns2_mobius`, the release's: its vision tower left by name and drawn none of):
 /// the Qwen3.5 layout with experts, 1,024 wide, three Gated DeltaNet layers (16 key heads and 32 value heads, as the release has them) and a gated full
 /// attention, each layer with its own gated shared expert of 128; its routers and routed experts two banks of 64 experts of 128 (`num_blocks` 2), 8 a
@@ -6634,12 +6706,12 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "glm-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
                 return write_seeing_files(dir, base)
             }
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, glm-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -6733,6 +6805,21 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
                 "image_mean": [0.48145466, 0.4578275, 0.40821073], "image_std": [0.26862954, 0.26130258, 0.27577711],
                 "image_processor_type": "PixtralImageProcessor", "patch_size": tower("patch_size")?, "resample": 3, "rescale_factor": 1.0 / 255.0,
                 "size": {"longest_edge": 224}}),
+        ),
+        // (GLM-5.3's: the release's template, which writes an image part as its two marks around `<|image|>`; the release's processor settings)
+        "glm-vl" => (
+            include_str!("../tests/fixtures/chat_glm53_tools.jinja"),
+            vec![
+                ("<|begin_of_image|>", id("image_start_token_id")?),
+                ("<|end_of_image|>", id("image_end_token_id")?),
+                ("<|image|>", id("image_token_id")?),
+                ("<|begin_of_video|>", id("video_start_token_id")?),
+                ("<|end_of_video|>", id("video_end_token_id")?),
+                ("<|video|>", id("video_token_id")?),
+            ],
+            json!({"do_rescale": true, "patch_expand_factor": 1, "merge_size": tower("spatial_merge_size")?, "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                "image_std": [0.26862954, 0.26130258, 0.27577711], "temporal_patch_size": tower("temporal_patch_size")?, "patch_size": tower("patch_size")?,
+                "min_image_tokens": 16, "max_image_tokens": 8000, "image_processor_type": "Glm5NextImageProcessor"}),
         ),
         "lfm3-vl" => (
             include_str!("../tests/fixtures/chat_lfm3_vl.jinja"),
@@ -10449,6 +10536,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "qwen35-wide" => qwen35_wide_random(dir),
         "minicpm" => minicpm_random(dir),
         "minicpm-v" => minicpm_v_random(dir),
+        "glm-vl" => glm_vl_random(dir),
         "qwen35moe" => qwen35moe_random(dir),
         "qwen35moe-st" => qwen35moe_stacked(dir, None),
         "dense" => dense_random(dir),

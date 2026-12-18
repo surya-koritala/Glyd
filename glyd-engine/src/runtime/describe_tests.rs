@@ -445,14 +445,14 @@ fn glm53_flash_model() {
 }
 
 /// GLM-5.3-Flash's released config describes its released checkpoint exactly: every tensor of the language model (the experts from
-/// the fixture's runs, the FP8 matrices with their block scales), less the vision tower and the MTP layer.
+/// the fixture's runs, the FP8 matrices with their block scales) and of the vision tower, less the MTP layer.
 #[test]
 fn released_glm53_flash_config() {
     let d = describe(&fixture("glm5_next_config.json")).unwrap();
     let t = fixture("glm5_next_tensors.json");
     let all = names_with_runs(&t);
     let mtp = format!("model.language_model.layers.{}.", d.desc.blocks.len() / 2);
-    let want: BTreeSet<String> = all.into_iter().filter(|n| !n.starts_with("model.visual.") && !n.starts_with(&mtp)).collect();
+    let want: BTreeSet<String> = all.into_iter().filter(|n| !n.starts_with(&mtp)).collect();
     let got = d.names();
     let missing: Vec<_> = want.difference(&got).take(8).collect();
     let extra: Vec<_> = got.difference(&want).take(8).collect();
@@ -11253,4 +11253,60 @@ fn embeddinggemma_2_reads_both_ways_on_the_reference() {
     let want: Vec<f32> = ctx.chunks(16).flat_map(|c| norm(&pl.norm, c, Some(&w), None)).collect();
     assert_eq!(m.per_layer_input(9).unwrap(), want);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GLM-5.3's vision tower (its Flash release's recorded header): patches of 14 two frames deep through a product with a bias, 24 layers of 16 heads of
+/// 64 with their q, k and v one product with a bias, the heads normed and turned by the 2-D rotary, an MLP of 4,096 clamped at 10, the 2 x 2
+/// convolution into the text's 4,096 and the merger of 10,240; the image's tokens at their places in the sequence, `<|image|>` between the template's
+/// marks. Every tensor of it is the checkpoint's at its shape, and the kernels take it. Refused in words: another rotary, a merger's width that is not
+/// the text's, an image token past the vocabulary. The text model alone (`glm5_next_text`) and the toy's config (no tower) read no tower.
+#[test]
+fn glm5_next_describes_its_vision_tower() {
+    use super::kinds::{Downsample, ImagePositions, PatchEmbed, Patches, Splice, TowerLayer, TowerMixer, TowerOut};
+    let h = fixture("headers/GLM-5.3-Flash.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!((t.hidden, t.patches, t.embed), (1024, Patches { channels: 3, patch: 14, frames: 2, merge: 2, frame_major: false }, PatchEmbed::LinearBias));
+    assert_eq!(t.layers, vec![TowerLayer { mixer: TowerMixer::Clamped { heads: 16, theta: 10_000.0, limit: 10.0 }, inter: 4096, eps: 1e-5 }; 24]);
+    assert_eq!(t.projector, TowerOut::Downsample(Downsample { rms_eps: 1e-5, ln_eps: 1e-5, inter: 10_240, limit: 10.0, out: 4096 }));
+    assert_eq!(
+        t.splice,
+        Splice { image_token: 154_854, place: "<|begin_of_image|><|image|><|end_of_image|>", positions: ImagePositions::Sequence, marks: None }
+    );
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    for (layer, role, name) in [
+        (None, "patch", "model.visual.patch_embed.proj.weight"),
+        (None, "proj_merge", "model.visual.downsample.weight"),
+        (None, "proj_mid", "model.visual.merger.up_proj.weight"),
+        (Some(3), "qkv_bias", "model.visual.blocks.3.attn.qkv.bias"),
+        (Some(23), "down_bias", "model.visual.blocks.23.mlp.down_proj.bias"),
+    ] {
+        assert_eq!(roles.tensor(layer, role).unwrap(), name, "{layer:?} {role}");
+    }
+    assert!(!d.unread.iter().any(|u| u == "model.visual."), "{:?}", d.unread);
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let read = d.names();
+    let visual: Vec<_> = table.rows.iter().filter(|r| r.name.starts_with("model.visual.")).collect();
+    assert_eq!(visual.len(), 347);
+    for r in visual {
+        assert!(read.contains(&r.name), "{} is not read", r.name);
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    let with = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = base.clone();
+        f(&mut c);
+        describe(&c).map_err(|e| e.msg)
+    };
+    for (e, word) in [
+        (with(&|c| c["vision_config"]["rope_parameters"] = serde_json::json!({"rope_type": "default"})), "only the axial rotary"),
+        (with(&|c| c["vision_config"]["out_hidden_size"] = 2048.into()), "out_hidden_size 2048"),
+        (with(&|c| c["image_token_id"] = 300_000.into()), "one of the vocabulary's"),
+    ] {
+        assert!(e.as_ref().is_err_and(|e| e.contains(word)), "{word}: {:?}", e.map(|_| ()));
+    }
+    let toy = describe(&fixture("glm5_next_toy_config.json")).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(toy.tower.is_none() && toy.vision.is_none());
 }

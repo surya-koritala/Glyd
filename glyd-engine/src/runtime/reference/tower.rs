@@ -23,6 +23,9 @@ enum Mix {
         o: Vec<f32>,
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
+        /// The q, k and v products' biases, stacked (`TowerMixer::Clamped`'s; else empty), and the output product's.
+        qkv_bias: Vec<f32>,
+        o_bias: Vec<f32>,
     },
     Conv {
         inp: Vec<f32>,
@@ -81,7 +84,21 @@ struct Layer {
     gate: Vec<f32>,
     up: Vec<f32>,
     down: Vec<f32>,
+    /// The MLP's biases (`TowerMixer::Clamped`'s: the gate's, the up's, the down's; else none) and its limit.
+    mlp_bias: Option<[Vec<f32>; 3]>,
+    limit: Option<f32>,
     mix: Mix,
+}
+
+/// GLM-5.3's convolution and merger (`kinds::Downsample`): the 2 x 2 convolution read as a product and its bias, the merger's first product, its
+/// LayerNorm, its gate's and up's products and its last.
+struct GlmProj {
+    merge: Wb,
+    up: Vec<f32>,
+    ln: Wb,
+    gate: Vec<f32>,
+    mid: Vec<f32>,
+    down: Vec<f32>,
 }
 
 /// The tower's weights by its description's roles.
@@ -107,6 +124,8 @@ pub struct RefTower {
     windows: Vec<Window>,
     /// The learned rows before an image's patches (`PatchEmbed::LinearCropTable`; else empty).
     prefix: Vec<f32>,
+    /// GLM-5.3's convolution and merger (`TowerOut::Downsample`; `proj_norm` its RMS norm's weight).
+    glm: Option<Box<GlmProj>>,
 }
 
 /// What `RefTower::run` gives: the rows of the image's tokens (f32 values, bf16 where the rounding is), and the patches' rows after the patch stage and
@@ -146,6 +165,22 @@ impl RefTower {
                             o: get(at, "o", h * h)?,
                             q_norm: get(at, "q_norm", hd)?,
                             k_norm: get(at, "k_norm", hd)?,
+                            qkv_bias: Vec::new(),
+                            o_bias: Vec::new(),
+                        }
+                    }
+                    // (GLM-5.3's: q, k and v one product a third each, every product with a bias)
+                    TowerMixer::Clamped { heads, .. } => {
+                        let (qkv, b) = (get(at, "qkv", 3 * h * h)?, get(at, "qkv_bias", 3 * h)?);
+                        Mix::Attention {
+                            q: qkv[..h * h].to_vec(),
+                            k: qkv[h * h..2 * h * h].to_vec(),
+                            v: qkv[2 * h * h..].to_vec(),
+                            o: get(at, "o", h * h)?,
+                            q_norm: get(at, "q_norm", h / heads)?,
+                            k_norm: get(at, "k_norm", h / heads)?,
+                            qkv_bias: b,
+                            o_bias: get(at, "o_bias", h)?,
                         }
                     }
                     // (Pixtral's: no norm of a head, as many key heads as query heads)
@@ -156,6 +191,8 @@ impl RefTower {
                         o: get(at, "o", h * h)?,
                         q_norm: Vec::new(),
                         k_norm: Vec::new(),
+                        qkv_bias: Vec::new(),
+                        o_bias: Vec::new(),
                     },
                     TowerMixer::GatedConv { kernel } => {
                         Mix::Conv { inp: get(at, "conv_in", 3 * h * h)?, taps: get(at, "conv", h * kernel * kernel)?, out: get(at, "conv_out", h * h)? }
@@ -192,6 +229,8 @@ impl RefTower {
                             gate: Vec::new(),
                             up: Vec::new(),
                             down: Vec::new(),
+                            mlp_bias: None,
+                            limit: None,
                             mix: match layer.mixer {
                                 TowerMixer::WindowMerge { .. } => Mix::Merge(plain),
                                 TowerMixer::Windowed { .. } => Mix::Windowed(plain),
@@ -200,12 +239,20 @@ impl RefTower {
                         });
                     }
                 };
+                let (mlp_bias, limit) = match layer.mixer {
+                    TowerMixer::Clamped { limit, .. } => {
+                        (Some([get(at, "gate_bias", layer.inter)?, get(at, "up_bias", layer.inter)?, get(at, "down_bias", h)?]), Some(limit))
+                    }
+                    _ => (None, None),
+                };
                 Ok(Layer {
                     norm_in: get(at, "norm_in", h)?,
                     norm_ffn: get(at, "norm_ffn", h)?,
                     gate: get(at, "gate", layer.inter * h)?,
                     up: get(at, "up", layer.inter * h)?,
                     down: get(at, "down", h * layer.inter)?,
+                    mlp_bias,
+                    limit,
                     mix,
                 })
             })
@@ -213,6 +260,8 @@ impl RefTower {
         let patch = get(None, "patch", h * t.patches.dim())?;
         let (embed_norm, pos, embed_bias) = match t.embed {
             PatchEmbed::LinearRms { .. } => (get(None, "embed_norm", h)?, Vec::new(), Vec::new()),
+            // (GLM-5.3's: the product's bias alone)
+            PatchEmbed::LinearBias => (get(None, "patch_bias", h)?, Vec::new(), Vec::new()),
             PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } => {
                 (get(None, "patch_bias", h)?, get(None, "pos", side * side * h)?, Vec::new())
             }
@@ -224,6 +273,33 @@ impl RefTower {
         };
         let p = match &t.projector {
             TowerOut::Mlp(p) => p,
+            TowerOut::Downsample(g) => {
+                let (m, out) = (h * t.patches.merge * t.patches.merge, g.out);
+                let glm = GlmProj {
+                    merge: (get(None, "proj_merge", out * m)?, get(None, "proj_merge_bias", out)?),
+                    up: get(None, "proj_up", out * out)?,
+                    ln: (get(None, "proj_merged_norm", out)?, get(None, "proj_merged_norm_bias", out)?),
+                    gate: get(None, "proj_gate", g.inter * out)?,
+                    mid: get(None, "proj_mid", g.inter * out)?,
+                    down: get(None, "proj_down", out * g.inter)?,
+                };
+                return Ok(RefTower {
+                    t: t.clone(),
+                    patch,
+                    embed_norm,
+                    embed_bias,
+                    pos,
+                    layers,
+                    proj_norm: (get(None, "proj_norm", h)?, Vec::new()),
+                    proj_merged: None,
+                    proj_up: (Vec::new(), None),
+                    proj_mid: Vec::new(),
+                    proj_down: (Vec::new(), None),
+                    windows: Vec::new(),
+                    prefix: Vec::new(),
+                    glm: Some(Box::new(glm)),
+                });
+            }
             TowerOut::Shuffle(g) => {
                 let m = h * t.patches.merge * t.patches.merge;
                 let pre = t.embed.prefix();
@@ -244,6 +320,7 @@ impl RefTower {
                     proj_down: (get(None, "proj_down", g.out * g.hidden)?, None),
                     windows: Vec::new(),
                     prefix: if pre > 0 { get(None, "prefix", pre * h)? } else { Vec::new() },
+                    glm: None,
                 });
             }
             TowerOut::Merger(g) => {
@@ -262,6 +339,7 @@ impl RefTower {
                     proj_down: (get(None, "proj_down", g.out * g.hidden)?, Some(get(None, "proj_down_bias", g.out)?)),
                     windows: Vec::new(),
                     prefix: Vec::new(),
+                    glm: None,
                 });
             }
             TowerOut::Adapter(a) => {
@@ -280,6 +358,7 @@ impl RefTower {
                     proj_down: (get(None, "proj_down", a.out * a.hidden)?, None),
                     windows: Vec::new(),
                     prefix: Vec::new(),
+                    glm: None,
                 });
             }
             TowerOut::Windows(w) => {
@@ -326,6 +405,7 @@ impl RefTower {
                     proj_down: none(),
                     windows,
                     prefix: Vec::new(),
+                    glm: None,
                 });
             }
         };
@@ -357,6 +437,7 @@ impl RefTower {
                 proj_down: (get(None, "proj_down", p.out * p.hidden)?, bias("proj_down_bias", p.out)?),
                 windows: Vec::new(),
                 prefix: Vec::new(),
+                glm: None,
             });
         }
         Ok(RefTower {
@@ -373,6 +454,7 @@ impl RefTower {
             proj_down: (get(None, "proj_down", p.out * p.hidden)?, bias("proj_down_bias", p.out)?),
             windows: Vec::new(),
             prefix: Vec::new(),
+            glm: None,
         })
     }
 
@@ -393,6 +475,7 @@ impl RefTower {
             PatchEmbed::LinearRms { eps } => {
                 return Ok(rows(n, |i| rms(&product(&self.patch, None, &patches[i * pd..(i + 1) * pd], r), &self.embed_norm, eps, r)).concat())
             }
+            PatchEmbed::LinearBias => return Ok(rows(n, |i| product(&self.patch, Some(&self.embed_norm), &patches[i * pd..(i + 1) * pd], r)).concat()),
             PatchEmbed::LinearTable { .. } | PatchEmbed::BiasTable { .. } | PatchEmbed::LinearCropTable { .. } => {
                 return err("a patch stage of a resampled table: its image's grid is wanted (`embed_grid`)")
             }
@@ -548,7 +631,7 @@ impl RefTower {
             after.push(x.clone());
         }
         let out = match &t.projector {
-            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) => self.project_grid(&x, gw, r),
+            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => self.project_grid(&x, gw, r),
             TowerOut::Windows(w) => {
                 let mut out = Vec::new();
                 for (k, tap) in w.taps.iter().enumerate() {
@@ -736,9 +819,13 @@ impl RefTower {
         let normed = rows(n, |i| rms(&x[i * h..(i + 1) * h], &layer.norm_in, kind.eps, r));
         let rc = places(gh, gw, t.patches.merge);
         let mixed: Vec<Vec<f32>> = match (&layer.mix, kind.mixer) {
-            (Mix::Attention { q, k, v, o, q_norm, k_norm }, TowerMixer::Attention { .. } | TowerMixer::Axial { .. }) => {
+            (
+                Mix::Attention { q, k, v, o, q_norm, k_norm, qkv_bias, o_bias },
+                TowerMixer::Attention { .. } | TowerMixer::Axial { .. } | TowerMixer::Clamped { .. },
+            ) => {
                 let (heads, kv_heads, theta, axial, pairs) = match kind.mixer {
                     TowerMixer::Attention { heads, kv_heads, theta } => (heads, kv_heads, theta, false, false),
+                    TowerMixer::Clamped { heads, theta, .. } => (heads, heads, theta, false, false),
                     TowerMixer::Axial { heads, theta, interleaved } => (heads, heads, theta, true, interleaved),
                     _ => unreachable!("matched above"),
                 };
@@ -760,10 +847,12 @@ impl RefTower {
                         (a.iter().map(|a| cast(a.lcos())).collect(), a.iter().map(|a| cast(a.lsin())).collect())
                     })
                     .collect();
+                // (a product's bias where the layer has them: q's, k's or v's third of the stacked biases)
+                let bias = |third: usize| (!qkv_bias.is_empty()).then(|| &qkv_bias[third * h..(third + 1) * h]);
                 // each head normed by its own weight, then turned (rotate_half over the head), rounded once
-                let turned = |w: &[f32], norm: &[f32], i: usize| -> Vec<f32> {
+                let turned = |w: &[f32], b: Option<&[f32]>, norm: &[f32], i: usize| -> Vec<f32> {
                     let (c, s) = &rot[i];
-                    product(w, None, &normed[i], r)
+                    product(w, b, &normed[i], r)
                         .chunks(hd)
                         .flat_map(|head| {
                             let y = if norm.is_empty() { head.to_vec() } else { rms(head, norm, kind.eps, r) };
@@ -780,9 +869,9 @@ impl RefTower {
                         })
                         .collect()
                 };
-                let qs = rows(n, |i| turned(q, q_norm, i));
-                let ks = rows(n, |i| turned(k, k_norm, i));
-                let vs = rows(n, |i| product(v, None, &normed[i], r));
+                let qs = rows(n, |i| turned(q, bias(0), q_norm, i));
+                let ks = rows(n, |i| turned(k, bias(1), k_norm, i));
+                let vs = rows(n, |i| product(v, bias(2), &normed[i], r));
                 let scale = (hd as f32).lpowf(-0.5);
                 let att = rows(n, |i| {
                     let mut out = vec![0f32; h];
@@ -814,7 +903,7 @@ impl RefTower {
                     }
                     out
                 });
-                rows(n, |i| product(o, None, &att[i], r))
+                rows(n, |i| product(o, (!o_bias.is_empty()).then_some(&o_bias[..]), &att[i], r))
             }
             (Mix::Conv { inp, taps, out }, TowerMixer::GatedConv { kernel }) => {
                 // the three rows of the input product: the input gate, the output gate, the input
@@ -846,9 +935,10 @@ impl RefTower {
         let x1: Vec<Vec<f32>> = (0..n).map(|i| mixed[i].iter().zip(&x[i * h..(i + 1) * h]).map(|(&m, &x)| rd(x + m)).collect()).collect();
         Ok(rows(n, |i| {
             let xn = rms(&x1[i], &layer.norm_ffn, kind.eps, r);
-            let (g, u) = (product(&layer.gate, None, &xn, r), product(&layer.up, None, &xn, r));
-            let m: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| rd(rd(silu(g)) * u)).collect();
-            product(&layer.down, None, &m, r).iter().zip(&x1[i]).map(|(&d, &x)| rd(x + d)).collect()
+            let b = |k: usize| layer.mlp_bias.as_ref().map(|b| &b[k][..]);
+            let (g, u) = (product(&layer.gate, b(0), &xn, r), product(&layer.up, b(1), &xn, r));
+            let m: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| clamped_silu(g, u, layer.limit, r)).collect();
+            product(&layer.down, b(2), &m, r).iter().zip(&x1[i]).map(|(&d, &x)| rd(x + d)).collect()
         })
         .concat())
     }
@@ -949,6 +1039,23 @@ impl RefTower {
     pub fn project_at(&self, x: &[f32], r: Rounding) -> Vec<f32> {
         let (t, h) = (&self.t, self.t.hidden);
         let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        // (GLM-5.3's: the RMS norm with its weight, the block's channels interleaved through the 2 x 2 convolution and its bias, the merger's product,
+        // its LayerNorm, the GELU, the clamped gated MLP)
+        if let (TowerOut::Downsample(g), Some(p)) = (&t.projector, &self.glm) {
+            let m = t.patches.merge * t.patches.merge;
+            let normed: Vec<f32> = x.chunks(h).flat_map(|row| rms(row, &self.proj_norm.0, g.rms_eps, r)).collect();
+            return rows(x.len() / h / m, |i| {
+                let block = &normed[i * m * h..(i + 1) * m * h];
+                let row: Vec<f32> = (0..h * m).map(|j| block[(j % m) * h + j / m]).collect();
+                let merged = product(&p.merge.0, Some(&p.merge.1), &row, r);
+                let up = product(&p.up, None, &merged, r);
+                let normed: Vec<f32> = layer_norm(&up, &p.ln, g.ln_eps, r).iter().map(|&u| rd(act(crate::runtime::kinds::Act::Gelu, u))).collect();
+                let (gate, mid) = (product(&p.gate, None, &normed, r), product(&p.mid, None, &normed, r));
+                let mlp: Vec<f32> = gate.iter().zip(&mid).map(|(&gt, &u)| clamped_silu(gt, u, Some(g.limit), r)).collect();
+                product(&p.down, None, &mlp, r)
+            })
+            .concat();
+        }
         // (a merger, Hy4's: the RMS norm with its weight, the block's channels interleaved as the adapter's are, two products with their biases and the
         // activation between; its newline rows are `project_grid`'s)
         if let TowerOut::Merger(g) = &t.projector {
@@ -1080,6 +1187,17 @@ pub fn index(gh: usize, gw: usize, merge: usize) -> Vec<usize> {
         at[r * gw + c] = i;
     }
     at
+}
+
+/// A gated MLP's middle: bf16(bf16(silu(gate)) * up), where `limit` says one the gate first clamped above at it and the up to within +-it (GLM-5.3's
+/// `swiglu_limit`), rounded at `r`'s points.
+fn clamped_silu(g: f32, u: f32, limit: Option<f32>, r: Rounding) -> f32 {
+    let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+    let (g, u) = match limit {
+        Some(l) => (g.min(l), u.clamp(-l, l)),
+        None => (g, u),
+    };
+    rd(rd(silu(g)) * u)
 }
 
 /// An RMS norm with a weight: the square mean in f32 (`eps` inside the root), the normed row rounded, then the weight's product rounded (`r`'s points).
