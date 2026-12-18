@@ -24,6 +24,10 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
   thread, the hand-over through the computer's memory as between GPUs) and has run on four A10Gs: Qwen3.8-27B at penguin
   in the planner's four stages served four users at once, each reply the reply alone. How much faster the queue makes a
   long prompt on several GPUs is not measured.
+- Every layer across GPUs serves several users at once as stages do: each GPU holds every user's keys, values and states beside its share of the
+  weights (attention is not split), `serve --users N` holds as many as fit on every GPU (`fit` says where fewer), and each reply is the reply that request
+  gets alone across the GPUs. With its experts in the computer's memory it holds one. Held on small random models with two places of one GPU; on real
+  GPUs see below.
 - With layers split and one user, one GPU works at a time during decode. On datacenter GPUs that reach each other directly (A100, H100, B200), Kimi-K3
   and DeepSeek-V4 put every layer across all of them where no one GPU holds the model, so every GPU works on every token. The
   start checks two gathers of known values and refuses where the GPUs' writes to each other arrive wrong.
@@ -38,6 +42,12 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
   Spark's across four; on four L4s (no peer access either) the same, but Muse Spark's prompt pass differs in the last bits
   (its decode steps do not). The plain dense kind's do not: its prompt's pass differs in the last bits in the `mma`
   layout (an L4's), and every pass does in the `mma12` layout an A10G's plan picks. Nothing about its speed is tuned.
+- More loaders slice their matrices across GPUs: the Qwen3.5 layout (Qwen3.5, 3.6 and 3.8, dense and with experts), GLM-5.3, AliceAI, ERNIE 5.5,
+  Nemotron-H and Qwen4. Experts whose first product applies the activation are split in gate-and-up pairs (each GPU its rows of the gate's half and the
+  same rows of the up's), and experts whose rows do not share out in 64s are held whole on every GPU rather than refused. With two places of one L4,
+  AliceAI's, ERNIE 5.5's, Qwen4's and GLM-5.3's random models give the one-GPU run's logits to the bit; the Qwen3.5 layout's and Nemotron-H's differ
+  in the last bits (up to 0.03 in a logit), as the plain dense kind's prompt pass does, and their greedy replies are the one-GPU replies. The Qwen3.5
+  layout takes it where a development build asks (`GLYD_TP=1`); the planner does not choose it yet.
 
 ### The placement `fit` prints
 
@@ -111,11 +121,14 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
   the other way. `up` and `join` print this table for the machines at hand. Before it says READY, `up` tries every path a
   request takes, both ways, and a closed one stops it, naming the machine, the address and the port.
 - Each machine reads in full only the weight files of its own layers, once the plan is known, where the model came from the
-  Hugging Face cache (`glyd-engine fetch`, or a Hub name): there a weight file's name is the SHA-256 of its bytes. Before
-  the codes each machine reads the small files (config, tokenizer, index) and every weight file's header, and counts each
-  weight file by that name; after the plan each stage reads its own files in full, and its engine reads no other file's
-  tensors. The files the engine names are in its `describe` (`files`). A model in a plain folder is read whole on every
-  machine, as before; `--verify-files` reads every file at every check.
+  Hugging Face cache (`glyd-engine fetch`, or a Hub name) and that cache's `blobs` folder and files only your account (or
+  root) can write, on Linux: there a weight file's name is the SHA-256 of its bytes. This changes what approving a machine
+  means. A machine is approved on the release's names, sizes, small files (config, tokenizer, index) and every weight
+  file's header; the bytes of the layers it runs are checked on that machine after the plan, before they load, and a file
+  whose bytes are wrong is refused then, after the approval, by its name ("the bytes of FILE are not the release's"), and
+  that stage does not start. Its engine reads no other file's tensors. The files the engine names are in its `describe`
+  (`files`). A model in a plain folder, or on macOS or Windows, is read whole on every machine before the codes, as
+  before; `--verify-files` reads every file at every check.
 - Each GPU needs about half the model free (the 27B: about 10 GB) plus 1 GiB.
 - Measurements are in [starlings/benchmarks](https://github.com/surya-koritala/Glyd/tree/main/starlings/benchmarks).
 - One GPU for both halves works and is slower than the whole model: it proves the setup.

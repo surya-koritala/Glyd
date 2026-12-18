@@ -584,6 +584,11 @@ fn a_machine_of_several_gpus_is_one_placement() {
     let (lp, parts, text, _) = plan(&v4, "8xh100");
     assert!(lp.spread.as_ref().unwrap().across && parts.iter().all(|p| p.holds == Holds::Slice { n: 8 }), "{text}");
     assert!(text.contains("a slice of every layer (1/8 of the rows") && text.contains("over their direct links"), "{text}");
+    // (served to four users there: every GPU holds each user's keys, values and states whole beside its slice (#614), each GPU's bytes the plan's)
+    let f = planned(&args(&["fit", &format!("{v4}:penguin"), "--machine", "8xh100", "--users", "4"])).unwrap();
+    let lp4 = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).expect("a plan for four users");
+    let sp4 = lp4.spread.as_ref().unwrap();
+    assert!(sp4.across && lp4.users == 4 && lp4.kv == 4 * 8 * (lp.kv / 8), "{}", lp4.text());
     let (lp, _, text, _) = plan(&v4, &h100_apart);
     assert!(!lp.spread.as_ref().unwrap().across, "{text}");
     let (lp, _, text, _) = plan(&v4, &geforce16);

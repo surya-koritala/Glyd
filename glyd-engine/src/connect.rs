@@ -333,7 +333,10 @@ mod tests {
         // wrong key, none given, or nothing there: none
         assert_eq!(find("127.0.0.1", Some(addr.port()), Some("wrong")), None);
         assert_eq!(find("127.0.0.1", Some(addr.port()), None), None);
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // (a port held by a listener of the test's own that answers nothing, so that no other program can take its number meanwhile)
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = silent.local_addr().unwrap().port();
+        std::thread::spawn(move || silent.incoming().for_each(drop));
         assert_eq!(find("127.0.0.1", Some(free), None), None);
     }
 

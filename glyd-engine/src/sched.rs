@@ -4998,6 +4998,9 @@ pub(crate) mod tests {
         pub voided: usize,
         /// A decode step takes this long (to see when a token reaches its request).
         pub decode_delay: std::time::Duration,
+        /// A model split over several GPUs: each stage's step timer and how long its part of a decode step takes, one after another (the watchdog's
+        /// stages, `server::watchdog::Watch::stage`).
+        pub stages: Vec<(Arc<crate::server::watchdog::StageTimer>, std::time::Duration)>,
         /// The logits of each row of the last step (`row_of` the token it chose), what `logits` gives; the GPU's largest 64 of them where `gpu_top` (else `top` has none: the draws read the row), and how often a row was read.
         pub rows: Vec<Vec<f32>>,
         pub gpu_top: bool,
@@ -5091,6 +5094,7 @@ pub(crate) mod tests {
                 overflow_at: None,
                 voided: 0,
                 decode_delay: std::time::Duration::ZERO,
+                stages: Vec::new(),
                 rows: Vec::new(),
                 gpu_top: false,
                 logit_reads: 0,
@@ -5267,6 +5271,10 @@ pub(crate) mod tests {
         }
         fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
             std::thread::sleep(self.decode_delay);
+            for (timer, took) in &self.stages {
+                let _step = timer.step();
+                std::thread::sleep(*took);
+            }
             self.steps += 1;
             self.decoded.fetch_add(rows.len(), Relaxed);
             if let Some((_, status)) = self.fault.filter(|f| f.0 == self.steps) {

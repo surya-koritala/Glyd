@@ -178,25 +178,48 @@ fn header_digest(file: &mut fs::File, len: u64) -> Result<(u64, Digest), String>
     Ok((bytes, digest))
 }
 
-/// The SHA-256 of a weight file `name` of a model's folder at `path`, as the Hugging Face cache names it, without reading it: a `.safetensors` file
-/// that is a link to a file of a folder `blobs`, whose name is 64 lowercase hex digits (the cache names a large file's blob by the SHA-256 of its bytes,
-/// and Glyd's downloads check it before they name it: glyd-engine/src/hub.rs). None for any other file: it is read.
-fn blob_digest(path: &Path, name: &str) -> Option<Digest> {
+/// The SHA-256 of a weight file `name` (at `path`) of the model in the snapshot folder `model`, as the Hugging Face cache names it, without reading
+/// it: a `.safetensors` file that is a link to a file of this repository's own `blobs` folder (`model` is `REPO/snapshots/REV`, the blob
+/// `REPO/blobs/NAME` once links are resolved), whose name is 64 lowercase hex digits (the cache names a large file's blob by the SHA-256 of its
+/// bytes, and Glyd's downloads check it before they name it: glyd-engine/src/hub.rs), where that folder and the blob are ones only this account
+/// or root can write (`only_ours`, as for a stamp; Linux alone). None for any other file: it is read.
+fn blob_digest(model: &Path, path: &Path, name: &str) -> Option<Digest> {
     if !name.ends_with(".safetensors") || !fs::symlink_metadata(path).ok()?.file_type().is_symlink()
     {
         return None;
     }
+    let snapshots = model.parent()?;
+    if snapshots.file_name()? != "snapshots" {
+        return None;
+    }
+    let blobs = fs::canonicalize(snapshots.parent()?.join("blobs")).ok()?;
     let real = fs::canonicalize(path).ok()?;
-    if real.parent()?.file_name()? != "blobs" {
+    if real.parent()? != blobs || !written_by_us(&blobs) || !written_by_us(&real) {
         return None;
     }
     Digest::try_from(real.file_name()?.to_str()?.to_owned()).ok()
+}
+
+/// Whether only this account or root can write `path` (`only_ours`): never off Linux.
+#[cfg(target_os = "linux")]
+fn written_by_us(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata("/proc/self"), fs::metadata(path)) {
+        (Ok(me), Ok(m)) => only_ours(me.uid(), m.uid(), m.mode()),
+        _ => false,
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn written_by_us(_: &Path) -> bool {
+    false
 }
 
 /// What `sealed` found: the files' bytes and digests, the seal of those that may be kept, and the
 /// files kept open with their stamps (`recheck`).
 pub struct Sealed {
     pub assets: Assets,
+    /// The weight files read in full whose bytes are not the SHA-256 their blob is named by.
+    wrong: Vec<String>,
     /// The weight files not read, each with the blob its name is a link to (`blob_digest`): its digest is the blob's name.
     claimed: Vec<(String, std::path::PathBuf)>,
     /// The files read in full that had no stamp only because their group or others may write
@@ -224,6 +247,7 @@ pub fn sealed_reading(
 ) -> Result<Sealed, String> {
     let mut seal = Seal::new();
     let mut claimed = Vec::new();
+    let mut wrong = Vec::new();
     let mut held = Vec::new();
     let mut writable = Vec::new();
     let mut assets = BTreeMap::new();
@@ -257,9 +281,9 @@ pub fn sealed_reading(
             }
             let claim = match read {
                 Read::All => None,
-                Read::Small => blob_digest(&entry.path(), &key),
+                Read::Small => blob_digest(model, &entry.path(), &key),
                 Read::Own(own) if own.contains(&key) => None,
-                Read::Own(_) => blob_digest(&entry.path(), &key),
+                Read::Own(_) => blob_digest(model, &entry.path(), &key),
             };
             let mut file = fs::File::open(entry.path()).map_err(|e| e.to_string())?;
             let before = file.metadata().map_err(|e| e.to_string())?;
@@ -319,6 +343,10 @@ pub fn sealed_reading(
                     held.push((key.clone(), file, s));
                 }
             }
+            // (a blob read in full whose bytes are not the SHA-256 it is named by: named)
+            if blob_digest(model, &entry.path(), &key).is_some_and(|named| named != hash) {
+                wrong.push(key.clone());
+            }
             assets.insert(key, (before.len(), hash));
         }
     }
@@ -342,6 +370,7 @@ pub fn sealed_reading(
     }
     Ok(Sealed {
         assets,
+        wrong,
         claimed,
         seal,
         held,
@@ -751,9 +780,23 @@ pub fn verify_sealed(
 ) -> Result<Sealed, String> {
     let found = sealed_reading(model, known, read)?;
     if &identity(&found.assets)? != expected {
-        return Err(
-            "model files changed; approve the checkpoint again in a new state directory".into(),
-        );
+        let named: Vec<String> = found
+            .wrong
+            .iter()
+            .take(8)
+            .map(|n| crate::cluster_plan::shown(n, 120))
+            .collect();
+        return Err(match named.is_empty() {
+            true => {
+                "model files changed; approve the checkpoint again in a new state directory".into()
+            }
+            false => format!(
+                "model files changed: the bytes of {} are not the release's (not the SHA-256 \
+                 its name in the Hugging Face cache says); fetch the file again, or approve the \
+                 checkpoint again in a new state directory",
+                named.join(", ")
+            ),
+        });
     }
     Ok(found)
 }
@@ -1317,7 +1360,7 @@ mod tests {
     }
 
     /// A safetensors file of one tensor `w` of `data`'s bytes.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn weights(data: &[u8]) -> Vec<u8> {
         let head = format!(
             r#"{{"w":{{"dtype":"U8","shape":[{n}],"data_offsets":[0,{n}]}}}}"#,
@@ -1330,17 +1373,22 @@ mod tests {
     }
 
     /// A model in the Hugging Face cache's layout: `blobs/` named by each weight file's SHA-256,
-    /// `snapshots/REV/` with the small files and a link to each blob. The snapshot folder.
-    #[cfg(unix)]
+    /// `snapshots/REV/` with the small files and a link to each blob. The snapshot folder. The
+    /// blobs and their folder only this account may write, whatever the umask.
+    #[cfg(target_os = "linux")]
     fn hub_model(root: &Path, weights: &[(&str, Vec<u8>)]) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
         let (blobs, snapshot) = (root.join("blobs"), root.join("snapshots/rev"));
         fs::create_dir_all(&blobs).unwrap();
+        fs::set_permissions(&blobs, fs::Permissions::from_mode(0o755)).unwrap();
         fs::create_dir_all(&snapshot).unwrap();
         fs::write(snapshot.join("config.json"), b"{}").unwrap();
         fs::write(snapshot.join("tokenizer.json"), b"{}").unwrap();
         for (name, bytes) in weights {
             let sha = starlings_protocol::byte_digest(bytes);
             fs::write(blobs.join(sha.as_str()), bytes).unwrap();
+            fs::set_permissions(blobs.join(sha.as_str()), fs::Permissions::from_mode(0o644))
+                .unwrap();
             std::os::unix::fs::symlink(
                 format!("../../blobs/{}", sha.as_str()),
                 snapshot.join(name),
@@ -1352,7 +1400,7 @@ mod tests {
 
     /// A byte changed in the blob of the link `name` of `snapshot` (its last: a tensor's; or its
     /// first, its header's), its name and length kept.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn change_blob(snapshot: &Path, name: &str, header: bool) {
         let blob = fs::canonicalize(snapshot.join(name)).unwrap();
         let mut bytes = fs::read(&blob).unwrap();
@@ -1368,7 +1416,7 @@ mod tests {
     /// read here (and is caught by the stage that reads it), one in its own is caught here; a
     /// byte of any file's header is caught everywhere. A file that is not a blob of the cache is
     /// always read.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_stage_reads_the_files_of_its_layers_and_counts_the_others_by_their_blobs() {
         let root = crate::private_tempdir().unwrap();
@@ -1412,7 +1460,10 @@ mod tests {
         let e = verify_sealed(&model, &truth, None, Read::Own(&theirs))
             .err()
             .unwrap();
-        assert!(e.contains("model files changed"), "{e}");
+        assert!(
+            e.contains("model files changed") && e.contains(&second),
+            "{e}"
+        );
         assert!(verify(&model, &truth).is_err());
         // (a stage's own file changed: refused here)
         change_blob(&model, &second, false);
@@ -1460,6 +1511,71 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// #1316 (the review's case): a weight file's blob name is taken only in the repository's own
+    /// `blobs` folder, where only this account can write it and the blob. A link to a folder of
+    /// that name elsewhere (others may write it, and it holds other bytes), or the repository's
+    /// own folder made writable by its group, is read in full: the digest before the plan is a
+    /// full read's, and the wrong bytes differ there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_blob_name_is_taken_only_in_the_repositorys_own_private_blobs_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::private_tempdir().unwrap();
+        let name = "model-00001-of-00001.safetensors";
+        let model = hub_model(
+            &root.path().join("repo"),
+            &[(name, weights(b"the release"))],
+        );
+        let truth = digest(&model).unwrap();
+        assert_eq!(
+            sealed_reading(&model, None, Read::Small)
+                .unwrap()
+                .claimed
+                .len(),
+            1
+        );
+        // (a link to another folder named `blobs`, which anyone may write, with wrong bytes under
+        // the right blob's name)
+        let outside = root.path().join("elsewhere/blobs");
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o777)).unwrap();
+        let sha = fs::canonicalize(model.join(name)).unwrap();
+        let sha = sha.file_name().unwrap();
+        fs::write(outside.join(sha), weights(b"not the release")).unwrap();
+        fs::remove_file(model.join(name)).unwrap();
+        std::os::unix::fs::symlink(outside.join(sha), model.join(name)).unwrap();
+        let found = sealed_reading(&model, None, Read::Small).unwrap();
+        assert!(found.claimed.is_empty());
+        assert_ne!(identity(&found.assets).unwrap(), truth);
+        // (and in a private folder named `blobs` that is not the repository's own)
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            sealed_reading(&model, None, Read::Small)
+                .unwrap()
+                .claimed
+                .is_empty()
+        );
+        // (the repository's own folder, writable by its group: read)
+        fs::remove_file(model.join(name)).unwrap();
+        std::os::unix::fs::symlink(
+            format!("../../blobs/{}", sha.to_str().unwrap()),
+            model.join(name),
+        )
+        .unwrap();
+        let own = root.path().join("repo/blobs");
+        assert_eq!(
+            sealed_reading(&model, None, Read::Small)
+                .unwrap()
+                .claimed
+                .len(),
+            1
+        );
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o775)).unwrap();
+        let found = sealed_reading(&model, None, Read::Small).unwrap();
+        assert!(found.claimed.is_empty());
+        assert_eq!(identity(&found.assets).unwrap(), truth);
     }
 
     /// #1297: a mismatch names the files that differ, not a prefix of two digests.

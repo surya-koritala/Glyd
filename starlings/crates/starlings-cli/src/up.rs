@@ -1432,12 +1432,16 @@ fn stage_ready(dir: &Path) -> Result<bool> {
         .unwrap_or_default();
     let state = service["state"].as_str().unwrap_or_default();
     if state == "failed" {
-        // (the engine's own words, where it refused, are the log's STAGE_ENGINE_REFUSED line)
+        // (the engine's own words, where it refused, are the log's STAGE_ENGINE_REFUSED line;
+        // the model files' check's, where a file is not the approved one, STAGE_MODEL_FILES's)
         let why = std::fs::read_to_string(dir.join("daemon.log"))
             .unwrap_or_default()
             .lines()
             .rev()
-            .find_map(|l| l.strip_prefix("STAGE_ENGINE_REFUSED "))
+            .find_map(|l| {
+                l.strip_prefix("STAGE_ENGINE_REFUSED ")
+                    .or_else(|| l.strip_prefix("STAGE_MODEL_FILES: "))
+            })
             .map(str::to_owned)
             .or_else(|| service["error"].as_str().map(str::to_owned))
             .unwrap_or_default();
@@ -1476,7 +1480,22 @@ fn enroll_local(coordinator: &Path, role: &str, dir: &Path) -> Result<String> {
             &field(&prepared, "fingerprint=")?,
         ],
     )?;
-    cli(dir, &["cluster", "join", &invite.to_string_lossy()])?;
+    // (#1316: a coordinator that saved the approval past the join's wait takes it back unsent
+    // and keeps the approval: the join is tried again)
+    let mut tries = 0;
+    loop {
+        match cli(dir, &["cluster", "join", &invite.to_string_lossy()]) {
+            Ok(_) => break,
+            Err(e) if e.contains("SECURITY_Transport") && tries < 2 => {
+                tries += 1;
+                println!(
+                    "No answer from this machine's coordinator within a join's wait: its disk may \
+                     be slow to save the approval. Trying again."
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
     Ok(node)
 }
 /// A one-time invitation (five minutes) for `dir`'s node, in the coordinator's directory.
@@ -2508,8 +2527,23 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     );
     println!("Waiting for its approval...");
     let stop = stop_flag()?;
+    let mut said = false;
     wait(&stop, Duration::from_secs(300), "approval", || {
-        cli(&worker, &["cluster", "join", &invitation.to_string_lossy()]).is_ok()
+        match cli(&worker, &["cluster", "join", &invitation.to_string_lossy()]) {
+            Ok(_) => true,
+            // (#1316: a first machine that approved this one but saved the approval past the
+            // join's wait takes it back unsent and answers the next try)
+            Err(e) if e.contains("SECURITY_Transport") && !said => {
+                said = true;
+                println!(
+                    "No answer from the first machine within a join's wait. Where it has \
+                     approved this machine, its disk may be slow to save that: it keeps the \
+                     approval and this machine asks again."
+                );
+                false
+            }
+            Err(_) => false,
+        }
     })?;
     // The invitation is spent (the worker keeps what it needs in its own state).
     let _ = fs::remove_file(&invitation);

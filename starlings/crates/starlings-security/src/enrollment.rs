@@ -280,6 +280,8 @@ pub struct PendingEnrollment {
     ca_hash: String,
     fingerprint: String,
     role: Role,
+    /// When its request was read: the joining machine waits transport::TIMEOUT for the answer.
+    received: std::time::Instant,
 }
 impl PendingEnrollment {
     pub fn role(&self) -> Role {
@@ -355,6 +357,7 @@ impl EnrollmentReader {
             ca_hash: self.ca_hash,
             fingerprint,
             role,
+            received: std::time::Instant::now(),
         })
     }
 }
@@ -769,10 +772,46 @@ impl Authority {
         {
             return Err(Error::Denied);
         }
-        let member = self.issue(&pending.request)?;
+        let (member, invitation) = self.issue_keeping(&pending.request)?;
+        // (#1316: an approval saved after the joining machine stopped waiting for its answer, as
+        // on a disk too slow to commit within a join's time, is taken back unsent: the member
+        // removed and its invitation put back as it was, so that the machine's next join, with
+        // the same invitation and key, is answered. Busy tells the caller to keep its approval.)
+        if pending.received.elapsed() + REPLY_MARGIN >= transport::TIMEOUT {
+            self.unissue(&member, &pending.request.token, invitation)?;
+            return Err(Error::Busy);
+        }
         Ok(ApprovedEnrollment { pending, member })
     }
+    /// The member `issue` committed for an answer never sent removed, and the invitation it
+    /// spent (`token`, its expiry and role) put back, in one transaction.
+    fn unissue(
+        &mut self,
+        member: &Member,
+        token: &[u8; 32],
+        (expires, role): (i64, String),
+    ) -> Result<()> {
+        let mut state = self.access.lock()?;
+        let transaction = state
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "DELETE FROM members WHERE node=?1",
+            [member.node.to_string()],
+        )?;
+        transaction.execute(
+            "INSERT INTO invitations VALUES (?1,?2,?3)",
+            (hash(token), expires, role),
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+    #[cfg(test)]
     fn issue(&mut self, request: &Request) -> Result<Member> {
+        self.issue_keeping(request).map(|(member, _)| member)
+    }
+    /// `issue`, and the invitation it spent: its expiry and role as stored.
+    fn issue_keeping(&mut self, request: &Request) -> Result<(Member, (i64, String))> {
         let current = self.check_clock()?;
         let mut csr = checked_csr(&request.csr)?;
         let mut state = self.access.lock()?;
@@ -783,6 +822,11 @@ impl Authority {
             .database
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let role = invitation_role(&transaction, &request.token, now()?.max(current))?;
+        let invitation: (i64, String) = transaction.query_row(
+            "SELECT expires,role FROM invitations WHERE hash=?1",
+            [hash(&request.token)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let count: i64 = transaction.query_row("SELECT count(*) FROM members", [], |r| r.get(0))?;
         if count >= 64 {
             return Err(Error::Capacity);
@@ -812,7 +856,7 @@ impl Authority {
             [hash(&request.token)],
         )?;
         transaction.commit()?;
-        Ok(member)
+        Ok((member, invitation))
     }
     fn check_clock(&self) -> Result<i64> {
         self.access.checkpoint(true)?;
@@ -861,6 +905,10 @@ pub(crate) fn certificate_params(member: &Member) -> Result<CertificateParams> {
     params.not_after = OffsetDateTime::now_utc() + Duration::days(7);
     Ok(params)
 }
+/// What an answer needs past the commit of its approval to reach a joining machine within its
+/// wait (transport::TIMEOUT from its request): an approval saved later is taken back unsent.
+const REPLY_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub(crate) fn open_database(path: &Path, directory: &PrivateDir) -> Result<Connection> {
     directory.open_file("enrollment.sqlite")?;
     // SQLite needs a path; the verified private directory excludes other principals.
@@ -1437,6 +1485,51 @@ pub(crate) mod tests {
                 .unwrap(),
             64
         );
+    }
+
+    /// #1316: an approval whose save ends past the joining machine's wait (a first machine's disk
+    /// too slow) is taken back unsent and refused as Busy: no member is left, the invitation is
+    /// as it was, and the machine's next join with the same invitation and key is answered.
+    #[test]
+    fn an_approval_saved_too_late_is_taken_back_and_the_next_join_is_answered() {
+        let (_temp, _path, mut authority, files) = setup();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        authority
+            .invite(
+                &files,
+                "invite.json",
+                listener.local_addr().unwrap(),
+                Role::Worker,
+            )
+            .unwrap();
+        let invite = Invitation::load(&files, "invite.json").unwrap();
+        let mut identity = Identity::generate(invite.cluster()).unwrap();
+        let fingerprint = identity.request_fingerprint();
+        let members = authority.trust().unwrap().members.len();
+        let server = thread::spawn(move || {
+            // (the first request's answer saved as if the disk had taken the whole wait)
+            let mut pending = authority
+                .receive_enrollment(listener.accept().unwrap().0)
+                .unwrap();
+            pending.received = std::time::Instant::now()
+                .checked_sub(transport::TIMEOUT)
+                .unwrap();
+            assert_eq!(
+                authority.approve_for_delivery(pending, &fingerprint).err(),
+                Some(Error::Busy)
+            );
+            assert_eq!(authority.trust().unwrap().members.len(), members);
+            let pending = authority
+                .receive_enrollment(listener.accept().unwrap().0)
+                .unwrap();
+            authority.approve(pending, &fingerprint).unwrap();
+            authority
+        });
+        assert!(invite.enroll(&mut identity).is_err());
+        invite.enroll(&mut identity).unwrap();
+        let authority = server.join().unwrap();
+        assert_eq!(identity.role(), Role::Worker);
+        assert_eq!(authority.trust().unwrap().members.len(), members + 1);
     }
 
     #[test]

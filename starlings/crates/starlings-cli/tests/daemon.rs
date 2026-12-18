@@ -5122,7 +5122,9 @@ fn real_pipeline_daemons_generate_through_two_stages_like_the_whole_model() {
     // other, and the answer is still the whole model's (from the model as made). Then a byte
     // changed in a stage's own file: that stage refuses to start.
     let reference_stage = stages[0].clone();
-    let sharded = std::env::var("STARLINGS_RANGE_SHARDED").is_ok_and(|v| v == "1");
+    // (Linux alone: elsewhere a blob's name is never taken, and every stage reads every file)
+    let sharded = cfg!(target_os = "linux")
+        && std::env::var("STARLINGS_RANGE_SHARDED").is_ok_and(|v| v == "1");
     let shard_root = private_tempdir().unwrap();
     let (stages, manifest) = match sharded {
         true => sharded_stages(&engine, &model, stages, shard_root.path()),
@@ -5388,8 +5390,10 @@ fn sharded_stages(
         shards.entry(file).or_default().push((name, t));
     }
     let copy = |at: &Path| -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
         let (blobs, snapshot) = (at.join("blobs"), at.join("snapshots/rev"));
         fs::create_dir_all(&blobs).unwrap();
+        fs::set_permissions(&blobs, fs::Permissions::from_mode(0o755)).unwrap();
         fs::create_dir_all(&snapshot).unwrap();
         for e in fs::read_dir(model).unwrap() {
             let e = e.unwrap();
@@ -5419,6 +5423,8 @@ fn sharded_stages(
             out.extend(body);
             let sha = starlings_protocol::byte_digest(&out);
             fs::write(blobs.join(sha.as_str()), out).unwrap();
+            fs::set_permissions(blobs.join(sha.as_str()), fs::Permissions::from_mode(0o644))
+                .unwrap();
             std::os::unix::fs::symlink(
                 format!("../../blobs/{}", sha.as_str()),
                 snapshot.join(file),
@@ -5965,11 +5971,15 @@ fn pipeline_fake_engine_identical_checkpoints_work_at_different_paths() {
 
 /// One release in the Hugging Face cache's layout under `root` (`blobs/` named by each weight
 /// file's SHA-256, `snapshots/rev/` linking to them): two layers, a file each, and a file of what
-/// no layer holds, named by an index as a release's shards are. The snapshot folder.
-#[cfg(all(feature = "test-backend", unix))]
+/// no layer holds, named by an index as a release's shards are. The snapshot folder. The blobs and
+/// their folder only this account may write, whatever the umask (a blob's name is taken only
+/// there, and only on Linux).
+#[cfg(all(feature = "test-backend", target_os = "linux"))]
 fn hub_release(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
     let (blobs, snapshot) = (root.join("blobs"), root.join("snapshots/rev"));
     fs::create_dir_all(&blobs).unwrap();
+    fs::set_permissions(&blobs, fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir_all(&snapshot).unwrap();
     fs::write(snapshot.join("config.json"), "{}").unwrap();
     fs::write(snapshot.join("tokenizer.json"), "{}").unwrap();
@@ -5988,6 +5998,7 @@ fn hub_release(root: &Path) -> PathBuf {
         let bytes = format!("the weights of {name}");
         let sha = starlings_protocol::byte_digest(bytes.as_bytes());
         fs::write(blobs.join(sha.as_str()), bytes).unwrap();
+        fs::set_permissions(blobs.join(sha.as_str()), fs::Permissions::from_mode(0o644)).unwrap();
         std::os::unix::fs::symlink(format!("../../blobs/{}", sha.as_str()), snapshot.join(name))
             .unwrap();
     }
@@ -6013,7 +6024,7 @@ fn change_blob(model: &Path, name: &str) {
 /// - the same in machine 1's copy: stage 1 reads it, and refuses before its engine loads (caught
 ///   there); stage 0 still starts;
 /// - a byte changed in machine 0's copy of its own file (layer 0): stage 0 refuses (caught here).
-#[cfg(all(feature = "test-backend", unix))]
+#[cfg(all(feature = "test-backend", target_os = "linux"))]
 #[test]
 fn pipeline_fake_engine_each_stage_reads_only_the_files_of_its_layers() {
     use starlings_adapters::partial::glyd;

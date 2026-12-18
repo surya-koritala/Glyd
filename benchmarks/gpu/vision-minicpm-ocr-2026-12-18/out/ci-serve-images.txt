@@ -1,0 +1,414 @@
+== lfm3-vl
+/tmp/tmp.WErU2mRUml/lfm3-vl/config.json: a tower of 4 layers over 128 (convolution, convolution, attention, convolution), rows of 512; 22 steps
+  the patch stage: 3.165e-3 (bound 1e-2)
+  layer 0 (convolution; the reference's own noise 8.0e-3): 2.451e-3 (bound 2e-2)
+  layer 1 (convolution; the reference's own noise 7.1e-3): 3.731e-3 (bound 2e-2)
+  layer 2 (attention; the reference's own noise 4.6e-3): 3.378e-3 (bound 2e-2)
+  layer 3 (convolution; the reference's own noise 7.1e-3): 2.994e-3 (bound 2e-2)
+  the projector: 5.263e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/wide.png: 14 x 20 patches, 70 tokens; each stage on the engine's own input within its bound, the nearest 0.53 of it (the projector 5.263e-3 (bound 1e-2)); the whole tower 1.184e-2 from the reference (6511 of 35840 values the same bits) and 2.457e-2 from the reference in f32, the reference's own noise floor (its rounding points against f32) 2.064e-2; the tower 1 ms, the reference 59 ms
+  the patch stage: 3.448e-3 (bound 1e-2)
+  layer 0 (convolution; the reference's own noise 7.4e-3): 2.463e-3 (bound 2e-2)
+  layer 1 (convolution; the reference's own noise 5.8e-3): 3.597e-3 (bound 2e-2)
+  layer 2 (attention; the reference's own noise 4.4e-3): 6.757e-3 (bound 2e-2)
+  layer 3 (convolution; the reference's own noise 4.9e-3): 2.732e-3 (bound 2e-2)
+  the projector: 5.155e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/tall.png: 26 x 10 patches, 65 tokens; each stage on the engine's own input within its bound, the nearest 0.52 of it (the projector 5.155e-3 (bound 1e-2)); the whole tower 1.031e-2 from the reference (6036 of 33280 values the same bits) and 1.733e-2 from the reference in f32, the reference's own noise floor (its rounding points against f32) 1.750e-2; the tower 1 ms, the reference 54 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 70, 'tall': 65, 'other': 70, 'large': 264}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   lfm3-vl with --exact-replies: text served exactly, images and clips refused in words
+== granite-vision
+/tmp/tmp.WErU2mRUml/granite-vision/config.json: a tower of 4 layers over 128 (plain, plain, plain, plain), rows of 512; 25 steps
+  the patch stage: 5.263e-3 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 4.5e-3): 6.579e-3 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 5.5e-3): 9.756e-3 (bound 2e-2)
+  layer 2 (plain; the reference's own noise 5.0e-3): 4.717e-3 (bound 2e-2)
+  layer 3 (plain; the reference's own noise 4.9e-3): 8.163e-3 (bound 2e-2)
+  window projector 0 (after layer 2, Mean, for the text's layer 0): 7.463e-3 (bound 2e-2)
+  window projector 1 (after layer 4, Mean, for the text's layer 1): 8.230e-3 (bound 2e-2)
+  window projector 2 (after layer 4, Corner(0), for the text's layer 2): 8.811e-3 (bound 2e-2)
+  window projector 3 (after layer 4, Corner(1), for the text's layer 3): 8.000e-3 (bound 2e-2)
+/tmp/tmp.WErU2mRUml/img/wide.png: 12 x 4 patches, 10 tokens; each stage on the engine's own input within its bound, the nearest 0.53 of it (the patch stage 5.263e-3 (bound 1e-2)); the whole tower 1.399e-2 from the reference (4010 of 24576 values the same bits) and 8.930e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.412e-3; the tower 2 ms, the reference 24 ms
+  packed for the text: 4 sets of 10 tokens, 20480 values
+  the patch stage: 5.348e-3 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 5.5e-3): 5.435e-3 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 5.9e-3): 5.495e-3 (bound 2e-2)
+  layer 2 (plain; the reference's own noise 5.3e-3): 9.524e-3 (bound 2e-2)
+  layer 3 (plain; the reference's own noise 5.0e-3): 8.850e-3 (bound 2e-2)
+  window projector 0 (after layer 2, Mean, for the text's layer 0): 7.812e-3 (bound 2e-2)
+  window projector 1 (after layer 4, Mean, for the text's layer 1): 8.197e-3 (bound 2e-2)
+  window projector 2 (after layer 4, Corner(0), for the text's layer 2): 6.897e-3 (bound 2e-2)
+  window projector 3 (after layer 4, Corner(1), for the text's layer 3): 7.463e-3 (bound 2e-2)
+/tmp/tmp.WErU2mRUml/img/tall.png: 12 x 4 patches, 16 tokens; each stage on the engine's own input within its bound, the nearest 0.53 of it (the patch stage 5.348e-3 (bound 1e-2)); the whole tower 1.034e-2 from the reference (4145 of 24576 values the same bits) and 9.051e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 1.117e-2; the tower 2 ms, the reference 22 ms
+  packed for the text: 4 sets of 16 tokens, 32768 values
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 10, 'tall': 16, 'other': 10, 'large': 14}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   granite-vision with --exact-replies: text served exactly, images and clips refused in words
+== minicpm-v
+/tmp/tmp.WErU2mRUml/minicpm-v/config.json: a tower of 4 layers over 128 (plain, plain, window merge, plain), rows of 1024; 19 steps
+  the patch stage: 1.510e-4 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 6.2e-3): 1.000e-2 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 5.6e-3): 8.130e-3 (bound 2e-2)
+  layer 2 (window merge; the reference's own noise 5.7e-3): 8.658e-3 (bound 2e-2)
+  layer 3 (plain; the reference's own noise 7.0e-3): 9.756e-3 (bound 2e-2)
+  the projector: 2.242e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/wide.png: 1008 x 1 patches, 63 tokens; each stage on the engine's own input within its bound, the nearest 0.50 of it (layer 0 (plain; the reference's own noise 6.2e-3) 1.000e-2 (bound 2e-2)); the whole tower 6.726e-3 from the reference (18276 of 64512 values the same bits) and 5.567e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 5.546e-3; the tower 3 ms, the reference 480 ms
+  the patch stage: 1.215e-6 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 6.5e-3): 1.053e-2 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 5.1e-3): 8.197e-3 (bound 2e-2)
+  layer 2 (window merge; the reference's own noise 6.0e-3): 8.264e-3 (bound 2e-2)
+  layer 3 (plain; the reference's own noise 5.7e-3): 9.346e-3 (bound 2e-2)
+  the projector: 3.846e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/tall.png: 1040 x 1 patches, 65 tokens; each stage on the engine's own input within its bound, the nearest 0.53 of it (layer 0 (plain; the reference's own noise 6.5e-3) 1.053e-2 (bound 2e-2)); the whole tower 5.769e-3 from the reference (18119 of 66560 values the same bits) and 5.307e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 4.759e-3; the tower 3 ms, the reference 490 ms
+  the patch stage: 5.708e-4 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 6.0e-3): 9.569e-3 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 5.6e-3): 7.937e-3 (bound 2e-2)
+  layer 2 (window merge; the reference's own noise 6.2e-3): 7.905e-3 (bound 2e-2)
+  layer 3 (plain; the reference's own noise 5.3e-3): 8.439e-3 (bound 2e-2)
+  the projector: 4.505e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/large.png: 3104 x 1 patches, 194 tokens; each stage on the engine's own input within its bound, the nearest 0.48 of it (layer 0 (plain; the reference's own noise 6.0e-3) 9.569e-3 (bound 2e-2)); the whole tower 9.050e-3 from the reference (54630 of 198656 values the same bits) and 8.067e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 6.207e-3; the tower 4 ms, the reference 1114 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 63, 'tall': 65, 'other': 63, 'large': 194}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   minicpm-v with --exact-replies: text served exactly, images and clips refused in words
+== minicpm-ocr
+/tmp/tmp.WErU2mRUml/minicpm-ocr/config.json: a tower of 3 layers over 128 (plain, plain, plain), rows of 1024; 17 steps
+  the patch stage: 2.222e-3 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 6.9e-3): 1.449e-2 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 6.2e-3): 1.111e-2 (bound 2e-2)
+  layer 2 (plain; the reference's own noise 5.4e-3): 8.850e-3 (bound 2e-2)
+  the projector: 4.505e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/wide.png: 1064 x 1 patches, 266 tokens; each stage on the engine's own input within its bound, the nearest 0.72 of it (layer 0 (plain; the reference's own noise 6.9e-3) 1.449e-2 (bound 2e-2)); the whole tower 9.009e-3 from the reference (65445 of 272384 values the same bits) and 7.778e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 9.534e-3; the tower 3 ms, the reference 479 ms
+  the patch stage: 1.087e-3 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 6.8e-3): 8.446e-3 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 6.7e-3): 1.099e-2 (bound 2e-2)
+  layer 2 (plain; the reference's own noise 5.4e-3): 8.850e-3 (bound 2e-2)
+  the projector: 4.348e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/tall.png: 1080 x 1 patches, 270 tokens; each stage on the engine's own input within its bound, the nearest 0.55 of it (layer 1 (plain; the reference's own noise 6.7e-3) 1.099e-2 (bound 2e-2)); the whole tower 8.696e-3 from the reference (64951 of 276480 values the same bits) and 7.058e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.292e-3; the tower 3 ms, the reference 491 ms
+  the patch stage: 1.447e-4 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 7.1e-3): 8.446e-3 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 6.0e-3): 1.047e-2 (bound 2e-2)
+  layer 2 (plain; the reference's own noise 6.0e-3): 8.658e-3 (bound 2e-2)
+  the projector: 4.329e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/large.png: 3048 x 1 patches, 762 tokens; each stage on the engine's own input within its bound, the nearest 0.52 of it (layer 1 (plain; the reference's own noise 6.0e-3) 1.047e-2 (bound 2e-2)); the whole tower 8.658e-3 from the reference (186152 of 780288 values the same bits) and 8.678e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.325e-3; the tower 4 ms, the reference 1321 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 266, 'tall': 270, 'other': 266, 'large': 762}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   minicpm-ocr with --exact-replies: text served exactly, images and clips refused in words
+== north
+/tmp/tmp.WErU2mRUml/north/config.json: 3 blocks of 2 heads of 64 (128), 256 neurons, a table of 8 a side, rows of 512, deepstack mergers after blocks [0, 1]
+/tmp/tmp.WErU2mRUml/north/config.json /tmp/tmp.WErU2mRUml/img/wide.png: 14 x 20 patches, 70 tokens; each stage on the engine's own input within its bound, the nearest 0.59 of it (the merger 5.882e-3 (bound 1e-2)); the whole tower 9.887e-3 from the reference (23681 of 107520 values the same bits), the reference's own noise floor (its rounding points against f32) 7.671e-3; the tower 2 ms, the reference 88 ms
+  each stage: the patches' product and positions 5.13e-3, block 0 1.00e-2, block 1 8.93e-3, block 2 8.66e-3, the merger 5.88e-3, deepstack merger 0 (after block 0) 5.65e-3, deepstack merger 1 (after block 1) 5.75e-3
+/tmp/tmp.WErU2mRUml/north/config.json /tmp/tmp.WErU2mRUml/img/tall.png: 26 x 10 patches, 65 tokens; each stage on the engine's own input within its bound, the nearest 0.62 of it (deepstack merger 0 (after block 0) 6.250e-3 (bound 1e-2)); the whole tower 1.064e-2 from the reference (21877 of 99840 values the same bits), the reference's own noise floor (its rounding points against f32) 7.703e-3; the tower 2 ms, the reference 81 ms
+  each stage: the patches' product and positions 0.00e0, block 0 1.05e-2, block 1 8.55e-3, block 2 8.37e-3, the merger 5.32e-3, deepstack merger 0 (after block 0) 6.25e-3, deepstack merger 1 (after block 1) 5.81e-3
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 70, 'tall': 65, 'other': 70, 'large': 264}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   north with --exact-replies: text served exactly, images and clips refused in words
+== muse
+/tmp/tmp.WErU2mRUml/muse/config.json: a tower of 3 layers over 384 (attention over windows, attention over the image, attention over windows), rows of 1024; 17 steps
+  the patch stage: 3.185e-3 (bound 1e-2)
+  layer 0 (attention over windows; the reference's own noise 5.6e-3): 4.630e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 5.4e-3): 8.621e-3 (bound 2e-2)
+  layer 2 (attention over windows; the reference's own noise 5.1e-3): 3.472e-3 (bound 2e-2)
+  the projector: 5.814e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/wide.png: 16 x 22 patches, 88 tokens; each stage on the engine's own input within its bound, the nearest 0.58 of it (the projector 5.814e-3 (bound 1e-2)); the whole tower 1.012e-2 from the reference (18732 of 90112 values the same bits) and 8.873e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.863e-3; the tower 3 ms, the reference 247 ms
+  the patch stage: 1.712e-3 (bound 1e-2)
+  layer 0 (attention over windows; the reference's own noise 6.3e-3): 5.025e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 5.5e-3): 6.696e-3 (bound 2e-2)
+  layer 2 (attention over windows; the reference's own noise 5.0e-3): 3.846e-3 (bound 2e-2)
+  the projector: 2.762e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/tall.png: 30 x 10 patches, 75 tokens; each stage on the engine's own input within its bound, the nearest 0.33 of it (layer 1 (attention over the image; the reference's own noise 5.5e-3) 6.696e-3 (bound 2e-2)); the whole tower 1.105e-2 from the reference (16278 of 76800 values the same bits) and 8.860e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 9.580e-3; the tower 3 ms, the reference 207 ms
+PASS towercheck
+/tmp/tmp.WErU2mRUml/muse/config.json: an audio tower of 4 stages (patches of [16, 6, 5, 4], widths [128, 128, 128, 256]), 1920 samples a token, rows of 1024; 9 steps
+  stage 0's patch stage: 2.092e-3 (bound 1e-2)
+  stage 0's block 0 (the reference's own noise 4.8e-3): 2.959e-3 (bound 2e-2)
+  stage 1's patch stage: 9.191e-4 (bound 1e-2)
+  stage 1's block 0 (the reference's own noise 3.8e-3): 1.479e-3 (bound 2e-2)
+  stage 2's patch stage: 5.102e-4 (bound 1e-2)
+  stage 2's block 0 (the reference's own noise 3.3e-3): 0.000e0 (bound 2e-2)
+  stage 3's patch stage: 6.404e-5 (bound 1e-2)
+  stage 3's block 0 (the reference's own noise 3.8e-3): 0.000e0 (bound 2e-2)
+  the projection: 3.277e-6 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/tone.wav: 31200 samples, 17 tokens; each step on the engine's own input within its bound, the nearest 0.21 of it (stage 0's patch stage 2.092e-3 (bound 1e-2)); the whole tower 6.711e-3 from the reference and 1.043e-2 from the reference in f32, the reference's own noise floor 9.223e-3; the tower 1 ms, the reference 185 ms
+  stage 0's patch stage: 1.046e-3 (bound 1e-2)
+  stage 0's block 0 (the reference's own noise 4.6e-3): 2.959e-3 (bound 2e-2)
+  stage 1's patch stage: 1.866e-3 (bound 1e-2)
+  stage 1's block 0 (the reference's own noise 4.2e-3): 7.530e-4 (bound 2e-2)
+  stage 2's patch stage: 4.863e-7 (bound 1e-2)
+  stage 2's block 0 (the reference's own noise 4.7e-3): 0.000e0 (bound 2e-2)
+  stage 3's patch stage: 1.822e-6 (bound 1e-2)
+  stage 3's block 0 (the reference's own noise 4.1e-3): 4.223e-4 (bound 2e-2)
+  the projection: 1.678e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/low.wav: 24000 samples, 13 tokens; each step on the engine's own input within its bound, the nearest 0.19 of it (stage 1's patch stage 1.866e-3 (bound 1e-2)); the whole tower 1.014e-2 from the reference and 7.705e-3 from the reference in f32, the reference's own noise floor 8.017e-3; the tower 1 ms, the reference 142 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 88, 'tall': 75, 'other': 88, 'large': 252}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+a clip's tokens by its length and rate: {'tone': 17, 'hum': 17, 'low': 13, 'wide': 7, 'long': 763}
+PASS the_model_says_it_hears
+PASS a_clip_is_its_tokens_between_its_marks
+PASS clips_at_other_rates_are_resampled
+PASS the_same_clip_twice_is_the_same_reply_and_another_clip_another
+PASS two_clips_and_an_image_in_a_message
+PASS an_audio_url_part_is_the_same_prompt
+PASS a_stream_with_a_clip
+PASS ollamas_images_carry_a_clip
+PASS what_is_not_read_is_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   muse with --exact-replies: text served exactly, images and clips refused in words
+== muse-glimmer
+/tmp/tmp.WErU2mRUml/muse-glimmer/config.json: a tower of 3 layers over 384 (attention over windows, attention over the image, attention over windows), rows of 512; 17 steps
+  the patch stage: 1.603e-3 (bound 1e-2)
+  layer 0 (attention over windows; the reference's own noise 5.5e-3): 4.525e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 5.2e-3): 8.734e-3 (bound 2e-2)
+  layer 2 (attention over windows; the reference's own noise 5.2e-3): 3.378e-3 (bound 2e-2)
+  the projector: 4.310e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/wide.png: 16 x 22 patches, 88 tokens; each stage on the engine's own input within its bound, the nearest 0.44 of it (layer 1 (attention over the image; the reference's own noise 5.2e-3) 8.734e-3 (bound 2e-2)); the whole tower 8.584e-3 from the reference (10747 of 45056 values the same bits) and 7.782e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.731e-3; the tower 3 ms, the reference 246 ms
+  the patch stage: 1.667e-3 (bound 1e-2)
+  layer 0 (attention over windows; the reference's own noise 4.8e-3): 4.115e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 5.7e-3): 8.264e-3 (bound 2e-2)
+  layer 2 (attention over windows; the reference's own noise 4.5e-3): 3.165e-3 (bound 2e-2)
+  the projector: 4.219e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/tall.png: 30 x 10 patches, 75 tokens; each stage on the engine's own input within its bound, the nearest 0.42 of it (the projector 4.219e-3 (bound 1e-2)); the whole tower 8.475e-3 from the reference (8940 of 38400 values the same bits) and 7.765e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.110e-3; the tower 3 ms, the reference 205 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 88, 'tall': 75, 'other': 88, 'large': 252}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   muse-glimmer with --exact-replies: text served exactly, images and clips refused in words
+== hy4-vl
+/tmp/tmp.WErU2mRUml/hy4-vl/config.json: a tower of 2 layers over 384 (attention over the image, attention over the image), rows of 256; 12 steps
+  the patch stage: 1.636e-4 (bound 1e-2)
+  layer 0 (attention over the image; the reference's own noise 6.7e-3): 6.369e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 4.9e-3): 4.310e-3 (bound 2e-2)
+  the projector: 3.067e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/wide.png: 14 x 20 patches, 77 tokens; each stage on the engine's own input within its bound, the nearest 0.32 of it (layer 0 (attention over the image; the reference's own noise 6.7e-3) 6.369e-3 (bound 2e-2)); the whole tower 6.098e-3 from the reference (6596 of 19712 values the same bits) and 7.559e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.953e-3; the tower 2 ms, the reference 159 ms
+  the patch stage: 2.778e-3 (bound 1e-2)
+  layer 0 (attention over the image; the reference's own noise 5.8e-3): 6.061e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 5.7e-3): 8.969e-3 (bound 2e-2)
+  the projector: 3.333e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/tall.png: 26 x 10 patches, 78 tokens; each stage on the engine's own input within its bound, the nearest 0.45 of it (layer 1 (attention over the image; the reference's own noise 5.7e-3) 8.969e-3 (bound 2e-2)); the whole tower 7.500e-3 from the reference (7880 of 19968 values the same bits) and 8.467e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.800e-3; the tower 2 ms, the reference 145 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 77, 'tall': 78, 'other': 77, 'large': 276}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   hy4-vl with --exact-replies: text served exactly, images and clips refused in words
+== mistral-vl
+/tmp/tmp.WErU2mRUml/mistral-vl/config.json: a tower of 2 layers over 640 (attention over the image, attention over the image), rows of 256; 12 steps
+  the patch stage: 1.404e-3 (bound 1e-2)
+  layer 0 (attention over the image; the reference's own noise 4.3e-3): 5.929e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 4.7e-3): 5.769e-3 (bound 2e-2)
+  the projector: 2.941e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/wide.png: 12 x 16 patches, 48 tokens; each stage on the engine's own input within its bound, the nearest 0.30 of it (layer 0 (attention over the image; the reference's own noise 4.3e-3) 5.929e-3 (bound 2e-2)); the whole tower 7.353e-3 from the reference (3057 of 12288 values the same bits) and 7.826e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.816e-3; the tower 3 ms, the reference 493 ms
+  the patch stage: 2.941e-3 (bound 1e-2)
+  layer 0 (attention over the image; the reference's own noise 4.5e-3): 3.922e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 5.0e-3): 3.546e-3 (bound 2e-2)
+  the projector: 3.185e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/tall.png: 16 x 6 patches, 24 tokens; each stage on the engine's own input within its bound, the nearest 0.32 of it (the projector 3.185e-3 (bound 1e-2)); the whole tower 6.967e-3 from the reference (1504 of 6144 values the same bits) and 8.406e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.605e-3; the tower 3 ms, the reference 240 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 48, 'tall': 24, 'other': 48, 'large': 40}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   mistral-vl with --exact-replies: text served exactly, images and clips refused in words
+== nemotron-vl
+/tmp/tmp.WErU2mRUml/nemotron-vl/config.json: a tower of 2 layers over 256 (attention over the image, attention over the image), rows of 2688; 12 steps
+  the patch stage: 1.289e-3 (bound 1e-2)
+  layer 0 (attention over the image; the reference's own noise 5.1e-3): 4.505e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 4.9e-3): 8.403e-3 (bound 2e-2)
+  the projector: 5.682e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/wide.png: 16 x 20 patches, 80 tokens; each stage on the engine's own input within its bound, the nearest 0.57 of it (the projector 5.682e-3 (bound 1e-2)); the whole tower 8.523e-3 from the reference (54400 of 215040 values the same bits) and 8.425e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.297e-3; the tower 2 ms, the reference 193 ms
+  the patch stage: 2.033e-3 (bound 1e-2)
+  layer 0 (attention over the image; the reference's own noise 4.4e-3): 3.759e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 4.6e-3): 7.299e-3 (bound 2e-2)
+  the projector: 2.732e-3 (bound 1e-2)
+/tmp/tmp.WErU2mRUml/img/tall.png: 28 x 10 patches, 70 tokens; each stage on the engine's own input within its bound, the nearest 0.36 of it (layer 1 (attention over the image; the reference's own noise 4.6e-3) 7.299e-3 (bound 2e-2)); the whole tower 8.197e-3 from the reference (49737 of 188160 values the same bits) and 7.325e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.545e-3; the tower 2 ms, the reference 165 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 80, 'tall': 70, 'other': 80, 'large': 252}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   nemotron-vl with --exact-replies: text served exactly, images and clips refused in words
+== granite (text alone)
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   images through towercheck and serve on the small models

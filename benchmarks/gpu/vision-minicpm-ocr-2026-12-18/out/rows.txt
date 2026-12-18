@@ -1,0 +1,14 @@
+Loading weights:   0%|          | 0/779 [00:00<?, ?it/s]Loading weights:  77%|███████▋  | 598/779 [00:00<00:00, 5965.30it/s]Loading weights: 100%|██████████| 779/779 [00:00<00:00, 6038.40it/s]
+note bf16 (774, 1024) 11.5
+shapes bf16 (252, 1024) 16.875
+Loading weights:   0%|          | 0/779 [00:00<?, ?it/s]Loading weights:  19%|█▊        | 146/779 [00:00<00:00, 1442.92it/s]Loading weights:  37%|███▋      | 291/779 [00:00<00:00, 1355.10it/s]Loading weights:  59%|█████▉    | 463/779 [00:00<00:00, 1482.19it/s]Loading weights:  87%|████████▋ | 681/779 [00:00<00:00, 1740.66it/s]Loading weights: 100%|██████████| 779/779 [00:00<00:00, 1564.14it/s]
+note f32 (774, 1024) 11.457071304321289
+shapes f32 (252, 1024) 17.03076934814453
+== note
+engine vs the release's class in f32: largest difference 4.883e-02 of the largest magnitude; cosine of the rows: smallest 0.994708, mean 0.999847
+engine vs the release's class in bf16: largest difference 3.000e-02 of the largest magnitude; cosine of the rows: smallest 0.994901, mean 0.999826
+the release's class: bf16 vs f32 (its noise floor): largest difference 4.065e-02 of the largest magnitude; cosine of the rows: smallest 0.996700, mean 0.999866
+== shapes
+engine vs the release's class in f32: largest difference 2.051e-02 of the largest magnitude; cosine of the rows: smallest 0.994662, mean 0.999833
+engine vs the release's class in bf16: largest difference 2.936e-02 of the largest magnitude; cosine of the rows: smallest 0.992791, mean 0.999775
+the release's class: bf16 vs f32 (its noise floor): largest difference 2.034e-02 of the largest magnitude; cosine of the rows: smallest 0.996635, mean 0.999861

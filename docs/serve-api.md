@@ -33,7 +33,8 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
 - The GPU is the one with the most free memory of those CUDA_VISIBLE_DEVICES shows. The context is `--ctx N` (`--context`);
   without it, what fits, up to 32,768 at a level (served to several users, what fits each of them, at least 4,096). `--users N`
   (4 if not given) is how many requests run at once: 1 to 64 for a model on one GPU, as many as the GPU's memory holds (the server says how many); a model
-  with a draft model, a model split across GPUs, or one with an operation that takes one sequence, runs one request at a time (the others wait in order).
+  over several GPUs (in stages, or every layer across them) as many as every GPU holds beside its part of the model; a model with a draft model, or one with an
+  operation that takes one sequence, runs one request at a time (the others wait in order).
 - The keys and values are in bf16 pages, or in the lossless 12-bit pages where `GLYD_KV=lossless` asks for them (where the model's attention has heads of 128, 256 or 512 channels or is a latent attention, and no draft model runs beside it) and the plan finds that
   they reserve no more than bf16 pages for the context and users asked: both formats are lossless, so the plan never takes a lower level for the 12-bit pages. The plan chooses and the loader
   follows it. The start's `Plan:` line says which (`keys and values in bf16` / `in 12-bit pages`) and `fit --json` has it as `kv_format` (`bf16` or `12-bit`); `/v1/glyd/info`'s `precision.kv` says what was loaded.
@@ -235,6 +236,7 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 | `glyd_gpu_memory_used_bytes{gpu}`, `glyd_gpu_memory_total_bytes{gpu}` | gauge | the computer's GPU memory by `nvidia-smi` (read at most every 5 s; left out where there is none) |
 | `glyd_ready`, `glyd_draining`, `glyd_uptime_seconds`, `glyd_build_info{version,model}` | gauge | the server's own state |
 | `glyd_step_seconds`, `glyd_watchdog_bound_seconds` | gauge | how long the scheduler's round in flight has run (0: none runs), and the step watchdog's bound past which the server ends (0: off) |
+| `glyd_stage_step_seconds` | gauge | a model split across GPUs: how long each stage's step in flight has run (0: none runs), by `stage`, `device` and `layers`; watched against the same bound |
 | `glyd_grammar_compiles_total{outcome}`, `glyd_grammar_cache_hits_total` | counter | grammars of replies compiled (`compiled`, `failed`), and those found in the cache and not compiled again (from the first grammar on) |
 
 `glyd service` answers `/ready` and `/metrics` with its own state (`glyd_service_models_loaded`, requests, refusals, in flight); a model's tokens and latencies are on that model's own `glyd serve`.
@@ -249,8 +251,12 @@ have read 2,048 tokens, else the plan's kept runs on this GPU, else an assumed 2
 turns it off. No request a healthy server takes can make a round pass it: a scheduler's round reads at most a prompt chunk, an embedding request's inputs are
 each a round of their own (and at most `--max-client-batch-size` of them, 2,048, and `--max-client-batch-tokens` tokens, 300,000, in one request), and
 neither a chunk nor an input is longer than the context. The timer runs only around the scheduler's rounds, which begin after the load and the graphs its
-start captures: neither is timed. Each round of a model split across GPUs in one process is timed whole, every stage in it; a model's ranges served by
-processes of their own (`rangeworker`) are not watched. Not run yet: an hour of long prompts on a large node with no watchdog exit.
+start captures: neither is timed. A model split across GPUs in one process (`--split`) runs each stage on a thread of its own, and each stage's step is
+timed there too, against the same bound: the watchdog fires on whichever stage's step passes it, its words and the crash record name that stage (`stage 2 of 4
+(GPU 1, layers 12..24) has run its step 312 s and has not ended it`), and `/metrics` has each stage's step as `glyd_stage_step_seconds{stage,device,layers}`.
+A stage's load is not timed. A model's ranges served by processes of their own under `glyd cluster` are watched by their stage's daemon: each engine call of a
+request is bounded (75 s), and an engine silent past it is ended and started again. Not run yet: an hour of long prompts on a large node with no watchdog
+exit, and a stage stuck on a machine with several GPUs (the stage timers are held by the tests on the made-up model).
 
 Steps. Each step of the scheduler is one model pass: the rows that decode (a token of a sequence each) and the prompt chunks that run with them. Its
 figures are what a fleet planner fits a model of a step's time to (Dynamo's planner reads the same of each step: its time, its prompt tokens and the
@@ -328,6 +334,30 @@ Each client address has a share of what the server holds, so that one cannot tak
 Through `glyd service`, each caller has its own share at the model's server, not one for all: the service sends each request on from this computer's own address with a line `X-Glyd-Caller: ADDRESS KEY TIME MAC`, the caller's address as the service saw it (an IPv6 one by its prefix, as above), the key it matched (a digest, `-` for none), and the MAC of this account's service secret over them, the model's port and the request's id. The model's server reads that line only from this computer's own address and only with a good MAC from the last minute whose key is the request's own; then the request's connection, its body's bytes, its media decoding, a platform request's bytes and a background response's places count in that caller's share, and the access line says that caller's address. Any other such line (from another address, without the secret, for another request or port, stale, or sent twice) is not read and the request counts as its own address's, as before: a program on this computer that reaches the model's server directly is one client, 127.0.0.1. The MAC's key is derived from the secret (an HMAC of a fixed label), not the secret itself. Both the service and the model's server refuse (400) a request whose request line or a header holds a CR, LF or NUL, or whose header line is folded onto the last; the model's server also refuses a head line that does not end in CRLF, so no header can be slipped past the service inside another's value. The service drops any `X-Glyd-Caller` line its own clients send before adding its own, and its own listener holds each address to its share of its connections first. The secret is never sent, and no log line or metric label holds the line.
 
 Behind a proxy or load balancer that is every client's one address (a reverse proxy on the same computer is 127.0.0.1), give `--max-connections-per-address 0 --max-body-bytes-per-address 0`: no share, the proxy's own limits stand for its clients. A request to a route that needs the key, without it, is answered 401 before its body is read, and one with another Host or Origin is refused before its body too: neither holds any of the budget. A request with a repeated or non-numeric `Content-Length`, or with a `Transfer-Encoding`, is refused 400. A client that disconnects while its reply is being made ends the sequence: the engine does not go on generating for nobody. A client that reads slowly holds back the thread that writes its answer (a pipe of 64 chunks sits between them), not memory.
+
+What a request holds in memory, and the whole-server bound. A request's body is counted as it arrives, in its address's share (`--max-body-bytes-per-address`,
+256 MiB) and in the server's whole (1 GiB, whatever the number of addresses: the shares add up with the addresses, the whole does not). A JSON body is
+bounded before any route parses it: at most 2,097,152 values (every number, string, key, array and object counts one; a prompt of token ids is a value a
+token), else 413; nested at most 128 deep, else 400. Its parsed form is counted beside it at 128 bytes a value, where that is 1 MiB or more, in the same
+share and the same whole, until the request is answered (503 `address_bodies` or `bodies` where either is full). What else a request holds beside its body
+and is counted (an embedding's answer, a platform's request) is counted in the whole too. A text is tokenized whole only up to twice the context (at least
+131,072 tokens, the bound of a request for its tokens) and four bytes a token of that: a longer one is refused (400), after a count in pieces of 64 KiB, or
+unread where it is past the bytes, so that tokenizing never holds more than that bound's worth, whatever the text (it holds some hundreds of bytes a token).
+A request that asks for its prompt or input to be truncated (`truncate_prompt_tokens`, `truncation_side`, an embedding's `truncate`) is served past that
+bound: only the side it keeps is tokenized, from a slice of the text that holds the kept tokens and 256 more (cut before a space, grown up to the bound's
+bytes), so the tokens kept are the ones the whole text's tokenization keeps, and a chat drops its oldest turns as before. A text whose slice of the bound's
+bytes holds fewer tokens than are kept (long runs one token covers) is cut by bytes first: what that slice gives is kept. For such a text the count of
+tokens dropped (`truncated.tokens`) is estimated from the slice. Measured on the CPU backend with a small random model, eight requests at once
+on main before these bounds: five million tiny values took the process to 5.1 GiB, a 14 MB prompt text to 36.2 GiB, 400,000 message parts to 12.7 GiB; with them,
+219 MiB, 595 MiB and 549 MiB (refused 413, 400 and 400). Long streams and streams the client left held nothing that stayed.
+
+Memory freed after requests is given back to the system once the server is idle: on Linux with glibc the allocator keeps what a thread frees for that thread,
+and Glyd tells it at start not to give the top of its heaps back (for the load's speed), so after large requests the process would look as large as at their
+peak until requests used that memory again (11.4 GiB after the requests above, on main). A thread looks every 2 s and, where requests were served since and
+none is being answered now (or 30 s have passed with requests throughout), asks the allocator to give the free pages of every arena back (`malloc_trim`): the
+same requests then left 197 MiB. `MALLOC_ARENA_MAX=2` is not needed and does not do this (4.7 GiB stayed with it, and the requests ran slower). An operator
+sees the resident size rise during large requests and fall within a few seconds of the server going idle; a few hundred MB above the size at start can stay
+(memory the allocator cannot give back in whole pages). macOS's and Windows' allocators give memory back themselves.
 
 Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Responses, Ollama's) sends its sequences to the scheduler through `server::Remote`; `glyd-engine/src/engine_api.rs` names that as one request-level interface (`submit` a request, read its `Stream`, `cancel` it, `stats`), which no handler calls yet. The load test (`a_thousand_streaming_connections_all_end_without_an_error`) holds 1,000 streaming connections at once on a scheduler over a CPU fake model: all are answered 200 with their events and their `[DONE]`.
 
@@ -1199,7 +1229,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   inside the thinking is held there, as vLLM holds it (its thinking is then not followed: no budget, no count of it). They do nothing to a regular
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
-  (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
+  (`limits.concurrency`), a model over several GPUs to as many as every GPU holds; a model with a draft model, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
   bit for bit, whatever else runs, for every model on one GPU it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
   experts' products differ in the last bits at several rows), and a request sent back to wait (for room, or for the KV cache made smaller while another
   program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
@@ -2268,5 +2298,6 @@ What an adapter written for a vLLM-like server must do on purpose here (the adap
 - A model across several GPUs gives no memory parts or KV and state
   precision (null); its `engine_bytes` and peak are counted.
 - A Hub name needs the network only where the base model's config.json is not in the Hugging Face cache (and a level's pre-packed repo is not either); offline, serve the directory.
-- A model split across GPUs is served one request at a time.
+- A model over several GPUs serves several requests at once only where every user's keys and values fit beside each GPU's part; with its experts in the
+  computer's memory, one request at a time.
 - The thinking's share of `completion_tokens` is given for the OpenAI chat and Responses replies; the Anthropic and Ollama replies count it in their output tokens and do not give it apart.
