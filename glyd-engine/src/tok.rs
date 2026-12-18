@@ -248,7 +248,7 @@ impl Tok {
             }
             if end < text.len() {
                 // (before a space within the piece's last 256 bytes, where there is one)
-                if let Some(sp) = text[at..end].as_bytes().iter().rev().take(256).position(|b| b.is_ascii_whitespace()) {
+                if let Some(sp) = text.as_bytes()[at..end].iter().rev().take(256).position(|b| b.is_ascii_whitespace()) {
                     end -= sp + 1;
                 }
                 if end <= at {
