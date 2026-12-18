@@ -91,7 +91,6 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `devices` | `--devices LIST` | `GLYD_DEVICES` | a string, or a list | the GPU with the most free memory | The GPUs to use, as the driver numbers them (0,1) |
 | `drain_delay` | `--drain-delay SECS` | `GLYD_DRAIN_DELAY` | an integer | 0 | On SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins |
 | `drain_timeout` | `--drain-timeout SECS` | `GLYD_DRAIN_TIMEOUT` | an integer | 30 | How long a SIGTERM waits for the requests in flight |
-| `embed_batch_wait` | `--embed-batch-wait MS` | `GLYD_EMBED_BATCH_WAIT` | a string | 0 | The longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once |
 | `enable_force_include_usage` | `--enable-force-include-usage` | `GLYD_ENABLE_FORCE_INCLUDE_USAGE` | true or false | off | Every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag) |
 | `enable_log_outputs` | `--enable-log-outputs` | `GLYD_ENABLE_LOG_OUTPUTS` | true or false | off | A line on the standard error with each answer's body (the users' text: replies, tool calls), its first --max-log-len characters (vLLM's flag) |
 | `enable_log_requests` | `--enable-log-requests` | `GLYD_ENABLE_LOG_REQUESTS` | true or false | off | A line on the standard error with each request's body (the users' text: prompts, messages), its first --max-log-len characters; never a header (vLLM's flag) |
@@ -192,7 +191,6 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `chat_template` | a path (from the file's directory where not absolute) | A chat template file (Jinja) in place of the model's own, or for a model that has none |
 | `chat_template_kwargs` | a table (or its JSON as a string) | Default arguments for the chat template, a JSON object ({"enable_thinking": false}); a request's chat_template_kwargs go over them key by key |
 | `context` | an integer | The context window in tokens |
-| `embed_batch_wait` | a string | The longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once |
 | `enable_force_include_usage` | true or false | Every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag) |
 | `exact_replies` | true or false | A request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md) |
 | `fingerprint_mode` | a string | What a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null) |

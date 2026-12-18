@@ -1384,17 +1384,6 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     if let Some(n) = count(&["max-client-batch-tokens"], "tokens of a request's inputs")? {
         b.max_input_tokens = usize::try_from(n).unwrap_or(usize::MAX);
     }
-    if let Some(t) = a.flag("embed-batch-wait") {
-        b.embed_wait = match t.trim().parse::<u64>() {
-            Ok(ms) if ms <= 1000 => std::time::Duration::from_millis(ms),
-            _ => {
-                return Err(Refusal::new(
-                    format!("--embed-batch-wait {t}: not a number of milliseconds up to 1000"),
-                    "Give whole milliseconds, 0 to 1000 (0: a pass of what waits at once)",
-                ))
-            }
-        };
-    }
     if let Some(n) = count(&["max-client-answer-bytes"], "bytes of an embedding, rerank, score or classify answer")? {
         b.max_answer_bytes = usize::try_from(n).unwrap_or(usize::MAX);
     }
@@ -1770,10 +1759,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         p.tell(0);
     }
     let window = step_window.map_or(e.capacity(), |w| w.min(e.capacity()));
-    // (an embedding model's input: one pass where it reads both ways, else what the context holds, and a place past it in either case: what the
-    // engine's own check of an input takes, `dynamic::rows::input_fits`, so that a request is never let in for a pass that refuses it)
+    // (an embedding model's input: one pass where it reads both ways, else what the context holds)
     if let Some(spec) = embedding {
-        spec.set_most(if spec.both_ways { chunk.unwrap_or(window).min(window.saturating_sub(1)) } else { window.saturating_sub(1) });
+        spec.set_most(if spec.both_ways { chunk.unwrap_or(window).min(window) } else { window.saturating_sub(1) });
         let line = match &spec.rank {
             // (a reranker lays out its query and document by its chat template: one with none is refused here, before a request finds it out)
             Some(_) if chat.is_none() => {
