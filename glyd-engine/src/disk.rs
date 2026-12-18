@@ -111,6 +111,13 @@ pub struct DirectFile {
 
 impl DirectFile {
     pub fn open(path: &Path) -> io::Result<DirectFile> {
+        // (a cluster's stage reads only the weight files its machine verified: `glyd_gpu::safetensors::only`)
+        if !glyd_gpu::safetensors::allowed(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{}: a weight file this stage's machine did not verify (not of its layers)", path.display()),
+            ));
+        }
         let (file, direct) = open_uncached(path)?;
         Ok(DirectFile { path: path.to_path_buf(), file, direct, refused: AtomicBool::new(false), plain: OnceLock::new() })
     }
