@@ -61,6 +61,8 @@ fn tokens_of(sh: &Shared, spec: &Spec, inputs: Vec<Input>, prompt: &str, special
         .into_iter()
         .map(|i| {
             let mut t = match i {
+                // (cut where it asks: then only as much of a long text is tokenized as is kept, `Tok::encode_kept`)
+                Input::Text(text) if truncate => sh.tok.encode_kept(&format!("{prompt}{text}"), special, most, false).map_err(|e| (400, e.msg))?.0,
                 Input::Text(text) => sh.tok.encode_with(&format!("{prompt}{text}"), special).map_err(|e| (400, e.msg))?,
                 Input::Ids(t) => {
                     if let Some(&x) = t.iter().find(|&&x| x as usize >= sh.vocab) {
@@ -440,7 +442,14 @@ fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
             "texts" => {
                 let text = x.as_str().ok_or((400, format!("texts[{i}] must be a string")))?;
                 texts.push(jstr(text));
-                sh.tok.encode_with(&format!("{prompt}{text}"), true).map_err(|e| (400, e.msg))?
+                // (cut where it asks: then only as much of a long text is tokenized as is kept, `Tok::encode_kept`)
+                match truncate {
+                    "NONE" => sh.tok.encode_with(&format!("{prompt}{text}"), true).map_err(|e| (400, e.msg))?,
+                    side => {
+                        let keep = max_tokens.unwrap_or(spec.most()).min(spec.most());
+                        sh.tok.encode_kept(&format!("{prompt}{text}"), true, keep, side == "START").map_err(|e| (400, e.msg))?.0
+                    }
+                }
             }
             _ => chat_tokens(sh, named_prompt, content_of(x, i).map_err(|m| (400, m))?)?,
         };
