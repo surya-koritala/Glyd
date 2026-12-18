@@ -663,9 +663,11 @@ encoders (BERT-style models).
   a name the release does not give is 400 with the names it does. The answer is OpenAI's (`object` `list`, `data` with each `embedding` and its `index`,
   `model`, `usage` with `prompt_tokens` and `total_tokens`). An input past what the model takes is 400 with the count.
 - `/v2/embed` (Cohere's form, as vLLM serves it): `texts` (a list of strings) or `inputs` (a list of `{"content": [{"type": "text", "text": ...}, ...]}`,
-  at most 64 parts an input, rendered by the model's chat template as a user message, with a system message of the named prompt); `images` and image
-  parts are 400 (no embedding model here reads images). `input_type` names one of the release's prompts as above: with `texts`, a named prompt is a system
-  message where the model has a chat template, typed before the text otherwise, as vLLM does. `embedding_types`, at most four of `float` (the default),
+  at most 64 parts an input, rendered by the model's chat template as a user message, with a system message of the named prompt, then the tokenizer's
+  special tokens where the template wrote none of its own); `images` and image parts are 400 (no embedding model here reads images). `input_type` names one
+  of the release's prompts as above: with `texts`, the prompt is typed before each text and the tokenizer's special tokens added, as `/v1/embeddings` and
+  the release's sentence-transformers recipe make it, so a text's vector is the same on both routes (vLLM renders the chat template there, which gives
+  EmbeddingGemma 2's prompt and text without its `<bos>` and `<eos>`). `embedding_types`, at most four of `float` (the default),
   `base64`, `binary` and `ubinary` (one bit a dimension, 1 where the value is not negative, eight to a byte from the highest bit; `binary` each byte less
   128; the width a multiple of 8); `output_dimension` as `dimensions` above; `truncate` `END` (the default: the first tokens kept), `START` (the last kept)
   or `NONE` (400 past what the model takes, or past `max_tokens`); `max_tokens` the most tokens kept. The answer is `{"id", "embeddings": {TYPE: [...]},
