@@ -362,7 +362,8 @@ impl Tok {
             if ids.len() >= keep + MARGIN || bytes >= cap {
                 // (the count in all: the slice's tokens a byte, over the whole text)
                 let total = ((ids.len() as f64) * text.len() as f64 / slice.len().max(1) as f64).ceil() as usize;
-                return Ok((cut(ids).0, total.max(keep.min(ids.len()))));
+                let least = keep.min(ids.len());
+                return Ok((cut(ids).0, total.max(least)));
             }
             bytes = bytes.saturating_mul(2).min(cap);
         }
