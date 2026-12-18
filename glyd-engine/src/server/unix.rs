@@ -473,6 +473,13 @@ pub(crate) mod tests {
         let p = d.join("s.sock");
         // (a listener dropped leaves its node: what a process that was killed leaves)
         drop(UnixListener::bind(&p).unwrap());
+        // (a process another test starts in this moment holds a copy of the dropped listener's file until it has exec'd, and the socket answers until then: the case here is
+        // the one nobody answers on, so it is waited for)
+        let t = std::time::Instant::now();
+        while UnixStream::connect(&p).is_ok() {
+            assert!(t.elapsed() < Duration::from_secs(20), "a listener that was dropped still answers");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let old = std::fs::symlink_metadata(&p).unwrap().ino();
         let (live, _) = bind(&p).expect("a socket nobody answers on is replaced");
         assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_socket());
