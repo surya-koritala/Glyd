@@ -134,8 +134,6 @@ Flags:
 .br
 \-\-drain\-timeout SECS
 .br
-\-\-embed\-batch\-wait MS
-.br
 \-\-enable\-force\-include\-usage
 .br
 \-\-enable\-log\-outputs
@@ -461,8 +459,6 @@ Flags:
 \-\-drain\-delay SECS
 .br
 \-\-drain\-timeout SECS
-.br
-\-\-embed\-batch\-wait MS
 .br
 \-\-enable\-force\-include\-usage
 .br
@@ -1168,9 +1164,6 @@ on SIGTERM, /ready answers 503 for this long while requests are still served (a 
 .TP
 .B \-\-drain\-timeout SECS
 how long a SIGTERM waits for the requests in flight
-.TP
-.B \-\-embed\-batch\-wait MS
-the longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once
 .TP
 .B \-\-enable\-force\-include\-usage
 every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)

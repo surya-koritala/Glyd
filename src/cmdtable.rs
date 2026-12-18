@@ -203,7 +203,6 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").global("the GPU with the most free memory").on(&["run", "serve", "batch", "fit", "preflight", "prepare"]),
     Flag::new("drain-delay", "SECS", "on SIGTERM, /ready answers 503 for this long while requests are still served (a load balancer that polls it stops sending), then the drain begins").global("0").on(&["serve", "service"]),
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30").on(&["serve", "service"]),
-    Flag::new("embed-batch-wait", "MS", "the longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once").model("0").on(&["serve", "service"]),
     Flag::new("enable-force-include-usage", "", "every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)").model("off").on(&["serve", "service"]),
     Flag::new("enable-log-outputs", "", "a line on the standard error with each answer's body (the users' text: replies, tool calls), its first --max-log-len characters (vLLM's flag)").global("off").on(&["serve"]),
     Flag::new("enable-log-requests", "", "a line on the standard error with each request's body (the users' text: prompts, messages), its first --max-log-len characters; never a header (vLLM's flag)").global("off").on(&["serve"]),
