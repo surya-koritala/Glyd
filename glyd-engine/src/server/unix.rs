@@ -889,8 +889,13 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(conns.of(crate::server::frontend::UNIX_CLIENT), 3);
-        let (st, out) = ask(&p, &req("GET", "/health", "", ""));
-        assert!(st == 503 && out.contains("from this address") && out.contains("Retry-After: 1"), "{st}: {out}");
+        // (past the share the server answers 503 as it accepts the connection, and lets it go: read before anything is sent, the order that raced
+        // under load, where the request's write found the connection already let go)
+        let mut c = UnixStream::connect(&p).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 503") && out.contains("from this address") && out.contains("Retry-After: 1"), "{out}");
         drop(held.pop());
         let t = std::time::Instant::now();
         while conns.of(crate::server::frontend::UNIX_CLIENT) != 2 {
@@ -922,7 +927,8 @@ pub(crate) mod tests {
     pub(crate) fn ask(p: &Path, request: &str) -> (u16, String) {
         let mut c = UnixStream::connect(p).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        c.write_all(request.as_bytes()).unwrap();
+        // (a server that refused the connection as it accepted it has answered and let it go: the write may find it gone, the answer is still read)
+        let _ = c.write_all(request.as_bytes());
         let mut out = String::new();
         let _ = c.read_to_string(&mut out);
         (out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0), out)
