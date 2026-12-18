@@ -764,9 +764,9 @@ fn enroll_retrying(
     let mut said = false;
     loop {
         match enroll() {
-            Err(e @ (starlings_security::Error::Capacity | starlings_security::Error::Transport))
-                if start.elapsed() + pause < window =>
-            {
+            Err(
+                e @ (starlings_security::Error::Capacity | starlings_security::Error::Transport),
+            ) if start.elapsed() + pause < window => {
                 if !said {
                     eprintln!(
                         "JOIN_RETRY: the coordinator did not take the connection ({e}); trying again every {} s for up to {} s",
@@ -997,6 +997,9 @@ mod join_retry_tests {
             Err(Error::Capacity)
         });
         assert_eq!(r, Err(Error::Capacity));
-        assert!(calls >= 3 && start.elapsed() < Duration::from_secs(2), "{calls} tries");
+        assert!(
+            calls >= 3 && start.elapsed() < Duration::from_secs(2),
+            "{calls} tries"
+        );
     }
 }

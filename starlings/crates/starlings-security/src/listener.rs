@@ -956,7 +956,10 @@ mod tests {
             got
         };
         // (each permit is dropped at once: only the rate is held)
-        assert_eq!([take(1), take(2), take(3), take(4)], [ADMISSIONS_PER_ADDRESS; 4]);
+        assert_eq!(
+            [take(1), take(2), take(3), take(4)],
+            [ADMISSIONS_PER_ADDRESS; 4]
+        );
         assert_eq!(budget.0.lock().unwrap().admitted, ADMISSIONS_A_SECOND);
         // the window is used up: a fifth address still has its one admission, and no second one
         assert_eq!(take(5), 1);
