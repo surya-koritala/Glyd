@@ -12,9 +12,15 @@
 //! takes can make a round pass it: every round is bounded by a pass of the context, and the bound is twenty such passes. The timer runs only around the
 //! scheduler's rounds, which begin after the load and the graphs its start captures: neither is timed. What the timer decides is a function of the times it
 //! is given (`Watch::over`), so that the tests hold it to a made-up clock; the watcher thread gives it the process's.
+//!
+//! A model split over several GPUs in one process (`serve --split`, `dynamic::split`) runs each stage on a thread of its own: each stage's step is timed there
+//! too (`Watch::stage`, a `StageTimer` a stage), against the same bound, so that the watchdog fires on whichever stage's step passes it and says which stage it
+//! is (its GPU and its layers), and `/metrics` has each stage's step (`glyd_stage_step_seconds`). A stage's step is a part of a round, so a stage never passes
+//! the bound before its round would; what the stage timers add is the stage named, in the words, the crash record and the figures. A stage's load is not timed
+//! (its thread times only the commands it runs after it).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// The bound where neither the operator nor the plan says a longer one (SGLang's `watchdog_timeout`).
@@ -52,6 +58,55 @@ pub struct Watch {
     longest: AtomicU64,
     /// The deep probe's last answer and when it was made; the lock is held while a probe runs, so that probes that come meanwhile wait for its answer.
     probe: Mutex<Option<(Duration, Result<(), String>)>>,
+    /// The stages of a model split over several GPUs, each one's step timer (`stage`); a stage that is let go drops out.
+    stages: Mutex<Vec<Weak<StageTimer>>>,
+}
+
+/// One stage's step timer (`Watch::stage`): the stage's own thread begins and ends it around each command it runs.
+pub struct StageTimer {
+    /// The stage in words: `stage K of N (GPU D, layers A..B)`.
+    pub label: String,
+    /// Its number, its GPU and its layers, for `/metrics`.
+    pub stage: usize,
+    pub device: i32,
+    pub layers: (usize, usize),
+    /// When its step in flight began, in milliseconds of `now` plus one; 0: none is in flight.
+    began: AtomicU64,
+}
+
+impl StageTimer {
+    /// A step of the stage begins at `now`.
+    pub fn begin(&self, now: Duration) {
+        self.began.store(ms(now) + 1, Relaxed);
+    }
+
+    /// The step in flight ends.
+    pub fn end(&self) {
+        self.began.store(0, Relaxed);
+    }
+
+    /// How long the step in flight has run at `now`; None: none is in flight.
+    pub fn running(&self, now: Duration) -> Option<Duration> {
+        match self.began.load(Relaxed) {
+            0 => None,
+            b => Some(now.saturating_sub(Duration::from_millis(b - 1))),
+        }
+    }
+
+    /// A step timed from now to the guard's end.
+    pub fn step(&self) -> StageStep<'_> {
+        self.begin(now());
+        StageStep(self)
+    }
+}
+
+/// A stage's step, timed until the guard goes.
+pub struct StageStep<'a>(&'a StageTimer);
+
+impl Drop for StageStep<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
 }
 
 impl Default for Watch {
@@ -64,6 +119,7 @@ impl Default for Watch {
             fired: AtomicBool::new(false),
             longest: AtomicU64::new(0),
             probe: Mutex::new(None),
+            stages: Mutex::new(Vec::new()),
         }
     }
 }
@@ -124,10 +180,32 @@ impl Watch {
         }
     }
 
-    /// How long the round in flight has run at `now`, where that is the bound or more (a bound of zero is off).
+    /// How long the round in flight, or the step of a stage (`stage`), has run at `now`, the longest of them, where that is the bound or more (a bound of
+    /// zero is off).
     pub fn over(&self, now: Duration) -> Option<Duration> {
         let bound = self.bound();
-        self.running(now).filter(|ran| !bound.is_zero() && *ran >= bound)
+        let stage = self.stuck_stage(now).map(|(_, ran)| ran);
+        self.running(now).max(stage).filter(|ran| !bound.is_zero() && *ran >= bound)
+    }
+
+    /// A stage's step timer, for stage `stage` of `of` on GPU `device` holding `layers` (`dynamic::split`): watched as long as the stage holds it.
+    pub fn stage(&self, stage: usize, of: usize, device: i32, layers: (usize, usize)) -> Arc<StageTimer> {
+        let label = format!("stage {} of {of} (GPU {device}, layers {}..{})", stage + 1, layers.0, layers.1);
+        let t = Arc::new(StageTimer { label, stage, device, layers, began: AtomicU64::new(0) });
+        let mut all = self.stages.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&t));
+        t
+    }
+
+    /// The stages watched now (those still held), in the order they were made.
+    pub fn stages(&self) -> Vec<Arc<StageTimer>> {
+        self.stages.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// The stage whose step in flight has run longest at `now`, and how long; None: no stage's step is in flight.
+    pub fn stuck_stage(&self, now: Duration) -> Option<(String, Duration)> {
+        self.stages().iter().filter_map(|t| Some((t.label.clone(), t.running(now)?))).max_by_key(|(_, ran)| *ran)
     }
 
     /// `over`, the first time only: the watchdog fires once.
@@ -236,10 +314,18 @@ pub fn stuck_words(ran: Duration, bound: Duration) -> String {
     }
 }
 
+/// The watchdog's words with the stage whose step has run longest named, where the model is split over several GPUs (`Watch::stuck_stage`).
+pub fn with_stage(words: String, stage: Option<(String, Duration)>) -> String {
+    match stage {
+        Some((label, ran)) => format!("{words}; {label} has run its step {} and has not ended it", secs(ran)),
+        None => words,
+    }
+}
+
 /// A round has run past the bound: the server says so, writes the crash record, and ends with `ui::STEP_HUNG` for its supervisor to start it again (`/ready`
 /// says `stuck` from the moment the watchdog fired; the answers in flight get half a second).
 fn fire(rt: &crate::runtime::context::Context, ran: Duration) {
-    let what = stuck_words(ran, rt.watch.bound());
+    let what = with_stage(stuck_words(ran, rt.watch.bound()), rt.watch.stuck_stage(now()));
     eprintln!("glyd: {what}; the server ends (exit {}) for its supervisor to start it again", crate::ui::STEP_HUNG);
     rt.fail(&what);
     // (the crash record, where the command started one: src/crash.rs; `glyd doctor --report` includes it)
@@ -364,6 +450,75 @@ mod tests {
         assert!(metrics.contains("glyd_watchdog_bound_seconds 0.2\n"), "{metrics}");
         let step: f64 = metrics.lines().find_map(|l| l.strip_prefix("glyd_step_seconds ")).unwrap().parse().unwrap();
         assert!(step >= 0.2, "the round in flight has run past the bound: {step}");
+    }
+
+    /// Several GPUs (#588): each stage's step is watched, on a made-up clock. A stage whose step runs to the bound fires the watchdog though no round is
+    /// timed, the stage that has run longest is the one named, a stage's step that ends is not timed, and a stage let go drops out.
+    #[test]
+    fn each_stages_step_is_watched_and_the_stuck_one_named() {
+        let w = Watch::default();
+        w.set_bound(S(10));
+        let (a, b) = (w.stage(0, 2, 0, (0, 12)), w.stage(1, 2, 1, (12, 24)));
+        assert_eq!(b.label, "stage 2 of 2 (GPU 1, layers 12..24)");
+        assert_eq!((w.over(S(50)), w.stuck_stage(S(50))), (None, None), "no step in flight");
+        a.begin(S(100));
+        a.end();
+        b.begin(S(101));
+        assert_eq!(w.over(S(110)), None);
+        assert_eq!(w.stuck_stage(S(110)), Some((b.label.clone(), S(9))));
+        assert_eq!(w.poll(S(111)), Some(S(10)), "the stage's step at the bound fires, with no round in flight");
+        assert!(w.fired());
+        // (with a round in flight too: the longest is the one that counts, and the stage that has run longest is named)
+        let w = Watch::default();
+        w.set_bound(S(10));
+        let (a, b) = (w.stage(0, 2, 0, (0, 12)), w.stage(1, 2, 1, (12, 24)));
+        w.begin(S(200));
+        a.begin(S(201));
+        b.begin(S(203));
+        assert_eq!(w.over(S(210)), Some(S(10)));
+        let named = with_stage(stuck_words(S(10), w.bound()), w.stuck_stage(S(210)));
+        assert!(named.ends_with("; stage 1 of 2 (GPU 0, layers 0..12) has run its step 9.0 s and has not ended it"), "{named}");
+        assert_eq!(w.stages().len(), 2);
+        drop(a);
+        assert_eq!(w.stages().len(), 1, "a stage let go is not watched");
+        assert_eq!(w.stuck_stage(S(210)).map(|x| x.0), Some(b.label.clone()));
+        // (a step timed by its guard)
+        b.end();
+        {
+            let _step = b.step();
+            assert!(b.running(now()).is_some());
+        }
+        assert_eq!(b.running(now()), None);
+    }
+
+    /// Several GPUs on the made-up model (#588): a model of two stages, the second's part of a decode step made to hang (3 s against a bound of 0.2 s). The
+    /// watchdog fires within the bound and a tick, and its words name the second stage, its GPU and its layers; `/metrics` has each stage's step in flight.
+    #[test]
+    fn a_hung_stage_fires_the_watchdog_and_is_named() {
+        use crate::server::tests::{call, serve_fake_in, Fake};
+        let rt = crate::runtime::context::Context::new();
+        rt.watch.set_bound(Duration::from_millis(200));
+        let mut f = Fake::new(64, 32);
+        // (held here too: the made-up engine that holds them may be let go once the watchdog has failed it, and a stage let go is no longer watched)
+        let held = [rt.watch.stage(0, 2, 0, (0, 12)), rt.watch.stage(1, 2, 1, (12, 24))];
+        f.stages = vec![(held[0].clone(), Duration::from_millis(1)), (held[1].clone(), S(3))];
+        let addr = serve_fake_in(f, None, 1, false, None, &[], rt.clone());
+        let began = Instant::now();
+        std::thread::spawn(move || call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2}"#));
+        let named = || FIRED.lock().unwrap().iter().any(|w| w.contains("; stage 2 of 2 (GPU 1, layers 12..24) has run its step"));
+        while !(rt.watch.fired() && named()) {
+            assert!(began.elapsed() < S(20), "the watchdog did not fire, or did not name the stage: {:?}", FIRED.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(began.elapsed() < S(3), "fired before the stage's step ended: {:?}", began.elapsed());
+        let metrics = ask(addr, "/metrics").1;
+        let stage = |k: &str| -> f64 {
+            let at = format!("glyd_stage_step_seconds{{stage=\"{k}\"");
+            metrics.lines().find(|l| l.starts_with(&at)).and_then(|l| l.rsplit(' ').next()).unwrap_or_else(|| panic!("{metrics}")).parse().unwrap()
+        };
+        assert!(metrics.contains(r#"glyd_stage_step_seconds{stage="1",device="1",layers="12..24"}"#), "{metrics}");
+        // (the second stage's step in flight, the first's ended; the round, begun before the second stage's step, is what reached the bound first)
+        assert!(stage("1") > 0.0 && stage("0") == 0.0, "{metrics}");
     }
 
     /// The process ends: a child (this test binary again) serves the made-up model with a step made to hang (30 s) against a bound of 0.3 s. The watchdog ends

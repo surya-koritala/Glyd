@@ -1193,6 +1193,26 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         &one(running.as_secs_f64()),
     );
     family(&mut o, "glyd_watchdog_bound_seconds", "gauge", "The step watchdog's bound (--watchdog-timeout; 0: off).", &one(rt.watch.bound().as_secs_f64()));
+    // (a model split over several GPUs: each stage's step, which the watchdog watches against the same bound)
+    let now = crate::server::watchdog::now();
+    let stages: Vec<(String, String)> = rt
+        .watch
+        .stages()
+        .iter()
+        .map(|t| {
+            let labels = format!("{{stage=\"{}\",device=\"{}\",layers=\"{}..{}\"}}", t.stage, t.device, t.layers.0, t.layers.1);
+            (labels, t.running(now).unwrap_or_default().as_secs_f64().to_string())
+        })
+        .collect();
+    if !stages.is_empty() {
+        family(
+            &mut o,
+            "glyd_stage_step_seconds",
+            "gauge",
+            "Seconds each stage of a model split over several GPUs has run its step in flight (0: none runs); past glyd_watchdog_bound_seconds the server ends.",
+            &stages,
+        );
+    }
     let v: Vec<u64> = rt.sched.iter().map(|a| a.load(Relaxed)).collect();
     family(&mut o, "glyd_prompt_tokens_total", "counter", "Prompt tokens run or found in the prefix cache.", &one(v[0] + f.prompt_tokens.load(Relaxed)));
     // (told only where the server tells its requests what they found: `Context::tell_cached`, as /stats)

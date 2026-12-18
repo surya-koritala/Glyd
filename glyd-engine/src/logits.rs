@@ -4183,7 +4183,8 @@ fn ties_of_head_weights(tensors: &mut [(String, &str, Vec<u64>, Vec<u8>)]) -> Re
 
 /// MiniCPM-V's small model, its text model alone, in the release's layout (MiniCPM-OCR's wrapper, `minicpm_ocr`): `qwen35_random`'s text model (three Gated
 /// DeltaNet layers and a gated full attention, 1,024 wide, the head the embedding) under `model.language_model.`, beside a tensor of the vision tower and one
-/// of the merger, which the description leaves; the final norm's (1 + w) times `MINICPM_HEAD`. The family's case, no release's.
+/// of the merger, which the description leaves (its config names no image token, so no tower is read: MiniCPM-OCR's is the 4.6 class's, `minicpm_ocr`
+/// below for its images); the final norm's (1 + w) times `MINICPM_HEAD`. The family's case, no release's.
 pub fn minicpm_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/minicpm_tiny_manifest.json"), out, MINICPM_SEED, false, "MiniCPM-V model")?;
     head_scaled(out, "model.language_model.norm.weight", MINICPM_HEAD)
@@ -4200,6 +4201,17 @@ pub fn minicpm_v_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/minicpm_v_tiny_manifest.json"), out, MINICPM_SEED, false, "MiniCPM-V model")?;
     head_scaled(out, "model.language_model.norm.weight", MINICPM_HEAD)
 }
+
+/// MiniCPM-OCR's small model for its images (`logitsmodel minicpm-ocr`, not a case of the logits checks): `minicpm_v_random`'s text model and tower
+/// under the OCR wrapper (`minicpm_ocr`: the 4.6 class, the "4x" mode, so the window merge's tensors are in the checkpoint and left by name; the
+/// image's tokens at their places in the sequence on the text's plain rotary; no marks in the config, the tokenizer's), drawn from a seed of its own.
+pub fn minicpm_ocr_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/minicpm_ocr_tiny_manifest.json"), out, MINICPM_OCR_SEED, false, "MiniCPM-OCR model")?;
+    head_scaled(out, "model.language_model.norm.weight", MINICPM_HEAD)
+}
+
+/// The seed of `minicpm_ocr_random`'s draw.
+pub const MINICPM_OCR_SEED: u64 = 0x2026_1218_0000_0174;
 
 /// Intern-S2-Mobius's small model, its text model under its wrapper (`interns2_mobius`, the release's: its vision tower left by name and drawn none of):
 /// the Qwen3.5 layout with experts, 1,024 wide, three Gated DeltaNet layers (16 key heads and 32 value heads, as the release has them) and a gated full
@@ -6629,12 +6641,12 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
                 return write_seeing_files(dir, base)
             }
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -6643,7 +6655,7 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
     Ok(())
 }
 
-/// A small model that reads images (`lfm3-vl`, `granite-vision`, `minicpm-v`, `north`, `muse`, `muse-glimmer`, `hy4-vl`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
+/// A small model that reads images (`lfm3-vl`, `granite-vision`, `minicpm-v`, `minicpm-ocr`, `north`, `muse`, `muse-glimmer`, `hy4-vl`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
 /// image token, and the marks around it, are the tokens config.json names by id, and `processor_config.json` with the image processor's settings of
 /// the small tower (LFM3-VL's and North's: the release's bounds and steps with the tower's patches; Granite Vision's: the tile processor's with the
 /// config's grids and tile; Muse Spark's and Muse Glimmer's: the release's processor with at most 256 tokens an image, and its feature extractor of audio beside, its
@@ -6761,6 +6773,26 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
             write_serving_files_at(dir, include_str!("../tests/fixtures/chat_minicpm_v.jinja"), &marks)?;
             io(std::fs::write(dir.join("processor_config.json"), "{}"))?;
             let pre = json!({"max_slice_nums": 9, "image_mean": halves, "image_std": halves, "mrope_mode": "canvas"});
+            return io(std::fs::write(dir.join("preprocessor_config.json"), pre.to_string()));
+        }
+        // (MiniCPM-OCR's: the release's preprocessor_config.json (the "4x" mode, the OCR processor) beside an empty processor_config.json; the marks of
+        // an image of slices tokens of the tokenizer at ids of their own, as the release's config names none; the template MiniCPM-V's, which writes an
+        // image part as the OCR release's does)
+        "minicpm-ocr" => {
+            let marks = vec![
+                ("<|image_pad|>", id("image_token_id")?),
+                ("<|video_pad|>", id("video_token_id")?),
+                ("<image>", 4002),
+                ("</image>", 4003),
+                ("<slice>", 4004),
+                ("</slice>", 4005),
+                ("<image_id>", 4006),
+                ("</image_id>", 4007),
+            ];
+            write_serving_files_at(dir, include_str!("../tests/fixtures/chat_minicpm_v.jinja"), &marks)?;
+            io(std::fs::write(dir.join("processor_config.json"), "{}"))?;
+            let pre = json!({"downsample_mode": "4x", "image_mean": halves, "image_processor_type": "MiniCPMOcrImageProcessor", "image_std": halves,
+                "max_slice_nums": 9, "patch_size": tower("patch_size")?, "scale_resolution": 448, "slice_mode": true, "use_image_id": true});
             return io(std::fs::write(dir.join("preprocessor_config.json"), pre.to_string()));
         }
         other => return err(format!("{other}: not a small model that reads images")),
@@ -10444,6 +10476,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "qwen35-wide" => qwen35_wide_random(dir),
         "minicpm" => minicpm_random(dir),
         "minicpm-v" => minicpm_v_random(dir),
+        "minicpm-ocr" => minicpm_ocr_random(dir),
         "qwen35moe" => qwen35moe_random(dir),
         "qwen35moe-st" => qwen35moe_stacked(dir, None),
         "dense" => dense_random(dir),

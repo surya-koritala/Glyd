@@ -1064,9 +1064,10 @@ mod tests {
         assert!(!b.has("api-key") && OWN.iter().all(|f| !b.has(f)), "{:?}", b.flags);
         let key = run_key();
         assert!(key.len() == 32 && key.chars().all(|c| c.is_ascii_hexdigit()) && key != run_key(), "{key}");
-        // a squatter on the port the runner used to pick: bound here, let go of, and taken by another program before the server bound it
-        let released = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let squatter = std::net::TcpListener::bind(("127.0.0.1", released)).unwrap();
+        // a squatter on the port the runner used to pick (a number it let go of, taken by another program before the server bound it): held here from
+        // its own bind of port 0, never a number let go and bound again, which another test or program could take first
+        let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let released = squatter.local_addr().unwrap().port();
         squatter.set_nonblocking(true).unwrap();
         // the run's server (the real handler over a made-up model, under the run's key), which says where it listens after a while
         let addr = crate::server::tests::serve_fake_with(crate::sched::tests::Fake::new(64, 32), None, 2, true, Some(&key), &[]);

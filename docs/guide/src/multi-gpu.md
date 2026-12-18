@@ -38,6 +38,12 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
   Spark's across four; on four L4s (no peer access either) the same, but Muse Spark's prompt pass differs in the last bits
   (its decode steps do not). The plain dense kind's do not: its prompt's pass differs in the last bits in the `mma`
   layout (an L4's), and every pass does in the `mma12` layout an A10G's plan picks. Nothing about its speed is tuned.
+- More loaders slice their matrices across GPUs: the Qwen3.5 layout (Qwen3.5, 3.6 and 3.8, dense and with experts), GLM-5.3, AliceAI, ERNIE 5.5,
+  Nemotron-H and Qwen4. Experts whose first product applies the activation are split in gate-and-up pairs (each GPU its rows of the gate's half and the
+  same rows of the up's), and experts whose rows do not share out in 64s are held whole on every GPU rather than refused. With two places of one L4,
+  AliceAI's, ERNIE 5.5's, Qwen4's and GLM-5.3's random models give the one-GPU run's logits to the bit; the Qwen3.5 layout's and Nemotron-H's differ
+  in the last bits (up to 0.03 in a logit), as the plain dense kind's prompt pass does, and their greedy replies are the one-GPU replies. The Qwen3.5
+  layout takes it where a development build asks (`GLYD_TP=1`); the planner does not choose it yet.
 
 ### The placement `fit` prints
 

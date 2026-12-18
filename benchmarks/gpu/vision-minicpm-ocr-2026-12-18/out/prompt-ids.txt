@@ -1,0 +1,8 @@
+note: 803 tokens from the processor, 803 fed; the same: True
+page: 1745 tokens from the processor, 1745 fed; the same: True
+shapes: 277 tokens from the processor, 277 fed; the same: True
+photo: 1334 tokens from the processor, 1334 fed; the same: True
+two-images: 1063 tokens from the processor, 1063 fed; the same: True
+later-turn: 828 tokens from the processor, 828 fed; the same: True
+text-only: 21 tokens from the processor, 21 fed; the same: True
+7 of 7 prompts the same ids

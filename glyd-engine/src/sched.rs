@@ -5134,6 +5134,9 @@ pub(crate) mod tests {
         pub voided: usize,
         /// A decode step takes this long (to see when a token reaches its request).
         pub decode_delay: std::time::Duration,
+        /// A model split over several GPUs: each stage's step timer and how long its part of a decode step takes, one after another (the watchdog's
+        /// stages, `server::watchdog::Watch::stage`).
+        pub stages: Vec<(Arc<crate::server::watchdog::StageTimer>, std::time::Duration)>,
         /// The embedding passes it ran, each its inputs' count (`hidden`, `hidden_batch`), and the most inputs and tokens a pass takes (`hidden_room`).
         pub embed_passes: Vec<usize>,
         pub embed_room: (usize, usize),
@@ -5232,6 +5235,7 @@ pub(crate) mod tests {
                 overflow_at: None,
                 voided: 0,
                 decode_delay: std::time::Duration::ZERO,
+                stages: Vec::new(),
                 embed_passes: Vec::new(),
                 embed_room: (1, chunk),
                 embed_fails: None,
@@ -5411,6 +5415,10 @@ pub(crate) mod tests {
         }
         fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
             std::thread::sleep(self.decode_delay);
+            for (timer, took) in &self.stages {
+                let _step = timer.step();
+                std::thread::sleep(*took);
+            }
             self.steps += 1;
             self.decoded.fetch_add(rows.len(), Relaxed);
             if let Some((_, status)) = self.fault.filter(|f| f.0 == self.steps) {

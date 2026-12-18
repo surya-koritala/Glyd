@@ -545,9 +545,9 @@
   },
   "headers/MiniCPM-OCR-1.0.json": {
     "blocks": 48,
-    "tensors": 320,
-    "kinds": "9b30170d797b4eca",
-    "weights": "d9bb5d6d0974dc8e",
+    "tensors": 763,
+    "kinds": "432b83c4bb79a4a7",
+    "weights": "1908e096c61589cb",
     "plan": "3fc15fd8502619e3",
     "family": "Qwen35"
   },
