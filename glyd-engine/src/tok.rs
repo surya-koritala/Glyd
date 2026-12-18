@@ -256,7 +256,7 @@ impl Tok {
         if text.len() > slice_cap(most) {
             return Err(Error(format!(
                 "the text is {} bytes, more than the {} this server tokenizes of one text (four a token of twice its context, at least 131072 tokens): send a \
-                 shorter one, or ask for it to be truncated",
+                 shorter one, or ask for it to be truncated: maximum context length",
                 text.len(),
                 slice_cap(most)
             )));
@@ -265,7 +265,7 @@ impl Tok {
             Some(_) => Ok(()),
             None => Err(Error(format!(
                 "the text has more than {most} tokens, the most this server tokenizes of one text (twice its context, at least 131072): send a shorter one, \
-                 or ask for it to be truncated"
+                 or ask for it to be truncated: maximum context length"
             ))),
         }
     }
