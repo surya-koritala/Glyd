@@ -8,6 +8,9 @@ use tokenizers::Tokenizer;
 /// The bytes of a piece a long text's tokens are counted in (`Tok::within_most`).
 const PIECE: usize = 64 << 10;
 
+/// The tokens beyond those kept that a slice of a long text is tokenized with and left out (`Tok::encode_kept`): what a slice's cut changes is within it.
+const MARGIN: usize = 256;
+
 pub struct Tok {
     t: Tokenizer,
     /// The most tokens one text is tokenized to whole (`set_most`; 0: no bound): a longer text is refused after a count in pieces (`within_most`), so that
@@ -239,15 +242,25 @@ impl Tok {
         if most == 0 || text.len() <= most.saturating_sub(8) {
             return Ok(());
         }
-        let over = most + most / 8 + 64;
-        let (mut at, mut counted) = (0, 0);
+        match self.count_in_pieces(text, Some(most + most / 8 + 64))? {
+            Some(_) => Ok(()),
+            None => Err(Error(format!(
+                "the text has more than {most} tokens, the most this server tokenizes of one text (twice its context, at least 131072): send a shorter one, \
+                 or ask for it to be truncated"
+            ))),
+        }
+    }
+
+    /// Where `text` is cut into pieces of about `PIECE` bytes, each ending before a space within its last 256 bytes where there is one (so that a piece
+    /// ends where a word does), else at a character's boundary: each piece's (start, end).
+    fn pieces(text: &str) -> Vec<(usize, usize)> {
+        let (mut at, mut out) = (0, Vec::new());
         while at < text.len() {
             let mut end = (at + PIECE).min(text.len());
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
             if end < text.len() {
-                // (before a space within the piece's last 256 bytes, where there is one)
                 if let Some(sp) = text.as_bytes()[at..end].iter().rev().take(256).position(|b| b.is_ascii_whitespace()) {
                     end -= sp + 1;
                 }
@@ -258,14 +271,91 @@ impl Tok {
                     }
                 }
             }
-            counted += self.t.encode(&text[at..end], false).map_err(|e| Error(e.to_string()))?.len();
-            if counted > over {
-                return Err(Error(format!(
-                    "the text has more than {most} tokens, the most this server tokenizes of one text (twice its context, at least 131072): send a shorter one"
-                )));
-            }
+            out.push((at, end));
             at = end;
         }
+        out
+    }
+
+    /// `text`'s tokens counted a piece at a time (`pieces`; the tokenizer's special tokens not added), what the count holds at once a piece's. None where
+    /// it passes `stop` (the count ends there).
+    fn count_in_pieces(&self, text: &str, stop: Option<usize>) -> Result<Option<usize>> {
+        let mut counted = 0;
+        for (a, b) in Self::pieces(text) {
+            counted += self.t.encode(&text[a..b], false).map_err(|e| Error(e.to_string()))?.len();
+            if stop.is_some_and(|s| counted > s) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(counted))
+    }
+
+    /// Whether `text` is past the bound (`set_most`) in bytes: it is then counted before it is tokenized whole, or tokenized only as far as it is kept.
+    pub fn over_most(&self, text: &str) -> bool {
+        let most = self.most.load(std::sync::atomic::Ordering::Relaxed);
+        most > 0 && text.len() > most.saturating_sub(8)
+    }
+
+    /// `text`'s ids as `encode_with(text, special)` makes them, cut to the first `keep` (or the last, `from_end`), and how many it has in all: what a
+    /// request that asks for its text to be truncated is given (#1156). A text past the bound (`set_most`) is not tokenized whole: the side kept is
+    /// tokenized from a slice that holds the kept tokens and `MARGIN` more (cut before a space, so that a word is whole; grown by halves until it holds them),
+    /// and the whole counted a piece at a time. So what it holds is the kept tokens', not the text's, and the kept ids are the whole's: what is tokenized
+    /// differently at a slice's cut (a word cut, a prefix space added) is within the margin, which is left out. The count is the pieces' (exact where the
+    /// tokenizer splits words at spaces, as its pieces are cut), with the special tokens a text is given.
+    pub fn encode_kept(&self, text: &str, special: bool, keep: usize, from_end: bool) -> Result<(Vec<u32>, usize)> {
+        let most = self.most.load(std::sync::atomic::Ordering::Relaxed);
+        let cut = |mut ids: Vec<u32>| {
+            let total = ids.len();
+            if total > keep {
+                if from_end {
+                    ids.drain(..total - keep);
+                } else {
+                    ids.truncate(keep);
+                }
+            }
+            (ids, total)
+        };
+        if most == 0 || text.len() <= most.saturating_sub(8) {
+            return Ok(cut(self.encode_raw(text, special)?));
+        }
+        let plain = self.count_in_pieces(text, None)?.unwrap_or(0);
+        let added = self.encode_raw("a", special)?.len().saturating_sub(self.encode_raw("a", false)?.len());
+        let total = plain + added;
+        let mut bytes = (keep + MARGIN).saturating_mul(8).max(PIECE);
+        loop {
+            let slice = if bytes >= text.len() {
+                text
+            } else if from_end {
+                // (from a space at or after the cut, so that the slice begins with a word whole, else from a character's boundary)
+                let mut at = text.len() - bytes;
+                while !text.is_char_boundary(at) {
+                    at += 1;
+                }
+                let space = text.as_bytes()[at..].iter().take(256).position(|b| b.is_ascii_whitespace());
+                &text[at + space.unwrap_or(0)..]
+            } else {
+                let mut end = bytes;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let space = text.as_bytes()[..end].iter().rev().take(256).position(|b| b.is_ascii_whitespace());
+                &text[..end - space.map_or(0, |s| s + 1)]
+            };
+            let ids = self.encode_raw(slice, special)?;
+            if slice.len() == text.len() {
+                return Ok(cut(ids));
+            }
+            if ids.len() >= keep + MARGIN {
+                return Ok((cut(ids).0, total));
+            }
+            bytes = bytes.saturating_mul(2);
+        }
+    }
+
+    /// `text`'s ids as the tokenizer makes them, with no bound.
+    fn encode_raw(&self, text: &str, special: bool) -> Result<Vec<u32>> {
+        Ok(self.t.encode(text, special).map_err(|e| Error(e.to_string()))?.get_ids().to_vec())
+    }
         Ok(())
     }
 
@@ -777,6 +867,76 @@ pub(crate) mod tests {
     /// `toy` whose words in `specials` are special tokens too (a family whose tokenizer has its marks as special tokens).
     pub(crate) fn toy_with(words: &[&str], specials: &[&str]) -> Tok {
         toy_added(words, specials, &[])
+    }
+
+    /// Truncation within the bound (#1156): a text a request asks to be truncated is tokenized only as far as it is kept, and the ids kept are the ones the
+    /// whole text's tokenization keeps (what main gave), with its count of tokens, for texts of a thousand, 140,000 and two million tokens, kept from the
+    /// start and from the end, with and without the special tokens; a text of multi-byte words with no space in its last stretch, and one of no space at
+    /// all, the same.
+    #[test]
+    fn a_long_text_asked_to_be_truncated_keeps_what_the_whole_text_keeps() {
+        let tok = toy(&["a", "b", "ab", "é", "aé"]);
+        let whole = |t: &str, special: bool, keep: usize, from_end: bool| {
+            let ids = tok.encode_raw(t, special).unwrap();
+            let n = ids.len();
+            let kept = if n <= keep { ids } else if from_end { ids[n - keep..].to_vec() } else { ids[..keep].to_vec() };
+            (kept, n)
+        };
+        let text = |n: usize| (0..n).map(|i| ["a", "b", "ab", "é", "aé", "zz"][i * 7 % 6]).collect::<Vec<_>>().join(if n % 2 == 0 { " " } else { "  " });
+        tok.set_most(131_072);
+        for n in [1_000, 140_000, 2_000_000] {
+            let t = text(n);
+            for (keep, from_end, special) in [(500, false, true), (500, true, false), (4096, true, true), (131_071, false, false), (3_000_000, true, true)] {
+                assert_eq!(tok.encode_kept(&t, special, keep, from_end).unwrap(), whole(&t, special, keep, from_end), "{n} tokens, keep {keep}, end {from_end}");
+            }
+        }
+        // (multi-byte words, no space near the cut, and none at all)
+        let t = format!("{}{}", text(140_000), "é".repeat(300_000));
+        for from_end in [false, true] {
+            assert_eq!(tok.encode_kept(&t, true, 1000, from_end).unwrap(), whole(&t, true, 1000, from_end));
+        }
+        let t = "aé".repeat(200_000);
+        assert_eq!(tok.encode_kept(&t, true, 10, true).unwrap(), whole(&t, true, 10, true));
+    }
+
+    /// What tokenizing a long text asked to be truncated holds is the kept tokens' (#1156): in a process of its own (this test binary again, so that no
+    /// other test's memory moves the figures), keeping 4,096 of two million tokens raises the process's peak by far less than tokenizing them whole does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_long_text_asked_to_be_truncated_holds_what_is_kept() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tok::tests::child_keeps_a_long_text", "--nocapture", "--test-threads", "1"])
+            .env("GLYD_TOK_CHILD", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && said.contains("peak:"), "{said}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_keeps_a_long_text() {
+        if std::env::var_os("GLYD_TOK_CHILD").is_none() {
+            return;
+        }
+        let hwm = || -> u64 {
+            let s = std::fs::read_to_string("/proc/self/status").unwrap();
+            s.lines().find_map(|l| l.strip_prefix("VmHWM:")).unwrap().trim().trim_end_matches(" kB").trim().parse::<u64>().unwrap() << 10
+        };
+        let tok = toy(&["a", "b"]);
+        let t = vec!["a b"; 1_000_000].join(" ");
+        tok.set_most(131_072);
+        let before = hwm();
+        let (kept, total) = tok.encode_kept(&t, true, 4096, true).unwrap();
+        let kept_peak = hwm() - before;
+        assert_eq!((kept.len(), total), (4096, 2_000_000));
+        let before = hwm();
+        let all = tok.encode_raw(&t, true).unwrap();
+        let whole_peak = hwm().saturating_sub(before);
+        assert_eq!(all.len(), 2_000_000);
+        println!("peak: kept {kept_peak}, whole {whole_peak}");
+        assert!(kept_peak < 64 << 20, "kept {kept_peak}");
+        assert!(whole_peak > 4 * kept_peak.max(1 << 20), "kept {kept_peak}, whole {whole_peak}");
     }
 
     /// A text past the bound is refused after a count in pieces, not tokenized whole (#1156): within the bound (and an eighth) it is tokenized as it was,

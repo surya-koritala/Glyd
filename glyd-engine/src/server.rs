@@ -2179,12 +2179,20 @@ struct Prompt {
     prefix: String,
     /// Its images in order, where the model reads them (`vision::PREP`): each one's place in `ids` its tokens.
     images: Vec<Arc<crate::vision::Image>>,
+    /// The tokens a text too long to tokenize whole lost before `ids` were made, where the request asks for its prompt to be truncated
+    /// (`Tok::encode_kept`): a plain completion's cut side, or the whole of a chat's (`ids` none: its turns are dropped to fit, `overflow::fitted`).
+    dropped: usize,
 }
 
 /// The prompts of a request: a chat's one, or a plain completion's `prompt` as a string, a list of strings, a list of token ids or a list of those (each a prompt of its own, as vLLM takes them).
 fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Result<Vec<Prompt>> {
     if chat {
         let (text, in_thinking, prefix, urls, segmented) = chat_text_of(sh, v, api, r)?;
+        // (too long to tokenize whole, where the request asks for its prompt to be truncated: counted in pieces, its oldest turns then dropped to fit)
+        if segmented.is_none() && api.cut.is_some() && sh.tok.over_most(&text) {
+            let (_, total) = sh.tok.encode_kept(&text, api.add_special.unwrap_or(false), 0, true)?;
+            return Ok(vec![Prompt { ids: Vec::new(), text, in_thinking, prefix, images: Vec::new(), dropped: total }]);
+        }
         let mut ids = match segmented {
             Some(ids) => ids,
             None => sh.tok.encode_with(&text, api.add_special.unwrap_or(false))?,
@@ -2213,7 +2221,7 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
             let image_token = prep.map_or(u32::MAX, |p| p.image_token);
             (ids, images) = crate::vision::expand_media(&ids, image_token, hearing.map(|h| h.token), &pictures, &clips)?;
         }
-        return Ok(vec![Prompt { ids, text, in_thinking, prefix, images }]);
+        return Ok(vec![Prompt { ids, text, in_thinking, prefix, images, dropped: 0 }]);
     }
     let empty = || Error("Either prompt or prompt_embeds must be provided and non-empty.".into());
     let special = api.add_special.unwrap_or(true);
@@ -2222,10 +2230,16 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
         ids.ok_or_else(|| Error(format!("a prompt of token ids with one that is not a token of the vocabulary (size {})", sh.vocab)))
     };
     let from_text = |t: &str| -> Result<Prompt> {
-        Ok(Prompt { ids: sh.tok.encode_with(t, special)?, text: t.to_string(), in_thinking: false, prefix: String::new(), images: Vec::new() })
+        // (too long to tokenize whole, where the request asks for its prompt to be truncated: the kept side's tokens alone, `Tok::encode_kept`)
+        if let Some(cut) = api.cut.filter(|_| sh.tok.over_most(t)) {
+            let keep = overflow::keep_of(cut, v, sh.window);
+            let (ids, total) = sh.tok.encode_kept(t, special, keep, !cut.right)?;
+            return Ok(Prompt { text: sh.tok.decode(&ids)?, dropped: total.saturating_sub(ids.len()), ids, in_thinking: false, prefix: String::new(), images: Vec::new() });
+        }
+        Ok(Prompt { ids: sh.tok.encode_with(t, special)?, text: t.to_string(), in_thinking: false, prefix: String::new(), images: Vec::new(), dropped: 0 })
     };
     let from_ids =
-        |ids: Vec<u32>| -> Result<Prompt> { Ok(Prompt { text: sh.tok.decode(&ids)?, ids, in_thinking: false, prefix: String::new(), images: Vec::new() }) };
+        |ids: Vec<u32>| -> Result<Prompt> { Ok(Prompt { text: sh.tok.decode(&ids)?, ids, in_thinking: false, prefix: String::new(), images: Vec::new(), dropped: 0 }) };
     let wrong = || Error("`prompt` must be a string, a list of strings, a list of token ids or a list of lists of token ids".into());
     // `suffix`: the text that comes after the completion, for an editor's fill in the middle: the prompt is the text before it, and the model's own fill-in-the-middle tokens put the two in order
     match v.get("suffix") {
@@ -2246,6 +2260,7 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
                 in_thinking: false,
                 prefix: String::new(),
                 images: Vec::new(),
+                dropped: 0,
             }]);
         }
         Some(_) => return Err(Error("`suffix` must be a string".into())),
