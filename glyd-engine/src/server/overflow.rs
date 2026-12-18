@@ -67,6 +67,11 @@ pub(super) fn turns(messages: &[Value]) -> (usize, Vec<usize>) {
 
 /// The room a reply is given where its prompt is cut to fit the context: the length it asks for (`max_completion_tokens`, `max_tokens`) up to half the context,
 /// else a quarter of the context.
+/// The most tokens a prompt keeps where the request asks for it to be truncated (`cut`): the request's own number, else the context less the reply's room.
+pub(super) fn keep_of(cut: Cut, v: &Value, window: usize) -> usize {
+    cut.most.unwrap_or_else(|| window.saturating_sub(room(v, window))).min(window.saturating_sub(1)).max(1)
+}
+
 fn room(v: &Value, window: usize) -> usize {
     let asked = int_field(v, "max_completion_tokens").ok().flatten().or_else(|| int_field(v, "max_tokens").ok().flatten());
     asked.filter(|&n| n > 0).map_or(window / 4, |n| (n as usize).min(window / 2))
@@ -86,8 +91,8 @@ pub(super) fn fitted(
     window: usize,
 ) -> Result<(Vec<Prompt>, Option<Truncated>)> {
     let Some(cut) = api.cut else { return Ok((prompts, None)) };
-    let most = cut.most.unwrap_or_else(|| window.saturating_sub(room(v, window))).min(window.saturating_sub(1)).max(1);
-    if prompts.iter().all(|p| p.ids.len() <= most) {
+    let most = keep_of(cut, v, window);
+    if prompts.iter().all(|p| p.ids.len() <= most && p.dropped == 0) {
         return Ok((prompts, None));
     }
     if chat {
@@ -101,6 +106,7 @@ pub(super) fn fitted(
     let mut t = Truncated::default();
     let mut out = Vec::with_capacity(prompts.len());
     for p in prompts {
+        t.tokens += p.dropped;
         if p.ids.len() <= most {
             out.push(p);
             continue;
@@ -132,18 +138,20 @@ fn chat_fit(sh: &Shared, v: &Value, api: &Api, r: &Request, full: Prompt, most: 
         Error(format!(
             "This prompt has {} tokens; with its oldest turns dropped, its system messages and its newest turn are still {n}, more than the {most} the context has room for \
              beside the reply: maximum context length (a longer one: --context N)",
-            full.ids.len()
+            full.ids.len() + full.dropped
         ))
     };
+    // (a try's tokens: a rendering too long to tokenize whole counts its tokens in pieces, `Prompt::dropped`)
+    let len = |p: &Prompt| p.ids.len() + p.dropped;
     let last = starts.len().saturating_sub(1);
     if last == 0 {
-        return Err(too_long(full.ids.len()));
+        return Err(too_long(len(&full)));
     }
     let (mut lo, mut hi, mut best) = (1, last, None);
     while lo <= hi {
         let mid = (lo + hi) / 2;
         let p = with(mid)?;
-        if p.ids.len() <= most {
+        if p.dropped == 0 && p.ids.len() <= most {
             best = Some((mid, p));
             hi = mid - 1;
         } else {
@@ -152,10 +160,10 @@ fn chat_fit(sh: &Shared, v: &Value, api: &Api, r: &Request, full: Prompt, most: 
     }
     match best {
         Some((k, p)) => {
-            let t = Truncated { messages: starts[k] - head, tokens: full.ids.len().saturating_sub(p.ids.len()), shifted: 0 };
+            let t = Truncated { messages: starts[k] - head, tokens: len(&full).saturating_sub(p.ids.len()), shifted: 0 };
             Ok((p, t))
         }
-        None => Err(too_long(with(last)?.ids.len())),
+        None => Err(too_long(len(&with(last)?))),
     }
 }
 

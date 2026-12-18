@@ -138,10 +138,90 @@ pub fn assets(model: &Path) -> Result<Assets, String> {
     sealed(model, None).map(|r| r.assets)
 }
 
+/// Which of a model's files are read in full (#1316: a machine of a cluster reads the weight files of its own layers alone).
+#[derive(Clone, Copy, Debug)]
+pub enum Read<'a> {
+    /// Every file (`--verify-files`, and every file that is not a Hub blob in any case).
+    All,
+    /// Every file but the weight files whose digest the Hub's cache names (`blob_digest`): before the plan, when no machine knows its layers.
+    Small,
+    /// As `Small`, but the weight files named here (the stage's engine's `files`) are read too: a stage's check before its engine loads.
+    Own(&'a std::collections::BTreeSet<String>),
+}
+
+/// What a weight file's header is listed as beside it (`sealed_reading`): `NAME.safetensors#header`.
+const HEADER: &str = "#header";
+
+/// The files of a model `assets` lists, its weight files' headers not counted.
+fn files(assets: &Assets) -> usize {
+    assets.keys().filter(|k| !k.ends_with(HEADER)).count()
+}
+
+/// A safetensors file's header (its 8-byte length and the JSON after it) as `assets` lists it: its
+/// bytes and their SHA-256. A file whose first 8 bytes do not give a header within it (and 100 MB)
+/// lists none (0 bytes): its engine refuses it. The file is read from its start and left there.
+fn header_digest(file: &mut fs::File, len: u64) -> Result<(u64, Digest), String> {
+    use std::io::{Read, Seek};
+    let mut n8 = [0u8; 8];
+    let n = match file.read_exact(&mut n8) {
+        Ok(()) => u64::from_le_bytes(n8),
+        Err(_) => u64::MAX,
+    };
+    let bytes = match n.checked_add(8) {
+        Some(b) if n <= 100_000_000 && b <= len => b,
+        _ => 0,
+    };
+    file.rewind().map_err(|e| e.to_string())?;
+    let digest = starlings_security::catalog::fingerprint(file.by_ref().take(bytes), bytes)
+        .map_err(|e| format!("{e:?}"))?;
+    file.rewind().map_err(|e| e.to_string())?;
+    Ok((bytes, digest))
+}
+
+/// The SHA-256 of a weight file `name` (at `path`) of the model in the snapshot folder `model`, as the Hugging Face cache names it, without reading
+/// it: a `.safetensors` file that is a link to a file of this repository's own `blobs` folder (`model` is `REPO/snapshots/REV`, the blob
+/// `REPO/blobs/NAME` once links are resolved), whose name is 64 lowercase hex digits (the cache names a large file's blob by the SHA-256 of its
+/// bytes, and Glyd's downloads check it before they name it: glyd-engine/src/hub.rs), where that folder and the blob are ones only this account
+/// or root can write (`only_ours`, as for a stamp; Linux alone). None for any other file: it is read.
+fn blob_digest(model: &Path, path: &Path, name: &str) -> Option<Digest> {
+    if !name.ends_with(".safetensors") || !fs::symlink_metadata(path).ok()?.file_type().is_symlink()
+    {
+        return None;
+    }
+    let snapshots = model.parent()?;
+    if snapshots.file_name()? != "snapshots" {
+        return None;
+    }
+    let blobs = fs::canonicalize(snapshots.parent()?.join("blobs")).ok()?;
+    let real = fs::canonicalize(path).ok()?;
+    if real.parent()? != blobs || !written_by_us(&blobs) || !written_by_us(&real) {
+        return None;
+    }
+    Digest::try_from(real.file_name()?.to_str()?.to_owned()).ok()
+}
+
+/// Whether only this account or root can write `path` (`only_ours`): never off Linux.
+#[cfg(target_os = "linux")]
+fn written_by_us(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata("/proc/self"), fs::metadata(path)) {
+        (Ok(me), Ok(m)) => only_ours(me.uid(), m.uid(), m.mode()),
+        _ => false,
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn written_by_us(_: &Path) -> bool {
+    false
+}
+
 /// What `sealed` found: the files' bytes and digests, the seal of those that may be kept, and the
 /// files kept open with their stamps (`recheck`).
 pub struct Sealed {
     pub assets: Assets,
+    /// The weight files read in full whose bytes are not the SHA-256 their blob is named by.
+    wrong: Vec<String>,
+    /// The weight files not read, each with the blob its name is a link to (`blob_digest`): its digest is the blob's name.
+    claimed: Vec<(String, std::path::PathBuf)>,
     /// The files read in full that had no stamp only because their group or others may write
     /// them (or their folder): the paths that fail the rule, and each file's bytes
     /// (`writable_note`).
@@ -156,7 +236,18 @@ pub struct Sealed {
 /// file with a stamp (`stamp`: a filesystem known to keep fine change times) whose change was at
 /// least SETTLED before its hash began is sealed.
 pub fn sealed(model: &Path, known: Option<&Seal>) -> Result<Sealed, String> {
+    sealed_reading(model, known, Read::All)
+}
+
+/// `sealed`, reading the files `read` says (#1316); a weight file not read is listed with the digest the Hub's cache names it by.
+pub fn sealed_reading(
+    model: &Path,
+    known: Option<&Seal>,
+    read: Read<'_>,
+) -> Result<Sealed, String> {
     let mut seal = Seal::new();
+    let mut claimed = Vec::new();
+    let mut wrong = Vec::new();
     let mut held = Vec::new();
     let mut writable = Vec::new();
     let mut assets = BTreeMap::new();
@@ -184,12 +275,39 @@ pub fn sealed(model: &Path, known: Option<&Seal>) -> Result<Sealed, String> {
             if !metadata.is_file() || assets.len() >= 65_536 {
                 return Err("invalid model asset or too many files".into());
             }
+            let key = format!("{prefix}{name}");
+            if key.ends_with(HEADER) {
+                return Err("invalid model asset name".into());
+            }
+            let claim = match read {
+                Read::All => None,
+                Read::Small => blob_digest(model, &entry.path(), &key),
+                Read::Own(own) if own.contains(&key) => None,
+                Read::Own(_) => blob_digest(model, &entry.path(), &key),
+            };
             let mut file = fs::File::open(entry.path()).map_err(|e| e.to_string())?;
             let before = file.metadata().map_err(|e| e.to_string())?;
             if !before.is_file() {
                 return Err("model asset is not a regular file".into());
             }
-            let key = format!("{prefix}{name}");
+            // (#1316: every weight file's header, read in full on every machine: a stage's engine
+            // reads every file's names, dtypes and shapes, and the tensors of its layers' alone)
+            if prefix.is_empty() && key.ends_with(".safetensors") {
+                let header = header_digest(&mut file, before.len())
+                    .map_err(|e| format!("model asset {name}: {e}"))?;
+                assets.insert(format!("{key}{HEADER}"), header);
+            }
+            if let Some(digest) = claim {
+                let blob = fs::canonicalize(entry.path()).map_err(|e| e.to_string())?;
+                if let Ok(stamp) = trusted(&file, &entry.path())
+                    && held.len() < MOST_HELD
+                {
+                    held.push((key.clone(), file, stamp));
+                }
+                claimed.push((key.clone(), blob));
+                assets.insert(key, (before.len(), digest));
+                continue;
+            }
             let began = std::time::SystemTime::now();
             let stamped = match trusted(&file, &entry.path()) {
                 Ok(stamp) => Some(stamp),
@@ -225,6 +343,10 @@ pub fn sealed(model: &Path, known: Option<&Seal>) -> Result<Sealed, String> {
                     held.push((key.clone(), file, s));
                 }
             }
+            // (a blob read in full whose bytes are not the SHA-256 it is named by: named)
+            if blob_digest(model, &entry.path(), &key).is_some_and(|named| named != hash) {
+                wrong.push(key.clone());
+            }
             assets.insert(key, (before.len(), hash));
         }
     }
@@ -234,12 +356,22 @@ pub fn sealed(model: &Path, known: Option<&Seal>) -> Result<Sealed, String> {
     {
         return Err("model needs config.json, tokenizer.json and safetensors weights".into());
     }
-    if held.len() != assets.len() {
+    if let Read::Own(own) = read
+        && let Some(name) = own.iter().find(|n| !assets.contains_key(*n))
+    {
+        return Err(format!(
+            "the engine reads {}, which is not a file of this model",
+            crate::cluster_plan::shown(name, 80)
+        ));
+    }
+    if held.len() != files(&assets) {
         // (not every file can be checked by its stamp after loading: none is, all are read again)
         held.clear();
     }
     Ok(Sealed {
         assets,
+        wrong,
+        claimed,
         seal,
         held,
         writable,
@@ -275,6 +407,10 @@ impl Sealed {
     /// where the files were not all held: then they are hashed in full again.
     pub fn unchanged(&self, model: &Path) -> bool {
         !self.held.is_empty()
+            && self
+                .claimed
+                .iter()
+                .all(|(name, blob)| fs::canonicalize(model.join(name)).ok().as_ref() == Some(blob))
             && self.held.iter().all(|(name, file, was)| {
                 let path = model.join(name);
                 stamp(file, &path).as_ref() == Some(was)
@@ -283,7 +419,7 @@ impl Sealed {
                         .and_then(|f| stamp(&f, &path))
                         .is_some_and(|s| s == *was)
             })
-            && count(model).ok() == Some(self.assets.len())
+            && count(model).ok() == Some(files(&self.assets))
     }
 }
 
@@ -629,21 +765,38 @@ pub fn kind(model: &Path) -> String {
 }
 
 pub fn verify(model: &Path, expected: &Digest) -> Result<(), String> {
-    verify_sealed(model, expected, None).map(|_| ())
+    verify_sealed(model, expected, None, Read::All).map(|_| ())
 }
 
-/// `verify`, reading only the files whose stamp is not the one in `known` (#1316); what was found,
-/// with the files held for `recheck`.
+/// `verify`, reading only the files `read` says, and of those only the ones whose stamp is not the
+/// one in `known` (#1316); what was found, with the files held for `recheck`. A weight file not
+/// read counts by the digest the Hub's cache names it by: the approved digest holds it all the
+/// same, and the machine that loads it reads it.
 pub fn verify_sealed(
     model: &Path,
     expected: &Digest,
     known: Option<&Seal>,
+    read: Read<'_>,
 ) -> Result<Sealed, String> {
-    let found = sealed(model, known)?;
+    let found = sealed_reading(model, known, read)?;
     if &identity(&found.assets)? != expected {
-        return Err(
-            "model files changed; approve the checkpoint again in a new state directory".into(),
-        );
+        let named: Vec<String> = found
+            .wrong
+            .iter()
+            .take(8)
+            .map(|n| crate::cluster_plan::shown(n, 120))
+            .collect();
+        return Err(match named.is_empty() {
+            true => {
+                "model files changed; approve the checkpoint again in a new state directory".into()
+            }
+            false => format!(
+                "model files changed: the bytes of {} are not the release's (not the SHA-256 \
+                 its name in the Hugging Face cache says); fetch the file again, or approve the \
+                 checkpoint again in a new state directory",
+                named.join(", ")
+            ),
+        });
     }
     Ok(found)
 }
@@ -651,12 +804,17 @@ pub fn verify_sealed(
 /// The check after the engine has read the files (#1316): where every file is as `before` found
 /// it (`Sealed::unchanged`), nothing is read; else every file is hashed in full and compared with
 /// the approved digest, refused as `verify` refuses.
-pub fn recheck(model: &Path, expected: &Digest, before: Sealed) -> Result<Sealed, String> {
+pub fn recheck(
+    model: &Path,
+    expected: &Digest,
+    before: Sealed,
+    read: Read<'_>,
+) -> Result<Sealed, String> {
     if before.unchanged(model) {
         return Ok(before);
     }
     drop(before);
-    verify_sealed(model, expected, None)
+    verify_sealed(model, expected, None, read)
 }
 
 #[cfg(test)]
@@ -731,7 +889,7 @@ mod tests {
         if !trusted {
             assert!(first.seal.is_empty() && first.held.is_empty());
             changed_with_mtime_put_back(&model);
-            assert!(verify_sealed(&model, &truth, Some(&first.seal)).is_err());
+            assert!(verify_sealed(&model, &truth, Some(&first.seal), Read::All).is_err());
             return;
         }
         assert_eq!(first.seal.len(), 3);
@@ -746,7 +904,7 @@ mod tests {
         );
         changed_with_mtime_put_back(&model);
         // (`join` and the stage's start compare with the approved digest)
-        let e = verify_sealed(&model, &truth, Some(&first.seal))
+        let e = verify_sealed(&model, &truth, Some(&first.seal), Read::All)
             .err()
             .unwrap();
         assert!(e.contains("model files changed"), "{e}");
@@ -790,14 +948,14 @@ mod tests {
         if !trusted {
             return;
         }
-        let none = verify_sealed(&model, &truth, None).unwrap();
+        let none = verify_sealed(&model, &truth, None, Read::All).unwrap();
         assert!(none.writable_note(&model).is_none());
         assert_eq!(none.seal.len(), 3);
         fs::set_permissions(&model, fs::Permissions::from_mode(0o775)).unwrap();
         for name in ["config.json", "tokenizer.json", "model.safetensors"] {
             fs::set_permissions(model.join(name), fs::Permissions::from_mode(0o664)).unwrap();
         }
-        let found = verify_sealed(&model, &truth, Some(&none.seal)).unwrap();
+        let found = verify_sealed(&model, &truth, Some(&none.seal), Read::All).unwrap();
         assert!(found.seal.is_empty());
         let note = found.writable_note(&model).unwrap();
         let folder = fs::canonicalize(&model).unwrap();
@@ -814,7 +972,7 @@ mod tests {
             fs::set_permissions(model.join(name), fs::Permissions::from_mode(0o644)).unwrap();
         }
         std::thread::sleep(SETTLED + std::time::Duration::from_millis(200));
-        let again = verify_sealed(&model, &truth, None).unwrap();
+        let again = verify_sealed(&model, &truth, None, Read::All).unwrap();
         assert_eq!(again.seal.len(), 3);
         assert!(again.writable_note(&model).is_none());
     }
@@ -1091,12 +1249,12 @@ mod tests {
     #[test]
     fn content_changed_with_its_mtime_put_back_while_loading_is_refused() {
         let (_dir, model, truth, trusted) = settled_model();
-        let before = verify_sealed(&model, &truth, None).unwrap();
+        let before = verify_sealed(&model, &truth, None, Read::All).unwrap();
         assert_eq!(before.held.is_empty(), !trusted);
-        let before = recheck(&model, &truth, before).unwrap();
+        let before = recheck(&model, &truth, before, Read::All).unwrap();
         changed_with_mtime_put_back(&model);
         assert!(!before.unchanged(&model));
-        let e = recheck(&model, &truth, before).err().unwrap();
+        let e = recheck(&model, &truth, before, Read::All).err().unwrap();
         assert!(e.contains("model files changed"), "{e}");
     }
 
@@ -1199,6 +1357,225 @@ mod tests {
         assert!(verify(root.path(), &approved).is_err());
         std::os::unix::fs::symlink(root.path(), root.path().join("chat_templates")).unwrap();
         assert!(digest(root.path()).is_err());
+    }
+
+    /// A safetensors file of one tensor `w` of `data`'s bytes.
+    #[cfg(target_os = "linux")]
+    fn weights(data: &[u8]) -> Vec<u8> {
+        let head = format!(
+            r#"{{"w":{{"dtype":"U8","shape":[{n}],"data_offsets":[0,{n}]}}}}"#,
+            n = data.len()
+        );
+        let mut bytes = (head.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(head.as_bytes());
+        bytes.extend(data);
+        bytes
+    }
+
+    /// A model in the Hugging Face cache's layout: `blobs/` named by each weight file's SHA-256,
+    /// `snapshots/REV/` with the small files and a link to each blob. The snapshot folder. The
+    /// blobs and their folder only this account may write, whatever the umask.
+    #[cfg(target_os = "linux")]
+    fn hub_model(root: &Path, weights: &[(&str, Vec<u8>)]) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let (blobs, snapshot) = (root.join("blobs"), root.join("snapshots/rev"));
+        fs::create_dir_all(&blobs).unwrap();
+        fs::set_permissions(&blobs, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::write(snapshot.join("config.json"), b"{}").unwrap();
+        fs::write(snapshot.join("tokenizer.json"), b"{}").unwrap();
+        for (name, bytes) in weights {
+            let sha = starlings_protocol::byte_digest(bytes);
+            fs::write(blobs.join(sha.as_str()), bytes).unwrap();
+            fs::set_permissions(blobs.join(sha.as_str()), fs::Permissions::from_mode(0o644))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                format!("../../blobs/{}", sha.as_str()),
+                snapshot.join(name),
+            )
+            .unwrap();
+        }
+        snapshot
+    }
+
+    /// A byte changed in the blob of the link `name` of `snapshot` (its last: a tensor's; or its
+    /// first, its header's), its name and length kept.
+    #[cfg(target_os = "linux")]
+    fn change_blob(snapshot: &Path, name: &str, header: bool) {
+        let blob = fs::canonicalize(snapshot.join(name)).unwrap();
+        let mut bytes = fs::read(&blob).unwrap();
+        let at = if header { 9 } else { bytes.len() - 1 };
+        bytes[at] ^= 1;
+        fs::write(&blob, bytes).unwrap();
+    }
+
+    /// #1316: before the plan a machine reads the small files and every weight file's header, and
+    /// lists each weight file the Hub's cache names by its SHA-256 by that name, its tensors
+    /// unread; the digest is the one a full read gives. After the plan a stage reads the weight
+    /// files of its layers: a byte of a tensor changed in a file of another stage's layers is not
+    /// read here (and is caught by the stage that reads it), one in its own is caught here; a
+    /// byte of any file's header is caught everywhere. A file that is not a blob of the cache is
+    /// always read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stage_reads_the_files_of_its_layers_and_counts_the_others_by_their_blobs() {
+        let root = crate::private_tempdir().unwrap();
+        let model = hub_model(
+            root.path(),
+            &[
+                (
+                    "model-00001-of-00002.safetensors",
+                    weights(b"layers zero to one"),
+                ),
+                (
+                    "model-00002-of-00002.safetensors",
+                    weights(b"layers one to two"),
+                ),
+            ],
+        );
+        let (first, second) = (
+            "model-00001-of-00002.safetensors".to_string(),
+            "model-00002-of-00002.safetensors".to_string(),
+        );
+        let truth = digest(&model).unwrap();
+        let small = sealed_reading(&model, None, Read::Small).unwrap();
+        assert_eq!(identity(&small.assets).unwrap(), truth);
+        assert_eq!(small.claimed.len(), 2);
+        assert!(small.seal.keys().all(|n| !n.ends_with(".safetensors")));
+        assert!(small.assets[&format!("{second}{HEADER}")].0 > 8);
+        let mine = std::collections::BTreeSet::from([first.clone()]);
+        let theirs = std::collections::BTreeSet::from([second.clone()]);
+        let stage = verify_sealed(&model, &truth, None, Read::Own(&mine)).unwrap();
+        assert_eq!(stage.claimed.len(), 1);
+        let stage = recheck(&model, &truth, stage, Read::Own(&mine)).unwrap();
+        drop(stage);
+        // (a byte of the second file changed: not read by the stage of the first, nor before
+        // the plan; read and refused by the stage of the second, and by a full read)
+        change_blob(&model, &second, false);
+        assert_eq!(
+            identity(&sealed_reading(&model, None, Read::Small).unwrap().assets).unwrap(),
+            truth
+        );
+        verify_sealed(&model, &truth, None, Read::Own(&mine)).unwrap();
+        let e = verify_sealed(&model, &truth, None, Read::Own(&theirs))
+            .err()
+            .unwrap();
+        assert!(
+            e.contains("model files changed") && e.contains(&second),
+            "{e}"
+        );
+        assert!(verify(&model, &truth).is_err());
+        // (a stage's own file changed: refused here)
+        change_blob(&model, &second, false);
+        change_blob(&model, &first, false);
+        verify_sealed(&model, &truth, None, Read::Own(&theirs)).unwrap();
+        assert!(verify_sealed(&model, &truth, None, Read::Own(&mine)).is_err());
+        change_blob(&model, &first, false);
+        // (a header changed: refused before the plan and by every stage)
+        change_blob(&model, &second, true);
+        assert_ne!(
+            identity(&sealed_reading(&model, None, Read::Small).unwrap().assets).unwrap(),
+            truth
+        );
+        assert!(verify_sealed(&model, &truth, None, Read::Own(&mine)).is_err());
+        assert!(verify_sealed(&model, &truth, None, Read::Own(&theirs)).is_err());
+        change_blob(&model, &second, true);
+        verify_sealed(&model, &truth, None, Read::Own(&mine)).unwrap();
+        // (a file the engine names that the model does not hold)
+        let other = std::collections::BTreeSet::from(["model-9.safetensors".to_string()]);
+        let e = verify_sealed(&model, &truth, None, Read::Own(&other))
+            .err()
+            .unwrap();
+        assert!(e.contains("not a file of this model"), "{e}");
+        // (a weight file that is not a blob of the cache, or a blob not named by a SHA-256:
+        // read before the plan as well)
+        let plain = root.path().join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        for name in ["config.json", "tokenizer.json", &first, &second] {
+            fs::copy(model.join(name), plain.join(name)).unwrap();
+        }
+        assert!(
+            sealed_reading(&plain, None, Read::Small)
+                .unwrap()
+                .claimed
+                .is_empty()
+        );
+        let blob = fs::canonicalize(model.join(&first)).unwrap();
+        fs::rename(&blob, root.path().join("blobs/not-a-digest")).unwrap();
+        fs::remove_file(model.join(&first)).unwrap();
+        std::os::unix::fs::symlink("../../blobs/not-a-digest", model.join(&first)).unwrap();
+        assert_eq!(
+            sealed_reading(&model, None, Read::Small)
+                .unwrap()
+                .claimed
+                .len(),
+            1
+        );
+    }
+
+    /// #1316 (the review's case): a weight file's blob name is taken only in the repository's own
+    /// `blobs` folder, where only this account can write it and the blob. A link to a folder of
+    /// that name elsewhere (others may write it, and it holds other bytes), or the repository's
+    /// own folder made writable by its group, is read in full: the digest before the plan is a
+    /// full read's, and the wrong bytes differ there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_blob_name_is_taken_only_in_the_repositorys_own_private_blobs_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::private_tempdir().unwrap();
+        let name = "model-00001-of-00001.safetensors";
+        let model = hub_model(
+            &root.path().join("repo"),
+            &[(name, weights(b"the release"))],
+        );
+        let truth = digest(&model).unwrap();
+        assert_eq!(
+            sealed_reading(&model, None, Read::Small)
+                .unwrap()
+                .claimed
+                .len(),
+            1
+        );
+        // (a link to another folder named `blobs`, which anyone may write, with wrong bytes under
+        // the right blob's name)
+        let outside = root.path().join("elsewhere/blobs");
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o777)).unwrap();
+        let sha = fs::canonicalize(model.join(name)).unwrap();
+        let sha = sha.file_name().unwrap();
+        fs::write(outside.join(sha), weights(b"not the release")).unwrap();
+        fs::remove_file(model.join(name)).unwrap();
+        std::os::unix::fs::symlink(outside.join(sha), model.join(name)).unwrap();
+        let found = sealed_reading(&model, None, Read::Small).unwrap();
+        assert!(found.claimed.is_empty());
+        assert_ne!(identity(&found.assets).unwrap(), truth);
+        // (and in a private folder named `blobs` that is not the repository's own)
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            sealed_reading(&model, None, Read::Small)
+                .unwrap()
+                .claimed
+                .is_empty()
+        );
+        // (the repository's own folder, writable by its group: read)
+        fs::remove_file(model.join(name)).unwrap();
+        std::os::unix::fs::symlink(
+            format!("../../blobs/{}", sha.to_str().unwrap()),
+            model.join(name),
+        )
+        .unwrap();
+        let own = root.path().join("repo/blobs");
+        assert_eq!(
+            sealed_reading(&model, None, Read::Small)
+                .unwrap()
+                .claimed
+                .len(),
+            1
+        );
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o775)).unwrap();
+        let found = sealed_reading(&model, None, Read::Small).unwrap();
+        assert!(found.claimed.is_empty());
+        assert_eq!(identity(&found.assets).unwrap(), truth);
     }
 
     /// #1297: a mismatch names the files that differ, not a prefix of two digests.

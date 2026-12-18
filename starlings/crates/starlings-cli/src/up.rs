@@ -195,7 +195,13 @@ impl Options {
         let known = state
             .filter(|_| !options.verify_files)
             .and_then(|s| crate::model_files::read_seal(s, &options.model, None).0);
-        let found = crate::model_files::sealed(&options.model, known.as_ref())?;
+        // (#1316: no machine knows its layers yet; a weight file the Hub's cache names by its
+        // SHA-256 counts by that name here, and is read by the stage whose layers are in it)
+        let read = match options.verify_files {
+            true => crate::model_files::Read::All,
+            false => crate::model_files::Read::Small,
+        };
+        let found = crate::model_files::sealed_reading(&options.model, known.as_ref(), read)?;
         // (#1316: once, where the files' own modes make every later check read them again)
         if !options.verify_files
             && let Some(note) = found.writable_note(&options.model)
@@ -997,6 +1003,11 @@ fn stage_route(
     if let Some(lib) = &o.gpu_lib {
         environment.insert("GLYD_GPU_LIB".into(), lib.to_string_lossy().into_owned());
     }
+    // (#1316: `--verify-files` reads every file at every check, and the stage's engine may open
+    // every weight file, not only its layers')
+    if o.verify_files {
+        environment.insert("GLYD_RANGE_EVERY_FILE".into(), "1".into());
+    }
     let digest = |path: &Path| {
         starlings_adapters::service::executable_digest(path).map_err(|e| format!("{e:?}"))
     };
@@ -1421,12 +1432,16 @@ fn stage_ready(dir: &Path) -> Result<bool> {
         .unwrap_or_default();
     let state = service["state"].as_str().unwrap_or_default();
     if state == "failed" {
-        // (the engine's own words, where it refused, are the log's STAGE_ENGINE_REFUSED line)
+        // (the engine's own words, where it refused, are the log's STAGE_ENGINE_REFUSED line;
+        // the model files' check's, where a file is not the approved one, STAGE_MODEL_FILES's)
         let why = std::fs::read_to_string(dir.join("daemon.log"))
             .unwrap_or_default()
             .lines()
             .rev()
-            .find_map(|l| l.strip_prefix("STAGE_ENGINE_REFUSED "))
+            .find_map(|l| {
+                l.strip_prefix("STAGE_ENGINE_REFUSED ")
+                    .or_else(|| l.strip_prefix("STAGE_MODEL_FILES: "))
+            })
             .map(str::to_owned)
             .or_else(|| service["error"].as_str().map(str::to_owned))
             .unwrap_or_default();

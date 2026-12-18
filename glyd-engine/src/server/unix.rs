@@ -889,8 +889,13 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(conns.of(crate::server::frontend::UNIX_CLIENT), 3);
-        let (st, out) = ask(&p, &req("GET", "/health", "", ""));
-        assert!(st == 503 && out.contains("from this address") && out.contains("Retry-After: 1"), "{st}: {out}");
+        // (past the share the server answers 503 as it accepts the connection, and lets it go: read before anything is sent, the order that raced
+        // under load, where the request's write found the connection already let go)
+        let mut c = UnixStream::connect(&p).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 503") && out.contains("from this address") && out.contains("Retry-After: 1"), "{out}");
         drop(held.pop());
         let t = std::time::Instant::now();
         while conns.of(crate::server::frontend::UNIX_CLIENT) != 2 {
@@ -907,8 +912,11 @@ pub(crate) mod tests {
         }
         let mut c = UnixStream::connect(&p).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        c.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4000\r\n\r\n").unwrap();
-        c.write_all(&[b' '; 2000]).unwrap();
+        // (the head and 1,200 bytes of the body, past the share of 1,000, in one write the socket takes whole, then the answer read: in two writes, under
+        // load, the server's refusal and close came between them and the second write found the socket closed)
+        let mut first = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4000\r\n\r\n".to_vec();
+        first.extend_from_slice(&[b' '; 1200]);
+        c.write_all(&first).unwrap();
         let mut out = String::new();
         let _ = c.read_to_string(&mut out);
         assert!(out.starts_with("HTTP/1.1 503") && out.contains("request bodies"), "{out}");
@@ -919,7 +927,8 @@ pub(crate) mod tests {
     pub(crate) fn ask(p: &Path, request: &str) -> (u16, String) {
         let mut c = UnixStream::connect(p).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        c.write_all(request.as_bytes()).unwrap();
+        // (a server that refused the connection as it accepted it has answered and let it go: the write may find it gone, the answer is still read)
+        let _ = c.write_all(request.as_bytes());
         let mut out = String::new();
         let _ = c.read_to_string(&mut out);
         (out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0), out)

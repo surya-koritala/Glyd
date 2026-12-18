@@ -1258,6 +1258,10 @@ mod tests {
         let three = r#"{"instances": [{"prompt": "w1 w2", "max_tokens": 300}, {"prompt": "w3", "max_tokens": 300}, {"prompt": "w4", "max_tokens": 300}]}"#;
         send_and_leave(addr, "/predict", three, "p1", || until("the first instance runs", || running("cmpl-vertex-p1-0")));
         until("the first instance ends cancelled", || how("cmpl-vertex-p1-0").as_deref() == Some("cancelled"));
+        // (the count read once the scheduler runs no sequence: a step in flight as the cancel was said ends after it, and is not a step past the client's
+        // leaving; read before, under load, it counted one step more)
+        let none_running = || parse(&get(addr, "/stats").1).get("running").and_then(Value::as_u64) == Some(0);
+        until("no sequence runs", none_running);
         let at = steps();
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(steps(), at, "the steps stop with the client");
