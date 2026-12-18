@@ -711,20 +711,6 @@ pub trait ModelStep {
     fn both_most(&self) -> usize {
         self.chunk()
     }
-    /// `hidden` of several inputs in one pass where the step makes one (`hidden_room`), each input's rows its own (what each gives alone, within the
-    /// kernels' sums of more rows): by default one after another.
-    fn hidden_batch(&mut self, inputs: &[Vec<u32>], both_ways: bool) -> Result<Vec<Vec<f32>>> {
-        inputs.iter().map(|t| self.hidden(t, both_ways)).collect()
-    }
-    /// The most inputs, and their tokens together, one `hidden_batch` pass takes (an input longer runs alone): by default one input.
-    fn hidden_room(&self) -> (usize, usize) {
-        (1, self.chunk())
-    }
-    /// Whether the step gives hidden states while it runs sequences (a test's made-up model): an engine's embedding passes take its slots, so it gives
-    /// them only while it runs none (`Sched::embed_round`).
-    fn embeds_beside(&self) -> bool {
-        false
-    }
 }
 
 /// What the scheduler has done (read by the server's /stats): prompt tokens run or found in the cache, sequences sent back to wait for pages, steps and the rows in them.
@@ -1142,15 +1128,6 @@ impl ModelStep for &mut dyn ModelStep {
     fn both_most(&self) -> usize {
         (**self).both_most()
     }
-    fn hidden_batch(&mut self, inputs: &[Vec<u32>], both_ways: bool) -> Result<Vec<Vec<f32>>> {
-        (**self).hidden_batch(inputs, both_ways)
-    }
-    fn hidden_room(&self) -> (usize, usize) {
-        (**self).hidden_room()
-    }
-    fn embeds_beside(&self) -> bool {
-        (**self).embeds_beside()
-    }
 }
 
 /// An embedding request's inputs for the engine's thread (`Sched::embed`): each input's tokens, whether the model reads both ways, and where the hidden
@@ -1160,19 +1137,6 @@ pub struct Embed {
     pub both_ways: bool,
     pub out: Sender<Result<Vec<Vec<f32>>>>,
 }
-
-/// An embedding request in the scheduler's queue (`Sched::embed`): when it came, its inputs' rows as their passes give them, and its next input to run.
-struct Queued {
-    e: Embed,
-    at: std::time::Instant,
-    rows: Vec<Option<Vec<f32>>>,
-    next: usize,
-}
-
-/// The longest an embedding input waits for others to fill a pass with it where the operator says no other (`--embed-batch-wait`): none, from a
-/// measurement (EmbeddingGemma 2 on an L4, its server on the GPU: a lone request of one input took 4.6 ms with no wait and 6.8 ms with 2 ms; eight
-/// clients at once, an input each, 16.7 ms and 15.4 ms for the eight). The inputs that came while a pass ran share the next all the same.
-pub const EMBED_WAIT: std::time::Duration = std::time::Duration::ZERO;
 
 /// The tokens of a counted reply (`sampler::Params::counted`) the scheduler makes before the request has counted them: the token of the step that runs as
 /// the count passes its budget, and the one already made when it does. A sequence that many ahead of its count is left out of the steps (`held`) until the
@@ -1675,8 +1639,6 @@ pub struct Sched<B: ModelStep> {
     labels: Vec<i32>,
     /// The longest a counted reply waits for its count (`HELD_MOST`; a test's shorter).
     held_most: std::time::Duration,
-    /// The embedding requests that wait for a pass (`embed`, `embed_round`), in the order they came.
-    embeds: VecDeque<Queued>,
     /// A test's work between the room a step's rows are given and the rows it runs (where a request's thread may count a token).
     #[cfg(test)]
     between: Option<Box<dyn FnMut() + Send>>,
@@ -1888,7 +1850,6 @@ impl<B: ModelStep> Sched<B> {
             fair: Fair::default(),
             labels: Vec::new(),
             held_most: HELD_MOST,
-            embeds: VecDeque::new(),
             #[cfg(test)]
             between: None,
         }
@@ -2324,105 +2285,12 @@ impl<B: ModelStep> Sched<B> {
     /// An embedding request's inputs run on the step one after the other (`ModelStep::hidden`), between the scheduler's rounds: each one's hidden states
     /// sent back, or the first error. Asked of an embedding model's engine, on which no sequence runs; one that runs sequences refuses it.
     pub fn embed(&mut self, e: Embed) {
-        if e.inputs.is_empty() {
-            let _ = e.out.send(Ok(Vec::new()));
-            return;
-        }
-        let rows = vec![None; e.inputs.len()];
-        self.embeds.push_back(Queued { e, at: std::time::Instant::now(), rows, next: 0 });
-    }
-
-    /// Whether embedding inputs wait for a pass (`embed_round`).
-    pub fn embeds_waiting(&self) -> bool {
-        !self.embeds.is_empty()
-    }
-
-    /// How long until the oldest embedding input's pass is due (`embed_round`): zero where it is due now (it has waited the operator's wait,
-    /// `ops::Admission::embed_wait`, or the inputs that wait fill a pass); None where none waits.
-    pub fn embed_due(&self) -> Option<std::time::Duration> {
-        let first = self.embeds.front()?;
-        let (most, rows) = self.be.hidden_room();
-        let (mut n, mut tokens) = (0usize, 0usize);
-        for q in &self.embeds {
-            for t in &q.e.inputs[q.next..] {
-                (n, tokens) = (n + 1, tokens + t.len());
-                if n >= most || tokens >= rows {
-                    return Some(std::time::Duration::ZERO);
-                }
-            }
-        }
-        Some(self.rt.admission().embed_wait.saturating_sub(first.at.elapsed()))
-    }
-
-    /// One pass of the embedding inputs that wait, where it is due (`embed_due`): the oldest inputs in the order they came, as many as the step takes in one
-    /// pass (`ModelStep::hidden_room`: inputs and their tokens; an input longer than a pass alone), of one way of reading (both ways or in order); each
-    /// request answered once its inputs' rows are all there, an error to each request the pass held. One pass at most, so that the rounds of the sequences
-    /// that run go on between passes. While sequences run, an engine that gives hidden states only on its own (`ModelStep::embeds_beside`) answers
-    /// every waiting request with an error at once. Whether a pass ran.
-    pub fn embed_round(&mut self) -> bool {
-        if self.embed_due() != Some(std::time::Duration::ZERO) {
-            return false;
-        }
-        if !self.idle() && !self.be.embeds_beside() {
-            for q in self.embeds.drain(..) {
-                let _ = q.e.out.send(Err(Error("the engine is writing replies: an embedding model's engine runs no sequence".into())));
-            }
-            return false;
-        }
-        let (most, rows) = self.be.hidden_room();
-        let both = self.embeds[0].e.both_ways;
-        // (the inputs of the pass: (request, input) in order)
-        let mut take: Vec<(usize, usize)> = Vec::new();
-        let mut tokens = 0usize;
-        'fill: for (k, q) in self.embeds.iter().enumerate() {
-            if q.e.both_ways != both {
-                break;
-            }
-            for i in q.next..q.e.inputs.len() {
-                let len = q.e.inputs[i].len();
-                if !take.is_empty() && (take.len() >= most || tokens + len > rows) {
-                    break 'fill;
-                }
-                take.push((k, i));
-                tokens += len;
-                if len > rows {
-                    break 'fill;
-                }
-            }
-        }
-        let inputs: Vec<Vec<u32>> = take.iter().map(|&(k, i)| self.embeds[k].e.inputs[i].clone()).collect();
-        let r = if inputs.len() == 1 { self.be.hidden(&inputs[0], both).map(|v| vec![v]) } else { self.be.hidden_batch(&inputs, both) };
-        // (each input's rows, or the error of its own pass: where a pass of several fails, each of its inputs is run once more alone, so that the error goes
-        // to the request whose input fails alone and to no other; an input is tried in one pass of several and one of its own at most, so a failing input
-        // costs the others one pass of their own each, and an engine that fails every pass ends them all with its error)
-        let rows: Vec<Result<Vec<f32>>> = match r {
-            Ok(out) if out.len() == take.len() => out.into_iter().map(Ok).collect(),
-            Ok(_) if inputs.len() == 1 => vec![Err(Error("the engine gave another count of rows than the pass's inputs".into()))],
-            Err(e) if inputs.len() == 1 => vec![Err(e)],
-            _ => inputs.iter().map(|t| self.be.hidden(t, both)).collect(),
+        let r = if self.idle() {
+            e.inputs.iter().map(|t| self.be.hidden(t, e.both_ways)).collect()
+        } else {
+            Err(Error("the engine is writing replies: an embedding model's engine runs no sequence".into()))
         };
-        let mut failed: std::collections::BTreeMap<usize, Error> = std::collections::BTreeMap::new();
-        for (&(k, i), v) in take.iter().zip(rows) {
-            match v {
-                Ok(v) => self.embeds[k].rows[i] = Some(v),
-                Err(e) => {
-                    failed.entry(k).or_insert(e);
-                }
-            }
-            let q = &mut self.embeds[k];
-            q.next = q.next.max(i + 1);
-        }
-        for (&k, e) in failed.iter().rev() {
-            if let Some(q) = self.embeds.remove(k) {
-                let _ = q.e.out.send(Err(e.clone()));
-            }
-        }
-        // (the requests whose every input has its rows: answered, in the order they came)
-        while self.embeds.front().is_some_and(|q| q.next == q.e.inputs.len()) {
-            let q = self.embeds.pop_front().expect("a request");
-            let _ = q.e.out.send(Ok(q.rows.into_iter().map(|r| r.unwrap_or_default()).collect()));
-        }
-        true
+        let _ = e.out.send(r);
     }
 
     pub fn submit(&mut self, s: Submit) {
@@ -2806,10 +2674,6 @@ impl<B: ModelStep> Sched<B> {
         }
         for s in &self.loading {
             let _ = self.be.swap_ready(s.pages[0], true, &mut self.store);
-        }
-        // (the embedding requests that wait: the error too)
-        for q in self.embeds.drain(..) {
-            let _ = q.e.out.send(Err(err.clone()));
         }
         let all: Vec<Seq> = self.active.drain(..).chain(self.waiting.drain(..)).chain(self.loading.drain(..)).collect();
         for s in all {
@@ -5134,11 +4998,6 @@ pub(crate) mod tests {
         pub voided: usize,
         /// A decode step takes this long (to see when a token reaches its request).
         pub decode_delay: std::time::Duration,
-        /// The embedding passes it ran, each its inputs' count (`hidden`, `hidden_batch`), and the most inputs and tokens a pass takes (`hidden_room`).
-        pub embed_passes: Vec<usize>,
-        pub embed_room: (usize, usize),
-        /// A token whose embedding pass fails (u32::MAX: every pass fails, the engine's own fault).
-        pub embed_fails: Option<u32>,
         /// The logits of each row of the last step (`row_of` the token it chose), what `logits` gives; the GPU's largest 64 of them where `gpu_top` (else `top` has none: the draws read the row), and how often a row was read.
         pub rows: Vec<Vec<f32>>,
         pub gpu_top: bool,
@@ -5232,9 +5091,6 @@ pub(crate) mod tests {
                 overflow_at: None,
                 voided: 0,
                 decode_delay: std::time::Duration::ZERO,
-                embed_passes: Vec::new(),
-                embed_room: (1, chunk),
-                embed_fails: None,
                 rows: Vec::new(),
                 gpu_top: false,
                 logit_reads: 0,
@@ -5469,33 +5325,7 @@ pub(crate) mod tests {
                 return Err(crate::ffi::Error(format!("an input of {} tokens, where a pass holds {}", tokens.len(), self.chunk)));
             }
             std::thread::sleep(self.decode_delay);
-            self.embed_passes.push(1);
-            if let Some(t) = tokens.iter().find(|&&t| Some(t) == self.embed_fails || self.embed_fails == Some(u32::MAX)) {
-                return Err(crate::ffi::Error(format!("a pass with token {t}, which the made-up model fails")));
-            }
             Ok(hidden_of(tokens, both_ways))
-        }
-        /// Several inputs in one pass that takes `decode_delay`, each its rows alone (`hidden_of`).
-        fn hidden_batch(&mut self, inputs: &[Vec<u32>], both_ways: bool) -> Result<Vec<Vec<f32>>> {
-            let n: usize = inputs.iter().map(Vec::len).sum();
-            if let Some(t) = inputs.iter().flatten().find(|&&t| Some(t) == self.embed_fails || self.embed_fails == Some(u32::MAX)) {
-                std::thread::sleep(self.decode_delay);
-                self.embed_passes.push(inputs.len());
-                return Err(crate::ffi::Error(format!("a pass with token {t}, which the made-up model fails")));
-            }
-            if inputs.len() > self.embed_room.0 || n > self.embed_room.1 || inputs.iter().any(|t| t.is_empty()) {
-                return Err(crate::ffi::Error(format!("a pass of {} inputs of {n} tokens, where a pass takes {:?}", inputs.len(), self.embed_room)));
-            }
-            std::thread::sleep(self.decode_delay);
-            self.embed_passes.push(inputs.len());
-            Ok(inputs.iter().map(|t| hidden_of(t, both_ways)).collect())
-        }
-        fn hidden_room(&self) -> (usize, usize) {
-            self.embed_room
-        }
-        /// The made-up model gives hidden states beside the sequences it runs (a test of the scheduler's turns between the two).
-        fn embeds_beside(&self) -> bool {
-            true
         }
         // (as a GPU's totals, bins and tokens of the row the draw sees, where it has candidates: a token taken out in none)
         fn total(&mut self, row: usize, max: f32, temperature: f32) -> Option<u64> {
@@ -6446,117 +6276,6 @@ pub(crate) mod tests {
         for r in base.iter().chain(&rx) {
             assert_eq!(collect(r).1, Finish::Length);
         }
-    }
-
-    /// An embedding request's inputs and those of the requests after it share passes (`Sched::embed_round`): with a wait of 0, each pass takes the oldest
-    /// inputs in order, as many as the step's pass takes (4 inputs, 64 tokens here), and each request is answered once its inputs' rows are all there, each
-    /// row the input's alone; with a wait, a lone input is not due until it has waited it, and inputs that fill a pass are due at once.
-    #[test]
-    fn embedding_inputs_share_passes() {
-        let mut f = Fake::new(64, 32);
-        f.embed_room = (4, 64);
-        let mut s = Sched::new(f, 2);
-        let rt = crate::runtime::context::Context::new();
-        rt.admission.set(crate::ops::Admission { embed_wait: std::time::Duration::ZERO, ..Default::default() }).unwrap();
-        s.set_context(rt);
-        let ask = |s: &mut Sched<Fake>, inputs: Vec<Vec<u32>>| {
-            let (out, back) = std::sync::mpsc::channel();
-            s.embed(Embed { inputs, both_ways: true, out });
-            back
-        };
-        let input = |k: u32, n: usize| (0..n as u32).map(|i| (k * 7 + i) % 50 + 1).collect::<Vec<u32>>();
-        let reqs = [vec![input(1, 5), input(2, 3)], vec![input(3, 4), input(4, 9), input(5, 2)], vec![input(6, 6)]];
-        let backs: Vec<_> = reqs.iter().map(|r| ask(&mut s, r.clone())).collect();
-        assert_eq!(s.embed_due(), Some(std::time::Duration::ZERO));
-        assert!(s.embed_round() && s.embed_round() && !s.embed_round());
-        assert_eq!(s.be.embed_passes, vec![4, 2]);
-        for (r, b) in reqs.iter().zip(&backs) {
-            let rows = b.try_recv().unwrap().unwrap();
-            assert_eq!(rows, r.iter().map(|t| hidden_of(t, true)).collect::<Vec<_>>());
-        }
-        // (a wait: one input waits it out; four fill a pass at once)
-        let rt = crate::runtime::context::Context::new();
-        rt.admission.set(crate::ops::Admission { embed_wait: std::time::Duration::from_millis(200), ..Default::default() }).unwrap();
-        s.set_context(rt);
-        let one = ask(&mut s, vec![input(7, 3)]);
-        assert!(s.embed_due().is_some_and(|d| d > std::time::Duration::from_millis(100)) && !s.embed_round());
-        let more = ask(&mut s, vec![input(8, 3), input(9, 3), input(10, 3)]);
-        assert_eq!(s.embed_due(), Some(std::time::Duration::ZERO));
-        assert!(s.embed_round());
-        assert_eq!(s.be.embed_passes[2..], [4]);
-        assert_eq!(one.try_recv().unwrap().unwrap(), vec![hidden_of(&input(7, 3), true)]);
-        assert_eq!(more.try_recv().unwrap().unwrap().len(), 3);
-        // (an input longer than a pass's tokens runs alone; a pass that fails answers each request it held with the error, and the rest wait on)
-        let long = ask(&mut s, vec![input(11, 70)]);
-        assert!(s.embed_round());
-        assert!(long.try_recv().unwrap().unwrap_err().msg.contains("a pass holds"));
-        assert!(!s.embeds_waiting());
-    }
-
-    /// A pass of several inputs that fails is run again an input at a time, and the error goes to the request whose input fails alone: of four requests
-    /// of one input each, the third's failing, three are answered with their rows alone and the third with its error, in one pass of four and four of one.
-    /// Where every pass fails (the engine's own fault) each request gets the error and the queue ends, in the same five passes.
-    #[test]
-    fn a_failing_input_fails_its_own_request_alone() {
-        for every in [false, true] {
-            let mut f = Fake::new(64, 32);
-            (f.embed_room, f.embed_fails) = ((4, 64), Some(if every { u32::MAX } else { 33 }));
-            let mut s = Sched::new(f, 2);
-            let rt = crate::runtime::context::Context::new();
-            rt.admission.set(crate::ops::Admission { embed_wait: std::time::Duration::ZERO, ..Default::default() }).unwrap();
-            s.set_context(rt);
-            let inputs = [vec![3u32, 4], vec![5, 6, 7], vec![8, 33, 9], vec![10]];
-            let backs: Vec<_> = inputs
-                .iter()
-                .map(|t| {
-                    let (out, back) = std::sync::mpsc::channel();
-                    s.embed(Embed { inputs: vec![t.clone()], both_ways: true, out });
-                    back
-                })
-                .collect();
-            assert!(s.embed_round());
-            assert!(!s.embeds_waiting() && !s.embed_round(), "the queue ends");
-            assert_eq!(s.be.embed_passes, vec![4, 1, 1, 1, 1]);
-            for (k, (t, b)) in inputs.iter().zip(&backs).enumerate() {
-                match (every || k == 2, b.try_recv().unwrap()) {
-                    (true, Err(e)) => assert!(e.msg.contains("the made-up model fails"), "{e}"),
-                    (false, Ok(rows)) => assert_eq!(rows, vec![hidden_of(t, true)]),
-                    (want, got) => panic!("request {k}: an error {want}, got {got:?}"),
-                }
-            }
-        }
-    }
-
-    /// Embedding passes and the rounds of the sequences that run take turns (`embed_round`, then `tick`, as the engine's thread runs them): a stream of
-    /// embedding requests that never ends does not hold a reply back (it gets a token every round), and the reply does not hold the requests back (each
-    /// is answered within the rounds it takes its passes).
-    #[test]
-    fn embedding_passes_and_replies_take_turns() {
-        let mut f = Fake::new(64, 32);
-        f.embed_room = (2, 32);
-        let mut s = Sched::new(f, 2);
-        let rt = crate::runtime::context::Context::new();
-        rt.admission.set(crate::ops::Admission { embed_wait: std::time::Duration::ZERO, ..Default::default() }).unwrap();
-        s.set_context(rt);
-        let (rx, _) = add(&mut s, prompt(3, 6), 40);
-        let mut answered = 0;
-        let mut waiting = std::collections::VecDeque::new();
-        for k in 0..60u32 {
-            let (out, back) = std::sync::mpsc::channel();
-            s.embed(Embed { inputs: vec![vec![k % 40 + 1, 5], vec![7, k % 30 + 2], vec![9]], both_ways: false, out });
-            waiting.push_back(back);
-            s.embed_round();
-            s.tick().unwrap();
-            while waiting.front().is_some_and(|b: &std::sync::mpsc::Receiver<_>| matches!(b.try_recv(), Ok(Ok(_)))) {
-                waiting.pop_front();
-                answered += 1;
-            }
-        }
-        // (the reply's 40 tokens came within 41 rounds, every pass of embeddings between them)
-        let (toks, fin) = collect(&rx);
-        assert_eq!((toks, fin), (reference(&prompt(3, 6), 40), Finish::Length));
-        assert!(answered >= 25, "{answered} embedding requests answered beside the reply");
-        assert!(s.be.embed_passes.iter().all(|&n| n <= 2) && s.be.embed_passes.len() >= 55, "{:?}", s.be.embed_passes);
     }
 
     /// What the one step is for: while a long prompt comes in, every sequence that is decoding still gets a token every round (the prompt's chunk rides in their step, as many tokens as the
