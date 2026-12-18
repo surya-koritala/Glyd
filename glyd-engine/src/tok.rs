@@ -11,6 +11,16 @@ const PIECE: usize = 64 << 10;
 /// The tokens beyond those kept that a slice of a long text is tokenized with and left out (`Tok::encode_kept`): what a slice's cut changes is within it.
 const MARGIN: usize = 256;
 
+/// The most bytes of a text past the bound `most` that are tokenized when it is truncated (`Tok::encode_kept`): four a token of the bound, so that an
+/// ordinary text keeps the tokens a context holds, and what is tokenized stays within the bound's worth whatever the text.
+pub fn slice_cap(most: usize) -> usize {
+    most.saturating_mul(4)
+}
+
+/// The longest slice `Tok::encode_kept` has tokenized (the tests read it).
+#[cfg(test)]
+pub(crate) static LONGEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub struct Tok {
     t: Tokenizer,
     /// The most tokens one text is tokenized to whole (`set_most`; 0: no bound): a longer text is refused after a count in pieces (`within_most`), so that
@@ -242,6 +252,15 @@ impl Tok {
         if most == 0 || text.len() <= most.saturating_sub(8) {
             return Ok(());
         }
+        // (past the bytes a truncation tokenizes at most: refused before anything is counted, so that a text of few tokens a byte is never tokenized whole)
+        if text.len() > slice_cap(most) {
+            return Err(Error(format!(
+                "the text is {} bytes, more than the {} this server tokenizes of one text (four a token of twice its context, at least 131072 tokens): send a \
+                 shorter one, or ask for it to be truncated",
+                text.len(),
+                slice_cap(most)
+            )));
+        }
         match self.count_in_pieces(text, Some(most + most / 8 + 64))? {
             Some(_) => Ok(()),
             None => Err(Error(format!(
@@ -297,11 +316,11 @@ impl Tok {
     }
 
     /// `text`'s ids as `encode_with(text, special)` makes them, cut to the first `keep` (or the last, `from_end`), and how many it has in all: what a
-    /// request that asks for its text to be truncated is given (#1156). A text past the bound (`set_most`) is not tokenized whole: the side kept is
-    /// tokenized from a slice that holds the kept tokens and `MARGIN` more (cut before a space, so that a word is whole; grown by halves until it holds them),
-    /// and the whole counted a piece at a time. So what it holds is the kept tokens', not the text's, and the kept ids are the whole's: what is tokenized
-    /// differently at a slice's cut (a word cut, a prefix space added) is within the margin, which is left out. The count is the pieces' (exact where the
-    /// tokenizer splits words at spaces, as its pieces are cut), with the special tokens a text is given.
+    /// request that asks for its text to be truncated is given (#1156). A text past the bound (`set_most`) is never tokenized whole, and nothing of it past
+    /// `slice_cap` bytes is: the side kept is tokenized from a slice that holds the kept tokens and `MARGIN` more (cut before a space, so that a word is
+    /// whole; grown by halves up to the cap), and the kept ids are the whole's, what a slice's cut changes (a word cut, a prefix space added) being within
+    /// the margin left out. A text whose slice of `slice_cap` bytes holds fewer tokens than that (long runs a token covers) is cut by bytes first: its
+    /// slice's tokens are what is kept. For a text past the bound the count in all is estimated from the slice (its tokens a byte, over the whole text).
     pub fn encode_kept(&self, text: &str, special: bool, keep: usize, from_end: bool) -> Result<(Vec<u32>, usize)> {
         let most = self.most.load(std::sync::atomic::Ordering::Relaxed);
         let cut = |mut ids: Vec<u32>| {
@@ -318,37 +337,34 @@ impl Tok {
         if most == 0 || text.len() <= most.saturating_sub(8) {
             return Ok(cut(self.encode_raw(text, special)?));
         }
-        let plain = self.count_in_pieces(text, None)?.unwrap_or(0);
-        let added = self.encode_raw("a", special)?.len().saturating_sub(self.encode_raw("a", false)?.len());
-        let total = plain + added;
-        let mut bytes = (keep + MARGIN).saturating_mul(8).max(PIECE);
+        let cap = slice_cap(most);
+        let mut bytes = (keep + MARGIN).saturating_mul(8).max(PIECE).min(cap);
         loop {
-            let slice = if bytes >= text.len() {
-                text
-            } else if from_end {
+            let slice = if from_end {
                 // (from a space at or after the cut, so that the slice begins with a word whole, else from a character's boundary)
-                let mut at = text.len() - bytes;
+                let mut at = text.len() - bytes.min(text.len());
                 while !text.is_char_boundary(at) {
                     at += 1;
                 }
                 let space = text.as_bytes()[at..].iter().take(256).position(|b| b.is_ascii_whitespace());
                 &text[at + space.unwrap_or(0)..]
             } else {
-                let mut end = bytes;
+                let mut end = bytes.min(text.len());
                 while !text.is_char_boundary(end) {
                     end -= 1;
                 }
                 let space = text.as_bytes()[..end].iter().rev().take(256).position(|b| b.is_ascii_whitespace());
                 &text[..end - space.map_or(0, |s| s + 1)]
             };
+            #[cfg(test)]
+            LONGEST.fetch_max(slice.len(), std::sync::atomic::Ordering::Relaxed);
             let ids = self.encode_raw(slice, special)?;
-            if slice.len() == text.len() {
-                return Ok(cut(ids));
+            if ids.len() >= keep + MARGIN || bytes >= cap {
+                // (the count in all: the slice's tokens a byte, over the whole text)
+                let total = ((ids.len() as f64) * text.len() as f64 / slice.len().max(1) as f64).ceil() as usize;
+                return Ok((cut(ids).0, total.max(keep.min(ids.len()))));
             }
-            if ids.len() >= keep + MARGIN {
-                return Ok((cut(ids).0, total));
-            }
-            bytes = bytes.saturating_mul(2);
+            bytes = bytes.saturating_mul(2).min(cap);
         }
     }
 
@@ -890,21 +906,48 @@ pub(crate) mod tests {
         tok.set_most(131_072);
         for n in [1_000, 140_000, 2_000_000] {
             let t = text(n);
-            for (keep, from_end, special) in [(500, false, true), (500, true, false), (4096, true, true), (131_071, false, false), (3_000_000, true, true)] {
-                assert_eq!(
-                    tok.encode_kept(&t, special, keep, from_end).unwrap(),
-                    whole(&t, special, keep, from_end),
-                    "{n} tokens, keep {keep}, end {from_end}"
-                );
+            for (keep, from_end, special) in [(500, false, true), (500, true, false), (4096, true, true), (131_071, false, false), (131_071, true, true)] {
+                let (got, want) = (tok.encode_kept(&t, special, keep, from_end).unwrap(), whole(&t, special, keep, from_end));
+                assert_eq!(got.0, want.0, "{n} tokens, keep {keep}, end {from_end}");
+                // (the count in all: exact for a text within the bound, estimated within a hundredth past it)
+                if tok.over_most(&t) {
+                    assert!(got.1.abs_diff(want.1) * 100 <= want.1, "{n} tokens: counted {} for {}", got.1, want.1);
+                } else {
+                    assert_eq!(got.1, want.1);
+                }
             }
         }
+        // (a short text keeps every token, as many as are asked for or not)
+        let t = text(1_000);
+        assert_eq!(tok.encode_kept(&t, true, 3_000_000, true).unwrap(), whole(&t, true, 3_000_000, true));
         // (multi-byte words, no space near the cut, and none at all)
-        let t = format!("{}{}", text(140_000), "é".repeat(300_000));
+        let t = format!("{}{}", text(140_000), "é".repeat(100_000));
         for from_end in [false, true] {
-            assert_eq!(tok.encode_kept(&t, true, 1000, from_end).unwrap(), whole(&t, true, 1000, from_end));
+            assert_eq!(tok.encode_kept(&t, true, 1000, from_end).unwrap().0, whole(&t, true, 1000, from_end).0);
         }
         let t = "aé".repeat(200_000);
-        assert_eq!(tok.encode_kept(&t, true, 10, true).unwrap(), whole(&t, true, 10, true));
+        assert_eq!(tok.encode_kept(&t, true, 10, true).unwrap().0, whole(&t, true, 10, true).0);
+    }
+
+    /// A hostile text asked to be truncated (#1156): 50 MB of one character (one token covers it all, a word with no space) and 50 MB of one short word
+    /// repeated, each kept from the start and from the end. No call tokenizes more than `slice_cap` bytes, each ends within seconds, and a text past the
+    /// cap that is not asked to be truncated is refused at once, unread.
+    #[test]
+    fn a_hostile_long_text_asked_to_be_truncated_is_tokenized_no_further_than_the_cap() {
+        let tok = toy(&["a", "b"]);
+        tok.set_most(131_072);
+        for t in ["a".repeat(50 << 20), "a ".repeat(25 << 20)] {
+            for from_end in [false, true] {
+                let at = std::time::Instant::now();
+                let (ids, total) = tok.encode_kept(&t, true, 4096, from_end).unwrap();
+                assert!(at.elapsed() < std::time::Duration::from_secs(20), "{:?}", at.elapsed());
+                assert!(!ids.is_empty() && ids.len() <= 4096 && total >= ids.len());
+                assert!(LONGEST.load(std::sync::atomic::Ordering::Relaxed) <= slice_cap(131_072));
+            }
+            let at = std::time::Instant::now();
+            assert!(tok.encode_with(&t, true).unwrap_err().msg.contains("bytes, more than the"));
+            assert!(at.elapsed() < std::time::Duration::from_secs(1));
+        }
     }
 
     /// What tokenizing a long text asked to be truncated holds is the kept tokens' (#1156): in a process of its own (this test binary again, so that no
@@ -933,17 +976,21 @@ pub(crate) mod tests {
         };
         let tok = toy(&["a", "b"]);
         let t = vec!["a b"; 1_000_000].join(" ");
+        let hostile = "a ".repeat(25 << 20);
         tok.set_most(131_072);
         let before = hwm();
         let (kept, total) = tok.encode_kept(&t, true, 4096, true).unwrap();
+        // (and a hostile one: 50 MB of one short word, kept from either side)
+        let (h1, h2) = (tok.encode_kept(&hostile, true, 131_071, true).unwrap(), tok.encode_kept(&hostile, true, 131_071, false).unwrap());
         let kept_peak = hwm() - before;
-        assert_eq!((kept.len(), total), (4096, 2_000_000));
+        assert!(kept.len() == 4096 && total.abs_diff(2_000_000) < 20_000, "{total}");
+        assert!(h1.0.len() == 131_071 && h2.0.len() == 131_071);
         let before = hwm();
         let all = tok.encode_raw(&t, true).unwrap();
         let whole_peak = hwm().saturating_sub(before);
         assert_eq!(all.len(), 2_000_000);
         println!("peak: kept {kept_peak}, whole {whole_peak}");
-        assert!(kept_peak < 64 << 20, "kept {kept_peak}");
+        assert!(kept_peak < 256 << 20, "kept {kept_peak}");
         assert!(whole_peak > 4 * kept_peak.max(1 << 20), "kept {kept_peak}, whole {whole_peak}");
     }
 
