@@ -19,7 +19,7 @@
 //! loaded later lands only on the products those adapt, at a rank they hold; another is refused in words.
 
 use super::{error_body, json_body, respond_with, Conn, Job, Req, Shared};
-use glyd_gpu::json::{self, Value};
+use glyd_gpu::json::Value;
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
 

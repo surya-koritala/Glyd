@@ -627,9 +627,10 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
     let began = std::time::Instant::now();
     let spec = embedding_spec(sh)?;
     let body = body_of(req)?;
+    let blank = body.iter().all(u8::is_ascii_whitespace);
     let v = match super::read_json(req, body) {
         Some(v @ Value::Object(_)) => v,
-        _ if body.iter().all(u8::is_ascii_whitespace) => return Err((400, "missing request body".into())),
+        _ if blank => return Err((400, "missing request body".into())),
         _ => return Err((400, "invalid JSON".into())),
     };
     let model = v.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or(&sh.name).to_string();

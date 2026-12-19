@@ -531,7 +531,7 @@ fn body_of(req: &Req) -> std::result::Result<Bytes, Refused> {
     if out.len() > req.most {
         return Err((413, format!("the request's body is over {} once inflated", body_bound(req.most))));
     }
-    Ok(std::borrow::Cow::Owned(out))
+    Ok(Bytes::Owned(out))
 }
 
 /// Where a JSON request gives a Content-Type, it is JSON's (`application/json`, its parameters aside), as vLLM's endpoints hold it: else it is refused in vLLM's
