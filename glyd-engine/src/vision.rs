@@ -124,6 +124,71 @@ pub struct Prep {
     /// The image sized by its count of patches (`GridCut`, a tower whose patch stage is `kinds::PatchEmbed::LinearCropTable`); None: as the fields
     /// above say.
     pub grid: Option<GridCut>,
+    /// The image sized by GLM-5.3's processor (`GlmCut`, a tower whose patch stage is `kinds::PatchEmbed::LinearBias`); None: as the fields above say.
+    pub glm: Option<GlmCut>,
+}
+
+/// An image as GLM-5.3's processor reads it (transformers' `Glm5NextImageProcessor`): the canvas its `smart_resize` gives (`glm_canvas`: sides whole
+/// blocks, within `least` and `most` tokens), the image resized keeping its shape to fit the canvas (bicubic, antialiased, on the 8-bit pixels; not
+/// grown where it is already within the budget) and padded with black on the right and the bottom; each value (x - 255 mean) / (255 std) in f32 by its
+/// channel's `mean` and `std` (stored times 255: the processor's rescale and normalization fused, as torchvision computes them), then bf16; each patch its
+/// channels' pixels, each the frame twice (the patch's two frames). Its tokens a block each, between the marks the chat template writes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlmCut {
+    pub least: usize,
+    pub most: usize,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
+
+/// GLM-5.3's processor's canvas (`glm_canvas`) for an image of `h` x `w` and the size the image is resized to on it (its `resize`): the scale to the
+/// canvas, not past 1 where the image holds the least; each side floored, a pixel at least and the canvas's at most.
+pub fn glm_fit(h: usize, w: usize, block: usize, frames: usize, least: usize, most: usize) -> Option<((usize, usize), (usize, usize))> {
+    let (nh, nw) = glm_canvas(h, w, block, frames, least, most)?;
+    let mut scale = (nh as f64 / h as f64).min(nw as f64 / w as f64);
+    if frames * h * w >= frames * block * block * least {
+        scale = scale.min(1.0);
+    }
+    Some(((nh, nw), (((h as f64 * scale).floor() as usize).clamp(1, nh), ((w as f64 * scale).floor() as usize).clamp(1, nw))))
+}
+
+/// GLM-5.3's processor's canvas (height, width in pixels) for an image of `h` x `w` (its `smart_resize` with `num_frames` and `temporal_factor` the
+/// patch's `frames`, `factor` a block's side `block`, the budget in tokens `least` to `most`, a token `frames` x `block`^2 pixels): each side up to whole
+/// blocks; under the least, both sides scaled up by the root of the least over the image's area (`frames` x h x w), each up to whole blocks; past the
+/// most, the tallest canvas whose width is the image's in proportion (floored) that fits, found by halving over the content's height. None where the
+/// most is under one block.
+pub fn glm_canvas(h: usize, w: usize, block: usize, frames: usize, least: usize, most: usize) -> Option<(usize, usize)> {
+    if h == 0 || w == 0 || block == 0 || frames == 0 {
+        return None;
+    }
+    let per = frames * block * block;
+    let (lo, hi) = (least * per, most * per);
+    let align = |v: usize| v.div_ceil(block) * block;
+    if hi < frames * block * block {
+        return None;
+    }
+    let (mut ah, mut aw) = (align(h), align(w));
+    if frames * ah * aw < lo {
+        let scale = (lo as f64 / (frames * h * w) as f64).sqrt();
+        ah = align(((h as f64 * scale).ceil() as usize).max(1));
+        aw = align(((w as f64 * scale).ceil() as usize).max(1));
+    }
+    if frames * ah * aw > hi {
+        let (mut low, mut high) = (1usize, h);
+        (ah, aw) = (block, block);
+        while low <= high {
+            let ch = (low + high) / 2;
+            let cw = (w * ch / h).max(1);
+            let (th, tw) = (align(ch), align(cw));
+            if frames * th * tw <= hi {
+                (ah, aw) = (th, tw);
+                low = ch + 1;
+            } else {
+                high = ch - 1;
+            }
+        }
+    }
+    Some((ah, aw))
 }
 
 /// An image as Nemotron 3.5's processor reads it (the release's `NemotronH_Omni_Reasoning_V3ImageProcessor`, as vLLM's reads it too): resized whole to
@@ -536,6 +601,9 @@ impl Prep {
         if let crate::runtime::kinds::PatchEmbed::LinearCropTable { .. } = t.embed {
             return Prep::load_grid(dir, t, max_pixels);
         }
+        if t.embed == crate::runtime::kinds::PatchEmbed::LinearBias {
+            return Prep::load_glm(dir, t, max_pixels);
+        }
         let mut p = Prep::load_cut(dir, &t.patches, t.splice.image_token, t.splice.place, max_pixels)?;
         p.newline = t.projector.merger().is_some();
         Ok(p)
@@ -603,7 +671,113 @@ impl Prep {
             newline: false,
             pixtral: Some(PixCut { longest, mean, std, marks }),
             grid: None,
+            glm: None,
         })
+    }
+
+    /// How GLM-5.3's tower reads an image (`GlmCut`): its processor's settings (processor_config.json's `image_processor`, else
+    /// preprocessor_config.json): the tower's patches, blocks and frames, the rescale 1 / 255, a mean and a deviation a channel, `min_image_tokens` and
+    /// `max_image_tokens` (the most lowered to the tokens of `max_pixels`, the least then at most the most), `patch_expand_factor` 1, every step on.
+    /// Anything else is refused in words.
+    fn load_glm(dir: &Path, t: &crate::runtime::kinds::TowerDesc, max_pixels: Option<usize>) -> Result<Prep> {
+        let (p, pc) = settings(dir)?;
+        let int = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
+        let cut = &t.patches;
+        let float = |x: &Value| match x {
+            Value::Number(n) => n.parse::<f64>().ok(),
+            _ => None,
+        };
+        let three = |k: &str| -> Option<[f32; 3]> {
+            let a = pc.get(k)?.as_array()?;
+            match a.iter().map(|x| float(x).map(|v| v as f32)).collect::<Option<Vec<f32>>>()?.as_slice() {
+                &[a, b, c] => Some([a, b, c]),
+                _ => None,
+            }
+        };
+        let class = pc.get("image_processor_type").and_then(Value::as_str);
+        let rescale: f64 = pc.get("rescale_factor").and_then(float).unwrap_or(1.0 / 255.0);
+        let off = ["do_resize", "do_rescale", "do_normalize", "do_convert_rgb"].iter().any(|k| pc.get(k).and_then(Value::as_bool) == Some(false));
+        // (the class's mean and deviation, CLIP's, where the file says none)
+        let mean = three("image_mean").unwrap_or([0.481_454_66, 0.457_827_5, 0.408_210_73]);
+        let std = three("image_std").unwrap_or([0.268_629_54, 0.261_302_58, 0.275_777_11]);
+        let (least, said) = (int("min_image_tokens").unwrap_or(16), int("max_image_tokens").unwrap_or(8000));
+        if class.is_some_and(|c| c != "Glm5NextImageProcessor")
+            || int("patch_size").is_some_and(|x| x != cut.patch)
+            || int("merge_size").is_some_and(|x| x != cut.merge)
+            || int("temporal_patch_size").is_some_and(|x| x != cut.frames)
+            || int("patch_expand_factor").is_some_and(|x| x != 1)
+            || int("resample").is_some_and(|r| r != 3)
+            || (rescale - 1.0 / 255.0).abs() > 1e-12
+            || std.iter().any(|&d| !(d > 0.0))
+            || off
+            || cut.channels != 3
+            || least == 0
+            || said == 0
+        {
+            return err(format!(
+                "{}: not the processor of this tower (GLM-5.3's: patches of {} in blocks of {} and {} frames, bicubic, a rescale of 1 / 255, a mean and deviation a channel, a least and most count of tokens, every step on): not supported",
+                p.display(),
+                cut.patch,
+                cut.merge,
+                cut.frames
+            ));
+        }
+        let block = cut.patch * cut.merge;
+        let most = max_pixels.map_or(said, |m| said.min(m / (block * block))).max(1);
+        let least = least.min(most);
+        Ok(Prep {
+            min_pixels: least * block * block,
+            max_pixels: most * block * block,
+            image_token: t.splice.image_token,
+            patch: cut.patch,
+            merge: cut.merge,
+            frames: cut.frames,
+            place: t.splice.place,
+            tiles: None,
+            slices: None,
+            tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: None,
+            glm: Some(GlmCut { least, most, mean: mean.map(|m| m * 255.0), std: std.map(|d| d * 255.0) }),
+        })
+    }
+
+    /// An image's bytes as GLM-5.3's processor reads them (`GlmCut`): decoded, resized to fit its canvas keeping its shape, padded with black, normalized,
+    /// cut into patches in its blocks' order, each patch's frames the same pixels.
+    fn image_glm(&self, bytes: &[u8], cut: GlmCut) -> Result<Image> {
+        let (w, h, rgb) = crate::pixels::rgb(bytes).map_err(Error)?;
+        let (p, m, f) = (self.patch, self.merge, self.frames);
+        let block = p * m;
+        let ((nh, nw), (ch, cw)) =
+            glm_fit(h, w, block, f, cut.least, cut.most).ok_or_else(|| Error(format!("an image of {w} x {h}: no canvas within {} tokens", cut.most)))?;
+        let content = if (ch, cw) != (h, w) { resize(&rgb, w, h, cw, ch) } else { rgb };
+        let (gh, gw) = (nh / p, nw / p);
+        let mut patches = Vec::with_capacity(gh * gw * 3 * f * p * p);
+        let px = |c: usize, y: usize, x: usize| {
+            let v = if y < ch && x < cw { content[(y * cw + x) * 3 + c] as f32 } else { 0.0 };
+            bf16((v - cut.mean[c]) / cut.std[c])
+        };
+        for br in 0..gh / m {
+            for bc in 0..gw / m {
+                for ir in 0..m {
+                    for ic in 0..m {
+                        let (r, c) = ((br * m + ir) * p, (bc * m + ic) * p);
+                        for ch in 0..3 {
+                            for _ in 0..f {
+                                for y in 0..p {
+                                    patches.extend((0..p).map(|x| px(ch, r + y, c + x)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        use std::hash::{Hash, Hasher};
+        let mut k = std::collections::hash_map::DefaultHasher::new();
+        (bytes, cut.least, cut.most, "glm").hash(&mut k);
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None, clip: None, newline: false, lines: false })
     }
 
     /// How a tower of RADIO's patch stage reads an image (`GridCut`): Nemotron 3.5's processor's settings (preprocessor_config.json, else
@@ -667,6 +841,7 @@ impl Prep {
             newline: false,
             pixtral: None,
             grid: Some(GridCut { least, most, mean, std, marks }),
+            glm: None,
         })
     }
 
@@ -790,6 +965,7 @@ impl Prep {
             newline: false,
             pixtral: None,
             grid: None,
+            glm: None,
         })
     }
 
@@ -849,6 +1025,7 @@ impl Prep {
             newline: false,
             pixtral: None,
             grid: None,
+            glm: None,
         })
     }
 
@@ -917,6 +1094,7 @@ impl Prep {
             newline: false,
             pixtral: None,
             grid: None,
+            glm: None,
         })
     }
 
@@ -978,6 +1156,7 @@ impl Prep {
             newline: false,
             pixtral: None,
             grid: None,
+            glm: None,
         })
     }
 
@@ -1021,6 +1200,9 @@ impl Prep {
     /// The most tokens an image is in the text.
     pub fn most_tokens(&self) -> usize {
         if let Some(c) = &self.tokens {
+            return c.most;
+        }
+        if let Some(c) = &self.glm {
             return c.most;
         }
         if let Some(c) = &self.grid {
@@ -1188,6 +1370,9 @@ impl Prep {
 
     /// An image's bytes as the tower reads them: decoded, resized, normalized, cut into patches.
     pub fn image(&self, bytes: &[u8]) -> Result<Image> {
+        if let Some(cut) = self.glm {
+            return self.image_glm(bytes, cut);
+        }
         if let Some(cut) = self.pixtral {
             return self.image_pixtral(bytes, cut);
         }
@@ -2932,6 +3117,7 @@ mod tests {
             newline: false,
             pixtral: None,
             grid: None,
+            glm: None,
         };
         assert_eq!(prep.most_tokens(), 1 + 2 * 2);
         let mut png = vec![0u8; 0];
@@ -3132,6 +3318,7 @@ mod tests {
             newline: false,
             pixtral: None,
             grid: None,
+            glm: None,
         };
         let tokens = Prep { min_pixels: 28 * 28, max_pixels: 16 * 28 * 28, patch: 14, tokens: Some(TokenCut { most: 16, marks: Some([5, 6]) }), ..plain(0, 0) };
         let pixtral = Prep {
@@ -3267,6 +3454,7 @@ mod tests {
             newline: false,
             pixtral: None,
             grid: None,
+            glm: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (26, 34, 2, 221, 26 * 34 * 1176));
@@ -3332,6 +3520,7 @@ mod tests {
             newline: false,
             pixtral: None,
             grid: None,
+            glm: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 1_179_648));
@@ -3369,6 +3558,7 @@ mod tests {
             newline: false,
             pixtral: None,
             grid: None,
+            glm: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.patches.len()), (72, 24, 1, 1_327_104));
@@ -3396,6 +3586,7 @@ mod tests {
             newline: false,
             pixtral: None,
             grid: None,
+            glm: None,
         }
     }
 
@@ -3435,6 +3626,57 @@ mod tests {
 
     /// The bucketed places of a crop (`kinds::bucket`) are the ones a GPU gives a crop of 25, 49 and 100 patches a side over a table of 70 (torch's
     /// bucketize over arange on CUDA; on the CPU, where the boundaries are each rounded from f64, these three differ at some places).
+    /// GLM-5.3's canvas and the size an image is resized to on it are its processor's (transformers 5.27.1's `smart_resize` and `Glm5NextImageProcessor`'s
+    /// resize, run on these sizes), at the release's most of 8,000 tokens and at the server's 1,337 (1,048,576 pixels): small images grown to the least,
+    /// thin ones a block wide, large ones fitted within the most by the halving over their height.
+    #[test]
+    fn glm_canvases_are_the_processors() {
+        let sizes =
+            [(375, 500), (1, 1), (10, 2000), (2000, 10), (1400, 1000), (683, 1024), (1125, 1500), (900, 300), (4000, 3000), (28, 28), (100, 100), (3000, 8000)];
+        let want: [(usize, [(usize, usize, usize, usize); 12]); 2] = [
+            (
+                8000,
+                [
+                    (392, 504, 375, 500),
+                    (112, 112, 112, 112),
+                    (28, 2016, 10, 2000),
+                    (2016, 28, 2000, 10),
+                    (1400, 1008, 1400, 1000),
+                    (700, 1036, 683, 1024),
+                    (1148, 1512, 1125, 1500),
+                    (924, 308, 900, 300),
+                    (2884, 2156, 2874, 2156),
+                    (112, 112, 112, 112),
+                    (112, 112, 112, 112),
+                    (1540, 4060, 1522, 4059),
+                ],
+            ),
+            (
+                1337,
+                [
+                    (392, 504, 375, 500),
+                    (112, 112, 112, 112),
+                    (28, 2016, 10, 2000),
+                    (2016, 28, 2000, 10),
+                    (1204, 868, 1204, 860),
+                    (700, 1036, 683, 1024),
+                    (868, 1176, 868, 1157),
+                    (924, 308, 900, 300),
+                    (1176, 868, 1157, 868),
+                    (112, 112, 112, 112),
+                    (112, 112, 112, 112),
+                    (616, 1652, 616, 1642),
+                ],
+            ),
+        ];
+        for (most, rows) in want {
+            for (&(h, w), &(th, tw, ch, cw)) in sizes.iter().zip(&rows) {
+                assert_eq!(glm_fit(h, w, 28, 2, 16, most), Some(((th, tw), (ch, cw))), "{h} x {w} at {most}");
+            }
+        }
+        assert_eq!(glm_canvas(10, 10, 28, 2, 16, 0), None);
+    }
+
     #[test]
     fn a_crops_places_are_bucketed_as_a_gpu_buckets_them() {
         use crate::runtime::kinds::bucket;
@@ -3658,7 +3900,7 @@ mod tests {
     /// id config.json names, the release's chat template writes an image part as that place, and the fixture's picture is as many tokens as the
     /// family's arithmetic says for the small tower (LFM3-VL's: 512 x 384 pixels in blocks of 32; Granite Vision's: tiles of 64 pixels, two rows a
     /// side a tile, the base tile and the kept part of a grid of 1 x 2 tiles with a newline a row; MiniCPM-V 4.7's: the release's thumbnail of 28 x
-    /// 36 patches; MiniCPM-OCR's: the same thumbnail, a token a block of 2 x 2 patches; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
+    /// 36 patches; MiniCPM-OCR's: the same thumbnail, a token a block of 2 x 2 patches; GLM-5.3's: the canvas of 392 x 504 pixels, a token a block of 28; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
     #[cfg(feature = "dev")]
     #[test]
     fn the_small_models_that_read_images_are_servable() {
@@ -3667,6 +3909,7 @@ mod tests {
             ("granite-vision", "<image>\n", 4 + 2 * 3),
             ("minicpm-v", "<|image_pad|>\n", 63),
             ("minicpm-ocr", "<|image_pad|>\n", 252),
+            ("glm-vl", "<|begin_of_image|><|image|><|end_of_image|>", 252),
             ("muse", "<|patch|>", 221),
         ] {
             let dir = std::env::temp_dir().join(format!("glyd-seeing-{}-{case}", std::process::id()));
@@ -3675,6 +3918,7 @@ mod tests {
                 "lfm3-vl" => crate::logits::lfm3_vl_random(&dir),
                 "minicpm-v" => crate::logits::minicpm_v_random(&dir),
                 "minicpm-ocr" => crate::logits::minicpm_ocr_random(&dir),
+                "glm-vl" => crate::logits::glm_vl_random(&dir),
                 "muse" => crate::muse_ref::random(&dir),
                 _ => crate::logits::granite_vision_random(&dir),
             }

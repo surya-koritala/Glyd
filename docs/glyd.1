@@ -266,6 +266,8 @@ Flags:
 .br
 \-\-scheduling\-policy POLICY
 .br
+\-\-served\-model\-name NAME[,NAME...]
+.br
 \-\-sse\-keep\-alive\-interval SECS
 .br
 \-\-status\-file FILE
@@ -1390,6 +1392,9 @@ the order the samplers run in for a request that names none: top_n_sigma, top_k,
 .TP
 .B \-\-scheduling\-policy POLICY
 the order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first
+.TP
+.B \-\-served\-model\-name NAME[,NAME...]
+the name the model is served by, in place of the one it was given: in every answer, the model list and /v1/glyd/info; names after the first are listed as other names of it
 .TP
 .B \-\-sse\-keep\-alive\-interval SECS
 the seconds of a chat or completions stream's silence after which an SSE comment (: waiting) goes out, while it waits, its prompt is read or between tokens (vLLM's flag); 0: none

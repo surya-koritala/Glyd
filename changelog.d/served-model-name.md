@@ -1,0 +1,1 @@
+- `glyd serve --served-model-name NAME[,NAME...]`: the model is served by the name given, in place of the one it was started with, in every answer, the model list and `/v1/glyd/info`; names after the first are listed in `/v1/models` as other names of it.

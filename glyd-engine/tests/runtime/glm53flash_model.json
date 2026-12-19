@@ -1989,31 +1989,7 @@
   "transformers_version": "5.18.0",
   "video_end_token_id": 154833,
   "video_start_token_id": 154832,
-  "video_token_id": 154855,
-  "vision_config": {
-   "attention_bias": true,
-   "attention_dropout": 0.0,
-   "depth": 1,
-   "hidden_act": "silu",
-   "hidden_size": 32,
-   "image_size": 336,
-   "in_channels": 3,
-   "initializer_range": 0.02,
-   "intermediate_size": 64,
-   "model_type": "glm5_next_vision",
-   "num_heads": 2,
-   "out_hidden_size": 64,
-   "patch_size": 14,
-   "projection_intermediate_size": 10240,
-   "rms_norm_eps": 1e-05,
-   "rope_parameters": {
-    "rope_theta": 10000.0,
-    "rope_type": "axial"
-   },
-   "spatial_merge_size": 2,
-   "swiglu_limit": 10.0,
-   "temporal_patch_size": 2
-  }
+  "video_token_id": 154855
  },
  "token_ids": [
   5,

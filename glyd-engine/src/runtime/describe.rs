@@ -1024,7 +1024,17 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "cohere2_moe" => cohere2_moe(tc, prefix, mt, tied_top),
         "kolibri1" => kolibri1(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "mimo_v2" => mimo_v2(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
-        "glm_moe_dsa" | "glm5_next_text" | "glm5_next" => glm(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
+        "glm_moe_dsa" | "glm5_next_text" | "glm5_next" => {
+            // (the tower where the checkpoint holds it, or where no checkpoint is said: a conversion of the text model alone, a GGUF's, reads text)
+            let tower = have.is_none_or(|h| h.contains(&format!("{}.patch_embed.proj.weight", part::GLM_TOWER_AT)));
+            glm(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))).and_then(|d| {
+                if tower {
+                    glm_tower(d, c)
+                } else {
+                    Ok(d)
+                }
+            })
+        }
         "axk2" => axk2(tc, prefix, mt, tied_top, c.top.get("quantization_config").or(tc.get("quantization_config"))),
         "beam" => beam(tc, prefix, mt, tied_top),
         "nanbeige" => nanbeige(tc, prefix, mt, tied_top),
@@ -6490,7 +6500,11 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             match layer.mixer {
                 TowerMixer::Attention { .. } => r.extend(names::roles(part::TOWER_ATTENTION, &p, 0, all)),
                 TowerMixer::GatedConv { .. } => r.extend(names::roles(part::TOWER_CONV, &p, 0, all)),
-                TowerMixer::Plain { .. } | TowerMixer::WindowMerge { .. } | TowerMixer::Windowed { .. } | TowerMixer::Axial { .. } => {
+                TowerMixer::Plain { .. }
+                | TowerMixer::WindowMerge { .. }
+                | TowerMixer::Windowed { .. }
+                | TowerMixer::Axial { .. }
+                | TowerMixer::Clamped { .. } => {
                     unreachable!("the layers above are convolutions and attention")
                 }
             }
@@ -8245,6 +8259,141 @@ fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     if !window {
         d.unread.push(format!("{}.", part::SLICE_WINDOW_AT));
     }
+    Ok(d)
+}
+
+/// GLM-5.3's vision tower and merger (`kinds::TowerDesc`; transformers' modeling_glm5_next.py `Glm5NextVisionModel`) added to its text model's description
+/// `d` where its wrapper says one (`glm5_next`'s `vision_config`): patches of 14 x 14 pixels two frames deep in blocks of 2 x 2 (the Qwen-VL processors'
+/// cut), one product with a bias (`kinds::PatchEmbed::LinearBias`); layers of attention with q, k and v one product with a bias, its heads normed and
+/// turned by the 2-D axial rotary, and a gated MLP with biases clamped at `swiglu_limit` (`kinds::TowerMixer::Clamped`); the tower's last RMS norm,
+/// the 2 x 2 convolution into `out_hidden_size` and the merger (`kinds::TowerOut::Downsample`) into the text model's width. An image's tokens are
+/// `<|image|>` a block between `<|begin_of_image|>` and `<|end_of_image|>` (the release's chat template and processor), at their places in the sequence
+/// (the text's rotary turns by one position: the release's text model has no M-RoPE). `d` as it is where the config has no tower, or is the text
+/// model's alone. Refused in words: a rotary other than the axial one, a tower's width that is not the text model's at the merger, an image token past
+/// the vocabulary. Video is not read.
+fn glm_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
+    use crate::runtime::kinds::{Downsample, ImagePositions, PatchEmbed, Patches, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
+    if c.model_type != "glm5_next" {
+        return Ok(d);
+    }
+    let Some(v) = c.top.get("vision_config").filter(|v| !v.is_null()) else { return Ok(d) };
+    let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
+    let k = Keys::new(v, "vision_config");
+    let _ = (k.raw("model_type"), k.raw("attention_dropout"), k.raw("initializer_range"), k.raw("image_size"));
+    let (n, hidden, heads, inter) = (
+        k.opt_usize("depth")?.unwrap_or(24),
+        k.opt_usize("hidden_size")?.unwrap_or(1024),
+        k.opt_usize("num_heads")?.unwrap_or(16),
+        k.opt_usize("intermediate_size")?.unwrap_or(4096),
+    );
+    let patches = Patches {
+        channels: k.opt_usize("in_channels")?.unwrap_or(3),
+        patch: k.opt_usize("patch_size")?.unwrap_or(14),
+        frames: k.opt_usize("temporal_patch_size")?.unwrap_or(2),
+        merge: k.opt_usize("spatial_merge_size")?.unwrap_or(2),
+        frame_major: false,
+    };
+    let (out_hidden, proj_inter) = (k.opt_usize("out_hidden_size")?.unwrap_or(1536), k.opt_usize("projection_intermediate_size")?.unwrap_or(10240));
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-5) as f32;
+    let limit = k.opt_f64("swiglu_limit")?.unwrap_or(10.0) as f32;
+    if k.str("hidden_act")?.unwrap_or("silu") != "silu" {
+        return err("vision_config: hidden_act other than silu: only the gated SiLU MLP is supported");
+    }
+    if k.raw("attention_bias").is_some_and(|b| b.as_bool() != Some(true)) {
+        return err("vision_config: attention_bias false: only the tower with its products' biases is supported");
+    }
+    let theta = match k.raw("rope_parameters") {
+        None | Some(Value::Null) => 10_000.0,
+        Some(Value::Object(o)) => {
+            let r = Keys::new(o, "vision_config rope_parameters");
+            if r.str("rope_type")?.unwrap_or("axial") != "axial" {
+                return err(format!("vision_config: rope_parameters {}: only the axial rotary is supported", Value::Object(o.clone())));
+            }
+            let t = r.opt_f64("rope_theta")?.unwrap_or(10_000.0);
+            r.finish()?;
+            t
+        }
+        Some(x) => return err(format!("vision_config: rope_parameters {x}")),
+    };
+    k.finish()?;
+    let out = d.desc.hidden;
+    if [n, hidden, heads, inter, out_hidden, proj_inter, patches.channels, patches.patch, patches.frames, patches.merge].contains(&0)
+        || hidden % heads != 0
+        || (hidden / heads) % 4 != 0
+        || !(limit > 0.0)
+    {
+        return err(format!(
+            "vision_config: a tower of {n} layers of {heads} heads over {hidden}, an MLP of {inter}, a merger of {proj_inter}, patches {patches:?}: not a tower of this kind"
+        ));
+    }
+    if out_hidden != out {
+        return err(format!("vision_config: out_hidden_size {out_hidden}, where the text model's rows are {out}"));
+    }
+    let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let image_token = match top("image_token_id").map_or(Some(154_854), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("image_token_id {t:?}: the image token must be one of the vocabulary's {}", d.desc.vocab)),
+    };
+    let at = part::GLM_TOWER_AT;
+    let own = names::roles(part::GLM_TOWER, at, 0, all);
+    let hd = hidden / heads;
+    let mut shapes = std::mem::take(&mut d.shapes);
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, patches.channels, patches.frames, patches.patch, patches.patch]),
+            ("patch_bias", vec![hidden]),
+            ("proj_norm", vec![hidden]),
+            ("proj_merge", vec![out, hidden, patches.merge, patches.merge]),
+            ("proj_merge_bias", vec![out]),
+            ("proj_up", vec![out, out]),
+            ("proj_merged_norm", vec![out]),
+            ("proj_merged_norm_bias", vec![out]),
+            ("proj_gate", vec![proj_inter, out]),
+            ("proj_mid", vec![proj_inter, out]),
+            ("proj_down", vec![out, proj_inter]),
+        ],
+    );
+    let roles: Vec<Vec<(String, Source)>> = (0..n)
+        .map(|l| {
+            let r = names::roles(part::GLM_TOWER_LAYER, &format!("{at}.blocks.{l}"), 0, all);
+            shape_roles(
+                &mut shapes,
+                &r,
+                &[
+                    ("norm_in", vec![hidden]),
+                    ("qkv", vec![3 * hidden, hidden]),
+                    ("qkv_bias", vec![3 * hidden]),
+                    ("q_norm", vec![hd]),
+                    ("k_norm", vec![hd]),
+                    ("o", vec![hidden, hidden]),
+                    ("o_bias", vec![hidden]),
+                    ("norm_ffn", vec![hidden]),
+                    ("gate", vec![inter, hidden]),
+                    ("gate_bias", vec![inter]),
+                    ("up", vec![inter, hidden]),
+                    ("up_bias", vec![inter]),
+                    ("down", vec![hidden, inter]),
+                    ("down_bias", vec![hidden]),
+                ],
+            );
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    d.tower = Some(TowerDesc {
+        patches,
+        hidden,
+        embed: PatchEmbed::LinearBias,
+        layers: vec![TowerLayer { mixer: TowerMixer::Clamped { heads, theta, limit }, inter, eps }; n],
+        projector: TowerOut::Downsample(Downsample { rms_eps: eps, ln_eps: 1e-5, inter: proj_inter, limit, out }),
+        splice: Splice { image_token, place: "<|begin_of_image|><|image|><|end_of_image|>", positions: ImagePositions::Sequence, marks: None },
+        tiles: None,
+        slices: None,
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    d.unread.retain(|u| u != "model.visual.");
     Ok(d)
 }
 
