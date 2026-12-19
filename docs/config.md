@@ -185,6 +185,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | :--- | :--- | :--- |
 | `level` | a string | The level the model is served at where its name gives none: penguin, kestrel, linnet, wren or hummingbird |
 | `pin` | true or false | The service keeps the model once it is loaded: it is not unloaded when idle, nor to make room for another (glyd stop still unloads it) |
+| `replicas` | an integer | The service runs this many servers of the model, one a GPU, and gives each request to the one with the fewest in flight (1 to 16); each is loaded when the ones loaded are busy. devices in the section, that many GPUs or a multiple of it, says which GPUs each has |
 | `load_on_startup` | true or false | The service loads the model when it starts, not at the first request that names it (llama.cpp's preset key); with pin it stays |
 | `admission_aging` | an integer | With an --admission-order other than fcfs, a request that has waited this long goes before the ones the order put ahead of it |
 | `admission_order` | a string | The order within a priority, over the first 64 waiting requests: fcfs, as they come; lpm, the most prompt tokens found in the KV cache first; shortest-prefill-first, the fewest prompt tokens not found there first (SGLang's policies) |
