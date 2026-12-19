@@ -182,7 +182,23 @@ pub struct Form {
     pub layout: String,
     #[serde(default)]
     pub fp8_coded: bool,
+    /// The prompt chunk every stage reads a prompt in (#1440): the one the engine's plan gives
+    /// the model, which is what one card's `glyd serve` reads it in, so that a prompt longer
+    /// than a chunk is the same passes here as there. 0 (a record before it, or a plan whose
+    /// chunk does not fit the context): `DEFAULT_CHUNK`. Read through `chunk()`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub chunk: u32,
 }
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// The prompt chunk of a cluster whose plan names none, and the largest one a plan may name (a
+/// chunk's rows cross between machines in one frame: 2,048 rows of any width the engine runs
+/// are well inside a frame's 64 MiB).
+pub const DEFAULT_CHUNK: u32 = 32;
+pub const MAX_CHUNK: u32 = 2048;
 
 /// A form as a code or record carries it, before it is checked (`Form`'s `TryFrom`).
 #[derive(serde::Deserialize)]
@@ -192,6 +208,8 @@ struct FormRecord {
     layout: String,
     #[serde(default)]
     fp8_coded: bool,
+    #[serde(default)]
+    chunk: u32,
 }
 
 impl TryFrom<FormRecord> for Form {
@@ -199,17 +217,19 @@ impl TryFrom<FormRecord> for Form {
     /// Only a form `Form::of` makes (or the default of a record before levels); the words name
     /// nothing of what came.
     fn try_from(r: FormRecord) -> Result<Self> {
-        if r.level == "penguin" && r.layout.is_empty() && !r.fp8_coded {
+        if r.level == "penguin" && r.layout.is_empty() && !r.fp8_coded && r.chunk == 0 {
             return Ok(Self::default());
         }
         let refused = || "a level and form no stage loads".to_string();
         if !LEVELS.contains(&r.level.as_str()) {
             return Err(refused());
         }
-        let form = Self::of(&r.level, r.layout == "mma12", r.fp8_coded).map_err(|_| refused())?;
-        if form.layout != r.layout || form.fp8_coded != r.fp8_coded {
+        let mut form =
+            Self::of(&r.level, r.layout == "mma12", r.fp8_coded).map_err(|_| refused())?;
+        if form.layout != r.layout || form.fp8_coded != r.fp8_coded || r.chunk > MAX_CHUNK {
             return Err(refused());
         }
+        form.chunk = r.chunk;
         Ok(form)
     }
 }
@@ -230,6 +250,7 @@ impl Default for Form {
             level: "penguin".into(),
             layout: String::new(),
             fp8_coded: false,
+            chunk: 0,
         }
     }
 }
@@ -258,7 +279,32 @@ impl Form {
             level: level.into(),
             layout: layout.into(),
             fp8_coded: coded && level == "penguin",
+            chunk: 0,
         })
+    }
+
+    /// The prompt chunk every stage reads a prompt in.
+    pub fn chunk(&self) -> u32 {
+        if self.chunk == 0 {
+            DEFAULT_CHUNK
+        } else {
+            self.chunk
+        }
+    }
+
+    /// The form with the engine's own prompt chunk for this plan (`engine`: its plan's `chunk`),
+    /// where a cluster of `context` tokens takes it: at most `MAX_CHUNK` rows a pass, and a
+    /// chunk and the longest answer (a quarter of the context, 1,024 at most: `up`'s rule)
+    /// within the context. Otherwise the default chunk, as before.
+    pub fn with_chunk(mut self, engine: u64, context: u32) -> Self {
+        let chunk = engine.min(u64::from(MAX_CHUNK)) as u32;
+        let answer = 1024.min(context / 4);
+        self.chunk = if chunk > DEFAULT_CHUNK && chunk.saturating_add(answer) <= context {
+            chunk
+        } else {
+            0
+        };
+        self
     }
 
     /// The form as a person reads it: the level and what it holds.
@@ -363,7 +409,11 @@ fn plan_with(
     layers: u32,
 ) -> Result<Plan> {
     let (answer, said) = ask(level, context)?;
-    let plan = read(&answer, &said, members, layers)?;
+    let mut plan = read(&answer, &said, members, layers)?;
+    // (#1440: the prompt chunk of the engine's own plan, which one card's `glyd serve` uses)
+    plan.form = plan
+        .form
+        .with_chunk(answer["chunk"].as_u64().unwrap_or(0), context);
     if let Err(words) = sessions_held(&answer, sessions) {
         // #1316: and the longest context at which the same level holds every session, where
         // there is one (the engine's own plan, asked again at shorter contexts). Only whether the
@@ -587,6 +637,43 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// #1440: a plan carries the engine's own prompt chunk where the cluster's context takes it,
+    /// a record before it reads as the default chunk, and a chunk past the bound is no form.
+    #[test]
+    fn a_plans_form_carries_the_engines_prompt_chunk() {
+        let form = Form::of("penguin", false, false).unwrap();
+        assert_eq!((form.chunk, form.chunk()), (0, DEFAULT_CHUNK));
+        // the engine's chunk, within the bound and the context
+        assert_eq!(form.clone().with_chunk(2048, 65536).chunk(), 2048);
+        assert_eq!(form.clone().with_chunk(8192, 65536).chunk(), MAX_CHUNK);
+        assert_eq!(form.clone().with_chunk(512, 4096).chunk(), 512);
+        // a context too short for a chunk and the longest answer: the default chunk
+        assert_eq!(form.clone().with_chunk(2048, 2048).chunk(), DEFAULT_CHUNK);
+        assert_eq!(form.clone().with_chunk(2048, 2729).chunk(), DEFAULT_CHUNK);
+        assert_eq!(form.clone().with_chunk(2048, 2730).chunk(), 2048);
+        // no chunk named by the engine, or one no larger than the default
+        assert_eq!(form.clone().with_chunk(0, 65536).chunk, 0);
+        assert_eq!(form.clone().with_chunk(32, 65536).chunk, 0);
+        // a record: without a chunk as before it; with one, read back; past the bound, refused
+        let json = |f: &Form| serde_json::to_string(f).unwrap();
+        assert_eq!(
+            json(&form),
+            r#"{"level":"penguin","layout":"mma","fp8_coded":false}"#
+        );
+        let chunked = form.clone().with_chunk(2048, 65536);
+        let back: Form = serde_json::from_str(&json(&chunked)).unwrap();
+        assert_eq!(back, chunked);
+        assert!(json(&chunked).contains(r#""chunk":2048"#));
+        assert!(
+            serde_json::from_str::<Form>(
+                r#"{"level":"penguin","layout":"mma","fp8_coded":false,"chunk":4096}"#
+            )
+            .is_err()
+        );
+        let old: Form = serde_json::from_str(r#"{"level":"penguin","layout":"mma"}"#).unwrap();
+        assert_eq!(old.chunk(), DEFAULT_CHUNK);
+    }
+
     fn member(free_gib: u64) -> Member {
         Member {
             gpu: "NVIDIA L4".into(),
@@ -976,7 +1063,8 @@ mod tests {
                 Form {
                     level: level.into(),
                     layout: layout.into(),
-                    fp8_coded: fp8
+                    fp8_coded: fp8,
+                    chunk: 0,
                 }
             );
             assert!(plan.form.words().starts_with(level));

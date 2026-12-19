@@ -70,7 +70,6 @@ fn ui_address() -> String {
 fn stage_port(stage: usize) -> u16 {
     base() + 19 + 10 * stage as u16
 }
-const CHUNK: u32 = 32;
 /// The plan stage's budgets beside what the engine plans of a stage's GPU (`cluster_plan::Plan`'s
 /// bytes, every session's keys and values in it): a state budget and a safety reserve, held once
 /// for the stage with those bytes (`held`), and a scratch budget, the inputs one request holds at
@@ -223,8 +222,8 @@ impl Options {
             ));
         }
         if !(1..=2).contains(&self.sessions)
-            || self.context < CHUNK + self.max_output()
-            || self.drafts >= starlings_protocol::MAX_DECODE_ROWS.min(CHUNK)
+            || self.context < self.form.chunk() + self.max_output()
+            || self.drafts >= starlings_protocol::MAX_DECODE_ROWS.min(self.form.chunk())
         {
             return Err("invalid context, sessions or drafts for this pipeline".into());
         }
@@ -1023,7 +1022,7 @@ fn stage_route(
         model_files_sha256: o.model_files.clone(),
         layers: range,
         context_tokens: o.context,
-        chunk_tokens: CHUNK,
+        chunk_tokens: o.form.chunk(),
         max_prompt_tokens: o.context - o.max_output(),
         max_output_tokens: o.max_output(),
         descriptor: starlings_protocol::byte_digest(b"set by describe"),
@@ -1038,7 +1037,11 @@ fn stage_route(
         stage_bytes: starlings_protocol::Decimal(0),
         environment,
         gpu_library_sha256: o.gpu_lib.as_deref().map(digest).transpose()?,
-        head_rows: if last { (o.drafts() + 1).min(CHUNK) } else { 0 },
+        head_rows: if last {
+            (o.drafts() + 1).min(o.form.chunk())
+        } else {
+            0
+        },
         sessions: o.sessions,
         more_data_listen: (1..o.sessions as u16).map(|s| at(port + 1 + s)).collect(),
         layout: o.form.layout.clone(),
@@ -1667,14 +1670,25 @@ fn validate_ranges(ranges: &[[u32; 2]], stages: usize, layers: u32) -> Result<()
 /// The plan's lines: its level, then a stage each: its machine, layers and what it holds of the
 /// GPU's free.
 /// What lossless means across machines (#1316), printed under a lossless level's plan.
-const LOSSLESS_WORDS: &str = "  lossless: every stage holds the release's own weights, and the rows handed from \
-     stage to stage are the bf16 rows one process holds there, so the answer is the whole model's \
-     in one process at the cluster's prompt chunks of 32 tokens; one card's `glyd serve` reads a \
-     prompt in other chunks, and its greedy answer can part from this one at a near tie";
+fn lossless_words(form: &cluster_plan::Form) -> String {
+    let chunk = form.chunk();
+    let beside = if form.chunk == 0 {
+        "one card's `glyd serve` reads a prompt in other chunks, and its greedy answer can part \
+         from this one at a near tie"
+    } else {
+        "the chunk of the engine's own plan for this model, which one card's `glyd serve` reads \
+         a prompt in"
+    };
+    format!(
+        "  lossless: every stage holds the release's own weights, and the rows handed from stage \
+         to stage are the bf16 rows one process holds there, so the answer is the whole model's \
+         in one process at the cluster's prompt chunks of {chunk} tokens; {beside}"
+    )
+}
 fn print_plan(plan: &cluster_plan::Plan, members: &[Member], places: &[String]) {
     println!("  level {} on every machine", plan.form.words());
     if plan.form.layout.starts_with("mma") {
-        println!("{LOSSLESS_WORDS}");
+        println!("{}", lossless_words(&plan.form));
     }
     for (k, range) in plan.ranges.iter().enumerate() {
         println!(
@@ -2162,7 +2176,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         listen: chat_address().parse().map_err(|_| "chat address")?,
         plan,
         stages: endpoints.clone(),
-        chunk_tokens: CHUNK,
+        chunk_tokens: o.form.chunk(),
         max_output_tokens: o.max_output(),
         lifetime_ms: 60_000,
         stop_tokens: stop_tokens(&o.model),

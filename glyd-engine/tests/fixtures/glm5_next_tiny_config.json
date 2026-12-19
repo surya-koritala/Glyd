@@ -13,11 +13,6 @@
       128
     ]
   },
-  "vision_config": {
-    "model_type": "glm5_next_vision",
-    "depth": 1,
-    "hidden_size": 64
-  },
   "text_config": {
     "model_type": "glm5_next_text",
     "attention_bias": false,

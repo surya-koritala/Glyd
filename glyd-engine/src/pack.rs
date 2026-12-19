@@ -1269,7 +1269,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The GLM-5.3-Flash plan names every pack part and every kept tensor of the pinned checkpoint once, in its names, and nothing of the vision tower or the MTP layer; no tensor is cast (the fp32 ones are saved fp32), and
+    /// The GLM-5.3-Flash plan names every pack part and every kept tensor of the pinned checkpoint once, in its names, nothing of the MTP layer, and the vision tower's tensors kept as saved after
+    /// the model's own; no tensor is cast (the fp32 ones are saved fp32), and
     /// the split by kind of tensor is the checkpoint's: the FP8 matrices and the bf16 ones are all packs, the small tensors and the indexer copies.
     #[test]
     fn glm_plan_lists_what_the_loader_reads() {
@@ -1294,6 +1295,9 @@ mod tests {
         let parts: Vec<String> = c.packs().iter().flat_map(|p| p.parts.iter().map(|x| Pack35::saved(&x.0).to_string())).collect();
         assert_eq!(linear, parts);
         assert_eq!(linear.len(), 36_786);
+        // (the vision tower's 347 tensors kept as saved after the model's own, which the tower reads from the save for each image)
+        let tower = copy.split_off(copy.len() - 347);
+        assert!(tower.iter().all(|n| n.starts_with("model.visual.")) && !copy.iter().any(|n| n.starts_with("model.visual.")), "{tower:?}");
         // (a gate and an up as one: 3 dense MLPs, 42 shared experts and 12,096 experts; q, k and v as one in the 34 Kimi delta layers)
         assert_eq!(fused, 3 + 42 + 12_096 + 34);
         assert_eq!(copy, c.kept().into_iter().map(|t| t.name).collect::<Vec<_>>());
@@ -1335,6 +1339,7 @@ mod tests {
         assert_eq!(all.len(), linear.len() + copy.len(), "a tensor twice");
         let names: std::collections::HashSet<&str> = have.iter().map(|t| t.0.as_str()).collect();
         assert!(all.iter().all(|n| names.contains(n.as_str()) && !c.skipped(n)), "a tensor the checkpoint lacks, or the MTP layer's or the vision tower's");
+        assert!(tower.iter().all(|n| names.contains(n.as_str())), "a tensor of the tower the checkpoint lacks");
     }
 
     /// A tiny GLM-5.3-Flash checkpoint laid out as the real one is (Kimi delta attention and latent attention layers, a dense MLP and mixture-of-experts layers, the experts, the MLPs and the latent attention's projections as

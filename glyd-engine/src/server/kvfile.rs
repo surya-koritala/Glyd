@@ -71,7 +71,7 @@ fn sha256(b: &[u8]) -> [u8; 32] {
 }
 
 impl Header {
-    fn json(&self) -> String {
+    pub(super) fn json(&self) -> String {
         let s = |x: &str| Value::String(x.to_string());
         json::to_compact(&Value::Object(vec![
             ("model".into(), s(&self.model)),
@@ -85,7 +85,7 @@ impl Header {
         ]))
     }
 
-    fn of(text: &str) -> Result<Header, String> {
+    pub(super) fn of(text: &str) -> Result<Header, String> {
         let v = json::parse(text).map_err(|e| format!("the header is not JSON: {e}"))?;
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string).ok_or_else(|| format!("the header has no {k}"));
         let n = |k: &str| v.get(k).and_then(Value::as_u64).ok_or_else(|| format!("the header has no {k}"));

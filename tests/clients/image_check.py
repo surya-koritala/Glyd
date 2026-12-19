@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|minicpm-ocr|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|minicpm-ocr|glm-vl|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
 refusal of an image by a model that reads text alone; clips of audio on the one whose family reads them too (Muse Spark's). The models' words are random
 characters: what is checked is what a client can rely on whatever the weights write. Each picture and clip is made here and sent as base64 or a data:
 URL, so nothing is fetched.
@@ -140,6 +140,17 @@ class Settings:
             self.marks = lambda w, h: self.pixtral(w, h)[0]
             self.row_marks = self.marks
             return
+        if config.get("model_type") == "glm5_next":
+            # (GLM-5.3's processor: its smart_resize canvas of whole blocks within its least and most tokens, the most lowered to the server's 1,048,576
+            # pixels; a token a block, the marks around them the chat template's)
+            self.image_token = config["image_token_id"]
+            self.block = self.patch * ip.get("merge_size", 2)
+            self.frames = ip.get("temporal_patch_size", 2)
+            self.least = ip.get("min_image_tokens", 16)
+            self.most = min(ip.get("max_image_tokens", 8000), (1 << 20) // (self.block * self.block))
+            self.least = min(self.least, self.most)
+            self.tokens = lambda w, h: (lambda c: (c[0] // self.block) * (c[1] // self.block))(self.glm_canvas(w, h))
+            return
         if config.get("model_type") == "nemotron_h_omni":
             # (Nemotron 3.5's processor: the picture's grid of patches near its own within the least and most count of patches, the most lowered to the
             # server's 1,048,576 pixels, each side whole blocks of 2 x 2; its tokens a block each between two marks)
@@ -174,6 +185,28 @@ class Settings:
             if config.get("model_type") == "hy_v4_vl":
                 # (Hy4's: each row of blocks ends with a token of its own, the merger's line end)
                 self.tokens = self.lines
+
+    def glm_canvas(self, w, h):
+        """GLM-5.3's processor's canvas (its smart_resize: num_frames and temporal_factor the patch's frames, factor a block's side)."""
+        f, b = self.frames, self.block
+        lo, hi = self.least * f * b * b, self.most * f * b * b
+        align = lambda v: -(-v // b) * b
+        ah, aw = align(h), align(w)
+        if f * ah * aw < lo:
+            scale = math.sqrt(lo / (f * h * w))
+            ah, aw = align(max(1, math.ceil(h * scale))), align(max(1, math.ceil(w * scale)))
+        if f * ah * aw > hi:
+            low, high, best = 1, h, (b, b)
+            while low <= high:
+                ch = (low + high) // 2
+                cw = max(1, math.floor(w * ch / h))
+                th, tw = align(ch), align(cw)
+                if f * th * tw <= hi:
+                    best, low = (th, tw), ch + 1
+                else:
+                    high = ch - 1
+            ah, aw = best
+        return ah, aw
 
     def grid_of(self, w, h):
         """Nemotron 3.5's processor's grid of patches (its `_compute_target_patches`, blocks of 2 x 2)."""

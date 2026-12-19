@@ -33,9 +33,9 @@
   },
   "glm5_next_config.json": {
     "blocks": 90,
-    "tensors": 74001,
-    "kinds": "1842d14bae5bee9e",
-    "weights": "2b72f317d2b16789",
+    "tensors": 74348,
+    "kinds": "aa36b6825f3aae93",
+    "weights": "b52b17e44bb00272",
     "plan": "05af9ef5b1a5ec2a",
     "family": "Glm"
   },
@@ -345,17 +345,17 @@
   },
   "headers/GLM-5.3-Flash-4bit.json": {
     "blocks": 90,
-    "tensors": 37534,
-    "kinds": "1842d14bae5bee9e",
-    "weights": "de35f5949e981594",
+    "tensors": 37881,
+    "kinds": "aa36b6825f3aae93",
+    "weights": "94f6dceb6e9a9980",
     "plan": "b1ac720dee0087b0",
     "family": "Glm"
   },
   "headers/GLM-5.3-Flash.json": {
     "blocks": 90,
-    "tensors": 74001,
-    "kinds": "1842d14bae5bee9e",
-    "weights": "2b72f317d2b16789",
+    "tensors": 74348,
+    "kinds": "aa36b6825f3aae93",
+    "weights": "b52b17e44bb00272",
     "plan": "05af9ef5b1a5ec2a",
     "family": "Glm"
   },

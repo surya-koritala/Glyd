@@ -2587,6 +2587,9 @@ pub enum PatchEmbed {
     /// image's grid from its top left (`crop_taps`), the four taps' weighted sum in f32 rounded; the two summed and rounded. Then `prefix` learned rows
     /// (role `prefix`: the class's tokens and registers) before the patches' rows: the layers read them with the patches, the last stage drops them.
     LinearCropTable { side: usize, prefix: usize },
+    /// GLM-5.3's (transformers' `Glm5NextVisionPatchEmbed`): one product with a bias (roles `patch`, `patch_bias`: the convolution of a patch's stride
+    /// over its frames), the f32 sums and the bias rounded once; no norm and no table (the layers' rotary is the patch's place).
+    LinearBias,
 }
 
 impl PatchEmbed {
@@ -2598,7 +2601,7 @@ impl PatchEmbed {
             | PatchEmbed::LinearTable { side, .. }
             | PatchEmbed::BiasTable { side }
             | PatchEmbed::LinearCropTable { side, .. } => Some(side),
-            PatchEmbed::LinearRms { .. } => None,
+            PatchEmbed::LinearRms { .. } | PatchEmbed::LinearBias => None,
         }
     }
 
@@ -2739,6 +2742,12 @@ pub enum TowerMixer {
     /// `interleaved`, the release keeps each head's q and k rows in the pairs Mistral's own code turns (channels 2i and 2i + 1 the pair of angle i:
     /// transformers' conversion permutes them for `rotate_half`), and they are turned so: the same scores.
     Axial { heads: usize, theta: f64, interleaved: bool },
+    /// GLM-5.3's layer, the whole of it (transformers' `Glm5NextVisionBlock`): `Attention`'s with as many key heads as query heads, but q, k and v one
+    /// product with a bias (roles `qkv`, `qkv_bias`) and the output's product with a bias (`o`, `o_bias`); each query and key head through its RMS norm
+    /// (`q_norm`, `k_norm`, the layer's eps) and turned by `Attention`'s 2-D rotary; both norms RMS norms (`norm_in`, `norm_ffn`); the MLP's three
+    /// products each with a bias (`gate`, `up`, `down` and their `_bias`), the gate's clamped above at `limit` and the up's to within +-`limit`, then
+    /// bf16(silu(gate)) times up (the release's `swiglu_limit`). Every product's f32 sums and its bias rounded once.
+    Clamped { heads: usize, theta: f64, limit: f32 },
 }
 
 /// The window (its number, in the windows' row order) of the patch at `row`, `col` of an image `gw` patches wide, for windows of `window` patches a
@@ -2760,6 +2769,8 @@ pub enum TowerOut {
     Merger(Merger),
     /// One row a block of patches, the block's rows side by side, through an RMS norm and two products (`Shuffle`).
     Shuffle(Shuffle),
+    /// One row a block of patches through a 2 x 2 convolution and a gated merger (`Downsample`).
+    Downsample(Downsample),
 }
 
 impl std::fmt::Debug for TowerOut {
@@ -2770,6 +2781,7 @@ impl std::fmt::Debug for TowerOut {
             TowerOut::Adapter(a) => a.fmt(f),
             TowerOut::Merger(m) => m.fmt(f),
             TowerOut::Shuffle(m) => m.fmt(f),
+            TowerOut::Downsample(m) => m.fmt(f),
         }
     }
 }
@@ -2783,6 +2795,7 @@ impl TowerOut {
             TowerOut::Adapter(a) => a.out,
             TowerOut::Merger(m) => m.out,
             TowerOut::Shuffle(m) => m.out,
+            TowerOut::Downsample(m) => m.out,
         }
     }
 
@@ -2790,7 +2803,7 @@ impl TowerOut {
     pub fn mlp(&self) -> Option<&Projector> {
         match self {
             TowerOut::Mlp(p) => Some(p),
-            TowerOut::Windows(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) => None,
+            TowerOut::Windows(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => None,
         }
     }
 
@@ -2798,7 +2811,7 @@ impl TowerOut {
     pub fn windows(&self) -> Option<&Windows> {
         match self {
             TowerOut::Windows(w) => Some(w),
-            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) => None,
+            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => None,
         }
     }
 
@@ -2806,7 +2819,7 @@ impl TowerOut {
     pub fn adapter(&self) -> Option<&Adapter> {
         match self {
             TowerOut::Adapter(a) => Some(a),
-            TowerOut::Mlp(_) | TowerOut::Windows(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) => None,
+            TowerOut::Mlp(_) | TowerOut::Windows(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => None,
         }
     }
 
@@ -2825,6 +2838,30 @@ impl TowerOut {
             _ => None,
         }
     }
+
+    /// GLM-5.3's convolution and merger, where it is that.
+    pub fn downsample(&self) -> Option<&Downsample> {
+        match self {
+            TowerOut::Downsample(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+/// GLM-5.3's way into the text (transformers' `Glm5NextVisionModel`'s `post_layernorm`, `downsample` and `merger`, `Glm5NextVisionPatchMerger`): an RMS
+/// norm with a weight of each patch's row (role `proj_norm`, eps `rms_eps`); each block of patches (`Patches::merge` a side) as one row of its patches'
+/// channels interleaved, channel c of its patch k at c merge^2 + k (the 2 x 2 convolution's input, its weight read as a product), through a product with
+/// a bias into `out` (roles `proj_merge`, `proj_merge_bias`); a product with no bias, `out` to `out` (`proj_up`); a LayerNorm with a bias (roles
+/// `proj_merged_norm`, `proj_merged_norm_bias`, eps `ln_eps`); the GELU (erf); the gate's and the up's products with no bias into `inter` (`proj_gate`,
+/// `proj_mid`), the gate clamped above at `limit` and the up to within +-`limit`, bf16(silu(gate)) times up; a product with no bias into `out`
+/// (`proj_down`): the text model's width. Each product's f32 sums and its bias rounded once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Downsample {
+    pub rms_eps: f32,
+    pub ln_eps: f32,
+    pub inter: usize,
+    pub limit: f32,
+    pub out: usize,
 }
 
 /// Nemotron 3.5's way into the text (the release's `vision_projector.vision_final_layernorm`, its pixel shuffle and `mlp1`; transformers'
@@ -3007,7 +3044,8 @@ impl TowerDesc {
                 | TowerMixer::Plain { heads, .. }
                 | TowerMixer::WindowMerge { heads, .. }
                 | TowerMixer::Windowed { heads, .. }
-                | TowerMixer::Axial { heads, .. } => Some(self.hidden / heads),
+                | TowerMixer::Axial { heads, .. }
+                | TowerMixer::Clamped { heads, .. } => Some(self.hidden / heads),
                 TowerMixer::GatedConv { .. } => None,
             })
             .max()
