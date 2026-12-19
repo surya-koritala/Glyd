@@ -1,0 +1,1 @@
+- An embedding request of many inputs holds each input's vector as soon as its pass is done, not every token's hidden row until the last input has run: the memory a large request holds while it waits is its vectors.
