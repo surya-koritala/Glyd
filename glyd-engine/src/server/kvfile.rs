@@ -322,7 +322,7 @@ pub(super) fn handle(sh: &super::Shared, tx: &std::sync::mpsc::Sender<super::Job
     let Some(dir) = sh.rt.kv_files.get() else {
         return fail(s, 404, "KV files are off: glyd serve --kv-file-dir DIR names the directory they are kept in");
     };
-    let v = match super::json_body(req).map(|b| std::str::from_utf8(&b).ok().and_then(|t| json::parse(t).ok())) {
+    let v = match super::json_body(req).map(|b| super::read_json(req, b)) {
         Ok(Some(v @ Value::Object(_))) => v,
         Ok(_) => return fail(s, 400, "the body is not a JSON object"),
         Err((code, why)) => return fail(s, code, &why),

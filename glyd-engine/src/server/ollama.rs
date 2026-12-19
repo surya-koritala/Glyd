@@ -10,10 +10,11 @@ use tools::obj;
 fn parse_body(req: &Req) -> std::result::Result<Value, String> {
     // (a compressed body inflated, as the other APIs'; any Content-Type, as Ollama takes it)
     let body = super::body_of(req).map_err(|e| e.1)?;
-    let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok());
+    let blank = body.iter().all(u8::is_ascii_whitespace);
+    let v = super::read_json(req, body);
     match v {
         Some(v @ Value::Object(_)) => Ok(v),
-        _ if body.iter().all(u8::is_ascii_whitespace) => Ok(Value::Object(vec![])),
+        _ if blank => Ok(Value::Object(vec![])),
         _ => Err("invalid JSON".to_string()),
     }
 }
@@ -790,7 +791,7 @@ fn variants_dir() -> std::path::PathBuf {
 /// is in the store from then on; this server goes on serving what it was started with, and `glyd serve NAME` or the service runs the variant.
 pub(super) fn store(s: &mut dyn Conn, req: &Req, port: u16, served: &str, path: &str) {
     let cors = req.cors.as_str();
-    if let Err(why) = crate::service::manage_check_of("a request that writes the model store", req.peer, port, "POST", path, &req.body, req.control.as_deref())
+    if let Err(why) = crate::service::manage_check_of("a request that writes the model store", req.peer, port, "POST", path, &req.body.get(), req.control.as_deref())
     {
         return fail(s, cors, 403, &why);
     }

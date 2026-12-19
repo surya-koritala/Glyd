@@ -88,7 +88,8 @@ const MAX_CHOICES: usize = 64;
 pub struct Req {
     method: String,
     path: String,
-    body: Vec<u8>,
+    /// The body, with what it holds of the server's bodies (`Body`): let go by the route once it has read it (`Body::done`).
+    body: Body,
     /// The Authorization header's value, as it came.
     auth: Option<String>,
     /// The Host and Origin headers, and a CORS preflight's questions (the method and the headers it asks about).
@@ -131,6 +132,73 @@ pub struct Req {
     /// Whether its bearer key is one the server verified (it has `--api-key`, and the key matched): what a share per key may be keyed by. A key a client
     /// chose on a server with none is not.
     key_verified: bool,
+}
+
+/// A request's body as it came, with what it holds of the bodies the server takes at once (its address's share and the server's whole: `conns::Held`).
+/// The two are one value: where the bytes are dropped the count is given back, and never one without the other (#1443).
+pub struct Counted {
+    bytes: Vec<u8>,
+    held: Option<conns::Held>,
+}
+
+impl std::ops::Deref for Counted {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Where a request keeps its body until its route has read it. A route that parses the body lets it go (`done`) before it runs what it asks, so a
+/// request that is answered for minutes holds its body, and the body's count, only while it is read.
+pub struct Body(std::sync::Mutex<Option<std::sync::Arc<Counted>>>);
+
+impl Body {
+    fn new(bytes: Vec<u8>, held: Option<conns::Held>) -> Body {
+        Body(std::sync::Mutex::new(Some(std::sync::Arc::new(Counted { bytes, held }))))
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<std::sync::Arc<Counted>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The body (none of it once it is let go): held by whoever reads it for as long as they do.
+    fn get(&self) -> std::sync::Arc<Counted> {
+        self.slot().clone().unwrap_or_else(|| std::sync::Arc::new(Counted { bytes: Vec::new(), held: None }))
+    }
+
+    /// The request lets its body go: the bytes and their count are given back once no reader holds them.
+    pub(crate) fn done(&self) {
+        *self.slot() = None;
+    }
+
+    /// Other bytes in the body's place (it inflated, or a variant's settings went into it), under the count the body had.
+    fn replace(&self, bytes: Vec<u8>) {
+        let mut slot = self.slot();
+        let held = slot.take().and_then(|old| std::sync::Arc::try_unwrap(old).ok()).and_then(|old| old.held);
+        *slot = Some(std::sync::Arc::new(Counted { bytes, held }));
+    }
+
+    /// What the body holds of the server's bodies now, in bytes (0 once it is let go and read no more).
+    #[cfg(test)]
+    fn held_bytes(&self) -> usize {
+        self.slot().as_ref().and_then(|c| c.held.as_ref()).map_or(0, conns::Held::server_bytes)
+    }
+}
+
+/// A request's body as a route reads it (`body_of`): the body itself, or what it inflated to.
+pub(crate) enum Bytes {
+    Shared(std::sync::Arc<Counted>),
+    Owned(Vec<u8>),
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Shared(c) => c,
+            Bytes::Owned(v) => v,
+        }
+    }
 }
 
 impl Req {
@@ -399,13 +467,18 @@ pub fn read_failure(e: &std::io::Error) -> Rejected {
 
 /// The request a head and its body make.
 fn req_of(h: Head, body: Vec<u8>) -> Req {
+    req_held(h, body, None)
+}
+
+/// `req_of`, the body with what it holds of the server's bodies (the connection's count of it, `conns::Slot::body_held`).
+fn req_held(h: Head, body: Vec<u8>, held: Option<conns::Held>) -> Req {
     let preflight = if h.method == "OPTIONS" && !h.origin.is_empty() { h.ask_method.map(|m| (m, h.ask_headers)) } else { None };
     // (the key as `x-api-key` is the same key as a bearer token: the Authorization header, where both come, is the one read)
     let auth = h.auth.or(h.x_api_key.map(|k| format!("Bearer {k}")));
     Req {
         method: h.method,
         path: h.path,
-        body,
+        body: Body::new(body, held),
         auth,
         host: h.host,
         origin: h.origin,
@@ -442,13 +515,14 @@ pub(crate) fn body_bound(most: usize) -> String {
 /// A request's body as its handler reads it: inflated where it came compressed (`Content-Encoding` or SGLang's `x-body-compressed`: gzip, or deflate, zlib's),
 /// never past its bound once inflated (`Req::most`: no more than that is ever made of it, so a small body that inflates to much is refused, not held); an error in words, with
 /// its status, for a coding this server does not read (415), a body that does not inflate (400), or one past the bound (413).
-fn body_of(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused> {
+fn body_of(req: &Req) -> std::result::Result<Bytes, Refused> {
     let mut out = Vec::new();
     let most = req.most as u64 + 1;
+    let body = req.body.get();
     let read = match req.coding.trim() {
-        "" | "identity" => return Ok(std::borrow::Cow::Borrowed(&req.body)),
-        "gzip" | "x-gzip" => flate2::read::GzDecoder::new(&req.body[..]).take(most).read_to_end(&mut out),
-        "deflate" => flate2::read::ZlibDecoder::new(&req.body[..]).take(most).read_to_end(&mut out),
+        "" | "identity" => return Ok(Bytes::Shared(body)),
+        "gzip" | "x-gzip" => flate2::read::GzDecoder::new(&body[..]).take(most).read_to_end(&mut out),
+        "deflate" => flate2::read::ZlibDecoder::new(&body[..]).take(most).read_to_end(&mut out),
         other => return Err((415, format!("a body in the coding {other:?} is not read here: send it as gzip or deflate, or as it is"))),
     };
     if read.is_err() {
@@ -538,7 +612,7 @@ pub fn json_shape(body: &[u8]) -> Shape {
 /// the server's whole, as its body was (`conns::Conns::hold_or`; 503 where either is full), held until the request is answered. None: nothing to count
 /// (not a JSON body, or a small one). Err: (status, the refusal's reason, its words).
 fn json_hold(req: &Req) -> std::result::Result<Option<conns::Held>, (u16, &'static str, String)> {
-    if req.method != "POST" || req.body.is_empty() || json_type(req).is_some() {
+    if req.method != "POST" || req.body.get().is_empty() || json_type(req).is_some() {
         return Ok(None);
     }
     // (a body that does not inflate is the route's to refuse, in its own words)
@@ -569,8 +643,17 @@ fn json_hold(req: &Req) -> std::result::Result<Option<conns::Held>, (u16, &'stat
     })
 }
 
+/// The JSON a body holds (None: it is not JSON), and the body let go (`Body::done`): from here the request holds what was parsed of it, counted as
+/// that (`json_hold`), and neither the bytes nor their count (#1443). Every route that parses its body reads it through this.
+fn read_json(req: &Req, body: Bytes) -> Option<Value> {
+    let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok());
+    drop(body);
+    req.body.done();
+    v
+}
+
 /// A JSON request's body, read as `body_of` and `json_type` say: the bytes, or the status and the words it is refused with.
-fn json_body(req: &Req) -> std::result::Result<std::borrow::Cow<'_, [u8]>, Refused> {
+fn json_body(req: &Req) -> std::result::Result<Bytes, Refused> {
     if let Some(m) = json_type(req) {
         return Err((400, m));
     }
@@ -3216,7 +3299,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(b) => b,
         Err((code, m)) => return respond_with(s, code, "application/json", &req.cors, error_body(&m, code).as_bytes()),
     };
-    let mut v = match std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()) {
+    let mut v = match read_json(req, body) {
         Some(v) => v,
         None => return bad(s, "the body is not JSON"),
     };
@@ -3749,7 +3832,7 @@ fn detokenize(sh: &Shared, s: &mut dyn Conn, req: &Req) {
         Ok(b) => b,
         Err((code, m)) => return respond_with(s, code, "application/json", &req.cors, error_body(&m, code).as_bytes()),
     };
-    let Some(v) = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()) else {
+    let Some(v) = read_json(req, body) else {
         return bad(s, "the body is not JSON");
     };
     let Some(list) = v.get("tokens").and_then(Value::as_array) else {
@@ -3948,7 +4031,7 @@ fn abort_request(s: &mut dyn Conn, req: &Req, ctx: &Ctx) {
     let n = match abort_of(&body) {
         Err(why) => return respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
         Ok(None) => {
-            if let Err(why) = crate::service::manage_check(req.peer, ctx.port, "POST", "/abort_request", &req.body, req.control.as_deref()) {
+            if let Err(why) = crate::service::manage_check(req.peer, ctx.port, "POST", "/abort_request", &req.body.get(), req.control.as_deref()) {
                 ctx.rt.figures.refused_for(403, "secret");
                 return respond_with(s, 403, "application/json", &req.cors, error_body(&why, 403).as_bytes());
             }
@@ -4686,10 +4769,12 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     // a variant served (`glyd serve NAME`, src/variant.rs): its system prompt, its messages and its sampling defaults go into each request that does not set them
     if let (Some(v), "POST") = (crate::variant::served(), req.method.as_str()) {
         // (a compressed body inflated first, so that the variant's settings go into it: what does not inflate is the handler's to refuse)
-        if let Some(b) = body_of(&req).ok().filter(|b| matches!(b, std::borrow::Cow::Owned(_))).map(std::borrow::Cow::into_owned) {
-            (req.body, req.coding) = (b, String::new());
+        if let Ok(Bytes::Owned(b)) = body_of(&req) {
+            req.body.replace(b);
+            req.coding = String::new();
         }
-        req.body = v.apply(&path, &req.body);
+        let with = v.apply(&path, &req.body.get());
+        req.body.replace(with);
     }
     // (whether it asks for a reply: the one test the bounds of the queue and of what is in flight, the count of requests for the engine and an embedding
     // model's refusal all read, a managed platform's routes among them: `generates`)
@@ -4798,7 +4883,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         // every request is: this computer's own address and the account's secret in X-Glyd-Auth)
         ("POST", p @ ("/v1/glyd/kv/save" | "/v1/glyd/kv/restore")) => {
             if let Err(why) =
-                crate::service::manage_check_of("a request that saves or restores KV files", req.peer, ctx.port, "POST", p, &req.body, req.control.as_deref())
+                crate::service::manage_check_of("a request that saves or restores KV files", req.peer, ctx.port, "POST", p, &req.body.get(), req.control.as_deref())
             {
                 ctx.rt.figures.refused_for(403, "secret");
                 return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
@@ -4808,7 +4893,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             }
         }
         ("POST", p @ "/v1/glyd/capacity/benchmark") => {
-            if let Err(why) = crate::service::manage_check_of("a self-benchmark", req.peer, ctx.port, "POST", p, &req.body, req.control.as_deref()) {
+            if let Err(why) = crate::service::manage_check_of("a self-benchmark", req.peer, ctx.port, "POST", p, &req.body.get(), req.control.as_deref()) {
                 ctx.rt.figures.refused_for(403, "secret");
                 return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
             }
@@ -4821,7 +4906,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         // as the KV files' routes are: this computer's own address and the account's secret in X-Glyd-Auth)
         ("POST", p @ ("/v1/load_lora_adapter" | "/v1/unload_lora_adapter" | "/load_lora_adapter" | "/unload_lora_adapter")) => {
             if let Err(why) =
-                crate::service::manage_check_of("a request that loads or unloads an adapter", req.peer, ctx.port, "POST", p, &req.body, req.control.as_deref())
+                crate::service::manage_check_of("a request that loads or unloads an adapter", req.peer, ctx.port, "POST", p, &req.body.get(), req.control.as_deref())
             {
                 ctx.rt.figures.refused_for(403, "secret");
                 return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
@@ -4842,7 +4927,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 // (every request that runs, whichever API it came by: `POST /v1/glyd/requests/cancel`, held as `/abort_request` with no `rid` is: this computer's
                 // own address and the account's secret in X-Glyd-Auth, `service::manage_check`)
                 ("POST", None) if rest == "cancel" => {
-                    if let Err(why) = crate::service::manage_check(req.peer, ctx.port, "POST", "/v1/glyd/requests/cancel", &req.body, req.control.as_deref()) {
+                    if let Err(why) = crate::service::manage_check(req.peer, ctx.port, "POST", "/v1/glyd/requests/cancel", &req.body.get(), req.control.as_deref()) {
                         ctx.rt.figures.refused_for(403, "secret");
                         return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
                     }

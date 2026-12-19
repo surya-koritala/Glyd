@@ -225,7 +225,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
 fn body_and_spec<'a>(sh: &'a Shared, req: &Req) -> std::result::Result<(Value, &'a Pooled), (u16, String)> {
     let Some(spec) = sh.rt.embedding.get() else { return Err((400, not_reranker(&sh.name))) };
     let body = json_body(req)?;
-    let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_)));
+    let v = super::read_json(req, body).filter(|v| matches!(v, Value::Object(_)));
     Ok((v.ok_or((400, "the body is not a JSON object".to_string()))?, spec))
 }
 

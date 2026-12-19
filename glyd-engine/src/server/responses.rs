@@ -700,7 +700,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         Ok(b) => b,
         Err((code, m)) => return fail(s, cors, code, &m),
     };
-    let Some(v) = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_))) else {
+    let Some(v) = super::read_json(req, body).filter(|v| matches!(v, Value::Object(_))) else {
         return fail(s, cors, 400, "the body is not a JSON object");
     };
     // (the store: a request goes on from a response its key stored, and what it answers is kept unless it says `store: false`, OpenAI's default being true)
