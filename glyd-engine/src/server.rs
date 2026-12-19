@@ -38,12 +38,12 @@ mod frontend {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }
+/// The token-in, token-out route of a router's engine tier, `POST /inference/v1/generate` (src/server/generate.rs).
+mod generate;
 /// The fields of /v1/glyd/info and the version each came in (`INFO_VERSION`).
 pub(crate) mod info_fields;
 mod ollama;
 mod rerank;
-/// The token-in, token-out route of a router's engine tier, `POST /inference/v1/generate` (src/server/generate.rs).
-mod generate;
 /// `GET /api/version`'s answer, which the service gives too (src/service.rs).
 pub(crate) use ollama::version_json as ollama_version_json;
 /// The reranking, scoring and classification routes (src/server/rerank.rs), which the service passes to the model named as it passes /v1's.
@@ -4585,7 +4585,14 @@ fn counted(method: &str, path: &str) -> bool {
     (method == "POST"
         && (matches!(
             path,
-            "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/embeddings" | COHERE_EMBED | GENERATE
+            "/v1/chat/completions"
+                | "/v1/completions"
+                | "/v1/responses"
+                | "/v1/messages"
+                | "/v1/messages/count_tokens"
+                | "/v1/embeddings"
+                | COHERE_EMBED
+                | GENERATE
         ) || RANK_PATHS.contains(&path)))
         || path.starts_with("/api/")
 }
@@ -4626,7 +4633,8 @@ fn decodes(path: &str) -> bool {
 /// (`platforms::run_one`). A count of a prompt's tokens, Ollama's list of models and the like do not.
 fn generates(method: &str, path: &str, platform: Option<&platforms::Route>) -> bool {
     platform.is_some_and(platforms::Route::generates)
-        || method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate" | GENERATE)
+        || method == "POST"
+            && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate" | GENERATE)
 }
 
 /// The bound a request for a reply is past (`ops::Admission`), where it is: (status, the refusal's reason, its words). `inflight`: the requests in flight, this one

@@ -672,6 +672,25 @@ over the one model it runs (`from`, or `source`, names that model or a variant o
 was started with: `glyd serve NAME` or the service runs the variant. `glyd serve NAME` of a
 variant serves its base with its settings, its defaults written into each request that does not set them, and `/api/show` says its Modelfile.
 
+## Token ids in, token ids out
+
+`POST /inference/v1/generate` is the engine tier's route of a router that renders prompts itself (vLLM's route of this name, which Dynamo's and
+SMG's workers speak): the prompt comes as token ids and the answer goes back as token ids. Nothing is tokenized or templated here.
+
+```json
+{"request_id": "r1", "token_ids": [151644, 872, 198], "sampling_params": {"temperature": 0, "max_tokens": 64, "stop_token_ids": [151645]}}
+```
+
+The answer: `{"request_id", "model", "created", "output_mode", "choices": [{"index", "finish_reason", "stop_reason", "token_ids"}], "usage"}`,
+with each choice's `text` beside its ids where the request says `"output_mode": "text"`. `sampling_params` takes the fields a completion takes under
+the same names (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stop_token_ids`, `max_tokens`, `min_tokens`, the three penalties,
+`logit_bias`, `ignore_eos`, `logprobs`, `n`, `truncate_prompt_tokens` and the detokenizing switches); another field there is refused by name. The
+request's `model`, `cache_salt` and `priority` are a completion's. It runs as `/v1/completions` of those ids runs: the same bounds, scheduler and
+cache, and the same refusals with their statuses.
+
+Not served yet, each refused 400 in words: `"stream": true` (`/v1/completions` streams the same ids with `return_token_ids`), `"output_mode":
+"derender"`, multimodal `features`, and KV or encoder-cache transfer parameters.
+
 ## Embeddings
 
 `glyd serve` of an embedding model answers `POST /v1/embeddings` (OpenAI's form) and Ollama's `POST /api/embed` and `POST /api/embeddings`. A release is an

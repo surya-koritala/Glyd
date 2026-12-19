@@ -147,7 +147,8 @@ pub(super) fn answer_of(completion: &Value, text: bool, request_id: &str) -> Str
 /// `POST /inference/v1/generate`, on the request's own thread.
 pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     let cors = req.cors.as_str();
-    let fail = |s: &mut dyn Conn, code: u16, why: &str| respond_with(s, code, "application/json", &retry_headers(cors, code, why), error_body(why, code).as_bytes());
+    let fail =
+        |s: &mut dyn Conn, code: u16, why: &str| respond_with(s, code, "application/json", &retry_headers(cors, code, why), error_body(why, code).as_bytes());
     let v = match json_body(req).map(|b| read_json(req, b)) {
         Ok(Some(v @ Value::Object(_))) => v,
         Ok(_) => return fail(s, 400, "the body is not a JSON object"),
