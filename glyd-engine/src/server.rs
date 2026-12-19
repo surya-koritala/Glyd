@@ -1545,8 +1545,7 @@ fn alias_json(alias: &str, name: &str, window: usize) -> String {
 /// GET /v1/models' body: the model, its other names, then its LoRA adapters (`cards`, the last one's name `last_adapter`).
 fn model_list(name: &str, window: usize, aliases: &[String], cards: Vec<String>, last_adapter: Option<&str>) -> String {
     let last = last_adapter.or(aliases.last().map(String::as_str)).unwrap_or(name);
-    let data =
-        std::iter::once(model_json(name, window)).chain(aliases.iter().map(|a| alias_json(a, name, window))).chain(cards).collect::<Vec<_>>().join(",");
+    let data = std::iter::once(model_json(name, window)).chain(aliases.iter().map(|a| alias_json(a, name, window))).chain(cards).collect::<Vec<_>>().join(",");
     format!("{{\"object\":\"list\",\"data\":[{data}],\"has_more\":false,\"first_id\":{},\"last_id\":{}}}", jstr(name), jstr(last))
 }
 
