@@ -844,7 +844,9 @@ impl Models {
     /// What `model` (as a request names it) has of its own: each of its server's flags from the service's command line or environment, else from its section of
     /// the file, else from `[global]`; its keep-alive from its section, unless the service's was set by a flag or the environment; `pin` from its section.
     pub fn own(&self, model: &str, ident: crate::config::Ident) -> Own {
-        let mut own = Own { pin: self.file.pinned(model, ident), replicas: self.file.replicas(model, ident), ..Own::default() };
+        let mut own = Own { pin: self.file.pinned(model, ident), ..Own::default() };
+        // (one server is no replica: 0, as a model with no section has)
+        own.replicas = Some(self.file.replicas(model, ident)).filter(|&n| n > 1).unwrap_or(0);
         for f in worker_table() {
             if let Some((_, v)) = self.fixed.iter().find(|(n, _)| n == f.name) {
                 own.flags.push((f.name.to_string(), v.clone()));
@@ -1416,7 +1418,7 @@ impl Pool {
 
     /// The model for a request, loaded if it is not (one load at a time per model; the least recently used idle model is unloaded where `max_loaded` is held). Err: (status, why).
     pub fn acquire(&self, spec: &Spec) -> Result<Lease, (u16, String)> {
-        self.acquire_as(spec, true)
+        self.acquire_asked(spec, Some(true))
     }
 
     /// `acquire` for a request that names its model: loaded where it is not only where the service loads on request (`Config::autoload`), or the request says
@@ -1843,11 +1845,10 @@ impl Pool {
     pub fn unload(&self, which: Option<&str>) -> usize {
         let gone: Vec<Entry> = {
             let mut st = self.lock();
-            let (gone, kept): (Vec<Entry>, Vec<Entry>) =
-                std::mem::take(&mut st.entries).into_iter().partition(|e| {
-                    // (a model's key or name unloads every idle replica of it)
-                    e.in_flight == 0 && which.map_or(true, |w| e.spec.arg == w || e.spec.name == w || model_key(&e.spec.arg) == w)
-                });
+            let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut st.entries).into_iter().partition(|e| {
+                // (a model's key or name unloads every idle replica of it)
+                e.in_flight == 0 && which.map_or(true, |w| e.spec.arg == w || e.spec.name == w || model_key(&e.spec.arg) == w)
+            });
             st.entries = kept;
             gone
         };
