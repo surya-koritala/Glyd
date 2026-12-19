@@ -689,8 +689,11 @@ the same names (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stop_
 request's `model`, `cache_salt` and `priority` are a completion's. It runs as `/v1/completions` of those ids runs: the same bounds, scheduler and
 cache, and the same refusals with their statuses.
 
-Not served yet, each refused 400 in words: `"stream": true` (`/v1/completions` streams the same ids with `return_token_ids`), `"output_mode":
-"derender"`, multimodal `features`, and KV or encoder-cache transfer parameters.
+With `"stream": true` the answer is a stream of events in the same shape, each with the ids of its own tokens (`{"request_id", "output_mode",
+"choices": [{"index", "token_ids", "finish_reason", "stop_reason"}]}`; the first also `prompt_token_ids`; `stream_options` as a completion takes
+it), then `data: [DONE]`.
+
+Not served yet, each refused 400 in words: `"output_mode": "derender"`, multimodal `features`, and KV or encoder-cache transfer parameters.
 
 ## Embeddings
 
