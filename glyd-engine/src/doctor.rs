@@ -305,19 +305,23 @@ impl Facts {
 pub const NO_GPU: &str = "none found: models run on the CPU backend here (correct and slow); a GPU needs its driver";
 
 /// What the GPU line says on a Mac, where no NVIDIA GPU is looked for: the CPU backend runs the models, and the Apple GPU's backend (Metal) is to come.
-pub const MAC_GPU: &str = "none the engine runs on: on a Mac models run on the CPU backend (correct and slow); the Apple GPU's backend (Metal) is planned";
+pub const MAC_GPU: &str = "none the engine runs on: on a Mac whose GPU Metal does not name, models run on the CPU backend (correct and slow)";
 
 /// The GPU line's fix on a Mac: nothing to install (no NVIDIA driver is for it); where the Metal backend stands.
-pub const MAC_GPU_FIX: &str = "Nothing to install: models run here on the CPU backend; the Metal backend for the Apple GPU is planned (ROADMAP.md, M5a)";
+pub const MAC_GPU_FIX: &str = "Nothing to install: a model of dense attention and MLP blocks runs on the Apple GPU (the Metal backend: correct first, not tuned yet); the other kinds run on the CPU backend, and --device cpu runs any model there";
 
 /// The GPU line's words where no GPU is usable, and its fix, on the system `os` (`std::env::consts::OS`): a Mac's say the CPU backend runs the models
-/// and Metal is planned, never an NVIDIA driver to install, with the Apple GPU Metal found (its unified memory of `total` bytes and its working-set
+/// and Metal runs the dense ones, never an NVIDIA driver to install, with the Apple GPU Metal found (its unified memory of `total` bytes and its working-set
 /// limit); elsewhere the failure matrix's (`MATRIX[0]`).
 pub fn no_gpu_words(os: &str, found: String, apple: Option<&crate::runtime::metal::AppleGpu>, total: Option<u64>) -> (String, &'static str) {
     match (os == "macos", apple) {
-        (true, Some(g)) => {
-            (format!("{}; models run on the CPU backend here (correct and slow); the Metal backend for it is planned", g.line(total)), MAC_GPU_FIX)
-        }
+        (true, Some(g)) => (
+            format!(
+                "{}; dense models run on it (the Metal backend: correct first, not tuned yet), the other kinds on the CPU backend (correct and slow)",
+                g.line(total)
+            ),
+            MAC_GPU_FIX,
+        ),
         (true, None) => (MAC_GPU.to_string(), MAC_GPU_FIX),
         (false, _) => (found, MATRIX[0].fix),
     }
@@ -564,13 +568,13 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     });
     let metal = match (f.os == "macos", &f.apple) {
         (true, Some(g)) => format!(
-            "detected ({}, working-set limit {}), planned: the Apple GPU's backend is not built yet (ROADMAP V3); {}",
+            "detected ({}, working-set limit {}), built: it runs models of dense attention and MLP blocks at the lossless level (correct first, not tuned yet); {}",
             g.name,
             crate::ui::gib(g.working_set),
             crate::runtime::metal::RAISE
         ),
-        (true, None) => "not detected (this is a Mac, and Metal names no GPU); planned: ROADMAP V3".to_string(),
-        (false, _) => "not detected (planned: ROADMAP V3)".to_string(),
+        (true, None) => "not detected (this is a Mac, and Metal names no GPU): models run on the CPU backend".to_string(),
+        (false, _) => "not detected (the Apple GPU's backend: a Mac's)".to_string(),
     };
     v.push(check("backend-metal", "backend Metal", Status::Note, metal, None));
     v.push(check("backend-cpu", "backend CPU", Status::Ok, CPU_BACKEND, None));
@@ -1290,7 +1294,10 @@ mod tests {
         f.apple =
             Some(crate::runtime::metal::AppleGpu { name: "Apple M1 Max".into(), unified: true, working_set: 22 << 30, allocated: 0, max_buffer: 16 << 30 });
         let m = get(&checks(&f), "backend-metal")[0].found.clone();
-        assert!(m.starts_with("detected (Apple M1 Max, working-set limit 22") && m.contains("planned") && m.contains("iogpu.wired_limit_mb"), "{m}");
+        assert!(
+            m.starts_with("detected (Apple M1 Max, working-set limit 22") && m.contains("built: it runs models of dense") && m.contains("iogpu.wired_limit_mb"),
+            "{m}"
+        );
     }
 
     /// #577: the system's limit of locked memory is said: none is fine, a low one a note with what raises it (never a failure: a lock that does not take is a
@@ -1366,7 +1373,7 @@ mod tests {
         assert_eq!(sections.len(), LINES.len(), "docs/doctor.md has a section for a line doctor does not print: {sections:?}");
     }
 
-    /// On a Mac the GPU line is a note that says models run on the CPU backend and the Apple GPU's backend (Metal) is planned, never a fix that installs an
+    /// On a Mac the GPU line is a note that says dense models run on the Apple GPU and the other kinds on the CPU backend, never a fix that installs an
     /// NVIDIA driver (the audit of 2026-12-09 read `Check nvidia-smi; install a current NVIDIA driver ...` on an M1 Max); the GPU library's is a note too.
     /// Elsewhere, with no GPU, the line is as before.
     #[test]
@@ -1381,7 +1388,7 @@ mod tests {
             assert!(!fix.contains("nvidia-smi") && !fix.contains("NVIDIA driver") && !fix.contains("--gpus") && fix.contains("Metal"), "{fix}");
             assert_eq!(get(&cs, "gpu-library")[0].status, Status::Note);
         }
-        // (the Apple GPU Metal found: its name, its unified memory and its working-set limit, Metal planned)
+        // (the Apple GPU Metal found: its name, its unified memory and its working-set limit, what Metal runs)
         let mut f = healthy();
         (f.os, f.arch, f.gpus) = ("macos".into(), "aarch64".into(), Ok(Vec::new()));
         f.apple =
@@ -1391,7 +1398,7 @@ mod tests {
             g.status == Status::Note && g.found.starts_with("Apple M1 Max (Metal): unified memory (64") && g.found.contains("working-set limit 22"),
             "{g:?}"
         );
-        assert!(g.found.contains("CPU backend") && g.found.contains("Metal backend for it is planned"), "{g:?}");
+        assert!(g.found.contains("CPU backend") && g.found.contains("dense models run on it (the Metal backend"), "{g:?}");
         let mut f = healthy();
         f.gpus = Ok(Vec::new());
         let g = get(&checks(&f), "gpu")[0].clone();

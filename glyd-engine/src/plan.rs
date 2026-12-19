@@ -501,6 +501,9 @@ pub struct Shape {
     pub head: f64,
     pub dense: f64,
     pub routed: f64,
+    /// What a server of it holds besides its weights and its sequences' keys and values, where the backend's own figure is known (the Metal
+    /// backend's, measured: `METAL_OWN`); None: the rule for a server that keeps weights in the computer's memory (`host_own`).
+    pub own: Option<u64>,
     pub experts: usize,
     pub topk: usize,
     pub moe_layers: usize,
@@ -1885,7 +1888,7 @@ pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, loss
         let (weights, kv) = cpu_bytes(sh, context);
         let kv = kv * users.max(1) as u64;
         let weights = if lossy { ((sh.embed + sh.head + sh.dense + sh.routed) * 2.0) as u64 } else { weights };
-        CpuFit { context, weights, kv, own: host_own(weights), margin: host_margin(), decoding: if lossy { weights } else { 0 } }
+        CpuFit { context, weights, kv, own: sh.own.unwrap_or_else(|| host_own(weights)), margin: host_margin(), decoding: if lossy { weights } else { 0 } }
     };
     let want = asked.unwrap_or(crate::runtime::cpu::CPU_CTX).min(most.max(1));
     let tries: Vec<usize> = match asked {
@@ -2003,11 +2006,18 @@ pub fn metal_shape(sh: &Shape, c: &crate::runtime::config::ModelConfig, dir: Opt
         Some(wide) => !wide,
         None => dtype(&c.text).or_else(|| dtype(&c.top)).is_some_and(|d| d == "bfloat16"),
     };
-    match bf16 || sh.release_bits > 16.0 {
-        true => sh.clone(),
-        false => Shape { release_bits: 32.0, ..sh.clone() },
-    }
+    // (a tied head that the release's file stores beside the embedding all the same, as Qwen3-0.6B's does: the backend holds the one matrix for both,
+    // so it is counted once. Measured on an M1 Max, 2026-12-19: 1.11 GiB held, where the file's two copies made the plan 1.40 GiB)
+    let tied = [&c.text, &c.top].iter().any(|m| m.get("tie_word_embeddings").and_then(|v| v.as_bool()) == Some(true));
+    let head = if tied && (sh.head - sh.embed).abs() < 1.0 { 0.0 } else { sh.head };
+    let release_bits = if bf16 || sh.release_bits > 16.0 { sh.release_bits } else { 32.0 };
+    Shape { release_bits, head, own: Some(METAL_OWN), ..sh.clone() }
 }
+
+/// What a server on the Metal backend holds of the unified memory besides its weights and its sequences' keys and values: 256 MiB. Measured on an
+/// Apple M1 Max on 2026-12-19 (the process's footprint after its load, less its weights): 114 MiB for Qwen3-0.6B and 124 MiB for Qwen3-4B; twice that
+/// is planned. (The rule for a server that keeps experts in the computer's memory, `host_own`, gave 1.1 and 1.4 GiB for them.)
+pub const METAL_OWN: u64 = 256 << 20;
 
 impl RunsOn {
     /// Planned in the computer's memory, not a GPU's of its own: the CPU backend and the Apple GPU's (unified memory).
@@ -9096,6 +9106,38 @@ pub mod sizing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plan of a model on the Apple GPU is what it loads there (#188; measured on an M1 Max, 2026-12-19): a tied head that the release's file
+    /// stores beside the embedding is counted once, the server's own memory is the measured figure and not the rule for experts kept in the
+    /// computer's memory, and a release that is not bf16 is held as f32. A head that is not tied, or not the embedding's size, is counted.
+    #[test]
+    fn a_model_on_the_apple_gpu_is_planned_as_it_loads() {
+        let cfg = |tied: bool, dtype: &str| {
+            crate::runtime::config::ModelConfig::parse(&format!(
+                r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":1024,"intermediate_size":3072,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"vocab_size":151936,"max_position_embeddings":40960,"tie_word_embeddings":{tied},"torch_dtype":"{dtype}"}}"#
+            ))
+            .unwrap()
+        };
+        let c = cfg(true, "bfloat16");
+        let sh = Shape::from_model(&c).unwrap();
+        assert_eq!(sh.head, 0.0, "a tied head is the embedding");
+        // (the release's file stores the head too: the table's sizes count it, as Qwen3-0.6B's does)
+        let stored = Shape { head: sh.embed, ..sh.clone() };
+        let m = metal_shape(&stored, &c, None);
+        assert_eq!((m.head, m.own, m.release_bits), (0.0, Some(METAL_OWN), stored.release_bits));
+        let (weights, _) = cpu_bytes(&m, 8192);
+        assert_eq!(weights, ((sh.embed + sh.dense) * 2.0) as u64);
+        let fit = cpu_fit_at(&m, 32 << 30, Some(8192), 40960, false, 1).unwrap();
+        assert_eq!(fit.own, METAL_OWN);
+        assert!(cpu_fit_at(&stored, 32 << 30, Some(8192), 40960, false, 1).unwrap().own >= 1 << 30, "the CPU backend's plan is as it was");
+        // (not tied: both are held)
+        let untied = cfg(false, "bfloat16");
+        let both = Shape::from_model(&untied).unwrap();
+        assert_eq!(metal_shape(&both, &untied, None).head, both.head);
+        assert!(both.head > 0.0);
+        // (an f16 release is held as f32)
+        assert_eq!(metal_shape(&sh, &cfg(true, "float16"), None).release_bits, 32.0);
+    }
     use crate::runtime::config::mc;
 
     #[test]
