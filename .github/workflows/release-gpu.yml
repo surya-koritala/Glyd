@@ -55,4 +55,5 @@ jobs:
             bundles/SHA256SUMS-engine
             bundles/*.sigstore.json
             bundles/*.spdx.json
+            bundles/*.cdx.json
           if-no-files-found: error

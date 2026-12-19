@@ -14,6 +14,7 @@ For a release `vX.Y.Z`, on its GitHub release page:
 | `glyd-vX.Y.Z-PLATFORM.tar.gz`, `glyd-engine-vX.Y.Z-PLATFORM.tar.gz`, the wheels | the files themselves (`.sha256` beside each tarball, as before) |
 | `SHA256SUMS` and `SHA256SUMS-engine` | the SHA-256 of the compression program's tarballs and wheels, and of the engine's tarballs and Windows zip |
 | `FILE.sigstore.json` | a keyless [cosign](https://docs.sigstore.dev/) signature bundle for each tarball and for each `SHA256SUMS*` list |
+| `glyd-vX.Y.Z.cdx.json`, `glyd-engine-vX.Y.Z.cdx.json` | the same SBOM as CycloneDX JSON, for tools that read that form |
 | `glyd-vX.Y.Z.spdx.json`, `glyd-engine-vX.Y.Z.spdx.json` | an SBOM (SPDX 2.3) of the source the files were built from (the Rust crates in `Cargo.lock`) |
 
 Also, for every file listed in the `SHA256SUMS*`: a GitHub [build provenance attestation](https://docs.github.com/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds)
@@ -59,8 +60,21 @@ or signed by anything else is not installed. A release before 0.34.0 has no sign
 
 `scripts/check_install_verify.sh` (run in CI) checks these cases with a stand-in cosign. The release's run checks every file's signature as the installers do before it attaches it, and runs the installer on the published release.
 
+## The provenance level, and builds that repeat
+
+The build provenance of a release's files meets **SLSA Build Level 2**: the files are built and attested on GitHub's hosted runners by this
+repository's `release.yml` at the release's tag, and the attestation is signed by GitHub's service, not by anything the build's own steps hold. It is
+not Level 3: the jobs that build are jobs of the same workflow as the ones that sign, not an isolated builder. The level is checked, not only
+stated: every release's run verifies each file's attestation against the workflow and the tag before it attaches the file (the `gh attestation
+verify` lines above are the same check), and CI does so for a test file on every change to the signing steps.
+
+Builds repeat: two builds of `glyd` from one commit with the pinned toolchain give the same bytes. CI builds it twice, each from a copy of the tree
+in a folder of its own and into a target folder of its own, and fails where the two differ (`.github/scripts/reproducible.sh`). To check a
+release's `glyd` yourself, build the tag with the toolchain `rust-toolchain.toml` names (`cargo build --release --locked -p glyd --bin glyd`, on
+the platform of the file) and compare the binary inside the tarball. The engine's binary holds GPU kernels that NVIDIA's compiler builds; whether it
+repeats is said in the same script's run for it.
+
 ## What is not covered yet
 
 - Platform code signing (Windows Authenticode, Apple notarization) needs certificates that only the owner can get: [#223](https://github.com/surya-koritala/Glyd/issues/223). Until then Windows SmartScreen and macOS Gatekeeper warn about the downloaded programs (`glyd.exe`: More info, Run anyway; `glyd` on a Mac: `xattr -d com.apple.quarantine glyd`); the attestations and signatures above are how to check that a file is the release's.
 - The later backend downloaders (P7b) and `glyd update` (P21) will use the same check.
-- Reproducible builds and a SLSA level beyond GitHub's provenance: D6b ([#259](https://github.com/surya-koritala/Glyd/issues/259)).
