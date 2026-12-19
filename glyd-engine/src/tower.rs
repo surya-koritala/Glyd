@@ -114,6 +114,28 @@ pub enum Step {
     /// RADIO's patch stage (`PatchEmbed::LinearCropTable`): the patches' pixels (padded to the products' step) through the patch product (no bias), the
     /// resized and cut table's taps of each patch's place added; the learned rows of `prefix` before them: X, the prefix's rows first.
     EmbedCropTable { patch: String, pos: String, prefix: String },
+    /// GLM-5.3's patch stage (`PatchEmbed::LinearBias`): the patches' pixels (padded to the products' step) through the patch product, its f32 sums and
+    /// its bias rounded once: X.
+    EmbedBias { patch: String, bias: String },
+    /// GLM-5.3's attention (`kinds::TowerMixer::Clamped`): X += o(attention(heads of the one q, k and v product of H with its bias, each query and key
+    /// head normed by its weight and turned by `Attention`'s 2-D rotary)) with o's bias; each biased product's f32 sums and bias rounded once.
+    ClampedAttention { qkv: String, qkv_bias: String, o: [String; 2], q_norm: String, k_norm: String, heads: usize, theta: f64, eps: f32 },
+    /// GLM-5.3's MLP: X += down(bf16(silu(min(gate, limit))) * clamp(up, +-limit)) of H, every product with its bias (each rounded once with its sums).
+    ClampedMlp { gate_up: [String; 2], biases: [String; 2], down: [String; 2], inter: usize, limit: f32 },
+    /// GLM-5.3's way into the text (`kinds::Downsample`): the RMS norm of X, a block's rows' channels interleaved through the 2 x 2 convolution and its
+    /// bias, the merger's product, its LayerNorm, the GELU, the clamped gated MLP: the image's rows.
+    ProjectDownsample {
+        norm: String,
+        merge: [String; 2],
+        up: String,
+        ln: [String; 2],
+        gate_mid: [String; 2],
+        down: String,
+        inter: usize,
+        limit: f32,
+        rms_eps: f32,
+        ln_eps: f32,
+    },
     /// The pixel shuffle's projector (`kinds::Shuffle`): the LayerNorm of X's patches' rows where it has one (`norm`: its weight and bias, `eps`), a
     /// block's rows side by side as one row, the RMS norm of that row by `merged` (`rms_eps`), two products with no bias and the activation between:
     /// the image's rows. X's prefix rows are not read.
@@ -161,6 +183,7 @@ pub fn lower(t: &TowerDesc, roles: &VisionRoles) -> Result<Vec<Step>> {
     let own = |r: &str| roles.tensor(None, r).map(str::to_string);
     let eps = match (t.embed, &t.projector) {
         (PatchEmbed::LinearRms { eps }, TowerOut::Mlp(_)) => eps,
+        (PatchEmbed::LinearBias, TowerOut::Downsample(g)) => return lower_glm(t, roles, g),
         (PatchEmbed::BiasPositions { side }, TowerOut::Windows(w)) => return lower_tiles(t, roles, side, w),
         (PatchEmbed::BiasBuckets { side }, TowerOut::Mlp(p)) => return lower_slices(t, roles, side, p),
         (PatchEmbed::LinearTable { .. }, TowerOut::Adapter(_))
@@ -173,9 +196,9 @@ pub fn lower(t: &TowerDesc, roles: &VisionRoles) -> Result<Vec<Step>> {
         let of = |r: &str| roles.tensor(Some(l), r).map(str::to_string);
         steps.push(Step::Norm { norm: of("norm_in")?, eps: layer.eps });
         steps.push(match layer.mixer {
-            TowerMixer::Plain { .. } | TowerMixer::WindowMerge { .. } | TowerMixer::Windowed { .. } => {
+            TowerMixer::Plain { .. } | TowerMixer::WindowMerge { .. } | TowerMixer::Windowed { .. } | TowerMixer::Clamped { .. } => {
                 return err(format!(
-                    "a vision tower whose layer {l} is a plain layer, a window merge or a windowed layer after a patch stage with an RMS norm: not lowered"
+                    "a vision tower whose layer {l} is a plain layer, a window merge, a windowed layer or GLM-5.3's after a patch stage with an RMS norm: not lowered"
                 ))
             }
             TowerMixer::Attention { heads, kv_heads, theta } => Step::Attention {
@@ -458,6 +481,79 @@ fn takes_windowed(t: &TowerDesc) -> Result<()> {
     Ok(())
 }
 
+/// The steps of GLM-5.3's tower (`kinds::TowerMixer::Clamped` layers, `kinds::Downsample`) whose tensors `roles` names.
+fn lower_glm(t: &TowerDesc, roles: &VisionRoles, g: &crate::runtime::kinds::Downsample) -> Result<Vec<Step>> {
+    let own = |r: &str| roles.tensor(None, r).map(str::to_string);
+    let mut steps = vec![Step::EmbedBias { patch: own("patch")?, bias: own("patch_bias")? }];
+    for (l, layer) in t.layers.iter().enumerate() {
+        let of = |r: &str| roles.tensor(Some(l), r).map(str::to_string);
+        let TowerMixer::Clamped { heads, theta, limit } = layer.mixer else {
+            return err(format!("GLM-5.3's tower whose layer {l} is {:?}: not lowered", layer.mixer));
+        };
+        steps.push(Step::Norm { norm: of("norm_in")?, eps: layer.eps });
+        steps.push(Step::ClampedAttention {
+            qkv: of("qkv")?,
+            qkv_bias: of("qkv_bias")?,
+            o: [of("o")?, of("o_bias")?],
+            q_norm: of("q_norm")?,
+            k_norm: of("k_norm")?,
+            heads,
+            theta,
+            eps: layer.eps,
+        });
+        steps.push(Step::Norm { norm: of("norm_ffn")?, eps: layer.eps });
+        steps.push(Step::ClampedMlp {
+            gate_up: [of("gate")?, of("up")?],
+            biases: [of("gate_bias")?, of("up_bias")?],
+            down: [of("down")?, of("down_bias")?],
+            inter: layer.inter,
+            limit,
+        });
+        steps.push(Step::Seen { after: l + 1 });
+    }
+    steps.push(Step::ProjectDownsample {
+        norm: own("proj_norm")?,
+        merge: [own("proj_merge")?, own("proj_merge_bias")?],
+        up: own("proj_up")?,
+        ln: [own("proj_merged_norm")?, own("proj_merged_norm_bias")?],
+        gate_mid: [own("proj_gate")?, own("proj_mid")?],
+        down: own("proj_down")?,
+        inter: g.inter,
+        limit: g.limit,
+        rms_eps: g.rms_eps,
+        ln_eps: g.ln_eps,
+    });
+    Ok(steps)
+}
+
+/// Whether the kernels run GLM-5.3's tower `t` (`takes`'s): RGB patches through a product with a bias, layers of `kinds::TowerMixer::Clamped` of heads
+/// of up to 80 channels (a multiple of 8) as many key heads as query heads, the merger of `kinds::Downsample` over blocks of 2 x 2; every product's
+/// widths multiples of 128 (the patch padded to it).
+fn takes_glm(t: &TowerDesc, g: &crate::runtime::kinds::Downsample) -> Result<()> {
+    let h = t.hidden;
+    if t.embed != PatchEmbed::LinearBias || t.patches.channels != 3 || t.patches.merge != 2 || t.tiles.is_some() || t.slices.is_some() {
+        return err(format!("GLM-5.3's merger beside a patch stage {:?} over patches {:?}: not this engine's", t.embed, t.patches));
+    }
+    let mut widths = vec![h, 3 * h, 4 * h, g.out, g.inter];
+    for (l, layer) in t.layers.iter().enumerate() {
+        let TowerMixer::Clamped { heads, .. } = layer.mixer else {
+            return err(format!("GLM-5.3's tower whose layer {l} is {:?}: not this engine's", layer.mixer));
+        };
+        let hd = if heads > 0 { h / heads } else { 0 };
+        if heads == 0 || heads * hd != h || hd > MAX_HEAD || hd % 8 != 0 {
+            return err(format!(
+                "a vision tower whose layer {l} has {heads} heads over {h}: the kernels take heads of up to {MAX_HEAD} channels, a multiple of 8"
+            ));
+        }
+        widths.push(layer.inter);
+    }
+    widths.retain(|&x| x == 0 || x % STEP != 0);
+    if !widths.is_empty() {
+        return err(format!("a vision tower with products {widths:?} wide: the engine's products take multiples of {STEP}"));
+    }
+    Ok(())
+}
+
 /// Whether the kernels run the tower of slices `t` (`takes`'s): RGB patches of a bias and bucketed places, cut as `kinds::Slices` says (a window merge
 /// of 2 x 2 and a projector of blocks of 2 x 2, or the projector's blocks alone), plain layers of heads of up to 80 channels (a multiple of 8) and an
 /// MLP of GELU, one window merge of the same heads or none, a projector with its blocks' norm, its biases and a GELU, every product's widths multiples
@@ -543,6 +639,9 @@ fn takes_tiles(t: &TowerDesc, tiles: &crate::runtime::kinds::Tiles) -> Result<()
 /// side up to 7, a projector with its biases and a GELU, RGB patches; a tower of tiles as `takes_tiles` says; else why not, in words.
 pub fn takes(t: &TowerDesc) -> Result<()> {
     let h = t.hidden;
+    if let Some(g) = t.projector.downsample() {
+        return takes_glm(t, g);
+    }
     if let Some(s) = &t.slices {
         return takes_slices(t, s);
     }
@@ -561,9 +660,9 @@ pub fn takes(t: &TowerDesc) -> Result<()> {
     for (l, layer) in t.layers.iter().enumerate() {
         widths.extend([layer.inter, 2 * layer.inter]);
         match layer.mixer {
-            TowerMixer::Plain { .. } | TowerMixer::WindowMerge { .. } | TowerMixer::Windowed { .. } => {
+            TowerMixer::Plain { .. } | TowerMixer::WindowMerge { .. } | TowerMixer::Windowed { .. } | TowerMixer::Clamped { .. } => {
                 return err(format!(
-                    "a vision tower whose layer {l} is a plain layer, a window merge or a windowed layer over no tiles, slices or adapter: not this engine's"
+                    "a vision tower whose layer {l} is a plain layer, a window merge, a windowed layer or GLM-5.3's over no tiles, slices, adapter or merger of its own: not this engine's"
                 ))
             }
             TowerMixer::Attention { heads, kv_heads, .. } => {
@@ -634,6 +733,8 @@ struct Kerns {
     rms1: crate::kt::au_rms,
     // (a tower of a whole image's Pixtral attention, heads of up to 128)
     attn128: crate::kt::vis_attn128,
+    // (GLM-5.3's MLPs: the gate and the up clamped)
+    gate_clamp: crate::kt::tw_gate_clamp,
 }
 
 /// A lowered tower on the GPU: its steps, its tensors (by name: the file mapped, the offset, the bytes), its kernels.
@@ -666,6 +767,8 @@ fn wide(t: &TowerDesc) -> usize {
         // (the MLP of a window's rows side by side: a row a window)
         TowerMixer::WindowMerge { window, .. } => (3 * h).max(l.inter.next_multiple_of(STEP).div_ceil(window * window)),
         TowerMixer::Windowed { .. } => (3 * h).max(l.inter),
+        // (the gate's and the up's products side by side)
+        TowerMixer::Clamped { .. } => (3 * h).max(2 * l.inter),
     });
     let block = t.patches.merge * t.patches.merge;
     let last = match &t.projector {
@@ -674,17 +777,25 @@ fn wide(t: &TowerDesc) -> usize {
         TowerOut::Adapter(a) => (h * block).max(a.hidden).max(a.out).div_ceil(block),
         TowerOut::Merger(m) => (h * block).max(m.hidden).max(m.out).div_ceil(block),
         TowerOut::Shuffle(m) => (h * block).max(m.hidden).max(m.out).div_ceil(block),
+        // (GLM-5.3's: a block's rows side by side, and the merger's gate and up side by side, a row a block)
+        TowerOut::Downsample(g) => (h * block).max(2 * g.inter).max(g.out).div_ceil(block),
     };
     layers.fold(t.patches.dim().next_multiple_of(STEP).max(last), usize::max)
 }
 
 /// The f32 sums a tower of slices' products leave, a patch: a row of the tower's width, or of a window merge's MLP a row a window.
 fn sums(t: &TowerDesc) -> usize {
+    // (GLM-5.3's: a layer's q, k and v and its MLP's gate and up, the merger's convolution a row a block)
+    let glm = match t.projector.downsample() {
+        Some(g) => t.layers.iter().map(|l| (3 * t.hidden).max(2 * l.inter)).fold(g.out.div_ceil(4), usize::max),
+        None => 0,
+    };
     // (a tower of slices' projector: its two products' sums of a block's row, a block of 2 x 2 rows at the least)
-    let projector = match (&t.slices, t.projector.mlp()) {
+    let slices = match (&t.slices, t.projector.mlp()) {
         (Some(_), Some(p)) => p.hidden.max(p.out).div_ceil(4),
         _ => 0,
     };
+    let projector = glm.max(slices);
     t.layers
         .iter()
         .filter_map(
@@ -732,6 +843,9 @@ fn weight_elems(t: &TowerDesc) -> usize {
                 .max(2 * h + m + g.hidden * m + g.out * g.hidden + (4 << 10))
         }
         (TowerOut::Shuffle(_), _) => 0,
+        // (GLM-5.3's: the patch product as read and padded, its bias; the merger's step holds all of its tensors)
+        (TowerOut::Downsample(g), _) => (h * t.patches.dim().next_multiple_of(STEP) + h * t.patches.dim() + h)
+            .max(h + g.out * m + g.out + g.out * g.out + 2 * g.out + 2 * g.inter * g.out + g.out * g.inter + (8 << 10)),
     };
     t.layers
         .iter()
@@ -751,6 +865,8 @@ fn weight_elems(t: &TowerDesc) -> usize {
                 }
                 // (a windowed layer's step holds one of its parts at a time: the attention's four products with their biases, or the MLP's two)
                 TowerMixer::Windowed { .. } => return (4 * h * h + 4 * h).max(2 * l.inter * h + l.inter + h) + 2 * h + (4 << 10),
+                // (GLM-5.3's: the attention's two products with their biases and the heads' norms; or the MLP's three with theirs)
+                TowerMixer::Clamped { heads, .. } => return (4 * h * h + 4 * h + 2 * (h / heads)).max(3 * l.inter * h + 2 * l.inter + h) + h + (8 << 10),
             };
             mix.max(3 * l.inter * h) + h
         })
@@ -814,6 +930,7 @@ impl Stages {
             shuffle: dev.typed()?,
             rms1: dev.typed()?,
             attn128,
+            gate_clamp: dev.typed()?,
         };
         let newline = if t.tiles.is_some() || t.projector.merger().is_some() { roles.tensor(None, "newline")?.to_string() } else { String::new() };
         Ok(Stages { t: t.clone(), steps, src, newline, k })
@@ -833,6 +950,14 @@ impl Stages {
                 + (1 << 20);
         }
         let inter = t.layers.iter().map(|l| l.inter).max().unwrap_or(0);
+        if let Some(g) = t.projector.downsample() {
+            // (GLM-5.3's: X, H, the wide buffer and the MLP's middle of every patch, the f32 sums, the heads of every patch, each patch's place)
+            let heads = t.layers.iter().filter_map(|l| if let TowerMixer::Clamped { heads, .. } = l.mixer { Some(heads) } else { None }).max().unwrap_or(0);
+            return 2 * weight_elems(t)
+                + (256 << 10)
+                + patches * (2 * (2 * h + wide(t) + inter.max(h).max(g.inter.div_ceil(4))) + 4 * sums(t) + 3 * heads * MAX_HEAD * 2 + 8)
+                + (1 << 20);
+        }
         let heads = t
             .layers
             .iter()
@@ -1334,6 +1459,164 @@ impl Stages {
         Ok(rows_out)
     }
 
+    /// GLM-5.3's tower on the GPU (`run_seen`'s): the image's patches through the patch stage and every layer at once, each layer's attention over the
+    /// whole image; `seen` is given the patches' rows after the patch stage and each layer ([patches, hidden], in the blocks' order). The rows for the
+    /// text: a block's each, in the blocks' row order. Every product with a bias takes its f32 sums and its bias rounded once (`tw_bias32`).
+    fn run_glm(&self, dev: &Dev, kern: &Kern, img: &Image, mut seen: Option<&mut dyn FnMut(usize, Vec<u16>) -> Result<()>>) -> Result<Vec<u16>> {
+        let t = &self.t;
+        let Some(g) = t.projector.downsample() else { return err("not GLM-5.3's tower") };
+        let (hid, mg, pd) = (t.hidden, t.patches.merge, t.patches.dim());
+        let (n, pdp) = (img.gh * img.gw, pd.next_multiple_of(STEP));
+        if img.merge != mg || img.patches.len() != n * pd || n == 0 || img.gh % mg != 0 || img.gw % mg != 0 {
+            return err("an image whose patches are not its grid's, or not this tower's");
+        }
+        let (m, blk) = (n / (mg * mg), mg * mg);
+        let s = dev.stream;
+        let inter = t.layers.iter().map(|l| l.inter).max().unwrap_or(0);
+        let heads_most = t.layers.iter().filter_map(|l| if let TowerMixer::Clamped { heads, .. } = l.mixer { Some(heads) } else { None }).max().unwrap_or(1);
+        let wb = Buf::new(2 * weight_elems(t) + (256 << 10))?;
+        // (X and H hold a patch's row, and the merger's rows of a block; the middle buffer the MLP's, and the merger's of a block)
+        let row = hid.max(g.out.div_ceil(blk));
+        let (x, h) = (Buf::new(n * row * 2)?, Buf::new(n * row.max(pd) * 2)?);
+        // (the GELU after the merger's norm: a bias of zeros, the activation's code)
+        let zeros = Buf::new(2 * g.out)?;
+        // SAFETY: the buffer just made, its whole length.
+        unsafe { crate::dev::memset_async(zeros.ptr, 0, zeros.bytes, s)? };
+        let mid = Buf::new(n * inter.max(hid).max(g.inter.div_ceil(blk)) * 2)?;
+        let big = Buf::new(n * wide(t) * 2)?;
+        let sums = Buf::new(n * self::sums(t) * 4)?;
+        let qkv: Vec<Buf> = (0..3).map(|_| Buf::new(heads_most * n * MAX_HEAD * 2)).collect::<Result<_>>()?;
+        let pos: Vec<i32> = crate::runtime::reference::tower::places(img.gh, img.gw, mg).into_iter().flat_map(|(r, c)| [r as i32, c as i32]).collect();
+        let pos_b = Buf::new(pos.len() * 4)?;
+        let (ni, ci) = (n as i32, hid as i32);
+        let grid = |total: usize| [(total as u64).div_ceil(256).min(8192) as u32, 1, 1];
+        let rows = [n as u32, 1, 1];
+        let at = std::cell::Cell::new(0usize);
+        let put = |name: &str| -> Result<u64> {
+            let (mp, off, bytes) = self.src.get(name).ok_or_else(|| Error(format!("no tensor {name}")))?;
+            let p = at.get();
+            if p + bytes > wb.bytes {
+                return err("the vision weights' buffer is too small");
+            }
+            at.set((p + bytes).next_multiple_of(256));
+            // SAFETY: the mapped tensor's bytes (within its file, checked at `open`) into the weights' buffer at a place within it (checked above); the
+            // copy has read them when it returns.
+            unsafe { copy_h2d_async(wb.ptr + p as u64, (mp.ptr as *const u8).add(*off) as *const _, *bytes, s)? };
+            Ok(wb.ptr + p as u64)
+        };
+        // (tensors stacked by rows as one matrix: each begins where the one before ends, their bytes multiples of 256)
+        let stack = |names: &[String]| -> Result<u64> {
+            let first = put(&names[0])?;
+            for (i, nm) in names.iter().enumerate().skip(1) {
+                let before: usize = names[..i].iter().map(|x| self.src.get(x).map_or(0, |s| s.2)).sum();
+                if put(nm)? != first + before as u64 {
+                    return err(format!("the vision tower's {nm}: its rows do not follow the matrix's before it"));
+                }
+            }
+            Ok(first)
+        };
+        let mut look = |stage: usize| -> Result<()> {
+            let Some(f) = seen.as_mut() else { return Ok(()) };
+            let mut r = vec![0u16; n * hid];
+            dev.sync()?;
+            x.read(0, &mut r)?;
+            f(stage, r)
+        };
+        // SAFETY: the buffers above, of the sizes the kernels and products read and write (X [n, hidden], H [n, the wider of hidden and a patch], the
+        // wide buffer [n, wide(t)], the middle [n, the MLP's], the f32 sums [n, sums(t)], the heads' [heads, n, 80]); a block's rows of the merger
+        // (m = n / 4 of them) are within each; the host's vectors are read by the copies before they return; synchronized before a read.
+        unsafe {
+            copy_h2d_async(pos_b.ptr, pos.as_ptr() as *const _, pos.len() * 4, s)?;
+            for step in &self.steps {
+                at.set(0);
+                match step {
+                    Step::EmbedBias { patch, bias } => {
+                        // (the patch product's columns and the pixels padded with zeros to the products' step)
+                        let (raw, pb) = (put(patch)?, put(bias)?);
+                        let pw = at.get();
+                        if pw + hid * pdp * 2 > wb.bytes {
+                            return err("the vision weights' buffer is too small");
+                        }
+                        let pw = wb.ptr + pw as u64;
+                        launch!(self.k.pad, grid(hid * pdp), [256, 1, 1], s; raw, pw, pd as i32, pdp as i32, (hid * pdp) as i64)?;
+                        copy_h2d_async(h.ptr, img.patches.as_ptr() as *const _, img.patches.len() * 2, s)?;
+                        launch!(self.k.pad, grid(n * pdp), [256, 1, 1], s; h.ptr, big.ptr, pd as i32, pdp as i32, (n * pdp) as i64)?;
+                        kern.gemm_f32(s, big.ptr, pw, sums.ptr, ni, ci, pdp as i32)?;
+                        launch!(self.k.bias32, grid(n * hid), [256, 1, 1], s; sums.ptr, pb, x.ptr, 0u64, ci, 0i32, (n * hid) as i64)?;
+                        look(0)?;
+                    }
+                    Step::Norm { norm, eps } => {
+                        let nw = put(norm)?;
+                        launch!(self.k.rms, rows, [256, 1, 1], s; x.ptr, nw, h.ptr, ci, *eps)?;
+                    }
+                    Step::ClampedAttention { qkv: w, qkv_bias, o, q_norm, k_norm, heads, theta, eps } => {
+                        let hd = hid / heads;
+                        let (qw, qb, ow, ob, qn, kn) = (put(w)?, put(qkv_bias)?, put(&o[0])?, put(&o[1])?, put(q_norm)?, put(k_norm)?);
+                        // the rotary's cos and sin of each row or column position on each of a half's head / 2 angles (the first quarter the row's
+                        // frequencies, the second the column's), fp32 as the reference makes them
+                        let inv: Vec<f32> = (0..hd / 4).map(|j| 1.0f32 / (*theta as f32).powf((2 * j) as f32 / (hd / 2) as f32)).collect();
+                        let freqs: Vec<f32> = inv.iter().chain(&inv).copied().collect();
+                        let rot: Vec<f32> =
+                            (0..img.gh.max(img.gw)).flat_map(|p| freqs.iter().flat_map(move |&f| [(p as f32 * f).cos(), (p as f32 * f).sin()])).collect();
+                        let rot_b = Buf::new(rot.len() * 4)?;
+                        copy_h2d_async(rot_b.ptr, rot.as_ptr() as *const _, rot.len() * 4, s)?;
+                        kern.gemm_f32(s, h.ptr, qw, sums.ptr, ni, 3 * ci, ci)?;
+                        launch!(self.k.bias32, grid(n * 3 * hid), [256, 1, 1], s; sums.ptr, qb, big.ptr, 0u64, 3 * ci, 0i32, (n * 3 * hid) as i64)?;
+                        launch!(self.k.heads, rows, [64, 1, 1], s; big.ptr, qn, kn, pos_b.ptr, rot_b.ptr, qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, ni, *heads as i32, *heads as i32, hd as i32, *eps, MAX_HEAD as i32, 0i32)?;
+                        let sl2 = (1.0 / (hd as f32).sqrt()) * std::f32::consts::LOG2_E;
+                        launch!(self.k.attn, [(n as u32).div_ceil(64), *heads as u32, 1], [128, 1, 1], smem ATTN_SMEM, s; qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, h.ptr, ni, sl2, hd as i32)?;
+                        kern.gemm_f32(s, h.ptr, ow, sums.ptr, ni, ci, ci)?;
+                        launch!(self.k.bias32, grid(n * hid), [256, 1, 1], s; sums.ptr, ob, 0u64, x.ptr, ci, 0i32, (n * hid) as i64)?;
+                        // (the stream's work done before the rotary's table is let go)
+                        dev.sync()?;
+                    }
+                    Step::ClampedMlp { gate_up, biases, down, inter, limit } => {
+                        let (gw, gb, dw, db) = (stack(gate_up)?, stack(biases)?, put(&down[0])?, put(&down[1])?);
+                        let wi = 2 * *inter;
+                        kern.gemm_f32(s, h.ptr, gw, sums.ptr, ni, wi as i32, ci)?;
+                        launch!(self.k.bias32, grid(n * wi), [256, 1, 1], s; sums.ptr, gb, big.ptr, 0u64, wi as i32, 0i32, (n * wi) as i64)?;
+                        launch!(self.k.gate_clamp, grid(n * inter), [256, 1, 1], s; big.ptr, mid.ptr, *inter as i32, *limit, (n * inter) as i64)?;
+                        kern.gemm_f32(s, mid.ptr, dw, sums.ptr, ni, ci, *inter as i32)?;
+                        launch!(self.k.bias32, grid(n * hid), [256, 1, 1], s; sums.ptr, db, 0u64, x.ptr, ci, 0i32, (n * hid) as i64)?;
+                    }
+                    Step::Seen { after } => look(*after)?,
+                    Step::ProjectDownsample { norm, merge, up, ln, gate_mid, down, inter, limit, rms_eps, ln_eps } => {
+                        let (out, mi) = (g.out as i32, m as i32);
+                        // the RMS norm of each patch's row into H, a block's rows' channels interleaved into the wide buffer
+                        let nw = put(norm)?;
+                        launch!(self.k.rms, rows, [256, 1, 1], s; x.ptr, nw, h.ptr, ci, *rms_eps)?;
+                        launch!(self.k.shuffle, [m as u32, 1, 1], [256, 1, 1], s; h.ptr, big.ptr, ci, blk as i32)?;
+                        // the 2 x 2 convolution with its bias into H, the merger's product into X, its LayerNorm into H, the GELU in place
+                        let (mw, mb) = (put(&merge[0])?, put(&merge[1])?);
+                        kern.gemm_f32(s, big.ptr, mw, sums.ptr, mi, out, (hid * blk) as i32)?;
+                        launch!(self.k.bias32, grid(m * g.out), [256, 1, 1], s; sums.ptr, mb, h.ptr, 0u64, out, 0i32, (m * g.out) as i64)?;
+                        at.set(0);
+                        let uw = put(up)?;
+                        kern.gemm_fill(s, h.ptr, uw, x.ptr, mi, out, out)?;
+                        let (lw, lb) = (put(&ln[0])?, put(&ln[1])?);
+                        launch!(self.k.ln, [m as u32, 1, 1], [256, 1, 1], s; x.ptr, lw, lb, h.ptr, out, *ln_eps)?;
+                        launch!(self.k.bias, grid(m * g.out), [256, 1, 1], s; h.ptr, zeros.ptr, 0u64, out, 2i32, (m * g.out) as i64)?;
+                        // the gate's and the up's products side by side, clamped and gated into the middle, the last product into X
+                        at.set(0);
+                        let gm = stack(gate_mid)?;
+                        kern.gemm_fill(s, h.ptr, gm, big.ptr, mi, 2 * *inter as i32, out)?;
+                        launch!(self.k.gate_clamp, grid(m * inter), [256, 1, 1], s; big.ptr, mid.ptr, *inter as i32, *limit, (m * inter) as i64)?;
+                        let dw = put(down)?;
+                        kern.gemm_fill(s, mid.ptr, dw, x.ptr, mi, out, *inter as i32)?;
+                    }
+                    other => return err(format!("GLM-5.3's tower has no step {other:?}")),
+                }
+            }
+        }
+        dev.sync()?;
+        let mut rows_out = vec![0u16; m * g.out];
+        x.read(0, &mut rows_out)?;
+        if m != img.tokens() {
+            return err(format!("the tower made {m} rows for an image of {} tokens", img.tokens()));
+        }
+        Ok(rows_out)
+    }
+
     /// A tower of windowed layers on the GPU (`run_seen`'s; Muse Spark's): the image's patches through the patch stage and every layer at once, a windowed
     /// layer's attention a window at a time (the rows of each window gathered together for it, and its output put back in the blocks' order); `seen` is
     /// given the patches' rows after the patch stage and each layer ([patches, hidden], in the blocks' order). The rows for the text: a block's each, in
@@ -1652,6 +1935,9 @@ impl Stages {
         }
         if t.slices.is_some() {
             return self.run_slices(dev, kern, img, seen);
+        }
+        if t.projector.downsample().is_some() {
+            return self.run_glm(dev, kern, img, seen);
         }
         if t.tiles.is_some() {
             return self.run_tiles(dev, kern, img, seen);

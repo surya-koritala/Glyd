@@ -29,6 +29,17 @@ extern "C" __global__ void tw_gate(const bf16* gu, bf16* m, int I, long long tot
     }
 }
 
+// tw_gate with GLM-5.3's limit (kinds::TowerMixer::Clamped, kinds::Downsample): the gate clamped above at L and the up to within +-L before m = bf16(bf16(silu(gate)) * up).
+extern "C" __global__ void tw_gate_clamp(const bf16* gu, bf16* m, int I, float L, long long total) {
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
+        const long long r = i / I;
+        const int c = (int)(i % I);
+        const float g = fminf(b2f(gu[r * 2 * I + c]), L);
+        const float u = fmaxf(fminf(b2f(gu[r * 2 * I + I + c]), L), -L);
+        m[i] = f2b(b2f(f2b(g / (1.f + expf(-g)))) * u);
+    }
+}
+
 #define TWD 128  // the widest head; a head's values padded with zeros to the attention kernel's width W (vision.cu: 80, or 128)
 
 // The heads of a patch's q, k and v products (qkv [n, (H + 2 KV) D]: H query heads, then KV key heads, then KV value heads) into q, k, v [H, n, W] (zeros past D), a key or

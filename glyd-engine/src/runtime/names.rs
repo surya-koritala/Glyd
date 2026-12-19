@@ -1392,6 +1392,39 @@ pub mod part {
     pub const RADIO_UNREAD: &[&str] =
         &["vision_model.radio_model.input_conditioner.", "vision_model.radio_model.model.patch_generator.video_embedder.", "vision_model.summary_idxs"];
 
+    // ---- GLM-5.3's vision tower (`kinds::TowerMixer::Clamped`, `kinds::TowerOut::Downsample`), under `model.visual`: its patch stage, the tower's last
+    // norm, the 2 x 2 convolution and the merger at its top, a layer's under `model.visual.blocks.{l}` (q, k and v one product, `qkv`)
+    pub const GLM_TOWER: Roles = &[
+        ("patch", "patch_embed.proj.weight"),
+        ("patch_bias", "patch_embed.proj.bias"),
+        ("proj_norm", "post_layernorm.weight"),
+        ("proj_merge", "downsample.weight"),
+        ("proj_merge_bias", "downsample.bias"),
+        ("proj_up", "merger.proj.weight"),
+        ("proj_merged_norm", "merger.post_projection_norm.weight"),
+        ("proj_merged_norm_bias", "merger.post_projection_norm.bias"),
+        ("proj_gate", "merger.gate_proj.weight"),
+        ("proj_mid", "merger.up_proj.weight"),
+        ("proj_down", "merger.down_proj.weight"),
+    ];
+    pub const GLM_TOWER_LAYER: Roles = &[
+        ("norm_in", "norm1.weight"),
+        ("qkv", "attn.qkv.weight"),
+        ("qkv_bias", "attn.qkv.bias"),
+        ("q_norm", "attn.q_norm.weight"),
+        ("k_norm", "attn.k_norm.weight"),
+        ("o", "attn.proj.weight"),
+        ("o_bias", "attn.proj.bias"),
+        ("norm_ffn", "norm2.weight"),
+        ("gate", "mlp.gate_proj.weight"),
+        ("gate_bias", "mlp.gate_proj.bias"),
+        ("up", "mlp.up_proj.weight"),
+        ("up_bias", "mlp.up_proj.bias"),
+        ("down", "mlp.down_proj.weight"),
+        ("down_bias", "mlp.down_proj.bias"),
+    ];
+    pub const GLM_TOWER_AT: &str = "model.visual";
+
     // ---- Mistral Large's Pixtral tower (`kinds::TowerMixer::Axial`), as Mistral's consolidated checkpoint names it: its own under `vision_encoder`, a
     // layer's under `vision_encoder.transformer.layers.{l}`, and the projector's at the top (transformers' `multi_modal_projector`)
     pub const PIXTRAL_NATIVE: Roles = &[("patch", "patch_conv.weight"), ("embed_norm", "ln_pre.weight")];

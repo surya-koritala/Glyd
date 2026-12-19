@@ -1,0 +1,13 @@
+rope of the tower: {'rope_theta': 10000.0, 'rope_type': 'axial'}
+shapes bf16 (252, 4096) 0.17578125
+tall bf16 (363, 4096) 0.16015625
+shapes f32 (252, 4096) 0.17240025103092194
+tall f32 (363, 4096) 0.17338478565216064
+== shapes
+engine vs the release's class in f32: largest difference 7.664e-01 of the largest magnitude; cosine of the rows: smallest 0.565219, mean 0.981120
+engine vs the release's class in bf16: largest difference 7.874e-01 of the largest magnitude; cosine of the rows: smallest 0.575770, mean 0.985285
+the release's class: bf16 vs f32 (its noise floor): largest difference 4.474e-01 of the largest magnitude; cosine of the rows: smallest 0.765693, mean 0.981393
+== tall
+engine vs the release's class in f32: largest difference 5.841e-01 of the largest magnitude; cosine of the rows: smallest 0.460052, mean 0.937281
+engine vs the release's class in bf16: largest difference 2.014e-01 of the largest magnitude; cosine of the rows: smallest 0.786655, mean 0.985580
+the release's class: bf16 vs f32 (its noise floor): largest difference 5.925e-01 of the largest magnitude; cosine of the rows: smallest 0.448240, mean 0.937604
