@@ -96,6 +96,9 @@ with cuBLAS. The host needs the NVIDIA driver (535 or newer) and the NVIDIA Cont
 (`X.Y.Z-cpu`) is the compression program alone, on Debian: its `glyd run` and `glyd doctor` name the engine's image, with and without `--gpus all`. Both are made from the release's own files, not from source: the build checks the
 Sigstore signature of the release's `SHA256SUMS` and `SHA256SUMS-engine` and each tarball's sha256 against them, as the release script does
 (`docker/Dockerfile`).
+The same image on CUDA 13's base, with cuBLAS 13, is `ghcr.io/surya-koritala/glyd:X.Y.Z-cuda13` (and `cuda13` for the newest release): for
+nodes whose platform asks for CUDA 13's libraries in the image. Either image runs on a node whose driver is new enough for it; the default is
+CUDA 12.9's, which older drivers run too.
 
 - `glyd serve` listens on 127.0.0.1 unless told, which inside a container is the container's own: `--host 0.0.0.0` lets the published port reach it,
   and a server on an open address needs an API key (`GLYD_API_KEY`), or `--insecure-no-auth` where an open server is what you mean (then publish the

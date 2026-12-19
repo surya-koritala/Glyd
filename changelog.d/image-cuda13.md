@@ -1,0 +1,1 @@
+- A CUDA 13 engine image, `ghcr.io/surya-koritala/glyd:X.Y.Z-cuda13` (and `cuda13`), beside the default CUDA 12.9 one, for linux/amd64 and linux/arm64.

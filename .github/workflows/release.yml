@@ -888,7 +888,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [gpu, cpu]
+        target: [gpu, gpu-cuda13, cpu]
         arch: [amd64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 30
@@ -916,7 +916,7 @@ jobs:
           GLYD_RELEASE_DIR: ${{ needs.plan.outputs.publish != 'true' && format('{0}/rel', github.workspace) || '' }}
           GLYD_VERIFY_REF: ${{ github.ref }}
         run: bash docker/check.sh "$TARGET" "$V" glyd-image
-      - name: Push VERSION[-cpu]-ARCH
+      - name: Push VERSION[-cpu|-cuda13]-ARCH
         if: needs.plan.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -926,7 +926,7 @@ jobs:
           set -euo pipefail
           image="ghcr.io/${OWNER,,}/glyd"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          suffix=""; [ "$TARGET" = cpu ] && suffix="-cpu"
+          suffix=""; [ "$TARGET" = cpu ] && suffix="-cpu"; [ "$TARGET" = gpu-cuda13 ] && suffix="-cuda13"
           docker tag glyd-image "$image:$V$suffix-$ARCH"
           docker push "$image:$V$suffix-$ARCH"
           docker logout ghcr.io
@@ -956,20 +956,21 @@ jobs:
           set -euo pipefail
           image="ghcr.io/${OWNER,,}/glyd"
           if [ "$PUBLISH" != true ]; then
-            echo "a rehearsal pushes nothing. A release would run, for \"\" and \"-cpu\":"
+            echo "a rehearsal pushes nothing. A release would run, for \"\", \"-cpu\" and \"-cuda13\":"
             echo "  docker buildx imagetools create -t $image:$V[-cpu] [-t $image:latest|cpu] $image:$V[-cpu]-amd64 $image:$V[-cpu]-arm64"
             exit 0
           fi
           latest=false; [ "$(gh release view -R "$REPO" --json tagName --jq .tagName)" = "$TAG" ] && latest=true
           echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          for suffix in "" "-cpu"; do
+          for suffix in "" "-cpu" "-cuda13"; do
             tags=(-t "$image:$V$suffix")
-            if [ "$latest" = true ]; then tags+=(-t "$image:$([ -z "$suffix" ] && echo latest || echo cpu)"); fi
+            # (latest, cpu and cuda13 follow the newest release)
+            if [ "$latest" = true ]; then tags+=(-t "$image:$([ -z "$suffix" ] && echo latest || echo "${suffix#-}")"); fi
             docker buildx imagetools create "${tags[@]}" "$image:$V$suffix-amd64" "$image:$V$suffix-arm64"
             docker buildx imagetools inspect "$image:$V$suffix"
           done
           docker logout ghcr.io
-          for suffix in "" "-cpu"; do docker run --rm "$image:$V$suffix" --version; done
+          for suffix in "" "-cpu" "-cuda13"; do docker run --rm "$image:$V$suffix" --version; done
 
   release-files:
     # Formula/glyd.rb (cargo xtask bump-formula: every sha256 from the file its url names) and the winget manifests of the Windows zip (scripts/winget_manifest.sh,
