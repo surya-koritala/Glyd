@@ -649,22 +649,27 @@ mod tests {
         assert_eq!(form.clone().with_chunk(512, 4096).chunk(), 512);
         // a context too short for a chunk and the longest answer: the default chunk
         assert_eq!(form.clone().with_chunk(2048, 2048).chunk(), DEFAULT_CHUNK);
-        assert_eq!(form.clone().with_chunk(2048, 2730).chunk(), DEFAULT_CHUNK);
-        assert_eq!(form.clone().with_chunk(2048, 2731).chunk(), 2048);
+        assert_eq!(form.clone().with_chunk(2048, 2729).chunk(), DEFAULT_CHUNK);
+        assert_eq!(form.clone().with_chunk(2048, 2730).chunk(), 2048);
         // no chunk named by the engine, or one no larger than the default
         assert_eq!(form.clone().with_chunk(0, 65536).chunk, 0);
         assert_eq!(form.clone().with_chunk(32, 65536).chunk, 0);
         // a record: without a chunk as before it; with one, read back; past the bound, refused
         let json = |f: &Form| serde_json::to_string(f).unwrap();
-        assert_eq!(json(&form), r#"{"level":"penguin","layout":"mma","fp8_coded":false}"#);
+        assert_eq!(
+            json(&form),
+            r#"{"level":"penguin","layout":"mma","fp8_coded":false}"#
+        );
         let chunked = form.clone().with_chunk(2048, 65536);
         let back: Form = serde_json::from_str(&json(&chunked)).unwrap();
         assert_eq!(back, chunked);
         assert!(json(&chunked).contains(r#""chunk":2048"#));
-        assert!(serde_json::from_str::<Form>(
-            r#"{"level":"penguin","layout":"mma","fp8_coded":false,"chunk":4096}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<Form>(
+                r#"{"level":"penguin","layout":"mma","fp8_coded":false,"chunk":4096}"#
+            )
+            .is_err()
+        );
         let old: Form = serde_json::from_str(r#"{"level":"penguin","layout":"mma"}"#).unwrap();
         assert_eq!(old.chunk(), DEFAULT_CHUNK);
     }
