@@ -767,6 +767,85 @@ pub struct KeyRule {
     pub label: String,
     pub weight: u32,
     pub priorities: Option<(i32, i32)>,
+    /// The most requests for a reply the key begins in a minute, and the most tokens (prompt tokens not found in the cache, and tokens made) it is
+    /// served in one (`KeyLimits`); None: no bound.
+    pub requests_per_minute: Option<u64>,
+    pub tokens_per_minute: Option<u64>,
+}
+
+impl KeyRule {
+    /// A rule of weight 1 that bounds nothing.
+    pub fn new(label: &str) -> KeyRule {
+        KeyRule { label: label.into(), weight: 1, priorities: None, requests_per_minute: None, tokens_per_minute: None }
+    }
+}
+
+/// The minute a key's limits are counted over (`KeyLimits`).
+pub const LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The most keys whose minutes are kept apart (`KeyLimits`): past it, a key not yet counted shares one count with the requests that carry no key.
+const LIMIT_KEYS: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct Minute {
+    began: Instant,
+    requests: u64,
+    tokens: u64,
+}
+
+/// What each API key used of its minute (`KeyRule::requests_per_minute`, `tokens_per_minute`): a minute begins at a key's first request and ends 60 seconds
+/// later, when the next begins at its next request. A request is counted where it comes (`enter`); tokens are counted as the scheduler charges them
+/// (`spend`: the prompt tokens not found in the cache when a request is let in, then each token made), so a key that is past its tokens has its next
+/// request refused until its minute ends, and the request that took it past them is served whole.
+#[derive(Default)]
+pub struct KeyLimits {
+    minutes: Mutex<std::collections::HashMap<u64, Minute>>,
+    /// Whether any key is counted: `spend` takes no lock until one is.
+    counted: std::sync::atomic::AtomicBool,
+}
+
+impl KeyLimits {
+    /// A request for a reply of the key `key` (`key_id`; 0: none), whose rule is `rule`, comes at `now`: counted, or refused with the seconds until its
+    /// minute ends and the limit it is past (`requests_per_minute` or `tokens_per_minute`).
+    pub fn enter(&self, rule: &KeyRule, key: u64, now: Instant) -> std::result::Result<(), (u64, &'static str)> {
+        if rule.requests_per_minute.is_none() && rule.tokens_per_minute.is_none() {
+            return Ok(());
+        }
+        let mut m = self.minutes.lock().unwrap_or_else(|e| e.into_inner());
+        self.counted.store(true, Relaxed);
+        let mut key = key;
+        if !m.contains_key(&key) && m.len() >= LIMIT_KEYS {
+            m.retain(|_, w| now.saturating_duration_since(w.began) < LIMIT_WINDOW);
+            if m.len() >= LIMIT_KEYS {
+                key = 0;
+            }
+        }
+        let w = m.entry(key).or_insert(Minute { began: now, requests: 0, tokens: 0 });
+        if now.saturating_duration_since(w.began) >= LIMIT_WINDOW {
+            *w = Minute { began: now, requests: 0, tokens: 0 };
+        }
+        let left = LIMIT_WINDOW.saturating_sub(now.saturating_duration_since(w.began));
+        let secs = (left.as_secs() + u64::from(left.subsec_nanos() > 0)).max(1);
+        if rule.tokens_per_minute.is_some_and(|t| w.tokens >= t) {
+            return Err((secs, "tokens_per_minute"));
+        }
+        if rule.requests_per_minute.is_some_and(|r| w.requests >= r) {
+            return Err((secs, "requests_per_minute"));
+        }
+        w.requests += 1;
+        Ok(())
+    }
+
+    /// `tokens` served to the key `key` at `now`, in the minute its last request began (none where the key is not counted, or its minute is over).
+    pub fn spend(&self, key: u64, tokens: u64, now: Instant) {
+        if !self.counted.load(Relaxed) {
+            return;
+        }
+        let mut m = self.minutes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = m.get_mut(&key).filter(|w| now.saturating_duration_since(w.began) < LIMIT_WINDOW) {
+            w.tokens = w.tokens.saturating_add(tokens);
+        }
+    }
 }
 
 /// The operator's rules of the API keys (`--key-policy JSON`): a key is named by the first 16 hex digits (or more) of its SHA-256, as
@@ -787,10 +866,10 @@ impl KeyPolicy {
         let v = glyd_gpu::json::parse(text).map_err(|e| format!("not JSON ({e})"))?;
         let o = v.as_object().ok_or("not a JSON object of keys")?;
         let mut keys = Vec::new();
-        let mut other = KeyRule { label: "other".into(), weight: 1, priorities: None };
+        let mut other = KeyRule::new("other");
         for (name, rule) in o {
             let r = rule.as_object().ok_or(format!("{name}: not an object (\"weight\", \"priority\")"))?;
-            let mut k = KeyRule { label: String::new(), weight: 1, priorities: None };
+            let mut k = KeyRule::new("");
             for (f, x) in r {
                 match f.as_str() {
                     "weight" => {
@@ -805,7 +884,17 @@ impl KeyPolicy {
                             _ => return Err(format!("{name}: priority must be [lowest, highest], two integers, the first no more than the second")),
                         }
                     }
-                    other => return Err(format!("{name}: {other} is not a field of a key's rule (weight, priority)")),
+                    "requests_per_minute" | "tokens_per_minute" => {
+                        let n = x.as_u64().filter(|&n| (1..=1_000_000_000_000).contains(&n)).ok_or(format!("{name}: {f} must be a whole number of 1 or more"))?;
+                        if f == "requests_per_minute" {
+                            k.requests_per_minute = Some(n);
+                        } else {
+                            k.tokens_per_minute = Some(n);
+                        }
+                    }
+                    other => {
+                        return Err(format!("{name}: {other} is not a field of a key's rule (weight, priority, requests_per_minute, tokens_per_minute)"))
+                    }
                 }
             }
             if name == "*" {
@@ -1431,6 +1520,52 @@ pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #257: a key's requests and tokens of a minute. A request past either is refused with the seconds left of the key's minute; the minute begins again
+    /// after 60 seconds; each key has its own; and a key the policy does not bound is not counted.
+    #[test]
+    fn a_key_is_held_to_its_requests_and_tokens_of_a_minute() {
+        let p = KeyPolicy::parse(r#"{"sha256:00000000000000aa": {"requests_per_minute": 2}, "*": {"tokens_per_minute": 100, "requests_per_minute": 50}}"#).unwrap();
+        assert_eq!((p.rule(0xaa).requests_per_minute, p.rule(0xaa).tokens_per_minute), (Some(2), None));
+        assert_eq!((p.rule(7).requests_per_minute, p.rule(7).tokens_per_minute), (Some(50), Some(100)));
+        for bad in [r#"{"*": {"requests_per_minute": 0}}"#, r#"{"*": {"tokens_per_minute": -1}}"#, r#"{"*": {"tokens_per_minute": "9"}}"#, r#"{"*": {"per_minute": 1}}"#] {
+            assert!(KeyPolicy::parse(bad).is_err(), "{bad}");
+        }
+        let (l, t0) = (KeyLimits::default(), Instant::now());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // two requests a minute: the third is refused with what is left of the minute, and served in the next
+        assert_eq!(l.enter(p.rule(0xaa), 0xaa, at(0)), Ok(()));
+        assert_eq!(l.enter(p.rule(0xaa), 0xaa, at(10)), Ok(()));
+        assert_eq!(l.enter(p.rule(0xaa), 0xaa, at(15)), Err((45, "requests_per_minute")));
+        assert_eq!(l.enter(p.rule(0xaa), 0xaa, at(59)), Err((1, "requests_per_minute")));
+        assert_eq!(l.enter(p.rule(0xaa), 0xaa, at(60)), Ok(()));
+        // another key has its own minute; its tokens are counted as they are served, and the request after they are used up is refused
+        assert_eq!(l.enter(p.rule(7), 7, at(0)), Ok(()));
+        l.spend(7, 99, at(1));
+        assert_eq!(l.enter(p.rule(7), 7, at(2)), Ok(()));
+        l.spend(7, 40, at(3));
+        assert_eq!(l.enter(p.rule(7), 7, at(4)), Err((56, "tokens_per_minute")));
+        assert_eq!(l.enter(p.rule(8), 8, at(4)), Ok(()), "another key of the rest is not held to this one's tokens");
+        assert_eq!(l.enter(p.rule(7), 7, at(61)), Ok(()));
+        // tokens served after a minute is over are not the next minute's
+        l.spend(8, 1000, at(70));
+        assert_eq!(l.enter(p.rule(8), 8, at(71)), Ok(()));
+        // a rule that bounds nothing counts nothing
+        let free = KeyLimits::default();
+        for _ in 0..1000 {
+            assert_eq!(free.enter(&KeyRule::new("x"), 9, at(0)), Ok(()));
+        }
+        assert!(free.minutes.lock().unwrap().is_empty());
+        // past the keys kept apart, a new key shares the count of the requests with no key
+        let many = KeyLimits::default();
+        let one = KeyRule { requests_per_minute: Some(1), ..KeyRule::new("other") };
+        for k in 1..=LIMIT_KEYS as u64 {
+            assert_eq!(many.enter(&one, k, at(0)), Ok(()));
+        }
+        assert_eq!(many.enter(&one, 1 << 40, at(1)), Ok(()));
+        assert_eq!(many.enter(&one, 1 << 41, at(1)), Err((59, "requests_per_minute")));
+        assert_eq!(many.minutes.lock().unwrap().len(), LIMIT_KEYS + 1);
+    }
 
     /// The capacity profile (#589) is the least-squares fit of the steps' time: steps made from a known cost give that cost back; one user's steps (a row
     /// each) put the rows' cost in the base and fit the KV tokens'; the prompt tokens' rate is their steps' time less the decode rows in them; nothing is

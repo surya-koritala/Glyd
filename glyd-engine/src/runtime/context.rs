@@ -52,6 +52,8 @@ pub struct Context {
     /// The directory a conversation's KV blocks are saved to and restored from (`--kv-file-dir`, made absolute where its server starts; #594,
     /// `server::kvfile`): none, the routes are off.
     pub kv_files: std::sync::OnceLock<std::path::PathBuf>,
+    /// What each API key used of its minute, where the operator bounds a key's requests or tokens a minute (`--key-policy`, `ops::KeyLimits`; #257).
+    pub key_limits: crate::ops::KeyLimits,
     /// GPU memory other programs took while the model is served, and what the scheduler did when a step found none (#247): the scheduler's thread writes it,
     /// `/v1/glyd/info` and `/v1/glyd/status` read it.
     pub pressure: Mutex<Pressure>,
@@ -288,6 +290,7 @@ impl Context {
             platform_held: Default::default(),
             responses: Default::default(),
             kv_files: Default::default(),
+            key_limits: Default::default(),
             pressure: Mutex::new(Pressure::default()),
             recorded_prefill: OnceLock::new(),
             adapters: Default::default(),
