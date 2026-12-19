@@ -42,6 +42,8 @@ mod frontend {
 pub(crate) mod info_fields;
 mod ollama;
 mod rerank;
+/// The token-in, token-out route of a router's engine tier, `POST /inference/v1/generate` (src/server/generate.rs).
+mod generate;
 /// `GET /api/version`'s answer, which the service gives too (src/service.rs).
 pub(crate) use ollama::version_json as ollama_version_json;
 /// The reranking, scoring and classification routes (src/server/rerank.rs), which the service passes to the model named as it passes /v1's.
@@ -84,6 +86,9 @@ pub mod tls {
 const PAGE: &str = include_str!("../data/chat.html");
 /// The sequences one request may make (its prompts times `n`).
 const MAX_CHOICES: usize = 64;
+
+/// vLLM's token-in, token-out route (`generate`).
+const GENERATE: &str = "/inference/v1/generate";
 
 pub struct Req {
     method: String,
@@ -4580,7 +4585,7 @@ fn counted(method: &str, path: &str) -> bool {
     (method == "POST"
         && (matches!(
             path,
-            "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/embeddings" | COHERE_EMBED
+            "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/embeddings" | COHERE_EMBED | GENERATE
         ) || RANK_PATHS.contains(&path)))
         || path.starts_with("/api/")
 }
@@ -4621,7 +4626,7 @@ fn decodes(path: &str) -> bool {
 /// (`platforms::run_one`). A count of a prompt's tokens, Ollama's list of models and the like do not.
 fn generates(method: &str, path: &str, platform: Option<&platforms::Route>) -> bool {
     platform.is_some_and(platforms::Route::generates)
-        || method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate")
+        || method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/api/chat" | "/api/generate" | GENERATE)
 }
 
 /// The bound a request for a reply is past (`ops::Admission`), where it is: (status, the refusal's reason, its words). `inflight`: the requests in flight, this one
@@ -5048,7 +5053,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             respond_with(&mut *s, 200, "application/json", &cors, body.as_bytes());
         }
         ("POST", p)
-            if matches!(p, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | COHERE_EMBED)
+            if matches!(p, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | COHERE_EMBED | GENERATE)
                 || counts(p)
                 || decodes(p)
                 || RANK_PATHS.contains(&p) =>
@@ -5905,6 +5910,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
             crate::otel::with_caller(Some(traced(&req, id)), || {
                 as_caller(req.auth.as_deref(), || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
+                    Some(GENERATE) => generate::handle(&sh, &tx, s, &req),
                     Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
                     Some(COHERE_EMBED) => embeddings::cohere(&sh, &tx, s, &req),
                     Some(p) if RANK_PATHS.contains(&p) => rerank::handle(&sh, &tx, s, &req, p),
