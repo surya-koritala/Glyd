@@ -6184,6 +6184,7 @@ pub(crate) mod tests {
     /// #451: a model unloaded for being idle sleeps: its weight files are held in the computer's memory within the budget, the longest asleep giving
     /// way; the model list says `sleeping`; the request that asks for it again wakes it, and the memory is given back; a model that is stopped or
     /// deleted holds nothing; and with no budget nothing sleeps.
+    #[cfg(unix)] // (files are held in memory on Linux and macOS: on Windows nothing sleeps, `os::hold_file`)
     #[test]
     fn a_model_unloaded_for_being_idle_sleeps_on_its_files_within_the_budget() {
         struct Filed(Arc<Fakes>, PathBuf);
@@ -6257,11 +6258,7 @@ pub(crate) mod tests {
             p.shutdown();
         }
         // the file held: its bytes, and given back when dropped
-        let held = crate::os::hold_file(&dir.join("a-x"));
-        #[cfg(unix)]
-        assert_eq!(held.unwrap().len(), 3 << 20);
-        #[cfg(not(unix))]
-        assert!(held.is_err());
+        assert_eq!(crate::os::hold_file(&dir.join("a-x")).unwrap().len(), 3 << 20);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
