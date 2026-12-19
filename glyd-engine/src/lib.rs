@@ -212,6 +212,8 @@ pub mod term;
 pub mod tiering;
 pub mod tok;
 pub mod tools;
+/// The machine's links for the planner of several GPUs and machines: each GPU's PCIe link and memory node, the network cards (src/topology.rs).
+pub mod topology;
 pub mod tower;
 #[cfg(feature = "dev")]
 pub mod tower_check;

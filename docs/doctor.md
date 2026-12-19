@@ -163,6 +163,14 @@ Fix: the `fix:` line gives the command, on Linux `ulimit -l unlimited` in the sh
 `LimitMEMLOCK=infinity` in the service's systemd unit. A lock that does not take is a warning when the model loads, and the
 model still loads.
 
+## links (`topology`)
+
+On Linux, the machine's links as a plan over several GPUs or machines goes by them: each GPU's PCIe link (its generation and lanes now), the
+memory node it hangs off where the machine has more than one, and the network cards with their rates and whether each carries RDMA. Read from the
+system's own listing, with no driver call. A note (not counted) when a GPU's link runs below what its slot and the card allow (`PCIe 3 x8 of
+PCIe 4 x16`): weights load and spill over that link, so reseat the card or move it to a full-width slot. The line is left out where the
+system lists none (a container without `/sys`, macOS, Windows); a card whose rate the driver does not say reads `rate not said`.
+
 ## sample plan (`plan`)
 
 What this computer can run, shown on one small model: the plan `glyd run` would load for Granite 4.2 3B, whose `config.json` is in

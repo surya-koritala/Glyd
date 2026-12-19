@@ -1,0 +1,1 @@
+- `glyd doctor` shows the machine's links on Linux: each GPU's PCIe generation and width (and a note where one runs below what its slot allows), its memory node, and the network cards with their rates and whether each carries RDMA.
