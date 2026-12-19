@@ -2243,6 +2243,11 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   - `--max-in-flight N`: the requests for the engine in flight at once, waiting or running, every API's (8,192 where not set): past it 503 (`in_flight`).
   - `--max-concurrent-requests N` (TGI's): the requests for a reply in flight at once, this one among them; past it 429 at once, `Model is overloaded`
     (`concurrency`). None where not set (TGI's own default is 128).
+  - `--min-read-rate BYTES` and `--write-deadline-max SECS`: an answer of a stated length (an embedding, rerank, score or batch answer, a reply
+    that is not streamed) is written whole by a deadline from its head: the time to read it at the least rate (64 KiB a second unless set), a
+    write's own minute at least, and no more than the ceiling where one is set. A reader that takes the answer slower than that is cut and the
+    answer's memory freed; one that reads at the least rate or faster, however slow its link, never is. `--min-read-rate 0` turns the deadline
+    off. A streamed reply has no stated length and is held to each write's time alone.
   - `--max-queued-requests N` (SGLang's): the sequences waiting for their turn (`glyd_queue_depth`); a request that finds N waiting is 503, `The request queue
     is full.` (`queue_full`). None where not set. Served by priority (`--scheduling-policy priority`, The scheduler, above) a more preferred request takes the
     least preferred waiting one's place, as SGLang's does (that one ends 503 `The request is aborted by a higher priority request.`).

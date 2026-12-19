@@ -1402,7 +1402,11 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     let zero_or = |name: &str, what: &str| -> Done<Option<u64>> {
         match a.flag(name) {
             None => Ok(None),
-            Some(t) => t.trim().parse::<u64>().map(Some).map_err(|_| Refusal::new(format!("--{name} {t}: not a number of {what}"), format!("Give {what} as a whole number, 0 or more"))),
+            Some(t) => t
+                .trim()
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| Refusal::new(format!("--{name} {t}: not a number of {what}"), format!("Give {what} as a whole number, 0 or more"))),
         }
     };
     let rate = zero_or("min-read-rate", "bytes a second")?;
