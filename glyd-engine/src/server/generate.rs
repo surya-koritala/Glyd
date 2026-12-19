@@ -280,6 +280,139 @@ pub(super) fn answer_of(completion: &Value, text: bool, request_id: &str) -> Str
     ]))
 }
 
+/// `body` run as a request of its own on `path` of the completion handler (a completion, a count of tokens), with this request's key, address, trace
+/// and bounds: its status and its answer's body, kept. None: the client went.
+fn run_kept(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, path: &str, body: &Value, chat: bool) -> Option<(u16, String)> {
+    let bytes = json::to_compact(body).into_bytes();
+    let mut one = req_of(head_of(req, path, bytes.len()), bytes);
+    (one.received, one.peer, one.client, one.most) = (req.received, req.peer, req.client, req.most);
+    let mut kept = Kept { out: Vec::new(), client: s };
+    handle_completion(sh, tx, &mut kept, &one, chat);
+    let written = String::from_utf8(std::mem::take(&mut kept.out)).unwrap_or_default();
+    if s.gone() {
+        return None;
+    }
+    let (head, answer) = written.split_once("\r\n\r\n")?;
+    Some((head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(500), answer.to_string()))
+}
+
+/// The head of a request of this one's caller for `path`, its body `len` bytes of JSON.
+fn head_of(req: &Req, path: &str, len: usize) -> Head {
+    Head {
+        method: "POST".into(),
+        path: path.into(),
+        len,
+        expect: false,
+        auth: req.auth.clone(),
+        x_api_key: None,
+        host: req.host.clone(),
+        origin: req.origin.clone(),
+        ask_method: None,
+        ask_headers: None,
+        ctype: "application/json".into(),
+        coding: String::new(),
+        control: None,
+        trace: req.trace,
+        tracestate: req.tracestate.clone(),
+        request_id: None,
+        caller: None,
+    }
+}
+
+/// What a chat or completion request asks of the reply that a render does not carry into token ids: refused by name, so that a tier that renders here
+/// does not lose it without a word.
+const NOT_RENDERED: &[&str] = &[
+    "tools",
+    "tool_choice",
+    "functions",
+    "response_format",
+    "structured_outputs",
+    "grammar",
+    "guided_json",
+    "guided_regex",
+    "guided_choice",
+    "guided_grammar",
+];
+
+/// The generate request a rendered prompt makes: its token ids, the request's sampling under `sampling_params`, and the fields a generate request
+/// carries beside them.
+pub(super) fn rendered(v: &Value, ids: &Value, request_id: &str) -> Value {
+    let mut sampling: Vec<(String, Value)> = Vec::new();
+    for k in SAMPLING {
+        if let Some(x) = v.get(k).filter(|x| !matches!(x, Value::Null)) {
+            sampling.push(((*k).into(), x.clone()));
+        }
+    }
+    // (a chat's bound on the reply under its newer name)
+    if !sampling.iter().any(|(k, _)| k == "max_tokens") {
+        if let Some(x) = v.get("max_completion_tokens").filter(|x| !matches!(x, Value::Null)) {
+            sampling.push(("max_tokens".into(), x.clone()));
+        }
+    }
+    let mut o: Vec<(String, Value)> =
+        vec![("request_id".into(), Value::from(request_id)), ("token_ids".into(), ids.clone()), ("sampling_params".into(), Value::Object(sampling))];
+    for k in ["model", "stream", "stream_options", "cache_salt", "priority"] {
+        if let Some(x) = v.get(k).filter(|x| !matches!(x, Value::Null)) {
+            o.push((k.into(), x.clone()));
+        }
+    }
+    Value::Object(o)
+}
+
+/// `POST /v1/chat/completions/render` and `/v1/completions/render` (vLLM's routes of those names): an ordinary request answered with the generate
+/// request it lowers to, its prompt templated and tokenized here and nothing run: a chat one request, a completion a list of them, one a prompt.
+pub(super) fn render(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, chat: bool) {
+    let cors = req.cors.as_str();
+    let fail =
+        |s: &mut dyn Conn, code: u16, why: &str| respond_with(s, code, "application/json", &retry_headers(cors, code, why), error_body(why, code).as_bytes());
+    let v = match json_body(req).map(|b| read_json(req, b)) {
+        Ok(Some(v @ Value::Object(_))) => v,
+        Ok(_) => return fail(s, 400, "the body is not a JSON object"),
+        Err((code, why)) => return fail(s, code, &why),
+    };
+    if let Some(k) = NOT_RENDERED.iter().find(|k| v.get(k).is_some_and(|x| !matches!(x, Value::Null))) {
+        return fail(
+            s,
+            400,
+            &format!(
+                "`{k}` is not rendered here yet: what it asks of the reply does not go into token ids, so the request is refused, not rendered without it"
+            ),
+        );
+    }
+    if chat != v.get("messages").is_some() {
+        return fail(
+            s,
+            400,
+            if chat {
+                "`messages` is needed: the conversation to render"
+            } else {
+                "`prompt` is needed, not `messages`: a chat is rendered at /v1/chat/completions/render"
+            },
+        );
+    }
+    // (the prompt's ids as the count of tokens gives them, which is how a completion of this request would make them)
+    let Some((status, answer)) = run_kept(sh, tx, s, req, "/tokenize", &v, chat) else { return };
+    if status != 200 {
+        return respond_with(s, status, "application/json", &retry_headers(cors, status, &answer), answer.as_bytes());
+    }
+    let counted = json::parse(&answer).unwrap_or(Value::Null);
+    let Some(tokens) = counted.get("tokens").filter(|t| t.as_array().is_some()) else {
+        return fail(s, 500, "the prompt's tokens were not given");
+    };
+    let id = v.get("request_id").and_then(Value::as_str).map_or_else(|| format!("render-{}", crate::service::random_hex(12)), str::to_string);
+    let out = if chat {
+        rendered(&v, tokens, &id)
+    } else {
+        // (one prompt: its ids; several: a list of lists, a request each, numbered as vLLM numbers a completion's prompts)
+        let lists: Vec<Value> = match tokens.as_array() {
+            Some(l) if l.first().is_some_and(|x| x.as_array().is_some()) => l.to_vec(),
+            _ => vec![tokens.clone()],
+        };
+        Value::Array(lists.iter().enumerate().map(|(i, ids)| rendered(&v, ids, &if lists.len() == 1 { id.clone() } else { format!("{id}-{i}") })).collect())
+    };
+    respond_with(s, 200, "application/json", cors, json::to_compact(&out).as_bytes());
+}
+
 /// `POST /inference/v1/generate`, on the request's own thread.
 pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     let cors = req.cors.as_str();
@@ -296,25 +429,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     };
     // (the completion, made as a request read from a connection is, with this request's key, address, trace and bounds)
     let bytes = json::to_compact(&body).into_bytes();
-    let head = Head {
-        method: "POST".into(),
-        path: "/v1/completions".into(),
-        len: bytes.len(),
-        expect: false,
-        auth: req.auth.clone(),
-        x_api_key: None,
-        host: req.host.clone(),
-        origin: req.origin.clone(),
-        ask_method: None,
-        ask_headers: None,
-        ctype: "application/json".into(),
-        coding: String::new(),
-        control: None,
-        trace: req.trace,
-        tracestate: req.tracestate.clone(),
-        request_id: None,
-        caller: None,
-    };
+    let head = head_of(req, "/v1/completions", bytes.len());
     let mut one = req_of(head, bytes);
     (one.received, one.peer, one.client, one.most) = (req.received, req.peer, req.client, req.most);
     if body.get("stream").and_then(Value::as_bool) == Some(true) {
@@ -381,6 +496,43 @@ mod tests {
             r#"{"request_id":"r1","model":"m","created":7,"output_mode":"tokens","choices":[{"index":0,"finish_reason":"length","stop_reason":null,"token_ids":[9,10]}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#
         );
         assert!(answer_of(&completion, true, "r1").contains(r#""token_ids":[9,10],"text":"ab""#));
+    }
+
+    /// A render lowers a request to the generate request of its prompt (vLLM's split): a chat and a completion rendered here and then generated give
+    /// the ids the same request gives when it is answered whole; a list of prompts is a request each; what a render does not carry is refused by name.
+    #[test]
+    fn a_rendered_request_generates_what_the_request_itself_gives() {
+        let addr = serve_fake(Fake::new(64, 32), None, 1);
+        let ids = |v: &Value| v.get("choices").and_then(Value::as_array).unwrap()[0].get("token_ids").cloned().unwrap();
+        // a completion: rendered, then generated
+        let (code, r) = call(addr, "/v1/completions/render", r#"{"request_id":"c1","prompt":"w1 w2 w3","max_tokens":4,"temperature":0,"seed":7}"#);
+        assert_eq!(code, 200, "{r}");
+        let list = json::parse(&r).unwrap();
+        let one = &list.as_array().unwrap()[0];
+        assert_eq!(one.get("request_id").and_then(Value::as_str), Some("c1"));
+        assert_eq!(json::to_compact(one.get("sampling_params").unwrap()), r#"{"temperature":0,"seed":7,"max_tokens":4}"#);
+        assert!(one.get("token_ids").and_then(Value::as_array).is_some_and(|l| !l.is_empty()));
+        let (code, g) = call(addr, "/inference/v1/generate", &json::to_compact(one));
+        assert_eq!(code, 200, "{g}");
+        let (code, whole) = call(addr, "/v1/completions", r#"{"prompt":"w1 w2 w3","max_tokens":4,"temperature":0,"seed":7,"return_token_ids":true}"#);
+        assert_eq!(code, 200, "{whole}");
+        assert_eq!(ids(&json::parse(&g).unwrap()), ids(&json::parse(&whole).unwrap()));
+        // several prompts: a request each
+        let (code, r) = call(addr, "/v1/completions/render", r#"{"prompt":["w1","w2 w3"],"max_tokens":2}"#);
+        assert!(code == 200 && json::parse(&r).unwrap().as_array().is_some_and(|l| l.len() == 2), "{r}");
+        // what is not rendered, and the wrong route
+        let (code, b) = call(addr, "/v1/completions/render", r#"{"prompt":"hi","response_format":{"type":"json_object"}}"#);
+        assert!(code == 400 && b.contains("`response_format` is not rendered here yet"), "{code} {b}");
+        let (code, b) = call(addr, "/v1/completions/render", r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        assert!(code == 400 && b.contains("/v1/chat/completions/render"), "{code} {b}");
+        let (code, b) = call(addr, "/v1/chat/completions/render", r#"{"prompt":"hi"}"#);
+        assert!(code == 400 && b.contains("`messages` is needed"), "{code} {b}");
+        // the fields a generate request carries beside the ids
+        let v = json::parse(r#"{"model":"m","stream":true,"max_completion_tokens":9,"top_p":0.5,"n":null,"priority":0,"user":"u"}"#).unwrap();
+        assert_eq!(
+            json::to_compact(&rendered(&v, &json::parse("[1,2]").unwrap(), "x")),
+            r#"{"request_id":"x","token_ids":[1,2],"sampling_params":{"top_p":0.5,"max_tokens":9},"model":"m","stream":true,"priority":0}"#
+        );
     }
 
     /// Through the server: token ids in, token ids out, the same ids a completion of that prompt returns; a refusal of the route in the API's error
