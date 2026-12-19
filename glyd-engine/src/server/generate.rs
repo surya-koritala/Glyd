@@ -4,8 +4,10 @@
 //! `output_mode` is `text`. It runs as a completion of those ids does (the same checks, bounds, scheduler and cache), so nothing of the prompt is
 //! tokenized or templated here, and the ids are the model's own.
 //!
-//! Not served here yet, each refused in words: a stream of the answer, `output_mode: "derender"` (the answer parsed back into a chat message),
-//! multimodal `features`, and KV or encoder-cache transfer parameters.
+//! A stream of it (`"stream": true`) is the completion's stream of those ids, each event in this route's shape as it comes (`Streamed`).
+//!
+//! Not served here yet, each refused in words: `output_mode: "derender"` (the answer parsed back into a chat message), multimodal `features`, and KV
+//! or encoder-cache transfer parameters.
 
 use super::*;
 
@@ -74,9 +76,11 @@ pub(super) fn completion_of(v: &Value) -> std::result::Result<(Value, bool), Str
         Some("derender") => return Err("`output_mode: \"derender\"` is not served here yet: ask for `tokens` or `text`".into()),
         Some(other) => return Err(format!("`output_mode` must be tokens, text or derender, not {other:?}")),
     };
-    if v.get("stream").and_then(Value::as_bool) == Some(true) {
-        return Err("a stream of `/inference/v1/generate` is not served here yet: `/v1/completions` streams the same ids (`return_token_ids`)".into());
-    }
+    let stream = match v.get("stream") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`stream` must be true or false".into()),
+    };
     for (k, what) in [("features", "multimodal features"), ("kv_transfer_params", "KV transfer"), ("ec_transfer_params", "encoder-cache transfer")] {
         if v.get(k).is_some_and(|x| !matches!(x, Value::Null)) {
             return Err(format!("`{k}` ({what}) is not served here yet"));
@@ -99,12 +103,144 @@ pub(super) fn completion_of(v: &Value) -> std::result::Result<(Value, bool), Str
         Some(_) => return Err("`sampling_params` must be an object".into()),
     }
     // (the request's own fields a completion takes under the same names)
-    for k in ["model", "request_id", "cache_salt", "priority"] {
+    if stream {
+        body.push(("stream".into(), Value::Bool(true)));
+    }
+    for k in ["model", "request_id", "cache_salt", "priority", "stream_options"] {
         if let Some(x) = v.get(k).filter(|x| !matches!(x, Value::Null)) {
             body.push((k.into(), x.clone()));
         }
     }
     Ok((Value::Object(body), text))
+}
+
+/// One event of a completion's stream in this route's shape: its choices' token ids (and text, where asked), the prompt's ids where the completion
+/// said them (its first chunk), the usage where it carries one.
+pub(super) fn event_of(chunk: &Value, text: bool, request_id: &str) -> String {
+    let mut prompt_ids = None;
+    let choices: Vec<Value> = chunk
+        .get("choices")
+        .and_then(Value::as_array)
+        .map(|cs| {
+            cs.iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    if let Some(p) = c.get("prompt_token_ids").filter(|p| !matches!(p, Value::Null)) {
+                        prompt_ids = Some(p.clone());
+                    }
+                    let mut o: Vec<(String, Value)> = vec![
+                        ("index".into(), c.get("index").cloned().unwrap_or(Value::from(i as u64))),
+                        ("finish_reason".into(), c.get("finish_reason").cloned().unwrap_or(Value::Null)),
+                        ("stop_reason".into(), c.get("stop_reason").cloned().unwrap_or(Value::Null)),
+                        ("token_ids".into(), c.get("token_ids").cloned().unwrap_or(Value::Array(vec![]))),
+                    ];
+                    if text {
+                        o.push(("text".into(), c.get("text").cloned().unwrap_or(Value::from(""))));
+                    }
+                    Value::Object(o)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut o: Vec<(String, Value)> = vec![
+        ("request_id".into(), Value::from(request_id)),
+        ("output_mode".into(), Value::from(if text { "text" } else { "tokens" })),
+        ("choices".into(), Value::Array(choices)),
+    ];
+    if let Some(p) = prompt_ids.or_else(|| chunk.get("prompt_token_ids").filter(|p| !matches!(p, Value::Null)).cloned()) {
+        o.push(("prompt_token_ids".into(), p));
+    }
+    if let Some(u) = chunk.get("usage").filter(|u| !matches!(u, Value::Null)) {
+        o.push(("usage".into(), u.clone()));
+    }
+    json::to_compact(&Value::Object(o))
+}
+
+/// A completion's stream written through to the client an event at a time in this route's shape (`event_of`): the head as the completion wrote it,
+/// then each whole event; an answer that is no stream (a refusal) passes as it is.
+struct Streamed<'a> {
+    client: &'a mut dyn Conn,
+    /// What was written and not yet passed on: the head, then chunks.
+    wire: Vec<u8>,
+    /// The chunks' bytes not yet a whole event.
+    events: Vec<u8>,
+    /// 0: the head is not whole yet; 1: a stream of events; 2: another answer, passed as it comes.
+    kind: u8,
+    text: bool,
+    id: String,
+}
+
+impl Streamed<'_> {
+    fn pass(&mut self) -> std::io::Result<()> {
+        if self.kind == 0 {
+            let Some(end) = self.wire.windows(4).position(|w| w == b"\r\n\r\n") else { return Ok(()) };
+            let head = String::from_utf8_lossy(&self.wire[..end]).to_ascii_lowercase();
+            self.kind =
+                if head.starts_with("http/1.1 200") && head.contains("text/event-stream") && head.contains("transfer-encoding: chunked") { 1 } else { 2 };
+            if self.kind == 1 {
+                let head: Vec<u8> = self.wire.drain(..end + 4).collect();
+                self.client.write_all(&head)?;
+            }
+        }
+        if self.kind == 2 {
+            let all = std::mem::take(&mut self.wire);
+            return self.client.write_all(&all);
+        }
+        // (every whole chunk in hand: its bytes are the events' text)
+        loop {
+            let Some(line) = self.wire.windows(2).position(|w| w == b"\r\n") else { break };
+            let Some(size) = std::str::from_utf8(&self.wire[..line]).ok().and_then(|t| usize::from_str_radix(t.trim(), 16).ok()) else {
+                return Err(std::io::Error::other("a chunk of no size"));
+            };
+            if size == 0 {
+                self.client.write_all(b"0\r\n\r\n")?;
+                self.wire.clear();
+                break;
+            }
+            if self.wire.len() < line + 2 + size + 2 {
+                break;
+            }
+            self.events.extend_from_slice(&self.wire[line + 2..line + 2 + size]);
+            self.wire.drain(..line + 2 + size + 2);
+        }
+        while let Some(end) = self.events.windows(2).position(|w| w == b"\n\n") {
+            let event: Vec<u8> = self.events.drain(..end + 2).collect();
+            let event = String::from_utf8_lossy(&event[..end]).into_owned();
+            let out = match event.strip_prefix("data:").map(str::trim_start) {
+                Some(d) if d.trim() == "[DONE]" => "data: [DONE]\n\n".to_string(),
+                Some(d) => match json::parse(d) {
+                    Ok(chunk) => format!("data: {}\n\n", event_of(&chunk, self.text, &self.id)),
+                    Err(_) => format!("{event}\n\n"),
+                },
+                None => format!("{event}\n\n"),
+            };
+            self.client.write_all(format!("{:x}\r\n{out}\r\n", out.len()).as_bytes())?;
+        }
+        self.client.flush()
+    }
+}
+
+impl std::io::Write for Streamed<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.wire.extend_from_slice(b);
+        self.pass()?;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.client.flush()
+    }
+}
+
+impl Conn for Streamed<'_> {
+    fn gone(&self) -> bool {
+        self.client.gone()
+    }
+    fn end(&mut self) {
+        self.client.end()
+    }
+    fn watch(&self) -> Option<Arc<AtomicBool>> {
+        self.client.watch()
+    }
 }
 
 /// The generate answer of a completion's: its choices' token ids (and text, where asked), its usage, the request's id.
@@ -181,6 +317,12 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     };
     let mut one = req_of(head, bytes);
     (one.received, one.peer, one.client, one.most) = (req.received, req.peer, req.client, req.most);
+    if body.get("stream").and_then(Value::as_bool) == Some(true) {
+        // (the request's id, or one of this route's own: every event carries it)
+        let id = v.get("request_id").and_then(Value::as_str).map_or_else(|| format!("gen-{}", crate::service::random_hex(12)), str::to_string);
+        let mut out = Streamed { client: s, wire: Vec::new(), events: Vec::new(), kind: 0, text, id };
+        return handle_completion(sh, tx, &mut out, &one, false);
+    }
     let mut kept = Kept { out: Vec::new(), client: s };
     handle_completion(sh, tx, &mut kept, &one, false);
     let written = String::from_utf8(std::mem::take(&mut kept.out)).unwrap_or_default();
@@ -223,7 +365,7 @@ mod tests {
             (r#"{"token_ids":[]}"#, "at least one"),
             (r#"{"token_ids":[1,-2]}"#, "token ids"),
             (r#"{"prompt":"hi"}"#, "token_ids"),
-            (r#"{"token_ids":[1],"stream":true}"#, "stream"),
+            (r#"{"token_ids":[1],"stream":"yes"}"#, "true or false"),
             (r#"{"token_ids":[1],"output_mode":"derender"}"#, "derender"),
             (r#"{"token_ids":[1],"output_mode":"json"}"#, "tokens, text or derender"),
             (r#"{"token_ids":[1],"features":{"mm_hashes":{}}}"#, "features"),
@@ -260,8 +402,27 @@ mod tests {
         assert_eq!(g.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(Value::as_u64), Some(3));
         let (code, b) = call(addr, "/inference/v1/generate", r#"{"token_ids":[3],"output_mode":"text","sampling_params":{"max_tokens":2,"temperature":0}}"#);
         assert!(code == 200 && json::parse(&b).unwrap().get("choices").and_then(Value::as_array).unwrap()[0].get("text").is_some(), "{b}");
-        let (code, b) = call(addr, "/inference/v1/generate", r#"{"token_ids":[3],"stream":true}"#);
-        assert!(code == 400 && b.contains("not served here yet"), "{code} {b}");
+        // (a stream of it: the same ids, an event at a time in this route's shape, every event under the request's id, then [DONE])
+        let (code, b) =
+            call(addr, "/inference/v1/generate", r#"{"request_id":"g2","token_ids":[3,4,5],"stream":true,"sampling_params":{"temperature":0,"max_tokens":4}}"#);
+        assert_eq!(code, 200, "{b}");
+        let datas: Vec<&str> = b.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
+        assert_eq!(datas.last(), Some(&"[DONE]"), "{b}");
+        let events: Vec<Value> = datas[..datas.len() - 1].iter().map(|d| json::parse(d).unwrap_or_else(|_| panic!("{d}"))).collect();
+        assert!(
+            events.iter().all(|e| e.get("request_id").and_then(Value::as_str) == Some("g2") && e.get("output_mode").and_then(Value::as_str) == Some("tokens")),
+            "{b}"
+        );
+        let streamed: Vec<Value> = events
+            .iter()
+            .flat_map(|e| e.get("choices").and_then(Value::as_array).map(<[Value]>::to_vec).unwrap_or_default())
+            .flat_map(|c| c.get("token_ids").and_then(Value::as_array).map(<[Value]>::to_vec).unwrap_or_default())
+            .collect();
+        assert_eq!(Value::Array(streamed), ids(&g), "the stream's ids are the answer's");
+        assert!(events.iter().any(|e| e.get("prompt_token_ids").is_some()), "{b}");
+        assert!(events.iter().all(|e| e.get("choices").and_then(Value::as_array).is_some_and(|cs| cs.iter().all(|c| c.get("text").is_none()))), "{b}");
+        let (code, b) = call(addr, "/inference/v1/generate", r#"{"token_ids":[999999],"stream":true}"#);
+        assert!(code == 400 && b.contains("error"), "a refusal of a stream is the completion's own: {code} {b}");
         // (a token past the vocabulary: the completion's own refusal, with its status)
         let (code, b) = call(addr, "/inference/v1/generate", r#"{"token_ids":[999999],"sampling_params":{"max_tokens":1}}"#);
         assert!(code == 400 && b.contains("error"), "{code} {b}");
