@@ -8173,6 +8173,90 @@ pub(crate) mod tests {
         assert_ne!(raw_status(&mut after).0, 503);
     }
 
+    /// A request's body and its count are one (#1443): on every route that takes a JSON body, the request that reaches the engine's side holds its
+    /// body's bytes in its address's share; once its route has read the body (`read_json`, which every route that parses a body reads it through) the
+    /// share holds none of them, while the request and its connection are still held for the answer; and a request dropped unread gives them back too.
+    #[test]
+    fn a_requests_body_is_counted_until_its_route_has_read_it_on_every_route() {
+        let c = conns::Conns::new(conns::Limits { open: 64, per_address: 0, body_per_address: 100_000 });
+        let (addr, rx) = listen_bounded(c.clone(), None);
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let body = format!(r#"{{"model":"m","prompt":"{}","messages":[],"input":"x","query":"q","documents":["d"]}}"#, "a".repeat(3000));
+        let routes = [
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/responses",
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/v1/embeddings",
+            "/v1/rerank",
+            "/v1/score",
+            "/tokenize",
+            "/detokenize",
+            "/api/chat",
+            "/api/generate",
+            "/api/embed",
+        ];
+        let mut read = 0;
+        for (k, route) in routes.iter().enumerate() {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(format!("POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+                .unwrap();
+            let job = rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{route}: no job"));
+            let (conn, req) = match job {
+                Job::Http { s, req, .. } | Job::Messages { s, req, .. } | Job::Api { s, req, .. } => (s, req),
+                _ => panic!("{route}: not a request's job"),
+            };
+            assert_eq!(c.bodies_of(lo), body.len(), "{route}: the body is counted while its request holds it");
+            assert_eq!(req.body.held_bytes(), body.len(), "{route}");
+            if k % 4 == 3 {
+                // (a request dropped before its route read it)
+                drop(req);
+            } else {
+                let v = read_json(&req, json_body(&req).unwrap_or_else(|e| panic!("{route}: {e:?}"))).expect("JSON");
+                assert_eq!(c.bodies_of(lo), 0, "{route}: read, the body is counted no more, its request still held");
+                assert!(v.get("prompt").is_some() && req.body.get().is_empty() && req.body.held_bytes() == 0, "{route}");
+                read += 1;
+            }
+            assert_eq!(c.bodies_of(lo), 0, "{route}");
+            drop(conn);
+        }
+        assert!(read >= 9);
+        // (a body another reader still holds is counted until that reader lets go: the count follows the bytes)
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        let Job::Http { req, .. } = rx.recv_timeout(Duration::from_secs(20)).unwrap() else { panic!("a completion") };
+        let reader = req.body.get();
+        req.body.done();
+        assert_eq!((c.bodies_of(lo), reader.len()), (body.len(), body.len()));
+        drop(reader);
+        assert_eq!(c.bodies_of(lo), 0);
+    }
+
+    /// No route parses a body another way (#1443): in the server's code outside its tests, a body's bytes are made JSON only in `read_json`.
+    #[test]
+    fn every_route_reads_its_bodys_json_through_read_json() {
+        let files = [
+            ("server.rs", include_str!("server.rs")),
+            ("adapters.rs", include_str!("server/adapters.rs")),
+            ("anthropic.rs", include_str!("server/anthropic.rs")),
+            ("capacity.rs", include_str!("server/capacity.rs")),
+            ("embeddings.rs", include_str!("server/embeddings.rs")),
+            ("kvfile.rs", include_str!("server/kvfile.rs")),
+            ("ollama.rs", include_str!("server/ollama.rs")),
+            ("platforms.rs", include_str!("server/platforms.rs")),
+            ("rerank.rs", include_str!("server/rerank.rs")),
+            ("responses.rs", include_str!("server/responses.rs")),
+        ];
+        let direct = ["from_utf8(&body).ok().and_then(|t| json::parse", "from_utf8(&b).ok().and_then(|t| json::parse"].map(|p| p.replace(' ', ""));
+        for (name, text) in files {
+            let code = text.split("#[cfg(test)]").next().unwrap_or(text).replace(' ', "");
+            let n: usize = direct.iter().map(|p| code.matches(p.as_str()).count()).sum();
+            // (the one in `read_json` itself, in server.rs)
+            assert_eq!(n, usize::from(name == "server.rs"), "{name}: a body parsed outside read_json");
+        }
+    }
+
     /// The caller's line of `glyd service` (#1130): a request that carries a good one, from this computer's own address, holds its connection's place and its
     /// body's bytes in the caller's share; one with a line forged, replayed for another request, stale, doubled or naming another key holds them in its own
     /// address's, as any request does (a program on this computer without the account's secret is one client, as before); and so does a good line from
