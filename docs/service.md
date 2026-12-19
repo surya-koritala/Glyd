@@ -97,6 +97,17 @@ like the others: unloaded when idle by its keep-alive unless it is pinned too.
 `glyd ps` shows when each model unloads, `pinned`, or `never`; `/v1/glyd/service` has for each model `keep_alive_secs` (null: no end), `unload_in_secs`,
 `expires_at` and `pinned`.
 
+## Models that sleep
+
+With `--sleep-memory GIB` (off by default) a model that is unloaded because it was idle sleeps: its server ends and the GPU is free, as before, and
+its weight files stay in the computer's memory, within that budget. The next request for it starts its server again, which reads those files from
+memory and not from the disk. Where the budget is full, the model that has slept longest gives way; a model larger than the budget does not sleep.
+
+`/v1/models` says `sleeping` for such a model, `/v1/glyd/service` lists what sleeps (`sleeping`: each model's bytes, how long it has slept, and
+whether its files are locked in memory or only kept as the system's file cache keeps them, where the account may not lock that much), and the
+`ready` event of the load that wakes it says how long it slept. A model that is stopped by name, deleted, or unloaded to make room for another does
+not sleep. Linux and macOS; on Windows the flag holds nothing.
+
 ## Replicas of a model
 
 A model whose section says `replicas = N` (2 to 16) is served by N servers of it, each a `glyd serve` of its own, so a computer with several GPUs
