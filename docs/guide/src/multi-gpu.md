@@ -87,8 +87,9 @@ Starlings is a beta. One model across two GPUs in one machine, or two machines o
 models. Each GPU holds a contiguous range of layers. At a lossless level (penguin) the answer is the whole model's in one
 process at the same prompt chunks: the rows handed between stages are the bf16 rows the engine keeps there on one card too,
 so nothing is rounded that one process does not round (the GPU job checks the tokens equal, two and three stages). It is not
-always bit for bit one card's `glyd serve` answer: the cluster reads a prompt in chunks of 32 tokens, `serve` in its own, and
-a greedy answer can part at a near tie (seen once in 128 tokens on two L4s against one).
+always bit for bit one card's `glyd serve` answer. `glyd cluster` reads a prompt in the chunk the engine's own plan gives the
+model, which is the one `serve` reads it in (the plan prints it); where the context is too short for that chunk it reads 32
+tokens a pass, and then a greedy answer can part at a near tie (seen once in 128 tokens on two L4s against one).
 
 Build it (from the repository root; the binary is `target/release/starlings`):
 
