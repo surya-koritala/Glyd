@@ -580,6 +580,8 @@ Flags:
 .br
 \-\-scheduling\-policy POLICY
 .br
+\-\-sleep\-memory GIB
+.br
 \-\-sse\-keep\-alive\-interval SECS
 .br
 \-\-stop\-timeout SECS
@@ -1395,6 +1397,9 @@ the order the requests are served in (vLLM's flag): fcfs, as they come; priority
 .TP
 .B \-\-served\-model\-name NAME[,NAME...]
 the name the model is served by, in place of the one it was given: in every answer, the model list and /v1/glyd/info; names after the first are listed as other names of it
+.TP
+.B \-\-sleep\-memory GIB
+the computer's memory that holds the weight files of models unloaded for being idle, so that the next request for one loads it from memory and not the disk (the longest asleep gives way); 0: none
 .TP
 .B \-\-sse\-keep\-alive\-interval SECS
 the seconds of a chat or completions stream's silence after which an SSE comment (: waiting) goes out, while it waits, its prompt is read or between tokens (vLLM's flag); 0: none

@@ -593,3 +593,78 @@ mod mac_tests {
         assert_eq!(crate::offload::parse_meminfo(&text), Some(avail / 1024 * 1024));
     }
 }
+
+/// A file's bytes held in the computer's memory: mapped, read in, and locked there where the account may lock that much (else they stay as the page
+/// cache keeps them). While it is held, a program that reads the file reads memory, not the disk. Dropped, the memory is the system's again.
+pub struct HeldFile {
+    #[cfg(unix)]
+    ptr: *mut std::ffi::c_void,
+    len: usize,
+    locked: bool,
+}
+
+// SAFETY: the mapping is read-only and owned by this value alone; nothing is written through it and it is unmapped once, when the value is dropped.
+unsafe impl Send for HeldFile {}
+// SAFETY: as above: shared reads of a read-only mapping.
+unsafe impl Sync for HeldFile {}
+
+impl HeldFile {
+    /// The bytes held, and whether they are locked in memory.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+}
+
+/// `path`'s bytes held in memory (`HeldFile`). Err: the file cannot be opened or mapped, or this system has no such holding (Windows).
+pub fn hold_file(path: &std::path::Path) -> std::io::Result<HeldFile> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(path)?;
+        let len = usize::try_from(f.metadata()?.len()).map_err(std::io::Error::other)?;
+        if len == 0 {
+            return Ok(HeldFile { ptr: std::ptr::null_mut(), len: 0, locked: false });
+        }
+        // SAFETY: a read-only shared mapping of an open file of `len` bytes; the result is checked against MAP_FAILED before it is used.
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `ptr` is a live mapping of `len` bytes; mlock reads it in and holds it, and where it is refused (the account's limit) the pages are
+        // read in by touching one byte of each, which stays within the mapping.
+        let locked = unsafe { libc::mlock(ptr, len) } == 0;
+        if !locked {
+            let page = 4096;
+            let mut sum = 0u8;
+            let mut at = 0;
+            while at < len {
+                // SAFETY: `at < len`, inside the mapping.
+                sum = sum.wrapping_add(unsafe { std::ptr::read_volatile((ptr as *const u8).add(at)) });
+                at += page;
+            }
+            std::hint::black_box(sum);
+        }
+        Ok(HeldFile { ptr, len, locked })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "files are not held in memory on this system"))
+    }
+}
+
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.len > 0 {
+            // SAFETY: the mapping made in `hold_file`, unmapped once (a locked range is unlocked by its unmapping).
+            unsafe { libc::munmap(self.ptr, self.len) };
+        }
+    }
+}
