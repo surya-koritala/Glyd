@@ -106,9 +106,10 @@ selftest() {
   [ "$b" = "$LIGHT" ] || { echo "route selftest: on the PC, build is $b, not the light runners"; fail=1; }
   # (ci.yml: a label only AWS machines carry, or the PC's ci-cpu that the AWS pool shares, is named only behind AWS_CI == 'on')
   local f="${CI_YML:-$(dirname "$0")/../workflows/ci.yml}" bad
-  bad=$(grep -nE '"(aws-[a-z0-9-]+|ci-cpu)"' "$f" | grep -v "vars.AWS_CI == 'on' && '\[\"self-hosted\",\"\(aws-[a-z0-9-]*\|ci-cpu\)\"\]'" | grep -vE '^[0-9]+: *(#|pool: )' || true)
-  # (the platform matrix's `pool:` values are read only through `matrix.pool && vars.AWS_CI == 'on'`)
-  grep -q "matrix.pool && vars.AWS_CI == 'on'" "$f" || bad="$bad platform: its pools are not behind vars.AWS_CI == 'on'"
+  bad=$(grep -nE '"(aws-[a-z0-9-]+|ci-cpu)"' "$f" | grep -v "vars.AWS_CI == 'on' && '\[\"self-hosted\",\"\(aws-[a-z0-9-]*\|ci-cpu\)\"\]'" | grep -v "vars.AWS_PLATFORMS == 'on' && fromJSON('\[\"self-hosted\",\"aws-windows-x64\"\]')" | grep -vE '^[0-9]+: *(#|pool: )' || true)
+  # (the platform matrix's `pool:` values are read only through `matrix.pool && (vars.AWS_CI == 'on' || vars.AWS_PLATFORMS == 'on')`: the Windows
+  # and aarch64 pools alone are on with AWS_PLATFORMS, started by hand-run keepers while the scaler is off)
+  grep -q "matrix.pool && (vars.AWS_CI == 'on' || vars.AWS_PLATFORMS == 'on')" "$f" || bad="$bad platform: its pools are not behind vars.AWS_CI == 'on' or vars.AWS_PLATFORMS == 'on'"
   if [ -n "$bad" ]; then echo "route selftest: $f names an AWS label outside vars.AWS_CI == 'on' &&:"; echo "$bad"; fail=1; fi
   [ "$fail" = 0 ] && echo "route: every case routes as it should, and ci.yml names AWS labels only while AWS_CI is on"
   return "$fail"
