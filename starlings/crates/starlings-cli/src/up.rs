@@ -2525,7 +2525,8 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         "It then asks for this check; type it there: {}\n",
         check(&format!("{node} {fingerprint}"))
     );
-    println!("Waiting for its approval...");
+    // (#1192: said with its time: this machine asks again by itself, a busy first machine included)
+    println!("Waiting for its approval: this machine asks again by itself for up to 5 minutes...");
     let stop = stop_flag()?;
     let mut said = false;
     wait(&stop, Duration::from_secs(300), "approval", || {
