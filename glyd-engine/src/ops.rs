@@ -1424,6 +1424,14 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         family(&mut o, "glyd_kv_cache_pages", "gauge", "Pages of the KV cache.", &one(pages));
         family(&mut o, "glyd_kv_cache_pages_used", "gauge", "Pages of the KV cache that running sequences hold.", &one(held));
         family(&mut o, "glyd_kv_cache_usage_ratio", "gauge", "Used pages of the KV cache over all of them (0 to 1).", &one(held as f64 / pages as f64));
+        // (#203: what an endpoint picker sizes its prefix index by, in the shape of vLLM's vllm:cache_config_info: a page's tokens and the pages, as labels)
+        family(
+            &mut o,
+            "glyd_cache_config_info",
+            "gauge",
+            "The KV cache's shape for a router's prefix index: block_size, the tokens a page holds; num_gpu_blocks, its pages.",
+            &[(format!("{{block_size=\"{}\",num_gpu_blocks=\"{pages}\"}}", crate::kv::PAGE), "1".to_string())],
+        );
     }
     // (the caches' sizes, where the step says them, and how many more sequences fit now: #589)
     let c = &f.capacity;
@@ -1462,6 +1470,19 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         family(&mut o, "glyd_kv_host_limit_bytes", "gauge", "The most bytes the host tier of KV pages holds.", &one(limit));
         family(&mut o, "glyd_kv_host_bytes", "gauge", "Bytes of KV blocks the host tier holds now.", &one(h.held.load(Relaxed)));
         family(&mut o, "glyd_kv_host_blocks", "gauge", "KV blocks the host tier holds now.", &one(h.blocks.load(Relaxed)));
+        // (#203: the host tier's room in tokens, as vLLM's vllm:kv_offload_config_info says its own: the limit over a block's bytes as the tier holds
+        // them now, a block being a page's tokens; said once the tier holds a block to size it by)
+        let (held, blocks) = (h.held.load(Relaxed), h.blocks.load(Relaxed));
+        if held > 0 && blocks > 0 {
+            let tokens = limit / (held / blocks).max(1) * crate::kv::PAGE as u64;
+            family(
+                &mut o,
+                "glyd_kv_offload_config_info",
+                "gauge",
+                "The host tier's room for a router: cpu_kv_cache_size_tokens, the tokens of KV blocks it holds at its limit.",
+                &[(format!("{{cpu_kv_cache_size_tokens=\"{tokens}\"}}"), "1".to_string())],
+            );
+        }
         family(&mut o, "glyd_kv_host_blocks_stored_total", "counter", "KV blocks that left the GPU and were kept on the host.", &one(h.stored.load(Relaxed)));
         family(
             &mut o,
@@ -1727,6 +1748,15 @@ mod tests {
         assert!(
             render(&State { model: "m", ready: true, life: &life, engine: true }).contains("glyd_requests_refused_total{code=\"503\",reason=\"draining\"} ")
         );
+        // (#203: the cache's shape for a router's prefix index, and the host tier's room in tokens once it holds a block to size it by)
+        assert!(text.contains("glyd_cache_config_info{block_size=\"16\",num_gpu_blocks=\"100\"} 1\n"), "{text}");
+        let h = &figures().kv_host;
+        let before = (h.limit.load(Relaxed), h.held.load(Relaxed), h.blocks.load(Relaxed));
+        (h.limit.store(1 << 30, Relaxed), h.held.store(8 << 20, Relaxed), h.blocks.store(4, Relaxed));
+        let with_tier = render(&State { model: "m", ready: true, life: &life, engine: true });
+        (h.limit.store(before.0, Relaxed), h.held.store(before.1, Relaxed), h.blocks.store(before.2, Relaxed));
+        // (a block of 2 MiB: 512 of them in 1 GiB, 16 tokens each)
+        assert!(with_tier.contains("glyd_kv_offload_config_info{cpu_kv_cache_size_tokens=\"8192\"} 1\n"), "{with_tier}");
         assert!(text.contains("glyd_build_info{version=\"") && text.contains("model=\"Qwen/Qwen3-8B\""), "{text}");
         assert!(text.contains("glyd_ready 1\n") && text.contains("glyd_draining 0\n"), "{text}");
         life.begin_drain();
