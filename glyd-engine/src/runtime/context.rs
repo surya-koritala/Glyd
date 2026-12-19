@@ -52,6 +52,8 @@ pub struct Context {
     /// The directory a conversation's KV blocks are saved to and restored from (`--kv-file-dir`, made absolute where its server starts; #594,
     /// `server::kvfile`): none, the routes are off.
     pub kv_files: std::sync::OnceLock<std::path::PathBuf>,
+    /// The model's other names (`--served-model-name A,B,C`: B and C; #257), which the model list shows beside the one it is served by.
+    pub served_aliases: std::sync::OnceLock<Vec<String>>,
     /// GPU memory other programs took while the model is served, and what the scheduler did when a step found none (#247): the scheduler's thread writes it,
     /// `/v1/glyd/info` and `/v1/glyd/status` read it.
     pub pressure: Mutex<Pressure>,
@@ -288,6 +290,7 @@ impl Context {
             platform_held: Default::default(),
             responses: Default::default(),
             kv_files: Default::default(),
+            served_aliases: Default::default(),
             pressure: Mutex::new(Pressure::default()),
             recorded_prefill: OnceLock::new(),
             adapters: Default::default(),

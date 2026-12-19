@@ -1730,6 +1730,22 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         Err(r) => return fail(ui, &r),
     };
     let name = served_as_given(name, &mut info);
+    // (#257: `--served-model-name A,B`: the model is served as A, and B is another name of it in the model list)
+    let name = match a.flag("served-model-name").map(server::served_names) {
+        None => name,
+        Some(Ok(mut names)) => {
+            let first = names.remove(0);
+            if let Some(i) = &mut info {
+                named_as_given(&mut i.about, &name, &first);
+            }
+            let _ = crate::runtime::context::Context::current().served_aliases.set(names);
+            first
+        }
+        Some(Err(why)) => {
+            let fix = "Give one name, or several with commas between: letters, digits and . _ - / : @ +, each beginning with a letter or a digit";
+            return fail(ui, &Refusal::new(format!("--served-model-name: {why}"), fix));
+        }
+    };
     ui.borrow_mut().line(&line);
     let users = match users_of(a) {
         Ok(u) => u,
