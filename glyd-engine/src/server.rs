@@ -4630,6 +4630,11 @@ fn counts(path: &str) -> bool {
     matches!(path, "/v1/glyd/tokenize" | "/tokenize" | "/apply-template" | "/chat_tokenize")
 }
 
+/// vLLM's render routes (`generate::render`): a request answered with the token-in request it lowers to.
+fn renders(path: &str) -> bool {
+    matches!(path, "/v1/chat/completions/render" | "/v1/completions/render")
+}
+
 /// The route a SageMaker `POST /invocations` stands for, by its body's keys as vLLM and SGLang read them: `messages` a chat, `prompt` a plain completion,
 /// `input` an embedding's. Err: (status, why).
 fn invocation_route(body: &[u8]) -> std::result::Result<&'static str, (u16, String)> {
@@ -5092,6 +5097,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("POST", p)
             if matches!(p, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | COHERE_EMBED | GENERATE)
                 || counts(p)
+                || renders(p)
                 || decodes(p)
                 || RANK_PATHS.contains(&p) =>
         {
@@ -5948,6 +5954,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 as_caller(req.auth.as_deref(), || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
                     Some(GENERATE) => generate::handle(&sh, &tx, s, &req),
+                    Some(p) if renders(p) => generate::render(&sh, &tx, s, &req, p == "/v1/chat/completions/render"),
                     Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
                     Some(COHERE_EMBED) => embeddings::cohere(&sh, &tx, s, &req),
                     Some(p) if RANK_PATHS.contains(&p) => rerank::handle(&sh, &tx, s, &req, p),
