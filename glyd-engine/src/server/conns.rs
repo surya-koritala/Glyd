@@ -531,6 +531,18 @@ impl Slot {
     }
 
     /// The bodies this connection held given back (its request's answer has ended).
+    /// The bytes of the body this connection has counted (`hold_body`), with `whole` (what they took of the server's whole), handed to the request that
+    /// owns the body now: given back when that value is dropped, and this connection counts none of them from here.
+    pub fn body_held(&mut self, whole: Option<tokio::sync::OwnedSemaphorePermit>) -> Option<Held> {
+        if self.body == 0 && whole.is_none() {
+            return None;
+        }
+        let n = std::mem::take(&mut self.body);
+        // (the key only where the address's share counted these bytes: `hold_body` counted none without a share)
+        let key = self.key.filter(|_| n > 0 && self.conns.limits.body_per_address > 0);
+        Some(Held { conns: self.conns.clone(), key, n, whole })
+    }
+
     pub fn release_body(&mut self) {
         if self.body == 0 {
             return;

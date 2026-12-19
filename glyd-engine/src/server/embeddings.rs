@@ -286,7 +286,7 @@ fn embedding_spec(sh: &Shared) -> std::result::Result<&Spec, (u16, String)> {
 fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(String, Counted), (u16, String)> {
     let spec = embedding_spec(sh)?;
     let body = json_body(req)?;
-    let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_)));
+    let v = super::read_json(req, body).filter(|v| matches!(v, Value::Object(_)));
     let v = v.ok_or((400, "the body is not a JSON object".to_string()))?;
     let inputs = openai_inputs(v.get("input")).map_err(|m| (400, m))?;
     let b64 = match v.get("encoding_format") {
@@ -417,7 +417,7 @@ pub(super) fn template_specials(plain: Vec<u32>, with: Vec<u32>) -> Vec<u32> {
 fn cohere_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(String, Counted), (u16, String)> {
     let spec = embedding_spec(sh)?;
     let body = json_body(req)?;
-    let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_)));
+    let v = super::read_json(req, body).filter(|v| matches!(v, Value::Object(_)));
     let v = v.ok_or((400, "the body is not a JSON object".to_string()))?;
     let given: Vec<&str> = ["texts", "images", "inputs"].into_iter().filter(|k| v.get(k).is_some_and(|x| !matches!(x, Value::Null))).collect();
     let list = match given[..] {
@@ -627,9 +627,10 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
     let began = std::time::Instant::now();
     let spec = embedding_spec(sh)?;
     let body = body_of(req)?;
-    let v = match std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()) {
+    let blank = body.iter().all(u8::is_ascii_whitespace);
+    let v = match super::read_json(req, body) {
         Some(v @ Value::Object(_)) => v,
-        _ if body.iter().all(u8::is_ascii_whitespace) => return Err((400, "missing request body".into())),
+        _ if blank => return Err((400, "missing request body".into())),
         _ => return Err((400, "invalid JSON".into())),
     };
     let model = v.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or(&sh.name).to_string();

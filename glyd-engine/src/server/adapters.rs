@@ -19,7 +19,7 @@
 //! loaded later lands only on the products those adapt, at a rank they hold; another is refused in words.
 
 use super::{error_body, json_body, respond_with, Conn, Job, Req, Shared};
-use glyd_gpu::json::{self, Value};
+use glyd_gpu::json::Value;
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
 
@@ -121,7 +121,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let Some(dir) = sh.rt.lora_dir.get() else {
         return fail(s, 404, "adapters are loaded while the server runs from the directory --lora-dir DIR names, which this server was not started with");
     };
-    let v = match json_body(req).map(|b| std::str::from_utf8(&b).ok().and_then(|t| json::parse(t).ok())) {
+    let v = match json_body(req).map(|b| super::read_json(req, b)) {
         Ok(Some(v @ Value::Object(_))) => v,
         Ok(_) => return fail(s, 400, "the body is not a JSON object"),
         Err((code, why)) => return fail(s, code, &why),

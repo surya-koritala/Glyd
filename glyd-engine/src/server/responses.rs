@@ -700,7 +700,9 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         Ok(b) => b,
         Err((code, m)) => return fail(s, cors, code, &m),
     };
-    let Some(v) = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_))) else {
+    // (the body's size, as it came or as it inflated, for what a run in the background is counted to hold: the body itself is let go once read)
+    let body_bytes = req.body.get().len().max(body.len());
+    let Some(v) = super::read_json(req, body).filter(|v| matches!(v, Value::Object(_))) else {
         return fail(s, cors, 400, "the body is not a JSON object");
     };
     // (the store: a request goes on from a response its key stored, and what it answers is kept unless it says `store: false`, OpenAI's default being true)
@@ -748,7 +750,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     // besides what is kept: the request as it came and as it was read, and the turns it goes on from, which is refused here, before anything is read or
     // run for it, where the running ones leave it no room)
     let client = super::stored::Client { key: req.key_verified.then_some(scope), address: req.caller().map(super::conns::address_of) };
-    let held_before_prompt = 2 * req.body.len().max(body.len()) + prior.len() + input_json.len();
+    let held_before_prompt = 2 * body_bytes + prior.len() + input_json.len();
     if background {
         if let Err((code, why)) = store.may_begin(client, held_before_prompt) {
             return fail(s, cors, code, &why);

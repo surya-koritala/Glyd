@@ -32,7 +32,7 @@ pub(super) fn rounds(users: usize, window: usize) -> Vec<(usize, usize)> {
 pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     let cors = req.cors.as_str();
     let answer = |s: &mut dyn Conn, code: u16, body: String| respond_with(s, code, "application/json", cors, body.as_bytes());
-    let force = match json_body(req).map(|b| if b.is_empty() { Some(Value::Null) } else { std::str::from_utf8(&b).ok().and_then(|t| json::parse(t).ok()) }) {
+    let force = match json_body(req).map(|b| if b.is_empty() { Some(Value::Null) } else { read_json(req, b) }) {
         Ok(Some(Value::Null)) => false,
         Ok(Some(v @ Value::Object(_))) => match v.get("force") {
             None => false,
