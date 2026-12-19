@@ -433,10 +433,11 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 }
             }
         }
-        let _share = share;
+        // (the body's count goes with the body to its request: a route that lets the body go gives the count back, #1443; else it is held until the answer ends)
+        let held = slot.body_held(share);
         let body: Vec<u8> = buf.drain(..h.len).collect();
         let head_request = h.method == "HEAD";
-        let mut req = req_of(h, body);
+        let mut req = super::req_held(h, body, held);
         req.most = most;
         req.peer = peer;
         req.local = local;
@@ -451,7 +452,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let (method, path, received) = (req.method.clone(), req.path.split('?').next().unwrap_or("").to_string(), req.received);
         // (the request's body, where the operator turned that on: it holds the users' text; no header is said)
         if logs.requests {
-            super::logs::say(&ctx.rt, &super::logs::request_line(&rid, &method, &path, &req.body, &req.coding, logs.max_len));
+            super::logs::say(&ctx.rt, &super::logs::request_line(&rid, &method, &path, &req.body.get(), &req.coding, logs.max_len));
         }
         // (the answer's body as it is written, kept as far as the log says it, where the operator turned that on)
         let keep_out = if logs.outputs { logs.max_len.saturating_mul(4).saturating_add(256) } else { 0 };

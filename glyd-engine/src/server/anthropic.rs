@@ -337,7 +337,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(b) => b,
         Err((code, m)) => return fail(s, cors, code, &m),
     };
-    let Some(v) = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_))) else {
+    let Some(v) = super::read_json(req, body).filter(|v| matches!(v, Value::Object(_))) else {
         return fail(s, cors, 400, "Request body must be a valid JSON object");
     };
     if let Some(m) = (!count).then(|| max_tokens_ok(&v).err()).flatten() {

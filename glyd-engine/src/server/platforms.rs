@@ -637,7 +637,7 @@ fn instance(i: &Value, parameters: Option<&Value>) -> std::result::Result<(&'sta
 pub(super) fn vertex_predict(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     let cors = req.cors.as_str();
     let fail = |s: &mut dyn Conn, code: u16, why: &str| respond_with(s, code, "application/json", cors, error_body(why, code).as_bytes());
-    let v = match json_body(req).map(|b| std::str::from_utf8(&b).ok().and_then(|t| json::parse(t).ok())) {
+    let v = match json_body(req).map(|b| super::read_json(req, b)) {
         Ok(Some(v @ Value::Object(_))) => v,
         Ok(_) => return fail(s, 400, "the body is not a JSON object"),
         Err((code, why)) => return fail(s, code, &why),
@@ -774,7 +774,7 @@ fn flat(d: &Value, out: &mut Vec<Value>) {
 pub(super) fn kserve_infer(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, name: &str, version: Option<&str>, id: u64) {
     let cors = req.cors.as_str();
     let fail = |s: &mut dyn Conn, code: u16, why: &str| respond_with(s, code, "application/json", cors, kserve_error(why).as_bytes());
-    let v = match json_body(req).map(|b| std::str::from_utf8(&b).ok().and_then(|t| json::parse(t).ok())) {
+    let v = match json_body(req).map(|b| super::read_json(req, b)) {
         Ok(Some(v @ Value::Object(_))) => v,
         Ok(_) => return fail(s, 400, "the body is not a JSON object"),
         Err((code, why)) => return fail(s, code, &why),
