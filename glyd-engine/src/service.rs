@@ -703,6 +703,53 @@ pub struct Own {
     pub flags: Vec<(String, Option<String>)>,
     pub keep_alive: Option<Option<Duration>>,
     pub pin: bool,
+    /// The servers of the model the service runs (`replicas` in its section; #257): 0 or 1, one. Each is a server of its own on its own GPUs
+    /// (`replica_of`), and a request goes to the one with the fewest requests in flight (`Pool::replica_for`).
+    pub replicas: usize,
+}
+
+/// The most servers of one model (`replicas`).
+pub const MAX_REPLICAS: usize = 16;
+
+/// What follows a model's key in the key of one of its replicas, before the replica's number (`replica_of`): no model's name and no variant's holds it.
+const REPLICA_MARK: &str = "@#";
+
+/// The key of the model a loaded server is of: a replica's is its model's, another's its own.
+fn model_key(key: &str) -> &str {
+    key.split_once(REPLICA_MARK).map_or(key, |(model, _)| model)
+}
+
+/// Replica `i` (from 0) of the `n` of `spec`: the same model served by a server of its own, held by the service as a loaded model of its own (its key
+/// the model's, `@#` and its number), on its own GPUs. Which GPUs: where the model's `devices` lists `n` GPUs or a multiple of it, its share of them in
+/// order (`0,1,2,3` and two replicas: `0,1` and `2,3`); where it lists none, GPU `i` as the driver numbers them; else the list as it is, for every replica.
+pub fn replica_of(spec: &Spec, i: usize, n: usize) -> Spec {
+    let mut r = spec.clone();
+    r.serve = Some(spec.serve.clone().unwrap_or_else(|| spec.arg.clone()));
+    r.arg = format!("{}{REPLICA_MARK}{}", spec.arg, i + 1);
+    r.name = format!("{} (replica {} of {n})", spec.name, i + 1);
+    r.own.replicas = 1;
+    let listed: Vec<String> = spec
+        .own
+        .flags
+        .iter()
+        .rev()
+        .find(|(f, _)| f == "devices")
+        .and_then(|(_, v)| v.as_deref())
+        .map(|v| v.split(',').map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).collect())
+        .unwrap_or_default();
+    let mine = if listed.is_empty() {
+        Some(i.to_string())
+    } else if listed.len() % n == 0 {
+        let each = listed.len() / n;
+        Some(listed[i * each..(i + 1) * each].join(","))
+    } else {
+        None
+    };
+    if let Some(devices) = mine {
+        r.own.flags.retain(|(f, _)| f != "devices");
+        r.own.flags.push(("devices".to_string(), Some(devices)));
+    }
+    r
 }
 
 /// What the service was started with for its models: the config file (its sections for the models) and the flags a command line or the environment set for every
@@ -798,6 +845,8 @@ impl Models {
     /// the file, else from `[global]`; its keep-alive from its section, unless the service's was set by a flag or the environment; `pin` from its section.
     pub fn own(&self, model: &str, ident: crate::config::Ident) -> Own {
         let mut own = Own { pin: self.file.pinned(model, ident), ..Own::default() };
+        // (one server is no replica: 0, as a model with no section has)
+        own.replicas = Some(self.file.replicas(model, ident)).filter(|&n| n > 1).unwrap_or(0);
         for f in worker_table() {
             if let Some((_, v)) = self.fixed.iter().find(|(n, _)| n == f.name) {
                 own.flags.push((f.name.to_string(), v.clone()));
@@ -1324,7 +1373,8 @@ fn view(st: &State) -> Vec<(Instant, usize)> {
 impl State {
     /// Whether a loaded model is pinned: by `glyd service pin` while the service runs, else by its section of the config file.
     fn pinned(&self, e: &Entry) -> bool {
-        self.pins.get(&e.spec.arg).copied().unwrap_or(e.spec.own.pin)
+        // (a replica is pinned as its model is)
+        self.pins.get(&e.spec.arg).or_else(|| self.pins.get(model_key(&e.spec.arg))).copied().unwrap_or(e.spec.own.pin)
     }
 }
 
@@ -1368,13 +1418,41 @@ impl Pool {
 
     /// The model for a request, loaded if it is not (one load at a time per model; the least recently used idle model is unloaded where `max_loaded` is held). Err: (status, why).
     pub fn acquire(&self, spec: &Spec) -> Result<Lease, (u16, String)> {
-        self.acquire_as(spec, true)
+        self.acquire_asked(spec, Some(true))
     }
 
     /// `acquire` for a request that names its model: loaded where it is not only where the service loads on request (`Config::autoload`), or the request says
     /// so (`asked`, its `?autoload=`); else a model that is not loaded (nor being loaded) is refused 400 in llama.cpp's words.
     pub fn acquire_asked(&self, spec: &Spec, asked: Option<bool>) -> Result<Lease, (u16, String)> {
-        self.acquire_as(spec, asked.unwrap_or(self.cfg.autoload))
+        let load = asked.unwrap_or(self.cfg.autoload);
+        match spec.own.replicas.min(MAX_REPLICAS) {
+            0 | 1 => self.acquire_as(spec, load),
+            n => self.acquire_as(&replica_of(spec, self.replica_for(spec, n, load), n), load),
+        }
+    }
+
+    /// The replica of `spec` (of `n`) a request goes to (#257). The loaded one with the fewest requests in flight where one is idle; else one not loaded,
+    /// which the request then loads (`load`; a replica that is loading is waited for only where every other is loaded and busy); else the loaded one with
+    /// the fewest. The scan starts at another replica each time, so equal ones take turns. (vLLM's replica front end scores a replica by its waiting and
+    /// running sequences and its cache's use as well: here, the requests the service has in flight to it.)
+    fn replica_for(&self, spec: &Spec, n: usize, load: bool) -> usize {
+        let st = self.lock();
+        let start = (st.leases as usize) % n;
+        let (mut idle, mut fewest, mut unloaded, mut loading): (Option<usize>, Option<(usize, usize)>, Option<usize>, Option<usize>) = (None, None, None, None);
+        for i in (0..n).map(|k| (start + k) % n) {
+            let key = format!("{}{REPLICA_MARK}{}", spec.arg, i + 1);
+            match st.entries.iter().find(|e| e.spec.arg == key) {
+                Some(e) if e.in_flight == 0 => idle = idle.or(Some(i)),
+                Some(e) => {
+                    if fewest.is_none_or(|(_, least)| e.in_flight < least) {
+                        fewest = Some((i, e.in_flight));
+                    }
+                }
+                None if st.loading.contains(&key) => loading = loading.or(Some(i)),
+                None => unloaded = unloaded.or(Some(i)),
+            }
+        }
+        idle.or(unloaded.filter(|_| load)).or(fewest.map(|(i, _)| i)).or(loading).or(unloaded).unwrap_or(start)
     }
 
     fn acquire_as(&self, spec: &Spec, load: bool) -> Result<Lease, (u16, String)> {
@@ -1704,15 +1782,16 @@ impl Pool {
 
     /// Whether the model with this key is loaded now.
     pub fn is_loaded(&self, key: &str) -> bool {
-        self.lock().entries.iter().any(|e| e.spec.arg == key)
+        // (a model with replicas is loaded where one of them is)
+        self.lock().entries.iter().any(|e| e.spec.arg == key || model_key(&e.spec.arg) == key)
     }
 
     /// How the model with this key stands, as mistral.rs's model list says it: `loaded`, `loading` (its program is starting) or `unloaded`.
     pub fn status(&self, key: &str) -> &'static str {
         let st = self.lock();
-        if st.entries.iter().any(|e| e.spec.arg == key) {
+        if st.entries.iter().any(|e| e.spec.arg == key || model_key(&e.spec.arg) == key) {
             "loaded"
-        } else if st.loading.contains(key) {
+        } else if st.loading.iter().any(|l| l == key || model_key(l) == key) {
             "loading"
         } else {
             "unloaded"
@@ -1766,8 +1845,10 @@ impl Pool {
     pub fn unload(&self, which: Option<&str>) -> usize {
         let gone: Vec<Entry> = {
             let mut st = self.lock();
-            let (gone, kept): (Vec<Entry>, Vec<Entry>) =
-                std::mem::take(&mut st.entries).into_iter().partition(|e| e.in_flight == 0 && which.map_or(true, |w| e.spec.arg == w || e.spec.name == w));
+            let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut st.entries).into_iter().partition(|e| {
+                // (a model's key or name unloads every idle replica of it)
+                e.in_flight == 0 && which.map_or(true, |w| e.spec.arg == w || e.spec.name == w || model_key(&e.spec.arg) == w)
+            });
             st.entries = kept;
             gone
         };
@@ -5517,6 +5598,64 @@ pub(crate) mod tests {
             Box::new(NoProbe),
             Config { keep_alive: keep, max_loaded: max, margin: 0, wait_for_room: Duration::ZERO, autoload: true, max_queue: None, busy_timeout: None },
         )
+    }
+
+    /// #257: a model with `replicas` is as many servers, each on its own GPUs, and a request goes to an idle one, loads the next where the loaded ones are
+    /// busy, and past the last goes to the one with the fewest in flight; a model's key says whether one is loaded, unloads them all and pins them all.
+    #[test]
+    fn a_models_replicas_share_its_requests_and_load_as_they_are_needed() {
+        let f = Fakes::new();
+        let p = pool(&f, None, 8);
+        let mut m = spec("a/x");
+        m.own.replicas = 3;
+        let started = || f.log.lock().unwrap().iter().filter(|l| l.starts_with("start ")).cloned().collect::<Vec<_>>();
+        // one request at a time: one replica serves them all, and no other is loaded
+        for _ in 0..4 {
+            let l = p.acquire(&m).unwrap();
+            p.release(l);
+        }
+        assert_eq!(started().len(), 1);
+        assert!(p.is_loaded("a/x") && p.status("a/x") == "loaded");
+        // requests at once: each takes an idle replica or loads the next, then the fourth goes to one already busy
+        let held: Vec<Lease> = (0..4).map(|_| p.acquire(&m).unwrap()).collect();
+        let mut ports: Vec<u16> = held.iter().map(|l| l.port).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        assert_eq!(ports.len(), 3, "three replicas serve four requests at once");
+        let mut all = started();
+        all.sort();
+        assert_eq!(all, ["start a/x@#1", "start a/x@#2", "start a/x@#3"]);
+        // six more: each replica ends with as many as the others (the fewest in flight first)
+        let more: Vec<Lease> = (0..5).map(|_| p.acquire(&m).unwrap()).collect();
+        let count = |port: u16| held.iter().chain(&more).filter(|l| l.port == port).count();
+        assert_eq!(ports.iter().map(|&q| count(q)).collect::<Vec<_>>(), [3, 3, 3]);
+        for l in held.into_iter().chain(more) {
+            p.release(l);
+        }
+        // a pin of the model is every replica's, and its key unloads them all
+        p.pin("a/x", true);
+        assert_eq!(p.unload_now("a/x@#1"), Some(false));
+        p.pin("a/x", false);
+        assert_eq!(p.unload(Some("a/x")), 3);
+        assert!(!p.is_loaded("a/x"));
+        // with no load on request, a model whose replicas are not loaded is refused as any other
+        let quiet = Pool::new(
+            Box::new(f.clone()),
+            Box::new(NoProbe),
+            Config { keep_alive: None, max_loaded: 8, margin: 0, wait_for_room: Duration::ZERO, autoload: false, max_queue: None, busy_timeout: None },
+        );
+        assert_eq!(quiet.acquire_asked(&m, None).err(), Some((400, "model is not loaded".to_string())));
+        p.shutdown();
+        // each replica's GPUs: its share of the model's devices, else the GPU of its number, else the list as it is
+        let devices = |spec: &Spec| spec.own.flags.iter().find(|(f, _)| f == "devices").and_then(|(_, v)| v.clone());
+        assert_eq!((0..3).map(|i| devices(&replica_of(&m, i, 3))).collect::<Vec<_>>(), [Some("0".into()), Some("1".into()), Some("2".into())]);
+        m.own.flags = vec![("devices".into(), Some("4, 5,6,7".into())), ("context".into(), Some("8192".into()))];
+        m.own.replicas = 2;
+        let r = replica_of(&m, 1, 2);
+        assert_eq!((devices(&r), r.arg.as_str(), r.serve.as_deref(), r.name.as_str()), (Some("6,7".into()), "a/x@#2", Some("a/x"), "a/x (replica 2 of 2)"));
+        assert!(r.own.flags.contains(&("context".to_string(), Some("8192".to_string()))) && r.own.replicas == 1);
+        assert_eq!(devices(&replica_of(&m, 0, 3)), Some("4, 5,6,7".into()), "a list that does not divide is every replica's");
+        assert_eq!((model_key("a/x@#2"), model_key("a/x@v"), repo_of_key("a/x:linnet@#2")), ("a/x", "a/x@v", "a/x"));
     }
 
     /// llama.cpp's router's options: `--no-models-autoload` (a request for a model that is not loaded is refused 400 in its words, unless its `?autoload=true`

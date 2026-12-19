@@ -97,6 +97,24 @@ like the others: unloaded when idle by its keep-alive unless it is pinned too.
 `glyd ps` shows when each model unloads, `pinned`, or `never`; `/v1/glyd/service` has for each model `keep_alive_secs` (null: no end), `unload_in_secs`,
 `expires_at` and `pinned`.
 
+## Replicas of a model
+
+A model whose section says `replicas = N` (2 to 16) is served by N servers of it, each a `glyd serve` of its own, so a computer with several GPUs
+serves N times the requests of one:
+
+```toml
+[model."qwen3.8:27b"]
+replicas = 4            # one server on each of GPUs 0, 1, 2 and 3
+# devices = "0,1,2,3,4,5,6,7"   # or the GPUs to share out in order: here two for each replica
+```
+
+Each replica has its own GPUs: where the section's `devices` lists as many GPUs as replicas, or a multiple of it, each takes its share of the list in
+order; with no `devices`, replica 1 has GPU 0, replica 2 GPU 1, and so on. A request goes to a replica that is idle; where the loaded ones are all busy
+it loads the next; and once all are loaded it goes to the one with the fewest requests in flight, equal ones taking turns. A replica leaves when idle as
+a model does, `glyd ps` shows each (`NAME (replica 2 of 4)`), and the model's name unloads or pins them all. A request names the model as before: the
+replicas are not names of their own. What a replica holds of a conversation (its cache) is its own: a conversation's next turn may go to another
+replica and run its prompt again there.
+
 ## Another program on the GPU
 
 A loaded model shares the GPU with whatever else runs (a game, another engine). Where another program takes GPU memory and leaves less than 512 MiB free,

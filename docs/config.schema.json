@@ -195,6 +195,7 @@
         "watchdog_timeout": {"type": "integer", "description": "A step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off (--watchdog-timeout, GLYD_WATCHDOG_TIMEOUT; default: 300, or 20 times the plan's predicted step where that is longer)"},
         "level": {"type": "string", "description": "The level the model is served at where its name gives none: penguin, kestrel, linnet, wren or hummingbird"},
         "pin": {"type": "boolean", "description": "The service keeps the model once it is loaded: it is not unloaded when idle, nor to make room for another (glyd stop still unloads it)"},
+        "replicas": {"type": "integer", "description": "The service runs this many servers of the model, one a GPU, and gives each request to the one with the fewest in flight (1 to 16); each is loaded when the ones loaded are busy. devices in the section, that many GPUs or a multiple of it, says which GPUs each has"},
         "load_on_startup": {"type": "boolean", "description": "The service loads the model when it starts, not at the first request that names it (llama.cpp's preset key); with pin it stays"}
       }
     }

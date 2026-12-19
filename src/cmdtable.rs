@@ -131,6 +131,11 @@ pub const MODEL_KEYS: &[ModelKey] = &[
         text: "the service keeps the model once it is loaded: it is not unloaded when idle, nor to make room for another (glyd stop still unloads it)",
     },
     ModelKey {
+        name: "replicas",
+        kind: Kind::Integer,
+        text: "the service runs this many servers of the model, one a GPU, and gives each request to the one with the fewest in flight (1 to 16); each is loaded when the ones loaded are busy. devices in the section, that many GPUs or a multiple of it, says which GPUs each has",
+    },
+    ModelKey {
         name: "load_on_startup",
         kind: Kind::Switch,
         text: "the service loads the model when it starts, not at the first request that names it (llama.cpp's preset key); with pin it stays",

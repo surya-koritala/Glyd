@@ -23,6 +23,8 @@ pub struct Section {
     pub pin: Option<bool>,
     /// The service loads the model when it starts (llama.cpp's preset key `load-on-startup`).
     pub load_on_startup: Option<bool>,
+    /// The servers of the model the service runs (`replicas`; 1 to `service::MAX_REPLICAS`).
+    pub replicas: Option<usize>,
     /// `[global]`'s `update_check`: whether `glyd run` and `glyd serve` look for a newer release when they start (src/update_check.rs).
     pub update_check: Option<bool>,
 }
@@ -136,6 +138,8 @@ impl File {
                     (true, "pin", _) => return Err(wrong("true or false")),
                     (true, "load_on_startup", toml::Value::Boolean(b)) => out.load_on_startup = Some(*b),
                     (true, "load_on_startup", _) => return Err(wrong("true or false")),
+                    (true, "replicas", toml::Value::Integer(n)) if (1..=crate::service::MAX_REPLICAS as i64).contains(n) => out.replicas = Some(*n as usize),
+                    (true, "replicas", _) => return Err(wrong(&format!("a whole number from 1 to {}", crate::service::MAX_REPLICAS))),
                     (false, "update_check", toml::Value::Boolean(b)) => out.update_check = Some(*b),
                     (false, "update_check", _) => return Err(wrong("true or false")),
                     _ => {
@@ -241,6 +245,11 @@ impl File {
     /// Whether the service keeps `model` once it is loaded (`pin` in its section).
     pub fn pinned(&self, model: &str, ident: Ident) -> bool {
         self.sections_for(model, ident).iter().rev().find_map(|s| s.pin).unwrap_or(false)
+    }
+
+    /// The servers of `model` the service runs (`replicas` in its section; 1 where it says none).
+    pub fn replicas(&self, model: &str, ident: Ident) -> usize {
+        self.sections_for(model, ident).iter().rev().find_map(|s| s.replicas).unwrap_or(1)
     }
 
     /// The models the service loads when it starts (`load_on_startup` in their sections), by their sections' names, in the file's order.
@@ -568,6 +577,13 @@ context = 4096
             (f.value(cmdtable::flag("keep-alive").unwrap(), Some("short"), &id), f.pinned("short", &id), f.pinned("org/other", &id)),
             (Some((Some("3600s".into()), "[model.\"short\"]".into())), true, false)
         );
+        // (#257) a model's replicas: a whole number in its section, 1 where it says none, and one out of range refused in words
+        let with = File::parse("[model.short]\nreplicas = 4\n", Path::new("/c/config.toml")).unwrap();
+        assert_eq!((with.replicas("short", &id), with.replicas("another", &id), f.replicas("short", &id)), (4, 1, 1));
+        for bad in ["replicas = 0", "replicas = 17", "replicas = \"2\"", "replicas = 1.5"] {
+            let e = File::parse(&format!("[model.short]\n{bad}\n"), Path::new("/c/config.toml")).unwrap_err();
+            assert!(e.contains("a whole number from 1 to 16"), "{bad}: {e}");
+        }
     }
 
     /// #566: one order of precedence, flag, then environment, then file, then default; and the same settings given as flags, as environment variables or in the
