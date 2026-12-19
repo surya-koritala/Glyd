@@ -3576,9 +3576,20 @@ fn continues(v: &serde_json::Value) -> bool {
     v["stream"] == true
         && v["messages"].is_array()
         && v.get("n").is_none_or(|n| n.is_null() || n == 1)
-        && ["tools", "tool_choice", "functions", "response_format", "structured_outputs", "grammar", "guided_json", "guided_regex", "guided_choice", "guided_grammar"]
-            .iter()
-            .all(|k| v.get(k).is_none_or(serde_json::Value::is_null))
+        && [
+            "tools",
+            "tool_choice",
+            "functions",
+            "response_format",
+            "structured_outputs",
+            "grammar",
+            "guided_json",
+            "guided_regex",
+            "guided_choice",
+            "guided_grammar",
+        ]
+        .iter()
+        .all(|k| v.get(k).is_none_or(serde_json::Value::is_null))
         && off("logprobs")
         && off("echo")
         && off("continue_final_message")
@@ -3677,18 +3688,21 @@ fn relay_events(up: &mut dyn Read, client: &mut dyn Write, r: &mut Relayed, agai
     // the chunks: their bytes are the events' text, an event ending at a blank line
     let mut wire: Vec<u8> = raw[head_end..].to_vec();
     let mut text: Vec<u8> = Vec::new();
+    let mut ended = false;
     loop {
-        // (every whole chunk in hand)
+        // (every whole chunk in hand, to the stream's last, which has nothing)
         loop {
             let Some(line) = wire.windows(2).position(|w| w == b"\r\n") else { break };
-            let Some(size) = std::str::from_utf8(&wire[..line]).ok().and_then(|t| usize::from_str_radix(t.split(';').next().unwrap_or("").trim(), 16).ok()) else {
+            let Some(size) = std::str::from_utf8(&wire[..line]).ok().and_then(|t| usize::from_str_radix(t.split(';').next().unwrap_or("").trim(), 16).ok())
+            else {
                 return RelayEnd::Lost;
             };
             if size > 16 << 20 {
                 return RelayEnd::Lost;
             }
             if size == 0 {
-                return if client.write_all(b"0\r\n\r\n").and_then(|()| client.flush()).is_ok() { RelayEnd::Whole } else { RelayEnd::ClientGone };
+                ended = true;
+                break;
             }
             if wire.len() < line + 2 + size + 2 {
                 break;
@@ -3713,13 +3727,15 @@ fn relay_events(up: &mut dyn Read, client: &mut dyn Write, r: &mut Relayed, agai
                 return RelayEnd::ClientGone;
             }
         }
+        if ended {
+            return if client.write_all(b"0\r\n\r\n").and_then(|()| client.flush()).is_ok() { RelayEnd::Whole } else { RelayEnd::ClientGone };
+        }
         match up.read(&mut buf) {
             Ok(0) | Err(_) => return RelayEnd::Lost,
             Ok(n) => wire.extend_from_slice(&buf[..n]),
         }
     }
 }
-
 
 /// A connection as the service serves it: TLS where it serves TLS and the client's first byte begins a TLS handshake (a record of type 22). With TLS on,
 /// plain HTTP is still taken from this computer's own address, for this computer's commands (`glyd ps`, `stop`, `pin`, `run`), except where client
@@ -5880,14 +5896,23 @@ pub(crate) mod tests {
     fn a_stream_cut_at_a_replica_goes_on_from_another_with_no_gap_and_no_repeat() {
         let chunk = |event: &str| format!("{:x}\r\n{event}\r\n", event.len());
         let ev = |id: &str, delta: serde_json::Value, finish: Option<&str>| {
-            format!("data: {}\n\n", serde_json::json!({"id": id, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}))
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"id": id, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+            )
         };
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
         let role = serde_json::json!({"role": "assistant", "content": ""});
         let say = |t: &str| serde_json::json!({"content": t});
         // the first replica: three whole events, then half of one, then its connection ends
         let half = chunk(&ev("a1", say(" lost"), None));
-        let first = format!("{head}{}{}{}{}", chunk(&ev("a1", role.clone(), None)), chunk(&ev("a1", say("One"), None)), chunk(&ev("a1", say(" two"), None)), &half[..half.len() / 2]);
+        let first = format!(
+            "{head}{}{}{}{}",
+            chunk(&ev("a1", role.clone(), None)),
+            chunk(&ev("a1", say("One"), None)),
+            chunk(&ev("a1", say(" two"), None)),
+            &half[..half.len() / 2]
+        );
         let mut r = Relayed::default();
         let mut out = Vec::new();
         assert_eq!(relay_events(&mut first.as_bytes(), &mut out, &mut r, false), RelayEnd::Lost);
@@ -5897,7 +5922,10 @@ pub(crate) mod tests {
         assert!(continues(&asked));
         let next = continuation(&asked, &r);
         assert_eq!(next["messages"][1], serde_json::json!({"role": "assistant", "content": "One two"}));
-        assert_eq!((next["continue_final_message"].clone(), next["add_generation_prompt"].clone(), next["max_tokens"].clone()), (true.into(), false.into(), 8.into()));
+        assert_eq!(
+            (next["continue_final_message"].clone(), next["add_generation_prompt"].clone(), next["max_tokens"].clone()),
+            (true.into(), false.into(), 8.into())
+        );
         assert_eq!(continuation(&asked, &Relayed::default()), asked, "nothing sent yet: the request as it was");
         // the second replica: its own id and opening event, the rest of the reply, its end
         let second = format!(
@@ -5908,7 +5936,7 @@ pub(crate) mod tests {
             chunk("data: [DONE]\n\n")
         );
         assert_eq!(relay_events(&mut second.as_bytes(), &mut out, &mut r, true), RelayEnd::Whole);
-        assert!(r.finished && r.done && r.text == "One two three");
+        assert!(r.finished && r.done && r.text == "One two three", "{r:?}");
         // the client's stream: one head, then whole events only, every one under the first id, the text once and in order
         let got = String::from_utf8(out).unwrap();
         assert_eq!(got.matches("HTTP/1.1 200").count(), 1);
