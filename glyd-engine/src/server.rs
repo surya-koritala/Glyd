@@ -4443,11 +4443,32 @@ pub(crate) struct Times {
     pub head: Duration,
     pub body: Duration,
     pub idle: Duration,
+    /// An answer's write: each piece's, and the least an answer of a stated length is written in whole by (`frontend::whole_write`).
+    pub write: Duration,
+    /// The slowest a reader of an answer of a stated length is taken for, bytes a second (`--min-read-rate`; 0: no deadline for the whole), and the
+    /// most the whole may take whatever its length (`--write-deadline-max`; zero: none).
+    pub read_rate: u64,
+    pub write_most: Duration,
+}
+
+/// The slowest reader an answer of a stated length is written whole for where the operator says no other: 64 KiB a second (half a megabit: a link
+/// slower than that is cut once it has held the answer for its length at this rate, and a minute at least).
+pub const READ_RATE: u64 = 64 << 10;
+
+/// The operator's rule for an answer's whole write (`--min-read-rate`, `--write-deadline-max`), set where the server starts: the rate, and the ceiling
+/// in seconds.
+static WRITE_RULE: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((READ_RATE, 0));
+
+/// `--min-read-rate BYTES` and `--write-deadline-max SECS` as given (None: each as it stands).
+pub fn set_write_rule(rate: Option<u64>, most: Option<u64>) {
+    let mut r = WRITE_RULE.lock().unwrap_or_else(|e| e.into_inner());
+    *r = (rate.unwrap_or(r.0), most.unwrap_or(r.1));
 }
 
 impl Default for Times {
     fn default() -> Times {
-        Times { handshake: HANDSHAKE_TIMEOUT, head: HEAD_TIMEOUT, body: BODY_TIMEOUT, idle: IDLE }
+        let (read_rate, most) = *WRITE_RULE.lock().unwrap_or_else(|e| e.into_inner());
+        Times { handshake: HANDSHAKE_TIMEOUT, head: HEAD_TIMEOUT, body: BODY_TIMEOUT, idle: IDLE, write: WRITE_TIMEOUT, read_rate, write_most: Duration::from_secs(most) }
     }
 }
 
@@ -7982,7 +8003,7 @@ pub(crate) mod tests {
             tx,
             loading: Arc::new(AtomicBool::new(false)),
             life: Arc::default(),
-            times: Times { handshake: HANDSHAKE_TIMEOUT, head: long, body: long, idle: long },
+            times: Times { handshake: HANDSHAKE_TIMEOUT, head: long, body: long, idle: long, ..Times::default() },
             rt: crate::runtime::context::Context::new(),
             tls: None,
             conns,
@@ -8291,6 +8312,59 @@ pub(crate) mod tests {
             // (the one in `read_json` itself, in server.rs)
             assert_eq!(n, usize::from(name == "server.rs"), "{name}: a body parsed outside read_json");
         }
+    }
+
+    /// An answer of a stated length is written in whole by a deadline from its head (#1443), the operator's: a client that reads 256 KiB a second, so
+    /// that each of the server's writes goes on within its own time, holds an answer of 24 MiB no longer than the time to read it at the least rate
+    /// set (8 MiB a second here: 3 s), where it would have held it 96 s; then the thread that wrote it is free and the answer is cut. The rule itself:
+    /// a write's time at least, the length at the least rate, the ceiling where there is one, and none where the rate is 0.
+    #[test]
+    fn a_slow_reader_holds_an_answer_of_a_stated_length_no_longer_than_its_whole_write() {
+        let rule = |write: u64, rate: u64, most: u64| Times { write: Duration::from_secs(write), read_rate: rate, write_most: Duration::from_secs(most), ..Times::default() };
+        let secs = |t: &Times, len: usize| frontend::whole_write(t, len).map(|d| d.as_secs());
+        assert_eq!(secs(&rule(60, 1 << 20, 0), 1 << 20), Some(60), "a write's time at least");
+        assert_eq!(secs(&rule(60, 1 << 20, 0), 128 << 20), Some(128), "the length at the least rate");
+        assert_eq!(secs(&rule(60, 64 << 10, 0), 128 << 20), Some(2048), "a slow link's rate is the operator's");
+        assert_eq!(secs(&rule(60, 64 << 10, 600), 128 << 20), Some(600), "never past the ceiling");
+        assert_eq!(secs(&rule(60, 64 << 10, 5), 128 << 20), Some(60), "a ceiling below a write's time is a write's time");
+        assert_eq!(secs(&rule(60, 0, 600), 128 << 20), None, "no rate: no deadline for the whole");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let addr = listen_timed(rule(2, 8 << 20, 0), tx);
+        let len = 24usize << 20;
+        let writer = std::thread::spawn(move || {
+            let Ok(Job::Http { mut s, .. }) = rx.recv_timeout(Duration::from_secs(30)) else { panic!("no request came") };
+            // (in pieces of 64 KiB, as an answer that is counted is written: `embeddings::send_counted`)
+            let _ = s.write_all(response_head(200, "application/json", "", len).as_bytes());
+            let piece = vec![b'x'; 64 << 10];
+            for _ in 0..len / piece.len() {
+                if s.write_all(&piece).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        // (64 KiB every quarter of a second: each of the server's writes goes on within its own time, the whole would take 96 s, and what the sockets
+        // hold between the two ends, some MiB, is less than what the client has not read by the deadline)
+        let t = std::time::Instant::now();
+        let mut got = 0usize;
+        let mut b = vec![0u8; 64 << 10];
+        while !writer.is_finished() {
+            match c.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "the writer is still held after {:?}, {got} bytes read", t.elapsed());
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(2500) && took < Duration::from_secs(15), "the writer was let go after {took:?}");
+        // (the rest of what reached the client read at once: the answer was cut, not written whole)
+        while let Ok(n @ 1..) = c.read(&mut b) {
+            got += n;
+        }
+        assert!(got < len, "{got} of {len} bytes came");
     }
 
     /// The caller's line of `glyd service` (#1130): a request that carries a good one, from this computer's own address, holds its connection's place and its
@@ -8627,7 +8701,7 @@ pub(crate) mod tests {
     fn a_slow_request_is_timed_out_as_a_whole() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let addr = listen_timed(
-            Times { handshake: HANDSHAKE_TIMEOUT, head: Duration::from_millis(300), body: Duration::from_millis(300), idle: Duration::from_secs(5) },
+            Times { handshake: HANDSHAKE_TIMEOUT, head: Duration::from_millis(300), body: Duration::from_millis(300), idle: Duration::from_secs(5), ..Times::default() },
             tx,
         );
         // a head that never ends
@@ -8694,7 +8768,7 @@ pub(crate) mod tests {
         raise_fd_limit(8192);
         let (tx, _rx) = std::sync::mpsc::channel();
         let long = Duration::from_secs(600);
-        let addr = listen_timed(Times { handshake: HANDSHAKE_TIMEOUT, head: long, body: long, idle: long }, tx.clone());
+        let addr = listen_timed(Times { handshake: HANDSHAKE_TIMEOUT, head: long, body: long, idle: long, ..Times::default() }, tx.clone());
         let idle = idle_connections(addr, 1000);
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
@@ -8708,7 +8782,7 @@ pub(crate) mod tests {
         drop(idle);
         // a connection that sent nothing is let go by its time, answered 408 or with no word
         let addr =
-            listen_timed(Times { handshake: HANDSHAKE_TIMEOUT, head: Duration::from_secs(1), body: Duration::from_secs(1), idle: Duration::from_secs(1) }, tx);
+            listen_timed(Times { handshake: HANDSHAKE_TIMEOUT, head: Duration::from_secs(1), body: Duration::from_secs(1), idle: Duration::from_secs(1), ..Times::default() }, tx);
         let mut closed = 0;
         for mut i in idle_connections(addr, 100) {
             i.set_read_timeout(Some(Duration::from_secs(60))).unwrap();

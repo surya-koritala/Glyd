@@ -1398,6 +1398,12 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     if let Some(n) = count(&["max-client-answer-bytes"], "bytes of an embedding, rerank, score or classify answer")? {
         b.max_answer_bytes = usize::try_from(n).unwrap_or(usize::MAX);
     }
+    // (#1443: the whole write of an answer of a stated length: the slowest reader it is written for, and its ceiling; the process's, set here)
+    let rate = count(&["min-read-rate"], "bytes a second")?;
+    let most = count(&["write-deadline-max"], "seconds")?;
+    if rate.is_some() || most.is_some() {
+        crate::server::set_write_rule(rate, most);
+    }
     if let Some(n) = count(&["max-body-bytes", "payload-limit"], "bytes of a request's body")? {
         b.max_body = usize::try_from(n).unwrap_or(usize::MAX);
     }
