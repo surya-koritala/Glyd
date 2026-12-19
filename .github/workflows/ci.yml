@@ -1299,7 +1299,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [gpu, cpu]
+        target: [gpu, gpu-cuda13, cpu]
         arch: [amd64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 30
