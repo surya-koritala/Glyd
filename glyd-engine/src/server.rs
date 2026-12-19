@@ -4882,9 +4882,15 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         // (a conversation's KV blocks saved to a file and restored from one, #594: they write and read files, so they are the account's own, as the cancel of
         // every request is: this computer's own address and the account's secret in X-Glyd-Auth)
         ("POST", p @ ("/v1/glyd/kv/save" | "/v1/glyd/kv/restore")) => {
-            if let Err(why) =
-                crate::service::manage_check_of("a request that saves or restores KV files", req.peer, ctx.port, "POST", p, &req.body.get(), req.control.as_deref())
-            {
+            if let Err(why) = crate::service::manage_check_of(
+                "a request that saves or restores KV files",
+                req.peer,
+                ctx.port,
+                "POST",
+                p,
+                &req.body.get(),
+                req.control.as_deref(),
+            ) {
                 ctx.rt.figures.refused_for(403, "secret");
                 return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
             }
@@ -4905,9 +4911,15 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         // (LoRA adapters loaded and unloaded while the server runs, #179: they read files and change what requests run with, so they are the account's own,
         // as the KV files' routes are: this computer's own address and the account's secret in X-Glyd-Auth)
         ("POST", p @ ("/v1/load_lora_adapter" | "/v1/unload_lora_adapter" | "/load_lora_adapter" | "/unload_lora_adapter")) => {
-            if let Err(why) =
-                crate::service::manage_check_of("a request that loads or unloads an adapter", req.peer, ctx.port, "POST", p, &req.body.get(), req.control.as_deref())
-            {
+            if let Err(why) = crate::service::manage_check_of(
+                "a request that loads or unloads an adapter",
+                req.peer,
+                ctx.port,
+                "POST",
+                p,
+                &req.body.get(),
+                req.control.as_deref(),
+            ) {
                 ctx.rt.figures.refused_for(403, "secret");
                 return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
             }
@@ -4927,7 +4939,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 // (every request that runs, whichever API it came by: `POST /v1/glyd/requests/cancel`, held as `/abort_request` with no `rid` is: this computer's
                 // own address and the account's secret in X-Glyd-Auth, `service::manage_check`)
                 ("POST", None) if rest == "cancel" => {
-                    if let Err(why) = crate::service::manage_check(req.peer, ctx.port, "POST", "/v1/glyd/requests/cancel", &req.body.get(), req.control.as_deref()) {
+                    if let Err(why) =
+                        crate::service::manage_check(req.peer, ctx.port, "POST", "/v1/glyd/requests/cancel", &req.body.get(), req.control.as_deref())
+                    {
                         ctx.rt.figures.refused_for(403, "secret");
                         return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
                     }
@@ -8200,8 +8214,11 @@ pub(crate) mod tests {
         let mut read = 0;
         for (k, route) in routes.iter().enumerate() {
             let mut s = TcpStream::connect(addr).unwrap();
-            s.write_all(format!("POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
-                .unwrap();
+            s.write_all(
+                format!("POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                    .as_bytes(),
+            )
+            .unwrap();
             let job = rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{route}: no job"));
             let (conn, req) = match job {
                 Job::Http { s, req, .. } | Job::Messages { s, req, .. } | Job::Api { s, req, .. } => (s, req),
@@ -8224,7 +8241,11 @@ pub(crate) mod tests {
         assert!(read >= 9);
         // (a body another reader still holds is counted until that reader lets go: the count follows the bytes)
         let mut s = TcpStream::connect(addr).unwrap();
-        s.write_all(format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        s.write_all(
+            format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                .as_bytes(),
+        )
+        .unwrap();
         let Job::Http { req, .. } = rx.recv_timeout(Duration::from_secs(20)).unwrap() else { panic!("a completion") };
         let reader = req.body.get();
         req.body.done();
@@ -8250,7 +8271,8 @@ pub(crate) mod tests {
         ];
         let direct = ["from_utf8(&body).ok().and_then(|t| json::parse", "from_utf8(&b).ok().and_then(|t| json::parse"].map(|p| p.replace(' ', ""));
         for (name, text) in files {
-            let code = text.split("#[cfg(test)]").next().unwrap_or(text).replace(' ', "");
+            // (the code before the file's tests: its first `mod tests`)
+            let code = text.split_once("mod tests {").map_or(text, |(code, _)| code).replace(' ', "");
             let n: usize = direct.iter().map(|p| code.matches(p.as_str()).count()).sum();
             // (the one in `read_json` itself, in server.rs)
             assert_eq!(n, usize::from(name == "server.rs"), "{name}: a body parsed outside read_json");
