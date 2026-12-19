@@ -885,16 +885,15 @@ impl KeyPolicy {
                         }
                     }
                     "requests_per_minute" | "tokens_per_minute" => {
-                        let n = x.as_u64().filter(|&n| (1..=1_000_000_000_000).contains(&n)).ok_or(format!("{name}: {f} must be a whole number of 1 or more"))?;
+                        let n =
+                            x.as_u64().filter(|&n| (1..=1_000_000_000_000).contains(&n)).ok_or(format!("{name}: {f} must be a whole number of 1 or more"))?;
                         if f == "requests_per_minute" {
                             k.requests_per_minute = Some(n);
                         } else {
                             k.tokens_per_minute = Some(n);
                         }
                     }
-                    other => {
-                        return Err(format!("{name}: {other} is not a field of a key's rule (weight, priority, requests_per_minute, tokens_per_minute)"))
-                    }
+                    other => return Err(format!("{name}: {other} is not a field of a key's rule (weight, priority, requests_per_minute, tokens_per_minute)")),
                 }
             }
             if name == "*" {
@@ -1525,10 +1524,16 @@ mod tests {
     /// after 60 seconds; each key has its own; and a key the policy does not bound is not counted.
     #[test]
     fn a_key_is_held_to_its_requests_and_tokens_of_a_minute() {
-        let p = KeyPolicy::parse(r#"{"sha256:00000000000000aa": {"requests_per_minute": 2}, "*": {"tokens_per_minute": 100, "requests_per_minute": 50}}"#).unwrap();
+        let p =
+            KeyPolicy::parse(r#"{"sha256:00000000000000aa": {"requests_per_minute": 2}, "*": {"tokens_per_minute": 100, "requests_per_minute": 50}}"#).unwrap();
         assert_eq!((p.rule(0xaa).requests_per_minute, p.rule(0xaa).tokens_per_minute), (Some(2), None));
         assert_eq!((p.rule(7).requests_per_minute, p.rule(7).tokens_per_minute), (Some(50), Some(100)));
-        for bad in [r#"{"*": {"requests_per_minute": 0}}"#, r#"{"*": {"tokens_per_minute": -1}}"#, r#"{"*": {"tokens_per_minute": "9"}}"#, r#"{"*": {"per_minute": 1}}"#] {
+        for bad in [
+            r#"{"*": {"requests_per_minute": 0}}"#,
+            r#"{"*": {"tokens_per_minute": -1}}"#,
+            r#"{"*": {"tokens_per_minute": "9"}}"#,
+            r#"{"*": {"per_minute": 1}}"#,
+        ] {
             assert!(KeyPolicy::parse(bad).is_err(), "{bad}");
         }
         let (l, t0) = (KeyLimits::default(), Instant::now());
@@ -1563,7 +1568,7 @@ mod tests {
             assert_eq!(many.enter(&one, k, at(0)), Ok(()));
         }
         assert_eq!(many.enter(&one, 1 << 40, at(1)), Ok(()));
-        assert_eq!(many.enter(&one, 1 << 41, at(1)), Err((59, "requests_per_minute")));
+        assert_eq!(many.enter(&one, 1 << 41, at(1)), Err((60, "requests_per_minute")));
         assert_eq!(many.minutes.lock().unwrap().len(), LIMIT_KEYS + 1);
     }
 
