@@ -577,6 +577,11 @@ context = 4096
             (f.value(cmdtable::flag("keep-alive").unwrap(), Some("short"), &id), f.pinned("short", &id), f.pinned("org/other", &id)),
             (Some((Some("3600s".into()), "[model.\"short\"]".into())), true, false)
         );
+        // (a model's own GPUs: `devices` in its section goes over [global]'s for that model; the service gives a model's replicas their shares of it)
+        let gpus = File::parse("[global]\ndevices = \"0\"\n[model.short]\ndevices = [2, 3]\n", Path::new("/c/config.toml")).unwrap();
+        let devices = cmdtable::flag("devices").unwrap();
+        assert_eq!(gpus.value(devices, Some("short"), &id).map(|v| v.0), Some(Some("2,3".to_string())));
+        assert_eq!(gpus.value(devices, Some("another"), &id).map(|v| v.0), Some(Some("0".to_string())));
         // (#257) a model's replicas: a whole number in its section, 1 where it says none, and one out of range refused in words
         let with = File::parse("[model.short]\nreplicas = 4\n", Path::new("/c/config.toml")).unwrap();
         assert_eq!((with.replicas("short", &id), with.replicas("another", &id), f.replicas("short", &id)), (4, 1, 1));
