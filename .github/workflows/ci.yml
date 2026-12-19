@@ -2350,6 +2350,10 @@ jobs:
       # (#259: the released command-line program built twice, each from its own copy of the tree, is the same bytes; docs/verify-releases.md)
       - name: Two builds of glyd are the same bytes
         run: bash .github/scripts/reproducible.sh glyd glyd
+      # (the engine's, each night: two release builds of it, at one path as a release's are; twenty minutes of a build runner, so not in every full run)
+      - name: Two builds of glyd-engine are the same bytes (the nightly)
+        if: needs.changes.outputs.nightly == 'true'
+        run: SAME_FOLDER=1 bash .github/scripts/reproducible.sh glyd-engine glyd-engine glyd-engine
 
   # The fast gate: passes when every job of the gate succeeded, or was skipped by design (.github/scripts/ci-result.sh: a pull request that changes only docs
   # skips the heavy ones, so it reports in seconds; a job cancelled, or skipped where this run asks for it, fails it). On a full run the recorded plans are in
