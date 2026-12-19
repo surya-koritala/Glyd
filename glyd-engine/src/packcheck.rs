@@ -31,9 +31,36 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// The saved checkpoints.
-pub const PACKS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/packs");
+pub fn packs() -> String {
+    source_dir().join("..").join("tests").join("data").join("packs").to_string_lossy().into_owned()
+}
+
+/// The engine crate's folder in the source tree, which these development commands read their fixtures from: `GLYD_SOURCE_DIR` where it is set, else
+/// found from where the command runs (the current folder and the program's own, each and its parents: the folder that holds `tests/packs` beside a
+/// `Cargo.toml`, or holds `glyd-engine` with them). Found when the command runs, not written into the program when it is built: the program's bytes do
+/// not depend on the folder it was built in (#259). Where none is found: `glyd-engine` under the current folder, which the command's error then names.
+pub fn source_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("GLYD_SOURCE_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let is_crate = |d: &Path| d.join("tests").join("packs").is_dir() && d.join("Cargo.toml").is_file();
+    let starts = [std::env::current_dir().ok(), std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))];
+    for start in starts.into_iter().flatten() {
+        for dir in start.ancestors() {
+            if is_crate(dir) {
+                return dir.to_path_buf();
+            }
+            if is_crate(&dir.join("glyd-engine")) {
+                return dir.join("glyd-engine");
+            }
+        }
+    }
+    PathBuf::from("glyd-engine")
+}
 /// Their recorded rows.
-pub const DIGESTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/packs");
+pub fn digests() -> String {
+    source_dir().join("tests").join("packs").to_string_lossy().into_owned()
+}
 
 /// The tiny dense decoder of tests/data/packs as transformers' config of it reads (the fixtures' own config.json, which a release's `glyd pack` copied, names the architecture and the
 /// layers alone; the architecture's name is here because the released fixtures hold it): 128 wide, 4 query heads and 2 key-value heads of 32, an MLP of 128, a vocabulary of 128, the output layer tied.
@@ -70,8 +97,9 @@ fn holds_model(dir: &Path) -> bool {
 
 /// Every saved checkpoint of tests/data/packs, by name.
 pub fn fixtures() -> Result<Vec<(String, PathBuf)>> {
-    let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(PACKS)
-        .map_err(|e| Error(format!("{PACKS}: {e}")))?
+    let packs = packs();
+    let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(&packs)
+        .map_err(|e| Error(format!("{packs}: {e}")))?
         .filter_map(|e| e.ok())
         .filter(|e| e.path().join("glyd.json").is_file())
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
@@ -139,7 +167,9 @@ pub fn cpu_rows(dir: &Path, decoder: &Decoder) -> Result<Vec<Vec<f32>>> {
 
 /// Every fixture's tensors as `read` gives them, each its shape and the sha256 of its values (f32, little-endian): the decode is integer and bit operations and exact
 /// products (a scale times a code, rounded to bf16 once), no function of a system's library, so these hold bit for bit on any machine and on the GPU's decode.
-pub const TENSORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/packs/tensors.json");
+pub fn tensors() -> String {
+    source_dir().join("tests").join("packs").join("tensors.json").to_string_lossy().into_owned()
+}
 
 /// Each tensor of `t` by name: its shape and the sha256 of its values.
 pub fn tensor_digests(t: &Decoded) -> BTreeMap<String, (Vec<u64>, String)> {
@@ -156,9 +186,10 @@ pub fn tensor_digests(t: &Decoded) -> BTreeMap<String, (Vec<u64>, String)> {
 type FixtureDigests = BTreeMap<String, BTreeMap<String, (Vec<u64>, String)>>;
 
 fn read_tensor_digests() -> Result<FixtureDigests> {
-    let text = std::fs::read_to_string(TENSORS).map_err(|e| Error(format!("{TENSORS}: {e} (packcheck --record writes it)")))?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error(format!("{TENSORS}: {e}")))?;
-    let bad = || Error(format!("{TENSORS}: not {{fixture: {{tensor: {{shape, sha256}}}}}}"));
+    let tensors = tensors();
+    let text = std::fs::read_to_string(&tensors).map_err(|e| Error(format!("{tensors}: {e} (packcheck --record writes it)")))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error(format!("{tensors}: {e}")))?;
+    let bad = || Error(format!("{tensors}: not {{fixture: {{tensor: {{shape, sha256}}}}}}"));
     v.as_object()
         .ok_or_else(bad)?
         .iter()
@@ -188,7 +219,8 @@ fn write_tensor_digests(d: &FixtureDigests) -> Result<()> {
         })
         .collect();
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(v)).map_err(|e| Error(e.to_string()))? + "\n";
-    std::fs::write(TENSORS, text).map_err(|e| Error(format!("{TENSORS}: {e}")))
+    let tensors = tensors();
+    std::fs::write(&tensors, text).map_err(|e| Error(format!("{tensors}: {e}")))
 }
 
 /// The first way `got` is not `want`, bit for bit: a tensor missing or not recorded, another shape, other values.
@@ -209,7 +241,7 @@ pub fn tensors_differ(want: &BTreeMap<String, (Vec<u64>, String)>, got: &BTreeMa
 
 /// A fixture's recorded rows.
 pub fn digest_path(name: &str) -> PathBuf {
-    Path::new(DIGESTS).join(format!("{name}.json.gz"))
+    Path::new(&digests()).join(format!("{name}.json.gz"))
 }
 
 /// The rows of `name` recorded as its digest (`provenance` says how).
@@ -250,7 +282,7 @@ fn line(name: &str, n: usize, fx: &Fixture, rows: &[Vec<f32>]) -> (bool, String)
     (v.ok, s)
 }
 
-/// Every saved checkpoint of tests/data/packs against its digests, its packs decoded by `decoder`: first each tensor bit for bit (`TENSORS`), then, where it holds the tiny
+/// Every saved checkpoint of tests/data/packs against its digests, its packs decoded by `decoder`: first each tensor bit for bit (`tensors`), then, where it holds the tiny
 /// dense decoder, its logits on the CPU reference within the bounds (`within`). The lines, and the names that failed.
 pub fn check_saved(decoder: &Decoder) -> Result<(Vec<String>, Vec<String>)> {
     let recorded = read_tensor_digests()?;
@@ -302,7 +334,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
             println!("{}: {} rows", digest_path(&name).display(), fx.rows.len());
         }
         write_tensor_digests(&all)?;
-        println!("{TENSORS}: the tensors of {} fixtures", all.len());
+        println!("{}: the tensors of {} fixtures", tensors(), all.len());
         return Ok(());
     }
     let mut failed = Vec::new();
@@ -316,7 +348,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     lines.iter().for_each(|l| println!("{l}"));
     failed.extend(f);
     if a.has("engine") {
-        let fixtures = a.flag("fixtures").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits"));
+        let fixtures = a.flag("fixtures").map(PathBuf::from).unwrap_or_else(|| source_dir().join("tests/logits"));
         let (f, same, tally) = with_scratch(a, |scratch| {
             let (mut f, same, mut tally) = check_engine(scratch, &fixtures)?;
             // (the Hummingbird level's digest is the engine's own bits: a pin where it is compared)
@@ -541,7 +573,7 @@ fn digest_missing(path: &Path, record: bool) -> Option<String> {
 /// The Hummingbird level's digest on the kernel set `key` (`logits::pin_key`: sm89-geforce-80sm): the engine's own bits (no level packs it as it loads, its codes being an
 /// export's), which another set's kernels or launches do not make to the last bit, so each set has its own file, as the logits fixtures of an engine's bits do.
 pub fn hb_digest(key: &str) -> PathBuf {
-    Path::new(DIGESTS).join(format!("nemotron-h-hb.{key}.json.gz"))
+    Path::new(&digests()).join(format!("nemotron-h-hb.{key}.json.gz"))
 }
 
 /// The Hummingbird level's saved format, as the published glyd/nemotron-3-hummingbird holds it (a compatibility check of that repo's format, no model's): a random
@@ -672,7 +704,7 @@ mod tests {
     /// A row-layout pack read as its block layout's (its transpose taken for the weight): the reference's rows are past the bound. The check sees a reader that misplaces weights.
     #[test]
     fn a_misread_row_layout_is_past_the_bound() {
-        let dir = Path::new(PACKS).join("main-i6r");
+        let dir = Path::new(&packs()).join("main-i6r");
         let mut t: HashMap<String, (Vec<usize>, Vec<f32>)> =
             glyd_gpu::save::decoded(&dir, 2, &Decoder::Cpu).unwrap().into_iter().map(|(n, s, v)| (n, (s.iter().map(|&d| d as usize).collect(), v))).collect();
         let (shape, w) = t.get("model.layers.0.self_attn.o_proj.weight").cloned().unwrap();
