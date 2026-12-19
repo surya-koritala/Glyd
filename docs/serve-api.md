@@ -695,6 +695,12 @@ it), then `data: [DONE]`.
 
 Not served yet, each refused 400 in words: `"output_mode": "derender"`, multimodal `features`, and KV or encoder-cache transfer parameters.
 
+The other half of that split is here too: `POST /v1/chat/completions/render` and `POST /v1/completions/render` take an ordinary request and answer
+with the generate request it lowers to (the prompt templated and tokenized, the request's sampling under `sampling_params`, nothing run): a chat
+one request, a completion a list of them, one a prompt. What a render does not carry into token ids (`tools`, `response_format` and the other
+constraints on the reply) is refused by name, not rendered without it. A request rendered here and sent to `/inference/v1/generate` gives the ids
+the request itself gives.
+
 ## Embeddings
 
 `glyd serve` of an embedding model answers `POST /v1/embeddings` (OpenAI's form) and Ollama's `POST /api/embed` and `POST /api/embeddings`. A release is an
