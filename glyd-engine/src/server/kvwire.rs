@@ -313,7 +313,10 @@ pub fn receive<S: Read + Write>(
     })();
     match &out {
         Ok(receipt) => {
-            r.say(ACCEPTED, "").and_then(|()| r.s.write_all(&receipt.blocks.to_le_bytes())).and_then(|()| r.s.flush()).map_err(|e| io("the transfer's stream", e))?;
+            r.say(ACCEPTED, "")
+                .and_then(|()| r.s.write_all(&receipt.blocks.to_le_bytes()))
+                .and_then(|()| r.s.flush())
+                .map_err(|e| io("the transfer's stream", e))?;
         }
         Err(words) => {
             let _ = r.say(REFUSED, words);
@@ -351,9 +354,17 @@ impl<T: Read + Write + Send> Stream for T {}
 /// A transport to the engine at `addr`: over TCP, or over TLS where `tls` is given (the authorities of `--tls-ca`; the peer's certificate is checked for
 /// `name`, never less). Each read and write is given `wait`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn dial(addr: std::net::SocketAddr, name: &str, tls: Option<&crate::connect::TlsClient>, wait: std::time::Duration) -> Result<Wire<Box<dyn Stream>>, String> {
+pub fn dial(
+    addr: std::net::SocketAddr,
+    name: &str,
+    tls: Option<&crate::connect::TlsClient>,
+    wait: std::time::Duration,
+) -> Result<Wire<Box<dyn Stream>>, String> {
     let tcp = std::net::TcpStream::connect_timeout(&addr, wait).map_err(|e| format!("{addr}: {e}"))?;
-    tcp.set_read_timeout(Some(wait)).and_then(|()| tcp.set_write_timeout(Some(wait))).and_then(|()| tcp.set_nodelay(true)).map_err(|e| format!("{addr}: {e}"))?;
+    tcp.set_read_timeout(Some(wait))
+        .and_then(|()| tcp.set_write_timeout(Some(wait)))
+        .and_then(|()| tcp.set_nodelay(true))
+        .map_err(|e| format!("{addr}: {e}"))?;
     let s: Box<dyn Stream> = match tls {
         None => Box::new(tcp),
         Some(cfg) => {
@@ -385,9 +396,7 @@ mod tests {
 
     fn blocks(n: usize) -> (Vec<u32>, Vec<Block>) {
         let tokens = (0..16 * n as u32).collect();
-        let blocks = (0..n)
-            .map(|i| Block { key: 1000 + i as u128, bytes: vec![i as u8; 300 + i], states: (i % 2 == 1).then(|| vec![9; 5 + i]) })
-            .collect();
+        let blocks = (0..n).map(|i| Block { key: 1000 + i as u128, bytes: vec![i as u8; 300 + i], states: (i % 2 == 1).then(|| vec![9; 5 + i]) }).collect();
         (tokens, blocks)
     }
 
@@ -398,7 +407,16 @@ mod tests {
         let there = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let mut got = Vec::new();
-            receive(&mut s, limits, |h, _| same_blocks(&mine, h), |b| Ok(got.push(b))).map(|r| (r, got))
+            receive(
+                &mut s,
+                limits,
+                |h, _| same_blocks(&mine, h),
+                |b| {
+                    got.push(b);
+                    Ok(())
+                },
+            )
+            .map(|r| (r, got))
         });
         let (tokens, sent) = blocks(n);
         let mut w = dial(addr, "localhost", None, std::time::Duration::from_secs(20)).unwrap();
@@ -487,7 +505,16 @@ mod tests {
             }
         }
         let mut got = 0;
-        receive(&mut Tape(Cursor::new(bytes)), Limits::default(), |_, _| Ok(()), |_| Ok(got += 1)).map(|_| got)
+        receive(
+            &mut Tape(Cursor::new(bytes)),
+            Limits::default(),
+            |_, _| Ok(()),
+            |_| {
+                got += 1;
+                Ok(())
+            },
+        )
+        .map(|_| got)
     }
 
     #[test]
@@ -536,8 +563,8 @@ mod tests {
         use crate::server::tls::tests::{client, files, Authority, Dir};
         let ca = Authority::new("kv wire");
         let dir = Dir::new("kvwire");
-        let leaf = ca.leaf(&["localhost"], -1, 1, false);
-        let tls = std::sync::Arc::new(crate::server::tls::Tls::new(files(&dir, &leaf, None, crate::server::tls::ClientAuth::None)).unwrap());
+        let leaf = ca.leaf(&["localhost"], 2020, 2099, false);
+        let tls = std::sync::Arc::new(crate::server::tls::Tls::new(files(&dir, &leaf, None, crate::server::tls::ClientAuth::Off)).unwrap());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let mine = header();
@@ -548,7 +575,16 @@ mod tests {
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
                 results.push(tls.blocking(sock, until).map_err(|e| e.to_string()).and_then(|mut s| {
                     let mut got = Vec::new();
-                    receive(&mut s, Limits::default(), |h, _| same_blocks(&mine, h), |b| Ok(got.push(b))).map(|_| got)
+                    receive(
+                        &mut s,
+                        Limits::default(),
+                        |h, _| same_blocks(&mine, h),
+                        |b| {
+                            got.push(b);
+                            Ok(())
+                        },
+                    )
+                    .map(|_| got)
                 }));
             }
             results
