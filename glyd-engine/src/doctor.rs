@@ -436,6 +436,7 @@ pub const LINES: &[&str] = &[
     "budget",
     "ram",
     "memlock",
+    "topology",
     "plan",
     "cache",
     "models",

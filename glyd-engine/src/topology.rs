@@ -181,7 +181,7 @@ mod tests {
     /// 25 Gb/s card with RDMA, a card whose link is down, and a loopback: what is read, the line for `doctor`, the slow link named, and the JSON.
     #[test]
     fn the_links_of_a_machine_are_read_from_sysfs() {
-        let sys = std::env::temp_dir().join(format!("glyd-topology-{}-{:x}", std::process::id(), std::ptr::addr_of!(put) as usize));
+        let sys = std::env::temp_dir().join(format!("glyd-topology-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&sys);
         let pci = "bus/pci/devices";
         for (addr, vendor, class, now, most, node) in [
@@ -190,7 +190,15 @@ mod tests {
             ("0000:01:00.1", "0x10de", "0x040300", ("16.0 GT/s PCIe", "16"), ("16.0 GT/s PCIe", "16"), "0"),
             ("0000:00:01.0", "0x1022", "0x060400", ("16.0 GT/s PCIe", "16"), ("16.0 GT/s PCIe", "16"), "-1"),
         ] {
-            for (f, v) in [("vendor", vendor), ("class", class), ("current_link_speed", now.0), ("current_link_width", now.1), ("max_link_speed", most.0), ("max_link_width", most.1), ("numa_node", node)] {
+            for (f, v) in [
+                ("vendor", vendor),
+                ("class", class),
+                ("current_link_speed", now.0),
+                ("current_link_width", now.1),
+                ("max_link_speed", most.0),
+                ("max_link_width", most.1),
+                ("numa_node", node),
+            ] {
                 put(&sys, &format!("{pci}/{addr}/{f}"), &format!("{v}\n"));
             }
         }
@@ -214,7 +222,10 @@ mod tests {
             "NVIDIA 0000:01:00.0 PCIe 4 x16, memory node 0; NVIDIA 0000:81:00.0 PCIe 3 x8, memory node 1; 2 memory nodes; eth0 25 Gb/s, RDMA; eth1 link down or rate not said"
         );
         let j = t.json();
-        assert_eq!((j["gpus"][1]["link"]["generation"].as_u64(), j["gpus"][1]["link_most"]["width"].as_u64(), j["nics"][0]["rdma"].as_bool()), (Some(3), Some(16), Some(true)));
+        assert_eq!(
+            (j["gpus"][1]["link"]["generation"].as_u64(), j["gpus"][1]["link_most"]["width"].as_u64(), j["nics"][0]["rdma"].as_bool()),
+            (Some(3), Some(16), Some(true))
+        );
         // (nothing there: nothing said, and no panic)
         let none = probe_in(&sys.join("nothing"));
         assert!(none.is_empty() && none.numa_nodes == 1 && none.words().contains("no GPU link"));
