@@ -195,6 +195,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `chat_template` | a path (from the file's directory where not absolute) | A chat template file (Jinja) in place of the model's own, or for a model that has none |
 | `chat_template_kwargs` | a table (or its JSON as a string) | Default arguments for the chat template, a JSON object ({"enable_thinking": false}); a request's chat_template_kwargs go over them key by key |
 | `context` | an integer | The context window in tokens |
+| `devices` | a string, or a list | The GPUs to use, as the driver numbers them (0,1) |
 | `embed_batch_wait` | a string | The longest an embedding, rerank or score input waits for others to fill one pass with it, 0 to 1000 milliseconds; 0: what waits runs at once |
 | `enable_force_include_usage` | true or false | Every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag) |
 | `exact_replies` | true or false | A request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md) |
