@@ -262,6 +262,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("media-allow-private-urls", "", "fetch image URLs whose host is this computer or its network (llama.cpp's flag): any client of the API then reaches them through the server").model("off: only public addresses are fetched").on(&["serve", "service"]),
     Flag::new("media-memory", "N", "the most bytes decoding a request's images and clips of audio may hold at once, all requests together (each item takes what its header says its decoding holds before it is decoded; a caller, by the address it connects from, a quarter of it): an item past a caller's share 413, one that finds no room in 10 s 429").model("a quarter of the computer's memory, at most 4294967296 (4 GiB)").on(&["serve", "service"]),
     Flag::new("min-p", "X", "the default min_p of a request that names none").model("0").on(&["run", "serve", "batch", "service"]),
+    Flag::new("min-read-rate", "BYTES", "the slowest reader an answer of a stated length is written whole for, in bytes a second: an answer is cut once it has been held for its length at this rate (and a minute at least); 0: no deadline for the whole of an answer").global("65536 (64 KiB a second)").on(&["serve"]),
     Flag::new("models-memory-margin", "N", "the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)").global("768").on(&["service"]),
     Flag::new("no-models-autoload", "", "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads").global("off: a request loads its model").on(&["service"]),
     Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default").on(&["run", "serve", "batch", "service"]),
@@ -304,6 +305,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("wait-cap", "SECS", "a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s)").model("none").on(&["serve", "service"]),
     Flag::new("waiting-timeout", "SECS", "a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none").model("0 (none)").on(&["serve", "service"]),
     Flag::new("watchdog-timeout", "SECS", "a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off").model("300, or 20 times the plan's predicted step where that is longer").on(&["serve", "service"]),
+    Flag::new("write-deadline-max", "SECS", "the most seconds the whole of an answer of a stated length may take to write, whatever its length (see --min-read-rate); 0: no ceiling").global("0").on(&["serve"]),
     Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off").on(&["run", "serve", "batch", "prepare"]),
 ];
 
