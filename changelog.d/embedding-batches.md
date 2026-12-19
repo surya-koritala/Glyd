@@ -1,0 +1,1 @@
+- Embedding, rerank and score inputs from requests that arrive together now share GPU passes: several inputs run in one pass, inputs that arrive while a pass runs share the next one, and `--embed-batch-wait MS` can make an input wait to fill a pass (0 by default). Each input's vector is the same, bit for bit, as it gives alone.
