@@ -1518,8 +1518,8 @@ jobs:
         with:
           path: ~/.cargo/bin/cargo-fuzz
           key: cargo-fuzz-${{ env.CARGO_FUZZ }}-${{ env.NIGHTLY }}
-      - if: steps.tool.outputs.cache-hit != 'true'
-        run: cargo "+$NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ" --locked
+      # (installed where cargo does not find it, whatever the cache said: on a machine whose cargo home is not ~/.cargo the cache's file is not on its path)
+      - run: cargo "+$NIGHTLY" fuzz --version >/dev/null 2>&1 || cargo "+$NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ" --locked
       # Every target on the nightly; by hand the ones asked for (all where none is); on a pull request the targets that read a file it changes, all of them
       # when it changes the fuzz crate itself. A target that is in no row of the script fails here, so that a new one is not forgotten there.
       - id: list
