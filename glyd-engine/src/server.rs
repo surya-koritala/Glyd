@@ -4569,6 +4569,26 @@ fn over_bounds(
     bounds.over_queue(&q, 0, rt.prefill_rate()).map(|(reason, words)| (503, reason, words))
 }
 
+/// The limit of its API key a request for a reply is past (`ops::KeyRule::requests_per_minute`, `tokens_per_minute`; `--key-policy`), where it is: the
+/// seconds until the key's minute ends, and the refusal's words. A request within its limits is counted (`ops::KeyLimits::enter`).
+fn over_key_limit(
+    generating: bool,
+    bounds: &crate::ops::Admission,
+    rt: &crate::runtime::context::Context,
+    auth: Option<&str>,
+    now: std::time::Instant,
+) -> Option<(u64, String)> {
+    let policy = bounds.keys.as_ref().filter(|_| generating)?;
+    let key = caller_of(auth);
+    let rule = policy.rule(key);
+    let (secs, limit) = rt.key_limits.enter(rule, key, now).err()?;
+    let (most, what) = match limit {
+        "tokens_per_minute" => (rule.tokens_per_minute.unwrap_or(0), "tokens"),
+        _ => (rule.requests_per_minute.unwrap_or(0), "requests"),
+    };
+    Some((secs, format!("Rate limit reached for this API key: {most} {what} per minute (the server's --key-policy). Please try again in {secs}s.")))
+}
+
 /// A refusal's body in the shape of the API `path` is: Anthropic's for the Messages API, Ollama's `{"error": ...}` for its own, OpenAI's for the rest.
 fn refusal_body(path: &str, code: u16, why: &str) -> String {
     if path.starts_with("/v1/messages") {
@@ -4707,6 +4727,11 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         if let Some((code, reason, why)) = over_bounds(generating, bounds, life.inflight(), &ctx.rt) {
             ctx.rt.figures.refused_for(code, reason);
             return respond_with(&mut *s, code, "application/json", &format!("{cors}Retry-After: 1\r\n"), refusal_body(&path, code, why).as_bytes());
+        }
+        // (#257: a key past its requests or its tokens of this minute, where the operator bounds them: 429 with the seconds until its minute ends)
+        if let Some((secs, why)) = over_key_limit(generating, bounds, &ctx.rt, req.auth.as_deref(), std::time::Instant::now()) {
+            ctx.rt.figures.refused_for(429, "key_rate");
+            return respond_with(&mut *s, 429, "application/json", &format!("{cors}Retry-After: {secs}\r\n"), refusal_body(&path, 429, &why).as_bytes());
         }
     }
     // (an embedding model writes no text: a request for a reply is refused in words, in its API's own form, before anything runs)

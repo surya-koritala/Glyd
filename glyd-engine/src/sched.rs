@@ -3550,6 +3550,7 @@ impl<B: ModelStep> Sched<B> {
         if a.keys.is_some() {
             self.fair.charge(s.key, uncached as i64);
             rt.figures.charged(&k, uncached as u64);
+            rt.key_limits.spend(s.key, uncached as u64, std::time::Instant::now());
         }
     }
 
@@ -3576,6 +3577,7 @@ impl<B: ModelStep> Sched<B> {
             self.fair.charge(key, 1);
             let (_, k) = a.label_of(priority, key, &mut self.labels);
             rt.figures.charged(&k, 1);
+            rt.key_limits.spend(key, 1, std::time::Instant::now());
         }
     }
 
@@ -7629,7 +7631,7 @@ pub(crate) mod tests {
     #[test]
     fn keys_of_equal_weight_share_the_admitted_tokens() {
         let share = |weights: (u32, u32)| -> f64 {
-            let rule = |label: &str, weight: u32| crate::ops::KeyRule { label: label.into(), weight, priorities: None };
+            let rule = |label: &str, weight: u32| crate::ops::KeyRule { weight, ..crate::ops::KeyRule::new(label) };
             let keys = crate::ops::KeyPolicy { keys: vec![(1, rule("a", weights.0)), (2, rule("b", weights.1))], other: rule("other", 1) };
             let mut s = bounded(Fake::new(256, 256), 1, crate::ops::Admission { keys: Some(keys), ..Default::default() });
             // (key 1 floods: three times as many requests, all sent first)

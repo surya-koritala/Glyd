@@ -1,0 +1,1 @@
+- `--key-policy` takes `requests_per_minute` and `tokens_per_minute` for a key (and for `*`, the rest): a key past either is answered 429 with `Retry-After`, the seconds until its minute ends, in the shape of the API it asked. Tokens are the prompt tokens not found in the cache and the tokens made.
