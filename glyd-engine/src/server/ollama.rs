@@ -791,7 +791,8 @@ fn variants_dir() -> std::path::PathBuf {
 /// is in the store from then on; this server goes on serving what it was started with, and `glyd serve NAME` or the service runs the variant.
 pub(super) fn store(s: &mut dyn Conn, req: &Req, port: u16, served: &str, path: &str) {
     let cors = req.cors.as_str();
-    if let Err(why) = crate::service::manage_check_of("a request that writes the model store", req.peer, port, "POST", path, &req.body.get(), req.control.as_deref())
+    if let Err(why) =
+        crate::service::manage_check_of("a request that writes the model store", req.peer, port, "POST", path, &req.body.get(), req.control.as_deref())
     {
         return fail(s, cors, 403, &why);
     }
