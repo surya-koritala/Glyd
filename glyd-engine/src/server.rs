@@ -1532,6 +1532,47 @@ fn model_json(name: &str, window: usize) -> String {
     )
 }
 
+/// Another name of the model served (`--served-model-name`'s names after the first): the model's card under that name, the name it is served by as
+/// its `root` (vLLM's list gives each served name a card of the one model).
+fn alias_json(alias: &str, name: &str, window: usize) -> String {
+    let created = now();
+    format!(
+        "{{\"id\":{0},\"object\":\"model\",\"created\":{created},\"owned_by\":\"glyd\",\"root\":{1},\"max_model_len\":{window},\"type\":\"model\",\"display_name\":{0},\"created_at\":\"{2}\"}}",
+        jstr(alias),
+        jstr(name),
+        rfc3339(created)
+    )
+}
+
+/// GET /v1/models' body: the model, its other names, then its LoRA adapters (`cards`, the last one's name `last_adapter`).
+fn model_list(name: &str, window: usize, aliases: &[String], cards: Vec<String>, last_adapter: Option<&str>) -> String {
+    let last = last_adapter.or(aliases.last().map(String::as_str)).unwrap_or(name);
+    let data = std::iter::once(model_json(name, window)).chain(aliases.iter().map(|a| alias_json(a, name, window))).chain(cards).collect::<Vec<_>>().join(",");
+    format!("{{\"object\":\"list\",\"data\":[{data}],\"has_more\":false,\"first_id\":{},\"last_id\":{}}}", jstr(name), jstr(last))
+}
+
+/// `--served-model-name`'s names: one, or several with commas between (the first is the name the model is served by). Each is 1 to 128 letters, digits
+/// and `. _ - / : @ +`, beginning with a letter or a digit; at most 8, none twice. Err: why not, in words.
+pub fn served_names(flag: &str) -> std::result::Result<Vec<String>, String> {
+    let names: Vec<String> = flag.split(',').map(|n| n.trim().to_string()).collect();
+    if names.len() > 8 {
+        return Err(format!("{} names: at most 8", names.len()));
+    }
+    for (i, n) in names.iter().enumerate() {
+        let b = n.as_bytes();
+        if b.is_empty() || b.len() > 128 {
+            return Err(format!("a name of {} characters: 1 to 128", b.len()));
+        }
+        if !b[0].is_ascii_alphanumeric() || !b.iter().all(|c| c.is_ascii_alphanumeric() || b"._-/:@+".contains(c)) {
+            return Err(format!("`{}` is not a name: letters, digits and . _ - / : @ +, beginning with a letter or a digit", n.escape_default()));
+        }
+        if names[..i].contains(n) {
+            return Err(format!("`{n}` is given twice"));
+        }
+    }
+    Ok(names)
+}
+
 /// A time in seconds since 1970 as RFC 3339 in UTC (`2026-11-20T12:00:00Z`).
 pub(crate) fn rfc3339(secs: u64) -> String {
     let (days, rest) = ((secs / 86400) as i64, secs % 86400);
@@ -4877,9 +4918,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             // (the model, then its LoRA adapters, each with the model as its `parent`: vLLM's list)
             let cards = adapter_cards(&ctx.rt, name);
             let set = ctx.rt.adapters.get();
-            let last = set.as_ref().and_then(|a| a.list.iter().rfind(|x| x.name != name)).map_or(name, |a| a.name.as_str());
-            let data = std::iter::once(model_json(name, window)).chain(cards).collect::<Vec<_>>().join(",");
-            let body = format!("{{\"object\":\"list\",\"data\":[{data}],\"has_more\":false,\"first_id\":{},\"last_id\":{}}}", jstr(name), jstr(last));
+            let aliases = ctx.rt.served_aliases.get().map_or(&[][..], Vec::as_slice);
+            let last = set.as_ref().and_then(|a| a.list.iter().rfind(|x| x.name != name)).map(|a| a.name.as_str());
+            let body = model_list(name, window, aliases, cards, last);
             respond_with(&mut *s, 200, "application/json", &cors, body.as_bytes());
         }
         ("POST", p)
@@ -4900,6 +4941,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 adapter_cards(&ctx.rt, name).into_iter().find(|c| json::parse(c).is_ok_and(|v| v.get("id").and_then(Value::as_str) == Some(asked.as_str())));
             if asked == name {
                 respond_with(&mut *s, 200, "application/json", &cors, model_json(name, window).as_bytes());
+            } else if ctx.rt.served_aliases.get().is_some_and(|a| a.contains(&asked)) {
+                respond_with(&mut *s, 200, "application/json", &cors, alias_json(&asked, name, window).as_bytes());
             } else if let Some(card) = card {
                 respond_with(&mut *s, 200, "application/json", &cors, card.as_bytes());
             } else {
@@ -10054,6 +10097,18 @@ pub(crate) mod tests {
         let (h, b) = raw("GET", "/v1/models/fake", true);
         assert!(h.starts_with("HTTP/1.1 200"), "{h}");
         assert_eq!((at(&b, &["id"]).as_str(), at(&b, &["object"]).as_str()), (Some("fake"), Some("model")));
+        // (#257) the model's other names: each a card of the one model in the list, the name it is served by first
+        assert_eq!(served_names("a/b:c, d@1 ,e+f").unwrap(), ["a/b:c", "d@1", "e+f"]);
+        for bad in ["", "a,", "a,a", "-a", "a b", "a\nb", &"x".repeat(129), "1,2,3,4,5,6,7,8,9"] {
+            assert!(served_names(bad).is_err(), "{bad:?}");
+        }
+        let list = json::parse(&model_list("m", 4096, &["n".to_string(), "o".to_string()], vec![], None)).unwrap();
+        let ids: Vec<_> = at(&list, &["data"]).as_array().unwrap().iter().map(|c| c.get("id").and_then(Value::as_str).unwrap().to_string()).collect();
+        assert_eq!(ids, ["m", "n", "o"]);
+        assert_eq!((at(&list, &["first_id"]).as_str(), at(&list, &["last_id"]).as_str()), (Some("m"), Some("o")));
+        assert_eq!(at(&list, &["data"]).as_array().unwrap()[1].get("root").and_then(Value::as_str), Some("m"));
+        let alone = json::parse(&model_list("m", 4096, &[], vec![], None)).unwrap();
+        assert_eq!(at(&alone, &["last_id"]).as_str(), Some("m"));
         let (h, b) = raw("GET", "/v1/models/gpt-4", true);
         assert!(h.starts_with("HTTP/1.1 404"), "{h}");
         assert!(at(&b, &["error", "message"]).as_str().unwrap().contains("`gpt-4` does not exist"));
