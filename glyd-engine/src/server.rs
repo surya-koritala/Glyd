@@ -51,6 +51,8 @@ mod capacity;
 /// A listener's bounds on connections and on the bodies one address holds (src/server/conns.rs).
 pub mod conns;
 pub(crate) mod kvfile;
+/// A conversation's KV blocks sent from one engine to another: the transport and its frames (src/server/kvwire.rs).
+pub mod kvwire;
 /// What the server says of each request on the standard error: the access log, and the requests' and answers' bodies where turned on (src/server/logs.rs).
 pub mod logs;
 mod overflow;
@@ -13384,6 +13386,27 @@ pub mod fuzzing {
     /// A KV file's bytes read as a restore reads them (#594): the token count and block count where they are one.
     pub fn kv_file(bytes: &[u8]) -> Result<(usize, usize), String> {
         super::kvfile::read(bytes).map(|f| (f.tokens.len(), f.blocks.len()))
+    }
+
+    /// A KV transfer's bytes read as a receiver reads them (#201, src/server/kvwire.rs), every header accepted and the answers dropped: the blocks placed.
+    pub fn kv_wire(bytes: &[u8]) -> Result<u32, String> {
+        struct Tape<'a>(std::io::Cursor<&'a [u8]>);
+        impl std::io::Read for Tape<'_> {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(b)
+            }
+        }
+        impl std::io::Write for Tape<'_> {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // (a megabyte a block: the fuzzer's inputs are far shorter, and no length of theirs allocates more)
+        let limits = super::kvwire::Limits { block_bytes: 1 << 20, total_bytes: 8 << 20 };
+        super::kvwire::receive(&mut Tape(std::io::Cursor::new(bytes)), limits, |_, _| Ok(()), |_| Ok(())).map(|r| r.blocks)
     }
 
     /// `kv_file` of `body` with the SHA-256 that closes a file put on it: the header, the tokens and the blocks read past the checksum.
