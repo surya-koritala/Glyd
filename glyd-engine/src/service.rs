@@ -926,6 +926,40 @@ pub trait Launcher: Send + Sync {
     fn plan(&self, _spec: &Spec, _room: u64) -> Option<Need> {
         None
     }
+    /// What the model's server on `port` says of its load now (`Seen`), for the choice among a model's replicas. None: it says nothing (it does not
+    /// answer in time, or it is a stand-in that has none); the choice then goes by the requests the service has in flight to it.
+    fn seen(&self, _port: u16) -> Option<Seen> {
+        None
+    }
+}
+
+/// What a replica's server says of its load (`GET /v1/glyd/status`): the sequences it runs and those that wait in it, and the share of its KV cache in use.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Seen {
+    pub running: u64,
+    pub waiting: u64,
+    pub kv_usage: f64,
+}
+
+/// How long what a replica said of its load is taken as its load (vLLM's engines say theirs every 100 ms).
+pub const SEEN_FOR: Duration = Duration::from_millis(250);
+
+/// A replica's load as the choice among replicas weighs it: vLLM's replica front end's score. The requests the service has in flight to it, or the
+/// sequences it says it runs and holds waiting where that is more; and its waiting ones again, six times over for each whole of its KV cache in use
+/// past half (a queue on a replica whose cache is nearly full counts up to four times). The lowest is chosen.
+pub fn replica_score(in_flight: usize, seen: Option<Seen>) -> f64 {
+    let s = seen.unwrap_or_default();
+    (in_flight as u64).max(s.waiting + s.running) as f64 + s.waiting as f64 * 6.0 * (s.kv_usage - 0.5).max(0.0)
+}
+
+/// `Seen` of a status answer's JSON (`monitor::json`).
+pub fn seen_of(status: &serde_json::Value) -> Option<Seen> {
+    let kv = &status["capacity"]["kv_cache"];
+    let kv_usage = match (kv["bytes"].as_f64(), kv["planned_bytes"].as_f64()) {
+        (Some(now), Some(planned)) if planned > 0.0 => (now / planned).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    Some(Seen { running: status["running"].as_u64()?, waiting: status["waiting"].as_u64()?, kv_usage })
 }
 
 /// What a model's server plans to take of the GPU before it is loaded (`Launcher::plan`): the bytes (the plan's GPU memory less the share the planner keeps
@@ -1130,6 +1164,13 @@ fn tail(path: &Path, lines: usize) -> String {
 }
 
 impl Launcher for Processes {
+    fn seen(&self, port: u16) -> Option<Seen> {
+        let mut s = proved_child(port).ok()?;
+        let a = s.peer_addr().ok()?;
+        let (code, body) = send_on(&mut s, a, "GET", "/v1/glyd/status", None, api_key().as_deref(), None, Instant::now() + Duration::from_millis(200)).ok()?;
+        seen_of(&serde_json::from_str(&body).ok().filter(|_| code == 200)?)
+    }
+
     fn start(&self, spec: &Spec) -> Result<Box<dyn Handle>, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let dir = log_dir();
@@ -1272,6 +1313,8 @@ struct State {
     /// The requests waiting for their model: for its load, or for room (`Config::max_queue`); and the number the next lease takes.
     pending: usize,
     leases: u64,
+    /// What each replica's server last said of its load, and when (`Pool::replica_for`), by its key.
+    seen: std::collections::HashMap<String, (Instant, Seen)>,
 }
 
 /// The repo of a loaded model's key (`Qwen/Qwen3.5-9B:linnet`: `Qwen/Qwen3.5-9B`; a pre-packed repo is its own; a variant's own server, `BASE@NAME`, its base's).
@@ -1431,28 +1474,61 @@ impl Pool {
         }
     }
 
-    /// The replica of `spec` (of `n`) a request goes to (#257). The loaded one with the fewest requests in flight where one is idle; else one not loaded,
-    /// which the request then loads (`load`; a replica that is loading is waited for only where every other is loaded and busy); else the loaded one with
-    /// the fewest. The scan starts at another replica each time, so equal ones take turns. (vLLM's replica front end scores a replica by its waiting and
-    /// running sequences and its cache's use as well: here, the requests the service has in flight to it.)
+    /// The replica of `spec` (of `n`) a request goes to (#257). A loaded one that is idle; else one not loaded, which the request then loads (`load`; a
+    /// replica that is loading is waited for only where every other is loaded and busy); else the loaded one of the lowest load score (`replica_score`,
+    /// vLLM's replica front end's: the requests in flight to it or the sequences it says it runs and holds waiting, and its waiting ones weighed again
+    /// where its KV cache is past half full). The scan starts at another replica each time, so equal ones take turns.
     fn replica_for(&self, spec: &Spec, n: usize, load: bool) -> usize {
-        let st = self.lock();
-        let start = (st.leases as usize) % n;
-        let (mut idle, mut fewest, mut unloaded, mut loading): (Option<usize>, Option<(usize, usize)>, Option<usize>, Option<usize>) = (None, None, None, None);
-        for i in (0..n).map(|k| (start + k) % n) {
-            let key = format!("{}{REPLICA_MARK}{}", spec.arg, i + 1);
-            match st.entries.iter().find(|e| e.spec.arg == key) {
-                Some(e) if e.in_flight == 0 => idle = idle.or(Some(i)),
-                Some(e) => {
-                    if fewest.is_none_or(|(_, least)| e.in_flight < least) {
-                        fewest = Some((i, e.in_flight));
+        let key_of = |i: usize| format!("{}{REPLICA_MARK}{}", spec.arg, i + 1);
+        // (the replicas in use, in the scan's order: which, its port, the requests in flight to it, and what it said of its load where that is still fresh)
+        let (start, mut busy, stale) = {
+            let st = self.lock();
+            let start = (st.leases as usize) % n;
+            let now = Instant::now();
+            let (mut idle, mut unloaded, mut loading): (Option<usize>, Option<usize>, Option<usize>) = (None, None, None);
+            let mut busy: Vec<(usize, u16, usize, Option<Seen>)> = Vec::new();
+            let mut stale = Vec::new();
+            for i in (0..n).map(|k| (start + k) % n) {
+                let key = key_of(i);
+                match st.entries.iter().find(|e| e.spec.arg == key) {
+                    Some(e) if e.in_flight == 0 => idle = idle.or(Some(i)),
+                    Some(e) => {
+                        let seen = st.seen.get(&key).filter(|(at, _)| now.saturating_duration_since(*at) < SEEN_FOR).map(|(_, s)| *s);
+                        if seen.is_none() {
+                            stale.push(busy.len());
+                        }
+                        busy.push((i, e.handle.port(), e.in_flight, seen));
                     }
+                    None if st.loading.contains(&key) => loading = loading.or(Some(i)),
+                    None => unloaded = unloaded.or(Some(i)),
                 }
-                None if st.loading.contains(&key) => loading = loading.or(Some(i)),
-                None => unloaded = unloaded.or(Some(i)),
             }
+            if let Some(i) = idle.or(unloaded.filter(|_| load)) {
+                return i;
+            }
+            if busy.is_empty() {
+                return loading.or(unloaded).unwrap_or(start);
+            }
+            (start, busy, stale)
+        };
+        // (each replica that has not said its load lately is asked, with no lock held: a request waits for the answers of the busy replicas at most)
+        if !stale.is_empty() {
+            let now = Instant::now();
+            for &k in &stale {
+                busy[k].3 = self.launcher.seen(busy[k].1);
+            }
+            let mut st = self.lock();
+            for &k in &stale {
+                if let Some(seen) = busy[k].3 {
+                    st.seen.insert(key_of(busy[k].0), (now, seen));
+                }
+            }
+            // (what was said of replicas that are gone is not kept)
+            let State { seen, entries, .. } = &mut *st;
+            seen.retain(|key, _| entries.iter().any(|e| &e.spec.arg == key));
         }
-        idle.or(unloaded.filter(|_| load)).or(fewest.map(|(i, _)| i)).or(loading).or(unloaded).unwrap_or(start)
+        // (the lowest score; the scan's order breaks a tie, and it starts at another replica each time)
+        busy.iter().min_by(|a, b| replica_score(a.2, a.3).total_cmp(&replica_score(b.2, b.3))).map_or(start, |b| b.0)
     }
 
     fn acquire_as(&self, spec: &Spec, load: bool) -> Result<Lease, (u16, String)> {
@@ -5981,6 +6057,56 @@ pub(crate) mod tests {
         assert_eq!(relay_events(&mut &b""[..], &mut out, &mut Relayed::default(), false), RelayEnd::Lost);
     }
 
+    /// #257: among busy replicas a request goes to the one of the lowest load score, by what each says of its load (vLLM's replica front end's rule): a
+    /// replica that says it holds sequences waiting with its KV cache nearly full is passed over for one that says it has room, whatever the scan's start,
+    /// and what a replica said is asked again once it is no longer fresh.
+    #[test]
+    fn a_request_goes_to_the_replica_that_says_it_has_the_least_load() {
+        struct Said(Arc<Fakes>, Arc<Mutex<std::collections::HashMap<u16, Seen>>>, Arc<AtomicUsize>);
+        impl Launcher for Said {
+            fn start(&self, spec: &Spec) -> Result<Box<dyn Handle>, String> {
+                self.0.start(spec)
+            }
+            fn seen(&self, port: u16) -> Option<Seen> {
+                self.2.fetch_add(1, Ordering::SeqCst);
+                self.1.lock().unwrap().get(&port).copied()
+            }
+        }
+        let f = Fakes::new();
+        let (said, asked) = (Arc::new(Mutex::new(std::collections::HashMap::new())), Arc::new(AtomicUsize::new(0)));
+        let p = Pool::new(
+            Box::new(Said(f.clone(), said.clone(), asked.clone())),
+            Box::new(NoProbe),
+            Config { keep_alive: None, max_loaded: 8, margin: 0, wait_for_room: Duration::ZERO, autoload: true, max_queue: None, busy_timeout: None },
+        );
+        let mut m = spec("a/x");
+        m.own.replicas = 2;
+        // both replicas loaded and busy with one request each
+        let (a, b) = (p.acquire(&m).unwrap(), p.acquire(&m).unwrap());
+        assert_ne!(a.port, b.port);
+        // the first says it holds a queue with its cache nearly full; the second that it runs one sequence
+        said.lock().unwrap().insert(a.port, Seen { running: 4, waiting: 5, kv_usage: 0.9 });
+        said.lock().unwrap().insert(b.port, Seen { running: 1, waiting: 0, kv_usage: 0.2 });
+        let mut more = Vec::new();
+        for _ in 0..4 {
+            let l = p.acquire(&m).unwrap();
+            assert_eq!(l.port, b.port, "the replica with room, wherever the scan starts");
+            more.push(l);
+        }
+        // (what each said is kept for a moment, not asked for every request; and asked again after it)
+        let first = asked.load(Ordering::SeqCst);
+        assert!((2..=8).contains(&first), "{first}");
+        std::thread::sleep(SEEN_FOR + Duration::from_millis(50));
+        said.lock().unwrap().insert(a.port, Seen::default());
+        let l = p.acquire(&m).unwrap();
+        assert_eq!(l.port, a.port, "said again: the first has the fewest in flight now");
+        assert!(asked.load(Ordering::SeqCst) > first);
+        for l in more.into_iter().chain([a, b, l]) {
+            p.release(l);
+        }
+        p.shutdown();
+    }
+
     /// #257: a model with `replicas` is as many servers, each on its own GPUs, and a request goes to an idle one, loads the next where the loaded ones are
     /// busy, and past the last goes to the one with the fewest in flight; a model's key says whether one is loaded, unloads them all and pins them all.
     #[test]
@@ -6013,6 +6139,15 @@ pub(crate) mod tests {
         for l in held.into_iter().chain(more) {
             p.release(l);
         }
+        // the load score (vLLM's): the requests in flight or the sequences said, and waiting ones weighed again past half the KV cache
+        assert_eq!(replica_score(3, None), 3.0);
+        assert_eq!(replica_score(1, Some(Seen { running: 4, waiting: 2, kv_usage: 0.4 })), 6.0);
+        assert_eq!(replica_score(1, Some(Seen { running: 4, waiting: 2, kv_usage: 1.0 })), 12.0);
+        assert_eq!(replica_score(9, Some(Seen { running: 1, waiting: 0, kv_usage: 0.9 })), 9.0);
+        let said = serde_json::json!({"running": 2, "waiting": 1, "capacity": {"kv_cache": {"bytes": 750, "planned_bytes": 1000}}});
+        assert_eq!(seen_of(&said), Some(Seen { running: 2, waiting: 1, kv_usage: 0.75 }));
+        assert_eq!(seen_of(&serde_json::json!({"running": 2, "waiting": 0, "capacity": null})), Some(Seen { running: 2, waiting: 0, kv_usage: 0.0 }));
+        assert_eq!(seen_of(&serde_json::json!({"state": "loading"})), None);
         // a pin of the model is every replica's, and its key unloads them all
         p.pin("a/x", true);
         assert_eq!(p.unload_now("a/x@#1"), Some(false));
