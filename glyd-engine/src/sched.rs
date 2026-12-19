@@ -6503,7 +6503,11 @@ pub(crate) mod tests {
             let log = seen.clone();
             let pool: Pool = Box::new(move |i, rows: Vec<f32>| {
                 log.lock().unwrap().push((i, rows.len()));
-                if fail == Some(i) { Err(Error("no pooling".into())) } else { Ok(vec![i as f32, rows.len() as f32]) }
+                if fail == Some(i) {
+                    Err(Error("no pooling".into()))
+                } else {
+                    Ok(vec![i as f32, rows.len() as f32])
+                }
             });
             s.embed(Embed { inputs, both_ways: true, out, pool: Some(pool) });
             back
