@@ -2404,7 +2404,97 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
     );
     println!("  bearer token for the API (one hour): {}", token.display());
     println!("Ctrl-C stops everything.");
-    daemons.supervise(&stop)
+    // (#200) Each stage's standing, watched while the cluster serves: a machine that stops
+    // answering, and one that is back, is said here as it happens.
+    let places: Vec<String> = (0..stages)
+        .map(|k| format!("{}, layers {}..{}", place_of(k), ranges[k][0], ranges[k][1]))
+        .collect();
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut health = Health::new(stages);
+            while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                let view: Option<serde_json::Value> = cli(coordinator, &["cluster", "nodes"])
+                    .ok()
+                    .and_then(|v| serde_json::from_str(v.strip_prefix("NODES: ")?.trim()).ok());
+                // (a view that could not be read says nothing of the stages: the next one does)
+                if let Some(all) = view.as_ref().and_then(|v| v.as_array()) {
+                    let serving: Vec<bool> = (0..stages)
+                        .map(|k| {
+                            all.iter()
+                                .any(|n| n["node"] == nodes[k].as_str() && n["schedulable"] == true)
+                        })
+                        .collect();
+                    for line in health.heard(&serving, &places, Instant::now()) {
+                        println!("{line}");
+                    }
+                }
+                for _ in 0..(HEALTH_EVERY.as_millis() / 250) {
+                    if done.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+        });
+        let ended = daemons.supervise(&stop);
+        done.store(true, Ordering::Relaxed);
+        ended
+    })
+}
+
+/// How often the first machine reads every stage's standing while the cluster serves.
+const HEALTH_EVERY: Duration = Duration::from_secs(5);
+/// The views in a row a stage must be out of before it is said to be not answering: one view
+/// alone can miss a stage between two heartbeats (a new registry epoch withdraws every stage's
+/// standing until its next heartbeat, #1297).
+const HEALTH_MISSES: u32 = 3;
+
+/// Each stage's standing as the views of the registry gave it, and what to say when it changes.
+struct Health {
+    /// The views in a row each stage was out of, and since when it has been said to be out.
+    missed: Vec<u32>,
+    out_since: Vec<Option<Instant>>,
+}
+
+impl Health {
+    fn new(stages: usize) -> Self {
+        Self {
+            missed: vec![0; stages],
+            out_since: vec![None; stages],
+        }
+    }
+
+    /// One view (`serving`: whether the registry would give each stage a request now): the
+    /// lines to print. A stage out of `HEALTH_MISSES` views in a row is said to be not
+    /// answering, once; one that is back is said to be back, with how long it was out.
+    fn heard(&mut self, serving: &[bool], places: &[String], now: Instant) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (k, &up) in serving.iter().enumerate().take(self.missed.len()) {
+            let place = places.get(k).map_or("a stage", String::as_str);
+            if up {
+                self.missed[k] = 0;
+                if let Some(since) = self.out_since[k].take() {
+                    lines.push(format!(
+                        "BACK: {place} serves again after {} s",
+                        now.saturating_duration_since(since).as_secs()
+                    ));
+                }
+                continue;
+            }
+            self.missed[k] += 1;
+            if self.missed[k] == HEALTH_MISSES && self.out_since[k].is_none() {
+                self.out_since[k] = Some(now);
+                lines.push(format!(
+                    "NOT ANSWERING: {place}. Requests are answered 503 with Retry-After until it \
+                     is back; a stage whose engine stopped is started again by its machine, and \
+                     a machine that was restarted serves again once `glyd cluster join` runs \
+                     there with the same --state-dir"
+                ));
+            }
+        }
+        lines
+    }
 }
 
 /// `starlings join ...`: another machine's stage of a cluster `up` started. The join code and the
@@ -2821,6 +2911,47 @@ mod tests {
         assert_eq!(crate::stage::reach_profile(&[]), "glyd-reach:ok");
     }
     use super::*;
+    /// #200: a stage out of one view is not said to be out (a heartbeat between epochs); out of
+    /// three in a row it is, once; back, it is said to be back with the time it was out.
+    #[test]
+    fn a_stage_that_stops_answering_and_one_that_is_back_are_each_said_once() {
+        let places = vec![
+            "this machine (10.0.0.1), layers 0..12".to_string(),
+            "machine 2 (10.0.0.2), layers 12..24".to_string(),
+        ];
+        let mut h = Health::new(2);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(h.heard(&[true, true], &places, at(0)).is_empty());
+        assert!(h.heard(&[true, false], &places, at(5)).is_empty());
+        assert!(
+            h.heard(&[true, true], &places, at(10)).is_empty(),
+            "one view missed says nothing"
+        );
+        assert!(h.heard(&[true, false], &places, at(15)).is_empty());
+        assert!(h.heard(&[true, false], &places, at(20)).is_empty());
+        let out = h.heard(&[true, false], &places, at(25));
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].starts_with("NOT ANSWERING: machine 2 (10.0.0.2), layers 12..24.")
+                && out[0].contains("503"),
+            "{out:?}"
+        );
+        assert!(
+            h.heard(&[true, false], &places, at(30)).is_empty(),
+            "said once"
+        );
+        assert_eq!(
+            h.heard(&[true, true], &places, at(66)),
+            ["BACK: machine 2 (10.0.0.2), layers 12..24 serves again after 41 s"]
+        );
+        assert!(h.heard(&[true, true], &places, at(70)).is_empty());
+        // (both out at once: a line each)
+        for s in [75, 80] {
+            assert!(h.heard(&[false, false], &places, at(s)).is_empty());
+        }
+        assert_eq!(h.heard(&[false, false], &places, at(85)).len(), 2);
+    }
 
     /// #1316, the third run: a blocked stage port was named 93 s after `up`, the path tried for
     /// the whole minute. A place that does not answer three times in a row is named at once; one

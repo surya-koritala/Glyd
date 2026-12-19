@@ -1,0 +1,1 @@
+- `glyd cluster up` says, while the cluster serves, when a machine stops answering and when it serves again (with how long it was out), each once, instead of only failing requests.
