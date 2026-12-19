@@ -1222,6 +1222,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 - `device_total_bytes`, `device_free_bytes`: the driver's numbers now, for the whole GPU: every process's memory is in them.
 - `not_counted`: in nvidia-smi's number for this process but not in `engine_bytes`. The record: 7,002 MiB in nvidia-smi
   against 6,663.8 MiB of buffers, 338 MiB of context, code and rounding.
+  On the CPU backend and on a Mac's GPU, whose memory is the computer's own, the list names what the program holds besides the model
+  (`what the program holds besides the model's weights, keys and values`, `the backend's compiled kernels`).
 - Nothing is allocated for a request: it uses the KV and state made at load (what a finished request leaves there is kept for the
   conversation's next turn while there is room), and the rooms its draws, sums and queries take are made as the model is made ready to
   serve. The counters are the process's.

@@ -31,7 +31,7 @@ glyd engine 0.36.1
   cuBLAS        found (/usr/lib/libcublas.so.13): long prompts run through it
   backend CUDA  detected (driver CUDA 13.0), accepted
   backend ROCm  not in this build (a development build with GLYD_HIP=1 runs AMD GPUs: ROADMAP V1)
-  backend Metal not detected (planned: ROADMAP V3)
+  backend Metal not detected (the Apple GPU's backend: a Mac's)
   backend CPU   built: a model of a described family runs whole on the CPU, the release's weights as stored, correct and slow (the default where no GPU is found; --device cpu where there is one)
   GPU budget    15.0 GiB free of 16.0 GiB (1.0 GiB used by other programs and the driver); the engine keeps 0.8 GiB and its work takes 1.2 GiB (3.0 GiB on the dynamic route): 13.0 GiB for the weights and the cache
   RAM           56.0 GiB available of 64.0 GiB; 6.4 GiB kept for the system: 49.6 GiB for experts held in memory
@@ -67,8 +67,8 @@ runs. With several GPUs it is the one with the most free memory.
 
 Where there is no GPU at all (no NVIDIA driver is loaded, or it shows no GPU: a machine without one) the line says
 `none found:` and that models run on the CPU backend here: a note, not counted, since `glyd run` and `glyd serve` work there
-(correct and slow; see `backend CPU`). On a Mac the line is a note too and says the same: models run on the CPU backend, and
-the Apple GPU's backend (Metal) is planned; there is nothing to install. A problem (counted) when the line says `none usable:` and the reason: a driver that is
+(correct and slow; see `backend CPU`). On a Mac the line is a note too: it names the Apple GPU, says that models of dense
+attention and MLP blocks run on it (the Metal backend) and the other kinds on the CPU backend; there is nothing to install. A problem (counted) when the line says `none usable:` and the reason: a driver that is
 there and fails to read the GPU. Fix: check `nvidia-smi`; install a current NVIDIA driver; in a container give it the GPU
 (`--gpus all`); an empty `CUDA_VISIBLE_DEVICES` hides every GPU.
 
@@ -124,9 +124,10 @@ line says detected, and accepted or rejected with the reason. A note, not counte
 
 ## backend Metal (`backend-metal`)
 
-Apple GPUs, which the engine does not run yet. On a Mac the line says detected, with the GPU's name and its working-set limit (the
+Apple GPUs, on which the engine runs models of dense attention and MLP blocks at the lossless level (correct first, not tuned
+yet). On a Mac the line says detected, with the GPU's name and its working-set limit (the
 memory Metal recommends a program keep on the GPU, `recommendedMaxWorkingSetSize`; `sudo sysctl iogpu.wired_limit_mb=N` raises it
-until the next restart), and that the backend is planned; the GPU line names the GPU and its unified memory too. Elsewhere, not
+until the next restart), and what the backend runs; the GPU line names the GPU and its unified memory too. Elsewhere, not
 detected. A note, not counted.
 
 ## backend CPU (`backend-cpu`)

@@ -5748,7 +5748,15 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
                         .collect(),
                 ),
             ),
-            ("not_counted", names(["the CUDA context and the kernels' code", "cuBLAS's own workspace", "the computer's memory"].into_iter())),
+            // (what the figures above leave out: a GPU's own parts where the model is on one; on the CPU backend and a Mac's GPU, whose memory is the
+            // computer's, what the program holds besides the model. Read on an M1 Max on 2026-12-19: the list named CUDA's parts there)
+            (
+                "not_counted",
+                names(match i.gpu {
+                    Some(_) => vec!["the CUDA context and the kernels' code", "cuBLAS's own workspace", "the computer's memory"].into_iter(),
+                    None => vec!["what the program holds besides the model's weights, keys and values", "the backend's compiled kernels"].into_iter(),
+                }),
+            ),
             // (GPU memory other programs took while the model is served, and the steps that found none: #247)
             ("pressure", json::parse(&rt.pressure().json()).unwrap_or(Value::Null)),
         ]),

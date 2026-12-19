@@ -1,0 +1,1 @@
+- On a Mac, the plan of a model on the Apple GPU matches what it loads: a tied output head that the release's file stores beside the embedding is counted once, and the server's own memory is planned at the measured 256 MiB (it was 1.1 to 1.4 GiB). Measured on an M1 Max with Qwen3-0.6B and Qwen3-4B. `glyd doctor` no longer says the Metal backend is not built: it says what it runs.
