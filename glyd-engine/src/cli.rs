@@ -1399,8 +1399,14 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
         b.max_answer_bytes = usize::try_from(n).unwrap_or(usize::MAX);
     }
     // (#1443: the whole write of an answer of a stated length: the slowest reader it is written for, and its ceiling; the process's, set here)
-    let rate = count(&["min-read-rate"], "bytes a second")?;
-    let most = count(&["write-deadline-max"], "seconds")?;
+    let zero_or = |name: &str, what: &str| -> Done<Option<u64>> {
+        match a.flag(name) {
+            None => Ok(None),
+            Some(t) => t.trim().parse::<u64>().map(Some).map_err(|_| Refusal::new(format!("--{name} {t}: not a number of {what}"), format!("Give {what} as a whole number, 0 or more"))),
+        }
+    };
+    let rate = zero_or("min-read-rate", "bytes a second")?;
+    let most = zero_or("write-deadline-max", "seconds")?;
     if rate.is_some() || most.is_some() {
         crate::server::set_write_rule(rate, most);
     }
