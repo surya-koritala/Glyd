@@ -1,0 +1,1 @@
+- `glyd service`: a streamed chat of a model with `replicas` goes on from another replica where its replica ends before the reply does: the client's stream keeps its id, with no event twice and none missing. At most two resends a request; replies with tool calls, a grammar or several choices are not continued.

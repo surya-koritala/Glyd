@@ -3106,6 +3106,70 @@ impl Server {
         forward(s, req, port, caller.as_deref());
     }
 
+    /// `pass` for a streamed chat of a model with replicas (#583): the reply is passed an event at a time, and where its replica ends before the reply
+    /// does (its program died, or was ended at its drain time), another replica is asked to go on from the text sent so far, and its events follow on the
+    /// same stream under the reply's id: no event twice and none missing. At most `MAX_RESENDS` times a request; a reply that cannot go on (it carried a
+    /// tool call or reasoning text) ends as it did before. Greedy replies go on as one replica would have written them; a sampled one goes on from the
+    /// same text with draws of its own. The lease that is held when it returns is given back.
+    fn pass_continuing(&self, s: &mut Stream, req: &Request, spec: &Spec, body: &serde_json::Value, mut lease: Lease, autoload: Option<bool>) -> Lease {
+        let mut r = Relayed::default();
+        let mut resends = 0;
+        let mut asked = req.body.clone();
+        s.set_nodelay(true).ok();
+        loop {
+            let key = self.key.as_ref().filter(|_| key_ok(&self.key, req.header("authorization"))).map(|k| crate::ops::key_id(k));
+            let caller = s.peer_addr().ok().map(|a| caller_value(&self.secret, lease.port, a.ip(), key, &answer_id(None), now_secs()));
+            let end = match send_up(&with_body(req, asked.clone()), lease.port, caller.as_deref()) {
+                Ok(mut up) => {
+                    let end = relay_events(&mut up, s, &mut r, resends > 0);
+                    let _ = up.shutdown(Shutdown::Both);
+                    end
+                }
+                Err(why) if !r.head_sent && resends == MAX_RESENDS => {
+                    error(s, 503, why);
+                    return lease;
+                }
+                Err(_) => RelayEnd::Lost,
+            };
+            match end {
+                RelayEnd::Whole | RelayEnd::ClientGone => return lease,
+                RelayEnd::Other(bytes) => {
+                    // (an answer that is no stream: the first replica's is the client's answer; a later one's ends the stream where it stood)
+                    if !r.head_sent {
+                        let _ = s.write_all(&bytes);
+                    }
+                    return lease;
+                }
+                RelayEnd::Lost => {}
+            }
+            if r.done || r.opaque || resends == MAX_RESENDS {
+                if !r.head_sent {
+                    error(s, 503, "the model's program is not answering");
+                }
+                return lease;
+            }
+            // (another replica, taken while the lost one is still held, so that the choice does not fall on it again)
+            let next = match self.pool.acquire_asked(spec, autoload) {
+                Ok(next) => next,
+                Err((code, why)) => {
+                    if !r.head_sent {
+                        error(s, code, &why);
+                    }
+                    return lease;
+                }
+            };
+            self.pool.release(std::mem::replace(&mut lease, next));
+            resends += 1;
+            self.pool.events.emit("continued", &spec.name, &spec.arg, serde_json::json!({"resend": resends, "events_sent": r.events}));
+            // (a reply that had said how it ended lacks only its last lines: nothing more is written for it)
+            let mut go_on = continuation(body, &r);
+            if r.finished {
+                go_on["max_tokens"] = 1.into();
+            }
+            asked = go_on.to_string().into_bytes();
+        }
+    }
+
     fn handle(&self, s: Stream) {
         self.handle_on(s, true)
     }
@@ -3318,10 +3382,19 @@ impl Server {
                     return self.show_variant(&mut s, &spec, v, autoload_of(query));
                 }
                 match self.pool.acquire_asked(&spec, autoload_of(query)) {
-                    Ok(lease) => {
-                        match &spec.variant {
-                            Some(v) => self.pass(&mut s, &with_body(&req, v.apply(p, &req.body)), lease.port),
-                            None => self.pass(&mut s, &req, lease.port),
+                    Ok(mut lease) => {
+                        let sent = match &spec.variant {
+                            Some(v) => with_body(&req, v.apply(p, &req.body)),
+                            None => with_body(&req, req.body.clone()),
+                        };
+                        // (#583: a streamed chat of a model with replicas goes on from another where its replica ends before the reply)
+                        let chat = (spec.own.replicas > 1 && p == "/v1/chat/completions")
+                            .then(|| serde_json::from_slice::<serde_json::Value>(&sent.body).ok())
+                            .flatten()
+                            .filter(continues);
+                        match chat {
+                            Some(body) => lease = self.pass_continuing(&mut s, &sent, &spec, &body, lease, autoload_of(query)),
+                            None => self.pass(&mut s, &sent, lease.port),
                         }
                         self.pool.release_with(lease, keep);
                     }
@@ -3392,12 +3465,14 @@ fn unchallenged(path: &str) -> String {
 
 /// The request passed to the worker on `port` and its answer streamed back to the end (the connection is closed after it on both sides, so a server-sent stream is passed as it comes).
 /// `caller`: the value of `CALLER_HEADER` that tells the worker who the client is (`caller_value`), where the service knows it.
-fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) {
+/// `req` sent to the model's server on `port`, with the caller's line where the service verified one: the connection its answer comes on. Err: what the
+/// client is told (503).
+fn send_up(req: &Request, port: u16, caller: Option<&str>) -> Result<TcpStream, &'static str> {
     // (on a connection the model's server proved the account's secret on for its port (#1295): the client's key and the signed caller line go to nothing else)
     let mut up = match proved_child(port) {
         Ok(up) => up,
-        Err(NotSent::Silent(_)) => return error(client, 503, "the model's program is not answering"),
-        Err(_) => return error(client, 503, "what answers on the model's port does not prove this account's secret: nothing was sent to it"),
+        Err(NotSent::Silent(_)) => return Err("the model's program is not answering"),
+        Err(_) => return Err("what answers on the model's port does not prove this account's secret: nothing was sent to it"),
     };
     // (the request's id, the client's or the service's own, which the model's server echoes; the caller's trace context, traceparent and tracestate, passes as
     // the client sent it, so that the model's spans are the caller's span's children)
@@ -3430,8 +3505,16 @@ fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) 
     }
     head.push_str(&format!("Content-Length: {}\r\n\r\n", req.body.len()));
     if up.write_all(head.as_bytes()).and_then(|_| up.write_all(&req.body)).is_err() {
-        return error(client, 503, "the model's program is not answering");
+        return Err("the model's program is not answering");
     }
+    Ok(up)
+}
+
+fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) {
+    let mut up = match send_up(req, port, caller) {
+        Ok(up) => up,
+        Err(why) => return error(client, 503, why),
+    };
     client.set_nodelay(true).ok();
     let mut buf = [0u8; 16 << 10];
     loop {
@@ -3446,6 +3529,212 @@ fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) 
         }
     }
     let _ = up.shutdown(Shutdown::Both);
+}
+
+// ---- a stream continued on another replica (#583) ----------------------------------------------------------------------------------------------------------------
+
+/// The most times one request is sent again to another replica (`Server::pass_continuing`).
+pub const MAX_RESENDS: usize = 2;
+
+/// A streamed chat reply as the service passes it from a replica to the client: what the client has been sent of it, so that where the replica ends
+/// before the reply does, another is asked to go on from there.
+#[derive(Default, Debug)]
+struct Relayed {
+    /// The reply's id, as its first event said it: every event of a continuation is given it.
+    id: Option<String>,
+    /// The reply's text sent so far, and the events that carried text (a token each, or close to it: what `max_tokens` is brought down by).
+    text: String,
+    pieces: u64,
+    /// The events sent to the client so far.
+    events: u64,
+    /// The reply said how it ended (a `finish_reason`), and the stream said it is done (`[DONE]`).
+    finished: bool,
+    done: bool,
+    /// An event carried what a continuation cannot go on from (a tool call, reasoning text): the stream is passed and never sent again.
+    opaque: bool,
+    /// The answer's head went to the client.
+    head_sent: bool,
+}
+
+/// How one replica's answer ended (`relay_events`).
+#[derive(Debug, PartialEq)]
+enum RelayEnd {
+    /// The stream ended as a stream does (its last chunk came).
+    Whole,
+    /// The replica's connection ended before its stream did.
+    Lost,
+    /// The client left.
+    ClientGone,
+    /// The answer is not a stream of events (an error, a refusal): its head and what was read of its body, to pass as they are.
+    Other(Vec<u8>),
+}
+
+/// Whether a chat request is one whose stream can go on from another replica: a stream of one choice, with nothing a continuation is refused with (a
+/// call the reply must make, a grammar for the reply) or cannot carry over (log-probabilities of the tokens before).
+fn continues(v: &serde_json::Value) -> bool {
+    let off = |k: &str| v.get(k).is_none_or(|x| x.is_null() || x == &serde_json::Value::Bool(false));
+    v["stream"] == true
+        && v["messages"].is_array()
+        && v.get("n").is_none_or(|n| n.is_null() || n == 1)
+        && [
+            "tools",
+            "tool_choice",
+            "functions",
+            "response_format",
+            "structured_outputs",
+            "grammar",
+            "guided_json",
+            "guided_regex",
+            "guided_choice",
+            "guided_grammar",
+        ]
+        .iter()
+        .all(|k| v.get(k).is_none_or(serde_json::Value::is_null))
+        && off("logprobs")
+        && off("echo")
+        && off("continue_final_message")
+}
+
+/// The request that goes on from `so_far` of the reply to `v`: the same request with the reply so far as its last message, left open (vLLM's
+/// `continue_final_message`, which `glyd serve` reads), and the tokens it may still write brought down by the pieces sent. With nothing sent yet, the
+/// request as it was.
+fn continuation(v: &serde_json::Value, r: &Relayed) -> serde_json::Value {
+    let mut next = v.clone();
+    if r.text.is_empty() {
+        return next;
+    }
+    if let Some(m) = next["messages"].as_array_mut() {
+        m.push(serde_json::json!({"role": "assistant", "content": r.text}));
+    }
+    next["continue_final_message"] = true.into();
+    next["add_generation_prompt"] = false.into();
+    for k in ["max_tokens", "max_completion_tokens"] {
+        if let Some(n) = next[k].as_u64() {
+            next[k] = n.saturating_sub(r.pieces).max(1).into();
+        }
+    }
+    next
+}
+
+/// One event's data (`data: ...`) as the client is sent it, and what it adds to `r`. In a continuation (`again`): the event has the reply's first id,
+/// and the event that only opens the assistant's turn is not sent a second time (None).
+fn event_out(data: &str, r: &mut Relayed, again: bool) -> Option<String> {
+    if data.trim() == "[DONE]" {
+        r.done = true;
+        return Some(data.to_string());
+    }
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(data) else {
+        // (not JSON: passed as it is; nothing is learned of it, so the stream is not sent again past it)
+        r.opaque = true;
+        return Some(data.to_string());
+    };
+    if r.id.is_none() {
+        r.id = v["id"].as_str().map(str::to_string);
+    }
+    let choice = &v["choices"][0];
+    let delta = &choice["delta"];
+    let text = delta["content"].as_str().unwrap_or("");
+    if delta.as_object().is_some_and(|d| d.keys().any(|k| !matches!(k.as_str(), "role" | "content"))) {
+        r.opaque = true;
+    }
+    if !choice["finish_reason"].is_null() {
+        r.finished = true;
+    }
+    if again && text.is_empty() && !delta["role"].is_null() && choice["finish_reason"].is_null() && v.get("usage").is_none_or(serde_json::Value::is_null) {
+        return None;
+    }
+    if !text.is_empty() {
+        r.text.push_str(text);
+        r.pieces += 1;
+    }
+    if again {
+        if let Some(id) = &r.id {
+            v["id"] = id.clone().into();
+        }
+        return Some(v.to_string());
+    }
+    Some(data.to_string())
+}
+
+/// A replica's answer read from `up` and passed to the client as a stream of events, one chunk an event: the head once (the first replica's), then each
+/// whole event as it comes (`event_out`); an event the replica did not finish is never sent. Where the answer is not a stream of events it is given
+/// back unread (`RelayEnd::Other`).
+fn relay_events(up: &mut dyn Read, client: &mut dyn Write, r: &mut Relayed, again: bool) -> RelayEnd {
+    // the head
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 16 << 10];
+    let head_end = loop {
+        if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        if raw.len() > 64 << 10 {
+            return RelayEnd::Other(raw);
+        }
+        match up.read(&mut buf) {
+            Ok(0) | Err(_) => return if raw.is_empty() { RelayEnd::Lost } else { RelayEnd::Other(raw) },
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..head_end]).to_ascii_lowercase();
+    if !(head.starts_with("http/1.1 200") && head.contains("text/event-stream") && head.contains("transfer-encoding: chunked")) {
+        return RelayEnd::Other(raw);
+    }
+    if !r.head_sent {
+        if client.write_all(&raw[..head_end]).is_err() {
+            return RelayEnd::ClientGone;
+        }
+        r.head_sent = true;
+    }
+    // the chunks: their bytes are the events' text, an event ending at a blank line
+    let mut wire: Vec<u8> = raw[head_end..].to_vec();
+    let mut text: Vec<u8> = Vec::new();
+    let mut ended = false;
+    loop {
+        // (every whole chunk in hand, to the stream's last, which has nothing)
+        loop {
+            let Some(line) = wire.windows(2).position(|w| w == b"\r\n") else { break };
+            let Some(size) = std::str::from_utf8(&wire[..line]).ok().and_then(|t| usize::from_str_radix(t.split(';').next().unwrap_or("").trim(), 16).ok())
+            else {
+                return RelayEnd::Lost;
+            };
+            if size > 16 << 20 {
+                return RelayEnd::Lost;
+            }
+            if size == 0 {
+                ended = true;
+                break;
+            }
+            if wire.len() < line + 2 + size + 2 {
+                break;
+            }
+            text.extend_from_slice(&wire[line + 2..line + 2 + size]);
+            wire.drain(..line + 2 + size + 2);
+        }
+        // (every whole event in hand)
+        while let Some(end) = text.windows(2).position(|w| w == b"\n\n") {
+            let event: Vec<u8> = text.drain(..end + 2).collect();
+            let event = String::from_utf8_lossy(&event[..end]).into_owned();
+            let out = match event.strip_prefix("data:") {
+                Some(data) => match event_out(data.trim_start(), r, again) {
+                    Some(d) => format!("data: {d}\n\n"),
+                    None => continue,
+                },
+                // (a comment or another field: as it is)
+                None => format!("{event}\n\n"),
+            };
+            r.events += 1;
+            if client.write_all(format!("{:x}\r\n{out}\r\n", out.len()).as_bytes()).and_then(|()| client.flush()).is_err() {
+                return RelayEnd::ClientGone;
+            }
+        }
+        if ended {
+            return if client.write_all(b"0\r\n\r\n").and_then(|()| client.flush()).is_ok() { RelayEnd::Whole } else { RelayEnd::ClientGone };
+        }
+        match up.read(&mut buf) {
+            Ok(0) | Err(_) => return RelayEnd::Lost,
+            Ok(n) => wire.extend_from_slice(&buf[..n]),
+        }
+    }
 }
 
 /// A connection as the service serves it: TLS where it serves TLS and the client's first byte begins a TLS handshake (a record of type 22). With TLS on,
@@ -5598,6 +5887,98 @@ pub(crate) mod tests {
             Box::new(NoProbe),
             Config { keep_alive: keep, max_loaded: max, margin: 0, wait_for_room: Duration::ZERO, autoload: true, max_queue: None, busy_timeout: None },
         )
+    }
+
+    /// #583: a streamed chat goes on from another replica. The first replica's stream is passed an event at a time and cut where its connection ends,
+    /// mid-event; the request that goes on carries the text sent so far as an open last message; the second replica's events follow under the first's
+    /// id, its opening event left out; the client's stream is whole, with no event twice and none missing.
+    #[test]
+    fn a_stream_cut_at_a_replica_goes_on_from_another_with_no_gap_and_no_repeat() {
+        let chunk = |event: &str| format!("{:x}\r\n{event}\r\n", event.len());
+        let ev = |id: &str, delta: serde_json::Value, finish: Option<&str>| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"id": id, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+            )
+        };
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let role = serde_json::json!({"role": "assistant", "content": ""});
+        let say = |t: &str| serde_json::json!({"content": t});
+        // the first replica: three whole events, then half of one, then its connection ends
+        let half = chunk(&ev("a1", say(" lost"), None));
+        let first = format!(
+            "{head}{}{}{}{}",
+            chunk(&ev("a1", role.clone(), None)),
+            chunk(&ev("a1", say("One"), None)),
+            chunk(&ev("a1", say(" two"), None)),
+            &half[..half.len() / 2]
+        );
+        let mut r = Relayed::default();
+        let mut out = Vec::new();
+        assert_eq!(relay_events(&mut first.as_bytes(), &mut out, &mut r, false), RelayEnd::Lost);
+        assert_eq!((r.text.as_str(), r.pieces, r.events, r.id.as_deref(), r.finished, r.done), ("One two", 2, 3, Some("a1"), false, false));
+        // what is asked of the next replica
+        let asked = serde_json::json!({"model": "m", "stream": true, "max_tokens": 10, "messages": [{"role": "user", "content": "count"}]});
+        assert!(continues(&asked));
+        let next = continuation(&asked, &r);
+        assert_eq!(next["messages"][1], serde_json::json!({"role": "assistant", "content": "One two"}));
+        assert_eq!(
+            (next["continue_final_message"].clone(), next["add_generation_prompt"].clone(), next["max_tokens"].clone()),
+            (true.into(), false.into(), 8.into())
+        );
+        assert_eq!(continuation(&asked, &Relayed::default()), asked, "nothing sent yet: the request as it was");
+        // the second replica: its own id and opening event, the rest of the reply, its end
+        let second = format!(
+            "{head}{}{}{}{}0\r\n\r\n",
+            chunk(&ev("b7", role, None)),
+            chunk(&ev("b7", say(" three"), None)),
+            chunk(&ev("b7", serde_json::json!({}), Some("stop"))),
+            chunk("data: [DONE]\n\n")
+        );
+        assert_eq!(relay_events(&mut second.as_bytes(), &mut out, &mut r, true), RelayEnd::Whole);
+        assert!(r.finished && r.done && r.text == "One two three", "{r:?}");
+        // the client's stream: one head, then whole events only, every one under the first id, the text once and in order
+        let got = String::from_utf8(out).unwrap();
+        assert_eq!(got.matches("HTTP/1.1 200").count(), 1);
+        let (_, body) = got.split_once("\r\n\r\n").unwrap();
+        let mut events = Vec::new();
+        let mut rest = body;
+        while let Some((size, after)) = rest.split_once("\r\n") {
+            let n = usize::from_str_radix(size, 16).unwrap();
+            if n == 0 {
+                break;
+            }
+            events.push(after[..n].to_string());
+            rest = &after[n + 2..];
+        }
+        let datas: Vec<&str> = events.iter().map(|e| e.strip_prefix("data: ").unwrap().trim_end()).collect();
+        assert_eq!(datas.last(), Some(&"[DONE]"));
+        let parsed: Vec<serde_json::Value> = datas[..datas.len() - 1].iter().map(|d| serde_json::from_str(d).unwrap()).collect();
+        assert!(parsed.iter().all(|v| v["id"] == "a1"), "{got}");
+        let text: String = parsed.iter().filter_map(|v| v["choices"][0]["delta"]["content"].as_str()).collect();
+        assert_eq!(text, "One two three");
+        assert_eq!(parsed.iter().filter(|v| !v["choices"][0]["delta"]["role"].is_null()).count(), 1, "the turn is opened once");
+        assert_eq!(parsed.last().unwrap()["choices"][0]["finish_reason"], "stop");
+        // what is not continued, and what is not a stream
+        for no in [
+            serde_json::json!({"stream": false, "messages": []}),
+            serde_json::json!({"stream": true, "messages": [], "n": 2}),
+            serde_json::json!({"stream": true, "messages": [], "tools": [{}]}),
+            serde_json::json!({"stream": true, "messages": [], "response_format": {"type": "json_object"}}),
+            serde_json::json!({"stream": true, "messages": [], "logprobs": true}),
+            serde_json::json!({"stream": true, "prompt": "x"}),
+        ] {
+            assert!(!continues(&no), "{no}");
+        }
+        let mut r = Relayed::default();
+        let call = ev("c", serde_json::json!({"tool_calls": [{"index": 0}]}), None);
+        let _ = relay_events(&mut format!("{head}{}", chunk(&call)).as_bytes(), &mut Vec::new(), &mut r, false);
+        assert!(r.opaque, "a reply with a tool call is not gone on from");
+        let refusal = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\n{}";
+        let mut out = Vec::new();
+        assert_eq!(relay_events(&mut refusal.as_bytes(), &mut out, &mut Relayed::default(), false), RelayEnd::Other(refusal.as_bytes().to_vec()));
+        assert!(out.is_empty());
+        assert_eq!(relay_events(&mut &b""[..], &mut out, &mut Relayed::default(), false), RelayEnd::Lost);
     }
 
     /// #257: a model with `replicas` is as many servers, each on its own GPUs, and a request goes to an idle one, loads the next where the loaded ones are
