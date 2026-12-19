@@ -144,6 +144,13 @@ struct MoeScratch {
     sh: Buf,
 }
 
+/// Whose tokens a pass runs: one sequence's (its slot, the position of the first), or a token each of several (each row's slot and position).
+#[derive(Clone, Copy)]
+enum Who<'a> {
+    One(usize, usize),
+    Each(&'a [(usize, usize)]),
+}
+
 /// A slot's sequence: its keys and values (one pair of buffers an attention block, the whole context's rows), its next position.
 #[derive(Default)]
 struct Seq {
@@ -1000,6 +1007,37 @@ impl MetalModel {
     }
 
     fn pass(&mut self, slot: usize, input: StageIn, start: usize, head_rows: usize) -> Result<StageOut> {
+        self.pass_of(Who::One(slot, start), input, head_rows)
+    }
+
+    /// A step of several sequences, a token each, in one pass of the GPU (the whole model's): `rows` are each sequence's slot, its token and its
+    /// position, the slots different, at most `HEAD_ROWS` of them; each row's logits, in order. The products, the norms and the MLPs run over the
+    /// rows together; each row's keys and values are stored in, and its attention reads, its own slot's caches.
+    pub fn forward_rows(&mut self, rows: &[(usize, u32, usize)]) -> Result<Vec<Vec<f32>>> {
+        if !self.cut.whole() {
+            return err(format!("layers {}..{} of the model: a stage runs its pass through `stage`", self.cut.layers.0, self.cut.layers.1));
+        }
+        let who: Vec<(usize, usize)> = rows.iter().map(|r| (r.0, r.2)).collect();
+        for (i, &(slot, pos)) in who.iter().enumerate() {
+            if slot >= self.seqs.len() || who[..i].iter().any(|w| w.0 == slot) {
+                return err(format!(
+                    "a step's rows in slots {:?}: each a slot of its own of the {}",
+                    who.iter().map(|w| w.0).collect::<Vec<_>>(),
+                    self.seqs.len()
+                ));
+            }
+            if pos != self.seqs[slot].held || pos >= self.ctx {
+                return err(format!("a row at position {pos}, where the sequence holds {} tokens of a context of {}", self.seqs[slot].held, self.ctx));
+            }
+        }
+        let tokens: Vec<u32> = rows.iter().map(|r| r.1).collect();
+        match self.pass_of(Who::Each(&who), StageIn::Tokens(&tokens), rows.len())? {
+            StageOut::Logits(l) => Ok(l),
+            StageOut::Rows(_) => err("the whole model gave no logits"),
+        }
+    }
+
+    fn pass_of(&mut self, who: Who, input: StageIn, head_rows: usize) -> Result<StageOut> {
         let d = self.desc.hidden;
         let t = match &input {
             StageIn::Tokens(v) => v.len(),
@@ -1014,11 +1052,24 @@ impl MetalModel {
         if t == 0 || t > self.scratch.rows {
             return err(format!("{t} tokens in a pass of at most {}", self.scratch.rows));
         }
-        if start.checked_add(t).is_none_or(|e| e > self.ctx) {
-            return err(format!("{t} tokens after {start}, where the context holds {}", self.ctx));
-        }
-        // (the slot's keys and values, made the first time it runs)
-        self.make_caches(slot)?;
+        let pos: Vec<u32> = match who {
+            Who::One(slot, start) => {
+                if start.checked_add(t).is_none_or(|e| e > self.ctx) {
+                    return err(format!("{t} tokens after {start}, where the context holds {}", self.ctx));
+                }
+                // (the slot's keys and values, made the first time it runs)
+                self.make_caches(slot)?;
+                (start..start + t).map(|p| p as u32).collect()
+            }
+            Who::Each(rows) => {
+                if rows.len() != t || rows.iter().any(|r| r.1 >= self.ctx) {
+                    return err(format!("{t} tokens for {} rows of a context of {}", rows.len(), self.ctx));
+                }
+                rows.iter().try_for_each(|r| self.make_caches(r.0))?;
+                rows.iter().map(|r| r.1 as u32).collect()
+            }
+        };
+        let most = pos.iter().map(|&p| p as usize + 1).max().unwrap_or(1);
         let s = &mut self.scratch;
         let mut x = Vec::with_capacity(t * d);
         match (input, self.cut.first, &self.embed) {
@@ -1048,17 +1099,19 @@ impl MetalModel {
             (StageIn::Rows(_), _, _) => return err("the first stage takes tokens, not a boundary"),
         }
         s.x.write(0, &x);
-        let pos: Vec<u32> = (start..start + t).map(|p| p as u32).collect();
         s.pos.write(0, &pos);
         let g = self.gpu.clone();
         let mut p = g.pass()?;
         let norm = |p: &mut super::gpu::Pass, n: &NormW, x: &Buf, y: &Buf, dim: usize, rows: usize| p.rms_norm(x, 0, &n.w, y, dim, rows, n.eps, n.mode);
         let ctx = self.ctx;
-        let mut cache = self.seqs[slot].kv.iter();
+        let mut block = 0;
         for l in &self.layers {
             match l {
                 Layer::Attn { norm: nw, q, k, v, o, q_norm, k_norm, heads, kv, hd, vd, scale, rope, res, window, sinks } => {
-                    let (kc, vc) = cache.next().ok_or_else(|| Error("a slot's keys and values for fewer blocks than the model's".into()))?;
+                    let at = block;
+                    block += 1;
+                    let caches =
+                        |slot: usize| self.seqs[slot].kv.get(at).ok_or_else(|| Error("a slot's keys and values for fewer blocks than the model's".into()));
                     norm(&mut p, nw, &s.x, &s.h, d, t)?;
                     q.product(&mut p, &s.h, &s.q, t)?;
                     k.product(&mut p, &s.h, &s.k, t)?;
@@ -1073,12 +1126,26 @@ impl MetalModel {
                         p.rope(&s.q, &s.pos, &r.inv, *heads, *hd, r.dim as usize, r.style, r.af, t)?;
                         p.rope(&s.k, &s.pos, &r.inv, *kv, *hd, r.dim as usize, r.style, r.af, t)?;
                     }
-                    p.kv_store(&s.k, kc, &s.pos, kv * hd, t, ctx)?;
-                    p.kv_store(&s.v, vc, &s.pos, kv * vd, t, ctx)?;
                     let shape = AttnShape { heads: *heads, kv: *kv, hd: *hd, vd: *vd, scale: *scale };
-                    match (*window, sinks) {
-                        (0, None) => p.attention(&s.q, kc, vc, &s.a, &s.pos, shape, t, ctx)?,
-                        (w, sk) => p.attention_ws(&s.q, kc, vc, &s.a, &s.pos, shape, t, ctx, w as usize, sk.as_ref())?,
+                    match who {
+                        Who::One(slot, _) => {
+                            let (kc, vc) = caches(slot)?;
+                            p.kv_store(&s.k, kc, &s.pos, kv * hd, t, ctx)?;
+                            p.kv_store(&s.v, vc, &s.pos, kv * vd, t, ctx)?;
+                            match (*window, sinks) {
+                                (0, None) => p.attention(&s.q, kc, vc, &s.a, &s.pos, shape, t, ctx)?,
+                                (w, sk) => p.attention_ws(&s.q, kc, vc, &s.a, &s.pos, shape, t, ctx, w as usize, sk.as_ref())?,
+                            }
+                        }
+                        // (each row its own sequence: its key and value into its slot's caches, its queries over them)
+                        Who::Each(rows) => {
+                            for (r, &(slot, _)) in rows.iter().enumerate() {
+                                let (kc, vc) = caches(slot)?;
+                                p.kv_store_row(&s.k, kc, &s.pos, kv * hd, r, ctx)?;
+                                p.kv_store_row(&s.v, vc, &s.pos, kv * vd, r, ctx)?;
+                                p.attention_row(&s.q, kc, vc, &s.a, &s.pos, shape, r, ctx, *window as usize, sinks.as_ref())?;
+                            }
+                        }
                     }
                     o.product(&mut p, &s.a, &s.o, t)?;
                     p.add_scaled(&s.x, &s.o, t * d, *res)?;
@@ -1124,12 +1191,15 @@ impl MetalModel {
                 (None, None) => return err("the last stage has no head"),
             }
         }
-        if let Err(e) = p.wait_within(self.cost.deadline(t, start + t)) {
+        if let Err(e) = p.wait_within(self.cost.deadline(t, most)) {
             // (the pass may still run: its scratch and caches are not reused; the model refuses every later step)
             self.broken = Some(e.msg.clone());
             return Err(e);
         }
-        self.seqs[slot].held = start + t;
+        match who {
+            Who::One(slot, start) => self.seqs[slot].held = start + t,
+            Who::Each(rows) => rows.iter().for_each(|&(slot, pos)| self.seqs[slot].held = pos + 1),
+        }
         if !self.cut.last {
             // (the boundary: each value rounded to the nearest bf16, ties to even, as the reference rounds)
             return Ok(StageOut::Rows(s.x.read::<f32>()[..t * d].iter().map(|&v| (crate::runtime::reference::bf16(v).to_bits() >> 16) as u16).collect()));
@@ -1185,7 +1255,8 @@ impl ModelStep for MetalModel {
     fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
         self.rows.clear();
         let mut out = Vec::with_capacity(rows.len());
-        // (each row a sequence of its own slot, run one after another)
+        // (each row a sequence of its own slot: the step's rows in one pass of the GPU, `HEAD_ROWS` at a time and what the scratch holds)
+        let mut each = Vec::with_capacity(rows.len());
         for r in rows {
             let s = self.slot(r.pages)?;
             if r.after.is_some() {
@@ -1194,9 +1265,17 @@ impl ModelStep for MetalModel {
             if r.pos != self.seqs[s].held || r.pos >= self.ctx {
                 return err(format!("a decode row at position {}, where the sequence holds {} tokens of a context of {}", r.pos, self.seqs[s].held, self.ctx));
             }
-            let l = self.forward_last(s, &[r.token], r.pos)?;
-            out.push(crate::runtime::cpu::largest(&l));
-            self.rows.push(l);
+            each.push((s, r.token, r.pos));
+        }
+        for group in each.chunks(HEAD_ROWS.min(self.scratch.rows).max(1)) {
+            let logits = match group {
+                [(s, token, pos)] => vec![self.forward_last(*s, &[*token], *pos)?],
+                _ => self.forward_rows(group)?,
+            };
+            for l in logits {
+                out.push(crate::runtime::cpu::largest(&l));
+                self.rows.push(l);
+            }
         }
         Ok(out)
     }
@@ -1389,6 +1468,65 @@ pub(crate) mod tests {
                 a = want_f32.forward_last(&[tg], pos as u32).unwrap();
                 b = want_rounded.forward_last(&[tg], pos as u32).unwrap();
             }
+        }
+    }
+
+    /// #1274's step of several sequences: three sequences of different lengths, a token each in one pass of the GPU (`forward_rows`, and the
+    /// scheduler's `decode` of three rows), give each sequence the logits and the greedy token its own pass gives it (a second model, one sequence
+    /// after another), at every one of six steps, in both layouts; each sequence holds a token more after each step. Rows of one slot, a row at a
+    /// position its sequence is not at and more rows than a pass's head are refused, and the sequences are as they were.
+    #[test]
+    fn several_sequences_in_one_step_on_metal_are_each_its_own_pass() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        for qk in [false, true] {
+            let d = crate::runtime::describe::describe(&config(qk)).unwrap();
+            let t = tensors(&d, 704);
+            let src = |n: &str| t.get(n).cloned();
+            let (mut one, mut alone) =
+                (MetalModel::from_described(gpu.clone(), &d, &src, 256).unwrap(), MetalModel::from_described(gpu.clone(), &d, &src, 256).unwrap());
+            one.set_users(3);
+            alone.set_users(3);
+            let prompts: Vec<Vec<u32>> =
+                [5usize, 16, 9].iter().enumerate().map(|(s, &n)| (0..n as u32).map(|i| (i * 37 + 11 * s as u32 + 3) % 512).collect()).collect();
+            let mut next = Vec::new();
+            for (s, p) in prompts.iter().enumerate() {
+                let (a, b) = (one.forward_last(s, p, 0).unwrap(), alone.forward_last(s, p, 0).unwrap());
+                assert_eq!(a, b, "qk {qk}: the prompt of slot {s}");
+                next.push(crate::runtime::cpu::largest(&a).token);
+            }
+            for step in 0..6 {
+                let rows: Vec<(usize, u32, usize)> = (0..3).map(|s| (s, next[s], prompts[s].len() + step)).collect();
+                // (the last three steps through the scheduler's step, the rows in another order)
+                let got: Vec<Vec<f32>> = match step < 3 {
+                    true => one.forward_rows(&rows).unwrap(),
+                    false => {
+                        let pages: Vec<[i32; 1]> = rows.iter().map(|r| [r.0 as i32]).collect();
+                        let order = [2usize, 0, 1];
+                        let step_rows: Vec<Row> = order.iter().map(|&i| Row { token: rows[i].1, pos: rows[i].2, pages: &pages[i], after: None }).collect();
+                        let samples = ModelStep::decode(&mut one, &step_rows).unwrap();
+                        let mut by_slot = vec![Vec::new(); 3];
+                        for (k, &i) in order.iter().enumerate() {
+                            by_slot[i] = ModelStep::logits(&mut one, k).unwrap();
+                            assert_eq!(samples[k].token, crate::runtime::cpu::largest(&by_slot[i]).token);
+                        }
+                        by_slot
+                    }
+                };
+                for (s, r) in rows.iter().enumerate() {
+                    let want = alone.forward_last(r.0, &[r.1], r.2).unwrap();
+                    let off = rel(&got[s], &want);
+                    assert!(off <= 1e-6, "qk {qk}, step {step}, slot {s}: off its own pass by {off:.2e}");
+                    assert_eq!(crate::runtime::cpu::largest(&got[s]).token, crate::runtime::cpu::largest(&want).token, "qk {qk}, step {step}, slot {s}");
+                    assert_eq!(one.held_at(s), r.2 + 1);
+                    next[s] = crate::runtime::cpu::largest(&want).token;
+                }
+            }
+            // (what a step refuses, and nothing moved)
+            let held: Vec<usize> = (0..3).map(|s| one.held_at(s)).collect();
+            assert!(one.forward_rows(&[(0, 1, held[0]), (0, 2, held[0])]).unwrap_err().msg.contains("each a slot of its own"));
+            assert!(one.forward_rows(&[(0, 1, held[0]), (1, 2, held[1] + 1)]).unwrap_err().msg.contains("where the sequence holds"));
+            assert!(one.forward_rows(&[(0, 1, held[0]), (3, 2, 0)]).unwrap_err().msg.contains("each a slot of its own"));
+            assert_eq!((0..3).map(|s| one.held_at(s)).collect::<Vec<_>>(), held);
         }
     }
 

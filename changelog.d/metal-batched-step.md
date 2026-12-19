@@ -1,0 +1,1 @@
+- On a Mac, several requests at once are decoded in one pass of the Apple GPU: each step runs the products, the norms and the MLPs of up to eight sequences together, and each sequence's attention over its own keys and values (each sequence ran a pass of its own). Each sequence's reply is the one it gets alone.

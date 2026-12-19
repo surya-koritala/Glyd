@@ -368,6 +368,62 @@ impl Pass<'_> {
         self.run("kv_store", &[Arg::B(src), Arg::B(cache), Arg::B(pos), Arg::U32(u(width)?), Arg::U32(u(ctx)?)], (tokens, 1, 1))
     }
 
+    /// `kv_store` of one row of a batch: row `row` of `src` and of `pos` into its own sequence's cache (a step of several sequences, a token each).
+    pub fn kv_store_row(&mut self, src: &Buf, cache: &Buf, pos: &Buf, width: usize, row: usize, ctx: usize) -> Result<()> {
+        let (sa, pa) = (sz(&[4, row, width]), sz(&[4, row]));
+        need("kv_store", &[(src, sa, sz(&[4, width]), "rows"), (cache, 0, sz(&[4, ctx, width]), "cache"), (pos, pa, 4, "positions")])?;
+        below(pos, row + 1, ctx, "kv_store")?;
+        self.run("kv_store", &[Arg::At(src, sa), Arg::B(cache), Arg::At(pos, pa), Arg::U32(u(width)?), Arg::U32(u(ctx)?)], (1, 1, 1))
+    }
+
+    /// `attention` (or `attention_ws`, with a window or sinks) of one row of a batch: the queries, the output and the position of row `row`, over its
+    /// own sequence's caches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_row(
+        &mut self,
+        q: &Buf,
+        kc: &Buf,
+        vc: &Buf,
+        out: &Buf,
+        pos: &Buf,
+        shape: AttnShape,
+        row: usize,
+        ctx: usize,
+        window: usize,
+        sinks: Option<&Buf>,
+    ) -> Result<()> {
+        let AttnShape { heads, kv, hd, vd, scale } = shape;
+        if heads == 0 || kv == 0 || hd == 0 || vd == 0 || heads % kv != 0 || vd > 256 {
+            return err(format!("Metal attention: {heads} query heads over {kv} key heads of {hd} (values {vd})"));
+        }
+        let (qa, oa, pa) = (sz(&[4, row, heads, hd]), sz(&[4, row, heads, vd]), sz(&[4, row]));
+        need(
+            "attention",
+            &[
+                (q, qa, sz(&[4, heads, hd]), "queries"),
+                (kc, 0, sz(&[4, ctx, kv, hd]), "keys"),
+                (vc, 0, sz(&[4, ctx, kv, vd]), "values"),
+                (out, oa, sz(&[4, heads, vd]), "output"),
+                (pos, pa, 4, "positions"),
+                (sinks.unwrap_or(pos), 0, if sinks.is_some() { sz(&[4, heads]) } else { 0 }, "sinks"),
+            ],
+        )?;
+        below(pos, row + 1, ctx, "attention")?;
+        let head = [Arg::At(q, qa), Arg::B(kc), Arg::B(vc), Arg::At(out, oa), Arg::At(pos, pa)];
+        let dims = [Arg::U32(u(heads)?), Arg::U32(u(kv)?), Arg::U32(u(hd)?), Arg::U32(u(vd)?), Arg::F32(scale)];
+        match (window, sinks) {
+            (0, None) => {
+                let a: Vec<Arg> = head.into_iter().chain(dims).chain([Arg::U32(u(ctx)?)]).collect();
+                self.run("attention", &a, (heads, 1, 1))
+            }
+            _ => {
+                let tail = [Arg::U32(u(window)?), Arg::B(sinks.unwrap_or(pos)), Arg::U32(sinks.is_some() as u32), Arg::U32(u(ctx)?)];
+                let a: Vec<Arg> = head.into_iter().chain(dims).chain(tail).collect();
+                self.run("attention_ws", &a, (heads, 1, 1))
+            }
+        }
+    }
+
     /// Causal attention of `heads` query heads over `kv` key heads (heads a multiple of kv), heads of `hd` (values `vd`, at most 256), the caches of `ctx`
     /// positions, each token's position (`pos`) below `ctx`.
     #[allow(clippy::too_many_arguments)]
