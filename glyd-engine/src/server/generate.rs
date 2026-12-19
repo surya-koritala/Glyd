@@ -175,7 +175,8 @@ impl Streamed<'_> {
         if self.kind == 0 {
             let Some(end) = self.wire.windows(4).position(|w| w == b"\r\n\r\n") else { return Ok(()) };
             let head = String::from_utf8_lossy(&self.wire[..end]).to_ascii_lowercase();
-            self.kind = if head.starts_with("http/1.1 200") && head.contains("text/event-stream") && head.contains("transfer-encoding: chunked") { 1 } else { 2 };
+            self.kind =
+                if head.starts_with("http/1.1 200") && head.contains("text/event-stream") && head.contains("transfer-encoding: chunked") { 1 } else { 2 };
             if self.kind == 1 {
                 let head: Vec<u8> = self.wire.drain(..end + 4).collect();
                 self.client.write_all(&head)?;
@@ -318,7 +319,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     (one.received, one.peer, one.client, one.most) = (req.received, req.peer, req.client, req.most);
     if body.get("stream").and_then(Value::as_bool) == Some(true) {
         // (the request's id, or one of this route's own: every event carries it)
-        let id = v.get("request_id").and_then(Value::as_str).map_or_else(|| next_id("gen"), str::to_string);
+        let id = v.get("request_id").and_then(Value::as_str).map_or_else(|| format!("gen-{}", crate::service::random_hex(12)), str::to_string);
         let mut out = Streamed { client: s, wire: Vec::new(), events: Vec::new(), kind: 0, text, id };
         return handle_completion(sh, tx, &mut out, &one, false);
     }
@@ -402,16 +403,20 @@ mod tests {
         let (code, b) = call(addr, "/inference/v1/generate", r#"{"token_ids":[3],"output_mode":"text","sampling_params":{"max_tokens":2,"temperature":0}}"#);
         assert!(code == 200 && json::parse(&b).unwrap().get("choices").and_then(Value::as_array).unwrap()[0].get("text").is_some(), "{b}");
         // (a stream of it: the same ids, an event at a time in this route's shape, every event under the request's id, then [DONE])
-        let (code, b) = call(addr, "/inference/v1/generate", r#"{"request_id":"g2","token_ids":[3,4,5],"stream":true,"sampling_params":{"temperature":0,"max_tokens":4}}"#);
+        let (code, b) =
+            call(addr, "/inference/v1/generate", r#"{"request_id":"g2","token_ids":[3,4,5],"stream":true,"sampling_params":{"temperature":0,"max_tokens":4}}"#);
         assert_eq!(code, 200, "{b}");
         let datas: Vec<&str> = b.lines().filter_map(|l| l.strip_prefix("data: ")).collect();
         assert_eq!(datas.last(), Some(&"[DONE]"), "{b}");
         let events: Vec<Value> = datas[..datas.len() - 1].iter().map(|d| json::parse(d).unwrap_or_else(|_| panic!("{d}"))).collect();
-        assert!(events.iter().all(|e| e.get("request_id").and_then(Value::as_str) == Some("g2") && e.get("output_mode").and_then(Value::as_str) == Some("tokens")), "{b}");
+        assert!(
+            events.iter().all(|e| e.get("request_id").and_then(Value::as_str) == Some("g2") && e.get("output_mode").and_then(Value::as_str) == Some("tokens")),
+            "{b}"
+        );
         let streamed: Vec<Value> = events
             .iter()
-            .flat_map(|e| e.get("choices").and_then(Value::as_array).cloned().unwrap_or_default())
-            .flat_map(|c| c.get("token_ids").and_then(Value::as_array).cloned().unwrap_or_default())
+            .flat_map(|e| e.get("choices").and_then(Value::as_array).map(<[Value]>::to_vec).unwrap_or_default())
+            .flat_map(|c| c.get("token_ids").and_then(Value::as_array).map(<[Value]>::to_vec).unwrap_or_default())
             .collect();
         assert_eq!(Value::Array(streamed), ids(&g), "the stream's ids are the answer's");
         assert!(events.iter().any(|e| e.get("prompt_token_ids").is_some()), "{b}");
