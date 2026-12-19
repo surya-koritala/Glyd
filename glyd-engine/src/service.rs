@@ -708,6 +708,51 @@ pub struct Own {
     pub replicas: usize,
 }
 
+/// The weight files of `spec`'s model on this computer: those of its packed copy at its level where it has one (what its server loads), else those of
+/// its release in the Hub's cache `cache` (the newest snapshot's); files of a megabyte or more, each once, with their sizes.
+pub fn weight_files(cache: &Path, packed: &Path, spec: &Spec) -> Vec<(PathBuf, u64)> {
+    let key = model_key(spec.serve.as_deref().unwrap_or(&spec.arg));
+    let (repo, level) = crate::levels::split_tag(key.split('@').next().unwrap_or(key));
+    let big = |dir: &Path| -> Vec<(PathBuf, u64)> {
+        let mut out: Vec<(PathBuf, u64)> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let real = std::fs::canonicalize(e.path()).ok()?;
+                        let m = std::fs::metadata(&real).ok().filter(|m| m.is_file() && m.len() >= 1 << 20)?;
+                        Some((real, m.len()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out.dedup();
+        out
+    };
+    let layout = level.as_deref().and_then(crate::levels::by_name).and_then(|l| l.layout);
+    let copy = models::packed_of(packed, repo).into_iter().map(|(dir, _)| dir).find(|dir| {
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        layout.is_some_and(|l| crate::levels::layout_of(name.rsplit('-').next().unwrap_or("")) == Some(l))
+    });
+    if let Some(dir) = copy {
+        return big(&dir);
+    }
+    let snapshots = cache.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
+    let newest = std::fs::read_dir(&snapshots)
+        .ok()
+        .and_then(|rd| rd.flatten().filter(|e| e.path().is_dir()).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()).map(|e| e.path()));
+    newest.map(|dir| big(&dir)).unwrap_or_default()
+}
+
+/// A model that sleeps (`Pool::with_sleep`): unloaded from the GPU, its weight files held in the computer's memory until it is asked for again.
+struct Sleeper {
+    key: String,
+    name: String,
+    files: Vec<crate::os::HeldFile>,
+    bytes: u64,
+    since: Instant,
+}
+
 /// The most servers of one model (`replicas`).
 pub const MAX_REPLICAS: usize = 16;
 
@@ -925,6 +970,11 @@ pub trait Launcher: Send + Sync {
     /// no plan (a family the planner only estimates, a computer with no GPU, a stand-in that has none).
     fn plan(&self, _spec: &Spec, _room: u64) -> Option<Need> {
         None
+    }
+    /// The weight files `spec`'s server reads when it loads, with their sizes: what the service holds in the computer's memory while the model sleeps
+    /// (`Pool::with_sleep`). None of them where they are not known.
+    fn files(&self, _spec: &Spec) -> Vec<(PathBuf, u64)> {
+        Vec::new()
     }
     /// What the model's server on `port` says of its load now (`Seen`), for the choice among a model's replicas. None: it says nothing (it does not
     /// answer in time, or it is a stand-in that has none); the choice then goes by the requests the service has in flight to it.
@@ -1164,6 +1214,10 @@ fn tail(path: &Path, lines: usize) -> String {
 }
 
 impl Launcher for Processes {
+    fn files(&self, spec: &Spec) -> Vec<(PathBuf, u64)> {
+        weight_files(&crate::hub::hub_cache(), &store::packed_root(), spec)
+    }
+
     fn seen(&self, port: u16) -> Option<Seen> {
         let mut s = proved_child(port).ok()?;
         let a = s.peer_addr().ok()?;
@@ -1313,6 +1367,8 @@ struct State {
     /// The requests waiting for their model: for its load, or for room (`Config::max_queue`); and the number the next lease takes.
     pending: usize,
     leases: u64,
+    /// The models that sleep, the longest asleep first (`Pool::with_sleep`).
+    sleeping: Vec<Sleeper>,
     /// What each replica's server last said of its load, and when (`Pool::replica_for`), by its key.
     seen: std::collections::HashMap<String, (Instant, Seen)>,
 }
@@ -1401,6 +1457,8 @@ pub struct Pool {
     pub events: Arc<Events>,
     /// The loads and unloads so far: a footprint measured after a first request is kept only where none came between (`Entry::warm`).
     moves: std::sync::atomic::AtomicU64,
+    /// The computer's memory that holds the weight files of models that sleep (`--sleep-memory`; 0: none sleeps).
+    sleep_budget: u64,
 }
 
 /// The index of the entry to unload to make room: the least recently used one nothing is using.
@@ -1441,7 +1499,47 @@ impl Pool {
             started: Instant::now(),
             events: Arc::default(),
             moves: Default::default(),
+            sleep_budget: 0,
         }
+    }
+
+    /// The pool with `bytes` of the computer's memory for models that sleep (#451, vLLM's sleep level 1 as a service of processes has it): a model
+    /// unloaded because it was idle keeps its weight files in memory, within this budget (the longest asleep gives way), so that the request that asks
+    /// for it again loads it from memory and not from the disk. 0: a model that is unloaded holds nothing.
+    pub fn with_sleep(mut self, bytes: u64) -> Pool {
+        self.sleep_budget = bytes;
+        self
+    }
+
+    /// `spec`'s model, just unloaded for being idle, put to sleep where the budget holds its files: the files are read into memory here, on the
+    /// thread that unloaded it (the reaper's), and the longest asleep are let go until all fit.
+    fn put_to_sleep(&self, spec: &Spec) {
+        let files = self.launcher.files(spec);
+        let bytes: u64 = files.iter().map(|(_, n)| n).sum();
+        if self.sleep_budget == 0 || bytes == 0 || bytes > self.sleep_budget {
+            return;
+        }
+        // (room first, so that the memory held never passes the budget while the files are read in)
+        let let_go: Vec<Sleeper> = {
+            let mut st = self.lock();
+            let mut out = Vec::new();
+            st.sleeping.retain(|s| s.key != spec.arg);
+            while st.sleeping.iter().map(|s| s.bytes).sum::<u64>() + bytes > self.sleep_budget && !st.sleeping.is_empty() {
+                out.push(st.sleeping.remove(0));
+            }
+            out
+        };
+        for s in let_go {
+            self.events.emit("woken", &s.name, &s.key, serde_json::json!({"reason": "sleep_memory"}));
+        }
+        let t0 = Instant::now();
+        let held: Vec<crate::os::HeldFile> = files.iter().filter_map(|(p, _)| crate::os::hold_file(p).ok()).collect();
+        if held.len() != files.len() {
+            return;
+        }
+        let locked = held.iter().all(crate::os::HeldFile::locked);
+        self.lock().sleeping.push(Sleeper { key: spec.arg.clone(), name: spec.name.clone(), files: held, bytes, since: Instant::now() });
+        self.events.emit("asleep", &spec.name, &spec.arg, serde_json::json!({"bytes": bytes, "locked": locked, "read_secs": t0.elapsed().as_secs_f64()}));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1456,6 +1554,10 @@ impl Pool {
         for mut e in gone {
             e.handle.stop();
             self.events.emit(event, &e.spec.name, &e.spec.arg, more.clone());
+            // (a model that went for being idle sleeps; one that was stopped, deleted, stuck or ended holds nothing)
+            if matches!(more["reason"].as_str(), Some("idle" | "keep_alive")) {
+                self.put_to_sleep(&e.spec);
+            }
         }
     }
 
@@ -1720,11 +1822,16 @@ impl Pool {
                 });
                 let gpu = st.footprints.get(&key).copied();
                 let ctx = reduced.map(|(from, to)| serde_json::json!({"from": from, "to": to}));
+                // (a model that slept is awake: its server holds the weights now, and the memory that held its files is given back)
+                let slept = st.sleeping.iter().position(|s| s.key == key).map(|i| st.sleeping.remove(i));
                 self.events.emit(
                     "ready",
                     &spec.name,
                     &key,
-                    serde_json::json!({"load_secs": t0.elapsed().as_secs_f64(), "gpu_bytes": gpu, "context_reduced": ctx}),
+                    serde_json::json!({
+                        "load_secs": t0.elapsed().as_secs_f64(), "gpu_bytes": gpu, "context_reduced": ctx,
+                        "slept_secs": slept.as_ref().map(|s| s.since.elapsed().as_secs()),
+                    }),
                 );
                 Ok(Lease { port, key, id })
             }
@@ -1769,6 +1876,8 @@ impl Pool {
                 return Err(format!("{r} is being deleted already"));
             }
             st.held_out.extend(repos.iter().cloned());
+            // (a model whose files are deleted does not sleep on them)
+            st.sleeping.retain(|s| !of(&s.key));
             let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut st.entries).into_iter().partition(|e| of(&e.spec.arg));
             st.entries = kept;
             gone
@@ -1869,6 +1978,8 @@ impl Pool {
             "loaded"
         } else if st.loading.iter().any(|l| l == key || model_key(l) == key) {
             "loading"
+        } else if st.sleeping.iter().any(|s| s.key == key || model_key(&s.key) == key) {
+            "sleeping"
         } else {
             "unloaded"
         }
@@ -1969,6 +2080,11 @@ impl Pool {
         serde_json::json!({
             "service": "glyd", "version": env!("CARGO_PKG_VERSION"), "port": port, "up_secs": self.started.elapsed().as_secs(),
             "keep_alive_secs": self.cfg.keep_alive.map(|k| k.as_secs()), "max_loaded": self.cfg.max_loaded, "gpu_free_bytes": self.probe.free_bytes(), "models": models,
+            "sleep_memory_bytes": self.sleep_budget,
+            "sleeping": st.sleeping.iter().map(|s| serde_json::json!({
+                "name": s.name, "model": s.key, "bytes": s.bytes, "asleep_secs": now.duration_since(s.since).as_secs(),
+                "locked": s.files.iter().all(crate::os::HeldFile::locked),
+            })).collect::<Vec<_>>(),
         })
         .to_string()
     }
@@ -4115,11 +4231,19 @@ pub fn run(a: &Args) -> i32 {
             return 1;
         }
     };
+    let sleep_memory = match a.flag("sleep-memory").map_or(Ok(0.0), |t| t.trim().parse::<f64>().map_err(|_| t.to_string())) {
+        Ok(gib) if (0.0..=4096.0).contains(&gib) => (gib * (1u64 << 30) as f64) as u64,
+        Ok(_) | Err(_) => {
+            eprintln!("glyd service: --sleep-memory {}: a number of GiB, 0 or more", a.flag("sleep-memory").unwrap_or(""));
+            return 1;
+        }
+    };
     let pool = Pool::new(
         Box::new(Processes { stop: stop_grace }),
         Box::new(NvidiaSmi),
         Config { keep_alive, max_loaded, margin, wait_for_room, autoload, max_queue, busy_timeout },
-    );
+    )
+    .with_sleep(sleep_memory);
     let secret = match ensure_secret() {
         Ok(s) => s,
         Err(e) => {
@@ -6055,6 +6179,82 @@ pub(crate) mod tests {
         assert_eq!(relay_events(&mut refusal.as_bytes(), &mut out, &mut Relayed::default(), false), RelayEnd::Other(refusal.as_bytes().to_vec()));
         assert!(out.is_empty());
         assert_eq!(relay_events(&mut &b""[..], &mut out, &mut Relayed::default(), false), RelayEnd::Lost);
+    }
+
+    /// #451: a model unloaded for being idle sleeps: its weight files are held in the computer's memory within the budget, the longest asleep giving
+    /// way; the model list says `sleeping`; the request that asks for it again wakes it, and the memory is given back; a model that is stopped or
+    /// deleted holds nothing; and with no budget nothing sleeps.
+    #[test]
+    fn a_model_unloaded_for_being_idle_sleeps_on_its_files_within_the_budget() {
+        struct Filed(Arc<Fakes>, PathBuf);
+        impl Launcher for Filed {
+            fn start(&self, spec: &Spec) -> Result<Box<dyn Handle>, String> {
+                self.0.start(spec)
+            }
+            fn files(&self, spec: &Spec) -> Vec<(PathBuf, u64)> {
+                let p = self.1.join(spec.arg.replace('/', "-"));
+                std::fs::metadata(&p).map(|m| vec![(p, m.len())]).unwrap_or_default()
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("glyd-sleep-{}-{}", std::process::id(), random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a-x", "a-y", "a-z"] {
+            std::fs::write(dir.join(name), vec![7u8; 3 << 20]).unwrap();
+        }
+        let made = |budget: u64| {
+            let f = Fakes::new();
+            let p = Pool::new(
+                Box::new(Filed(f.clone(), dir.clone())),
+                Box::new(NoProbe),
+                Config { keep_alive: Some(Duration::ZERO), max_loaded: 8, margin: 0, wait_for_room: Duration::ZERO, autoload: true, max_queue: None, busy_timeout: None },
+            )
+            .with_sleep(budget);
+            (f, p)
+        };
+        let sleeping = |p: &Pool| -> Vec<String> {
+            let v: serde_json::Value = serde_json::from_str(&p.status_json(1)).unwrap();
+            v["sleeping"].as_array().unwrap().iter().map(|s| s["model"].as_str().unwrap().to_string()).collect()
+        };
+        let used = |p: &Pool, m: &str| {
+            let l = p.acquire(&spec(m)).unwrap();
+            p.release(l);
+            p.reap();
+        };
+        // room for two models' files of 3 MiB each
+        let (f, p) = made(7 << 20);
+        used(&p, "a/x");
+        assert_eq!((sleeping(&p), p.status("a/x"), p.is_loaded("a/x")), (vec!["a/x".to_string()], "sleeping", false));
+        used(&p, "a/y");
+        assert_eq!(sleeping(&p), ["a/x", "a/y"]);
+        used(&p, "a/z");
+        assert_eq!(sleeping(&p), ["a/y", "a/z"], "the longest asleep gives way");
+        // asked for again: awake while it is loaded, and asleep again when it is idle
+        let l = p.acquire(&spec("a/y")).unwrap();
+        assert_eq!((sleeping(&p), p.status("a/y")), (vec!["a/z".to_string()], "loaded"));
+        p.release(l);
+        p.reap();
+        assert_eq!(sleeping(&p), ["a/z", "a/y"]);
+        // deleted: it holds nothing; a model with no files known does not sleep
+        p.hold_out(&["a/z".to_string()]).unwrap();
+        assert_eq!(sleeping(&p), ["a/y"]);
+        used(&p, "a/none");
+        assert_eq!(sleeping(&p), ["a/y"]);
+        assert!(f.starts.load(Ordering::SeqCst) >= 5);
+        p.shutdown();
+        // a model larger than the budget, and no budget: nothing sleeps
+        for budget in [1 << 20, 0] {
+            let (_, p) = made(budget);
+            used(&p, "a/x");
+            assert!(sleeping(&p).is_empty() && p.status("a/x") == "unloaded");
+            p.shutdown();
+        }
+        // the file held: its bytes, and given back when dropped
+        let held = crate::os::hold_file(&dir.join("a-x"));
+        #[cfg(unix)]
+        assert_eq!(held.unwrap().len(), 3 << 20);
+        #[cfg(not(unix))]
+        assert!(held.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #257: among busy replicas a request goes to the one of the lowest load score, by what each says of its load (vLLM's replica front end's rule): a
