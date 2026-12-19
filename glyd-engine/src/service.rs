@@ -3306,6 +3306,8 @@ impl Server {
     fn pass_continuing(&self, s: &mut Stream, req: &Request, spec: &Spec, body: &serde_json::Value, mut lease: Lease, autoload: Option<bool>) -> Lease {
         let mut r = Relayed::default();
         let mut resends = 0;
+        // (tries of a replica that did not take the request at all: its program has just ended and the pool has not seen it yet)
+        let mut refused = 0;
         let mut asked = req.body.clone();
         s.set_nodelay(true).ok();
         loop {
@@ -3317,11 +3319,28 @@ impl Server {
                     let _ = up.shutdown(Shutdown::Both);
                     end
                 }
-                Err(why) if !r.head_sent && resends == MAX_RESENDS => {
-                    error(s, 503, why);
-                    return lease;
+                // (a replica that takes no connection sent nothing: the request goes to another, or to this one loaded again once the pool sees its
+                // program has ended, without that counting as a resend; for a few seconds at most)
+                Err(why) => {
+                    refused += 1;
+                    if refused > REFUSED_TRIES {
+                        if !r.head_sent {
+                            error(s, 503, why);
+                        }
+                        return lease;
+                    }
+                    std::thread::sleep(REFUSED_PAUSE);
+                    match self.pool.acquire_asked(spec, autoload) {
+                        Ok(next) => self.pool.release(std::mem::replace(&mut lease, next)),
+                        Err((code, why)) => {
+                            if !r.head_sent {
+                                error(s, code, &why);
+                            }
+                            return lease;
+                        }
+                    }
+                    continue;
                 }
-                Err(_) => RelayEnd::Lost,
             };
             match end {
                 RelayEnd::Whole | RelayEnd::ClientGone => return lease,
@@ -3727,6 +3746,11 @@ fn forward(client: &mut Stream, req: &Request, port: u16, caller: Option<&str>) 
 
 /// The most times one request is sent again to another replica (`Server::pass_continuing`).
 pub const MAX_RESENDS: usize = 2;
+
+/// How often, and how far apart, a request is offered again where the replica it was given takes no connection (its program has just ended): 3 seconds
+/// in all, by which the pool has seen the program gone and loads it again or gives another.
+const REFUSED_TRIES: usize = 12;
+const REFUSED_PAUSE: Duration = Duration::from_millis(250);
 
 /// A streamed chat reply as the service passes it from a replica to the client: what the client has been sent of it, so that where the replica ends
 /// before the reply does, another is asked to go on from there.
