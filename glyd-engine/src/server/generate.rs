@@ -321,7 +321,18 @@ fn head_of(req: &Req, path: &str, len: usize) -> Head {
 
 /// What a chat or completion request asks of the reply that a render does not carry into token ids: refused by name, so that a tier that renders here
 /// does not lose it without a word.
-const NOT_RENDERED: &[&str] = &["tools", "tool_choice", "functions", "response_format", "structured_outputs", "grammar", "guided_json", "guided_regex", "guided_choice", "guided_grammar"];
+const NOT_RENDERED: &[&str] = &[
+    "tools",
+    "tool_choice",
+    "functions",
+    "response_format",
+    "structured_outputs",
+    "grammar",
+    "guided_json",
+    "guided_regex",
+    "guided_choice",
+    "guided_grammar",
+];
 
 /// The generate request a rendered prompt makes: its token ids, the request's sampling under `sampling_params`, and the fields a generate request
 /// carries beside them.
@@ -352,17 +363,32 @@ pub(super) fn rendered(v: &Value, ids: &Value, request_id: &str) -> Value {
 /// request it lowers to, its prompt templated and tokenized here and nothing run: a chat one request, a completion a list of them, one a prompt.
 pub(super) fn render(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, chat: bool) {
     let cors = req.cors.as_str();
-    let fail = |s: &mut dyn Conn, code: u16, why: &str| respond_with(s, code, "application/json", &retry_headers(cors, code, why), error_body(why, code).as_bytes());
+    let fail =
+        |s: &mut dyn Conn, code: u16, why: &str| respond_with(s, code, "application/json", &retry_headers(cors, code, why), error_body(why, code).as_bytes());
     let v = match json_body(req).map(|b| read_json(req, b)) {
         Ok(Some(v @ Value::Object(_))) => v,
         Ok(_) => return fail(s, 400, "the body is not a JSON object"),
         Err((code, why)) => return fail(s, code, &why),
     };
     if let Some(k) = NOT_RENDERED.iter().find(|k| v.get(k).is_some_and(|x| !matches!(x, Value::Null))) {
-        return fail(s, 400, &format!("`{k}` is not rendered here yet: what it asks of the reply does not go into token ids, so the request is refused, not rendered without it"));
+        return fail(
+            s,
+            400,
+            &format!(
+                "`{k}` is not rendered here yet: what it asks of the reply does not go into token ids, so the request is refused, not rendered without it"
+            ),
+        );
     }
     if chat != v.get("messages").is_some() {
-        return fail(s, 400, if chat { "`messages` is needed: the conversation to render" } else { "`prompt` is needed, not `messages`: a chat is rendered at /v1/chat/completions/render" });
+        return fail(
+            s,
+            400,
+            if chat {
+                "`messages` is needed: the conversation to render"
+            } else {
+                "`prompt` is needed, not `messages`: a chat is rendered at /v1/chat/completions/render"
+            },
+        );
     }
     // (the prompt's ids as the count of tokens gives them, which is how a completion of this request would make them)
     let Some((status, answer)) = run_kept(sh, tx, s, req, "/tokenize", &v, chat) else { return };
