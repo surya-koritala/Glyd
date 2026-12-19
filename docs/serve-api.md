@@ -1273,6 +1273,10 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   field): an integer, the lower served first, read where the server serves by priority (`--scheduling-policy priority`; The scheduler, below); else one
   other than 0 is refused, 400. With `--key-policy`, one outside the range the request's API key may use is refused, 400 (`priority 7 is outside the range
   this API key may use, -5 to 5`), and a request that names none runs at 0 brought into that range.
+- A key's limits (`--key-policy`'s `requests_per_minute` and `tokens_per_minute`, for a key or for `*`, the rest): a request for a reply from a key
+  past either is refused 429 with `Retry-After`, the seconds until the key's minute ends (`Rate limit reached for this API key: 60 requests per
+  minute`), in the shape of the API asked, and counted as `key_rate` among the refusals. A minute begins at a key's first request. Tokens are the
+  prompt tokens not found in the cache and the tokens made, counted as they are served: the request that takes a key past its tokens is served whole.
 - `model` is not checked: one model is served, and the reply names it.
 - The context holds the prompt and the reply. A prompt of the context's size or more is refused, unless the request asks for its oldest turns to be dropped
   (A prompt longer than the context, below; Ollama's API asks unless told not to); with `max_tokens` (or
