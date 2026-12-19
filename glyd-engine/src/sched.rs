@@ -1154,12 +1154,17 @@ impl ModelStep for &mut dyn ModelStep {
 }
 
 /// An embedding request's inputs for the engine's thread (`Sched::embed`): each input's tokens, whether the model reads both ways, and where the hidden
-/// states of each go (f32 [tokens, width] an input, in order), or the error that stopped them.
+/// states of each go (f32 [tokens, width] an input, in order), or the error that stopped them. With `pool`, what goes is what it makes of each input's
+/// rows as soon as their pass gives them (#1443): a request of many inputs then holds a vector for each while the others run, not every token's row.
 pub struct Embed {
     pub inputs: Vec<Vec<u32>>,
     pub both_ways: bool,
     pub out: Sender<Result<Vec<Vec<f32>>>>,
+    pub pool: Option<Pool>,
 }
+
+/// An input's rows made into what is kept of them (`Embed::pool`): its number in the request, its rows. An error ends the request.
+pub type Pool = Box<dyn Fn(usize, Vec<f32>) -> Result<Vec<f32>> + Send>;
 
 /// An embedding request in the scheduler's queue (`Sched::embed`): when it came, its inputs' rows as their passes give them, and its next input to run.
 struct Queued {
@@ -2404,7 +2409,13 @@ impl<B: ModelStep> Sched<B> {
         let mut failed: std::collections::BTreeMap<usize, Error> = std::collections::BTreeMap::new();
         for (&(k, i), v) in take.iter().zip(rows) {
             match v {
-                Ok(v) => self.embeds[k].rows[i] = Some(v),
+                // (pooled here, once, before the next pass runs: what the request holds of this input from now on)
+                Ok(v) => match self.embeds[k].e.pool.as_ref().map_or(Ok(v.clone()), |pool| pool(i, v)) {
+                    Ok(kept) => self.embeds[k].rows[i] = Some(kept),
+                    Err(e) => {
+                        failed.entry(k).or_insert(e);
+                    }
+                },
                 Err(e) => {
                     failed.entry(k).or_insert(e);
                 }
@@ -6471,7 +6482,7 @@ pub(crate) mod tests {
         s.set_context(rt);
         let ask = |s: &mut Sched<Fake>, inputs: Vec<Vec<u32>>| {
             let (out, back) = std::sync::mpsc::channel();
-            s.embed(Embed { inputs, both_ways: true, out });
+            s.embed(Embed { inputs, both_ways: true, out, pool: None });
             back
         };
         let input = |k: u32, n: usize| (0..n as u32).map(|i| (k * 7 + i) % 50 + 1).collect::<Vec<u32>>();
@@ -6484,6 +6495,35 @@ pub(crate) mod tests {
             let rows = b.try_recv().unwrap().unwrap();
             assert_eq!(rows, r.iter().map(|t| hidden_of(t, true)).collect::<Vec<_>>());
         }
+        // (#1443: with a pooling, each input's rows are made into what is kept of them once, as their pass gives them, and the request is answered with
+        // those; a pooling that fails ends its own request and no other)
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pooled = |s: &mut Sched<Fake>, inputs: Vec<Vec<u32>>, fail: Option<usize>| {
+            let (out, back) = std::sync::mpsc::channel();
+            let log = seen.clone();
+            let pool: Pool = Box::new(move |i, rows: Vec<f32>| {
+                log.lock().unwrap().push((i, rows.len()));
+                if fail == Some(i) {
+                    Err(Error("no pooling".into()))
+                } else {
+                    Ok(vec![i as f32, rows.len() as f32])
+                }
+            });
+            s.embed(Embed { inputs, both_ways: true, out, pool: Some(pool) });
+            back
+        };
+        let (good, bad, plain) = (pooled(&mut s, reqs[1].clone(), None), pooled(&mut s, reqs[0].clone(), Some(1)), ask(&mut s, reqs[2].clone()));
+        while s.embed_round() {}
+        let width = |t: &Vec<u32>| hidden_of(t, true).len() as f32;
+        assert_eq!(good.try_recv().unwrap().unwrap(), reqs[1].iter().enumerate().map(|(i, t)| vec![i as f32, width(t)]).collect::<Vec<_>>());
+        assert!(bad.try_recv().unwrap().unwrap_err().msg.contains("no pooling"));
+        assert_eq!(plain.try_recv().unwrap().unwrap(), vec![hidden_of(&reqs[2][0], true)]);
+        let mut calls = seen.lock().unwrap().clone();
+        calls.sort_unstable();
+        calls.dedup();
+        assert_eq!(calls.len(), seen.lock().unwrap().len(), "each input pooled once");
+        s.be.embed_passes.clear();
+        s.be.embed_passes.extend([4, 2]);
         // (a wait: one input waits it out; four fill a pass at once)
         let rt = crate::runtime::context::Context::new();
         rt.admission.set(crate::ops::Admission { embed_wait: std::time::Duration::from_millis(200), ..Default::default() }).unwrap();
@@ -6520,7 +6560,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|t| {
                     let (out, back) = std::sync::mpsc::channel();
-                    s.embed(Embed { inputs: vec![t.clone()], both_ways: true, out });
+                    s.embed(Embed { inputs: vec![t.clone()], both_ways: true, out, pool: None });
                     back
                 })
                 .collect();
@@ -6553,7 +6593,7 @@ pub(crate) mod tests {
         let mut waiting = std::collections::VecDeque::new();
         for k in 0..60u32 {
             let (out, back) = std::sync::mpsc::channel();
-            s.embed(Embed { inputs: vec![vec![k % 40 + 1, 5], vec![7, k % 30 + 2], vec![9]], both_ways: false, out });
+            s.embed(Embed { inputs: vec![vec![k % 40 + 1, 5], vec![7, k % 30 + 2], vec![9]], both_ways: false, out, pool: None });
             waiting.push_back(back);
             s.embed_round();
             s.tick().unwrap();
