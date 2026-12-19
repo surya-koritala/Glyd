@@ -143,6 +143,8 @@ pub struct Facts {
     pub wddm: bool,
     /// The system's limit of memory locked in RAM (`--load-mode lock`).
     pub memlock: crate::os::LockLimit,
+    /// The machine's links (`topology::probe`: Linux's sysfs; empty elsewhere).
+    pub topology: crate::topology::Topology,
     /// The Mac's GPU as Metal says it (`runtime::metal::probe`); None elsewhere.
     pub apple: Option<crate::runtime::metal::AppleGpu>,
 }
@@ -271,6 +273,7 @@ impl Facts {
             hip: cfg!(glyd_hip),
             wddm,
             memlock: crate::os::lock_limit(),
+            topology: crate::topology::probe(),
             apple: crate::runtime::metal::probe(),
         }
     }
@@ -616,6 +619,14 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         None => v.push(check("ram", "RAM", Status::Note, "the system does not say how much is available", None)),
     }
     v.push(memlock_check(&f.memlock));
+    // (#194: the links a plan over several GPUs or machines goes by; said where the system lists any, and a GPU on a slower link than it could have noted)
+    if !f.topology.is_empty() {
+        let slow = f.topology.slow_links();
+        let fix = (!slow.is_empty()).then(|| {
+            format!("A GPU's link runs below what the slot and the card allow ({}): reseat the card or move it to a full-width slot; weights load and spill slower over it", slow.join("; "))
+        });
+        v.push(check("topology", "links", if slow.is_empty() { Status::Ok } else { Status::Note }, f.topology.words(), fix.as_deref()));
+    }
     // what this machine can run: the sample plan (on the CPU backend where there is no GPU)
     v.push(match if m.devices.is_empty() { Err(String::new()) } else { sample_plan(&m) } {
         Err(_) if m.devices.is_empty() => match sample_cpu(&m) {
@@ -1110,6 +1121,7 @@ mod tests {
             hip: false,
             wddm: false,
             memlock: crate::os::LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
+            topology: Default::default(),
             apple: None,
         }
     }
