@@ -49,7 +49,7 @@ pub fn run(a: &Args) -> Result<()> {
     let named: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
     let cases: Vec<&str> = if named.is_empty() { CASES.to_vec() } else { named };
     // (the logits cases' bounds, said beside the figures: the source tree's tests/logits, or --fixtures DIR)
-    let fixtures = a.flag("fixtures").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits"), PathBuf::from);
+    let fixtures = a.flag("fixtures").map_or_else(|| crate::packcheck::source_dir().join("tests/logits"), PathBuf::from);
     let scratch = a.flag("scratch").map_or_else(|| std::env::temp_dir().join(format!("glyd-loracheck-{}", std::process::id())), PathBuf::from);
     let mut ok = kernels()?;
     for case in cases {

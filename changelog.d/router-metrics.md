@@ -1,0 +1,1 @@
+- `/metrics` says the KV cache's shape and the host tier's room in tokens for a router's endpoint picker: `glyd_cache_config_info{block_size,num_gpu_blocks}` and `glyd_kv_offload_config_info{cpu_kv_cache_size_tokens}`, in the shape llm-d and the Gateway API inference extension read from vLLM.

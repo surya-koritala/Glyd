@@ -1299,7 +1299,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [gpu, cpu]
+        target: [gpu, gpu-cuda13, cpu]
         arch: [amd64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 30
@@ -1418,6 +1418,8 @@ jobs:
           done
           gh attestation verify glyd-test.tar.gz --repo "$REPO" --signer-workflow "$REPO/.github/workflows/ci.yml"
           gh attestation verify glyd-test.tar.gz --repo "$REPO" --signer-workflow "$REPO/.github/workflows/ci.yml" --predicate-type https://spdx.dev/Document/v2.3
+          # (the CycloneDX SBOM beside the SPDX one: a CycloneDX document that names components)
+          python3 -I -c 'import json,sys; d=json.load(open("glyd-test.cdx.json")); assert d["bomFormat"]=="CycloneDX" and d.get("components"), "no components"; print("CycloneDX", d["specVersion"], len(d["components"]), "components")'
           echo "a tampered file must not verify:"
           echo x >> glyd-test.tar.gz
           if cosign verify-blob --bundle glyd-test.tar.gz.sigstore.json --certificate-identity-regexp ".*" --certificate-oidc-issuer https://token.actions.githubusercontent.com glyd-test.tar.gz; then
@@ -2345,6 +2347,13 @@ jobs:
           shared-key: engine-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --profile ci -p glyd-engine --no-default-features
+      # (#259: the released command-line program built twice, each from its own copy of the tree, is the same bytes; docs/verify-releases.md)
+      - name: Two builds of glyd are the same bytes
+        run: bash .github/scripts/reproducible.sh glyd glyd
+      # (the engine's, each night: two release builds of it, at one path as a release's are; twenty minutes of a build runner, so not in every full run)
+      - name: Two builds of glyd-engine are the same bytes (the nightly)
+        if: needs.changes.outputs.nightly == 'true'
+        run: SAME_FOLDER=1 bash .github/scripts/reproducible.sh glyd-engine glyd-engine glyd-engine
 
   # The fast gate: passes when every job of the gate succeeded, or was skipped by design (.github/scripts/ci-result.sh: a pull request that changes only docs
   # skips the heavy ones, so it reports in seconds; a job cancelled, or skipped where this run asks for it, fails it). On a full run the recorded plans are in

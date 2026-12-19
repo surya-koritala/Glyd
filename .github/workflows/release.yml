@@ -10,7 +10,7 @@ name: Release
 #                   packs and checks its tarballs; engine-windows-exe and engine-windows the Windows x86_64 glyd.exe and zip, installed by install.ps1
 #   sign            provenance, SBOM and Sigstore signatures of the compression program's files (this file's identity); sign-engine the engine's, in
 #                   release-gpu.yml (that file's identity, which every released verifier of the engine's files names: see its comment)
-#   release         the 29 files checked (names, sha256, signatures as the installers check them), attached to the GitHub release, which is made a draft
+#   release         the 31 files checked (names, sha256, signatures as the installers check them), attached to the GitHub release, which is made a draft
 #                   first where there is none and published once every file is there
 #   pypi            glyd on PyPI by trusted publishing (pypi.org trusts this file in the `pypi` environment; no token)
 #   docker          the images ghcr.io/surya-koritala/glyd:VERSION (the engine) and :VERSION-cpu, amd64 and arm64, built from the release's own files and
@@ -686,6 +686,7 @@ jobs:
             out/SHA256SUMS
             out/*.sigstore.json
             out/*.spdx.json
+            out/*.cdx.json
           if-no-files-found: error
 
   sign-engine:
@@ -701,11 +702,11 @@ jobs:
       label: ${{ needs.plan.outputs.label }}
 
   release:
-    # The 29 files: their names, their sha256 and their signatures checked as the installers check them (cosign, the workflow file that signed, at this run's
+    # The 31 files: their names, their sha256 and their signatures checked as the installers check them (cosign, the workflow file that signed, at this run's
     # ref), then (a release) attached to the GitHub release of the tag, a draft made first where there is none (its notes the CHANGELOG's section of the version;
     # a draft made by hand with its notes file is kept), and published once every file is there: a pre-release for an rc, "latest" for the newest version.
     # A rehearsal checks the same and prints what it would do.
-    name: The GitHub release (29 files)
+    name: The GitHub release (31 files)
     needs: [plan, cli, sign, sign-engine]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -747,20 +748,20 @@ jobs:
         run: |
           cp src/glyd-engine/models.json out/models.json
           (cd out && sha256sum models.json > models.json.sha256 && cat models.json.sha256)
-      - name: The 29 files, their sha256 and their signatures
+      - name: The 31 files, their sha256 and their signatures
         run: |
           set -euo pipefail
           fail() { printf '::error::%s\n' "$*"; exit 1; }
           want=()
           for p in linux-x86_64 linux-aarch64 macos-arm64; do want+=("glyd-$LABEL-$p.tar.gz" "glyd-$LABEL-$p.tar.gz.sha256" "glyd-$LABEL-$p.tar.gz.sigstore.json"); done
           for w in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_11_0_arm64; do want+=("glyd-$VERSION-py3-none-$w.whl"); done
-          want+=(SHA256SUMS SHA256SUMS.sigstore.json "glyd-$LABEL.spdx.json" models.json models.json.sha256)
+          want+=(SHA256SUMS SHA256SUMS.sigstore.json "glyd-$LABEL.spdx.json" "glyd-$LABEL.cdx.json" models.json models.json.sha256)
           for f in "glyd-engine-v$VERSION-linux-x86_64.tar.gz" "glyd-engine-v$VERSION-linux-aarch64.tar.gz" "glyd-engine-v$VERSION-windows-x86_64.zip"; do want+=("$f" "$f.sha256" "$f.sigstore.json"); done
-          want+=(SHA256SUMS-engine SHA256SUMS-engine.sigstore.json "glyd-engine-$LABEL.spdx.json")
-          [ "${#want[@]}" = 29 ] || fail "the list of a release's files has ${#want[@]}, not 29"
+          want+=(SHA256SUMS-engine SHA256SUMS-engine.sigstore.json "glyd-engine-$LABEL.spdx.json" "glyd-engine-$LABEL.cdx.json")
+          [ "${#want[@]}" = 31 ] || fail "the list of a release's files has ${#want[@]}, not 31"
           printf '%s\n' "${want[@]}" | sort > "$RUNNER_TEMP/want.txt"
           (cd out && ls -1) | sort > "$RUNNER_TEMP/have.txt"
-          diff "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/have.txt" || fail "the files are not the 29 a release has (above: < missing, > not a release's)"
+          diff "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/have.txt" || fail "the files are not the 31 a release has (above: < missing, > not a release's)"
           cd out
           for s in *.sha256; do sha256sum -c --strict "$s"; done
           sha256sum -c --strict SHA256SUMS
@@ -774,7 +775,7 @@ jobs:
           # (the build provenance GitHub keeps, as docs/verify-releases.md has a user check it)
           gh attestation verify "glyd-$LABEL-linux-x86_64.tar.gz" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "$GITHUB_REF" > /dev/null
           gh attestation verify "glyd-engine-v$VERSION-linux-x86_64.tar.gz" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release-gpu.yml" --source-ref "$GITHUB_REF" > /dev/null
-          echo "the 29 files are a release's: names, sha256, signatures and provenance checked"
+          echo "the 31 files are a release's: names, sha256, signatures and provenance checked"
       - name: The release's notes (a draft made by hand keeps its own)
         run: |
           set -euo pipefail
@@ -813,7 +814,7 @@ jobs:
         run: |
           echo "a rehearsal publishes nothing. A release of tag v$VERSION would run:"
           echo "  gh release create v$VERSION --draft --verify-tag --title v$VERSION --notes-file notes.md   (where no release exists yet; the notes above)"
-          echo "  gh release upload v$VERSION --clobber <the 29 files above>"
+          echo "  gh release upload v$VERSION --clobber <the 31 files above>"
           echo "  gh release edit v$VERSION --draft=false --prerelease=<an rc> --latest=<the newest version>"
           ls -l out
 
@@ -887,7 +888,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [gpu, cpu]
+        target: [gpu, gpu-cuda13, cpu]
         arch: [amd64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 30
@@ -915,7 +916,7 @@ jobs:
           GLYD_RELEASE_DIR: ${{ needs.plan.outputs.publish != 'true' && format('{0}/rel', github.workspace) || '' }}
           GLYD_VERIFY_REF: ${{ github.ref }}
         run: bash docker/check.sh "$TARGET" "$V" glyd-image
-      - name: Push VERSION[-cpu]-ARCH
+      - name: Push VERSION[-cpu|-cuda13]-ARCH
         if: needs.plan.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -925,7 +926,7 @@ jobs:
           set -euo pipefail
           image="ghcr.io/${OWNER,,}/glyd"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          suffix=""; [ "$TARGET" = cpu ] && suffix="-cpu"
+          suffix=""; [ "$TARGET" = cpu ] && suffix="-cpu"; [ "$TARGET" = gpu-cuda13 ] && suffix="-cuda13"
           docker tag glyd-image "$image:$V$suffix-$ARCH"
           docker push "$image:$V$suffix-$ARCH"
           docker logout ghcr.io
@@ -955,20 +956,21 @@ jobs:
           set -euo pipefail
           image="ghcr.io/${OWNER,,}/glyd"
           if [ "$PUBLISH" != true ]; then
-            echo "a rehearsal pushes nothing. A release would run, for \"\" and \"-cpu\":"
+            echo "a rehearsal pushes nothing. A release would run, for \"\", \"-cpu\" and \"-cuda13\":"
             echo "  docker buildx imagetools create -t $image:$V[-cpu] [-t $image:latest|cpu] $image:$V[-cpu]-amd64 $image:$V[-cpu]-arm64"
             exit 0
           fi
           latest=false; [ "$(gh release view -R "$REPO" --json tagName --jq .tagName)" = "$TAG" ] && latest=true
           echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          for suffix in "" "-cpu"; do
+          for suffix in "" "-cpu" "-cuda13"; do
             tags=(-t "$image:$V$suffix")
-            if [ "$latest" = true ]; then tags+=(-t "$image:$([ -z "$suffix" ] && echo latest || echo cpu)"); fi
+            # (latest, cpu and cuda13 follow the newest release)
+            if [ "$latest" = true ]; then tags+=(-t "$image:$([ -z "$suffix" ] && echo latest || echo "${suffix#-}")"); fi
             docker buildx imagetools create "${tags[@]}" "$image:$V$suffix-amd64" "$image:$V$suffix-arm64"
             docker buildx imagetools inspect "$image:$V$suffix"
           done
           docker logout ghcr.io
-          for suffix in "" "-cpu"; do docker run --rm "$image:$V$suffix" --version; done
+          for suffix in "" "-cpu" "-cuda13"; do docker run --rm "$image:$V$suffix" --version; done
 
   release-files:
     # Formula/glyd.rb (cargo xtask bump-formula: every sha256 from the file its url names) and the winget manifests of the Windows zip (scripts/winget_manifest.sh,

@@ -1,6 +1,6 @@
 name: Sign a release's files
 description: >-
-  For the release files in `dir` (tarballs, wheels and zips): a SHA-256 list of them, an SBOM of the source (SPDX), GitHub build-provenance and SBOM attestations for each file, and
+  For the release files in `dir` (tarballs, wheels and zips): a SHA-256 list of them, an SBOM of the source (SPDX, and CycloneDX beside it), GitHub build-provenance and SBOM attestations for each file, and
   keyless Sigstore (cosign) signatures of every tarball and zip and of the list, as `.sigstore.json` bundles beside them. The calling job needs `id-token: write` and
   `attestations: write`, and the source checked out at the commit the files were built from (the SBOM reads its lock files).
 inputs:
@@ -35,6 +35,20 @@ runs:
         path: .
         format: spdx-json
         output-file: ${{ inputs.dir }}/${{ inputs.sbom }}
+        upload-artifact: false
+        upload-release-assets: false
+    # (the same source read again in the other form consumers ask for: CycloneDX 1.x, beside the SPDX file, its name the SBOM's with .cdx.json)
+    - id: cdx
+      shell: bash
+      env:
+        SBOM: ${{ inputs.sbom }}
+      run: echo "name=${SBOM%.spdx.json}.cdx.json" >> "$GITHUB_OUTPUT"
+    - name: SBOM of the source (CycloneDX)
+      uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+      with:
+        path: .
+        format: cyclonedx-json
+        output-file: ${{ inputs.dir }}/${{ steps.cdx.outputs.name }}
         upload-artifact: false
         upload-release-assets: false
     - name: Build provenance of every file

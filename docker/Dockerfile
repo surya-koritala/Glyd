@@ -68,3 +68,27 @@ VOLUME ["/home/glyd/.cache"]
 EXPOSE 8000
 ENTRYPOINT ["glyd"]
 CMD ["--help"]
+
+# The same image on CUDA 13's base, with cuBLAS 13 (`:VERSION-cuda13`), for a platform whose nodes carry CUDA 13's libraries and want them from the image:
+# the engine's kernels of both CUDA versions are in the release's tarball, and the driver of the node decides which load. The default image stays CUDA 12.9's.
+FROM nvidia/cuda:13.0.3-base-ubuntu24.04@sha256:7c7413a56200486f71f181cad9310f6fd31b6bb21816ade15fc9c1e1e927a5c1 AS gpu-cuda13
+ARG GLYD_VERSION
+LABEL org.opencontainers.image.title="glyd" \
+      org.opencontainers.image.description="Glyd: compressed LLM inference (the engine and the compression program), from the release's signed tarballs" \
+      org.opencontainers.image.source="https://github.com/surya-koritala/Glyd" \
+      org.opencontainers.image.url="https://getglyd.com" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${GLYD_VERSION}"
+COPY --from=fetch /out/gpu/ /usr/local/lib/glyd/
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates libcublas-13-0 > /dev/null && rm -rf /var/lib/apt/lists/* && ldconfig \
+ && ln -s /usr/local/lib/glyd/glyd /usr/local/lib/glyd/glyd-engine /usr/local/lib/glyd/glyd-store /usr/local/bin/ \
+ && useradd --create-home --uid 10001 --shell /usr/sbin/nologin glyd \
+ && mkdir -p /home/glyd/.cache && chown glyd:glyd /home/glyd/.cache
+ENV NVIDIA_DISABLE_REQUIRE=1 \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+USER glyd
+WORKDIR /home/glyd
+VOLUME ["/home/glyd/.cache"]
+EXPOSE 8000
+ENTRYPOINT ["glyd"]
+CMD ["--help"]
