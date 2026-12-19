@@ -6206,7 +6206,15 @@ pub(crate) mod tests {
             let p = Pool::new(
                 Box::new(Filed(f.clone(), dir.clone())),
                 Box::new(NoProbe),
-                Config { keep_alive: Some(Duration::ZERO), max_loaded: 8, margin: 0, wait_for_room: Duration::ZERO, autoload: true, max_queue: None, busy_timeout: None },
+                Config {
+                    keep_alive: Some(Duration::ZERO),
+                    max_loaded: 8,
+                    margin: 0,
+                    wait_for_room: Duration::ZERO,
+                    autoload: true,
+                    max_queue: None,
+                    busy_timeout: None,
+                },
             )
             .with_sleep(budget);
             (f, p)
