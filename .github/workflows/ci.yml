@@ -1590,7 +1590,9 @@ jobs:
   fuzz:
     name: Fuzz ${{ matrix.target }}
     needs: [changes, fuzz-build]
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
+    # (the nightly's ten minutes a target stay off the project's AWS machine: eighteen of them held its five build runners for 45 minutes on 2026-12-19
+    # and a landing batch waited that long behind them. GitHub's machines run them side by side; a pull request's minute a target runs on AWS as the rest)
+    runs-on: ${{ needs.changes.outputs.nightly != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.AWS_RUNNERS && fromJSON(needs.changes.outputs.cpu || '"ubuntu-latest"') || 'ubuntu-latest' }}  # (the project's AWS machine where AWS_RUNNERS is set and one is online; never for a fork)
     timeout-minutes: 90
     strategy:
       fail-fast: false
