@@ -2421,9 +2421,8 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
                 if let Some(all) = view.as_ref().and_then(|v| v.as_array()) {
                     let serving: Vec<bool> = (0..stages)
                         .map(|k| {
-                            all.iter().any(|n| {
-                                n["node"] == nodes[k].as_str() && n["schedulable"] == true
-                            })
+                            all.iter()
+                                .any(|n| n["node"] == nodes[k].as_str() && n["schedulable"] == true)
                         })
                         .collect();
                     for line in health.heard(&serving, &places, Instant::now()) {
@@ -2916,20 +2915,36 @@ mod tests {
     /// three in a row it is, once; back, it is said to be back with the time it was out.
     #[test]
     fn a_stage_that_stops_answering_and_one_that_is_back_are_each_said_once() {
-        let places = vec!["this machine (10.0.0.1), layers 0..12".to_string(), "machine 2 (10.0.0.2), layers 12..24".to_string()];
+        let places = vec![
+            "this machine (10.0.0.1), layers 0..12".to_string(),
+            "machine 2 (10.0.0.2), layers 12..24".to_string(),
+        ];
         let mut h = Health::new(2);
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
         assert!(h.heard(&[true, true], &places, at(0)).is_empty());
         assert!(h.heard(&[true, false], &places, at(5)).is_empty());
-        assert!(h.heard(&[true, true], &places, at(10)).is_empty(), "one view missed says nothing");
+        assert!(
+            h.heard(&[true, true], &places, at(10)).is_empty(),
+            "one view missed says nothing"
+        );
         assert!(h.heard(&[true, false], &places, at(15)).is_empty());
         assert!(h.heard(&[true, false], &places, at(20)).is_empty());
         let out = h.heard(&[true, false], &places, at(25));
         assert_eq!(out.len(), 1);
-        assert!(out[0].starts_with("NOT ANSWERING: machine 2 (10.0.0.2), layers 12..24.") && out[0].contains("503"), "{out:?}");
-        assert!(h.heard(&[true, false], &places, at(30)).is_empty(), "said once");
-        assert_eq!(h.heard(&[true, true], &places, at(66)), ["BACK: machine 2 (10.0.0.2), layers 12..24 serves again after 41 s"]);
+        assert!(
+            out[0].starts_with("NOT ANSWERING: machine 2 (10.0.0.2), layers 12..24.")
+                && out[0].contains("503"),
+            "{out:?}"
+        );
+        assert!(
+            h.heard(&[true, false], &places, at(30)).is_empty(),
+            "said once"
+        );
+        assert_eq!(
+            h.heard(&[true, true], &places, at(66)),
+            ["BACK: machine 2 (10.0.0.2), layers 12..24 serves again after 41 s"]
+        );
         assert!(h.heard(&[true, true], &places, at(70)).is_empty());
         // (both out at once: a line each)
         for s in [75, 80] {
@@ -2937,7 +2952,6 @@ mod tests {
         }
         assert_eq!(h.heard(&[false, false], &places, at(85)).len(), 2);
     }
-
 
     /// #1316, the third run: a blocked stage port was named 93 s after `up`, the path tried for
     /// the whole minute. A place that does not answer three times in a row is named at once; one
