@@ -115,6 +115,14 @@ a model does, `glyd ps` shows each (`NAME (replica 2 of 4)`), and the model's na
 replicas are not names of their own. What a replica holds of a conversation (its cache) is its own: a conversation's next turn may go to another
 replica and run its prompt again there.
 
+A streamed chat (`/v1/chat/completions` with `"stream": true`) of a model with replicas goes on where its replica ends before the reply does (its
+program died, or was ended at its drain time): another replica is asked for the rest, from the text already sent, and its events follow on the same
+stream under the reply's id, so the client sees no gap and no event twice. A request is sent again at most twice. A greedy reply (`temperature` 0)
+goes on as one replica would have written it; a sampled one goes on from the same text with draws of its own, the seed's draws not carried over. Not
+continued, and cut as before: a reply with tool calls or reasoning text, a request with a grammar or `response_format`, several choices (`n`),
+log-probabilities, and the other routes. `max_tokens` is brought down by the pieces already sent, which is the tokens sent or close to it; the usage a
+continued reply reports is the last replica's (its prompt holds the text sent before).
+
 ## Another program on the GPU
 
 A loaded model shares the GPU with whatever else runs (a game, another engine). Where another program takes GPU memory and leaves less than 512 MiB free,
