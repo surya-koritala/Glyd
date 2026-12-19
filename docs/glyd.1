@@ -226,6 +226,8 @@ Flags:
 .br
 \-\-min\-p X
 .br
+\-\-min\-read\-rate BYTES
+.br
 \-\-no\-think
 .br
 \-\-offline
@@ -301,6 +303,8 @@ Flags:
 \-\-waiting\-timeout SECS
 .br
 \-\-watchdog\-timeout SECS
+.br
+\-\-write\-deadline\-max SECS
 .br
 \-\-yes
 .br
@@ -1329,6 +1333,9 @@ the most bytes decoding a request's images and clips of audio may hold at once, 
 .B \-\-min\-p X
 the default min_p of a request that names none
 .TP
+.B \-\-min\-read\-rate BYTES
+the slowest reader an answer of a stated length is written whole for, in bytes a second: an answer is cut once it has been held for its length at this rate (and a minute at least); 0: no deadline for the whole of an answer
+.TP
 .B \-\-models\-memory\-margin N
 the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)
 .TP
@@ -1454,6 +1461,9 @@ a sequence that has waited this long for its turn and not run is ended 503, `Req
 .TP
 .B \-\-watchdog\-timeout SECS
 a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off
+.TP
+.B \-\-write\-deadline\-max SECS
+the most seconds the whole of an answer of a stated length may take to write, whatever its length (see \-\-min\-read\-rate); 0: no ceiling
 .TP
 .B \-\-yes
 take the steps a level that does not load as asked needs, without asking
