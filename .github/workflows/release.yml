@@ -1260,8 +1260,8 @@ jobs:
           rc=0; out=$(glyd doctor 2>&1) || rc=$?
           echo "$out" | head -4
           if [ "$RUNNER_OS" = macOS ] && grep -q '^engine: linked' <<< "$(glyd --version)"; then
-            # (the Mac's release tarball has the engine linked: doctor says the CPU backend runs the models, exit 0)
-            [ "$rc" = 0 ] && grep -q 'models run on the CPU backend' <<< "$out" || { echo "::error::glyd doctor (exit $rc) did not say the CPU backend runs the models"; exit 1; }
+            # (the Mac's release tarball has the engine linked: doctor's GPU line says that the Metal backend or the CPU backend runs the models, exit 0)
+            [ "$rc" = 0 ] && grep -qE '^  GPU +(none the engine runs on|.*dense models run on it)' <<< "$out" || { echo "::error::glyd doctor (exit $rc): no GPU line of the Metal or the CPU backend"; exit 1; }
           else
             # (the compression program alone: doctor says where the engine is and how to get it, exit 127)
             [ "$rc" = 127 ] && grep -qE 'not installed here.*https://getglyd.com/install.sh' <<< "$out" || { echo "::error::glyd doctor (exit $rc) did not say how to get the engine"; exit 1; }
