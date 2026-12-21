@@ -161,6 +161,38 @@ Each restarted stage's first heartbeat starts a new registry epoch (the coordina
 restart every 6 seconds), which withdraws every other stage's standing until its next heartbeat;
 `up` prints READY only once one view of the registry would schedule every stage.
 
+### A machine lost, and one that is back
+
+The first machine reads every machine's standing every 5 seconds. A machine whose daemon has not
+answered for 30 seconds is lost (a stage that loads, or whose engine is started again, still
+answers). `up` then asks its engine for a plan of the machines left, at the level it was started
+with (or the best they hold, where none was named), from the GPUs they reported as they joined:
+
+- With a plan, it is given to every machine left over the cluster's channel as the next revision.
+  Each checks it as it checked the first one, stops its stage and serves its new layers. The
+  coordinator takes the new plan while it runs: the API, its tokens and the web UI stay as they
+  were, and requests are answered 503 with Retry-After until every stage of the plan is ready.
+  Each machine keeps its ports, whatever stage it serves; its data ports are then reached from
+  another machine than before.
+- With none (the machines left do not hold the model, or only the first is left), it says so once.
+  The plan before stays and serves again when its machines are back.
+
+A lost machine that answers again (its `join` still ran, or was started again with the same
+`--state-dir`) is told it is not in the plan. It frees its GPU and waits. Once it has answered for
+a minute, and ten minutes after the last plan, the cluster is planned again with it; where another
+machine is lost before that, with it at once. Every stage loads again for a plan, so requests that
+run then end.
+
+`up.json` keeps the plan and every machine `up` started with, so `up` started again serves the
+last plan. Started again with a machine missing, it plans without it once the wait for that
+machine ends. A setup saved before this keeps its first plan.
+
+The coordinator itself is one of the daemons `up` runs: if it ends on its own, `up` starts it
+again (as it does a stage; three times in ten minutes at most). The stages stay loaded and take
+its new epoch with their next heartbeats. The web UI has a new link then; the API and its tokens
+are the same. The machine that runs `up` is still the one the cluster cannot lose: with it goes
+its first stage, the API and the coordinator.
+
 Stage addresses must be private LAN addresses. Machines on public addresses, such as cloud pods,
 need a private network first.
 
