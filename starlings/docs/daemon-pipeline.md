@@ -192,9 +192,11 @@ prompt and those tokens as one prompt, and the answer goes on after them:
 - a stream says `: waiting` (a comment, which a reader of events skips) at once and every 10
   seconds; the text that follows continues it, and the usage counts the answer as one;
 - the draws are those of an unbroken answer: each is made from the seed and the token's place in
-  the answer. The tokens so far are run again as a prompt is, in chunks: at a level whose chunks
-  give the same numbers as its single steps (linnet) the answer is the same one, at another it may
-  take another turn, as any rerun of a longer prompt may;
+  the answer. The tokens so far are run again as a prompt is, in chunks, whose last bits are not
+  always those of single steps: the answer is often the same one, and may take another turn where
+  two tokens are nearly as likely, as any rerun of a longer prompt may. Over three 24 GB cards a
+  30B model's greedy answer of 200 tokens was the same after an engine was killed at linnet and
+  after a machine was at kestrel, and took another turn in the two other cases;
 - it waits 300 seconds at most in all (`resume_seconds` in the pipeline's record; 0, or a record
   without it, ends the request at once as before), and goes on twice at most, so that a request
   that itself stops an engine does not stop it again and again;
