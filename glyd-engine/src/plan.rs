@@ -4557,6 +4557,81 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
     }
 }
 
+/// The commands that run a plan as `fit` planned it (#194): the server's on one computer, the cluster's where the machines are a cluster's
+/// (`Machine::cluster`), and the Helm chart's values for one pod. Each names the level, the context and the users of the plan, and the GPUs and the
+/// cuts where the plan spreads the model over several GPUs of one computer, so that what loads is the plan and not what a later look at the
+/// machine chooses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Launch {
+    pub serve: Option<String>,
+    pub cluster: Option<String>,
+    pub helm: Option<String>,
+}
+
+impl Launch {
+    /// None where the plan has no loader's figures (an estimate alone) or runs nowhere (no GPU and no backend said).
+    pub fn of(given: &str, c: &Candidate, m: &Machine) -> Option<Launch> {
+        let lp = c.load.as_ref().filter(|l| l.context > 0)?;
+        let model = format!("{}:{}", levels::split_tag(given).0, lp.level);
+        let quoted = if model.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+".contains(ch)) {
+            model.clone()
+        } else {
+            format!("'{}'", model.replace('\'', "'\\''"))
+        };
+        let base = format!("{quoted} --context {} --users {}", lp.context, lp.users);
+        let list = |v: &[String]| v.join(",");
+        // (the GPUs and the cuts, where the plan uses more than one of a computer's, or one that is not the first)
+        let place = match lp.spread.as_ref() {
+            Some(sp) if !sp.across && sp.devices.len() > 1 => {
+                format!(
+                    " --split {} --devices {}",
+                    list(&sp.cuts.iter().map(usize::to_string).collect::<Vec<_>>()),
+                    list(&sp.devices.iter().map(i32::to_string).collect::<Vec<_>>())
+                )
+            }
+            Some(sp) if !sp.across && sp.devices.len() == 1 && m.devices.len() > 1 => format!(" --devices {}", sp.devices[0]),
+            _ => String::new(),
+        };
+        if m.name == CLUSTER_NAME {
+            let stages = lp.spread.as_ref().map_or(1, |sp| sp.devices.len());
+            let cluster =
+                (stages > 1).then(|| format!("glyd cluster up --model {quoted} --machines {stages} --context {} --sessions {}", lp.context, lp.users));
+            return Some(Launch { serve: None, cluster, helm: None });
+        }
+        let gpus = lp.spread.as_ref().map_or(m.devices.len().min(1), |sp| sp.devices.len());
+        let extra = if place.is_empty() {
+            String::new()
+        } else {
+            let words: Vec<String> = place.split_whitespace().map(|w| format!("\"{w}\"")).collect();
+            format!(" --set-json 'server.extraArgs=[{}]'", words.join(","))
+        };
+        let helm = (gpus > 0).then(|| {
+            format!("helm install glyd deploy/helm/glyd --set model.name={quoted} --set model.context={} --set model.users={} --set gpu.count={gpus}{extra} --set apiKey.secretName=SECRET", lp.context, lp.users)
+        });
+        Some(Launch { serve: Some(format!("glyd serve {base}{place}")), cluster: None, helm })
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({"serve": self.serve, "cluster": self.cluster, "helm": self.helm})
+    }
+
+    /// The lines `fit` prints: none where there is nothing to run.
+    pub fn text(&self) -> String {
+        let lines: Vec<String> = [
+            ("on this computer", &self.serve),
+            ("on the first machine (the others: glyd cluster join)", &self.cluster),
+            ("on Kubernetes, one pod (as a LeaderWorkerSet of such pods: add --set leaderWorkerSet.enabled=true)", &self.helm),
+        ]
+        .into_iter()
+        .filter_map(|(what, c)| c.as_ref().map(|c| format!("  {what}: {c}\n")))
+        .collect();
+        match lines.is_empty() {
+            true => String::new(),
+            false => format!("To run this plan:\n{}", lines.concat()),
+        }
+    }
+}
+
 /// `fit`'s words for its arguments, both forms (the guide's calculator shows both: src/calculator.rs).
 pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal> {
     // (a machine of Apple GPUs alone, a cluster of Macs: each a stage on the Metal backend)
@@ -4600,8 +4675,16 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     if let Some(pl) = placement_json(p.chosen.as_ref(), &f.machine, f.shape.layers) {
         v["placement_gpus"] = pl;
     }
+    // (#194: the commands that run the chosen plan as it is planned: `glyd serve`, `glyd cluster up` where the machines are a cluster's, the chart's)
+    let launch = p.chosen.as_ref().and_then(|c| Launch::of(&given, c, &f.machine));
+    if let Some(l) = &launch {
+        v["launch"] = l.json();
+    }
     let mut s = text(&given, &f.shape, &f.machine, p);
     s += &placement_text(p.chosen.as_ref(), &f.machine, f.shape.layers);
+    if let Some(l) = &launch {
+        s += &l.text();
+    }
     s += &host_text(p, &f.machine, f.margin);
     if let Some(l) = &load {
         s += &format!("Load mode {}: {}.\n", mode.name(), l.text());

@@ -568,6 +568,34 @@ fn a_machine_of_several_gpus_is_one_placement() {
                 && !words.contains("GPU 0"),
             "{words}"
         );
+        // (#194: the commands that run the plans as planned: the cluster's for the machines, the server's with its cuts and GPUs for two cards of
+        // one computer, the chart's; one GPU of one computer names neither cuts nor GPUs)
+        let l = Launch::of(&q9, &c, &f.machine).unwrap();
+        assert_eq!(
+            l.cluster.as_deref(),
+            Some(format!("glyd cluster up --model {q9}:penguin --machines 2 --context {} --sessions {}", lpc.context, lpc.users).as_str())
+        );
+        assert!(l.serve.is_none() && l.helm.is_none() && l.text().starts_with("To run this plan:\n  on the first machine"), "{l:?}");
+        let two = planned(&args(&["fit", &format!("{q9}:penguin"), "--machine", &geforce16])).unwrap();
+        let (c2, m2) = (two.plan.chosen.clone().unwrap(), two.machine.clone());
+        let (l2, sp2) = (Launch::of(&q9, &c2, &m2).unwrap(), c2.load.as_ref().unwrap().spread.clone().unwrap());
+        let serve = l2.serve.clone().unwrap();
+        assert!(
+            serve.starts_with(&format!("glyd serve {q9}:penguin --context ")) && serve.ends_with(&format!(" --split {} --devices 0,1", sp2.cuts[0])),
+            "{serve}"
+        );
+        let helm = l2.helm.clone().unwrap();
+        assert!(
+            helm.contains("--set gpu.count=2") && helm.contains(&format!("server.extraArgs=[\"--split\",\"{}\",\"--devices\",\"0,1\"]", sp2.cuts[0])),
+            "{helm}"
+        );
+        assert_eq!(l2.json()["serve"].as_str(), Some(serve.as_str()));
+        let one = planned(&args(&["fit", &format!("{q9}:penguin"), "--machine", "rtx4090"])).unwrap();
+        let l1 = Launch::of(&q9, one.plan.chosen.as_ref().unwrap(), &one.machine).unwrap();
+        assert!(
+            !l1.serve.as_deref().unwrap().contains("--devices") && l1.helm.as_deref().unwrap().contains("--set gpu.count=1") && l1.cluster.is_none(),
+            "{l1:?}"
+        );
         let big = planned(&args(&["fit", &format!("{q9}:penguin"), "--cluster", "48,48,48"])).unwrap();
         let cb = big.plan.chosen.clone().unwrap();
         let wb = placement_text(Some(&cb), &big.machine, big.shape.layers);
