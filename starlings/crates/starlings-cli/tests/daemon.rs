@@ -3649,7 +3649,7 @@ fn test_ports(count: u32) -> u16 {
     const FIRST: u32 = 20_000;
     const BLOCK: u32 = 1_000;
     const BLOCKS: u32 = 12; // 20000..32000
-    const MOST: u32 = 40;
+    const MOST: u32 = 48;
     assert!((1..=MOST).contains(&count));
     static CLAIM: OnceLock<(u32, TcpListener)> = OnceLock::new();
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -6313,6 +6313,17 @@ fn pipeline_fake_engine_a_lost_machine_is_planned_without_and_with_again() {
     onboarding_with(3, Tamper::Lost);
 }
 
+/// #582: the machine that runs `up` is killed: its standby, machine 2, coordinates in its place,
+/// with the API and its token as they were. The first machine, started again, gives no answer of
+/// its own: it follows, is planned with again, and stands by; and coordinates again where machine
+/// 2 is killed in its turn.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; three interactive processes"]
+fn pipeline_fake_engine_a_standby_coordinates_where_the_first_machine_is_lost() {
+    onboarding_with(3, Tamper::Standby);
+}
+
 /// Kills, at once, every process whose command line names `dir` as its state directory.
 #[cfg(all(feature = "test-backend", unix))]
 fn kill_all_of(dir: &Path) {
@@ -6423,10 +6434,152 @@ fn lose_a_machine<P>(
     }
 }
 
+/// `Tamper::Standby`'s part once three machines serve. `states` and `logs`: each machine's;
+/// `start` starts one again (its front at a port of its own, where it says so); `ask(front)` asks
+/// a machine's API with the token `up` gave.
+#[cfg(all(feature = "test-backend", unix))]
+fn stand_in<P>(
+    states: &[PathBuf],
+    logs: &[PathBuf],
+    fronts: [u16; 2],
+    ask: impl Fn(u16) -> String,
+    start: impl Fn(usize, &Path) -> P,
+) {
+    let said = |machine: usize, words: &str, times: usize| {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while log_text(&logs[machine]).matches(words).count() < times {
+            let all: Vec<String> = (0..3)
+                .flat_map(|k| {
+                    let dir = &states[k];
+                    ["coordinator", "stage0", "stage"]
+                        .map(|d| dir.join(d).join("daemon.log"))
+                        .into_iter()
+                        .chain([logs[k].clone()])
+                })
+                .map(|l| {
+                    let text = log_text(&l);
+                    let tail: Vec<&str> = text.lines().rev().take(25).collect();
+                    let tail: Vec<&str> = tail.into_iter().rev().collect();
+                    format!("== {}\n{}", l.display(), tail.join("\n"))
+                })
+                .collect();
+            assert!(
+                Instant::now() < deadline,
+                "machine {} never said {words:?} {times} times\n{}",
+                machine + 1,
+                all.join("\n")
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let served = |front: u16| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let reply = ask(front);
+            if sse_text(&reply) == "ffffffff" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "not served: {reply}");
+            thread::sleep(Duration::from_millis(300));
+        }
+    };
+    let duties = |machine: usize| {
+        let nodes = Command::new(BIN)
+            .arg("--state-dir")
+            .arg(states[machine].join("coordinator"))
+            .args(["cluster", "nodes"])
+            .output()
+            .unwrap();
+        let nodes = String::from_utf8_lossy(&nodes.stdout).into_owned();
+        let nodes: serde_json::Value =
+            serde_json::from_str(nodes.strip_prefix("NODES: ").unwrap_or_default().trim())
+                .unwrap_or_default();
+        let duty = |state: &Path, stage: &str| {
+            let config = fs::read(state.join(stage).join("config.json")).unwrap();
+            let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+            let mut own = nodes.as_array().unwrap().iter();
+            let own = own.find(|n| n["node"] == config["node"]).unwrap();
+            own["duty"].clone()
+        };
+        [
+            duty(&states[0], "stage0"),
+            duty(&states[1], "stage"),
+            duty(&states[2], "stage"),
+        ]
+    };
+    said(1, "STANDING BY to coordinate the cluster", 1);
+    assert_eq!(
+        duties(0),
+        [
+            "coordinator".into(),
+            "standby".into(),
+            serde_json::Value::Null
+        ]
+    );
+    // (what the coordinator holds is copied with the standby's next heartbeat, the token `up` made
+    // last too)
+    let written = |file: PathBuf| fs::metadata(file).and_then(|m| m.modified()).unwrap();
+    let token = written(states[0].join("coordinator/token.json"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while written(states[1].join("stage/coordinator-copy.json")) <= token {
+        assert!(Instant::now() < deadline, "the token was not copied");
+        thread::sleep(Duration::from_millis(100));
+    }
+    thread::sleep(Duration::from_millis(500));
+    kill_all_of(&states[0]);
+    let lost = Instant::now();
+    said(1, "TAKING OVER: ", 1);
+    eprintln!("took over after {:?}", lost.elapsed());
+    said(1, "PLANNING AGAIN with this machine, machine 3 ", 1);
+    said(1, "READY: open ", 1);
+    served(fronts[0]);
+    eprintln!("served again after {:?}", lost.elapsed());
+    // The first machine is back, and starts as it stopped: as the coordinator.
+    let first = start(0, &logs[0]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !log_text(&logs[0]).contains("Another machine coordinates the cluster now") {
+        let reply = ask(fronts[1]);
+        assert!(!reply.contains("data: "), "two coordinators: {reply}");
+        assert!(
+            Instant::now() < deadline,
+            "it does not follow: {}",
+            log_text(&logs[0])
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    said(0, "STANDING BY to coordinate the cluster", 1);
+    said(
+        1,
+        "PLANNING AGAIN with machine 1 (127.0.0.1), this machine, machine 3 ",
+        1,
+    );
+    said(1, "READY again.", 1);
+    served(fronts[0]);
+    assert_eq!(
+        duties(1),
+        [
+            "standby".into(),
+            "coordinator".into(),
+            serde_json::Value::Null
+        ]
+    );
+    kill_all_of(&states[1]);
+    said(0, "TAKING OVER: ", 1);
+    said(0, "READY: open ", 1);
+    served(fronts[1]);
+    // (started again, it goes on as what it is now: machine 2 follows)
+    let second = start(1, &logs[1]);
+    said(1, "Another machine coordinates the cluster now", 1);
+    said(1, "STANDING BY to coordinate the cluster", 1);
+    drop((first, second));
+}
+
 #[cfg(all(feature = "test-backend", unix))]
 #[derive(Clone, Copy, PartialEq)]
 enum Tamper {
     None,
+    /// #582: the coordinator's machine is killed, which has a standby.
+    Standby,
     /// #200: a machine is killed, and started again.
     Lost,
     Level,
@@ -6676,7 +6829,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
     // ... at offsets (up to 32) from a base a test build moves: this binary's own ports, so that
     // jobs running side by side on one machine do not meet on 9741
-    let base = test_ports(40).to_string();
+    let base = test_ports(48).to_string();
     // Nested state paths must still fit the Unix socket path bound on macOS.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -6758,8 +6911,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             .args(["up", "--model", named])
             .args(["--machines", &machines.to_string(), "--host", "127.0.0.1"])
             .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"]);
-        if tamper == Tamper::Lost {
+        if matches!(tamper, Tamper::Lost | Tamper::Standby) {
             cmd.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
+        }
+        if tamper == Tamper::Standby {
+            cmd.args(["--standby", "2"]);
         }
         cmd
     };
@@ -6816,7 +6972,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             let mut joining = Command::new(BIN);
             // (the last machine's plan changed on its way, where the test says so)
             let change = match tamper {
-                Tamper::None | Tamper::LoneRestart | Tamper::Lost => None,
+                Tamper::None | Tamper::LoneRestart | Tamper::Lost | Tamper::Standby => None,
                 Tamper::Level => {
                     Some(serde_json::json!({"/form": {"level": "kestrel", "layout": "i6"}}))
                 }
@@ -6826,6 +6982,9 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             if tamper == Tamper::Lost && k == 1 {
                 fs::create_dir_all(gate_of(&state)).unwrap();
                 joining.env("STARLINGS_TEST_PHASE_GATE", gate_of(&state));
+            }
+            if tamper == Tamper::Standby {
+                joining.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
             }
             if let Some(change) = change.filter(|_| k + 1 == machines) {
                 joining.env("STARLINGS_TEST_PLAN_CHANGE", change.to_string());
@@ -6993,8 +7152,9 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         .unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(state.join("up.json")).unwrap()).unwrap();
-        let chat = format!("127.0.0.1:{}", base.parse::<u16>().unwrap() + 9);
-        let ask = |content: &str, tokens: u32| {
+        let front = base.parse::<u16>().unwrap() + 9;
+        let ask_at = |front: u16, content: &str, tokens: u32| {
+            let chat = format!("127.0.0.1:{front}");
             let body = serde_json::to_vec(&serde_json::json!({"model": saved["manifest"],
                 "messages": [{"role": "user", "content": content}], "max_tokens": tokens,
                 "temperature": 0.0, "top_p": 1.0, "seed": 1, "stream": true}))
@@ -7008,9 +7168,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 .unwrap();
             write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {chat}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", token.bearer(), body.len()).unwrap();
             socket.write_all(&body).unwrap();
-            socket.read_to_string(&mut reply).unwrap();
+            // (where the coordinator is killed as it answers, the connection ends as it may)
+            let _ = socket.read_to_string(&mut reply);
             reply
         };
+        let ask = |content: &str, tokens: u32| ask_at(front, content, tokens);
         let reply = ask("hello", 8);
         // (the daemons' logs, where the answer is not whole)
         let logs = || {
@@ -7068,6 +7230,45 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                         .stdin(std::process::Stdio::piped())
                         .stdout(peer_log.try_clone().unwrap())
                         .stderr(peer_log)
+                        .spawn()
+                        .unwrap())
+                },
+            );
+            return;
+        }
+        if tamper == Tamper::Standby {
+            // (two coordinators on one test machine: the first's front moves as it starts again)
+            let moved = test_ports(2);
+            let states = [state.clone(), peer_state(1), peer_state(2)];
+            let logs = [log_path.clone(), peers[0].1.clone(), peers[1].1.clone()];
+            stand_in(
+                &states,
+                &logs,
+                [front, moved],
+                |front| ask_at(front, "hello", 8),
+                |machine, log| {
+                    let out = fs::File::create(log).unwrap();
+                    let mut again = if machine == 0 {
+                        let mut again = command();
+                        again.env("STARLINGS_TEST_FRONT_PORT", moved.to_string());
+                        again
+                    } else {
+                        let mut again = Command::new(BIN);
+                        again
+                            .env("PATH", &path)
+                            .env("STARLINGS_TEST_PORT_BASE", &base)
+                            .env("STARLINGS_TEST_REPLAN_SECONDS", "8")
+                            .env("HF_HUB_CACHE", &cache)
+                            .arg("--state-dir")
+                            .arg(peer_state(machine as u32))
+                            .args(["join", "--model", joined[machine - 1], "--engine", BIN])
+                            .args(["--yes"]);
+                        again
+                    };
+                    Up(again
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(out.try_clone().unwrap())
+                        .stderr(out)
                         .spawn()
                         .unwrap())
                 },

@@ -115,8 +115,12 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
   itself and serves the next request; after four stops in ten minutes it ends, and its machine's `join` is started again.
 - With three machines or more, one that stops answering for 30 seconds is planned without: the machines left load its layers
   between them, where they hold the model, and requests are served again (503 with `Retry-After` meanwhile). An answer that
-  had begun waits and goes on where it was. The machine is planned with again once it is back. The first machine, which runs
-  `up`, is the one the cluster cannot lose.
+  had begun waits and goes on where it was. The machine is planned with again once it is back.
+- `up --standby 2` names machine 2 to coordinate where the first machine itself is lost: once more than half of the machines
+  no longer hear the first one, machine 2 plans the cluster again over those left and serves the same API with the same
+  token on its own 127.0.0.1:9750. The first machine, started again, follows it and stands by. The standby holds a copy of the
+  cluster's keys, so name a machine you trust as the first ([how it works](https://github.com/surya-koritala/Glyd/blob/main/starlings/docs/standby.md)).
+  Without `--standby` the first machine is the one the cluster cannot lose.
 - The chat listener on 127.0.0.1 takes 18 connections at once from all local callers together (what two sessions and the
   queue hold); one more is answered 503 with `Retry-After`.
 - The machines need one LAN with private addresses, and a request crosses every machine in a ring: the last stage sends to the

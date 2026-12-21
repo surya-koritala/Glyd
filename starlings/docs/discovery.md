@@ -42,7 +42,8 @@ deadline and two-to-three-second delay. Success sticks to that address; failure
 advances to the next address on the next heartbeat. All addresses must authenticate
 the same enrolled coordinator. Up to four unreachable routes can delay reconnection;
 they cannot extend six-second authority/resource expiry or existing work leases.
-This is alternate network paths to one coordinator, not coordinator failover.
+This is alternate network paths to one coordinator. A cluster with [a standby](standby.md) adds the
+standby's address to them.
 
 Policy permits IPv4 loopback, RFC 1918 private and link-local addresses, plus IPv6
 loopback, unique-local and scoped link-local addresses. IPv6 link-local requires a
