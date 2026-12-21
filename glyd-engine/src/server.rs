@@ -4587,8 +4587,9 @@ fn guarded(path: &str) -> bool {
 /// Cohere's embedding route, as vLLM serves it (`embeddings::cohere`).
 pub(crate) const COHERE_EMBED: &str = "/v2/embed";
 
-const POOLING: &str = "Glyd serves an embedding model's vectors at POST /v1/embeddings (and Cohere's /v2/embed and Ollama's /api/embed), and a \
-     reranker's scores at POST /v1/rerank, /score and /classify: it has no raw pooling or generative scoring route.";
+const POOLING: &str = "Glyd serves an embedding model's vectors at POST /v1/embeddings (and Cohere's /v2/embed and Ollama's /api/embed), a \
+     reranker's scores at POST /v1/rerank, /score and /classify, and a text model's label-token scores at POST /v1/score with label_token_ids: it \
+     has no raw pooling route.";
 const AUDIO: &str = "Glyd serves text and images in: it has no audio, transcription or realtime API.";
 const PICTURES: &str = "Glyd writes text: it makes no images or videos.";
 const ADAPTERS: &str = "Glyd loads a LoRA adapter while it runs from its own adapter directory by name (POST /v1/load_lora_adapter with lora_name, glyd serve MODEL --lora-dir DIR), not from tensors in a request.";
@@ -7475,6 +7476,92 @@ pub(crate) mod tests {
         assert!(slow(None).contains(": waiting"));
         let off = slow(Some(0));
         assert!(!off.contains(": waiting") && off.ends_with("data: [DONE]\n\n"), "{off}");
+    }
+
+    /// #1089, SGLang's `/v1/score` of a model that writes text: each item's row is its label tokens' probabilities as the next token after the query
+    /// and the item (the fake's row: 10 for the token it writes, 5 for the one after it, -5 for every other), the item first where asked, a list of
+    /// labels for all or one an item; with `apply_softmax` the labels' own shares at the temperature; the log-probabilities where asked; the usage
+    /// the prompts' tokens; SGLang's answer's keys. Refusals in words, SGLang's where it has them.
+    #[test]
+    fn a_text_models_label_tokens_are_scored_as_sglang_scores_them() {
+        let addr = serve_fake(Fake::new(64, 32), None, 4);
+        let lse = (10f64.exp() + 5f64.exp() + 2046.0 * (-5f64).exp()).ln();
+        // (the token the fake writes after a prompt of these ids)
+        let next = |ids: &[u32]| -> u64 {
+            let q = format!(r#"{{"prompt":{ids:?},"max_tokens":1,"temperature":0,"return_token_ids":true}}"#);
+            at(&json::parse(&call(addr, "/v1/completions", &q).1).unwrap(), &["choices", "0", "token_ids", "0"]).as_u64().unwrap()
+        };
+        let (a, b, first) = (next(&[3, 4, 5, 9]), next(&[3, 4, 5, 9, 2]), next(&[9, 3, 4, 5]));
+        let rows = |v: &Value, k: &str| -> Vec<Vec<f64>> {
+            at(v, &[k]).as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(f64_of).collect()).collect()
+        };
+        let near = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9 * w.abs().max(1e-12) + 1e-12);
+        let p = |x: f64| (x - lse).exp();
+        // one list of labels for both items: the first item's chosen token, the one after it, and one that is neither
+        let other = (0..).find(|u| ![a, a + 1, b, b + 1].contains(u)).unwrap();
+        let q = format!(r#"{{"model":"fake","query":[3,4,5],"items":[[9],[9,2]],"label_token_ids":[{a},{},{other}],"return_token_logprobs":true}}"#, a + 1);
+        let (st, body) = call(addr, "/v1/score", &q);
+        assert_eq!(st, 200, "{body}");
+        let v = json::parse(&body).unwrap();
+        let logit_of = |u: u64, chosen: u64| {
+            if u == chosen {
+                10.0
+            } else if u == chosen + 1 {
+                5.0
+            } else {
+                -5.0
+            }
+        };
+        let want: Vec<Vec<f64>> = [a, b].iter().map(|&c| [a, a + 1, other].iter().map(|&u| p(logit_of(u, c))).collect()).collect();
+        let got = rows(&v, "scores");
+        assert!(near(&got[0], &want[0]) && near(&got[1], &want[1]), "{got:?} {want:?}");
+        assert!(near(&got[0], &[p(10.0), p(5.0), p(-5.0)]));
+        let lps = rows(&v, "token_logprobs");
+        assert!(near(&lps[0], &[10.0 - lse, 5.0 - lse, -5.0 - lse]), "{lps:?}");
+        assert_eq!(
+            (at(&v, &["object"]).as_str(), at(&v, &["usage", "prompt_tokens"]).as_u64(), at(&v, &["model"]).as_str()),
+            (Some("scoring"), Some(9), Some("fake"))
+        );
+        assert!(matches!(at(&v, &["pooled_hidden_states"]), Value::Null));
+        // the labels' own shares at a temperature; a list of labels an item; the item first; the other path's name
+        let q = format!(r#"{{"query":[3,4,5],"items":[[9],[9,2]],"label_token_ids":[[{a},{other}],[{b},{}]],"apply_softmax":true,"temperature":2.0}}"#, b + 1);
+        let v = json::parse(&call(addr, "/score", &q).1).unwrap();
+        let share = |x: &[f64]| -> Vec<f64> {
+            let e: Vec<f64> = x.iter().map(|l| (l / 2.0).exp()).collect();
+            e.iter().map(|y| y / e.iter().sum::<f64>()).collect()
+        };
+        let got = rows(&v, "scores");
+        assert!(near(&got[0], &share(&[10.0, -5.0])) && near(&got[1], &share(&[10.0, 5.0])), "{got:?}");
+        assert!(matches!(at(&v, &["token_logprobs"]), Value::Null));
+        let q = format!(r#"{{"query":[3,4,5],"items":[[9]],"label_token_ids":[{first}],"item_first":true}}"#);
+        assert!(near(&rows(&json::parse(&call(addr, "/v1/score", &q).1).unwrap(), "scores")[0], &[p(10.0)]));
+        // a text query and a text item: the query's tokens with the tokenizer's special ones, the item's with none, joined
+        let v = json::parse(&call(addr, "/v1/score", r#"{"query":" w3 w4","items":" w9","label_token_ids":[1]}"#).1).unwrap();
+        assert_eq!((rows(&v, "scores").len(), at(&v, &["usage", "prompt_tokens"]).as_u64().is_some_and(|n| n >= 3)), (1, true), "{v:?}");
+        for (q, words) in [
+            (r#"{"query":[3],"items":[[9]],"label_token_ids":[1],"temperature":2.0}"#.to_string(), "temperature requires apply_softmax=True"),
+            (
+                r#"{"query":[3],"items":[[9]],"label_token_ids":[1],"apply_softmax":true,"temperature":0}"#.to_string(),
+                "temperature must be finite and greater than zero",
+            ),
+            (r#"{"query":[3],"items":[[9],[8]],"label_token_ids":[[1]]}"#.to_string(), "1 lists for 2 items"),
+            (r#"{"query":[3],"items":[[9]],"label_token_ids":[4000000]}"#.to_string(), "not in the vocabulary"),
+            (r#"{"query":[3],"items":[[9]],"label_token_ids":[]}"#.to_string(), "where a list has 1 to 256"),
+            (r#"{"items":[[9]],"label_token_ids":[1]}"#.to_string(), "query: the text"),
+            (format!(r#"{{"query":[3],"items":[[9],[8]],"label_token_ids":{:?}}}"#, vec![1u32; 257]), "257 tokens in a list, where a list has 1 to 256"),
+            (format!(r#"{{"query":[3],"items":[[9]],"label_token_ids":[{:?}]}}"#, vec![1u32; 300]), "300 tokens in a list"),
+            (r#"{"query":[3],"items":[],"label_token_ids":[1]}"#.to_string(), "items: a text"),
+            (r#"{"query":[3],"items":[[9]],"label_token_ids":[1],"query_embed_overrides":[[0.5]]}"#.to_string(), "embedding overrides are not served"),
+            (
+                r#"{"query":[3],"items":[[9]],"label_token_ids":[1],"return_pooled_hidden_states":true}"#.to_string(),
+                "not supported for a model that writes text",
+            ),
+            (format!(r#"{{"query":{:?},"items":[[9]],"label_token_ids":[1]}}"#, vec![3u32; 20000]), "maximum context length"),
+            (r#"{"text_1":"a","text_2":"b"}"#.to_string(), "is a model that writes text"),
+        ] {
+            let (st, body) = call(addr, "/v1/score", &q);
+            assert!(st == 400 && body.contains(words), "{q}: {st} {body}");
+        }
     }
 
     /// vLLM's `logprob_token_ids`: each place's log-probabilities list the chosen token's, then each id asked for once, in place of the likeliest, of the model's

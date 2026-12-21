@@ -10,6 +10,9 @@
 //! - vLLM's and SGLang's `/classify` and `/v1/classify`: each input's scores, one a label (`input` texts or token ids, or a chat's `messages` rendered by
 //!   the template); answered `{"data": [{"index", "label", "probs", "num_classes"}], ...}`.
 //!
+//! - SGLang's `/v1/score` of a model that writes text (`label_scores`): `query`, `items` and `label_token_ids`; each item's row is its label
+//!   tokens' probabilities as the next token after the query and the item, one pass a sequence and no decode.
+//!
 //! A reranker's pair is laid out as its release says (`PairForm::Messages`: a `query` and a `document` message through its chat template, tokenized with
 //! no special tokens added); its scores are its score head's, put through the release's activation unless the request asks for them raw (vLLM's
 //! `use_activation: false`, TEI's `raw_scores: true`). An embedding model scores a pair by the cosine of the two inputs' vectors, as vLLM's bi-encoder
@@ -301,12 +304,21 @@ fn rerank_body(tei: bool, echo: bool, docs: &[String], scores: &[f32], order: &[
 
 /// vLLM's `/score`: pairs of the two sides (one against each of the other, or each with its own), each pair's score in order.
 fn score(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(String, Counted), (u16, String)> {
+    // (a model that writes text: SGLang's scoring of its label tokens, where the request names them; else it has no pairs to score)
+    if sh.rt.embedding.get().is_none() {
+        let body = json_body(req)?;
+        let v = super::read_json(req, body).filter(|v| matches!(v, Value::Object(_))).ok_or((400, "the body is not a JSON object".to_string()))?;
+        return match v.get("label_token_ids") {
+            None | Some(Value::Null) => Err((400, not_reranker(&sh.name))),
+            Some(_) => label_scores(sh, tx, req, &v),
+        };
+    }
     let (v, spec) = body_and_spec(sh, req)?;
-    if v.get("label_token_ids").is_some() {
+    if v.get("label_token_ids").is_some_and(|l| !matches!(l, Value::Null)) {
         return Err((
             400,
-            "label_token_ids: SGLang's scoring of a generative model's label tokens is not served here; a model that writes text gives the \
-             log-probabilities of named tokens through logprob_token_ids on /v1/completions"
+            "label_token_ids: the scoring of label tokens is a model's that writes text (SGLang's /v1/score); this model's scores are its score \
+             head's or its vectors' cosine, with text_1 and text_2"
                 .to_string(),
         ));
     }
@@ -337,6 +349,171 @@ fn score(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(Strin
         ),
         c,
     ))
+}
+
+/// The most label tokens a row of SGLang's scoring may name, and the most items of one request.
+pub const MAX_LABELS: usize = 256;
+pub const MAX_SCORE_ITEMS: usize = 1024;
+
+/// SGLang's `/v1/score` of a model that writes text: for each item, the probabilities of the label tokens as the next token after the query and
+/// the item (`item_first`: the item and the query), one pass of each sequence and no decode. `query` and each of `items` are texts or token ids (a
+/// text query is tokenized with the tokenizer's special tokens, a text item with none, as SGLang joins them); `label_token_ids` is one list for
+/// every item or a list an item. A row is each label's probability in the model's whole distribution, or with `apply_softmax` the softmax of the
+/// labels' log-probabilities over `temperature` (which needs `apply_softmax`); `return_token_logprobs` gives the log-probabilities too. Answered
+/// as SGLang answers: `{"scores": [[...]], "token_logprobs", "model", "usage", "object": "scoring"}`. What SGLang's route has beside (embedding
+/// overrides, pooled hidden states, a score read at a token's every place) is refused in words.
+fn label_scores(sh: &Shared, tx: &Sender<Job>, req: &Req, v: &Value) -> std::result::Result<(String, Counted), (u16, String)> {
+    let bad = |m: String| (400u16, m);
+    for (k, why) in [
+        ("embed_override_token_id", "embedding overrides"),
+        ("query_embed_overrides", "embedding overrides"),
+        ("item_embed_overrides", "embedding overrides"),
+        ("score_extraction_token", "a score read at every place of a token (setwise scoring)"),
+        ("score_extraction_token_id", "a score read at every place of a token (setwise scoring)"),
+        ("image_data", "images"),
+    ] {
+        if v.get(k).is_some_and(|x| !matches!(x, Value::Null)) {
+            return Err(bad(format!("{k}: {why} are not served by this scoring: a query, items and label_token_ids")));
+        }
+    }
+    if flag(v, "return_pooled_hidden_states", false)? {
+        return Err(bad("return_pooled_hidden_states is not supported for a model that writes text".to_string()));
+    }
+    let vocab = sh.vocab.min(sh.tok.vocab_size());
+    let ids_of = |x: &Value, what: &str| -> std::result::Result<Vec<u32>, (u16, String)> {
+        let a = x.as_array().ok_or_else(|| bad(format!("{what}: a text or a list of token ids")))?;
+        a.iter()
+            .map(|t| t.as_u64().filter(|&t| (t as usize) < vocab).map(|t| t as u32))
+            .collect::<Option<Vec<u32>>>()
+            .ok_or_else(|| bad(format!("{what}: a token id that is not in the vocabulary (size {vocab})")))
+    };
+    let tokens = |x: &Value, what: &str, special: bool| -> std::result::Result<Vec<u32>, (u16, String)> {
+        match x {
+            Value::String(t) => sh.tok.encode_with(t, special).map_err(|e| bad(e.msg)),
+            other => ids_of(other, what),
+        }
+    };
+    let query = match v.get("query") {
+        None | Some(Value::Null) => return Err(bad("query: the text, or its token ids, each item follows".to_string())),
+        Some(q) => tokens(q, "query", true)?,
+    };
+    let items: Vec<Vec<u32>> = match v.get("items") {
+        Some(Value::String(t)) => vec![sh.tok.encode_with(t, false).map_err(|e| bad(e.msg))?],
+        Some(Value::Array(a)) if !a.is_empty() && a.len() <= MAX_SCORE_ITEMS => {
+            a.iter().map(|x| tokens(x, "items", false)).collect::<std::result::Result<_, _>>()?
+        }
+        _ => return Err(bad(format!("items: a text, or a list of 1 to {MAX_SCORE_ITEMS} texts or lists of token ids"))),
+    };
+    // (the labels: one list for every item, or a list an item; a list's length is held to `MAX_LABELS` before it is read or copied, so a long list
+    // is never made a list an item)
+    let one_list = |x: &Value| -> std::result::Result<Vec<u32>, (u16, String)> {
+        match x.as_array().map(|a| a.len()) {
+            Some(n) if n == 0 || n > MAX_LABELS => Err(bad(format!("label_token_ids: {n} tokens in a list, where a list has 1 to {MAX_LABELS}"))),
+            _ => ids_of(x, "label_token_ids"),
+        }
+    };
+    let labels: Vec<Vec<u32>> = match v.get("label_token_ids") {
+        Some(Value::Array(a)) if a.iter().all(|x| matches!(x, Value::Array(_))) && !a.is_empty() => {
+            if a.len() != items.len() {
+                return Err(bad(format!("label_token_ids has {} lists for {} items: one list for all, or one an item", a.len(), items.len())));
+            }
+            a.iter().map(&one_list).collect::<std::result::Result<_, _>>()?
+        }
+        Some(x) => vec![one_list(x)?; items.len()],
+        None => unreachable!("asked where the request names them"),
+    };
+    let softmax = flag(v, "apply_softmax", false)?;
+    let item_first = flag(v, "item_first", false)?;
+    let with_lps = flag(v, "return_token_logprobs", false)?;
+    let temperature = match v.get("temperature") {
+        None | Some(Value::Null) => 1.0,
+        Some(Value::Number(n)) => {
+            n.parse::<f64>().ok().filter(|t| t.is_finite() && *t > 0.0).ok_or_else(|| bad("temperature must be finite and greater than zero".to_string()))?
+        }
+        Some(_) => return Err(bad("temperature must be finite and greater than zero".to_string())),
+    };
+    if temperature != 1.0 && !softmax {
+        return Err(bad("temperature requires apply_softmax=True".to_string()));
+    }
+    let prompts: Vec<Vec<u32>> = items.iter().map(|i| if item_first { [&i[..], &query[..]].concat() } else { [&query[..], &i[..]].concat() }).collect();
+    if let Some(p) = prompts.iter().find(|p| p.is_empty() || p.len() + 1 > sh.window) {
+        return Err(bad(match p.len() {
+            0 => "an empty query and item: nothing comes before the label".to_string(),
+            n => format!("This model's maximum context length is {} tokens. However, a query and an item have {n} tokens: maximum context length", sh.window),
+        }));
+    }
+    let rows: usize = labels.iter().map(Vec::len).sum();
+    let c = count_answer(sh, req, rows.saturating_mul(FLOAT_BYTES * if with_lps { 2 } else { 1 }).saturating_add(items.len() * ITEM), 0)?;
+    // (each sequence's first place, its labels' log-probabilities read there: one pass of its prompt, a token chosen and thrown away)
+    let (salt, remote) = (salt_of(v), Remote { tx: tx.clone(), window: sh.window });
+    let mut started = Vec::with_capacity(prompts.len());
+    for (p, l) in prompts.iter().zip(&labels) {
+        let reply = Reply {
+            params: crate::sampler::Params { temperature: 0.0, logprob_ids: l.clone(), ..Default::default() },
+            max_new: 1,
+            ignore_eos: true,
+            logprobs: Some(0),
+            stop_ids: Vec::new(),
+            progress: false,
+            adapter: 0,
+        };
+        started.push(remote.start_in(p, Vec::new(), &reply, (salt, 0, 0)).map_err(|e| (failure_status(&e), e.to_string()))?);
+    }
+    let (mut scores, mut lps) = (Vec::with_capacity(started.len()), Vec::with_capacity(started.len()));
+    for (h, l) in started.iter().zip(&labels) {
+        let mut found: Option<crate::sampler::Lp> = None;
+        let ended = loop {
+            match h.events.recv() {
+                Ok(Ev::Lp(lp)) => found = found.or(Some(lp)),
+                Ok(Ev::End(Ok(_))) => break Ok(()),
+                Ok(Ev::End(Err(e))) => break Err((failure_status(&e), e.to_string())),
+                Ok(_) => {}
+                Err(_) => break Err((500, "the engine stopped".to_string())),
+            }
+        };
+        if let Err(e) = ended {
+            started.iter().for_each(|h| h.abort.store(true, Ordering::Relaxed));
+            return Err(e);
+        }
+        let lp = found.ok_or((500u16, "the engine gave no log-probabilities for a scored sequence".to_string()))?;
+        // (each label's log-probability at that place: the chosen token's where it is the label, else among the ones asked for)
+        let of = |t: u32| if lp.token == t { Some(lp.logprob) } else { lp.top.iter().find(|x| x.0 == t).map(|x| x.1) };
+        let row: Vec<f64> = l.iter().map(|&t| of(t)).collect::<Option<_>>().ok_or((500u16, "a label's log-probability was not read".to_string()))?;
+        scores.push(label_row(&row, softmax, temperature));
+        lps.push(row);
+    }
+    let used: usize = prompts.iter().map(Vec::len).sum();
+    let list = |m: &[Vec<f64>]| m.iter().map(|r| format!("[{}]", r.iter().map(|x| number(*x)).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(",");
+    let token_logprobs = if with_lps { format!("[{}]", list(&lps)) } else { "null".to_string() };
+    Ok((
+        format!(
+            "{{\"scores\":[{}],\"pooled_hidden_states\":null,\"token_logprobs\":{token_logprobs},\"model\":{},\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used},\"completion_tokens\":0}},\"object\":\"scoring\"}}",
+            list(&scores),
+            jstr(&sh.name)
+        ),
+        c,
+    ))
+}
+
+/// A row of SGLang's label scores from the labels' log-probabilities: each one's probability, or with `softmax` the softmax of them over
+/// `temperature` (the labels' own shares, which sum to one).
+pub fn label_row(lps: &[f64], softmax: bool, temperature: f64) -> Vec<f64> {
+    if !softmax {
+        return lps.iter().map(|x| x.exp()).collect();
+    }
+    let most = lps.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let e: Vec<f64> = lps.iter().map(|x| ((x - most) / temperature).exp()).collect();
+    let sum: f64 = e.iter().sum();
+    e.iter().map(|x| x / sum).collect()
+}
+
+/// A number of a score's row as JSON: a finite one as it is written, another (an impossible label's) as 0.
+fn number(x: f64) -> String {
+    if x.is_finite() {
+        format!("{x}")
+    } else {
+        "0.0".to_string()
+    }
 }
 
 /// vLLM's and SGLang's `/classify`: each input's scores, one a label, the best label named. The inputs: `input` (texts, token ids; the tokenizer's
