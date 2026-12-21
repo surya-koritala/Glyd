@@ -351,7 +351,8 @@ A request that asks for its prompt or input to be truncated (`truncate_prompt_to
 bound: only the side it keeps is tokenized, from a slice of the text that holds the kept tokens and 256 more (cut before a space, grown up to the bound's
 bytes), so the tokens kept are the ones the whole text's tokenization keeps, and a chat drops its oldest turns as before. A text whose slice of the bound's
 bytes holds fewer tokens than are kept (long runs one token covers) is cut by bytes first: what that slice gives is kept. For such a text the count of
-tokens dropped (`truncated.tokens`) is estimated from the slice. Measured on the CPU backend with a small random model, eight requests at once
+tokens dropped (`truncated.tokens`) is estimated from the slice, and the reply says so: `"tokens_estimated": true` in `truncated`. Both are what the bound
+costs, and they stay: nothing of a text past the bound's bytes is tokenized, whatever a request asks. Measured on the CPU backend with a small random model, eight requests at once
 on main before these bounds: five million tiny values took the process to 5.1 GiB, a 14 MB prompt text to 36.2 GiB, 400,000 message parts to 12.7 GiB; with them,
 219 MiB, 595 MiB and 549 MiB (refused 413, 400 and 400). Long streams and streams the client left held nothing that stayed.
 
@@ -1527,7 +1528,8 @@ default, and how a request asks:
   A fill in the middle (`suffix`) is not cut. A chat takes `"left"` alone.
 - The reply says what was dropped, `"truncated": {"messages": M, "tokens": N}`: in the JSON reply and every chunk of a stream (OpenAI's), in the message
   (Anthropic's: the JSON reply and `message_start`), in the response object (the Responses API's), and in the last line (Ollama's). The usage counts the prompt as it
-  ran: `prompt_tokens` (Ollama's `prompt_eval_count`) is the cut prompt's. A reply whose prompt was not cut has no such field.
+  ran: `prompt_tokens` (Ollama's `prompt_eval_count`) is the cut prompt's. A reply whose prompt was not cut has no such field. Where a text was past the
+  bound of what is tokenized whole, `tokens` is counted from the slice of it that was tokenized, and `truncated` has `"tokens_estimated": true`.
 - What the cache holds is reused after a cut as before: a block is found by its tokens and the tokens before it, so a cut prompt finds only the blocks it begins
   with whose tokens are unchanged (its system prompt, where nothing before it was dropped), never a block of what was dropped.
 

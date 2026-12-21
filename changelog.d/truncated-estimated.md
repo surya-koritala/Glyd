@@ -1,0 +1,1 @@
+- A reply whose prompt was truncated from a text too long to tokenize whole says that its count of dropped tokens is an estimate: `"tokens_estimated": true` in `truncated`.
