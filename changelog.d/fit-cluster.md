@@ -1,0 +1,1 @@
+- `glyd fit MODEL --cluster 16,16,24` plans a model over the machines of a `glyd cluster` before they are joined and prints each machine's layers and bytes (a machine's free computer memory after a colon: `16:32`).

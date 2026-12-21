@@ -262,7 +262,8 @@ reply that runs alone is recorded with the plan that loaded it, and from then on
 those runs reached. `fit --json` has the same figures (`tokens_per_second`, `tokens_per_second_p10`, `tokens_per_second_p90`,
 `prefill_tokens_per_second`). For a model whose step those figures do not cover (a sparse attention that picks the blocks it reads at
 every step), `fit` says "no estimate" in place of a speed, and null in the JSON, until the model has run on that GPU at that level; then
-it gives what the run measured. `--machine NAME` plans for another computer (`rtx4060-laptop`, `rtx4080s`,
+it gives what the run measured. `--cluster 16,16,24` plans for the machines of a `glyd cluster` before they are joined (each machine's free GPU memory in GiB, with its free
+computer memory after a colon where known: `16:32,24:64`) and prints each machine's layers and bytes. `--machine NAME` plans for another computer (`rtx4060-laptop`, `rtx4080s`,
 `rtx4090`, `2x3090`, `l4`, `a6000`, `a100-80g`, `h100`, `8xh100`, `rx7900xtx`, `m4max-64g`, `dgx-spark`, `strix-halo-128g`), so
 you can see the plan before you buy or rent. `--context N` and `--users N` change what it plans for.
 `glyd preflight MODEL` says whether the engine will certainly run the model here (exit 0 yes, 3 no with the reason).
