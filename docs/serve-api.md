@@ -383,7 +383,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/create` and `/api/copy` make a variant over the model served, with the account's secret (below); `/api/push` answers 501 |
 | `POST /v1/embeddings`, `/v2/embed`, `/api/embed`, `/api/embeddings` | yes | an embedding model's vectors: OpenAI's, Cohere's (as vLLM serves it) and Ollama's forms (see Embeddings); a model that writes text refuses them, 400 in words |
 | `POST /v1/rerank`, `/rerank`, `/v2/rerank`, `/reranking`, `/v1/reranking` | yes | a reranker's scores of documents against a query, highest first: Jina's and Cohere's form (`documents`) or TEI's (`texts`), as llama.cpp tells them apart (see Rerankers); an embedding model's are the cosines of its vectors |
-| `POST /score`, `/v1/score`, `/classify`, `/v1/classify` | yes | vLLM's scores of text pairs, and vLLM's and SGLang's scores of inputs by label (see Rerankers) |
+| `POST /score`, `/v1/score`, `/classify`, `/v1/classify` | yes | vLLM's scores of text pairs, vLLM's and SGLang's scores of inputs by label, and SGLang's scores of a text model's label tokens (see Rerankers) |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
 | `POST /v1/glyd/tokenize`, `/tokenize` | yes | a request's prompt counted and, where asked for, its token ids listed, nothing run (see Counting a prompt) |
 | `POST /apply-template` | yes | a chat's rendered prompt with its ids: the same answer, for a body with `messages` |
@@ -774,9 +774,17 @@ alone), images in a query or a document.
   asked: a reranker's `query` and `document` messages are its pair). The answer is `{"id", "object": "list", "created", "model", "data": [{"index",
   "label", "probs", "num_classes"}], "usage"}`, `label` the best one; `probs` are the activated scores unless `use_activation` is false.
 
+A model that writes text answers `/v1/score` (and `/score`) as SGLang's does where the request names `label_token_ids`: for each of `items`, the
+probabilities of those tokens as the next token after `query` and the item (`item_first: true`: the item, then the query), one pass a sequence
+and no decode. `query` and each item are a text or a list of token ids (a text query takes the tokenizer's special tokens, a text item none);
+`label_token_ids` is one list for every item or a list an item (1 to 256 tokens; at most 1,024 items). A row holds each label's probability in
+the model's whole distribution; with `apply_softmax: true` it is the softmax of the labels' log-probabilities over `temperature` (which needs
+`apply_softmax`), and `return_token_logprobs: true` gives the log-probabilities too. Answered `{"scores": [[...]], "token_logprobs", "model",
+"usage", "object": "scoring"}`. Refused in words: SGLang's embedding overrides, pooled hidden states and its scoring at a token's every place.
+
 An embedding model answers the reranking and `/score` routes too, with the cosine of the two texts' vectors (vLLM's bi-encoder scoring; each text read
 once), and refuses `/classify` (it has no labels). A reranker gives no vectors (the embedding routes are 400 in words) and writes no text; `/api/show` says
-its `capabilities` are `rerank`. A model that writes text refuses all of these, 400 in words. The start says the layout, the pooling, the labels and the
+its `capabilities` are `rerank`. A model that writes text refuses the rest of these, 400 in words. The start says the layout, the pooling, the labels and the
 activation, and the most tokens a pair may have.
 
 ## Tool calls and thinking by family
