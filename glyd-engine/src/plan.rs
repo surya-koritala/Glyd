@@ -9246,7 +9246,12 @@ mod tests {
         };
         let gpu = || Some(Placement::Gpu(0));
         let levels = |v: &[Candidate], goal: Goal| choose_for(v, 32768, goal).map(|c| c.level);
-        let all = [opt("penguin", gpu(), 32768, 20.0), opt("kestrel", gpu(), 32768, 35.0), opt("linnet", gpu(), PREFERRED_CTX / 2, 50.0), opt("wren", gpu(), 65536, 50.0)];
+        let all = [
+            opt("penguin", gpu(), 32768, 20.0),
+            opt("kestrel", gpu(), 32768, 35.0),
+            opt("linnet", gpu(), PREFERRED_CTX / 2, 50.0),
+            opt("wren", gpu(), 65536, 50.0),
+        ];
         assert_eq!(levels(&all, Goal::Quality), Some("penguin"));
         assert_eq!(levels(&all, Goal::Latency), Some("linnet"), "the fastest; of equals the higher level");
         assert_eq!(levels(&all, Goal::Throughput), Some("wren"), "the fastest that holds the preferred context");
