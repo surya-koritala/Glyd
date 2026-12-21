@@ -1584,6 +1584,9 @@ const EXACT_ONE_A_PASS: &str = "Exact replies, one a pass: a request's reply is 
 pub fn serve(a: &Args) -> i32 {
     // (log-probabilities name their tokens by id where a request does not say, and list at most so many at a place: the operator's word)
     crate::server::set_token_ids(a.has("return-tokens-as-token-ids"));
+    if let Err(why) = crate::server::set_rerank_answer(a.flag("rerank-answer")) {
+        return fail(&RefCell::new(Ui::new()), &Refusal::new(why, "Leave the flag out for the default"));
+    }
     // (a line on the standard error for each request answered, and the requests' and answers' bodies: the operator's word)
     match logs_of(a) {
         Ok(l) => crate::server::logs::set(l),
