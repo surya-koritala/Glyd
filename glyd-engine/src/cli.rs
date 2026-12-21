@@ -259,7 +259,10 @@ fn devices_asked(a: &Args) -> Done<Option<Vec<i32>>> {
     let list: Option<Vec<i32>> = v.split(',').map(|x| x.trim().parse::<i32>().ok().filter(|d| *d >= 0)).collect();
     match list {
         Some(l) if !l.is_empty() => Ok(Some(l)),
-        _ => Err(Refusal::new(format!("--devices {v}: not a list of GPUs"), "Name GPUs by their numbers as nvidia-smi shows them: --devices 0, or --devices 0,1")),
+        _ => Err(Refusal::new(
+            format!("--devices {v}: not a list of GPUs"),
+            "Name GPUs by their numbers as nvidia-smi shows them: --devices 0, or --devices 0,1",
+        )),
     }
 }
 
@@ -545,7 +548,7 @@ fn prepare(a: &Args, ui: &RefCell<Ui>) -> Done<PathBuf> {
         dynamic_plan(&a, &name, family, &dir, layout == Layout::Hummingbird)?;
         return Ok(dir);
     }
-    let (gpu, gpus) = gpus_pick(a)?;
+    let (gpu, gpus) = gpus_pick(&a)?;
     if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
     }

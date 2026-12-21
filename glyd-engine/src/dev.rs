@@ -1442,6 +1442,23 @@ pub fn sync_stream(s: Stream) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// `--devices` holds a command to the GPUs it names (#257: each replica of a model on its own GPU): the others are let go, a model that one GPU
+    /// holds is planned on a named one, and a number the driver does not show is refused in words.
+    #[test]
+    fn a_command_is_held_to_the_gpus_it_names() {
+        use super::{Dev, Gpu};
+        let gpu = |ordinal: i32, free: u64| Gpu { name: "A10G".into(), cc: (8, 6), sms: 80, total: 24 << 30, free, driver: 13000, count: 4, ordinal };
+        // (GPU 3 has the most room: a command that names GPU 1 is given GPU 1 alone)
+        let all = || vec![gpu(0, 10 << 30), gpu(1, 20 << 30), gpu(2, 20 << 30), gpu(3, 23 << 30)];
+        let let_go = std::cell::RefCell::new(Vec::new());
+        let got = Dev::named(all(), &[1], |d| let_go.borrow_mut().push(d)).unwrap();
+        assert_eq!((got.iter().map(|g| g.ordinal).collect::<Vec<_>>(), let_go.borrow().clone()), (vec![1], vec![0, 2, 3]));
+        let two = Dev::named(all(), &[2, 0], |_| {}).unwrap();
+        assert_eq!(two.iter().map(|g| g.ordinal).collect::<Vec<_>>(), [0, 2]);
+        let e = Dev::named(all(), &[1, 7], |_| panic!("nothing is let go where the list is refused")).unwrap_err();
+        assert!(e.msg.contains("--devices names GPU 7: the driver shows GPU 0, 1, 2, 3"), "{}", e.msg);
+    }
+
     /// A context's sides take back its own streams alone, the latest first.
     #[test]
     fn a_context_takes_its_own_spare_streams() {
