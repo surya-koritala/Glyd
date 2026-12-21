@@ -990,6 +990,62 @@ pub struct Ask {
     /// The positions a decode step reads in the prediction (0: `POSITIONS`); a development build's `GLYD_FIT_POSITIONS` sets it for `fit`, to predict a longer
     /// conversation (the held-out check of the predictions, scripts/planner_heldout_check.sh).
     pub positions: usize,
+    /// What the plan is for (`--goal`): the level is chosen for it among those that load, where none is named.
+    pub goal: Goal,
+}
+
+/// What a plan is for (#194, `--goal`), where the request names no level: the level is chosen among those that load.
+/// - `Quality` (no goal given): the ladder's own order, the highest level that loads with room (`choose`).
+/// - `Latency`: the level predicted fastest for one user, among those held in GPU memory alone.
+/// - `Throughput`: the level predicted fastest among those that hold every user at the preferred context in GPU memory alone.
+/// - `MaxContext`: the level with the longest context; among equals, the ladder's order.
+/// A goal for which no level qualifies (none in GPU memory alone, or none with a predicted speed) falls back to the ladder's order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Goal {
+    #[default]
+    Quality,
+    Latency,
+    Throughput,
+    MaxContext,
+}
+
+impl Goal {
+    pub const WORDS: &'static str = "latency (the fastest level for one user), throughput (the fastest that holds every user in GPU memory) or max-context (the longest context)";
+
+    /// `--goal WORD`; none given: `Quality`.
+    pub fn of(a: &crate::args::Args) -> Result<Goal, crate::ui::Refusal> {
+        match a.flag("goal") {
+            None => Ok(Goal::Quality),
+            Some("latency") => Ok(Goal::Latency),
+            Some("throughput") => Ok(Goal::Throughput),
+            Some("max-context") => Ok(Goal::MaxContext),
+            Some(other) => Err(crate::ui::Refusal::new(format!("--goal {other}: not a goal"), format!("Give {}; with none, the highest level that loads", Goal::WORDS))),
+        }
+    }
+
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Goal::Quality => None,
+            Goal::Latency => Some("latency"),
+            Goal::Throughput => Some("throughput"),
+            Goal::MaxContext => Some("max-context"),
+        }
+    }
+}
+
+/// `choose` for a goal (`Goal`): the ladder's own choice where the goal is quality or none of the levels qualifies for it.
+pub(crate) fn choose_for(options: &[Candidate], max_ctx: usize, goal: Goal) -> Option<Candidate> {
+    let in_vram = |o: &&Candidate| matches!(o.placement, Some(Placement::Gpu(_) | Placement::Split(_)));
+    let timed = |o: &&Candidate| o.unmodelled.is_none() && o.tok_s > 0.0;
+    // (the fastest: the first of equals, which is the higher level)
+    let fastest = |it: Vec<&Candidate>| it.into_iter().fold(None::<&Candidate>, |best, o| if best.is_none_or(|b| o.tok_s > b.tok_s) { Some(o) } else { best });
+    let picked = match goal {
+        Goal::Quality => None,
+        Goal::Latency => fastest(options.iter().filter(|o| in_vram(o) && timed(o)).collect()),
+        Goal::Throughput => fastest(options.iter().filter(|o| in_vram(o) && timed(o) && o.context >= PREFERRED_CTX.min(max_ctx)).collect()),
+        Goal::MaxContext => options.iter().filter(|o| o.placement.is_some()).fold(None::<&Candidate>, |best, o| if best.is_none_or(|b| o.context > b.context) { Some(o) } else { best }),
+    };
+    picked.cloned().or_else(|| choose(options, max_ctx))
 }
 
 impl Ask {
@@ -2360,7 +2416,7 @@ pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
             )),
         ));
     }
-    let chosen = choose(&options, max_ctx);
+    let chosen = choose_for(&options, max_ctx, ask.goal);
     if chosen.is_none() {
         notes.push("nothing fits this machine: a smaller model, or more memory (or other machines: glyd cluster, ROADMAP M4)".into());
     }
@@ -4088,7 +4144,9 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     crate::support::context_check(&name, fam, sh.max_ctx, context)?;
     let users: usize = a.num("users", 1usize)?;
     let positions = crate::tune!("GLYD_FIT_POSITIONS").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions };
+    // (#194: what the plan is for, where no level is named: a level that is named is held whatever the goal)
+    let goal = Goal::of(a)?;
+    let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions, goal };
     // (this computer's Apple GPU where it runs the model: planned in the computer's memory, within the GPU's working-set limit)
     let metal = match a.flag("machine") {
         None => metal_choice(a, &config, level.is_none_or(|l| l == "penguin"))?,
@@ -4161,7 +4219,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         // (and a dense model's hummingbird, made or not, is taken where it is named alone: `sizing::dense_hb_by_name`)
         let unmade = level.is_none() && (sizing::hb_unmade(model, fam) || sizing::dense_hb_by_name(model, fam));
         let pick: Vec<Candidate> = options.iter().filter(|o| !(unmade && o.level == "hummingbird")).cloned().collect();
-        p.chosen = choose(&pick, max_ctx);
+        p.chosen = choose_for(&pick, max_ctx, goal);
         p.options = options;
         p.notes.retain(|n| !n.starts_with("nothing fits"));
         if p.chosen.is_none() {
@@ -9159,6 +9217,33 @@ pub mod sizing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #194, `--goal`: among the levels that load, the fastest for latency (in GPU memory alone, with a predicted speed), the fastest that holds
+    /// the preferred context for throughput, the longest context for max-context; equals go to the higher level; a goal no level qualifies for,
+    /// and no goal, are the ladder's own choice. The flag's words and its refusal.
+    #[test]
+    fn a_goal_chooses_among_the_levels_that_load() {
+        let d = Machine::preset("rtx4090").unwrap().devices[0].clone();
+        let opt = |level: &'static str, placement: Option<Placement>, context: usize, tok_s: f64| Candidate { level, placement, context, tok_s, ..Candidate::speeds(tok_s, &d, None) };
+        let gpu = || Some(Placement::Gpu(0));
+        let levels = |v: &[Candidate], goal: Goal| choose_for(v, 32768, goal).map(|c| c.level);
+        let all = [opt("penguin", gpu(), 32768, 20.0), opt("kestrel", gpu(), 32768, 35.0), opt("linnet", gpu(), 4096, 50.0), opt("wren", gpu(), 65536, 50.0)];
+        assert_eq!(levels(&all, Goal::Quality), Some("penguin"));
+        assert_eq!(levels(&all, Goal::Latency), Some("linnet"), "the fastest; of equals the higher level");
+        assert_eq!(levels(&all, Goal::Throughput), Some("wren"), "the fastest that holds the preferred context");
+        assert_eq!(levels(&all, Goal::MaxContext), Some("wren"));
+        let short = [opt("penguin", gpu(), 8192, 20.0), opt("kestrel", gpu(), 8192, 35.0)];
+        assert_eq!((levels(&short, Goal::MaxContext), levels(&short, Goal::Throughput)), (Some("penguin"), Some("penguin")), "equals and none that qualifies: the ladder's");
+        // (a level with no predicted speed is not chosen for speed; one that does not load is not chosen at all)
+        let mut unknown = opt("kestrel", gpu(), 32768, 90.0);
+        unknown.unmodelled = Some("no estimate");
+        let mixed = [opt("penguin", gpu(), 32768, 20.0), unknown, opt("wren", None, 131072, 99.0)];
+        assert_eq!((levels(&mixed, Goal::Latency), levels(&mixed, Goal::MaxContext)), (Some("penguin"), Some("penguin")));
+        assert_eq!(levels(&[], Goal::Latency), None);
+        let goal = |w: &[&str]| Goal::of(&crate::args::Args::from(w.iter().map(|x| x.to_string()).collect::<Vec<_>>()));
+        assert_eq!((goal(&["fit", "m"]).unwrap(), goal(&["fit", "m", "--goal", "latency"]).unwrap(), goal(&["fit", "m", "--goal", "max-context"]).unwrap()), (Goal::Quality, Goal::Latency, Goal::MaxContext));
+        assert!(goal(&["fit", "m", "--goal", "cheap"]).unwrap_err().fix.contains("latency (the fastest level for one user), throughput"));
+    }
 
     /// The plan of a model on the Apple GPU is what it loads there (#188; measured on an M1 Max, 2026-12-19): a tied head that the release's file
     /// stores beside the embedding is counted once, the server's own memory is the measured figure and not the rule for experts kept in the
