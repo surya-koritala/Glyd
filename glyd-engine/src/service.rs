@@ -1018,6 +1018,30 @@ pub fn seen_of(status: &serde_json::Value) -> Option<Seen> {
 pub struct Need {
     pub bytes: u64,
     pub context: usize,
+    /// What the plan keeps in the computer's memory (the weights it does not put on a GPU, experts or dense layers, and a stage's host share): models
+    /// that sleep give their memory back where a load needs it (`sleepers_to_go`).
+    pub host: u64,
+}
+
+/// What a load is to find free of the computer's memory beside what its plan keeps there, before models that sleep are let go for it.
+pub const HOST_ROOM_MARGIN: u64 = 2 << 30;
+
+/// The models that sleep to let go for a load that plans `need` bytes of the computer's memory, of which `free` are free now: the longest asleep
+/// first (`sleeping`: each one's key and bytes, in that order), until the need and `HOST_ROOM_MARGIN` are free, never the model that is loading
+/// (`key`: its own files are what its server is about to read). Their places in `sleeping`. None go where the plan keeps nothing there or it fits.
+pub fn sleepers_to_go(sleeping: &[(&str, u64)], key: &str, need: u64, free: u64) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut free = free;
+    for (i, (k, bytes)) in sleeping.iter().enumerate() {
+        if need == 0 || free >= need.saturating_add(HOST_ROOM_MARGIN) {
+            break;
+        }
+        if *k != key {
+            out.push(i);
+            free = free.saturating_add(*bytes);
+        }
+    }
+    out
 }
 
 /// The variable a `glyd fit` the service starts (`Launcher::plan`) reads: the bytes of GPU memory to plan for on the GPU with the most free (more than is free
@@ -1033,7 +1057,10 @@ pub fn need_of_fit(json: &str) -> Option<Need> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let total = v["gpu_total_bytes"].as_u64()?;
     let context = v["context"].as_u64()? as usize;
-    Some(Need { bytes: total.saturating_sub(v["reserve_bytes"].as_u64().unwrap_or(0)), context })
+    // (in the computer's memory: the weights that are not on a GPU, and what the stages keep there)
+    let off_gpu = v["weights_bytes"].as_u64().unwrap_or(0).saturating_sub(v["weights_on_gpu_bytes"].as_u64().unwrap_or(u64::MAX));
+    let host = off_gpu.max(v["spread"]["host_bytes"].as_u64().unwrap_or(0));
+    Some(Need { bytes: total.saturating_sub(v["reserve_bytes"].as_u64().unwrap_or(0)), context, host })
 }
 
 /// Whether a load's failure is for want of GPU memory (the worker's words, or the driver's): a load a smaller context may fit. A plan's ladder that needs
@@ -1739,7 +1766,21 @@ impl Pool {
                 stopped.push(e);
             }
         }
+        // (the computer's memory: where the plan keeps weights there and they do not fit beside what is free, the models that sleep give theirs
+        // back, the longest asleep first, so that sleeping never takes memory a load needs: #451)
+        let host_need = st.planned.get(&key).map_or(0, |p| p.host);
+        let let_go: Vec<Sleeper> = match (host_need > 0 && !st.sleeping.is_empty()).then(crate::offload::host_memory).flatten() {
+            Some(free) => {
+                let asleep: Vec<(&str, u64)> = st.sleeping.iter().map(|s| (s.key.as_str(), s.bytes)).collect();
+                let go = sleepers_to_go(&asleep, &key, host_need, free);
+                go.into_iter().rev().map(|i| st.sleeping.remove(i)).collect()
+            }
+            None => Vec::new(),
+        };
         drop(st);
+        for s in let_go {
+            self.events.emit("woken", &s.name, &s.key, serde_json::json!({"reason": "host_memory", "for": spec.name}));
+        }
         let evicted = !stopped.is_empty();
         let room_for = serde_json::json!({"for": spec.name});
         self.stop_all(stopped, "evicted", room_for.clone());
@@ -8695,7 +8736,7 @@ pub(crate) mod tests {
         }
         fn plan(&self, spec: &Spec, room: u64) -> Option<Need> {
             self.gpu.asked.lock().unwrap().push((spec.arg.clone(), room));
-            self.gpu.plans.then(|| Need { bytes: self.gpu.size_of(spec), context: context_of(spec).unwrap_or(STEP_DOWN_FROM) })
+            self.gpu.plans.then(|| Need { bytes: self.gpu.size_of(spec), context: context_of(spec).unwrap_or(STEP_DOWN_FROM), host: 0 })
         }
     }
 
@@ -8849,8 +8890,19 @@ pub(crate) mod tests {
         assert_eq!(context_of(&with_context(&s, 4096)), Some(4096));
         assert_eq!(
             need_of_fit(r#"{"schema":"glyd-plan/1","context":16384,"gpu_total_bytes":9000,"reserve_bytes":1000}"#),
-            Some(Need { bytes: 8000, context: 16384 })
+            Some(Need { bytes: 8000, context: 16384, host: 0 })
         );
+        // (#451: what the plan keeps in the computer's memory: the weights not on a GPU, or its stages' share where that is more)
+        let fit =
+            r#"{"context":8192,"gpu_total_bytes":9000,"reserve_bytes":1000,"weights_bytes":50000,"weights_on_gpu_bytes":20000,"spread":{"host_bytes":1000}}"#;
+        assert_eq!(need_of_fit(fit).map(|n| n.host), Some(30000));
+        // models that sleep go for a load that needs the memory, the longest asleep first, never the one loading, and none where it fits
+        let g = 1u64 << 30;
+        let asleep = [("a", 8 * g), ("b", 4 * g), ("c", 6 * g)];
+        assert_eq!(sleepers_to_go(&asleep, "z", 20 * g, 12 * g), [0, 1], "22 GiB are needed with the margin: a and b give 12 more");
+        assert_eq!(sleepers_to_go(&asleep, "a", 20 * g, 12 * g), [1, 2], "the model that loads keeps its own files");
+        assert!(sleepers_to_go(&asleep, "z", 20 * g, 22 * g).is_empty() && sleepers_to_go(&asleep, "z", 0, 0).is_empty());
+        assert_eq!(sleepers_to_go(&asleep, "z", 100 * g, 0), [0, 1, 2], "all of them where all are not enough");
         assert_eq!(need_of_fit(r#"{"plan":null}"#), None);
     }
 

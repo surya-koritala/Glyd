@@ -72,3 +72,18 @@ fn output_that_cannot_be_written_is_a_line_and_status_1() {
         assert!(said.contains("glyd: the output could not be written: No space left on device") && !said.contains("panicked"), "{words:?}: {said}");
     }
 }
+
+/// A first word that is no file and no command is said to be that, in words, with status 1: not Rust's print of the error (`glyd version` said
+/// `Error: Os { code: 2, kind: NotFound, ... }`).
+#[test]
+fn a_word_that_is_no_file_and_no_command_is_said_in_words() {
+    let d = std::env::temp_dir().join(format!("glyd-cli-words-{}", std::process::id()));
+    fs::create_dir_all(&d).unwrap();
+    for word in ["version", "no-such-file.txt"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_glyd")).current_dir(&d).arg(word).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{word}: {said}");
+        assert!(said.contains(&format!("glyd: {word}: no such file, and not a command of glyd")) && !said.contains("Os {"), "{word}: {said}");
+    }
+    let _ = fs::remove_dir_all(&d);
+}
