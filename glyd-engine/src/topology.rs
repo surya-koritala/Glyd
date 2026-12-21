@@ -179,6 +179,8 @@ mod tests {
 
     /// A made-up sysfs of two NVIDIA cards (one on a link below what it could be), an audio function and a bridge that are no GPU, two memory nodes, a
     /// 25 Gb/s card with RDMA, a card whose link is down, and a loopback: what is read, the line for `doctor`, the slow link named, and the JSON.
+    // (a sysfs is Linux's; its names, a PCI address with colons, are not file names on Windows)
+    #[cfg(unix)]
     #[test]
     fn the_links_of_a_machine_are_read_from_sysfs() {
         let sys = std::env::temp_dir().join(format!("glyd-topology-{}-{:?}", std::process::id(), std::thread::current().id()));
