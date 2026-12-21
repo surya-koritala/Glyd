@@ -4573,7 +4573,8 @@ impl Launch {
     pub fn of(given: &str, c: &Candidate, m: &Machine) -> Option<Launch> {
         let lp = c.load.as_ref().filter(|l| l.context > 0)?;
         let model = format!("{}:{}", levels::split_tag(given).0, lp.level);
-        let quoted = if model.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+".contains(ch)) {
+        // (a Windows path's separators are a path's own, not a shell's: left as they are)
+        let quoted = if model.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+\\".contains(ch)) {
             model.clone()
         } else {
             format!("'{}'", model.replace('\'', "'\\''"))
