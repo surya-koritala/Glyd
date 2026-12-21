@@ -384,6 +384,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/create` and `/api/copy` make a variant over the model served, with the account's secret (below); `/api/push` answers 501 |
 | `POST /v1/embeddings`, `/v2/embed`, `/api/embed`, `/api/embeddings` | yes | an embedding model's vectors: OpenAI's, Cohere's (as vLLM serves it) and Ollama's forms (see Embeddings); a model that writes text refuses them, 400 in words |
 | `POST /v1/rerank`, `/rerank`, `/v2/rerank`, `/reranking`, `/v1/reranking` | yes | a reranker's scores of documents against a query, highest first: Jina's and Cohere's form (`documents`) or TEI's (`texts`), as llama.cpp tells them apart (see Rerankers); an embedding model's are the cosines of its vectors |
+| `POST /pooling`, `/encode` | yes | an embedding model's vectors under vLLM's pooling answer and SGLang's own (see Rerankers) |
 | `POST /score`, `/v1/score`, `/classify`, `/v1/classify` | yes | vLLM's scores of text pairs, vLLM's and SGLang's scores of inputs by label, and SGLang's scores of a text model's label tokens (see Rerankers) |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
 | `POST /v1/glyd/tokenize`, `/tokenize` | yes | a request's prompt counted and, where asked for, its token ids listed, nothing run (see Counting a prompt) |
@@ -785,6 +786,11 @@ the model's whole distribution; with `apply_softmax: true` it is the softmax of 
 
 Started with `--rerank-answer sglang`, the server answers a `documents` request as SGLang's `/v1/rerank` does: a bare list of `{"score",
 "document", "index", "meta_info"}`, the document's text as a string where `return_documents` is not false, the highest first.
+
+An embedding model's vectors are also at vLLM's `POST /pooling` (the embeddings route's request with `task` `embed` or none; answered
+`{"id": "pool-...", "object": "list", "data": [{"index", "object": "pooling", "data": [...]}], "usage"}`; its tasks of a vector or a class a
+token, plugins and the chat form are refused in words) and at SGLang's `POST /encode` (`text`, a string or a list of strings, or `input_ids`;
+answered `{"embedding": [...], "meta_info": {"id", "prompt_tokens"}}` for one input and a list of those for several).
 
 An embedding model answers the reranking and `/score` routes too, with the cosine of the two texts' vectors (vLLM's bi-encoder scoring; each text read
 once), and refuses `/classify` (it has no labels). A reranker gives no vectors (the embedding routes are 400 in words) and writes no text; `/api/show` says
