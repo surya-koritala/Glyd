@@ -100,6 +100,50 @@ struct Heartbeat {
     sample: Option<ResourceSample>,
     #[serde(default)]
     keep_alive: bool,
+    /// The revision of the cluster's notice this worker holds (0: none yet); absent where it asks
+    /// for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<Decimal>,
+}
+/// What the first machine has for every worker, given with the answer to a worker's heartbeat
+/// (#582): the cluster's plan. Its words are not read here; a worker checks them before it acts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notice {
+    /// Increasing: a worker takes only a later one than it holds.
+    pub revision: Decimal,
+    pub text: String,
+}
+impl Notice {
+    /// Fits an answer beside a renewed certificate (`MAX_RECORD`).
+    pub const MAX_TEXT: usize = 8 * 1024;
+    const FILE: &str = "notice.json";
+    fn validate(&self) -> Result<()> {
+        if self.revision.0 == 0
+            || self.text.is_empty()
+            || self.text.len() > Self::MAX_TEXT
+            || !self.text.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    /// The one saved in `directory`, none where none was.
+    pub fn load(directory: &PrivateDir) -> Result<Option<Self>> {
+        match directory.open_file(Self::FILE) {
+            Ok(_) => {
+                let notice: Self = read_record(directory, Self::FILE)?;
+                notice.validate()?;
+                Ok(Some(notice))
+            }
+            Err(private_fs::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+    pub fn save(&self, directory: &PrivateDir) -> Result<()> {
+        self.validate()?;
+        Ok(directory.write_atomic_durable(Self::FILE, &serde_json::to_vec(self)?)?)
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,6 +160,8 @@ struct HeartbeatReply {
     reenrollment_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sample_sequence_floor: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<Notice>,
 }
 // Instant may pause across OS suspend. The wall clock can only shorten freshness:
 // forward jumps expire it; backward jumps refuse it until a new authenticated exchange.
@@ -152,6 +198,7 @@ pub(crate) struct Registry {
     pub epoch: AuthorityEpoch,
     nodes: BTreeMap<NodeId, Observation>,
     last_worker_restart: Option<Instant>,
+    notice: Option<Notice>,
 }
 fn advance_epoch(database: &Connection) -> Result<AuthorityEpoch> {
     let previous: Option<String> = database
@@ -185,6 +232,7 @@ impl Registry {
             epoch,
             nodes: BTreeMap::new(),
             last_worker_restart: None,
+            notice: None,
         })
     }
     fn heartbeat(
@@ -228,6 +276,7 @@ impl Registry {
                 certificate: None,
                 reenrollment_required: true,
                 sample_sequence_floor: None,
+                notice: None,
             });
         }
         if previous.is_some_and(|(counter, _)| request.boot.0 > counter)
@@ -347,6 +396,14 @@ impl Registry {
             certificate: None,
             reenrollment_required: false,
             sample_sequence_floor,
+            notice: self
+                .notice
+                .as_ref()
+                .filter(|n| {
+                    member.role == Role::Worker
+                        && request.notice.is_some_and(|held| n.revision.0 > held.0)
+                })
+                .cloned(),
         })
     }
     pub(crate) fn online(&self, node: NodeId, epoch: AuthorityEpoch) -> bool {
@@ -432,11 +489,28 @@ impl Authority {
         if state.registry.is_some() {
             return Err(Error::Denied);
         }
-        let registry = Registry::start(&state.database)?;
+        let mut registry = Registry::start(&state.database)?;
+        registry.notice = Notice::load(&state.directory)?;
         let epoch = registry.epoch;
         state.registry = Some(registry);
         state.reconcile()?;
         Ok(epoch)
+    }
+    /// Gives every worker that asks `notice` with its next heartbeat's answer, from now on and
+    /// after a restart of this coordinator. An earlier revision than the one given, or other words
+    /// at the same one, is refused.
+    pub fn publish_notice(&self, notice: Notice) -> Result<()> {
+        notice.validate()?;
+        let mut state = self.access.lock()?;
+        let held = &state.registry.as_ref().ok_or(Error::Denied)?.notice;
+        if held.as_ref().is_some_and(|h| {
+            h.revision.0 > notice.revision.0 || (h.revision == notice.revision && *h != notice)
+        }) {
+            return Err(Error::Replay);
+        }
+        notice.save(&state.directory)?;
+        state.registry.as_mut().ok_or(Error::Denied)?.notice = Some(notice);
+        Ok(())
     }
     pub fn registry_epoch(&self) -> Result<AuthorityEpoch> {
         Ok(self.registry_status()?.0)
@@ -731,6 +805,7 @@ impl PendingHeartbeat {
                     certificate: None,
                     reenrollment_required: false,
                     sample_sequence_floor: None,
+                    notice: None,
                 }
             } else {
                 reply_step(trace, "credential_check", || state.credential(&self.member))?;
@@ -906,6 +981,9 @@ pub struct RegistryClient {
     source: Option<SocketAddr>,
     next_route: usize,
     persistent: bool,
+    /// The revision of the notice held (None: none is asked for), and one received since.
+    held: Option<Decimal>,
+    notice: Option<Notice>,
     stream: Option<transport::Wire>,
     _lock: crate::authorization::FileLock,
 }
@@ -963,6 +1041,8 @@ impl RegistryClient {
             source: None,
             next_route: 0,
             persistent: false,
+            held: None,
+            notice: None,
             stream: None,
             invitation,
             saved,
@@ -975,6 +1055,14 @@ impl RegistryClient {
     }
     pub fn enable_persistent(&mut self) {
         self.persistent = true;
+    }
+    /// Asks for a notice later than revision `held` (0: none held) from the next heartbeat on.
+    pub fn ask_notice(&mut self, held: u64) {
+        self.held = Some(Decimal(held));
+    }
+    /// A later notice that came with a heartbeat's answer, once.
+    pub fn take_notice(&mut self) -> Option<Notice> {
+        self.notice.take()
     }
     pub fn fence(&self) -> RegistryFence {
         self.fence.clone()
@@ -1059,6 +1147,7 @@ impl RegistryClient {
             draining: self.fence.0.lock().map_err(|_| Error::Denied)?.draining,
             sample,
             keep_alive: self.persistent,
+            notice: self.held,
         };
         self.sent_sample = request
             .sample
@@ -1113,6 +1202,12 @@ impl RegistryClient {
         if reply.reenrollment_required {
             return Err(Error::ReenrollmentRequired);
         }
+        if let Some(notice) = &reply.notice {
+            notice.validate()?;
+            if self.held.is_none_or(|held| notice.revision.0 <= held.0) {
+                return Err(Error::Replay);
+            }
+        }
         let sampling_floor = sample_floor(
             reply.sample_sequence_floor,
             self.sent_sample,
@@ -1160,6 +1255,10 @@ impl RegistryClient {
             None
         };
         self.sampling_floor = sampling_floor;
+        if let Some(notice) = reply.notice {
+            self.held = Some(notice.revision);
+            self.notice = Some(notice);
+        }
         Ok(())
     }
 }
@@ -1243,7 +1342,96 @@ mod tests {
             draining: false,
             sample: None,
             keep_alive: false,
+            notice: None,
         }
+    }
+    /// #582: a worker that asks gets the coordinator's notice once, a later one when there is one,
+    /// and the same after the coordinator restarts; one that asks for none gets none; an earlier
+    /// revision, other words at the same one and words past the limit are refused and change
+    /// nothing.
+    #[test]
+    fn a_notice_reaches_each_worker_that_asks_once_and_outlives_the_coordinator() {
+        let (_temp, path, mut authority, files) = setup();
+        let worker = enrolled(&mut authority, &files, Role::Worker, "notice-worker");
+        let listener =
+            PeerListener::bind("127.0.0.1:0".parse().unwrap(), ListenerBudget::default()).unwrap();
+        let address = listener.local_addr().unwrap();
+        authority
+            .invite(&files, "notice-pin", address, Role::Worker)
+            .unwrap();
+        let invite = Invitation::load(&files, "notice-pin").unwrap();
+        let mut client =
+            RegistryClient::open(&path.parent().unwrap().join("device"), worker, invite).unwrap();
+        let exchange = |authority: &Authority, client: &mut RegistryClient| {
+            thread::scope(|s| {
+                let reader = authority.enrollment_reader().unwrap();
+                let server =
+                    s.spawn(
+                        || match listener.accept().unwrap().registry(reader).unwrap() {
+                            RegistryRequest::Heartbeat(pending) => pending.respond().unwrap(),
+                            _ => panic!("wrong ALPN"),
+                        },
+                    );
+                client.heartbeat(None).unwrap();
+                server.join().unwrap();
+            });
+            client.take_notice()
+        };
+        let notice = |revision, text: &str| Notice {
+            revision: Decimal(revision),
+            text: text.into(),
+        };
+        authority.start_registry().unwrap();
+        authority.publish_notice(notice(3, "first")).unwrap();
+        assert_eq!(exchange(&authority, &mut client), None, "it asked for none");
+        client.ask_notice(0);
+        assert_eq!(exchange(&authority, &mut client), Some(notice(3, "first")));
+        assert_eq!(exchange(&authority, &mut client), None, "given once");
+        // (the same again is no change; an earlier one, other words or too many are refused)
+        authority.publish_notice(notice(3, "first")).unwrap();
+        for refused in [notice(2, "first"), notice(3, "other")] {
+            assert_eq!(authority.publish_notice(refused), Err(Error::Replay));
+        }
+        for refused in [
+            notice(0, "x"),
+            notice(4, ""),
+            notice(4, "two words"),
+            notice(4, &"x".repeat(Notice::MAX_TEXT + 1)),
+        ] {
+            assert_eq!(authority.publish_notice(refused), Err(Error::Invalid));
+        }
+        assert_eq!(exchange(&authority, &mut client), None);
+        let longest = "x".repeat(Notice::MAX_TEXT);
+        authority.publish_notice(notice(4, &longest)).unwrap();
+        drop(authority);
+        let authority = Authority::open(&path).unwrap();
+        authority.start_registry().unwrap();
+        assert_eq!(
+            exchange(&authority, &mut client),
+            Some(notice(4, &longest)),
+            "after the coordinator's restart"
+        );
+        assert_eq!(
+            authority.publish_notice(notice(3, "first")),
+            Err(Error::Replay)
+        );
+        // (a client is given none)
+        let member = &client.identity.member;
+        let mut as_client = member.clone();
+        as_client.role = Role::Controller;
+        let mut asked = request(authority.registry_epoch().unwrap());
+        asked.notice = Some(Decimal(0));
+        let mut state = authority.access.lock().unwrap();
+        let crate::authorization::State {
+            database, registry, ..
+        } = &mut *state;
+        asked.boot = Decimal(9);
+        let answered = registry
+            .as_mut()
+            .unwrap()
+            .heartbeat(database, &as_client, &asked, Instant::now())
+            .unwrap();
+        assert!(answered.notice.is_none());
     }
     #[test]
     fn reply_phase_output_is_opt_in_bounded_redacted_and_preserves_results() {
@@ -2461,6 +2649,7 @@ mod tests {
             certificate: None,
             reenrollment_required: false,
             sample_sequence_floor: None,
+            notice: None,
         };
         let boot_id = client.boot_id;
         let first = reply(epoch, false, 1);
@@ -2475,6 +2664,7 @@ mod tests {
             certificate: None,
             reenrollment_required: false,
             sample_sequence_floor: None,
+            notice: None,
         };
         assert!(
             client

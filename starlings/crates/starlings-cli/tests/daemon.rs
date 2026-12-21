@@ -6229,8 +6229,9 @@ fn pipeline_fake_engine_two_machine_up_join_and_saved_restart() {
     onboarding(2);
 }
 
-/// Three machines (#200): `up --machines 3` and two `join`s, each pasting its own join code and
-/// the plan code; the stand-in engine's plan cuts the model in three.
+/// Three machines (#200): `up --machines 3` and two `join`s, each pasting its own join code (the
+/// plan comes over the cluster's channel, #582); the stand-in engine's plan cuts the model in
+/// three.
 #[cfg(all(feature = "test-backend", unix))]
 #[test]
 #[ignore = "explicit onboarding qualification; three interactive processes and saved restart"]
@@ -6238,14 +6239,14 @@ fn pipeline_fake_engine_three_machine_up_join_and_saved_restart() {
     onboarding(3);
 }
 
-/// #1297: a plan code changed on its way to one machine. Its level changed: that machine plans and
+/// #1297: a plan changed on its way to one machine. Its level changed: that machine plans and
 /// loads the other level, and the first machine refuses to serve, both plans named, before any
 /// request (it served at mixed levels before). Its layers changed: `join` refuses at once, both
 /// named (every request failed with no cause before).
 #[cfg(all(feature = "test-backend", unix))]
 #[test]
 #[ignore = "explicit onboarding qualification; two interactive processes"]
-fn pipeline_fake_engine_a_changed_plan_code_is_refused_with_both_named() {
+fn pipeline_fake_engine_a_changed_plan_is_refused_with_both_named() {
     onboarding_with(2, Tamper::Level);
     onboarding_with(2, Tamper::Ranges);
 }
@@ -6261,13 +6262,13 @@ fn pipeline_fake_engine_a_stage_restarted_alone_with_another_plan_is_not_schedul
     onboarding_with(2, Tamper::LoneRestart);
 }
 
-/// #1310: a plan code that names another first machine than the one this machine joined (where
-/// the last stage would connect): `join` refuses it, both addresses named, before its stage is
-/// launched, so nothing is tried at the address the code chose.
+/// #1310: a plan that names another first machine than the one this machine joined (where the
+/// last stage would connect): `join` refuses it, both addresses named, before its stage is
+/// launched, so nothing is tried at the address the plan chose.
 #[cfg(all(feature = "test-backend", unix))]
 #[test]
 #[ignore = "explicit onboarding qualification; two interactive processes"]
-fn pipeline_fake_engine_a_plan_code_naming_another_first_machine_is_refused() {
+fn pipeline_fake_engine_a_plan_naming_another_first_machine_is_refused() {
     onboarding_with(2, Tamper::Unreached);
 }
 
@@ -6413,7 +6414,7 @@ fn asker_token(
     Some((token.bearer(), model))
 }
 /// #1297: the last other machine's stage restarts alone with another plan (its saved level and
-/// plan check changed, as an honest machine given another plan code would hold them): its
+/// plan check changed, as an honest machine given another plan would hold them): its
 /// registry standing comes back, and still no request is issued to it. Then with its own plan
 /// again: served.
 #[cfg(all(feature = "test-backend", unix))]
@@ -6517,7 +6518,6 @@ fn onboarding(machines: u32) {
 
 #[cfg(all(feature = "test-backend", unix))]
 fn onboarding_with(machines: u32, tamper: Tamper) {
-    use base64::Engine;
     use std::io::Write;
     static PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
@@ -6580,7 +6580,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     fs::create_dir(&own).unwrap();
     fs::set_permissions(&own, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     // #200: three machines at a level the first names (the second names it too, the third
-    // takes it from the plan code); the others at the planner's choice
+    // takes it from the plan); the others at the planner's choice
     let (named, joined): (&str, &[&str]) = if machines == 3 {
         (
             "fixture/model:wren",
@@ -6633,7 +6633,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 .unwrap())
         };
         // Each other machine: its join code, then its approval code and check typed into `up`,
-        // then the plan code `up` prints once all are approved.
+        // which then sends every machine the plan.
         let fresh = machines > 1 && !peer_state(1).join("join.json").exists();
         // (#1297: on the saved restart of two, the other starts first and waits longer than the
         // fixed 15 s its stage once gave the first machine's registry, which failed it; a saved
@@ -6657,7 +6657,20 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             }
             let peer_log_path = root.join(format!("join{k}.log"));
             let peer_log = fs::File::create(&peer_log_path).unwrap();
-            let mut peer = Up(Command::new(BIN)
+            let mut joining = Command::new(BIN);
+            // (the last machine's plan changed on its way, where the test says so)
+            let change = match tamper {
+                Tamper::None | Tamper::LoneRestart => None,
+                Tamper::Level => {
+                    Some(serde_json::json!({"/form": {"level": "kestrel", "layout": "i6"}}))
+                }
+                Tamper::Ranges => Some(serde_json::json!({"/ranges": [[0, 2], [2, 2]]})),
+                Tamper::Unreached => Some(serde_json::json!({"/hosts/0": "127.0.0.2"})),
+            };
+            if let Some(change) = change.filter(|_| k + 1 == machines) {
+                joining.env("STARLINGS_TEST_PLAN_CHANGE", change.to_string());
+            }
+            let mut peer = Up(joining
                 .env("PATH", &path)
                 .env("STARLINGS_TEST_PORT_BASE", &base)
                 .env("HF_HUB_CACHE", &cache)
@@ -6727,32 +6740,6 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                     thread::sleep(Duration::from_millis(100));
                 }
             }
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let plan = loop {
-                let text = log_text(&log_path);
-                if let Some(rest) = text.split("paste this plan code when it asks").nth(1)
-                    && let Some(code) = rest.lines().skip(1).find(|l| !l.trim().is_empty())
-                    && text.contains("Waiting for them to join")
-                {
-                    break code.trim().to_owned();
-                }
-                assert!(up.0.try_wait().unwrap().is_none(), "{text}");
-                assert!(Instant::now() < deadline, "no plan code: {text}");
-                thread::sleep(Duration::from_millis(100));
-            };
-            // (the last machine's plan code changed on its way, where the test says so)
-            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-            let mut changed: serde_json::Value =
-                serde_json::from_slice(&b64.decode(&plan).unwrap()).unwrap();
-            match tamper {
-                Tamper::None | Tamper::LoneRestart => {}
-                Tamper::Level => {
-                    changed["form"] = serde_json::json!({"level": "kestrel", "layout": "i6"})
-                }
-                Tamper::Ranges => changed["ranges"] = serde_json::json!([[0, 2], [2, 2]]),
-                Tamper::Unreached => changed["hosts"][0] = "127.0.0.2".into(),
-            }
-            let changed = b64.encode(serde_json::to_vec(&changed).unwrap());
             let last = peers.len() - 1;
             let peer_logs: Vec<std::path::PathBuf> = peers.iter().map(|p| p.1.clone()).collect();
             // (#1297: a client asks every 0.2 s from the moment the coordinator runs)
@@ -6763,18 +6750,14 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                     own.clone(),
                 )
             });
-            for (k, (peer, _)) in peers.iter_mut().enumerate() {
-                let code = if k == last { &changed } else { &plan };
-                writeln!(peer.0.stdin.as_mut().unwrap(), "{code}").unwrap();
-            }
             if matches!(tamper, Tamper::Level | Tamper::Ranges | Tamper::Unreached) {
                 let (process, log, words): (&mut Up, &std::path::Path, &[&str]) = match tamper {
                     Tamper::Unreached => (
                         &mut peers[last].0,
                         &peer_logs[last],
                         &[
-                            "the plan code names 127.0.0.2 as the first machine, which this \
-                             machine joined at 127.0.0.1: it is not this cluster's plan code",
+                            "the plan names 127.0.0.2 as the first machine, which this machine \
+                             joined at 127.0.0.1: it is not this cluster's plan",
                         ],
                     ),
                     Tamper::Level => (
@@ -7377,19 +7360,6 @@ fn real_up_three_machines_plan_as_fit_and_answer_as_the_whole_model() {
             .next()
             .unwrap();
         writeln!(up.0.stdin.as_mut().unwrap(), "{code}\n{check}").unwrap();
-    }
-    let printed = wait_for(&up_log, &mut up, "plan code", 300, &|t| {
-        t.contains("Waiting for them to join")
-    });
-    let plan_code = printed
-        .split("paste this plan code when it asks")
-        .nth(1)
-        .and_then(|r| r.lines().skip(1).find(|l| !l.trim().is_empty()))
-        .unwrap()
-        .trim()
-        .to_owned();
-    for (join, _) in &mut joins {
-        writeln!(join.0.stdin.as_mut().unwrap(), "{plan_code}").unwrap();
     }
     wait_for(&up_log, &mut up, "ready", 900, &|t| {
         t.contains("READY: open ")

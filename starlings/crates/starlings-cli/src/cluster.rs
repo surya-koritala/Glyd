@@ -216,6 +216,10 @@ pub enum Command {
     Links {
         node: NodeId,
     },
+    /// #582: the cluster's plan for every worker, given with its heartbeats' answers.
+    PublishPlan {
+        notice: Box<starlings_security::Notice>,
+    },
     Drain,
     Stop,
     Leave,
@@ -521,6 +525,18 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 }
             }
         }
+        [cmd, file] if cmd == "publish-plan" => {
+            let (files, name) = private_parent(Path::new(file))?;
+            Command::PublishPlan {
+                notice: Box::new(read(&files, &name)?),
+            }
+        }
+        [cmd, held] if cmd == "await-plan" => {
+            return await_plan(
+                paths,
+                held.to_str().ok_or(USAGE)?.parse().map_err(|_| USAGE)?,
+            );
+        }
         [cmd] if cmd == "drain" => Command::Drain,
         [cmd] if cmd == "stop" => Command::Stop,
         [cmd] if cmd == "leave" => Command::Leave,
@@ -811,6 +827,57 @@ fn join(paths: Paths, invite: &Path, via: Option<SocketAddr>) -> Result<()> {
             identity.cluster()
         ),
     )
+}
+/// How long a worker whose daemon does not run yet waits for its cluster's plan: the other
+/// machines are approved by hand meanwhile.
+const PLAN_WAIT: std::time::Duration = std::time::Duration::from_secs(3600);
+/// A joined worker's wait for the cluster's plan, a later revision than `held` (0: none held):
+/// heartbeats without a sample (nothing is served meanwhile) until one brings it, saved in the
+/// state directory. A first machine that does not answer (it restarts once all have joined) is
+/// asked again.
+fn await_plan(paths: Paths, held: u64) -> Result<()> {
+    let lock = lock_existing(&paths.state)?;
+    let config = Config::load(lock.directory())?;
+    if config.role != Role::Worker || paths.state.join("left.json").exists() {
+        return Err("WORKER_REQUIRED".into());
+    }
+    let identity = Identity::load(lock.directory(), "identity.json").map_err(security)?;
+    let bootstrap = Invitation::load(lock.directory(), "bootstrap.json").map_err(security)?;
+    let mut client = starlings_security::RegistryClient::open(&paths.state, identity, bootstrap)
+        .map_err(security)?;
+    if !config.routes.is_empty() {
+        client
+            .configure_routes(config.routes, config.source)
+            .map_err(security)?;
+    }
+    client.ask_notice(held);
+    let deadline = std::time::Instant::now() + PLAN_WAIT;
+    while std::time::Instant::now() < deadline {
+        // (any other failure is asked again below)
+        if let Err(
+            error @ (starlings_security::Error::Storage
+            | starlings_security::Error::ReenrollmentRequired),
+        ) = client.heartbeat(None)
+        {
+            return Err(security(error));
+        }
+        if client
+            .fence()
+            .status()
+            .is_ok_and(|(_, status)| status == starlings_security::NodeStatus::Revoked)
+        {
+            return Err("REVOKED: the first machine revoked this one".into());
+        }
+        if let Some(notice) = client.take_notice() {
+            notice.save(lock.directory()).map_err(security)?;
+            return acknowledgement(
+                std::io::stdout().lock(),
+                format_args!("PLAN: revision={}", notice.revision.0),
+            );
+        }
+        std::thread::sleep(starlings_security::heartbeat_delay());
+    }
+    Err("PLAN_TIMEOUT: the first machine sent no plan".into())
 }
 fn routes(paths: Paths, args: &[OsString]) -> Result<()> {
     let mut routes = Vec::new();

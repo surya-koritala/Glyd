@@ -75,7 +75,7 @@ impl ClientToken {
 pub(crate) struct Access(Arc<Mutex<State>>);
 pub(crate) struct State {
     pub database: Connection,
-    directory: PrivateDir,
+    pub(crate) directory: PrivateDir,
     cluster: starlings_protocol::ClusterId,
     connections: Vec<Weak<LiveConnection>>,
     workers: Vec<Weak<Mutex<RuntimeWorker>>>,
