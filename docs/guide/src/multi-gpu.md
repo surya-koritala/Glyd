@@ -114,8 +114,9 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
   gives the session back. A stage whose engine stops (it died, or stayed silent past 75 s in one call) starts a new one by
   itself and serves the next request; after four stops in ten minutes it ends, and its machine's `join` is started again.
 - With three machines or more, one that stops answering for 30 seconds is planned without: the machines left load its layers
-  between them, where they hold the model, and requests are served again (503 with `Retry-After` meanwhile). It is planned with
-  again once it is back. The first machine, which runs `up`, is the one the cluster cannot lose.
+  between them, where they hold the model, and requests are served again (503 with `Retry-After` meanwhile). An answer that
+  had begun waits and goes on where it was. The machine is planned with again once it is back. The first machine, which runs
+  `up`, is the one the cluster cannot lose.
 - The chat listener on 127.0.0.1 takes 18 connections at once from all local callers together (what two sessions and the
   queue hold); one more is answered 503 with `Retry-After`.
 - The machines need one LAN with private addresses, and a request crosses every machine in a ring: the last stage sends to the

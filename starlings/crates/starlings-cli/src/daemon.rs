@@ -37,20 +37,13 @@ struct Pipeline {
     /// The sessions the stages offer (GLY-190), each held by one request, and the requests
     /// waiting for one (#1308).
     sessions: Arc<crate::pipeline::Sessions>,
-    /// Each stage's control request sequence: increasing across requests and restarts (it
-    /// starts at the clock's microseconds), one request applied at a time.
-    sequences: Arc<Vec<std::sync::Mutex<u64>>>,
+    /// What the requests are served with: `config`, shared with each request's thread.
+    serving: Arc<crate::pipeline::Current>,
 }
 impl Pipeline {
-    /// Each stage's first control sequence: the clock's microseconds.
-    fn sequences(stages: usize) -> Arc<Vec<std::sync::Mutex<u64>>> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_micros() as u64);
-        Arc::new((0..stages).map(|_| std::sync::Mutex::new(now)).collect())
-    }
-    /// #200: another plan of the same model at the same address, from the next request on; a
-    /// request that runs keeps the one it began with.
+    /// #200: another plan of the same model at the same address, from the next request on. A
+    /// request that runs keeps the one it began with, and goes on with this one where a stage of
+    /// its own was lost.
     fn replace(&mut self, config: crate::routes::PipelineRoute) -> Result<()> {
         if config.listen != self.config.listen
             || config.plan.cluster_id != self.config.plan.cluster_id
@@ -59,7 +52,11 @@ impl Pipeline {
         {
             return Err("PIPELINE_REFUSED: another cluster, model, address or sessions".into());
         }
-        self.sequences = Self::sequences(config.stages.len());
+        *self
+            .serving
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            crate::pipeline::Serving::new(config.clone());
         self.config = config;
         Ok(())
     }
@@ -870,7 +867,7 @@ fn serve(
                 sessions: Arc::new(crate::pipeline::Sessions::new(
                     route.stages[0].more_data.len() + 1,
                 )),
-                sequences: Pipeline::sequences(route.stages.len()),
+                serving: Arc::new(crate::pipeline::Serving::new((*route).clone()).into()),
                 config: *route,
             });
         }
@@ -1155,20 +1152,15 @@ fn serve(
                 && let Ok(Some(incoming)) = pipeline.listener.try_accept()
             {
                 let authority = runtime.authority.as_ref().ok_or("COORDINATOR_REQUIRED")?;
-                if let (Ok(reader), Ok(epoch)) =
-                    (authority.enrollment_reader(), authority.registry_epoch())
-                {
+                if let Ok(reader) = authority.enrollment_reader() {
                     let admission = authority.client_admission();
-                    let config = pipeline.config.clone();
-                    let (sessions, sequences) =
-                        (pipeline.sessions.clone(), pipeline.sequences.clone());
+                    let (sessions, serving) = (pipeline.sessions.clone(), pipeline.serving.clone());
                     workers.push(
                         thread::Builder::new()
                             .name("pipeline-generation".into())
                             .spawn(move || {
                                 let _ = crate::pipeline::dispatch(
-                                    incoming, &admission, &reader, &config, epoch, &sessions,
-                                    &sequences,
+                                    incoming, &admission, &reader, &serving, &sessions,
                                 )
                                 .inspect_err(|error| {
                                     let _ = writeln!(

@@ -445,6 +445,11 @@ pub struct PipelineRoute {
     pub max_output_tokens: u32,
     /// The lease each stage holds for one request (at most 60 s, not renewable).
     pub lifetime_ms: u32,
+    /// #200: how long a request whose stage is lost after its answer began waits until every
+    /// stage serves a plan again, to go on after the tokens made (`pipeline::RESUME_MOST` at
+    /// most). 0, or absent as in records approved before it: the request ends at once.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resume_seconds: u32,
     /// Sampled IDs that end a generation, e.g. the model's EOS tokens.
     pub stop_tokens: Vec<u32>,
     /// GLY-360: guessed tokens after each greedy decode step's own (0: none). Absent in
@@ -499,6 +504,7 @@ impl PipelineRoute {
             || self.max_output_tokens == 0
             || self.max_output_tokens >= self.plan.context_limit.get()
             || !(1000..=60_000).contains(&self.lifetime_ms)
+            || self.resume_seconds > crate::pipeline::RESUME_MOST
             || self.stop_tokens.len() > 64
             || self.draft_tokens >= starlings_protocol::MAX_DECODE_ROWS
             || !(self.stage_profiles.is_empty() || self.stage_profiles.len() == stages)

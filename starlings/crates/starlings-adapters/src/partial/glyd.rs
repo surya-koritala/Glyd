@@ -414,7 +414,13 @@ enum Pending {
     Describe,
     Prepare,
     Commit,
-    Begin(DataScope, u32, u32, Option<starlings_protocol::Sampling>),
+    Begin(
+        DataScope,
+        u32,
+        u32,
+        Option<starlings_protocol::Sampling>,
+        u32,
+    ),
     Tokenize,
     Detokenize,
     Run {
@@ -436,6 +442,8 @@ struct Session {
     output: u32,
     /// The last stage draws with the provider's sampler; None is greedy.
     sampling: Option<starlings_protocol::Sampling>,
+    /// The answer's tokens at the prompt's end (`begin_session_after`).
+    made: u32,
     position: u32,
     /// GLY-360: after a multi-row decode chunk from `start`, the next chunk may start from
     /// start + 1 up to `position`; the engine keeps that many of its rows (`keep_previous`).
@@ -654,6 +662,19 @@ impl<R: Read, W: Write> Worker<R, W> {
         output: u32,
         sampling: Option<starlings_protocol::Sampling>,
     ) -> Result<String> {
+        self.begin_session_after(owner, prompt, output, sampling, 0)
+    }
+    /// `begin_session` of a request that goes on after a stage was lost (#200): the last `made` of
+    /// its `prompt` tokens are its answer's so far. The bounds hold for the request as a whole,
+    /// and each draw is the one an unbroken session makes at that token.
+    pub fn begin_session_after(
+        &mut self,
+        owner: DataScope,
+        prompt: u32,
+        output: u32,
+        sampling: Option<starlings_protocol::Sampling>,
+        made: u32,
+    ) -> Result<String> {
         self.idle()?;
         let sampling = sampling.filter(|s| s.temperature != 0.0);
         if sampling.as_ref().is_some_and(|s| {
@@ -664,10 +685,12 @@ impl<R: Read, W: Write> Worker<R, W> {
             return Err(Error::Invalid);
         }
         let workload = &self.approval.boundary.key.workload;
-        if prompt == 0
+        if prompt <= made
             || output == 0
-            || prompt > workload.prompt_tokens.get()
-            || output > workload.output_tokens.get()
+            || prompt - made > workload.prompt_tokens.get()
+            || made
+                .checked_add(output)
+                .is_none_or(|n| n > workload.output_tokens.get())
             || prompt
                 .checked_add(output)
                 .is_none_or(|n| n > workload.context_tokens.get())
@@ -699,7 +722,7 @@ impl<R: Read, W: Write> Worker<R, W> {
         self.send(
             json!({"op":"begin_session","instance":instance}),
             &[],
-            Pending::Begin(owner, prompt, output, sampling),
+            Pending::Begin(owner, prompt, output, sampling, made),
         )
     }
     /// One user message through the model's chat template, with its generation prompt.
@@ -848,7 +871,7 @@ impl<R: Read, W: Write> Worker<R, W> {
         if let Some(s) = session.sampling.as_ref().filter(|_| head) {
             // `step` is the answer's tokens before this one: 0 right after the prompt.
             request["sampling"] = json!({"temperature": s.temperature, "top_p": s.top_p,
-                "seed": s.seed.get(), "step": start + rows - session.prompt});
+                "seed": s.seed.get(), "step": session.made + start + rows - session.prompt});
         }
         if self.approval.first {
             let tokens: Vec<u32> = inputs[0]
@@ -1138,7 +1161,7 @@ impl<R: Read, W: Write> Worker<R, W> {
                     .collect::<Result<_>>()
                     .map(Event::Tokens)
             }
-            Pending::Begin(owner, prompt, output, sampling) => {
+            Pending::Begin(owner, prompt, output, sampling, made) => {
                 let allocation = self.allocation.as_ref().ok_or(Error::State)?;
                 // Prepare's bytes cover every session the engine was started for.
                 let sessions = u64::from(self.approval.boundary.key.workload.sessions.get());
@@ -1159,6 +1182,7 @@ impl<R: Read, W: Write> Worker<R, W> {
                     prompt,
                     output,
                     sampling,
+                    made,
                     position: 0,
                     rewind: None,
                     sequence: 0,
@@ -1775,108 +1799,116 @@ mod tests {
         whole.inputs = vec![tokens.clone()];
         whole.outputs = vec![tokens];
         whole.output_tokens = OutputTokens::SampledOne;
-        let mut tail = vec![];
-        for (id, value) in [
-            ("c5", json!({"ids":[1,2]})),
-            ("c6", json!({"text":"hi"})),
-            (
-                "c7",
-                json!({"rows":2,"position_end":2,"token":5,"logit":0.5}),
-            ),
-            (
-                "c8",
-                json!({"rows":1,"position_end":3,"token":6,"logit":0.5}),
-            ),
-            ("c9", json!({"ids":[16]})),
-        ] {
-            let (h, p) = reply(id, value, vec![]);
-            tail.extend(frame(&h, &p));
-        }
-        let mut w = worker(whole.clone(), tail);
-        let first = call(&whole, 0, 2);
-        w.describe().unwrap();
-        assert!(matches!(w.receive(), Ok(Event::Described)));
-        w.prepare().unwrap();
-        assert!(matches!(w.receive(), Ok(Event::Prepared(_))));
-        w.commit().unwrap();
-        assert!(matches!(w.receive(), Ok(Event::Committed)));
-        // The approved maxima are 4 + 4; this session asks for 2 + 2.
-        let sampling = starlings_protocol::Sampling {
-            profile: "sample-v1".into(),
-            temperature: 0.5,
-            top_p: 0.9,
-            seed: BoundedU32::new(7).unwrap(),
-        };
-        let mut hot = sampling.clone();
-        hot.temperature = 2.5;
-        assert_eq!(
-            w.begin_session(first.step.scope.clone(), 2, 2, Some(hot)),
-            Err(Error::Invalid)
-        );
-        w.begin_session(first.step.scope.clone(), 2, 2, Some(sampling))
-            .unwrap();
-        assert!(matches!(w.receive(), Ok(Event::Begun(_))));
-        w.tokenize("hello").unwrap();
-        assert!(matches!(w.receive(), Ok(Event::Tokens(ids)) if ids == [1, 2]));
-        assert!(w.detokenize(&[16]).is_err(), "id outside vocabulary");
-        w.detokenize(&[1, 2]).unwrap();
-        assert!(matches!(w.receive(), Ok(Event::Text(t)) if t == "hi"));
-        let input = vec![[1u32.to_le_bytes(), 2u32.to_le_bytes()].concat()];
-        assert!(
-            w.run_chunk("opaque-session", &first, &first.step, &input, false, false)
-                .is_err(),
-            "the session's last prompt chunk samples"
-        );
-        w.run_chunk("opaque-session", &first, &first.step, &input, true, false)
-            .unwrap();
-        assert!(matches!(
-            w.receive(),
-            Ok(Event::Chunk {
-                output: Some(Output::Token { token: 5, .. }),
-                ..
-            })
-        ));
-        let mut decode = call(&whole, 2, 1);
-        decode.step.phase = TensorHeaderPhase::Decode;
-        decode.step.scope.sequence = Decimal(1);
-        w.run_chunk(
-            "opaque-session",
-            &decode,
-            &decode.step,
-            &[5u32.to_le_bytes().to_vec()],
-            true,
-            false,
-        )
-        .unwrap();
-        assert!(matches!(w.receive(), Ok(Event::Chunk { .. })));
-        let sent = String::from_utf8_lossy(&w.writer);
-        assert!(
-            sent.contains(r#""seed":7,"step":0,"temperature":0.5"#),
-            "{sent}"
-        );
-        assert!(
-            sent.contains(r#""seed":7,"step":1,"temperature":0.5"#),
-            "{sent}"
-        );
-        let mut excess = call(&whole, 3, 1);
-        excess.step.phase = TensorHeaderPhase::Decode;
-        excess.step.scope.sequence = Decimal(2);
-        assert!(
+        // (once as a new request; once as one that goes on after its answer's first token)
+        for made in [0u32, 1] {
+            let mut tail = vec![];
+            for (id, value) in [
+                ("c5", json!({"ids":[1,2]})),
+                ("c6", json!({"text":"hi"})),
+                (
+                    "c7",
+                    json!({"rows":2,"position_end":2,"token":5,"logit":0.5}),
+                ),
+                (
+                    "c8",
+                    json!({"rows":1,"position_end":3,"token":6,"logit":0.5}),
+                ),
+                ("c9", json!({"ids":[16]})),
+            ] {
+                let (h, p) = reply(id, value, vec![]);
+                tail.extend(frame(&h, &p));
+            }
+            let mut w = worker(whole.clone(), tail);
+            let first = call(&whole, 0, 2);
+            w.describe().unwrap();
+            assert!(matches!(w.receive(), Ok(Event::Described)));
+            w.prepare().unwrap();
+            assert!(matches!(w.receive(), Ok(Event::Prepared(_))));
+            w.commit().unwrap();
+            assert!(matches!(w.receive(), Ok(Event::Committed)));
+            // The approved maxima are 4 + 4; this session asks for 2 + 2.
+            let sampling = starlings_protocol::Sampling {
+                profile: "sample-v1".into(),
+                temperature: 0.5,
+                top_p: 0.9,
+                seed: BoundedU32::new(7).unwrap(),
+            };
+            let mut hot = sampling.clone();
+            hot.temperature = 2.5;
+            assert_eq!(
+                w.begin_session(first.step.scope.clone(), 2, 2, Some(hot)),
+                Err(Error::Invalid)
+            );
+            // #200: the answer's tokens so far count against its own maximum, never the prompt's.
+            for (prompt, output, made) in [(2, 2, 2), (3, 4, 1), (6, 3, 1)] {
+                let owner = first.step.scope.clone();
+                assert_eq!(
+                    w.begin_session_after(owner, prompt, output, None, made),
+                    Err(Error::Capacity),
+                    "{prompt} {output} {made}"
+                );
+            }
+            w.begin_session_after(first.step.scope.clone(), 2, 2, Some(sampling), made)
+                .unwrap();
+            assert!(matches!(w.receive(), Ok(Event::Begun(_))));
+            w.tokenize("hello").unwrap();
+            assert!(matches!(w.receive(), Ok(Event::Tokens(ids)) if ids == [1, 2]));
+            assert!(w.detokenize(&[16]).is_err(), "id outside vocabulary");
+            w.detokenize(&[1, 2]).unwrap();
+            assert!(matches!(w.receive(), Ok(Event::Text(t)) if t == "hi"));
+            let input = vec![[1u32.to_le_bytes(), 2u32.to_le_bytes()].concat()];
+            assert!(
+                w.run_chunk("opaque-session", &first, &first.step, &input, false, false)
+                    .is_err(),
+                "the session's last prompt chunk samples"
+            );
+            w.run_chunk("opaque-session", &first, &first.step, &input, true, false)
+                .unwrap();
+            assert!(matches!(
+                w.receive(),
+                Ok(Event::Chunk {
+                    output: Some(Output::Token { token: 5, .. }),
+                    ..
+                })
+            ));
+            let mut decode = call(&whole, 2, 1);
+            decode.step.phase = TensorHeaderPhase::Decode;
+            decode.step.scope.sequence = Decimal(1);
             w.run_chunk(
                 "opaque-session",
-                &excess,
-                &excess.step,
-                &[6u32.to_le_bytes().to_vec()],
+                &decode,
+                &decode.step,
+                &[5u32.to_le_bytes().to_vec()],
                 true,
-                false
+                false,
             )
-            .is_err(),
-            "two output tokens end this session below the approved four"
-        );
-        assert!(!w.is_ambiguous());
-        w.tokenize("x").unwrap();
-        assert!(w.receive().is_err(), "a returned id outside the vocabulary");
-        assert!(w.is_ambiguous());
+            .unwrap();
+            assert!(matches!(w.receive(), Ok(Event::Chunk { .. })));
+            let sent = String::from_utf8_lossy(&w.writer);
+            for step in [made, made + 1] {
+                let drawn = format!(r#""seed":7,"step":{step},"temperature":0.5"#);
+                assert!(sent.contains(&drawn), "{sent}");
+            }
+            let mut excess = call(&whole, 3, 1);
+            excess.step.phase = TensorHeaderPhase::Decode;
+            excess.step.scope.sequence = Decimal(2);
+            assert!(
+                w.run_chunk(
+                    "opaque-session",
+                    &excess,
+                    &excess.step,
+                    &[6u32.to_le_bytes().to_vec()],
+                    true,
+                    false
+                )
+                .is_err(),
+                "two output tokens end this session below the approved four"
+            );
+            assert!(!w.is_ambiguous());
+            w.tokenize("x").unwrap();
+            assert!(w.receive().is_err(), "a returned id outside the vocabulary");
+            assert!(w.is_ambiguous());
+        }
     }
 
     /// GLY-360: a multi-row decode chunk goes out as `verify` (and `head_rows` on the last

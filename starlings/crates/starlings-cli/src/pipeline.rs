@@ -45,7 +45,9 @@ const DATA_WAIT: Duration = Duration::from_secs(10);
 /// Stages in one pipeline: the route grants number stages 0 to 7.
 pub const MAX_STAGES: usize = 8;
 const PAYLOAD: u64 = 128 << 20;
+/// The most text, and tokens, a reply gathers from the steps since the last.
 const TEXT: usize = 8 * 1024;
+const TEXT_TOKENS: usize = 1024;
 /// Load bound for the engine; past it, or on stop, the watchdog kills the engine.
 // ponytail: a fixed bound; a 27B load from a cold disk may need a route field.
 const LOAD_LIMIT: Duration = Duration::from_secs(600);
@@ -63,6 +65,9 @@ enum Command {
         request: Box<ChatRequest>,
         /// Return the prompt's token IDs too: only for a drafted request (GLY-360).
         ids: bool,
+        /// #200: the answer's tokens so far, of a request that goes on after a stage was lost:
+        /// they follow the chat's own, and the answer goes on after them.
+        made: Vec<u32>,
     },
     Apply {
         request: Box<ControlRequest>,
@@ -78,6 +83,8 @@ enum Command {
         prompt: Vec<u32>,
         /// GLY-190: the session slot (data listener) this request uses on every stage.
         slot: u32,
+        /// #200: how many of the prompt's tokens, at its end, are the answer's so far.
+        made: u32,
     },
     Poll,
 }
@@ -97,8 +104,11 @@ enum Reply {
     Pending,
     /// The stage renews both route grants now: two challenges follow.
     Renew,
+    /// The answer's next text, and the tokens it is of: a request whose later stage is lost
+    /// goes on after them (#200).
     Text {
         text: String,
+        ids: Vec<u32>,
     },
     Finished {
         report: Box<Report>,
@@ -660,6 +670,7 @@ impl Warm {
         &self,
         route: &StageRoute,
         chat: &ChatRequest,
+        made: &[u32],
         model: &Digest,
         calls: &Calls,
     ) -> Result<Vec<u32>> {
@@ -670,6 +681,8 @@ impl Warm {
             || !(1..=256).contains(&chat.messages.len())
             || chat.messages.last().map(|m| m.role) != Some(ChatMessageRole::User)
             || chat.max_tokens.get() > route.max_output_tokens
+            || made.len() >= chat.max_tokens.get() as usize
+            || made.iter().any(|&t| t >= self.vocabulary)
         {
             return Err(Error::Invalid);
         }
@@ -688,7 +701,7 @@ impl Warm {
         let mut worker = lock(&self.worker)?;
         let _call = calls.begin();
         worker.tokenize_chat(&turns).map_err(engine_error)?;
-        let Event::Tokens(ids) = worker.receive().map_err(engine_error)? else {
+        let Event::Tokens(mut ids) = worker.receive().map_err(engine_error)? else {
             return Err(Error::Invalid);
         };
         drop(worker);
@@ -697,6 +710,7 @@ impl Warm {
         {
             return Err(Error::Capacity);
         }
+        ids.extend(made);
         Ok(ids)
     }
     fn request(
@@ -712,10 +726,15 @@ impl Warm {
         }
         // Count is read-only: the first stage tokenizes with the model's chat template.
         let prompt = if self.first {
-            let Command::Count { request, ids: send } = channel.receive_record()? else {
+            let Command::Count {
+                request,
+                ids: send,
+                made,
+            } = channel.receive_record()?
+            else {
                 return Err(Error::Invalid);
             };
-            match self.count(route, &request, &binding.model, calls) {
+            match self.count(route, &request, &made, &binding.model, calls) {
                 Ok(ids) => {
                     channel.send_record(&Reply::Counted {
                         request: starlings_protocol::content_hash(request.as_ref())?,
@@ -777,9 +796,11 @@ impl Warm {
                 (1, Operation::Commit { lease_id }) if Some(*lease_id) == lease => {}
                 (2, Operation::Begin { session: s }) => {
                     let (p, o) = (s.prompt_token_count.get(), s.max_output_tokens.get());
+                    // (#200: a prompt may end in the answer's tokens so far, which its output
+                    // then leaves room for; `Start` says how many)
                     if self.first && p as usize != prompt.len()
-                        || p > route.max_prompt_tokens
                         || o > route.max_output_tokens
+                        || p > route.max_prompt_tokens + (route.max_output_tokens - o)
                         || p + o > route.context_tokens
                     {
                         return Err(Error::Denied);
@@ -815,6 +836,7 @@ impl Warm {
             drafts,
             prompt: ids,
             slot,
+            made,
         } = channel.receive_record()?
         else {
             return Err(Error::Invalid);
@@ -836,7 +858,16 @@ impl Warm {
         {
             return Err(Error::Invalid);
         }
-        if leases.len() != stages || data.len() != stages {
+        let (p, o) = (
+            session.prompt_token_count.get(),
+            session.max_output_tokens.get(),
+        );
+        if leases.len() != stages
+            || data.len() != stages
+            || p.checked_sub(made)
+                .is_none_or(|p| p == 0 || p > route.max_prompt_tokens)
+            || made + o > route.max_output_tokens
+        {
             return Err(Error::Invalid);
         }
         if leases[index] != lease || chunk == 0 || chunk > route.chunk_tokens || stop.len() > 64 {
@@ -911,6 +942,7 @@ impl Warm {
                 sampling: self.last.then(|| session.sampling.clone()),
                 scratch: local.scratch_budget_bytes.0,
                 drafts,
+                made,
             },
             calls,
         );
@@ -980,7 +1012,7 @@ impl Warm {
         plan: Plan<'_>,
         calls: &Calls,
     ) -> (Result<Ran>, Option<String>) {
-        let (text, texts) = mpsc::sync_channel::<String>(1024);
+        let (text, texts) = mpsc::sync_channel::<(String, Vec<u32>)>(1024);
         let abort = AtomicBool::new(false);
         let mut engine = Engine {
             worker: &self.worker,
@@ -1055,13 +1087,15 @@ impl Warm {
                         continue;
                     }
                     let reply = match texts.recv_timeout(POLL_WAIT) {
-                        Ok(mut text) => {
+                        Ok((mut text, mut ids)) => {
                             while text.len() < TEXT
-                                && let Ok(more) = texts.try_recv()
+                                && ids.len() < TEXT_TOKENS
+                                && let Ok((more, of)) = texts.try_recv()
                             {
                                 text.push_str(&more);
+                                ids.extend(of);
                             }
-                            Reply::Text { text }
+                            Reply::Text { text, ids }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => Reply::Pending,
                         // The steps ended; their report answers this poll.
@@ -1114,6 +1148,8 @@ struct Plan<'a> {
     scratch: u64,
     /// Drafts a decode step may carry (GLY-360; 0 for sampled requests).
     drafts: u32,
+    /// How many of the prompt's tokens, at its end, are the answer's so far (#200).
+    made: u32,
 }
 #[derive(Default)]
 struct Ran {
@@ -1150,11 +1186,12 @@ impl Engine<'_> {
         }
         let _call = self.calls.begin();
         worker
-            .begin_session(
+            .begin_session_after(
                 DataScope::from(&plan.steps.header(0, plan.index)?),
                 plan.steps.prompt,
                 plan.output,
                 plan.sampling.clone(),
+                plan.made,
             )
             .map_err(engine_error)?;
         let Event::Begun(session) = worker.receive().map_err(engine_error)? else {
@@ -1506,7 +1543,7 @@ impl<'a> Data<'a> {
         &self,
         engine: &mut Engine<'_>,
         plan: &Plan<'_>,
-        text: &mpsc::SyncSender<String>,
+        text: &mpsc::SyncSender<(String, Vec<u32>)>,
     ) -> Result<Ran> {
         let steps = plan.steps;
         let [mut input, mut out] = at("connect", self.connect(steps, plan))?;
@@ -1551,18 +1588,33 @@ impl<'a> Data<'a> {
                 next,
             )?
             .ok_or(Error::Invalid)?;
-        let mut shown = String::new();
+        // (#200: the answer's tokens before this run, whose text the client has)
+        let made = plan
+            .prompt
+            .get(plan.prompt.len() - plan.made as usize..)
+            .ok_or(Error::Invalid)?;
+        let mut shown = if made.is_empty() {
+            String::new()
+        } else {
+            engine.detokenize(made)?
+        };
+        let mut told = 0;
         let mut show = |engine: &mut Engine<'_>, tokens: &[u32]| -> Result<()> {
             // ponytail: the whole answer is detokenized for each step; O(n^2) in its length.
-            let all = engine.detokenize(tokens)?;
+            let all = if made.is_empty() {
+                engine.detokenize(tokens)?
+            } else {
+                engine.detokenize(&[made, tokens].concat())?
+            };
             // Hold back a partial UTF-8 character; never resend text already shown.
             if let Some(new) = all.strip_prefix(shown.as_str())
                 && !new.is_empty()
                 && !new.ends_with('\u{fffd}')
             {
-                text.try_send(new.to_owned())
+                text.try_send((new.to_owned(), tokens[told..].to_vec()))
                     .map_err(|_| Error::Transport)?;
                 shown = all;
+                told = tokens.len();
             }
             Ok(())
         };
@@ -2040,25 +2092,214 @@ fn no_session(request_id: RequestId, why: NoSession) -> starlings_protocol::Wire
     }
 }
 
+/// The pipeline as its coordinator serves it now. A plan made again (#200) takes its place: for
+/// the requests after it, and for one whose stage was lost.
+pub struct Serving {
+    pub route: PipelineRoute,
+    /// Each stage's control request sequence: increasing across requests and restarts (it starts
+    /// at the clock's microseconds), one request applied at a time.
+    sequences: Vec<std::sync::Mutex<u64>>,
+}
+impl Serving {
+    pub fn new(route: PipelineRoute) -> std::sync::Arc<Self> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as u64);
+        std::sync::Arc::new(Self {
+            sequences: route
+                .stages
+                .iter()
+                .map(|_| std::sync::Mutex::new(now))
+                .collect(),
+            route,
+        })
+    }
+}
+pub type Current = std::sync::RwLock<std::sync::Arc<Serving>>;
+fn serving(current: &Current) -> std::sync::Arc<Serving> {
+    current
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// #200: how often a request goes on after a stage of its run was lost. No more: a request that
+/// itself stops an engine would stop it each time.
+pub const RESUMES: u32 = 2;
+/// The most seconds such a request waits, in all, until every stage serves a plan
+/// (`PipelineRoute::resume_seconds`): the lost machine's time to be given up, the new plan, and
+/// the load of its layers.
+pub const RESUME_MOST: u32 = 300;
+/// A stream that waits says so this often, so that nothing between takes it for a dead one.
+const RESUME_SAID: Duration = Duration::from_secs(10);
+
+/// One request's answer so far. The stages make it in one run, or in another after it where a
+/// stage was lost (#200): that one begins after the tokens made.
+struct Answer {
+    chat: ChatRequest,
+    request_id: RequestId,
+    /// Its name to the client: the first run's plan.
+    id: Option<String>,
+    created: i64,
+    begun: Instant,
+    /// The client's end: `response` until a stream's head is sent, then `sse`.
+    response: Option<ClientResponse>,
+    // #1316: a stream's head is sent with its first text, so that a request a stage drops before
+    // any text (its engine had stopped) is still answered with a status of its own.
+    sse: Option<starlings_security::ClientStream>,
+    prompt: u32,
+    content: String,
+    /// The tokens `content` is of.
+    made: Vec<u32>,
+    first_text: Option<f64>,
+    resumed: u32,
+}
+impl Answer {
+    fn client(&self) -> Result<&starlings_security::ClientStream> {
+        self.sse
+            .as_ref()
+            .or(self.response.as_ref().map(AsRef::as_ref))
+            .ok_or(Error::Transport)
+    }
+    fn streams(&self) -> bool {
+        self.chat.stream == Some(true)
+    }
+    fn chunk(&self, delta: serde_json::Value, finish: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id, "object": "chat.completion.chunk",
+            "created": self.created, "model": self.chat.model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        })
+    }
+    /// The stream to the client, its head sent.
+    fn stream(&mut self) -> Result<&mut starlings_security::ClientStream> {
+        if self.sse.is_none() {
+            self.sse = Some(self.response.take().ok_or(Error::Invalid)?.stream()?);
+        }
+        self.sse.as_mut().ok_or(Error::Invalid)
+    }
+    /// The answer's next text and the tokens it is of.
+    fn text(&mut self, text: &str, ids: &[u32]) -> Result<()> {
+        self.first_text
+            .get_or_insert_with(|| self.begun.elapsed().as_secs_f64() * 1e3);
+        if self.streams() {
+            let role = self.content.is_empty().then_some("assistant");
+            let event = self.chunk(serde_json::json!({"role": role, "content": text}), None);
+            self.stream()?.event(&serde_json::to_vec(&event)?)?;
+        }
+        self.content.push_str(text);
+        self.made.extend(ids);
+        if self.content.len() > starlings_protocol::MAX_JSON_BYTES / 2
+            || self.made.len() > self.chat.max_tokens.get() as usize
+        {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+    /// The answer's end: its reason and its tokens.
+    fn finish(&mut self, finish: &str, tokens: u32) -> Result<()> {
+        let usage = serde_json::json!({"prompt_tokens": self.prompt, "completion_tokens": tokens,
+            "total_tokens": self.prompt + tokens});
+        if self.streams() {
+            let mut last = self.chunk(serde_json::json!({}), Some(finish));
+            last["usage"] = usage;
+            let sse = self.stream()?;
+            sse.event(&serde_json::to_vec(&last)?)?;
+            return sse.finish();
+        }
+        let whole = serde_json::json!({
+            "id": self.id, "object": "chat.completion", "created": self.created,
+            "model": self.chat.model, "usage": usage,
+            "choices": [{"index": 0, "finish_reason": finish,
+                "message": {"role": "assistant", "content": self.content}}],
+        });
+        let response = self.response.take().ok_or(Error::Invalid)?;
+        response.json(&serde_json::to_vec(&whole)?)
+    }
+    fn fail(&mut self, error: Error) {
+        let failure = crate::inference::failure(error, self.request_id);
+        if let Some(sse) = &mut self.sse {
+            let _ = sse.fail(&failure);
+        } else if let Some(response) = self.response.take() {
+            let _ = response.fail(&failure);
+        }
+    }
+    /// Refused as a cluster that is not ready refuses, to be sent again.
+    fn not_ready(&mut self) -> Error {
+        if let Some(response) = self.response.take() {
+            let _ = response.fail_retry(&not_ready(self.request_id), RETRY_AFTER_SECONDS);
+        }
+        Error::Capacity
+    }
+    /// #200: whether the run that ended with `error` is one another can follow: tokens were
+    /// made, a stage was lost (its connection, or its standing with the registry) within the
+    /// run's own time, and the client is there. A run that no stage started (`started` false: one
+    /// was lost again, or a restarted one began another epoch meanwhile) does not count.
+    fn goes_on(&self, error: Error, ran: Duration, started: bool, route: &PipelineRoute) -> bool {
+        route.resume_seconds > 0
+            && !self.made.is_empty()
+            && (self.resumed < RESUMES || !started)
+            && matches!(error, Error::Transport | Error::Expired | Error::Denied)
+            && ran < Duration::from_millis(route.lifetime_ms.into())
+            && self.client().and_then(|c| c.watch()?.check()).is_ok()
+    }
+    /// The answer's end where a lost run had made all of it: its reason.
+    fn whole(&self, route: &PipelineRoute) -> Option<&'static str> {
+        if self
+            .made
+            .last()
+            .is_some_and(|t| route.stop_tokens.contains(t))
+        {
+            return Some("stop");
+        }
+        (self.made.len() >= self.chat.max_tokens.get() as usize).then_some("length")
+    }
+    /// Until every stage serves the pipeline's plan, the same one or another, or None at `until`
+    /// or once the client is gone.
+    fn cluster(
+        &mut self,
+        reader: &EnrollmentReader,
+        current: &Current,
+        until: Instant,
+    ) -> Option<(std::sync::Arc<Serving>, AuthorityEpoch)> {
+        let watch = self.client().and_then(|c| c.watch()).ok()?;
+        let mut said: Option<Instant> = None;
+        while Instant::now() < until {
+            watch.check().ok()?;
+            let serving = serving(current);
+            if let Ok(epoch) = reader.registry_epoch()
+                && all_serve(reader, &serving.route, epoch.number)
+            {
+                return Some((serving, epoch));
+            }
+            if said.is_none_or(|at| at.elapsed() >= RESUME_SAID) {
+                said = Some(Instant::now());
+                if let Some(sse) = &mut self.sse {
+                    sse.waiting().ok()?;
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        None
+    }
+}
+
 /// Coordinator side: admit the client, take one of the pipeline's sessions (waiting its turn
 /// while all are taken), count on the first stage, give each stage its lease, session and
-/// grants, then relay the first stage's text as SSE (or one JSON answer).
+/// grants, then relay the first stage's text as SSE (or one JSON answer). Where a stage is lost
+/// after the answer began, the request waits until every stage serves a plan again, and goes on
+/// after the tokens made (#200).
 pub fn dispatch(
     incoming: IncomingClient,
     admission: &ClientAdmission,
     reader: &EnrollmentReader,
-    route: &PipelineRoute,
-    epoch: AuthorityEpoch,
+    current: &Current,
     sessions: &Sessions,
-    sequences: &[std::sync::Mutex<u64>],
 ) -> Result<()> {
-    let binding = GenerationBinding {
-        version: Version,
-        epoch,
-        model: route.plan.manifest_digest.clone(),
-        profile: route.plan.execution_profile.clone(),
-    };
-    let (chat, response) = crate::inference::admit(incoming, admission, &binding)?;
+    let mut serving = serving(current);
+    let mut epoch = reader.registry_epoch()?;
+    let route = &serving.route;
+    let (chat, response) = crate::inference::admit(incoming, admission, &binding(route, epoch))?;
     let request_id: RequestId = id()?;
     let temperature = chat.temperature.unwrap_or(0.0);
     let top_p = chat.top_p.unwrap_or(1.0);
@@ -2089,24 +2330,76 @@ pub fn dispatch(
         let _ = response.fail(&not_ready(request_id));
         return Err(Error::Capacity);
     }
-    let mut started = false;
-    let result = relay_pipeline(
-        reader,
-        route,
-        taken.slot,
-        sequences,
-        binding,
-        &chat,
-        response,
+    let mut answer = Answer {
+        chat,
         request_id,
-        &mut started,
-    );
-    if result.is_err() && started {
-        // ponytail: the stages do not say when a failed request has unwound (grants expire,
-        // then a stuck engine is cancelled or killed); the slot stays taken for that bound.
-        thread::sleep(TEARDOWN);
+        id: None,
+        created: time::OffsetDateTime::now_utc().unix_timestamp(),
+        begun: Instant::now(),
+        response: Some(response),
+        sse: None,
+        prompt: 0,
+        content: String::new(),
+        made: Vec::new(),
+        first_text: None,
+        resumed: 0,
+    };
+    let mut until = None;
+    loop {
+        let (mut started, begun) = (false, Instant::now());
+        let result = relay_pipeline(
+            reader,
+            &serving,
+            taken.slot,
+            epoch,
+            &mut answer,
+            &mut started,
+        );
+        let Err(error) = result else {
+            return Ok(());
+        };
+        let goes_on = answer.goes_on(error, begun.elapsed(), started, &serving.route);
+        if !goes_on {
+            answer.fail(error);
+        }
+        if started {
+            // ponytail: the stages do not say when a failed request has unwound (grants expire,
+            // then a stuck engine is cancelled or killed); the slot stays taken for that bound.
+            thread::sleep(TEARDOWN);
+        }
+        if !goes_on {
+            return Err(error);
+        }
+        if started {
+            answer.resumed += 1;
+            log_line(&format!(
+                "PIPELINE_WAITS reason={error:?} tokens={}",
+                answer.made.len()
+            ));
+        } else {
+            // (a stage just lost still has its standing for some seconds)
+            thread::sleep(Duration::from_secs(1));
+        }
+        if let Some(finish) = answer.whole(&serving.route) {
+            return answer.finish(finish, answer.made.len() as u32);
+        }
+        let until = *until.get_or_insert_with(|| {
+            Instant::now() + Duration::from_secs(serving.route.resume_seconds.into())
+        });
+        let Some(next) = answer.cluster(reader, current, until) else {
+            answer.fail(error);
+            return Err(error);
+        };
+        (serving, epoch) = next;
     }
-    result
+}
+fn binding(route: &PipelineRoute, epoch: AuthorityEpoch) -> GenerationBinding {
+    GenerationBinding {
+        version: Version,
+        epoch,
+        model: route.plan.manifest_digest.clone(),
+        profile: route.plan.execution_profile.clone(),
+    }
 }
 
 /// Whether the registry would schedule every stage of `route` now, each with a current sample
@@ -2126,6 +2419,16 @@ fn serves_plan(reader: &EnrollmentReader, route: &PipelineRoute, epoch: Decimal)
                     .unwrap_or(false)
             })
 }
+/// Whether the registry would schedule every stage of `route` now, each saying the words the
+/// route expects of it, or that it is ready at all where the route expects none.
+fn all_serve(reader: &EnrollmentReader, route: &PipelineRoute, epoch: Decimal) -> bool {
+    route.plan.stages.iter().enumerate().all(|(i, stage)| {
+        let words = route.stage_profiles.get(i).map_or(&[][..], Vec::as_slice);
+        reader
+            .stage_says(stage.node_id, epoch, words)
+            .unwrap_or(false)
+    })
+}
 /// Whether a stage of `route` stops being scheduled within `wait`: the registry no longer holds
 /// a current sample of it that says the words the route expects of it (`serves_plan`), or that
 /// says it is ready at all where the route expects none. Looked at every 20 ms.
@@ -2137,13 +2440,7 @@ fn stops_serving(
 ) -> bool {
     let until = Instant::now() + wait;
     loop {
-        let serving = route.plan.stages.iter().enumerate().all(|(i, stage)| {
-            let words = route.stage_profiles.get(i).map_or(&[][..], Vec::as_slice);
-            reader
-                .stage_says(stage.node_id, epoch, words)
-                .unwrap_or(false)
-        });
-        if !serving {
+        if !all_serve(reader, route, epoch) {
             return true;
         }
         if Instant::now() >= until {
@@ -2179,19 +2476,21 @@ impl Drop for Watches {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One run of a request over the stages: its whole answer, or what is left of it after the tokens
+/// made before a stage was lost (#200). A first run that ends before any text has answered the
+/// client; any other error is the caller's to answer.
 fn relay_pipeline(
     reader: &EnrollmentReader,
-    route: &PipelineRoute,
+    serving: &Serving,
     slot: usize,
-    sequences: &[std::sync::Mutex<u64>],
-    binding: GenerationBinding,
-    chat: &ChatRequest,
-    response: ClientResponse,
-    request_id: RequestId,
+    epoch: AuthorityEpoch,
+    answer: &mut Answer,
     started: &mut bool,
 ) -> Result<()> {
-    let epoch = binding.epoch;
+    let route = &serving.route;
+    let binding = binding(route, epoch);
+    let before = answer.made.len() as u32;
+    let left = answer.chat.max_tokens.get() - before;
     // The stages end the request with their leases; this side gives up a little later.
     let begun = Instant::now();
     let deadline = begun + Duration::from_millis(route.lifetime_ms.into()) + GRACE;
@@ -2200,6 +2499,7 @@ fn relay_pipeline(
     // out when its grants were to be made)
     let (mut connected, mut held_out) = (false, false);
     let setup = (|| -> Result<_> {
+        let (chat, client) = (&answer.chat, answer.client()?);
         // Each stage waits at most one record time for its next step: connect the last stage
         // only after the first has counted.
         let mut connect = |i: usize| -> Result<GenerationStream> {
@@ -2221,6 +2521,7 @@ fn relay_pipeline(
         first.send_record(&Command::Count {
             request: Box::new(chat.clone()),
             ids: drafting,
+            made: answer.made.clone(),
         })?;
         let counted = first.receive_record()?;
         let mut streams = vec![first];
@@ -2234,7 +2535,7 @@ fn relay_pipeline(
                 tokens,
                 ids,
             } if request == starlings_protocol::content_hash(chat)?
-                && tokens > 0
+                && tokens > before
                 && ids.len() == if drafting { tokens as usize } else { 0 } =>
             {
                 (tokens, ids)
@@ -2242,14 +2543,17 @@ fn relay_pipeline(
             Reply::Rejected => return Err(Error::Capacity),
             _ => return Err(Error::Invalid),
         };
-        let (plan, leases, sessions) = records(route, epoch, &response, chat, prompt)?;
+        let (plan, leases, sessions) = records(route, epoch, client, chat, (prompt, left))?;
         let mut issuers = Vec::new();
-        for (((stream, lease), session), counter) in
-            streams.iter_mut().zip(&leases).zip(sessions).zip(sequences)
+        for (((stream, lease), session), counter) in streams
+            .iter_mut()
+            .zip(&leases)
+            .zip(sessions)
+            .zip(&serving.sequences)
         {
             let issuer = at(
                 "issuer",
-                reader.stage_issuer_for(&response, plan.clone(), lease.clone()),
+                reader.stage_issuer_for(client, plan.clone(), lease.clone()),
             )
             .inspect_err(|e| held_out = *e == Error::Expired)?;
             at("assign", issuer.assign(stream))?;
@@ -2307,6 +2611,7 @@ fn relay_pipeline(
             drafts: if drafting { route.draft_tokens } else { 0 },
             prompt: ids,
             slot: slot as u32,
+            made: before,
         };
         *started = true;
         for stream in &mut streams {
@@ -2321,14 +2626,14 @@ fn relay_pipeline(
     })();
     let (mut streams, issuers, prompt, plan) = match setup {
         Ok(setup) => setup,
+        Err(error) if before > 0 => return Err(error),
         // #1316: a stage that did not take the connection (one loading its engine again closes
         // it at once): nothing was asked of any engine but the count, no lease was given, and
         // the answer is the cluster's usual "not ready", which the client may try again.
         // The same where the registry held a stage out as its grants were made (its sample
         // says it does not serve: it loads its engine again).
         Err(Error::Transport | Error::Expired) if !connected || held_out => {
-            let _ = response.fail_retry(&not_ready(request_id), RETRY_AFTER_SECONDS);
-            return Err(Error::Capacity);
+            return Err(answer.not_ready());
         }
         // #1316: a stage that took the connection and then dropped it before any stage started
         // (its engine had stopped, as one killed while the stage was idle: the stage learns it
@@ -2339,36 +2644,20 @@ fn relay_pipeline(
         Err(Error::Transport | Error::Expired)
             if !*started && stops_serving(reader, route, epoch.number, STOP_HEARD) =>
         {
-            let _ = response.fail_retry(&not_ready(request_id), RETRY_AFTER_SECONDS);
-            return Err(Error::Capacity);
+            return Err(answer.not_ready());
         }
-        Err(error) => {
-            let _ = response.fail(&crate::inference::failure(error, request_id));
-            return Err(error);
-        }
+        Err(error) => return Err(error),
     };
     let setup_ms = begun.elapsed().as_secs_f64() * 1e3;
-    let watch = response.watch()?;
+    let watch = answer.client()?.watch()?;
     let mut tail_watches = Vec::new();
     for _ in 1..streams.len() {
-        tail_watches.push(response.watch()?);
+        tail_watches.push(answer.client()?.watch()?);
     }
-    let session = plan.plan_id.to_string();
-    let created = time::OffsetDateTime::now_utc().unix_timestamp();
-    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
-        serde_json::json!({
-            "id": format!("chatcmpl-{session}"), "object": "chat.completion.chunk",
-            "created": created, "model": chat.model,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-        })
-    };
-    let streaming = chat.stream == Some(true);
-    let mut response = Some(response);
-    // #1316: a stream's head is sent with its first text, so that a request a stage drops before
-    // any text (its engine had stopped) is still answered with a status of its own.
-    let mut sse: Option<starlings_security::ClientStream> = None;
-    let mut content = String::new();
-    let mut first_text = None;
+    answer.prompt = prompt - before;
+    answer
+        .id
+        .get_or_insert_with(|| format!("chatcmpl-{}", plan.plan_id));
     let started = Instant::now();
     // stage 0 here; every later stage polled on a thread of its own
     let (first, rest) = streams.split_first_mut().ok_or(Error::Invalid)?;
@@ -2381,7 +2670,7 @@ fn relay_pipeline(
             .zip(&tail_watches)
             .map(|((stream, issuer), watch)| {
                 threads.spawn(move || {
-                    let report = poll(stream, issuer, watch, deadline, |_| Err(Error::Invalid));
+                    let report = poll(stream, issuer, watch, deadline, |_, _| Err(Error::Invalid));
                     if report.is_err() {
                         watches.cancel();
                     }
@@ -2389,23 +2678,8 @@ fn relay_pipeline(
                 })
             })
             .collect();
-        let head = poll(first, first_issuer, &watch, deadline, |text| {
-            first_text.get_or_insert_with(|| begun.elapsed().as_secs_f64() * 1e3);
-            if streaming && sse.is_none() {
-                sse = Some(response.take().ok_or(Error::Invalid)?.stream()?);
-            }
-            if let Some(sse) = &mut sse {
-                let role = content.is_empty().then_some("assistant");
-                sse.event(&serde_json::to_vec(&chunk(
-                    serde_json::json!({"role": role, "content": text}),
-                    None,
-                ))?)?;
-            }
-            content.push_str(&text);
-            if content.len() > starlings_protocol::MAX_JSON_BYTES / 2 {
-                return Err(Error::Capacity);
-            }
-            Ok(())
+        let head = poll(first, first_issuer, &watch, deadline, |text, ids| {
+            answer.text(&text, &ids)
         });
         if head.is_err() {
             watches.cancel();
@@ -2436,7 +2710,7 @@ fn relay_pipeline(
             || head.stopped != tail.stopped
             || head.tokens_sha256 != tail.tokens_sha256
             || head.tokens == 0
-            || head.tokens > chat.max_tokens.get()
+            || head.tokens > left
             || head.prompt_tokens != prompt
             || tail.prompt_tokens != prompt
         {
@@ -2446,30 +2720,19 @@ fn relay_pipeline(
     });
     let (head, middles, tail) = match relayed {
         Ok(reports) => reports,
-        Err(error) => {
-            if let Some(sse) = &mut sse {
-                let _ = sse.fail(&crate::inference::failure(error, request_id));
-            } else if let Some(response) = response {
-                // #1316: no text was sent, and a stage dropped the request because its engine
-                // had stopped (one killed while the stage was idle, which the stage learns only
-                // at its first engine call): where that stage's next sample says it no longer
-                // serves (it loads its engine again), the answer is the same "not ready", to be
-                // sent again, as for the requests after it.
-                if error == Error::Transport
-                    && content.is_empty()
-                    && stops_serving(reader, route, epoch.number, STOP_HEARD)
-                {
-                    let _ = response.fail_retry(&not_ready(request_id), RETRY_AFTER_SECONDS);
-                    return Err(Error::Capacity);
-                }
-                let _ = response.fail(&crate::inference::failure(error, request_id));
-            }
-            return Err(error);
+        // #1316: no text was sent, and a stage dropped the request because its engine had
+        // stopped (one killed while the stage was idle, which the stage learns only at its
+        // first engine call): where that stage's next sample says it no longer serves (it loads
+        // its engine again), the answer is the same "not ready", to be sent again, as for the
+        // requests after it.
+        Err(Error::Transport)
+            if answer.made.is_empty() && stops_serving(reader, route, epoch.number, STOP_HEARD) =>
+        {
+            return Err(answer.not_ready());
         }
+        Err(error) => return Err(error),
     };
     let finish = if head.stopped { "stop" } else { "length" };
-    let usage = serde_json::json!({"prompt_tokens": prompt, "completion_tokens": head.tokens,
-        "total_tokens": prompt + head.tokens});
     let mut stages = serde_json::json!(
         std::iter::once(&head)
             .chain(&middles)
@@ -2486,28 +2749,13 @@ fn relay_pipeline(
         }
     }
     // Kept before the answer's last chunk goes out, so the web UI finds it with that chunk.
-    let report = serde_json::json!({"id": format!("chatcmpl-{session}"),
+    let report = serde_json::json!({"id": answer.id,
         "at": (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
         "plan": plan.plan_digest, "ms": started.elapsed().as_secs_f64() * 1e3,
-        "setup_ms": setup_ms, "first_text_ms": first_text, "prompt_tokens": prompt,
-        "finish": finish, "stages": stages});
+        "setup_ms": setup_ms, "first_text_ms": answer.first_text, "prompt_tokens": prompt,
+        "resumed": answer.resumed, "tokens_before": before, "finish": finish, "stages": stages});
     remember(report.clone());
-    if streaming && sse.is_none() {
-        sse = Some(response.take().ok_or(Error::Invalid)?.stream()?);
-    }
-    if let Some(sse) = &mut sse {
-        let mut last = chunk(serde_json::json!({}), Some(finish));
-        last["usage"] = usage;
-        sse.event(&serde_json::to_vec(&last)?)?;
-        sse.finish()?;
-    } else {
-        response.ok_or(Error::Invalid)?.json(&serde_json::to_vec(&serde_json::json!({
-            "id": format!("chatcmpl-{session}"), "object": "chat.completion", "created": created,
-            "model": chat.model, "usage": usage,
-            "choices": [{"index": 0, "finish_reason": finish,
-                "message": {"role": "assistant", "content": content}}],
-        }))?)?;
-    }
+    answer.finish(finish, before + head.tokens)?;
     log_line(&format!("PIPELINE_REPORT {report}"));
     // Both stages close their connections once their sessions have ended and their owners
     // are gone; hold the slot until then.
@@ -2552,7 +2800,7 @@ fn poll(
     issuer: &StageIssuer,
     client: &ClientWatch,
     deadline: Instant,
-    mut text: impl FnMut(String) -> Result<()>,
+    mut text: impl FnMut(String, Vec<u32>) -> Result<()>,
 ) -> Result<Report> {
     loop {
         if Instant::now() >= deadline {
@@ -2566,7 +2814,7 @@ fn poll(
                 at("respond", issuer.respond(stream))?;
                 at("respond", issuer.respond(stream))?;
             }
-            Reply::Text { text: t } if !t.is_empty() && t.len() <= 64 * 1024 => text(t)?,
+            Reply::Text { text: t, ids } if !t.is_empty() && t.len() <= 64 * 1024 => text(t, ids)?,
             Reply::Finished { report } => return Ok(*report),
             _ => return Err(Error::Invalid),
         }
@@ -2578,9 +2826,9 @@ fn poll(
 fn records(
     route: &PipelineRoute,
     epoch: AuthorityEpoch,
-    client: &ClientResponse,
+    client: &starlings_security::ClientStream,
     chat: &ChatRequest,
-    prompt: u32,
+    (prompt, output): (u32, u32),
 ) -> Result<(PlacementPlan, Vec<Lease>, Vec<Session>)> {
     let format = time::format_description::well_known::Rfc3339;
     let now = time::OffsetDateTime::now_utc();
@@ -2627,7 +2875,7 @@ fn records(
             plan_digest: plan.plan_digest.clone(),
             authority_epoch: plan.authority_epoch,
             prompt_token_count: bounded(prompt)?,
-            max_output_tokens: chat.max_tokens,
+            max_output_tokens: bounded(output)?,
             context_limit: plan.context_limit,
             sampling: Sampling {
                 profile: "sample-v1".into(),
@@ -2956,6 +3204,7 @@ mod tests {
             sampling: None,
             scratch: 0,
             drafts,
+            made: 0,
         };
         let plan_10 = plan(10, 4);
         let mut d = Decoder::new(&plan_10, &[1, 2, 3, 4, 1, 2]);
