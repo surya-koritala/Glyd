@@ -1290,7 +1290,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   prompt as the reply's first tokens: a stream does not send them again, and a reply that is not streamed is the whole reply, read from all its
   tokens. They count in `max_tokens` and in `completion_tokens`, and the reply's state is as after them: its thinking and tool calls read, its
   grammar and stop strings where they were, a draw of the seed's generator passed for each, so the next token is the one the first server was to
-  write (greedy, or sampled with the same `seed`). Refused: with `continue_final_message`, `echo` or `prompt_logprobs`, an id past the vocabulary,
+  write (greedy; sampled with the same `seed`, where the server runs with `--exact-replies`). Refused: with `continue_final_message`, `echo` or `prompt_logprobs`, an id past the vocabulary,
   as many ids as `max_tokens`, or no room left in the context. `glyd service` uses it to go on with a stream on another replica.
 - The prompt's log-probabilities (`prompt_logprobs: N`, 0 to the cap above, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token outside the N

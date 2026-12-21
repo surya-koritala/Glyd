@@ -133,8 +133,9 @@ program died, or was ended at its drain time): another replica is asked for the 
 id, so the client sees no gap and no event twice. A request is sent again at most twice. The service keeps the reply's tokens as the replica's
 events give them (it asks each replica for them, `return_token_ids`, and takes them out of the events of a client that did not ask), and the next
 replica goes on from those tokens (`glyd_resume_token_ids`, docs/serve-api.md): the reply's thinking, its tool calls, its grammar or
-`response_format`, its stop strings and a seed's draws are where they were, so a greedy reply and a seeded one go on as one replica would have
-written them. `max_tokens` bounds the whole reply and the usage counts the whole reply. Not continued, and cut as before: several choices (`n`),
+`response_format`, its stop strings and a seed's draws are where they were, so a greedy reply goes on as one replica would have written it,
+and a sampled one with a `seed` does too where the model is served with `exact_replies` (without it the same seeded request already differs
+between two runs of one server, and a continued one differs as much). `max_tokens` bounds the whole reply and the usage counts the whole reply. Not continued, and cut as before: several choices (`n`),
 `echo`, `continue_final_message`, and the other routes. A reply that had said how it ended when its replica was lost is closed by the service
 (`data: [DONE]`); its usage chunk, where one was asked for and had not come, is not sent.
 
