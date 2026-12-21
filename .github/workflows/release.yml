@@ -1137,10 +1137,11 @@ jobs:
           echo "$out" | head -4
           grep -qE "needs Linux( or Windows)? with an NVIDIA GPU|not installed here|does not fit this (machine|computer's memory)" <<< "$out" || { echo "::error::glyd run did not say what it needs"; exit 1; }
           # (glyd doctor against what install.sh chose: on Linux it found no GPU here and installed the compression program, so doctor says the engine is
-          # elsewhere; a Mac's glyd has the engine, and doctor's GPU line says the CPU backend runs the models)
+          # elsewhere; a Mac's glyd has the engine, and doctor's GPU line names the GPU Metal
+          # found, which GitHub's virtual Macs have too, or says that there is none and the CPU backend runs the models)
           rc=0; doc=$(glyd doctor 2>&1) || rc=$?
           if [ "$RUNNER_OS" = macOS ]; then
-            [ "$rc" = 0 ] && grep -qE '^  GPU +none the engine runs on' <<< "$doc" || { echo "$doc" | head -6; echo "::error::glyd doctor (exit $rc): no GPU line of the CPU backend"; exit 1; }
+            [ "$rc" = 0 ] && grep -qE '^  GPU +(none the engine runs on|.*dense models run on it)' <<< "$doc" || { echo "$doc" | head -6; echo "::error::glyd doctor (exit $rc): no GPU line of the Metal or the CPU backend"; exit 1; }
           else
             grep -q '^==> GPU: none answered here (nvidia-smi): installing the compression program' install.log || { echo "::error::install.sh did not say the GPU it found and its choice"; exit 1; }
             [ "$rc" = 127 ] && grep -q 'not installed here' <<< "$doc" || { echo "$doc" | head -4; echo "::error::glyd doctor (exit $rc) does not match install.sh's choice (the compression program)"; exit 1; }

@@ -8,6 +8,7 @@ every earlier format.
 
 ## v0.41.0 — 2026-12-21
 
+- The installer, the README and the guide say what a Mac gets now: dense models on its own GPU, the others on the CPU backend. They still said that there was no Metal backend.
 - `glyd cluster up`: the plan reaches the other machines over the cluster's own authenticated connection once all are approved, so there is no plan code to paste; each machine still checks it against its own engine's plan and asks before it serves its layers (`--yes` skips it).
 - `glyd fit` ends with the commands that run the plan as it is planned: `glyd serve` with the level, context, users and, over several GPUs, the cuts and the GPUs; `glyd cluster up` for `--cluster`; the Helm chart's values. They are in the JSON too (`launch`).
 - `--goal latency | throughput | max-context` on `glyd fit`, `run` and `serve`: where no level is named, the level is chosen for the goal among those that load (the fastest for one user, the fastest that holds every user in GPU memory, or the longest context). With no goal: the highest level that loads, as before.

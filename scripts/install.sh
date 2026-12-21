@@ -4,7 +4,7 @@
 # On Linux with an NVIDIA GPU (x86_64 or aarch64) it installs Glyd: the compression program and Glyd's engine (Rust, no Python: `glyd run`, `serve`,
 # `pull`, `fit` and the rest), from the release's tarballs, each checked against the sha256 the release lists and its signature; it sets up the
 # background service and ends with `glyd doctor`. On a Mac (Apple silicon) it installs the release's glyd for the Mac, checked the same way, whose
-# engine (linked in from the release after 0.37.0) runs models on the CPU backend (correct and slow; no Metal backend yet). On a Linux machine with no
+# engine (linked in) runs dense models on the Apple GPU (from 0.41.0) and the others on the CPU backend (correct and slow). On a Linux machine with no
 # NVIDIA GPU, or one older than the engine runs on (Ampere or newer), it installs the compression program (glyd FILE -o OUT), and with --engine=cpu
 # Glyd's engine too, which runs models there on the CPU backend. On Linux it says first, in one line, the GPU it found (its name, its driver and its
 # compute capability, as nvidia-smi gives them) and what it installs for it; --engine=gpu|cpu|none chooses instead.
@@ -117,11 +117,11 @@ check_first() {
   warn "  Or run it by its path:  $1/glyd $2"
 }
 
-# What install_cli says it installs for the platform $1: on a Mac the release's glyd, whose engine is linked in (the releases after 0.37.0) and runs
-# models on the CPU backend; elsewhere the compression program, which install_engine follows where the engine is wanted.
+# What install_cli says it installs for the platform $1: on a Mac the release's glyd, whose engine is linked in and runs models on the Apple GPU or
+# the CPU backend; elsewhere the compression program, which install_engine follows where the engine is wanted.
 cli_said() {
   case $1 in
-    macos-*) echo "glyd $GLYD_VERSION for $1, with Glyd's engine linked in where the release has it (after 0.37.0: it runs models on the CPU backend) and the compression commands" ;;
+    macos-*) echo "glyd $GLYD_VERSION for $1, with Glyd's engine linked in (it runs models on the Apple GPU, or on the CPU backend) and the compression commands" ;;
     *) echo "the compression program, glyd $GLYD_VERSION for $1" ;;
   esac
 }
@@ -382,12 +382,12 @@ main() {
   fi
 
   if [ "$os" = Darwin ]; then
-    case "${GLYD_ENGINE:-cpu}" in cpu) ;; *) say "--engine=$GLYD_ENGINE: a Mac has one build, glyd with the engine's CPU backend linked in, which this installs." ;; esac
-    say "This computer is a Mac: Glyd runs models here on the CPU backend (correct and slow; no Metal backend yet), and compresses files."
+    case "${GLYD_ENGINE:-cpu}" in cpu) ;; *) say "--engine=$GLYD_ENGINE: a Mac has one build, glyd with the engine linked in, which this installs." ;; esac
+    say "This computer is a Mac: Glyd runs dense models on its GPU (Metal; nothing more to install) and the others on the CPU backend (correct and slow), and compresses files."
     engine_follows=1
     install_cli
     if "$bin/glyd" --version 2>/dev/null | grep -q '^engine: linked'; then
-      say "Next: glyd fit MODEL says whether a model fits this Mac's memory; glyd run MODEL runs it on the CPU (a small one: a few tokens a second for 1B parameters)."
+      say "Next: glyd fit MODEL says whether a model fits this Mac's memory; glyd run MODEL runs it; both say whether the Apple GPU or the CPU does."
     else
       say "Release $GLYD_VERSION's glyd for the Mac has the compression commands alone: the releases after 0.37.0 link the engine in (GLYD_VERSION=... chooses one)."
     fi

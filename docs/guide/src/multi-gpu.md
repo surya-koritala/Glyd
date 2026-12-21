@@ -134,5 +134,5 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
 - Measurements are in [starlings/benchmarks](https://github.com/surya-koritala/Glyd/tree/main/starlings/benchmarks).
 - One GPU for both halves works and is slower than the whole model: it proves the setup.
 
-Starlings becomes `glyd cluster` in M4 ([ROADMAP](https://github.com/surya-koritala/Glyd/blob/main/ROADMAP.md)). It is not
-part of the engine's `serve` yet.
+The same commands are in `glyd` as `glyd cluster up`, `join`, `ls` and `leave`: an experiment, for trying out and not for serving users yet
+([ROADMAP](https://github.com/surya-koritala/Glyd/blob/main/ROADMAP.md)). It is not part of the engine's `serve`.
