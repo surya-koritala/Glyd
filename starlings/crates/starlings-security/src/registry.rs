@@ -25,6 +25,7 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 pub const REGISTRY_TTL: Duration = Duration::from_secs(6);
 const EXCHANGE_TIME: Duration = Duration::from_secs(3);
 const SAMPLE_WINDOW: u64 = 256;
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS registry_boots (node TEXT PRIMARY KEY REFERENCES members(node), counter TEXT NOT NULL, incarnation TEXT NOT NULL, sample_counter TEXT NOT NULL);";
 /// Spread up to 64 devices across the shared 32-admissions/second listener budget.
 pub fn heartbeat_delay() -> Duration {
     HEARTBEAT_INTERVAL + Duration::from_millis(u64::from(Uuid::new_v4().as_bytes()[0]) * 1000 / 255)
@@ -104,6 +105,21 @@ struct Heartbeat {
     /// for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notice: Option<Decimal>,
+    /// How long this device has not heard the coordinator, where that is past `REGISTRY_TTL`:
+    /// its word to a standby (#582).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    silent_ms: Option<u32>,
+    /// The digest of the coordinator's copy this machine holds as its standby (empty: none yet);
+    /// absent where it asks for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy: Option<String>,
+}
+/// A copy of the coordinator that follows its answer, as `bytes` bytes (#582).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyHead {
+    sha256: String,
+    bytes: u32,
 }
 /// What the first machine has for every worker, given with the answer to a worker's heartbeat
 /// (#582): the cluster's plan. Its words are not read here; a worker checks them before it acts.
@@ -162,6 +178,8 @@ struct HeartbeatReply {
     sample_sequence_floor: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notice: Option<Notice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy: Option<CopyHead>,
 }
 // Instant may pause across OS suspend. The wall clock can only shorten freshness:
 // forward jumps expire it; backward jumps refuse it until a new authenticated exchange.
@@ -186,6 +204,7 @@ impl Observed {
 }
 struct Observation {
     epoch: AuthorityEpoch,
+    worker: bool,
     sample_enabled: bool,
     boot: u64,
     boot_id: Uuid,
@@ -198,7 +217,13 @@ pub(crate) struct Registry {
     pub epoch: AuthorityEpoch,
     nodes: BTreeMap<NodeId, Observation>,
     last_worker_restart: Option<Instant>,
-    notice: Option<Notice>,
+    pub notice: Option<Notice>,
+    /// #582: the machine that holds a copy of this coordinator, the machines enrolled, their
+    /// words while this one waits, and whether one of them named a later epoch than this one's.
+    pub standby: Option<NodeId>,
+    pub machines: usize,
+    pub waiting: Option<crate::standby::Waiting>,
+    pub superseded: bool,
 }
 fn advance_epoch(database: &Connection) -> Result<AuthorityEpoch> {
     let previous: Option<String> = database
@@ -224,7 +249,7 @@ fn advance_epoch(database: &Connection) -> Result<AuthorityEpoch> {
 }
 impl Registry {
     fn start(database: &Connection) -> Result<Self> {
-        database.execute_batch("CREATE TABLE IF NOT EXISTS registry_boots (node TEXT PRIMARY KEY REFERENCES members(node), counter TEXT NOT NULL, incarnation TEXT NOT NULL, sample_counter TEXT NOT NULL);")?;
+        database.execute_batch(SCHEMA)?;
         let transaction = database.unchecked_transaction()?;
         let epoch = advance_epoch(&transaction)?;
         transaction.commit()?;
@@ -233,7 +258,49 @@ impl Registry {
             nodes: BTreeMap::new(),
             last_worker_restart: None,
             notice: None,
+            standby: crate::standby::standby_of(database)?,
+            machines: 0,
+            waiting: None,
+            superseded: false,
         })
+    }
+    /// The registry of a standby (#582): the epoch it was given, and no authority yet.
+    pub(crate) fn waiting(database: &Connection, directory: &PrivateDir) -> Result<Self> {
+        database.execute_batch(SCHEMA)?;
+        let epoch: String = database.query_row(
+            "SELECT value FROM settings WHERE name='registry_epoch'",
+            [],
+            |r| r.get(0),
+        )?;
+        let epoch: AuthorityEpoch = decode(epoch.as_bytes())?;
+        if !epoch.valid() {
+            return Err(Error::Storage);
+        }
+        Ok(Self {
+            epoch,
+            nodes: BTreeMap::new(),
+            last_worker_restart: None,
+            notice: Notice::load(directory)?,
+            standby: crate::standby::standby_of(database)?,
+            machines: 0,
+            waiting: Some(Default::default()),
+            superseded: false,
+        })
+    }
+    /// Whether this coordinator may place work now: always where it has no standby; where it has
+    /// one, while most of the machines answer it at its epoch and none has named a later one, so
+    /// that no two coordinators can.
+    pub(crate) fn places(&self, now: Instant) -> bool {
+        self.waiting.is_none()
+            && !self.superseded
+            && (self.standby.is_none()
+                || crate::standby::most(
+                    self.nodes
+                        .values()
+                        .filter(|o| o.worker && o.epoch == self.epoch && fresh(now, o.received, 0))
+                        .count(),
+                    self.machines,
+                ))
     }
     fn heartbeat(
         &mut self,
@@ -247,6 +314,21 @@ impl Registry {
         }
         if let Some(sample) = &request.sample {
             validate_sample(sample, member)?;
+        }
+        // (#582: a standby hears a machine's word and gives nothing: the machine asks the
+        // coordinator's own address next)
+        if let Some(waiting) = &mut self.waiting {
+            if member.role == Role::Worker {
+                let silent = Duration::from_millis(request.silent_ms.unwrap_or(0).into());
+                waiting.heard(member.node, request.epoch, silent, now);
+            }
+            return Err(Error::Denied);
+        }
+        if self.standby.is_some() && request.epoch.number.0 > self.epoch.number.0 {
+            self.superseded = true;
+        }
+        if self.superseded {
+            return Err(Error::Denied);
         }
         let saved: Option<(String, String)> = database
             .query_row(
@@ -277,6 +359,7 @@ impl Registry {
                 reenrollment_required: true,
                 sample_sequence_floor: None,
                 notice: None,
+                copy: None,
             });
         }
         if previous.is_some_and(|(counter, _)| request.boot.0 > counter)
@@ -372,6 +455,7 @@ impl Registry {
                 member.node,
                 Observation {
                     epoch: self.epoch,
+                    worker: member.role == Role::Worker,
                     sample_enabled: request.sample.is_some(),
                     boot: request.boot.0,
                     boot_id: request.boot_id,
@@ -404,6 +488,7 @@ impl Registry {
                         && request.notice.is_some_and(|held| n.revision.0 > held.0)
                 })
                 .cloned(),
+            copy: None,
         })
     }
     pub(crate) fn online(&self, node: NodeId, epoch: AuthorityEpoch) -> bool {
@@ -414,6 +499,7 @@ impl Registry {
     }
     pub fn eligible(&self, node: NodeId, epoch: Decimal, now: Instant) -> bool {
         epoch == self.epoch.number
+            && self.places(now)
             && self.nodes.get(&node).is_some_and(|o| {
                 o.epoch == self.epoch
                     && o.sample_enabled
@@ -493,6 +579,7 @@ impl Authority {
         registry.notice = Notice::load(&state.directory)?;
         let epoch = registry.epoch;
         state.registry = Some(registry);
+        state.count_machines()?;
         state.reconcile()?;
         Ok(epoch)
     }
@@ -746,6 +833,10 @@ impl PendingHeartbeat {
         if !self.access.same(&authority.access) {
             return Err(Error::Denied);
         }
+        // (#582: a standby renews nothing: the coordinator does)
+        if authority.standing()?.0 != crate::Standing::Acting {
+            return Ok(self);
+        }
         if let Ok(member) = authority.refresh_member(&self.member, false)
             && member.certificate != self.member.certificate
         {
@@ -779,6 +870,7 @@ impl PendingHeartbeat {
         result
     }
     fn reply_measured(&mut self, trace: &mut ReplyTrace) -> Result<()> {
+        let mut copy = None;
         let reply = {
             let mut state = reply_step(trace, "policy_lock", || self.access.lock())?;
             let (revoked, epoch) = reply_step(trace, "policy_read", || {
@@ -806,6 +898,7 @@ impl PendingHeartbeat {
                     reenrollment_required: false,
                     sample_sequence_floor: None,
                     notice: None,
+                    copy: None,
                 }
             } else {
                 reply_step(trace, "credential_check", || state.credential(&self.member))?;
@@ -821,14 +914,37 @@ impl PendingHeartbeat {
                     )
                 })?;
                 reply_step(trace, "policy_reconcile", || state.reconcile())?;
+                state.count_machines()?;
+                // (#582: its standby alone is given what this coordinator is)
+                if let Some(held) = &self.request.copy
+                    && state
+                        .registry
+                        .as_ref()
+                        .is_some_and(|r| r.standby == Some(self.member.node))
+                {
+                    let bytes = state.copy()?;
+                    let sha256 = crate::hash(&bytes);
+                    copy = (sha256 != *held).then_some((sha256, bytes));
+                }
                 reply
             }
         };
         let mut reply = reply;
+        reply.copy = copy.as_ref().map(|(sha256, bytes)| CopyHead {
+            sha256: sha256.clone(),
+            bytes: bytes.len() as u32,
+        });
         if reply.status != NodeStatus::Revoked {
             reply.certificate = self.certificate.take();
         }
         reply_step(trace, "frame_send", || send(&mut self.stream, &reply))?;
+        if let Some((_, bytes)) = &copy {
+            reply_step(trace, "copy_send", || {
+                use std::io::Write;
+                self.stream.write_all(bytes)?;
+                Ok(self.stream.flush()?)
+            })?;
+        }
         if let Some(member) = reply.certificate {
             self.member = member;
         }
@@ -984,6 +1100,11 @@ pub struct RegistryClient {
     /// The revision of the notice held (None: none is asked for), and one received since.
     held: Option<Decimal>,
     notice: Option<Notice>,
+    /// #582: the digest of the coordinator's copy held here (None: none is asked for), one
+    /// received since, and when the coordinator was last heard.
+    holds: Option<String>,
+    copy: Option<Vec<u8>>,
+    heard: Instant,
     stream: Option<transport::Wire>,
     _lock: crate::authorization::FileLock,
 }
@@ -1043,6 +1164,9 @@ impl RegistryClient {
             persistent: false,
             held: None,
             notice: None,
+            holds: None,
+            copy: None,
+            heard: Instant::now(),
             stream: None,
             invitation,
             saved,
@@ -1063,6 +1187,16 @@ impl RegistryClient {
     /// A later notice that came with a heartbeat's answer, once.
     pub fn take_notice(&mut self) -> Option<Notice> {
         self.notice.take()
+    }
+    /// Asks for a copy of the coordinator that is not the one of digest `held` (empty: none is
+    /// held) from the next heartbeat on: this machine is its standby (#582).
+    pub fn ask_copy(&mut self, held: String) {
+        self.holds = Some(held);
+    }
+    /// A copy that came with a heartbeat's answer, once (`CoordinatorCopy::read`): the
+    /// coordinator's keys are in it.
+    pub fn take_copy(&mut self) -> Option<Vec<u8>> {
+        self.copy.take()
     }
     pub fn fence(&self) -> RegistryFence {
         self.fence.clone()
@@ -1148,6 +1282,10 @@ impl RegistryClient {
             sample,
             keep_alive: self.persistent,
             notice: self.held,
+            silent_ms: Some(self.heard.elapsed())
+                .filter(|silent| *silent >= REGISTRY_TTL)
+                .map(|silent| silent.as_millis().try_into().unwrap_or(u32::MAX)),
+            copy: self.holds.clone(),
         };
         self.sent_sample = request
             .sample
@@ -1180,10 +1318,27 @@ impl RegistryClient {
             .inspect_err(|e| crate::registry_failure("client_frame_send", e))?;
         let reply: HeartbeatReply = receive(&mut stream)
             .inspect_err(|e| crate::registry_failure("client_frame_receive", e))?;
+        let mut copy = None;
+        if let Some(head) = &reply.copy {
+            if self.holds.is_none() || head.bytes as usize > crate::standby::MOST {
+                return Err(Error::Invalid);
+            }
+            let mut bytes = vec![0; head.bytes as usize];
+            std::io::Read::read_exact(&mut stream, &mut bytes)?;
+            if crate::hash(&bytes) != head.sha256 {
+                return Err(Error::Invalid);
+            }
+            copy = Some((head.sha256.clone(), bytes));
+        }
         if self.persistent && reply.status != NodeStatus::Revoked {
             self.stream = Some(stream);
         }
-        self.accept(reply, started)
+        self.accept(reply, started)?;
+        self.heard = started.monotonic;
+        if let Some((sha256, bytes)) = copy {
+            (self.holds, self.copy) = (Some(sha256), Some(bytes));
+        }
+        Ok(())
     }
     fn accept(&mut self, reply: HeartbeatReply, started: Observed) -> Result<()> {
         if reply.boot_id != self.boot_id
@@ -1279,6 +1434,12 @@ fn sample_floor(
 }
 
 #[cfg(test)]
+impl RegistryClient {
+    pub(crate) fn test_silent(&mut self, silent: Duration) {
+        self.heard = Instant::now().checked_sub(silent).unwrap();
+    }
+}
+#[cfg(test)]
 impl RegistryFence {
     pub(crate) fn test_online(node: NodeId, cluster: ClusterId) -> Self {
         Self::test_online_epoch(
@@ -1343,6 +1504,8 @@ mod tests {
             sample: None,
             keep_alive: false,
             notice: None,
+            silent_ms: None,
+            copy: None,
         }
     }
     /// #582: a worker that asks gets the coordinator's notice once, a later one when there is one,
@@ -2650,6 +2813,7 @@ mod tests {
             reenrollment_required: false,
             sample_sequence_floor: None,
             notice: None,
+            copy: None,
         };
         let boot_id = client.boot_id;
         let first = reply(epoch, false, 1);
@@ -2665,6 +2829,7 @@ mod tests {
             reenrollment_required: false,
             sample_sequence_floor: None,
             notice: None,
+            copy: None,
         };
         assert!(
             client
