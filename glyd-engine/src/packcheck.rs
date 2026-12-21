@@ -35,27 +35,10 @@ pub fn packs() -> String {
     source_dir().join("..").join("tests").join("data").join("packs").to_string_lossy().into_owned()
 }
 
-/// The engine crate's folder in the source tree, which these development commands read their fixtures from: `GLYD_SOURCE_DIR` where it is set, else
-/// found from where the command runs (the current folder and the program's own, each and its parents: the folder that holds `tests/packs` beside a
-/// `Cargo.toml`, or holds `glyd-engine` with them). Found when the command runs, not written into the program when it is built: the program's bytes do
-/// not depend on the folder it was built in (#259). Where none is found: `glyd-engine` under the current folder, which the command's error then names.
+/// The engine crate's folder in the source tree, which these development commands read their fixtures from (`addfamily::tree`: found when the
+/// command runs, not written into the program when it is built).
 pub fn source_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("GLYD_SOURCE_DIR").filter(|d| !d.is_empty()) {
-        return PathBuf::from(dir);
-    }
-    let is_crate = |d: &Path| d.join("tests").join("packs").is_dir() && d.join("Cargo.toml").is_file();
-    let starts = [std::env::current_dir().ok(), std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))];
-    for start in starts.into_iter().flatten() {
-        for dir in start.ancestors() {
-            if is_crate(dir) {
-                return dir.to_path_buf();
-            }
-            if is_crate(&dir.join("glyd-engine")) {
-                return dir.join("glyd-engine");
-            }
-        }
-    }
-    PathBuf::from("glyd-engine")
+    crate::addfamily::tree()
 }
 /// Their recorded rows.
 pub fn digests() -> String {

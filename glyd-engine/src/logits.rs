@@ -5865,7 +5865,8 @@ impl Drop for Scratch {
 }
 
 fn fixtures_dir(a: &crate::args::Args) -> PathBuf {
-    a.flag("fixtures").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits"))
+    // (the source tree's, found when the command runs: no folder is written into the program, #259)
+    a.flag("fixtures").map(PathBuf::from).unwrap_or_else(|| crate::packcheck::source_dir().join("tests/logits"))
 }
 
 /// `logitscheck [CASE...] [--fixtures DIR] [--scratch DIR] [--cpu-ref | --cpu-backend] [--level L]`: each case's engine (or CPU reference, or the CPU backend through its

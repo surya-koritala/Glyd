@@ -1,0 +1,1 @@
+- Two builds of `glyd-engine` from one commit are the same bytes wherever they are built: the last development commands that wrote the build folder's path into the program find the source tree when they run. CI compares two builds in two folders each night.

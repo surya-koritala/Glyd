@@ -71,8 +71,8 @@ verify` lines above are the same check), and CI does so for a test file on every
 Builds repeat: two builds of `glyd` from one commit with the pinned toolchain give the same bytes. CI builds it twice, each from a copy of the tree
 in a folder of its own and into a target folder of its own, and fails where the two differ (`.github/scripts/reproducible.sh`). To check a
 release's `glyd` yourself, build the tag with the toolchain `rust-toolchain.toml` names (`cargo build --release --locked -p glyd --bin glyd`, on
-the platform of the file) and compare the binary inside the tarball. The engine's program repeats too where the two builds run at the same path, as a release's do (its
-development commands hold the path of the source they read fixtures from): CI builds it twice so each night. That comparison is of the Rust
+the platform of the file) and compare the binary inside the tarball. The engine's program repeats the same way (no folder it was built in is written into it: its
+development commands find the source tree when they run): CI builds it twice, in two folders, each night. That comparison is of the Rust
 program; the GPU kernels inside a release's tarball are built by NVIDIA's compiler in the release's run and are not rebuilt by it.
 
 ## What is not covered yet
