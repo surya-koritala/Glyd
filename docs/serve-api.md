@@ -2228,6 +2228,17 @@ step, and its reply is the reply alone. The places are not the cause: they send 
 
 The server's `state` stays `ready` throughout: a step without memory is not a failure of the engine (a lost GPU context still is).
 
+### Requests at once and the prompt cache on a Mac (the Metal backend)
+
+On the Apple GPU each step decodes a token of up to eight sequences in one pass: the products, the norms and the MLPs run over the sequences
+together, and each sequence's attention reads its own keys and values. A sequence's reply is the one it gets alone.
+
+A finished conversation stays in its slot (`--users` slots), in the memory the GPU and the computer share, so nothing is copied to keep it: its
+next turn goes on from the tokens it already ran, and a request that begins with the same system prompt as a kept or running one takes that
+start without running it again (`usage.prompt_tokens_details.cached_tokens` counts them). When every slot is taken the cache gives up an old
+answer first, and the last kept holder of a start that requests share (a system prompt) last; a request's `cache_control` holds its own
+longer.
+
 ### A lost Apple GPU (the Metal backend)
 
 On a Mac the Metal backend's prompt is cut into chunks sized when the model loads, from its parameters, its attention layers and the context, so

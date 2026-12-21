@@ -1279,6 +1279,41 @@ impl ModelStep for MetalModel {
         }
         Ok(out)
     }
+    /// A finished sequence stays in its slot for a request that begins with its tokens (the whole model's; a stage's sequences are its coordinator's):
+    /// its keys and values are the slot's own buffers, in the memory the GPU and the computer share, which a kept sequence holds and an empty slot
+    /// holds too. The prompt cache on unified memory: nothing is copied out to keep it.
+    fn keeps(&self) -> bool {
+        self.cut.whole()
+    }
+    /// Cut back anywhere: a position's keys and values are its own row of the caches, and the rows past `upto` are written again as the sequence goes on.
+    fn resume(&mut self, slot: i32, upto: usize) -> Result<usize> {
+        let s = self.slot(&[slot])?;
+        if upto == 0 || upto > self.seqs[s].held {
+            return Ok(0);
+        }
+        self.seqs[s].held = upto;
+        Ok(upto)
+    }
+    /// The first `upto` positions' rows of each block's caches copied from `from`'s buffers into `to`'s (the two in the shared memory: no pass of the GPU).
+    fn share(&mut self, from: i32, to: i32, upto: usize) -> Result<usize> {
+        let (f, t) = (self.slot(&[from])?, self.slot(&[to])?);
+        let n = upto.min(self.seqs[f].held);
+        if f == t || n == 0 || self.seqs[t].held != 0 || self.broken.is_some() {
+            return Ok(0);
+        }
+        self.make_caches(t)?;
+        let ctx = self.ctx.max(1);
+        let mut dst = std::mem::take(&mut self.seqs[t].kv);
+        for ((sk, sv), (dk, dv)) in self.seqs[f].kv.iter().zip(dst.iter_mut()) {
+            for (src, d) in [(sk, dk), (sv, dv)] {
+                let width = src.bytes() / 4 / ctx;
+                d.write(0, &src.read::<f32>()[..n * width]);
+            }
+        }
+        self.seqs[t].kv = dst;
+        self.seqs[t].held = n;
+        Ok(n)
+    }
     fn images(&mut self, _slot: i32, _prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<()> {
         match images.is_empty() {
             true => Ok(()),
@@ -1520,6 +1555,24 @@ pub(crate) mod tests {
                     assert_eq!(one.held_at(s), r.2 + 1);
                     next[s] = crate::runtime::cpu::largest(&want).token;
                 }
+            }
+            // (the prompt cache: slot 1 cut back to its first 12 tokens and gone on in, and those 12 shared into an emptied slot 2, give the
+            // logits of a sequence that ran the same tokens from its first)
+            let tail: Vec<u32> = (0..5).map(|i| 400 + i).collect();
+            let fresh: Vec<u32> = prompts[1][..12].iter().chain(&tail).copied().collect();
+            ModelStep::release(&mut alone, &[0]).unwrap();
+            alone.forward_last(0, &fresh[..12], 0).unwrap();
+            let want = alone.forward_last(0, &tail, 12).unwrap();
+            assert!(ModelStep::keeps(&one));
+            ModelStep::release(&mut one, &[2]).unwrap();
+            assert_eq!(ModelStep::share(&mut one, 1, 2, 12).unwrap(), 12);
+            assert_eq!(ModelStep::resume(&mut one, 1, 12).unwrap(), 12);
+            assert_eq!(ModelStep::resume(&mut one, 1, 13).unwrap(), 0, "past what it holds");
+            assert_eq!(ModelStep::share(&mut one, 1, 0, 12).unwrap(), 0, "a slot that holds a sequence takes no other's start");
+            for slot in [1, 2] {
+                let got = one.forward_last(slot, &tail, 12).unwrap();
+                let off = rel(&got, &want);
+                assert!(off <= 1e-6, "qk {qk}: slot {slot} gone on from a kept start is off a fresh run by {off:.2e}");
             }
             // (what a step refuses, and nothing moved)
             let held: Vec<usize> = (0..3).map(|s| one.held_at(s)).collect();
