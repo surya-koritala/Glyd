@@ -1285,6 +1285,13 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   (a token whose text is held back, as at a stop string's start, has its chunk all the same, with an empty delta). A plain completion: `prompt_token_ids` and
   `token_ids` in each choice; streamed, `prompt_token_ids` in a choice's first chunk (its echo's where it echoes). The end-of-sequence or stop token that
   ended the reply is the last of its ids, as it is counted in `completion_tokens`; a stop string's end is not cut from the ids.
+- `glyd_resume_token_ids: [ids]` (chat and completions; one prompt, `n` 1): the request goes on with a reply another server of the same model
+  began. The ids are that reply's tokens so far, as its stream gave them (`return_token_ids`); the prompt is the request's own. They follow the
+  prompt as the reply's first tokens: a stream does not send them again, and a reply that is not streamed is the whole reply, read from all its
+  tokens. They count in `max_tokens` and in `completion_tokens`, and the reply's state is as after them: its thinking and tool calls read, its
+  grammar and stop strings where they were, a draw of the seed's generator passed for each, so the next token is the one the first server was to
+  write (greedy, or sampled with the same `seed`). Refused: with `continue_final_message`, `echo` or `prompt_logprobs`, an id past the vocabulary,
+  as many ids as `max_tokens`, or no room left in the context. `glyd service` uses it to go on with a stream on another replica.
 - The prompt's log-probabilities (`prompt_logprobs: N`, 0 to the cap above, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token outside the N
   likeliest is ranked N + 1, the least its rank can be) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's

@@ -239,6 +239,10 @@ pub struct Params {
     /// makes no token of the sequence while `sched::AHEAD` of its tokens are not counted yet, so that a stop the count sets is seen within that many tokens
     /// however late the request's thread runs. Not a sampling parameter either.
     pub counted: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// The tokens the reply already holds, where the request goes on with a reply another server began (`glyd_resume_token_ids`, #583): they follow the
+    /// prompt as the reply's own tokens, counted in it and not sent again, and the answer's state is as after them (the grammar, the calls, the
+    /// thinking, the penalties' counts, a draw of the generator each). Not a sampling parameter either.
+    pub resume: Vec<u32>,
     /// The tokens a reply's log-probabilities list at each place in place of the likeliest (vLLM's `logprob_token_ids`), after the chosen token's; empty: the
     /// likeliest. Not a sampling parameter either.
     pub logprob_ids: Vec<u32>,
@@ -255,6 +259,7 @@ impl Default for Params {
             bad_words: Vec::new(),
             end_token: None,
             counted: None,
+            resume: Vec::new(),
             logprob_ids: Vec::new(),
             temperature: 0.0,
             top_k: 0,
