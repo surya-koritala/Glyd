@@ -1973,6 +1973,10 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
                 ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
             }
+            // (no sockets in the WebAssembly build, which has no server of this kind)
+            #[cfg(target_arch = "wasm32")]
+            let _ = &kv_topic;
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(endpoint) = a.flag("kv-events-zmq") {
                 match crate::kv_zmq::publish(crate::runtime::context::Context::current(), endpoint, kv_topic.clone()) {
                     Ok(at) => ui
