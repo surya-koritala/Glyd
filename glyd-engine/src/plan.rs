@@ -4573,20 +4573,29 @@ impl Launch {
     pub fn of(given: &str, c: &Candidate, m: &Machine) -> Option<Launch> {
         let lp = c.load.as_ref().filter(|l| l.context > 0)?;
         let model = format!("{}:{}", levels::split_tag(given).0, lp.level);
-        let quoted = if model.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+".contains(ch)) { model.clone() } else { format!("'{}'", model.replace('\'', "'\\''")) };
+        let quoted = if model.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-:@+".contains(ch)) {
+            model.clone()
+        } else {
+            format!("'{}'", model.replace('\'', "'\\''"))
+        };
         let base = format!("{quoted} --context {} --users {}", lp.context, lp.users);
         let list = |v: &[String]| v.join(",");
         // (the GPUs and the cuts, where the plan uses more than one of a computer's, or one that is not the first)
         let place = match lp.spread.as_ref() {
             Some(sp) if !sp.across && sp.devices.len() > 1 => {
-                format!(" --split {} --devices {}", list(&sp.cuts.iter().map(usize::to_string).collect::<Vec<_>>()), list(&sp.devices.iter().map(i32::to_string).collect::<Vec<_>>()))
+                format!(
+                    " --split {} --devices {}",
+                    list(&sp.cuts.iter().map(usize::to_string).collect::<Vec<_>>()),
+                    list(&sp.devices.iter().map(i32::to_string).collect::<Vec<_>>())
+                )
             }
             Some(sp) if !sp.across && sp.devices.len() == 1 && m.devices.len() > 1 => format!(" --devices {}", sp.devices[0]),
             _ => String::new(),
         };
         if m.name == CLUSTER_NAME {
             let stages = lp.spread.as_ref().map_or(1, |sp| sp.devices.len());
-            let cluster = (stages > 1).then(|| format!("glyd cluster up --model {quoted} --machines {stages} --context {} --sessions {}", lp.context, lp.users));
+            let cluster =
+                (stages > 1).then(|| format!("glyd cluster up --model {quoted} --machines {stages} --context {} --sessions {}", lp.context, lp.users));
             return Some(Launch { serve: None, cluster, helm: None });
         }
         let gpus = lp.spread.as_ref().map_or(m.devices.len().min(1), |sp| sp.devices.len());
@@ -4608,10 +4617,14 @@ impl Launch {
 
     /// The lines `fit` prints: none where there is nothing to run.
     pub fn text(&self) -> String {
-        let lines: Vec<String> = [("on this computer", &self.serve), ("on the first machine (the others: glyd cluster join)", &self.cluster), ("on Kubernetes, one pod (as a LeaderWorkerSet of such pods: add --set leaderWorkerSet.enabled=true)", &self.helm)]
-            .into_iter()
-            .filter_map(|(what, c)| c.as_ref().map(|c| format!("  {what}: {c}\n")))
-            .collect();
+        let lines: Vec<String> = [
+            ("on this computer", &self.serve),
+            ("on the first machine (the others: glyd cluster join)", &self.cluster),
+            ("on Kubernetes, one pod (as a LeaderWorkerSet of such pods: add --set leaderWorkerSet.enabled=true)", &self.helm),
+        ]
+        .into_iter()
+        .filter_map(|(what, c)| c.as_ref().map(|c| format!("  {what}: {c}\n")))
+        .collect();
         match lines.is_empty() {
             true => String::new(),
             false => format!("To run this plan:\n{}", lines.concat()),
