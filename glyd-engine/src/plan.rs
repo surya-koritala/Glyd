@@ -1010,7 +1010,8 @@ pub enum Goal {
 }
 
 impl Goal {
-    pub const WORDS: &'static str = "latency (the fastest level for one user), throughput (the fastest that holds every user in GPU memory) or max-context (the longest context)";
+    pub const WORDS: &'static str =
+        "latency (the fastest level for one user), throughput (the fastest that holds every user in GPU memory) or max-context (the longest context)";
 
     /// `--goal WORD`; none given: `Quality`.
     pub fn of(a: &crate::args::Args) -> Result<Goal, crate::ui::Refusal> {
@@ -1019,7 +1020,9 @@ impl Goal {
             Some("latency") => Ok(Goal::Latency),
             Some("throughput") => Ok(Goal::Throughput),
             Some("max-context") => Ok(Goal::MaxContext),
-            Some(other) => Err(crate::ui::Refusal::new(format!("--goal {other}: not a goal"), format!("Give {}; with none, the highest level that loads", Goal::WORDS))),
+            Some(other) => {
+                Err(crate::ui::Refusal::new(format!("--goal {other}: not a goal"), format!("Give {}; with none, the highest level that loads", Goal::WORDS)))
+            }
         }
     }
 
@@ -9234,16 +9237,26 @@ mod tests {
     #[test]
     fn a_goal_chooses_among_the_levels_that_load() {
         let d = Machine::preset("rtx4090").unwrap().devices[0].clone();
-        let opt = |level: &'static str, placement: Option<Placement>, context: usize, tok_s: f64| Candidate { level, placement, context, tok_s, ..Candidate::speeds(tok_s, &d, None) };
+        let opt = |level: &'static str, placement: Option<Placement>, context: usize, tok_s: f64| Candidate {
+            level,
+            placement,
+            context,
+            tok_s,
+            ..Candidate::speeds(tok_s, &d, None)
+        };
         let gpu = || Some(Placement::Gpu(0));
         let levels = |v: &[Candidate], goal: Goal| choose_for(v, 32768, goal).map(|c| c.level);
-        let all = [opt("penguin", gpu(), 32768, 20.0), opt("kestrel", gpu(), 32768, 35.0), opt("linnet", gpu(), 4096, 50.0), opt("wren", gpu(), 65536, 50.0)];
+        let all = [opt("penguin", gpu(), 32768, 20.0), opt("kestrel", gpu(), 32768, 35.0), opt("linnet", gpu(), PREFERRED_CTX / 2, 50.0), opt("wren", gpu(), 65536, 50.0)];
         assert_eq!(levels(&all, Goal::Quality), Some("penguin"));
         assert_eq!(levels(&all, Goal::Latency), Some("linnet"), "the fastest; of equals the higher level");
         assert_eq!(levels(&all, Goal::Throughput), Some("wren"), "the fastest that holds the preferred context");
         assert_eq!(levels(&all, Goal::MaxContext), Some("wren"));
-        let short = [opt("penguin", gpu(), 8192, 20.0), opt("kestrel", gpu(), 8192, 35.0)];
-        assert_eq!((levels(&short, Goal::MaxContext), levels(&short, Goal::Throughput)), (Some("penguin"), Some("penguin")), "equals and none that qualifies: the ladder's");
+        let short = [opt("penguin", gpu(), PREFERRED_CTX / 2, 20.0), opt("kestrel", gpu(), PREFERRED_CTX / 2, 35.0)];
+        assert_eq!(
+            (levels(&short, Goal::MaxContext), levels(&short, Goal::Throughput)),
+            (Some("penguin"), Some("penguin")),
+            "equals and none that qualifies: the ladder's"
+        );
         // (a level with no predicted speed is not chosen for speed; one that does not load is not chosen at all)
         let mut unknown = opt("kestrel", gpu(), 32768, 90.0);
         unknown.unmodelled = Some("no estimate");
@@ -9251,7 +9264,10 @@ mod tests {
         assert_eq!((levels(&mixed, Goal::Latency), levels(&mixed, Goal::MaxContext)), (Some("penguin"), Some("penguin")));
         assert_eq!(levels(&[], Goal::Latency), None);
         let goal = |w: &[&str]| Goal::of(&crate::args::Args::from(w.iter().map(|x| x.to_string()).collect::<Vec<_>>()));
-        assert_eq!((goal(&["fit", "m"]).unwrap(), goal(&["fit", "m", "--goal", "latency"]).unwrap(), goal(&["fit", "m", "--goal", "max-context"]).unwrap()), (Goal::Quality, Goal::Latency, Goal::MaxContext));
+        assert_eq!(
+            (goal(&["fit", "m"]).unwrap(), goal(&["fit", "m", "--goal", "latency"]).unwrap(), goal(&["fit", "m", "--goal", "max-context"]).unwrap()),
+            (Goal::Quality, Goal::Latency, Goal::MaxContext)
+        );
         assert!(goal(&["fit", "m", "--goal", "cheap"]).unwrap_err().fix.contains("latency (the fastest level for one user), throughput"));
     }
 
