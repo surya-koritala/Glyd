@@ -134,6 +134,8 @@ pub mod kimi_ref;
 pub mod kv;
 pub mod kv_events;
 pub mod kv_host;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod kv_zmq;
 pub mod kvcal;
 #[cfg(feature = "dev")]
 pub mod kvshapes;

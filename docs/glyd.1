@@ -166,6 +166,10 @@ Flags:
 .br
 \-\-key\-policy JSON
 .br
+\-\-kv\-events\-topic TOPIC
+.br
+\-\-kv\-events\-zmq ENDPOINT
+.br
 \-\-kv\-file\-dir DIR
 .br
 \-\-kv\-free\-floor X
@@ -1230,6 +1234,12 @@ how long an idle model stays loaded: 90s, 5m, 2h, 0, never
 .TP
 .B \-\-key\-policy JSON
 rules of the API keys, each named by 16 or more hex digits of its SHA\-256 (printf %s KEY | sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10], "requests_per_minute": 60, "tokens_per_minute": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry\-After
+.TP
+.B \-\-kv\-events\-topic TOPIC
+the topic the cache's events are published under (\-\-kv\-events\-zmq)
+.TP
+.B \-\-kv\-events\-zmq ENDPOINT
+publish the cache's events (blocks stored and removed, with their tokens) on a ZeroMQ PUB socket in vLLM's KV event format, for a router that reads them (llm\-d): tcp://*:5557. They must be on (GLYD_ENGINE_KV_EVENTS=1), and the socket has no authentication
 .TP
 .B \-\-kv\-file\-dir DIR
 the directory a conversation's KV blocks are saved to and restored from (POST /v1/glyd/kv/save and /restore, the account's own); none: off
