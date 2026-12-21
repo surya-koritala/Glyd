@@ -4608,7 +4608,7 @@ impl Launch {
 
     /// The lines `fit` prints: none where there is nothing to run.
     pub fn text(&self) -> String {
-        let lines: Vec<String> = [("on this computer", &self.serve), ("on the first machine (the others: glyd cluster join)", &self.cluster), ("on Kubernetes, one pod", &self.helm)]
+        let lines: Vec<String> = [("on this computer", &self.serve), ("on the first machine (the others: glyd cluster join)", &self.cluster), ("on Kubernetes, one pod (as a LeaderWorkerSet of such pods: add --set leaderWorkerSet.enabled=true)", &self.helm)]
             .into_iter()
             .filter_map(|(what, c)| c.as_ref().map(|c| format!("  {what}: {c}\n")))
             .collect();
