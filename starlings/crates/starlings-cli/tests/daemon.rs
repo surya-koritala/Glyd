@@ -6572,7 +6572,7 @@ fn asker_token(
 /// again: served.
 #[cfg(all(feature = "test-backend", unix))]
 fn lone_restart<P>(
-    peers: &mut [(P, PathBuf)],
+    peers: &mut Vec<(P, PathBuf)>,
     peer_state: &Path,
     coordinator: &Path,
     own: &Path,
