@@ -224,6 +224,7 @@ pub(crate) struct Registry {
     pub machines: usize,
     pub waiting: Option<crate::standby::Waiting>,
     pub superseded: bool,
+    pub asked: crate::standby::Asked,
 }
 fn advance_epoch(database: &Connection) -> Result<AuthorityEpoch> {
     let previous: Option<String> = database
@@ -262,6 +263,7 @@ impl Registry {
             machines: 0,
             waiting: None,
             superseded: false,
+            asked: Default::default(),
         })
     }
     /// The registry of a standby (#582): the epoch it was given, and no authority yet.
@@ -285,6 +287,7 @@ impl Registry {
             machines: 0,
             waiting: Some(Default::default()),
             superseded: false,
+            asked: Default::default(),
         })
     }
     /// Whether this coordinator may place work now: always where it has no standby; where it has
@@ -327,7 +330,13 @@ impl Registry {
         if self.standby.is_some() && request.epoch.number.0 > self.epoch.number.0 {
             self.superseded = true;
         }
-        if self.superseded {
+        // (where most machines have not asked this coordinator for a while, the ones that do are
+        // sent to its standby, which may have gone on without it)
+        if self.superseded
+            || (self.standby.is_some()
+                && member.role == Role::Worker
+                && !self.asked.by(member.node, self.machines, now))
+        {
             return Err(Error::Denied);
         }
         let saved: Option<(String, String)> = database

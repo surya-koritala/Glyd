@@ -196,6 +196,33 @@ impl Waiting {
         self.words.values().filter(counts).count()
     }
 }
+/// When each machine last asked this coordinator, which has a standby, and when most of them last
+/// had.
+pub(crate) struct Asked {
+    machines: BTreeMap<NodeId, Instant>,
+    most: Instant,
+}
+impl Default for Asked {
+    fn default() -> Self {
+        Self {
+            machines: BTreeMap::new(),
+            most: Instant::now(),
+        }
+    }
+}
+impl Asked {
+    /// `node` asks at `now`: whether it is answered. It is not where most of the machines have not
+    /// asked for `SILENT`; it asks the standby next, then here again, so that it counts here.
+    pub(crate) fn by(&mut self, node: NodeId, all: usize, now: Instant) -> bool {
+        self.machines.insert(node, now);
+        self.machines
+            .retain(|_, at| now.saturating_duration_since(*at) < WORD);
+        if most(self.machines.len(), all) {
+            self.most = now;
+        }
+        now.saturating_duration_since(self.most) < SILENT
+    }
+}
 /// Whether `some` machines of `all` are most of them: of two such counts, one machine is in both.
 pub(crate) fn most(some: usize, all: usize) -> bool {
     some * 2 > all
@@ -736,6 +763,39 @@ mod tests {
         }
         assert!(online(&c.machines[0]));
         assert!(places(&standby) && !places(&old));
+    }
+
+    /// A coordinator that most machines do not ask any more sends the others to its standby, and
+    /// answers all of them again once most ask.
+    #[test]
+    fn a_coordinator_without_most_machines_sends_its_own_away() {
+        let nodes: Vec<NodeId> = (1..=3)
+            .map(|k| {
+                format!("00000000-0000-4000-8000-00000000000{k}")
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        let from = Instant::now();
+        let at = |seconds| from + Duration::from_secs(seconds);
+        let mut asked = Asked {
+            most: at(0),
+            ..Default::default()
+        };
+        assert!(asked.by(nodes[0], 3, at(1)), "just started");
+        assert!(asked.by(nodes[1], 3, at(2)), "two of three");
+        assert!(
+            asked.by(nodes[0], 3, at(11)),
+            "the second's word still counts"
+        );
+        assert!(asked.by(nodes[0], 3, at(20)));
+        assert!(
+            !asked.by(nodes[0], 3, at(21)),
+            "SILENT after most last asked"
+        );
+        assert!(!asked.by(nodes[0], 3, at(25)));
+        assert!(asked.by(nodes[2], 3, at(26)), "most ask again");
+        assert!(asked.by(nodes[0], 3, at(27)));
     }
 
     /// A coordinator that has a standby places work while most of the machines answer it.
