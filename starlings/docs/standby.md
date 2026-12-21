@@ -48,6 +48,20 @@ The standby then plans the cluster again over the machines that answer it, as
 the API on its own `127.0.0.1:9750` with the same tokens. The web UI has a new link. The machines need
 not be started again.
 
+## Any machine takes a request
+
+Each machine of a cluster over several machines answers the API at its own
+`127.0.0.1:9750`, whether it coordinates or not: `join` says so. One that does not coordinate passes
+the request to the one that does, over the cluster's authenticated channel, and the answer back as it
+is made. A client therefore asks its own machine, with the cluster's token, and changes nothing where
+another machine goes on in the first one's place. While none coordinates it is told 503 with
+`Retry-After`.
+
+The machine asked decides nothing: the coordinator checks the token, as for its own clients. The web
+UI is on the coordinator alone.
+
+## What ends
+
 What ends with the first machine: the requests it was answering, since their clients' connections were
 to it. A client asks again, at the machine that coordinates now.
 

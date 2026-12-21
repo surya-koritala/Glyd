@@ -3970,6 +3970,7 @@ fn pipeline_cluster(
     let pipeline = PipelineRoute {
         version: Version,
         listen: "127.0.0.1:0".parse().unwrap(),
+        members: None,
         plan,
         stages: stages
             .iter()
@@ -6441,7 +6442,7 @@ fn lose_a_machine<P>(
 fn stand_in<P>(
     states: &[PathBuf],
     logs: &[PathBuf],
-    fronts: [u16; 2],
+    fronts: [u16; 3],
     ask: impl Fn(u16) -> String,
     start: impl Fn(usize, &Path) -> P,
 ) {
@@ -6526,6 +6527,9 @@ fn stand_in<P>(
         thread::sleep(Duration::from_millis(100));
     }
     thread::sleep(Duration::from_millis(500));
+    // (machine 3 answers the cluster's API too, whichever machine coordinates)
+    said(2, "The cluster's API is on this machine too", 1);
+    served(fronts[2]);
     kill_all_of(&states[0]);
     let lost = Instant::now();
     said(1, "TAKING OVER: ", 1);
@@ -6534,12 +6538,18 @@ fn stand_in<P>(
     said(1, "READY: open ", 1);
     served(fronts[0]);
     eprintln!("served again after {:?}", lost.elapsed());
+    served(fronts[2]);
     // The first machine is back, and starts as it stopped: as the coordinator.
     let first = start(0, &logs[0]);
     let deadline = Instant::now() + Duration::from_secs(60);
     while !log_text(&logs[0]).contains("Another machine coordinates the cluster now") {
         let reply = ask(fronts[1]);
-        assert!(!reply.contains("data: "), "two coordinators: {reply}");
+        // (it answers there again once it follows: the one it follows does)
+        assert!(
+            !reply.contains("data: ")
+                || log_text(&logs[0]).contains("Another machine coordinates the cluster now"),
+            "two coordinators: {reply}"
+        );
         assert!(
             Instant::now() < deadline,
             "it does not follow: {}",
@@ -6554,7 +6564,7 @@ fn stand_in<P>(
         1,
     );
     said(1, "READY again.", 1);
-    served(fronts[0]);
+    fronts.iter().for_each(|&front| served(front));
     assert_eq!(
         duties(1),
         [
@@ -6567,6 +6577,7 @@ fn stand_in<P>(
     said(0, "TAKING OVER: ", 1);
     said(0, "READY: open ", 1);
     served(fronts[1]);
+    served(fronts[2]);
     // (started again, it goes on as what it is now: machine 2 follows)
     let second = start(1, &logs[1]);
     said(1, "Another machine coordinates the cluster now", 1);
@@ -6830,6 +6841,8 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     // ... at offsets (up to 32) from a base a test build moves: this binary's own ports, so that
     // jobs running side by side on one machine do not meet on 9741
     let base = test_ports(48).to_string();
+    // (`Tamper::Standby`: the API's port on the last machine, which shares this one's loopback)
+    let third = test_ports(2);
     // Nested state paths must still fit the Unix socket path bound on macOS.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -6985,6 +6998,9 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             }
             if tamper == Tamper::Standby {
                 joining.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
+                if k == 2 {
+                    joining.env("STARLINGS_TEST_FRONT_PORT", third.to_string());
+                }
             }
             if let Some(change) = change.filter(|_| k + 1 == machines) {
                 joining.env("STARLINGS_TEST_PLAN_CHANGE", change.to_string());
@@ -7244,7 +7260,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             stand_in(
                 &states,
                 &logs,
-                [front, moved],
+                [front, moved, third],
                 |front| ask_at(front, "hello", 8),
                 |machine, log| {
                     let out = fs::File::create(log).unwrap();

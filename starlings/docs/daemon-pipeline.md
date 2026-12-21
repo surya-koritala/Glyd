@@ -151,8 +151,9 @@ A rerun of either command reuses its saved enrollment and split after checking t
 contents and the saved layers. `up` also checks the context, sessions, drafts, host and number of
 selected GPUs. Incompatible or older saved records require a new `--state-dir`; they are never
 silently reapproved. The ports are fixed:
-- registry 9741, on the first machine's LAN address;
-- API 9750 and UI 9751, loopback;
+- registry 9741, on the first machine's LAN address, and 9742 there: the requests asked at the
+  other machines, which pass them ([any machine takes a request](standby.md#any-machine-takes-a-request));
+- API 9750 and UI 9751, loopback; the API is on every machine, the UI on the one that coordinates;
 - stage k at 9760 + 10k (and the port after it), plus one port per extra session.
 
 The machines of a saved cluster may be started in any order: a stage waits for the first

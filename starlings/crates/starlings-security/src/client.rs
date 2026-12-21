@@ -10,7 +10,7 @@ use std::{
 };
 
 const MAX_HEADERS: usize = 8192;
-const MAX_BODY: usize = 1024 * 1024;
+pub(crate) const MAX_BODY: usize = 1024 * 1024;
 const MAX_RESPONSE: usize = 64 * 1024;
 const CLIENT_SEND_BUFFER: usize = 64 * 1024;
 
@@ -19,7 +19,7 @@ pub struct ClientListener {
     budget: ListenerBudget,
 }
 pub struct IncomingClient {
-    socket: TcpStream,
+    pub(crate) socket: TcpStream,
     _permit: Permit,
     host: String,
     deadline: Instant,
@@ -82,6 +82,8 @@ impl ClientListener {
         }))
     }
 }
+/// The answer to a request that no coordinator takes now (`IncomingClient::pass`).
+pub(crate) const REFUSED_BUSY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 109\r\nRetry-After: 5\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{\"error\":{\"code\":\"CAPACITY_UNAVAILABLE\",\"message\":\"No machine coordinates the cluster now\",\"retryable\":true}}";
 /// The answer to a connection past the listener's share: 503 with `Retry-After`, written once
 /// on a non-blocking socket, its write side then shut so the caller reads it before the close.
 fn busy(socket: &TcpStream) -> Result<()> {
@@ -98,6 +100,55 @@ fn busy(socket: &TcpStream) -> Result<()> {
     }
     (&*socket).write_all(BUSY)?;
     socket.shutdown(std::net::Shutdown::Write)?;
+    Ok(())
+}
+/// Writes the answer to a request refused with `error`; `reason`: words for a client that
+/// authenticated.
+fn refuse(
+    socket: &mut TcpStream,
+    error: &Error,
+    authenticated: bool,
+    reason: Option<String>,
+) -> Result<()> {
+    use starlings_protocol::ErrorDetailCode as Code;
+    let (status, code) = match error {
+        Error::Denied if authenticated => ("403 Forbidden", Code::Forbidden),
+        Error::Denied => ("401 Unauthorized", Code::Unauthenticated),
+        Error::Invalid | Error::Capacity if !authenticated => {
+            ("400 Bad Request", Code::InvalidRequest)
+        }
+        Error::Invalid => ("400 Bad Request", Code::InvalidRequest),
+        Error::Expired => ("504 Gateway Timeout", Code::DeadlineExceeded),
+        Error::Capacity | Error::Busy => ("503 Service Unavailable", Code::CapacityUnavailable),
+        _ => ("500 Internal Server Error", Code::Internal),
+    };
+    let id = uuid::Uuid::new_v4()
+        .to_string()
+        .parse()
+        .map_err(|_| Error::Invalid)?;
+    let body = serde_json::to_vec(&starlings_protocol::WireError {
+        error: starlings_protocol::ErrorDetail {
+            code,
+            message: reason
+                .filter(|_| authenticated)
+                .map(|why| why.chars().take(MAX_REASON).collect())
+                .unwrap_or_else(|| "Request refused".into()),
+            request_id: id,
+            retryable: false,
+        },
+    })?;
+    let mut bytes = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", body.len()).into_bytes();
+    bytes.extend(body);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    socket.set_nonblocking(false)?;
+    let mut offset = 0;
+    while offset < bytes.len() {
+        socket.set_write_timeout(Some(remaining(deadline)?))?;
+        match socket.write(&bytes[offset..])? {
+            0 => return Err(Error::Transport),
+            n => offset += n,
+        }
+    }
     Ok(())
 }
 /// The most characters of a refusal's reason (`prepare_with_reasons`).
@@ -135,52 +186,18 @@ impl IncomingClient {
             })
         });
         if let Err(error) = &result {
-            use starlings_protocol::ErrorDetailCode as Code;
-            let (status, code) = match error {
-                Error::Denied if authenticated => ("403 Forbidden", Code::Forbidden),
-                Error::Denied => ("401 Unauthorized", Code::Unauthenticated),
-                Error::Invalid | Error::Capacity if !authenticated => {
-                    ("400 Bad Request", Code::InvalidRequest)
-                }
-                Error::Invalid => ("400 Bad Request", Code::InvalidRequest),
-                Error::Expired => ("504 Gateway Timeout", Code::DeadlineExceeded),
-                Error::Capacity | Error::Busy => {
-                    ("503 Service Unavailable", Code::CapacityUnavailable)
-                }
-                _ => ("500 Internal Server Error", Code::Internal),
-            };
-            let id = uuid::Uuid::new_v4()
-                .to_string()
-                .parse()
-                .map_err(|_| Error::Invalid)?;
-            let body = serde_json::to_vec(&starlings_protocol::WireError {
-                error: starlings_protocol::ErrorDetail {
-                    code,
-                    message: reason
-                        .filter(|_| authenticated)
-                        .map(|why| why.chars().take(MAX_REASON).collect())
-                        .unwrap_or_else(|| "Request refused".into()),
-                    request_id: id,
-                    retryable: false,
-                },
-            })?;
-            let mut bytes = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n", body.len()).into_bytes();
-            bytes.extend(body);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let _ = (|| -> Result<()> {
-                socket.set_nonblocking(false)?;
-                let mut offset = 0;
-                while offset < bytes.len() {
-                    socket.set_write_timeout(Some(remaining(deadline)?))?;
-                    match socket.write(&bytes[offset..])? {
-                        0 => return Err(Error::Transport),
-                        n => offset += n,
-                    }
-                }
-                Ok(())
-            })();
+            let _ = refuse(&mut socket, error, authenticated, reason);
         }
         result
+    }
+    /// Tells this request's client why it is refused, as `prepare_with_errors` does.
+    pub(crate) fn refuse(
+        &mut self,
+        error: &Error,
+        authenticated: bool,
+        reason: Option<String>,
+    ) -> Result<()> {
+        refuse(&mut self.socket, error, authenticated, reason)
     }
 
     /// The server chooses scope from trusted route/catalog state, never from an unchecked body.
@@ -254,6 +271,24 @@ impl IncomingClient {
         admission: &ClientAdmission,
         scope: &Scope,
     ) -> Result<(Self, ClientRequest, ClientToken)> {
+        // Authenticate before accepting body size, allocation or application parsing.
+        let (method, path, token, body) =
+            self.read_with(|token| admission.with_access(token, scope, || ()))?;
+        let body = if body.is_empty() {
+            serde_json::Value::Null
+        } else {
+            starlings_protocol::parse_json(&body)?
+        };
+        remaining(self.deadline)?;
+        Ok((self, ClientRequest { method, path, body }, token))
+    }
+    /// One request's method, path, token and body, its form checked; `admit` sees the token
+    /// before the body is taken.
+    pub(crate) fn read_with(
+        &mut self,
+        admit: impl FnOnce(&ClientToken) -> Result<()>,
+    ) -> Result<(String, String, ClientToken, Vec<u8>)> {
+        let mut admit = Some(admit);
         let mut bytes = [0; MAX_HEADERS];
         let mut len = 0;
         let (method, path, token, body_len, start) = loop {
@@ -315,8 +350,7 @@ impl IncomingClient {
             let auth = header("authorization").ok_or(Error::Denied)?;
             let token =
                 ClientToken::from_bearer(auth.strip_prefix(b"Bearer ").ok_or(Error::Denied)?)?;
-            // Authenticate before accepting body size, allocation or application parsing.
-            admission.with_access(&token, scope, || ())?;
+            admit.take().ok_or(Error::Invalid)?(&token)?;
             let body_len = match header("content-length") {
                 Some(value) if !value.is_empty() && value.iter().all(u8::is_ascii_digit) => {
                     std::str::from_utf8(value)
@@ -354,13 +388,7 @@ impl IncomingClient {
             offset += count;
         }
         remaining(self.deadline)?;
-        let body = if body.is_empty() {
-            serde_json::Value::Null
-        } else {
-            starlings_protocol::parse_json(&body)?
-        };
-        remaining(self.deadline)?;
-        Ok((self, ClientRequest { method, path, body }, token))
+        Ok((method, path, token, body))
     }
 }
 

@@ -325,13 +325,16 @@ impl EnrollmentReader {
         worker: NodeId,
         binding: crate::GenerationBinding,
     ) -> Result<crate::GenerationStream> {
-        let trust = Trust {
+        crate::GenerationStream::connect(socket, &self.identity, &self.trust()?, worker, binding)
+    }
+    /// The cluster's members as they are now.
+    pub(crate) fn trust(&self) -> Result<Trust> {
+        Ok(Trust {
             ca: self.ca.clone(),
             cluster: self.identity.cluster(),
             members: self.access.members()?,
             access: Some(self.access.clone()),
-        };
-        crate::GenerationStream::connect(socket, &self.identity, &trust, worker, binding)
+        })
     }
     pub(crate) fn receive(
         self,
