@@ -31,6 +31,8 @@ Flags:
 .br
 \-\-frequency\-penalty X
 .br
+\-\-goal WORD
+.br
 \-\-host ADDRESS
 .br
 \-\-host\-margin GIB
@@ -151,6 +153,8 @@ Flags:
 \-\-first\-token\-target X
 .br
 \-\-frequency\-penalty X
+.br
+\-\-goal WORD
 .br
 \-\-host ADDRESS
 .br
@@ -658,6 +662,8 @@ Flags:
 \-\-device WHERE
 .br
 \-\-devices LIST
+.br
+\-\-goal WORD
 .br
 \-\-host\-margin GIB
 .br
@@ -1214,6 +1220,9 @@ a time to the first token in seconds: the prompt tokens waiting are bounded by w
 .TP
 .B \-\-frequency\-penalty X
 the default frequency_penalty of a request that names none
+.TP
+.B \-\-goal WORD
+what the plan is for, where no level is named: latency (the level predicted fastest for one user), throughput (the fastest that holds every user in GPU memory) or max\-context (the longest context)
 .TP
 .B \-\-host ADDRESS
 the address to listen on (127.0.0.1 unless said; another address opens it to the network)

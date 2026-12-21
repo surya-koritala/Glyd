@@ -1038,12 +1038,22 @@ pub(crate) fn choose_for(options: &[Candidate], max_ctx: usize, goal: Goal) -> O
     let in_vram = |o: &&Candidate| matches!(o.placement, Some(Placement::Gpu(_) | Placement::Split(_)));
     let timed = |o: &&Candidate| o.unmodelled.is_none() && o.tok_s > 0.0;
     // (the fastest: the first of equals, which is the higher level)
-    let fastest = |it: Vec<&Candidate>| it.into_iter().fold(None::<&Candidate>, |best, o| if best.is_none_or(|b| o.tok_s > b.tok_s) { Some(o) } else { best });
+    fn fastest<'a>(it: Vec<&'a Candidate>) -> Option<&'a Candidate> {
+        it.into_iter().fold(None, |best: Option<&'a Candidate>, o| if best.is_none_or(|b| o.tok_s > b.tok_s) { Some(o) } else { best })
+    }
     let picked = match goal {
         Goal::Quality => None,
         Goal::Latency => fastest(options.iter().filter(|o| in_vram(o) && timed(o)).collect()),
         Goal::Throughput => fastest(options.iter().filter(|o| in_vram(o) && timed(o) && o.context >= PREFERRED_CTX.min(max_ctx)).collect()),
-        Goal::MaxContext => options.iter().filter(|o| o.placement.is_some()).fold(None::<&Candidate>, |best, o| if best.is_none_or(|b| o.context > b.context) { Some(o) } else { best }),
+        Goal::MaxContext => {
+            let mut best: Option<&Candidate> = None;
+            for o in options.iter().filter(|o| o.placement.is_some()) {
+                if best.is_none_or(|b| o.context > b.context) {
+                    best = Some(o);
+                }
+            }
+            best
+        }
     };
     picked.cloned().or_else(|| choose(options, max_ctx))
 }
