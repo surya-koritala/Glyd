@@ -552,6 +552,39 @@ fn a_machine_of_several_gpus_is_one_placement() {
         matches!(&parts[0].holds, Holds::Stages { embedding: true, head: false, .. })
             && matches!(&parts[1].holds, Holds::Stages { embedding: false, head: true, .. })
     );
+    // (#194, `glyd fit --cluster`: the same model planned for two machines of 12 GiB of GPU memory each is cut in two stages, said a machine
+    // a line as `glyd cluster up` gives each its layers; one machine that holds it whole needs no cluster; what the spec refuses)
+    {
+        let f = planned(&args(&["fit", &format!("{q9}:penguin"), "--cluster", "12:48,12:48"])).unwrap();
+        let c = f.plan.chosen.clone().unwrap_or_else(|| panic!("{:?}", f.refusal));
+        let (lpc, words) = (c.load.clone().unwrap(), placement_text(Some(&c), &f.machine, f.shape.layers));
+        let spc = lpc.spread.clone().unwrap();
+        assert!(!f.machine.peer && f.machine.name == CLUSTER_NAME && !spc.across && spc.cuts.len() == 1 && spc.devices == vec![0, 1], "{spc:?}");
+        assert!(
+            words.starts_with("Plan for a cluster of 2 machines, 2 of them with layers")
+                && words.contains(&format!("  machine 1 (12.0 GiB free on its GPU): layers 0-{}, the embedding: ", spc.cuts[0] - 1))
+                && words.contains(&format!("  machine 2 (12.0 GiB free on its GPU): layers {}-", spc.cuts[0]))
+                && words.contains("hands its rows to the next over the network")
+                && !words.contains("GPU 0"),
+            "{words}"
+        );
+        let big = planned(&args(&["fit", &format!("{q9}:penguin"), "--cluster", "48,48,48"])).unwrap();
+        let cb = big.plan.chosen.clone().unwrap();
+        let wb = placement_text(Some(&cb), &big.machine, big.shape.layers);
+        assert!(wb.contains("one machine holds the whole model: it needs no cluster") && wb.contains(": nothing\n"), "{wb}");
+        for (spec, said) in [
+            ("16", "1 machines: a cluster is of 2 to 16"),
+            ("16,x", "machine 2: GPU memory \"x\" is not a number of GiB"),
+            ("16:0,16", "machine 1: computer memory"),
+        ] {
+            let e = Machine::cluster(spec).unwrap_err();
+            assert!(e.contains(said), "{spec}: {e}");
+        }
+        let both = planned(&args(&["fit", &format!("{q9}:penguin"), "--cluster", "16,16", "--machine", "h100"])).err().unwrap();
+        assert!(both.what.contains("--cluster and --machine"), "{}", both.what);
+        let three = Machine::cluster("16:32, 24:64 ,8").unwrap();
+        assert_eq!((three.devices.len(), three.devices[1].free, three.ram_free), (3, 24 << 30, 32 << 30));
+    }
     let cut = sp.cuts[0];
     assert!(
         text.contains("  GPU 0 (NVIDIA GeForce RTX 4080 SUPER, ")

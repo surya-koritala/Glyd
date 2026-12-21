@@ -2434,6 +2434,39 @@ pub struct Spread {
     pub stage_bytes: Vec<u64>,
 }
 
+/// The name of the machine `--cluster SPEC` describes (`Machine::cluster`), by which `placement_text` words each GPU as a machine.
+pub const CLUSTER_NAME: &str = "glyd cluster";
+
+/// What `--cluster` takes, for a refusal.
+pub const CLUSTER_FIX: &str = "Give each machine's free GPU memory in GiB, with its free computer memory after a colon where it is known: --cluster 16,16,24 or --cluster 16:32,24:64 (2 to 16 machines)";
+
+impl Machine {
+    /// The machines of a `glyd cluster` as one made-up machine to plan for (`glyd fit MODEL --cluster 16,16,24`): one NVIDIA GPU each with that much
+    /// memory free, in order, no direct reach between them, each machine's free computer memory where the spec says it (`16:32`; else 32 GiB), the
+    /// least of them the machine's own. The same description `glyd cluster up` gives the engine for the machines that joined.
+    pub fn cluster(spec: &str) -> std::result::Result<Machine, String> {
+        let mut gpus = Vec::new();
+        let mut least = f64::INFINITY;
+        for (k, part) in spec.split(',').map(str::trim).enumerate() {
+            let (gpu, ram) = part.split_once(':').unwrap_or((part, "32"));
+            let read = |t: &str, what: &str| {
+                t.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite() && *x > 0.0 && *x <= 4096.0)
+                    .ok_or(format!("machine {}: {what} {t:?} is not a number of GiB", k + 1))
+            };
+            let (gpu, ram) = (read(gpu, "GPU memory")?, read(ram, "computer memory")?);
+            least = least.min(ram);
+            gpus.push(serde_json::json!({"name": format!("machine {}", k + 1), "vendor": "nvidia", "cc": [8, 9], "total_gib": gpu, "free_gib": gpu, "cublas": true, "ram_free_gib": ram}));
+        }
+        if !(2..=16).contains(&gpus.len()) {
+            return Err(format!("{} machines: a cluster is of 2 to 16", gpus.len()));
+        }
+        Machine::from_json(&serde_json::json!({"name": CLUSTER_NAME, "peer": false, "ram_free_gib": least, "gpus": gpus}).to_string())
+    }
+}
+
 /// Each stage's bytes on its GPU: its layers' (`per`: each layer's, with its share of the sequences' bytes), the rest (`base`: the embedding, the head) half
 /// with the first stage and half with the last, as `sizing::plan_cuts` counts them; a stage of the layers between the cuts, `stages` of them (one: all).
 pub fn stage_bytes_of(per: &[u64], base: u64, cuts: &[usize], stages: usize) -> Vec<u64> {
@@ -4003,7 +4036,14 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     };
     let level = (tagged || packed.is_some()).then(|| layout.map_or("penguin", levels::name_of));
     let described = given_release(None).and_then(|g| g.machine.clone());
+    // (#194: `--cluster SPEC`, the machines of a `glyd cluster` planned for before they are joined: one GPU each, no direct reach between them)
+    if a.flag("cluster").is_some() && a.flag("machine").is_some() {
+        return Err(Refusal::new("--cluster and --machine: one or the other", "--cluster 16,16,24 plans for machines; --machine NAME for one computer"));
+    }
     let machine = match a.flag("machine") {
+        None if a.flag("cluster").is_some() => {
+            Machine::cluster(a.flag("cluster").unwrap_or_default()).map_err(|e| Refusal::new(format!("--cluster: {e}"), CLUSTER_FIX))?
+        }
         // (the CPU backend asked for: this computer's memory and cores, no GPU looked at)
         None if device_asked(a)?.is_some_and(RunsOn::in_host) => Machine::cpu_only(),
         None => Machine::probe(),
@@ -4348,11 +4388,16 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
     let Some((c, lp)) = c.and_then(|c| c.load.as_ref().map(|l| (c, l))).filter(|_| m.devices.len() > 1) else { return String::new() };
     let parts = placement_of(lp, c.placement.as_ref(), m, nl);
     let used = parts.iter().filter(|p| p.holds != Holds::Nothing).count();
-    let mut s = format!(
-        "Placement on {used} of the {} GPUs ({}):\n",
-        m.devices.len(),
-        if m.peer { "they reach each other directly" } else { "they do not reach each other directly" }
-    );
+    // (the machines of a cluster, `Machine::cluster`: each line a machine, as `glyd cluster up` gives each its layers)
+    let cluster = m.name == CLUSTER_NAME;
+    let mut s = match cluster {
+        true => format!("Plan for a cluster of {} machines, {used} of them with layers (glyd cluster up serves it so; one GPU each):\n", m.devices.len()),
+        false => format!(
+            "Placement on {used} of the {} GPUs ({}):\n",
+            m.devices.len(),
+            if m.peer { "they reach each other directly" } else { "they do not reach each other directly" }
+        ),
+    };
     for p in &parts {
         let d = &m.devices[p.gpu];
         let what = match &p.holds {
@@ -4371,10 +4416,18 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
             }
         };
         let bytes = p.bytes.map_or(String::new(), |b| format!(": {} of weights and cache", gb(b)));
-        s += &format!("  GPU {} ({}, {} free): {what}{bytes}\n", p.gpu, d.name, gb(d.free));
+        s += &match cluster {
+            true => format!("  machine {} ({} free on its GPU): {what}{bytes}\n", p.gpu + 1, gb(d.free)),
+            false => format!("  GPU {} ({}, {} free): {what}{bytes}\n", p.gpu, d.name, gb(d.free)),
+        };
+    }
+    if cluster && used <= 1 {
+        s += "  one machine holds the whole model: it needs no cluster\n";
     }
     if let Some(sp) = lp.spread.as_ref().filter(|sp| sp.devices.len() > 1) {
-        s += &if sp.across {
+        s += &if cluster {
+            "  a machine hands its rows to the next over the network; the machines work at once on different chunks or users\n".to_string()
+        } else if sp.across {
             format!("  each product's slices gathered on every GPU {}\n", if m.peer { "over their direct links" } else { "through the computer's memory" })
         } else {
             "  a stage hands its rows to the next through the computer's memory; the stages work at once on different chunks or users\n".to_string()
