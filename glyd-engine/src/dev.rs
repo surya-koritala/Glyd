@@ -170,6 +170,24 @@ impl Dev {
         Ok(all.into_iter().filter(|g| g.ordinal == d).collect())
     }
 
+    /// `probe_asked`'s GPUs, held to the ones `only` names where it names some (a command's `--devices`): the others' contexts are let go, and a
+    /// number the driver does not show is refused in words. A watched load's one GPU (`probe_asked`) comes first: it is that one alone.
+    pub fn probe_named(only: Option<&[i32]>) -> Result<Vec<Gpu>> {
+        let all = Dev::probe_asked()?;
+        let Some(only) = only.filter(|_| crate::load_watch::device().is_none()) else { return Ok(all) };
+        Dev::named(all, only, Dev::release)
+    }
+
+    /// `gpus` held to those `only` names, `release` called for each other one; Err where `only` names one that is not among them.
+    fn named(gpus: Vec<Gpu>, only: &[i32], release: impl Fn(i32)) -> Result<Vec<Gpu>> {
+        if let Some(d) = only.iter().find(|d| !gpus.iter().any(|g| g.ordinal == **d)) {
+            let shown: Vec<String> = gpus.iter().map(|g| g.ordinal.to_string()).collect();
+            return err(format!("--devices names GPU {d}: the driver shows GPU {}", shown.join(", ")));
+        }
+        gpus.iter().filter(|g| !only.contains(&g.ordinal)).for_each(|g| release(g.ordinal));
+        Ok(gpus.into_iter().filter(|g| only.contains(&g.ordinal)).collect())
+    }
+
     /// The context a look at every GPU (`probe_all`) retained on each let go, once each: for a process that looks at the GPUs and runs nothing on them (the
     /// service, which plans a pull's model for the pull's first line while each model runs in a process of its own), so that the look leaves none of a GPU's
     /// memory held (a context on an L4 holds 186 MiB) once nothing else in the process holds the context.
@@ -1424,6 +1442,23 @@ pub fn sync_stream(s: Stream) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// `--devices` holds a command to the GPUs it names (#257: each replica of a model on its own GPU): the others are let go, a model that one GPU
+    /// holds is planned on a named one, and a number the driver does not show is refused in words.
+    #[test]
+    fn a_command_is_held_to_the_gpus_it_names() {
+        use super::{Dev, Gpu};
+        let gpu = |ordinal: i32, free: u64| Gpu { name: "A10G".into(), cc: (8, 6), sms: 80, total: 24 << 30, free, driver: 13000, count: 4, ordinal };
+        // (GPU 3 has the most room: a command that names GPU 1 is given GPU 1 alone)
+        let all = || vec![gpu(0, 10 << 30), gpu(1, 20 << 30), gpu(2, 20 << 30), gpu(3, 23 << 30)];
+        let let_go = std::cell::RefCell::new(Vec::new());
+        let got = Dev::named(all(), &[1], |d| let_go.borrow_mut().push(d)).unwrap();
+        assert_eq!((got.iter().map(|g| g.ordinal).collect::<Vec<_>>(), let_go.borrow().clone()), (vec![1], vec![0, 2, 3]));
+        let two = Dev::named(all(), &[2, 0], |_| {}).unwrap();
+        assert_eq!(two.iter().map(|g| g.ordinal).collect::<Vec<_>>(), [0, 2]);
+        let e = Dev::named(all(), &[1, 7], |_| panic!("nothing is let go where the list is refused")).unwrap_err();
+        assert!(e.msg.contains("--devices names GPU 7: the driver shows GPU 0, 1, 2, 3"), "{}", e.msg);
+    }
+
     /// A context's sides take back its own streams alone, the latest first.
     #[test]
     fn a_context_takes_its_own_spare_streams() {

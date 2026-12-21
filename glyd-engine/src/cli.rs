@@ -248,14 +248,31 @@ pub(crate) fn cannot(e: impl std::fmt::Display) -> Refusal {
 }
 
 /// The GPU a run uses: the one with the most free memory of those the driver shows (CUDA_VISIBLE_DEVICES applied), as the earlier release chose; the contexts the look at the others made are let go.
-fn gpu_pick() -> Done<Gpu> {
-    gpus_pick().map(|g| g.0)
+fn gpu_pick(a: &Args) -> Done<Gpu> {
+    gpus_pick(a).map(|g| g.0)
+}
+
+/// The GPUs `--devices` names (`--devices 2`, `--devices 0,1`): the command runs on these alone, a model that one GPU holds on the first of them
+/// with room. None: every GPU the driver shows. Err, in words, where the flag is not a list of numbers.
+fn devices_asked(a: &Args) -> Done<Option<Vec<i32>>> {
+    let Some(v) = a.flag("devices") else { return Ok(None) };
+    let list: Option<Vec<i32>> = v.split(',').map(|x| x.trim().parse::<i32>().ok().filter(|d| *d >= 0)).collect();
+    match list {
+        Some(l) if !l.is_empty() => Ok(Some(l)),
+        _ => Err(Refusal::new(
+            format!("--devices {v}: not a list of GPUs"),
+            "Name GPUs by their numbers as nvidia-smi shows them: --devices 0, or --devices 0,1",
+        )),
+    }
 }
 
 /// `gpu_pick`'s GPU and every GPU of the Ampere generation or newer the driver shows, that one among them (a lossy level's layers cut into stages over them:
 /// `plan_level`); their contexts are made again by the stages that use them.
-fn gpus_pick() -> Done<(Gpu, Vec<Gpu>)> {
-    let gpus = Dev::probe_asked().map_err(|e| {
+fn gpus_pick(a: &Args) -> Done<(Gpu, Vec<Gpu>)> {
+    // (the GPUs the command names, where it names some: a model that one GPU holds went to the GPU with the most room of all the machine's whatever
+    // `--devices` said, so the replicas of a model, each started with a GPU of its own, shared one. Found on four A10Gs, 2026-12-21)
+    let asked = devices_asked(a)?;
+    let gpus = Dev::probe_named(asked.as_deref()).map_err(|e| {
         if e.kind == crate::ffi::Kind::NoDriver {
             Refusal::unsupported(
                 "no NVIDIA driver was found on this computer",
@@ -531,7 +548,7 @@ fn prepare(a: &Args, ui: &RefCell<Ui>) -> Done<PathBuf> {
         dynamic_plan(&a, &name, family, &dir, layout == Layout::Hummingbird)?;
         return Ok(dir);
     }
-    let (gpu, gpus) = gpus_pick()?;
+    let (gpu, gpus) = gpus_pick(&a)?;
     if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
     }
@@ -2521,7 +2538,7 @@ fn load_lossy(
         None => {}
     }
     let name = said_name(&model);
-    let (gpu, gpus) = gpus_pick()?;
+    let (gpu, gpus) = gpus_pick(a)?;
     if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
     }
@@ -3914,7 +3931,7 @@ fn check(a: &Args, ui: &RefCell<Ui>) -> Done<String> {
         (Some(m), None) => Err(unrun(m)),
         // the GPU a run would use and its driver, with no model
         (None, _) => {
-            let gpu = gpu_pick()?;
+            let gpu = gpu_pick(a)?;
             if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
                 return Err(r);
             }
@@ -3931,7 +3948,7 @@ fn check_lossy(a: &Args, model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<
         None => {}
     }
     let c = model_config(model)?;
-    let (gpu, gpus) = gpus_pick()?;
+    let (gpu, gpus) = gpus_pick(a)?;
     if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
     }
