@@ -92,7 +92,7 @@ See [authorization](authorization.md) for APIs, integration obligations and limi
 Listener-wide budgets and client API hardening (GLY-166), CLI/daemon
 integration (GLY-167), durable membership/epochs (GLY-168) and discovery/reachability
 (GLY-169) must pass review before M2. Enrollment SQLite state does not implement
-worker recovery or coordinator failover.
+worker recovery; a coordinator is replaced by [a standby](standby.md) where `up` names one.
 
 ## GLY-166 implementation boundary
 

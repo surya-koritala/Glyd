@@ -208,8 +208,9 @@ machine ends. A setup saved before this keeps its first plan.
 The coordinator itself is one of the daemons `up` runs: if it ends on its own, `up` starts it
 again (as it does a stage; three times in ten minutes at most). The stages stay loaded and take
 its new epoch with their next heartbeats. The web UI has a new link then; the API and its tokens
-are the same. The machine that runs `up` is still the one the cluster cannot lose: with it goes
-its first stage, the API and the coordinator.
+are the same. The machine that runs `up` holds the API and the coordinator: without a standby the
+cluster stops with it. With one (`up --standby K`) another machine goes on in its place
+([a standby coordinator](standby.md)).
 
 Stage addresses must be private LAN addresses. Machines on public addresses, such as cloud pods,
 need a private network first.
