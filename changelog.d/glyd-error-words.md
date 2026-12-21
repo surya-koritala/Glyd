@@ -1,0 +1,1 @@
+- `glyd WORD` where WORD is no file and no command says so in words (`glyd version` printed Rust's own form of the error).
