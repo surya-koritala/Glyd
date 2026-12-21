@@ -16,9 +16,10 @@ use crate::ffi::{Error, Result};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// The engine's directory (glyd-engine/) in the source tree this build was made from.
+/// The engine's directory (glyd-engine/) in the source tree, found when the command runs (`packcheck::source_dir`): the folder the build was made
+/// in is not written into the program, so two builds of it are the same bytes wherever they are made (#259).
 pub fn tree() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    crate::packcheck::source_dir()
 }
 
 fn read_json(p: &Path) -> Result<Value> {
