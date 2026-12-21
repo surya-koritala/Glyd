@@ -170,6 +170,24 @@ impl Dev {
         Ok(all.into_iter().filter(|g| g.ordinal == d).collect())
     }
 
+    /// `probe_asked`'s GPUs, held to the ones `only` names where it names some (a command's `--devices`): the others' contexts are let go, and a
+    /// number the driver does not show is refused in words. A watched load's one GPU (`probe_asked`) comes first: it is that one alone.
+    pub fn probe_named(only: Option<&[i32]>) -> Result<Vec<Gpu>> {
+        let all = Dev::probe_asked()?;
+        let Some(only) = only.filter(|_| crate::load_watch::device().is_none()) else { return Ok(all) };
+        Dev::named(all, only, Dev::release)
+    }
+
+    /// `gpus` held to those `only` names, `release` called for each other one; Err where `only` names one that is not among them.
+    fn named(gpus: Vec<Gpu>, only: &[i32], release: impl Fn(i32)) -> Result<Vec<Gpu>> {
+        if let Some(d) = only.iter().find(|d| !gpus.iter().any(|g| g.ordinal == **d)) {
+            let shown: Vec<String> = gpus.iter().map(|g| g.ordinal.to_string()).collect();
+            return err(format!("--devices names GPU {d}: the driver shows GPU {}", shown.join(", ")));
+        }
+        gpus.iter().filter(|g| !only.contains(&g.ordinal)).for_each(|g| release(g.ordinal));
+        Ok(gpus.into_iter().filter(|g| only.contains(&g.ordinal)).collect())
+    }
+
     /// The context a look at every GPU (`probe_all`) retained on each let go, once each: for a process that looks at the GPUs and runs nothing on them (the
     /// service, which plans a pull's model for the pull's first line while each model runs in a process of its own), so that the look leaves none of a GPU's
     /// memory held (a context on an L4 holds 186 MiB) once nothing else in the process holds the context.
