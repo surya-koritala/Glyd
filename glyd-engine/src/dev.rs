@@ -1366,9 +1366,17 @@ pub fn buf_check() -> Result<()> {
     );
     // (a rate measured left its module and stream in the GPU's context: `fit` read the free memory before it measured, `run` and `serve` after, 39.1 and
     // 39.0 GiB of an A100's in their plans)
-    let before = Dev::probe(0)?.free;
-    crate::costs::probe_rates(0)?;
-    let after = Dev::probe(0)?.free;
+    // (up to four times: what a rate leaves behind it leaves each time, and a desktop's program that takes memory as one is measured takes it once: 24 MiB,
+    // a browser started three seconds before, on the project's RTX 4080 SUPER on 2026-12-21)
+    let (mut before, mut after) = (0, 0);
+    for _ in 0..4 {
+        before = Dev::probe(0)?.free;
+        crate::costs::probe_rates(0)?;
+        after = Dev::probe(0)?.free;
+        if after >= before {
+            break;
+        }
+    }
     // (no less free after: the GPU is not this check's alone on a desktop, and another program giving memory back while the rate was measured read as a
     // failure, 2 MiB MORE free after, on the project's RTX 4080 SUPER on 2026-11-28)
     say(
