@@ -261,6 +261,11 @@ pub enum Command {
         config: Box<crate::routes::CoordinatorRoute>,
         approved: starlings_protocol::Digest,
     },
+    /// #200: another plan for the pipeline this coordinator serves, from the next request on.
+    Pipeline {
+        config: Box<crate::routes::PipelineRoute>,
+        approved: starlings_protocol::Digest,
+    },
 }
 pub use crate::AdminReply as Reply;
 fn node(arg: &OsString) -> Result<NodeId> {
@@ -595,16 +600,26 @@ pub fn run(args: &[OsString]) -> Result<()> {
         [cmd, input] if cmd == "token-status" => Command::TokenStatus {
             input: PathBuf::from(input),
         },
-        [cmd, file, flag, digest] if cmd == "route" && flag == "--approve" => {
+        [cmd, file, flag, digest]
+            if (cmd == "route" || cmd == "pipeline") && flag == "--approve" =>
+        {
             let (files, name) = private_parent(Path::new(file))?;
-            Command::Route {
-                config: Box::new(read(&files, &name)?),
-                approved: digest
-                    .to_str()
-                    .ok_or(USAGE)?
-                    .to_owned()
-                    .try_into()
-                    .map_err(|_| USAGE)?,
+            let approved = digest
+                .to_str()
+                .ok_or(USAGE)?
+                .to_owned()
+                .try_into()
+                .map_err(|_| USAGE)?;
+            if cmd == "route" {
+                Command::Route {
+                    config: Box::new(read(&files, &name)?),
+                    approved,
+                }
+            } else {
+                Command::Pipeline {
+                    config: Box::new(read(&files, &name)?),
+                    approved,
+                }
             }
         }
         _ => return Err(USAGE.into()),

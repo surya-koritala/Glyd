@@ -83,6 +83,7 @@ fn held(bytes: u64) -> u64 {
     bytes.saturating_add(STATE_BUDGET + SAFETY_RESERVE)
 }
 
+#[derive(Clone)]
 struct Options {
     model: PathBuf,
     engine: PathBuf,
@@ -368,6 +369,26 @@ struct PlanCode {
     /// engine's plan with them before it serves.
     #[serde(default)]
     ranges: Vec<[u32; 2]>,
+    /// #200: each stage's machine, by its place among those `up` started with (its ports follow
+    /// it): a plan without a lost machine leaves its place out. Empty: every machine, in order.
+    #[serde(default)]
+    places: Vec<u32>,
+}
+impl PlanCode {
+    fn places(&self) -> Vec<u32> {
+        if self.places.is_empty() {
+            (0..self.nodes.len() as u32).collect()
+        } else {
+            self.places.clone()
+        }
+    }
+}
+/// Places as a plan of `machines` gives them: two or more, the first machine first, in order.
+fn valid_places(places: &[u32], machines: usize) -> bool {
+    places.len() >= 2
+        && places[0] == 0
+        && places.windows(2).all(|w| w[0] < w[1])
+        && places.last().is_some_and(|&p| (p as usize) < machines)
 }
 /// The digest of a cluster's plan: its level and form, every stage's layers, every machine's
 /// address in stage order (#1316: a changed one in the plan gives another check, not a false
@@ -741,7 +762,13 @@ fn address_toward(peer: SocketAddr) -> Result<IpAddr> {
 
 /// Daemons started here, each with its launch arguments; any still running are stopped when
 /// this ends.
-struct Daemons(Vec<(PathBuf, Vec<String>, Child)>);
+#[derive(Default)]
+struct Daemons {
+    /// Each one's state directory, the approved launch it runs, and its process.
+    running: Vec<(PathBuf, Vec<String>, Child)>,
+    /// When one was started again after it failed or ended.
+    restarts: Vec<Instant>,
+}
 impl Daemons {
     fn start(&mut self, state: &Path, args: &[&str]) -> Result<()> {
         let mut log = fs::File::options();
@@ -775,8 +802,23 @@ impl Daemons {
             thread::sleep(Duration::from_millis(100));
         }
         let args = args.iter().map(|a| a.to_string()).collect();
-        self.0.push((state.into(), args, child));
+        self.running.push((state.into(), args, child));
         Ok(())
+    }
+    /// Another approved launch for the daemon in `dir`, started in place of the one that runs.
+    fn replace(&mut self, dir: &Path, args: &[String]) -> Result<()> {
+        if let Some(i) = self.running.iter().position(|(d, ..)| d == dir) {
+            let (_, _, child) = self.running.remove(i);
+            Self::stop_one(dir, child);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.start(dir, &args)
+    }
+    /// The launch the daemon in `dir` is started with, should it be started again.
+    fn relaunch(&mut self, dir: &Path, args: Vec<String>) {
+        if let Some(d) = self.running.iter_mut().find(|(d, ..)| d == dir) {
+            d.1 = args;
+        }
     }
     fn stop_one(state: &Path, mut child: Child) {
         if child.try_wait().ok().flatten().is_none() {
@@ -790,47 +832,66 @@ impl Daemons {
         }
     }
     fn stop(&mut self) {
-        for (state, _, child) in self.0.drain(..).rev() {
+        for (state, _, child) in self.running.drain(..).rev() {
             Self::stop_one(&state, child);
         }
     }
-    /// Until a stop, or until a daemon exits on its own (an error). A stage whose engine died
-    /// reports failed and takes nothing more; it is restarted from the same approved launch,
-    /// at most three times in ten minutes.
-    fn supervise(&mut self, stop: &AtomicBool) -> Result<()> {
-        let (mut restarts, mut checked) = (Vec::<Instant>::new(), Instant::now());
+    /// Until a stop (false), or until `until` says so (true, asked five times a second). A daemon
+    /// that ended on its own, the first machine's coordinator too (#582), and a stage whose engine
+    /// died, which reports failed and takes nothing more, are started again from the same approved
+    /// launch, at most three times in ten minutes.
+    fn supervise(&mut self, stop: &AtomicBool, mut until: impl FnMut() -> bool) -> Result<bool> {
+        let mut checked = Instant::now();
         while !stop.load(Ordering::Relaxed) {
-            for (dir, _, child) in &mut self.0 {
+            if until() {
+                return Ok(true);
+            }
+            let mut again = None;
+            for (i, (_, _, child)) in self.running.iter_mut().enumerate() {
                 if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-                    return Err(format!(
-                        "the daemon in {} stopped; see its daemon.log",
-                        dir.display()
-                    ));
+                    again = Some((i, "stopped"));
                 }
             }
-            if checked.elapsed() >= Duration::from_secs(2) {
+            if again.is_none() && checked.elapsed() >= Duration::from_secs(2) {
                 checked = Instant::now();
-                let failed = self
-                    .0
+                again = self
+                    .running
                     .iter()
-                    .position(|(dir, args, _)| args[0] == "--stage" && stage_ready(dir).is_err());
-                if let Some(i) = failed {
-                    restarts.retain(|t| t.elapsed() < Duration::from_secs(600));
-                    if restarts.len() >= 3 {
-                        return Err("a stage keeps failing; see its daemon.log".into());
-                    }
-                    restarts.push(Instant::now());
-                    let (dir, args, child) = self.0.remove(i);
-                    println!("The stage in {} failed; restarting it.", dir.display());
-                    Self::stop_one(&dir, child);
-                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                    self.start(&dir, &args)?;
+                    .position(|(dir, args, _)| args[0] == "--stage" && stage_ready(dir).is_err())
+                    .map(|i| (i, "failed"));
+            }
+            if let Some((i, what)) = again {
+                self.restarts
+                    .retain(|t| t.elapsed() < Duration::from_secs(600));
+                if self.restarts.len() >= 3 {
+                    return Err(format!(
+                        "the daemon in {} keeps stopping; see its daemon.log",
+                        self.running[i].0.display()
+                    ));
+                }
+                self.restarts.push(Instant::now());
+                let (dir, args, child) = self.running.remove(i);
+                let stage = args[0] == "--stage";
+                println!(
+                    "{} in {} {what}; starting it again.",
+                    if stage {
+                        "The stage"
+                    } else {
+                        "The coordinator"
+                    },
+                    dir.display()
+                );
+                Self::stop_one(&dir, child);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                self.start(&dir, &args)?;
+                if !stage {
+                    println!("  the web UI's link is a new one: {}", ui_link(&dir));
                 }
             }
             thread::sleep(Duration::from_millis(200));
         }
         println!("Stopping.");
-        Ok(())
+        Ok(false)
     }
 }
 impl Drop for Daemons {
@@ -1264,23 +1325,34 @@ fn local_stage(
     Ok((stage, boundary))
 }
 
-fn launch<T: serde::Serialize>(
-    daemons: &mut Daemons,
+/// The approved launch of `record` for the daemon in `dir`: exactly that record, by its digest.
+fn launch_args<T: serde::Serialize>(
     dir: &Path,
     flag: &str,
     record: &T,
     validate: impl FnOnce(&Digest) -> std::result::Result<(), starlings_security::Error>,
     extra: &[&str],
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let digest = starlings_protocol::content_hash(record).map_err(|e| format!("{e:?}"))?;
     validate(&digest).map_err(|e| format!("{flag} record refused: {e:?}"))?;
     let file = write(dir, "launch.json", record)?;
-    let file = file.to_string_lossy();
-    let args: Vec<&str> = [flag, &file, "--approve", digest.as_str()]
-        .into_iter()
-        .chain(extra.iter().copied())
-        .collect();
-    daemons.start(dir, &args)
+    Ok(
+        [flag, &file.to_string_lossy(), "--approve", digest.as_str()]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+/// The web UI's link, as the coordinator's log says it last.
+fn ui_link(coordinator: &Path) -> String {
+    fs::read_to_string(coordinator.join("daemon.log"))
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("UI_READY: "))
+        .unwrap_or("(see the coordinator's daemon.log)")
+        .to_owned()
 }
 
 /// #1310: how long `up` waits for each stage to say it reached the next stage, once all are
@@ -1348,10 +1420,11 @@ fn port_words(first: u16, count: u32) -> String {
 /// which machine, for `sessions` sessions: the first machine the cluster's port from every other
 /// and its stage's data ports from the last machine; every other machine its stage's port from
 /// the first (each request) and its data ports from the machine before it. A line a machine.
-fn ports(hosts: &[IpAddr], sessions: u32) -> Vec<String> {
+fn ports(hosts: &[IpAddr], places: &[u32], sessions: u32) -> Vec<String> {
     let n = hosts.len();
-    let name = |k: usize| format!("machine {} ({})", k + 1, hosts[k]);
-    let data = |k: usize| port_words(stage_port(k) + 1, sessions);
+    let name = |k: usize| machine_words(places[k], hosts[k]);
+    let port = |k: usize| stage_port(places[k] as usize);
+    let data = |k: usize| port_words(port(k) + 1, sessions);
     (0..n)
         .map(|k| match k {
             0 => format!(
@@ -1364,7 +1437,7 @@ fn ports(hosts: &[IpAddr], sessions: u32) -> Vec<String> {
             k => format!(
                 "{}: TCP {} from {} (requests), {} from {} (stage {k}'s data)",
                 name(k),
-                stage_port(k),
+                port(k),
                 name(0),
                 data(k),
                 name(k - 1)
@@ -1374,13 +1447,19 @@ fn ports(hosts: &[IpAddr], sessions: u32) -> Vec<String> {
 }
 
 /// Prints `ports`, for a cluster of more than one machine.
-fn print_ports(hosts: &[IpAddr], sessions: u32) {
+fn print_ports(hosts: &[IpAddr], places: &[u32], sessions: u32) {
     if hosts.len() < 2 {
         return;
     }
     println!("  ports each machine accepts (a firewall between them must let these through):");
-    for line in ports(hosts, sessions) {
+    for line in ports(hosts, places, sessions) {
         println!("    {line}");
+    }
+    if hosts.len() > 2 {
+        println!(
+            "    (each data port from every machine of the cluster, for the machines left to serve \
+             where one is lost)"
+        );
     }
 }
 
@@ -1538,13 +1617,13 @@ fn permit(coordinator: &Path, node: &str, manifest: &Digest, action: &str) -> Re
 }
 
 /// Gives `plan` to every machine of the cluster, from the coordinator's daemon.
-fn publish(coordinator: &Path, revision: u64, plan: String) -> Result<()> {
+fn publish(coordinator: &Path, revision: u64, plan: &str) -> Result<()> {
     let file = write(
         coordinator,
         "plan.json",
         &starlings_security::Notice {
             revision: starlings_protocol::Decimal(revision),
-            text: plan,
+            text: plan.into(),
         },
     )?;
     cli(
@@ -1555,7 +1634,7 @@ fn publish(coordinator: &Path, revision: u64, plan: String) -> Result<()> {
 }
 /// The cluster's plan, a later revision than `held`, once the first machine has it: a process of
 /// its own waits (it holds the worker's lock and stands in for its daemon), ended by a stop.
-fn await_plan(worker: &Path, held: u64, stop: &AtomicBool) -> Result<PlanCode> {
+fn await_plan(worker: &Path, held: u64, stop: &AtomicBool) -> Result<(u64, PlanCode)> {
     let mut child = crate::app::this_program()?
         .args(["cluster", "await-plan", &held.to_string(), "--state-dir"])
         .arg(worker)
@@ -1581,10 +1660,21 @@ fn await_plan(worker: &Path, held: u64, stop: &AtomicBool) -> Result<PlanCode> {
         }
         return Err(format!("no plan from the first machine: {}", why.trim()));
     }
+    kept_plan(worker)
+}
+/// The cluster's plan this worker holds, and its revision.
+fn kept_plan(worker: &Path) -> Result<(u64, PlanCode)> {
     let notice = starlings_security::Notice::load(&private(worker)?)
         .map_err(|e| format!("the cluster's plan: {e:?}"))?
         .ok_or("the cluster's plan was not kept")?;
-    plan_in(&notice.text)
+    Ok((notice.revision.0, plan_in(&notice.text)?))
+}
+/// Whether this worker's daemon was given a later plan than `revision`.
+fn planned_again(worker: &Path, revision: u64) -> bool {
+    private(worker)
+        .ok()
+        .and_then(|d| starlings_security::Notice::load(&d).ok().flatten())
+        .is_some_and(|n| n.revision.0 > revision)
 }
 fn plan_in(text: &str) -> Result<PlanCode> {
     let plan: serde_json::Value =
@@ -1646,7 +1736,18 @@ struct Remote {
     engine: Digest,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+/// A machine `up` started with (#200): its place (0: the first machine), its node, its GPU as it
+/// reported it, and another machine's address and engine.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Machine {
+    place: u32,
+    node: String,
+    member: Member,
+    remote: Option<Remote>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct SavedUp {
     machines: u32,
@@ -1669,10 +1770,32 @@ struct SavedUp {
     /// The plan's level and form (absent in a record before levels: penguin as the engine chose).
     #[serde(default)]
     form: cluster_plan::Form,
+    /// #200: every machine `up` started with, those of the plan and those lost; empty on one
+    /// machine and in a record before it (then not planned again without a lost one).
+    #[serde(default)]
+    roster: Vec<Machine>,
+    /// Each stage's machine, by its place in the roster (`PlanCode::places`).
+    #[serde(default)]
+    places: Vec<u32>,
+    /// The plan's revision, as the workers hold it (`starlings_security::Notice`).
+    #[serde(default)]
+    revision: u64,
 }
 impl SavedUp {
     fn validate(&self, o: &Options, layers: u32, gpus: usize, host: IpAddr) -> Result<()> {
-        let stages = stages_of(o.machines);
+        let all = stages_of(o.machines);
+        let stages = if self.places.is_empty() {
+            all
+        } else {
+            self.places.len()
+        };
+        let roster = self.roster.is_empty()
+            || (self.roster.len() == all
+                && self
+                    .roster
+                    .iter()
+                    .enumerate()
+                    .all(|(k, m)| m.place as usize == k && m.remote.is_some() == (k > 0)));
         let nodes: std::collections::BTreeSet<_> = self.nodes.iter().collect();
         if self.machines != o.machines
             || self.manifest != o.model_files
@@ -1686,6 +1809,8 @@ impl SavedUp {
             || self.nodes.len() != stages + 1
             || self.nodes.iter().any(String::is_empty)
             || nodes.len() != stages + 1
+            || !roster
+            || !(self.places.is_empty() || valid_places(&self.places, all))
         {
             return Err(
                 "saved setup does not match this model, workload or devices; use a new --state-dir"
@@ -1719,6 +1844,12 @@ struct SavedJoin {
     /// before it (then not tried).
     #[serde(default)]
     reach: Vec<SocketAddr>,
+    /// The plan's revision (#200), and this machine's GPU as it reported it, which a later plan is
+    /// checked against.
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    member: Option<Member>,
 }
 
 /// The stages of `--machines N`: two on one machine, else one a machine.
@@ -1803,11 +1934,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         same_kind(g, &boundary, "this machine")?;
     }
     let manifest = o.model_files.clone();
-    let environment: BTreeMap<String, String> = o
-        .gpu_lib
-        .iter()
-        .map(|l| ("GLYD_GPU_LIB".to_owned(), l.to_string_lossy().into_owned()))
-        .collect();
+    let environment = engine_environment(&o);
     let plan_dir = |name: &str| -> Result<PathBuf> {
         let dir = state.join(name);
         PrivateDir::ensure(&dir).map_err(|e| format!("{}: {e:?}", dir.display()))?;
@@ -1821,10 +1948,11 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         (false, _) => vec![0, 1],
     };
 
-    let mut daemons = Daemons(Vec::new());
+    let mut daemons = Daemons::default();
     let stop;
+    let was_saved = !saved.is_null();
     // The plan, the nodes and the other machines.
-    let (ranges, bytes, limits, nodes, remotes, form) = if !saved.is_null() {
+    let (ranges, bytes, limits, nodes, remotes, form, roster, places, revision) = if was_saved {
         let saved: SavedUp = serde_json::from_value(saved)
             .map_err(|e| format!("invalid or older up.json; use a new --state-dir: {e}"))?;
         saved.validate(&o, layers, gpus.len().min(2), host)?;
@@ -1837,6 +1965,12 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             };
             println!("  stage {k} layers {}..{} on {place}", range[0], range[1]);
         }
+        if !saved.places.is_empty() && saved.places.len() < stages {
+            println!(
+                "  planned for {} of {stages} machines: one that was lost serves again once it is back",
+                saved.places.len()
+            );
+        }
         println!("  level {} on every machine", saved.form.words());
         confirm("Start the saved setup again?", o.yes)?;
         stop = stop_flag()?;
@@ -1847,6 +1981,9 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             saved.nodes,
             saved.peers,
             saved.form,
+            saved.roster,
+            saved.places,
+            saved.revision,
         )
     } else if !many {
         let members: Vec<Member> = match gpus[..] {
@@ -1908,6 +2045,9 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             nodes,
             Vec::new(),
             plan.form,
+            Vec::new(),
+            Vec::new(),
+            0,
         )
     } else {
         // Several machines: this one first; then each other one's join code, its approval, and
@@ -2062,19 +2202,20 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         )?;
         o.form = plan.form.clone();
         check_form(&o, &describe_dir)?;
-        let places: Vec<String> = std::iter::once(format!("this machine ({host})"))
+        let names: Vec<String> = std::iter::once(format!("this machine ({host})"))
             .chain(peers.iter().map(|p| p.host.to_string()))
             .collect();
         let hosts: Vec<IpAddr> = std::iter::once(host)
             .chain(peers.iter().map(|p| p.host))
             .collect();
         println!("The plan:");
-        print_plan(&plan, &members, &places);
+        print_plan(&plan, &members, &names);
         println!(
             "  plan check {} (each machine shows it)",
             short(&plan_check(&plan.form, &plan.ranges, &hosts, &manifest)?)
         );
-        print_ports(&hosts, o.sessions);
+        let places: Vec<u32> = (0..stages as u32).collect();
+        print_ports(&hosts, &places, o.sessions);
         // (#582: over the cluster's own channel, with the answer to each machine's heartbeat; the
         // coordinator keeps it over its restart below)
         let plan_text = encode(&PlanCode {
@@ -2086,8 +2227,9 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             boundary: boundary.clone(),
             form: plan.form.clone(),
             ranges: plan.ranges.clone(),
+            places: places.clone(),
         })?;
-        publish(coordinator, 1, plan_text)?;
+        publish(coordinator, 1, &plan_text)?;
         // Their permissions take once they have joined.
         println!("Each machine gets this plan from here as it joins. Waiting for them to join...");
         for p in &peers {
@@ -2108,7 +2250,7 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         let client_node = nodes.pop().ok_or("no client")?;
         nodes.extend(peers.iter().map(|p| p.node.clone()));
         nodes.push(client_node);
-        let remotes = peers
+        let remotes: Vec<Remote> = peers
             .iter()
             .map(|p| Remote {
                 host: p.host,
@@ -2116,191 +2258,317 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             })
             .collect();
         let limits = members.iter().map(|m| m.free).collect();
-        (plan.ranges, plan.bytes, limits, nodes, remotes, plan.form)
+        let roster = members
+            .into_iter()
+            .enumerate()
+            .map(|(k, member)| Machine {
+                place: k as u32,
+                node: nodes[k].clone(),
+                member,
+                remote: k.checked_sub(1).map(|i| remotes[i].clone()),
+            })
+            .collect();
+        (
+            plan.ranges,
+            plan.bytes,
+            limits,
+            nodes,
+            remotes,
+            plan.form,
+            roster,
+            places,
+            1,
+        )
     };
     o.form = form;
-    // (#1297: what every stage reports back before the first request)
-    let hosts: Vec<IpAddr> = std::iter::once(host)
-        .chain(remotes.iter().map(|r| r.host))
-        .collect();
-    let check = plan_check(&o.form, &ranges, &hosts, &manifest)?;
-    if !daemons.0.is_empty() {
+    let mut cluster = Cluster {
+        saved: SavedUp {
+            machines: o.machines,
+            ranges,
+            bytes,
+            limits,
+            nodes,
+            manifest,
+            peers: remotes,
+            context: o.context,
+            sessions: o.sessions,
+            drafts: o.drafts,
+            gpus: gpus.len().min(2),
+            host,
+            form: o.form.clone(),
+            roster,
+            places: if places.is_empty() {
+                (0..stages as u32).collect()
+            } else {
+                places
+            },
+            revision,
+        },
+        o,
+        environment,
+        state: state.into(),
+        layers,
+        boundary,
+        local: local_gpus,
+    };
+    if !daemons.running.is_empty() {
         let config: serde_json::Value =
             crate::cluster::read(&private(coordinator)?, "config.json")?;
         let me = config["node"]
             .as_str()
             .ok_or("coordinator config has no node")?;
-        permit(coordinator, me, &manifest, "control")?;
+        permit(coordinator, me, &cluster.saved.manifest, "control")?;
         daemons.stop();
-        write(
-            state,
-            "up.json",
-            &SavedUp {
-                machines: o.machines,
-                ranges: ranges.clone(),
-                bytes: bytes.clone(),
-                limits: limits.clone(),
-                nodes: nodes.clone(),
-                manifest: manifest.clone(),
-                peers: remotes.clone(),
-                context: o.context,
-                sessions: o.sessions,
-                drafts: o.drafts,
-                gpus: gpus.len().min(2),
-                host,
-                form: o.form.clone(),
-            },
-        )?;
+        write(state, "up.json", &cluster.saved)?;
     }
 
-    // This machine's stages, and the pipeline's plan template (filled for each request).
-    let mut locals = Vec::new();
-    for (k, &gpu) in local_gpus.iter().enumerate() {
-        let control = if k == 0 {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        } else {
-            host
-        };
-        let (stage, described) = local_stage(
-            &o,
-            layers,
-            ranges[k],
-            (limits[k], bytes[k]),
-            (control, host, stage_port(k), gpu),
-            &describe_dir,
-            Some(&check),
-        )?;
-        same_boundary(&boundary, &described, ("the model", &format!("stage {k}")))?;
-        locals.push((stage_dir(k), stage));
-    }
-    let endpoints: Vec<PipelineStage> = (0..stages)
-        .map(|k| match k.checked_sub(1).and_then(|i| remotes.get(i)) {
-            Some(r) => PipelineStage {
-                endpoint: (r.host, stage_port(k)).into(),
-                data: (r.host, stage_port(k) + 1).into(),
-                more_data: (1..o.sessions as u16)
-                    .map(|s| (r.host, stage_port(k) + 1 + s).into())
-                    .collect(),
-            },
-            None => PipelineStage {
-                endpoint: locals[k].1.listen,
-                data: locals[k].1.data_listen,
-                more_data: locals[k].1.more_data_listen.clone(),
-            },
-        })
-        .collect();
-    // (#1310: each stage here tries where its requests connect, the next stage's data listeners)
-    for (k, (_, stage)) in locals.iter_mut().enumerate() {
-        let next = &endpoints[(k + 1) % stages];
-        stage.reach = std::iter::once(next.data)
-            .chain(next.more_data.iter().copied())
-            .collect();
-    }
-    let engines: Vec<Digest> = (0..stages)
-        .map(|k| match k.checked_sub(1).and_then(|i| remotes.get(i)) {
-            Some(r) => r.engine.clone(),
-            None => locals[k].1.executable_sha256.clone(),
-        })
-        .collect();
-    let config: serde_json::Value = crate::cluster::read(&private(coordinator)?, "config.json")?;
-    let at = |seconds: i64| {
-        (time::OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
-            .format(&time::format_description::well_known::Rfc3339)
-            .map_err(|e| e.to_string())
-    };
-    let plan_stages: Vec<_> = ranges
-        .iter()
-        .enumerate()
-        .map(|(i, range)| {
-            serde_json::json!({
-                "index": i, "node_id": nodes[i], "device_id": "cuda:0",
-                "backend_id": "glyd-rangeworker", "backend_build_digest": engines[i],
-                "layer_start": range[0], "layer_end_exclusive": range[1],
-                "owns_embedding": i == 0, "owns_final_norm_and_head": i + 1 == stages,
-                "memory_pool_id": "cuda:0",
-                "resident_bytes": bytes[i].to_string(),
-                "state_budget_bytes": STATE_BUDGET.to_string(),
-                "scratch_budget_bytes": SCRATCH_BUDGET.to_string(),
-                "safety_reserve_bytes": SAFETY_RESERVE.to_string(),
-            })
-        })
-        .collect();
-    let mut plan: starlings_protocol::PlacementPlan = serde_json::from_value(serde_json::json!({
-        "kind": "PlacementPlan", "protocol_version": 1, "fixture": false,
-        "plan_id": uuid::Uuid::new_v4().to_string(), "plan_digest": "0".repeat(64),
-        "cluster_id": config["cluster"], "authority_epoch": "1", "manifest_digest": manifest,
-        "mode": "layer_pipeline", "model_layer_count": layers,
-        "execution_profile": "glyd-range", "boundary_profile": "qwen35-residual-mlp-bf16",
-        "context_limit": o.context, "max_sessions": 1, "stages": plan_stages,
-        "created_at": at(0)?, "expires_at": at(60)?,
-    }))
-    .map_err(|e| format!("plan: {e}"))?;
-    plan.plan_digest = starlings_protocol::canonical_digest(
-        &serde_json::to_value(&plan).map_err(|e| e.to_string())?,
-        "plan_digest",
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    let pipeline = PipelineRoute {
-        version: Version,
-        listen: chat_address().parse().map_err(|_| "chat address")?,
-        plan,
-        stages: endpoints.clone(),
-        chunk_tokens: o.form.chunk(),
-        max_output_tokens: o.max_output(),
-        lifetime_ms: 60_000,
-        stop_tokens: stop_tokens(&o.model),
-        draft_tokens: o.drafts(),
-        // (#1297: the coordinator issues a stage only while its sample says this plan)
-        stage_profiles: ranges
-            .iter()
-            .map(|&r| {
-                crate::stage::plan_profiles(&check, r, &o.form.layout, o.form.fp8_coded).to_vec()
-            })
-            .collect(),
-    };
-
+    let records = cluster.records()?;
     // The approved launches: each daemon gets exactly the record built above.
-    launch(
-        &mut daemons,
-        coordinator,
-        "--pipeline",
-        &pipeline,
-        |d| pipeline.validate(d),
-        &[
-            "--ui",
-            &ui_address(),
-            "--ui-client",
-            nodes.last().ok_or("no client")?,
-        ],
-    )?;
-    // (#1316: the stamps of the files just read, so that each stage's daemon, and the next `up`,
-    // reads again only a file that changed)
-    let seal = |dir: &Path| {
-        crate::model_files::write_seal(dir, &o.model, &o.model_files, &o.seal, o.verify_files)
-    };
-    let _ = seal(state);
-    for (dir, stage) in &locals {
-        seal(dir)?;
-        launch(
-            &mut daemons,
-            dir,
-            "--stage",
-            stage,
-            |d| stage.validate(d),
-            &[],
-        )?;
+    let args = cluster.pipeline_launch(&records.pipeline)?;
+    daemons.replace(coordinator, &args)?;
+    // (a plan this machine saved but had not given to its workers yet, #200)
+    if was_saved && !cluster.saved.roster.is_empty() {
+        let _ = publish(coordinator, cluster.saved.revision, &cluster.plan_text()?);
     }
-    let place_of = |k: usize| match k.checked_sub(1).and_then(|i| remotes.get(i)) {
-        Some(r) => format!("machine {} ({})", k + 1, r.host),
-        None if many => format!("this machine ({host})"),
-        None => "this machine".into(),
-    };
-    let hosts: Vec<IpAddr> = std::iter::once(host)
-        .chain(remotes.iter().map(|r| r.host))
-        .collect();
-    let opened = |what: String| {
-        if many {
-            let table: Vec<String> = ports(&hosts, o.sessions)
+    cluster.start_stages(&records, &mut daemons)?;
+    match cluster.ready(&records, &stop, || None) {
+        Ok(()) => cluster.announce()?,
+        // (#200: started again with a machine missing: the ones that are here are planned with)
+        Err(e) if was_saved && !stop.load(Ordering::Relaxed) && cluster.missing() => {
+            println!("NOT READY: {e}");
+            return cluster.watch(&mut daemons, &stop, false);
+        }
+        Err(e) => return Err(e),
+    }
+    cluster.watch(&mut daemons, &stop, true)
+}
+
+/// The cluster as its first machine runs it: what `up.json` keeps, and what the records of its
+/// daemons are made of.
+#[derive(Clone)]
+struct Cluster {
+    o: Options,
+    environment: BTreeMap<String, String>,
+    state: PathBuf,
+    layers: u32,
+    boundary: serde_json::Value,
+    /// The GPUs of this machine's stages: two on one machine, else its first.
+    local: Vec<usize>,
+    saved: SavedUp,
+}
+/// The approved records of a plan: this machine's stages, the pipeline, and what every stage says
+/// it serves (`plan_check`).
+struct Records {
+    locals: Vec<(PathBuf, StageRoute)>,
+    pipeline: PipelineRoute,
+    check: Digest,
+}
+impl Cluster {
+    fn coordinator(&self) -> PathBuf {
+        self.state.join("coordinator")
+    }
+    fn stages(&self) -> usize {
+        self.saved.ranges.len()
+    }
+    fn remote(&self, stage: usize) -> Option<&Remote> {
+        self.saved.peers.get(stage.checked_sub(1)?)
+    }
+    /// The port of a stage's control listener: its machine's place's, whatever layers it serves,
+    /// so that a plan without a lost machine needs no other port let through.
+    fn port(&self, stage: usize) -> u16 {
+        stage_port(self.saved.places[stage] as usize)
+    }
+    fn place_of(&self, stage: usize) -> String {
+        match self.remote(stage) {
+            Some(r) => machine_words(self.saved.places[stage], r.host),
+            None if self.o.machines > 1 => format!("this machine ({})", self.saved.host),
+            None => "this machine".into(),
+        }
+    }
+    fn hosts(&self) -> Vec<IpAddr> {
+        std::iter::once(self.saved.host)
+            .chain(self.saved.peers.iter().map(|r| r.host))
+            .collect()
+    }
+    /// The plan as the other machines are given it (`PlanCode`).
+    fn plan_text(&self) -> Result<String> {
+        let stages = self.stages();
+        encode(&PlanCode {
+            nodes: self.saved.nodes[..stages].to_vec(),
+            hosts: self.hosts(),
+            members: self
+                .saved
+                .places
+                .iter()
+                .map(|&p| self.saved.roster.get(p as usize).map(|m| m.member.clone()))
+                .collect::<Option<_>>()
+                .ok_or("no record of the machines' GPUs")?,
+            boundary: self.boundary.clone(),
+            form: self.saved.form.clone(),
+            ranges: self.saved.ranges.clone(),
+            places: self.saved.places.clone(),
+        })
+    }
+    /// This machine's stages, and the pipeline's plan template (filled for each request).
+    fn records(&self) -> Result<Records> {
+        let (o, saved, stages) = (&self.o, &self.saved, self.stages());
+        let (ranges, bytes, nodes, layers) =
+            (&saved.ranges, &saved.bytes, &saved.nodes, self.layers);
+        let manifest = saved.manifest.clone();
+        let coordinator = &self.coordinator();
+        // (#1297: what every stage reports back before the first request)
+        let check = plan_check(&saved.form, ranges, &self.hosts(), &manifest)?;
+        let mut locals = Vec::new();
+        for (k, &gpu) in self.local.iter().enumerate() {
+            let control = if k == 0 {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                saved.host
+            };
+            let (stage, described) = local_stage(
+                o,
+                layers,
+                ranges[k],
+                (saved.limits[k], bytes[k]),
+                (control, saved.host, self.port(k), gpu),
+                &self.state.join("describe"),
+                Some(&check),
+            )?;
+            same_boundary(
+                &self.boundary,
+                &described,
+                ("the model", &format!("stage {k}")),
+            )?;
+            locals.push((self.state.join(format!("stage{k}")), stage));
+        }
+        let endpoints: Vec<PipelineStage> = (0..stages)
+            .map(|k| match self.remote(k) {
+                Some(r) => PipelineStage {
+                    endpoint: (r.host, self.port(k)).into(),
+                    data: (r.host, self.port(k) + 1).into(),
+                    more_data: (1..o.sessions as u16)
+                        .map(|s| (r.host, self.port(k) + 1 + s).into())
+                        .collect(),
+                },
+                None => PipelineStage {
+                    endpoint: locals[k].1.listen,
+                    data: locals[k].1.data_listen,
+                    more_data: locals[k].1.more_data_listen.clone(),
+                },
+            })
+            .collect();
+        // (#1310: each stage here tries where its requests connect, the next stage's data
+        // listeners)
+        for (k, (_, stage)) in locals.iter_mut().enumerate() {
+            let next = &endpoints[(k + 1) % stages];
+            stage.reach = std::iter::once(next.data)
+                .chain(next.more_data.iter().copied())
+                .collect();
+        }
+        let engines: Vec<Digest> = (0..stages)
+            .map(|k| match self.remote(k) {
+                Some(r) => r.engine.clone(),
+                None => locals[k].1.executable_sha256.clone(),
+            })
+            .collect();
+        let config: serde_json::Value =
+            crate::cluster::read(&private(coordinator)?, "config.json")?;
+        let at = |seconds: i64| {
+            (time::OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|e| e.to_string())
+        };
+        let plan_stages: Vec<_> = ranges
+            .iter()
+            .enumerate()
+            .map(|(i, range)| {
+                serde_json::json!({
+                    "index": i, "node_id": nodes[i], "device_id": "cuda:0",
+                    "backend_id": "glyd-rangeworker", "backend_build_digest": engines[i],
+                    "layer_start": range[0], "layer_end_exclusive": range[1],
+                    "owns_embedding": i == 0, "owns_final_norm_and_head": i + 1 == stages,
+                    "memory_pool_id": "cuda:0",
+                    "resident_bytes": bytes[i].to_string(),
+                    "state_budget_bytes": STATE_BUDGET.to_string(),
+                    "scratch_budget_bytes": SCRATCH_BUDGET.to_string(),
+                    "safety_reserve_bytes": SAFETY_RESERVE.to_string(),
+                })
+            })
+            .collect();
+        let mut plan: starlings_protocol::PlacementPlan = serde_json::from_value(serde_json::json!({
+            "kind": "PlacementPlan", "protocol_version": 1, "fixture": false,
+            "plan_id": uuid::Uuid::new_v4().to_string(), "plan_digest": "0".repeat(64),
+            "cluster_id": config["cluster"], "authority_epoch": "1", "manifest_digest": manifest,
+            "mode": "layer_pipeline", "model_layer_count": layers,
+            "execution_profile": "glyd-range", "boundary_profile": "qwen35-residual-mlp-bf16",
+            "context_limit": o.context, "max_sessions": 1, "stages": plan_stages,
+            "created_at": at(0)?, "expires_at": at(60)?,
+        }))
+        .map_err(|e| format!("plan: {e}"))?;
+        plan.plan_digest = starlings_protocol::canonical_digest(
+            &serde_json::to_value(&plan).map_err(|e| e.to_string())?,
+            "plan_digest",
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let pipeline = PipelineRoute {
+            version: Version,
+            listen: chat_address().parse().map_err(|_| "chat address")?,
+            plan,
+            stages: endpoints,
+            chunk_tokens: o.form.chunk(),
+            max_output_tokens: o.max_output(),
+            lifetime_ms: 60_000,
+            stop_tokens: stop_tokens(&o.model),
+            // (only two stages draft: a middle one predicts its steps from the plan alone)
+            draft_tokens: if stages > 2 { 0 } else { o.drafts() },
+            // (#1297: the coordinator issues a stage only while its sample says this plan)
+            stage_profiles: ranges
+                .iter()
+                .map(|&r| {
+                    crate::stage::plan_profiles(&check, r, &o.form.layout, o.form.fp8_coded)
+                        .to_vec()
+                })
+                .collect(),
+        };
+        Ok(Records {
+            locals,
+            pipeline,
+            check,
+        })
+    }
+    fn pipeline_launch(&self, pipeline: &PipelineRoute) -> Result<Vec<String>> {
+        launch_args(
+            &self.coordinator(),
+            "--pipeline",
+            pipeline,
+            |d| pipeline.validate(d),
+            &[
+                "--ui",
+                &ui_address(),
+                "--ui-client",
+                self.saved.nodes.last().ok_or("no client")?,
+            ],
+        )
+    }
+    /// This machine's stages, started (or started again with another plan).
+    fn start_stages(&self, records: &Records, daemons: &mut Daemons) -> Result<()> {
+        let o = &self.o;
+        // (#1316: the stamps of the files just read, so that each stage's daemon, and the next
+        // `up`, reads again only a file that changed)
+        let seal = |dir: &Path| {
+            crate::model_files::write_seal(dir, &o.model, &o.model_files, &o.seal, o.verify_files)
+        };
+        let _ = seal(&self.state);
+        for (dir, stage) in &records.locals {
+            seal(dir)?;
+            let args = launch_args(dir, "--stage", stage, |d| stage.validate(d), &[])?;
+            daemons.replace(dir, &args)?;
+        }
+        Ok(())
+    }
+    fn opened(&self, what: String) -> String {
+        if self.o.machines > 1 {
+            let table: Vec<String> = ports(&self.hosts(), &self.saved.places, self.o.sessions)
                 .into_iter()
                 .map(|l| format!("\n  {l}"))
                 .collect();
@@ -2312,204 +2580,475 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         } else {
             format!("{what}: every request would fail")
         }
-    };
-    // #1316: this machine's path to each other machine's stage is tried as soon as that stage's
-    // daemon has taken its ports, before any engine loads (a closed port was named only after
-    // the loads, 128 s on the second run, and minutes for a larger release).
-    for (k, stage) in endpoints.iter().enumerate().skip(1) {
-        if k.checked_sub(1).and_then(|i| remotes.get(i)).is_none() {
-            continue;
-        }
-        let endpoint = stage.endpoint;
-        // (its daemon first: it runs, and takes its ports, once its join has the plan and its
-        // operator's yes; then REACH_WAIT for the path)
-        wait(
-            &stop,
-            Duration::from_secs(900),
-            &format!("{}'s stage to start", place_of(k)),
-            || !sample_of(coordinator, &nodes[k]).is_null(),
-        )?;
-        // (its ports are taken as its daemon starts: a place that refuses is tried again, one
-        // that does not answer at all is named at once)
-        reach(&stop, REACH_WAIT, || probe(endpoint)).map_err(|_| {
-            opened(format!(
-                "this machine ({host}) cannot reach {} at {endpoint} (TCP {}, where stage {k} \
-                 takes this machine's requests)",
-                place_of(k),
-                endpoint.port()
-            ))
-        })?;
     }
-    println!("Loading the model...");
-    for (dir, _) in &locals {
-        let mut failed = None;
-        wait(&stop, Duration::from_secs(900), "loading", || {
-            stage_ready(dir).unwrap_or_else(|e| {
-                failed = Some(e);
-                true
-            })
-        })?;
-        if let Some(error) = failed {
-            return Err(error);
-        }
-    }
-    if !remotes.is_empty() {
-        println!("Waiting for the other machines' stages...");
-    }
-    // The coordinator issues a request's stages only once their samples say ready; a stage that
-    // failed to load is named (its own machine says why).
-    for (k, node) in nodes[..stages].iter().enumerate() {
-        let mut failed = false;
-        let place = match k.checked_sub(1).and_then(|i| remotes.get(i)) {
-            Some(r) => format!("machine {} ({})", k + 1, r.host),
-            None => "this machine".into(),
+    /// Until every stage serves this plan and every path a request takes is open, or why not;
+    /// `trouble` is asked meanwhile, and what it says ends the wait.
+    fn ready(
+        &self,
+        records: &Records,
+        stop: &AtomicBool,
+        mut trouble: impl FnMut() -> Option<String>,
+    ) -> Result<()> {
+        let coordinator = &self.coordinator();
+        let (stages, nodes, ranges) = (self.stages(), &self.saved.nodes, &self.saved.ranges);
+        let endpoints = &records.pipeline.stages;
+        let mut until = |limit: Duration, what: &str, done: &mut dyn FnMut() -> bool| {
+            let mut said = None;
+            wait(stop, limit, what, || {
+                said = trouble();
+                said.is_some() || done()
+            })?;
+            said.map_or(Ok(()), Err)
         };
-        let mut sample = serde_json::Value::Null;
-        wait(
-            &stop,
-            Duration::from_secs(900),
-            &format!("stage {k}'s ready sample from {place}"),
-            || {
-                sample = sample_of(coordinator, node);
-                failed = sample["state"] == "failed";
-                failed || sample["state"] == "ready"
-            },
-        )?;
-        if failed {
-            return Err(format!(
-                "stage {k} (layers {}..{}) did not load on {place}: its `glyd cluster join` says \
-                 why",
-                ranges[k][0], ranges[k][1]
-            ));
+        const LOAD: Duration = Duration::from_secs(900);
+        // #1316: this machine's path to each other machine's stage is tried as soon as that
+        // stage's daemon has taken its ports, before any engine loads (a closed port was named
+        // only after the loads, 128 s on the second run, and minutes for a larger release).
+        for (k, stage) in endpoints.iter().enumerate() {
+            if self.remote(k).is_none() {
+                continue;
+            }
+            let endpoint = stage.endpoint;
+            // (its daemon first: it runs, and takes its ports, once its join has the plan and its
+            // operator's yes; then REACH_WAIT for the path)
+            until(
+                LOAD,
+                &format!("{}'s stage to start", self.place_of(k)),
+                &mut || !sample_of(coordinator, &nodes[k]).is_null(),
+            )?;
+            // (its ports are taken as its daemon starts: a place that refuses is tried again, one
+            // that does not answer at all is named at once)
+            reach(stop, REACH_WAIT, || probe(endpoint)).map_err(|_| {
+                self.opened(format!(
+                    "this machine ({}) cannot reach {} at {endpoint} (TCP {}, where stage {k} \
+                     takes this machine's requests)",
+                    self.saved.host,
+                    self.place_of(k),
+                    endpoint.port()
+                ))
+            })?;
         }
-        // (#1297: each stage says it serves this plan, over the cluster's own channel, or `up`
-        // refuses with both named; the coordinator holds the same words on every request. They
-        // are the stage's own word: an honest stage given another plan, or an older one without
-        // them, is caught; one that says what it does not run is not.)
-        same_plan(&sample, (&check, ranges[k], &o.form), &place)?;
+        println!("Loading the model...");
+        for (dir, _) in &records.locals {
+            let mut failed = None;
+            until(LOAD, "loading", &mut || {
+                stage_ready(dir).unwrap_or_else(|e| {
+                    failed = Some(e);
+                    true
+                })
+            })?;
+            if let Some(error) = failed {
+                return Err(error);
+            }
+        }
+        if !self.saved.peers.is_empty() {
+            println!("Waiting for the other machines' stages...");
+        }
+        // The coordinator issues a request's stages only once their samples say ready; a stage
+        // that failed to load is named (its own machine says why).
+        for (k, node) in nodes[..stages].iter().enumerate() {
+            let mut failed = false;
+            let place = self.place_of(k);
+            let mut sample = serde_json::Value::Null;
+            until(
+                LOAD,
+                &format!("stage {k}'s ready sample from {place}"),
+                &mut || {
+                    sample = sample_of(coordinator, node);
+                    failed = sample["state"] == "failed";
+                    failed || (sample["state"] == "ready" && self.is_of_plan(k, &sample, records))
+                },
+            )?;
+            if failed {
+                return Err(format!(
+                    "stage {k} (layers {}..{}) did not load on {place}: its `glyd cluster join` \
+                     says why",
+                    ranges[k][0], ranges[k][1]
+                ));
+            }
+            // (#1297: each stage says it serves this plan, over the cluster's own channel, or `up`
+            // refuses with both named; the coordinator holds the same words on every request.
+            // They are the stage's own word: an honest stage given another plan, or an older one
+            // without them, is caught; one that says what it does not run is not.)
+            same_plan(&sample, (&records.check, ranges[k], &self.o.form), &place)?;
+        }
+        // (#1310) Every path a request takes is tried before READY, and one that is closed is
+        // named: this machine's requests to each other machine's stage, and each stage's
+        // connection to the next (the last stage's to the first, which a firewall closed on the
+        // first run over two machines: both said READY, and every request failed).
+        for (k, node) in nodes[..stages].iter().enumerate() {
+            let next = (k + 1) % stages;
+            // (a stage given no places to try says nothing)
+            until(REACH_WAIT, "", &mut || {
+                reached(&sample_of(coordinator, node)).unwrap_or(true)
+            })
+            .map_err(|e| {
+                if !e.ends_with(" timed out") {
+                    return e;
+                }
+                let at = &endpoints[next];
+                let places: Vec<String> = std::iter::once(at.data)
+                    .chain(at.more_data.iter().copied())
+                    .map(|a| a.to_string())
+                    .collect();
+                self.opened(format!(
+                    "{} cannot reach {} at {} (TCP {}, where stage {next} takes the data of stage \
+                     {k})",
+                    self.place_of(k),
+                    self.place_of(next),
+                    places.join(", "),
+                    port_words(self.port(next) + 1, self.o.sessions)
+                ))
+            })?;
+        }
+        // (#1297) Every stage at once, as the coordinator issues a request: each restarted
+        // worker's first heartbeat starts a new registry epoch (one each six seconds), which
+        // withdraws every other stage's standing until its next heartbeat. Seen one at a time,
+        // the stages seen first could be withdrawn by a later one's restart, and the first
+        // request then failed (a saved restart of three machines, now and then). So READY waits
+        // for one view in which the registry would schedule every stage.
+        let mut waiting = Vec::new();
+        until(
+            LOAD,
+            "every stage's standing in one view of the registry",
+            &mut || {
+                let view = standing(coordinator).unwrap_or_default();
+                waiting = (0..stages)
+                    .filter(|&k| !view.get(&nodes[k]).is_some_and(|s| s.schedulable))
+                    .collect();
+                waiting.is_empty()
+            },
+        )
+        .map_err(|e| format!("{e} (stages {waiting:?} not schedulable)"))
     }
-    // (#1310) Every path a request takes is tried before READY, and one that is closed is named:
-    // this machine's requests to each other machine's stage, and each stage's connection to the
-    // next (the last stage's to the first, which a firewall closed on the first run over two
-    // machines: both said READY, and every request failed).
-    for (k, node) in nodes[..stages].iter().enumerate() {
-        let next = (k + 1) % stages;
-        // (a stage given no places to try says nothing)
-        wait(&stop, REACH_WAIT, "", || {
-            reached(&sample_of(coordinator, node)).unwrap_or(true)
+    /// Whether a ready sample is of this plan, or of one before it whose stage has yet to be
+    /// replaced: a stage of an earlier plan is waited for only where this is a later one (#200).
+    fn is_of_plan(&self, k: usize, sample: &serde_json::Value, records: &Records) -> bool {
+        self.saved.revision <= 1
+            || same_plan(
+                sample,
+                (&records.check, self.saved.ranges[k], &self.o.form),
+                "",
+            )
+            .is_ok()
+    }
+    /// Whether a machine of the plan does not answer now.
+    fn missing(&self) -> bool {
+        !self.saved.roster.is_empty()
+            && standing(&self.coordinator()).is_some_and(|view| {
+                self.saved.nodes[..self.stages()]
+                    .iter()
+                    .any(|n| !view.get(n).is_some_and(|s| s.online))
+            })
+    }
+    /// Said once, when the cluster first serves: where, and a one-hour token for API clients on
+    /// this machine (the UI holds its own).
+    fn announce(&self) -> Result<()> {
+        let coordinator = &self.coordinator();
+        let manifest = &self.saved.manifest;
+        let token = coordinator.join("token.json");
+        let _ = fs::remove_file(&token);
+        let scopes = write(
+            coordinator,
+            "scopes.json",
+            &serde_json::json!([{"model": manifest, "action": "infer"}]),
+        )?;
+        cli(
+            coordinator,
+            &[
+                "cluster",
+                "token",
+                self.saved.nodes.last().ok_or("no client")?,
+                &scopes.to_string_lossy(),
+                "3600",
+                &token.to_string_lossy(),
+            ],
+        )?;
+        println!("READY: open {}", ui_link(coordinator));
+        println!(
+            "  API: http://{}/v1/chat/completions, model {manifest}",
+            chat_address()
+        );
+        println!("  bearer token for the API (one hour): {}", token.display());
+        println!("Ctrl-C stops everything.");
+        Ok(())
+    }
+    /// The machines of the plan, by their places in the roster.
+    fn serving(&self) -> Vec<usize> {
+        self.saved.places.iter().map(|&p| p as usize).collect()
+    }
+    /// The plan of the machines `set` (places in the roster), with this machine's records of it;
+    /// nothing is changed yet.
+    fn planned_for(&self, set: &[usize]) -> Result<(Self, Records)> {
+        let machines: Vec<Machine> = set.iter().map(|&m| self.saved.roster[m].clone()).collect();
+        let members: Vec<Member> = machines.iter().map(|m| m.member.clone()).collect();
+        let mut next = self.clone();
+        let plan = cluster_plan::plan(
+            &next.o.engine,
+            &next.environment,
+            &next.o.model,
+            next.o.level.as_deref(),
+            &members,
+            next.o.context,
+            next.o.sessions,
+            next.layers,
+            &next.state.join("plan"),
+        )?;
+        next.o.form = plan.form.clone();
+        check_form(&next.o, &next.state.join("describe"))?;
+        let client = next.saved.nodes.pop().ok_or("no client")?;
+        next.saved.nodes = machines
+            .iter()
+            .map(|m| m.node.clone())
+            .chain([client])
+            .collect();
+        next.saved.peers = machines.iter().filter_map(|m| m.remote.clone()).collect();
+        next.saved.places = machines.iter().map(|m| m.place).collect();
+        next.saved.limits = members.iter().map(|m| m.free).collect();
+        next.saved.ranges = plan.ranges.clone();
+        next.saved.bytes = plan.bytes.clone();
+        next.saved.form = plan.form.clone();
+        next.saved.revision += 1;
+        let records = next.records()?;
+        println!("The plan:");
+        let places: Vec<String> = (0..next.stages()).map(|k| next.place_of(k)).collect();
+        print_plan(&plan, &members, &places);
+        Ok((next, records))
+    }
+    /// This plan in place of the one before it: kept, given to every machine, and served by the
+    /// coordinator from the next request on (it is not started again, nor is its API or web UI).
+    fn adopt(&self, records: &Records, daemons: &mut Daemons, stop: &AtomicBool) -> Result<()> {
+        let coordinator = &self.coordinator();
+        write(&self.state, "up.json", &self.saved)?;
+        let text = self.plan_text()?;
+        let args = self.pipeline_launch(&records.pipeline)?;
+        daemons.relaunch(coordinator, args.clone());
+        let mut error = String::new();
+        wait(stop, Duration::from_secs(60), "the coordinator", || {
+            publish(coordinator, self.saved.revision, &text)
+                .and_then(|()| {
+                    cli(
+                        coordinator,
+                        &["cluster", "pipeline", &args[1], &args[2], &args[3]],
+                    )
+                })
+                .map_err(|e| error = e)
+                .is_ok()
         })
-        .map_err(|_| {
-            let at = &endpoints[next];
-            let places: Vec<String> = std::iter::once(at.data)
-                .chain(at.more_data.iter().copied())
-                .map(|a| a.to_string())
-                .collect();
-            opened(format!(
-                "{} cannot reach {} at {} (TCP {}, where stage {next} takes the data of stage \
-                 {k})",
-                place_of(k),
-                place_of(next),
-                places.join(", "),
-                port_words(stage_port(next) + 1, o.sessions)
-            ))
-        })?;
+        .map_err(|e| format!("{e}: {error}"))?;
+        self.start_stages(records, daemons)
     }
-    // (#1297) Every stage at once, as the coordinator issues a request: each restarted worker's
-    // first heartbeat starts a new registry epoch (one each six seconds), which withdraws every
-    // other stage's standing until its next heartbeat. Seen one at a time, the stages seen first
-    // could be withdrawn by a later one's restart, and the first request then failed (a saved
-    // restart of three machines, now and then). So READY waits for one view in which the
-    // registry would schedule every stage.
-    let mut waiting = Vec::new();
-    wait(
-        &stop,
-        Duration::from_secs(900),
-        "every stage's standing in one view of the registry",
-        || {
-            let view: Option<serde_json::Value> = cli(coordinator, &["cluster", "nodes"])
-                .ok()
-                .and_then(|v| serde_json::from_str(v.strip_prefix("NODES: ")?.trim()).ok());
-            waiting = (0..stages)
-                .filter(|&k| {
-                    !view.as_ref().and_then(|v| v.as_array()).is_some_and(|all| {
-                        all.iter()
-                            .any(|n| n["node"] == nodes[k].as_str() && n["schedulable"] == true)
-                    })
+    /// (#200) While the cluster serves: its daemons are kept running, each stage's standing is
+    /// said as it changes, and where a machine is lost the ones left are planned again.
+    fn watch(&mut self, daemons: &mut Daemons, stop: &AtomicBool, ready: bool) -> Result<()> {
+        let coordinator = self.coordinator();
+        let (mut announced, mut serves) = (ready, ready);
+        let mut health = Health::new(self.stages());
+        let mut roll = Roll::new(self.saved.roster.len(), Instant::now());
+        loop {
+            let next = Instant::now() + HEALTH_EVERY;
+            if !daemons.supervise(stop, || Instant::now() >= next)? {
+                return Ok(());
+            }
+            // (a view that could not be read says nothing of the stages: the next one does)
+            let Some(view) = standing(&coordinator) else {
+                continue;
+            };
+            let now = Instant::now();
+            let up: Vec<bool> = self.saved.nodes[..self.stages()]
+                .iter()
+                .map(|n| view.get(n).is_some_and(|s| s.schedulable))
+                .collect();
+            let places: Vec<String> = (0..self.stages())
+                .map(|k| {
+                    let [a, b] = self.saved.ranges[k];
+                    format!("{}, layers {a}..{b}", self.place_of(k))
                 })
                 .collect();
-            waiting.is_empty()
-        },
-    )
-    .map_err(|e| format!("{e} (stages {waiting:?} not schedulable)"))?;
-    // A one-hour token for API clients on this machine (the UI holds its own).
-    let token = coordinator.join("token.json");
-    let _ = fs::remove_file(&token);
-    let scopes = write(
-        coordinator,
-        "scopes.json",
-        &serde_json::json!([{"model": manifest, "action": "infer"}]),
-    )?;
-    cli(
-        coordinator,
-        &[
-            "cluster",
-            "token",
-            nodes.last().ok_or("no client")?,
-            &scopes.to_string_lossy(),
-            "3600",
-            &token.to_string_lossy(),
-        ],
-    )?;
-    let log = fs::read_to_string(coordinator.join("daemon.log")).unwrap_or_default();
-    let ui = log
-        .lines()
-        .rev()
-        .find_map(|l| l.strip_prefix("UI_READY: "))
-        .unwrap_or("(see the coordinator's daemon.log)");
-    println!("READY: open {ui}");
-    println!(
-        "  API: http://{}/v1/chat/completions, model {manifest}",
-        chat_address()
-    );
-    println!("  bearer token for the API (one hour): {}", token.display());
-    println!("Ctrl-C stops everything.");
-    // (#200) Each stage's standing, watched while the cluster serves: a machine that stops
-    // answering, and one that is back, is said here as it happens.
-    let places: Vec<String> = (0..stages)
-        .map(|k| format!("{}, layers {}..{}", place_of(k), ranges[k][0], ranges[k][1]))
-        .collect();
-    let done = AtomicBool::new(false);
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            let mut health = Health::new(stages);
-            while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-                let view: Option<serde_json::Value> = cli(coordinator, &["cluster", "nodes"])
-                    .ok()
-                    .and_then(|v| serde_json::from_str(v.strip_prefix("NODES: ")?.trim()).ok());
-                // (a view that could not be read says nothing of the stages: the next one does)
-                if let Some(all) = view.as_ref().and_then(|v| v.as_array()) {
-                    let serving: Vec<bool> = (0..stages)
-                        .map(|k| {
-                            all.iter()
-                                .any(|n| n["node"] == nodes[k].as_str() && n["schedulable"] == true)
-                        })
-                        .collect();
-                    for line in health.heard(&serving, &places, Instant::now()) {
-                        println!("{line}");
-                    }
-                }
-                for _ in 0..(HEALTH_EVERY.as_millis() / 250) {
-                    if done.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(250));
+            for line in health.heard(&up, &places, now) {
+                println!("{line}");
+            }
+            if !serves && up.iter().all(|&u| u) {
+                serves = true;
+                if announced {
+                    println!("READY again.");
+                } else {
+                    self.announce()?;
+                    announced = true;
                 }
             }
-        });
-        let ended = daemons.supervise(&stop);
-        done.store(true, Ordering::Relaxed);
-        ended
-    })
+            roll.seen(&online(&view, &self.saved.roster), now);
+            let Some(set) = roll.next(&self.serving(), now) else {
+                continue;
+            };
+            let words: Vec<String> = set
+                .iter()
+                .map(|&m| match &self.saved.roster[m].remote {
+                    Some(r) => machine_words(m as u32, r.host),
+                    None => "this machine".into(),
+                })
+                .collect();
+            println!("PLANNING AGAIN with {}.", words.join(", "));
+            let (planned, records) = match self.planned_for(&set) {
+                Ok(planned) => planned,
+                Err(e) => {
+                    println!(
+                        "NO PLAN of these machines ({e}): the one before it stays, and serves \
+                         again once its machines are back."
+                    );
+                    roll.refused = Some(set);
+                    continue;
+                }
+            };
+            *self = planned;
+            self.adopt(&records, daemons, stop)?;
+            roll.planned(Instant::now());
+            health = Health::new(self.stages());
+            // (another machine lost meanwhile is planned without in its turn)
+            let mut asked = Instant::now();
+            let done = self.ready(&records, stop, || {
+                if asked.elapsed() < HEALTH_EVERY {
+                    return None;
+                }
+                asked = Instant::now();
+                let view = standing(&coordinator)?;
+                roll.seen(&online(&view, &self.saved.roster), asked);
+                let lost = roll.lost(&self.serving(), asked)?;
+                Some(format!("machine {} stopped answering", lost + 1))
+            });
+            if stop.load(Ordering::Relaxed) {
+                println!("Stopping.");
+                return Ok(());
+            }
+            serves = done.is_ok();
+            match done {
+                Ok(()) if announced => println!("READY again."),
+                Ok(()) => {
+                    self.announce()?;
+                    announced = true;
+                }
+                Err(e) => println!("NOT READY: {e}"),
+            }
+        }
+    }
+}
+/// Another machine, as it is named to the operator.
+fn machine_words(place: u32, host: IpAddr) -> String {
+    format!("machine {} ({host})", place + 1)
+}
+
+/// A worker's standing with the coordinator's registry, as `cluster nodes` says it.
+#[derive(Clone, Copy, Debug)]
+struct Standing {
+    online: bool,
+    schedulable: bool,
+}
+fn standing(coordinator: &Path) -> Option<BTreeMap<String, Standing>> {
+    let said = cli(coordinator, &["cluster", "nodes"]).ok()?;
+    let view: serde_json::Value =
+        serde_json::from_str(said.strip_prefix("NODES: ")?.trim()).ok()?;
+    view.as_array()?
+        .iter()
+        .map(|n| {
+            Some((
+                n["node"].as_str()?.to_owned(),
+                Standing {
+                    online: n["status"] == "online",
+                    schedulable: n["schedulable"] == true,
+                },
+            ))
+        })
+        .collect()
+}
+fn online(view: &BTreeMap<String, Standing>, roster: &[Machine]) -> Vec<bool> {
+    roster
+        .iter()
+        .map(|m| view.get(&m.node).is_some_and(|s| s.online))
+        .collect()
+}
+
+/// A machine out this long is lost: the ones left are planned again without it. A stage that is
+/// loading, or whose engine is started again, still answers (its daemon's heartbeats go on).
+const LOST_AFTER: Duration = Duration::from_secs(30);
+/// A lost machine that answers again this long is planned with again, at most this often: every
+/// stage loads other layers for it, and nothing serves meanwhile.
+const BACK_AFTER: Duration = Duration::from_secs(60);
+const PLAN_EVERY: Duration = Duration::from_secs(600);
+/// (a test's own times, all three the same)
+fn paced(time: Duration) -> Duration {
+    #[cfg(any(debug_assertions, feature = "test-backend"))]
+    if let Some(seconds) = std::env::var("STARLINGS_TEST_REPLAN_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
+    time
+}
+
+/// Which machines of the roster answer, over the registry's views, and when the cluster is
+/// planned again (#200).
+struct Roll {
+    /// Whether each machine answered in the last view, and since when.
+    since: Vec<(bool, Instant)>,
+    planned: Instant,
+    /// The machines the planner gave no plan for: not asked again until the set is another.
+    refused: Option<Vec<usize>>,
+}
+impl Roll {
+    fn new(machines: usize, now: Instant) -> Self {
+        Self {
+            since: vec![(true, now); machines],
+            planned: now,
+            refused: None,
+        }
+    }
+    fn seen(&mut self, online: &[bool], now: Instant) {
+        for (since, &up) in self.since.iter_mut().zip(online) {
+            if since.0 != up {
+                *since = (up, now);
+            }
+        }
+    }
+    fn planned(&mut self, now: Instant) {
+        self.planned = now;
+        self.refused = None;
+    }
+    fn been(&self, machine: usize, up: bool, long: Duration, now: Instant) -> bool {
+        self.since
+            .get(machine)
+            .is_some_and(|&(is, at)| is == up && now.saturating_duration_since(at) >= paced(long))
+    }
+    /// The first machine of `serving` that is lost.
+    fn lost(&self, serving: &[usize], now: Instant) -> Option<usize> {
+        let mut all = serving.iter().copied();
+        all.find(|&m| self.been(m, false, LOST_AFTER, now))
+    }
+    /// The machines to plan with now, where they are not those of `serving`: without one that is
+    /// lost (and with any other that answers, since every stage loads again anyway), or with one
+    /// that has been back a while.
+    fn next(&mut self, serving: &[usize], now: Instant) -> Option<Vec<usize>> {
+        // (one machine, or a setup saved before its machines were kept)
+        if self.since.is_empty() {
+            return None;
+        }
+        let lost = self.lost(serving, now).is_some();
+        let set: Vec<usize> = (0..self.since.len())
+            .filter(|&m| match (serving.contains(&m), lost) {
+                (true, _) => !self.been(m, false, LOST_AFTER, now),
+                (false, true) => self.since[m].0,
+                (false, false) => {
+                    self.been(m, true, BACK_AFTER, now)
+                        && now.saturating_duration_since(self.planned) >= paced(PLAN_EVERY)
+                }
+            })
+            .collect();
+        if set == serving {
+            self.refused = None;
+            return None;
+        }
+        (self.refused.as_ref() != Some(&set)).then_some(set)
+    }
 }
 
 /// How often the first machine reads every stage's standing while the cluster serves.
@@ -2556,9 +3095,10 @@ impl Health {
                 self.out_since[k] = Some(now);
                 lines.push(format!(
                     "NOT ANSWERING: {place}. Requests are answered 503 with Retry-After until it \
-                     is back; a stage whose engine stopped is started again by its machine, and \
-                     a machine that was restarted serves again once `glyd cluster join` runs \
-                     there with the same --state-dir"
+                     is back or the machines left are planned again without it; a stage whose \
+                     engine stopped is started again by its machine, and a machine that was \
+                     restarted serves again once `glyd cluster join` runs there with the same \
+                     --state-dir"
                 ));
             }
         }
@@ -2592,7 +3132,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         (o.context, o.sessions, o.drafts, o.machines) =
             (saved.context, saved.sessions, saved.drafts, saved.machines);
         o.validate_workload()?;
-        let (layers, _, _) = model_of(&o, &describe_dir)?;
+        let (layers, boundary, _) = model_of(&o, &describe_dir)?;
         o.form = saved.form.clone();
         if saved.range[0] >= saved.range[1]
             || saved.range[1] > layers
@@ -2610,7 +3150,27 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
             saved.form.words()
         );
         confirm("Serve the saved stage again?", o.yes)?;
-        return serve(&o, state, &worker, &saved, layers, stop_flag()?);
+        let config: serde_json::Value = crate::cluster::read(&private(&worker)?, "config.json")?;
+        let joined = Joined {
+            node: config["node"]
+                .as_str()
+                .ok_or("the saved stage has no node")?
+                .into(),
+            host: saved.host,
+            first: Invitation::load(&private(&worker)?, "bootstrap.json")
+                .map_err(|e| format!("the saved stage's cluster: {e:?}"))?
+                .endpoint()
+                .ip(),
+            index: saved.index,
+            member: saved.member.clone(),
+            environment: engine_environment(&o),
+            state: state.into(),
+            o,
+            layers,
+            boundary,
+        };
+        let stop = stop_flag()?;
+        return joined.serve(&worker, saved, &stop);
     }
     // (#1316: the model files were read above, before the code is asked for: its five minutes go
     // to joining, not to reading)
@@ -2726,198 +3286,281 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     println!(
         "Approved. Waiting for the plan, which the first machine sends once all are approved..."
     );
-    let plan = await_plan(&worker, 0, &stop)?;
-    if plan.members.len() != stages
-        || plan.ranges.len() != stages
-        || !plan.nodes.iter().all(|n| node_name(n))
-        || plan.nodes.len() != stages
-        || plan.hosts.len() != stages
-        || plan.nodes[index] != node
-        || plan.members[index] != me
-        || plan.hosts[index] != host
-    {
-        return Err("the plan is not of this cluster or this machine".into());
-    }
-    for (k, m) in plan.members.iter().enumerate() {
-        m.validate()
-            .map_err(|e| format!("machine {} ({}): {e}", k + 1, plan.hosts[k]))?;
-        same_kind(
-            m,
-            &plan.boundary,
-            &format!("machine {} ({})", k + 1, plan.hosts[k]),
-        )?;
-    }
-    same_boundary(
-        &plan.boundary,
-        &boundary,
-        (
-            &format!("machine 1 ({})", plan.hosts[0]),
-            &format!("this machine ({host})"),
-        ),
-    )?;
-    let environment: BTreeMap<String, String> = o
-        .gpu_lib
-        .iter()
-        .map(|l| ("GLYD_GPU_LIB".to_owned(), l.to_string_lossy().into_owned()))
-        .collect();
-    // (the first machine's level: this one plans at it, and loads no other)
-    if let Some(level) = o.level.as_ref().filter(|l| **l != plan.form.level) {
-        return Err(format!(
-            "machine 1 ({}) plans {}; this machine was started with --model ...:{level}",
-            plan.hosts[0],
-            plan.form.words()
-        ));
-    }
-    let plan_dir = state.join("plan");
-    PrivateDir::ensure(&plan_dir).map_err(|e| format!("{}: {e:?}", plan_dir.display()))?;
-    let planned = cluster_plan::plan(
-        &o.engine,
-        &environment,
-        &o.model,
-        Some(&plan.form.level),
-        &plan.members,
-        o.context,
-        o.sessions,
-        layers,
-        &plan_dir,
-    )?;
-    let places: Vec<String> = plan
-        .hosts
-        .iter()
-        .enumerate()
-        .map(|(k, h)| {
-            if k == index {
-                format!("this machine ({h})")
-            } else {
-                h.to_string()
-            }
-        })
-        .collect();
-    if planned.form != plan.form {
-        return Err(format!(
-            "machine 1 ({}) plans {}, and this machine's engine plans {} for the same machines",
-            plan.hosts[0],
-            plan.form.words(),
-            planned.form.words()
-        ));
-    }
-    // (#1297: the layers the first machine planned, compared at once)
-    if planned.ranges != plan.ranges {
-        let words = |r: &[[u32; 2]]| {
-            r.iter()
-                .map(|r| format!("{}..{}", r[0], r[1]))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        return Err(format!(
-            "machine 1 ({}) planned layers {} for the stages, and this machine's engine plans {} \
-             for the same machines: the plan was changed on its way, or the engines plan \
-             otherwise",
-            plan.hosts[0],
-            words(&plan.ranges),
-            words(&planned.ranges)
-        ));
-    }
-    o.form = planned.form.clone();
-    check_form(&o, &describe_dir)?;
-    let check = plan_check(&planned.form, &planned.ranges, &plan.hosts, &o.model_files)?;
-    println!("The plan:");
-    print_plan(&planned, &plan.members, &places);
-    println!(
-        "  plan check {} (the first machine shows it)",
-        short(&check)
-    );
-    print_ports(&plan.hosts, o.sessions);
-    // (#1310: where this stage's requests connect: the next stage's data listeners, at the ports
-    // the stage's place gives. The last stage's next is the first machine's, whose address is
-    // the one this machine enrolled with; any other is refused before anything is tried.)
-    let next = (index + 1) % stages;
-    if next == 0 && plan.hosts[0] != endpoint.ip() {
-        return Err(format!(
-            "the plan names {} as the first machine, which this machine joined at {}: it is not \
-             this cluster's plan",
-            plan.hosts[0],
-            endpoint.ip()
-        ));
-    }
-    let reach = (0..o.sessions as u16)
-        .map(|s| SocketAddr::from((plan.hosts[next], stage_port(next) + 1 + s)))
-        .collect();
-    let range = planned.ranges[index];
-    confirm(
-        &format!("Serve layers {}..{} here?", range[0], range[1]),
-        o.yes,
-    )?;
-    let saved = SavedJoin {
-        range,
-        index: index as u32,
-        machines: o.machines,
-        bytes: planned.bytes[index],
-        limit: me.free,
+    let (revision, plan) = await_plan(&worker, 0, &stop)?;
+    let joined = Joined {
+        node,
         host,
-        context: o.context,
-        sessions: o.sessions,
-        drafts: o.drafts,
-        manifest: o.model_files.clone(),
-        form: o.form.clone(),
-        plan: Some(check),
-        reach,
-    };
-    write(state, "join.json", &saved)?;
-    serve(&o, state, &worker, &saved, layers, stop)
-}
-fn serve(
-    o: &Options,
-    state: &Path,
-    worker: &Path,
-    saved: &SavedJoin,
-    layers: u32,
-    stop: Arc<AtomicBool>,
-) -> Result<()> {
-    let [start, end] = saved.range;
-    let (mut stage, _) = local_stage(
+        first: endpoint.ip(),
+        index: index as u32,
+        member: Some(me),
+        environment: engine_environment(&o),
+        state: state.into(),
         o,
         layers,
-        saved.range,
-        (saved.limit, saved.bytes),
-        (saved.host, saved.host, stage_port(saved.index as usize), 0),
-        &state.join("describe"),
-        saved.plan.as_ref(),
-    )?;
-    stage.reach = saved.reach.clone();
-    let mut daemons = Daemons(Vec::new());
-    // (#1316: as `up`'s stages: the stamps of the files read, for the stage's daemon and the next
-    // `join`)
-    let seal = |dir: &Path| {
-        crate::model_files::write_seal(dir, &o.model, &o.model_files, &o.seal, o.verify_files)
+        boundary,
     };
-    let _ = seal(state);
-    seal(worker)?;
-    launch(
-        &mut daemons,
-        worker,
-        "--stage",
-        &stage,
-        |d| stage.validate(d),
-        &[],
+    let saved = joined
+        .placed(revision, &plan)?
+        .ok_or("the plan is not of this cluster or this machine")?;
+    let range = saved.range;
+    confirm(
+        &format!(
+            "Serve layers {}..{} here (and others of this model, where the first machine plans \
+             again without a lost machine)?",
+            range[0], range[1]
+        ),
+        joined.o.yes,
     )?;
-    println!("Loading layers {start}..{end}...");
-    let mut failed = None;
-    wait(&stop, Duration::from_secs(900), "loading", || {
-        stage_ready(worker).unwrap_or_else(|e| {
-            failed = Some(e);
-            true
-        })
-    })?;
-    if let Some(error) = failed {
-        return Err(format!(
-            "layers {start}..{end} did not load on this GPU (the plan gives them about {} of it): \
-             {error}",
-            gib(saved.bytes)
-        ));
+    write(state, "join.json", &saved)?;
+    joined.serve(&worker, saved, &stop)
+}
+fn engine_environment(o: &Options) -> BTreeMap<String, String> {
+    o.gpu_lib
+        .iter()
+        .map(|l| ("GLYD_GPU_LIB".to_owned(), l.to_string_lossy().into_owned()))
+        .collect()
+}
+
+/// Another machine of a cluster, as it knows itself and the first one: what a plan is checked
+/// against.
+struct Joined {
+    o: Options,
+    environment: BTreeMap<String, String>,
+    state: PathBuf,
+    node: String,
+    host: IpAddr,
+    /// The first machine's address, where this one enrolled.
+    first: IpAddr,
+    /// This machine's place among those `up` started with.
+    index: u32,
+    /// Its GPU as it reported it; none in a stage saved before it was kept.
+    member: Option<Member>,
+    layers: u32,
+    boundary: serde_json::Value,
+}
+impl Joined {
+    /// This machine's stage of `plan`, which its own engine plans the same; None where the plan
+    /// leaves this machine out (#200). Anything else the plan says that this machine's engine,
+    /// model files or enrolment do not is refused, named.
+    fn placed(&self, revision: u64, plan: &PlanCode) -> Result<Option<SavedJoin>> {
+        let (o, host) = (&self.o, self.host);
+        let places = plan.places();
+        let stages = plan.nodes.len();
+        if places.len() != stages
+            || !valid_places(&places, stages_of(o.machines))
+            || plan.members.len() != stages
+            || plan.ranges.len() != stages
+            || plan.hosts.len() != stages
+            || !plan.nodes.iter().all(|n| node_name(n))
+        {
+            return Err("the plan is not of this cluster or this machine".into());
+        }
+        let Some(at) = plan.nodes.iter().position(|n| *n == self.node) else {
+            return Ok(None);
+        };
+        if places[at] != self.index
+            || plan.hosts[at] != host
+            || self.member.as_ref().is_some_and(|m| *m != plan.members[at])
+        {
+            return Err("the plan is not of this cluster or this machine".into());
+        }
+        let name = |k: usize| machine_words(places[k], plan.hosts[k]);
+        for (k, m) in plan.members.iter().enumerate() {
+            m.validate().map_err(|e| format!("{}: {e}", name(k)))?;
+            same_kind(m, &plan.boundary, &name(k))?;
+        }
+        same_boundary(
+            &plan.boundary,
+            &self.boundary,
+            (&name(0), &format!("this machine ({host})")),
+        )?;
+        // (the first machine's level: this one plans at it, and loads no other)
+        if let Some(level) = o.level.as_ref().filter(|l| **l != plan.form.level) {
+            return Err(format!(
+                "{} plans {}; this machine was started with --model ...:{level}",
+                name(0),
+                plan.form.words()
+            ));
+        }
+        let plan_dir = self.state.join("plan");
+        PrivateDir::ensure(&plan_dir).map_err(|e| format!("{}: {e:?}", plan_dir.display()))?;
+        let planned = cluster_plan::plan(
+            &o.engine,
+            &self.environment,
+            &o.model,
+            Some(&plan.form.level),
+            &plan.members,
+            o.context,
+            o.sessions,
+            self.layers,
+            &plan_dir,
+        )?;
+        if planned.form != plan.form {
+            return Err(format!(
+                "{} plans {}, and this machine's engine plans {} for the same machines",
+                name(0),
+                plan.form.words(),
+                planned.form.words()
+            ));
+        }
+        // (#1297: the layers the first machine planned, compared at once)
+        if planned.ranges != plan.ranges {
+            let words = |r: &[[u32; 2]]| {
+                r.iter()
+                    .map(|r| format!("{}..{}", r[0], r[1]))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(format!(
+                "{} planned layers {} for the stages, and this machine's engine plans {} \
+                 for the same machines: the plan was changed on its way, or the engines plan \
+                 otherwise",
+                name(0),
+                words(&plan.ranges),
+                words(&planned.ranges)
+            ));
+        }
+        let formed = Options {
+            form: planned.form.clone(),
+            ..o.clone()
+        };
+        check_form(&formed, &self.state.join("describe"))?;
+        let check = plan_check(&planned.form, &planned.ranges, &plan.hosts, &o.model_files)?;
+        println!("The plan:");
+        let shown: Vec<String> = plan
+            .hosts
+            .iter()
+            .enumerate()
+            .map(|(k, h)| match k == at {
+                true => format!("this machine ({h})"),
+                false => h.to_string(),
+            })
+            .collect();
+        print_plan(&planned, &plan.members, &shown);
+        println!(
+            "  plan check {} (the first machine shows it)",
+            short(&check)
+        );
+        print_ports(&plan.hosts, &places, o.sessions);
+        // (#1310: where this stage's requests connect: the next stage's data listeners, at the
+        // ports its machine's place gives. The last stage's next is the first machine's, whose
+        // address is the one this machine enrolled with; any other is refused before anything is
+        // tried.)
+        let next = (at + 1) % stages;
+        if next == 0 && plan.hosts[0] != self.first {
+            return Err(format!(
+                "the plan names {} as the first machine, which this machine joined at {}: it is \
+                 not this cluster's plan",
+                plan.hosts[0], self.first
+            ));
+        }
+        let port = stage_port(places[next] as usize);
+        Ok(Some(SavedJoin {
+            range: planned.ranges[at],
+            index: self.index,
+            machines: o.machines,
+            bytes: planned.bytes[at],
+            limit: plan.members[at].free,
+            host,
+            context: o.context,
+            sessions: o.sessions,
+            drafts: o.drafts,
+            manifest: o.model_files.clone(),
+            form: planned.form.clone(),
+            plan: Some(check),
+            reach: (0..o.sessions as u16)
+                .map(|s| SocketAddr::from((plan.hosts[next], port + 1 + s)))
+                .collect(),
+            revision,
+            member: self.member.clone(),
+        }))
     }
-    println!("READY: serving layers {start}..{end}. Ctrl-C stops.");
-    daemons.supervise(&stop)
+    /// Serves the stage `saved` until a stop, and each later plan's as the first machine gives
+    /// one (#200).
+    fn serve(&self, worker: &Path, mut saved: SavedJoin, stop: &AtomicBool) -> Result<()> {
+        let mut daemons = Daemons::default();
+        while self.serve_one(worker, &saved, &mut daemons, stop)? {
+            println!("The first machine planned again.");
+            daemons.stop();
+            let (mut revision, mut plan) = kept_plan(worker)?;
+            saved = loop {
+                if let Some(next) = self.placed(revision, &plan)? {
+                    break next;
+                }
+                println!(
+                    "This machine is not in the cluster's plan now (it did not answer for a \
+                     while): it serves nothing, and waits for a plan with it. Ctrl-C stops."
+                );
+                (revision, plan) = loop {
+                    match await_plan(worker, revision, stop) {
+                        Ok(later) => break later,
+                        Err(_) if stop.load(Ordering::Relaxed) => {
+                            println!("Stopping.");
+                            return Ok(());
+                        }
+                        Err(e) if e.contains("PLAN_TIMEOUT") => (),
+                        Err(e) => return Err(e),
+                    }
+                };
+            };
+            write(&self.state, "join.json", &saved)?;
+        }
+        Ok(())
+    }
+    /// Serves one plan's stage: false at a stop, true once the first machine gave a later plan.
+    fn serve_one(
+        &self,
+        worker: &Path,
+        saved: &SavedJoin,
+        daemons: &mut Daemons,
+        stop: &AtomicBool,
+    ) -> Result<bool> {
+        let o = &Options {
+            form: saved.form.clone(),
+            ..self.o.clone()
+        };
+        let [start, end] = saved.range;
+        let (mut stage, _) = local_stage(
+            o,
+            self.layers,
+            saved.range,
+            (saved.limit, saved.bytes),
+            (saved.host, saved.host, stage_port(saved.index as usize), 0),
+            &self.state.join("describe"),
+            saved.plan.as_ref(),
+        )?;
+        stage.reach = saved.reach.clone();
+        // (#1316: as `up`'s stages: the stamps of the files read, for the stage's daemon and the
+        // next `join`)
+        let seal = |dir: &Path| {
+            crate::model_files::write_seal(dir, &o.model, &o.model_files, &o.seal, o.verify_files)
+        };
+        let _ = seal(&self.state);
+        seal(worker)?;
+        let args = launch_args(worker, "--stage", &stage, |d| stage.validate(d), &[])?;
+        daemons.replace(worker, &args)?;
+        println!("Loading layers {start}..{end}...");
+        let later = || planned_again(worker, saved.revision);
+        let mut failed = None;
+        wait(stop, Duration::from_secs(900), "loading", || {
+            later()
+                || stage_ready(worker).unwrap_or_else(|e| {
+                    failed = Some(e);
+                    true
+                })
+        })?;
+        if let Some(error) = failed {
+            return Err(format!(
+                "layers {start}..{end} did not load on this GPU (the plan gives them about {} of \
+                 it): {error}",
+                gib(saved.bytes)
+            ));
+        }
+        if !later() {
+            println!("READY: serving layers {start}..{end}. Ctrl-C stops.");
+        }
+        daemons.supervise(stop, later)
+    }
 }
 
 #[cfg(test)]
@@ -2936,7 +3579,7 @@ mod tests {
             .map(|h| h.parse().unwrap())
             .collect();
         assert_eq!(
-            super::ports(&hosts[..2], 2),
+            super::ports(&hosts[..2], &[0, 1], 2),
             [
                 "machine 1 (10.0.0.4): TCP 9741 from every other machine (the cluster), \
                  9761-9762 from machine 2 (10.0.0.5) (stage 0's data)",
@@ -2944,12 +3587,19 @@ mod tests {
                  from machine 1 (10.0.0.4) (stage 1's data)",
             ]
         );
-        let three = super::ports(&hosts, 1);
+        let three = super::ports(&hosts, &[0, 1, 2], 1);
         assert!(three[0].ends_with("9761 from machine 3 (10.0.0.6) (stage 0's data)"));
         assert_eq!(
             three[2],
             "machine 3 (10.0.0.6): TCP 9780 from machine 1 (10.0.0.4) (requests), 9781 from \
              machine 2 (10.0.0.5) (stage 2's data)"
+        );
+        // (#200: planned without machine 2, machine 3 keeps its name and its ports)
+        let left = super::ports(&[hosts[0], hosts[2]], &[0, 2], 1);
+        assert_eq!(
+            left[1],
+            "machine 3 (10.0.0.6): TCP 9780 from machine 1 (10.0.0.4) (requests), 9781 from \
+             machine 1 (10.0.0.4) (stage 1's data)"
         );
     }
     /// #1310: what a stage's sample says of the places it tries: every one reached, not every
@@ -2981,6 +3631,46 @@ mod tests {
         assert_eq!(crate::stage::reach_profile(&[]), "glyd-reach:ok");
     }
     use super::*;
+    /// #200: when the machines are planned again, and with which: without one that has been out
+    /// long enough, and with any lost before that answers again; with one that is back, once it
+    /// has been a while and the last plan is old enough; never the same refused set twice.
+    #[test]
+    fn a_lost_machine_is_planned_without_and_one_that_is_back_with() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut r = Roll::new(4, t0);
+        let all = [0, 1, 2, 3];
+        r.seen(&[true; 4], at(5));
+        assert_eq!(r.next(&all, at(5)), None);
+        // (out for less than the time is not lost, and a view with it again starts over)
+        r.seen(&[true, false, true, true], at(10));
+        assert_eq!(r.next(&all, at(39)), None);
+        r.seen(&[true; 4], at(39));
+        r.seen(&[true, false, true, true], at(45));
+        assert_eq!((r.lost(&all, at(74)), r.next(&all, at(74))), (None, None));
+        assert_eq!(r.lost(&all, at(75)), Some(1));
+        assert_eq!(r.next(&all, at(75)), Some(vec![0, 2, 3]));
+        // (the planner gave none: asked again only with another set)
+        r.refused = Some(vec![0, 2, 3]);
+        assert_eq!(r.next(&all, at(80)), None);
+        r.seen(&[true, false, true, false], at(80));
+        assert_eq!(r.next(&all, at(111)), Some(vec![0, 2]));
+        r.planned(at(111));
+        let left = [0, 2];
+        assert_eq!(r.next(&left, at(115)), None);
+        // (machine 2 is back: with it after a minute, and ten since the last plan)
+        r.seen(&[true, true, true, false], at(120));
+        assert_eq!(r.next(&left, at(200)), None);
+        assert_eq!(r.next(&left, at(711)), Some(vec![0, 1, 2]));
+        // (one more lost before then: every stage loads again anyway, so with it at once)
+        r.seen(&[true, true, false, false], at(130));
+        assert_eq!(r.next(&left, at(160)), Some(vec![0, 1]));
+        // (the first machine alone is a set too: the planner refuses it, once)
+        assert_eq!(Roll::new(0, t0).next(&[0, 1], at(900)), None);
+        let mut two = Roll::new(2, t0);
+        two.seen(&[true, false], at(1));
+        assert_eq!(two.next(&[0, 1], at(31)), Some(vec![0]));
+    }
     /// #200: a stage out of one view is not said to be out (a heartbeat between epochs); out of
     /// three in a row it is, once; back, it is said to be back with the time it was out.
     #[test]
@@ -3182,6 +3872,9 @@ mod tests {
             gpus: 2,
             host,
             form: cluster_plan::Form::of("linnet", false, false).unwrap(),
+            roster: Vec::new(),
+            places: vec![0, 1],
+            revision: 0,
         };
         saved.validate(&o, 2, 2, host).unwrap();
         // (the saved level is the one named, or none is named)
@@ -3221,6 +3914,10 @@ mod tests {
                 serde_json::json!([{"host": "10.0.0.2", "engine": "0".repeat(64)}]),
             ),
             ("host", serde_json::json!("192.0.2.1")),
+            ("places", serde_json::json!([1, 2])),
+            ("places", serde_json::json!([0, 0])),
+            ("places", serde_json::json!([0, 2])),
+            ("places", serde_json::json!([0])),
         ] {
             let mut record = serde_json::to_value(&saved).unwrap();
             record[key] = value;
@@ -3251,9 +3948,37 @@ mod tests {
                 2
             ],
             drafts: 0,
+            places: vec![0, 1, 2],
             ..saved
         };
         three.validate(&o, 4, 2, host).unwrap();
+        // (#200: planned again without the second: two stages, the third machine's place kept)
+        let mut left = three.clone();
+        left.ranges = vec![[0, 2], [2, 4]];
+        (left.bytes, left.limits) = (vec![1, 1], vec![2, 2]);
+        left.nodes.remove(1);
+        left.peers.remove(0);
+        assert!(left.validate(&o, 4, 2, host).is_err(), "three places");
+        left.places = vec![0, 2];
+        left.validate(&o, 4, 2, host).unwrap();
+        // (a roster is of every machine, in order, the first the only one without an address)
+        let machine = |place: u32, remote: Option<&Remote>| Machine {
+            place,
+            node: "a".into(),
+            member: Member::default(),
+            remote: remote.cloned(),
+        };
+        let far = &three.peers[0];
+        left.roster = vec![
+            machine(0, None),
+            machine(1, Some(far)),
+            machine(2, Some(far)),
+        ];
+        left.validate(&o, 4, 2, host).unwrap();
+        left.roster[1].remote = None;
+        assert!(left.validate(&o, 4, 2, host).is_err());
+        left.roster.truncate(1);
+        assert!(left.validate(&o, 4, 2, host).is_err());
         assert!(three.validate(&o, 5, 2, host).is_err());
         let mut short = serde_json::to_value(&three).unwrap();
         short["peers"] = serde_json::json!([]);

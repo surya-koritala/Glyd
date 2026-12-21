@@ -2,9 +2,9 @@
 use crate::cluster::{self, Command, Config, Paths, Reply, Result, role_label, security};
 use starlings_protocol::NodeId;
 use starlings_security::{
-    AdminListener, Authority, Identity, Invitation, InvitationIssuer, ListenerBudget, PeerListener,
-    PendingEnrollment, PrivateDir, RegistryClient, RegistryFence, RegistryRequest, Role, StateLock,
-    heartbeat_delay,
+    AdminListener, Authority, Identity, Invitation, InvitationIssuer, ListenerBudget, Notice,
+    PeerListener, PendingEnrollment, PrivateDir, RegistryClient, RegistryFence, RegistryRequest,
+    Role, StateLock, heartbeat_delay,
 };
 use std::{
     collections::BTreeMap,
@@ -40,6 +40,29 @@ struct Pipeline {
     /// Each stage's control request sequence: increasing across requests and restarts (it
     /// starts at the clock's microseconds), one request applied at a time.
     sequences: Arc<Vec<std::sync::Mutex<u64>>>,
+}
+impl Pipeline {
+    /// Each stage's first control sequence: the clock's microseconds.
+    fn sequences(stages: usize) -> Arc<Vec<std::sync::Mutex<u64>>> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as u64);
+        Arc::new((0..stages).map(|_| std::sync::Mutex::new(now)).collect())
+    }
+    /// #200: another plan of the same model at the same address, from the next request on; a
+    /// request that runs keeps the one it began with.
+    fn replace(&mut self, config: crate::routes::PipelineRoute) -> Result<()> {
+        if config.listen != self.config.listen
+            || config.plan.cluster_id != self.config.plan.cluster_id
+            || config.plan.manifest_digest != self.config.plan.manifest_digest
+            || config.stages[0].more_data.len() != self.config.stages[0].more_data.len()
+        {
+            return Err("PIPELINE_REFUSED: another cluster, model, address or sessions".into());
+        }
+        self.sequences = Self::sequences(config.stages.len());
+        self.config = config;
+        Ok(())
+    }
 }
 struct Route {
     config: crate::routes::CoordinatorRoute,
@@ -276,6 +299,20 @@ impl Runtime {
                 Reply::ok(
                     "ROUTE_ACTIVE",
                     "Explicitly approved fixed client route enabled".into(),
+                )
+            }
+            Command::Pipeline { config, approved } => {
+                config.validate(&approved).map_err(security)?;
+                if self.draining {
+                    return Err("ADMISSION_CLOSED".into());
+                }
+                self.pipeline
+                    .as_mut()
+                    .ok_or("PIPELINE_REQUIRED")?
+                    .replace(*config)?;
+                Reply::ok(
+                    "PIPELINE_ACTIVE",
+                    "The approved plan serves from the next request on".into(),
                 )
             }
             Command::Service if self.stage.is_some() => Reply::ok(
@@ -665,6 +702,11 @@ pub fn run(
                 config.source,
             )
             .map_err(security)?;
+        // (#582: the cluster's plan, a later one than this machine holds)
+        if config.role == Role::Worker {
+            let held = Notice::load(lock.directory()).map_err(security)?;
+            client.ask_notice(held.map_or(0, |n| n.revision.0));
+        }
         registry = Some(client);
         None
     };
@@ -828,19 +870,7 @@ fn serve(
                 sessions: Arc::new(crate::pipeline::Sessions::new(
                     route.stages[0].more_data.len() + 1,
                 )),
-                sequences: Arc::new(
-                    route
-                        .stages
-                        .iter()
-                        .map(|_| {
-                            std::sync::Mutex::new(
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_or(0, |d| d.as_micros() as u64),
-                            )
-                        })
-                        .collect(),
-                ),
+                sequences: Pipeline::sequences(route.stages.len()),
                 config: *route,
             });
         }
@@ -861,6 +891,7 @@ fn serve(
     if let Some(mut registry) = runtime.registry.take() {
         let failed = registry_failed.clone();
         let stopped = signal.clone();
+        let kept = PrivateDir::open(&paths.state).map_err(|_| "PRIVATE_STATE_REQUIRED")?;
         let resource_identity = (runtime.config.role == Role::Worker)
             .then_some((runtime.config.node, runtime.config.cluster));
         let memory = Arc::new(Mutex::new(None));
@@ -936,6 +967,16 @@ fn serve(
                             #[cfg(feature = "test-backend")]
                             let _ = writeln!(std::io::stderr(), "REGISTRY_HEARTBEAT_FAILED reason={_error:?}");
                         });
+                        // (#582: kept for the `join` that runs this daemon, which acts on it)
+                        if let Some(notice) = registry.take_notice() {
+                            match notice.save(&kept) {
+                                Ok(()) => println!("PLAN_RECEIVED revision={}", notice.revision.0),
+                                Err(error) => {
+                                    eprintln!("PLAN_NOT_KEPT reason={error:?}");
+                                    registry.ask_notice(notice.revision.0 - 1);
+                                }
+                            }
+                        }
                         if heartbeat == Err(starlings_security::Error::ReenrollmentRequired) {
                             eprintln!("REENROLLMENT_REQUIRED: registry counter is stale; use a new state directory and enroll again");
                         }
