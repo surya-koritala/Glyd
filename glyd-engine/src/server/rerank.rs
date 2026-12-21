@@ -404,20 +404,24 @@ fn label_scores(sh: &Shared, tx: &Sender<Job>, req: &Req, v: &Value) -> std::res
         }
         _ => return Err(bad(format!("items: a text, or a list of 1 to {MAX_SCORE_ITEMS} texts or lists of token ids"))),
     };
-    // (the labels: one list for every item, or a list an item)
+    // (the labels: one list for every item, or a list an item; a list's length is held to `MAX_LABELS` before it is read or copied, so a long list
+    // is never made a list an item)
+    let one_list = |x: &Value| -> std::result::Result<Vec<u32>, (u16, String)> {
+        match x.as_array().map(|a| a.len()) {
+            Some(n) if n == 0 || n > MAX_LABELS => Err(bad(format!("label_token_ids: {n} tokens in a list, where a list has 1 to {MAX_LABELS}"))),
+            _ => ids_of(x, "label_token_ids"),
+        }
+    };
     let labels: Vec<Vec<u32>> = match v.get("label_token_ids") {
         Some(Value::Array(a)) if a.iter().all(|x| matches!(x, Value::Array(_))) && !a.is_empty() => {
             if a.len() != items.len() {
                 return Err(bad(format!("label_token_ids has {} lists for {} items: one list for all, or one an item", a.len(), items.len())));
             }
-            a.iter().map(|x| ids_of(x, "label_token_ids")).collect::<std::result::Result<_, _>>()?
+            a.iter().map(&one_list).collect::<std::result::Result<_, _>>()?
         }
-        Some(x) => vec![ids_of(x, "label_token_ids")?; items.len()],
+        Some(x) => vec![one_list(x)?; items.len()],
         None => unreachable!("asked where the request names them"),
     };
-    if let Some(l) = labels.iter().find(|l| l.is_empty() || l.len() > MAX_LABELS) {
-        return Err(bad(format!("label_token_ids: {} tokens in a list, where a list has 1 to {MAX_LABELS}", l.len())));
-    }
     let softmax = flag(v, "apply_softmax", false)?;
     let item_first = flag(v, "item_first", false)?;
     let with_lps = flag(v, "return_token_logprobs", false)?;

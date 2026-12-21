@@ -7465,6 +7465,8 @@ pub(crate) mod tests {
             (r#"{"query":[3],"items":[[9]],"label_token_ids":[4000000]}"#.to_string(), "not in the vocabulary"),
             (r#"{"query":[3],"items":[[9]],"label_token_ids":[]}"#.to_string(), "where a list has 1 to 256"),
             (r#"{"items":[[9]],"label_token_ids":[1]}"#.to_string(), "query: the text"),
+            (format!(r#"{{"query":[3],"items":[[9],[8]],"label_token_ids":{:?}}}"#, vec![1u32; 257]), "257 tokens in a list, where a list has 1 to 256"),
+            (format!(r#"{{"query":[3],"items":[[9]],"label_token_ids":[{:?}]}}"#, vec![1u32; 300]), "300 tokens in a list"),
             (r#"{"query":[3],"items":[],"label_token_ids":[1]}"#.to_string(), "items: a text"),
             (r#"{"query":[3],"items":[[9]],"label_token_ids":[1],"query_embed_overrides":[[0.5]]}"#.to_string(), "embedding overrides are not served"),
             (
