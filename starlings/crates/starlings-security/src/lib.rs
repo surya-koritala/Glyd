@@ -26,7 +26,7 @@ pub use registry::{
     RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView, RouteSummary,
     heartbeat_delay,
 };
-pub use standby::{Copy as CoordinatorCopy, SILENT, Standing};
+pub use standby::{Copy as CoordinatorCopy, Duty, SILENT, Standing};
 mod transport;
 pub use runtime::StateLock;
 

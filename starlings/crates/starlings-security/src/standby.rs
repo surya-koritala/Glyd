@@ -240,6 +240,12 @@ pub(crate) fn standby_of(database: &Connection) -> Result<Option<NodeId>> {
         .map(|node| node.parse().map_err(|_| Error::Storage))
         .transpose()
 }
+/// The worker on this coordinator's own machine, as the operator's program named it.
+pub(crate) fn here(database: &Connection) -> Result<Option<NodeId>> {
+    setting(database, "here")?
+        .map(|node| node.parse().map_err(|_| Error::Storage))
+        .transpose()
+}
 /// The machines that take work: enrolled workers, none revoked.
 pub(crate) fn machines(database: &Connection) -> Result<usize> {
     let mut query = database.prepare_cached(
@@ -368,18 +374,34 @@ pub enum Standing {
     Superseded,
 }
 
+/// What a node's machine does for the cluster beside its work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Duty {
+    Coordinator,
+    Standby,
+}
+
 impl Authority {
     /// The worker `node` is to hold a copy of this coordinator from now on: each of its
     /// heartbeats that asks for one is given it where it changed. It can do then all that this
-    /// machine can, so naming it is the operator's to do.
-    pub fn name_standby(&self, node: NodeId) -> Result<()> {
+    /// machine can, so naming it is the operator's to do. `here` is the worker on this machine.
+    pub fn name_standby(&self, here: NodeId, node: NodeId) -> Result<()> {
         let mut state = self.access.lock()?;
-        let member = state.member(node)?;
-        state.credential(&member)?;
-        if member.role != Role::Worker {
+        for worker in [here, node] {
+            let member = state.member(worker)?;
+            state.credential(&member)?;
+            if member.role != Role::Worker || here == node {
+                return Err(Error::Denied);
+            }
+        }
+        // (a standby that waits names none: it is one)
+        if state.registry.as_ref().is_some_and(|r| r.waiting.is_some()) {
             return Err(Error::Denied);
         }
-        state.database.execute("INSERT INTO settings VALUES ('standby',?1) ON CONFLICT(name) DO UPDATE SET value=excluded.value", [node.to_string()])?;
+        for (name, node) in [("here", here), ("standby", node)] {
+            state.database.execute("INSERT INTO settings VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value", [name.to_owned(), node.to_string()])?;
+        }
         if let Some(registry) = &mut state.registry {
             registry.standby = Some(node);
         }
@@ -510,8 +532,8 @@ impl Authority {
         registry.waiting = None;
         Ok(Some(epoch))
     }
-    /// What this coordinator is now, and its standby where it has one.
-    pub fn standing(&self) -> Result<(Standing, Option<NodeId>)> {
+    /// What this coordinator is now, its standby where it has one, and whether it may place work.
+    pub fn standing(&self) -> Result<(Standing, Option<NodeId>, bool)> {
         let state = self.access.lock()?;
         let registry = state.registry.as_ref().ok_or(Error::Denied)?;
         let standing = if registry.waiting.is_some() {
@@ -521,7 +543,7 @@ impl Authority {
         } else {
             Standing::Acting
         };
-        Ok((standing, registry.standby))
+        Ok((standing, registry.standby, registry.places(Instant::now())))
     }
 }
 
@@ -605,7 +627,7 @@ mod tests {
             assert!(online(machine));
         }
         assert!(places(&authority), "no standby: nothing to count");
-        authority.name_standby(nodes[1]).unwrap();
+        authority.name_standby(nodes[0], nodes[1]).unwrap();
         Cluster {
             _temp: temp,
             root,
@@ -644,7 +666,10 @@ mod tests {
         };
         c.authority.publish_notice(notice.clone()).unwrap();
         c.authority.keep_text("the machines' addresses").unwrap();
-        assert_eq!(c.authority.name_standby(c.client), Err(Error::Denied));
+        assert_eq!(
+            c.authority.name_standby(c.nodes[0], c.client),
+            Err(Error::Denied)
+        );
 
         c.machines[0].ask_copy(String::new());
         ask(&mut c.machines[0], &c.authority).unwrap();
@@ -658,7 +683,7 @@ mod tests {
         assert_eq!(standby.hold(&copy), Err(Error::Denied), "not waiting yet");
         standby.stand_by().unwrap();
         assert_eq!(
-            standby.standing().unwrap(),
+            standby.standing().map(|(s, node, _)| (s, node)).unwrap(),
             (Standing::Waiting, Some(c.nodes[1]))
         );
         assert_eq!(standby.identity().node(), c.authority.identity().node());

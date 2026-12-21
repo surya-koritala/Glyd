@@ -220,6 +220,14 @@ pub enum Command {
     PublishPlan {
         notice: Box<starlings_security::Notice>,
     },
+    /// #582: the worker `node`'s machine holds a copy of this coordinator from now on, to go on
+    /// in its place, with `text` for the program that runs there; `here` is this machine's worker.
+    Standby {
+        here: NodeId,
+        node: NodeId,
+        text: String,
+    },
+    Standing,
     Drain,
     Stop,
     Leave,
@@ -413,6 +421,21 @@ pub fn run(args: &[OsString]) -> Result<()> {
         };
         return crate::daemon::run(paths, None, Some(launch), ui);
     }
+    // #582: the coordinator of a standby: it waits with the copy in FILE, which the worker of this
+    // machine keeps up to date, and goes on in the coordinator's place once most machines have
+    // lost it.
+    if let [cmd, flag, file] = args
+        && cmd == "daemon"
+        && flag == "--standby"
+    {
+        absolute(Path::new(file))?;
+        return crate::daemon::run(
+            paths,
+            None,
+            Some(crate::daemon::Launch::Standby(PathBuf::from(file))),
+            ui,
+        );
+    }
     if let [cmd, flag, ip] = args
         && cmd == "daemon"
         && flag == "--mdns"
@@ -535,6 +558,22 @@ pub fn run(args: &[OsString]) -> Result<()> {
             Command::PublishPlan {
                 notice: Box::new(read(&files, &name)?),
             }
+        }
+        [cmd, here, standby, file] if cmd == "standby" => {
+            let (files, name) = private_parent(Path::new(file))?;
+            Command::Standby {
+                here: node(here)?,
+                node: node(standby)?,
+                text: read(&files, &name)?,
+            }
+        }
+        [cmd] if cmd == "standing" => Command::Standing,
+        [cmd, file, listen] if cmd == "stand-by" => {
+            return stand_by(
+                paths,
+                Path::new(file),
+                listen.to_str().ok_or(USAGE)?.parse().map_err(|_| USAGE)?,
+            );
         }
         [cmd, held] if cmd == "await-plan" => {
             return await_plan(
@@ -893,6 +932,56 @@ fn await_plan(paths: Paths, held: u64) -> Result<()> {
         std::thread::sleep(starlings_security::heartbeat_delay());
     }
     Err("PLAN_TIMEOUT: the first machine sent no plan".into())
+}
+/// The coordinator of a standby (#582), as `init` makes one, of the copy in `file`; the daemon
+/// waits with it (`daemon --standby FILE`).
+fn stand_by(paths: Paths, file: &Path, listen: SocketAddr) -> Result<()> {
+    if !starlings_security::network::local_address(listen, true) {
+        return Err("INVALID_CONFIG: choose the machine's concrete LAN or loopback IP".into());
+    }
+    let copy = coordinator_copy(file)?;
+    let lock = paths.lock_new()?;
+    if paths.state.join("config.json").exists() {
+        return Err("ALREADY_INITIALIZED: use a separate state directory".into());
+    }
+    paths.cache()?;
+    let authority = Authority::create_from(&paths.state, &copy).map_err(security)?;
+    let identity = authority.identity();
+    Config {
+        version: Version,
+        role: Role::Coordinator,
+        cluster: identity.cluster(),
+        node: identity.node(),
+        listen: Some(listen),
+        additional_listen: Vec::new(),
+        routes: Vec::new(),
+        source: None,
+        cache_dir: paths.cache,
+    }
+    .save(lock.directory())?;
+    acknowledgement(
+        std::io::stdout().lock(),
+        format_args!("STANDBY_READY: node={}", identity.node()),
+    )
+}
+/// The coordinator's copy a standby's worker keeps in its state directory (#582): larger than one
+/// record, and bounded where it is read.
+pub const COPY_FILE: &str = "coordinator-copy.json";
+/// Written by the coordinator of a standby once it goes on (its new epoch).
+pub const TAKEN_FILE: &str = "took-over.json";
+pub fn coordinator_copy(file: &Path) -> Result<starlings_security::CoordinatorCopy> {
+    starlings_security::CoordinatorCopy::read(&copy_bytes(file)?).map_err(security)
+}
+pub fn copy_bytes(file: &Path) -> Result<Vec<u8>> {
+    let (directory, name) = private_parent(file)?;
+    let mut bytes = Vec::new();
+    directory
+        .open_file(&name)
+        .map_err(security_fs)?
+        .take(2 << 20)
+        .read_to_end(&mut bytes)
+        .map_err(storage)?;
+    Ok(bytes)
 }
 fn routes(paths: Paths, args: &[OsString]) -> Result<()> {
     let mut routes = Vec::new();

@@ -47,6 +47,10 @@ pub struct NodeSummary {
     pub status: NodeStatus,
     pub schedulable: bool,
     pub fresh_links: usize,
+    /// Where the cluster has a standby (#582): whether this node's machine coordinates, or stands
+    /// by to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duty: Option<crate::standby::Duty>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -623,6 +627,7 @@ impl Authority {
         let state = self.access.lock()?;
         let registry = state.registry.as_ref().ok_or(Error::Denied)?;
         let now = Instant::now();
+        let here = crate::standby::here(&state.database)?;
         let mut query = state.database.prepare("SELECT record,EXISTS(SELECT 1 FROM revoked WHERE revoked.node=members.node) FROM members ORDER BY node")?;
         let mut nodes = Vec::new();
         for row in query.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?)))? {
@@ -670,6 +675,15 @@ impl Authority {
                 } else {
                     0
                 },
+                duty: registry.standby.and_then(|standby| {
+                    if member.node == standby {
+                        Some(crate::standby::Duty::Standby)
+                    } else if Some(member.node) == here {
+                        Some(crate::standby::Duty::Coordinator)
+                    } else {
+                        None
+                    }
+                }),
             });
         }
         Ok(nodes)
