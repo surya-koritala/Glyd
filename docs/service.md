@@ -107,6 +107,9 @@ memory and not from the disk. Where the budget is full, the model that has slept
 whether its files are locked in memory or only kept as the system's file cache keeps them, where the account may not lock that much), and the
 `ready` event of the load that wakes it says how long it slept. A model that is stopped by name, deleted, or unloaded to make room for another does
 not sleep. Linux and macOS; on Windows the flag holds nothing.
+The service's `/metrics` has the models asleep (`glyd_service_models_sleeping`), the memory that holds them (`glyd_service_sleep_bytes`, of
+`glyd_service_sleep_memory_bytes`), and the loads of models that slept: how many and their seconds (`glyd_service_wake_seconds_count` and `_sum`)
+and the last one's (`glyd_service_last_wake_seconds`). `glyd ps` lists what sleeps under the loaded models, and says how long the last wake took.
 
 ## Replicas of a model
 

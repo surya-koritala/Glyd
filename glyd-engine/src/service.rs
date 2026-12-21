@@ -1369,6 +1369,10 @@ struct State {
     leases: u64,
     /// The models that sleep, the longest asleep first (`Pool::with_sleep`).
     sleeping: Vec<Sleeper>,
+    /// The loads of a model that slept (its wakes): how many, the seconds they took in all, and the last one's (#451: `/metrics`, `glyd ps`).
+    wakes: u64,
+    wake_secs: f64,
+    wake_last: Option<f64>,
     /// What each replica's server last said of its load, and when (`Pool::replica_for`), by its key.
     seen: std::collections::HashMap<String, (Instant, Seen)>,
 }
@@ -1824,6 +1828,10 @@ impl Pool {
                 let ctx = reduced.map(|(from, to)| serde_json::json!({"from": from, "to": to}));
                 // (a model that slept is awake: its server holds the weights now, and the memory that held its files is given back)
                 let slept = st.sleeping.iter().position(|s| s.key == key).map(|i| st.sleeping.remove(i));
+                if slept.is_some() {
+                    let took = t0.elapsed().as_secs_f64();
+                    (st.wakes, st.wake_secs, st.wake_last) = (st.wakes + 1, st.wake_secs + took, Some(took));
+                }
                 self.events.emit(
                     "ready",
                     &spec.name,
@@ -2081,6 +2089,7 @@ impl Pool {
             "service": "glyd", "version": env!("CARGO_PKG_VERSION"), "port": port, "up_secs": self.started.elapsed().as_secs(),
             "keep_alive_secs": self.cfg.keep_alive.map(|k| k.as_secs()), "max_loaded": self.cfg.max_loaded, "gpu_free_bytes": self.probe.free_bytes(), "models": models,
             "sleep_memory_bytes": self.sleep_budget,
+            "wakes": st.wakes, "wake_secs_total": st.wake_secs, "last_wake_secs": st.wake_last,
             "sleeping": st.sleeping.iter().map(|s| serde_json::json!({
                 "name": s.name, "model": s.key, "bytes": s.bytes, "asleep_secs": now.duration_since(s.since).as_secs(),
                 "locked": s.files.iter().all(crate::os::HeldFile::locked),
@@ -2091,6 +2100,20 @@ impl Pool {
 
     pub fn loaded(&self) -> Vec<String> {
         self.lock().entries.iter().map(|e| e.spec.name.clone()).collect()
+    }
+
+    /// The models that sleep and what they hold of the computer's memory, the budget they sleep within, and their wakes (how many, the seconds
+    /// they took in all, the last one's): the service's metrics.
+    pub fn sleep_figures(&self) -> SleepFigures {
+        let st = self.lock();
+        SleepFigures {
+            sleeping: st.sleeping.len(),
+            bytes: st.sleeping.iter().map(|s| s.bytes).sum(),
+            budget: self.sleep_budget,
+            wakes: st.wakes,
+            wake_secs: st.wake_secs,
+            wake_last: st.wake_last,
+        }
     }
 
     /// A request's word to unload the model with this key now (`keep_alive: 0` and no prompt): Some(true) where it was unloaded, Some(false) where it stays (a
@@ -2853,6 +2876,45 @@ fn asked_name(body: &[u8]) -> String {
     model_of(body).filter(|m| !m.is_empty()).or_else(|| name_of(body)).unwrap_or_default()
 }
 
+/// `Pool::sleep_figures`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SleepFigures {
+    pub sleeping: usize,
+    pub bytes: u64,
+    pub budget: u64,
+    pub wakes: u64,
+    pub wake_secs: f64,
+    pub wake_last: Option<f64>,
+}
+
+impl SleepFigures {
+    /// The figures as Prometheus text: the models asleep and the memory that holds them, the budget, the wakes counted and their seconds (a summary's
+    /// `_count` and `_sum`: the mean wake is one over the other), and the last wake's seconds once there was one.
+    pub fn metrics(&self) -> String {
+        let one = |name: &str, help: &str, value: String| format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n");
+        let mut o = String::new();
+        o.push_str(&one(
+            "glyd_service_models_sleeping",
+            "Models that sleep: unloaded from the GPU, their weights held in the computer's memory.",
+            self.sleeping.to_string(),
+        ));
+        o.push_str(&one("glyd_service_sleep_bytes", "Bytes of the computer's memory that hold the sleeping models' weights.", self.bytes.to_string()));
+        o.push_str(&one(
+            "glyd_service_sleep_memory_bytes",
+            "The memory models may sleep in (--sleep-memory); 0: models do not sleep.",
+            self.budget.to_string(),
+        ));
+        o.push_str(
+            "# HELP glyd_service_wake_seconds The loads of models that slept: how many and the seconds they took.\n# TYPE glyd_service_wake_seconds summary\n",
+        );
+        o.push_str(&format!("glyd_service_wake_seconds_count {}\nglyd_service_wake_seconds_sum {}\n", self.wakes, self.wake_secs));
+        if let Some(last) = self.wake_last {
+            o.push_str(&one("glyd_service_last_wake_seconds", "The seconds the last load of a model that slept took.", last.to_string()));
+        }
+        o
+    }
+}
+
 impl Server {
     /// The service's metrics: its own state (what is loaded, draining, the requests in flight and refused); a model's tokens and latencies are on that model's own server.
     fn metrics(&self) -> String {
@@ -2861,6 +2923,7 @@ impl Server {
             "# HELP glyd_service_models_loaded Models the service holds loaded now.\n# TYPE glyd_service_models_loaded gauge\nglyd_service_models_loaded {}\n",
             self.pool.loaded().len()
         ));
+        o.push_str(&self.pool.sleep_figures().metrics());
         o
     }
 
@@ -4500,6 +4563,33 @@ fn service_key(a: &Args) -> Option<String> {
 }
 
 /// `glyd ps [--port N] [--json]`: what the service holds.
+/// `glyd ps`'s lines for the models that sleep (the service's status, `sleeping`): each one's name, how long it has slept and the memory that holds
+/// it (and where that memory is not locked, so the system may page it out); then the wakes so far and the last one's time. None where none sleeps
+/// and none woke.
+fn sleeping_lines(v: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64);
+    let sleeping = v["sleeping"].as_array().cloned().unwrap_or_default();
+    if !sleeping.is_empty() {
+        let total: u64 = sleeping.iter().filter_map(|s| s["bytes"].as_u64()).sum();
+        let budget = v["sleep_memory_bytes"].as_u64().map_or(String::new(), |b| format!(" of {}", gib(b)));
+        out.push(format!("Asleep (off the GPU, their weights held in the computer's memory: {}{budget}):", gib(total)));
+        for s in &sleeping {
+            out.push(format!(
+                "  {}  asleep {}  {}{}",
+                s["name"].as_str().unwrap_or(""),
+                human(Duration::from_secs(s["asleep_secs"].as_u64().unwrap_or(0))),
+                gib(s["bytes"].as_u64().unwrap_or(0)),
+                if s["locked"] == serde_json::Value::Bool(false) { "  (not locked: the system may page it out)" } else { "" }
+            ));
+        }
+    }
+    if let (Some(n), Some(last)) = (v["wakes"].as_u64().filter(|&n| n > 0), v["last_wake_secs"].as_f64()) {
+        out.push(format!("Woken {n} time{}: the last load from sleep took {last:.1} s.", if n == 1 { "" } else { "s" }));
+    }
+    out
+}
+
 pub fn ps(a: &Args) -> i32 {
     let port = match port_of(a) {
         Ok(p) => p,
@@ -4556,8 +4646,10 @@ pub fn ps(a: &Args) -> i32 {
     if let Some(l) = crate::update_check::staged_line() {
         println!("{l}");
     }
+    let asleep = sleeping_lines(&v);
     if models.is_empty() {
         println!("No model is loaded: the first request that names one loads it.");
+        asleep.iter().for_each(|l| println!("{l}"));
         return 0;
     }
     let w = models.iter().map(|m| m["name"].as_str().unwrap_or("").len()).max().unwrap_or(4).max(4);
@@ -4579,6 +4671,7 @@ pub fn ps(a: &Args) -> i32 {
             }
         );
     }
+    asleep.iter().for_each(|l| println!("{l}"));
     // (GPU memory another program took while a model is served, as its server says it; and a model loaded at a shorter context than it was to have)
     for m in &models {
         if m["answering"] == serde_json::Value::Bool(false) {
@@ -6356,6 +6449,19 @@ pub(crate) mod tests {
         let (f, p) = made(7 << 20);
         used(&p, "a/x");
         assert_eq!((sleeping(&p), p.status("a/x"), p.is_loaded("a/x")), (vec!["a/x".to_string()], "sleeping", false));
+        // (#451: the figures the service's /metrics and `glyd ps` say of it)
+        let fig = p.sleep_figures();
+        assert_eq!((fig.sleeping, fig.wakes, fig.wake_last), (1, 0, None), "{fig:?}");
+        assert!(fig.bytes > 0 && fig.budget > 0, "{fig:?}");
+        let text = fig.metrics();
+        assert!(
+            text.contains("glyd_service_models_sleeping 1\n")
+                && text.contains("glyd_service_wake_seconds_count 0\n")
+                && !text.contains("glyd_service_last_wake_seconds "),
+            "{text}"
+        );
+        let lines = sleeping_lines(&serde_json::from_str(&p.status_json(0)).unwrap());
+        assert!(lines.len() == 2 && lines[0].starts_with("Asleep (off the GPU") && lines[1].contains("a/x") && lines[1].contains("asleep"), "{lines:?}");
         used(&p, "a/y");
         assert_eq!(sleeping(&p), ["a/x", "a/y"]);
         used(&p, "a/z");
@@ -6363,6 +6469,16 @@ pub(crate) mod tests {
         // asked for again: awake while it is loaded, and asleep again when it is idle
         let l = p.acquire(&spec("a/y")).unwrap();
         assert_eq!((sleeping(&p), p.status("a/y")), (vec!["a/z".to_string()], "loaded"));
+        // (a load of a model that slept is a wake, counted and timed)
+        let fig = p.sleep_figures();
+        assert!(fig.wakes == 1 && fig.wake_last.is_some(), "{fig:?}");
+        assert!(
+            fig.metrics().contains("glyd_service_wake_seconds_count 1\n") && fig.metrics().contains("glyd_service_last_wake_seconds "),
+            "{}",
+            fig.metrics()
+        );
+        let woke = sleeping_lines(&serde_json::from_str(&p.status_json(0)).unwrap());
+        assert!(woke.last().is_some_and(|l| l.starts_with("Woken 1 time: the last load from sleep took")), "{woke:?}");
         p.release(l);
         p.reap();
         assert_eq!(sleeping(&p), ["a/z", "a/y"]);
