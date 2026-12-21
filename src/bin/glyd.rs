@@ -414,7 +414,20 @@ fn on_lost_output() {
     }));
 }
 
-fn main() -> io::Result<()> {
+/// The program: `run`, and what it could not do said in words on standard error with status 1 (it was Rust's own print of the error,
+/// `Error: Os { code: 2, kind: NotFound, ... }`: `glyd version` said that). A first word that is no file and no command is named as that.
+fn main() {
+    if let Err(e) = run() {
+        let first = env::args().nth(1).filter(|a| !a.starts_with('-'));
+        match first.filter(|a| e.kind() == io::ErrorKind::NotFound && !Path::new(a).exists()) {
+            Some(a) => eprintln!("glyd: {a}: no such file, and not a command of glyd (glyd --help lists the commands; glyd --version says the version)"),
+            None => eprintln!("glyd: {e}"),
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run() -> io::Result<()> {
     on_lost_output();
     let mut args: Vec<String> = env::args().collect();
     // `glyd compress` and `glyd decompress` are the file codec's commands by name (`-c` and `-d`); a file of those names (./compress) is still taken as a file
