@@ -1,1 +1,0 @@
-- `glyd cluster`: the link probe no longer refuses to run from a program file over 128 MiB (every release's engine build is about 260 to 270 MB, so the probe failed there each time). The program's digest is read in pieces with no size limit, once per process.

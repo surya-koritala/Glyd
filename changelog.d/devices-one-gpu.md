@@ -1,1 +1,0 @@
-- `--devices N` is honoured for a model that fits one GPU: `glyd serve MODEL --devices 2` runs on GPU 2 (it ran on the GPU with the most free memory, whatever the flag said), so the replicas of a model (`replicas = N`) each run on their own GPU. A GPU the driver does not show is refused in words.

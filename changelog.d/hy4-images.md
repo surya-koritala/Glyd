@@ -1,1 +1,0 @@
-- Hy4 reads images: its vision tower (a learned position table resized to the image, layers over the whole image) and its merger, whose rows end each line of the image with a token of their own, are read from the release's config, and an image's tokens take their rows and columns as positions in the text. An image part of a chat on the OpenAI, Anthropic or Ollama API is answered.

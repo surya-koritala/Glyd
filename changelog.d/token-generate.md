@@ -1,1 +1,0 @@
-- `POST /inference/v1/generate`: token ids in, token ids out, in the shape of vLLM's route of that name, for a router whose own tier renders the prompt (Dynamo, SMG): `token_ids`, `sampling_params`, `output_mode` `tokens` or `text`. Not yet: a stream of it, `derender`, multimodal features.

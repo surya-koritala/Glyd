@@ -1,1 +1,0 @@
-- `glyd service`: a stream goes on where every loaded replica has just ended too: a replica that takes no connection is not counted as a resend, and the request waits a few seconds for one to be loaded again. Found by ending both replicas mid-reply on a real GPU.

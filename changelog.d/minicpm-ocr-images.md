@@ -1,1 +1,0 @@
-- MiniCPM-OCR reads images: its SigLIP vision tower runs in the release's "4x" mode (no window merge, a token for each block of 2 x 2 patches) with the merger into the text model, an image is cut into a thumbnail and slices as the release's processor cuts it, and the marks around it are the tokenizer's. An image part of a chat on the OpenAI, Anthropic or Ollama API is answered.

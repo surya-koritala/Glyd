@@ -1,1 +1,0 @@
-- The family Aleph-Alpha renamed from Kolibri to Bienenelfe is called Bienenelfe in the README's table, the guide and the GGUF reader's messages. Both Hub ids, `Aleph-Alpha/Kolibri-1` and `Aleph-Alpha/Bienenelfe-1`, keep working; the architecture is still `kolibri1`.

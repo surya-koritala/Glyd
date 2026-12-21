@@ -1,1 +1,0 @@
-- `glyd cluster` refuses a stage whose boundary would not fit a step's message (a total width past 2^20, or a prefill chunk past 64 MiB) when the stage starts, instead of failing every request; the range worker refuses token ids past the vocabulary or past 32 bits rather than cutting them; a release named by another machine's code is printed escaped.

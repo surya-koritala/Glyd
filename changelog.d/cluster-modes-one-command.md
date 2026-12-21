@@ -1,1 +1,0 @@
-- `glyd cluster up` and `join`: the note about model files that their group or others may write gives one command that takes the write away from all of them (their folders first, then the folders' own files of your account, following no link), where it named six paths at a time and took several starts to clear.

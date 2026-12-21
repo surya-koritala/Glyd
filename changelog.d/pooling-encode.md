@@ -1,1 +1,0 @@
-- An embedding model's vectors are also served at vLLM's `POST /pooling` and SGLang's `POST /encode`, each in its own server's answer form. They were answered 501.

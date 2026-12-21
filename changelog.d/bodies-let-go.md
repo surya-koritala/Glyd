@@ -1,1 +1,0 @@
-- A request's body is let go once its route has read it, and what it held of the server's and its address's share of request bodies is given back then, not when the answer ends: a long reply no longer holds its request's body against the next requests of the same address.
