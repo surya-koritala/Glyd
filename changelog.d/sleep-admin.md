@@ -1,0 +1,1 @@
+- `glyd service sleep MODEL` puts a loaded model to sleep now, and `glyd service wake MODEL` loads it again and says how long that took (`POST /v1/glyd/sleep`, `/v1/glyd/wake`).
