@@ -1,0 +1,1 @@
+- `glyd cluster up`: the plan reaches the other machines over the cluster's own authenticated connection once all are approved, so there is no plan code to paste; each machine still checks it against its own engine's plan and asks before it serves its layers (`--yes` skips it).

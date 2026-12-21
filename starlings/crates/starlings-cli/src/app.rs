@@ -384,6 +384,9 @@ pub(crate) fn help() {
     println!(
         "Private link snapshot: cluster links-record NODE NEW_PRIVATE_JSONL (no probe activation)"
     );
+    println!(
+        "Cluster plan: cluster publish-plan PRIVATE_FILE (coordinator) | await-plan REVISION_HELD (a joined worker, before its daemon runs)"
+    );
     println!("Advisory placement: plan preview INPUT_JSON (no reservations or execution)");
     println!(
         "Offline prediction errors: plan calibrate INPUT_JSON (no collection or qualification)"
