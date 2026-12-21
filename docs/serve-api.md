@@ -2039,6 +2039,15 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" 'http://127.0.0.1:8238/v1/glyd/
   leaves the GPU is `stored` on `cpu`, and one the host tier lets go for room is `removed` from `cpu`.
 - The schema is part of `glyd-serve/1`: a change that breaks it is a new API version.
 
+The same events over ZeroMQ, as vLLM publishes its own (`--kv-events-zmq tcp://*:5557`, with the events on): a PUB socket, each batch a message of
+three frames, the topic, the batch's number as eight bytes (big-endian) and vLLM's `KVEventBatch` in MessagePack (`[ts, events]`; `BlockStored` with
+`block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name`; `BlockRemoved`; `AllBlocksCleared`). A router or
+indexer that reads vLLM's KV events (llm-d's) subscribes to it as to a vLLM pod. The topic is `kv@POD@MODEL` (the pod's `POD_IP`, `POD_NAME` or
+`HOSTNAME`, and the model's name) unless `--kv-events-topic` says another. A block's hash is the low 64 bits of its name; `medium` is `GPU` or `CPU`.
+The socket has no authentication (ZeroMQ's NULL mechanism, as vLLM's): bind it to an address only the router reaches. At most 64 subscribers, 8 of one address; one
+that does not read (1,000 messages or 64 MiB waiting), or that subscribes to no prefix of the topic within ten seconds, is dropped. vLLM's replay socket is not there: a subscriber that missed batches reads the HTTP route above, which says so
+(`gap`). Checked against libzmq 4.3.5 with a msgspec decoder of vLLM's shapes.
+
 ## The host tier of KV pages
 
 A conversation that goes idle leaves its KV blocks in the GPU's cache until another request needs the room. With the host tier, a block that leaves the GPU so

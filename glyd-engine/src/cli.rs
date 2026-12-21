@@ -1794,6 +1794,12 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         }
     };
     ui.borrow_mut().line(&line);
+    // (#203: the cache's events on a ZeroMQ PUB socket as vLLM publishes its own; the topic, unless given, is `kv@POD@MODEL`, as llm-d's subscriber
+    // filters them: the pod's address or name where a cluster gives one)
+    let kv_topic = a.flag("kv-events-topic").map(str::to_string).unwrap_or_else(|| {
+        let pod = ["POD_IP", "POD_NAME", "HOSTNAME"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_else(|| "glyd".to_string());
+        format!("kv@{pod}@{name}")
+    });
     let users = match users_of(a) {
         Ok(u) => u,
         Err(r) => return fail(ui, &r),
@@ -1986,6 +1992,21 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
             if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
                 ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
+            }
+            // (no sockets in the WebAssembly build, which has no server of this kind)
+            #[cfg(target_arch = "wasm32")]
+            let _ = &kv_topic;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(endpoint) = a.flag("kv-events-zmq") {
+                match crate::kv_zmq::publish(crate::runtime::context::Context::current(), endpoint, kv_topic.clone()) {
+                    Ok(at) => ui
+                        .borrow_mut()
+                        .line(&format!("The cache's events are published at tcp://{at} (ZeroMQ PUB, vLLM's KV event batches), topic {kv_topic}.")),
+                    Err(why) => {
+                        let fix = "Set GLYD_ENGINE_KV_EVENTS=1 and give a free endpoint: --kv-events-zmq tcp://*:5557";
+                        return fail(ui, &Refusal::new(format!("--kv-events-zmq {endpoint}: {why}"), fix));
+                    }
+                }
             }
             server::work_with(&mut sched, shared, &rx, &tx)
         }
