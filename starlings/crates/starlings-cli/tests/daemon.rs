@@ -6301,7 +6301,7 @@ fn kill_all_of(dir: &Path) {
 /// `Tamper::Lost`'s part once three machines serve: `join` starts machine 2 again.
 #[cfg(all(feature = "test-backend", unix))]
 fn lose_a_machine<P>(
-    peers: &mut Vec<(P, PathBuf)>,
+    peers: &mut [(P, PathBuf)],
     state: &Path,
     lost: &Path,
     up_log: &Path,
@@ -6498,7 +6498,7 @@ fn asker_token(
 /// again: served.
 #[cfg(all(feature = "test-backend", unix))]
 fn lone_restart<P>(
-    peers: &mut Vec<(P, PathBuf)>,
+    peers: &mut [(P, PathBuf)],
     peer_state: &Path,
     coordinator: &Path,
     own: &Path,
