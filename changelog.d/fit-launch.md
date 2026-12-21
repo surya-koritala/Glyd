@@ -1,0 +1,1 @@
+- `glyd fit` ends with the commands that run the plan as it is planned: `glyd serve` with the level, context, users and, over several GPUs, the cuts and the GPUs; `glyd cluster up` for `--cluster`; the Helm chart's values. They are in the JSON too (`launch`).
