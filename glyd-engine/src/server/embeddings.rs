@@ -410,7 +410,9 @@ fn pooling_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resu
     }
     let inputs = openai_inputs(v.get("input")).map_err(|m| (400, m))?;
     let p = pooled_of(sh, tx, req, spec, &v, inputs, &|width| ITEM + vector_bytes(width, false))?;
-    let mut out = String::with_capacity(p.vectors.len() * (ITEM + vector_bytes(spec.dims(), false)) + ENVELOPE);
+    // (the room the answer was counted at: each vector at the width the request asked for)
+    let width = p.vectors.first().map_or(0, Vec::len);
+    let mut out = String::with_capacity(p.vectors.len() * (ITEM + vector_bytes(width, false)) + ENVELOPE);
     out.push_str(&format!("{{\"id\":{},\"object\":\"list\",\"created\":{},\"model\":{},\"data\":[", jstr(&next_pool_id()), super::now(), jstr(&sh.name)));
     for (i, e) in p.vectors.iter().enumerate() {
         if i > 0 {
