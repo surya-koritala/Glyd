@@ -336,6 +336,141 @@ fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
     Ok((out, c))
 }
 
+/// vLLM's `POST /pooling` (#1089): an embedding model's pooled vectors under vLLM's pooling answer (`{"id": "pool-...", "object": "list", "data":
+/// [{"index", "object": "pooling", "data": [...]}], "usage"}`). The request is the embeddings route's (`input`, `dimensions`, `input_type`,
+/// `add_special_tokens`); `task` is `embed` or not given. vLLM's other tasks (a vector a token, a class a token, a plugin's) and its chat form
+/// (`messages`) are refused in words: Glyd pools an input to one vector.
+pub(super) fn pooling(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
+    send_answer(s, req.cors.as_str(), pooling_answer(sh, tx, req));
+}
+
+/// An embeddings request's body, its inputs' tokens and what they came to, and the vectors: what `/v1/embeddings`, `/pooling` and `/encode` share.
+/// `width`: the vector's length where the request cuts it (`dimensions`).
+struct Pooled {
+    vectors: Vec<Vec<f32>>,
+    used: usize,
+    counts: Vec<usize>,
+    counted: Counted,
+}
+
+fn pooled_of(
+    sh: &Shared,
+    tx: &Sender<Job>,
+    req: &Req,
+    spec: &Spec,
+    v: &Value,
+    inputs: Vec<Input>,
+    each: &dyn Fn(usize) -> usize,
+) -> std::result::Result<Pooled, (u16, String)> {
+    let dims = match v.get("dimensions") {
+        None | Some(Value::Null) => None,
+        Some(d) => Some(spec.cut_check(d.as_i64().ok_or((400, "dimensions must be an integer".to_string()))?, &sh.name).map_err(|m| (400, m))?),
+    };
+    let special = v.get("add_special_tokens").and_then(Value::as_bool).unwrap_or(true);
+    let named = match v.get("input_type") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(n)) => Some(n.as_str()),
+        Some(_) => return Err((400, "input_type must be a string: the name of one of the model's prompts".to_string())),
+    };
+    let prompt = spec.prompt_named(named).map_err(|m| (400, m))?;
+    let texts: Vec<bool> = inputs.iter().map(|i| matches!(i, Input::Text(_))).collect();
+    let skips = skips_of(sh, spec, &texts, prompt, special)?;
+    let tokens = tokens_of(sh, spec, inputs, prompt, special, false)?;
+    let counts: Vec<usize> = tokens.iter().map(Vec::len).collect();
+    let width = dims.unwrap_or_else(|| spec.dims());
+    let counted = count_answer(sh, req, tokens.len().saturating_mul(each(width)), tokens.len().saturating_mul(spec.dims() * 4))?;
+    let found = vectors_after(sh, tx, spec, tokens, &skips)?;
+    let vectors = found.into_iter().map(|e| dims.map_or(e.clone(), |d| spec.cut(e, d))).collect();
+    Ok(Pooled { vectors, used: counts.iter().sum(), counts, counted })
+}
+
+fn object_body(req: &Req) -> std::result::Result<Value, (u16, String)> {
+    let body = json_body(req)?;
+    super::read_json(req, body).filter(|v| matches!(v, Value::Object(_))).ok_or((400, "the body is not a JSON object".to_string()))
+}
+
+fn pooling_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(String, Counted), (u16, String)> {
+    let spec = embedding_spec(sh)?;
+    let v = object_body(req)?;
+    match v.get("task") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(t)) if t == "embed" => {}
+        Some(t) => {
+            return Err((
+                400,
+                format!(
+                    "task {}: this model's pooling is one vector an input (task \"embed\"); vectors or classes a token and plugins are not served",
+                    json::to_compact(t)
+                ),
+            ))
+        }
+    }
+    if v.get("messages").is_some_and(|m| !matches!(m, Value::Null)) {
+        return Err((400, "messages: the pooling of a chat is not served; send the texts as \"input\"".to_string()));
+    }
+    let inputs = openai_inputs(v.get("input")).map_err(|m| (400, m))?;
+    let p = pooled_of(sh, tx, req, spec, &v, inputs, &|width| ITEM + vector_bytes(width, false))?;
+    let mut out = String::with_capacity(p.vectors.len() * (ITEM + vector_bytes(spec.dims(), false)) + ENVELOPE);
+    out.push_str(&format!("{{\"id\":{},\"object\":\"list\",\"created\":{},\"model\":{},\"data\":[", jstr(&next_pool_id()), super::now(), jstr(&sh.name)));
+    for (i, e) in p.vectors.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("{{\"index\":{i},\"object\":\"pooling\",\"data\":"));
+        push_floats(&mut out, e);
+        out.push('}');
+    }
+    out.push_str(&format!("],\"usage\":{{\"prompt_tokens\":{0},\"total_tokens\":{0},\"completion_tokens\":0}}}}", p.used));
+    Ok((out, p.counted))
+}
+
+fn next_pool_id() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("pool-{:x}{:08x}", super::now(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// SGLang's `POST /encode` (#1089), its own form of an embedding request: `text` (a string or a list of strings) or `input_ids` (a list of token
+/// ids or a list of lists). Answered as SGLang answers: `{"embedding": [...], "meta_info": {"id", "prompt_tokens"}}` for one input, a list of
+/// those for several. Its images, video, audio and embedding overrides are refused in words.
+pub(super) fn encode(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
+    send_answer(s, req.cors.as_str(), encode_answer(sh, tx, req));
+}
+
+fn encode_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(String, Counted), (u16, String)> {
+    let spec = embedding_spec(sh)?;
+    let v = object_body(req)?;
+    for k in ["image_data", "video_data", "audio_data", "input_embeds", "embed_overrides", "embed_override_token_id"] {
+        if v.get(k).is_some_and(|x| !matches!(x, Value::Null)) {
+            return Err((400, format!("{k} is not served: an embedding of text, as \"text\" or \"input_ids\"")));
+        }
+    }
+    let (text, ids) = (v.get("text").filter(|x| !matches!(x, Value::Null)), v.get("input_ids").filter(|x| !matches!(x, Value::Null)));
+    let (given, several) = match (text, ids) {
+        (Some(t), None) => (t, matches!(t, Value::Array(_))),
+        (None, Some(i)) => (i, i.as_array().is_some_and(|a| a.iter().all(|x| matches!(x, Value::Array(_))) && !a.is_empty())),
+        _ => {
+            return Err((400, "either \"text\" or \"input_ids\": a string or a list of strings, or a list of token ids or a list of lists of them".to_string()))
+        }
+    };
+    let inputs = openai_inputs(Some(given)).map_err(|m| (400, m.replace("'input'", if text.is_some() { "'text'" } else { "'input_ids'" })))?;
+    if text.is_some() && inputs.iter().any(|i| !matches!(i, Input::Text(_))) {
+        return Err((400, "'text' must be a string or a list of strings".to_string()));
+    }
+    let p = pooled_of(sh, tx, req, spec, &v, inputs, &|width| ITEM + vector_bytes(width, false))?;
+    let id = next_embed_id();
+    let one = |i: usize, e: &[f32]| {
+        let mut o = String::with_capacity(vector_bytes(e.len(), false) + ITEM);
+        o.push_str("{\"embedding\":");
+        push_floats(&mut o, e);
+        let rid = if several { format!("{id}_{i}") } else { id.clone() };
+        o.push_str(&format!(",\"meta_info\":{{\"id\":{},\"prompt_tokens\":{}}}}}", jstr(&rid), p.counts[i]));
+        o
+    };
+    let each: Vec<String> = p.vectors.iter().enumerate().map(|(i, e)| one(i, e)).collect();
+    let out = if several { format!("[{}]", each.join(",")) } else { each.into_iter().next().unwrap_or_default() };
+    Ok((out, p.counted))
+}
+
 /// Cohere's `POST /v2/embed` as vLLM serves it (#1089).
 pub(super) fn cohere(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     send_answer(s, req.cors.as_str(), cohere_answer(sh, tx, req));
@@ -876,6 +1011,59 @@ pub(super) mod tests {
         let (st, b) = call(addr, "/v1/embeddings", r#"{"input":[3,5,7],"encoding_format":"base64"}"#);
         assert_eq!(st, 200);
         assert_eq!(at(&json::parse(&b).unwrap(), &["data", "0", "embedding"]).as_str(), Some(base64(&three).as_str()));
+    }
+
+    /// #1089: vLLM's `/pooling` and SGLang's `/encode` give the vectors `/v1/embeddings` gives, each under its own server's answer: `/pooling`'s
+    /// list of `{"index", "object": "pooling", "data"}` with an id and a usage; `/encode`'s `{"embedding", "meta_info"}` for one input and a list of
+    /// those for several, from `text` or `input_ids`. What each has beside is refused in words.
+    #[test]
+    fn pooling_and_encode_give_the_embeddings_vectors() {
+        let addr = serve_embedding(Pooling::Mean, true, false, None, 32);
+        let want = |t: &[u32]| expected(Pooling::Mean, t, false, true);
+        let (st, b) = call(addr, "/pooling", r#"{"model":"fake","input":["w3 w5 w7"," w2"],"task":"embed"}"#);
+        assert_eq!(st, 200, "{b}");
+        let v = json::parse(&b).unwrap();
+        assert!(at(&v, &["id"]).as_str().is_some_and(|i| i.starts_with("pool-")) && f64_of(at(&v, &["created"])) > 0.0, "{b}");
+        assert_eq!(
+            (at(&v, &["object"]).as_str(), at(&v, &["data", "1", "object"]).as_str(), f64_of(at(&v, &["data", "1", "index"]))),
+            (Some("list"), Some("pooling"), 1.0)
+        );
+        assert_eq!(floats(at(&v, &["data", "0", "data"])), want(&toks("w3 w5 w7")));
+        assert_eq!(floats(at(&v, &["data", "1", "data"])), want(&toks(" w2")));
+        assert_eq!(f64_of(at(&v, &["usage", "prompt_tokens"])), 4.0);
+        let (_, b) = call(addr, "/pooling", r#"{"input":[3,5,7]}"#);
+        assert_eq!(floats(at(&json::parse(&b).unwrap(), &["data", "0", "data"])), want(&[3, 5, 7]));
+        for (body, words) in [
+            (r#"{"input":"w3","task":"token_embed"}"#, "one vector an input"),
+            (r#"{"messages":[{"role":"user","content":"w3"}]}"#, "the pooling of a chat is not served"),
+            (r#"{}"#, "'input' is required"),
+        ] {
+            let (st, b) = call(addr, "/pooling", body);
+            assert!(st == 400 && b.contains(words), "{body}: {st} {b}");
+        }
+        // SGLang's form: one input is an object, several a list of them
+        let (st, b) = call(addr, "/encode", r#"{"text":"w3 w5 w7"}"#);
+        assert_eq!(st, 200, "{b}");
+        let v = json::parse(&b).unwrap();
+        assert_eq!(floats(at(&v, &["embedding"])), want(&toks("w3 w5 w7")));
+        assert!(at(&v, &["meta_info", "id"]).as_str().is_some() && f64_of(at(&v, &["meta_info", "prompt_tokens"])) == 3.0, "{b}");
+        let (_, b) = call(addr, "/encode", r#"{"text":["w3 w5 w7"," w2"]}"#);
+        let v = json::parse(&b).unwrap();
+        assert_eq!((floats(at(&v, &["1", "embedding"])), f64_of(at(&v, &["1", "meta_info", "prompt_tokens"]))), (want(&toks(" w2")), 1.0));
+        assert!(at(&v, &["0", "meta_info", "id"]).as_str().is_some_and(|i| i.ends_with("_0")));
+        let (_, b) = call(addr, "/encode", r#"{"input_ids":[3,5,7]}"#);
+        assert_eq!(floats(at(&json::parse(&b).unwrap(), &["embedding"])), want(&[3, 5, 7]));
+        let (_, b) = call(addr, "/encode", r#"{"input_ids":[[2],[3,5,7]]}"#);
+        assert_eq!(floats(at(&json::parse(&b).unwrap(), &["1", "embedding"])), want(&[3, 5, 7]));
+        for (body, words) in [
+            (r#"{}"#, "a list of token ids or a list of lists of them"),
+            (r#"{"text":"w3","input_ids":[3]}"#, "a list of token ids or a list of lists of them"),
+            (r#"{"text":"w3","image_data":"x"}"#, "image_data is not served"),
+            (r#"{"text":[3,5]}"#, "'text' must be a string or a list of strings"),
+        ] {
+            let (st, b) = call(addr, "/encode", body);
+            assert!(st == 400 && b.contains(words), "{body}: {st} {b}");
+        }
     }
 
     /// `input_type` names one of the release's prompts, put before each text (`query`, `document`, and NVIDIA's `passage` for `document`): the vector is the
