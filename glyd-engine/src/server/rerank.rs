@@ -259,15 +259,63 @@ fn rerank(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<(Stri
     order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
     order.truncate(top);
     let id = jstr(&next_id("rerank"));
-    Ok((rerank_body(tei, if tei { tei_text } else { with_docs }, &docs, &scores, &order, &model, &id, used), c))
+    // (SGLang's answer where the operator asked for it: its `/v1/rerank` takes the `documents` request and answers a bare list)
+    let form = match (tei, SGLANG_ANSWER.load(Ordering::Relaxed)) {
+        (true, _) => Form::Tei,
+        (false, true) => Form::Sglang,
+        (false, false) => Form::Jina,
+    };
+    Ok((rerank_body(form, if tei { tei_text } else { with_docs }, &docs, &scores, &order, &model, &id, used), c))
+}
+
+/// Whose answer a rerank request gets: Jina's and Cohere's object (vLLM's and llama.cpp's too), TEI's list, or SGLang's list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Form {
+    Jina,
+    Tei,
+    Sglang,
+}
+
+/// `--rerank-answer sglang` for this process: a `documents` request is answered as SGLang's `/v1/rerank` answers it, a bare list of `{"score",
+/// "document", "index", "meta_info"}` (the document's text where `return_documents`, which SGLang has on unless told), the highest first.
+static SGLANG_ANSWER: AtomicBool = AtomicBool::new(false);
+
+/// The operator's `--rerank-answer` (`jina`, the default, or `sglang`); Err, in words, for another.
+pub fn set_rerank_answer(form: Option<&str>) -> std::result::Result<(), String> {
+    match form {
+        None | Some("jina") => SGLANG_ANSWER.store(false, Ordering::Relaxed),
+        Some("sglang") => SGLANG_ANSWER.store(true, Ordering::Relaxed),
+        Some(other) => return Err(format!("--rerank-answer {other}: jina (Jina's, Cohere's and vLLM's object, the default) or sglang (SGLang's list)")),
+    }
+    Ok(())
 }
 
 /// The rerank answer, written once into one string of the room it takes (#1443): each document echoed is written into it as it is quoted, one at a
 /// time, so that what the answer holds while it is made is the answer and one document, as it is counted (`echo`), not each result and their join
 /// beside it. `tei`: TEI's list (its `text` where `echo`), else vLLM's and Jina's object (each `document` where `echo`).
 #[allow(clippy::too_many_arguments)]
-fn rerank_body(tei: bool, echo: bool, docs: &[String], scores: &[f32], order: &[usize], model: &str, id: &str, used: usize) -> String {
+fn rerank_body(form: Form, echo: bool, docs: &[String], scores: &[f32], order: &[usize], model: &str, id: &str, used: usize) -> String {
     use std::fmt::Write;
+    if form == Form::Sglang {
+        // (SGLang's: `score`, the document's text where echoed, `index`, and the answer's id with the prompts' tokens once, in each `meta_info`)
+        let quoted: usize = if echo { order.iter().map(|&i| docs[i].len() + 2).sum() } else { 0 };
+        let mut out = String::with_capacity(quoted + order.len() * (ITEM + FLOAT_BYTES + id.len() + 64) + 2);
+        out.push('[');
+        for (n, &i) in order.iter().enumerate() {
+            if n > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"score\":{}", num(scores[i]));
+            if echo {
+                out.push_str(",\"document\":");
+                out.push_str(&jstr(&docs[i]));
+            }
+            let _ = write!(out, ",\"index\":{i},\"meta_info\":{{\"id\":{id},\"prompt_tokens\":{used}}}}}");
+        }
+        out.push(']');
+        return out;
+    }
+    let tei = form == Form::Tei;
     let quoted: usize = if echo { order.iter().map(|&i| docs[i].len() + 2).sum() } else { 0 };
     let mut out = String::with_capacity(quoted + order.len() * (ITEM + FLOAT_BYTES) + model.len() + id.len() + 160);
     if !tei {
@@ -870,7 +918,7 @@ mod tests {
         let docs: Vec<String> = (0..3).map(|k| format!("{k}").repeat(4 << 20)).collect();
         let (scores, order) = (vec![0.5f32, 0.9, 0.1], vec![1usize, 0, 2]);
         for tei in [false, true] {
-            let body = rerank_body(tei, true, &docs, &scores, &order, "\"m\"", "\"id\"", 7);
+            let body = rerank_body(if tei { Form::Tei } else { Form::Jina }, true, &docs, &scores, &order, "\"m\"", "\"id\"", 7);
             assert!(body.capacity() >= body.len() && body.capacity() < body.len() + 4096, "room {} for {}", body.capacity(), body.len());
             let v = parse(&body);
             let list = if tei { v.clone() } else { v.get("results").unwrap().clone() };
@@ -879,8 +927,27 @@ mod tests {
             let text = if tei { first.get("text") } else { first.get("document").and_then(|d| d.get("text")) };
             assert_eq!(text.and_then(Value::as_str).map(str::len), Some(4 << 20));
         }
-        let plain = rerank_body(false, false, &docs, &scores, &order, "\"m\"", "\"id\"", 7);
+        let plain = rerank_body(Form::Jina, false, &docs, &scores, &order, "\"m\"", "\"id\"", 7);
         assert!(plain.len() < 1024 && !plain.contains("document"), "{plain}");
+        // (#1089, SGLang's answer: a bare list, each `score`, the document's text as a string where echoed, `index` and `meta_info`, the highest
+        // first as the order gives them; made once, in the room it takes)
+        let body = rerank_body(Form::Sglang, true, &docs, &scores, &order, "\"m\"", "\"id\"", 7);
+        assert!(body.capacity() >= body.len() && body.capacity() < body.len() + 4096, "room {} for {}", body.capacity(), body.len());
+        let list = parse(&body);
+        let list = list.as_array().unwrap();
+        let first = &list[0];
+        assert_eq!(
+            (list.len(), first.get("index").and_then(Value::as_u64), first.get("document").and_then(Value::as_str).map(str::len)),
+            (3, Some(1), Some(4 << 20))
+        );
+        assert_eq!(f64_of(first.get("score").unwrap()) as f32, 0.9);
+        assert_eq!(first.get("meta_info").and_then(|m| m.get("prompt_tokens")).and_then(Value::as_u64), Some(7));
+        let bare = rerank_body(Form::Sglang, false, &docs, &scores, &order, "\"m\"", "\"id\"", 7);
+        assert!(bare.len() < 1024 && !bare.contains("document") && bare.starts_with("[{\"score\":"), "{bare}");
+        // (the operator's word: jina, sglang, or refused in words)
+        assert!(set_rerank_answer(Some("sglang")).is_ok() && SGLANG_ANSWER.load(Ordering::Relaxed));
+        assert!(set_rerank_answer(None).is_ok() && !SGLANG_ANSWER.load(Ordering::Relaxed));
+        assert!(set_rerank_answer(Some("tei")).unwrap_err().contains("jina (Jina's, Cohere's and vLLM's object, the default) or sglang"));
     }
 
     /// The reviewer's first case on `path`: one request of 2,048 short texts (`body`) to a client that reads nothing. While it does not read, its address's

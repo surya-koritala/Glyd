@@ -46,6 +46,7 @@ mod ollama;
 mod rerank;
 /// `GET /api/version`'s answer, which the service gives too (src/service.rs).
 pub(crate) use ollama::version_json as ollama_version_json;
+pub use rerank::set_rerank_answer;
 /// The reranking, scoring and classification routes (src/server/rerank.rs), which the service passes to the model named as it passes /v1's.
 pub(crate) use rerank::PATHS as RANK_PATHS;
 /// The self-benchmark that fills the capacity profile (#589: src/server/capacity.rs).
