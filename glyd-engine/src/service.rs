@@ -3558,6 +3558,7 @@ impl Server {
         let other = crate::server::OTHER_GUARDED.contains(&path.as_str())
             || crate::server::RANK_PATHS.contains(&path.as_str())
             || path == crate::server::COHERE_EMBED
+            || crate::server::POOLED_PATHS.contains(&path.as_str())
             || crate::server::not_here(&path).is_some();
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
@@ -3722,6 +3723,7 @@ impl Server {
                     || tokens
                     || crate::server::RANK_PATHS.contains(&p)
                     || p == crate::server::COHERE_EMBED
+                    || crate::server::POOLED_PATHS.contains(&p)
                     || matches!(p, "/invocations" | "/chat_tokenize" | "/parse_function_call" | "/separate_reasoning") =>
             {
                 // (a request for a model is in flight until its answer ends, and is not taken while the service drains)
@@ -7994,8 +7996,8 @@ pub(crate) mod tests {
         assert_eq!((http(addr, "GET", "/v2/health/live", &[], "").0, http(addr, "GET", "/v2/health/ready", &[], "").0), (200, 200));
         assert!(http(addr, "GET", "/v2", &[], "").1.starts_with("{\"name\":\"glyd\""));
         // (another server's route that Glyd has not: 501, and no model loaded for it)
-        let (c, b) = http(addr, "POST", "/pooling", &[key], "{\"model\":\"a/x\",\"input\":\"hi\"}");
-        assert!(c == 501 && b.contains("raw pooling") && f.starts.load(Ordering::SeqCst) == 0, "{c} {b}");
+        let (c, b) = http(addr, "POST", "/generative_scoring", &[key], "{\"model\":\"a/x\",\"input\":\"hi\"}");
+        assert!(c == 501 && b.contains("no generative scoring route of this name") && f.starts.load(Ordering::SeqCst) == 0, "{c} {b}");
         assert_eq!(http(addr, "GET", "/load", &[], "").0, 401);
         assert_eq!(http(addr, "GET", "/load", &[key], ""), (200, "{\"server_load\":0}".to_string()));
         // (the model list says which are loaded: none yet)
