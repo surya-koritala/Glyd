@@ -508,11 +508,11 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "service",
-        args: "[install | uninstall | status | stop | pin MODEL | unpin MODEL]",
+        args: "[install | uninstall | status | stop | pin MODEL | unpin MODEL | sleep MODEL | wake MODEL]",
         summary: "the background service: models load on request and unload when idle",
         detail: "With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. \
                  The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go \
-                 again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's \
+                 again, while the service runs; with --sleep-memory, sleep MODEL puts a loaded model to sleep now and wake MODEL loads it again. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's \
                  secret pulls (with --allow-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change; with --allow-unsigned-local an \
                  Ollama client on this computer (ollama pull, ollama rm) needs no secret.",
         flags: &[],
@@ -1153,7 +1153,7 @@ pub fn refuse_flag(prog: &str, command: &str, given: &[&str]) -> Option<String> 
 
 /// The words a command takes after its name that are not a model or a file (`glyd service install`), for the completion scripts.
 pub const WORDS: &[(&str, &[&str])] = &[
-    ("service", &["install", "uninstall", "status", "stop", "pin", "unpin"]),
+    ("service", &["install", "uninstall", "status", "stop", "pin", "unpin", "sleep", "wake"]),
     ("config", &["show", "path", "schema", "page"]),
     ("completion", SHELLS),
     ("names", &["update"]),
@@ -1762,7 +1762,7 @@ mod tests {
         match shell("bash", &["--norc", "--noprofile", "-c", &script]) {
             Some(out) => {
                 assert!(out.contains("-F _glyd") && out.contains("glyd"), "{out}");
-                for line in ["1 serve service", "2 --chat-template --chat-template-kwargs", "3 install uninstall status stop pin unpin", "4 zsh"] {
+                for line in ["1 serve service", "2 --chat-template --chat-template-kwargs", "3 install uninstall status stop pin unpin sleep wake", "4 zsh"] {
                     assert!(out.lines().any(|l| l == line), "{line:?} is not in:\n{out}");
                 }
             }

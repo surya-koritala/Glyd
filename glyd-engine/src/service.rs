@@ -1559,7 +1559,7 @@ impl Pool {
             e.handle.stop();
             self.events.emit(event, &e.spec.name, &e.spec.arg, more.clone());
             // (a model that went for being idle sleeps; one that was stopped, deleted, stuck or ended holds nothing)
-            if matches!(more["reason"].as_str(), Some("idle" | "keep_alive")) {
+            if matches!(more["reason"].as_str(), Some("idle" | "keep_alive" | "sleep")) {
                 self.put_to_sleep(&e.spec);
             }
         }
@@ -2136,6 +2136,37 @@ impl Pool {
         Some(true)
     }
 
+    /// The model with this key put to sleep now (`glyd service sleep MODEL`, `POST /v1/glyd/sleep`): its server ends, the GPU is free and its files
+    /// are held in the computer's memory, as when it goes for being idle. Ok(true) where it sleeps now, Ok(false) where it slept already. Err, in
+    /// words: the service has no memory to sleep in, the model is not loaded, it is pinned or in use, or its files do not fit the budget.
+    pub fn sleep_now(&self, key: &str) -> std::result::Result<bool, (u16, String)> {
+        if self.sleep_budget == 0 {
+            return Err((409, "models do not sleep here: the service was started without --sleep-memory GIB".to_string()));
+        }
+        let gone = {
+            let mut st = self.lock();
+            if st.sleeping.iter().any(|s| s.key == key) {
+                return Ok(false);
+            }
+            let Some(i) = st.entries.iter().position(|e| e.spec.arg == key) else {
+                return Err((404, "the model is not loaded: a model sleeps from loaded (glyd ps shows what is)".to_string()));
+            };
+            if st.pinned(&st.entries[i]) {
+                return Err((409, "the model is pinned: glyd service unpin lets it go".to_string()));
+            }
+            if st.entries[i].in_flight > 0 {
+                return Err((409, format!("the model is in use ({} requests): it sleeps when they are done and it is asked again", st.entries[i].in_flight)));
+            }
+            st.entries.remove(i)
+        };
+        self.stop_all(vec![gone], "unloaded", serde_json::json!({"reason": "sleep"}));
+        self.changed.notify_all();
+        match self.lock().sleeping.iter().any(|s| s.key == key) {
+            true => Ok(true),
+            false => Err((507, "the model is unloaded, and does not sleep: its files do not fit --sleep-memory, or could not be held".to_string())),
+        }
+    }
+
     /// `GET /api/ps` as Ollama's API has it: each loaded model with its own expiry (`expires_at`, when it is unloaded if no request comes; for a pinned model, or
     /// one with no end, the far time Ollama writes for no end), its memory where it is known (`size_vram`), and whether it is pinned (`pinned`, Glyd's own).
     pub fn ollama_ps(&self) -> String {
@@ -2693,6 +2724,8 @@ fn manage_route(method: &str, path: &str) -> bool {
             "/v1/glyd/unload"
                 | "/v1/glyd/shutdown"
                 | "/v1/glyd/pin"
+                | "/v1/glyd/sleep"
+                | "/v1/glyd/wake"
                 | "/v1/glyd/load"
                 | "/v1/glyd/pull"
                 | "/v1/glyd/delete"
@@ -3554,8 +3587,23 @@ impl Server {
             ("POST", "/api/copy") => self.copy(&mut s, &req),
             ("POST", "/api/pull" | "/v1/glyd/pull") => self.pull(&mut s, &req, path == "/api/pull"),
             ("DELETE", "/api/delete") | ("POST", "/v1/glyd/delete") => self.delete(&mut s, &req, path == "/api/delete"),
-            ("POST", "/v1/glyd/load") => {
-                // (a model loaded now, the answer when it is ready: the load `glyd stop`'s unload is the other half of)
+            ("POST", "/v1/glyd/sleep") => {
+                // (a loaded model put to sleep now: `glyd service sleep MODEL`)
+                let local = (self.local)();
+                let spec = match self.models.spec(&model_of(&req.body).unwrap_or_default(), &self.manifest, &local, &crate::config::ident) {
+                    Ok(sp) => sp,
+                    Err((code, why)) => return error(&mut s, code, &why),
+                };
+                match self.pool.sleep_now(&spec.arg) {
+                    Ok(now) => {
+                        let body = serde_json::json!({"name": spec.name, "model": spec.arg, "sleeping": true, "was_asleep": !now});
+                        respond(&mut s, 200, "application/json", &body.to_string());
+                    }
+                    Err((code, why)) => error(&mut s, code, &why),
+                }
+            }
+            ("POST", "/v1/glyd/load" | "/v1/glyd/wake") => {
+                // (a model loaded now, the answer when it is ready: the load `glyd stop`'s unload is the other half of; a model that sleeps is woken so)
                 let keep = match keep_of(&req.body) {
                     Ok(k) => k,
                     Err(why) => return error(&mut s, 400, &why),
@@ -3565,11 +3613,12 @@ impl Server {
                     Ok(sp) => sp,
                     Err((code, why)) => return error(&mut s, code, &why),
                 };
-                let t0 = Instant::now();
+                let (t0, slept) = (Instant::now(), self.pool.status(&spec.arg) == "sleeping");
                 match self.pool.acquire(&spec) {
                     Ok(lease) => {
                         self.pool.release_with(lease, keep);
-                        let body = serde_json::json!({"name": spec.name, "model": spec.arg, "loaded": true, "secs": t0.elapsed().as_secs_f64()});
+                        let body =
+                            serde_json::json!({"name": spec.name, "model": spec.arg, "loaded": true, "secs": t0.elapsed().as_secs_f64(), "slept": slept});
                         respond(&mut s, 200, "application/json", &body.to_string());
                     }
                     Err((code, why)) => error(&mut s, code, &why),
@@ -4221,8 +4270,12 @@ pub fn run(a: &Args) -> i32 {
         Some("stop") => return stop_service(a),
         Some("pin") => return pin(a, true),
         Some("unpin") => return pin(a, false),
+        Some("sleep") => return sleep_or_wake(a, true),
+        Some("wake") => return sleep_or_wake(a, false),
         Some(other) => {
-            eprintln!("glyd service: {other}: install, uninstall, status, stop, pin MODEL or unpin MODEL (no word: run the service here)");
+            eprintln!(
+                "glyd service: {other}: install, uninstall, status, stop, pin MODEL, unpin MODEL, sleep MODEL or wake MODEL (no word: run the service here)"
+            );
             return 1;
         }
         None => {}
@@ -4812,6 +4865,56 @@ fn kv_send(port: u16, secret: &str, key: Option<&str>, path: &str, body: &str) -
 
 /// `glyd service pin MODEL` and `glyd service unpin MODEL [--port N]`: the model kept loaded once it is loaded (not unloaded when idle, nor to make room), or let go
 /// of again, for as long as the service runs; the config file's `pin` is what holds from its start. The request carries this account's secret, as `glyd stop`'s.
+/// `glyd service sleep MODEL` and `glyd service wake MODEL`: a loaded model put to sleep now (off the GPU, its weights held in the computer's memory,
+/// within `--sleep-memory`), and a model loaded again (from sleep, in the time its weights take from memory to the GPU). They carry this account's
+/// secret, as `glyd service pin` does.
+fn sleep_or_wake(a: &Args, sleep: bool) -> i32 {
+    let (word, path) = if sleep { ("sleep", "/v1/glyd/sleep") } else { ("wake", "/v1/glyd/wake") };
+    let Some(m) = a.pos.get(2) else {
+        eprintln!("glyd service {word}: a model's name (glyd ps shows the loaded and the sleeping ones)");
+        return 1;
+    };
+    let port = match port_of(a) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("glyd service {word}: {e}");
+            return 1;
+        }
+    };
+    let Some(secret) = read_secret() else {
+        eprintln!("glyd service {word}: the service of this account is not running on port {port}");
+        return 1;
+    };
+    let body = serde_json::json!({"model": m}).to_string();
+    let auth = control_auth(&secret, port, "POST", path, &body, now_secs());
+    // (a wake is a load: it answers when the model is ready)
+    let wait = if sleep { Duration::from_secs(120) } else { Duration::from_secs(1800) };
+    match send_proved(("127.0.0.1", port), &secret, Role::Service, "POST", path, Some(&body), service_key(a).as_deref(), Some(&auth), wait) {
+        Ok((200, b)) => {
+            let v = serde_json::from_str::<serde_json::Value>(&b).unwrap_or_default();
+            match (sleep, v["was_asleep"].as_bool(), v["slept"].as_bool(), v["secs"].as_f64()) {
+                (true, Some(true), ..) => println!("{m} was asleep already"),
+                (true, ..) => {
+                    println!("{m} sleeps: it is off the GPU, and its weights are held in the computer's memory until a request or glyd service wake {m}")
+                }
+                (false, _, Some(true), Some(t)) => println!("{m} is awake: loaded from sleep in {t:.1} s"),
+                (false, _, _, Some(t)) => println!("{m} is loaded ({t:.1} s; it was not asleep)"),
+                (false, ..) => println!("{m} is loaded"),
+            }
+            0
+        }
+        Ok((code, b)) => {
+            let why = serde_json::from_str::<serde_json::Value>(&b).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_string));
+            eprintln!("glyd service {word}: {}", why.unwrap_or_else(|| format!("the service answered {code}: {}", b.trim())));
+            1
+        }
+        Err(e) => {
+            eprintln!("{}", unsent_words(&format!("glyd service {word}"), port, &e));
+            1
+        }
+    }
+}
+
 fn pin(a: &Args, on: bool) -> i32 {
     let word = if on { "pin" } else { "unpin" };
     let Some(m) = a.pos.get(2) else {
@@ -6370,6 +6473,10 @@ pub(crate) mod tests {
         // asked for again: awake while it is loaded, and asleep again when it is idle
         let l = p.acquire(&spec("a/y")).unwrap();
         assert_eq!((sleeping(&p), p.status("a/y")), (vec!["a/z".to_string()], "loaded"));
+        // (#451: asked to sleep by name: one that sleeps already, one that is not loaded, one in use; then the loaded one, which sleeps at once)
+        assert_eq!(p.sleep_now("a/z"), Ok(false));
+        assert_eq!(p.sleep_now("a/none-loaded").unwrap_err().0, 404);
+        assert_eq!(p.sleep_now("a/y").unwrap_err().0, 409, "in use");
         // (a load of a model that slept is a wake, counted and timed)
         let fig = p.sleep_figures();
         assert!(fig.wakes == 1 && fig.wake_last.is_some(), "{fig:?}");
@@ -6381,6 +6488,7 @@ pub(crate) mod tests {
         let woke = sleeping_lines(&serde_json::from_str(&p.status_json(0)).unwrap());
         assert!(woke.last().is_some_and(|l| l.starts_with("Woken 1 time: the last load from sleep took")), "{woke:?}");
         p.release(l);
+        assert_eq!((p.sleep_now("a/y"), p.status("a/y"), p.is_loaded("a/y")), (Ok(true), "sleeping", false), "asked to sleep, not waited for");
         p.reap();
         assert_eq!(sleeping(&p), ["a/z", "a/y"]);
         // deleted: it holds nothing; a model with no files known does not sleep
@@ -6395,6 +6503,9 @@ pub(crate) mod tests {
             let (_, p) = made(budget);
             used(&p, "a/x");
             assert!(sleeping(&p).is_empty() && p.status("a/x") == "unloaded");
+            if budget == 0 {
+                assert_eq!(p.sleep_now("a/x").unwrap_err().0, 409, "no memory to sleep in");
+            }
             p.shutdown();
         }
         // the file held: its bytes, and given back when dropped

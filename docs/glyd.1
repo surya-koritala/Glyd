@@ -429,10 +429,10 @@ Flags:
 .br
 \-\-prompt TEXT: the conversation as a completions prompt
 .TP
-.B glyd service [install | uninstall | status | stop | pin MODEL | unpin MODEL]
+.B glyd service [install | uninstall | status | stop | pin MODEL | unpin MODEL | sleep MODEL | wake MODEL]
 The background service: models load on request and unload when idle.
 .br
-With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's secret pulls (with \-\-allow\-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change; with \-\-allow\-unsigned\-local an Ollama client on this computer (ollama pull, ollama rm) needs no secret.
+With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go again, while the service runs; with \-\-sleep\-memory, sleep MODEL puts a loaded model to sleep now and wake MODEL loads it again. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's secret pulls (with \-\-allow\-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change; with \-\-allow\-unsigned\-local an Ollama client on this computer (ollama pull, ollama rm) needs no secret.
 .br
 Flags:
 .br
