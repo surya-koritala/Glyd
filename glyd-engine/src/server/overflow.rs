@@ -20,6 +20,9 @@ pub(super) struct Truncated {
     pub messages: usize,
     pub tokens: usize,
     pub shifted: usize,
+    /// `tokens` is an estimate: a text was past the bound of what is tokenized whole, and its tokens were counted from the slice of it that was
+    /// tokenized (`Tok::encode_kept`). The reply says so (`"tokens_estimated":true`).
+    pub estimated: bool,
 }
 
 impl Truncated {
@@ -28,8 +31,11 @@ impl Truncated {
     pub(super) fn field(t: Option<Truncated>) -> String {
         match t.filter(|t| *t != Truncated::default()) {
             None => String::new(),
-            Some(t) if t.shifted > 0 => format!(",\"truncated\":{{\"messages\":{},\"tokens\":{},\"shifted_tokens\":{}}}", t.messages, t.tokens, t.shifted),
-            Some(t) => format!(",\"truncated\":{{\"messages\":{},\"tokens\":{}}}", t.messages, t.tokens),
+            Some(t) => {
+                let shifted = if t.shifted > 0 { format!(",\"shifted_tokens\":{}", t.shifted) } else { String::new() };
+                let estimated = if t.estimated { ",\"tokens_estimated\":true" } else { "" };
+                format!(",\"truncated\":{{\"messages\":{},\"tokens\":{}{shifted}{estimated}}}", t.messages, t.tokens)
+            }
         }
     }
 }
@@ -107,6 +113,8 @@ pub(super) fn fitted(
     let mut out = Vec::with_capacity(prompts.len());
     for p in prompts {
         t.tokens += p.dropped;
+        // (tokens dropped before the text was tokenized: counted from the slice that was, `Tok::encode_kept`)
+        t.estimated |= p.dropped > 0;
         if p.ids.len() <= most {
             out.push(p);
             continue;
@@ -160,7 +168,7 @@ fn chat_fit(sh: &Shared, v: &Value, api: &Api, r: &Request, full: Prompt, most: 
     }
     match best {
         Some((k, p)) => {
-            let t = Truncated { messages: starts[k] - head, tokens: len(&full).saturating_sub(p.ids.len()), shifted: 0 };
+            let t = Truncated { messages: starts[k] - head, tokens: len(&full).saturating_sub(p.ids.len()), shifted: 0, estimated: full.dropped > 0 };
             Ok((p, t))
         }
         None => Err(too_long(len(&with(last)?))),
@@ -375,7 +383,14 @@ mod tests {
         assert!(cut_of(&v(r#"{"truncate_prompt_tokens":0}"#), true).unwrap_err().contains("at least 1"));
         assert!(cut_of(&v(r#"{"truncate_prompt_tokens":5,"truncation_side":"right"}"#), true).unwrap_err().contains("oldest turns"));
         assert_eq!(Truncated::field(Some(Truncated::default())), "");
-        assert_eq!(Truncated::field(Some(Truncated { messages: 2, tokens: 40, shifted: 0 })), ",\"truncated\":{\"messages\":2,\"tokens\":40}");
+        assert_eq!(
+            Truncated::field(Some(Truncated { messages: 2, tokens: 40, shifted: 0, estimated: false })),
+            ",\"truncated\":{\"messages\":2,\"tokens\":40}"
+        );
+        assert_eq!(
+            Truncated::field(Some(Truncated { messages: 0, tokens: 40, shifted: 3, estimated: true })),
+            ",\"truncated\":{\"messages\":0,\"tokens\":40,\"shifted_tokens\":3,\"tokens_estimated\":true}"
+        );
     }
 
     /// A chat of a system prompt, six turns of twenty words each way (the third with a tool call and its result) and a last question: some 290 tokens on the

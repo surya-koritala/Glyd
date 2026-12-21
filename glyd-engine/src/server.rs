@@ -7105,8 +7105,16 @@ pub(crate) mod tests {
             let v = json::parse(&b).unwrap();
             let dropped = at(&v, &["truncated", "tokens"]).as_u64().unwrap_or(0);
             assert!(dropped.abs_diff(140_000 - 8) < 1_400, "{side}: {dropped}");
+            // (the count is of the slice that was tokenized, and the reply says so)
+            assert_eq!(at(&v, &["truncated", "tokens_estimated"]), &Value::Bool(true), "{side}");
             assert_eq!(at(&v, &["usage", "prompt_tokens"]).as_u64(), Some(8), "{b}");
         }
+        // (a text tokenized whole and cut: its count is exact, and the reply does not say it is an estimate)
+        let short = json::parse(&call(addr, "/v1/completions", r#"{"prompt":" w1 w2 w3 w4 w5 w6","max_tokens":1,"truncate_prompt_tokens":2}"#).1).unwrap();
+        assert!(
+            at(&short, &["truncated", "tokens"]).as_u64().is_some_and(|n| n > 0) && at(&short, &["truncated"]).get("tokens_estimated").is_none(),
+            "{short:?}"
+        );
         // (not asked: refused, here for its context; and a text past the bytes tokenizing takes, unread)
         let (code, b) = call(addr, "/v1/completions", &format!(r#"{{"prompt":"{text}","max_tokens":1}}"#));
         assert!(code == 400 && b.contains("maximum context length"), "{code} {b}");
