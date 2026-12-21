@@ -3304,11 +3304,13 @@ impl Server {
     /// tool call or reasoning text) ends as it did before. Greedy replies go on as one replica would have written them; a sampled one goes on from the
     /// same text with draws of its own. The lease that is held when it returns is given back.
     fn pass_continuing(&self, s: &mut Stream, req: &Request, spec: &Spec, body: &serde_json::Value, mut lease: Lease, autoload: Option<bool>) -> Lease {
-        let mut r = Relayed::default();
+        // (the replica is asked for the reply's token ids, which a continuation goes on from; the client sees them only if it asked)
+        let (first, client_asked) = with_token_ids(body);
+        let mut r = Relayed { strip: !client_asked, ..Relayed::default() };
         let mut resends = 0;
         // (tries of a replica that did not take the request at all: its program has just ended and the pool has not seen it yet)
         let mut refused = 0;
-        let mut asked = req.body.clone();
+        let mut asked = first.to_string().into_bytes();
         s.set_nodelay(true).ok();
         loop {
             let key = self.key.as_ref().filter(|_| key_ok(&self.key, req.header("authorization"))).map(|k| crate::ops::key_id(k));
@@ -3353,6 +3355,10 @@ impl Server {
                 }
                 RelayEnd::Lost => {}
             }
+            // (a reply whose parts came without their tokens goes on from its text, where its request can: else it ends as it stood)
+            if r.no_ids && !continues_by_text(body) {
+                r.opaque = true;
+            }
             if r.done || r.opaque || resends == MAX_RESENDS {
                 if !r.head_sent {
                     error(s, 503, "the model's program is not answering");
@@ -3373,6 +3379,13 @@ impl Server {
             resends += 1;
             self.pool.events.emit("continued", &spec.name, &spec.arg, serde_json::json!({"resend": resends, "events_sent": r.events}));
             // (a reply that had said how it ended lacks only its last lines: nothing more is written for it)
+            // (a reply that had said how it ended lacks only its last lines: by its tokens, the stream's last line is written here and it is whole;
+            // by its text, a token more is asked for, for the replica's own last lines)
+            if r.finished && !r.no_ids {
+                let done = "data: [DONE]\n\n";
+                let _ = s.write_all(format!("{:x}\r\n{done}\r\n0\r\n\r\n", done.len()).as_bytes()).and_then(|()| s.flush());
+                return lease;
+            }
             let mut go_on = continuation(body, &r);
             if r.finished {
                 go_on["max_tokens"] = 1.into();
@@ -3770,6 +3783,13 @@ struct Relayed {
     opaque: bool,
     /// The answer's head went to the client.
     head_sent: bool,
+    /// The reply's tokens sent so far, as the replica's events gave them (`return_token_ids`, which the service asks of the replica): what another
+    /// replica goes on from (`glyd_resume_token_ids`), its thinking, its calls, its grammar and its seeded draws where they were.
+    tokens: Vec<u32>,
+    /// An event carried a part of the reply without its tokens: the reply is gone on from its text, where that can be.
+    no_ids: bool,
+    /// The client did not ask for the tokens' ids: they are taken out of each event before it is sent.
+    strip: bool,
 }
 
 /// How one replica's answer ended (`relay_events`).
@@ -3789,9 +3809,14 @@ enum RelayEnd {
 /// call the reply must make, a grammar for the reply) or cannot carry over (log-probabilities of the tokens before).
 fn continues(v: &serde_json::Value) -> bool {
     let off = |k: &str| v.get(k).is_none_or(|x| x.is_null() || x == &serde_json::Value::Bool(false));
-    v["stream"] == true
-        && v["messages"].is_array()
-        && v.get("n").is_none_or(|n| n.is_null() || n == 1)
+    v["stream"] == true && v["messages"].is_array() && v.get("n").is_none_or(|n| n.is_null() || n == 1) && off("echo") && off("continue_final_message")
+}
+
+/// Whether a chat request's stream can go on from its text alone (where a replica's events carried no token ids): `continues`, with nothing a
+/// continuation by text is refused with (a call the reply must make, a grammar for the reply) or cannot carry over (log-probabilities).
+fn continues_by_text(v: &serde_json::Value) -> bool {
+    let off = |k: &str| v.get(k).is_none_or(|x| x.is_null() || x == &serde_json::Value::Bool(false));
+    continues(v)
         && [
             "tools",
             "tool_choice",
@@ -3807,8 +3832,15 @@ fn continues(v: &serde_json::Value) -> bool {
         .iter()
         .all(|k| v.get(k).is_none_or(serde_json::Value::is_null))
         && off("logprobs")
-        && off("echo")
-        && off("continue_final_message")
+}
+
+/// The request as a replica is sent it: with the reply's token ids asked for (what a continuation goes on from), and whether the client asked for
+/// them itself (else they are taken out of its events: `Relayed::strip`).
+fn with_token_ids(v: &serde_json::Value) -> (serde_json::Value, bool) {
+    let asked = v["return_token_ids"] == true;
+    let mut next = v.clone();
+    next["return_token_ids"] = true.into();
+    (next, asked)
 }
 
 /// The request that goes on from `so_far` of the reply to `v`: the same request with the reply so far as its last message, left open (vLLM's
@@ -3816,6 +3848,15 @@ fn continues(v: &serde_json::Value) -> bool {
 /// request as it was.
 fn continuation(v: &serde_json::Value, r: &Relayed) -> serde_json::Value {
     let mut next = v.clone();
+    // (by the reply's tokens, where every part of it came with them: the same request, which the replica goes on with after them; it counts them in
+    // `max_tokens` and in the usage itself)
+    if !r.no_ids {
+        next["return_token_ids"] = true.into();
+        if !r.tokens.is_empty() {
+            next[crate::server::RESUME] = r.tokens.clone().into();
+        }
+        return next;
+    }
     if r.text.is_empty() {
         return next;
     }
@@ -3849,10 +3890,28 @@ fn event_out(data: &str, r: &mut Relayed, again: bool) -> Option<String> {
     }
     let choice = &v["choices"][0];
     let delta = &choice["delta"];
-    let text = delta["content"].as_str().unwrap_or("");
-    if delta.as_object().is_some_and(|d| d.keys().any(|k| !matches!(k.as_str(), "role" | "content"))) {
+    let text = delta["content"].as_str().unwrap_or("").to_string();
+    // (the tokens of this event's part of the reply; a part that came without them is gone on from by its text, if at all)
+    let ids: Option<Vec<u32>> = choice["token_ids"].as_array().map(|a| a.iter().filter_map(|t| t.as_u64().and_then(|t| u32::try_from(t).ok())).collect());
+    let other = delta.as_object().is_some_and(|d| d.iter().any(|(k, x)| !matches!(k.as_str(), "role" | "content") && !x.is_null()));
+    match ids {
+        Some(ids) => r.tokens.extend(ids),
+        None if !text.is_empty() || other => r.no_ids = true,
+        None => {}
+    }
+    if other && r.no_ids {
         r.opaque = true;
     }
+    if r.strip {
+        if let Some(c) = v["choices"].get_mut(0).and_then(|c| c.as_object_mut()) {
+            c.remove("token_ids");
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.remove("prompt_token_ids");
+        }
+    }
+    let choice = &v["choices"][0];
+    let delta = &choice["delta"];
     if !choice["finish_reason"].is_null() {
         r.finished = true;
     }
@@ -3860,7 +3919,7 @@ fn event_out(data: &str, r: &mut Relayed, again: bool) -> Option<String> {
         return None;
     }
     if !text.is_empty() {
-        r.text.push_str(text);
+        r.text.push_str(&text);
         r.pieces += 1;
     }
     if again {
@@ -3869,7 +3928,7 @@ fn event_out(data: &str, r: &mut Relayed, again: bool) -> Option<String> {
         }
         return Some(v.to_string());
     }
-    Some(data.to_string())
+    Some(if r.strip { v.to_string() } else { data.to_string() })
 }
 
 /// A replica's answer read from `up` and passed to the client as a stream of events, one chunk an event: the head once (the first replica's), then each
@@ -6150,7 +6209,9 @@ pub(crate) mod tests {
             (next["continue_final_message"].clone(), next["add_generation_prompt"].clone(), next["max_tokens"].clone()),
             (true.into(), false.into(), 8.into())
         );
-        assert_eq!(continuation(&asked, &Relayed::default()), asked, "nothing sent yet: the request as it was");
+        let mut as_it_was = asked.clone();
+        as_it_was["return_token_ids"] = true.into();
+        assert_eq!(continuation(&asked, &Relayed::default()), as_it_was, "nothing sent yet: the request as it was, its tokens' ids asked for");
         // the second replica: its own id and opening event, the rest of the reply, its end
         let second = format!(
             "{head}{}{}{}{}0\r\n\r\n",
@@ -6192,7 +6253,45 @@ pub(crate) mod tests {
             serde_json::json!({"stream": true, "messages": [], "logprobs": true}),
             serde_json::json!({"stream": true, "prompt": "x"}),
         ] {
-            assert!(!continues(&no), "{no}");
+            assert!(!continues_by_text(&no), "{no}");
+        }
+        // (by its tokens a reply with tools, a grammar or log-probabilities goes on too; one of several choices, or not streamed, does not)
+        assert!(continues(&serde_json::json!({"stream": true, "messages": [], "tools": [{}], "response_format": {"type": "json_object"}, "logprobs": true})));
+        assert!(!continues(&serde_json::json!({"stream": true, "messages": [], "n": 2})) && !continues(&serde_json::json!({"stream": false, "messages": []})));
+        // a replica whose events carry their tokens: a reply with thinking and a call goes on from them; the client that did not ask for the ids
+        // does not see them, the one that asked does
+        for client_asked in [false, true] {
+            let evt = |delta: serde_json::Value, ids: &[u32]| {
+                let v = serde_json::json!({"id": "a1", "prompt_token_ids": [9, 9], "choices": [{"index": 0, "delta": delta, "finish_reason": null, "token_ids": ids}]});
+                format!("data: {v}\n\n")
+            };
+            let half = chunk(&evt(say(" lost"), &[77]));
+            let first = format!(
+                "{head}{}{}{}{}",
+                chunk(&evt(serde_json::json!({"role": "assistant", "content": ""}), &[])),
+                chunk(&evt(serde_json::json!({"reasoning_content": "hm"}), &[5, 6])),
+                chunk(&evt(serde_json::json!({"tool_calls": [{"index": 0, "function": {"name": "f", "arguments": "{"}}]}), &[7])),
+                &half[..half.len() / 2]
+            );
+            let asked =
+                serde_json::json!({"model": "m", "stream": true, "max_tokens": 10, "seed": 3, "tools": [{}], "messages": [], "return_token_ids": client_asked});
+            let (sent, was_asked) = with_token_ids(&asked);
+            assert_eq!((sent["return_token_ids"].clone(), was_asked), (true.into(), client_asked));
+            let mut r = Relayed { strip: !was_asked, ..Relayed::default() };
+            let mut out = Vec::new();
+            assert_eq!(relay_events(&mut first.as_bytes(), &mut out, &mut r, false), RelayEnd::Lost);
+            assert_eq!((r.tokens.clone(), r.no_ids, r.opaque, r.events), (vec![5, 6, 7], false, false, 3), "{r:?}");
+            let next = continuation(&asked, &r);
+            assert_eq!(next[crate::server::RESUME], serde_json::json!([5, 6, 7]));
+            assert_eq!(
+                (next["max_tokens"].clone(), next["seed"].clone(), next["messages"].clone()),
+                (10.into(), 3.into(), serde_json::json!([])),
+                "the same request"
+            );
+            assert!(next.get("continue_final_message").is_none() && next["return_token_ids"] == true);
+            let got = String::from_utf8(out).unwrap();
+            assert_eq!(got.contains("token_ids"), client_asked, "{got}");
+            assert!(got.contains("reasoning_content") && got.contains("tool_calls") && !got.contains("lost"), "{got}");
         }
         let mut r = Relayed::default();
         let call = ev("c", serde_json::json!({"tool_calls": [{"index": 0}]}), None);

@@ -2460,7 +2460,7 @@ impl<B: ModelStep> Sched<B> {
         true
     }
 
-    pub fn submit(&mut self, s: Submit) {
+    pub fn submit(&mut self, mut s: Submit) {
         self.next_id += 1;
         let greedy = s.reply.params.greedy();
         let mut sampler = Sampler::new(s.reply.params.clone(), &s.prompt);
@@ -2472,6 +2472,15 @@ impl<B: ModelStep> Sched<B> {
         if self.trace {
             eprintln!("sched {:.4} submit {} ({} tokens)", crate::monitor::clock(), self.next_id, s.prompt.len());
         }
+        // (a reply another server began: the sampler as after its tokens, each held by the answer as a drawn one is and a draw of the generator
+        // passed for each, so that the next token is the one the first server would have drawn: #583)
+        let resume = std::mem::take(&mut s.reply.params.resume);
+        for &t in &resume {
+            sampler.forced(t);
+        }
+        if !greedy {
+            sampler.skip(resume.len() as u64);
+        }
         // (the prompt's log-probabilities: its first token is its prompt pass, and the rest are read a step each, `Seq::scoring`; a prompt with images is read whole)
         let mut prompt = s.prompt;
         let scoring: VecDeque<u32> =
@@ -2481,7 +2490,7 @@ impl<B: ModelStep> Sched<B> {
         let salt = image_scope(s.salt, &s.images, s.reply.adapter);
         // (the span of the caller's its request came under, where traces are on and it carried one: its spans go under it)
         let caller = crate::otel::adopted(&s.abort);
-        let seq = Seq {
+        let mut seq = Seq {
             scoring,
             replay: VecDeque::new(),
             nameable: if self.exact { prompt_len } else { usize::MAX },
@@ -2524,6 +2533,16 @@ impl<B: ModelStep> Sched<B> {
             paused: None,
             held_since: None,
         };
+        // (its tokens follow the prompt as tokens it wrote: run with the prompt, or read a step each where replies are exact, as a sequence sent
+        // back for room is; its thinking followed through them)
+        if !resume.is_empty() {
+            if let Some(t) = seq.think.as_mut() {
+                resume.iter().for_each(|&tok| t.saw(tok));
+            }
+            seq.generated = resume.len();
+            seq.tokens.extend_from_slice(&resume);
+            self.replays(&mut seq);
+        }
         // (the operator's bounds of the queue (#578), held here exactly: the queue has one owner, this thread, so no two requests pass for its last place as they
         // may at the server's door (`server::over_bounds`, which refuses what it can before the prompt is made). Its requests, its prompt tokens once this prompt is
         // counted (the bound the operator set, or the one a first-token target makes at the rate prompts run at here), and the cache's free pages while others
