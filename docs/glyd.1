@@ -254,6 +254,8 @@ Flags:
 .br
 \-\-repetition\-penalty X
 .br
+\-\-rerank\-answer FORM
+.br
 \-\-responses\-store N
 .br
 \-\-responses\-store\-bytes N
@@ -1380,6 +1382,9 @@ what the template is given for a request's reasoning_effort, a JSON object: an e
 .TP
 .B \-\-repetition\-penalty X
 the default repetition_penalty of a request that names none
+.TP
+.B \-\-rerank\-answer FORM
+how a reranker answers a request with documents: jina (Jina's, Cohere's and vLLM's object) or sglang (SGLang's bare list of score, document, index and meta_info)
 .TP
 .B \-\-responses\-store N
 the most finished responses the Responses API keeps in memory for previous_response_id and GET /v1/responses/ID, the one used longest ago going first; 0: none (keeping users' conversations is the operator's choice)

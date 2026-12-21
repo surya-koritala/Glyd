@@ -1,0 +1,1 @@
+- `glyd serve --rerank-answer sglang`: a reranker answers a request with `documents` as SGLang's `/v1/rerank` does, a bare list of score, document, index and meta_info. The default stays Jina's, Cohere's and vLLM's object.

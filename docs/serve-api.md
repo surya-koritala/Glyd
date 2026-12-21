@@ -783,6 +783,9 @@ the model's whole distribution; with `apply_softmax: true` it is the softmax of 
 `apply_softmax`), and `return_token_logprobs: true` gives the log-probabilities too. Answered `{"scores": [[...]], "token_logprobs", "model",
 "usage", "object": "scoring"}`. Refused in words: SGLang's embedding overrides, pooled hidden states and its scoring at a token's every place.
 
+Started with `--rerank-answer sglang`, the server answers a `documents` request as SGLang's `/v1/rerank` does: a bare list of `{"score",
+"document", "index", "meta_info"}`, the document's text as a string where `return_documents` is not false, the highest first.
+
 An embedding model answers the reranking and `/score` routes too, with the cosine of the two texts' vectors (vLLM's bi-encoder scoring; each text read
 once), and refuses `/classify` (it has no labels). A reranker gives no vectors (the embedding routes are 400 in words) and writes no text; `/api/show` says
 its `capabilities` are `rerank`. A model that writes text refuses the rest of these, 400 in words. The start says the layout, the pooling, the labels and the
