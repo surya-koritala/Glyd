@@ -688,7 +688,7 @@ fn check_on(case: &str, dir: &std::path::Path, level: &str, k: usize, tokens: us
     use crate::logits::{compare, level_layout, Bound, Fixture, HeadRef, HeadRow, Row};
     let layout = level_layout(level)?;
     let o = super::Opts { ctx: 1024, chunk: 64, graph: true, device: 0, layout };
-    let fx = Fixture::read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/logits/{case}.json.gz")))?;
+    let fx = Fixture::read(&crate::packcheck::source_dir().join(format!("tests/logits/{case}.json.gz")))?;
     let bound = fx.bounds.first().map(|b| b.bound.clone()).ok_or_else(|| Error(format!("the {case} fixture has no bound")))?;
     let (mut plain, mut drafted) = engines(case, dir, &o, k, sim)?;
     // (a block head drafts at most its block a round)

@@ -5,8 +5,7 @@
 #                                         a workspace of its own (glyd-engine). Exits 1, naming both digests, where the two differ.
 set -euo pipefail
 pkg=$1; bin=$2; dir=${3:-.}
-# SAME_FOLDER=1: the two copies of the tree take turns at one path (the engine's tests read fixtures by the path of its source, which the program
-# holds; a release's builds all run at one path, so this is the comparison that says whether a release's build repeats)
+# SAME_FOLDER=1: the two copies of the tree take turns at one path (to tell a path that reached the program from another difference)
 same=${SAME_FOLDER:-}
 work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/repro.XXXXXX")
 root=$(git rev-parse --show-toplevel)
