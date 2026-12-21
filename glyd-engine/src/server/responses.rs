@@ -845,7 +845,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         let made = if store.refuse_spawn() {
             Err(std::io::Error::other("no thread"))
         } else {
-            std::thread::Builder::new().name("glyd-reply".into()).spawn_scoped(sc, move || drive(0, h, Choice::new(cfg), tok, pace, out_tx, first))
+            std::thread::Builder::new().name("glyd-reply".into()).spawn_scoped(sc, move || drive(0, h, Choice::new(cfg), tok, pace, out_tx, first, &[]))
         };
         if let Err(e) = made {
             let why = format!("the server cannot start another thread for this request ({e}): try again");

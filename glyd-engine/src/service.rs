@@ -1369,6 +1369,10 @@ struct State {
     leases: u64,
     /// The models that sleep, the longest asleep first (`Pool::with_sleep`).
     sleeping: Vec<Sleeper>,
+    /// The loads of a model that slept (its wakes): how many, the seconds they took in all, and the last one's (#451: `/metrics`, `glyd ps`).
+    wakes: u64,
+    wake_secs: f64,
+    wake_last: Option<f64>,
     /// What each replica's server last said of its load, and when (`Pool::replica_for`), by its key.
     seen: std::collections::HashMap<String, (Instant, Seen)>,
 }
@@ -1555,7 +1559,7 @@ impl Pool {
             e.handle.stop();
             self.events.emit(event, &e.spec.name, &e.spec.arg, more.clone());
             // (a model that went for being idle sleeps; one that was stopped, deleted, stuck or ended holds nothing)
-            if matches!(more["reason"].as_str(), Some("idle" | "keep_alive")) {
+            if matches!(more["reason"].as_str(), Some("idle" | "keep_alive" | "sleep")) {
                 self.put_to_sleep(&e.spec);
             }
         }
@@ -1824,6 +1828,10 @@ impl Pool {
                 let ctx = reduced.map(|(from, to)| serde_json::json!({"from": from, "to": to}));
                 // (a model that slept is awake: its server holds the weights now, and the memory that held its files is given back)
                 let slept = st.sleeping.iter().position(|s| s.key == key).map(|i| st.sleeping.remove(i));
+                if slept.is_some() {
+                    let took = t0.elapsed().as_secs_f64();
+                    (st.wakes, st.wake_secs, st.wake_last) = (st.wakes + 1, st.wake_secs + took, Some(took));
+                }
                 self.events.emit(
                     "ready",
                     &spec.name,
@@ -2081,6 +2089,7 @@ impl Pool {
             "service": "glyd", "version": env!("CARGO_PKG_VERSION"), "port": port, "up_secs": self.started.elapsed().as_secs(),
             "keep_alive_secs": self.cfg.keep_alive.map(|k| k.as_secs()), "max_loaded": self.cfg.max_loaded, "gpu_free_bytes": self.probe.free_bytes(), "models": models,
             "sleep_memory_bytes": self.sleep_budget,
+            "wakes": st.wakes, "wake_secs_total": st.wake_secs, "last_wake_secs": st.wake_last,
             "sleeping": st.sleeping.iter().map(|s| serde_json::json!({
                 "name": s.name, "model": s.key, "bytes": s.bytes, "asleep_secs": now.duration_since(s.since).as_secs(),
                 "locked": s.files.iter().all(crate::os::HeldFile::locked),
@@ -2091,6 +2100,20 @@ impl Pool {
 
     pub fn loaded(&self) -> Vec<String> {
         self.lock().entries.iter().map(|e| e.spec.name.clone()).collect()
+    }
+
+    /// The models that sleep and what they hold of the computer's memory, the budget they sleep within, and their wakes (how many, the seconds
+    /// they took in all, the last one's): the service's metrics.
+    pub fn sleep_figures(&self) -> SleepFigures {
+        let st = self.lock();
+        SleepFigures {
+            sleeping: st.sleeping.len(),
+            bytes: st.sleeping.iter().map(|s| s.bytes).sum(),
+            budget: self.sleep_budget,
+            wakes: st.wakes,
+            wake_secs: st.wake_secs,
+            wake_last: st.wake_last,
+        }
     }
 
     /// A request's word to unload the model with this key now (`keep_alive: 0` and no prompt): Some(true) where it was unloaded, Some(false) where it stays (a
@@ -2111,6 +2134,37 @@ impl Pool {
         self.stop_all(vec![gone], "unloaded", serde_json::json!({"reason": "keep_alive"}));
         self.changed.notify_all();
         Some(true)
+    }
+
+    /// The model with this key put to sleep now (`glyd service sleep MODEL`, `POST /v1/glyd/sleep`): its server ends, the GPU is free and its files
+    /// are held in the computer's memory, as when it goes for being idle. Ok(true) where it sleeps now, Ok(false) where it slept already. Err, in
+    /// words: the service has no memory to sleep in, the model is not loaded, it is pinned or in use, or its files do not fit the budget.
+    pub fn sleep_now(&self, key: &str) -> std::result::Result<bool, (u16, String)> {
+        if self.sleep_budget == 0 {
+            return Err((409, "models do not sleep here: the service was started without --sleep-memory GIB".to_string()));
+        }
+        let gone = {
+            let mut st = self.lock();
+            if st.sleeping.iter().any(|s| s.key == key) {
+                return Ok(false);
+            }
+            let Some(i) = st.entries.iter().position(|e| e.spec.arg == key) else {
+                return Err((404, "the model is not loaded: a model sleeps from loaded (glyd ps shows what is)".to_string()));
+            };
+            if st.pinned(&st.entries[i]) {
+                return Err((409, "the model is pinned: glyd service unpin lets it go".to_string()));
+            }
+            if st.entries[i].in_flight > 0 {
+                return Err((409, format!("the model is in use ({} requests): it sleeps when they are done and it is asked again", st.entries[i].in_flight)));
+            }
+            st.entries.remove(i)
+        };
+        self.stop_all(vec![gone], "unloaded", serde_json::json!({"reason": "sleep"}));
+        self.changed.notify_all();
+        match self.lock().sleeping.iter().any(|s| s.key == key) {
+            true => Ok(true),
+            false => Err((507, "the model is unloaded, and does not sleep: its files do not fit --sleep-memory, or could not be held".to_string())),
+        }
     }
 
     /// `GET /api/ps` as Ollama's API has it: each loaded model with its own expiry (`expires_at`, when it is unloaded if no request comes; for a pinned model, or
@@ -2670,6 +2724,8 @@ fn manage_route(method: &str, path: &str) -> bool {
             "/v1/glyd/unload"
                 | "/v1/glyd/shutdown"
                 | "/v1/glyd/pin"
+                | "/v1/glyd/sleep"
+                | "/v1/glyd/wake"
                 | "/v1/glyd/load"
                 | "/v1/glyd/pull"
                 | "/v1/glyd/delete"
@@ -2853,6 +2909,45 @@ fn asked_name(body: &[u8]) -> String {
     model_of(body).filter(|m| !m.is_empty()).or_else(|| name_of(body)).unwrap_or_default()
 }
 
+/// `Pool::sleep_figures`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SleepFigures {
+    pub sleeping: usize,
+    pub bytes: u64,
+    pub budget: u64,
+    pub wakes: u64,
+    pub wake_secs: f64,
+    pub wake_last: Option<f64>,
+}
+
+impl SleepFigures {
+    /// The figures as Prometheus text: the models asleep and the memory that holds them, the budget, the wakes counted and their seconds (a summary's
+    /// `_count` and `_sum`: the mean wake is one over the other), and the last wake's seconds once there was one.
+    pub fn metrics(&self) -> String {
+        let one = |name: &str, help: &str, value: String| format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n");
+        let mut o = String::new();
+        o.push_str(&one(
+            "glyd_service_models_sleeping",
+            "Models that sleep: unloaded from the GPU, their weights held in the computer's memory.",
+            self.sleeping.to_string(),
+        ));
+        o.push_str(&one("glyd_service_sleep_bytes", "Bytes of the computer's memory that hold the sleeping models' weights.", self.bytes.to_string()));
+        o.push_str(&one(
+            "glyd_service_sleep_memory_bytes",
+            "The memory models may sleep in (--sleep-memory); 0: models do not sleep.",
+            self.budget.to_string(),
+        ));
+        o.push_str(
+            "# HELP glyd_service_wake_seconds The loads of models that slept: how many and the seconds they took.\n# TYPE glyd_service_wake_seconds summary\n",
+        );
+        o.push_str(&format!("glyd_service_wake_seconds_count {}\nglyd_service_wake_seconds_sum {}\n", self.wakes, self.wake_secs));
+        if let Some(last) = self.wake_last {
+            o.push_str(&one("glyd_service_last_wake_seconds", "The seconds the last load of a model that slept took.", last.to_string()));
+        }
+        o
+    }
+}
+
 impl Server {
     /// The service's metrics: its own state (what is loaded, draining, the requests in flight and refused); a model's tokens and latencies are on that model's own server.
     fn metrics(&self) -> String {
@@ -2861,6 +2956,7 @@ impl Server {
             "# HELP glyd_service_models_loaded Models the service holds loaded now.\n# TYPE glyd_service_models_loaded gauge\nglyd_service_models_loaded {}\n",
             self.pool.loaded().len()
         ));
+        o.push_str(&self.pool.sleep_figures().metrics());
         o
     }
 
@@ -3304,11 +3400,13 @@ impl Server {
     /// tool call or reasoning text) ends as it did before. Greedy replies go on as one replica would have written them; a sampled one goes on from the
     /// same text with draws of its own. The lease that is held when it returns is given back.
     fn pass_continuing(&self, s: &mut Stream, req: &Request, spec: &Spec, body: &serde_json::Value, mut lease: Lease, autoload: Option<bool>) -> Lease {
-        let mut r = Relayed::default();
+        // (the replica is asked for the reply's token ids, which a continuation goes on from; the client sees them only if it asked)
+        let (first, client_asked) = with_token_ids(body);
+        let mut r = Relayed { strip: !client_asked, ..Relayed::default() };
         let mut resends = 0;
         // (tries of a replica that did not take the request at all: its program has just ended and the pool has not seen it yet)
         let mut refused = 0;
-        let mut asked = req.body.clone();
+        let mut asked = first.to_string().into_bytes();
         s.set_nodelay(true).ok();
         loop {
             let key = self.key.as_ref().filter(|_| key_ok(&self.key, req.header("authorization"))).map(|k| crate::ops::key_id(k));
@@ -3353,6 +3451,10 @@ impl Server {
                 }
                 RelayEnd::Lost => {}
             }
+            // (a reply whose parts came without their tokens goes on from its text, where its request can: else it ends as it stood)
+            if r.no_ids && !continues_by_text(body) {
+                r.opaque = true;
+            }
             if r.done || r.opaque || resends == MAX_RESENDS {
                 if !r.head_sent {
                     error(s, 503, "the model's program is not answering");
@@ -3373,6 +3475,13 @@ impl Server {
             resends += 1;
             self.pool.events.emit("continued", &spec.name, &spec.arg, serde_json::json!({"resend": resends, "events_sent": r.events}));
             // (a reply that had said how it ended lacks only its last lines: nothing more is written for it)
+            // (a reply that had said how it ended lacks only its last lines: by its tokens, the stream's last line is written here and it is whole;
+            // by its text, a token more is asked for, for the replica's own last lines)
+            if r.finished && !r.no_ids {
+                let done = "data: [DONE]\n\n";
+                let _ = s.write_all(format!("{:x}\r\n{done}\r\n0\r\n\r\n", done.len()).as_bytes()).and_then(|()| s.flush());
+                return lease;
+            }
             let mut go_on = continuation(body, &r);
             if r.finished {
                 go_on["max_tokens"] = 1.into();
@@ -3491,8 +3600,23 @@ impl Server {
             ("POST", "/api/copy") => self.copy(&mut s, &req),
             ("POST", "/api/pull" | "/v1/glyd/pull") => self.pull(&mut s, &req, path == "/api/pull"),
             ("DELETE", "/api/delete") | ("POST", "/v1/glyd/delete") => self.delete(&mut s, &req, path == "/api/delete"),
-            ("POST", "/v1/glyd/load") => {
-                // (a model loaded now, the answer when it is ready: the load `glyd stop`'s unload is the other half of)
+            ("POST", "/v1/glyd/sleep") => {
+                // (a loaded model put to sleep now: `glyd service sleep MODEL`)
+                let local = (self.local)();
+                let spec = match self.models.spec(&model_of(&req.body).unwrap_or_default(), &self.manifest, &local, &crate::config::ident) {
+                    Ok(sp) => sp,
+                    Err((code, why)) => return error(&mut s, code, &why),
+                };
+                match self.pool.sleep_now(&spec.arg) {
+                    Ok(now) => {
+                        let body = serde_json::json!({"name": spec.name, "model": spec.arg, "sleeping": true, "was_asleep": !now});
+                        respond(&mut s, 200, "application/json", &body.to_string());
+                    }
+                    Err((code, why)) => error(&mut s, code, &why),
+                }
+            }
+            ("POST", "/v1/glyd/load" | "/v1/glyd/wake") => {
+                // (a model loaded now, the answer when it is ready: the load `glyd stop`'s unload is the other half of; a model that sleeps is woken so)
                 let keep = match keep_of(&req.body) {
                     Ok(k) => k,
                     Err(why) => return error(&mut s, 400, &why),
@@ -3502,11 +3626,12 @@ impl Server {
                     Ok(sp) => sp,
                     Err((code, why)) => return error(&mut s, code, &why),
                 };
-                let t0 = Instant::now();
+                let (t0, slept) = (Instant::now(), self.pool.status(&spec.arg) == "sleeping");
                 match self.pool.acquire(&spec) {
                     Ok(lease) => {
                         self.pool.release_with(lease, keep);
-                        let body = serde_json::json!({"name": spec.name, "model": spec.arg, "loaded": true, "secs": t0.elapsed().as_secs_f64()});
+                        let body =
+                            serde_json::json!({"name": spec.name, "model": spec.arg, "loaded": true, "secs": t0.elapsed().as_secs_f64(), "slept": slept});
                         respond(&mut s, 200, "application/json", &body.to_string());
                     }
                     Err((code, why)) => error(&mut s, code, &why),
@@ -3770,6 +3895,13 @@ struct Relayed {
     opaque: bool,
     /// The answer's head went to the client.
     head_sent: bool,
+    /// The reply's tokens sent so far, as the replica's events gave them (`return_token_ids`, which the service asks of the replica): what another
+    /// replica goes on from (`glyd_resume_token_ids`), its thinking, its calls, its grammar and its seeded draws where they were.
+    tokens: Vec<u32>,
+    /// An event carried a part of the reply without its tokens: the reply is gone on from its text, where that can be.
+    no_ids: bool,
+    /// The client did not ask for the tokens' ids: they are taken out of each event before it is sent.
+    strip: bool,
 }
 
 /// How one replica's answer ended (`relay_events`).
@@ -3789,9 +3921,14 @@ enum RelayEnd {
 /// call the reply must make, a grammar for the reply) or cannot carry over (log-probabilities of the tokens before).
 fn continues(v: &serde_json::Value) -> bool {
     let off = |k: &str| v.get(k).is_none_or(|x| x.is_null() || x == &serde_json::Value::Bool(false));
-    v["stream"] == true
-        && v["messages"].is_array()
-        && v.get("n").is_none_or(|n| n.is_null() || n == 1)
+    v["stream"] == true && v["messages"].is_array() && v.get("n").is_none_or(|n| n.is_null() || n == 1) && off("echo") && off("continue_final_message")
+}
+
+/// Whether a chat request's stream can go on from its text alone (where a replica's events carried no token ids): `continues`, with nothing a
+/// continuation by text is refused with (a call the reply must make, a grammar for the reply) or cannot carry over (log-probabilities).
+fn continues_by_text(v: &serde_json::Value) -> bool {
+    let off = |k: &str| v.get(k).is_none_or(|x| x.is_null() || x == &serde_json::Value::Bool(false));
+    continues(v)
         && [
             "tools",
             "tool_choice",
@@ -3807,8 +3944,15 @@ fn continues(v: &serde_json::Value) -> bool {
         .iter()
         .all(|k| v.get(k).is_none_or(serde_json::Value::is_null))
         && off("logprobs")
-        && off("echo")
-        && off("continue_final_message")
+}
+
+/// The request as a replica is sent it: with the reply's token ids asked for (what a continuation goes on from), and whether the client asked for
+/// them itself (else they are taken out of its events: `Relayed::strip`).
+fn with_token_ids(v: &serde_json::Value) -> (serde_json::Value, bool) {
+    let asked = v["return_token_ids"] == true;
+    let mut next = v.clone();
+    next["return_token_ids"] = true.into();
+    (next, asked)
 }
 
 /// The request that goes on from `so_far` of the reply to `v`: the same request with the reply so far as its last message, left open (vLLM's
@@ -3816,6 +3960,15 @@ fn continues(v: &serde_json::Value) -> bool {
 /// request as it was.
 fn continuation(v: &serde_json::Value, r: &Relayed) -> serde_json::Value {
     let mut next = v.clone();
+    // (by the reply's tokens, where every part of it came with them: the same request, which the replica goes on with after them; it counts them in
+    // `max_tokens` and in the usage itself)
+    if !r.no_ids {
+        next["return_token_ids"] = true.into();
+        if !r.tokens.is_empty() {
+            next[crate::server::RESUME] = r.tokens.clone().into();
+        }
+        return next;
+    }
     if r.text.is_empty() {
         return next;
     }
@@ -3849,10 +4002,28 @@ fn event_out(data: &str, r: &mut Relayed, again: bool) -> Option<String> {
     }
     let choice = &v["choices"][0];
     let delta = &choice["delta"];
-    let text = delta["content"].as_str().unwrap_or("");
-    if delta.as_object().is_some_and(|d| d.keys().any(|k| !matches!(k.as_str(), "role" | "content"))) {
+    let text = delta["content"].as_str().unwrap_or("").to_string();
+    // (the tokens of this event's part of the reply; a part that came without them is gone on from by its text, if at all)
+    let ids: Option<Vec<u32>> = choice["token_ids"].as_array().map(|a| a.iter().filter_map(|t| t.as_u64().and_then(|t| u32::try_from(t).ok())).collect());
+    let other = delta.as_object().is_some_and(|d| d.iter().any(|(k, x)| !matches!(k.as_str(), "role" | "content") && !x.is_null()));
+    match ids {
+        Some(ids) => r.tokens.extend(ids),
+        None if !text.is_empty() || other => r.no_ids = true,
+        None => {}
+    }
+    if other && r.no_ids {
         r.opaque = true;
     }
+    if r.strip {
+        if let Some(c) = v["choices"].get_mut(0).and_then(|c| c.as_object_mut()) {
+            c.remove("token_ids");
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.remove("prompt_token_ids");
+        }
+    }
+    let choice = &v["choices"][0];
+    let delta = &choice["delta"];
     if !choice["finish_reason"].is_null() {
         r.finished = true;
     }
@@ -3860,7 +4031,7 @@ fn event_out(data: &str, r: &mut Relayed, again: bool) -> Option<String> {
         return None;
     }
     if !text.is_empty() {
-        r.text.push_str(text);
+        r.text.push_str(&text);
         r.pieces += 1;
     }
     if again {
@@ -3869,7 +4040,7 @@ fn event_out(data: &str, r: &mut Relayed, again: bool) -> Option<String> {
         }
         return Some(v.to_string());
     }
-    Some(data.to_string())
+    Some(if r.strip { v.to_string() } else { data.to_string() })
 }
 
 /// A replica's answer read from `up` and passed to the client as a stream of events, one chunk an event: the head once (the first replica's), then each
@@ -4158,8 +4329,12 @@ pub fn run(a: &Args) -> i32 {
         Some("stop") => return stop_service(a),
         Some("pin") => return pin(a, true),
         Some("unpin") => return pin(a, false),
+        Some("sleep") => return sleep_or_wake(a, true),
+        Some("wake") => return sleep_or_wake(a, false),
         Some(other) => {
-            eprintln!("glyd service: {other}: install, uninstall, status, stop, pin MODEL or unpin MODEL (no word: run the service here)");
+            eprintln!(
+                "glyd service: {other}: install, uninstall, status, stop, pin MODEL, unpin MODEL, sleep MODEL or wake MODEL (no word: run the service here)"
+            );
             return 1;
         }
         None => {}
@@ -4441,6 +4616,33 @@ fn service_key(a: &Args) -> Option<String> {
 }
 
 /// `glyd ps [--port N] [--json]`: what the service holds.
+/// `glyd ps`'s lines for the models that sleep (the service's status, `sleeping`): each one's name, how long it has slept and the memory that holds
+/// it (and where that memory is not locked, so the system may page it out); then the wakes so far and the last one's time. None where none sleeps
+/// and none woke.
+fn sleeping_lines(v: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64);
+    let sleeping = v["sleeping"].as_array().cloned().unwrap_or_default();
+    if !sleeping.is_empty() {
+        let total: u64 = sleeping.iter().filter_map(|s| s["bytes"].as_u64()).sum();
+        let budget = v["sleep_memory_bytes"].as_u64().map_or(String::new(), |b| format!(" of {}", gib(b)));
+        out.push(format!("Asleep (off the GPU, their weights held in the computer's memory: {}{budget}):", gib(total)));
+        for s in &sleeping {
+            out.push(format!(
+                "  {}  asleep {}  {}{}",
+                s["name"].as_str().unwrap_or(""),
+                human(Duration::from_secs(s["asleep_secs"].as_u64().unwrap_or(0))),
+                gib(s["bytes"].as_u64().unwrap_or(0)),
+                if s["locked"] == serde_json::Value::Bool(false) { "  (not locked: the system may page it out)" } else { "" }
+            ));
+        }
+    }
+    if let (Some(n), Some(last)) = (v["wakes"].as_u64().filter(|&n| n > 0), v["last_wake_secs"].as_f64()) {
+        out.push(format!("Woken {n} time{}: the last load from sleep took {last:.1} s.", if n == 1 { "" } else { "s" }));
+    }
+    out
+}
+
 pub fn ps(a: &Args) -> i32 {
     let port = match port_of(a) {
         Ok(p) => p,
@@ -4497,8 +4699,10 @@ pub fn ps(a: &Args) -> i32 {
     if let Some(l) = crate::update_check::staged_line() {
         println!("{l}");
     }
+    let asleep = sleeping_lines(&v);
     if models.is_empty() {
         println!("No model is loaded: the first request that names one loads it.");
+        asleep.iter().for_each(|l| println!("{l}"));
         return 0;
     }
     let w = models.iter().map(|m| m["name"].as_str().unwrap_or("").len()).max().unwrap_or(4).max(4);
@@ -4520,6 +4724,7 @@ pub fn ps(a: &Args) -> i32 {
             }
         );
     }
+    asleep.iter().for_each(|l| println!("{l}"));
     // (GPU memory another program took while a model is served, as its server says it; and a model loaded at a shorter context than it was to have)
     for m in &models {
         if m["answering"] == serde_json::Value::Bool(false) {
@@ -4719,6 +4924,56 @@ fn kv_send(port: u16, secret: &str, key: Option<&str>, path: &str, body: &str) -
 
 /// `glyd service pin MODEL` and `glyd service unpin MODEL [--port N]`: the model kept loaded once it is loaded (not unloaded when idle, nor to make room), or let go
 /// of again, for as long as the service runs; the config file's `pin` is what holds from its start. The request carries this account's secret, as `glyd stop`'s.
+/// `glyd service sleep MODEL` and `glyd service wake MODEL`: a loaded model put to sleep now (off the GPU, its weights held in the computer's memory,
+/// within `--sleep-memory`), and a model loaded again (from sleep, in the time its weights take from memory to the GPU). They carry this account's
+/// secret, as `glyd service pin` does.
+fn sleep_or_wake(a: &Args, sleep: bool) -> i32 {
+    let (word, path) = if sleep { ("sleep", "/v1/glyd/sleep") } else { ("wake", "/v1/glyd/wake") };
+    let Some(m) = a.pos.get(2) else {
+        eprintln!("glyd service {word}: a model's name (glyd ps shows the loaded and the sleeping ones)");
+        return 1;
+    };
+    let port = match port_of(a) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("glyd service {word}: {e}");
+            return 1;
+        }
+    };
+    let Some(secret) = read_secret() else {
+        eprintln!("glyd service {word}: the service of this account is not running on port {port}");
+        return 1;
+    };
+    let body = serde_json::json!({"model": m}).to_string();
+    let auth = control_auth(&secret, port, "POST", path, &body, now_secs());
+    // (a wake is a load: it answers when the model is ready)
+    let wait = if sleep { Duration::from_secs(120) } else { Duration::from_secs(1800) };
+    match send_proved(("127.0.0.1", port), &secret, Role::Service, "POST", path, Some(&body), service_key(a).as_deref(), Some(&auth), wait) {
+        Ok((200, b)) => {
+            let v = serde_json::from_str::<serde_json::Value>(&b).unwrap_or_default();
+            match (sleep, v["was_asleep"].as_bool(), v["slept"].as_bool(), v["secs"].as_f64()) {
+                (true, Some(true), ..) => println!("{m} was asleep already"),
+                (true, ..) => {
+                    println!("{m} sleeps: it is off the GPU, and its weights are held in the computer's memory until a request or glyd service wake {m}")
+                }
+                (false, _, Some(true), Some(t)) => println!("{m} is awake: loaded from sleep in {t:.1} s"),
+                (false, _, _, Some(t)) => println!("{m} is loaded ({t:.1} s; it was not asleep)"),
+                (false, ..) => println!("{m} is loaded"),
+            }
+            0
+        }
+        Ok((code, b)) => {
+            let why = serde_json::from_str::<serde_json::Value>(&b).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_string));
+            eprintln!("glyd service {word}: {}", why.unwrap_or_else(|| format!("the service answered {code}: {}", b.trim())));
+            1
+        }
+        Err(e) => {
+            eprintln!("{}", unsent_words(&format!("glyd service {word}"), port, &e));
+            1
+        }
+    }
+}
+
 fn pin(a: &Args, on: bool) -> i32 {
     let word = if on { "pin" } else { "unpin" };
     let Some(m) = a.pos.get(2) else {
@@ -6150,7 +6405,9 @@ pub(crate) mod tests {
             (next["continue_final_message"].clone(), next["add_generation_prompt"].clone(), next["max_tokens"].clone()),
             (true.into(), false.into(), 8.into())
         );
-        assert_eq!(continuation(&asked, &Relayed::default()), asked, "nothing sent yet: the request as it was");
+        let mut as_it_was = asked.clone();
+        as_it_was["return_token_ids"] = true.into();
+        assert_eq!(continuation(&asked, &Relayed::default()), as_it_was, "nothing sent yet: the request as it was, its tokens' ids asked for");
         // the second replica: its own id and opening event, the rest of the reply, its end
         let second = format!(
             "{head}{}{}{}{}0\r\n\r\n",
@@ -6192,7 +6449,45 @@ pub(crate) mod tests {
             serde_json::json!({"stream": true, "messages": [], "logprobs": true}),
             serde_json::json!({"stream": true, "prompt": "x"}),
         ] {
-            assert!(!continues(&no), "{no}");
+            assert!(!continues_by_text(&no), "{no}");
+        }
+        // (by its tokens a reply with tools, a grammar or log-probabilities goes on too; one of several choices, or not streamed, does not)
+        assert!(continues(&serde_json::json!({"stream": true, "messages": [], "tools": [{}], "response_format": {"type": "json_object"}, "logprobs": true})));
+        assert!(!continues(&serde_json::json!({"stream": true, "messages": [], "n": 2})) && !continues(&serde_json::json!({"stream": false, "messages": []})));
+        // a replica whose events carry their tokens: a reply with thinking and a call goes on from them; the client that did not ask for the ids
+        // does not see them, the one that asked does
+        for client_asked in [false, true] {
+            let evt = |delta: serde_json::Value, ids: &[u32]| {
+                let v = serde_json::json!({"id": "a1", "prompt_token_ids": [9, 9], "choices": [{"index": 0, "delta": delta, "finish_reason": null, "token_ids": ids}]});
+                format!("data: {v}\n\n")
+            };
+            let half = chunk(&evt(say(" lost"), &[77]));
+            let first = format!(
+                "{head}{}{}{}{}",
+                chunk(&evt(serde_json::json!({"role": "assistant", "content": ""}), &[])),
+                chunk(&evt(serde_json::json!({"reasoning_content": "hm"}), &[5, 6])),
+                chunk(&evt(serde_json::json!({"tool_calls": [{"index": 0, "function": {"name": "f", "arguments": "{"}}]}), &[7])),
+                &half[..half.len() / 2]
+            );
+            let asked =
+                serde_json::json!({"model": "m", "stream": true, "max_tokens": 10, "seed": 3, "tools": [{}], "messages": [], "return_token_ids": client_asked});
+            let (sent, was_asked) = with_token_ids(&asked);
+            assert_eq!((sent["return_token_ids"].clone(), was_asked), (true.into(), client_asked));
+            let mut r = Relayed { strip: !was_asked, ..Relayed::default() };
+            let mut out = Vec::new();
+            assert_eq!(relay_events(&mut first.as_bytes(), &mut out, &mut r, false), RelayEnd::Lost);
+            assert_eq!((r.tokens.clone(), r.no_ids, r.opaque, r.events), (vec![5, 6, 7], false, false, 3), "{r:?}");
+            let next = continuation(&asked, &r);
+            assert_eq!(next[crate::server::RESUME], serde_json::json!([5, 6, 7]));
+            assert_eq!(
+                (next["max_tokens"].clone(), next["seed"].clone(), next["messages"].clone()),
+                (10.into(), 3.into(), serde_json::json!([])),
+                "the same request"
+            );
+            assert!(next.get("continue_final_message").is_none() && next["return_token_ids"] == true);
+            let got = String::from_utf8(out).unwrap();
+            assert_eq!(got.contains("token_ids"), client_asked, "{got}");
+            assert!(got.contains("reasoning_content") && got.contains("tool_calls") && !got.contains("lost"), "{got}");
         }
         let mut r = Relayed::default();
         let call = ev("c", serde_json::json!({"tool_calls": [{"index": 0}]}), None);
@@ -6257,6 +6552,19 @@ pub(crate) mod tests {
         let (f, p) = made(7 << 20);
         used(&p, "a/x");
         assert_eq!((sleeping(&p), p.status("a/x"), p.is_loaded("a/x")), (vec!["a/x".to_string()], "sleeping", false));
+        // (#451: the figures the service's /metrics and `glyd ps` say of it)
+        let fig = p.sleep_figures();
+        assert_eq!((fig.sleeping, fig.wakes, fig.wake_last), (1, 0, None), "{fig:?}");
+        assert!(fig.bytes > 0 && fig.budget > 0, "{fig:?}");
+        let text = fig.metrics();
+        assert!(
+            text.contains("glyd_service_models_sleeping 1\n")
+                && text.contains("glyd_service_wake_seconds_count 0\n")
+                && !text.contains("glyd_service_last_wake_seconds "),
+            "{text}"
+        );
+        let lines = sleeping_lines(&serde_json::from_str(&p.status_json(0)).unwrap());
+        assert!(lines.len() == 2 && lines[0].starts_with("Asleep (off the GPU") && lines[1].contains("a/x") && lines[1].contains("asleep"), "{lines:?}");
         used(&p, "a/y");
         assert_eq!(sleeping(&p), ["a/x", "a/y"]);
         used(&p, "a/z");
@@ -6264,7 +6572,22 @@ pub(crate) mod tests {
         // asked for again: awake while it is loaded, and asleep again when it is idle
         let l = p.acquire(&spec("a/y")).unwrap();
         assert_eq!((sleeping(&p), p.status("a/y")), (vec!["a/z".to_string()], "loaded"));
+        // (#451: asked to sleep by name: one that sleeps already, one that is not loaded, one in use; then the loaded one, which sleeps at once)
+        assert_eq!(p.sleep_now("a/z"), Ok(false));
+        assert_eq!(p.sleep_now("a/none-loaded").unwrap_err().0, 404);
+        assert_eq!(p.sleep_now("a/y").unwrap_err().0, 409, "in use");
+        // (a load of a model that slept is a wake, counted and timed)
+        let fig = p.sleep_figures();
+        assert!(fig.wakes == 1 && fig.wake_last.is_some(), "{fig:?}");
+        assert!(
+            fig.metrics().contains("glyd_service_wake_seconds_count 1\n") && fig.metrics().contains("glyd_service_last_wake_seconds "),
+            "{}",
+            fig.metrics()
+        );
+        let woke = sleeping_lines(&serde_json::from_str(&p.status_json(0)).unwrap());
+        assert!(woke.last().is_some_and(|l| l.starts_with("Woken 1 time: the last load from sleep took")), "{woke:?}");
         p.release(l);
+        assert_eq!((p.sleep_now("a/y"), p.status("a/y"), p.is_loaded("a/y")), (Ok(true), "sleeping", false), "asked to sleep, not waited for");
         p.reap();
         assert_eq!(sleeping(&p), ["a/z", "a/y"]);
         // deleted: it holds nothing; a model with no files known does not sleep
@@ -6279,6 +6602,9 @@ pub(crate) mod tests {
             let (_, p) = made(budget);
             used(&p, "a/x");
             assert!(sleeping(&p).is_empty() && p.status("a/x") == "unloaded");
+            if budget == 0 {
+                assert_eq!(p.sleep_now("a/x").unwrap_err().0, 409, "no memory to sleep in");
+            }
             p.shutdown();
         }
         // the file held: its bytes, and given back when dropped

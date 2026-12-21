@@ -351,7 +351,8 @@ A request that asks for its prompt or input to be truncated (`truncate_prompt_to
 bound: only the side it keeps is tokenized, from a slice of the text that holds the kept tokens and 256 more (cut before a space, grown up to the bound's
 bytes), so the tokens kept are the ones the whole text's tokenization keeps, and a chat drops its oldest turns as before. A text whose slice of the bound's
 bytes holds fewer tokens than are kept (long runs one token covers) is cut by bytes first: what that slice gives is kept. For such a text the count of
-tokens dropped (`truncated.tokens`) is estimated from the slice. Measured on the CPU backend with a small random model, eight requests at once
+tokens dropped (`truncated.tokens`) is estimated from the slice, and the reply says so: `"tokens_estimated": true` in `truncated`. Both are what the bound
+costs, and they stay: nothing of a text past the bound's bytes is tokenized, whatever a request asks. Measured on the CPU backend with a small random model, eight requests at once
 on main before these bounds: five million tiny values took the process to 5.1 GiB, a 14 MB prompt text to 36.2 GiB, 400,000 message parts to 12.7 GiB; with them,
 219 MiB, 595 MiB and 549 MiB (refused 413, 400 and 400). Long streams and streams the client left held nothing that stayed.
 
@@ -1285,6 +1286,13 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   (a token whose text is held back, as at a stop string's start, has its chunk all the same, with an empty delta). A plain completion: `prompt_token_ids` and
   `token_ids` in each choice; streamed, `prompt_token_ids` in a choice's first chunk (its echo's where it echoes). The end-of-sequence or stop token that
   ended the reply is the last of its ids, as it is counted in `completion_tokens`; a stop string's end is not cut from the ids.
+- `glyd_resume_token_ids: [ids]` (chat and completions; one prompt, `n` 1): the request goes on with a reply another server of the same model
+  began. The ids are that reply's tokens so far, as its stream gave them (`return_token_ids`); the prompt is the request's own. They follow the
+  prompt as the reply's first tokens: a stream does not send them again, and a reply that is not streamed is the whole reply, read from all its
+  tokens. They count in `max_tokens` and in `completion_tokens`, and the reply's state is as after them: its thinking and tool calls read, its
+  grammar and stop strings where they were, a draw of the seed's generator passed for each, so the next token is the one the first server was to
+  write (greedy; sampled with the same `seed`, where the server runs with `--exact-replies`). Refused: with `continue_final_message`, `echo` or `prompt_logprobs`, an id past the vocabulary,
+  as many ids as `max_tokens`, or no room left in the context. `glyd service` uses it to go on with a stream on another replica.
 - The prompt's log-probabilities (`prompt_logprobs: N`, 0 to the cap above, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
   token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token outside the N
   likeliest is ranked N + 1, the least its rank can be) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
@@ -1520,7 +1528,8 @@ default, and how a request asks:
   A fill in the middle (`suffix`) is not cut. A chat takes `"left"` alone.
 - The reply says what was dropped, `"truncated": {"messages": M, "tokens": N}`: in the JSON reply and every chunk of a stream (OpenAI's), in the message
   (Anthropic's: the JSON reply and `message_start`), in the response object (the Responses API's), and in the last line (Ollama's). The usage counts the prompt as it
-  ran: `prompt_tokens` (Ollama's `prompt_eval_count`) is the cut prompt's. A reply whose prompt was not cut has no such field.
+  ran: `prompt_tokens` (Ollama's `prompt_eval_count`) is the cut prompt's. A reply whose prompt was not cut has no such field. Where a text was past the
+  bound of what is tokenized whole, `tokens` is counted from the slice of it that was tokenized, and `truncated` has `"tokens_estimated": true`.
 - What the cache holds is reused after a cut as before: a block is found by its tokens and the tokens before it, so a cut prompt finds only the blocks it begins
   with whose tokens are unchanged (its system prompt, where nothing before it was dropped), never a block of what was dropped.
 
@@ -2227,6 +2236,17 @@ from the reply alone at a near tie (Exact replies, below); with `--exact-replies
 step, and its reply is the reply alone. The places are not the cause: they send no request back.
 
 The server's `state` stays `ready` throughout: a step without memory is not a failure of the engine (a lost GPU context still is).
+
+### Requests at once and the prompt cache on a Mac (the Metal backend)
+
+On the Apple GPU each step decodes a token of up to eight sequences in one pass: the products, the norms and the MLPs run over the sequences
+together, and each sequence's attention reads its own keys and values. A sequence's reply is the one it gets alone.
+
+A finished conversation stays in its slot (`--users` slots), in the memory the GPU and the computer share, so nothing is copied to keep it: its
+next turn goes on from the tokens it already ran, and a request that begins with the same system prompt as a kept or running one takes that
+start without running it again (`usage.prompt_tokens_details.cached_tokens` counts them). When every slot is taken the cache gives up an old
+answer first, and the last kept holder of a start that requests share (a system prompt) last; a request's `cache_control` holds its own
+longer.
 
 ### A lost Apple GPU (the Metal backend)
 

@@ -1895,6 +1895,8 @@ struct Api {
     /// The reply carries its tokens' ids and its prompt's (vLLM's `return_token_ids`), and each choice's prompt's ids for it (set once the prompts are made).
     token_ids: bool,
     prompt_ids: Vec<Vec<u32>>,
+    /// The tokens of the reply another server began, which this request goes on with (`glyd_resume_token_ids`, #583; `resume_of`).
+    resume: Vec<u32>,
     /// The tokens each place's log-probabilities list after the chosen one's, in place of the likeliest (vLLM's `logprob_token_ids`: `sampler::Params::logprob_ids`).
     logprob_ids: Vec<u32>,
 }
@@ -1924,6 +1926,26 @@ static TOKEN_IDS: AtomicBool = AtomicBool::new(false);
 pub fn set_token_ids(on: bool) {
     TOKEN_IDS.store(on, Ordering::Relaxed);
 }
+
+/// The key of a request that goes on with a reply another server of the same model began (#583): the reply's tokens so far, as that server's stream
+/// gave them (`return_token_ids`). The prompt is the request's own; these follow it as the reply's first tokens: a stream does not send them again (a
+/// reply that is not streamed is the whole reply, read from all its tokens), they count
+/// in `max_tokens` and in the usage, and the reply's state is as after them (its thinking and tool calls read, its grammar and stop strings where
+/// they were, its seeded draws passed), so the next token is the one the first server was to write.
+pub const RESUME: &str = "glyd_resume_token_ids";
+
+/// A request's `glyd_resume_token_ids`: none, or a list of token ids (at most `RESUME_MOST`).
+fn resume_of(v: &Value) -> std::result::Result<Vec<u32>, String> {
+    let bad = || format!("`{RESUME}` must be a list of at most {RESUME_MOST} token ids.");
+    match v.get(RESUME) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) if a.len() <= RESUME_MOST => a.iter().map(|t| t.as_u64().and_then(|t| u32::try_from(t).ok()).ok_or_else(bad)).collect(),
+        Some(_) => Err(bad()),
+    }
+}
+
+/// The most tokens of a reply a request goes on with.
+pub const RESUME_MOST: usize = 1 << 20;
 
 /// Whether a request's log-probabilities name tokens by their ids: its `return_tokens_as_token_ids`, else the server's (`default`).
 fn as_ids_of(v: &Value, default: bool) -> bool {
@@ -2270,9 +2292,16 @@ fn api_of(v: &Value, chat: bool, vocab: usize) -> std::result::Result<Api, Strin
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("`return_token_ids` must be true or false.".to_string()),
     };
+    let resume = resume_of(v)?;
+    if !resume.is_empty()
+        && (continuing || v.get("echo").and_then(Value::as_bool) == Some(true) || v.get("prompt_logprobs").is_some_and(|p| !matches!(p, Value::Null)))
+    {
+        return Err("`glyd_resume_token_ids` goes on with a reply's own tokens: not with continue_final_message, echo or prompt_logprobs.".to_string());
+    }
     Ok(Api {
         continuing,
         logprob_ids,
+        resume,
         token_ids,
         prompt_ids: Vec::new(),
         stream_interval: if stream { stream_interval } else { 1 },
@@ -2973,9 +3002,28 @@ impl Drop for Release {
 
 /// A choice's thread: the events of its sequence become text and log-probabilities for the request's thread. `first` is told when the first event has come (the others of the request wait for it: the prompt's blocks
 /// are then in the cache for them to find). It returns when the engine has let the sequence go: a choice that ends before the engine ends it (a stop string, its request gone) waits for that (`settle`).
-fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<Out>, mut first: Option<Sender<()>>) {
+fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<Out>, mut first: Option<Sender<()>>, resume: &[u32]) {
     let _release = Release(h.abort.clone());
     let mut held = Held::new(pace.every);
+    // (a reply another server began: its tokens read as the reply's first, so that the thinking, the calls and the stop strings are where they were;
+    // what they wrote was sent by that server, and a stream does not send it again; a reply that is not streamed is the whole reply, these tokens'
+    // part with the rest. A token that cannot be read here fails the request as one of its own would)
+    for &t in resume {
+        match c.token(tok, t) {
+            Ok(d) if pace.whole => {
+                for d in held.token(d) {
+                    if out.send(Out::Delta(i, d)).is_err() {
+                        return settle(&h);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = out.send(Out::Failed(e.to_string(), 400));
+                return settle(&h);
+            }
+        }
+    }
     loop {
         let ev = h.events.recv();
         // (how far the prompt is: passed on, and not the first event the others wait for, which comes once the prompt has run)
@@ -3377,6 +3425,30 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(x) => x,
         Err(e) => return refuse_prompt(s, req, &e),
     };
+    // (a reply another server began: one reply of one prompt, its tokens the model's own, and room after them)
+    if !api.resume.is_empty() {
+        // (the model's own vocabulary, as the other token-id inputs are held to, and the tokenizer's)
+        let vocab = sh.vocab.min(sh.tok.vocab_size());
+        let why = if api.total != 1 || prompts.len() != 1 {
+            Some(format!("`{RESUME}` goes on with one reply: one prompt and n = 1."))
+        } else if let Some(t) = api.resume.iter().find(|&&t| t as usize >= vocab) {
+            Some(format!("`{RESUME}`: token {t} is past the model's vocabulary of {vocab}."))
+        } else if prompts[0].ids.len() + api.resume.len() + 1 > sh.window {
+            Some(format!(
+                "`{RESUME}`: the prompt's {} tokens and the reply's {} so far leave no room in the model's context of {} tokens.",
+                prompts[0].ids.len(),
+                api.resume.len(),
+                sh.window
+            ))
+        } else if api.resume.len() >= r.max_new {
+            Some(format!("`{RESUME}`: the reply holds {} tokens already, and max_tokens is {}.", api.resume.len(), r.max_new))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return bad(s, &why);
+        }
+    }
     if let Some(p) = prompts.iter().find(|p| p.ids.len() + 1 > sh.window) {
         return bad(
             s,
@@ -3513,6 +3585,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     adapter,
                 };
                 reply.params.seed = r.params.seed.wrapping_add(i as u64);
+                reply.params.resume = api.resume.clone();
                 // (each choice's thinking followed, and counted, on its own)
                 reply.params.thinking = thinking_of(sh, chat, pr, &r, in_reasoning(&v));
                 reply.params.calls = calls_for(&r.params.calls, pr);
@@ -3546,7 +3619,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 track_seq(&sh.rt, &ident, &scope, &h.abort);
                 let (c, o, pace) = (Choice::new(cfg.clone()), out_tx.clone(), api.pace());
                 let announce = (i == 0 && api.n > 1).then(|| first_tx.clone());
-                sc.spawn(move || drive(idx, h, c, tok, pace, o, announce));
+                let resume = &api.resume[..];
+                sc.spawn(move || drive(idx, h, c, tok, pace, o, announce, resume));
                 if i == 0 && api.n > 1 {
                     // (the others begin as this one does: they wait until its prompt has run and its blocks are in the cache)
                     let _ = first_rx.recv();
@@ -4122,6 +4196,7 @@ const DONE: &[&str] = &[
     "request_id",
     "return_tokens_as_token_ids",
     "return_token_ids",
+    RESUME,
     "return_progress",
     "best_of",
     "suffix",
@@ -7105,8 +7180,16 @@ pub(crate) mod tests {
             let v = json::parse(&b).unwrap();
             let dropped = at(&v, &["truncated", "tokens"]).as_u64().unwrap_or(0);
             assert!(dropped.abs_diff(140_000 - 8) < 1_400, "{side}: {dropped}");
+            // (the count is of the slice that was tokenized, and the reply says so)
+            assert_eq!(at(&v, &["truncated", "tokens_estimated"]), &Value::Bool(true), "{side}");
             assert_eq!(at(&v, &["usage", "prompt_tokens"]).as_u64(), Some(8), "{b}");
         }
+        // (a text tokenized whole and cut: its count is exact, and the reply does not say it is an estimate)
+        let short = json::parse(&call(addr, "/v1/completions", r#"{"prompt":" w1 w2 w3 w4 w5 w6","max_tokens":1,"truncate_prompt_tokens":2}"#).1).unwrap();
+        assert!(
+            at(&short, &["truncated", "tokens"]).as_u64().is_some_and(|n| n > 0) && at(&short, &["truncated"]).get("tokens_estimated").is_none(),
+            "{short:?}"
+        );
         // (not asked: refused, here for its context; and a text past the bytes tokenizing takes, unread)
         let (code, b) = call(addr, "/v1/completions", &format!(r#"{{"prompt":"{text}","max_tokens":1}}"#));
         assert!(code == 400 && b.contains("maximum context length"), "{code} {b}");
@@ -7481,6 +7564,52 @@ pub(crate) mod tests {
         assert_eq!((ids(at(&c, &["choices", "0", "token_ids"])), ids(at(&c, &["choices", "0", "prompt_token_ids"])).len()), (vec![1, 2], 1));
         let (st, body) = call(addr, "/v1/completions", r#"{"prompt":"hi","return_token_ids":1}"#);
         assert!(st == 400 && body.contains("`return_token_ids` must be true or false."), "{body}");
+    }
+
+    /// #583's request that goes on with a reply another server began (`glyd_resume_token_ids`): the tokens after the reply's first five are the ones
+    /// the whole reply has there, greedy and drawn with a seed (the generator is where it was); none of the five is sent again; the usage counts the
+    /// whole reply and `max_tokens` bounds it; whole and streamed. What it refuses, in words.
+    #[test]
+    fn a_reply_another_server_began_is_gone_on_with_from_its_tokens() {
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let ids = |v: &Value| -> Vec<u64> { v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect() };
+        for sampling in [r#""temperature":0"#, r#""temperature":1.0,"seed":7"#, r#""temperature":0.8,"top_p":0.9,"seed":11,"repetition_penalty":1.3"#] {
+            let ask = |extra: &str| {
+                let q = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":12,{sampling},"return_token_ids":true{extra}}}"#);
+                call(addr, "/v1/chat/completions", &q)
+            };
+            let whole = json::parse(&ask("").1).unwrap();
+            let all = ids(at(&whole, &["choices", "0", "token_ids"]));
+            let text = at(&whole, &["choices", "0", "message", "content"]).as_str().unwrap().to_string();
+            assert_eq!(all.len(), 12, "{whole:?}");
+            let resume = format!(r#","glyd_resume_token_ids":{:?}"#, &all[..5]);
+            // (not streamed: the whole reply, from all its tokens)
+            let rest = json::parse(&ask(&resume).1).unwrap();
+            assert_eq!(ids(at(&rest, &["choices", "0", "token_ids"])), all, "{sampling}: {rest:?}");
+            assert_eq!(at(&rest, &["usage", "completion_tokens"]).as_u64(), Some(12), "{sampling}");
+            assert_eq!(at(&rest, &["usage", "prompt_tokens"]).as_u64(), at(&whole, &["usage", "prompt_tokens"]).as_u64());
+            assert_eq!(at(&rest, &["choices", "0", "message", "content"]).as_str(), Some(text.as_str()), "{sampling}");
+            // (streamed: what follows, and no more)
+            let tail: String = text.split_inclusive(' ').skip(6).collect::<String>().trim_end().to_string();
+            let tail = format!(" {tail}");
+            let ev = events(&ask(&format!(r#"{resume},"stream":true"#)).1);
+            let streamed: Vec<u64> = ev.iter().filter_map(|e| e.get("choices")?.as_array()?.first()?.get("token_ids")).flat_map(ids).collect();
+            assert_eq!(streamed, all[5..], "{sampling}");
+            let said: String =
+                ev.iter().filter_map(|e| e.get("choices")?.as_array()?.first()?.get("delta")?.get("content")?.as_str().map(str::to_string)).collect();
+            assert_eq!(said, tail, "{sampling}");
+        }
+        let refused = |extra: &str, words: &str| {
+            let q = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":4{extra}}}"#);
+            let (st, body) = call(addr, "/v1/chat/completions", &q);
+            assert!(st == 400 && body.contains(words), "{extra}: {st} {body}");
+        };
+        refused(r#","glyd_resume_token_ids":"1 2""#, "must be a list of at most");
+        refused(r#","glyd_resume_token_ids":[1,-2]"#, "must be a list of at most");
+        refused(r#","glyd_resume_token_ids":[1,2],"n":2,"temperature":1"#, "one prompt and n = 1");
+        refused(r#","glyd_resume_token_ids":[4000000]"#, "past the model's vocabulary");
+        refused(r#","glyd_resume_token_ids":[1,2,3,4]"#, "and max_tokens is 4");
+        refused(r#","glyd_resume_token_ids":[1],"continue_final_message":true"#, "not with continue_final_message");
     }
 
     /// vLLM's `stream_options.continuous_usage_stats` (with `include_usage`; refused before): every chunk says the usage so far, the role's chunk none of the

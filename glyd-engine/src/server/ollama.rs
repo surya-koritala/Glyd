@@ -644,7 +644,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
         let remote = Remote { tx: tx.clone(), window };
         sc.spawn(move || match again {
             Some(a) => super::overflow::drive_shifting(h, Choice::new(cfg), tok, pace, out_tx, a, remote, counts),
-            None => drive(0, h, Choice::new(cfg), tok, pace, out_tx, None),
+            None => drive(0, h, Choice::new(cfg), tok, pace, out_tx, None, &[]),
         });
         let (mut first, mut started) = (None, false);
         loop {

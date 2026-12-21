@@ -1283,6 +1283,22 @@ struct Kept {
     salt: u64,
     /// Held before the others until then (`Submit::pin`).
     pinned: Option<std::time::Instant>,
+    /// The tokens of its start that another request of its scope was seen to begin with (0: none): a prefix conversations share, a system prompt's, which
+    /// outlives the tails of old answers (`victim`).
+    shared: usize,
+}
+
+/// The kept sequence that gives its slot, of `kept` (oldest first; each one's tokens, scope, shared start and whether it may go: not spared, not held by a
+/// request's pin): what a prefix is for decides before age, as mlx-lm's prompt cache evicts an answer's cache before a system prompt's. The oldest whose
+/// going loses only its own tail (no start that requests share, or one that another kept sequence of its scope holds too); with none such, the oldest
+/// that may go. None: none may.
+fn victim(kept: &[(&[u32], u64, usize, bool)]) -> Option<usize> {
+    let tail_only = |i: usize| {
+        let (tokens, salt, shared, _) = kept[i];
+        shared == 0 || kept.iter().enumerate().any(|(j, o)| j != i && o.1 == salt && common(tokens, o.0) >= shared)
+    };
+    let may: Vec<usize> = (0..kept.len()).filter(|&i| kept[i].3).collect();
+    may.iter().copied().find(|&i| tail_only(i)).or(may.first().copied())
 }
 
 /// The fewest tokens of a kept sequence a request must begin with to go on in its slot. It must also begin with half of what the slot holds: a kept conversation is not cut down for
@@ -2143,7 +2159,9 @@ impl<B: ModelStep> Sched<B> {
     fn drop_kept_but(&mut self, spare: Option<i32>) -> Result<bool> {
         let now = std::time::Instant::now();
         let free = |k: &Kept| Some(k.slot) != spare && k.pinned.is_none_or(|t| t <= now);
-        let Some(i) = self.kept.iter().position(free).or_else(|| self.kept.iter().position(|k| Some(k.slot) != spare)) else { return Ok(false) };
+        // (among those that may go, an old answer's tail before the last holder of a start that requests share: `victim`)
+        let all: Vec<(&[u32], u64, usize, bool)> = self.kept.iter().map(|k| (&k.tokens[..], k.salt, k.shared, free(k))).collect();
+        let Some(i) = victim(&all).or_else(|| self.kept.iter().position(|k| Some(k.slot) != spare)) else { return Ok(false) };
         let k = self.kept.remove(i).expect("a kept sequence");
         self.be.release(&[k.slot])?;
         let free = self.free.as_mut().expect("a slot step");
@@ -2213,6 +2231,12 @@ impl<B: ModelStep> Sched<B> {
                 return Ok(Some((k.slot, held)));
             }
         };
+        // (the kept sequence whose start this request begins with: that start is one requests share, which the cache gives up last)
+        if let Some((n, from)) = source {
+            if let Some(k) = self.kept.iter_mut().find(|k| k.slot == from) {
+                k.shared = k.shared.max(n);
+            }
+        }
         let held = match source {
             // (a step that keeps states at boundaries shares another's mark where that is more than a name finds; where it is not, the slot is emptied and the name taken)
             Some((n, from)) => match self.be.share(from, slot, n)? {
@@ -2436,7 +2460,7 @@ impl<B: ModelStep> Sched<B> {
         true
     }
 
-    pub fn submit(&mut self, s: Submit) {
+    pub fn submit(&mut self, mut s: Submit) {
         self.next_id += 1;
         let greedy = s.reply.params.greedy();
         let mut sampler = Sampler::new(s.reply.params.clone(), &s.prompt);
@@ -2448,6 +2472,15 @@ impl<B: ModelStep> Sched<B> {
         if self.trace {
             eprintln!("sched {:.4} submit {} ({} tokens)", crate::monitor::clock(), self.next_id, s.prompt.len());
         }
+        // (a reply another server began: the sampler as after its tokens, each held by the answer as a drawn one is and a draw of the generator
+        // passed for each, so that the next token is the one the first server would have drawn: #583)
+        let resume = std::mem::take(&mut s.reply.params.resume);
+        for &t in &resume {
+            sampler.forced(t);
+        }
+        if !greedy {
+            sampler.skip(resume.len() as u64);
+        }
         // (the prompt's log-probabilities: its first token is its prompt pass, and the rest are read a step each, `Seq::scoring`; a prompt with images is read whole)
         let mut prompt = s.prompt;
         let scoring: VecDeque<u32> =
@@ -2457,7 +2490,7 @@ impl<B: ModelStep> Sched<B> {
         let salt = image_scope(s.salt, &s.images, s.reply.adapter);
         // (the span of the caller's its request came under, where traces are on and it carried one: its spans go under it)
         let caller = crate::otel::adopted(&s.abort);
-        let seq = Seq {
+        let mut seq = Seq {
             scoring,
             replay: VecDeque::new(),
             nameable: if self.exact { prompt_len } else { usize::MAX },
@@ -2500,6 +2533,16 @@ impl<B: ModelStep> Sched<B> {
             paused: None,
             held_since: None,
         };
+        // (its tokens follow the prompt as tokens it wrote: run with the prompt, or read a step each where replies are exact, as a sequence sent
+        // back for room is; its thinking followed through them)
+        if !resume.is_empty() {
+            if let Some(t) = seq.think.as_mut() {
+                resume.iter().for_each(|&tok| t.saw(tok));
+            }
+            seq.generated = resume.len();
+            seq.tokens.extend_from_slice(&resume);
+            self.replays(&mut seq);
+        }
         // (the operator's bounds of the queue (#578), held here exactly: the queue has one owner, this thread, so no two requests pass for its last place as they
         // may at the server's door (`server::over_bounds`, which refuses what it can before the prompt is made). Its requests, its prompt tokens once this prompt is
         // counted (the bound the operator set, or the one a first-token target makes at the rate prompts run at here), and the cache's free pages while others
@@ -4328,7 +4371,18 @@ impl<B: ModelStep> Sched<B> {
             if held >= KEEP_LEAST {
                 // (a kept sequence runs no rows until it is gone on in, its adapter told again then: it holds none of the adapters' slots meanwhile)
                 self.be.adapter(slot, 0)?;
-                self.kept.push_back(Kept { slot, tokens: s.tokens[..held].to_vec(), salt: s.salt, pinned });
+                // (the start it has in common with another conversation of its scope, kept or running: a start requests share)
+                let tokens = s.tokens[..held].to_vec();
+                let others = self.kept.iter().filter(|k| k.salt == s.salt).map(|k| common(&k.tokens, &tokens));
+                let running = self.active.iter().filter(|a| a.salt == s.salt).map(|a| common(&a.tokens[..a.done.min(a.tokens.len())], &tokens));
+                let shared = others.chain(running).max().filter(|&n| n >= KEEP_LEAST).unwrap_or(0);
+                for k in self.kept.iter_mut().filter(|k| k.salt == s.salt) {
+                    let n = common(&k.tokens, &tokens);
+                    if n >= KEEP_LEAST {
+                        k.shared = k.shared.max(n);
+                    }
+                }
+                self.kept.push_back(Kept { slot, tokens, salt: s.salt, pinned, shared });
             } else {
                 self.be.release(&[slot])?;
                 let free = self.free.as_mut().expect("a slot step");
@@ -9511,6 +9565,30 @@ pub(crate) mod tests {
             assert_eq!(collect(r), (reference(&prompt(k as u32 + 1, 8), 200), Finish::Length));
         }
         assert_eq!(collect(&late.unwrap()).0, reference(&prompt(99, 2000), 4));
+    }
+
+    /// What a prefix is for decides which kept conversation gives its slot (#1274; mlx-lm's order): an old answer's tail before the last holder of a
+    /// start that requests share; among tails, the oldest; a start another kept one holds too is a tail; a pinned or spared one does not go while
+    /// another may; nothing shared: the oldest, as before.
+    #[test]
+    fn a_shared_start_outlives_the_tails_of_old_answers() {
+        let sys: Vec<u32> = (0..40).collect();
+        let conv = |tail: u32| sys.iter().copied().chain(1000 * tail..1000 * tail + 20).collect::<Vec<u32>>();
+        let (a, b, other): (Vec<u32>, Vec<u32>, Vec<u32>) = (conv(1), conv(2), (500..560).collect());
+        // (the oldest is the one holder of a start requests share: the old answer after it goes first)
+        assert_eq!(victim(&[(&a, 7, 40, true), (&other, 7, 0, true)]), Some(1));
+        // (two hold the start: the oldest of them is a tail)
+        assert_eq!(victim(&[(&a, 7, 40, true), (&b, 7, 40, true), (&other, 7, 0, true)]), Some(0));
+        // (the same tokens in another scope do not hold it for this one)
+        assert_eq!(victim(&[(&a, 7, 40, true), (&b, 8, 40, true), (&other, 7, 0, true)]), Some(2));
+        // (nothing shared: the oldest)
+        assert_eq!(victim(&[(&a, 7, 0, true), (&other, 7, 0, true)]), Some(0));
+        // (only holders of shared starts are left: the oldest of them)
+        assert_eq!(victim(&[(&a, 7, 40, true), (&other, 7, 45, true)]), Some(0));
+        // (one that may not go does not, while another may; none may: none)
+        assert_eq!(victim(&[(&other, 7, 0, false), (&a, 7, 40, true)]), Some(1));
+        assert_eq!(victim(&[(&other, 7, 0, false)]), None);
+        assert_eq!(victim(&[]), None);
     }
 
     /// A step that keeps: a slot fake of `slots` rooms whose finished sequences stay in them.

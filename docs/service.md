@@ -107,6 +107,11 @@ memory and not from the disk. Where the budget is full, the model that has slept
 whether its files are locked in memory or only kept as the system's file cache keeps them, where the account may not lock that much), and the
 `ready` event of the load that wakes it says how long it slept. A model that is stopped by name, deleted, or unloaded to make room for another does
 not sleep. Linux and macOS; on Windows the flag holds nothing.
+`glyd service sleep MODEL` puts a loaded model to sleep now, without waiting for it to be idle for its keep-alive (refused in words where it is
+pinned, in use, not loaded, or the service has no `--sleep-memory`), and `glyd service wake MODEL` loads it again and says how long that took;
+both carry this account's secret (`POST /v1/glyd/sleep` and `/v1/glyd/wake` with `{"model": NAME}`). The service's `/metrics` has the models asleep (`glyd_service_models_sleeping`), the memory that holds them (`glyd_service_sleep_bytes`, of
+`glyd_service_sleep_memory_bytes`), and the loads of models that slept: how many and their seconds (`glyd_service_wake_seconds_count` and `_sum`)
+and the last one's (`glyd_service_last_wake_seconds`). `glyd ps` lists what sleeps under the loaded models, and says how long the last wake took.
 
 ## Replicas of a model
 
@@ -129,12 +134,15 @@ replicas are not names of their own. What a replica holds of a conversation (its
 replica and run its prompt again there.
 
 A streamed chat (`/v1/chat/completions` with `"stream": true`) of a model with replicas goes on where its replica ends before the reply does (its
-program died, or was ended at its drain time): another replica is asked for the rest, from the text already sent, and its events follow on the same
-stream under the reply's id, so the client sees no gap and no event twice. A request is sent again at most twice. A greedy reply (`temperature` 0)
-goes on as one replica would have written it; a sampled one goes on from the same text with draws of its own, the seed's draws not carried over. Not
-continued, and cut as before: a reply with tool calls or reasoning text, a request with a grammar or `response_format`, several choices (`n`),
-log-probabilities, and the other routes. `max_tokens` is brought down by the pieces already sent, which is the tokens sent or close to it; the usage a
-continued reply reports is the last replica's (its prompt holds the text sent before).
+program died, or was ended at its drain time): another replica is asked for the rest, and its events follow on the same stream under the reply's
+id, so the client sees no gap and no event twice. A request is sent again at most twice. The service keeps the reply's tokens as the replica's
+events give them (it asks each replica for them, `return_token_ids`, and takes them out of the events of a client that did not ask), and the next
+replica goes on from those tokens (`glyd_resume_token_ids`, docs/serve-api.md): the reply's thinking, its tool calls, its grammar or
+`response_format`, its stop strings and a seed's draws are where they were, so a greedy reply goes on as one replica would have written it,
+and a sampled one with a `seed` does too where the model is served with `exact_replies` (without it the same seeded request already differs
+between two runs of one server, and a continued one differs as much). `max_tokens` bounds the whole reply and the usage counts the whole reply. Not continued, and cut as before: several choices (`n`),
+`echo`, `continue_final_message`, and the other routes. A reply that had said how it ended when its replica was lost is closed by the service
+(`data: [DONE]`); its usage chunk, where one was asked for and had not come, is not sent.
 
 ## Another program on the GPU
 
