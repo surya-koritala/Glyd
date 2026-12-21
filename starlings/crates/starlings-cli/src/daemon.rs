@@ -312,6 +312,15 @@ impl Runtime {
                     serde_json::to_string(&view).map_err(|_| "ENCODING_FAILED")?,
                 )
             }
+            Command::PublishPlan { notice } => {
+                let revision = notice.revision.0;
+                self.authority
+                    .as_ref()
+                    .ok_or("COORDINATOR_REQUIRED")?
+                    .publish_notice(*notice)
+                    .map_err(security)?;
+                Reply::ok("PLAN_PUBLISHED", format!("revision={revision}"))
+            }
             Command::Topology => topology(self.fence.clone(), self.addresses.clone(), self.mdns)?,
             Command::Nodes => {
                 let nodes = self

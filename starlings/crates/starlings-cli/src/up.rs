@@ -3,11 +3,12 @@
 //! `starlings up` runs a coordinator, a client and the model's first stage here, and the other
 //! stages here too (`--machines 1`, the default: two stages on this machine's GPUs) or one on
 //! each of 2 to 8 machines (`--machines N`), each of which runs `starlings join`. Every step is
-//! this binary's own command, as an operator would run it. Three codes cross between the
-//! machines by hand: a join code to each other machine (this cluster's one-time invitation for
-//! it, its place, the model's context), an approval code back from each (its node, fingerprint,
-//! address, engine, model, GPU and free memory, and its engine's boundary), and one plan code to
-//! all of them (every machine's GPU and node). The plan is the engine's own (`cluster_plan`):
+//! this binary's own command, as an operator would run it. Two codes cross between the machines
+//! by hand: a join code to each other machine (this cluster's one-time invitation for it, its
+//! place, the model's context) and an approval code back from each (its node, fingerprint,
+//! address, engine, model, GPU and free memory, and its engine's boundary). The plan (every
+//! machine's GPU and node) then goes to all of them over the cluster's own channel, with the
+//! answers to their heartbeats (#582). It is the engine's own (`cluster_plan`):
 //! every machine asks its approved engine `fit --machine` of the same machines, so each serves
 //! the layers the planner gives its GPU. Neither machine runs a model before its operator
 //! confirms.
@@ -349,9 +350,10 @@ struct ApprovalCode {
     #[serde(default)]
     listing: String,
 }
-/// From the first machine to all the others, once every one is approved: every machine's node,
-/// address and GPU in stage order, and the boundary the first machine's engine describes. Each
-/// machine asks its own engine for the plan of these machines and serves its place's layers.
+/// From the first machine to all the others, once every one is approved, with the answers to
+/// their heartbeats (`starlings_security::Notice`, #582): every machine's node, address and GPU in
+/// stage order, and the boundary the first machine's engine describes. Each machine asks its own
+/// engine for the plan of these machines and serves its place's layers.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PlanCode {
     nodes: Vec<String>,
@@ -368,7 +370,7 @@ struct PlanCode {
     ranges: Vec<[u32; 2]>,
 }
 /// The digest of a cluster's plan: its level and form, every stage's layers, every machine's
-/// address in stage order (#1316: a changed one in the plan code gives another check, not a false
+/// address in stage order (#1316: a changed one in the plan gives another check, not a false
 /// READY or a false "cannot reach") and the model files. Every stage reports it back in its
 /// samples (`routes::PLAN_PROFILE`) and the first machine refuses to serve where one differs from
 /// its own (#1297).
@@ -426,13 +428,13 @@ fn same_plan(
     Err(match (theirs, serves) {
         (Some(theirs), serves) if theirs == check.as_str() => format!(
             "{place} says it serves this machine's plan but loaded {}, and {ours} (layers \
-             {loaded}): start it again with the plan code this machine shows",
+             {loaded}): start it again with a new --state-dir",
             serves.map_or("what it does not say".into(), |s| format!("layers {s}")),
         ),
         (Some(theirs), serves) => format!(
             "{place} serves another plan than this machine's: it loaded {} (plan check {}), and \
-             {ours}. Its plan code was changed on the way, or its engine plans otherwise: start \
-             it again with the plan code this machine shows",
+             {ours}. The plan was changed on its way there, or its engine plans otherwise: start \
+             it again with a new --state-dir",
             serves.map_or("what it does not say".into(), |s| format!("layers {s}")),
             theirs.get(..16).map_or(theirs.clone(), |h| format!(
                 "{}-{}-{}-{}",
@@ -1535,6 +1537,76 @@ fn permit(coordinator: &Path, node: &str, manifest: &Digest, action: &str) -> Re
     )
 }
 
+/// Gives `plan` to every machine of the cluster, from the coordinator's daemon.
+fn publish(coordinator: &Path, revision: u64, plan: String) -> Result<()> {
+    let file = write(
+        coordinator,
+        "plan.json",
+        &starlings_security::Notice {
+            revision: starlings_protocol::Decimal(revision),
+            text: plan,
+        },
+    )?;
+    cli(
+        coordinator,
+        &["cluster", "publish-plan", &file.to_string_lossy()],
+    )
+    .map(drop)
+}
+/// The cluster's plan, a later revision than `held`, once the first machine has it: a process of
+/// its own waits (it holds the worker's lock and stands in for its daemon), ended by a stop.
+fn await_plan(worker: &Path, held: u64, stop: &AtomicBool) -> Result<PlanCode> {
+    let mut child = crate::app::this_program()?
+        .args(["cluster", "await-plan", &held.to_string(), "--state-dir"])
+        .arg(worker)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("stopped".into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+    if !status.success() {
+        let mut why = String::new();
+        if let Some(mut said) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut said, &mut why);
+        }
+        return Err(format!("no plan from the first machine: {}", why.trim()));
+    }
+    let notice = starlings_security::Notice::load(&private(worker)?)
+        .map_err(|e| format!("the cluster's plan: {e:?}"))?
+        .ok_or("the cluster's plan was not kept")?;
+    plan_in(&notice.text)
+}
+fn plan_in(text: &str) -> Result<PlanCode> {
+    let plan: serde_json::Value =
+        decode(text).map_err(|_| "the first machine sent no plan this glyd reads")?;
+    // (a test's: members of the plan as another machine might have been told them)
+    #[cfg(any(debug_assertions, feature = "test-backend"))]
+    let plan = {
+        let mut plan = plan;
+        if let Ok(changes) = std::env::var("STARLINGS_TEST_PLAN_CHANGE") {
+            let changes: BTreeMap<String, serde_json::Value> =
+                serde_json::from_str(&changes).map_err(|e| e.to_string())?;
+            for (place, value) in changes {
+                *plan
+                    .pointer_mut(&place)
+                    .ok_or("no such place in the plan")? = value;
+            }
+        }
+        plan
+    };
+    serde_json::from_value(plan).map_err(|e| format!("the first machine's plan: {e}"))
+}
+
 /// The state directory, private. On a fresh machine its parents (`~/.local/state`) may not exist
 /// yet: they are made private too, since a group-writable parent is refused.
 /// A state directory that is refused leaves no folder this made behind it (one made under a
@@ -2003,7 +2075,9 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             short(&plan_check(&plan.form, &plan.ranges, &hosts, &manifest)?)
         );
         print_ports(&hosts, o.sessions);
-        let plan_code = encode(&PlanCode {
+        // (#582: over the cluster's own channel, with the answer to each machine's heartbeat; the
+        // coordinator keeps it over its restart below)
+        let plan_text = encode(&PlanCode {
             nodes: std::iter::once(nodes[0].clone())
                 .chain(peers.iter().map(|p| p.node.clone()))
                 .collect(),
@@ -2013,13 +2087,9 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             form: plan.form.clone(),
             ranges: plan.ranges.clone(),
         })?;
-        let plan_file = write(state, "plan-code.json", &plan_code)?;
-        println!(
-            "\nOn each other machine, paste this plan code when it asks (it is also in {}):\n\n{plan_code}\n",
-            plan_file.display()
-        );
+        publish(coordinator, 1, plan_text)?;
         // Their permissions take once they have joined.
-        println!("Waiting for them to join...");
+        println!("Each machine gets this plan from here as it joins. Waiting for them to join...");
         for p in &peers {
             wait(
                 &stop,
@@ -2032,7 +2102,6 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
         for k in 1..stages {
             let _ = fs::remove_file(state.join(format!("join-code-{k}.json")));
         }
-        let _ = fs::remove_file(&plan_file);
         for invitation in &invitations {
             let _ = fs::remove_file(invitation);
         }
@@ -2252,8 +2321,8 @@ pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
             continue;
         }
         let endpoint = stage.endpoint;
-        // (its daemon first: it runs, and takes its ports, once its join has the plan code,
-        // which its operator pastes; then REACH_WAIT for the path)
+        // (its daemon first: it runs, and takes its ports, once its join has the plan and its
+        // operator's yes; then REACH_WAIT for the path)
         wait(
             &stop,
             Duration::from_secs(900),
@@ -2497,9 +2566,9 @@ impl Health {
     }
 }
 
-/// `starlings join ...`: another machine's stage of a cluster `up` started. The join code and the
-/// plan code are pasted at prompts, never given on the command line (the join code carries a
-/// one-time invitation).
+/// `starlings join ...`: another machine's stage of a cluster `up` started. The join code is
+/// pasted at a prompt, never given on the command line (it carries a one-time invitation); the
+/// plan comes over the cluster's own channel once every machine is approved (#582).
 pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     let mut o = Options::parse_in(args, Some(state))?;
     state_root(state)?;
@@ -2654,9 +2723,10 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     let _ = fs::remove_file(&invitation);
     // Every machine's numbers, from the first machine once all are approved; this machine asks
     // its own engine for the plan of them.
-    let plan: PlanCode = decode(&read_line(
-        "Approved. Paste the plan code the first machine shows: ",
-    )?)?;
+    println!(
+        "Approved. Waiting for the plan, which the first machine sends once all are approved..."
+    );
+    let plan = await_plan(&worker, 0, &stop)?;
     if plan.members.len() != stages
         || plan.ranges.len() != stages
         || !plan.nodes.iter().all(|n| node_name(n))
@@ -2666,7 +2736,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         || plan.members[index] != me
         || plan.hosts[index] != host
     {
-        return Err("the plan code is not of this cluster or this machine".into());
+        return Err("the plan is not of this cluster or this machine".into());
     }
     for (k, m) in plan.members.iter().enumerate() {
         m.validate()
@@ -2741,7 +2811,7 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         };
         return Err(format!(
             "machine 1 ({}) planned layers {} for the stages, and this machine's engine plans {} \
-             for the same machines: the plan code was changed on its way, or the engines plan \
+             for the same machines: the plan was changed on its way, or the engines plan \
              otherwise",
             plan.hosts[0],
             words(&plan.ranges),
@@ -2764,8 +2834,8 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     let next = (index + 1) % stages;
     if next == 0 && plan.hosts[0] != endpoint.ip() {
         return Err(format!(
-            "the plan code names {} as the first machine, which this machine joined at {}: it is \
-             not this cluster's plan code",
+            "the plan names {} as the first machine, which this machine joined at {}: it is not \
+             this cluster's plan",
             plan.hosts[0],
             endpoint.ip()
         ));
@@ -3428,7 +3498,7 @@ mod tests {
         );
     }
 
-    /// A plan code whose form is not one a stage loads, or whose nodes or hosts are not names
+    /// A plan whose form is not one a stage loads, or whose nodes or hosts are not names
     /// and addresses, is refused as it is read, in words that hold nothing of it.
     #[test]
     fn a_plan_code_of_another_form_node_or_host_is_refused_as_read() {
@@ -3489,7 +3559,7 @@ mod tests {
             check,
             super::plan_check(&wren, &ranges, &hosts, &files).unwrap()
         );
-        // (#1316: a machine's address changed in the plan code is another plan check)
+        // (#1316: a machine's address changed in the plan is another plan check)
         let mut moved = hosts.clone();
         moved[2] = "10.0.0.9".parse().unwrap();
         for other in [
@@ -3520,7 +3590,7 @@ mod tests {
         let place = "machine 3 (10.0.0.3)";
         let ours = (&check, [6, 8], &wren);
         super::same_plan(&sample(&profiles(&wren, &check, [6, 8])), ours, place).unwrap();
-        // (the plan code that machine got was changed to kestrel: it planned and loaded kestrel)
+        // (the plan that machine got was changed to kestrel: it planned and loaded kestrel)
         let theirs = super::plan_check(&kestrel, &ranges, &hosts, &files).unwrap();
         let e = super::same_plan(&sample(&profiles(&kestrel, &theirs, [6, 8])), ours, place)
             .unwrap_err();

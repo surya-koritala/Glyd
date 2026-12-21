@@ -36,13 +36,13 @@ it (or found beside starlings) is passed on as the engine's `GLYD_GPU_LIB`.
 Two to eight machines on one LAN, one stage each:
 
     first:   starlings up --model glyd/Qwen3.8-27B-linnet --machines N [--host LAN_IP]
-    others:  starlings join --model glyd/Qwen3.8-27B-linnet [--host LAN_IP]   (then paste the codes)
+    others:  starlings join --model glyd/Qwen3.8-27B-linnet [--host LAN_IP]   (then paste the code)
 
 `up` enrolls a coordinator, its stage worker(s) and a client with the steps below, run as this
 binary's own commands. It prints the web UI link and the API address. Both machines need the
 same model files and the same engine.
 
-With several machines, three kinds of code are copied by hand:
+With several machines, two kinds of code are copied by hand:
 
 - A join code goes from the first machine to each other one (the first prints one a machine). It
   holds that machine's one-time worker invitation (valid five minutes), its place (stage k of N),
@@ -51,10 +51,15 @@ With several machines, three kinds of code are copied by hand:
   machine's place, node, fingerprint, LAN address, engine digest, model digest, GPU (name, compute
   capability, memory in all and free), the computer's free memory, and the boundary between
   stages its engine describes.
-- Once every machine is approved, the first prints one plan code, pasted on each other machine.
-  It holds every machine's node, address and GPU in stage order, the first machine's
-  boundary, and the plan's level and each stage's layers: each other machine compares its own
-  engine's plan with them and refuses another split at once, both named.
+
+Once every machine is approved, the first sends the plan to each of them over the cluster's own
+channel: a worker's heartbeat says which revision of the plan it holds (none, while its `join`
+waits), and the coordinator's answer carries a later one (at most 8 KiB). The coordinator keeps
+the plan in its state directory, so a restart of it gives the same one, and it refuses an earlier
+revision or other words at the same one. The plan holds every machine's node, address and GPU in
+stage order, the first machine's boundary, and the plan's level and each stage's layers: each
+other machine compares its own engine's plan with them and refuses another split at once, both
+named.
 
 Both codes also carry their machine's Glyd release (its engine's `--version`). A cluster runs one
 release: the second machine refuses a join code of another release, and the first refuses an
@@ -90,7 +95,7 @@ wren; with none named the planner takes the best level the machines hold togethe
 hummingbird, which a stage does not load and `:hummingbird` is refused). The plan says the level
 and its form (kestrel, linnet and wren in six-, five- and four-bit codes; penguin lossless,
 coded, or 12-bit where the plan holds bf16 matrices so, and an FP8 release's matrices coded where
-only that fits), and every machine prints it. The plan code carries it: each other machine plans
+only that fits), and every machine prints it. The plan sent to them carries it: each other machine plans
 at that level and refuses another (its own `:LEVEL`, or a plan of its engine at another form), and
 each stage is launched with it (`rangeworker --layout L [--fp8-coded]`). Before anything starts,
 each machine's engine describes a stage, and a stage that would load another level, layout or
@@ -106,14 +111,13 @@ each stage and issues a request to a stage only while that stage's latest sample
 that, on every request: before READY, after a saved restart, and after one machine restarts
 alone. Until then a request (through the API or the web UI) is refused as not ready (503,
 `CAPACITY_UNAVAILABLE`) and reaches no stage. `up` also compares them and refuses to start, with
-no client token made, naming what that machine loaded and what this one planned there. So a plan
-code changed on its way to one machine (another level, say) does not give a cluster that serves
-at mixed levels.
+no client token made, naming what that machine loaded and what this one planned there. So a machine
+that holds another plan (another level, say) does not give a cluster that serves at mixed levels.
 
-The check is each machine's own word. It catches an honest machine given another plan (a changed
-plan code, or a saved stage of another level) and an older machine that sends no check; it does
+The check is each machine's own word. It catches an honest machine that holds another plan (a
+saved stage of another level, say) and an older machine that sends no check; it does
 not catch a machine that sends the expected words while it runs something else, since the check
-can be computed from the plan code.
+can be computed from the plan.
 
 Every machine hashes its model directory (every file at its root and the chat templates, each
 whole) and the codes carry the hash and what the files are (a release of N weight files, or a
@@ -134,7 +138,7 @@ stage that did not become ready.
 Every stage's engine must describe the same boundary (`boundary.tensors` and `bytes_per_row`),
 whose first tensor is as wide as the model's `hidden_size`. The first machine compares each
 approval code's boundary with its own before it approves, and each other machine compares the
-plan code's with its own; a mismatch (another build, or another config, on one machine) is
+plan's with its own; a mismatch (another build, or another config, on one machine) is
 refused with both machines named, before any stage starts.
 
 Each other machine shows its GPU and asks before it sends its code, then shows the plan and asks

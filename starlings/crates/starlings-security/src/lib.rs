@@ -21,7 +21,7 @@ mod registry;
 mod renewal;
 mod runtime;
 pub use registry::{
-    AuthorityEpoch, LinkSample, NodeStatus, NodeSummary, PendingHeartbeat, REGISTRY_TTL,
+    AuthorityEpoch, LinkSample, NodeStatus, NodeSummary, Notice, PendingHeartbeat, REGISTRY_TTL,
     RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView, RouteSummary,
     heartbeat_delay,
 };
