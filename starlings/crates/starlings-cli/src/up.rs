@@ -1070,6 +1070,11 @@ fn stage_route(
     if o.verify_files {
         environment.insert("GLYD_RANGE_EVERY_FILE".into(), "1".into());
     }
+    // (the stand-in engine's fault barrier, in a test build)
+    #[cfg(any(debug_assertions, feature = "test-backend"))]
+    if let Ok(gate) = std::env::var("STARLINGS_TEST_PHASE_GATE") {
+        environment.insert("STARLINGS_TEST_PHASE_GATE".into(), gate);
+    }
     let digest = |path: &Path| {
         starlings_adapters::service::executable_digest(path).map_err(|e| format!("{e:?}"))
     };
@@ -2518,6 +2523,9 @@ impl Cluster {
             chunk_tokens: o.form.chunk(),
             max_output_tokens: o.max_output(),
             lifetime_ms: 60_000,
+            // (#200: a request whose stage is lost goes on once every stage serves again: `up`
+            // plans again without a lost machine, and a stage starts a stopped engine again)
+            resume_seconds: crate::pipeline::RESUME_MOST,
             stop_tokens: stop_tokens(&o.model),
             // (only two stages draft: a middle one predicts its steps from the plan alone)
             draft_tokens: if stages > 2 { 0 } else { o.drafts() },

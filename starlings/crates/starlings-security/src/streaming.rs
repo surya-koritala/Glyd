@@ -125,15 +125,19 @@ impl Gate {
 pub struct ClientResponse {
     output: ClientStream,
 }
+/// The client behind the response: whether it is there, and what it may ask (nothing is written
+/// through a shared reference).
+impl AsRef<ClientStream> for ClientResponse {
+    fn as_ref(&self) -> &ClientStream {
+        &self.output
+    }
+}
 impl ClientResponse {
     pub fn client(&self) -> starlings_protocol::NodeId {
-        self.output.grant.client
+        self.output.client()
     }
     pub fn scope(&self) -> &Scope {
-        &self.output.grant.scope
-    }
-    pub(crate) fn token_hash(&self) -> &str {
-        &self.output.grant.token_hash
+        self.output.scope()
     }
     pub(crate) fn new(socket: TcpStream, grant: Arc<Grant>) -> Result<Self> {
         socket.set_nonblocking(true)?;
@@ -261,6 +265,23 @@ pub struct ClientStream {
     pub(crate) finished: bool,
 }
 impl ClientStream {
+    pub fn client(&self) -> starlings_protocol::NodeId {
+        self.grant.client
+    }
+    pub fn scope(&self) -> &Scope {
+        &self.grant.scope
+    }
+    pub(crate) fn token_hash(&self) -> &str {
+        &self.grant.token_hash
+    }
+    /// A comment, which a client's reader of events skips: the stream is alive while its
+    /// request waits.
+    pub fn waiting(&mut self) -> Result<()> {
+        if self.finished {
+            return Err(Error::Denied);
+        }
+        self.send(&[b": waiting\n\n"])
+    }
     pub fn watch(&self) -> Result<ClientWatch> {
         Ok(ClientWatch {
             socket: self.socket.try_clone()?,

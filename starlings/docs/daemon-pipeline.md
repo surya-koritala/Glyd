@@ -180,8 +180,26 @@ with (or the best they hold, where none was named), from the GPUs they reported 
 A lost machine that answers again (its `join` still ran, or was started again with the same
 `--state-dir`) is told it is not in the plan. It frees its GPU and waits. Once it has answered for
 a minute, and ten minutes after the last plan, the cluster is planned again with it; where another
-machine is lost before that, with it at once. Every stage loads again for a plan, so requests that
-run then end.
+machine is lost before that, with it at once. Every stage loads again for a plan; a request that
+runs then waits, and goes on after it.
+
+A request whose answer had begun goes on. The first stage sends the coordinator each text with the
+tokens it is of. Where a stage's connection or its standing is lost, the coordinator keeps the
+client's connection and the tokens so far, and waits until every stage serves a plan again: the new
+one, or the same one where only an engine or a daemon was started again. Then the stages take the
+prompt and those tokens as one prompt, and the answer goes on after them:
+
+- a stream says `: waiting` (a comment, which a reader of events skips) at once and every 10
+  seconds; the text that follows continues it, and the usage counts the answer as one;
+- the draws are those of an unbroken answer: each is made from the seed and the token's place in
+  the answer. The tokens so far are run again as a prompt is, in chunks: at a level whose chunks
+  give the same numbers as its single steps (linnet) the answer is the same one, at another it may
+  take another turn, as any rerun of a longer prompt may;
+- it waits 300 seconds at most in all (`resume_seconds` in the pipeline's record; 0, or a record
+  without it, ends the request at once as before), and goes on twice at most, so that a request
+  that itself stops an engine does not stop it again and again;
+- a request without any text yet is answered 503 with Retry-After, as before, and one whose
+  coordinator ends is lost with its connection.
 
 `up.json` keeps the plan and every machine `up` started with, so `up` started again serves the
 last plan. Started again with a machine missing, it plans without it once the wait for that

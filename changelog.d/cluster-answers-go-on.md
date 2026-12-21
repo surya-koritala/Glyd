@@ -1,0 +1,1 @@
+- `glyd cluster`: an answer that had begun when a machine, a stage or its engine was lost no longer ends with an error. The client's connection is kept (a stream says `: waiting`), and once every stage serves again, with the same plan or one without the lost machine, the answer goes on after the tokens already sent. It waits 5 minutes at most.

@@ -669,11 +669,16 @@ impl EnrollmentReader {
     ) -> Result<StageIssuer> {
         self.issuer(hash(&token.secret), plan, lease)
     }
+    /// The registry's epoch now: what a request that goes on after a lost stage is made for.
+    pub fn registry_epoch(&self) -> Result<crate::AuthorityEpoch> {
+        let state = self.access.lock()?;
+        Ok(state.registry.as_ref().ok_or(Error::Denied)?.epoch)
+    }
     /// The same issuer for the live admitted HTTP client: its grant must be open and scoped to
     /// Infer on this plan's model. The client's token hash stays inside this crate.
     pub fn stage_issuer_for(
         &self,
-        client: &crate::ClientResponse,
+        client: &crate::ClientStream,
         plan: PlacementPlan,
         lease: starlings_protocol::Lease,
     ) -> Result<StageIssuer> {

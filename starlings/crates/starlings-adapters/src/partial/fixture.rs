@@ -436,8 +436,12 @@ pub fn run() {
                 // The test arms a phase, observes this engine's PID, then kills or releases it.
                 if let Ok(directory) = std::env::var("STARLINGS_TEST_PHASE_GATE") {
                     let directory = std::path::Path::new(&directory);
-                    if let Ok(phase) = std::fs::read_to_string(directory.join("arm"))
-                        && request["phase"].as_str() == Some(phase.trim())
+                    // ("decode", or "decode 40": from that position on)
+                    if let Ok(arm) = std::fs::read_to_string(directory.join("arm"))
+                        && let mut words = arm.split_whitespace()
+                        && request["phase"].as_str() == words.next()
+                        && request["position_start"].as_u64()
+                            >= words.next().and_then(|n| n.parse().ok())
                     {
                         std::fs::write(directory.join("reached"), std::process::id().to_string())
                             .unwrap();
