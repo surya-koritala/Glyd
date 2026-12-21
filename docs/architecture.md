@@ -93,7 +93,7 @@ Serving         one scheduler: continuous batching, paged KV, prefix cache, chun
 Models          model = description + weight map over a library of layer kinds
                 (attention: MHA/GQA/MLA/sliding/linear/delta; Mamba; dense MLP; MoE; vision encoders)
 Planner         costs × rates × topology → placement and level
-Backends        CUDA · ROCm/HIP · Metal (MLX) · CPU          Transports  P2P/NVLink · NCCL/RCCL · RDMA · TLS/TCP
+Backends        CUDA · ROCm/HIP · Metal · CPU                Transports  P2P/NVLink · NCCL/RCCL · RDMA · TLS/TCP
 Formats         glyd packs (lossless, lossy) · safetensors · GGUF · FP8/FP4/AWQ/GPTQ
 ```
 
@@ -129,8 +129,8 @@ dynamic at the layer-kind boundary; nothing is generic over the backend engine-w
 | :--- | :--- | :--- | :--- |
 | CUDA | `glyd-engine/kernels/*.cu`, `gpu/glyd_gpu.cu` (mma.sync, cp.async; wgmma on H100/H200) | cuBLAS(Lt) when present; CUTLASS/FlashInfer (V8a, M2); NCCL planned (C2a, M4) | sm_80-sm_120, driver ≥ 535 (570 for Blackwell; a build with CUDA 13's kernels alone: 580), Linux x86_64; the default only on measured GPUs (S10) |
 | ROCm/HIP | the same sources through `gpu/hip.h` (tensor ops emulated today); wave64 and MFMA paths for CDNA | hipBLASLt, aiter, composable_kernel (V8b, M5b); RCCL planned | RDNA 3/4 development builds (`GLYD_HIP=1`); CDNA to do (M5b) |
-| Metal | MLX via `mlx-c` for dense ops; Glyd's formats as custom Metal kernels | MLX | To do (M5a) |
-| CPU | AVX2, AVX-512, NEON (`cpu_*.rs`) | none | Experts only; whole models to do (M5a) |
+| Metal | Glyd's own Metal kernels (`glyd-engine/src/runtime/metal/*.metal`): the dense ops and Glyd's formats | none | Built for models of dense attention, MLP and mixture-of-experts blocks at the lossless level: several requests in one pass, a prompt cache in the unified memory. Correct first, not tuned; vision towers and recurrent blocks to do (M5a) |
+| CPU | AVX2, AVX-512, NEON (`cpu_*.rs`) | none | Experts beside a GPU; whole models with `--device cpu` (correct and slow) |
 
 The engine opens the driver at run time (`glyd-engine/src/ffi.rs`), but the vendor is a build-time choice today
 (`cfg(glyd_hip)`). The release carries the engine's kernels twice, built with CUDA 13 (compressed) and CUDA 12.9 (not compressed, so that a driver of
@@ -143,7 +143,7 @@ Used today: `tokenizers`, `minijinja` (chat templates), `flate2`, `sha2`, `ureq`
 JSON parser are Glyd's own. Planned (all Apache-2.0/MIT/BSD): `cudarc` for NCCL
 (C2a), `mlx-c` (V3a), NIXL (after 1.0), and kernel libraries where they beat Glyd's own (`V8a` in M2: FlashInfer, CUTLASS,
 Marlin, cuBLASLt — including datacenter Blackwell `sm_100` standard dense/FP8/NVFP4 GEMMs; `V8b` in M5b: hipBLASLt, aiter
-and composable_kernel). Built here: the kernels for Glyd's compressed formats (one CUDA/HIP source tree, MLX custom Metal
+and composable_kernel). Built here: the kernels for Glyd's compressed formats (one CUDA/HIP source tree, Metal
 kernels, Rust SIMD on CPU), 12-bit lossless KV attention, async MoE expert streaming, the KV block store and scheduler, the
 SLO-aware planner, the GGUF reader (canonical quant kernels ported from ggml), and the API front ends.
 
