@@ -55,7 +55,7 @@ pub struct Score {
 /// the driver compiles when it loads 10, and 5 more where the toolkit is as new as the driver. The highest is the one taken.
 pub fn score(m: &Made, cc: (i32, i32), driver: i32) -> Score {
     let none = |why: String| Score { points: 0, why };
-    if cfg!(glyd_hip) {
+    if crate::vendor::AMD {
         return Score { points: 100, why: "this build's own kernels".into() };
     }
     if driver < m.driver {

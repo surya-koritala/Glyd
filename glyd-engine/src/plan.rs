@@ -440,7 +440,7 @@ impl Machine {
     }
 
     fn probe_now() -> Machine {
-        let vendor = if cfg!(glyd_hip) { Vendor::Amd } else { Vendor::Nvidia };
+        let vendor = crate::vendor::VENDOR;
         let root = crate::store::cache_root();
         let mut ram_bandwidth = None;
         let devices: Vec<Device> = crate::dev::Dev::probe_asked()
@@ -3441,7 +3441,7 @@ pub fn probed(name: &str, ordinal: i32) -> Option<Probed> {
 
 /// `Device::rate_known` of this computer's `gpu`.
 fn rate_here(gpu: &crate::dev::Gpu) -> f64 {
-    let vendor = if cfg!(glyd_hip) { Vendor::Amd } else { Vendor::Nvidia };
+    let vendor = crate::vendor::VENDOR;
     let mut d = Device::listed(gpu.name.clone(), vendor, gpu.cc, gpu.total, gpu.free, gpu.driver);
     d.stream = probed(&gpu.name, gpu.ordinal).map(|r| r.stream_gbs);
     d.rate_known()

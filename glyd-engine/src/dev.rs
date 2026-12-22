@@ -70,8 +70,8 @@ impl Dev {
     /// The most shared memory a block may ask for on this GPU once its kernel opts in (`Kernel::allow_smem`): CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
     /// (an AMD build: RDNA's 64 KiB).
     pub fn smem_optin(&self) -> Result<u32> {
-        if cfg!(glyd_hip) {
-            return Ok(64 << 10);
+        if let Some(most) = crate::vendor::BLOCK_MEMORY {
+            return Ok(most);
         }
         Ok(D::attribute(D::device(self.ordinal)?, Attr::SmemOptin)? as u32)
     }
@@ -79,7 +79,7 @@ impl Dev {
     /// Whether this GPU's machine code has the shapes that fit 64 KiB of shared memory a block (kernels/engine.cu GLYD_BLOCK64: Turing's and an AMD build's), which the
     /// host gives their sizes to. `smem64` is what chooses between kernels, for all the process's GPUs at once.
     pub fn block64(&self) -> bool {
-        cfg!(glyd_hip) || self.cc.0 < 8
+        crate::vendor::BLOCK_MEMORY.is_some_and(|b| b <= 64 << 10) || self.cc.0 < 8
     }
 
     /// Whether GPU `ordinal` runs under Windows' WDDM (the display driver model: the memory it has is the card's and, past that, system memory the driver pages in without an error): on Windows, a
@@ -258,14 +258,7 @@ impl Dev {
         let name = D::name(dev)?;
         let (major, minor, sms, total) =
             (D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?, D::attribute(dev, Attr::Sms)?, D::total_mem(dev)?);
-        #[cfg(glyd_hip)]
-        {
-            // (an AMD build: the kernels are written for 32-lane warps, RDNA 3 and 4 in wave32; a GPU of 64-lane waves, CDNA or GCN, is not one they run on)
-            let lanes = D::attribute(dev, Attr::WarpSize)?;
-            if lanes != 32 {
-                return err(format!("{name}: waves of {lanes} lanes, where the engine's AMD kernels are written for 32 (RDNA 3 and 4)"));
-            }
-        }
+        crate::vendor::takes(&name, dev)?;
         let s = D::stream()?;
         // (the package of kernels this GPU takes, and where the driver does not load it the next: src/backend.rs)
         let packages = match only {
@@ -680,7 +673,9 @@ pub fn smem64() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
         let small = |i: i32| D::device(i).and_then(|d| D::attribute(d, Attr::SmemOptin)).is_ok_and(|b| b <= 64 << 10);
-        cfg!(glyd_hip) || crate::tune!("GLYD_SMEM64").is_some_and(|v| v == "1") || (0..D::count().unwrap_or(0)).any(small)
+        crate::vendor::BLOCK_MEMORY.is_some_and(|b| b <= 64 << 10)
+            || crate::tune!("GLYD_SMEM64").is_some_and(|v| v == "1")
+            || (0..D::count().unwrap_or(0)).any(small)
     })
 }
 
