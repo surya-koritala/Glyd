@@ -26,35 +26,33 @@ pub fn step_s(layers: usize, n: usize) -> f64 {
     (4 * layers + 1) as f64 * (4 + 4 * n) as f64 * 1e-6
 }
 
-/// Whether `--collectives nccl` was given.
+/// Whether the command that loads a model gave `--collectives nccl` (`ask`).
 static ASKED: AtomicBool = AtomicBool::new(false);
 
 pub fn asked() -> bool {
     ASKED.load(Ordering::Relaxed)
 }
 
-/// `--collectives own|nccl` of a command line that plans (`fit`, for this computer or another), from here on.
-pub fn planned(a: &Args) -> std::result::Result<(), Refusal> {
-    let nccl = match a.flag("collectives") {
-        None | Some("own") => false,
-        Some("nccl") => true,
-        Some(v) => return Err(Refusal::new(format!("--collectives {v}: own or nccl"), "")),
-    };
-    ASKED.store(nccl, Ordering::Relaxed);
-    Ok(())
+/// Whether a command line's `--collectives own|nccl` says NCCL: what the plan goes by, on this computer or for another.
+pub fn wanted(a: &Args) -> std::result::Result<bool, Refusal> {
+    match a.flag("collectives") {
+        None | Some("own") => Ok(false),
+        Some("nccl") => Ok(true),
+        Some(v) => Err(Refusal::new(format!("--collectives {v}: own or nccl"), "")),
+    }
 }
 
-/// The same of a command that loads a model: refused too where it asks for a NCCL this computer does not have.
+/// The same of a command that loads a model, for the groups it makes: refused where it asks for a NCCL this computer does not have.
 pub fn ask(a: &Args) -> std::result::Result<(), Refusal> {
-    planned(a)?;
-    if let (true, Err(e)) = (asked(), lib()) {
-        ASKED.store(false, Ordering::Relaxed);
+    let nccl = wanted(a)?;
+    if let (true, Err(e)) = (nccl, lib()) {
         return Err(Refusal::new(
             format!("--collectives nccl: NCCL is not on this computer ({})", e.msg),
             "Install it where the loader finds it (Ubuntu, with NVIDIA's CUDA repository: apt install libnccl2), or leave --collectives out: glyd's own \
              gathers need nothing installed",
         ));
     }
+    ASKED.store(nccl, Ordering::Relaxed);
     Ok(())
 }
 

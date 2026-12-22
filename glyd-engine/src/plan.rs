@@ -2500,6 +2500,8 @@ pub struct Spread {
     pub cuts: Vec<usize>,
     pub devices: Vec<i32>,
     pub across: bool,
+    /// Every layer across the GPUs, their slices gathered by NCCL (`--collectives nccl`).
+    pub nccl: bool,
     /// An FP8 release's matrices held coded (about 7 bits of 8) to fit, and bf16 matrices in the 12-bit layout.
     pub coded: bool,
     pub twelve: bool,
@@ -2691,7 +2693,7 @@ impl LoadPlan {
             "experts": experts,
             "spread": self.spread.as_ref().map(|s| {
                 let mut v = serde_json::json!({
-                    "cuts": s.cuts, "devices": s.devices, "across": s.across, "coded": s.coded, "twelve": s.twelve,
+                    "cuts": s.cuts, "devices": s.devices, "across": s.across, "nccl": s.nccl, "coded": s.coded, "twelve": s.twelve,
                     "places": s.places, "experts_per_layer": s.experts_per_layer, "host_bytes": s.host_bytes, "host_per_stage": s.host_per_stage,
                 });
                 // (the tables read by rows on the host, where a description holds any there: the other plans read as they did before the field; the
@@ -2909,7 +2911,7 @@ pub fn speed_routed(sh: &Shape, m: &Machine, main: usize, lp: &LoadPlan, positio
             rates.iter().map(|r| on_gpu / n / (r * eff)).sum::<f64>()
         } + step
             + 0.1e-3 * (n - 1.0)
-            + if sp.across && crate::nccl::asked() { crate::nccl::step_s(sh.layers, sp.devices.len()) } else { 0.0 };
+            + if sp.nccl { crate::nccl::step_s(sh.layers, sp.devices.len()) } else { 0.0 };
         let cpu_t = missed / (m.ram_bandwidth * GB * EFF_CPU);
         // (the last layers' dense matrices in the computer's memory, src/dense_ram.rs: each copied to the GPU before it runs, every token)
         let link_t = sp.dense_bytes as f64 / (LINK_GBS * GB);
@@ -4586,7 +4588,7 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
             "  a machine hands its rows to the next over the network; the machines work at once on different chunks or users\n".to_string()
         } else if sp.across {
             let by = match m.peer {
-                _ if crate::nccl::asked() => "by NCCL",
+                _ if sp.nccl => "by NCCL",
                 true => "over their direct links",
                 false => "through the computer's memory",
             };
@@ -4683,11 +4685,9 @@ impl Launch {
                     list(&devices.iter().map(i32::to_string).collect::<Vec<_>>())
                 )
             }
-            Some(sp) if sp.across => format!(
-                " --devices {}{}",
-                list(&devices.iter().map(i32::to_string).collect::<Vec<_>>()),
-                if crate::nccl::asked() { " --collectives nccl" } else { "" }
-            ),
+            Some(sp) if sp.across => {
+                format!(" --devices {}{}", list(&devices.iter().map(i32::to_string).collect::<Vec<_>>()), if sp.nccl { " --collectives nccl" } else { "" })
+            }
             _ if m.devices.len() > 1 => format!(" --devices {}", devices[0]),
             _ => String::new(),
         };
@@ -4746,7 +4746,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         return Ok(r);
     }
     let mode = crate::load_mode::of(a)?;
-    crate::nccl::planned(a)?;
+    crate::nccl::wanted(a)?;
     let f = planned(a)?;
     let (model, p) = (f.model.as_str(), &f.plan);
     // (the name the model was given by, where a folder of the cache stands for it: a GGUF's or a quantized checkpoint's)
@@ -7158,6 +7158,7 @@ pub mod sizing {
             cuts: Vec::new(),
             devices: vec![ordinal],
             across: false,
+            nccl: false,
             coded: false,
             twelve: false,
             places: Vec::new(),
@@ -7414,6 +7415,7 @@ pub mod sizing {
                 cuts,
                 devices,
                 across: false,
+                nccl: false,
                 coded: false,
                 twelve: false,
                 places,
@@ -8476,6 +8478,7 @@ pub mod sizing {
                 cuts: cache.cuts,
                 devices: cache.devices,
                 across: false,
+                nccl: false,
                 coded: false,
                 twelve: false,
                 places: cache.places,
@@ -9140,10 +9143,11 @@ pub mod sizing {
         let on_one = matches!(&cut, Some((c, d)) if c.is_empty() && d.len() == 1);
         // (every layer across the GPUs, src/dynamic/tp.rs: by default on datacenter GPUs that reach each other directly, where no split is asked for and no
         // one GPU holds the model; a development build's GLYD_TP=1 or 0 says so itself, GLYD_TP_GPUS which GPUs)
+        let nccl = crate::nccl::wanted(a)?;
         let tp_room: Vec<(i32, u64)> = match crate::tune!("GLYD_TP_GPUS") {
             Some(v) => room.iter().copied().filter(|r| v.split(',').any(|x| x.trim().parse::<i32>().ok() == Some(r.0))).collect(),
             // (what NCCL's communicators take of each GPU is not the model's)
-            None if crate::nccl::asked() => room.iter().map(|&(d, b)| (d, b.saturating_sub(crate::nccl::GPU_BYTES))).collect(),
+            None if nccl => room.iter().map(|&(d, b)| (d, b.saturating_sub(crate::nccl::GPU_BYTES))).collect(),
             None => room.clone(),
         };
         let tp_devs: Vec<i32> = tp_room.iter().map(|r| r.0).collect();
@@ -9154,7 +9158,7 @@ pub mod sizing {
                 Some("1") => true,
                 Some(_) => false,
                 // (and by `--collectives nccl` on any GPUs, whether or not they reach each other: NCCL finds the way)
-                None if crate::nccl::asked() => !on_one,
+                None if nccl => !on_one,
                 None => route.across == Across::Default && hbm && reach(&tp_devs) && !on_one,
             };
         // the expert cache where the GPUs do not hold the model whole, its experts read by one rule whatever their source (`expert_cache`): a hummingbird directory's
@@ -9176,7 +9180,7 @@ pub mod sizing {
             _ => None,
         };
         let across = across && !hb && !release_cached;
-        if crate::nccl::asked() && !across && !on_one && tp_room.len() > 1 {
+        if nccl && !across && !on_one && tp_room.len() > 1 {
             return Err(Refusal::unsupported(
                 match chosen {
                     true => "--collectives nccl puts every layer across the GPUs, and --split cuts the layers over them".to_string(),
@@ -9484,6 +9488,7 @@ pub mod sizing {
                 cuts,
                 devices,
                 across,
+                nccl: across && nccl,
                 coded,
                 twelve,
                 places: cache.as_ref().map_or(Vec::new(), |k| k.places.clone()),
