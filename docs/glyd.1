@@ -176,6 +176,8 @@ Flags:
 .br
 \-\-key\-policy JSON
 .br
+\-\-kv\-events\-replay ENDPOINT
+.br
 \-\-kv\-events\-topic TOPIC
 .br
 \-\-kv\-events\-zmq ENDPOINT
@@ -237,6 +239,8 @@ Flags:
 \-\-media\-allow\-private\-urls
 .br
 \-\-media\-memory N
+.br
+\-\-metrics\-no\-auth
 .br
 \-\-min\-p X
 .br
@@ -1287,6 +1291,9 @@ how long an idle model stays loaded: 90s, 5m, 2h, 0, never
 .B \-\-key\-policy JSON
 rules of the API keys, each named by 16 or more hex digits of its SHA\-256 (printf %s KEY | sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10], "requests_per_minute": 60, "tokens_per_minute": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry\-After
 .TP
+.B \-\-kv\-events\-replay ENDPOINT
+send the cache's events again to a router that asks, on a ZeroMQ ROUTER socket (vLLM's replay socket): the batches from the number it gives on, after all that the cache held before the first of them still kept: tcp://*:5558. Beside \-\-kv\-events\-zmq, and like it without authentication: whoever reaches it reads the tokens of every prompt in the cache
+.TP
 .B \-\-kv\-events\-topic TOPIC
 the topic the cache's events are published under (\-\-kv\-events\-zmq)
 .TP
@@ -1391,6 +1398,9 @@ fetch image URLs whose host is this computer or its network (llama.cpp's flag): 
 .TP
 .B \-\-media\-memory N
 the most bytes decoding a request's images and clips of audio may hold at once, all requests together (each item takes what its header says its decoding holds before it is decoded; a caller, by the address it connects from, a quarter of it): an item past a caller's share 413, one that finds no room in 10 s 429
+.TP
+.B \-\-metrics\-no\-auth
+answer /metrics without the API key, for a router or a scraper that sends none (llm\-d reads the metrics so); the key guards the rest as before. The metrics hold counts, times and the model's name, no text of a request
 .TP
 .B \-\-min\-p X
 the default min_p of a request that names none
