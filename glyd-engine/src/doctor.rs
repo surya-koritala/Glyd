@@ -488,10 +488,9 @@ pub fn checks(f: &Facts) -> Vec<Check> {
                 "GPU",
                 Status::Ok,
                 format!(
-                    "{} (compute capability {}.{}), {} free of {}; the driver runs {}",
+                    "{} ({}), {} free of {}; the driver runs {}",
                     g.name,
-                    g.cc.0,
-                    g.cc.1,
+                    crate::backend::kind(m.devices.first().map_or(plan::Vendor::Nvidia, |d| d.vendor), g.cc),
                     gib(g.free),
                     gib(g.total),
                     (crate::vendor::here().runs)(g.driver)

@@ -66,7 +66,7 @@ pub struct Score {
 }
 
 /// The kind of GPU in its vendor's words: NVIDIA's compute capability, AMD's gfx number (which the runtime gives as that).
-fn kind(v: Vendor, cc: (i32, i32)) -> String {
+pub(crate) fn kind(v: Vendor, cc: (i32, i32)) -> String {
     match v {
         Vendor::Amd => format!("gfx{}.{}", cc.0, cc.1),
         _ => format!("compute capability {}.{}", cc.0, cc.1),
@@ -1101,7 +1101,7 @@ fn asked(a: &crate::args::Args) -> std::result::Result<(), String> {
                 if CORE { ", one package for each kind of GPU" } else { ", all in the program" }
             );
             if l.gpus.is_empty() {
-                println!("  no NVIDIA GPU here (glyd doctor says why)");
+                println!("  no {}GPU here (glyd doctor says why)", if makes(Vendor::Amd) { "" } else { "NVIDIA " });
             }
             for line in l.lines(true) {
                 println!("{line}");

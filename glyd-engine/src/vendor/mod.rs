@@ -102,16 +102,17 @@ pub fn amd() -> bool {
     here().vendor == Vendor::Amd
 }
 
-/// Whose GPUs a program runs on that has kernels for NVIDIA's (`nvidia`) and for AMD's (`amd`): those of the package the environment names, else the one vendor's it has
-/// kernels for, and of both the one whose GPUs are here (`gpus`), NVIDIA's first. AMD's driver is not looked for where NVIDIA has a GPU, nor by a program with no kernels
-/// for it.
+/// Whose GPUs a program runs on that has kernels for NVIDIA's (`nvidia`) and for AMD's (`amd`): the one vendor's it has kernels for, and of both the one whose GPUs are
+/// here (`gpus`): first the one whose package the environment names, else NVIDIA's (a package named where its vendor has no GPU is refused by name on the other's:
+/// backend.rs). AMD's driver is not looked for where NVIDIA has a GPU and no package of AMD's is named, nor by a program with no kernels for it.
 fn choose(nvidia: bool, amd: bool, named: Option<Vendor>, gpus: &dyn Fn(Vendor) -> bool) -> Vendor {
-    match (named, nvidia, amd) {
-        (Some(v), ..) => v,
-        (None, _, false) => Vendor::Nvidia,
-        (None, false, true) => Vendor::Amd,
-        (None, true, true) if gpus(Vendor::Nvidia) || !gpus(Vendor::Amd) => Vendor::Nvidia,
-        (None, true, true) => Vendor::Amd,
+    let first = named.unwrap_or(Vendor::Nvidia);
+    let other = if first == Vendor::Amd { Vendor::Nvidia } else { Vendor::Amd };
+    match (nvidia, amd) {
+        (_, false) => Vendor::Nvidia,
+        (false, true) => Vendor::Amd,
+        (true, true) if gpus(first) || !gpus(other) => first,
+        (true, true) => other,
     }
 }
 
@@ -151,10 +152,12 @@ mod tests {
         assert_eq!(choose(true, false, None, &with(false, true)), Vendor::Nvidia);
         assert_eq!(choose(false, false, None, &with(false, true)), Vendor::Nvidia);
         assert_eq!(choose(false, true, None, &with(true, false)), Vendor::Amd);
-        // (the package the environment names says it, whatever is here)
-        assert_eq!(choose(true, true, Some(Vendor::Amd), &with(true, true)), Vendor::Amd);
-        assert_eq!(choose(true, true, Some(Vendor::Nvidia), &with(false, true)), Vendor::Nvidia);
         assert!(asked.borrow().is_empty(), "a driver was asked for nothing");
+        // (the package the environment names says which of both; where its vendor has no GPU, the other's, on which it is refused by name)
+        assert_eq!(choose(true, true, Some(Vendor::Amd), &with(true, true)), Vendor::Amd);
+        assert_eq!(choose(true, true, Some(Vendor::Amd), &with(true, false)), Vendor::Nvidia);
+        assert_eq!(choose(true, true, Some(Vendor::Nvidia), &with(false, true)), Vendor::Amd);
+        assert_eq!(choose(true, true, Some(Vendor::Amd), &with(false, false)), Vendor::Amd);
     }
 
     /// The driver's choice is made here alone: no other source names a vendor's module or takes the build for one vendor's.
