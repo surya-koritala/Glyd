@@ -616,6 +616,21 @@ impl Held {
         self.n = n;
     }
 
+    /// `n` more bytes under the same count, where there is room for them (what comes in pieces, each counted as it arrives).
+    pub fn grow(&mut self, n: usize) -> Result<(), NoRoom> {
+        let conns = self.conns.clone();
+        let mut more = conns.hold_or(self.key, n)?;
+        match (self.whole.as_mut(), more.whole.take()) {
+            (Some(all), Some(p)) => all.merge(p),
+            (None, p) => self.whole = p,
+            _ => {}
+        }
+        // (its count is this one's from here: nothing is given back where it is dropped)
+        self.n += more.n;
+        more.key = None;
+        Ok(())
+    }
+
     /// The bytes counted now.
     pub fn bytes(&self) -> usize {
         self.n

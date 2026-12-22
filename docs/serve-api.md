@@ -762,6 +762,46 @@ A few things a request asks of its reply are not in token ids or sampling. A ren
 request that has any, so that nothing asked is lost without a word: `tool_choice` where it forces a call, `tools` whose calls are held to a strict schema,
 a form of the reply or a bound on its thinking where the model thinks first, and images or clips (`messages.content`). Send such a request itself.
 
+## gRPC for routers
+
+`--grpc-port N` (`GLYD_GRPC_PORT`) also serves gRPC on port N, for a router that speaks it to its engines. The services are those of engines the routers know
+already, message for message, so a router takes a Glyd server as one of them:
+
+| Service | Who asks it |
+| :--- | :--- |
+| `vllm.Inference`: `Generate`, `GenerateStream` | vLLM's gRPC clients; NVIDIA Dynamo's sidecar (`dynamo-vllm-sidecar --grpc-endpoint HOST:N`) |
+| `vllm.Control`: `GetServerInfo`, `GetModelInfo`, `Abort`, `ListLoras`, `GetKvEventSources`, `IsPaused`, `IsSleeping` | the same |
+| `vllm.grpc.engine.VllmEngine`: `Generate`, `Embed`, `Abort`, `HealthCheck`, `GetModelInfo`, `GetServerInfo`, `GetLoads`, `GetTokenizer`, `SubscribeKvEvents` | Shepherd Model Gateway (a worker at `grpc://HOST:N`) |
+| `grpc.health.v1.Health`: `Check`, `Watch` | any probe: Kubernetes' `grpc` probe, `grpc_health_probe` |
+
+A request here is the HTTP API's request of the same fields: it takes its place in the same queue under the same bounds, finds the same cache, is counted in the
+same metrics and logged beside the others, and a value the HTTP API refuses is refused here in the same words, with gRPC's code for the status (400 is
+`INVALID_ARGUMENT`, 401 `UNAUTHENTICATED`, 404 `NOT_FOUND`, 429 `RESOURCE_EXHAUSTED`, 503 `UNAVAILABLE`). A client that goes, resets its stream or passes
+its own deadline (`grpc-timeout`) ends its request at the engine.
+
+- The address, the key and the certificate are the server's own. `--host` is the listener's too, and an address that is not this computer's own needs the key as the HTTP port does: a
+  client sends it as the metadata `authorization: Bearer KEY`. The health checks need none. A Dynamo sidecar sends no key: run it beside the server, on the
+  loopback address. With `--tls-cert` the port speaks TLS (HTTP/2 by ALPN), and `--tls-client-ca` asks the client for its certificate. With `--uds` there
+  is no port, and `--grpc-port` is refused.
+- A prompt is text or token ids for `vllm.Inference`, token ids for `VllmEngine`. The reply has its tokens' ids, their log-probabilities, ranks and candidates, the prompt's, and
+  what ended it, as the request's options ask; each message's lists are as long as its tokens. A stream that asks for the prompt's log-probabilities is
+  sent once it is whole.
+- `structured_output`, `thinking_token_budget`, `bad_words_token_ids`, `cache_salt`, `priority`, `lora_name` and the sampling fields are read. A form or a budget waits for,
+  or counts, the thinking the prompt left open: the router says so (`engine_reasoning_gate`), else the prompt's own tokens do.
+- Refused in words, never passed over: media in the prompt, KV and encoder-cache transfer parameters, `bypass_prefix_cache`, a watermark, a data-parallel rank other than 0, a compressed
+  message (`UNIMPLEMENTED`).
+- What changes the server stays the account's own, over HTTP with its secret: `LoadLora`, `UnloadLora`, `Sleep`, `WakeUp` and `Shutdown` are answered
+  `PERMISSION_DENIED`, the weight updates and `PauseGeneration` `UNIMPLEMENTED`.
+- `GetServerInfo` says `glyd-VERSION`, never a version of vLLM's, and the schema it reads (`proto_version` 0.6.0).
+- Routing by the cache: `GetKvEventSources` names the ZeroMQ sockets of `--kv-events-zmq` and `--kv-events-replay` (The cache's events, below), which Dynamo's
+  router subscribes to; `SubscribeKvEvents` streams the same events over gRPC to SMG. Both need `GLYD_ENGINE_KV_EVENTS=1`. `SubscribeKvEvents` gives the tokens of the prompts the cache holds
+  to whoever has the server's key.
+- `GetTokenizer` sends the tokenizer's files of the served model (and its chat template and configs, never its weights), so SMG needs no copy of the model.
+
+`deploy/routers_check.sh MODEL` runs two servers behind each router on one computer with a GPU and checks what comes through: a chat's text and prompt are those of
+the HTTP API, whole and streamed; a schema is kept; a conversation's next request goes where its start is cached; a client that goes ends its request; with a server
+stopped the other answers. It passes with Dynamo 1.6.0 (`--router-mode kv`, and `--migration-limit 1` for the last) and SMG 1.17.1 (`--policy cache_aware`).
+
 ## Embeddings
 
 `glyd serve` of an embedding model answers `POST /v1/embeddings` (OpenAI's form) and Ollama's `POST /api/embed` and `POST /api/embeddings`. A release is an
@@ -1364,7 +1404,9 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   choice's `token_ids` and the reply's `prompt_token_ids`; streamed, the role's chunk has `prompt_token_ids` and each chunk's choice the ids of its own tokens
   (a token whose text is held back, as at a stop string's start, has its chunk all the same, with an empty delta). A plain completion: `prompt_token_ids` and
   `token_ids` in each choice; streamed, `prompt_token_ids` in a choice's first chunk (its echo's where it echoes). The end-of-sequence or stop token that
-  ended the reply is the last of its ids, as it is counted in `completion_tokens`; a stop string's end is not cut from the ids.
+  ended the reply is the last of its ids, as it is counted in `completion_tokens`; a stop string's end is not cut from the ids. Each choice also has, with its
+  finish reason, `stop_reason` (vLLM's field): the stop string that ended it, or the id of the request's own stop token, else null; and with `logprobs`,
+  `token_ranks`, each token's place among all the model could have written there, 1 the likeliest.
 - `glyd_resume_token_ids: [ids]` (chat and completions; one prompt, `n` 1): the request goes on with a reply another server of the same model
   began. The ids are that reply's tokens so far, as its stream gave them (`return_token_ids`); the prompt is the request's own. They follow the
   prompt as the reply's first tokens: a stream does not send them again, and a reply that is not streamed is the whole reply, read from all its
@@ -1408,6 +1450,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   space taken off, as it begins a text, and after a space where that is another first token of as many tokens), and a word's last token is taken out of
   each step's row where the reply's tokens so far end with the rest of the word (a word of one token: always), on the host's row and on what a GPU puts on
   its row alike. vLLM's bounds, in its words: 128 words, 128 token sequences, 1,024 tokens in all; a word that makes no token is refused.
+- `bad_words_token_ids` (chat and completions): such words given as their tokens, a list of lists of ids, beside `bad_words` or alone, under the same bounds.
 - Thinking: Qwen3.5's template thinks unless `"chat_template_kwargs":{"enable_thinking":false}` or
   `"reasoning_effort":"none"`, or the server was started with `--no-think` and the request names neither. `"include_reasoning":false` leaves the thinking out of the reply (it is still made and counted).
 
@@ -1533,6 +1576,9 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
   its own, as each of these does; a model with no reasoning marks, or with marks its tokenizer writes in ordinary pieces, takes the field and ignores it.
 - A budget of 0 is no thinking: the template is given `enable_thinking: false` where the request's own `chat_template_kwargs` do not name it, and a thinking the
   prompt or the model opens all the same is closed at once.
+- A plain completion's prompt is a text of any kind, so its thinking is not followed, unless the request says what its prompt left open, as a router that applied
+  the chat template itself does: `"reasoning_ended": false` (the reply begins inside the thinking), `true` (it is the answer), or `"prompt"` (the prompt's own
+  tokens say it: whether the last of the thinking's marks in them opens it). The budget and a grammar's wait then hold as in a chat.
 - A reply begun by a forced tool call has its thinking closed in the prompt (above), so there is none to bound. A reply held to a grammar that waits for the
   thinking (A grammar after the thinking, below) has its grammar start at the forced close as at any other: the budget bounds the wait.
 - A request with a budget has each step's token chosen on the host before its next step is launched, since the mark may take a sample's place: no step is launched
@@ -2122,9 +2168,9 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" 'http://127.0.0.1:8238/v1/glyd/
 - The schema is part of `glyd-serve/1`: a change that breaks it is a new API version.
 
 The same events over ZeroMQ, as vLLM publishes its own (`--kv-events-zmq tcp://*:5557`, with the events on): a PUB socket, each batch a message of
-three frames, the topic, the batch's number as eight bytes (big-endian) and vLLM's `KVEventBatch` in MessagePack (`[ts, events]`; `BlockStored` with
+three frames, the topic, the batch's number as eight bytes (big-endian) and vLLM's `KVEventBatch` in MessagePack (`[ts, events, data_parallel_rank]`, the rank 0; `BlockStored` with
 `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name`; `BlockRemoved`; `AllBlocksCleared`). A router or
-indexer that reads vLLM's KV events (llm-d's) subscribes to it as to a vLLM pod. The topic is `kv@POD@MODEL` (the pod's `POD_IP`, `POD_NAME` or
+indexer that reads vLLM's KV events (llm-d's, Dynamo's) subscribes to it as to a vLLM pod. The topic is `kv@POD@MODEL` (the pod's `POD_IP`, `POD_NAME` or
 `HOSTNAME`, and the model's name) unless `--kv-events-topic` says another. A block's hash is the low 64 bits of its name; `medium` is `GPU` or `CPU`.
 The socket has no authentication (ZeroMQ's NULL mechanism, as vLLM's): bind it to an address only the router reaches. At most 64 subscribers, 8 of one address; one
 that does not read (1,000 messages or 64 MiB waiting), or that subscribes to no prefix of the topic within ten seconds, is dropped. Checked against libzmq 4.3.5

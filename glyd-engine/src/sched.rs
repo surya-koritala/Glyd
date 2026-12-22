@@ -4693,17 +4693,20 @@ impl<B: ModelStep> Sched<B> {
             (Some(c), Some(m)) if m > 0.0 && !c.is_empty() => Some(c[0].1 as f64 + m.ln()),
             _ => None,
         };
-        let top: Vec<(u32, f64)> = match lse {
-            Some(lse) => self.be.gather(row, &want)?.into_iter().map(|(u, x)| (u, x as f64 - lse)).collect(),
+        let (top, rank): (Vec<(u32, f64)>, u32) = match lse {
+            Some(lse) => {
+                let rank = self.be.top_raw(row).map_or(1, |c| crate::sampler::rank_among(&c, tok));
+                (self.be.gather(row, &want)?.into_iter().map(|(u, x)| (u, x as f64 - lse)).collect(), rank)
+            }
             None => {
                 let logits = self.be.logits(row)?;
                 self.stats.row_reads += 1;
                 let lse = crate::sampler::log_sum_exp(&logits);
-                want.iter().filter_map(|&u| logits.get(u as usize).map(|&x| (u, x as f64 - lse))).collect()
+                (want.iter().filter_map(|&u| logits.get(u as usize).map(|&x| (u, x as f64 - lse))).collect(), crate::sampler::rank_in(&logits, tok))
             }
         };
         let logprob = top.first().filter(|x| x.0 == tok).map_or(f64::NEG_INFINITY, |x| x.1);
-        Ok(Lp { token: tok, logprob, top })
+        Ok(Lp { token: tok, logprob, top, rank })
     }
 
     /// Token `tok`'s log-probability in row `row` of the step, of the model's row, and the `k` likeliest tokens': the token's logit and the k likeliest from the row's own
@@ -4717,7 +4720,8 @@ impl<B: ModelStep> Sched<B> {
             if let (Some(x), Some(m)) = (x, self.be.raw_mass(row)) {
                 if m > 0.0 {
                     let lse = c[0].1 as f64 + m.ln();
-                    return Ok(Lp { token: tok, logprob: x as f64 - lse, top: c[..k].iter().map(|&(u, y)| (u, y as f64 - lse)).collect() });
+                    let top = c[..k].iter().map(|&(u, y)| (u, y as f64 - lse)).collect();
+                    return Ok(Lp { token: tok, logprob: x as f64 - lse, top, rank: crate::sampler::rank_among(&c, tok) });
                 }
             }
         }
