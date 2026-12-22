@@ -5088,6 +5088,9 @@ pub mod sizing {
         if crate::weights::smallest_is_fastest(cc) {
             return (Layout::Tiered, "Ada: mma, the smallest layout, is as fast as mma12 (measured)".to_string());
         }
+        if cc.0 < 8 {
+            return (Layout::Twelve, "mma12, as on every GPU but Ada (not measured on this one)".to_string());
+        }
         (Layout::Twelve, "mma12, the faster layout, on this GPU (measured)".to_string())
     }
 

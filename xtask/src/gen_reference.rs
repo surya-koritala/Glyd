@@ -13,7 +13,7 @@ use crate::{fail, py, usage, Res};
 use std::path::{Path, PathBuf};
 
 const GH: &str = "https://github.com/surya-koritala/Glyd";
-const PAGES: [(&str, &str); 4] = [
+const PAGES: [(&str, &str); 5] = [
     ("docs/serve-api.md", "api.md"),
     ("docs/service.md", "service.md"),
     ("docs/tray.md", "tray.md"),

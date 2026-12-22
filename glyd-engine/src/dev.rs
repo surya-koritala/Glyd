@@ -277,6 +277,10 @@ impl Dev {
             // SAFETY: the fatbin nvcc made, whole (its sha256 is the one this program was built with) and living for the process.
             match unsafe { D::module_load(image.as_ptr() as *const c_void) } {
                 Ok(loaded) => {
+                    // (a development build's: the package a model's server ends with, though it runs when it is asked alone, for the check of what the service does then)
+                    if only.is_none() && crate::tune!("GLYD_BACKEND_MODEL_CRASH").as_deref() == Some(m.name) {
+                        std::process::abort();
+                    }
                     module = loaded;
                     MODULES.lock().unwrap_or_else(|e| e.into_inner()).push((ctx as usize, module as usize));
                     break;
