@@ -4,6 +4,7 @@
 //! storage a file redirects to, and never in plain http through a proxy (`token_goes`). The Hub is HF_ENDPOINT's where a mirror is named; the proxy, the certificate
 //! authorities and the offline switch are src/net.rs's, and offline nothing here asks anything.
 
+use crate::chunks;
 use crate::os::FileExt;
 use glyd_gpu::json::Value;
 use sha2::{Digest, Sha256};
@@ -48,6 +49,21 @@ type Res<T> = std::result::Result<T, HubError>;
 
 fn net(e: impl std::fmt::Display) -> HubError {
     HubError::Network(e.to_string())
+}
+
+/// Of the bytes `a .. b`, those in none of `spans` (in their order, none over another).
+fn gaps(a: u64, b: u64, spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let (mut out, mut at) = (Vec::new(), a);
+    for &(s, e) in spans.iter().filter(|&&(s, e)| s < b && e > a) {
+        if s > at {
+            out.push((at, s));
+        }
+        at = at.max(e);
+    }
+    if at < b {
+        out.push((at, b));
+    }
+    out
 }
 
 /// An address as a message names it: without a password before its host, and without what follows its `?`, which may be a signature.
@@ -109,6 +125,8 @@ pub struct Hub {
     threads: usize,
     /// Set by whoever asked for the download to have it stop (`stop_on`): the service's pull whose client left (#563).
     stop: Option<Arc<AtomicBool>>,
+    /// The bytes of its downloads taken from packs on this computer in place of the network (`fetch`).
+    copied: AtomicU64,
 }
 
 /// What a download that was told to stop (`Hub::stop_on`) ends with: the ranges it fetched are kept, and the next download of the file goes on from them.
@@ -293,6 +311,7 @@ impl Hub {
             range: range.max(1),
             threads: threads.max(1),
             stop: None,
+            copied: AtomicU64::new(0),
         }
     }
 
@@ -505,8 +524,17 @@ impl Hub {
         own_dirs(&snap).map_err(other)?;
         let total: u64 = wanted.iter().map(|e| e.size).sum();
         let done = AtomicU64::new(0);
-        for e in wanted {
+        // (a pack's list of its pieces first, where it has one: those that a pack here holds already are copied from it, src/chunks.rs)
+        let (first, rest): (Vec<&Entry>, Vec<&Entry>) = wanted.iter().partition(|e| e.path == chunks::FILE);
+        let mut here: Option<(chunks::List, chunks::Here)> = None;
+        for e in first.into_iter().chain(rest) {
             let link = snap.join(&e.path);
+            if here.is_none() && e.path.ends_with(".safetensors") && self.missing(remote, wanted) > 0 {
+                let list = chunks::List::of(&snap).unwrap_or_default();
+                let packs = if list.0.is_empty() { Vec::new() } else { self.packs_here(&remote.repo, &snap) };
+                let held = chunks::Here::of(packs, &list);
+                here = Some((list, held));
+            }
             if std::fs::metadata(&link).is_ok_and(|m| m.len() == e.size) {
                 done.fetch_add(e.size, Ordering::Relaxed);
                 continue;
@@ -515,7 +543,8 @@ impl Hub {
                 return Err(other(STOPPED));
             }
             progress(done.load(Ordering::Relaxed), total);
-            let blob = self.fetch_blob(remote, e, &blobs, &done, total, progress)?;
+            let known = here.as_ref().and_then(|(list, held)| list.0.get(&e.path).filter(|p| p.size() == e.size).map(|p| (p, held)));
+            let blob = self.fetch_blob(remote, e, &blobs, &done, total, progress, known)?;
             if let Some(dir) = link.parent() {
                 own_dirs(dir).map_err(other)?;
             }
@@ -550,8 +579,55 @@ impl Hub {
         format!("{}/{}/resolve/{}/{path}", self.endpoint, remote.repo, remote.commit)
     }
 
+    /// The cache's packs with a list of their pieces that a download of `repo` may take pieces from, but `but`: those of the same owner (a model's other
+    /// levels, a repo's other revisions). What a download does not ask for tells the server what is here already, so a list with the hashes of somebody
+    /// else's pieces (which any publisher can write) learns nothing of the other models on this computer.
+    fn packs_here(&self, repo: &str, but: &Path) -> Vec<PathBuf> {
+        let under = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+        let Some((owner, _)) = repo.split_once('/') else { return Vec::new() };
+        let owners = format!("models--{owner}--");
+        let repos = under(&self.cache).into_iter().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&owners)));
+        repos.flat_map(|repo| under(&repo.join("snapshots"))).filter(|d| d != but && d.join(chunks::FILE).is_file()).collect()
+    }
+
+    /// The bytes of this client's downloads that packs on this computer gave.
+    pub fn copied(&self) -> u64 {
+        self.copied.load(Ordering::Relaxed)
+    }
+
+    /// The pieces of a weight file that packs here hold (`known`: its pieces, and what is here), written into the file being downloaded, `lacks` saying
+    /// whether any of a piece is still to come: the spans written, in their order. A piece is held to its hash as it is read; one that is not its hash's is left.
+    fn copy_known(&self, file: &std::fs::File, known: (&chunks::Pieces, &chunks::Here), lacks: &dyn Fn(u64, u64) -> bool) -> Res<Vec<(u64, u64)>> {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for (a, n, h) in known.1.of_file(known.0) {
+            if self.stopped() {
+                return Err(other(STOPPED));
+            }
+            if !lacks(a, a + n) {
+                continue;
+            }
+            let Some(bytes) = known.1.get(&h, n) else { continue };
+            file.write_all_at(&bytes, a).map_err(|e| if e.raw_os_error() == Some(28) { other("the disk is full") } else { other(e) })?;
+            match spans.last_mut() {
+                Some(last) if last.1 == a => last.1 = a + n,
+                _ => spans.push((a, a + n)),
+            }
+        }
+        Ok(spans)
+    }
+
     #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // (as_chunks needs a newer compiler than some machines have)
-    fn fetch_blob(&self, remote: &Remote, e: &Entry, blobs: &Path, done: &AtomicU64, total: u64, progress: &dyn Fn(u64, u64)) -> Res<PathBuf> {
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_blob(
+        &self,
+        remote: &Remote,
+        e: &Entry,
+        blobs: &Path,
+        done: &AtomicU64,
+        total: u64,
+        progress: &dyn Fn(u64, u64),
+        known: Option<(&chunks::Pieces, &chunks::Here)>,
+    ) -> Res<PathBuf> {
         let blob = blobs.join(&e.blob);
         if std::fs::metadata(&blob).is_ok_and(|m| m.len() == e.size) {
             done.fetch_add(e.size, Ordering::Relaxed);
@@ -577,11 +653,22 @@ impl Hub {
             let _ = std::fs::remove_file(&map_path);
         }
         let range_len = |i: usize| (e.size - i as u64 * self.range).min(self.range);
-        let todo: Vec<usize> = (0..n).filter(|&i| !have[i]).collect();
         done.fetch_add(have.iter().enumerate().filter(|(_, &h)| h).map(|(i, _)| range_len(i)).sum::<u64>(), Ordering::Relaxed);
+        // (what packs here hold of it, then of each range the parts they do not: `parts`)
+        let spans = match known.filter(|k| !k.1.is_empty() && have.contains(&false)) {
+            Some(k) => self.copy_known(&file, k, &|a, b| (a / self.range..b.div_ceil(self.range)).any(|i| !have[i as usize]))?,
+            None => Vec::new(),
+        };
+        let parts = |i: usize| gaps(i as u64 * self.range, i as u64 * self.range + range_len(i), &spans);
+        let todo: Vec<usize> = (0..n).filter(|&i| !have[i]).collect();
+        let copied = todo.iter().map(|&i| range_len(i) - parts(i).iter().map(|(a, b)| b - a).sum::<u64>()).sum::<u64>();
+        done.fetch_add(copied, Ordering::Relaxed);
+        self.copied.fetch_add(copied, Ordering::Relaxed);
         if !todo.is_empty() {
             let map = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&map_path).map_err(other)?);
-            let url = Mutex::new((self.resolve(remote, e)?, std::time::Instant::now()));
+            // (a file that is here whole asks the network for nothing)
+            let url = if todo.iter().all(|&i| parts(i).is_empty()) { String::new() } else { self.resolve(remote, e)? };
+            let url = Mutex::new((url, std::time::Instant::now()));
             let next = AtomicUsize::new(0);
             let failed: Mutex<Option<HubError>> = Mutex::new(None);
             let work = || loop {
@@ -594,8 +681,7 @@ impl Hub {
                     break;
                 }
                 let i = todo[k];
-                let a = i as u64 * self.range;
-                match self.range_to(remote, e, &url, &file, a, range_len(i), a, done) {
+                match parts(i).into_iter().try_for_each(|(a, b)| self.range_to(remote, e, &url, &file, a, b - a, a, done)) {
                     Ok(()) => {
                         use std::io::Write;
                         let _ = map.lock().unwrap().write_all(&(i as u32).to_le_bytes());

@@ -4209,6 +4209,15 @@ pub fn verify(a: &Args) -> i32 {
     };
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
     let t = Instant::now();
+    // (first what its list of pieces says, where it has one: every byte of its weight files)
+    match crate::chunks::check(&dir, threads) {
+        Ok(None) => {}
+        Ok(Some(n)) => println!("{}: its weight files match the SHA-256 of their {n} pieces in {}", dir.display(), crate::chunks::FILE),
+        Err(e) => {
+            eprintln!("glyd verify: FAILED: {}: {e}", dir.display());
+            return 1;
+        }
+    }
     match glyd_gpu::save::verify(&dir, threads, &glyd_gpu::save::Decoder::Cpu) {
         Ok(v) => {
             let m = std::fs::read_to_string(dir.join("glyd.json")).ok().and_then(|t| json::parse(&t).ok());

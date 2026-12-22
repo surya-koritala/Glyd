@@ -778,7 +778,8 @@ pub const CMDS: &[Cmd] = &[
         name: "verify",
         args: "MODEL | PATH",
         summary: "check a model's packed weights bit for bit",
-        detail: "A model name is the engine's; a file or directory of packed weights is glyd-gpu's.",
+        detail: "Every packed tensor is decoded and held to the SHA-256 the pack says; first, where the pack has a list of its pieces (glyd.chunks.json), every byte of \
+                 its weight files is held to that. A model name is the engine's; a file or directory of packed weights is glyd-gpu's.",
         flags: &[],
         own: &[],
     },

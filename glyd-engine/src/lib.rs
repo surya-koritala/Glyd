@@ -45,6 +45,8 @@ pub mod ceiling;
 pub mod chat;
 pub mod choice;
 pub mod choose;
+/// The list of a pack's pieces and their hashes: a stream is held to it, and a download takes from this computer's packs what they hold already.
+pub mod chunks;
 pub mod cli;
 /// The commands and their flags as one table, the file of the root crate (src/cmdtable.rs): the help, the man page and the flags a command refuses are made from it.
 #[path = "../../src/cmdtable.rs"]
