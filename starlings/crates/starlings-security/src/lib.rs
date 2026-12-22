@@ -7,7 +7,9 @@ mod data;
 mod files;
 mod generation;
 pub use data::{DataFrame, DataStream, FlowReceiver, FlowSender, ReceiveBudget, ReceivedTensors};
-pub use files::{FileHash, FilesFrom, Listing, ModelFiles};
+pub use files::{
+    FileHash, FilesFrom, Listing, MachineLinks, ModelFiles, NetworkCard, RATE_BYTES, Took,
+};
 pub use generation::{GenerationBinding, GenerationStream, GenerationWatch};
 mod streaming;
 pub use streaming::{ClientResponse, ClientStream, ClientWatch};

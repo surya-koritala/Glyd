@@ -8,7 +8,8 @@ use crate::{
 };
 use starlings_protocol::{Decimal, Digest, NodeId};
 use starlings_security::{
-    EnrollmentReader, Error, FileHash, FilesFrom, IncomingPeer, ModelFiles, PrivateDir,
+    EnrollmentReader, Error, FileHash, FilesFrom, IncomingPeer, MachineLinks, ModelFiles,
+    NetworkCard, PrivateDir, Took,
 };
 use std::{
     fs,
@@ -68,7 +69,10 @@ impl Default for Taken {
 pub fn note_of(node: &str) -> String {
     format!("files-{node}.json")
 }
-/// Gives `incoming` the files, with a note in `state` of how far it is.
+pub fn links_of(node: &str) -> String {
+    format!("links-{node}.json")
+}
+/// Gives `incoming` the files, with a note in `state` of how far it is, and one of its links.
 pub fn give(
     incoming: IncomingPeer,
     reader: &EnrollmentReader,
@@ -77,8 +81,19 @@ pub fn give(
 ) -> std::result::Result<(), Error> {
     let (mut taken, mut noted) = (Taken::default(), Instant::now());
     let mut began = false;
-    incoming.files(reader, files, |node: NodeId, bytes, held| {
+    incoming.files(reader, files, |node: NodeId, took| {
         let name = note_of(&node.to_string());
+        let (bytes, held) = match took {
+            Took::Bytes(bytes) => (bytes, false),
+            Took::Held => (0, true),
+            Took::Links(links) => {
+                let name = links_of(&node.to_string());
+                let _ = serde_json::to_vec(&links)
+                    .map_err(Error::from)
+                    .and_then(|note| Ok(state.write_atomic(&name, &note)?));
+                return;
+            }
+        };
         if !began {
             // (a machine that comes back goes on: what it took before counts)
             began = true;
@@ -100,6 +115,100 @@ fn read_note(state: &PrivateDir, name: &str) -> Option<Taken> {
     let file = state.open_file(name).ok()?;
     file.take(4096).read_to_end(&mut text).ok()?;
     serde_json::from_slice(&text).ok()
+}
+
+/// This computer's links as its engine lists them (`topology` of its description, #194); none where
+/// it lists none.
+pub fn own_links(topology: &serde_json::Value) -> MachineLinks {
+    let list = |k: &str| topology[k].as_array().cloned().unwrap_or_default();
+    let small = |v: &serde_json::Value| v.as_u64().and_then(|n| u8::try_from(n).ok());
+    let links = MachineLinks {
+        pcie: list("gpus")
+            .iter()
+            .filter_map(|g| {
+                Some((
+                    small(&g["link"]["generation"])?,
+                    small(&g["link"]["width"])?,
+                ))
+            })
+            .collect(),
+        memory_nodes: topology["numa_nodes"].as_u64().map_or(1, |n| n as u32),
+        cards: list("nics")
+            .iter()
+            .filter_map(|c| {
+                Some(NetworkCard {
+                    name: c["name"].as_str()?.to_owned(),
+                    mbps: c["mbps"].as_u64().map(Decimal),
+                    rdma: c["rdma"].as_bool()?,
+                })
+            })
+            .collect(),
+        measured: None,
+    };
+    match links.validate() {
+        Ok(()) => links,
+        Err(_) => MachineLinks {
+            memory_nodes: 1,
+            ..MachineLinks::default()
+        },
+    }
+}
+/// The links in words: the GPUs' and the cards that are up; then the rate measured.
+pub fn links_words(links: &MachineLinks) -> String {
+    let rate = |mbps: f64| match mbps {
+        m if m >= 999.5 => format!("{:.1} Gb/s", m / 1000.0),
+        m => format!("{m:.0} Mb/s"),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for (generation, width) in &links.pcie {
+        parts.push(format!("GPU on PCIe {generation} x{width}"));
+    }
+    if links.memory_nodes > 1 {
+        parts.push(format!("{} memory nodes", links.memory_nodes));
+    }
+    for c in &links.cards {
+        if let Some(mbps) = c.mbps {
+            let rdma = if c.rdma { ", RDMA" } else { "" };
+            parts.push(format!("{} {}{rdma}", c.name, rate(mbps.0 as f64)));
+        }
+    }
+    if let Some((bits, turn)) = &links.measured {
+        parts.push(format!(
+            "{} from machine 1, {:.1} ms there and back (measured)",
+            rate(bits.0 as f64 / 1e6),
+            turn.0 as f64 / 1e3
+        ));
+    }
+    match parts.is_empty() {
+        true => "its system lists none".into(),
+        false => parts.join("; "),
+    }
+}
+/// Tells the first machine at `address` this one's links, with the rate between the two measured
+/// now. A cluster runs without it: what fails is said, and no more.
+pub fn tell_links(worker: &Path, address: SocketAddr, manifest: &Digest, own: MachineLinks) {
+    let end = Instant::now() + Duration::from_secs(20);
+    let tell = || {
+        let state = PrivateDir::open(worker)?;
+        let mut from = FilesFrom::connect(&state, address, manifest.clone())?;
+        let measured = Some(from.rate()?);
+        let links = MachineLinks {
+            measured,
+            ..own.clone()
+        };
+        from.links(links.clone())?;
+        Ok::<_, Error>(links)
+    };
+    loop {
+        match tell() {
+            Ok(links) => return println!("  this machine's links: {}", links_words(&links)),
+            // (it listens to this machine once it has seen it join)
+            Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(300)),
+            Err(why) => {
+                return println!("  the rate to the first machine was not measured ({why:?})");
+            }
+        }
+    }
 }
 
 /// The folder of the model `manifest` under `root`, this machine's state directory, where every
@@ -222,7 +331,7 @@ pub fn take(
         own_folder(folder)?;
     }
     let mut last = Instant::now();
-    let (mut said, mut asked) = (Instant::now(), false);
+    let (mut said, mut asked, mut told) = (Instant::now(), false, false);
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err("stopped".into());
@@ -300,7 +409,7 @@ pub fn take(
                     taking.hash.update(piece);
                     taking.held += piece.len() as u64;
                     have += piece.len() as u64;
-                    last = Instant::now();
+                    (last, told) = (Instant::now(), false);
                     if said.elapsed() >= SAY {
                         said = Instant::now();
                         println!("  {} of {}", crate::up::gib(have), crate::up::gib(all));
@@ -342,7 +451,15 @@ pub fn take(
                 ));
             }
             // (it lets this machine have them once it has seen it join)
-            Err(Ended::Lost(_)) => std::thread::sleep(Duration::from_millis(500)),
+            Err(Ended::Lost(why)) => {
+                if last.elapsed() >= SAY && !std::mem::replace(&mut told, true) {
+                    println!(
+                        "  the first machine does not answer ({why:?}): does glyd cluster up still \
+                         run there? This machine goes on asking (Ctrl-C ends it)"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
     }
 }
@@ -385,6 +502,28 @@ fn lay_out(
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_links_of_a_machine_are_said_in_words() {
+        let engine = serde_json::json!({"gpus": [{"address": "0000:01:00.0", "vendor": "NVIDIA",
+                "link": {"generation": 4, "width": 16}, "link_most": null, "numa_node": 0},
+                {"address": "0000:02:00.0", "vendor": "NVIDIA", "link": null}],
+            "pairs": [], "numa_nodes": 2,
+            "nics": [{"name": "eth0", "mbps": 25000, "rdma": true}, {"name": "eth1", "mbps": null, "rdma": false}]});
+        let mut links = own_links(&engine);
+        assert_eq!((links.pcie.len(), links.cards.len()), (1, 2));
+        links.measured = Some((Decimal(9_412_000_000), Decimal(240)));
+        assert_eq!(
+            links_words(&links),
+            "GPU on PCIe 4 x16; 2 memory nodes; eth0 25.0 Gb/s, RDMA; 9.4 Gb/s from machine 1, 0.2 ms there and back (measured)"
+        );
+        // (an engine that says none, and one whose words are no computer's)
+        for none in [
+            serde_json::Value::Null,
+            serde_json::json!({"nics": [{"name": "\u{7}", "mbps": 1, "rdma": false}]}),
+        ] {
+            assert_eq!(links_words(&own_links(&none)), "its system lists none");
+        }
+    }
     #[test]
     fn a_name_that_leaves_the_folder_is_refused() {
         for name in ["config.json", "additional_chat_templates/tool.jinja"] {
