@@ -42,6 +42,9 @@ mod frontend {
 }
 /// The token-in, token-out route of a router's engine tier, `POST /inference/v1/generate` (src/server/generate.rs).
 mod generate;
+/// The gRPC listener and its services: vLLM's, SMG's and gRPC's own health service (src/server/grpc.rs).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod grpc;
 /// The fields of /v1/glyd/info and the version each came in (`INFO_VERSION`).
 pub(crate) mod info_fields;
 mod ollama;
@@ -1531,8 +1534,9 @@ const MAX_BAD_WORD_TOKENS: usize = 1024;
 /// A request's `bad_words` as the token sequences the sampler takes out (`Params::bad_words`), made as vLLM makes them: each word, its start's white space taken
 /// off, as it begins a text, and after a space where that is another first token and as many tokens; the counts held to vLLM's bounds, in its words.
 fn bad_words_of(sh: &Shared, v: &Value) -> std::result::Result<Vec<Vec<u32>>, String> {
+    let given = bad_ids_of(v)?;
     let words: Vec<&str> = match v.get("bad_words") {
-        None | Some(Value::Null) => return Ok(Vec::new()),
+        None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(a)) => a.iter().map(Value::as_str).collect::<Option<_>>().ok_or("`bad_words` must be a list of strings.")?,
         Some(_) => return Err("`bad_words` must be a list of strings.".to_string()),
     };
@@ -1545,7 +1549,7 @@ fn bad_words_of(sh: &Shared, v: &Value) -> std::result::Result<Vec<Vec<u32>>, St
     if once.len() > MAX_BAD_WORDS {
         return Err(format!("Too many bad_words: {}. The max number is {MAX_BAD_WORDS}.", once.len()));
     }
-    let mut out: Vec<Vec<u32>> = Vec::new();
+    let mut out: Vec<Vec<u32>> = given;
     for w in once {
         for space in [false, true] {
             let ids = sh.tok.encode_with(&format!("{}{}", if space { " " } else { "" }, w.trim_start()), false).map_err(|e| e.to_string())?;
@@ -1560,6 +1564,10 @@ fn bad_words_of(sh: &Shared, v: &Value) -> std::result::Result<Vec<Vec<u32>>, St
             }
         }
     }
+    // (none asked for, by either name)
+    if out.is_empty() {
+        return Ok(out);
+    }
     if out.len() > MAX_BAD_WORDS {
         return Err(format!("Too many bad words after tokenization: {}. The max number is {MAX_BAD_WORDS}.", out.len()));
     }
@@ -1571,6 +1579,22 @@ fn bad_words_of(sh: &Shared, v: &Value) -> std::result::Result<Vec<Vec<u32>>, St
         return Err(format!("bad_words: the token {t} is not in the vocabulary (size {})", sh.vocab));
     }
     Ok(out)
+}
+
+/// A request's `bad_words_token_ids`: words the reply may not write given as their tokens (a list of lists of ids), as a router that has made them so sends them.
+fn bad_ids_of(v: &Value) -> std::result::Result<Vec<Vec<u32>>, String> {
+    let bad = || "`bad_words_token_ids` must be a list of lists of token ids, each of at least one.".to_string();
+    match v.get("bad_words_token_ids") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(words)) => words
+            .iter()
+            .map(|w| {
+                let ids = w.as_array().filter(|l| !l.is_empty()).ok_or_else(bad)?;
+                ids.iter().map(|t| t.as_u64().and_then(|t| u32::try_from(t).ok()).ok_or_else(bad)).collect()
+            })
+            .collect(),
+        Some(_) => Err(bad()),
+    }
 }
 
 /// A request's list of token ids (absent or null: none).
@@ -2211,6 +2235,7 @@ fn check_values(v: &Value, vocab: usize) -> std::result::Result<(), String> {
             Some(_) => return Err(format!("`{name}` must be a non-negative integer or -1 for unlimited.")),
         }
     }
+    Told::of(v)?;
     match v.get("documents") {
         None | Some(Value::Null) => {}
         Some(Value::Array(a)) if a.iter().all(|d| d.as_object().is_some_and(|o| o.iter().all(|(_, x)| matches!(x, Value::String(_))))) => {}
@@ -2780,8 +2805,11 @@ fn thinking_marks(sh: &Shared) -> Option<&(Vec<u32>, Vec<u32>)> {
 /// a count of its own for the request's usage. None: a plain completion, a model with no marks to follow, or a reply begun by a forced call or held to a grammar
 /// from its first token (its thinking is closed in the prompt, and the reply is the answer from its first token). A reply held to a grammar that waits for the
 /// thinking to close begins inside it: its grammar starts at the closing mark (`sampler::Gate`), which a budget puts where the thinking runs past it.
-fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request, held_in_reasoning: bool) -> Option<Thinking> {
-    if !chat || !pr.prefix.is_empty() {
+///
+/// `told`: what the request says of a prompt it gives as it is (`Told`), whose chat template was applied elsewhere: a plain completion's thinking is followed
+/// only where it says so.
+fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request, held_in_reasoning: bool, told: Told) -> Option<Thinking> {
+    if (!chat && matches!(told, Told::Nothing | Told::Ended)) || !pr.prefix.is_empty() {
         return None;
     }
     let (open, close) = thinking_marks(sh)?;
@@ -2792,7 +2820,11 @@ fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request, held_in_reason
         ReaderKind::of(row, &pr.text),
         Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true } | ReaderKind::Muse { in_think: true, .. })
     );
-    let inside = pr.in_thinking || left_open;
+    let inside = match told {
+        Told::Begun => true,
+        Told::Look if !chat => still_open(&pr.ids, open, close),
+        _ => pr.in_thinking || left_open,
+    };
     if r.params.constraint.is_some() && (!inside || held_in_reasoning) {
         return None;
     }
@@ -2805,6 +2837,41 @@ fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request, held_in_reason
         _ => Vec::new(),
     };
     Some(Thinking { open: open.clone(), close: close.clone(), inside, budget: r.thinking_budget, count: Arc::default(), message, after })
+}
+
+/// What a request says of the thinking of a prompt it gives as it is (`reasoning_ended`, vLLM's name for it): a router that applied the chat template itself and
+/// sends the tokens knows what the template left open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Told {
+    /// It says nothing: a plain completion's thinking is not followed.
+    Nothing,
+    /// `true`: the reply is the answer from its first token.
+    Ended,
+    /// `false`: the reply begins inside the thinking.
+    Begun,
+    /// `"prompt"`: the prompt's own tokens say it (its last mark of the thinking is an opening one, or not).
+    Look,
+}
+
+impl Told {
+    fn of(v: &Value) -> std::result::Result<Told, String> {
+        match v.get("reasoning_ended") {
+            None | Some(Value::Null) => Ok(Told::Nothing),
+            Some(Value::Bool(true)) => Ok(Told::Ended),
+            Some(Value::Bool(false)) => Ok(Told::Begun),
+            Some(Value::String(s)) if s == "prompt" => Ok(Told::Look),
+            Some(_) => Err("`reasoning_ended` must be true, false or \"prompt\" (the prompt's own tokens say it).".to_string()),
+        }
+    }
+}
+
+/// Whether the last of the thinking's marks in `ids` opens it.
+fn still_open(ids: &[u32], open: &[u32], close: &[u32]) -> bool {
+    let last = |mark: &[u32]| (!mark.is_empty()).then(|| ids.windows(mark.len()).rposition(|w| w == mark)).flatten();
+    match (last(open), last(close)) {
+        (Some(o), Some(c)) => o > c,
+        (o, _) => o.is_some(),
+    }
 }
 
 /// The LoRA adapter a request runs with (`sched::Reply::adapter`): the served adapter its `model` names (src/lora.rs `Set::select`: vLLM's way, an
@@ -3350,7 +3417,7 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
     };
     let reply = Reply {
         params: Params {
-            thinking: thinking_of(sh, chat, &pr, &r, in_reasoning(o)),
+            thinking: thinking_of(sh, chat, &pr, &r, in_reasoning(o), Told::of(o).unwrap_or(Told::Nothing)),
             calls: calls_for(&r.params.calls, &pr),
             end_token: api.token_ids.then(|| Arc::new(AtomicU32::new(u32::MAX))),
             ..r.params.clone()
@@ -3655,7 +3722,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 reply.params.seed = r.params.seed.wrapping_add(i as u64);
                 reply.params.resume = api.resume.clone();
                 // (each choice's thinking followed, and counted, on its own)
-                reply.params.thinking = thinking_of(sh, chat, pr, &r, in_reasoning(&v));
+                reply.params.thinking = thinking_of(sh, chat, pr, &r, in_reasoning(&v), Told::of(&v).unwrap_or(Told::Nothing));
                 reply.params.calls = calls_for(&r.params.calls, pr);
                 // (the prompt's log-probabilities are its first choice's to read, a token a step: the others' are the same)
                 reply.params.prompt_logprobs = api.prompt_logprobs.filter(|_| i == 0);
@@ -3766,7 +3833,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     }
                     if api.stream && !gone {
                         let (lp, text) = (&d.lps, delta_fields(&d));
-                        let ids = ids_of(i, &d.ids, &mut ids_sent);
+                        let ids = ids_of(i, &d.ids, &mut ids_sent) + &ranks_json(&api, lp);
                         gone = !stream_chunk(s, &stream_cors, &mut started, &head, chat, &api, tok, i, &text, lp, &mut offsets[i], None, d.made, &ids);
                     }
                 }
@@ -3781,7 +3848,8 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                         acc[i].ids.extend_from_slice(&last.ids);
                     }
                     if api.stream && !gone {
-                        let (text, ids) = (delta_fields(&last), ids_of(i, &last.ids, &mut ids_sent));
+                        let ids = ids_of(i, &last.ids, &mut ids_sent) + &ranks_json(&api, &last.lps) + &stop_json(&api, &done, last.ids.last(), &r.stop_ids);
+                        let text = delta_fields(&last);
                         let finish = Some(done.finish_reason);
                         gone = !stream_chunk(
                             s,
@@ -3877,6 +3945,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 (true, true) => format!(",\"token_ids\":{}", ids_json(&w.ids)),
                 (true, false) => format!(",\"prompt_token_ids\":{},\"token_ids\":{}", ids_json(&api.prompt_ids[i]), ids_json(&w.ids)),
             };
+            let ids = ids + &ranks_json(&api, lps) + &stop_json(&api, done, w.ids.last(), &r.stop_ids);
             if chat {
                 let think = if reasoning.is_empty() || api.hide_reasoning { String::new() } else { format!(",\"reasoning_content\":{0},\"reasoning\":{0}", jstr(reasoning)) };
                 let calls = if done.calls.is_empty() {
@@ -4196,6 +4265,8 @@ const DONE: &[&str] = &[
     "prompt",
     "model",
     "bad_words",
+    "bad_words_token_ids",
+    "reasoning_ended",
     "frequency_penalty",
     "logit_bias",
     "logprobs",
@@ -4426,6 +4497,29 @@ fn piece_bytes_of(tok: &Tok, chat: bool, logprobs: Option<usize>, as_ids: bool, 
 /// A list of token ids as JSON.
 fn ids_json(ids: &[u32]) -> String {
     format!("[{}]", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","))
+}
+
+/// The places of the tokens of `lps` among all the model could have written (`sampler::Lp::rank`), as the choice's `token_ranks`, where the request asks for its
+/// tokens' ids and their log-probabilities; else nothing.
+fn ranks_json(api: &Api, lps: &[Lp]) -> String {
+    if !api.token_ids || api.logprobs.is_none() {
+        return String::new();
+    }
+    format!(",\"token_ranks\":{}", ids_json(&lps.iter().map(|l| l.rank).collect::<Vec<_>>()))
+}
+
+/// What ended a choice, as its `stop_reason` (vLLM's field), where the request asks for its tokens' ids: the stop string, or the id of the request's own stop token
+/// (`stops`; `last`, the reply's last token); null where the model's own end of the reply did, or its length, or a cancel.
+fn stop_json(api: &Api, done: &crate::choice::Done, last: Option<&u32>, stops: &[u32]) -> String {
+    if !api.token_ids {
+        return String::new();
+    }
+    let why = match (&done.stop, last.filter(|t| stops.contains(t))) {
+        (Some(s), _) => jstr(s),
+        (None, Some(t)) if !matches!(done.finish_reason, "length" | "cancelled") => t.to_string(),
+        _ => "null".to_string(),
+    };
+    format!(",\"stop_reason\":{why}")
 }
 
 /// A server-sent event as one chunk of the chunked body.
