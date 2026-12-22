@@ -1230,6 +1230,12 @@ fn pack_as(ck: &Checkpoint, v7: V7, members: &[String], layout: Layout, st: &Sto
     read_pack_as(ck, v7, &Pack35 { key: Pack35::saved(&members[0]).to_string(), parts, cols }, layout, st)
 }
 
+/// `pack_as` on the GPU: the last engine's where it is kept (src/kept.rs), else read, and kept for the next.
+fn kept_as(ck: &Checkpoint, v7: V7, members: &[String], layout: Layout, st: &Stored) -> Result<PackBuf> {
+    let name = crate::kept::name(&ck.dir, || format!("{} {}", members.join(" + "), layout.name()));
+    crate::kept::pack(&name, || pack_as(ck, v7, members, layout, st))
+}
+
 /// Expert `e`'s matrix of `s` ([rows, cols]) as a pack of `layout` (a row layout: its transpose, a row a neuron), as the checkpoint holds it (`pack_of`; its
 /// rows of the one tensor of them all, read alone), and what of it is a file's own bytes (src/held.rs).
 fn expert_pack(ck: &Checkpoint, v7: V7, s: &Stacked, e: usize, (rows, cols): (usize, usize), layout: Layout) -> Result<(Tiered, crate::held::Origin)> {
@@ -1404,7 +1410,7 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     let shared_scale = if m.shared_average { 0.5 } else { 1.0 };
     // (the shared expert's matrices at the stage's layout of the block's other matrices, where it gives one)
     let dense = at.and_then(|(_, h)| h.dense).unwrap_or(level);
-    let packed = |members: Vec<String>| -> Result<PackBuf> { upload_packed(pack_as(ck, v7, &members, dense, st)?) };
+    let packed = |members: Vec<String>| -> Result<PackBuf> { kept_as(ck, v7, &members, dense, st) };
     // (the normed experts' router is read by its fp32 weights, `MoeLayer::forward_normed`; two routers' too, one above the other as they are stored
     // apart or stacked (`MoeLayer::route`); another's is a bf16 product, of a router stored in fp32 too (MiniMax M3's): `router_bf16`)
     let f32s = |names: &[String]| -> Result<Buf> {
@@ -1594,32 +1600,46 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         let stack = |s: &Stacked, pairs: bool| -> Result<ExpertStack> {
             let (rows, cols) = s.dims(ck, v7, e)?;
             let Some(t) = across.filter(|_| sliced) else {
-                return ExpertStack::lossless(upload_packed(s.lossless(ck, e, level)?)?, e);
+                let name = crate::kept::name(&ck.dir, || format!("{} experts {}", s.name(), level.name()));
+                return ExpertStack::lossless(crate::kept::pack(&name, || s.lossless(ck, e, level))?, e);
             };
             // (this GPU's rows of each expert's, stacked, read alone)
-            let mine = if pairs {
-                let half = rows / 2;
-                let (g0, gn) = t.rows(half);
-                let (g, u) = (s.rows_of_each(ck, e, (rows, cols), g0, gn)?, s.rows_of_each(ck, e, (rows, cols), half + g0, gn)?);
-                let mut w = Vec::with_capacity(2 * g.len());
-                for (a, b) in g.chunks(gn * cols).zip(u.chunks(gn * cols)) {
-                    w.extend_from_slice(a);
-                    w.extend_from_slice(b);
-                }
-                w
-            } else {
-                let (r0, rn) = t.rows(rows);
-                s.rows_of_each(ck, e, (rows, cols), r0, rn)?
+            let mine = || -> Result<Vec<u16>> {
+                Ok(if pairs {
+                    let half = rows / 2;
+                    let (g0, gn) = t.rows(half);
+                    let (g, u) = (s.rows_of_each(ck, e, (rows, cols), g0, gn)?, s.rows_of_each(ck, e, (rows, cols), half + g0, gn)?);
+                    let mut w = Vec::with_capacity(2 * g.len());
+                    for (a, b) in g.chunks(gn * cols).zip(u.chunks(gn * cols)) {
+                        w.extend_from_slice(a);
+                        w.extend_from_slice(b);
+                    }
+                    w
+                } else {
+                    let (r0, rn) = t.rows(rows);
+                    s.rows_of_each(ck, e, (rows, cols), r0, rn)?
+                })
             };
-            let rn = mine.len() / (e * cols).max(1);
-            let mut st = ExpertStack::lossless(upload_packed(pack_words(&mine, e * rn, cols, level, &s.name())?)?, e)?;
+            let name = crate::kept::name(&ck.dir, || format!("{} experts {} {}/{} {pairs}", s.name(), level.name(), t.rank, t.n));
+            let make = || {
+                let mine = mine()?;
+                pack_words(&mine, mine.len() / cols.max(1), cols, level, &s.name())
+            };
+            let mut st = ExpertStack::lossless(crate::kept::pack(&name, make)?, e)?;
             st.tp_rows = rows;
             Ok(st)
         };
         (stack(&up, paired)?, Down::Block(stack(&down, false)?))
     } else {
-        let (ju, jd) = blocks()?;
-        (ExpertStack::upload(&ju)?, jd.upload()?)
+        // (kept by the engine before this one, or read, and kept for the next)
+        let [nu, nd] = [&up, &down].map(|s| crate::kept::name(&ck.dir, || format!("{} experts {}", s.name(), level.name())));
+        match (ExpertStack::kept(&nu)?, Down::kept(&nd)?) {
+            (Some(u), Some(d)) => (u, d),
+            _ => {
+                let (ju, jd) = blocks()?;
+                (ExpertStack::upload_as(&nu, &ju)?, jd.upload_as(&nd)?)
+            }
+        }
     };
     let layer = with8(MoeLayer::new(c, MoeWeights { router, bias, escale, up, down }, shared)?, shared8)?;
     if m.out_norm.is_some() {
@@ -1728,7 +1748,7 @@ pub fn block(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Che
                     Some(Source::Tensor(n)) => n.clone(),
                     other => return err(format!("the latent's role {r} is {other:?}, where one tensor is")),
                 };
-                Ok(Mat::Packed(upload_packed(pack_as(ck, v7.as_ref(), &[n], dense, h.stored.unwrap_or(&PLAIN))?)?))
+                Ok(Mat::Packed(kept_as(ck, v7.as_ref(), &[n], dense, h.stored.unwrap_or(&PLAIN))?))
             };
             Some((mat("latent_down")?, mat("latent_up")?))
         }
@@ -1838,7 +1858,7 @@ impl Reader {
             false => None,
         };
         let dense = h.dense.unwrap_or(level);
-        let packed = |members: Vec<String>| -> Result<PackBuf> { upload_packed(pack_as(ck, v7, &members, dense, st)?) };
+        let packed = |members: Vec<String>| -> Result<PackBuf> { kept_as(ck, v7, &members, dense, st) };
         // (averaged with the routed sum: its output times 1/2, the bank's routed weights halved by its router's scale, as `held` holds the holder's)
         let scale = if m.shared_average { 0.5 } else { 1.0 };
         let shared = Shared { inter, up: packed(first)?, down: packed(vec![one("shared_down")?])?, gate, act, scale };

@@ -344,9 +344,16 @@ impl WeightsG4 {
             }
         };
         let mut packed: Vec<Option<PackBuf>> = (0..items.len()).map(|_| None).collect();
-        ordered(items.len(), threads, 2 * threads.max(1), &one, |k, pk| {
+        // (what the engine before this one left on the GPU is not read again, and what is read is left for the next: src/kept.rs)
+        let names: Vec<String> = items.iter().map(|it| crate::kept::name(dir, || format!("{} {}", it.members.join(" + "), layout.name()))).collect();
+        let there: Vec<bool> = names.iter().map(|n| crate::kept::has(n)).collect();
+        let read = |k: usize| if there[k] { Ok(None) } else { one(k).map(Some) };
+        ordered(items.len(), threads, 2 * threads.max(1), &read, |k, pk| {
             crate::status::STATUS.beat();
-            packed[k] = Some(upload_packed(pk)?);
+            packed[k] = Some(match pk {
+                Some(pk) => crate::kept::put_pack(&names[k], pk)?,
+                None => crate::kept::kept_pack(&names[k])?.ok_or_else(|| Error(format!("{}: no longer kept", names[k])))?,
+            });
             Ok(())
         })?;
         let read = |name: &str| -> Result<Buf> {
