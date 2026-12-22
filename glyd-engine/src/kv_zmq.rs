@@ -40,6 +40,8 @@ pub const BLOCK_SIZE: u64 = 16;
 /// a PUB socket drops for it).
 pub const MAX_SUBSCRIBERS: usize = 64;
 const WRITE_WAIT: Duration = Duration::from_secs(5);
+/// The most bytes of one write against a deadline (`Timed`).
+const PIECE: usize = 16 << 10;
 
 // ---- MessagePack, what a batch needs of it ------------------------------------------------------------------------------------------------------
 
@@ -284,7 +286,8 @@ fn handshake(s: &mut TcpStream, kind: &str) -> std::io::Result<()> {
 }
 
 /// A peer's bytes read and written against a deadline: each read or write waits for what is left until `until` and no longer (a write for `WRITE_WAIT` at
-/// most), and fails once it has passed.
+/// most), and fails once it has passed. One write takes `PIECE` bytes at most: a system's own limit is not one for a large write (macOS begins it again
+/// each time some of the bytes go, so a slow reader held a write of 1 GiB for 107 s; Windows takes the whole of it at once, whatever is read).
 struct Timed<'a> {
     s: &'a mut TcpStream,
     until: std::time::Instant,
@@ -308,7 +311,7 @@ impl Write for Timed<'_> {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the peer reads too slowly"));
         }
         self.s.set_write_timeout(Some(left.min(WRITE_WAIT)))?;
-        self.s.write(buf)
+        self.s.write(&buf[..buf.len().min(PIECE)])
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.s.flush()
