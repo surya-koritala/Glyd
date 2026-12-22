@@ -77,10 +77,265 @@ fn copy(
     }
 }
 
+/// Where a coordinator's API answers a chat request that a machine of the cluster passes
+/// (`PassedChat`): as it answers one at `/v1/chat/completions`, and each piece of a stream says the
+/// tokens it is of (`ClientStream::event_of`). Only for what `IncomingPeer::passed` brings, from a
+/// machine it authenticated: the API takes it with this process's own name after it
+/// (`passed_path`), and no client's request.
+const PASSED_PATH: &str = "/v1/cluster/answers";
+/// Whether a request to this process's API is a chat request that a machine passes, by its path.
+pub fn is_passed(path: &str) -> bool {
+    // (the digests: how much of a guess is right is not to be timed)
+    let digest = |path: &str| starlings_protocol::byte_digest(path.as_bytes());
+    digest(path) == digest(passed_path())
+}
+/// The path at which this process's API takes a passed chat request. Its last part is drawn once a
+/// process and said to no one.
+pub(crate) fn passed_path() -> &'static str {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let name = || uuid::Uuid::new_v4().simple().to_string();
+        format!("{PASSED_PATH}/{}{}", name(), name())
+    })
+}
+const CHAT_PATH: &str = "/v1/chat/completions";
+/// A chat request as a machine of the cluster passes it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassedChat {
+    pub request: serde_json::Value,
+    pub begun: Option<Begun>,
+}
+/// What a client has of an answer whose coordinator was lost: another goes on after it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Begun {
+    pub id: String,
+    pub created: i64,
+    /// The tokens of the prompt, and of the answer so far.
+    pub prompt: u32,
+    pub made: Vec<u32>,
+}
+/// What a passed stream's piece is of, in a comment line of its own event.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Made {
+    pub(crate) prompt: u32,
+    pub(crate) tokens: Vec<u32>,
+}
+pub(crate) const MADE: &[u8] = b": made ";
+
+/// How long an answer whose coordinator was lost waits for one that goes on with it: the time
+/// until the standby takes over, plans again and has loaded its layers, or until the first is
+/// back.
+const HOLD: Duration = Duration::from_secs(300);
+/// How often a request is asked for again after a coordinator that took it was lost. No more: one
+/// that itself stops a coordinator would stop it each time.
+const AGAIN: u32 = 2;
+/// How often the coordinators are tried meanwhile, and how often the client hears that its
+/// request waits.
+const TRY: Duration = Duration::from_millis(500);
+const SAY: Duration = Duration::from_secs(10);
+/// The most bytes of a reply's head, and of one event or a reply that is no stream.
+const MOST_HEAD: usize = 8 * 1024;
+const MOST_PIECE: usize = 2 * starlings_protocol::MAX_JSON_BYTES;
+
+/// How one coordinator's part of an answer ended, the client there still.
+enum Part {
+    /// The client has the whole answer.
+    Whole,
+    /// A reply that is no stream, whole and not given to the client: its status and its bytes.
+    Reply(u16, Vec<u8>),
+    /// The coordinator was lost before the end; `began`: after a stream's head.
+    Lost { began: bool },
+}
+/// A client whose request is passed on, and what it has of the answer.
+struct Relay {
+    client: TcpStream,
+    looks: TcpStream,
+    /// Whether a stream's head was sent to the client.
+    streams: bool,
+    begun: Option<Begun>,
+    /// Whether the answer's last piece was sent, with only the stream's end to come.
+    finished: bool,
+    said: Instant,
+}
+impl Relay {
+    fn send(&mut self, bytes: &[u8]) -> Result<()> {
+        self.client.write_all(bytes)?;
+        self.said = Instant::now();
+        Ok(())
+    }
+    /// Whether the client is there; one whose stream says nothing for long is told that it waits.
+    fn look(&mut self) -> Result<()> {
+        if !there(&self.looks) {
+            return Err(Error::Transport);
+        }
+        if self.streams && self.said.elapsed() >= SAY {
+            self.send(b": waiting\n\n")?;
+        }
+        Ok(())
+    }
+    /// One coordinator's part of the answer, given to the client as it comes. An error: the
+    /// client is gone, or what came is no answer.
+    fn part(&mut self, wire: &mut transport::Wire) -> Result<Part> {
+        let (mut got, mut bytes) = (Vec::new(), [0; 16 * 1024]);
+        let mut began = false;
+        loop {
+            wire.set_deadline(Instant::now() + LOOK);
+            match wire.read(&mut bytes) {
+                Ok(0) => return Ok(Part::Lost { began }),
+                Ok(n) => got.extend_from_slice(&bytes[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    self.look()?;
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Ok(Part::Lost { began }),
+            }
+            if !began {
+                let Some(head) = Head::of(&got)? else {
+                    continue;
+                };
+                if !head.streams {
+                    if got.len() < head.end + head.body {
+                        continue;
+                    }
+                    return Ok(Part::Reply(head.status, got));
+                }
+                let rest = got.split_off(head.end);
+                if !self.streams {
+                    self.send(&got)?;
+                    self.streams = true;
+                }
+                (got, began) = (rest, true);
+            }
+            // (whole events only: of one cut off by the loss the client has nothing)
+            while let Some(end) = got.windows(2).position(|w| w == b"\n\n") {
+                let rest = got.split_off(end + 2);
+                let ended = self.event(&got)?;
+                got = rest;
+                if ended {
+                    return Ok(Part::Whole);
+                }
+            }
+            if got.len() > MOST_PIECE {
+                return Err(Error::Capacity);
+            }
+        }
+    }
+    /// One event of the stream for the client, without the line that is for this machine; whether
+    /// it is the last.
+    fn event(&mut self, event: &[u8]) -> Result<bool> {
+        let (mut out, mut made) = (Vec::with_capacity(event.len()), None);
+        let (mut data, mut failed) = (None, false);
+        for line in event.split_inclusive(|b| *b == b'\n') {
+            if let Some(line) = line.strip_prefix(MADE) {
+                made = Some(serde_json::from_slice::<Made>(line)?);
+                continue;
+            }
+            data = line.strip_prefix(b"data: ").or(data);
+            failed |= line.starts_with(b"event: error");
+            out.extend_from_slice(line);
+        }
+        self.send(&out)?;
+        let Some(data) = data.map(<[u8]>::trim_ascii) else {
+            return Ok(false);
+        };
+        if failed || data == b"[DONE]" {
+            return Ok(true);
+        }
+        let Some(made) = made else {
+            self.finished = true;
+            return Ok(false);
+        };
+        if self.begun.is_none() {
+            let chunk = starlings_protocol::parse_json(data)?;
+            self.begun = Some(Begun {
+                id: chunk["id"].as_str().ok_or(Error::Invalid)?.to_owned(),
+                created: chunk["created"].as_i64().ok_or(Error::Invalid)?,
+                prompt: 0,
+                made: Vec::new(),
+            });
+        }
+        if let Some(begun) = &mut self.begun {
+            begun.prompt = made.prompt;
+            begun.made.extend(made.tokens);
+        }
+        Ok(false)
+    }
+    /// The answer's end where no coordinator goes on with it: `reply`, one's refusal, or words of
+    /// this machine's.
+    fn end(&mut self, reply: Option<&[u8]>) -> Result<()> {
+        if !self.streams {
+            return self.send(reply.unwrap_or(REFUSED_BUSY));
+        }
+        let body = |reply: &[u8]| {
+            let end = reply.windows(4).position(|w| w == b"\r\n\r\n");
+            end.map_or(Vec::new(), |end| reply[end + 4..].to_vec())
+        };
+        self.send(
+            &[
+                b"event: error\ndata: ",
+                &body(reply.unwrap_or(REFUSED_BUSY))[..],
+                b"\n\n",
+            ]
+            .concat(),
+        )
+    }
+}
+/// A reply's head.
+struct Head {
+    status: u16,
+    streams: bool,
+    /// Where the head ends, and the bytes of the body after it.
+    end: usize,
+    body: usize,
+}
+impl Head {
+    /// None until all of it is there.
+    fn of(bytes: &[u8]) -> Result<Option<Self>> {
+        let mut headers = [httparse::EMPTY_HEADER; 16];
+        let mut reply = httparse::Response::new(&mut headers);
+        let httparse::Status::Complete(end) = reply.parse(bytes).map_err(|_| Error::Invalid)?
+        else {
+            return if bytes.len() > MOST_HEAD {
+                Err(Error::Capacity)
+            } else {
+                Ok(None)
+            };
+        };
+        let header = |name: &str| {
+            let mut all = reply.headers.iter();
+            all.find(|h| h.name.eq_ignore_ascii_case(name))
+                .and_then(|h| std::str::from_utf8(h.value).ok())
+        };
+        let streams = header("content-type").is_some_and(|t| t.starts_with("text/event-stream"));
+        let body = match header("content-length") {
+            Some(length) => length.parse().map_err(|_| Error::Invalid)?,
+            None if streams => 0,
+            None => return Err(Error::Invalid),
+        };
+        if body > MOST_PIECE {
+            return Err(Error::Capacity);
+        }
+        Ok(Some(Self {
+            status: reply.code.ok_or(Error::Invalid)?,
+            streams,
+            end,
+            body,
+        }))
+    }
+}
+
 impl IncomingClient {
     /// Passes this request to the cluster's coordinator, at the first of `coordinators` that takes
     /// it, and its answer back. `state` holds this machine's identity and the coordinator's
     /// certificate. A client is told where no coordinator takes it: 503, try again.
+    ///
+    /// An answer whose coordinator is lost waits here for the one that coordinates next, and goes
+    /// on there after the tokens the client has: the client gets one whole answer. One of which it
+    /// has nothing yet is asked for again from its start.
     pub fn pass(mut self, state: &PrivateDir, coordinators: &[SocketAddr]) -> Result<SocketAddr> {
         let read = self.read_with(|_| Ok(()));
         let (method, path, token, body) = match read {
@@ -90,34 +345,81 @@ impl IncomingClient {
                 return Err(error);
             }
         };
-        let request = Passed {
+        // (the machines' own path, which no client asks at)
+        if path.starts_with(PASSED_PATH) {
+            let _ = self.refuse(&Error::Invalid, false, None);
+            return Err(Error::Invalid);
+        }
+        // (a body that is no JSON, or too long to pass with what goes with it, goes as it came:
+        // the coordinator refuses the one and answers the other)
+        let wrap = |begun: &Option<Begun>| -> Result<Vec<u8>> {
+            let begun = serde_json::to_vec(begun)?;
+            Ok([b"{\"request\":", &body[..], b",\"begun\":", &begun, b"}"].concat())
+        };
+        let chat = method == "POST"
+            && path == CHAT_PATH
+            && starlings_protocol::parse_json(&body).is_ok()
+            && wrap(&None)?.len() <= MAX_BODY;
+        let mut asked = if chat { wrap(&None)? } else { body.clone() };
+        let mut request = Passed {
             version: Version,
             method,
-            path,
+            path: if chat { PASSED_PATH.to_owned() } else { path },
             token,
-            body: body.len() as u32,
+            body: asked.len() as u32,
         };
-        let mut client = self.socket;
-        let Some((address, mut wire)) = coordinators.iter().find_map(|address| {
-            connect(state, *address, &request, &body)
-                .ok()
-                .map(|wire| (*address, wire))
-        }) else {
-            client.set_write_timeout(Some(WRITE))?;
-            client.write_all(REFUSED_BUSY)?;
-            return Err(Error::Transport);
+        self.socket.set_write_timeout(Some(WRITE))?;
+        let mut relay = Relay {
+            looks: self.socket.try_clone()?,
+            client: self.socket,
+            streams: false,
+            begun: None,
+            finished: false,
+            said: Instant::now(),
         };
-        client.set_write_timeout(Some(WRITE))?;
-        let looks = client.try_clone()?;
-        copy(
-            |bytes| {
-                wire.set_deadline(Instant::now() + LOOK);
-                wire.read(bytes)
-            },
-            |bytes| client.write_all(bytes),
-            || there(&looks),
-        )?;
-        Ok(address)
+        let mut lost: Option<Instant> = None;
+        let mut again = 0;
+        loop {
+            for address in coordinators {
+                let Ok(mut wire) = connect(state, *address, &request, &asked) else {
+                    continue;
+                };
+                match relay.part(&mut wire)? {
+                    Part::Whole => return Ok(*address),
+                    // (one that does not serve the cluster yet)
+                    Part::Reply(503 | 504, _) if lost.is_some() => (),
+                    Part::Reply(_, reply) => {
+                        relay.end(Some(&reply))?;
+                        return Ok(*address);
+                    }
+                    Part::Lost { .. } if relay.finished => {
+                        relay.send(b"data: [DONE]\n\n")?;
+                        return Ok(*address);
+                    }
+                    Part::Lost { began } => {
+                        // (each that took the request counts, also one lost before its first
+                        // word: the request itself may be what stops it)
+                        again += 1;
+                        if began {
+                            lost = None;
+                            asked = wrap(&relay.begun)?;
+                            request.body = asked.len() as u32;
+                        }
+                        lost.get_or_insert_with(Instant::now);
+                        if !chat || again > AGAIN || asked.len() > MAX_BODY {
+                            relay.end(None)?;
+                            return Err(Error::Transport);
+                        }
+                    }
+                }
+            }
+            if lost.is_none_or(|at| at.elapsed() >= HOLD) {
+                relay.end(None)?;
+                return Err(Error::Transport);
+            }
+            relay.look()?;
+            std::thread::sleep(TRY);
+        }
     }
 }
 /// The coordinator at `address`, with the request sent to it.
@@ -192,7 +494,11 @@ impl IncomingPeer {
         let mut head = format!(
             "{} {} HTTP/1.1\r\nHost: {api}\r\nAuthorization: Bearer {}\r\n",
             request.method,
-            request.path,
+            if request.path == PASSED_PATH {
+                passed_path()
+            } else {
+                &request.path
+            },
             request.token.bearer()
         );
         if !body.is_empty() {
@@ -323,8 +629,9 @@ mod tests {
             let admission = self.authority.client_admission();
             let request = asked.prepare_with_errors(&admission, &self.scope, |request| {
                 assert_eq!(request.method, "POST");
-                assert_eq!(request.path, "/v1/chat/completions");
-                assert_eq!(request.body, serde_json::json!({"asked": "it"}));
+                assert!(is_passed(&request.path));
+                let passed = serde_json::json!({"request": {"asked": "it"}, "begun": null});
+                assert_eq!(request.body, passed);
                 Ok(())
             });
             if let Ok((_, response)) = request {
@@ -455,6 +762,155 @@ mod tests {
         assert_eq!(machine, Err(Error::Transport));
         assert!(coordinator.unwrap().is_err());
         assert!(heard.recv().unwrap(), "the coordinator was not told");
+    }
+    /// An answer whose coordinator is lost goes on at the one that serves next, after the tokens
+    /// its client has: one head, each piece once and one end, and nothing of what the machines say
+    /// to each other.
+    #[test]
+    fn an_answer_goes_on_where_its_coordinator_is_lost() {
+        let cluster = Cluster::new();
+        let admission = cluster.authority.client_admission();
+        let api = cluster.api.local_addr().unwrap();
+        let piece = |text: &str| {
+            let piece = serde_json::json!({"id": "chatcmpl-1", "created": 7, "text": text});
+            serde_json::to_vec(&piece).unwrap()
+        };
+        let answer = |run: usize| {
+            let asked = cluster.api.accept().unwrap();
+            let (request, response) = asked
+                .prepare_with_errors(&admission, &cluster.scope, |_| Ok(()))
+                .unwrap();
+            assert!(is_passed(&request.path));
+            let passed: PassedChat = serde_json::from_value(request.body).unwrap();
+            assert_eq!(passed.request, serde_json::json!({"asked": "it"}));
+            match run {
+                0 => {
+                    // (its connection ends with no end of the answer)
+                    let mut stream = response.stream().unwrap();
+                    stream.event_of(&piece("a"), 5, &[1, 2]).unwrap();
+                    stream.event_of(&piece("b"), 5, &[3]).unwrap();
+                }
+                1 => {
+                    let id = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+                    let not_ready = starlings_protocol::WireError {
+                        error: starlings_protocol::ErrorDetail {
+                            code: starlings_protocol::ErrorDetailCode::CapacityUnavailable,
+                            message: "Not ready".into(),
+                            request_id: id,
+                            retryable: true,
+                        },
+                    };
+                    response.fail_retry(&not_ready, 5).unwrap();
+                }
+                _ => {
+                    let mut stream = response.stream().unwrap();
+                    stream.event_of(&piece("c"), 5, &[4]).unwrap();
+                    stream.event(&piece("")).unwrap();
+                    stream.finish().unwrap();
+                }
+            }
+            passed.begun
+        };
+        let begun = |made: &[u32]| {
+            Some(Begun {
+                id: "chatcmpl-1".into(),
+                created: 7,
+                prompt: 5,
+                made: made.to_vec(),
+            })
+        };
+        std::thread::scope(|threads| {
+            let machine = threads.spawn(|| {
+                let asked = cluster.door.accept().unwrap();
+                asked.pass(&cluster.machine, &[closed(), cluster.here()])
+            });
+            threads.spawn(|| {
+                let reader = cluster.authority.enrollment_reader().unwrap();
+                for _ in 0..3 {
+                    let _ = cluster.peers.accept().unwrap().passed(&reader, api);
+                }
+            });
+            let coordinators = threads.spawn(|| (0..3).map(answer).collect::<Vec<_>>());
+            let door = cluster.door.local_addr().unwrap();
+            let mut socket = TcpStream::connect(door).unwrap();
+            let head = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {door}\r\nAuthorization: Bearer {}\r\n\
+                 Content-Type: application/json\r\nContent-Length: 14\r\n\r\n{{\"asked\":\"it\"}}",
+                cluster.token
+            );
+            socket.write_all(head.as_bytes()).unwrap();
+            let reply = whole(socket);
+            assert_eq!(
+                coordinators.join().unwrap(),
+                [None, begun(&[1, 2, 3]), begun(&[1, 2, 3])]
+            );
+            assert_eq!(machine.join().unwrap(), Ok(cluster.here()));
+            let (head, events) = reply.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 "), "{reply}");
+            let said =
+                |text: &str| format!("data: {}\n\n", String::from_utf8(piece(text)).unwrap());
+            let all = [said("a"), said("b"), said("c"), said("")].concat() + "data: [DONE]\n\n";
+            assert_eq!(events, all);
+        });
+    }
+    /// The path of passed requests is no client's: refused at a machine, which passes nothing, and
+    /// no path of the coordinator's API that can be named.
+    #[test]
+    fn a_client_does_not_ask_at_the_path_of_passed_requests() {
+        let cluster = Cluster::new();
+        for path in [PASSED_PATH.to_owned(), format!("{PASSED_PATH}/x")] {
+            assert!(!is_passed(&path));
+            let reply = std::thread::scope(|threads| {
+                let machine = threads.spawn(|| {
+                    let asked = cluster.door.accept().unwrap();
+                    asked.pass(&cluster.machine, &[cluster.here()])
+                });
+                let door = cluster.door.local_addr().unwrap();
+                let mut socket = TcpStream::connect(door).unwrap();
+                let head = format!(
+                    "POST {path} HTTP/1.1\r\nHost: {door}\r\nAuthorization: Bearer {}\r\n\
+                     Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                    cluster.token
+                );
+                socket.write_all(head.as_bytes()).unwrap();
+                let reply = whole(socket);
+                assert_eq!(machine.join().unwrap(), Err(Error::Invalid));
+                reply
+            });
+            assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+        }
+        assert!(is_passed(passed_path()));
+    }
+    /// A request that each coordinator it reaches is lost on, before its first word, is not asked
+    /// for without end.
+    #[test]
+    fn a_request_that_stops_its_coordinators_ends() {
+        let cluster = Cluster::new();
+        let api = cluster.api.local_addr().unwrap();
+        std::thread::scope(|threads| {
+            let machine = threads.spawn(|| {
+                let asked = cluster.door.accept().unwrap();
+                asked.pass(&cluster.machine, &[cluster.here()])
+            });
+            threads.spawn(|| {
+                let reader = cluster.authority.enrollment_reader().unwrap();
+                for _ in 0..=AGAIN {
+                    let _ = cluster.peers.accept().unwrap().passed(&reader, api);
+                }
+            });
+            threads.spawn(|| (0..=AGAIN).for_each(|_| drop(cluster.api.accept().unwrap())));
+            let door = cluster.door.local_addr().unwrap();
+            let mut socket = TcpStream::connect(door).unwrap();
+            let head = format!(
+                "POST {CHAT_PATH} HTTP/1.1\r\nHost: {door}\r\nAuthorization: Bearer {}\r\n\
+                 Content-Type: application/json\r\nContent-Length: 14\r\n\r\n{{\"asked\":\"it\"}}",
+                cluster.token
+            );
+            socket.write_all(head.as_bytes()).unwrap();
+            let reply = whole(socket);
+            assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+            assert_eq!(machine.join().unwrap(), Err(Error::Transport));
+        });
     }
     /// A machine that is revoked passes nothing, and what it passes ends.
     #[test]

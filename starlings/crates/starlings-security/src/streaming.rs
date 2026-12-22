@@ -299,14 +299,37 @@ impl ClientStream {
         }
         result
     }
+    /// An event of a stream that a machine of the cluster passes on, with the prompt's tokens and
+    /// the ones it is of: the machine keeps them, for an answer that goes on elsewhere, and its
+    /// client does not see them (`IncomingClient::pass`).
+    pub fn event_of(&mut self, bytes: &[u8], prompt: u32, tokens: &[u32]) -> Result<()> {
+        if self.finished {
+            return Err(Error::Denied);
+        }
+        let made = crate::passed::Made {
+            prompt,
+            tokens: tokens.to_vec(),
+        };
+        let result = serde_json::to_vec(&made)
+            .map_err(Error::from)
+            .and_then(|made| self.event_after(&[crate::passed::MADE, &made, b"\n"], bytes));
+        if result.is_err() {
+            self.abort();
+        }
+        result
+    }
     fn event_inner(&mut self, bytes: &[u8]) -> Result<()> {
+        self.event_after(&[], bytes)
+    }
+    /// `before`: the event's lines before its data.
+    fn event_after(&mut self, before: &[&[u8]], bytes: &[u8]) -> Result<()> {
         if bytes.len() > EVENT_BYTES {
             return Err(Error::Capacity);
         }
         let value = starlings_protocol::parse_json(bytes)?;
         // Compact serialization prevents literal newlines from injecting SSE fields.
         let bytes = serde_json::to_vec(&value)?;
-        self.send(&[b"data: ", &bytes, b"\n\n"])
+        self.send(&[before, &[b"data: ", &bytes, b"\n\n"]].concat())
     }
     pub fn finish(&mut self) -> Result<()> {
         if self.finished {
