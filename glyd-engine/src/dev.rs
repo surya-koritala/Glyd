@@ -95,6 +95,12 @@ impl Dev {
         Ok(D::attribute(D::device(self.ordinal)?, Attr::SmemOptin)? as u32)
     }
 
+    /// Whether this GPU's machine code has the shapes that fit 64 KiB of shared memory a block (kernels/engine.cu GLYD_BLOCK64: Turing's and an AMD build's), which the
+    /// host gives their sizes to. `smem64` is what chooses between kernels, for all the process's GPUs at once.
+    pub fn block64(&self) -> bool {
+        cfg!(glyd_hip) || self.cc.0 < 8
+    }
+
     /// Whether GPU `ordinal` runs under Windows' WDDM (the display driver model: the memory it has is the card's and, past that, system memory the driver pages in without an error): on Windows, a
     /// GPU that is not in the TCC mode (CU_DEVICE_ATTRIBUTE_TCC_DRIVER, 35). False elsewhere and where the driver does not say.
     pub fn wddm(ordinal: i32) -> bool {
@@ -651,11 +657,15 @@ macro_rules! launch {
     }};
 }
 
-/// Whether kernels take the shapes that fit 64 KiB of shared memory a block: an AMD build's (RDNA 3 and 4 have no more), or any GPU's in a development
-/// build with GLYD_SMEM64=1 (those shapes checked where no such GPU is at hand). Elsewhere every kernel keeps the shape it has on NVIDIA's GPUs.
+/// Whether kernels take the shapes that fit 64 KiB of shared memory a block: an AMD build's (RDNA 3 and 4 have no more), where a GPU the driver shows has no more
+/// (NVIDIA's Turing; asked once, for all of them), or any GPU's in a development build with GLYD_SMEM64=1 (those shapes checked where no such GPU is at hand).
+/// Elsewhere every kernel keeps the shape it has on NVIDIA's other GPUs.
 pub fn smem64() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| cfg!(glyd_hip) || crate::tune!("GLYD_SMEM64").is_some_and(|v| v == "1"))
+    *S.get_or_init(|| {
+        let small = |i: i32| D::device(i).and_then(|d| D::attribute(d, Attr::SmemOptin)).is_ok_and(|b| b <= 64 << 10);
+        cfg!(glyd_hip) || crate::tune!("GLYD_SMEM64").is_some_and(|v| v == "1") || (0..D::count().unwrap_or(0)).any(small)
+    })
 }
 
 /// A type whose values are any of its bytes, with no padding: what may be copied to and from device memory as bytes (`Buf::read`, `Buf::write`, `read_dev`,

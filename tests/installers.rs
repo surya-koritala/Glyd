@@ -390,7 +390,7 @@ fn sh_function(text: &str, name: &str) -> String {
 }
 
 /// install.sh on Linux says in one line the GPU it found, by nvidia-smi (name, driver, compute capability), and what it installs for it, and
-/// `--engine=gpu|cpu|none` (GLYD_ENGINE) chooses instead: the engine for a GPU of Ampere or newer; the compression program, with one line that says
+/// `--engine=gpu|cpu|none` (GLYD_ENGINE) chooses instead: the engine for a GPU of Turing or newer; the compression program, with one line that says
 /// what to do, where no GPU answers or the GPU is older than the engine runs on; a driver before R510, which has no compute capability to give, is
 /// taken at its word. `gpu_found` and `choose` are run by sh, with an nvidia-smi of the test's own.
 #[cfg(unix)]
@@ -437,9 +437,19 @@ fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
     let none = run(&[]);
     assert!(none.starts_with("==> GPU: none answered here (nvidia-smi): installing the compression program. --engine=cpu installs"), "{none}");
     assert!(none.contains("sudo apt install nvidia-driver-580") && none.ends_with("\nchoice=none") && none.lines().count() == 2, "one line: {none}");
-    let turing = run(&[("FAKE_L", "1"), ("FAKE_Q3", "Tesla T4, 570.86.15, 7.5")]);
-    assert!(turing.starts_with("==> GPU: Tesla T4, driver 570.86.15, compute capability 7.5, older than Glyd's engine runs on (Ampere or newer)"), "{turing}");
-    assert!(turing.ends_with("choice=none") && turing.lines().count() == 2, "{turing}");
+    let volta = run(&[("FAKE_L", "1"), ("FAKE_Q3", "Tesla V100-SXM2-16GB, 570.86.15, 7.0")]);
+    assert!(
+        volta.starts_with("==> GPU: Tesla V100-SXM2-16GB, driver 570.86.15, compute capability 7.0, older than Glyd's engine runs on (Turing or newer)"),
+        "{volta}"
+    );
+    for (name, cc) in [("Tesla T4", "7.5"), ("NVIDIA B200", "10.0"), ("NVIDIA GeForce RTX 5090", "12.0")] {
+        let new = run(&[("FAKE_L", "1"), ("FAKE_Q3", &format!("{name}, 580.86.15, {cc}"))]);
+        assert!(
+            new.starts_with(&format!("==> GPU: {name}, driver 580.86.15, compute capability {cc}: installing the compression program and Glyd's engine")),
+            "{new}"
+        );
+    }
+    assert!(volta.ends_with("choice=none") && volta.lines().count() == 2, "{volta}");
     // (a driver before R510: no compute capability; the GPU is taken at its word, and doctor says its age)
     let old = run(&[("FAKE_L", "1"), ("FAKE_Q2", "NVIDIA A10, 470.82.01")]);
     assert_eq!(old, "==> GPU: NVIDIA A10, driver 470.82.01: installing the compression program and Glyd's engine for this GPU.\nchoice=gpu");

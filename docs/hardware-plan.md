@@ -58,7 +58,7 @@ Gate: A tag on main produces every release artifact; on a clean Linux machine wi
 | GPU CI on an L4 | L4 24 GB (sm_89) | AWS g6.xlarge | a GPU runner of the pool, by hand | 1 | AWS $0.8048/h | $0.80 |
 | GPU CI on an A10G | A10G 24 GB (sm_86) | AWS g5.xlarge | a GPU runner of the pool, by hand | 1 | AWS $1.006/h | $1.01 |
 | GPU CI on an L40S | L40S 48 GB (sm_89) | AWS g6e.xlarge | a GPU runner of the pool, by hand | 1 | AWS $1.861/h | $1.86 |
-| T4 is refused with a clear message (Turing, until V5) | T4 16 GB (sm_75) | AWS g4dn.xlarge | a GPU runner of the pool, by hand | 0.5 | AWS $0.526/h | $0.26 |
+| T4 runs (Turing, V5) | T4 16 GB (sm_75) | AWS g4dn.xlarge | a GPU runner of the pool, by hand | 0.5 | AWS $0.526/h | $0.26 |
 | Clean machine: `install.sh`, first token, no Python | an NVIDIA GPU with driver 580+, fresh Ubuntu 24.04 | AWS g6.xlarge | by hand (no script yet) | 0.75 | AWS $0.8048/h | $0.60 |
 | Windows and macOS compile and unit tests | none (no GPU) | GitHub-hosted | `ci.yml` matrix (S9, #213), automatic | 0.25 | free in a public repository | $0 |
 
@@ -205,7 +205,7 @@ These need a machine the owner buys or borrows. The issue ([#219](https://github
 | RX 7900 XTX, RX 9070 XT | M5b | No Vast.ai offer on 2026-11-20; Lambda and AWS have none |
 | Strix Halo | M5b | Not on any of the four |
 | MI300X | M5b | No offer on Lambda, AWS or Vast.ai; needs a provider outside these four, not priced here |
-| Windows 11 with an 8 GB or 16 GB GeForce | M1 | AWS Windows GPU instances have 16 GB (T4, refused until V5) or 24 GB; Windows VM offers on Vast.ai were not checked |
+| Windows 11 with an 8 GB or 16 GB GeForce | M1 | AWS Windows GPU instances have 16 GB (T4) or 24 GB; Windows VM offers on Vast.ai were not checked |
 | A laptop GPU | M1 | Only desktop parts are rented; a desktop card with the same memory stands in |
 | Apple M1 and M4, Metal | M5a | The owner's Mac covers one chip. AWS Mac Dedicated Hosts have a 24-hour minimum |
 | GH200, GB200 | M1 (P18) | GH200 is on Lambda at $2.59 per hour; GB200 is not in the four |

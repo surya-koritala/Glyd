@@ -356,7 +356,8 @@ fn run_decides(model: &str, text: &str, level: &str, m: &Machine) -> Result<Opti
     }
     let main = (0..m.devices.len()).min_by_key(|&i| (std::cmp::Reverse(m.devices[i].free), i)).unwrap();
     let target = Target::of(&m.devices[main], main as i32, Some(m.ram_free));
-    let devs: Vec<Target> = m.devices.iter().enumerate().filter(|(_, d)| d.cc.0 >= 8).map(|(i, d)| Target::of(d, i as i32, Some(m.ram_free))).collect();
+    let devs: Vec<Target> =
+        m.devices.iter().enumerate().filter(|(_, d)| crate::machine::new_enough(d.cc)).map(|(i, d)| Target::of(d, i as i32, Some(m.ram_free))).collect();
     let linked = m.devices.iter().all(|d| d.cc.1 == 0 && (8..=10).contains(&d.cc.0));
     let a = args(&["run", model]);
     sizing::size(&a, model, &mc(text), crate::levels::LEVELS.iter().map(|l| l.name).find(|n| *n == level).unwrap(), &devs, &target, &|_| linked, 1)

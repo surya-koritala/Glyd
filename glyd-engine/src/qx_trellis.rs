@@ -94,6 +94,15 @@ impl Tq {
             4 => (dev.by_args::<kt::qx_tq_vit4>()?, dev.by_args::<kt::qx_tq_back4>()?, dev.by_args::<kt::qx_tq_deq4>()?),
             k => return err(format!("trellis codes of {k} bits a weight: 2, 3 or 4")),
         };
+        let most = dev.smem_optin()?;
+        if most < sh.smem() {
+            return err(format!(
+                "trellis codes are searched in blocks of {} KB of shared memory, and {} has {} KB a block at most: a newer GPU makes them (a model already packed so runs here)",
+                sh.smem() / 1000,
+                dev.name,
+                most / 1000
+            ));
+        }
         viterbi.allow_smem(sh.smem())?;
         Ok(Tq { sh, viterbi, back, dequant, rot: dev.typed()?, a, b, gain })
     }

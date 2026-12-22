@@ -2,8 +2,8 @@
 // with the driver (cuModuleLoadData): no CUDA runtime is linked, and no nvcc is needed to build the rest. Without nvcc
 // the fatbin is empty and the CUDA paths report that the build has no kernels (`cargo check` works on any machine).
 //
-// GLYD_ENGINE_ARCHS: the architectures to build for, as nvcc's numbers (default "80 86 89 90a", and the compute_80 PTX); NVCC: the compiler.
-// GLYD_ENGINE_RELEASE=1 (release-gpu.yml): the machine code for 80, 86, 89, 90a, 100 and 120 (and 110, Jetson Thor, in an aarch64 build) and the compute_89 PTX (a GPU newer than these gets its code compiled by the driver); a build without nvcc,
+// GLYD_ENGINE_ARCHS: the architectures to build for, as nvcc's numbers (default "80 86 89 90a", and the compute_80 PTX; "75": Turing); NVCC: the compiler.
+// GLYD_ENGINE_RELEASE=1 (release-gpu.yml): the machine code for 75, 80, 86, 89, 90a, 100 and 120 (and 110, Jetson Thor, in an aarch64 build) and the compute_89 PTX (a GPU newer than these gets its code compiled by the driver); a build without nvcc,
 // or with an nvcc that has no Blackwell, is an error.
 // NVCC12: a CUDA 12.9 (or newer 12) nvcc, with the one in NVCC (CUDA 13) or on PATH: the kernels are built a second time, uncompressed (a fatbin compressed for size needs a driver of
 // CUDA 12.4 or newer), as engine12.fatbin, which the binary loads on a driver that reports CUDA 12 (cfg `kernels12`: dev.rs picks by the driver's version, machine.rs says what the build runs on).
@@ -183,9 +183,9 @@ fn main() {
     let has = |a: &str| known.lines().any(|l| l.trim() == format!("compute_{a}"));
     let mut archs = env::var("GLYD_ENGINE_ARCHS").unwrap_or_else(|_| "80 86 89 90a".to_string());
     if release && env::var_os("GLYD_ENGINE_ARCHS").is_none() {
-        for a in ["100", "120"] {
+        for a in ["75", "100", "120"] {
             if !has(a) {
-                panic!("GLYD_ENGINE_RELEASE=1: this nvcc has no compute_{a} (CUDA 12.8 on): a release build needs it");
+                panic!("GLYD_ENGINE_RELEASE=1: this nvcc has no compute_{a} (CUDA 12.8 to 13 have them all): a release build needs it");
             }
             archs.push_str(&format!(" {a}"));
         }

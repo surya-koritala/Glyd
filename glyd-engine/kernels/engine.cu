@@ -9,6 +9,10 @@
 #endif
 #include <math.h>
 #include <stdint.h>
+#include "../../gpu/turing.h"  // NVIDIA's Turing: what it lacks of Ampere's (empty elsewhere)
+#if defined(GLYD_TURING) || defined(__HIP_PLATFORM_AMD__)
+#define GLYD_BLOCK64 1  // a block has 64 KiB of shared memory at most: the kernels that take more elsewhere have a smaller shape (src/dev.rs `Dev::block64`)
+#endif
 #include "gemm_idx.h"
 
 typedef __nv_bfloat16 bf16;
@@ -936,6 +940,8 @@ extern "C" __global__ void l2_ask(const unsigned char* p, size_t bytes, int mode
     for (size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 128; i < bytes; i += (size_t)gridDim.x * blockDim.x * 128) {
 #if defined(__HIP_PLATFORM_AMD__)
         if (mode == 0) continue;  // (RDNA has no prefetch into L2: mode 0 asks nothing)
+#elif defined(GLYD_TURING)
+        if (mode == 0) glyd_ask_l2(p + i);
 #else
         if (mode == 0) asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(p + i));
 #endif
@@ -985,12 +991,22 @@ __device__ __forceinline__ uint32_t s_addr(const void* p) { return static_cast<u
 
 // 16 bytes global -> shared, zeros where !ok
 __device__ __forceinline__ void cp16(uint32_t dst, const void* src, bool ok) {
+#if defined(GLYD_TURING)
+    glyd_cp16(dst, src, ok);  // (gpu/turing.h: no async copies there, nor bf16 products)
+#else
     int n = ok ? 16 : 0;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(n));
+#endif
 }
+#if defined(GLYD_TURING)
+__device__ __forceinline__ void cp_commit() {}
+template <int N>
+__device__ __forceinline__ void cp_wait() {}
+#else
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N>
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+#endif
 
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], uint32_t a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
@@ -1000,9 +1016,13 @@ __device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], uint32_t a) {
 }
 // c += a (16x16 bf16, row) * b (16x8 bf16, col), fp32
 __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(GLYD_TURING)
+    glyd_mma_fp16(c, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ float ex2(float x) {
     float y;
@@ -1467,6 +1487,8 @@ __device__ __forceinline__ void next_pf(const NextPf& p, int b, int nb) {
         const unsigned char* a = j < dl ? p.data + r * p.dstride + ((size_t)j << p.shift) : p.scales + r * p.sstride + ((size_t)(j - dl) << p.shift);
 #if defined(__HIP_PLATFORM_AMD__)
         (void)a;  // (RDNA has no prefetch into L2)
+#elif defined(GLYD_TURING)
+        glyd_ask_l2(a);
 #else
         asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(a));
 #endif

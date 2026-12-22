@@ -612,7 +612,17 @@ impl Device for CudaDevice {
 
     unsafe fn allow_smem(f: CuFunction, bytes: u32) -> Result<()> {
         // SAFETY: a function of a loaded module (the caller's contract) and a plain integer; 8: CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES.
-        cu("cuFuncSetAttribute", unsafe { (driver()?.cuFuncSetAttribute)(f, 8, bytes as c_int) })
+        cu("cuFuncSetAttribute", unsafe { (driver()?.cuFuncSetAttribute)(f, 8, bytes as c_int) }).map_err(|e| {
+            let most = Self::current_device().and_then(|d| Self::attribute(d, Attr::SmemOptin)).unwrap_or(0);
+            if most > 0 && bytes as i64 > most as i64 {
+                crate::ffi::Error::of(
+                    crate::ffi::Kind::of_status(801),
+                    format!("a kernel takes {bytes} bytes of shared memory a block, and a block of this GPU has {most}"),
+                )
+            } else {
+                e
+            }
+        })
     }
 
     unsafe fn occupancy(f: CuFunction, threads: u32, smem: u32) -> Result<i32> {

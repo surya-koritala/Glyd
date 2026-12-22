@@ -258,23 +258,29 @@ extern "C" __global__ void __launch_bounds__(256) attn_prep512(AttnArgs a, NextP
 
 // ---- the attention, a warp a query head ------------------------------------------------------------------------------------------------------------------------------
 #define AT_KB 32  // keys a tile
+// (heads of 512 where a block has 64 KiB of shared memory at most: 16, whose keys and values and the query heads' rows are 49 KB)
+#if defined(GLYD_BLOCK64)
+template <int D> constexpr int at_kb() { return D > 256 ? AT_KB / 2 : AT_KB; }
+#else
+template <int D> constexpr int at_kb() { return AT_KB; }
+#endif
 
 // Causal attention of the n rows of qo over the ring: row t sees keys lo_t .. kpos[t], lo_t = kpos[t] - window + 1 (0 for window 0, and at least 0); with `two` the window
 // is centred on the row's own position qpos[t] instead: keys qpos[t] - window + 1 .. min(kpos[t], qpos[t] + window - 1). A block takes R rows
-// and the G = nq / nk query heads of one key-value head (a warp each), the keys AT_KB at a time through shared memory: lane j scores key j, then each lane sums D / 32 output
+// and the G = nq / nk query heads of one key-value head (a warp each), the keys KB = at_kb at a time through shared memory: lane j scores key j, then each lane sums D / 32 output
 // dims (of the ring's D: a value head of dv < D is zeros past dv, and the output's head is its first dv dims, dv apart). Dynamic shared memory:
-// (AT_KB (D/2 + 1) + AT_KB D/2 + R G D/2) * 4 bytes.
+// (KB (D/2 + 1) + KB D/2 + R G D/2) * 4 bytes.
 // SPLIT (a decode step, R = 1): block z takes the S-th part z of the row's keys and writes its outputs, maximum (log2 units) and sum to part [(t nq + h) S + z][D + 2]; the
 // block's warps past the first G only fill the tiles (more loads in flight). Its row's own table (tstride: the rows of several sequences in one launch); a padding row (a negative
 // position) has no keys. With `pick` (a sparse attention's block-max indexer) a row's key-value head scores the keys of the blocks its mask holds alone (at_kept): a key of
 // another block is as one outside the row's window.
 template <int D, bool SPLIT>
 __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
-    constexpr int W2 = D / 2, KS = W2 + 1, PER = D / 32;
+    constexpr int W2 = D / 2, KS = W2 + 1, PER = D / 32, KB = at_kb<D>();
     extern __shared__ uint32_t sm[];
     uint32_t* Ks = sm;
-    uint32_t* Vs = Ks + AT_KB * KS;
-    uint32_t* Qs = Vs + AT_KB * W2;
+    uint32_t* Vs = Ks + KB * KS;
+    uint32_t* Qs = Vs + KB * W2;
     __shared__ int s_k0, s_k1;
     const int n = a.n, nq = a.nq, nk = a.nk, window = a.window, S = a.S;
     const int G = nq / nk, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -314,11 +320,11 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
     float m_run = -INFINITY, l_run = 0.f, acc[PER];
 #pragma unroll
     for (int e = 0; e < PER; e++) acc[e] = 0.f;
-    for (int k0 = k_lo; k0 < kmax; k0 += AT_KB) {
+    for (int k0 = k_lo; k0 < kmax; k0 += KB) {
         __syncthreads();  // (the tile before is read)
-        for (int c = threadIdx.x; c < AT_KB * (W2 / 4) * 2; c += blockDim.x) {
-            const bool isv = c >= AT_KB * (W2 / 4);
-            const int cc = isv ? c - AT_KB * (W2 / 4) : c, j = cc / (W2 / 4), q4 = cc % (W2 / 4);
+        for (int c = threadIdx.x; c < KB * (W2 / 4) * 2; c += blockDim.x) {
+            const bool isv = c >= KB * (W2 / 4);
+            const int cc = isv ? c - KB * (W2 / 4) : c, j = cc / (W2 / 4), q4 = cc % (W2 / 4);
             uint4 v = make_uint4(0, 0, 0, 0);
             if (k0 + j < kmax) v = reinterpret_cast<const uint4*>((isv ? a.vc : a.kc) + (at_place(tab, k0 + j, a.cap) * nk + kvh) * D)[q4];
             if (isv) {
@@ -333,7 +339,9 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
         }
         __syncthreads();
         if (!live) continue;
-        const uint32_t* kr = Ks + lane * KS;
+        int key = lane;  // (a lane past a short tile's last key scores none, below)
+        if constexpr (KB < 32) key = lane & (KB - 1);
+        const uint32_t* kr = Ks + key * KS;
         const uint32_t* qr = Qs + w * W2;
         float s0 = 0.f, s1 = 0.f;
 #pragma unroll 8
@@ -344,6 +352,9 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
         }
         const int kp = k0 + lane;
         float s = kp >= my_lo && kp < my_hi && at_kept(a, t, kvh, kp) ? at_score(a, s0 + s1) : -INFINITY;
+        if constexpr (KB < 32) {
+            if (lane >= KB) s = -INFINITY;
+        }
         // (DASH: a key behind the row's local window takes its block's bias, in log2 units as the score is)
         if (a.pbias && s != -INFINITY && my_hi - 1 - kp >= a.blocal) s += a.pbias[(size_t)t * a.bnb + kp / a.bblock] * 1.4426950408889634f;
         // (relative logits: the key's bias by its distance from the row's position)
@@ -356,7 +367,7 @@ __device__ __forceinline__ void attn_rows_t(const AttnArgs& a, int R) {
 #pragma unroll
         for (int e = 0; e < PER; e++) acc[e] *= corr;
 #pragma unroll 4
-        for (int j = 0; j < AT_KB; j++) {
+        for (int j = 0; j < KB; j++) {
             const float pj = __shfl_sync(0xffffffffu, pb, j);
             const uint32_t* vr = Vs + j * W2 + lane * (PER / 2);
 #pragma unroll
