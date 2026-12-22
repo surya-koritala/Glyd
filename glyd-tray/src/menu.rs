@@ -150,6 +150,11 @@ fn doing(m: &Model) -> String {
     if m.pinned {
         words.push("kept loaded".into());
     }
+    words.extend(m.unload_in.map(|n| match n {
+        1 => "unloads within a minute if idle".to_string(),
+        2..=119 => format!("unloads in {n} minutes if idle"),
+        _ => format!("unloads in {} hours if idle", (n + 30) / 60),
+    }));
     if words.is_empty() {
         m.name.clone()
     } else {
@@ -322,6 +327,17 @@ Settings:
 > Quit this icon
 ";
         assert_eq!(text(&build(&s)), want);
+    }
+
+    #[test]
+    fn a_model_that_idles_says_when_it_is_unloaded() {
+        let mut m = running().models.remove(0);
+        (m.pinned, m.in_flight, m.unload_in) = (false, 0, Some(28));
+        assert_eq!(doing(&m), "a:3b  (loaded, 3.2 GB of GPU memory, unloads in 28 minutes if idle)");
+        m.unload_in = Some(24 * 60);
+        assert!(doing(&m).ends_with("unloads in 24 hours if idle)"));
+        m.unload_in = Some(1);
+        assert!(doing(&m).ends_with("unloads within a minute if idle)"));
     }
 
     /// Without the service there is nothing of its models to click, and the one thing that gets it back is.

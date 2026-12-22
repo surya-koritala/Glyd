@@ -35,6 +35,8 @@ pub struct Model {
     /// Requests being answered now.
     pub in_flight: u64,
     pub gpu_bytes: Option<u64>,
+    /// The minutes, a part of one counted whole, after which it is unloaded if no request comes; None while it answers one, or where nothing unloads it.
+    pub unload_in: Option<u64>,
     /// What its files take.
     pub disk_bytes: Option<u64>,
     /// The one a request that names no model gets.
@@ -115,7 +117,8 @@ impl State {
                     status: m["status"].as_str().unwrap_or("unloaded").to_string(),
                     pinned: now.is_some_and(|h| h["pinned"] == true),
                     in_flight: now.and_then(|h| h["in_flight"].as_u64()).unwrap_or(0),
-                    gpu_bytes: now.and_then(|h| h["gpu_bytes"].as_u64()),
+                    gpu_bytes: now.and_then(|h| h["gpu_bytes"].as_u64()).filter(|&b| b > 0),
+                    unload_in: now.and_then(|h| h["unload_in_secs"].as_u64()).map(|s| s.div_ceil(60).max(1)),
                     disk_bytes: sizes.iter().find(|t| t["name"] == m["id"]).and_then(|t| t["size"].as_u64()).filter(|&b| b > 0),
                     default: m["default"] == true,
                     name,
@@ -291,6 +294,7 @@ pub mod tests {
             pinned: true,
             in_flight: 2,
             gpu_bytes: Some(3_200_000_000),
+            unload_in: None,
             disk_bytes: Some(2_900_000_000),
             default: true,
         };

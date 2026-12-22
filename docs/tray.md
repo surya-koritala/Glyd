@@ -28,7 +28,7 @@ the service is stopped and started again, the icon finds it by itself.
 ## The menu
 
 - **Open the chat page**: the service's own page, `http://127.0.0.1:11434/chat`, in the browser. It has every downloaded model to choose from.
-- **Models**: each downloaded model, with what it is doing (loaded, answering, asleep) and the GPU memory it takes. For each one: chat with it, load it, unload it, keep it
+- **Models**: each downloaded model, with what it is doing (loaded, answering, asleep), the GPU memory it takes and when it is unloaded if no request comes. For each one: chat with it, load it, unload it, keep it
   loaded (`glyd service pin`), and use it where a request names no model (`default_model`).
 - **Download a model**: the names Glyd knows (`glyd names`), or the name on the clipboard: `ORG/NAME`, or a model's page on Hugging Face. Progress shows at the top of the
   menu, where the download can be stopped; asked for again, it goes on from where it stopped. A download needs `allow_pull = true` in the config file, which is off
