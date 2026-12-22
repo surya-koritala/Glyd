@@ -348,6 +348,7 @@ struct Residual<E: StageEngine> {
 
 /// The rows a stage takes, of a residual alone: the residual, and in the slots after it what adds nothing to it (-0, which leaves every value, a zero's sign
 /// too).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn widened(mut residual: Vec<u16>, of: &super::Alone) -> Vec<u16> {
     let rows = residual.len() / of.hidden.max(1);
     residual.resize(rows * (of.hidden + of.rest), 0x8000);
@@ -356,6 +357,7 @@ fn widened(mut residual: Vec<u16>, of: &super::Alone) -> Vec<u16> {
 
 /// The residual of a stage's rows (its slots one after another): with the slot after it added in bf16 where the next layer adds it (rounded once to the
 /// nearest, ties to even, as the next layer keeps the sum), else as it is.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn residual_of(mut rows: Vec<u16>, of: &super::Alone) -> Vec<u16> {
     let n = rows.len() / (of.hidden + of.rest).max(1) * of.hidden;
     if of.sum {
@@ -369,6 +371,7 @@ fn residual_of(mut rows: Vec<u16>, of: &super::Alone) -> Vec<u16> {
 impl<E: StageEngine> Residual<E> {
     /// `run` of the stage inside, on rows as it takes them; the residual of the rows it leaves. No rows where the stage is the first (it embeds the tokens);
     /// what the last leaves in `io` nothing reads (its head's rows are asked for apart).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn around(&mut self, io: &mut Vec<u16>, run: impl FnOnce(&mut E, &mut Vec<u16>) -> Result<()>) -> Result<()> {
         let mut rows = widened(std::mem::take(io), &self.of);
         run(&mut self.e, &mut rows)?;
