@@ -1116,7 +1116,7 @@ jobs:
         # (the temp folder too: the runner cleans it as its user before the next job, and leaves it where it cannot)
         run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
 
-  # The AMD build of the engine's kernels (GLYD_HIP=1: kernels/engine.cu by hipcc for RDNA 3 and 4, and the engine's Rust under cfg glyd_hip), compiled and not run:
+  # The AMD build of the engine's kernels (GLYD_HIP=1: kernels/engine.cu by hipcc for one GPU of each generation, and the engine's Rust under cfg glyd_hip), compiled and not run:
   # GitHub's machines have no AMD GPU, and ROCm's compiler from AMD's apt repository is all the build needs. As the kernels' compile: the full run's, and the gate's where a change touches the kernels.
   hip:
     name: HIP kernels compile (AMD)
@@ -1127,6 +1127,8 @@ jobs:
     timeout-minutes: 30
     env:
       GLYD_HIP: "1"
+      # (RDNA 3, RDNA 4 and CDNA 3, compiled side by side; the other cards of a generation take the same code)
+      GLYD_HIP_ARCHS: "gfx1100 gfx1201 gfx942"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

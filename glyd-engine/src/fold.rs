@@ -1683,15 +1683,7 @@ pub unsafe fn kv_decode(
     let esc_ok = (0..=1 << 30).contains(&g.nchunks) && (g.nchunks == 0 || (g.escape != 0 && g.escape % 16 == 0));
     let raw_ok = (0..=1 << 30).contains(&g.nslabs) && (g.nslabs == 0 || (g.raw != 0 && g.raw % 16 == 0));
     let Ok(page) = kv_page_bytes(h, d, a) else { return Ok(false) };
-    if kv_variant()
-        || d & KV_ONE != 0
-        || !(0..=65535).contains(&b)
-        || g.page_stride < page
-        || g.page_stride % 16 != 0
-        || pool % 16 != 0
-        || !esc_ok
-        || !raw_ok
-    {
+    if kv_variant() || d & KV_ONE != 0 || !(0..=65535).contains(&b) || g.page_stride < page || g.page_stride % 16 != 0 || pool % 16 != 0 || !esc_ok || !raw_ok {
         return Ok(false);
     }
     if b == 0 {
@@ -2034,8 +2026,7 @@ pub unsafe fn kv_prefill_bf16(
     (out, out_stride): (u64, i64),
     cs: Stream,
 ) -> Result<bool> {
-    if d % KV_D != 0 || d < KV_D || d > 4 * KV_D || d == 3 * KV_D || h < 1 || !kv_rows_ok(h, group, n, start, window, scale, softcap)
-    {
+    if d % KV_D != 0 || d < KV_D || d > 4 * KV_D || d == 3 * KV_D || h < 1 || !kv_rows_ok(h, group, n, start, window, scale, softcap) {
         return Ok(false);
     }
     if n == 0 {
@@ -2479,15 +2470,7 @@ fn moe_wg_from(_h100: bool) -> i64 {
 /// `GpuOps::moe_workspace` by the library's plan (mma_moe_run's need: the weighted sums' Y32 and the splits' parts, [P][O] floats each); None: the
 /// library's (Hopper's wgmma route where a development build's GLYD_GPU_MOE_WG asks for it, a call it refuses).
 pub fn moe_workspace(twelve: bool, experts: i64, o: i64, cols: i64, t: i64, k: i64, act: i64, weighted: bool) -> Result<Option<usize>> {
-    if !(1..=12288).contains(&experts)
-        || o < 64
-        || o % 64 != 0
-        || cols < 16
-        || cols % 16 != 0
-        || t < 0
-        || k < 1
-        || !(0..=2).contains(&act)
-    {
+    if !(1..=12288).contains(&experts) || o < 64 || o % 64 != 0 || cols < 16 || cols % 16 != 0 || t < 0 || k < 1 || !(0..=2).contains(&act) {
         return Ok(None);
     }
     if act != 0 && (o % 128 != 0 || weighted) {
@@ -2819,15 +2802,7 @@ pub unsafe fn f8_pack(h: bool, w: u64, ld: i64, o: i64, k: i64, heads: u64, (cor
     use crate::kt;
     use crate::launch;
     let Some(patches) = f8_patches(o, k) else { return Ok(false) };
-    if w == 0
-        || heads == 0
-        || core == 0
-        || var == 0
-        || ld < k
-        || !(F8_GUARD..1 << 32).contains(&var_words)
-        || heads % 16 != 0
-        || core % 16 != 0
-    {
+    if w == 0 || heads == 0 || core == 0 || var == 0 || ld < k || !(F8_GUARD..1 << 32).contains(&var_words) || heads % 16 != 0 || core % 16 != 0 {
         return Ok(false);
     }
     let p = F8Pk {

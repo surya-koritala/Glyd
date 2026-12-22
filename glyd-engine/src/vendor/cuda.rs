@@ -42,6 +42,11 @@ pub fn like(cc: (i32, i32)) -> (i32, i32) {
     cc
 }
 
+/// What a driver of version `v` (as `Gpu::driver` has it) runs, in words.
+pub fn runs(v: i32) -> String {
+    format!("CUDA {}.{}", v / 1000, v % 1000 / 10)
+}
+
 /// What the driver's refusal to start is said as.
 pub fn init_words(status: c_int) -> String {
     format!("cuInit: CUDA error {status}")

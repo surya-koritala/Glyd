@@ -478,14 +478,13 @@ pub fn checks(f: &Facts) -> Vec<Check> {
                 "GPU",
                 Status::Ok,
                 format!(
-                    "{} (compute capability {}.{}), {} free of {}; the driver runs CUDA {}.{}",
+                    "{} (compute capability {}.{}), {} free of {}; the driver runs {}",
                     g.name,
                     g.cc.0,
                     g.cc.1,
                     gib(g.free),
                     gib(g.total),
-                    g.driver / 1000,
-                    g.driver % 1000 / 10
+                    crate::vendor::runs(g.driver)
                 ),
                 None,
             ));
@@ -498,7 +497,12 @@ pub fn checks(f: &Facts) -> Vec<Check> {
                     "driver",
                     "driver",
                     Status::Ok,
-                    format!("CUDA {}.{}, the engine needs {}", g.driver / 1000, g.driver % 1000 / 10, machine::driver_need(g.cc)),
+                    // (which ROCm an AMD build needs is said by its kernels' package, "Kernels" below)
+                    if f.hip {
+                        crate::vendor::runs(g.driver)
+                    } else {
+                        format!("{}, the engine needs {}", crate::vendor::runs(g.driver), machine::driver_need(g.cc))
+                    },
                     None,
                 )),
             }
@@ -550,6 +554,8 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     }
     match &f.cublas {
         Some(p) => v.push(check("cublas", "cuBLAS", Status::Ok, format!("found ({p}): long prompts run through it"), None)),
+        // (NVIDIA's library: nothing an AMD GPU's owner could install)
+        None if f.hip => {}
         None => v.push(check(
             "cublas",
             "cuBLAS",
@@ -563,13 +569,13 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     let cuda_seen = main.is_some() && !f.hip;
     v.push(match (&main, &refusal) {
         (Some(g), None) if cuda_seen => {
-            check("backend-cuda", "backend CUDA", Status::Ok, format!("detected (driver CUDA {}.{}), accepted", g.driver / 1000, g.driver % 1000 / 10), None)
+            check("backend-cuda", "backend CUDA", Status::Ok, format!("detected (driver {}), accepted", crate::vendor::runs(g.driver)), None)
         }
         (Some(g), Some(r)) if cuda_seen => check(
             "backend-cuda",
             "backend CUDA",
             Status::Note,
-            format!("detected (driver CUDA {}.{}), rejected: {}", g.driver / 1000, g.driver % 1000 / 10, r.what),
+            format!("detected (driver {}), rejected: {}", crate::vendor::runs(g.driver), r.what),
             Some(&r.fix),
         ),
         _ => check("backend-cuda", "backend CUDA", Status::Note, "not detected", None),

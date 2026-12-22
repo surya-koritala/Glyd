@@ -17,8 +17,13 @@
 
 typedef __nv_bfloat16 bf16;
 
-// A broken state's words before a kernel traps (device printf), in every build.
+// A broken state's words before a kernel traps (device printf), in every build. None on AMD: a print there is a call to the host that the kernel waits
+// for, over PCIe atomics that not every computer has, and the trap that follows is the driver's own error.
+#ifdef __HIP_PLATFORM_AMD__
+#define DEV_SAY(...) ((void)0)
+#else
 #define DEV_SAY(...) printf(__VA_ARGS__)
+#endif
 
 __device__ __forceinline__ float b2f(bf16 x) { return __bfloat162float(x); }
 __device__ __forceinline__ bf16 f2b(float x) { return __float2bfloat16_rn(x); }
@@ -971,8 +976,8 @@ extern "C" __global__ void gap_wait(long long ns) {
 #define HD 128
 
 #if defined(__HIP_PLATFORM_AMD__)
-// AMD (RDNA, wave32) has no async copies, ldmatrix or mma.sync: the copies are made when asked (cp_commit and cp_wait have nothing to wait for), and ldmatrix and mma.sync are
-// gpu/warp_emu.h's shuffles and FMAs over the same fragments (glyd-engine/tools/warp_emu_test.cu holds them to the instructions on an NVIDIA GPU). The tensor-core kernels (gemm3,
+// AMD has no async copies, ldmatrix or mma.sync: the copies are made when asked (cp_commit and cp_wait have nothing to wait for), and ldmatrix and mma.sync are
+// gpu/warp_emu.h's shuffles and FMAs over the same fragments (glyd-engine/tools/warp_emu_test.cu holds them to the instructions on an NVIDIA GPU; a wave of 64 lanes is two warps: gpu/hip.h). The tensor-core kernels (gemm3,
 // the prompt attention, the cb2 and qwen4x prompt kernels, skinny's tensor form) run unchanged on these: correct, slower.
 __device__ __forceinline__ uint32_t s_addr(const void* p) { return glyd_lds_addr(p); }
 

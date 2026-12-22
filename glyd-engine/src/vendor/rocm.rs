@@ -33,18 +33,23 @@ pub fn like(_cc: (i32, i32)) -> (i32, i32) {
     (7, 5)
 }
 
+/// What a driver of version `v` (as `Gpu::driver` has it: HIP's own number, seven digits after the major version) runs, in words.
+pub fn runs(v: i32) -> String {
+    format!("ROCm {}.{}", v / 10_000_000, v / 100_000 % 100)
+}
+
 /// What the driver's refusal to start is said as.
 pub fn init_words(status: c_int) -> String {
     format!("hipInit: HIP error {status} (100: no AMD GPU the runtime can use)")
 }
 
-/// Whether the kernels are written for GPU `dev`, `name`; the reason they are not: they are for 32-lane warps, RDNA 3 and 4 in wave32, and a GPU of 64-lane waves,
-/// CDNA or GCN, is not one they run on.
+/// Whether the kernels are written for GPU `dev`, `name`; the reason they are not: a wave is a warp of 32 lanes (RDNA 3 and 4 in wave32) or two of them (CDNA 3
+/// and 4, whose waves have 64; gpu/hip.h). Whether this build has the GPU's machine code the runtime says as it loads the kernels.
 pub fn takes(name: &str, dev: i32) -> Result<()> {
     use crate::device::{Attr, CudaDevice, Device};
     let lanes = CudaDevice::attribute(dev, Attr::WarpSize)?;
-    if lanes != 32 {
-        return err(format!("{name}: waves of {lanes} lanes, where the engine's AMD kernels are written for 32 (RDNA 3 and 4)"));
+    if !matches!(lanes, 32 | 64) {
+        return err(format!("{name}: waves of {lanes} lanes, where the engine's AMD kernels are written for 32 (RDNA 3 and 4) and 64 (CDNA 3 and 4)"));
     }
     Ok(())
 }

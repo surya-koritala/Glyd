@@ -26,7 +26,7 @@ Each step lands alone, keeps `libglyd_gpu` loadable (the Python package needs it
 3. **Order of families**, by value and risk: the mma linear and its unpackers (the decode path of every model), the grouped-MoE products, the paged KV cache ops, then FP8 and FP8-hybrid. The legacy per-family pipelines are not touched: new capability goes on the shared runtime (`glyd-engine/src/runtime/`). The first PRs must not collide with R3b's (`ffi.rs` and the engine call sites): they wait for them.
 4. **Remove the library from the engine.** When the trait's library implementation has no caller: delete `ffi.rs`'s library table, `GLYD_GPU_LIB`, the engine bundle's `libglyd_gpu_cuda13.so` (and the CUDA 12 one, if step 5 is not done), and `install.sh`'s copy of it. The library stays in `gpu/` and in the `glyd-gpu` wheels for Python.
 5. **CUDA 12: kept (decided).** The library is built with CUDA 12.8 for drivers older than CUDA 13 (down to R535), which P6 shipped and M1's gate wants. The engine's fatbin is built by nvcc 13 only, which a driver that old cannot load, so the folded kernels get a second fatbin built by nvcc 12.8 and the engine picks one by the driver, as `ffi.rs` picks the library now. The GPU job checks the CUDA 12 path on the runner's driver if it can run it (the runner has one driver: a CUDA 12 fatbin is checked by loading it, on a driver that takes it).
-6. **HIP: compile-only until M5b (decided).** `gpu/build_lib_hip.sh` builds the library for RDNA 3 and 4; the engine's HIP build (`GLYD_HIP=1`) builds the fatbin with `hipcc`. The CUDA fold comes first and must keep the HIP path building: the folded kernels compile there too, checked by `HIP kernels compile (AMD)`; nothing is run on an AMD GPU before M5b.
+6. **HIP: compile-only until M5b (decided).** `gpu/build_lib_hip.sh` builds the library for RDNA 3 and 4; the engine's HIP build (`GLYD_HIP=1`) builds the fatbin with `hipcc`. The CUDA fold comes first and must keep the HIP path building: the folded kernels compile there too, checked by `HIP kernels compile (AMD)`; nothing is run on an AMD GPU before M5b. (M5b: the engine's own kernels take every product on AMD, for RDNA 3 and 4 and CDNA 3, and the build needs no library.)
 
 ## Limits to keep
 
@@ -77,7 +77,7 @@ Each step lands alone, keeps `libglyd_gpu` loadable (the Python package needs it
   128 bytes): `build.rs` aligns the engine's (`device::TensorMap`) as the main fatbin's toolkit does, and each nvcc's compile of `fold.cu` holds
   its own `cuda.h` to the alignment `build.rs` gives it, with every other number `src/device.rs` passes the driver.
 - **Step 6.** The HIP build compiles `engine.cu`, so `fold.cu` and the header with it: the header is the library's own HIP-compiling source.
-  Not compiled by hipcc yet (the AMD job runs it).
+  Compiled by hipcc for each generation in CI's `HIP kernels compile (AMD)`; `tools/runpod/jobs/amd_job.sh` runs the engine's checks on a card.
 - **Step 4, begun.** The entries `Lib` still called outside `GpuOps` run from the engine's fatbin, each compared with the library's by
   `foldcheck`: rows by id (`glyd_gpu_mma_rows`, `_mma12_rows`: `fold_rows_*`, a kernel a layout as the unpackers'), and the 12-bit KV
   pages' release, save into an image and load from one (`fold_kv_release`, `_save`, `_load`), with an image's size (a host formula).

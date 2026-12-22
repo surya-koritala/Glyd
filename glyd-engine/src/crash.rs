@@ -247,18 +247,10 @@ pub fn off(env: &dyn Fn(&str) -> Option<String>) -> bool {
     env("GLYD_NO_CRASH_RECORD").is_some_and(|v| !NO.contains(&v.trim().to_ascii_lowercase().as_str()))
 }
 
-/// The line a GPU is said in: its name, compute capability, memory, and the CUDA the driver runs.
+/// The line a GPU is said in: its name, compute capability, memory, and what the driver runs (CUDA, or on AMD ROCm).
 pub fn gpu_line(g: &Gpu, several: bool) -> String {
     let label = if several { format!("GPU {}", g.ordinal) } else { "GPU".to_string() };
-    format!(
-        "{label:<14}{} (compute capability {}.{}), {}; the driver runs CUDA {}.{}",
-        g.name,
-        g.cc.0,
-        g.cc.1,
-        crate::ui::gib(g.total),
-        g.driver / 1000,
-        g.driver % 1000 / 10
-    )
+    format!("{label:<14}{} (compute capability {}.{}), {}; the driver runs {}", g.name, g.cc.0, g.cc.1, crate::ui::gib(g.total), crate::vendor::runs(g.driver))
 }
 
 /// The GPUs the driver showed, for a record: said where the engine first asks the driver (`Dev::probe_all`), so that a crash writes down what was read and asks the driver nothing.
