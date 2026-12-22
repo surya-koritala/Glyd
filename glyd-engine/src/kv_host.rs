@@ -218,6 +218,21 @@ impl HostPages {
         self
     }
 
+    /// The store's blocks by name alone, its memory for images given back: what outlives a step that is let go (#451: a server that sleeps with its weights
+    /// off the GPU), for the store of the step made in its place (`take_in`).
+    pub fn named_only(mut self) -> HostPages {
+        self.whole -= self.images.room;
+        self.images = Images::default();
+        self
+    }
+
+    /// The blocks by name of a store before this one (`named_only`), in place of what this one holds: within this one's limit, the least recently used
+    /// evicted past it. A block is found by its name whichever step copied it out, where the steps are of one model at one level (`ModelStep::host_form`).
+    pub fn take_in(&mut self, from: HostPages) {
+        (self.held, self.map, self.kids, self.clock) = (from.held, from.map, from.kids, from.clock);
+        while self.held > self.limit && self.evict_one(None) {}
+    }
+
     /// The share of the store blocks by name may hold set to `limit` (the tier on, or off with 0): blocks past it are evicted.
     pub fn set_named_limit(&mut self, limit: u64) {
         self.whole = self.whole - self.limit + limit;

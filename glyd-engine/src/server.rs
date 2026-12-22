@@ -44,6 +44,7 @@ mod generate;
 pub(crate) mod info_fields;
 mod ollama;
 mod rerank;
+pub mod sleep;
 /// `GET /api/version`'s answer, which the service gives too (src/service.rs).
 pub(crate) use ollama::version_json as ollama_version_json;
 pub use rerank::set_rerank_answer;
@@ -233,6 +234,10 @@ pub enum Job {
     Kv(kvfile::KvJob),
     /// A LoRA adapter loaded, or one's requests counted or a version let go (#179: `adapters`), between the scheduler's rounds.
     Lora(adapters::LoraJob),
+    /// The server put to sleep, or woken (#451: `sleep`), once nothing runs.
+    Sleep(sleep::SleepJob),
+    /// The engine's thread is about to let the engine go: the thread that reads the queue ends, what comes after this left in it for the next engine.
+    Leave,
     /// The engine's thread returns.
     Stop,
 }
@@ -4580,6 +4585,9 @@ fn guarded(path: &str) -> bool {
         || TOKEN_PATHS.contains(&path)
         || INFO_PATHS.contains(&path)
         || OTHER_GUARDED.contains(&path)
+        || path == sleep::ASLEEP_PATH
+        || sleep::SLEEP_PATHS.contains(&path)
+        || sleep::WAKE_PATHS.contains(&path)
         || RANK_PATHS.contains(&path)
         || path == COHERE_EMBED
         || POOLED_PATHS.contains(&path)
@@ -4599,7 +4607,7 @@ const AUDIO: &str = "Glyd serves text and images in: it has no audio, transcript
 const PICTURES: &str = "Glyd writes text: it makes no images or videos.";
 const ADAPTERS: &str = "Glyd loads a LoRA adapter while it runs from its own adapter directory by name (POST /v1/load_lora_adapter with lora_name, glyd serve MODEL --lora-dir DIR), not from tensors in a request.";
 const WEIGHTS: &str = "Glyd's weights are the model's it was started with: start the server again for others (glyd service loads and unloads models by name).";
-const MEMORY: &str = "Glyd does not sleep or give its memory back while it runs: stop the server (glyd service unloads an idle model) to free the GPU.";
+const MEMORY: &str = "Glyd gives its GPU memory back at POST /v1/glyd/sleep (or /sleep, or /release_memory_occupation) and takes it again at /v1/glyd/wake: it has no route of this name.";
 const CACHE: &str = "Glyd's prefix cache lets go of what is not used as room is needed: it has no route that empties it.";
 const SESSIONS: &str = "Glyd has no sessions: a conversation's next turn finds its start in the prefix cache, and cache_pin_seconds holds it there longer.";
 const PAUSE: &str = "Glyd does not pause its engine: a request is cancelled by its id (POST /v1/glyd/requests/ID/cancel, or /abort_request).";
@@ -4634,14 +4642,8 @@ const NOT_HERE: &[(&str, &str)] = &[
     ("/update_weight_version", WEIGHTS),
     ("/get_weights_by_name", WEIGHTS),
     ("/weights_checker", WEIGHTS),
-    ("/sleep", MEMORY),
-    ("/wake_up", MEMORY),
-    ("/is_sleeping", MEMORY),
-    ("/release_memory_occupation", MEMORY),
-    ("/resume_memory_occupation", MEMORY),
     ("/release_memory", MEMORY),
     ("/resume_memory", MEMORY),
-    ("/release_kv_cache_memory", MEMORY),
     ("/checkpoint/", MEMORY),
     ("/reset_prefix_cache", CACHE),
     ("/reset_mm_cache", CACHE),
@@ -4680,6 +4682,11 @@ const NOT_HERE: &[(&str, &str)] = &[
     ("/set_trace_level", "Glyd's traces are OpenTelemetry's, set by its OTEL_ variables at the start."),
     ("/configure_logging", "Glyd's logs are set at the start (--access-log): they are not changed while it runs."),
 ];
+
+/// Whether `path` is another server's name for a sleep, a wake or the question whether it sleeps (`sleep`): vLLM's and SGLang's, not Glyd's own.
+pub(crate) fn sleep_of_others(path: &str) -> bool {
+    !path.starts_with("/v1/glyd/") && (path == sleep::ASLEEP_PATH || sleep::SLEEP_PATHS.contains(&path) || sleep::WAKE_PATHS.contains(&path))
+}
 
 /// Why Glyd has not `path`, a route of another server's (`NOT_HERE`): None where it is none of them.
 pub(crate) fn not_here(path: &str) -> Option<&'static str> {
@@ -5056,6 +5063,31 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             }
         }
         (_, "/v1/load_lora_adapter" | "/v1/unload_lora_adapter" | "/load_lora_adapter" | "/unload_lora_adapter") => {
+            respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
+        }
+        // (its GPU memory given back, and taken again, #451: they change what the server holds, so they are the account's own, as an adapter's load is)
+        ("POST", p) if sleep::SLEEP_PATHS.contains(&p) || sleep::WAKE_PATHS.contains(&p) => {
+            if let Err(why) = crate::service::manage_check_of(
+                "a request that puts the server to sleep or wakes it",
+                req.peer,
+                ctx.port,
+                "POST",
+                // (the query with the path: vLLM's names say the level and the mode there, and what is not signed could be changed)
+                &req.path,
+                &req.body.get(),
+                req.control.as_deref(),
+            ) {
+                ctx.rt.figures.refused_for(403, "secret");
+                return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
+            }
+            if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
+                respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+            }
+        }
+        ("GET", sleep::ASLEEP_PATH) => {
+            respond_with(&mut *s, 200, "application/json", &cors, format!("{{\"is_sleeping\":{}}}", ctx.rt.rest.now().level > 0).as_bytes())
+        }
+        (_, p) if p == sleep::ASLEEP_PATH || sleep::SLEEP_PATHS.contains(&p) || sleep::WAKE_PATHS.contains(&p) => {
             respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
         }
         (_, "/v1/glyd/kv/save" | "/v1/glyd/kv/restore") => {
@@ -5471,6 +5503,8 @@ fn props_json(sh: &Shared) -> String {
     json::to_compact(&obj(vec![
         ("default_generation_settings", obj(vec![("n_ctx", Value::from(sh.window as u64)), ("params", params)])),
         ("total_slots", Value::from(sh.rt.info.get().map_or(1, |i| i.concurrency) as u64)),
+        // (llama.cpp's name for a server whose model is unloaded for being idle: `sleep`)
+        ("is_sleeping", Value::Bool(sh.rt.rest.now().level > 0)),
         ("model_alias", Value::from(sh.name.as_str())),
         ("model_path", Value::from(sh.name.as_str())),
         ("modalities", obj(vec![("vision", Value::Bool(caps.contains(&"vision"))), ("audio", Value::Bool(caps.contains(&"audio")))])),
@@ -5845,6 +5879,8 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ),
             // (GPU memory other programs took while the model is served, and the steps that found none: #247)
             ("pressure", json::parse(&rt.pressure().json()).unwrap_or(Value::Null)),
+            // (whether the server sleeps, its GPU memory given back: #451)
+            ("sleep", rt.rest.json()),
         ]),
     ));
     // (how the weights were read and held: the load mode and what it did, the computer's side of the memory; src/load_mode.rs)
@@ -6064,6 +6100,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                     Some("/health_generate") => health_generate(&sh, &tx, s, &req),
                     Some(p @ ("/v1/glyd/kv/save" | "/v1/glyd/kv/restore")) => kvfile::handle(&sh, &tx, s, &req, p.ends_with("restore")),
                     Some("/v1/glyd/capacity/benchmark") => capacity::handle(&sh, &tx, s, &req),
+                    Some(p) if sleep::SLEEP_PATHS.contains(&p) || sleep::WAKE_PATHS.contains(&p) => sleep::handle(&sh, &tx, s, &req),
                     Some(p @ ("/v1/load_lora_adapter" | "/v1/unload_lora_adapter" | "/load_lora_adapter" | "/unload_lora_adapter")) => {
                         adapters::handle(&sh, &tx, s, &req, p.ends_with("/load_lora_adapter"))
                     }
@@ -6104,6 +6141,13 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
 /// The engine's thread: the scheduler's rounds (a step for every sequence that runs, a chunk of a prompt), and between them the jobs that come, until `Job::Stop`. A completions request and the terminal's chat
 /// each run on a thread of their own (their text, their connection) and ask the scheduler for a sequence through `tx`; the engine's thread never waits on a connection.
 pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &Receiver<Job>, tx: &Sender<Job>) {
+    // (an engine that is not let go: `glyd serve` alone loads its again, and any other server sleeps with its weights on the GPU)
+    let _ = shared.rt.rest.weights_stay.set("the program that serves it does not load it again".to_string());
+    work_until(sched, shared, rx, tx, Vec::new());
+}
+
+/// `work_with` until the server stops, or sleeps with its engine let go (`sleep::Left`). `first`: the jobs that came while there was no engine.
+pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &Receiver<Job>, tx: &Sender<Job>, first: Vec<Job>) -> sleep::Left {
     // (the scheduler's figures and its sequences' counts go where the server's own do: the model's runtime context)
     let rt = shared.rt.clone();
     sched.set_context(rt.clone());
@@ -6133,10 +6177,14 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
     rt.watch.resize(rt.prefill_rate());
     watchdog::watch(rt.clone(), alive.0.clone());
     std::thread::scope(|scope| {
+        for job in first {
+            let _ = wtx.send(job);
+        }
         scope.spawn(move || {
             let reader = reader;
             while let Ok(job) = reader.0.recv() {
                 match job {
+                    Job::Leave => return,
                     Job::Http { .. } | Job::Messages { .. } | Job::Api { .. } | Job::Term { .. } => detach(job, &shared, tx),
                     Job::Stop => {
                         let _ = wtx.send(Job::Stop);
@@ -6153,7 +6201,35 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
             drop(wtx);
         });
         let mut next: Option<Job> = None;
+        // (#451: a sleep that was asked for and waits for what runs to end, and how long nothing has run)
+        let mut resting: Option<(u8, Option<sleep::Answer>)> = None;
+        let mut quiet = sleep::Quiet::new();
         loop {
+            if next.is_none() && sched.idle() && !sched.embeds_waiting() {
+                if resting.is_none() {
+                    resting = quiet.due(&rt.rest).map(|level| (level, None));
+                }
+                if let Some((level, out)) = resting.take() {
+                    match sleeps(sched, &rt, &wrx, level, out) {
+                        Slept::Woke(job) => next = job,
+                        Slept::Stopped => return sleep::Left::Stopped,
+                        Slept::Leave(out) => {
+                            // (the thread that reads the queue ends at this, and what it had taken off it is the next engine's)
+                            let _ = tx.send(Job::Leave);
+                            let jobs: Vec<Job> = wrx.iter().collect();
+                            match sched.hand_over() {
+                                Ok(kept) => return sleep::Left::Asleep { kept, jobs, out },
+                                Err(err) => {
+                                    // (the engine failed: it goes all the same, and what it held of the conversations is run again)
+                                    eprintln!("glyd: the conversations' KV blocks were not kept for the sleep: {err}");
+                                    return sleep::Left::Asleep { kept: None, jobs, out };
+                                }
+                            }
+                        }
+                    }
+                    quiet.stirred();
+                }
+            }
             if next.is_none() {
                 if sched.idle() {
                     // (nothing runs: a job is waited for, a second at most, and what other programs hold of the GPU is read between, `Sched::read_idle`;
@@ -6166,7 +6242,7 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                             sched.read_idle();
                             continue;
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return sleep::Left::Stopped,
                     }
                 } else {
                     next = wrx.try_recv().ok();
@@ -6176,7 +6252,7 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                 match job {
                     Job::Stop => {
                         sched.fail(&crate::ffi::Error("the server is stopping".to_string()));
-                        return;
+                        return sleep::Left::Stopped;
                     }
                     Job::Seq(sub) => sched.submit(sub),
                     // (an embedding request's inputs wait in the scheduler for a pass with others' (`Sched::embed_round`, below))
@@ -6209,9 +6285,25 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                             }
                         }
                     }
+                    // (once what runs has ended, above; a second word while one waits goes deeper where it asks for more, and the first is told it is so)
+                    Job::Sleep(sleep::SleepJob::Sleep { level, out }) => {
+                        let (deeper, was) = resting.take().map_or((level, None), |(l, o)| (l.max(level), o));
+                        sleep::tell(was, Ok(()));
+                        resting = Some((deeper, Some(out)));
+                    }
+                    // (awake: a sleep that waited is not wanted any more)
+                    Job::Sleep(sleep::SleepJob::Wake { out }) => {
+                        sleep::tell(resting.take().and_then(|r| r.1), Err((409, "the server was asked to wake before it slept".into())));
+                        sleep::tell(Some(out), Ok(()));
+                    }
                     _ => {} // (the requests' own jobs went to their threads at the dispatcher)
                 }
                 next = wrx.try_recv().ok();
+            }
+            if !sched.idle() || sched.embeds_waiting() {
+                quiet.stirred();
+            } else if resting.is_some() {
+                continue;
             }
             // (one pass of the embedding inputs that wait, where it is due, its own round of the watchdog: a pass of at most a chunk's tokens or one input,
             // which the context bounds; then the sequences' round, so that neither waits on the other for more than a pass)
@@ -6235,11 +6327,76 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                 if err.sticky() {
                     rt.lost.store(true, Ordering::SeqCst);
                     device_lost(&err);
-                    return;
+                    return sleep::Left::Stopped;
                 }
             }
         }
-    });
+    })
+}
+
+/// How a sleep on the engine's thread ended (`sleeps`).
+enum Slept {
+    /// Awake, or it never slept; with the job that woke it, where one did.
+    Woke(Option<Job>),
+    /// The engine is to be let go.
+    Leave(Option<sleep::Answer>),
+    Stopped,
+}
+
+/// The scheduler's sleep at `level`, nothing running (#451): at `sleep::CACHE` its pools go and the queue is read here until a job wants the engine or the
+/// server is told to wake, or to sleep deeper; at `sleep::WEIGHTS` the caller lets the engine go.
+fn sleeps<B: ModelStep>(sched: &mut Sched<B>, rt: &crate::runtime::context::Context, wrx: &Receiver<Job>, level: u8, mut out: Option<sleep::Answer>) -> Slept {
+    if level >= sleep::WEIGHTS {
+        return Slept::Leave(out);
+    }
+    match sched.rest() {
+        Ok(given) => {
+            rt.rest.asleep(sleep::CACHE, given, 0);
+            eprintln!("glyd: asleep: the KV cache's {} MiB are the GPU's again, the weights stay on it", given >> 20);
+            sleep::tell(out.take(), Ok(()));
+        }
+        Err(err) => {
+            // (an engine that does not give its cache back serves on, and says so; it is not asked again for being idle)
+            eprintln!("glyd: the server did not sleep: {err}");
+            sleep::tell(out.take(), Err((409, err.to_string())));
+            if err.sticky() || sched.unmade() {
+                rt.fail(&err.to_string());
+            }
+            return Slept::Woke(None);
+        }
+    }
+    loop {
+        let job = match wrx.recv() {
+            Err(_) => return Slept::Stopped,
+            Ok(Job::Stop) => return Slept::Stopped,
+            Ok(Job::Sleep(sleep::SleepJob::Sleep { level, out })) if level >= sleep::WEIGHTS => return Slept::Leave(Some(out)),
+            Ok(Job::Sleep(sleep::SleepJob::Sleep { out, .. })) => {
+                sleep::tell(Some(out), Ok(()));
+                continue;
+            }
+            Ok(job) => job,
+        };
+        let t = std::time::Instant::now();
+        match sched.wake() {
+            Ok(()) => {
+                rt.rest.awake(t.elapsed());
+                eprintln!("glyd: awake after {:.2} s: the KV cache is made again", t.elapsed().as_secs_f64());
+                return match job {
+                    Job::Sleep(sleep::SleepJob::Wake { out }) => {
+                        sleep::tell(Some(out), Ok(()));
+                        Slept::Woke(None)
+                    }
+                    job => Slept::Woke(Some(job)),
+                };
+            }
+            Err(err) => {
+                let why = format!("the server sleeps and could not wake: {err}");
+                eprintln!("glyd: {why}");
+                rt.rest.failed(&why);
+                sleep::refuse(job, &why);
+            }
+        }
+    }
 }
 
 // ---- a request by its id: how it stands, and a cancel ---------------------------------------------------------------------------------------------------
@@ -12311,7 +12468,7 @@ pub(crate) mod tests {
         assert_eq!(post("/invocations", "{}", true).0, 400);
         assert_eq!(ask(addr, "GET", "/invocations", &[("Host", "x"), key]).0, 405);
         // another server's route that Glyd has not: 501 with what to use, behind the key as the API is
-        for p in ["/generative_scoring", "/generate", "/v2/models/m/infer", "/sleep", "/v1/audio/transcriptions", "/cohere/v2/chat"] {
+        for p in ["/generative_scoring", "/generate", "/v2/models/m/infer", "/release_memory", "/v1/audio/transcriptions", "/cohere/v2/chat"] {
             assert_eq!(post(p, "{}", false).0, 401, "{p}");
             let (st, b) = post(p, "{}", true);
             assert!(st == 501 && at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().is_some_and(|m| m.starts_with("Glyd")), "{p}: {st} {b}");

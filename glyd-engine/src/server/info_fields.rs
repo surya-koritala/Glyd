@@ -139,6 +139,7 @@ pub(crate) const INFO_FIELDS: &[(&str, Since)] = &[
     ("memory.pressure.taken_bytes", V(15)),
     ("memory.pressure.words", V(15)),
     ("memory.scratch_bytes", V(1)),
+    ("memory.sleep", Added),
     ("memory.state_bytes", V(1)),
     ("memory.weights_bytes", V(1)),
     ("modalities.audio", Added),

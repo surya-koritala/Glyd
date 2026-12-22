@@ -2194,6 +2194,13 @@ struct HeadLast {
     draft: u32,
 }
 
+/// What an engine whose pools of keys and values were given back (`Dyn::let_go_cache_of`, #451) needs to make them again: the names they held, told as gone
+/// by the pools made next, and the bytes of the room dense products decode into.
+struct Asleep {
+    gone: Vec<u128>,
+    decoded: usize,
+}
+
 /// The executor: a description's weights on the GPU (and a draft model's), the activations, the rings and the graph, and the passes over them.
 pub struct Dyn {
     pub dev: Dev,
@@ -2420,6 +2427,8 @@ pub struct Dyn {
     /// The bytes the pools of keys and values held as the plan made them for serving (`serve_rows`): what they are made again at under no GPU memory pressure
     /// (#247: `ModelStep::resize_cache`). None: not paged, or not made yet.
     cache_full: Option<u64>,
+    /// #451: what `let_go_cache_of` gave back and is made again with the pools; None: the pools are there.
+    asleep: Option<Asleep>,
     /// A served model's room for steps launched before the step before them is read (src/dynamic/rows.rs `Lanes`, `ModelStep::overlaps`); None: a step runs to its end.
     lanes: Option<rows::Lanes>,
     /// GLYD_ENGINE_STEP_PROF=1 or GLYD_PROF=1 on a served model: the GPU's time of each step and its idle time before it (src/dynamic/rows.rs `Gaps`).
@@ -3578,6 +3587,7 @@ impl Dyn {
             swap: None,
             host_kv: None,
             cache_full: None,
+            asleep: None,
             lanes: None,
             gaps: None,
             draws: Vec::new(),

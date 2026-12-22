@@ -586,6 +586,15 @@ pub trait ModelStep {
     fn resize_cache(&mut self, _share: f64) -> Result<u64> {
         Err(Error("this step's cache is not made another size".into()))
     }
+    /// #451: the names of the blocks the step's own pools hold, for a scheduler that keeps them in the host tier before the pools go (`Sched::rest`).
+    fn names_held(&self) -> Vec<u128> {
+        Vec::new()
+    }
+    /// #451: the step's pools of keys and values given back to the GPU and none made in their place, with the room its dense products decode into: asked only
+    /// while no sequence holds any, and no pass runs until `resize_cache` made them again. The bytes given back.
+    fn let_go_cache(&mut self) -> Result<u64> {
+        Err(Error("this step's cache is not given back while it is loaded".into()))
+    }
     /// The bytes of GPU memory the places of the step's expert cache hold now, and those they held as loaded (#247: `resize_experts` makes them another
     /// number). None: it has no places that are made another number.
     fn expert_cache_size(&self) -> Option<(u64, u64)> {
@@ -1054,6 +1063,12 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn resize_cache(&mut self, share: f64) -> Result<u64> {
         (**self).resize_cache(share)
+    }
+    fn names_held(&self) -> Vec<u128> {
+        (**self).names_held()
+    }
+    fn let_go_cache(&mut self) -> Result<u64> {
+        (**self).let_go_cache()
     }
     fn expert_cache_size(&self) -> Option<(u64, u64)> {
         (**self).expert_cache_size()
@@ -3095,6 +3110,69 @@ impl<B: ModelStep> Sched<B> {
             }
         }
         self.flush();
+        self.gauges();
+    }
+
+    /// #451: every block the step holds by name copied to the host tier, where it is on (within its bytes, the least recently used let go): a few at a time,
+    /// so that what is copied and not yet in the store never comes to more than KEEP_AT_ONCE blocks.
+    fn keep_named(&mut self) -> Result<()> {
+        const KEEP_AT_ONCE: usize = 64;
+        self.be.make_current()?;
+        if self.host.is_none() || self.free.is_none() {
+            return Ok(());
+        }
+        let names: Vec<u128> = self.be.names_held().into_iter().filter(|&k| !self.store.contains(k)).collect();
+        for some in names.chunks(KEEP_AT_ONCE) {
+            self.be.host_save(some)?;
+            self.host_keep();
+        }
+        Ok(())
+    }
+
+    /// #451, a server's first level of sleep, asked while nothing runs or waits (`idle`): the blocks of the conversations kept go to the host tier
+    /// (`keep_named`), and the step's pools of keys and values are the GPU's again. The weights stay. Nothing runs until `wake`. The bytes given back.
+    pub fn rest(&mut self) -> Result<u64> {
+        if self.be.cache_size().is_none() {
+            return Err(Error(
+                "this model's engine does not give its KV cache back while it is loaded (its keys and values are not in pools made for serving)".into(),
+            ));
+        }
+        self.keep_named()?;
+        self.empty_all();
+        let given = self.be.let_go_cache()?;
+        self.kv_flush();
+        self.gauges();
+        Ok(given)
+    }
+
+    /// Whether the step's pools are given back and not made again.
+    pub fn unmade(&self) -> bool {
+        self.memory.unmade.is_some()
+    }
+
+    /// The pools `rest` gave back made again, whole. An error leaves the step without them: `wake` may be asked again (the GPU's memory was another
+    /// program's), and nothing runs before.
+    pub fn wake(&mut self) -> Result<()> {
+        self.be.make_current()?;
+        self.be.resize_cache(1.0)?;
+        (self.memory.share, self.memory.floor, self.memory.unmade) = (1.0, false, None);
+        self.gauges();
+        Ok(())
+    }
+
+    /// #451, a server's second level, whose engine is let go after this: the blocks of the conversations kept, those the step held by name among them, for
+    /// the scheduler of the engine loaded in its place (`take_in`). None: the host tier is off.
+    pub fn hand_over(&mut self) -> Result<Option<crate::kv_host::HostPages>> {
+        self.keep_named()?;
+        let on = self.host.is_some();
+        Ok(on.then(|| std::mem::replace(&mut self.store, crate::kv_host::HostPages::new(0)).named_only()))
+    }
+
+    /// The blocks an earlier scheduler of the same model kept (`hand_over`), where this one's host tier is on.
+    pub fn take_in(&mut self, kept: crate::kv_host::HostPages) {
+        if self.host.is_some() {
+            self.store.take_in(kept);
+        }
         self.gauges();
     }
 
@@ -9169,6 +9247,14 @@ pub(crate) mod tests {
             let full = self.cache_full.filter(|_| !self.unmade)?;
             Some(((self.budget.unwrap_or(full) as u64) << 20, (full as u64) << 20))
         }
+        fn let_go_cache(&mut self) -> Result<u64> {
+            let (now, _) = self.cache_size().ok_or_else(|| Error("no plan".into()))?;
+            if let Some(s) = (0..self.rooms.len()).find(|&s| !self.rooms[s].is_empty() || self.held[s] > 0) {
+                return Err(Error(format!("the cache given back while slot {s} holds {} tokens", self.rooms[s].len())));
+            }
+            (self.unmade, self.named) = (true, Default::default());
+            Ok(now)
+        }
         fn resize_cache(&mut self, share: f64) -> Result<u64> {
             let full = self.cache_full.ok_or_else(|| Error("no plan".into()))?;
             if let Some(s) = (0..self.rooms.len()).find(|&s| !self.rooms[s].is_empty() || self.held[s] > 0) {
@@ -9308,6 +9394,18 @@ pub(crate) mod tests {
         }
         fn host_spilled(&mut self) -> Vec<(u128, crate::kv_host::HostBlock)> {
             std::mem::take(&mut self.spilled)
+        }
+        fn names_held(&self) -> Vec<u128> {
+            self.named.keys().copied().collect()
+        }
+        fn host_save(&mut self, keys: &[u128]) -> Result<()> {
+            for &k in keys.iter().filter(|_| self.hosting) {
+                if let Some(toks) = self.named.get(&k) {
+                    let bytes = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+                    self.spilled.push((k, crate::kv_host::HostBlock { form: crate::kv_host::Form::Bf16, bytes, states: None }));
+                }
+            }
+            Ok(())
         }
         fn host_settle(&mut self, keys: &[u128]) -> Result<()> {
             let (now, later) = std::mem::take(&mut self.owed).into_iter().partition(|o| keys.contains(&o.0));
@@ -10294,6 +10392,48 @@ pub(crate) mod tests {
         f.name_cap = Some(8);
         let off = Sched::new(f, 2).in_context(rt.clone()).host_tier(1 << 20);
         assert_eq!(off.host_tier_state(), (false, Some(crate::kv_host::NOT_BY_NAME)));
+    }
+
+    /// #451: a server that sleeps gives its KV cache back with every block it held by name in the host tier first, so a conversation that comes back after the
+    /// wake finds its blocks there and runs only the tokens after them, with the tokens it would have had; and where the engine is let go and another made in
+    /// its place, the same through `hand_over` and `take_in`. A wake that finds no GPU memory leaves it asleep and may be asked again. A step whose cache is
+    /// not made again does not sleep, and serves on.
+    #[test]
+    fn a_conversation_goes_on_after_a_sleep_from_the_blocks_the_host_kept() {
+        let made = || {
+            let mut f = SlotFake::new(2, 512, 16);
+            (f.keeps, f.name_cap, f.cache_full, f.budget) = (true, Some(64), Some(1024), Some(1024));
+            Sched::new(f, 2).in_context(Context::new()).host_tier(1 << 20)
+        };
+        let p = prompt(1, 64);
+        for replaced in [false, true] {
+            let mut s = made();
+            let (r, _) = ask_in(&mut s, &p, 20, 0);
+            assert_eq!(r, reference(&p, 20));
+            let kept = crate::kv::block_names(crate::kv::block_root(0), &[&p[..], &r[..r.len() - 1]].concat());
+            assert_eq!((kept.len(), s.store.run(&kept)), (5, 0), "the step holds them, the host none yet");
+            if replaced {
+                let blocks = s.hand_over().unwrap().expect("the tier is on");
+                s = made();
+                s.take_in(blocks);
+            } else {
+                assert_eq!(s.rest().unwrap(), 1024 << 20);
+                assert!(s.be.unmade && s.kept.is_empty() && s.be.named.is_empty());
+                s.be.resize_fails = 1;
+                assert!(s.wake().unwrap_err().out_of_memory() && s.be.unmade, "another program has the memory: it sleeps on");
+                s.wake().unwrap();
+                assert!(!s.be.unmade && s.be.budget == Some(1024));
+            }
+            assert_eq!(s.store.run(&kept), 5, "replaced {replaced}");
+            let next: Vec<u32> = [&p[..], &r[..], &prompt(5, 10)[..]].concat();
+            (s.stats.pass_tokens, s.stats.pass_ns) = (1000, 1_000_000_000);
+            let ran = s.be.ran;
+            assert_eq!(ask_in(&mut s, &next, 12, 0), (reference(&next, 12), 5 * PAGE as u32));
+            assert_eq!((s.be.ran - ran, s.be.back), (next.len() - 5 * PAGE, 5), "replaced {replaced}");
+        }
+        let mut s = Sched::new(SlotFake::new(2, 512, 16), 2);
+        assert!(s.rest().is_err() && !s.unmade());
+        assert_eq!(ask_in(&mut s, &p, 20, 0).0, reference(&p, 20));
     }
 
     /// #569 where the step's memory is held by a kept sequence when the conversation comes back (rooms of a budget, as the executor's pools are on a GPU; a step

@@ -59,6 +59,8 @@ pub struct Context {
     /// GPU memory other programs took while the model is served, and what the scheduler did when a step found none (#247): the scheduler's thread writes it,
     /// `/v1/glyd/info` and `/v1/glyd/status` read it.
     pub pressure: Mutex<Pressure>,
+    /// Whether the server sleeps, its GPU memory given back, and what the operator set of it (#451: `server::sleep`).
+    pub rest: crate::server::sleep::Rest,
     /// The rate this model's prompts ran at on this GPU in tokens a second, as its plan's kept runs measured it (#150: `plan::recorded_prefill`), set where
     /// its server starts: what a first-token target (`ops::Admission::first_token_target`) is read at until the server's own passes have run enough.
     pub recorded_prefill: OnceLock<f64>,
@@ -295,6 +297,7 @@ impl Context {
             key_limits: Default::default(),
             served_aliases: Default::default(),
             pressure: Mutex::new(Pressure::default()),
+            rest: Default::default(),
             recorded_prefill: OnceLock::new(),
             adapters: Default::default(),
             lora_dir: OnceLock::new(),
