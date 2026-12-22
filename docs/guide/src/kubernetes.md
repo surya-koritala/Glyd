@@ -206,6 +206,9 @@ What `llmd.enabled` gives the pods, and what the router does with it:
 - a NetworkPolicy that lets only `llmd.networkPolicy.from` reach those two ports. The events hold the tokens of the prompts in the cache and the
   sockets have no authentication, so the chart asks for the router's pods by name; the cluster's network must be one that keeps NetworkPolicies.
 
+Where the cluster has a Gateway of the Gateway API that takes an InferencePool (Istio with `ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true`, for one), llm-d's
+`llm-d-router-gateway` chart is the router behind it, with the same values file and `--set provider.name=istio --set httpRoute.create=true`.
+
 The router asks a pod to render each request into tokens before it chooses (`/v1/chat/completions/render`, and the same for completions, `/v1/messages`
 and `/v1/responses`), with the request's own key. `deploy/llm-d/router.values.yaml` says each setting and why; its weights (3 for the prefix, 2 for the
 queue, 2 for the cache's use) are a beginning to change by your own load. `deploy/llmd_check.sh MODEL VALUES.yaml` installs both on a cluster and
@@ -228,9 +231,11 @@ whose workers hold parts of a model, is not made by the chart yet; it refuses a 
   for 90 s (no failed probe, no restart); and as a LeaderWorkerSet of two groups (the LeaderWorkerSet controller 1.1.0). A Prometheus 3.17
   scraping the pod under load: every query of the dashboard parsed, 32 of its 35 returned data (the refusals and the GPU's memory had none to
   show), and the chart's nine alert rules loaded healthy (`promtool check rules` too).
+- On a one-node cluster with an NVIDIA L4 (k3s 1.37, NVIDIA's device plugin), beside kube-prometheus-stack: the 0.40.0 image installed by the chart with a
+  3B model, ready, `helm test`, the ServiceMonitor's target up, data for all 35 of the dashboard's queries, and the alert rules healthy.
 - On a GPU node (kind with Kubernetes 1.37 on an AWS machine with one NVIDIA L4, offered in time slices): three replicas of MiniCPM5-2B at penguin, and
   llm-d's router 1.1.0 before them (`deploy/llmd_check.sh`). Requests of all four APIs went through it; of nine conversations' next requests nine found
   their beginning in the cache, before and after the router was started again between the two (three of nine through the Service alone, and three of nine
-  after such a restart with the replay left out); and another pod reached the API but not the events.
-- Not run: replicas on GPUs or nodes of their own behind the router, a managed cloud cluster, the router in its Gateway API form, and the dashboard
-  drawn by a Grafana.
+  after such a restart with the replay left out); and another pod reached the API but not the events. The same pods behind a Gateway (Istio 1.32) by an
+  InferencePool, with llm-d's gateway chart 1.1.0 and the same values: nine of nine.
+- Not run: replicas on GPUs or nodes of their own, a managed cloud cluster, the autoscaler and TLS on a cluster, and the dashboard looked at in a browser.
