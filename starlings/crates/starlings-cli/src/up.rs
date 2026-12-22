@@ -176,6 +176,9 @@ fn held(bytes: u64) -> u64 {
 #[derive(Clone)]
 struct Options {
     model: PathBuf,
+    /// `--from-first`: this machine takes the model's files from the first one (#450); `model` is
+    /// empty until it has them.
+    from_first: bool,
     engine: PathBuf,
     gpu_lib: Option<PathBuf>,
     machines: u32,
@@ -209,6 +212,7 @@ impl Options {
     fn parse_in(args: &[OsString], state: Option<&Path>) -> Result<Self> {
         let mut options = Self {
             model: PathBuf::new(),
+            from_first: false,
             engine: PathBuf::new(),
             gpu_lib: None,
             machines: 1,
@@ -234,6 +238,10 @@ impl Options {
             }
             if flag == "--verify-files" {
                 options.verify_files = true;
+                continue;
+            }
+            if flag == "--from-first" {
+                options.from_first = true;
                 continue;
             }
             let value = args.next().ok_or(USAGE)?;
@@ -263,7 +271,7 @@ impl Options {
                 _ => return Err(USAGE.into()),
             }
         }
-        if options.model.as_os_str().is_empty()
+        if options.model.as_os_str().is_empty() != options.from_first
             || !(1..=cluster_plan::MAX_MEMBERS as u32).contains(&options.machines)
         {
             return Err(USAGE.into());
@@ -302,6 +310,26 @@ impl Options {
         if options.gpu_lib.is_none() {
             options.gpu_lib = beside("libglyd_gpu_cuda13.so");
         }
+        if options.from_first {
+            // (a machine that took them before, its cluster saved here)
+            let saved = |name: &str| {
+                let state = state?;
+                let manifest = read_json(&state.join(name))["manifest"]
+                    .as_str()?
+                    .to_owned();
+                crate::model_take::taken(state, &manifest.try_into().ok()?)
+            };
+            match saved("up.json").or_else(|| saved("join.json")) {
+                Some(taken) => options.model = taken,
+                None => return Ok(options),
+            }
+        }
+        options.read_model(state)?;
+        Ok(options)
+    }
+    /// Finds the model and what its files are, with the seal in `state` of those read before.
+    fn read_model(&mut self, state: Option<&Path>) -> Result<()> {
+        let options = self;
         options.model = model_dir(&options.model, &options.engine, options.yes)?;
         let known = state
             .filter(|_| !options.verify_files)
@@ -322,7 +350,7 @@ impl Options {
         (options.assets, options.seal) = (found.assets, found.seal);
         options.model_files = crate::model_files::identity(&options.assets)?;
         options.files = crate::model_files::kind(&options.model);
-        Ok(options)
+        Ok(())
     }
     fn validate_workload(&self) -> Result<()> {
         // (#1297: a join code's count is refused as it is read, not at the plan)
@@ -460,6 +488,10 @@ struct ApprovalCode {
     /// Its model files, a tag of each (`model_files::listing`).
     #[serde(default)]
     listing: String,
+    /// It has none of them, and takes them from the first machine once it is approved (#450): its
+    /// boundary is compared with the plan's by itself, once it can be described.
+    #[serde(default)]
+    takes: bool,
 }
 /// From the first machine to all the others, once every one is approved, with the answers to
 /// their heartbeats (`starlings_security::Notice`, #582): every machine's node, address and GPU in
@@ -730,7 +762,8 @@ fn cluster_check(invitation: &serde_json::Value) -> String {
         .join("-")
 }
 /// What runs here: the engine and the GPU library (path and digest), and the model.
-fn summary(o: &Options, layers: u32) -> Result<()> {
+/// `layers`: the model's; None where this machine has yet to take its files (#450).
+fn summary(o: &Options, layers: Option<u32>) -> Result<()> {
     let digest = |p: &Path| {
         starlings_adapters::service::executable_digest(p)
             .map(|d| d.as_str()[..12].to_owned())
@@ -744,7 +777,12 @@ fn summary(o: &Options, layers: u32) -> Result<()> {
     if let Some(lib) = &o.gpu_lib {
         println!("  GPU lib  {} (sha256 {}...)", lib.display(), digest(lib)?);
     }
-    println!("  model    {} ({layers} layers)", o.model.display());
+    match layers {
+        Some(layers) => println!("  model    {} ({layers} layers)", o.model.display()),
+        None => println!(
+            "  model    the first machine's, whose files this one takes once it is approved"
+        ),
+    }
     println!(
         "  files    {} (sha256 {}...)",
         o.files,
@@ -845,7 +883,7 @@ fn confirm(question: &str, yes: bool) -> Result<()> {
         Err("not started".into())
     }
 }
-fn gib(bytes: u64) -> String {
+pub(crate) fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30))
 }
 /// A Ctrl-C (or SIGTERM) from here on stops every daemon this started.
@@ -1059,6 +1097,15 @@ fn apple_gpu(device: &serde_json::Value, available: u64) -> Result<Member> {
     };
     gpu.validate()?;
     Ok(gpu)
+}
+
+/// The bytes free on the disk that holds `path`, where the system says so.
+fn free_at(path: &Path) -> Option<u64> {
+    let host = starlings_adapters::resources::HostSnapshot::collect(path).report();
+    match host.cache_available_bytes {
+        starlings_adapters::resources::Observation::Measured(bytes) => Some(bytes.0),
+        _ => None,
+    }
 }
 
 /// A Mac's available memory as the system says it, the engine's reading (hw.memsize times the
@@ -1650,6 +1697,38 @@ fn reached(sample: &serde_json::Value) -> Option<bool> {
     })
 }
 
+/// Waits until the machine `peer` has taken the model's files from this one, `all` bytes (#450).
+fn wait_taken(coordinator: &Path, peer: &ApprovalCode, all: u64, stop: &AtomicBool) -> Result<()> {
+    let name = format!("machine {} ({})", peer.index + 1, peer.host);
+    let note = coordinator.join(crate::model_take::note_of(&peer.node));
+    let (mut moved, mut said, mut seen) = (Instant::now(), Instant::now(), 0);
+    loop {
+        let taken: crate::model_take::Taken =
+            serde_json::from_value(read_json(&note)).unwrap_or_default();
+        if taken.held {
+            println!("{name} has the model's files.");
+            return Ok(());
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Err("stopped".into());
+        }
+        if taken.bytes.0 != seen {
+            (seen, moved) = (taken.bytes.0, Instant::now());
+        }
+        if said.elapsed() >= Duration::from_secs(10) {
+            said = Instant::now();
+            println!("  {name} has taken {} of {}", gib(seen), gib(all));
+        }
+        if moved.elapsed() > crate::model_take::STALL + Duration::from_secs(30) {
+            return Err(format!(
+                "{name} took nothing of the model for {} minutes: its screen says why",
+                moved.elapsed().as_secs() / 60
+            ));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// Waits, a step at a time, until `ready` says so; `what` names it in the error.
 fn wait(
     stop: &AtomicBool,
@@ -2157,7 +2236,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         }
         (me, standby, level) = (saved.me, saved.standby, saved.level.clone());
         println!("Starlings, the saved setup:");
-        summary(&o, layers)?;
+        summary(&o, Some(layers))?;
         for (k, range) in saved.ranges.iter().enumerate() {
             let place = match saved.remote(k) {
                 Some(r) => r.host.to_string(),
@@ -2213,7 +2292,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         o.form = plan.form.clone();
         check_form(&o, &describe_dir)?;
         println!("Starlings on this machine:");
-        summary(&o, layers)?;
+        summary(&o, Some(layers))?;
         let places: Vec<String> = local_gpus.iter().map(|g| format!("GPU {g}")).collect();
         print_plan(&plan, &members, &places);
         confirm("Start?", o.yes)?;
@@ -2254,7 +2333,7 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         // Several machines: this one first; then each other one's join code, its approval, and
         // the plan of all of them.
         println!("Starlings on this machine, the first of {}:", o.machines);
-        summary(&o, layers)?;
+        summary(&o, Some(layers))?;
         println!(
             "  cluster  on {host}:{} (this LAN); each other machine answers a join code",
             registry_port()
@@ -2279,7 +2358,18 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
                 &format!("{host}:{}", registry_port()),
             ],
         )?;
-        daemons.start(coordinator, &[])?;
+        // (until they have joined, a machine without the model's files takes them from here: #450)
+        let gives = write(
+            coordinator,
+            "files.json",
+            &crate::model_take::Gives {
+                listen: members_at((host, registry_port()).into()),
+                model: o.model.clone(),
+                manifest: manifest.clone(),
+                assets: o.assets.clone(),
+            },
+        )?;
+        daemons.start(coordinator, &["--files", &gives.to_string_lossy()])?;
         let mut nodes = Vec::new();
         for (role, dir) in [("worker", stage_dir(0)), ("client", client.clone())] {
             let node = enroll_local(coordinator, role, &dir)?;
@@ -2290,7 +2380,9 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         let mut invitations = Vec::new();
         let mut cluster = String::new();
         println!(
-            "\nOn each other machine, run\n  glyd cluster join --model {}",
+            "\nOn each other machine, run\n  glyd cluster join --model {}\nor, where it has none \
+             of the model's files, to take them from this machine:\n  glyd cluster join \
+             --from-first",
             o.model.display()
         );
         // (#1316: a join code is good for five minutes from when it is made, and a machine reads
@@ -2350,12 +2442,17 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
                 ));
             }
             peer.member.validate().map_err(|e| format!("{name}: {e}"))?;
-            same_boundary(
-                &boundary,
-                &peer.boundary,
-                (&format!("this machine ({host})"), &name),
-            )?;
-            same_kind(&peer.member, &peer.boundary, &name)?;
+            if peer.takes {
+                same_kind(&peer.member, &boundary, &name)?;
+                println!("{name} has none of the model's files: it takes them from this machine.");
+            } else {
+                same_boundary(
+                    &boundary,
+                    &peer.boundary,
+                    (&format!("this machine ({host})"), &name),
+                )?;
+                same_kind(&peer.member, &peer.boundary, &name)?;
+            }
             if !node_name(&peer.node) || !node_name(&peer.fingerprint) {
                 return Err(format!("{name}: not a code from the other machine"));
             }
@@ -2455,6 +2552,10 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
                 &format!("machine {} ({})'s join", p.index + 1, p.host),
                 || permit(coordinator, &p.node, &manifest, "infer").is_ok(),
             )?;
+        }
+        let all = crate::model_take::bytes_of(&o.assets);
+        for p in peers.iter().filter(|p| p.takes) {
+            wait_taken(coordinator, p, all, &stop)?;
         }
         // The invitations are spent.
         for k in 1..stages {
@@ -3623,12 +3724,23 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     if worker.join("config.json").exists() && state.join("join.json").exists() {
         return follow_again(state, &worker, o);
     }
+    // (#450: the first machine's code says which model, and it has the files)
+    let takes = o.model.as_os_str().is_empty();
+    if takes && cfg!(target_os = "macos") {
+        return Err(
+            "--from-first is not for a Mac yet: its GPU is asked for through the model. \
+                    Give --model"
+                .into(),
+        );
+    }
     // (#1316: the model files were read above, before the code is asked for: its five minutes go
     // to joining, not to reading)
-    let code: JoinCode = decode(&read_line(
-        "This machine's model files are read. Paste the join code from the first machine (it \
-         is good for five minutes from when the first machine made it): ",
-    )?)?;
+    let paste = "Paste the join code from the first machine (it is good for five minutes from \
+                 when the first machine made it): ";
+    let code: JoinCode = decode(&read_line(&match takes {
+        true => paste.to_owned(),
+        false => format!("This machine's model files are read. {paste}"),
+    })?)?;
     let release = engine_release(&o.engine)?;
     same_release(&release, &code.release)?;
     (o.context, o.sessions, o.drafts, o.machines) =
@@ -3638,6 +3750,10 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     let index = code.index as usize;
     if o.machines < 2 || !(1..stages).contains(&index) {
         return Err("not a code from the other machine".into());
+    }
+    if takes {
+        o.model_files = code.manifest.clone();
+        o.files = cluster_plan::shown(&code.files, 200);
     }
     if code.manifest != o.model_files {
         return Err(different_files(
@@ -3658,15 +3774,21 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         .map_err(|e| format!("invitation: {e:?}"))?
         .endpoint();
     let host = o.host.map_or_else(|| address_toward(endpoint), Ok)?;
-    let (layers, boundary, device) = model_of(&o, &describe_dir)?;
-    let me = gpus(&device)?.swap_remove(0);
+    let described = match takes {
+        true => None,
+        false => Some(model_of(&o, &describe_dir)?),
+    };
+    let me = match &described {
+        Some((_, _, device)) => gpus(device)?.swap_remove(0),
+        None => nvidia_gpus()?.swap_remove(0),
+    };
     println!(
         "Starlings: this machine joins the cluster at {endpoint} as machine {} of {}",
         index + 1,
         o.machines
     );
     println!("  cluster check {cluster} (the first machine shows it; it must be the same)");
-    summary(&o, layers)?;
+    summary(&o, described.as_ref().map(|d| d.0))?;
     println!(
         "  GPU 0    {}, {} of {} free; context {}, {} session(s), {} drafts",
         me.gpu,
@@ -3699,10 +3821,11 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         manifest: o.model_files.clone(),
         index: index as u32,
         member: me.clone(),
-        boundary: boundary.clone(),
+        boundary: described.as_ref().map(|d| d.1.clone()).unwrap_or_default(),
         release,
         files: o.files.clone(),
         listing: crate::model_files::listing(&o.assets),
+        takes,
     })?;
     println!("\nPaste this on the first machine:\n\n{approval}\n");
     println!(
@@ -3732,6 +3855,23 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
     })?;
     // The invitation is spent (the worker keeps what it needs in its own state).
     let _ = fs::remove_file(&invitation);
+    let (layers, boundary, device) = match described {
+        Some(described) => described,
+        None => {
+            println!("Approved. Taking the model's files from the first machine:");
+            let (from, free) = (members_at(endpoint), free_at(state));
+            o.model = crate::model_take::take(state, &worker, from, &code.manifest, free, &stop)?;
+            o.read_model(None)?;
+            if o.model_files != code.manifest {
+                return Err("the files taken are not the first machine's model".into());
+            }
+            println!(
+                "  all here, each held to its SHA-256: {}",
+                o.model.display()
+            );
+            model_of(&o, &describe_dir)?
+        }
+    };
     // Every machine's numbers, from the first machine once all are approved; this machine asks
     // its own engine for the plan of them.
     println!(
@@ -3807,7 +3947,7 @@ fn follow_again(state: &Path, worker: &Path, mut o: Options) -> Result<()> {
         return Err("saved split is outside this model; use a new --state-dir".into());
     }
     println!("Starlings, the saved stage:");
-    summary(&o, layers)?;
+    summary(&o, Some(layers))?;
     println!(
         "  layers   {}..{} on GPU 0, at {}, level {}",
         saved.range[0],
@@ -4554,6 +4694,7 @@ mod tests {
     fn options() -> Options {
         Options {
             model: PathBuf::from("/model"),
+            from_first: false,
             engine: PathBuf::from("/engine"),
             gpu_lib: None,
             machines: 1,
