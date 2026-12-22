@@ -47,9 +47,11 @@ pub fn ask(a: &Args) -> std::result::Result<(), Refusal> {
     let nccl = wanted(a)?;
     if let (true, Err(e)) = (nccl, lib()) {
         return Err(Refusal::new(
-            format!("--collectives nccl: NCCL is not on this computer ({})", e.msg),
-            "Install it where the loader finds it (Ubuntu, with NVIDIA's CUDA repository: apt install libnccl2), or leave --collectives out: glyd's own \
-             gathers need nothing installed",
+            format!("--collectives nccl: {} is not on this computer ({})", crate::vendor::NCCL_NAME, e.msg),
+            format!(
+                "Install it where the loader finds it ({}), or leave --collectives out: glyd's own gathers need nothing installed",
+                crate::vendor::NCCL_PACKAGE
+            ),
         ));
     }
     ASKED.store(nccl, Ordering::Relaxed);

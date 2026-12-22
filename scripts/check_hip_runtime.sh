@@ -30,3 +30,18 @@ static_assert(hipEventDisableTiming == 2 && hipEventRecordExternal == 1, "events
 static_assert(hipErrorNotReady == 600 && hipErrorOutOfMemory == 2 && hipErrorNoDevice == 100, "the errors the engine knows");
 CPP
 echo "$(basename "$lib"): $(wc -w <<< "$names") functions and the numbers of HIP's header are the engine's"
+
+# (RCCL, which `--collectives nccl` opens, where this ROCm has it: NCCL's names, and its numbers for bytes and a communicator's id)
+rccl=$(ls "$rocm"/lib/librccl.so.[0-9] 2> /dev/null | tail -1 || true)
+if [ -n "$rccl" ]; then
+    grep -q "\"$(basename "$rccl")\"" "$table" || { echo "the engine does not open $(basename "$rccl"), which this ROCm has: NCCL in $table" >&2; exit 1; }
+    names=$(sed -n 's/^        fn \(nccl[A-Za-z]*\)(.*$/\1/p' "$here/glyd-engine/src/ffi.rs" | sort -u)
+    has=$(nm -D --defined-only "$rccl" | awk '{ sub(/@.*/, "", $3); print $3 }' | sort -u)
+    missing=$(comm -23 - <(echo "$has") <<< "$names")
+    [ -n "$names" ] && [ -z "$missing" ] || { echo "$(basename "$rccl") has no function of these names:" $missing >&2; exit 1; }
+    [ ! -f "$rocm/include/rccl/rccl.h" ] || g++ -std=c++17 -fsyntax-only -D__HIP_PLATFORM_AMD__ -I"$rocm/include" -x c++ - << 'CPP'
+#include <rccl/rccl.h>
+static_assert(ncclUint8 == 1 && sizeof(ncclUniqueId) == 128 && ncclSuccess == 0, "bytes, a communicator's id and success");
+CPP
+    echo "$(basename "$rccl"): $(wc -w <<< "$names") functions are the engine's"
+fi

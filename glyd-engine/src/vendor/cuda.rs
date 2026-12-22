@@ -20,6 +20,9 @@ pub const SHARES: bool = cfg!(target_os = "linux");
 pub const P2P_ATOMICS: c_int = 3;
 /// NCCL by the system's name for it.
 pub const NCCL: &str = "libnccl.so.2";
+/// Its name, and the system's package that brings it.
+pub const NCCL_NAME: &str = "NCCL";
+pub const NCCL_PACKAGE: &str = "Ubuntu, with NVIDIA's CUDA repository: apt install libnccl2";
 
 /// The driver's library by the system's name for it.
 #[cfg(unix)]

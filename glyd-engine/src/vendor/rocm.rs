@@ -26,6 +26,9 @@ pub const SHARES: bool = false;
 pub const P2P_ATOMICS: c_int = 2;
 /// RCCL by the system's name for it: its functions go by NCCL's names.
 pub const NCCL: &str = "librccl.so.1";
+/// Its name, and the system's package that brings it.
+pub const NCCL_NAME: &str = "RCCL";
+pub const NCCL_PACKAGE: &str = "Ubuntu, with AMD's ROCm repository: apt install rccl";
 
 /// The NVIDIA generation, as its compute capability, whose choice of kernels an AMD GPU takes: Turing's, with 64 KiB of shared memory a block, no copy into it that
 /// runs aside, and no bf16 tensor cores of NVIDIA's instructions. (HIP's own numbers, 9.x, 11.x and 12.x, are generations of NVIDIA's too, of other GPUs.)
