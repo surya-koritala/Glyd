@@ -1151,6 +1151,13 @@ mod online {
                 for f in ["glyd", "glyd-store", "LICENSE"] {
                     copy(&need(f)?, &stage.join(f))?;
                 }
+            }
+            // (the icon's program, glyd tray: in the Mac's tarball and the engine's, from the release after 0.41.0)
+            let tray = if exe == "glyd.exe" { "glyd-tray.exe" } else { "glyd-tray" };
+            if top.join(tray).is_file() {
+                copy(&top.join(tray), &stage.join(tray))?;
+            }
+            if a.sums == "SHA256SUMS" {
                 continue;
             }
             copy(&need(exe)?, &stage.join(exe))?;
@@ -1168,7 +1175,7 @@ mod online {
             }
         }
         #[cfg(unix)]
-        for f in ["glyd", "glyd-store"] {
+        for f in ["glyd", "glyd-store", "glyd-tray"] {
             use std::os::unix::fs::PermissionsExt;
             if stage.join(f).is_file() {
                 std::fs::set_permissions(stage.join(f), std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;

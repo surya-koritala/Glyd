@@ -143,11 +143,18 @@ pub const MODEL_KEYS: &[ModelKey] = &[
 ];
 
 /// The keys of `[global]` besides the flags whose scope allows one: no flag takes them, and what reads each says so in its own words.
-pub const GLOBAL_KEYS: &[ModelKey] = &[ModelKey {
-    name: "update_check",
-    kind: Kind::Switch,
-    text: "false stops glyd run and glyd serve from looking for a newer release when they start (at most once a day, one line where one is out; GLYD_NO_UPDATE_CHECK=1 stops it too, and it is never made offline or where CI is set)",
-}];
+pub const GLOBAL_KEYS: &[ModelKey] = &[
+    ModelKey {
+        name: "default_model",
+        kind: Kind::Text,
+        text: "the model of a request to the service that names none, and the one its chat page (/chat) opens with",
+    },
+    ModelKey {
+        name: "update_check",
+        kind: Kind::Switch,
+        text: "false stops glyd run and glyd serve from looking for a newer release when they start (at most once a day, one line where one is out; GLYD_NO_UPDATE_CHECK=1 stops it too, and it is never made offline or where CI is set)",
+    },
+];
 
 /// One command.
 pub struct Cmd {
@@ -524,9 +531,9 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "service",
-        args: "[install | uninstall | status | stop | pin MODEL | unpin MODEL | sleep MODEL | wake MODEL]",
+        args: "[install | uninstall | status | start | stop | restart | login on | login off | pin MODEL | unpin MODEL | sleep MODEL | wake MODEL]",
         summary: "the background service: models load on request and unload when idle",
-        detail: "With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. \
+        detail: "With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). start and restart start it as it was installed, and login off keeps it from starting at login (login on lets it, login alone says which). docs/service.md. \
                  The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go \
                  again, while the service runs; with --sleep-memory, sleep MODEL puts a loaded model to sleep now and wake MODEL loads it again. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's \
                  secret pulls (with --allow-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change; with --allow-unsigned-local an \
@@ -539,10 +546,10 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "config",
-        args: "show | path | schema | page",
+        args: "show | set KEY VALUE | unset KEY | path | schema | page",
         summary: "the settings glyd serve and glyd service would start with, and where each comes from",
         detail: "show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the \
-                 command's own). path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).",
+                 command's own). set writes one key of the file's [global] section and unset takes one out, the rest of the file as it was. path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).",
         flags: &[],
         own: &[],
     },
@@ -631,6 +638,17 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("check", "", "say what is installed, what is staged and what is newest, and change nothing"),
             Flag::new("download", "", "download and check the release into the staging folder, and change nothing of the install"),
         ],
+    },
+    Cmd {
+        name: "tray",
+        args: "",
+        summary: "Glyd's icon in the menu bar or the system tray: the service, its models and its settings",
+        detail: "The program glyd-tray beside this one, started and left to itself: whether the service runs and what is loaded, the chat page, a model loaded, \
+                 unloaded, kept loaded, downloaded or deleted, how long an idle model stays, the default model, and what starts at login. One icon for each account. On \
+                 Linux it needs a desktop that shows StatusNotifierItem icons (KDE, XFCE, Cinnamon, GNOME with its AppIndicator extension, which Ubuntu has on). \
+                 docs/tray.md.",
+        flags: &[],
+        own: &[Flag::new("print", "", "look at the service once, print the icon's menu as text and end")],
     },
     Cmd { name: "login", args: "", summary: "save a Hugging Face token (for a gated model)", detail: "The token is kept in the Hub client's own file.", flags: &[],
         own: &[] },
@@ -1195,8 +1213,8 @@ pub fn refuse_flag(prog: &str, command: &str, given: &[&str]) -> Option<String> 
 
 /// The words a command takes after its name that are not a model or a file (`glyd service install`), for the completion scripts.
 pub const WORDS: &[(&str, &[&str])] = &[
-    ("service", &["install", "uninstall", "status", "stop", "pin", "unpin", "sleep", "wake"]),
-    ("config", &["show", "path", "schema", "page"]),
+    ("service", &["install", "uninstall", "status", "start", "stop", "restart", "login", "pin", "unpin", "sleep", "wake"]),
+    ("config", &["show", "set", "unset", "path", "schema", "page"]),
     ("completion", SHELLS),
     ("names", &["update"]),
     ("kv", &["save", "restore"]),
@@ -1804,7 +1822,12 @@ mod tests {
         match shell("bash", &["--norc", "--noprofile", "-c", &script]) {
             Some(out) => {
                 assert!(out.contains("-F _glyd") && out.contains("glyd"), "{out}");
-                for line in ["1 serve service", "2 --chat-template --chat-template-kwargs", "3 install uninstall status stop pin unpin sleep wake", "4 zsh"] {
+                for line in [
+                    "1 serve service",
+                    "2 --chat-template --chat-template-kwargs",
+                    "3 install uninstall status start stop restart login pin unpin sleep wake",
+                    "4 zsh",
+                ] {
                     assert!(out.lines().any(|l| l == line), "{line:?} is not in:\n{out}");
                 }
             }

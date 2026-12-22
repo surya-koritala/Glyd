@@ -88,7 +88,7 @@ pub mod tls {
     }
 }
 
-const PAGE: &str = include_str!("../data/chat.html");
+pub(crate) const PAGE: &str = include_str!("../data/chat.html");
 /// The sequences one request may make (its prompts times `n`).
 const MAX_CHOICES: usize = 64;
 
@@ -1005,7 +1005,7 @@ fn key_digest(key: &str) -> [u8; 32] {
 }
 
 /// The page's own headers: what a script in it may load and be framed by (itself only), no sniffing, no referrer.
-const PAGE_HEADERS: &str = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n";
+pub(crate) const PAGE_HEADERS: &str = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n";
 
 /// A JSON string literal.
 pub fn jstr(s: &str) -> String {
@@ -6869,7 +6869,7 @@ pub(crate) mod tests {
     fn the_built_in_page_runs_html_sandboxed_and_every_server_says_its_live_figures() {
         assert!(PAGE.contains("frame.setAttribute('sandbox', 'allow-scripts');") && !PAGE.contains("allow-same-origin"), "the preview: scripts alone");
         assert!(PAGE.contains("connect-src \\'none\\'") && PAGE.contains("glydPreviewError"), "the preview: no network, its errors said under it");
-        assert!(PAGE.contains("function flowchart(src)") && PAGE.contains("fetch('/v1/glyd/status')"), "diagrams and the live figures");
+        assert!(PAGE.contains("function flowchart(src)") && PAGE.contains("fetch('/v1/glyd/status'"), "diagrams and the live figures");
         let (tx, _rx) = std::sync::mpsc::channel();
         let loading = Arc::new(AtomicBool::new(true));
         let addr = listen_with_life("127.0.0.1:0", "m", 4096, Some("k".into()), true, tx, loading.clone(), Arc::default()).unwrap();

@@ -599,7 +599,8 @@ fn unsent_words(cmd: &str, port: u16, e: &NotSent) -> String {
             port_owner(port).unwrap_or_else(|| "another program".into())
         ),
         NotSent::Silent(_) => {
-            format!("{cmd}: the service is not running on port {port}. glyd service install starts it at login (glyd service runs it here).")
+            let how = if installed() { "glyd service start starts it" } else { "glyd service install starts it at login (glyd service runs it here)" };
+            format!("{cmd}: the service is not running on port {port}. {how}.")
         }
     }
 }
@@ -2937,7 +2938,7 @@ fn pull_plan(
     Ok((hub, remote, wanted, false))
 }
 
-const PAGE: &str = "<!doctype html><meta charset=utf-8><title>glyd</title><body style=\"font:16px system-ui;max-width:40em;margin:3em auto\"><h1>glyd</h1><p>The service is up. It loads a model when a request names one and unloads it when it is idle.</p><p>Models: <a href=\"/v1/models\">/v1/models</a> &middot; what is loaded: <a href=\"/v1/glyd/service\">/v1/glyd/service</a>. Download one with <code>glyd pull qwen3</code>.</p>";
+const PAGE: &str = "<!doctype html><meta charset=utf-8><title>glyd</title><body style=\"font:16px system-ui;max-width:40em;margin:3em auto\"><h1>glyd</h1><p>The service is up. It loads a model when a request names one and unloads it when it is idle.</p><p><a href=\"/chat\">Chat with a model</a></p><p>Models: <a href=\"/v1/models\">/v1/models</a> &middot; what is loaded: <a href=\"/v1/glyd/service\">/v1/glyd/service</a>. Download one with <code>glyd pull qwen3</code>.</p>";
 
 /// A query value as it was typed: `%2F` and `%3A` (a model's name has a slash, and a level's tag a colon) and the other percent escapes read back.
 fn unescape(v: &str) -> String {
@@ -3059,6 +3060,14 @@ impl Server {
         // (the variants, each marked as one, with the model it is over as its `parent`, as an adapter's is in vLLM's list)
         for v in self.variants() {
             data.push(serde_json::json!({"id": v.name, "object": "model", "created": 0, "owned_by": "glyd", "parent": v.from, "variant": true, "status": status(&v.name)}));
+        }
+        // (the config file's `default_model`, which a request that names none gets: said on its line, under whichever of its names the line has)
+        if let Some(name) = &self.models.file.default_model {
+            let arg = |n: &str| self.models.spec(n, &self.manifest, &local, &crate::config::ident).ok().map(|s| (s.arg, s.variant.map(|v| v.name)));
+            let want = arg(name);
+            if let Some(d) = data.iter_mut().find(|d| want.is_some() && d["id"].as_str().and_then(arg) == want) {
+                d["default"] = true.into();
+            }
         }
         serde_json::json!({"object": "list", "data": data}).to_string()
     }
@@ -3644,6 +3653,19 @@ impl Server {
             ("GET", "/load") => respond(&mut s, 200, "application/json", &format!("{{\"server_load\":{}}}", self.life.inflight())),
             ("POST", "/abort_request") => self.abort(&mut s, &req, abort_all),
             ("GET", "/") => respond(&mut s, 200, "text/html; charset=utf-8", PAGE),
+            // (the chat page of glyd serve, which asks /v1/models what there is to choose from: the default model first, else one that is loaded)
+            ("GET" | "HEAD", "/chat") => {
+                let page = crate::server::PAGE;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
+                    page.len(),
+                    crate::server::PAGE_HEADERS
+                );
+                if s.write_all(head.as_bytes()).is_ok() && req.method == "GET" {
+                    let _ = s.write_all(page.as_bytes());
+                }
+                let _ = s.flush();
+            }
             // (Ollama's clients ask HEAD / first, whether a server is up: `ollama pull` and `ollama rm` stop on anything but a 200)
             ("HEAD", "/") => respond(&mut s, 200, "text/html; charset=utf-8", ""),
             // (the build's version, with no key: the service's own, which is the build of every model it starts)
@@ -3763,8 +3785,9 @@ impl Server {
                     Err(why) => return error_for(&mut s, p, 400, &why),
                 };
                 // (`/api/show` names its model as `model`, or as `name`, the field Ollama's earlier clients send: `glyd serve` reads both)
-                let name =
-                    model_of(&req.body).filter(|m| !m.is_empty()).or_else(|| (p == "/api/show").then(|| name_of(&req.body)).flatten()).unwrap_or_default();
+                let name = model_of(&req.body).filter(|m| !m.is_empty()).or_else(|| (p == "/api/show").then(|| name_of(&req.body)).flatten());
+                // (a request that names none is the default model's, where the config file has one)
+                let name = name.or_else(|| self.models.file.default_model.clone()).unwrap_or_default();
                 let local = (self.local)();
                 let spec = match self.models.spec(&name, &self.manifest, &local, &crate::config::ident) {
                     Ok(sp) => sp,
@@ -4395,13 +4418,16 @@ pub fn run(a: &Args) -> i32 {
         Some("uninstall") => return uninstall(a),
         Some("status") => return ps(a),
         Some("stop") => return stop_service(a),
+        Some("start") => return start_service(a, false),
+        Some("restart") => return start_service(a, true),
+        Some("login") => return login(a),
         Some("pin") => return pin(a, true),
         Some("unpin") => return pin(a, false),
         Some("sleep") => return sleep_or_wake(a, true),
         Some("wake") => return sleep_or_wake(a, false),
         Some(other) => {
             eprintln!(
-                "glyd service: {other}: install, uninstall, status, stop, pin MODEL, unpin MODEL, sleep MODEL or wake MODEL (no word: run the service here)"
+                "glyd service: {other}: install, uninstall, status, start, stop, restart, login on, login off, pin MODEL, unpin MODEL, sleep MODEL or wake MODEL (no word: run the service here)"
             );
             return 1;
         }
@@ -5092,13 +5118,27 @@ fn pin(a: &Args, on: bool) -> i32 {
     }
 }
 
-/// `glyd service stop`: the service ends (the models with it): through the user unit where there is one, else by asking it.
+/// Whether nothing of this account's answers on `port`, looked at for up to `wait`. A service that was told to end answers until its models' servers have ended.
+fn silent(port: u16, wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    while verified(port) {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
+/// `glyd service stop`: the service ends (the models with it): through the user unit where there is one, else by asking it. It returns once the service is gone, so
+/// that what comes next (a start, an update) does not meet the one that is ending.
 fn stop_service(a: &Args) -> i32 {
-    if installed() && manager_stop() {
-        println!("The service is stopped (glyd service install starts it again at login; glyd service runs it here)");
+    let port = port_of(a).unwrap_or(DEFAULT_PORT);
+    // (one that still answers was not started by the service manager: it is asked, as where there is no unit)
+    if installed() && manager_stop() && silent(port, Duration::from_secs(5)) {
+        println!("The service is stopped (glyd service start starts it again)");
         return 0;
     }
-    let port = port_of(a).unwrap_or(DEFAULT_PORT);
     let Some(secret) = read_secret() else {
         eprintln!("glyd service stop: no service of this account is running on port {port}");
         return 1;
@@ -5116,7 +5156,7 @@ fn stop_service(a: &Args) -> i32 {
         Duration::from_secs(10),
     ) {
         Ok((200, _)) => {
-            println!("The service is stopping");
+            println!("{}", if silent(port, Duration::from_secs(60)) { "The service is stopped" } else { "The service is stopping: it still answers" });
             0
         }
         _ => {
@@ -5363,7 +5403,16 @@ fn installed() -> bool {
     if cfg!(windows) {
         task_exists(TASK) || run_entry_exists(TASK)
     } else {
-        unit_path().is_file()
+        unit_path().is_file() || parked_unit().is_file()
+    }
+}
+
+/// Where launchd's agent is while the service does not start at login (`glyd service login off`).
+fn parked_unit() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        log_dir().join("com.getglyd.glyd.plist")
+    } else {
+        unit_path()
     }
 }
 
@@ -5391,10 +5440,34 @@ fn manager_stop() -> bool {
     if cfg!(windows) {
         sh("schtasks", &["/End", "/TN", TASK])
     } else if cfg!(target_os = "macos") {
-        sh("launchctl", &["bootout", &format!("gui/{}", uid()), &unit_path().to_string_lossy()])
+        // (bootout may return before the program has ended, and until then a bootstrap of the same label is refused)
+        let label = format!("gui/{}/com.getglyd.glyd", uid());
+        let told = sh("launchctl", &["bootout", &label]);
+        let until = Instant::now() + Duration::from_secs(60);
+        while sh("launchctl", &["print", &label]) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        told
     } else {
         sh("systemctl", &["--user", "stop", "glyd.service"])
     }
+}
+
+/// The installed service started as it was installed.
+fn manager_start() -> bool {
+    if cfg!(windows) {
+        if task_exists(TASK) {
+            return sh("schtasks", &["/Run", "/TN", TASK]);
+        }
+        // (the Run key's own command, as the logon would run it)
+        let start = format!("Start-Process -WindowStyle Hidden cmd -ArgumentList '/c', (Get-ItemProperty '{}').{TASK}", RUN_KEY.replacen("HKCU", "HKCU:", 1));
+        return powershell(&start);
+    }
+    if cfg!(target_os = "macos") {
+        let unit = if unit_path().is_file() { unit_path() } else { parked_unit() };
+        return sh("launchctl", &["bootstrap", &format!("gui/{}", uid()), &unit.to_string_lossy()]);
+    }
+    sh("systemctl", &["--user", "start", "glyd.service"])
 }
 
 /// The flags of this command that the service is started with.
@@ -5496,7 +5569,8 @@ fn install(a: &Args) -> i32 {
         }
     } else if cfg!(target_os = "macos") {
         let domain = format!("gui/{}", uid());
-        let _ = sh("launchctl", &["bootout", &domain, &path.to_string_lossy()]);
+        manager_stop();
+        let _ = std::fs::remove_file(parked_unit());
         sh("launchctl", &["bootstrap", &domain, &path.to_string_lossy()])
     } else {
         sh("systemctl", &["--user", "daemon-reload"])
@@ -5517,21 +5591,28 @@ fn install(a: &Args) -> i32 {
         );
         return 1;
     }
-    // (up, or the port is taken: the answer names who has it)
+    if came_up("install", port, from_run_key) {
+        println!(
+            "The service is running: http://127.0.0.1:{port} (models load on request and unload when idle; glyd ps shows them). It starts at login{}.",
+            if cfg!(target_os = "linux") { "; loginctl enable-linger $USER makes it start at boot" } else { "" }
+        );
+        return 0;
+    }
+    1
+}
+
+/// Whether the service that was just started answers on `port`; where it does not within five seconds, why, as far as the system says.
+fn came_up(word: &str, port: u16, from_run_key: bool) -> bool {
     for _ in 0..20 {
         if verified(port) {
-            println!(
-                "The service is running: http://127.0.0.1:{port} (models load on request and unload when idle; glyd ps shows them). It starts at login{}.",
-                if cfg!(target_os = "linux") { "; loginctl enable-linger $USER makes it start at boot" } else { "" }
-            );
-            return 0;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
     match port_owner(port) {
-        Some(who) if !who.contains("glyd") => eprintln!("glyd service install: the service did not come up: port {port} is in use by {who}. Stop it, or install on another port: glyd service install --port N"),
+        Some(who) if !who.contains("glyd") => eprintln!("glyd service {word}: the service did not come up: port {port} is in use by {who}. Stop it, or install on another port: glyd service install --port N"),
         _ => eprintln!(
-            "glyd service install: the service did not answer on port {port} yet: {}",
+            "glyd service {word}: the service did not answer on port {port} yet: {}",
             if from_run_key {
                 format!("its log is in {} (glyd service runs it here instead)", crate::os::tilde(&log_dir()))
             } else if cfg!(windows) {
@@ -5543,7 +5624,108 @@ fn install(a: &Args) -> i32 {
             }
         ),
     }
+    false
+}
+
+/// `glyd service start` and `glyd service restart`: the installed service started with the flags it was installed with (stopped first, where `again`).
+fn start_service(a: &Args, again: bool) -> i32 {
+    let (word, port) = (if again { "restart" } else { "start" }, port_of(a).unwrap_or(DEFAULT_PORT));
+    if !installed() {
+        eprintln!("glyd service {word}: the service is not installed: glyd service install makes it one of this account's, started now and at login; glyd service runs it here");
+        return 1;
+    }
+    if verified(port) {
+        if !again {
+            println!("The service is running: http://127.0.0.1:{port}");
+            return 0;
+        }
+        if stop_service(a) != 0 {
+            return 1;
+        }
+    }
+    let from_run_key = cfg!(windows) && !task_exists(TASK);
+    if !manager_start() {
+        eprintln!("glyd service {word}: the system's service manager would not start it (no user session here?). glyd service runs it here");
+        return 1;
+    }
+    if came_up(word, port, from_run_key) {
+        println!("The service is running: http://127.0.0.1:{port}");
+        return 0;
+    }
     1
+}
+
+/// `glyd service login [on | off]`: whether the installed service starts at this account's login, and that it does or does not from now on; the one that runs goes
+/// on running either way.
+fn login(a: &Args) -> i32 {
+    let Some(now) = at_login() else {
+        println!("not installed");
+        return i32::from(a.pos.len() > 2);
+    };
+    let want = match a.pos.get(2).map(String::as_str) {
+        None => {
+            println!("{}", if now { "on" } else { "off" });
+            return 0;
+        }
+        Some("on") => true,
+        Some("off") => false,
+        Some(other) => {
+            eprintln!("glyd service login: {other}: on or off");
+            return 1;
+        }
+    };
+    if want != now {
+        if let Err(why) = set_at_login(want) {
+            eprintln!("glyd service login: {why}");
+            return 1;
+        }
+    }
+    println!("{}", if want { "The service starts at login" } else { "The service does not start at login (glyd service start starts it)" });
+    0
+}
+
+/// Whether the installed service starts at login; None where it is not installed.
+fn at_login() -> Option<bool> {
+    if !installed() {
+        return None;
+    }
+    Some(if cfg!(windows) {
+        !task_exists(TASK) || powershell(&format!("if (-not ((Get-ScheduledTask -TaskName '{TASK}').Triggers | Where-Object Enabled)) {{ exit 1 }}"))
+    } else if cfg!(target_os = "macos") {
+        unit_path().is_file()
+    } else {
+        sh("systemctl", &["--user", "is-enabled", "--quiet", "glyd.service"])
+    })
+}
+
+fn set_at_login(on: bool) -> Result<(), String> {
+    let refused = |ok: bool, who: &str| if ok { Ok(()) } else { Err(format!("{who} would not change it")) };
+    if cfg!(windows) {
+        if !task_exists(TASK) {
+            return Err(format!(
+                "the service starts from this account's Run key ({RUN_KEY}), which is for its start at logon alone: glyd service uninstall takes it out"
+            ));
+        }
+        // (the task is left as it is but for its trigger: one that runs goes on, and it can still be run by hand)
+        let flag = if on { "$true" } else { "$false" };
+        let change = format!(
+            "$ErrorActionPreference = 'Stop'; $t = Get-ScheduledTask -TaskName '{TASK}'; $t.Triggers | ForEach-Object {{ $_.Enabled = {flag} }}; Set-ScheduledTask -InputObject $t | Out-Null"
+        );
+        return refused(powershell(&change), "Task Scheduler");
+    }
+    if cfg!(target_os = "macos") {
+        // (launchd starts every agent in ~/Library/LaunchAgents at login: one that is not to start is kept beside the service's logs, and started from there)
+        let (from, to) = if on { (parked_unit(), unit_path()) } else { (unit_path(), parked_unit()) };
+        if let Some(d) = to.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        return std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", to.display()));
+    }
+    refused(sh("systemctl", &["--user", if on { "enable" } else { "disable" }, "glyd.service"]), "systemd")
+}
+
+fn powershell(script: &str) -> bool {
+    sh("powershell", &["-NoProfile", "-NonInteractive", "-Command", script])
 }
 
 fn uninstall(a: &Args) -> i32 {
@@ -5589,11 +5771,11 @@ fn uninstall(a: &Args) -> i32 {
         );
         return 0;
     }
-    let path = unit_path();
-    if !path.is_file() {
+    if !installed() {
         println!("The service is not installed");
         return 0;
     }
+    let path = if unit_path().is_file() { unit_path() } else { parked_unit() };
     if cfg!(target_os = "macos") {
         manager_stop();
     } else {
@@ -7072,6 +7254,51 @@ pub(crate) mod tests {
         assert_eq!(c, 421, "{b}");
         ollama(c, &b, 421, "");
         assert_eq!(f.starts.load(Ordering::SeqCst), 0, "no model was started by these");
+    }
+
+    /// The service's chat page (`/chat`): the page of `glyd serve` with its headers (no script but its own, no other host asked), behind the same Host rule as
+    /// everything here; `/v1/models` marks the config file's `default_model`, under the name its line has, and a request that names no model is the default's.
+    #[test]
+    fn the_chat_page_opens_with_the_default_model_and_a_request_that_names_none_is_its() {
+        let f = Fakes::new();
+        let named = |m: &str| Models { file: crate::config::File { default_model: Some(m.to_string()), ..Default::default() }, ..Models::default() };
+        let (addr, sv) = live_with(&f, None, Some("k"), true, named("a/y"));
+        let auth = [("Authorization", "Bearer k")];
+        let mut c = TcpStream::connect(addr).unwrap();
+        write!(c, "GET /chat?model=a%2Fx HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut page = String::new();
+        c.read_to_string(&mut page).unwrap();
+        let (head, body) = page.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("default-src 'none'") && head.contains("frame-ancestors 'none'"), "{head}");
+        assert_eq!(body, crate::server::PAGE);
+        assert_eq!(http(addr, "GET", "/chat", &[("Host", "evil.example")], "").0, 421);
+        assert!(http(addr, "GET", "/", &[], "").1.contains("href=\"/chat\""));
+        let list: serde_json::Value = serde_json::from_str(&http(addr, "GET", "/v1/models", &auth, "").1).unwrap();
+        let marked: Vec<_> =
+            list["data"].as_array().unwrap().iter().filter(|m| !m["default"].is_null()).map(|m| (m["id"].clone(), m["default"].clone())).collect();
+        assert_eq!(marked, [("a/y".into(), true.into())]);
+        // no model named, or an empty name: the default's, which is loaded for it; a request that names one is that one's
+        for body in [r#"{"messages":[]}"#, r#"{"model":"","messages":[]}"#] {
+            assert_eq!(http(addr, "POST", "/v1/chat/completions", &auth, body).0, 200);
+        }
+        assert_eq!(sv.pool.loaded(), ["a/y"]);
+        assert_eq!(http(addr, "POST", "/v1/chat/completions", &auth, r#"{"model":"a/x","messages":[]}"#).0, 200);
+        assert_eq!(sv.pool.loaded().len(), 2);
+        // one that is not downloaded is marked nowhere, and refused in words as one that is asked for
+        let (addr, _sv) = live_with(&f, None, None, true, named("b/nothere"));
+        assert!(!http(addr, "GET", "/v1/models", &[], "").1.contains("\"default\""));
+        let (c, b) = http(addr, "POST", "/v1/chat/completions", &[], r#"{"messages":[]}"#);
+        assert!(c == 404 && b.contains("glyd pull b/nothere"), "{b}");
+    }
+
+    /// The icon's program (glyd-tray) has the two MACs written out for itself: for the same words they are the service's (`the_macs_are_the_services` there).
+    #[test]
+    fn the_icons_macs_are_the_services() {
+        let secret = "0123456789abcdef".repeat(4);
+        let proof = proof_of(Role::Service, &secret, [127, 0, 0, 1].into(), 11434, "00ff");
+        assert_eq!(proof, "5cb3b80d8e38dad07e2f7792b0126b370cd7b46ec098b6fcb7c78c52152628da");
+        let auth = control_auth(&secret, 11434, "POST", "/v1/glyd/load", "{}", 1_800_000_000);
+        assert_eq!(auth, "1800000000.e77eee6374a17932201f709cd5af18bc71039be68f31d2c5471dcc7548020bcf");
     }
 
     #[test]

@@ -29,7 +29,7 @@ $Base = if ($env:GLYD_RELEASE_URL) { $env:GLYD_RELEASE_URL.TrimEnd('\', '/') } e
 # -Recurse: GLYD_HOME may be a folder that holds other programs), its entry on the user PATH, and the folder where it is then empty. What the models need stays: the Hub's
 # downloads, Glyd's cache and the config file.
 function Uninstall-Glyd {
-    $ours = 'glyd.exe', 'glyd-engine.exe', 'LICENSE-engine', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll'
+    $ours = 'glyd.exe', 'glyd-engine.exe', 'glyd-tray.exe', 'LICENSE-engine', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll'
     $gone = @()
     $stuck = @()
     foreach ($f in $ours) {
@@ -94,7 +94,8 @@ else {
         }
         New-Item -ItemType Directory -Force $Home_ | Out-Null
         # (a release before the engine took its kernels in holds the GPU library DLLs too; a later one, none)
-        $files = @('glyd.exe') + @('libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll' | Where-Object { Test-Path -LiteralPath (Join-Path $src $_) })
+        # (glyd-tray.exe: the icon that glyd tray shows, from the release after 0.41.0)
+        $files = @('glyd.exe') + @('glyd-tray.exe', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll' | Where-Object { Test-Path -LiteralPath (Join-Path $src $_) })
         foreach ($f in $files) {
             # (a running glyd.exe cannot be overwritten: move it aside first)
             $dest = Join-Path $Home_ $f
@@ -102,7 +103,7 @@ else {
             Copy-Item -Force -LiteralPath (Join-Path $src $f) $dest
             Remove-Item -Force -ErrorAction SilentlyContinue "$dest.old"
         }
-        foreach ($f in 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll') { if ($files -notcontains $f) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Home_ $f) } }
+        foreach ($f in 'glyd-tray.exe', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll') { if ($files -notcontains $f) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Home_ $f) } }
         Copy-Item -Force -LiteralPath (Join-Path $src 'LICENSE') (Join-Path $Home_ 'LICENSE-engine')
         # glyd-engine.exe: the engine's old command line, which glyd takes the name it is started by for
         Copy-Item -Force -LiteralPath (Join-Path $Home_ 'glyd.exe') (Join-Path $Home_ 'glyd-engine.exe')

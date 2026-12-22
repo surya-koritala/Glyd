@@ -11,7 +11,8 @@
 #
 # All of it is under your home directory, and there is no sudo. What it puts there:
 #   Glyd     the release pinned below: glyd (Glyd's engine linked into it, where the engine is installed), glyd-store and the link glyd-engine, in
-#            ~/.local/share/glyd/cli (XDG_DATA_HOME); links to them in ~/.local/bin (XDG_BIN_HOME)
+#            ~/.local/share/glyd/cli (XDG_DATA_HOME); links to them in ~/.local/bin (XDG_BIN_HOME). Beside glyd where the engine is: glyd-tray, the icon that
+#            glyd tray shows (docs/tray.md)
 #   service  on Linux with an NVIDIA GPU, a user unit of this account that answers on 127.0.0.1:11434 (docs/service.md), unless GLYD_NO_SERVICE=1
 # It stops, before it downloads anything, where ~/.local/bin/glyd is not a link of its own: it does not replace a program it did not make.
 # The whole script is one function, called on its last line, so a download that is cut short runs nothing.
@@ -158,6 +159,7 @@ install_cli() {
   mkdir "$tmp/x"
   tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" "$name/glyd" "$name/glyd-store" "$name/LICENSE" \
     || die "the release's tarball is not laid out as this installer expects ($name/glyd, ...): run this again, or take the program from $REPO/releases."
+  tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" "$name/glyd-tray" 2>/dev/null || true  # (the menu bar's icon, glyd tray: in the Mac's tarball, from the release after 0.41.0)
   mkdir -p "$cli.new" "$bin"  # (tried where it will live: a temporary folder can be noexec)
   cp "$tmp/x/$name"/* "$cli.new"/
   "$cli.new/glyd" --version >/dev/null 2>&1 \
@@ -302,6 +304,11 @@ install_engine() {
     ln -sf glyd "$cli/glyd-engine"  # (glyd takes the name it is started by for the engine's own command line)
   else
     cp "$tmp/e/$ename/glyd-engine" "$cli"/ || die "could not write to $cli."
+  fi
+  # (the system tray's icon, glyd tray: from the release after 0.41.0)
+  rm -f "$cli/glyd-tray"
+  if tar -xzf "$tmp/$ename.tar.gz" -C "$tmp/e" "$ename/glyd-tray" 2>/dev/null; then
+    cp "$tmp/e/$ename/glyd-tray" "$cli"/ && chmod +x "$cli/glyd-tray" || die "could not write to $cli."
   fi
   chmod +x "$cli/glyd-engine"
   "$cli/glyd-engine" --version >/dev/null 2>&1 || die "Glyd's engine does not start on this machine ($cli/glyd-engine --version): it needs Linux with glibc 2.28 or newer."
