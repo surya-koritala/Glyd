@@ -39,7 +39,7 @@ struct Passed {
 
 /// A peer whose machine lost its power says nothing: the system asks it, and ends the connection
 /// after about 40 s.
-fn keep_alive(socket: &TcpStream) -> Result<()> {
+pub(crate) fn keep_alive(socket: &TcpStream) -> Result<()> {
     let every = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(10))
         .with_interval(Duration::from_secs(3));
@@ -429,7 +429,20 @@ fn connect(
     request: &Passed,
     body: &[u8],
 ) -> Result<transport::Wire> {
-    // (read for each request: this machine's certificate is renewed while it serves)
+    let mut wire = coordinator(state, address, Channel::Api)?;
+    send(&mut wire, request)?;
+    wire.write_all(body)?;
+    wire.flush()?;
+    Ok(wire)
+}
+/// The coordinator at `address`, on a channel of its own, as the machine whose identity is in
+/// `state`.
+pub(crate) fn coordinator(
+    state: &PrivateDir,
+    address: SocketAddr,
+    channel: Channel,
+) -> Result<transport::Wire> {
+    // (read each time: this machine's certificate is renewed while it serves)
     let identity = Identity::load(state, "identity.json")?;
     let coordinator = Invitation::load(state, "bootstrap.json")?;
     coordinator.verify_identity(&identity)?;
@@ -446,13 +459,10 @@ fn connect(
         &trust,
         &coordinator.coordinator,
         Some(&identity),
-        Channel::Api.alpn(),
+        channel.alpn(),
         Instant::now() + CONNECT,
     )?;
     wire.reset_deadline();
-    send(&mut wire, request)?;
-    wire.write_all(body)?;
-    wire.flush()?;
     Ok(wire)
 }
 

@@ -80,7 +80,7 @@ pub(crate) fn default_engine() -> Option<PathBuf> {
 
 /// `glyd cluster WORDS` as the commands below read them. The Starlings program's top-level commands (`up`, `daemon`, `probe`, `plan`, ...) are
 /// the same words after `glyd cluster`; its `cluster` subcommands are too (`glyd cluster init` is `starlings cluster init`). Where the two
-/// meet: `join` with `--model` is the two-machine `starlings join`, else it is `cluster join INVITATION`; `ls` is `cluster nodes`; words that
+/// meet: `join` with `--model` or `--from-first` is the two-machine `starlings join`, else it is `cluster join INVITATION`; `ls` is `cluster nodes`; words that
 /// already begin with `cluster` (this program calling itself) are left as they are.
 pub fn glyd_words(args: &[OsString]) -> Vec<OsString> {
     const TOP: [&str; 9] = [
@@ -110,7 +110,7 @@ pub fn glyd_words(args: &[OsString]) -> Vec<OsString> {
     let Some(command) = args.get(at).map(|a| a.to_string_lossy().into_owned()) else {
         return out;
     };
-    let model = args.iter().any(|a| a == "--model");
+    let model = args.iter().any(|a| a == "--model" || a == "--from-first");
     // (`cluster ...` is already the Starlings shape: this program's own calls of itself, `glyd cluster cluster status`)
     let top = TOP.contains(&command.as_str())
         || command == "cluster"
@@ -369,6 +369,9 @@ pub(crate) fn help() {
     println!("  starlings up --model glyd/Qwen3.8-27B-linnet --machines 2  first of two machines");
     println!("  starlings join --model glyd/Qwen3.8-27B-linnet            second machine");
     println!(
+        "  starlings join --from-first                               or: it takes the model's files from the first"
+    );
+    println!(
         "  (options: --ctx N --sessions 1|2 --drafts N --host IP --engine FILE --gpu-lib FILE --yes)"
     );
     println!();
@@ -473,6 +476,7 @@ mod tests {
         for line in [
             "up --model glyd/M --machines 2",
             "join --model glyd/M",
+            "join --from-first --yes",
             "daemon --mdns 10.0.0.2",
             "probe /tmp/cache",
             "plan preview in.json",

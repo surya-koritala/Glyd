@@ -436,6 +436,17 @@ pub fn run(args: &[OsString]) -> Result<()> {
             ui,
         );
     }
+    // #450: the coordinator of a cluster that forms, which gives the model's files listed in FILE
+    // to the machines that have none.
+    if let [cmd, flag, file] = args
+        && cmd == "daemon"
+        && flag == "--files"
+    {
+        let (directory, name) = private_parent(Path::new(file))?;
+        let gives = read::<crate::model_take::Gives>(&directory, &name)?;
+        let launch = crate::daemon::Launch::Files(Box::new(gives));
+        return crate::daemon::run(paths, None, Some(launch), ui);
+    }
     if let [cmd, flag, ip] = args
         && cmd == "daemon"
         && flag == "--mdns"
