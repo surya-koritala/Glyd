@@ -708,40 +708,37 @@ pub struct Own {
     pub replicas: usize,
 }
 
+/// The files of 1 MiB or more in `dir`, links followed, each once, with its bytes: a model's weight files.
+pub fn weights_in(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let real = |e: std::fs::DirEntry| {
+        let real = std::fs::canonicalize(e.path()).ok()?;
+        let m = std::fs::metadata(&real).ok().filter(|m| m.is_file() && m.len() >= 1 << 20)?;
+        Some((real, m.len()))
+    };
+    let mut out: Vec<(PathBuf, u64)> = std::fs::read_dir(dir).map(|rd| rd.flatten().filter_map(real).collect()).unwrap_or_default();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The weight files of `spec`'s model on this computer: those of its packed copy at its level where it has one (what its server loads), else those of
 /// its release in the Hub's cache `cache` (the newest snapshot's); files of a megabyte or more, each once, with their sizes.
 pub fn weight_files(cache: &Path, packed: &Path, spec: &Spec) -> Vec<(PathBuf, u64)> {
     let key = model_key(spec.serve.as_deref().unwrap_or(&spec.arg));
     let (repo, level) = crate::levels::split_tag(key.split('@').next().unwrap_or(key));
-    let big = |dir: &Path| -> Vec<(PathBuf, u64)> {
-        let mut out: Vec<(PathBuf, u64)> = std::fs::read_dir(dir)
-            .map(|rd| {
-                rd.flatten()
-                    .filter_map(|e| {
-                        let real = std::fs::canonicalize(e.path()).ok()?;
-                        let m = std::fs::metadata(&real).ok().filter(|m| m.is_file() && m.len() >= 1 << 20)?;
-                        Some((real, m.len()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.sort();
-        out.dedup();
-        out
-    };
     let layout = level.as_deref().and_then(crate::levels::by_name).and_then(|l| l.layout);
     let copy = models::packed_of(packed, repo).into_iter().map(|(dir, _)| dir).find(|dir| {
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         layout.is_some_and(|l| crate::levels::layout_of(name.rsplit('-').next().unwrap_or("")) == Some(l))
     });
     if let Some(dir) = copy {
-        return big(&dir);
+        return weights_in(&dir);
     }
     let snapshots = cache.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
     let newest = std::fs::read_dir(&snapshots)
         .ok()
         .and_then(|rd| rd.flatten().filter(|e| e.path().is_dir()).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()).map(|e| e.path()));
-    newest.map(|dir| big(&dir)).unwrap_or_default()
+    newest.map(|dir| weights_in(&dir)).unwrap_or_default()
 }
 
 /// A model that sleeps (`Pool::with_sleep`): unloaded from the GPU, its weight files held in the computer's memory until it is asked for again.
@@ -2777,6 +2774,16 @@ fn manage_route(method: &str, path: &str) -> bool {
     )
 }
 
+/// Why the service answers `path`, another server's route, 501 (`server::not_here`); and those that put a server to sleep or wake it, which a model's own
+/// server has (`server::sleep`): the service holds several models, and sleeps one by its name.
+fn not_served(path: &str) -> Option<&'static str> {
+    crate::server::not_here(path).or_else(|| {
+        crate::server::sleep_of_others(path).then_some(
+            "the service puts a model to sleep by its name: POST /v1/glyd/sleep and /v1/glyd/wake with {\"model\": NAME}, or glyd service sleep NAME (docs/service.md)",
+        )
+    })
+}
+
 /// The request with another body (a variant's defaults written into it).
 fn with_body(req: &Request, body: Vec<u8>) -> Request {
     Request { method: req.method.clone(), path: req.path.clone(), headers: req.headers.clone(), body }
@@ -3559,7 +3566,7 @@ impl Server {
             || crate::server::RANK_PATHS.contains(&path.as_str())
             || path == crate::server::COHERE_EMBED
             || crate::server::POOLED_PATHS.contains(&path.as_str())
-            || crate::server::not_here(&path).is_some();
+            || not_served(&path).is_some();
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
             return error_for(&mut s, &path, 401, "an API key is needed: Authorization: Bearer KEY");
@@ -3714,7 +3721,7 @@ impl Server {
                 }
             }
             // (another server's route that Glyd has not: what to use instead, before a model is loaded for it)
-            (_, p) if crate::server::not_here(p).is_some() => error_for(&mut s, p, 501, crate::server::not_here(p).unwrap_or("")),
+            (_, p) if not_served(p).is_some() => error_for(&mut s, p, 501, not_served(p).unwrap_or("")),
             // (what Ollama's clients ask of the service itself: the models loaded, each with its own expiry)
             ("GET" | "HEAD", "/api/ps") => respond(&mut s, 200, "application/json", &self.pool.ollama_ps()),
             ("POST", p)

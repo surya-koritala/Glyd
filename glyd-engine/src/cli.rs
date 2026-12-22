@@ -1337,6 +1337,50 @@ pub(crate) fn watchdog_of(a: &Args) -> Done<Option<std::time::Duration>> {
     })
 }
 
+/// When the server sleeps by itself, and at which level (`server::sleep`): `--sleep-idle-seconds N` (llama.cpp's flag: after N seconds with nothing to run;
+/// -1, or not given: never) and `--sleep-level 1|2` (2, the weights off the GPU with the KV cache, unless it is given or the server keeps them:
+/// `weights_stay`). A value of another kind, or level 2 of a server that keeps its weights, is a refusal, before the model loads.
+pub(crate) fn sleep_of(a: &Args) -> Done<Option<(std::time::Duration, u8)>> {
+    use crate::server::sleep::{CACHE, WEIGHTS};
+    let stay = weights_stay(a);
+    let level = match (a.flag("sleep-level").map(str::trim), &stay) {
+        (Some("1"), _) => CACHE,
+        (Some("2"), None) => WEIGHTS,
+        (Some("2"), Some(why)) => {
+            return Err(Refusal::new(format!("--sleep-level 2: this server keeps its weights on the GPU ({why})"), "Give 1: its KV cache leaves the GPU"))
+        }
+        (Some(l), _) => {
+            return Err(Refusal::new(
+                format!("--sleep-level {l}: not a level of sleep"),
+                "Give 1 (the KV cache leaves the GPU) or 2 (the weights with it) (docs/serve-api.md, Sleep)",
+            ))
+        }
+        (None, None) => WEIGHTS,
+        (None, Some(_)) => CACHE,
+    };
+    match a.flag("sleep-idle-seconds").map(str::trim) {
+        None | Some("-1") => Ok(None),
+        Some(t) => match t.parse::<u64>() {
+            Ok(n) if n > 0 => Ok(Some((std::time::Duration::from_secs(n), level))),
+            _ => Err(Refusal::new(
+                format!("--sleep-idle-seconds {t}: not a number of seconds"),
+                "Give the seconds with no request after which the server gives its GPU memory back, or -1 for never (docs/serve-api.md, Sleep)",
+            )),
+        },
+    }
+}
+
+/// Why a server started so does not take its weights off the GPU while it sleeps; None: it does.
+fn weights_stay(a: &Args) -> Option<&'static str> {
+    if a.has("lora-dir") {
+        Some("--lora-dir: the adapters loaded while it runs are on it")
+    } else if a.has("with") {
+        Some("--with: two models share it")
+    } else {
+        None
+    }
+}
+
 /// The operator's settings of the scheduler (`sched::Knobs`): vLLM's `--max-num-active-seqs N`, `--long-prefill-token-threshold N` (0: none) and
 /// `--prefill-schedule-interval N` (1: every round), and TensorRT-LLM's `--batch-wait-timeout-ms N` (0: none). Each off where it is not given; a value that is
 /// not a number of its kind is a refusal, before the model loads.
@@ -1616,7 +1660,7 @@ pub fn serve(a: &Args) -> i32 {
         return fail(&ui, &r);
     }
     // (and a number of sequences it cannot serve: said here, as the earlier releases said it, not after the driver and the plan)
-    if let Err(r) = users_of(a) {
+    if let Err(r) = users_of(a).and_then(|_| sleep_of(a)) {
         return fail(&ui, &r);
     }
     // (and a load mode that is none, or a host tier of KV pages that is no size)
@@ -1772,10 +1816,24 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             Err(why) => return fail(ui, &Refusal::new(format!("--kv-file-dir {d}: {why}"), "Give a directory that exists, for this account's KV files")),
         }
     }
+    // (when it sleeps by itself, and why it keeps its weights on the GPU where it does: a model beside another's keeps them, whichever of the two it is)
+    let rest = &crate::runtime::context::Context::current().rest;
+    if let Some(why) = weights_stay(a).or(pair.map(|_| "--with: two models share it")) {
+        let _ = rest.weights_stay.set(why.to_string());
+    }
+    match sleep_of(a) {
+        Ok(Some((after, level))) => {
+            let level = if rest.weights_stay.get().is_some() { server::sleep::CACHE } else { level };
+            let _ = rest.idle.set((after, level));
+        }
+        Ok(None) => {}
+        Err(r) => return fail(ui, &r),
+    }
     let (mut e, tok, chat, defaults, vocab, line, mut info) = match load_lossy(a, layout, &name, ui) {
         Ok(x) => x,
         Err(r) => return fail(ui, &r),
     };
+    let loaded_as = name.clone();
     let name = served_as_given(name, &mut info);
     // (#257: `--served-model-name A,B`: the model is served as A, and B is another name of it in the model list)
     let name = match a.flag("served-model-name").map(server::served_names) {
@@ -1980,40 +2038,90 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         }
         (None, None) => unreachable!("a server listens on a socket or a port"),
     }
-    match e.as_step(users) {
-        Ok(Some((k, step))) => {
-            // (the host tier of KV pages, #569: within what the computer has free after the experts' memory; where the engine does not copy its blocks to the host
-            // it is off, and the start says why where the operator asked for it)
-            let asked = crate::kv_host::asked(a).unwrap_or(None);
-            // (and the operator's settings of the scheduler, checked before the load)
-            let knobs = knobs_of(a).unwrap_or_default();
-            // (the step watchdog's bound: the operator's, else sized where the engine runs from the longest pass a round may hold)
-            crate::runtime::context::Context::current().watch.set_operator(watchdog_of(a).unwrap_or(None));
-            let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
-            if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
-                ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
-            }
-            // (no sockets in the WebAssembly build, which has no server of this kind)
-            #[cfg(target_arch = "wasm32")]
-            let _ = &kv_topic;
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(endpoint) = a.flag("kv-events-zmq") {
-                match crate::kv_zmq::publish(crate::runtime::context::Context::current(), endpoint, kv_topic.clone()) {
-                    Ok(at) => ui
-                        .borrow_mut()
-                        .line(&format!("The cache's events are published at tcp://{at} (ZeroMQ PUB, vLLM's KV event batches), topic {kv_topic}.")),
-                    Err(why) => {
-                        let fix = "Set GLYD_ENGINE_KV_EVENTS=1 and give a free endpoint: --kv-events-zmq tcp://*:5557";
-                        return fail(ui, &Refusal::new(format!("--kv-events-zmq {endpoint}: {why}"), fix));
+    // (#451: one turn for each engine: a server that slept with its weights off the GPU loads another in this one's place)
+    let mut engine = Some(e);
+    let (mut kept, mut first, mut published) = (None, Vec::new(), false);
+    loop {
+        let Some(e) = engine.as_mut() else { return 0 };
+        let left = match e.as_step(users) {
+            Ok(Some((k, step))) => {
+                // (the host tier of KV pages, #569: within what the computer has free after the experts' memory; where the engine does not copy its blocks to the host
+                // it is off, and the start says why where the operator asked for it)
+                let asked = crate::kv_host::asked(a).unwrap_or(None);
+                // (and the operator's settings of the scheduler, checked before the load)
+                let knobs = knobs_of(a).unwrap_or_default();
+                // (the step watchdog's bound: the operator's, else sized where the engine runs from the longest pass a round may hold)
+                crate::runtime::context::Context::current().watch.set_operator(watchdog_of(a).unwrap_or(None));
+                let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
+                if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
+                    ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
+                }
+                // (no sockets in the WebAssembly build, which has no server of this kind)
+                #[cfg(target_arch = "wasm32")]
+                let _ = (&kv_topic, &mut published);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(endpoint) = a.flag("kv-events-zmq").filter(|_| !std::mem::replace(&mut published, true)) {
+                    match crate::kv_zmq::publish(crate::runtime::context::Context::current(), endpoint, kv_topic.clone()) {
+                        Ok(at) => ui
+                            .borrow_mut()
+                            .line(&format!("The cache's events are published at tcp://{at} (ZeroMQ PUB, vLLM's KV event batches), topic {kv_topic}.")),
+                        Err(why) => {
+                            let fix = "Set GLYD_ENGINE_KV_EVENTS=1 and give a free endpoint: --kv-events-zmq tcp://*:5557";
+                            return fail(ui, &Refusal::new(format!("--kv-events-zmq {endpoint}: {why}"), fix));
+                        }
                     }
                 }
+                if let Some(k) = kept.take() {
+                    sched.take_in(k);
+                }
+                server::work_until(&mut sched, shared.clone(), &rx, &tx, std::mem::take(&mut first))
             }
-            server::work_with(&mut sched, shared, &rx, &tx)
+            Ok(None) => return fail(ui, &cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
+            Err(err) => return fail(ui, &cannot(err)),
+        };
+        let server::sleep::Left::Asleep { kept: blocks, jobs, out } = left else { return 0 };
+        (kept, first) = (blocks, jobs);
+        // the weights leave the GPU, and their files are held in the computer's memory
+        let on_gpu = || crate::dev::held_by_context().iter().map(|h| h.live).sum::<u64>();
+        let before = on_gpu();
+        drop(engine.take());
+        let given = before.saturating_sub(on_gpu());
+        let (files, held) = rest.dir.get().map(|d| server::sleep::hold(d)).unwrap_or_default();
+        rest.asleep(server::sleep::WEIGHTS, given, held);
+        let where_ = if held > 0 {
+            format!("its {} MiB of files are held in the computer's memory", held >> 20)
+        } else {
+            "it loads from the disk when it wakes".to_string()
+        };
+        ui.borrow_mut().line(&format!("Asleep: {} MiB of GPU memory given back; {where_}.", given >> 20));
+        server::sleep::tell(out, Ok(()));
+        while engine.is_none() {
+            let Some(who) = server::sleep::until_wanted(&shared, &rx, &tx, &mut first) else { return 0 };
+            let t = Instant::now();
+            let made = load_lossy(a, layout, &loaded_as, ui).map(|x| x.0).and_then(|mut e| match e.as_step(users) {
+                Ok(Some(_)) => Ok(e),
+                Ok(None) => Err(cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
+                Err(err) => Err(cannot(err)),
+            });
+            match made {
+                Ok(e) => {
+                    engine = Some(e);
+                    rest.awake(t.elapsed());
+                    ui.borrow_mut().line(&format!("Awake after {:.1} s.", t.elapsed().as_secs_f64()));
+                    server::sleep::tell(who, Ok(()));
+                }
+                Err(r) => {
+                    // (another program has the GPU's memory, or its files are gone: it sleeps on, and the next request tries again)
+                    let why = format!("the server sleeps and could not wake: {}", r.what);
+                    ui.borrow_mut().line(&format!("Note: {why}."));
+                    rest.failed(&why);
+                    server::sleep::tell(who, Err((503, why.clone())));
+                    first.drain(..).for_each(|job| server::sleep::refuse(job, &why));
+                }
+            }
         }
-        Ok(None) => return fail(ui, &cannot(crate::ffi::Error("this engine is not a scheduler's step".into()))),
-        Err(err) => return fail(ui, &cannot(err)),
+        drop(files);
     }
-    0
 }
 
 /// What a program that embeds the engine loads (src/library.rs, whose arguments are `serve`'s: its plan is a server's, of the sequences `--users` says):
@@ -2570,6 +2678,7 @@ fn load_lossy(
     let adapters = lora_asked(a, served)?;
     // (the directory made ready, as `glyd prepare` makes it: downloaded, packed once)
     let (dir, packed, layout) = level_dir(a, &model, layout_for(&model, layout), &gpu, &gpus, ui)?;
+    let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
     // (the directory's config.json parsed once: the plan's, and the report's after the load; with its files' tensors where no builder takes it)
     let c = dir_config(&dir, &name)?;
@@ -3572,6 +3681,7 @@ fn load_dynamic(
     crate::plan::sizing::name_pack(a);
     let adapters = lora_asked(a, served)?;
     let dir = dynamic_dir(model, &name, family, hb, ui)?;
+    let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
     let nl = c.layers().unwrap_or(0);
     let sp = plan.spread.clone().expect("the dynamic route's plan spreads the model");
