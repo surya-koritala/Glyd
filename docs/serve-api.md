@@ -1893,8 +1893,8 @@ is computed by kernels of its own after the product, a pass's rows of all its ad
 `glyd serve MODEL --exact-replies` makes a request's reply the same bits whatever the server is doing: its tokens and every log-probability
 are the same whether the request runs alone, beside other requests, arrives while others decode, is asked a second time, is a
 conversation's next turn, or is sent back to wait and run again (for room in the KV cache, for a request of a higher priority, or for the
-KV cache made smaller while another program wants the GPU's memory). It is one mode for every model on one GPU, taken one of two ways by
-what the model is, and refused in words for the models neither way holds (below). It is off by default, and a server without it runs as
+KV cache made smaller while another program wants the GPU's memory). It is one mode for every model, on one GPU or several, taken one of
+two ways by what the model is, and refused in words for the models neither way holds (below). It is off by default, and a server without it runs as
 it did.
 
 Who reads what: `serve` and `service` take the flag, the variable `GLYD_EXACT_REPLIES` (1, true, yes or on) and the config file's
@@ -1916,17 +1916,25 @@ hummingbird). Requests are still batched, a round is still one pass for the rows
 prompt is still gone on from. A row is computed by what it is:
 
 - a row that decodes takes the step product in launches of at most 16 rows, whose bits are the row's own at 1 to 16 rows;
-- a prompt's row takes one tile of the prompt kernel a launch (128 rows at most), whose blocks and split of the sum are the matrix's and
-  the GPU's alone; the attention's prompt kernel whatever the chunk's length, where a short chunk took the decode kernel;
+- a prompt's row takes one tile of the prompt kernel a launch (128 rows at most); the attention's prompt kernel whatever the chunk's
+  length, where a short chunk took the decode kernel;
+- both products cut a row's sum over the matrix's columns at places the whole matrix's shape gives, never the GPU or the number of the
+  matrix's rows a GPU holds (by default the cut fills the GPU);
 - the keys and values of a token are then one thing as a prompt's row and another as a decode step's. So the cache is gone on from where
   it holds prompts alone: a finished request's sequence is kept cut back to its prompt, blocks are found by name within prompts, and a
   conversation's next turn finds the turn before's prompt and reads that turn's reply again, as the same conversation sent whole does.
 
-**One a pass**, for every other model on one GPU: experts, recurrent layers, latent and compressed attention, sliding windows, picked keys,
+**One a pass**, for every other model, and for every model on more than one GPU: experts, recurrent layers, latent and compressed attention, sliding windows, picked keys,
 matrices held as released in FP8, the hummingbird level. The server runs it as `GLYD_ENGINE_BATCH_PREFILL=0` runs any model: each prompt
 in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16 (the bits of 1 to 16 rows are each row's
 own), a model with experts one sequence a step (a product over the experts groups a pass's rows by expert, and its sums turn on that);
 nothing kept, so a reply asked again and a next turn read their whole prompt again.
+
+**On more than one GPU**, layers cut over the GPUs or every matrix sliced across them (`--gpus`), requests share the GPUs a sequence a
+pass and nothing is kept, so a reply is the reply alone. With the mode it is one GPU's reply too, bit for bit, on GPUs of one model: a
+row's sum is cut by the whole matrix's shape, so a slice of the rows adds it in the order the whole matrix does. Without the mode a slice
+is cut to fill its GPU, and its sums can differ from one GPU's in their last bits. A cluster's machines (`glyd cluster`) do not take the
+flag.
 
 Both ways, a request sent back to wait and run again from its tokens reads its prompt as a prompt and each token it wrote a step, as it
 first ran (by default the tokens it wrote are read in one prompt pass, whose kernels can round otherwise); one swapped to the computer's
@@ -1938,7 +1946,7 @@ token from the kept prompt, a row beside 1 and 16 others and beside a prompt's c
 
 What it costs. One a pass: prompts go one a pass. Requests that arrive together wait for each other's prompts, a next turn reads its whole
 conversation again, and a model with experts decodes one user a step, so it serves fewer tokens a second under load than without the mode;
-one user alone runs as without it. Batched, measured on one release (Granite 4.2 3B at the lossless level, an RTX 4080 SUPER, 16 users;
+a prompt's products run in tiles of 128 rows, as the batched way's do. Batched, measured on one release (Granite 4.2 3B at the lossless level, an RTX 4080 SUPER, 16 users;
 medians of five):
 
 | | default | `--exact-replies` |
@@ -1962,7 +1970,6 @@ What it is refused for, at the start and in words (`exact replies (--exact-repli
 
 - a draft model (`--no-draft` serves it without): its rounds verify several tokens in one pass, and a request sent back would run again
   a step each;
-- a model on more than one GPU, its layers cut over GPUs or its matrices sliced across them: never held to the bit there;
 - a model whose expert cache has the computer compute some experts' products (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's
   release-format experts beside a GPU whose tensor cores do not add as an A10's and an L4's do, compute capability 8.6 and 8.9, which a
   probe at load finds): the host sums a pair in another order than the GPU, and which pairs it takes turns on when copies land
@@ -1986,8 +1993,10 @@ CASE --exact` (either way: whole replies through the scheduler, greedy and drawn
 a next turn against the conversation sent whole, with the pools too small for all at once so that requests are sent back, run again and
 swapped, and with the KV cache made a quarter of its size and whole again) hold it on every GPU job: a random plain dense model at each
 level (batched), random models of the sliding-window, recurrent, expert, latent-attention, picked-key and FP8 kinds (one a pass), and
-the refusals. `benchmarks/gpu/rtx4080s-exact-replies-2026-12-06` has the batched way's measurement on a release. Not run: more than one GPU
-(refused), a GPU class other than an RTX 4080 SUPER's and an L4's.
+the refusals. `glyd-engine tpcheck DIR --exact` holds a model across GPUs to one GPU: every pass's logits and four replies at once, over
+two places on the job's GPU, sliced and in stages, for random models of each kind whose matrices are sliced.
+`benchmarks/gpu/rtx4080s-exact-replies-2026-12-06` has the batched way's measurement on a release. Not run: a GPU class other than an RTX
+4080 SUPER's, an L4's and an L40S's; GPUs of different models together.
 
 ## A request by its id: status and cancel
 

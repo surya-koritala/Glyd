@@ -22,7 +22,7 @@
 //! function here says false and `ffi::Lib` calls it).
 
 use crate::device::{Attr, CudaDevice as D, Device, TensorMap};
-use crate::ffi::{Error, Kind, Pack, Result, Stream, Words};
+use crate::ffi::{err, Error, Kind, Pack, Result, Stream, Words};
 
 /// The routes (glyd_gpu.h's GLYD_GPU_ROUTE_*): W decoded for the caller's dense product; the step product (to 64 tokens); the 12-bit layout's
 /// staged product (cp.async, mma.sync); Hopper's TMA and wgmma product; the prompt kernel; DECODE with W decoded ahead beside the products
@@ -702,10 +702,24 @@ fn this_gpu() -> Result<i64> {
     Ok(code)
 }
 
+/// The parts K is cut in for a unit of rows (of `units` in the whole matrix, `stages` a unit) where a product's sums are the matrix's own (`even`): as many as make
+/// `blocks` blocks of the whole matrix, each of `least` stages or more, one where the units alone are as many. Of the matrix's shape and nothing else: not of the
+/// GPU, nor of the rows of the matrix that this GPU holds, so a slice of the rows across GPUs adds a row's products in the order the whole matrix does.
+fn even_parts(units: i64, stages: i64, least: i64, blocks: i64) -> i64 {
+    (blocks / units.max(1)).clamp(1, (stages / least).max(1))
+}
+
 /// The step product's blocks and workspace for W [o, k] of layout `u`, `m` tokens, kernel `p` (mma_gemm_mt and step_launch: as many blocks as fit at once,
-/// but at least 32 steps a block; their parts and the row blocks' sums, [blocks + o / 64][m][64] floats).
-fn step_grid(u: Unpacker, p: StepK, o: i64, k: i64, m: i64) -> Result<Option<(&'static str, u32, u32, i64, usize)>> {
+/// but at least 32 steps a block; their parts and the row blocks' sums, [blocks + o / 64][m][64] floats). `even`: the whole matrix's rows, where its K is cut
+/// by its shape alone (`even_parts`; the blocks past those that fit at once wait for a place).
+fn step_grid(u: Unpacker, p: StepK, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<(&'static str, u32, u32, i64, usize)>> {
     let Some((name, threads, smem)) = step_kernel(u, p) else { return Ok(None) };
+    if let Some(whole) = even {
+        let (rb, q) = (o / 64, even_parts(whole / 64, k / 16, 32, 512));
+        // (a row block in one part has its sums in no workspace)
+        let bytes = if q > 1 { ((rb * q + rb) * m * 64 * 4) as usize } else { 0 };
+        return Ok(Some((name, threads, smem, (rb * q).max(1), bytes)));
+    }
     let (per, sms) = per_sm(name, threads, smem)?;
     let (rb, total) = (o / 64, o / 64 * (k / 16));
     let nb = (per * sms).min(total / 32).max(1);
@@ -735,14 +749,14 @@ fn product_need(u: Unpacker, r: i32, o: i64, k: i64, m: i64) -> Result<Option<us
             return Ok(None);
         }
         let Some(p) = step_plan(u, k, m) else { return Ok(None) };
-        Ok(step_grid(u, p, o, k, m)?.map(|g| g.4))
+        Ok(step_grid(u, p, o, k, m, None)?.map(|g| g.4))
     };
     match r {
         ROUTE_GEMM => step(),
         ROUTE_MID if twelve => Ok(mid12_runs(o, k, m)?.map(|(_, need)| need)),
         ROUTE_MID | ROUTE_WG if !twelve && u != Unpacker::Tiered && m <= 64 => step(),
         ROUTE_WG => wg_need(u, o, k, m),
-        ROUTE_DECODE | ROUTE_AHEAD | ROUTE_SPLIT | ROUTE_BIG if k % 64 == 0 && o % 64 == 0 => Ok(prompt_run(u, o, k, m)?.map(|r| r.bytes)),
+        ROUTE_DECODE | ROUTE_AHEAD | ROUTE_SPLIT | ROUTE_BIG if k % 64 == 0 && o % 64 == 0 => Ok(prompt_run(u, o, k, m, None)?.map(|r| r.bytes)),
         _ => Ok(None),
     }
 }
@@ -779,21 +793,23 @@ pub unsafe fn linear(w: &Pack, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize,
     let twelve = w.is_twelve();
     let Some(r) = this_route(twelve, o, k, m)? else { return Ok(false) };
     match r {
-        ROUTE_GEMM => step_linear(u, w, x, m, y, (ws, ws_bytes, done), cs),
+        ROUTE_GEMM => step_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
         ROUTE_MID if twelve => mid12_linear(u, w, x, m, y, (ws, ws_bytes, done), cs),
-        ROUTE_MID | ROUTE_WG if !twelve && u != Unpacker::Tiered && m <= 64 => step_linear(u, w, x, m, y, (ws, ws_bytes, done), cs),
+        ROUTE_MID | ROUTE_WG if !twelve && u != Unpacker::Tiered && m <= 64 => step_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
         ROUTE_WG => wg_linear(u, w, x, m, y, (ws, ws_bytes, done), cs),
-        ROUTE_DECODE | ROUTE_AHEAD | ROUTE_SPLIT | ROUTE_BIG if k % 64 == 0 => prompt_linear(u, w, x, m, y, (ws, ws_bytes, done), cs),
+        ROUTE_DECODE | ROUTE_AHEAD | ROUTE_SPLIT | ROUTE_BIG if k % 64 == 0 => prompt_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs),
         // (what the library refuses: its own error)
         _ => Ok(false),
     }
 }
 
-/// The step product (mma_gemm_run, the route GEMM: 1 to 64 tokens) by the engine's kernels at the library's default plan.
+/// The step product (mma_gemm_run, the route GEMM: 1 to 64 tokens) by the engine's kernels at the library's default plan, or with K cut by the shape of the
+/// whole matrix alone (`even`: its rows; `step_grid`).
 ///
 /// # Safety
 /// As `linear`.
-unsafe fn step_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), even: Option<i64>, cs: Stream) -> Result<bool> {
     use crate::dev::here;
     use crate::kt;
     use crate::launch;
@@ -802,7 +818,7 @@ unsafe fn step_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_byt
         return Ok(false);
     }
     let Some(p) = step_plan(u, k, m) else { return Ok(false) };
-    let Some((_, threads, smem, nb, bytes)) = step_grid(u, p, o, k, m)? else { return Ok(false) };
+    let Some((_, threads, smem, nb, bytes)) = step_grid(u, p, o, k, m, even)? else { return Ok(false) };
     if done == 0 || (bytes > 0 && (ws == 0 || ws_bytes < bytes)) {
         return Ok(false);
     }
@@ -913,7 +929,8 @@ fn big_plan(variant: i32, ada: bool, twelve: bool) -> (i64, i64, i64, i64, i64, 
     }
 }
 
-fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64) -> Result<Option<PromptRun>> {
+/// `even`: the whole matrix's rows, where K is cut by its shape alone (`even_parts`).
+fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<PromptRun>> {
     let Some(tag) = big_name(u) else { return Ok(None) };
     let twelve = matches!(u, Unpacker::Twelve { .. });
     let dev = D::current_device()?;
@@ -943,9 +960,13 @@ fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64) -> Result<Option<PromptRun>> 
     let stages = k / 16 / 4;
     let row_units = (o / 64 + rbb - 1) / rbb;
     let tiles = (m + tm - 1) / tm;
+    let parts = even.map(|whole| even_parts((whole / 64 + rbb - 1) / rbb, stages, 4, 256));
     if sk {
         let total = tiles * row_units * stages;
-        let blocks = (per_sm_blocks * sms).min((8 * tiles * row_units).min(total / 4));
+        let blocks = match parts {
+            Some(q) => tiles * row_units * q,
+            None => (per_sm_blocks * sms).min((8 * tiles * row_units).min(total / 4)),
+        };
         let blocks = if total > 0 { blocks.max(1) } else { 0 };
         let shared = blocks > 0 && (total % blocks != 0 || total / blocks % stages != 0);
         let bytes = if shared { (2 * blocks * tm * 64 * rbb * 4) as usize } else { 0 };
@@ -954,7 +975,7 @@ fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64) -> Result<Option<PromptRun>> 
     // K split so the blocks fill their last wave: the fewest splits that leave under 15% of it idle (25% with eight consumer warps), else the fullest
     let cap = per_sm_blocks * sms;
     let (mut splits, mut best) = (1i64, 0f64);
-    for sp in 1..=(stages / 4).max(1) {
+    for sp in 1..=(if parts.is_some() { 0 } else { (stages / 4).max(1) }) {
         let nblocks = row_units * tiles * sp;
         let fill = nblocks as f64 / (((nblocks + cap - 1) / cap) * cap) as f64;
         if fill > best + 1e-9 {
@@ -964,6 +985,7 @@ fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64) -> Result<Option<PromptRun>> 
             break;
         }
     }
+    let splits = parts.unwrap_or(splits);
     let per = (stages + splits - 1) / splits;
     let splits = (stages + per - 1) / per;
     let bytes = if splits > 1 { (splits * m * o * 4) as usize } else { 0 };
@@ -988,7 +1010,8 @@ unsafe fn launch_slots(name: &'static str, grid: [u32; 3], threads: u32, smem: u
 ///
 /// # Safety
 /// As `linear`.
-unsafe fn prompt_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), cs: Stream) -> Result<bool> {
+#[allow(clippy::too_many_arguments)]
+unsafe fn prompt_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), even: Option<i64>, cs: Stream) -> Result<bool> {
     use crate::dev::here;
     use crate::kt;
     use crate::launch;
@@ -996,7 +1019,7 @@ unsafe fn prompt_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_b
     if o % 64 != 0 || k < 1 || k % 64 != 0 || m < 0 || x % 16 != 0 {
         return Ok(false);
     }
-    let Some(r) = prompt_run(u, o, k, m)? else { return Ok(false) };
+    let Some(r) = prompt_run(u, o, k, m, even)? else { return Ok(false) };
     let Some(lead) = layout_args(u, w, None) else { return Ok(false) };
     if !fits(ws, ws_bytes, r.bytes as i64) || (r.shared && done == 0) {
         return Ok(false);
@@ -1029,33 +1052,92 @@ pub fn tile_takes(w: &Pack) -> bool {
     on() && !cfg!(glyd_hip) && w.rows % 64 == 0 && w.cols >= 64 && w.cols % 64 == 0 && big_name(u).is_some() && layout_args(u, w, None).is_some()
 }
 
-/// The workspace `tile_linear` needs for W at any row count of a tile; None where it does not take W.
-pub fn tile_workspace(w: &Pack) -> Result<Option<usize>> {
-    if !tile_takes(w) {
-        return Ok(None);
-    }
-    let Ok(u) = unpacker(w) else { return Ok(None) };
-    let (mut need, mut any) = (0, false);
-    for m in [1, TILE] {
-        if let Some(r) = prompt_run(u, w.rows, w.cols, m)? {
-            (need, any) = (need.max(r.bytes), true);
-        }
-    }
-    Ok(any.then_some(need))
+/// The most workspace `tile_linear` and `row_linear` take for a matrix of `whole` rows and `cols` columns, or for some of its rows: a matter of its shape alone, in
+/// every layout and on every GPU. Nothing where each launch's blocks hold whole units of rows (one part: no sums to add up after).
+pub fn even_room(whole: usize, cols: usize) -> usize {
+    let (rb, k) = (whole as i64 / 64, cols as i64);
+    let (units, q) = ((rb + 1) / 2, even_parts(rb, k / 16, 32, 512));
+    let step = if q > 1 { (rb * q + rb) * ROW_MOST * 64 * 4 } else { 0 };
+    let q = even_parts(units, k / 64, 4, 256);
+    // (stream-K: two slots a block of a unit's 128 tokens by 128 rows; a grid: a part's sums of the matrix's rows, `prompt_run`)
+    let tile = if q > 1 { (2 * units * q * TILE * 128 * 4).max(q * TILE * rb * 64 * 4) } else { 0 };
+    step.max(tile) as usize
 }
 
 /// Y [m, rows] = X [m, cols] W^T for at most `TILE` rows by one tile of the prompt kernel (`prompt_linear` at one tile): each row's sums are then the same kernel's, in the
-/// same split of K, whatever `m` is and wherever the row is in the launch. False where W is not taken (`tile_takes`) or the workspace does not hold it.
+/// same split of K, whatever `m` is and wherever the row is in the launch, and the same split for W whole (`whole` its own rows) and for the rows of it a GPU holds
+/// (`even_parts`). False where W is not taken (`tile_takes`) or the workspace does not hold it.
 ///
 /// # Safety
 /// As `linear`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn tile_linear(w: &Pack, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize, done: u64, cs: Stream) -> Result<bool> {
+pub unsafe fn tile_linear(w: &Pack, whole: usize, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize, done: u64, cs: Stream) -> Result<bool> {
     if !(1..=TILE).contains(&m) || !tile_takes(w) {
         return Ok(false);
     }
     let Ok(u) = unpacker(w) else { return Ok(false) };
-    prompt_linear(u, w, x, m, y, (ws, ws_bytes, done), cs)
+    prompt_linear(u, w, x, m, y, (ws, ws_bytes, done), Some(whole as i64), cs)
+}
+
+/// The most rows of a launch of `row_linear`: the step kernels' first tile, 16 tokens.
+pub const ROW_MOST: i64 = 16;
+
+/// Y [m, rows] = X [m, cols] W^T for at most `ROW_MOST` rows by the step product, K split as `tile_linear`'s is: by the shape of the whole matrix, of `whole` rows.
+/// False where the engine has no step kernel for W or the workspace does not hold it.
+///
+/// # Safety
+/// As `linear`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn row_linear(w: &Pack, whole: usize, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize, done: u64, cs: Stream) -> Result<bool> {
+    if !(1..=ROW_MOST).contains(&m) || !on() || cfg!(glyd_hip) {
+        return Ok(false);
+    }
+    let Ok(u) = unpacker(w) else { return Ok(false) };
+    step_linear(u, w, x, m, y, (ws, ws_bytes, done), Some(whole as i64), cs)
+}
+
+/// Y [m, rows] = X [m, cols] W^T with every sum cut by the shape of the whole matrix (`whole` rows): the first `dec` rows, and all of them where W has no prompt
+/// kernel, by `row_linear`; the others by `tile_linear`. A matrix the engine has no such kernels for goes to the library's product, whose sums are cut by its own rows
+/// and the GPU: refused for a slice of a matrix across GPUs, which would not give the whole matrix's bits.
+///
+/// # Safety
+/// As `linear`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn even_linear(
+    lib: &crate::ffi::Lib,
+    w: &Pack,
+    whole: usize,
+    x: u64,
+    m: usize,
+    dec: usize,
+    y: u64,
+    (ws, ws_bytes): (u64, usize),
+    done: u64,
+    s: Stream,
+) -> Result<()> {
+    let (tiles, dec) = (tile_takes(w), dec.min(m));
+    let mut at = 0;
+    while at < m {
+        let prompt = at >= dec && tiles;
+        let most = if prompt { TILE as usize } else { ROW_MOST as usize };
+        let n = most.min(if at < dec { dec - at } else { m - at });
+        let (xa, ya) = (x + (at * w.cols as usize * 2) as u64, y + (at * w.rows as usize * 2) as u64);
+        let took = match prompt {
+            true => tile_linear(w, whole, xa, n as i64, ya, ws, ws_bytes, done, s)?,
+            false => row_linear(w, whole, xa, n as i64, ya, ws, ws_bytes, done, s)?,
+        };
+        if !took && (prompt || whole as i64 != w.rows) {
+            return err(format!(
+                "exact replies: a product of {} by {} (of a matrix of {whole} rows) was not taken by the engine's kernels ({n} rows, a workspace of {ws_bytes} bytes)",
+                w.rows, w.cols
+            ));
+        }
+        if !took {
+            crate::gpu_ops::GpuOps::linear(lib, w, xa, n as i64, ya, ws, ws_bytes, done, s)?;
+        }
+        at += n;
+    }
+    Ok(())
 }
 
 /// An A100's tile of route MID for `mc` tokens (mma12_ws_kernel's four, two row blocks a unit): its kernel, tokens a unit, threads and shared memory.
@@ -1330,7 +1412,7 @@ unsafe fn wg_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes
                 return Ok(false);
             }
             if x % 16 != 0 {
-                return step_linear(u, w, x, m, y, (ws, ws_bytes, done), cs);
+                return step_linear(u, w, x, m, y, (ws, ws_bytes, done), None, cs);
             }
             let Some(r) = r else { return Ok(true) };
             let Some(lead) = layout_args(u, w, None) else { return Ok(false) };
@@ -4616,6 +4698,27 @@ fn unpack_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exact replies' cut of a sum over the columns: of the whole matrix's shape alone, so the parts of a row block are the same for every GPU's rows of a matrix
+    /// sliced across several; bounded at both ends (32 steps a block of the step product or more, the whole row block in one where the rows alone fill a GPU).
+    #[test]
+    fn a_sum_is_cut_by_the_whole_matrixs_shape() {
+        for (whole, cols) in [(1024, 1024), (4096, 4096), (12288, 4096), (32768, 4096), (248_320, 4096), (128, 64), (64, 16)] {
+            let (rb, ks) = (whole / 64, cols / 16);
+            let q = even_parts(rb, ks, 32, 512);
+            assert!(q >= 1 && (q == 1 || (ks / q >= 32 && rb * q <= 512)), "{whole} x {cols}: {q}");
+            // (the kernel's block bounds, blockIdx * total / blocks, at a row block's parts: the same places in it for the whole matrix's row block and a slice's)
+            let bounds = |rows: i64, r: i64| -> Vec<i64> { (0..=q).map(|j| (r * q + j) * (rows * ks) / (rows * q) - r * ks).collect() };
+            for n in [1, 2, 4].into_iter().filter(|n| rb % n == 0) {
+                for r in [0, rb / n - 1] {
+                    assert_eq!(bounds(rb / n, r), bounds(rb, r + rb - rb / n), "{whole} x {cols} over {n}");
+                }
+            }
+        }
+        // (a head of 248,320 rows: a block a row block, no sums kept to add up; a small matrix: parts)
+        assert_eq!((even_room(248_320, 4096), even_parts(16, 256, 32, 512)), (0, 8));
+        assert!(even_room(4096, 4096) > 0 && even_room(4096, 4096) <= 64 << 20);
+    }
 
     /// The class by name as glyd_gpu.h says, on the names the driver reports for these GPUs.
     #[test]

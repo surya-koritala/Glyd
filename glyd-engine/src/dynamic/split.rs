@@ -70,6 +70,9 @@ enum Cmd {
     Logprob(f32),
     /// A question of the last pass's head rows, answered on the last stage's GPU as one GPU's step answers it (`RowAsk`).
     Row(RowAsk),
+    /// Exact replies: whether this stage's layers are held the batched way (`Dyn::exact_part`), and the way every stage takes (`Dyn::take_exact_part`).
+    ExactPart,
+    TakeExact(bool),
     Describe,
     /// Sequence `slot`'s prompt and its images (`Dyn::set_images`): the first stage runs the tower over them, each stage turns its rows by their positions.
     Images(usize, Vec<u32>, Vec<std::sync::Arc<crate::vision::Image>>),
@@ -235,6 +238,14 @@ impl Split {
                             Cmd::Logits => Out::Logits(e.logits()),
                             Cmd::Logprob(l) => Out::Logprob(e.logprob(l)),
                             Cmd::Row(a) => Out::Row(row_ask(&mut e, a)),
+                            Cmd::ExactPart => match e.exact_part() {
+                                Ok(b) => Out::Flag(b),
+                                Err(x) => Out::Done(Err(x)),
+                            },
+                            Cmd::TakeExact(b) => {
+                                e.take_exact_part(b);
+                                Out::Done(Ok(()))
+                            }
                             Cmd::Describe => Out::Text(e.describe()),
                             Cmd::Images(slot, prompt, images) => Out::Done(e.select(slot).and_then(|_| e.set_images(&prompt, &images))),
                         };
@@ -264,6 +275,23 @@ impl Split {
     fn ask(&self, k: usize, c: Cmd) -> Result<Out> {
         self.w[k].tx.as_ref().ok_or_else(gone)?.send(c).map_err(|_| gone())?;
         self.w[k].rx.recv().map_err(|_| gone())
+    }
+
+    /// Exact replies (`rows::exact`): refused in words where a stage does not hold them, else the way every stage takes, the one the model takes whole on a GPU:
+    /// the batched way where every stage's layers are held so (`Dyn::exact_part`).
+    fn take_exact(&self) -> Result<()> {
+        if !super::rows::exact() {
+            return Ok(());
+        }
+        let mut batched = true;
+        for k in 0..self.w.len() {
+            match self.ask(k, Cmd::ExactPart)? {
+                Out::Flag(b) => batched &= b,
+                Out::Done(Err(x)) => return Err(x),
+                _ => return Err(gone()),
+            }
+        }
+        self.each(&|| Cmd::TakeExact(batched))
     }
 
     /// A command every stage runs in turn that returns nothing.
@@ -813,10 +841,14 @@ impl crate::conv::Gen for Run {
     fn reply(&mut self, prompt: &[u32], o: &crate::sched::Reply, each: &mut dyn FnMut(u32) -> bool) -> Result<(Vec<u32>, crate::sched::Finish)> {
         match self {
             Run::One(e) => crate::conv::Gen::reply(e, prompt, o, each),
-            // (exact replies are held on one GPU: `Dyn::exact_refusal`)
-            Run::Split(_) | Run::Tp(_) if super::rows::exact() => err(super::rows::exact_refused("it is spread over more than one GPU")),
-            Run::Split(e) => e.reply(prompt, o, each),
-            Run::Tp(e) => e.reply(prompt, o, each),
+            Run::Split(e) => {
+                e.take_exact()?;
+                e.reply(prompt, o, each)
+            }
+            Run::Tp(e) => {
+                e.take_exact()?;
+                e.reply(prompt, o, each)
+            }
         }
     }
     fn held(&self) -> Option<crate::dev::Held> {
@@ -863,8 +895,8 @@ impl crate::conv::Gen for Run {
     fn as_step(&mut self, users: usize) -> Result<Option<(usize, &mut dyn crate::sched::ModelStep)>> {
         match self {
             Run::One(e) => crate::conv::Gen::as_step(e, users),
-            Run::Split(_) | Run::Tp(_) if super::rows::exact() => err(super::rows::exact_refused("it is spread over more than one GPU")),
             Run::Split(e) => {
+                e.take_exact()?;
                 e.hold(e.planned.map_or(users, |p| p.min(users)).max(1))?;
                 for slot in 0..e.seqs() {
                     e.each(&|| Cmd::Reset(slot))?;
@@ -874,6 +906,7 @@ impl crate::conv::Gen for Run {
                 Ok(Some((k, self as &mut dyn crate::sched::ModelStep)))
             }
             Run::Tp(e) => {
+                e.take_exact()?;
                 e.hold(e.planned.map_or(users, |p| p.min(users)).max(1))?;
                 for slot in 0..e.seqs() {
                     e.reset_slot(slot)?;
@@ -886,6 +919,17 @@ impl crate::conv::Gen for Run {
 }
 
 impl Run {
+    /// Exact replies (`rows::exact`; nothing without them): the way they are held taken, or a refusal in words, before the first pass of a run that no reply or
+    /// scheduler's step makes ready (`Gen::reply`, `Gen::as_step`).
+    #[cfg(feature = "dev")]
+    pub(super) fn take_exact(&mut self) -> Result<()> {
+        match self {
+            Run::One(e) => e.take_exact_way(),
+            Run::Split(e) => e.take_exact(),
+            Run::Tp(e) => e.take_exact(),
+        }
+    }
+
     /// `f` of the rows a draw reads (a split's last stage, a group's first GPU); None on one GPU (its own step is the scheduler's).
     fn rows_of<R>(&mut self, f: impl FnOnce(&mut dyn crate::sched::Rows) -> R) -> Option<R> {
         match self {
@@ -939,6 +983,10 @@ impl crate::sched::ModelStep for Run {
             Run::Split(e) => e.eos().to_vec(),
             Run::Tp(e) => e.eos().to_vec(),
         }
+    }
+    /// As one GPU's step (`Dyn`'s): a sequence sent back and run again reads what it wrote a step each where every reply is to be the reply alone.
+    fn replays(&self) -> bool {
+        super::rows::exact() || !super::rows::batch_prefill()
     }
     /// The sequence's images: every stage of a split told (`Split::set_images`); every layer across GPUs refuses them.
     fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {

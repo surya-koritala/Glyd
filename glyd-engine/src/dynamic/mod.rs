@@ -3363,7 +3363,7 @@ impl Dyn {
         // (exact replies: a prompt's rows take the prompt kernel's tile at every length, the head's too)
         if rows::exact() {
             for p in packed.iter().copied().chain(big.mats[d.lm].packed_opt()) {
-                need = need.max(crate::fold::tile_workspace(&p.pack)?.unwrap_or(0));
+                need = need.max(crate::fold::even_room(p.whole_rows(), p.pack.cols as usize));
             }
         }
         let ws = Buf::zeroed(need)?;
@@ -3763,7 +3763,7 @@ impl Dyn {
     }
 
     fn skinny_takes(&self, p: &PackBuf, m: usize) -> bool {
-        self.skinny_on && (1..=16).contains(&m) && p.pack.rows >= 2048 && crate::skinny::SkinnyKern::takes(&p.pack)
+        self.skinny_on && (1..=16).contains(&m) && p.whole_rows() >= 2048 && crate::skinny::SkinnyKern::takes(&p.pack)
     }
 
     /// The L2 prefetch of `kib` KiB of each first-wave block of `p` (where `lin` takes it skinny) and the spare blocks of `threads` that issue it (GLY-312).
@@ -3792,18 +3792,16 @@ impl Dyn {
             Mat::F8(f) => return f.linear(&self.lib, x, m, y, self.ws.ptr, self.ws.bytes, self.done.ptr, s),
             Mat::Hb(h) => return self.hb_lin(h, x, m, y),
         };
-        if self.exact_rows() {
-            return self.lin_exact(p, x, m, y);
-        }
+        let own = |y: u64| if self.even_sums() { self.lin_exact(p, x, m, y) } else { self.lin_whole(p, x, m, y) };
         // (this GPU's slice of the rows: its product, then every GPU's slices gathered into y: src/dynamic/tp.rs)
         if p.tp_rows > 0 {
             let c = tp::comm().ok_or_else(|| Error("a matrix sliced across GPUs, on a thread of no group of them".into()))?;
             let sl = p.pack.rows as usize;
             let t = c.temp(s, m * sl * 2)?;
-            self.lin_whole(p, x, m, t)?;
+            own(t)?;
             return c.gather(s, t, m, sl, y, p.tp_rows);
         }
-        self.lin_whole(p, x, m, y)
+        own(y)
     }
 
     /// `lin` of a dense model's matrix at the hummingbird level (src/hbd_mat.rs): the few-token product, in launches of 16 tokens; a prompt's chunk the
@@ -3838,43 +3836,34 @@ impl Dyn {
         crate::hb_dense::record(k, &it.members, m, &sq)
     }
 
-    /// `lin` where replies are exact (`rows::exact`): each row by the kernel of what it is, in launches whose plan no row count changes. The pass's leading rows that
-    /// decode (`dec`) in launches of at most `EXACT_ROWS` rows of the step product (`lin_whole` at those sizes: the skinny product or the library's step kernel, which
-    /// give a row the same bits at 1 to 16 rows, `roundcheck`); the rows after them, a prompt's, in tiles of the prompt kernel (`fold::tile_linear`: one tile a launch),
-    /// or where the matrix has no prompt kernel (`fold::tile_takes`, the matrix's own matter) by the step product too. Never the decoded matrix's dense product, whose
-    /// tile is picked by the rows.
-    unsafe fn lin_exact(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
-        if p.tp_rows > 0 {
-            return err(rows::EXACT_ONE_GPU);
-        }
-        let (wp, wb) = self.exact_ws()?;
-        let (s, xs, ys) = (self.dev.stream, (p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
-        let dec = self.dec.get().min(m);
-        let tiles = crate::fold::tile_takes(&p.pack);
-        let mut at = 0;
-        while at < m {
-            let prompt = at >= dec && tiles;
-            let most = if prompt { crate::fold::TILE as usize } else { rows::EXACT_ROWS };
-            let n = most.min(if at < dec { dec - at } else { m - at });
-            let (xa, ya) = (x + at as u64 * xs, y + at as u64 * ys);
-            if prompt {
-                if !crate::fold::tile_linear(&p.pack, xa, n as i64, ya, wp, wb, self.done.ptr, s)? {
-                    return err(format!(
-                        "exact replies: a product of {} by {} was not taken by the prompt kernel's tile ({n} rows, a workspace of {} bytes)",
-                        p.pack.rows, p.pack.cols, wb
-                    ));
-                }
-            } else if self.skinny_takes(p, n) {
-                self.skinny.gemv(s, &p.pack, xa, ya, n)?;
-            } else {
-                self.lib.linear(&p.pack, xa, n as i64, ya, self.ws.ptr, self.ws.bytes, self.done.ptr, s)?;
-            }
-            at += n;
-        }
-        Ok(())
+    /// Whether this engine's dense products add a row's sum as the matrix's shape alone says (`lin_exact`): where replies are exact, held either way, and in an
+    /// embedding's pass.
+    fn even_sums(&self) -> bool {
+        rows::exact() || self.exact_pass.get()
     }
 
-    /// The workspace of `lin_exact`'s tiles: the engine's own where exact replies are on (sized for them at the start), else the larger of it and what the
+    /// `lin` where replies are exact (`rows::exact`), of a packed matrix as it is (a slice of one: its rows alone): each row by the kernel of what it is, in launches
+    /// whose plan no row count changes. The pass's leading rows that decode (`dec`) in launches of at most `EXACT_ROWS` rows of the step product (the skinny product,
+    /// or `fold::row_linear`), which give a row the same bits at 1 to 16 rows (`roundcheck`); the rows after them, a prompt's, in tiles of the prompt kernel
+    /// (`fold::tile_linear`: one tile a launch), or where the matrix has no prompt kernel (`fold::tile_takes`, the matrix's own matter) by the step product too.
+    /// Never the decoded matrix's dense product, whose tile is picked by the rows. Every one of them cuts a sum over the columns by the whole matrix's shape,
+    /// not by the GPU or the rows of the matrix it holds: a matrix sliced across GPUs gives the bits it gives on one.
+    unsafe fn lin_exact(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
+        let (ws, whole) = (self.exact_ws()?, p.whole_rows());
+        let (s, xs, ys) = (self.dev.stream, (p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
+        let dec = self.dec.get().min(m);
+        let mut at = 0;
+        // (the rows that decode by the few-token kernel where it takes the matrix)
+        while at < m && self.skinny_takes(p, 1) && (at < dec || !crate::fold::tile_takes(&p.pack)) {
+            let n = rows::EXACT_ROWS.min(if at < dec { dec - at } else { m - at });
+            self.skinny.gemv(s, &p.pack, x + at as u64 * xs, y + at as u64 * ys, n)?;
+            at += n;
+        }
+        let (xa, ya) = (x + at as u64 * xs, y + at as u64 * ys);
+        crate::fold::even_linear(&self.lib, &p.pack, whole, xa, m - at, dec.saturating_sub(at), ya, ws, self.done.ptr, s)
+    }
+
+    /// The workspace of `lin_exact`'s products: the engine's own where exact replies are on (sized for them at the start), else the larger of it and what the
     /// model's matrices' tiles take, made once (an embedding pass's, `exact_pass`).
     fn exact_ws(&self) -> Result<(u64, usize)> {
         if rows::exact() {
@@ -3885,7 +3874,7 @@ impl Dyn {
         }
         let mut need = 0;
         for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
-            need = need.max(crate::fold::tile_workspace(&p.pack)?.unwrap_or(0));
+            need = need.max(crate::fold::even_room(p.whole_rows(), p.pack.cols as usize));
         }
         let _ = self.exact_ws.set(if need > self.ws.bytes { Some(Buf::zeroed(need)?) } else { None });
         self.exact_ws()
@@ -3912,7 +3901,7 @@ impl Dyn {
     /// Whether a product of `m` rows decodes the matrix and multiplies dense (ModelDesc::decoded, where the model has that way: `decodes`), as Qwen3.5's engine.
     fn decoded_way(&self, p: &PackBuf, m: usize) -> Result<bool> {
         // (exact replies: never, the dense product's tile is picked by the pass's rows)
-        if (self.blas.is_none() && !self.own) || self.exact_rows() {
+        if (self.blas.is_none() && !self.own) || self.even_sums() {
             return Ok(false);
         }
         Dyn::decodes(&self.lib, self.gpu_code, self.decode_from, p, m)
@@ -5170,7 +5159,9 @@ impl Dyn {
         // (the last stage's head rows: their candidates and sums are made of them when asked, as of one GPU's step's: `Split::top`, `Split::mass`)
         self.cands.fresh(if self.stage.last { head } else { 0 });
         self.dev.sync()?;
-        let one = n == 1 && self.graph.is_some() && !self.verifying.get();
+        // (exact replies: a prompt's chunk of one token is a prompt's row, not the step the graph holds: `stage_chunk` says which)
+        let step = self.dec.get() > 0 || !self.even_sums();
+        let one = n == 1 && step && self.graph.is_some() && !self.verifying.get();
         if one {
             self.st.write(0, &[at as i32])?;
         } else {

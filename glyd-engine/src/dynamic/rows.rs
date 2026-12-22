@@ -643,9 +643,6 @@ pub fn exact_way_taken() -> Option<ExactWay> {
 
 static EXACT_WAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// The refusal of a matrix sliced across GPUs where replies are exact.
-pub(super) const EXACT_ONE_GPU: &str = "exact replies: a model on one GPU (a product sliced across GPUs is not held to the bit)";
-
 /// What `--exact-replies` is refused with: the model's name is the caller's to say, `why` what of it the mode does not hold.
 pub(crate) fn exact_refused(why: &str) -> String {
     format!("exact replies (--exact-replies) are not held for this model: {why}. Without the flag it is served as before, a reply then able to differ in its last bits by what runs beside it (docs/serve-api.md, Exact replies)")
@@ -653,7 +650,7 @@ pub(crate) fn exact_refused(why: &str) -> String {
 
 impl Dyn {
     /// Why exact replies (`exact`) are held for this model by neither way (`ExactWay`), in words; None where one way holds them. Refused: a draft model (its rounds
-    /// verify several tokens in one pass, and a sequence sent back runs again a step each), a model over more than one GPU (never shown to the bit there), an expert
+    /// verify several tokens in one pass, and a sequence sent back runs again a step each), an expert
     /// cache that has the computer compute some pairs (the host sums a pair in another order than the GPU, and which pairs it takes turns on the copies' timing:
     /// `logits::host_experts`), layers in the computer's memory, 12-bit pages (a step they cannot store is taken back and run again another way, by what else is in
     /// the pools), and a vision tower made (a prompt's image rows were never held to the bit beside other requests'; with the mode on at load the towers are
@@ -661,9 +658,6 @@ impl Dyn {
     pub(crate) fn exact_refusal(&self) -> Option<String> {
         if self.draft.is_some() {
             return Some("it runs with a draft model, whose rounds verify several tokens in one pass (--no-draft serves it without)".into());
-        }
-        if !self.stage.first || !self.stage.last || super::tp::comm().is_some() {
-            return Some("it is spread over more than one GPU".into());
         }
         if self.stores().iter().any(|s| s.wants_cpu()) {
             return Some(
@@ -706,6 +700,24 @@ impl Dyn {
         Ok(())
     }
 
+    /// On a GPU of several that hold the model together (a stage of its layers, or a slice of every layer): whether its part's rows are held to the bit as the
+    /// batched way holds them (`batched_refusal`), or a refusal in words where neither way holds. A step across GPUs passes one sequence at a time and keeps no
+    /// finished prompt, so a reply is the reply alone either way; the way picks the kernels, which are to be those one GPU picks: every GPU's word is asked, then
+    /// told to all (`take_exact_part`).
+    pub(super) fn exact_part(&self) -> Result<bool> {
+        match self.exact_refusal() {
+            Some(why) => err(exact_refused(&why)),
+            None => Ok(self.batched_refusal().is_none()),
+        }
+    }
+
+    /// The way every GPU of the model takes (`exact_part`): the batched way's kernels, or one a pass's.
+    pub(super) fn take_exact_part(&mut self, batched: bool) {
+        self.exact_one = !batched;
+        // (what a server says of itself: a sequence a pass, nothing kept)
+        EXACT_WAY.store(2, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Whether this engine's passes take the batched way's kernels (`exact`, `ExactWay::Batched`): a row's products, attention and pieces by what the row is.
     pub(crate) fn exact_rows(&self) -> bool {
         (exact() && !self.exact_one) || self.exact_pass.get()
@@ -717,7 +729,8 @@ impl Dyn {
         batch_prefill() && !self.exact_one
     }
 
-    /// Why this model's replies cannot be held exact the batched way (`ExactWay::Batched`), in words; None where they can. Held: a model whole on one GPU with no
+    /// Why this model's replies cannot be held exact the batched way (`ExactWay::Batched`), in words; None where they can. Held: a model (a stage of one: its own
+    /// layers; a matrix sliced across GPUs as a whole one is) with no
     /// draft model, whose layers are products of packed matrices, norms, activations and sums that act on each row alone and dense attention that reads every key
     /// (no window, no picked or masked keys), its keys and values in bf16 pages. Everything else takes the one-a-pass way (or is refused, `exact_refusal`) until it
     /// is shown to hold batched: experts (a product over the experts groups the pass's rows by expert), recurrent layers, latent and compressed attention, sliding
@@ -733,8 +746,8 @@ impl Dyn {
         if !self.states.is_empty() {
             return Some("it has recurrent layers".into());
         }
-        let packed = |w: usize| matches!(self.big.mats.get(w), Some(super::Mat::Packed(p)) if p.tp_rows == 0);
-        for op in std::iter::once(&d.first).chain(d.layers.iter().flatten()) {
+        let packed = |w: usize| matches!(self.big.mats.get(w), Some(super::Mat::Packed(_)));
+        for op in std::iter::once(&d.first).chain(d.layers[self.stage.layers.0..self.stage.layers.1].iter().flatten()) {
             let ok = match op {
                 Op::Linear { w, .. } => packed(*w),
                 Op::Attn(a) => !a.picked && a.kept.is_none() && a.prompt_kept.is_none() && a.dash.is_none() && a.window == 0 && !a.warp_only(),
@@ -755,7 +768,7 @@ impl Dyn {
                 return Some(format!("one of its layers' operations is not among those held to the bit ({})", op_name(op)));
             }
         }
-        if !packed(d.lm) || d.post.is_some_and(|w| !packed(w)) {
+        if self.stage.last && (!packed(d.lm) || d.post.is_some_and(|w| !packed(w))) {
             return Some("its head's matrix is not a packed one".into());
         }
         if d.rings.iter().any(|r| r.window != 0 && r.window != usize::MAX || !r.values || r.ratio > 1) {
