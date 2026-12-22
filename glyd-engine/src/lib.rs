@@ -236,6 +236,7 @@ pub mod trace;
 pub mod ui;
 pub mod update_check;
 pub mod variant;
+pub mod vendor;
 pub mod vision;
 #[cfg(feature = "dev")]
 pub mod vision_check;

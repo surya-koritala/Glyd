@@ -21,7 +21,7 @@ What holds today:
 
 What is planned:
 
-- A small core that downloads its backend, so that the AMD HIP runtime ships in a backend bundle (P7b); today an AMD build is a development build.
+- An AMD package of kernels beside the CUDA ones ([backends.md](backends.md)); today an AMD build is a development build.
 - Adapting at run time when other programs take GPU memory, instead of refusing at start. Today an out-of-memory load is
   refused with the numbers.
 - Datacenter transports loaded when present. NCCL is, where `--collectives nccl` asks for it (`src/nccl.rs`); RCCL and NIXL are not yet.
@@ -132,10 +132,11 @@ dynamic at the layer-kind boundary; nothing is generic over the backend engine-w
 | Metal | Glyd's own Metal kernels (`glyd-engine/src/runtime/metal/*.metal`): the dense ops, Glyd's formats and MLX's affine one | none | Built for models of dense attention, MLP and mixture-of-experts blocks at the lossless level, and for MLX checkpoints as stored: several requests in one pass, a prompt cache in the unified memory. Correct first, not tuned; vision towers and recurrent blocks to do (M5a) |
 | CPU | AVX2, AVX-512, NEON (`cpu_*.rs`) | none | Experts beside a GPU; whole models with `--device cpu` (correct and slow) |
 
-The engine opens the driver at run time (`glyd-engine/src/ffi.rs`), but the vendor is a build-time choice today
-(`cfg(glyd_hip)`). The release carries the engine's kernels twice, built with CUDA 13 (compressed) and CUDA 12.9 (not compressed, so that a driver of
-CUDA 12.2 reads them), and no GPU library (a CUDA build loads none); the driver's version picks the kernels (`dev.rs`), and the release build adds the compute_89 PTX so
-a GPU newer than the machine code still runs (P6). The target is a small core that downloads the signed kernel bundle for the machine's vendor (P7b).
+The engine opens the driver at run time (`glyd-engine/src/ffi.rs`), and the vendor is a build-time choice, made in one place
+(`glyd-engine/src/vendor`: `cuda.rs` or `rocm.rs`, with the same names in both). The device layer over the driver's table
+(`device.rs`) is one for both, and no other source asks which vendor's build it is in. The release carries the engine's kernels twice, built with CUDA 13 (compressed) and CUDA 12.9 (not compressed, so that a driver of
+CUDA 12.2 reads them), and no GPU library (a CUDA build loads none); the driver's version and the GPU pick the kernels (`backend.rs`), and the release build adds the compute_89 PTX so
+a GPU newer than the machine code still runs (P6). The core program of the release has none of them and fetches its GPU's.
 
 ## Build or reuse (split execution bottom)
 

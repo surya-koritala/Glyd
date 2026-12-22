@@ -530,7 +530,7 @@ pub unsafe fn rows(w: &Pack, ids: u64, n: i64, out: u64, cs: Stream) -> Result<b
     use crate::launch;
     let Ok(u) = unpacker(w) else { return Ok(false) };
     let (k, r) = (w.cols, w.rows);
-    if cfg!(glyd_hip) || u == Unpacker::V1 || k < 16 || k % 16 != 0 || r < 0 || r % 64 != 0 || n < 0 || ((ids == 0 || out == 0) && n != 0) {
+    if !crate::vendor::FOLDED || u == Unpacker::V1 || k < 16 || k % 16 != 0 || r < 0 || r % 64 != 0 || n < 0 || ((ids == 0 || out == 0) && n != 0) {
         return Ok(false);
     }
     let warps = n * (k / 16);
@@ -778,7 +778,7 @@ fn step_need(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<O
 /// The route the library takes W [o, k] (the 12-bit layout or not) for `m` tokens on this GPU (route_for, as mma_linear_run asks it); None in an AMD build
 /// (the library's own path there) or where it refuses the shape.
 fn this_route(twelve: bool, o: i64, k: i64, m: i64) -> Result<Option<i32>> {
-    if cfg!(glyd_hip) || m < 0 {
+    if !crate::vendor::FOLDED || m < 0 {
         return Ok(None);
     }
     Ok(route(this_gpu()?, twelve, o, k, m).ok())
@@ -1129,7 +1129,7 @@ pub fn tile_takes(w: &Pack) -> bool {
         Ok(Unpacker::V1) | Err(_) => return false,
         Ok(u) => u,
     };
-    on() && !cfg!(glyd_hip) && w.rows % 64 == 0 && w.cols >= 64 && w.cols % 64 == 0 && big_name(u).is_some() && layout_args(u, w, None).is_some()
+    on() && crate::vendor::FOLDED && w.rows % 64 == 0 && w.cols >= 64 && w.cols % 64 == 0 && big_name(u).is_some() && layout_args(u, w, None).is_some()
 }
 
 /// The most workspace `tile_linear` and `row_linear` take for a matrix of `whole` rows and `cols` columns, or for some of its rows: a matter of its shape alone, in
@@ -1177,7 +1177,7 @@ pub const ROW_MOST: i64 = 16;
 /// As `linear`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn row_linear(w: &Pack, whole: usize, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize, done: u64, cs: Stream) -> Result<bool> {
-    if !(1..=ROW_MOST).contains(&m) || !on() || cfg!(glyd_hip) {
+    if !(1..=ROW_MOST).contains(&m) || !on() || !crate::vendor::FOLDED {
         return Ok(false);
     }
     let Ok(u) = unpacker(w) else { return Ok(false) };
@@ -1313,7 +1313,7 @@ unsafe fn mid12_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_by
 /// Whether this GPU takes Hopper's kernels (compute capability 9.0: the fatbin's sm_90a code; wg_device).
 fn hopper_gpu() -> Result<bool> {
     let dev = D::current_device()?;
-    Ok(!cfg!(glyd_hip) && (D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?) == (9, 0))
+    Ok(crate::vendor::FOLDED && (D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?) == (9, 0))
 }
 
 /// Hopper's kernels' shapes (Tma12, TmaT, Wgp12, Wm12 in gpu/glyd_gpu_kernels.h, read by a host compiler): threads and shared memory.
@@ -1626,7 +1626,7 @@ fn sm_count() -> Result<i64> {
 /// loads a page ahead with the merge in it, at the batch rounded up to a power of two, capped by the longest sequence's pages (ppc_min a CTA, or the floor at 4 a
 /// warp).
 pub fn kv_decode_splits(b: i64, h: i64, max_pages: i64) -> Result<Option<i64>> {
-    if cfg!(glyd_hip) {
+    if !crate::vendor::FOLDED {
         return Ok(None);
     }
     if b < 1 || !(1..=32).contains(&h) || max_pages < 1 {
@@ -1686,7 +1686,7 @@ pub unsafe fn kv_decode(
     let esc_ok = (0..=1 << 30).contains(&g.nchunks) && (g.nchunks == 0 || (g.escape != 0 && g.escape % 16 == 0));
     let raw_ok = (0..=1 << 30).contains(&g.nslabs) && (g.nslabs == 0 || (g.raw != 0 && g.raw % 16 == 0));
     let Ok(page) = kv_page_bytes(h, d, a) else { return Ok(false) };
-    if cfg!(glyd_hip)
+    if !crate::vendor::FOLDED
         || kv_variant()
         || d & KV_ONE != 0
         || !(0..=65535).contains(&b)
@@ -1770,7 +1770,7 @@ pub unsafe fn kv_decode_bf16(
     (ws, ws_bytes): (u64, usize),
     cs: Stream,
 ) -> Result<bool> {
-    if cfg!(glyd_hip) || kv_variant() || d % KV_D != 0 || d < KV_D || d > 4 * KV_D || d == 3 * KV_D || !(0..=65535).contains(&b) {
+    if !crate::vendor::FOLDED || kv_variant() || d % KV_D != 0 || d < KV_D || d > 4 * KV_D || d == 3 * KV_D || !(0..=65535).contains(&b) {
         return Ok(false);
     }
     if b == 0 {
@@ -1955,7 +1955,7 @@ pub unsafe fn kv_prefill(
     let esc_ok = (0..=1 << 30).contains(&g.nchunks) && (g.nchunks == 0 || (g.escape != 0 && g.escape % 16 == 0));
     let raw_ok = (0..=1 << 30).contains(&g.nslabs) && (g.nslabs == 0 || (g.raw != 0 && g.raw % 16 == 0));
     let Ok(page) = kv_page_bytes(h, d, a) else { return Ok(false) };
-    if cfg!(glyd_hip)
+    if !crate::vendor::FOLDED
         || d & KV_ONE != 0
         || g.page_stride < page
         || g.page_stride % 16 != 0
@@ -2039,7 +2039,8 @@ pub unsafe fn kv_prefill_bf16(
     (out, out_stride): (u64, i64),
     cs: Stream,
 ) -> Result<bool> {
-    if cfg!(glyd_hip) || d % KV_D != 0 || d < KV_D || d > 4 * KV_D || d == 3 * KV_D || h < 1 || !kv_rows_ok(h, group, n, start, window, scale, softcap) {
+    if !crate::vendor::FOLDED || d % KV_D != 0 || d < KV_D || d > 4 * KV_D || d == 3 * KV_D || h < 1 || !kv_rows_ok(h, group, n, start, window, scale, softcap)
+    {
         return Ok(false);
     }
     if n == 0 {
@@ -2157,7 +2158,7 @@ pub unsafe fn kv_write(
     use crate::kt;
     use crate::launch;
     let (h, d) = (g.heads, g.dim);
-    if cfg!(glyd_hip) || !(0..=i32::MAX as i64).contains(&n) || status == 0 || !kv_pools_ok(g, pool) {
+    if !crate::vendor::FOLDED || !(0..=i32::MAX as i64).contains(&n) || status == 0 || !kv_pools_ok(g, pool) {
         return Ok(false);
     }
     if !(0..=254).contains(&layer) || nlost < 0 || (nlost > 0 && (lost == 0 || lost % 4 != 0)) || !(1..=1 << 24).contains(&ring) {
@@ -2221,7 +2222,7 @@ pub unsafe fn kv_unpack(
     use crate::launch;
     let one = g.dim & KV_ONE != 0;
     let hp = g.heads * (kv_dim(g.dim) / KV_D);
-    if cfg!(glyd_hip) || n < 0 || n * hp > i32::MAX as i64 || !kv_pools_ok(g, pool) {
+    if !crate::vendor::FOLDED || n < 0 || n * hp > i32::MAX as i64 || !kv_pools_ok(g, pool) {
         return Ok(false);
     }
     if n == 0 {
@@ -2249,7 +2250,7 @@ pub unsafe fn kv_gather(g: &crate::ffi::KvGeom, (pool, kbase, vbase): (u64, u64,
     use crate::kt;
     use crate::launch;
     let hp = g.heads * (kv_dim(g.dim) / KV_D);
-    if cfg!(glyd_hip) || g.dim & KV_ONE != 0 || n < 0 || n * hp > i32::MAX as i64 || !kv_pools_ok(g, pool) {
+    if !crate::vendor::FOLDED || g.dim & KV_ONE != 0 || n < 0 || n * hp > i32::MAX as i64 || !kv_pools_ok(g, pool) {
         return Ok(false);
     }
     if n == 0 {
@@ -2286,7 +2287,7 @@ pub unsafe fn kv_release(g: &crate::ffi::KvGeom, pool: u64, nblocks: i64, blocks
     use crate::dev::here;
     use crate::kt;
     use crate::launch;
-    if cfg!(glyd_hip) || !(0..=i32::MAX as i64).contains(&n) || nblocks < 0 || status == 0 || !kv_pools_ok(g, pool) || !(0..=254).contains(&layer) {
+    if !crate::vendor::FOLDED || !(0..=i32::MAX as i64).contains(&n) || nblocks < 0 || status == 0 || !kv_pools_ok(g, pool) || !(0..=254).contains(&layer) {
         return Ok(false);
     }
     if n == 0 {
@@ -2311,7 +2312,7 @@ pub unsafe fn kv_save(g: &crate::ffi::KvGeom, pool: u64, nblocks: i64, pages: u6
     use crate::dev::here;
     use crate::kt;
     use crate::launch;
-    if cfg!(glyd_hip) || !(0..=i32::MAX as i64).contains(&n) || nblocks < 0 || !kv_pools_ok(g, pool) || !(0..=254).contains(&layer) {
+    if !crate::vendor::FOLDED || !(0..=i32::MAX as i64).contains(&n) || nblocks < 0 || !kv_pools_ok(g, pool) || !(0..=254).contains(&layer) {
         return Ok(false);
     }
     if n == 0 {
@@ -2345,7 +2346,7 @@ pub unsafe fn kv_load(
     use crate::dev::here;
     use crate::kt;
     use crate::launch;
-    if cfg!(glyd_hip) || !(0..=i32::MAX as i64).contains(&n) || nblocks < 0 || status == 0 || !kv_pools_ok(g, pool) {
+    if !crate::vendor::FOLDED || !(0..=i32::MAX as i64).contains(&n) || nblocks < 0 || status == 0 || !kv_pools_ok(g, pool) {
         return Ok(false);
     }
     if !(0..=254).contains(&layer) || !(1..=1 << 24).contains(&ring) {
@@ -2483,7 +2484,16 @@ fn moe_wg_from(_h100: bool) -> i64 {
 /// `GpuOps::moe_workspace` by the library's plan (mma_moe_run's need: the weighted sums' Y32 and the splits' parts, [P][O] floats each); None: the
 /// library's (Hopper's wgmma route where a development build's GLYD_GPU_MOE_WG asks for it, a call it refuses).
 pub fn moe_workspace(twelve: bool, experts: i64, o: i64, cols: i64, t: i64, k: i64, act: i64, weighted: bool) -> Result<Option<usize>> {
-    if cfg!(glyd_hip) || !(1..=12288).contains(&experts) || o < 64 || o % 64 != 0 || cols < 16 || cols % 16 != 0 || t < 0 || k < 1 || !(0..=2).contains(&act) {
+    if !crate::vendor::FOLDED
+        || !(1..=12288).contains(&experts)
+        || o < 64
+        || o % 64 != 0
+        || cols < 16
+        || cols % 16 != 0
+        || t < 0
+        || k < 1
+        || !(0..=2).contains(&act)
+    {
         return Ok(None);
     }
     if act != 0 && (o % 128 != 0 || weighted) {
@@ -2537,7 +2547,7 @@ pub fn moe_prompt_force(prompt: Option<bool>) {
 /// GeForce Ada (sm_89), where it was measured; a layer whose step products split K over blocks (few experts of few rows) keeps them, as do AMD's build,
 /// the 64 KiB mode and an expert cache's places (the caller's).
 fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bool) -> Result<Option<i64>> {
-    if cfg!(glyd_hip) || crate::dev::smem64() || splits != 1 || x % 16 != 0 || p < 1 {
+    if !crate::vendor::FOLDED || crate::dev::smem64() || splits != 1 || x % 16 != 0 || p < 1 {
         return Ok(None);
     }
     let force = MOE_PROMPT_FORCE.load(std::sync::atomic::Ordering::Relaxed);
@@ -2777,7 +2787,7 @@ pub unsafe fn f8_size(h: bool, w: u64, ld: i64, o: i64, k: i64, heads: u64, (ws,
     use crate::kt;
     use crate::launch;
     let Some(patches) = f8_patches(o, k) else { return Ok(None) };
-    if cfg!(glyd_hip) || w == 0 || heads == 0 || ld < k || heads % 16 != 0 || ws == 0 || ws % 8 != 0 || ws_bytes < 16 {
+    if !crate::vendor::FOLDED || w == 0 || heads == 0 || ld < k || heads % 16 != 0 || ws == 0 || ws % 8 != 0 || ws_bytes < 16 {
         return Ok(None);
     }
     let p = F8Pk {
@@ -2815,7 +2825,7 @@ pub unsafe fn f8_pack(h: bool, w: u64, ld: i64, o: i64, k: i64, heads: u64, (cor
     use crate::kt;
     use crate::launch;
     let Some(patches) = f8_patches(o, k) else { return Ok(false) };
-    if cfg!(glyd_hip)
+    if !crate::vendor::FOLDED
         || w == 0
         || heads == 0
         || core == 0
@@ -2856,7 +2866,7 @@ pub unsafe fn f8_unpack(h: bool, (core, heads, var): (u64, u64, u64), o: i64, k:
     use crate::kt;
     use crate::launch;
     let Some(patches) = f8_patches(o, k) else { return Ok(false) };
-    if cfg!(glyd_hip) || core == 0 || heads == 0 || var == 0 || out == 0 || ld < k || core % 16 != 0 || heads % 16 != 0 {
+    if !crate::vendor::FOLDED || core == 0 || heads == 0 || var == 0 || out == 0 || ld < k || core % 16 != 0 || heads % 16 != 0 {
         return Ok(false);
     }
     let p = F8Un {
@@ -2960,7 +2970,7 @@ fn f8h_one() -> Result<i64> {
 /// (GLYD_F8_LIN_A8), a decode ahead (_AHEAD), a spills' pass (_DENSE), three slots (GLYD_F8_SLOTS), 2 CTAs an SM of layout H's one-token kernel
 /// (GLYD_F8H_CTAS) or its research kernels (GLYD_F8H_ONE 2 and 4); a CUDA build.
 fn f8_default() -> Result<bool> {
-    Ok(!cfg!(glyd_hip)
+    Ok(crate::vendor::FOLDED
         && tuned(crate::tune!("GLYD_F8_LIN_A8"), 0) != 1
         && tuned(crate::tune!("GLYD_F8_LIN_AHEAD"), 0) != 1
         && tuned(crate::tune!("GLYD_F8_LIN_DENSE"), 0) != 1

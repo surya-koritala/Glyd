@@ -5754,15 +5754,6 @@ pub fn version_json() -> String {
     format!("{{\"version\":\"{}\",\"commit\":{commit},\"api\":\"{API}\"}}", env!("CARGO_PKG_VERSION"))
 }
 
-/// The kernels the build carries: AMD's code objects, or NVIDIA's for a CUDA 12 driver or a newer one (build.rs).
-const KERNELS: &str = if cfg!(glyd_hip) {
-    "hip"
-} else if crate::machine::KERNELS12 {
-    "cuda12"
-} else {
-    "cuda"
-};
-
 /// What the server says of itself beyond its description, made and kept (`fingerprint`, `properties`): `serve` calls it once the description is set and before it
 /// listens, so that /v1/glyd/info is whole from its first answer; the engine's thread calls it too, for a server that did not.
 pub fn describe(sh: &Shared) {
@@ -5807,7 +5798,7 @@ fn fingerprint_with(sh: &Shared, info: Option<&Info>, exact: bool) -> String {
     put("version", env!("CARGO_PKG_VERSION"));
     put("commit", option_env!("GLYD_SOURCE_COMMIT").unwrap_or(""));
     put("development", if cfg!(feature = "dev") { "1" } else { "0" });
-    put("kernels", KERNELS);
+    put("kernels", crate::vendor::KERNELS);
     // (a description's parts without what names this run of it: the name typed, the level's tag as typed, the GPU's ordinal)
     let without = |v: &Value, drop: &str| match v {
         Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k != drop).cloned().collect()),

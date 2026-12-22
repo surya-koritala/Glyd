@@ -3400,7 +3400,7 @@ impl Dyn {
         let hb_shapes: Vec<(usize, usize)> = big.mats.iter().filter_map(|m| if let Mat::Hb(h) = m { Some((h.rows, h.cols)) } else { None }).collect();
         let hbd = match hb_shapes.is_empty() {
             true => None,
-            false => Some(crate::hbd_mat::HbdKern::new(&dev, &hb_shapes, ch, dev.cc.0 >= 8 && !cfg!(glyd_hip))?),
+            false => Some(crate::hbd_mat::HbdKern::new(&dev, &hb_shapes, ch, dev.cc.0 >= 8 && crate::vendor::FOLDED)?),
         };
         // the library's workspace: every row count a layer's product takes, the heads' at the rows they read, the draft model's at one row
         let mut shapes: Vec<(i64, i64, bool)> = packed.iter().map(|p| (p.pack.rows, p.pack.cols, p.pack.is_twelve())).collect();
