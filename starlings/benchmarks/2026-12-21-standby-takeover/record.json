@@ -1,0 +1,200 @@
+{
+ "date": "2026-12-21",
+ "issue": 582,
+ "commit": "798ac33de58",
+ "machines": 3,
+ "gpu": "NVIDIA A10G 24 GB, one a machine",
+ "layout": "three containers on one g5.12xlarge, each with its own network address, GPU, model files and state directory",
+ "model": "a dense model of 64 layers, 30B parameters",
+ "form": "kestrel, six-bit codes",
+ "requests": "one prompt of 35 tokens, 200 tokens of reply, greedy and sampled with a seed",
+ "takeover": {
+  "last_answer_before_kill_s": 266.8,
+  "killed_s": 269.0,
+  "standby_coordinates_after_s": 13.5,
+  "replanned_model_loaded_after_s": 140.8,
+  "first_answer_after_s": 163.8,
+  "answered_through_the_third_machine_after_s": 153.3
+ },
+ "return": {
+  "first_machine_stands_by_after_s": 76.8
+ },
+ "run": [
+  {
+   "item": "formed",
+   "words": [
+    "stage 0 on this machine (10.77.0.10): layers 0..22, about 10.5 GiB of 22.1 GiB free (NVIDIA A10G)",
+    "stage 1 on 10.77.0.11: layers 22..44, about 10.2 GiB of 22.1 GiB free (NVIDIA A10G)",
+    "stage 2 on 10.77.0.12: layers 44..64, about 9.6 GiB of 22.1 GiB free (NVIDIA A10G)",
+    "stage 0's data)"
+   ],
+   "at": 205.2
+  },
+  {
+   "item": "plan",
+   "ranges": [
+    [
+     0,
+     22
+    ],
+    [
+     22,
+     44
+    ],
+    [
+     44,
+     64
+    ]
+   ],
+   "form": {
+    "level": "kestrel",
+    "layout": "i6",
+    "fp8_coded": false,
+    "chunk": 2048
+   },
+   "at": 205.6
+  },
+  {
+   "item": "whole",
+   "usage": {
+    "completion_tokens": 200,
+    "prompt_tokens": 35,
+    "total_tokens": 235
+   },
+   "finish": "length",
+   "done": 1,
+   "chars": 944,
+   "at": 216.2
+  },
+  {
+   "item": "whole again",
+   "same": true,
+   "usage": {
+    "completion_tokens": 200,
+    "prompt_tokens": 35,
+    "total_tokens": 235
+   },
+   "finish": "length",
+   "done": 1,
+   "chars": 944,
+   "at": 226.8
+  },
+  {
+   "item": "sampled whole",
+   "again": true,
+   "usage": {
+    "completion_tokens": 200,
+    "prompt_tokens": 35,
+    "total_tokens": 235
+   },
+   "finish": "length",
+   "done": 1,
+   "chars": 918,
+   "at": 248.1
+  },
+  {
+   "item": "asked at machine 3",
+   "same": true,
+   "usage": {
+    "completion_tokens": 200,
+    "prompt_tokens": 35,
+    "total_tokens": 235
+   },
+   "finish": "length",
+   "done": 1,
+   "chars": 944,
+   "at": 266.8
+  },
+  {
+   "item": "asked at machine 3 again",
+   "answered_after": 153.3,
+   "same": true,
+   "usage": {
+    "completion_tokens": 200,
+    "prompt_tokens": 35,
+    "total_tokens": 235
+   },
+   "finish": "length",
+   "done": 1,
+   "chars": 944,
+   "at": 422.3
+  },
+  {
+   "item": "first machine killed",
+   "took_over_after": 13.5,
+   "ready_after": 140.8,
+   "answered_after": 163.8,
+   "same": true,
+   "usage": {
+    "completion_tokens": 200,
+    "prompt_tokens": 35,
+    "total_tokens": 235
+   },
+   "finish": "length",
+   "done": 1,
+   "chars": 944,
+   "at": 432.8
+  },
+  {
+   "item": "sampled, on the standby",
+   "same": true,
+   "usage": {
+    "completion_tokens": 200,
+    "prompt_tokens": 35,
+    "total_tokens": 235
+   },
+   "finish": "length",
+   "done": 1,
+   "chars": 918,
+   "at": 443.3
+  },
+  {
+   "item": "the first machine back, stands by",
+   "after": 76.8,
+   "at": 520.4
+  },
+  {
+   "item": "served on, the first machine back",
+   "same": true,
+   "usage": {
+    "completion_tokens": 200,
+    "prompt_tokens": 35,
+    "total_tokens": 235
+   },
+   "finish": "length",
+   "done": 1,
+   "chars": 944,
+   "at": 535.9
+  },
+  {
+   "item": "asked at machine 1, machine 2 coordinates",
+   "same": true,
+   "usage": {
+    "completion_tokens": 200,
+    "prompt_tokens": 35,
+    "total_tokens": 235
+   },
+   "finish": "length",
+   "done": 1,
+   "chars": 944,
+   "at": 546.5
+  },
+  {
+   "item": "asked at machine 3, machine 2 coordinates",
+   "same": true,
+   "usage": {
+    "completion_tokens": 200,
+    "prompt_tokens": 35,
+    "total_tokens": 235
+   },
+   "finish": "length",
+   "done": 1,
+   "chars": 944,
+   "at": 557.0
+  },
+  {
+   "item": "end",
+   "at": 557.0
+  }
+ ]
+}
