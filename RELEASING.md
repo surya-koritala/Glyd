@@ -46,7 +46,7 @@ pull requests' code. About 75 minutes; the engine's builds are the long part.
 **Rehearsal**: `gh workflow run release.yml --ref BRANCH` runs every build, check and signature of BRANCH under a throwaway pre-release
 version that exists only in that run (`-f version=X.Y.ZrcN`; default the next patch's rcN, N the run's number), and each publishing job
 as a dry run that checks its inputs and prints what it would do. It publishes nothing: no tag, release, PyPI upload, image, tap commit,
-pull request or site deploy. What it cannot try: PyPI's trusted publishing, the release page, the push to ghcr.io, the tap and the site
+pull request or site deploy. `-f rocm=true` adds the build for AMD GPUs and its image, which no release has yet. What it cannot try: PyPI's trusted publishing, the release page, the push to ghcr.io, the tap and the site
 deploy.
 
 ## Two releases side by side

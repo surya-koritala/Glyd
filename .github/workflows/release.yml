@@ -30,6 +30,8 @@ name: Release
 #                                  inputs and prints what it would do. Nothing public changes: no tag, no release, no PyPI, no image, no tap, no pull request,
 #                                  no site. (The signatures are real, of a branch: they are in Sigstore's public log, named by the branch, and no installer
 #                                  takes them for a release's.)
+#                                  -f rocm=true adds the AMD build: glyd for AMD GPUs (Linux x86_64) and its image, built and checked with no AMD GPU, kept as the run's
+#                                  artifact. No release has it: it is published once it has passed on AMD's cards (job rocm).
 #   -f task=install-check [-f tag=vX.Y.Z]   a published release installed as users install it, Homebrew too (run it after the tap is updated)
 #   -f task=consumer-bench         the consumer benchmarks of the ref against llama.cpp and Ollama on the GPU machine (by hand only)
 #
@@ -58,6 +60,10 @@ on:
         description: "A rehearsal's version, in this run only (X.Y.ZrcN, aN or bN; default: the next patch's rcN, N this run's number)"
         type: string
         default: ""
+      rocm:
+        description: "A rehearsal builds glyd for AMD GPUs and its image too (Linux x86_64; never published: it has not run on an AMD card yet)"
+        type: boolean
+        default: false
       untested_ok:
         description: "Emergencies only, on a tag: publish it although CI's full run has not passed on its commit"
         type: boolean
@@ -467,6 +473,83 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         # (the temp folder too: the runner cleans it as its user before the next job, and leaves it where it cannot)
         run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
+  rocm:
+    # glyd for AMD GPUs, Linux x86_64: the engine's kernels by ROCm's hipcc, one bundle of machine code for RDNA 3, RDNA 4, CDNA 3 and CDNA 4 (glyd-engine/build.rs), the
+    # program linked against them on glibc 2.28 as the engine job's is, its tarball, and the image with AMD's HIP runtime (docker/Dockerfile, target rocm). Asked for by
+    # hand and only in a rehearsal: no release has it until it has passed on AMD's cards. No machine of GitHub's has one, so what is checked here is that it is built,
+    # what it links, and that the program and the image start and say there is no GPU.
+    name: AMD build and image (not released)
+    needs: plan
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.publish != 'true' && inputs.rocm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      GLYD_SOURCE_COMMIT: ${{ needs.plan.outputs.sha }}
+      RUST_VERSION: "1.98.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - id: bundle
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: .hip-bundle
+          key: rocm-bundle-7.2.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/*.h') }}
+      - name: The kernels (ROCm 7.2.1's hipcc)
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo bash docker/rocm.sh hip-dev rocm-device-libs
+          export HIP_REAL=/opt/rocm/bin/hipcc HIPCC="$PWD/scripts/ci_hipcc_cache.sh" HIP_BUNDLE_DIR="$PWD/.hip-bundle" ROCM_PATH=/opt/rocm
+          "$HIP_REAL" --version
+          bash scripts/check_hip_runtime.sh
+          # (the build script alone compiles them: a check of the crate runs it and builds no more)
+          GLYD_HIP=1 cargo check --release --locked -p glyd-engine --no-default-features
+          ls -l .hip-bundle
+      - if: steps.bundle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: .hip-bundle
+          key: rocm-bundle-7.2.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/*.h') }}
+      - name: The program (glibc 2.28)
+        run: |
+          set -euo pipefail
+          cargo xtask bump-version "$VERSION"
+          docker run --rm -v "$PWD:/glyd" -w /glyd -e GLYD_SOURCE_COMMIT -e RUST_VERSION -e GLYD_HIP=1 -e GLYD_ENGINE_RELEASE=1 -e CARGO_PROFILE_RELEASE_STRIP=symbols \
+            -e HIPCC=/glyd/scripts/ci_hipcc_cache.sh -e HIP_BUNDLE_DIR=/glyd/.hip-bundle quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail -c '
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+              source "$HOME/.cargo/env"
+              export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo --remap-path-prefix=$HOME/.rustup=rustup" CARGO_TARGET_DIR=/glyd/target-rocm
+              cargo build --release --locked -p glyd --features engine --bin glyd
+              cargo build --release --locked -p glyd-store --bin glyd-store
+              chown -R '"$(id -u):$(id -g)"' /glyd'
+          f=target-rocm/release/glyd
+          needed=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
+          glibc=$(objdump -T "$f" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+          echo "$f: $(stat -c %s "$f") bytes; needs $needed; GLIBC up to $glibc"
+          [ "$(printf '%s\n' "$glibc" 2.28 | sort -V | tail -1)" = 2.28 ] || { echo "it needs GLIBC $glibc, past 2.28"; exit 1; }
+          ! grep -qiE 'amdhip|rccl|cuda|glyd_gpu' <<< "$needed" || { echo "it links a GPU library, which it is to open by name"; exit 1; }
+          d="glyd-engine-rocm-v$VERSION-linux-x86_64"
+          mkdir -p "out/$d" fetched/out/rocm
+          cp "$f" target-rocm/release/glyd-store glyd-engine/LICENSE "out/$d/"
+          ln -s glyd "out/$d/glyd-engine"
+          cp -a "out/$d/." fetched/out/rocm/
+          tar -C out --owner=0 --group=0 -czf "out/$d.tar.gz" "$d"
+          (cd out && sha256sum "$d.tar.gz" | tee "$d.tar.gz.sha256")
+      - name: The image (AMD's HIP runtime and this program), built and run
+        run: GLYD_FETCHED="$PWD/fetched" bash docker/check.sh rocm "$VERSION" glyd-rocm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rocm-linux-x86_64
+          path: |
+            out/*.tar.gz
+            out/*.tar.gz.sha256
+          if-no-files-found: error
 
   engine-bundle:
     # The engine's tarball for each Linux architecture, what install.sh puts beside the compression program on Linux with an NVIDIA GPU: glyd with the engine

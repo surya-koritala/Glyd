@@ -381,6 +381,9 @@ const PROXY_FIX: &str = "Set it to the proxy's address: HTTPS_PROXY=http://HOST:
 const CA_FIX: &str =
     "Name a PEM file of certificates (BEGIN CERTIFICATE blocks) in SSL_CERT_FILE, or a folder of them in SSL_CERT_DIR; unset a variable that names nothing";
 
+/// The GPU line's fix in an AMD build (`MATRIX[0]`'s is NVIDIA's).
+const AMD_GPU_FIX: &str = "Check that Linux shows the card (ls /dev/kfd /dev/dri) and that you may open it (the groups render and video); in a container give it the GPU (--device /dev/kfd --device /dev/dri); an empty HIP_VISIBLE_DEVICES hides every GPU";
+
 pub const MATRIX: &[Failure] = &[
     Failure {
         class: "no NVIDIA driver, or no GPU visible to the process",
@@ -541,7 +544,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         }
         _ => {
             let why = f.gpus.as_ref().err().cloned().unwrap_or_else(|| "the driver shows none".to_string());
-            v.push(check("gpu", "GPU", Status::Fail, format!("none usable: {why}"), Some(MATRIX[0].fix)));
+            v.push(check("gpu", "GPU", Status::Fail, format!("none usable: {why}"), Some(if f.hip { AMD_GPU_FIX } else { MATRIX[0].fix })));
         }
     }
     // (no GPU, or a Mac, where the CPU backend runs the models: the GPU library is none of theirs)
@@ -585,6 +588,8 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             None => check("backend-rocm", "backend ROCm", Status::Ok, "detected (development build), accepted", None),
             Some(r) => check("backend-rocm", "backend ROCm", Status::Note, format!("detected (development build), rejected: {}", r.what), Some(&r.fix)),
         }
+    } else if f.hip {
+        check("backend-rocm", "backend ROCm", Status::Note, "not detected: this build has the kernels for AMD GPUs, and the HIP runtime shows none", None)
     } else {
         check("backend-rocm", "backend ROCm", Status::Note, "not in this build (a development build with GLYD_HIP=1 runs AMD GPUs: ROADMAP V1)", None)
     });
