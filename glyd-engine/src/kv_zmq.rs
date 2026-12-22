@@ -40,6 +40,8 @@ pub const BLOCK_SIZE: u64 = 16;
 /// a PUB socket drops for it).
 pub const MAX_SUBSCRIBERS: usize = 64;
 const WRITE_WAIT: Duration = Duration::from_secs(5);
+/// The most bytes of one write against a deadline (`Timed`).
+const PIECE: usize = 16 << 10;
 
 // ---- MessagePack, what a batch needs of it ------------------------------------------------------------------------------------------------------
 
@@ -284,7 +286,8 @@ fn handshake(s: &mut TcpStream, kind: &str) -> std::io::Result<()> {
 }
 
 /// A peer's bytes read and written against a deadline: each read or write waits for what is left until `until` and no longer (a write for `WRITE_WAIT` at
-/// most), and fails once it has passed.
+/// most), and fails once it has passed. One write takes `PIECE` bytes at most: a system's own limit is not one for a large write (macOS begins it again
+/// each time some of the bytes go, so a slow reader held a write of 1 GiB for 107 s; Windows takes the whole of it at once, whatever is read).
 struct Timed<'a> {
     s: &'a mut TcpStream,
     until: std::time::Instant,
@@ -308,7 +311,7 @@ impl Write for Timed<'_> {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the peer reads too slowly"));
         }
         self.s.set_write_timeout(Some(left.min(WRITE_WAIT)))?;
-        self.s.write(buf)
+        self.s.write(&buf[..buf.len().min(PIECE)])
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.s.flush()
@@ -646,20 +649,31 @@ mod tests {
         let log = rt.kv_events.as_ref().unwrap();
         assert_eq!(publish(Context::new(), "tcp://127.0.0.1:0", "kv@x".into()).unwrap_err(), NOT_ON);
         let addr = publish(rt.clone(), "tcp://127.0.0.1:0", "kv@pod-1@model".into()).unwrap();
-        let connect = |prefix: &[u8]| {
-            let mut s = TcpStream::connect(addr).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            s.write_all(&greeting()).unwrap();
+        let subscribe = |prefix: &[u8]| -> std::io::Result<TcpStream> {
+            let mut s = TcpStream::connect(addr)?;
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            s.write_all(&greeting())?;
             let mut theirs = [0u8; 64];
-            s.read_exact(&mut theirs).unwrap();
+            s.read_exact(&mut theirs)?;
             assert_eq!(theirs, greeting());
-            s.write_all(&ready("SUB")).unwrap();
-            let (flags, body) = read_frame(&mut s, 512).unwrap();
+            s.write_all(&ready("SUB"))?;
+            let (flags, body) = read_frame(&mut s, 512)?;
             assert!(flags & 4 != 0 && body.ends_with(b"PUB"));
             let mut sub = vec![1u8];
             sub.extend(prefix);
-            s.write_all(&frame(&sub, false, false)).unwrap();
-            s
+            s.write_all(&frame(&sub, false, false))?;
+            Ok(s)
+        };
+        // (a peer past the most at once is dropped, and those that just left are still counted on a busy machine: it comes again, as libzmq's does)
+        let connect = |prefix: &[u8]| {
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                match subscribe(prefix) {
+                    Ok(s) => return s,
+                    Err(e) => assert!(std::time::Instant::now() < until, "no subscription in 20 s: {e}"),
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         };
         let mut mine = connect(b"kv@");
         let mut other = connect(b"other");
