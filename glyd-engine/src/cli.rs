@@ -1340,7 +1340,30 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
     responses_of(a)?;
     knobs_of(a)?;
     watchdog_of(a)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    kv_events_check(a, crate::runtime::context::Context::current().kv_events.is_some())?;
     operator_of(a).map(|_| ())
+}
+
+/// The sockets of the cache's events (`--kv-events-zmq`, `--kv-events-replay`): each an endpoint, the second only beside the first, and the events `on`. Anything
+/// else is a refusal, before the model loads.
+#[cfg(not(target_arch = "wasm32"))]
+fn kv_events_check(a: &Args, on: bool) -> Done<()> {
+    let both = "--kv-events-zmq tcp://*:5557 --kv-events-replay tcp://*:5558";
+    if a.has("kv-events-replay") && !a.has("kv-events-zmq") {
+        return Err(Refusal::new(
+            "--kv-events-replay sends again what --kv-events-zmq publishes, which is not given".to_string(),
+            format!("Give both: {both}"),
+        ));
+    }
+    for name in ["kv-events-zmq", "kv-events-replay"] {
+        let Some(endpoint) = a.flag(name) else { continue };
+        crate::kv_zmq::bind_address(endpoint).map_err(|why| Refusal::new(format!("--{name} {why}"), format!("Give an endpoint for each socket: {both}")))?;
+        if !on {
+            return Err(Refusal::new(format!("--{name}: {}", crate::kv_zmq::NOT_ON), "Set GLYD_ENGINE_KV_EVENTS=1 in the server's environment"));
+        }
+    }
+    Ok(())
 }
 
 /// The operator's bound of the step watchdog (`--watchdog-timeout SECS`, SGLang's flag; 0: off), None where not given (the bound is then sized from the plan's
@@ -2091,14 +2114,37 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                 let _ = (&kv_topic, &mut published);
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(endpoint) = a.flag("kv-events-zmq").filter(|_| !std::mem::replace(&mut published, true)) {
+                    let mut open = Vec::new();
                     match crate::kv_zmq::publish(crate::runtime::context::Context::current(), endpoint, kv_topic.clone()) {
-                        Ok(at) => ui
-                            .borrow_mut()
-                            .line(&format!("The cache's events are published at tcp://{at} (ZeroMQ PUB, vLLM's KV event batches), topic {kv_topic}.")),
+                        Ok(at) => {
+                            open.extend((!at.ip().is_loopback()).then(|| format!("tcp://{at}")));
+                            ui.borrow_mut()
+                                .line(&format!("The cache's events are published at tcp://{at} (ZeroMQ PUB, vLLM's KV event batches), topic {kv_topic}."))
+                        }
                         Err(why) => {
                             let fix = "Set GLYD_ENGINE_KV_EVENTS=1 and give a free endpoint: --kv-events-zmq tcp://*:5557";
                             return fail(ui, &Refusal::new(format!("--kv-events-zmq {endpoint}: {why}"), fix));
                         }
+                    }
+                    // (and the socket a router that starts late, or missed some, asks for them again)
+                    if let Some(endpoint) = a.flag("kv-events-replay") {
+                        match crate::kv_zmq::serve_replays(crate::runtime::context::Context::current(), endpoint, kv_topic.clone()) {
+                            Ok(at) => {
+                                open.extend((!at.ip().is_loopback()).then(|| format!("tcp://{at}")));
+                                ui.borrow_mut().line(&format!("They are sent again to a router that asks at tcp://{at} (ZeroMQ ROUTER, vLLM's replay socket)."))
+                            }
+                            Err(why) => {
+                                let fix = "Give a free endpoint of its own beside --kv-events-zmq's: --kv-events-replay tcp://*:5558";
+                                return fail(ui, &Refusal::new(format!("--kv-events-replay {endpoint}: {why}"), fix));
+                            }
+                        }
+                    }
+                    if !open.is_empty() {
+                        ui.borrow_mut().line(&format!(
+                            "Note: {} has no authentication (ZeroMQ's, as vLLM's): whoever reaches it reads the tokens of every prompt in the cache. Keep it on \
+                             a network only the router is on.",
+                            open.join(" and ")
+                        ));
                     }
                 }
                 if let Some(k) = kept.take() {
@@ -5900,6 +5946,18 @@ mod tests {
         assert_eq!((Thought::Half.budget(2048), Thought::Within(7).budget(2048), Thought::Unbounded.budget(2048)), (Some(1024), Some(7), None));
         assert!(thinking_cut_words(1024).contains("closed after 1024 tokens") && thinking_cut_words(1024).contains("--reasoning-budget N"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The sockets of the cache's events (#203): both endpoints read before the model loads; the replay socket without the published one, an endpoint that is
+    /// not one, and either with the events off, refused in words.
+    #[test]
+    fn the_cache_events_sockets_are_checked_before_the_load() {
+        let of = |w: &[&str], on| kv_events_check(&Args::from(["serve", "m"].iter().chain(w).map(|s| s.to_string())), on).map_err(|r| r.what);
+        let (zmq, replay) = (["--kv-events-zmq", "tcp://*:5557"], ["--kv-events-replay", "tcp://*:5558"]);
+        assert_eq!((of(&[], false), of(&zmq, true), of(&[zmq, replay].concat(), true)), (Ok(()), Ok(()), Ok(())));
+        assert!(of(&replay, true).unwrap_err().contains("--kv-events-zmq"));
+        assert!(of(&zmq, false).unwrap_err().contains("GLYD_ENGINE_KV_EVENTS=1"));
+        assert!(of(&[&zmq[..], &["--kv-events-replay", "ipc:///tmp/x"]].concat(), true).unwrap_err().contains("--kv-events-replay ipc:///tmp/x"));
     }
 
     /// Run, serve and preflight without a tag load the level `fit` plans (P16, the M1 gate on an 8 GB card): Gemma 4 12B on a 16 GB card is kestrel, which the card holds,
