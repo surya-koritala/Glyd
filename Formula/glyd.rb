@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.40.0"
+  version "0.41.0"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.40.0/glyd-v0.40.0-macos-arm64.tar.gz"
-      sha256 "649221fb5a96b84faa1bdbd913da3d569f9dccff463ea9adbdfa2ba9d0241216"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.41.0/glyd-v0.41.0-macos-arm64.tar.gz"
+      sha256 "13ea8d0c871390a79bfb7a93603e033f91dbc802f32005e717a0cf4fef306fdd"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.40.0.tar.gz"
-      sha256 "edd587a37e1a89cb3a0a1f068b5002d513005c877668aed68b84e1e8103da66d"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.41.0.tar.gz"
+      sha256 "b4b1f7fb6b1ef01beb9814040ac169be8fa104806fa471732e96050ee590a23f"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.40.0/glyd-v0.40.0-linux-x86_64.tar.gz"
-      sha256 "7952af31fdf681ca92d8301bc0b031424d43d800306e615da3e31d774b35481d"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.41.0/glyd-v0.41.0-linux-x86_64.tar.gz"
+      sha256 "190185b0021881055aeff90af2d5c0abaeb82033b6e5d3cac6ab93556666e21e"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.40.0/glyd-v0.40.0-linux-aarch64.tar.gz"
-      sha256 "5392d60e8a28fae58e6e6b4c8075804cbb22c66f2a69711b5ef9ac80f865e056"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.41.0/glyd-v0.41.0-linux-aarch64.tar.gz"
+      sha256 "f03d3d979f87cca96241e58889206a137efd95211f18ca313ce3db6ad336cd3b"
     end
   end
 
