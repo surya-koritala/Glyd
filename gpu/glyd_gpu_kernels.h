@@ -1751,14 +1751,15 @@ __global__ void __launch_bounds__(32 * STEP_WARPS, STEP_BLOCKS) step_kernel(Tier
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
-// AMD: the copy made when asked (zeros past `bytes`, 0 or 16), so a commit and a wait have nothing to wait for; ldmatrix by shuffles (warp_emu.h). RDNA has
-// no named barriers: the kernels that pass stages between producer and consumer warps by them (the prompt products mma_gemm_big and mma_gemm_sk, the
-// A100's and Hopper's) trap there, and the host takes AMD's prompts through the step product instead (mma_linear_run).
+// AMD: the copy made when asked (zeros past `bytes`, 0 or 16), so a commit and a wait have nothing to wait for; ldmatrix by shuffles (warp_emu.h); named
+// barriers by counts in shared memory (hip.h), which bar_init sets before a block's first.
 __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, int bytes) { glyd_lds_put16(dst, bytes ? *(const uint4*)src : make_uint4(0, 0, 0, 0)); }
 __device__ __forceinline__ void ldmatrix_x4(uint32_t r[4], uint32_t addr) { glyd_ldsm4(r, addr); }
-template <int THREADS> __device__ __forceinline__ void bar_sync(int) { __builtin_trap(); }
-template <int THREADS> __device__ __forceinline__ void bar_arrive(int) { __builtin_trap(); }
+template <int THREADS> __device__ __forceinline__ void bar_sync(int id) { glyd_bar_sync(id, THREADS / 32); }
+template <int THREADS> __device__ __forceinline__ void bar_arrive(int id) { glyd_bar_come(id); }
+__device__ __forceinline__ void bar_init() { glyd_bar_init(); }
 #else
+__device__ __forceinline__ void bar_init() {}
 __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, int bytes) {
 #if defined(GLYD_TURING)
     glyd_cp16(dst, src, bytes != 0);
@@ -3349,6 +3350,7 @@ __device__ __forceinline__ void attn_body(const AttnParams P) {
     const int np = fst < len ? ((len + 15) >> 4) - ps : 0;   // the pages attended to
     const int sb = plan_splits(np, P.splits, P.ppc_min, P.pfloor);  // the CTAs this sequence has: past them, no partial (the combine reads sb of them)
     if (split >= sb) return;
+    if constexpr (HALVES >= 2) bar_init();
     const int ppc = (np + sb - 1) / sb;
     const int p0 = ps + min(np, split * ppc), p1 = ps + min(np, split * ppc + ppc);
     const int G = P.G;
@@ -3407,7 +3409,7 @@ __device__ __forceinline__ void attn_body(const AttnParams P) {
             __shared__ float4 s_x[2][NW][32];
             s_x[par][warp][lane] = make_float4(s[0], s[1], s[2], s[3]);
 #if defined(__HIP_PLATFORM_AMD__)
-            __trap();  // (no named barriers on RDNA: heads of 256 channels and more are CUDA's alone)
+            glyd_bar_sync(1 + pw, HALVES);
 #else
             asm volatile("bar.sync %0, %1;" ::"r"(1 + pw), "r"(HALVES * 32) : "memory");  // (the page's warps alone; a buffer is written again two pages on, after the warps have passed the next barrier)
 #endif
@@ -6498,6 +6500,7 @@ __device__ __forceinline__ void mma_gemm_big_body(Fmt f, int64_t O, int64_t K, i
     extern __shared__ uint4 smem[];  // X's tiles [NB][TM rows][8 16-byte chunks, swizzled], then W's [NB][B_UINT4]
     __shared__ uint32_t tab[Fmt::kTable ? 256 : 1];
     if constexpr (Fmt::kTable) fill_groups(tab);
+    bar_init();
     __syncthreads();
     const uint32_t a_base = (uint32_t)__cvta_generic_to_shared(smem);
     uint4* Bs = smem + NB * C::A_BYTES / 16;
@@ -7030,6 +7033,7 @@ __device__ __forceinline__ void mma_gemm_sk_body(Fmt f, int64_t O, int64_t K, in
     __shared__ uint32_t tab[Fmt::kTable ? 256 : 1];
     __shared__ int last;
     if constexpr (Fmt::kTable) fill_groups(tab);
+    bar_init();
     __syncthreads();
     const uint32_t a_base = (uint32_t)__cvta_generic_to_shared(smem);
     uint4* Bs = smem + NB * C::A_BYTES / 16;

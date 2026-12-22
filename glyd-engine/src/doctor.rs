@@ -280,7 +280,7 @@ impl Facts {
             listeners: listeners(),
             hub_models,
             packed_models,
-            hip: cfg!(glyd_hip),
+            hip: crate::vendor::AMD,
             wddm,
             memlock: crate::os::lock_limit(),
             topology,
@@ -381,13 +381,6 @@ const PROXY_FIX: &str = "Set it to the proxy's address: HTTPS_PROXY=http://HOST:
 const CA_FIX: &str =
     "Name a PEM file of certificates (BEGIN CERTIFICATE blocks) in SSL_CERT_FILE, or a folder of them in SSL_CERT_DIR; unset a variable that names nothing";
 
-/// The fix of a GPU library that does not load: a CUDA build loads one only where GLYD_GPU_LIB names it (its kernels are its own); an AMD build's
-/// operations are the library's still.
-#[cfg(not(glyd_hip))]
-const LIBRARY_FIX: &str = "Unset GLYD_GPU_LIB, which names a GPU library that does not load: the engine runs its own kernels without one";
-#[cfg(glyd_hip)]
-const LIBRARY_FIX: &str = "bash gpu/build_lib_hip.sh target/release, or GLYD_GPU_LIB=/path/to/libglyd_gpu_hip.so";
-
 pub const MATRIX: &[Failure] = &[
     Failure {
         class: "no NVIDIA driver, or no GPU visible to the process",
@@ -396,7 +389,7 @@ pub const MATRIX: &[Failure] = &[
     },
     Failure { class: "GPU older than Turing", check: "gpu-age", fix: "Nothing on this card: T4, RTX 20 series and later, A10, A100, L4, L40S and H100 run" },
     Failure { class: "driver older than the engine's kernels", check: "driver", fix: "Update the NVIDIA driver to the version `glyd doctor` names (sudo ubuntu-drivers install, then reboot)" },
-    Failure { class: "GPU library not found", check: "gpu-library", fix: LIBRARY_FIX },
+    Failure { class: "GPU library not found", check: "gpu-library", fix: "Unset GLYD_GPU_LIB, which names a GPU library that does not load: the engine runs its own kernels without one" },
     Failure {
         class: "AMD or Apple GPU, or an Arm computer",
         check: "machine",
@@ -485,14 +478,13 @@ pub fn checks(f: &Facts) -> Vec<Check> {
                 "GPU",
                 Status::Ok,
                 format!(
-                    "{} (compute capability {}.{}), {} free of {}; the driver runs CUDA {}.{}",
+                    "{} (compute capability {}.{}), {} free of {}; the driver runs {}",
                     g.name,
                     g.cc.0,
                     g.cc.1,
                     gib(g.free),
                     gib(g.total),
-                    g.driver / 1000,
-                    g.driver % 1000 / 10
+                    crate::vendor::runs(g.driver)
                 ),
                 None,
             ));
@@ -505,7 +497,12 @@ pub fn checks(f: &Facts) -> Vec<Check> {
                     "driver",
                     "driver",
                     Status::Ok,
-                    format!("CUDA {}.{}, the engine needs {}", g.driver / 1000, g.driver % 1000 / 10, machine::driver_need(g.cc)),
+                    // (which ROCm an AMD build needs is said by its kernels' package, "Kernels" below)
+                    if f.hip {
+                        crate::vendor::runs(g.driver)
+                    } else {
+                        format!("{}, the engine needs {}", crate::vendor::runs(g.driver), machine::driver_need(g.cc))
+                    },
                     None,
                 )),
             }
@@ -557,6 +554,8 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     }
     match &f.cublas {
         Some(p) => v.push(check("cublas", "cuBLAS", Status::Ok, format!("found ({p}): long prompts run through it"), None)),
+        // (NVIDIA's library: nothing an AMD GPU's owner could install)
+        None if f.hip => {}
         None => v.push(check(
             "cublas",
             "cuBLAS",
@@ -570,13 +569,13 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     let cuda_seen = main.is_some() && !f.hip;
     v.push(match (&main, &refusal) {
         (Some(g), None) if cuda_seen => {
-            check("backend-cuda", "backend CUDA", Status::Ok, format!("detected (driver CUDA {}.{}), accepted", g.driver / 1000, g.driver % 1000 / 10), None)
+            check("backend-cuda", "backend CUDA", Status::Ok, format!("detected (driver {}), accepted", crate::vendor::runs(g.driver)), None)
         }
         (Some(g), Some(r)) if cuda_seen => check(
             "backend-cuda",
             "backend CUDA",
             Status::Note,
-            format!("detected (driver CUDA {}.{}), rejected: {}", g.driver / 1000, g.driver % 1000 / 10, r.what),
+            format!("detected (driver {}), rejected: {}", crate::vendor::runs(g.driver), r.what),
             Some(&r.fix),
         ),
         _ => check("backend-cuda", "backend CUDA", Status::Note, "not detected", None),
