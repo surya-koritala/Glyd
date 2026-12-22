@@ -134,6 +134,24 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   earlier revision, where they have a list too) from them and only the rest from the network, says how much that was, and holds the file to the Hub's SHA-256
   as ever. Another owner's packs are not looked at: what a download leaves out tells the server what is here. It guards against a file cut, changed or
   damaged on its way, not against its publisher: it is no signature.
+- `--share-weights` (`glyd serve`) gives the model's files to other computers that load the same model, so that ten new servers read them from one that runs and not
+  from the Hub or a bucket ten times. `GET /v1/glyd/weights/FILE` answers ranges of the model's own files and of nothing else on the computer: what the GPU
+  holds as the file has it (a pack's matrices) is read back from the GPU's memory, the rest (headers, small tensors, whatever this server holds elsewhere or
+  packed itself) from the files. `GET /v1/glyd/weights` lists them, with `on_gpu_bytes` and the bytes given so far from the GPU and from files. A new server
+  reads them two ways, both with `--load-mode stream`:
+  - by a broker: `glyd broker` keeps which servers have which model and no weights. The servers say it with `--share-weights --weights-broker
+    http://HOST:11435`, and say it again every 30 seconds (one that is silent for 90 is forgotten); where a server listens on every address, `--weights-address
+    http://HOST:PORT` is how others reach it. `glyd serve ORG/NAME:kestrel --load-mode stream --weights-broker http://HOST:11435` then reads each piece from one
+    of those servers in turn, and from the model's own place where none has it. This is for a model with a list of its pieces (`glyd.chunks.json`, below): the list
+    comes from the model's own place, its SHA-256 is the model's name at the broker, and every piece is held to it. A server that gives a wrong byte is asked no
+    more, one that fails three times neither, and the start's `Read` line says how much came from servers.
+  - by the address of one server, with no broker: `glyd serve http://HOST:PORT/v1/glyd/weights --load-mode stream`. That server is then the model's own place, its
+    word is taken for the files, and with it gone the load stops.
+
+  All of them are given one key, `GLYD_WEIGHTS_KEY` in the environment: the route takes that key and not the server's API key, a server or a broker on an
+  address that other computers reach is refused without it, and it is sent to the servers the broker names and to no other host. Over plain `http` the key and the
+  weights can be read on the way: use a private network, or TLS on the servers (`--tls-cert`). The bytes go from the GPU through the two computers' memory
+  and the network between them. Not with `--with` (two models).
 - `glyd fit` says what each mode leaves: the bytes the driver pins, the bytes `lock` locks, and what stays in the page cache (`fit --json`'s `load`:
   `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). Two numbers, and they do not overlap: `pinned_bytes` is the
   host tier's experts and dense layers, which the driver page-locks in every mode; `locked_bytes` is what the mode `lock` locks (`lockable_bytes`, the files
@@ -419,6 +437,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /v1/glyd/status` | yes | the chat pages' live numbers: what the engine is doing, the requests running and waiting, the tokens written a second, the GPU, CPU and RAM (see The chat page); and `capacity`, how many more sequences fit now (see Operations) |
 | `POST /v1/glyd/kv/save`, `/v1/glyd/kv/restore` | yes | a conversation's KV blocks saved to a file and restored from one; the account's own (this computer's address and its secret in X-Glyd-Auth; see A conversation's KV blocks in a file) |
 | `POST /v1/glyd/capacity/benchmark` | yes | a self-benchmark that fills the capacity profile (`capacity.profile` in `/v1/glyd/status`); the account's own (see Capacity) |
+| `GET /v1/glyd/weights`, `/v1/glyd/weights/FILE` | the weights' own (`GLYD_WEIGHTS_KEY`) | the model's files for another computer that loads it, by ranges (`--share-weights`; 404 without it) |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
 | `GET /stats` | no | the scheduler's counts, its steps' figures (`step`) and the sequences sent back by why (`sent_back`): see Operations |
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |

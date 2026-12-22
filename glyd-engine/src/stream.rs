@@ -12,12 +12,17 @@
 //! A downloaded file is held to the SHA-256 the Hub lists, which takes the whole file in its order. A range is held to the pack's own list of its pieces'
 //! hashes, where the model has one (src/chunks.rs); else to its length and its connection's certificate alone.
 //!
+//! With `--weights-broker URL` the servers that hold the same pack are asked first (#450, src/broker.rs): each piece from one of them in turn, out of its GPU's
+//! memory (src/server/share.rs), and from the model's own place where none has it. Only for a model with a list of its pieces, which comes from that place: a
+//! server whose piece does not match, or does not come, is not asked again.
+//!
 //! What a stream does not do: what runs from the files after the load needs the files. A table read by rows, experts kept on the disk and a quantized
 //! checkpoint's decoded directory are refused (`refusal`).
 
 use crate::bucket::Bucket;
 use crate::chunks::{self, cut, tensors, Hash, HEADER};
 use crate::hub::{self, Entry, Hub, HubError, Remote};
+use crate::server::share;
 use crate::ui::{fmt_time, gb, Done, Refusal, Ui};
 use crate::weights::Layout;
 use glyd_gpu::safetensors::{self, INDEX_NAMES, ONE_FILE};
@@ -103,7 +108,17 @@ impl Place {
         }
         let (base, query) = model.split_once('?').map_or((model, String::new()), |(b, q)| (b, format!("?{q}")));
         let base = base.strip_suffix("/config.json").unwrap_or(base).trim_end_matches('/').to_string();
+        // (a server of Glyd's that shares its model's files: asked with the key they are shared under)
+        if let Some(server) = base.strip_suffix(share::PATH).filter(|s| crate::broker::is_address(s)) {
+            return Ok(Some(Place::shared(base.clone(), server, share::key())));
+        }
         Ok(Some(Place::Web { hub: Hub::from_env(), base, query }))
+    }
+
+    /// The files a server at `address` shares, at `base`.
+    fn shared(base: String, address: &str, key: Option<String>) -> Place {
+        let hub = Hub::new(address, key, PathBuf::new(), chunks::PIECE, 1);
+        Place::Web { hub, base, query: String::new() }
     }
 
     /// The model's files, those the engine reads: the small ones and the weight files.
@@ -239,9 +254,50 @@ struct Kept {
     bytes: Mutex<Option<Arc<Vec<u8>>>>,
 }
 
+/// A server that holds the same pack: its address, how often it failed, and the bytes it gave.
+struct Peer {
+    address: String,
+    place: Place,
+    failed: AtomicUsize,
+    gave: AtomicU64,
+}
+
+/// A server that failed this often is not asked again.
+const FAILS: usize = 3;
+
+impl Peer {
+    /// The server at `address`, its files asked for with the key weights are shared under, which goes to it alone (`Hub::token_goes`).
+    fn at(address: &str, key: Option<String>) -> Peer {
+        let base = format!("{}{}", address.trim_end_matches('/'), share::PATH);
+        Peer { address: address.to_string(), place: Place::shared(base, address, key), failed: AtomicUsize::new(0), gave: AtomicU64::new(0) }
+    }
+
+    /// Bytes `a .. a + out.len()` of the file `path`, by one request: where it fails, the next place is asked and not this one again.
+    fn read(&self, path: &str, a: u64, out: &mut [u8]) -> Result<(), String> {
+        let Place::Web { hub, .. } = &self.place else { return Err("not a server".into()) };
+        let got = hub.range_at(&self.place.url(path), a, a + out.len() as u64).map_err(|e| e.to_string())?;
+        if got.len() != out.len() {
+            return Err(format!("{} of {} bytes came", got.len(), out.len()));
+        }
+        out.copy_from_slice(&got);
+        Ok(())
+    }
+
+    /// It failed, for `why`; `wrong`: it gave other bytes than the pack's, and is asked no more at all.
+    fn fails(&self, wrong: bool, why: &str) {
+        let before = self.failed.fetch_add(if wrong { FAILS } else { 1 }, Ordering::Relaxed);
+        if before < FAILS && (wrong || before + 1 == FAILS) {
+            eprintln!("glyd: {} is asked for no more weights: {why}", self.address);
+        }
+    }
+}
+
 /// A model read from where its files are.
 pub struct Streamed {
     place: Place,
+    /// The servers asked before it, and the turn of the next.
+    peers: Vec<Peer>,
+    turn: AtomicUsize,
     /// The model as it was given, and the bytes of its weight files.
     name: String,
     total: u64,
@@ -333,8 +389,19 @@ impl Streamed {
     /// Piece `c` of file `f`, held to its hash where the model has one: asked for once more where it is another's, then refused.
     fn whole(&self, f: usize, c: usize, out: &mut [u8]) -> Result<(), HubError> {
         let w = &self.files[f];
+        if let (Some(peer), Some(h)) = (self.peer(), &w.hashes) {
+            let got = self.ask(out.len(), || peer.read(&w.path, w.starts[c], out));
+            match got {
+                Ok(()) if h[c] == chunks::hash(out) => {
+                    peer.gave.fetch_add(out.len() as u64, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Ok(()) => peer.fails(true, "the bytes it gave are not the pack's"),
+                Err(e) => peer.fails(false, &e),
+            }
+        }
         for _ in 0..2 {
-            self.ask(f, w.starts[c], out)?;
+            self.ask(out.len(), || self.place.range(&w.path, w.size, w.starts[c], out))?;
             if w.hashes.as_ref().is_none_or(|h| h[c] == chunks::hash(out)) {
                 return Ok(());
             }
@@ -343,8 +410,14 @@ impl Streamed {
         Err(HubError::Other(format!("{}: bytes {a} to {b} do not match the SHA-256 in {}: the file was changed or damaged", w.path, chunks::FILE)))
     }
 
-    /// One request, once fewer than `requests` are in flight.
-    fn ask(&self, f: usize, a: u64, out: &mut [u8]) -> Result<(), HubError> {
+    /// The server whose turn it is, of those still asked.
+    fn peer(&self) -> Option<&Peer> {
+        let still: Vec<&Peer> = self.peers.iter().filter(|p| p.failed.load(Ordering::Relaxed) < FAILS).collect();
+        (!still.is_empty()).then(|| still[self.turn.fetch_add(1, Ordering::Relaxed) % still.len()])
+    }
+
+    /// One request, once fewer than `requests` are in flight: `of` reads `n` bytes.
+    fn ask<E>(&self, n: usize, of: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
         self.began.get_or_init(Instant::now);
         {
             let mut free = self.free.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,13 +426,12 @@ impl Streamed {
             }
             *free -= 1;
         }
-        let w = &self.files[f];
-        let r = self.place.range(&w.path, w.size, a, out);
+        let r = of();
         *self.free.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         self.free.1.notify_one();
         r?;
         self.asked.fetch_add(1, Ordering::Relaxed);
-        let read = self.read.fetch_add(out.len() as u64, Ordering::Relaxed) + out.len() as u64;
+        let read = self.read.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
         if let Ok(mut said) = self.said.try_lock() {
             if said.elapsed() >= Duration::from_secs(10) {
                 *said = Instant::now();
@@ -400,8 +472,18 @@ pub fn read_line(dir: &Path) -> Option<String> {
     let s = opened(dir)?;
     let took = s.began.get().map_or(0.0, |t| t.elapsed().as_secs_f64());
     let held = if s.files.iter().all(|f| f.hashes.is_some()) { ", every piece held to its SHA-256" } else { "" };
+    let gave: Vec<u64> = s.peers.iter().map(|p| p.gave.load(Ordering::Relaxed)).filter(|&n| n > 0).collect();
+    let peers = match gave.len() {
+        0 => String::new(),
+        n => format!(
+            " ({} of it from {n} server{} that hold{} the same pack)",
+            gb(gave.iter().sum()),
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "s" } else { "" }
+        ),
+    };
     Some(format!(
-        "Read {} of {} from {} in {}{held}; nothing of its weights is on this disk.",
+        "Read {} of {} from {}{peers} in {}{held}; nothing of its weights is on this disk.",
         gb(s.read.load(Ordering::Relaxed)),
         gb(s.total),
         s.name,
@@ -432,8 +514,55 @@ pub fn unmade(dir: &str, what: &str) -> Option<Refusal> {
     ))
 }
 
+/// Finds the servers that hold a pack, by the text of its list of pieces and one weight file of it: none are looked for where there is no broker to ask.
+type Others<'a> = Option<&'a dyn Fn(&[u8], &Listed) -> Vec<Peer>>;
+
+/// The broker of `--weights-broker`, where one is given.
+fn broker_of(a: &crate::args::Args) -> Option<&str> {
+    a.flag("weights-broker").filter(|b| !b.is_empty())
+}
+
+/// The servers that hold the pack whose list of its pieces is `list`, as the broker names them, that answer with its file `one`: what the line about them says.
+fn peers_of(broker: &str, key: Option<&str>, list: &[u8], one: &Listed) -> Vec<Peer> {
+    let pack: String = chunks::hash(list).iter().map(|b| format!("{b:02x}")).collect();
+    let all = match crate::broker::holders(broker, &pack) {
+        Ok(all) => all,
+        Err(e) => {
+            eprintln!("glyd: the broker at {broker} names no servers ({e}); the weights are read from the model's own place");
+            return Vec::new();
+        }
+    };
+    let there = |address: &String| {
+        let p = Peer::at(address, key.map(str::to_string));
+        let found = match &p.place {
+            Place::Web { hub, .. } => hub.size_at(&p.place.url(&one.path)),
+            _ => Ok(None),
+        };
+        match found {
+            Ok(Some(n)) if n == one.size => Some(p),
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("glyd: {address} holds the pack and does not answer ({e})");
+                None
+            }
+        }
+    };
+    let found: Vec<Peer> = std::thread::scope(|s| {
+        let asked: Vec<_> = all.iter().map(|a| s.spawn(|| there(a))).collect();
+        asked.into_iter().filter_map(|t| t.join().ok().flatten()).collect()
+    });
+    eprintln!(
+        "glyd: {} server{} hold{} this pack: its weights are read from {} first",
+        found.len(),
+        if found.len() == 1 { "" } else { "s" },
+        if found.len() == 1 { "s" } else { "" },
+        if found.len() == 1 { "it" } else { "them" }
+    );
+    found
+}
+
 /// The files of a place made a directory of `root` (`streamed/KEY/STEM`, KEY of the bytes in it) whose weight files are read from there: the directory.
-fn open_in(root: &Path, place: Place, name: &str, stem: &str, small: Vec<Listed>, weights: Vec<Listed>) -> Done<PathBuf> {
+fn open_in(root: &Path, place: Place, name: &str, stem: &str, small: Vec<Listed>, weights: Vec<Listed>, others: Others) -> Done<PathBuf> {
     if weights.is_empty() {
         return Err(Refusal::unsupported(
             format!("{name} has no safetensors files, and --load-mode stream reads no other"),
@@ -512,8 +641,19 @@ fn open_in(root: &Path, place: Place, name: &str, stem: &str, small: Vec<Listed>
         })
         .collect::<Done<Vec<Weights>>>()?;
     let requests = crate::tune!("GLYD_DOWNLOAD_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(REQUESTS);
+    // (each piece of theirs is held to the list, which came from the model's own place: with no list there is nothing to hold them to)
+    let peers = match (others, small.iter().position(|f| f.path == chunks::FILE)) {
+        (Some(find), Some(i)) => find(&texts[i], &weights[0]),
+        (Some(_), None) => {
+            eprintln!("glyd: {name} has no {}, the list a server's pieces are held to: no other server is asked for its weights", chunks::FILE);
+            Vec::new()
+        }
+        (None, _) => Vec::new(),
+    };
     let streamed = Arc::new(Streamed {
         place,
+        peers,
+        turn: AtomicUsize::new(0),
         name: name.to_string(),
         total: weights.iter().map(|w| w.size).sum(),
         files,
@@ -576,20 +716,20 @@ fn unread(name: &str, e: HubError) -> Refusal {
 }
 
 /// The Hub repo `repo` streamed, its files as `plan` listed them (`store::plan_on`): its directory.
-fn open_repo(root: &Path, plan: (Hub, Remote, Vec<Entry>), name: &str, ui: &RefCell<Ui>) -> Done<PathBuf> {
+fn open_repo(root: &Path, plan: (Hub, Remote, Vec<Entry>), name: &str, others: Others, ui: &RefCell<Ui>) -> Done<PathBuf> {
     let (hub, remote, wanted) = plan;
     let listed = |e: &Entry| Listed { path: e.path.clone(), size: e.size };
     let (weights, small): (Vec<_>, Vec<_>) = wanted.iter().map(listed).partition(|f| f.path.ends_with(".safetensors"));
     let license = crate::license::line(&remote.repo, &remote.license, hub.endpoint());
     let stem = crate::levels::short_name(&remote.repo);
-    let dir = open_in(root, Place::Hub { hub, remote, at: Mutex::new(HashMap::new()) }, name, &stem, small, weights)?;
+    let dir = open_in(root, Place::Hub { hub, remote, at: Mutex::new(HashMap::new()) }, name, &stem, small, weights, others)?;
     ui.borrow_mut().line(&license);
     Ok(dir)
 }
 
 /// The pre-packed repo of the model streamed in `model` (its directory here) at `level`, streamed in its place: None where `model` is not streamed from a repo
 /// of the Hub, or the Hub has no such repo.
-pub fn packed(model: &str, level: Layout, ui: &RefCell<Ui>) -> Done<Option<PathBuf>> {
+pub fn packed(a: &crate::args::Args, model: &str, level: Layout, ui: &RefCell<Ui>) -> Done<Option<PathBuf>> {
     let Some(repo) = opened(Path::new(model)).and_then(|s| s.place.repo().map(str::to_string)) else { return Ok(None) };
     let level = crate::levels::name_of(level);
     let packed = crate::levels::packed_repo(&repo, level);
@@ -597,12 +737,14 @@ pub fn packed(model: &str, level: Layout, ui: &RefCell<Ui>) -> Done<Option<PathB
         return Ok(None);
     }
     let Some(plan) = crate::store::hub_plan_packed(&packed, level, ui)? else { return Ok(None) };
-    open_repo(&crate::store::cache_root(), plan, &packed, ui).map(Some)
+    let broker = broker_of(a);
+    let find = |list: &[u8], one: &Listed| peers_of(broker.unwrap_or(""), share::key().as_deref(), list, one);
+    open_repo(&crate::store::cache_root(), plan, &packed, broker.is_some().then_some(&find), ui).map(Some)
 }
 
 /// MODEL as the directory it is streamed through, the name it is said by (an address without what follows its `?`, which may be a signature) and its level's
 /// tag (`:kestrel`; empty where it has none); None where its files are on this computer, which are then read from here.
-fn resolve(model: &str, ui: &RefCell<Ui>) -> Done<Option<(String, String, String)>> {
+fn resolve(model: &str, others: Others, ui: &RefCell<Ui>) -> Done<Option<(String, String, String)>> {
     let root = crate::store::cache_root();
     let (path, tag) = match crate::levels::split_tag(model) {
         (p, Some(_)) if crate::levels::parse(model, false).is_ok() => (p, &model[p.len()..]),
@@ -618,10 +760,10 @@ fn resolve(model: &str, ui: &RefCell<Ui>) -> Done<Option<(String, String, String
             ui.borrow_mut().status("Reading the model's details...");
             let (small, weights) = place.list().map_err(|e| unread(&name, e))?;
             let stem: String = crate::levels::short_name(&name).chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
-            (open_in(&root, place, &name, if stem.is_empty() { "model" } else { &stem }, small, weights)?, name)
+            (open_in(&root, place, &name, if stem.is_empty() { "model" } else { &stem }, small, weights, others)?, name)
         }
         None if Path::new(path).exists() || glyd_gpu::save::Source::find(path).is_ok() => return Ok(None),
-        None => (open_repo(&root, crate::store::hub_plan_as(path, ui, true)?, path, ui)?, path.to_string()),
+        None => (open_repo(&root, crate::store::hub_plan_as(path, ui, true)?, path, others, ui)?, path.to_string()),
     };
     Ok(Some((dir.display().to_string(), name, tag.to_string())))
 }
@@ -648,8 +790,10 @@ pub fn resolve_args(a: &mut crate::args::Args) -> Option<i32> {
     }
     let model = a.pos.get(1)?.clone();
     let ui = RefCell::new(Ui::new());
+    let broker = broker_of(a);
+    let find = |list: &[u8], one: &Listed| peers_of(broker.unwrap_or(""), share::key().as_deref(), list, one);
     let made = match a.flag("load-mode").and_then(crate::load_mode::Mode::parse) == Some(crate::load_mode::Mode::Stream) {
-        true => resolve(&model, &ui),
+        true => resolve(&model, broker.is_some().then_some(&find), &ui),
         false => address_refusal(&model).map_or(Ok(None), Err),
     };
     match made {
@@ -691,7 +835,7 @@ mod tests {
         let remote = hub.list("org/model", "main").unwrap();
         let wanted = hub::wanted(&remote);
         let ui = RefCell::new(Ui::new());
-        let dir = open_repo(&root, (hub, remote, wanted), "org/model", &ui).unwrap();
+        let dir = open_repo(&root, (hub, remote, wanted), "org/model", None, &ui).unwrap();
         assert!(is(&dir) && !is(&root) && dir.ends_with("model"));
 
         let ck = safetensors::Checkpoint::open(&dir).unwrap();
@@ -760,7 +904,7 @@ mod tests {
     fn is_read(place: Place, name: &str, files: &[(String, Vec<u8>)], root: &Path) {
         let (small, weights) = place.list().unwrap();
         assert_eq!((small.len(), weights.len()), (3, 2), "{small:?} {weights:?}");
-        let dir = open_in(root, place, name, "one", small, weights).unwrap();
+        let dir = open_in(root, place, name, "one", small, weights, None).unwrap();
         let ck = safetensors::Checkpoint::open(&dir).unwrap();
         for (tensor, of) in [("a", 2), ("b", 2), ("c", 3)] {
             let (_, t) = ck.get(tensor).unwrap();
@@ -784,7 +928,7 @@ mod tests {
             let (mock, _, root) = hub::tests::mock_with(files);
             let place = Place::of(&format!("http://localhost:{}/store", mock.port)).unwrap().unwrap();
             let (small, weights) = place.list().unwrap();
-            open_in(&root, place, "it", "one", small, weights)
+            open_in(&root, place, "it", "one", small, weights, None)
         };
         let two = "model-00002-of-00002.safetensors";
         let dir = open(&|_| {}).unwrap();
@@ -829,5 +973,66 @@ mod tests {
         let bucket = Bucket::new("s3://bucket/models/one/").unwrap().at(&format!("http://localhost:{}", mock.port), creds);
         is_read(Place::Bucket(bucket), "s3://bucket/models/one", &files, &root);
         assert!(mock.log.lock().unwrap().iter().all(|(path, _, signed)| path.starts_with("/bucket/") && *signed));
+    }
+
+    /// Two servers that hold a pack, and a broker that names them: each gives pieces, under the key alone, and the pack's own place no piece of a tensor; one that
+    /// gives other bytes, and one that is gone, are left, and the model is read whole; a model without a list of its pieces asks no server.
+    #[test]
+    fn a_pack_is_read_from_the_servers_that_hold_it() {
+        let mut files = model();
+        let bare = files.clone();
+        let list = listed(&files).text().into_bytes();
+        files.push((chunks::FILE.into(), list.clone()));
+        let mut wrong = files.clone();
+        let end = wrong[3].1.len() - 9;
+        wrong[3].1[end] ^= 1;
+        let weights = Listed { path: files[2].0.clone(), size: files[2].1.len() as u64 };
+        let at = |port: u16| format!("http://127.0.0.1:{port}");
+        let key = || Some("K".to_string());
+        let (one, _, _one) = hub::tests::mock_with(files.clone());
+        let (two, _, _two) = hub::tests::mock_with(files.clone());
+        let (bad, _, _bad) = hub::tests::mock_with(wrong);
+        // what a load read of the servers `peers`, and what of the pack's own place: the ranges asked past the headers
+        let read = |peers: &[(u16, Option<String>)]| {
+            let (origin, _, root) = hub::tests::mock_with(files.clone());
+            let place = Place::of(&format!("http://localhost:{}/store", origin.port)).unwrap().unwrap();
+            let (small, w) = place.list().unwrap();
+            let find = |_: &[u8], _: &Listed| peers.iter().map(|(p, k)| Peer::at(&at(*p), k.clone())).collect();
+            let s = opened(&open_in(&root, place, "it", "one", small, w, Some(&find)).unwrap()).unwrap();
+            origin.log.lock().unwrap().clear();
+            for (f, w) in s.files.iter().enumerate() {
+                for c in 1..w.starts.len() - 1 {
+                    let mut out = vec![0; (w.starts[c + 1] - w.starts[c]) as usize];
+                    s.whole(f, c, &mut out).unwrap();
+                    assert!(out == files[f + 2].1[w.starts[c] as usize..w.starts[c + 1] as usize], "file {f}, piece {c}");
+                }
+            }
+            let asked = origin.log.lock().unwrap().len();
+            (s.peers.iter().map(|p| p.gave.load(Ordering::Relaxed)).collect::<Vec<u64>>(), asked)
+        };
+        let (gave, origin) = read(&[(one.port, key()), (two.port, key())]);
+        assert!(gave.iter().all(|&n| n > 0) && origin == 0, "{gave:?}, {origin} from its own place");
+        assert!(one.log.lock().unwrap().iter().all(|(path, range, auth)| path.starts_with(share::PATH) && range.is_some() && *auth));
+        // (one whose bytes are not the pack's, then one nobody answers at)
+        let (gave, origin) = read(&[(bad.port, key())]);
+        assert!(gave[0] > 0 && origin >= 1, "{gave:?}, {origin}");
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (gave, origin) = read(&[(gone, key()), (one.port, key())]);
+        assert!(gave[0] == 0 && gave[1] > 0 && origin >= 1, "{gave:?}, {origin}");
+
+        // the broker names those that hold this pack; one that has not the file, or does not answer, is not among them
+        let broker = crate::broker::tests::started(None);
+        let pack: String = chunks::hash(&list).iter().map(|b| format!("{b:02x}")).collect();
+        for port in [one.port, gone] {
+            crate::broker::tests::tell(&broker, &pack, &at(port));
+        }
+        let named = peers_of(&broker, Some("K"), &list, &weights);
+        assert_eq!(named.iter().map(|p| p.address.clone()).collect::<Vec<_>>(), [at(one.port)]);
+        assert!(peers_of(&broker, Some("K"), b"another's", &weights).is_empty() && peers_of(&at(gone), Some("K"), &list, &weights).is_empty());
+        let (origin, _, root) = hub::tests::mock_with(bare);
+        let place = Place::of(&format!("http://localhost:{}/store", origin.port)).unwrap().unwrap();
+        let (small, w) = place.list().unwrap();
+        let dir = open_in(&root, place, "bare", "one", small, w, Some(&|list, one| peers_of(&broker, Some("K"), list, one))).unwrap();
+        assert!(opened(&dir).unwrap().peers.is_empty());
     }
 }

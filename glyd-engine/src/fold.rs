@@ -3296,6 +3296,7 @@ fn test_packs(rows: usize, cols: usize, next: &mut impl FnMut() -> u64) -> Vec<(
         words: Words::Tiered { blocks: 0, block_base: 0, tiers: p.tiers },
         rows,
         cols,
+        from: Default::default(),
     };
     let t12 = gp::pack_twelve(&w, rows, cols);
     let twelve = Packed {
@@ -3305,6 +3306,7 @@ fn test_packs(rows: usize, cols: usize, next: &mut impl FnMut() -> u64) -> Vec<(
         words: Words::Twelve { exc: 0, exc_base: 0, sym: t12.sym },
         rows,
         cols,
+        from: Default::default(),
     };
     let packs: Vec<(&str, Option<Packed>)> = vec![
         ("tiered", Some(tiered(gp::pack_tiered(&w, rows, cols)))),
@@ -4181,6 +4183,7 @@ fn moe_check(dev: &crate::dev::Dev, lib: &crate::ffi::Lib) -> Result<(usize, Vec
         words: Words::Tiered { blocks: 0, block_base: 0, tiers: places.tiers },
         rows: (e * o) as usize,
         cols: kk,
+        from: Default::default(),
     })?;
     for t in [1i64, 4, 17, 33, 64, 300] {
         let k = 2i64;

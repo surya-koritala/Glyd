@@ -220,7 +220,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("first-token-target", "X", "a time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with --max-queued-tokens the lower; past it 503").model("none").on(&["serve", "service"]),
     Flag::new("frequency-penalty", "X", "the default frequency_penalty of a request that names none").model("0").on(&["run", "serve", "batch", "service"]),
     Flag::new("goal", "WORD", "what the plan is for, where no level is named: latency (the level predicted fastest for one user), throughput (the fastest that holds every user in GPU memory) or max-context (the longest context)").model("the highest level that loads").on(&["run", "serve", "fit"]),
-    Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1").on(&["run", "serve", "service", "connect"]),
+    Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1").on(&["run", "serve", "service", "connect", "broker"]),
     Flag::new("host-margin", "GIB", "the computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things").global("6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB").on(&["run", "serve", "batch", "service", "fit", "preflight", "prepare"]),
     Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free").on(&["run", "serve", "batch", "fit", "preflight", "prepare", "bench"]),
     Flag::new("image-fetch-timeout", "SECS", "the most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it").model("30").on(&["serve", "service"]),
@@ -275,7 +275,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none").on(&["serve"]),
     Flag::new("platform-answer-bytes", "N", "the most bytes one request on a managed platform's route (a Vertex prediction, a KServe inference) may hold of its answers, counted as they are made: past it 400, and a client's requests hold at most 4 times it, all of them 16 times").model("33554432 (32 MiB)").on(&["serve"]),
     Flag::new("platform-routes", "LIST", "a managed platform's routes beside the API, between commas: vertex (its prediction and health routes: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on. A platform named gives the port the server listens on where --port is not given: vertex AIP_HTTP_PORT, kserve PORT, SAGEMAKER_BIND_TO_PORT wherever it is set, else 8080").model("none").on(&["serve"]),
-    Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service").on(&["run", "serve", "ps", "stop", "kv", "service", "bench", "connect"]),
+    Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service, 11435 for glyd broker").on(&["run", "serve", "ps", "stop", "kv", "service", "bench", "connect", "broker"]),
     Flag::new("prefill-schedule-interval", "N", "prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token").model("1 (every round)").on(&["serve", "service"]),
     Flag::new("presence-penalty", "X", "the default presence_penalty of a request that names none").model("0").on(&["run", "serve", "batch", "service"]),
     Flag::new("priority-scheduling-preemption-threshold", "N", "with --scheduling-policy priority, a request that finds no place has the least preferred running one sent back for it (to go on later, its stream whole) where its priority is lower by more than N (SGLang's flag)").model("none (only for room)").on(&["serve", "service"]),
@@ -292,6 +292,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("samplers", "LIST", "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last)").also(&["sampling-seq", "sampler-seq"]).model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc (the preset glyd)").on(&["run", "serve", "batch", "service"]),
     Flag::new("scheduling-policy", "POLICY", "the order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first").model("fcfs").on(&["serve", "service"]),
     Flag::new("served-model-name", "NAME[,NAME...]", "the name the model is served by, in place of the one it was given: in every answer, the model list and /v1/glyd/info; names after the first are listed as other names of it").model("the model as given").on(&["serve"]),
+    Flag::new("share-weights", "", "give this model's files to other computers that load it, at /v1/glyd/weights: the packed weights out of the GPU's memory, the rest from the files. They read them with --load-mode stream, by this server's address or from a broker (--weights-broker). The route takes a key of its own, GLYD_WEIGHTS_KEY in the environment, and not the server's API key; an address that other computers reach needs one").on(&["serve"]),
     Flag::new("sleep-idle-seconds", "SECS", "give the GPU memory back once this long has passed with no request, and take it again at the next (llama.cpp's flag); the status routes do not count; -1: never").model("-1 (never)").on(&["serve"]),
     Flag::new("sleep-level", "N", "how deep the server sleeps by itself: 1, its KV cache leaves the GPU; 2, its weights with it, their files held in the computer's memory").model("2; 1 with --lora-dir or --with").on(&["serve"]),
     Flag::new("sleep-memory", "GIB", "the computer's memory that holds the weight files of models unloaded for being idle, so that the next request for one loads it from memory and not the disk (the longest asleep gives way); 0: none").global("0").on(&["service"]),
@@ -313,6 +314,8 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("wait-cap", "SECS", "a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s)").model("none").on(&["serve", "service"]),
     Flag::new("waiting-timeout", "SECS", "a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none").model("0 (none)").on(&["serve", "service"]),
     Flag::new("watchdog-timeout", "SECS", "a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off").model("300, or 20 times the plan's predicted step where that is longer").on(&["serve", "service"]),
+    Flag::new("weights-address", "URL", "this server's address as other computers reach it, told to the broker of --weights-broker: http://HOST:PORT (from --host and --port where they say it)").on(&["serve"]),
+    Flag::new("weights-broker", "URL", "the glyd broker at URL (http://HOST:11435): with --share-weights it is told that this server has the model, and with --load-mode stream it is asked who has it, and the weights are read from those servers first").on(&["run", "serve", "batch"]),
     Flag::new("write-deadline-max", "SECS", "the most seconds the whole of an answer of a stated length may take to write, whatever its length (see --min-read-rate); 0: no ceiling").global("0").on(&["serve"]),
     Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off").on(&["run", "serve", "batch", "prepare"]),
 ];
@@ -574,6 +577,18 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("no-logs", "", "the bundle without the service's logs"),
             Flag::new("report", "", "a short report to share in public: the computer's lines, the MODELs named after it and the latest crash record"),
         ],
+    },
+    Cmd {
+        name: "broker",
+        args: "",
+        summary: "which servers hold which model, for machines that load it from them",
+        detail: "A small server that keeps the addresses of the servers that share their model's files (glyd serve --share-weights --weights-broker URL), and nothing \
+                 of the files. A machine that starts the same model with --load-mode stream --weights-broker URL asks it who has the model, and reads the weights \
+                 out of those servers' GPU memory, each piece held to the SHA-256 in the model's own list of its pieces (glyd.chunks.json). All of them are given \
+                 one key in GLYD_WEIGHTS_KEY, which an address that other computers reach needs. It needs no GPU, and keeps what it knows in its memory: after a \
+                 restart the servers tell it again within a minute.",
+        flags: &[],
+        own: &[],
     },
     Cmd {
         name: "names",
@@ -1623,7 +1638,7 @@ mod tests {
         }
         assert!(refuse_flag("glyd", "ps", &["machine"]).unwrap().contains("Those that take it: fit, doctor, bench."));
         for (command, f, takes) in [
-            ("fit", "port", "run, serve, ps, stop, kv, service, bench, connect"),
+            ("fit", "port", "run, serve, ps, stop, kv, service, broker, bench, connect"),
             ("run", "users", "serve, service, fit, bench, batch"),
             ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench, batch"),
             ("ls", "lora", "serve, batch"),

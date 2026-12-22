@@ -34,6 +34,7 @@ pub const COMMANDS: &[&str] = &[
     "rates",
     "fit",
     "rangeworker",
+    "broker",
     "config",
     "completion",
 ];
@@ -190,6 +191,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         // where the service is running, the chat goes through it (src/service.rs); else a process of its own as before
         Some("run") => std::process::exit(crate::service::attach(&a).unwrap_or_else(|| crate::cli::run(&a))),
         Some("serve") => std::process::exit(crate::cli::serve(&a)),
+        // which servers hold which pack, for machines that load it from them (src/broker.rs)
+        Some("broker") => std::process::exit(crate::broker::cmd(&a)),
         Some("doctor") => std::process::exit(crate::cli::doctor(&a)),
         // what to give a program (Open WebUI, Continue, Claude Code, an SDK) so that it talks to the server that runs here
         Some("connect") => std::process::exit(crate::connect::connect(&a)),

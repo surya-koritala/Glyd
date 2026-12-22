@@ -1514,9 +1514,12 @@ pub(crate) mod tests {
             // (a web server that answers a range with the whole file)
             let b = find(name.split('?').next().unwrap());
             reply(&mut s, if b.is_some() { "200 OK" } else { "404 Not Found" }, "", &b.unwrap_or_default());
-        } else if let Some(name) = path.strip_prefix("/store/").or_else(|| path.strip_prefix("/bucket/models/one/")) {
+        } else if let Some(name) =
+            // (and a server of Glyd's that shares its model's files, under a key)
+            ["/store/", "/bucket/models/one/", "/v1/glyd/weights/"].iter().find_map(|p| path.strip_prefix(p))
+        {
             let Some(mut b) = find(name.split('?').next().unwrap()) else { return reply(&mut s, "404 Not Found", "", b"") };
-            if auth != path.starts_with("/bucket/") {
+            if auth == path.starts_with("/store/") {
                 return reply(&mut s, "400 Bad Request", "", b"the storage got the token, or the bucket no signature");
             }
             if b.is_empty() && range.is_some() {

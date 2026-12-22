@@ -952,6 +952,7 @@ pub fn i4x_check(a: &crate::args::Args) -> Result<()> {
             words: crate::ffi::Words::Tiered { blocks: 0, block_base: 0, tiers: pk.tiers },
             rows,
             cols,
+            from: Default::default(),
         })?;
         let out = Buf::new(rows * cols * 2)?;
         // SAFETY: the pack and the buffer are live and sized for `rows` rows.
