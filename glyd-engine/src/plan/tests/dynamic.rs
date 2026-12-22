@@ -165,7 +165,8 @@ fn the_dynamic_route_plans_by_the_rows_fields() {
                 (mid + 1, hi)
             }
         });
-        let gpu = Target { ordinal: 0, name: "NVIDIA GeForce RTX 4080 SUPER".into(), cc: (8, 9), total: free, free, host: None, cublas: Some(false) };
+        let gpu =
+            Target { ordinal: 0, name: "NVIDIA GeForce RTX 4080 SUPER".into(), cc: (8, 9), total: free, free, host: None, cublas: Some(false), rate: 0.0 };
         let ttable = crate::sizes::Table::from_dir(&tiny).unwrap();
         let v4 = crate::support::row_named("DeepSeek-V4").unwrap();
         let (renamed, bare) = (row("Renamed", v4.route), row("Bare", Route { expert_cache: crate::support::ExpertCache::None, ..v4.route }));

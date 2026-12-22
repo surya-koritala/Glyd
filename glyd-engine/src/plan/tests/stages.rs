@@ -80,6 +80,63 @@ fn the_largest_qwen_release_is_cut_into_stages_at_its_lossy_levels_on_eight_h100
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
 
+/// Layers over GPUs of different speeds (#200): the cuts are those of the least time a token takes through all of them, a faster GPU as full as its room
+/// takes and every GPU a layer at least; GPUs about equally fast, a rate nobody knows and a model one GPU holds are cut by the memory alone, as before.
+#[test]
+fn layers_follow_the_gpus_measured_speed() {
+    use sizing::plan_cuts_at;
+    // (rates in GB a second)
+    let plan_cuts_rated = |per: &[u64], base: u64, room: &[(i32, u64)], rates: &[f64], starts: &[bool]| {
+        sizing::plan_cuts_rated(per, base, room, &rates.iter().map(|r| r * 1e9).collect::<Vec<_>>(), starts)
+    };
+    let per = [10u64; 10];
+    // (100 bytes of layers and 4 of the rest over 90 and 90 bytes of room: half each by the memory; the fast one filled by the speed, first or last)
+    let two = [(0, 90), (1, 90)];
+    assert_eq!(plan_cuts_at(&per, 4, &two, &[]).unwrap(), (vec![5], vec![0, 1]));
+    assert_eq!(plan_cuts_rated(&per, 4, &two, &[1000.0, 250.0], &[]).unwrap(), (vec![8], vec![0, 1]));
+    assert_eq!(plan_cuts_rated(&per, 4, &two, &[250.0, 1000.0], &[]).unwrap(), (vec![2], vec![0, 1]));
+    // (no more than its room, and never the whole model: a cluster's machine keeps a layer)
+    assert_eq!(plan_cuts_rated(&per, 0, &[(0, 95), (1, 90)], &[1000.0, 10.0], &[]).unwrap().0, [9]);
+    assert_eq!(plan_cuts_rated(&per, 0, &[(0, 99), (1, 90)], &[1000.0, 999.0], &[]), plan_cuts_at(&per, 0, &[(0, 99), (1, 90)], &[]));
+    // (two fast ones and a slow one between them: the slow one a layer, the fast two as evenly full as whole layers allow)
+    let (cuts, devices) = plan_cuts_rated(&per, 0, &[(0, 60), (1, 60), (2, 60)], &[1000.0, 200.0, 960.0], &[]).unwrap();
+    assert_eq!(devices, [0, 1, 2]);
+    assert_eq!(cuts[1] - cuts[0], 1);
+    assert!((4..=5).contains(&cuts[0]), "{cuts:?}");
+    // (a stage begins only where one may: layers 3 and 7 here)
+    let starts: Vec<bool> = (0..10).map(|l| [0, 3, 7].contains(&l)).collect();
+    assert_eq!(plan_cuts_rated(&per, 0, &two, &[1000.0, 250.0], &starts).unwrap().0, [7]);
+    // (as before: about equally fast, a rate not known, no rates, one GPU that holds it; and what no cut holds is refused)
+    for rates in [&[1000.0, 900.0][..], &[1000.0, 0.0], &[1000.0, f64::NAN], &[]] {
+        assert_eq!(plan_cuts_rated(&per, 4, &two, rates, &[]), plan_cuts_at(&per, 4, &two, &[]), "{rates:?}");
+    }
+    assert_eq!(plan_cuts_rated(&per, 0, &[(0, 60), (1, 200)], &[1000.0, 100.0], &[]).unwrap(), (vec![], vec![1]));
+    assert_eq!(plan_cuts_rated(&per, 4, &[(0, 40), (1, 40)], &[1000.0, 100.0], &[]), None);
+    // (against every cut there is, on made-up models and GPUs: no cut that fits takes a token less time)
+    let mut seed = 7u64;
+    let mut draw = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    for _ in 0..300 {
+        let per: Vec<u64> = (0..7).map(|_| 1 + draw(20)).collect();
+        let room: Vec<(i32, u64)> = (0..3).map(|d| (d, 20 + draw(40))).collect();
+        let rates = [[100.0, 250.0, 700.0][draw(3) as usize], 400.0, [100.0, 1500.0][draw(2) as usize]];
+        let base = draw(9);
+        let held = |a: usize, b: usize| per[a..b].iter().sum::<u64>() + if a == 0 { base / 2 } else { 0 } + if b == 7 { base - base / 2 } else { 0 };
+        let time = |i: usize, j: usize| held(0, i) as f64 / rates[0] + held(i, j) as f64 / rates[1] + held(j, 7) as f64 / rates[2];
+        let fits = |i: usize, j: usize| held(0, i) <= room[0].1 && held(i, j) <= room[1].1 && held(j, 7) <= room[2].1;
+        let least = (1..6).flat_map(|i| (i + 1..7).map(move |j| (i, j))).filter(|&(i, j)| fits(i, j)).map(|(i, j)| time(i, j)).fold(f64::INFINITY, f64::min);
+        let got = plan_cuts_rated(&per, base, &room, &rates, &[]);
+        match got {
+            Some((c, _)) if c.len() == 2 => assert!(fits(c[0], c[1]) && time(c[0], c[1]) <= least * 1.000001, "{per:?} {room:?} {rates:?}: {c:?}"),
+            // (one GPU holds it whole, or no cut over the three holds it)
+            Some((c, _)) => assert!(c.is_empty() || least.is_infinite(), "{per:?} {room:?} {rates:?}: {c:?}"),
+            None => assert!(least.is_infinite(), "{per:?} {room:?} {rates:?}"),
+        }
+    }
+}
+
 /// A lossy level's stages hold every expert where the GPUs hold them all (`plan_cuts_at`, as the dynamic route cuts a model it holds whole), the experts in
 /// the computer's memory only where they do not; `--split CUTS --devices GPUS` cuts where it says, refused in words where the cuts are not the layers', a GPU
 /// is not the machine's, or a GPU's stages take more than its room; a level whose layers its row does not cut (Gemma 4's) refuses `--split`.
@@ -95,6 +152,7 @@ fn a_lossy_level_is_cut_into_stages_where_one_gpu_does_not_hold_it() {
         free,
         host: Some(64 << 30),
         cublas: None,
+        rate: 0.0,
     };
     let plan = |w: &[&str], devs: &[Target]| {
         sizing::lossy_plan_over(&args(w), "q", crate::weights::Layout::Int6, &c, None, devs[0].free, &devs[0].name, None, Some(64 << 30), devs)
@@ -143,8 +201,16 @@ fn a_lossy_level_is_cut_into_stages_where_one_gpu_does_not_hold_it() {
 fn a_lossy_level_in_stages_holds_a_servers_users() {
     let q = json::parse(&fixture("qwen35_configs.json")).unwrap();
     let c = mc(&json::to_compact(q.get("Qwen/Qwen3.5-35B-A3B").unwrap()));
-    let t =
-        |i: i32| Target { ordinal: i, name: "NVIDIA GeForce RTX 4070".into(), cc: (8, 9), total: 21 << 30, free: 20 << 30, host: Some(64 << 30), cublas: None };
+    let t = |i: i32| Target {
+        ordinal: i,
+        name: "NVIDIA GeForce RTX 4070".into(),
+        cc: (8, 9),
+        total: 21 << 30,
+        free: 20 << 30,
+        host: Some(64 << 30),
+        cublas: None,
+        rate: 0.0,
+    };
     let two = [t(0), t(1)];
     let plan = |w: &[&str]| {
         sizing::lossy_plan_over(&args(w), "q", crate::weights::Layout::Int6, &c, None, 20 << 30, &two[0].name, None, Some(64 << 30), &two)
@@ -350,7 +416,7 @@ fn glm53_stages_begin_where_an_indexer_picks() {
     let firsts: Vec<usize> = (0..78).filter(|&l| starts[l]).collect();
     assert_eq!(firsts, [0, 1, 2].into_iter().chain((6..78).step_by(4)).collect::<Vec<usize>>());
     let room: Vec<(i32, u64)> = (0..8).map(|g| (g, 136_000_000_000)).collect();
-    let (_, cut, _, _) = crate::dynamic::split::fit_table_with(&table, 78, &room, true, false, &[], &starts);
+    let (_, cut, _, _) = crate::dynamic::split::fit_table_with(&table, 78, &room, &[], true, false, &[], &starts);
     let (cuts, devices) = cut.expect("eight GPUs of 136 GB hold it");
     assert!(devices.len() > 1 && cuts.iter().all(|&c| starts[c]), "{cuts:?}");
     // (R12, #232: where its GPUs do not hold it, eight of 80 GB (its 704 GiB with its draft layer, 684 of them its experts), its experts in the expert cache as released (its

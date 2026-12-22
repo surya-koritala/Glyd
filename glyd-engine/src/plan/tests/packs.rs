@@ -58,7 +58,7 @@ fn the_newest_qwen_familys_packs_are_planned_on_16_and_24_gb_cards() {
 
 /// A GPU of `gib` GiB free, numbered `ordinal`, in a computer of `host` bytes free.
 fn free_gpu(ordinal: i32, gib: u64, host: u64) -> Target {
-    Target { ordinal, name: format!("GPU of {gib} GiB"), cc: (8, 9), total: gib << 30, free: gib << 30, host: Some(host), cublas: None }
+    Target { ordinal, name: format!("GPU of {gib} GiB"), cc: (8, 9), total: gib << 30, free: gib << 30, host: Some(host), cublas: None, rate: 0.0 }
 }
 
 /// A codes pack's plan is the one expert-cache rule's (`expert_cache_with` of the pack's source, `codes_experts`, as every other source's): `run`'s places

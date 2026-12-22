@@ -1206,7 +1206,8 @@ fn a_looped_glm_layout_is_planned_with_its_weights_once_and_keys_and_values_a_pa
         crate::sizes::Table { rows: d.names().into_iter().map(row).collect() }
     };
     assert_eq!(format!("{:?}", table_of(&looped).rows), format!("{:?}", table_of(&plain).rows));
-    let gpu = Target { ordinal: 0, name: "NVIDIA GeForce RTX 4090".into(), cc: (8, 9), total: 24 << 30, free: 23 << 30, host: None, cublas: Some(true) };
+    let gpu =
+        Target { ordinal: 0, name: "NVIDIA GeForce RTX 4090".into(), cc: (8, 9), total: 24 << 30, free: 23 << 30, host: None, cublas: Some(true), rate: 0.0 };
     let plan = |text: &str, devs: &[Target], more: &[&str], host: Option<u64>| {
         let w = [&["run", "m", "--context", "4096"][..], more].concat();
         sizing::size_dynamic(&args(&w), "m", &table_of(text), None, &mc(text), "GLM-5.3", devs, host, &|_| false)

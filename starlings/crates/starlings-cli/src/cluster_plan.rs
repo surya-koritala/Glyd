@@ -30,6 +30,8 @@ pub const MAX_GPU_BYTES: u64 = 1 << 40;
 pub const MIN_GPU_BYTES: u64 = GIB;
 /// The most a member's computer may report free: 64 TiB.
 pub const MAX_RAM_BYTES: u64 = 1 << 46;
+/// The most a GPU is taken to read its memory at, in MB a second (100 TB a second).
+pub const MAX_READS: u32 = 100_000_000;
 /// Members of one cluster plan: one stage each (the pipeline's `MAX_STAGES`).
 pub const MAX_MEMBERS: usize = crate::pipeline::MAX_STAGES;
 /// The most of the engine's answer read.
@@ -72,6 +74,10 @@ pub struct Member {
     pub vendor: Vendor,
     #[serde(default)]
     pub unified: bool,
+    /// What its engine measured the GPU to read its memory at, in MB a second; 0 where it was not
+    /// measured. The plan gives a faster machine more layers (#200).
+    #[serde(default)]
+    pub reads: u32,
 }
 
 impl Member {
@@ -94,6 +100,7 @@ impl Member {
             || !(MIN_GPU_BYTES..=MAX_GPU_BYTES).contains(&self.total)
             || self.free > self.total
             || self.ram > MAX_RAM_BYTES
+            || self.reads > MAX_READS
         {
             return Err(format!(
                 "a machine reports numbers outside what a GPU has ({}, {} of {} free): not planned",
@@ -146,6 +153,7 @@ pub fn machine(members: &[Member]) -> Result<serde_json::Value> {
             "name": m.gpu, "vendor": m.vendor.word(), "cc": m.cc, "total_gib": g(m.total),
             "free_gib": g(m.free), "cublas": m.vendor == Vendor::Nvidia, "unified": m.unified,
             "ram_free_gib": g(m.ram),
+            "stream_gbs": (m.reads > 0).then(|| f64::from(m.reads) / 1000.0),
         })).collect::<Vec<_>>(),
     }))
 }
@@ -695,7 +703,30 @@ mod tests {
             ram: 18 * GIB,
             vendor: Vendor::Apple,
             unified: true,
+            reads: 0,
         }
+    }
+
+    /// What each machine measured its GPU to read its memory at reaches the planner (#200), and a
+    /// machine that measured nothing says nothing; a rate past any GPU's is not planned with.
+    #[test]
+    fn a_machines_measured_rate_reaches_the_planner() {
+        let fast = Member {
+            reads: 955_250,
+            ..member(20)
+        };
+        let m = machine(&[fast.clone(), member(20)]).unwrap();
+        assert_eq!(m["gpus"][0]["stream_gbs"], 955.25);
+        assert!(m["gpus"][1]["stream_gbs"].is_null());
+        let liar = Member {
+            reads: MAX_READS + 1,
+            ..fast
+        };
+        assert!(liar.validate().is_err());
+        // (a member of a release before it said)
+        let mut old = serde_json::to_value(member(20)).unwrap();
+        old.as_object_mut().unwrap().remove("reads");
+        assert_eq!(serde_json::from_value::<Member>(old).unwrap(), member(20));
     }
 
     /// A cluster of Macs is described to the planner as Apple GPUs with their real numbers (the

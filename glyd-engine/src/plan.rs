@@ -234,6 +234,15 @@ impl Device {
         self.stream.unwrap_or(self.bandwidth * STREAM_OF_SPEC) * GB
     }
 
+    /// `rate` where it was measured or the planner knows the GPU's figure; 0 for a GPU it has only a guess for.
+    pub fn rate_known(&self) -> f64 {
+        if self.stream.is_some() || bandwidth_of(&self.name).is_some() {
+            self.rate()
+        } else {
+            0.0
+        }
+    }
+
     /// (The runs observed on it are every model's: a prediction scaled by them is still a prediction, and is said so. "measured" is said of a level's
     /// speeds only where this model has run at this level on this GPU: `planned`, from `observed_for`. It was said here, of a model that had never run.)
     /// What its predictions stand on, in words: the runs observed on it, else its class's records (a fitted point) with the error of each against the figures
@@ -439,18 +448,9 @@ impl Machine {
                 gs.into_iter()
                     .map(|g| {
                         let mut d = Device::listed(g.name, vendor, g.cc, g.total, g.free, g.driver);
-                        if std::env::var_os("GLYD_NO_PROBE").is_none() {
-                            let measure = || {
-                                crate::costs::probe_rates(g.ordinal).ok().map(|r| Probed {
-                                    stream_gbs: r.vram / GB,
-                                    link_gbs: r.link / GB,
-                                    ram_gbs: r.ram / GB,
-                                })
-                            };
-                            if let Some(r) = rates_in(&root, &d.name, g.ordinal, &measure) {
-                                d.stream = Some(r.stream_gbs);
-                                ram_bandwidth.get_or_insert(r.ram_gbs);
-                            }
+                        if let Some(r) = probed(&d.name, g.ordinal) {
+                            d.stream = Some(r.stream_gbs);
+                            ram_bandwidth.get_or_insert(r.ram_gbs);
                         }
                         (d.observed, d.observed_prefill) = observed_on(&root, &d.name);
                         d
@@ -2459,11 +2459,13 @@ pub struct Target {
     pub host: Option<u64>,
     /// Whether the computer has cuBLAS (`Device::cublas`): None for this computer, whose loader is asked.
     pub cublas: Option<bool>,
+    /// The rate its memory is read at, bytes a second (`Device::rate_known`); 0 where nothing says, and stages are then cut by the GPUs' memory alone.
+    pub rate: f64,
 }
 
 impl Target {
     pub fn of(d: &Device, ordinal: i32, host: Option<u64>) -> Target {
-        Target { ordinal, name: d.name.clone(), cc: d.cc, total: d.total, free: d.free, host, cublas: d.cublas }
+        Target { ordinal, name: d.name.clone(), cc: d.cc, total: d.total, free: d.free, host, cublas: d.cublas, rate: d.rate_known() }
     }
 }
 
@@ -3400,6 +3402,30 @@ pub fn rates_in(root: &std::path::Path, name: &str, ordinal: i32, measure: &dyn 
         "measured_unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())});
     let _ = std::fs::write(file, v.to_string());
     Some(r)
+}
+
+/// What this computer's GPU `ordinal` reads its memory at and the rates beside it: kept from its first use here, else measured now (`rates_in`); None where
+/// `GLYD_NO_PROBE` is set, or they cannot be measured.
+pub fn probed(name: &str, ordinal: i32) -> Option<Probed> {
+    if std::env::var_os("GLYD_NO_PROBE").is_some() {
+        return None;
+    }
+    let measure = || {
+        // (an Apple GPU's memory is the computer's: one rate, a product's over its matrix)
+        if let Some(r) = crate::runtime::metal::read_rate() {
+            return Some(Probed { stream_gbs: r / GB, link_gbs: r / GB, ram_gbs: r / GB });
+        }
+        crate::costs::probe_rates(ordinal).ok().map(|r| Probed { stream_gbs: r.vram / GB, link_gbs: r.link / GB, ram_gbs: r.ram / GB })
+    };
+    rates_in(&crate::store::cache_root(), name, ordinal, &measure)
+}
+
+/// `Device::rate_known` of this computer's `gpu`.
+fn rate_here(gpu: &crate::dev::Gpu) -> f64 {
+    let vendor = if cfg!(glyd_hip) { Vendor::Amd } else { Vendor::Nvidia };
+    let mut d = Device::listed(gpu.name.clone(), vendor, gpu.cc, gpu.total, gpu.free, gpu.driver);
+    d.stream = probed(&gpu.name, gpu.ordinal).map(|r| r.stream_gbs);
+    d.rate_known()
 }
 
 /// The p10, p50 and p90 of `x` (sorted here), where there are three or more; with one or two, their middle in `SPREAD`'s band around it. None where there are none.
@@ -4485,6 +4511,14 @@ pub fn placement_of(lp: &LoadPlan, sized_for: Option<&Placement>, m: &Machine, n
     parts
 }
 
+/// The rates the stages of the plan `lp` were cut by, each GPU's (its index and bytes a second), where they differ (`sizing::plan_cuts_rated`); None where the
+/// layers follow the GPUs' memory alone: about equally fast, a rate not known, no stages, or experts kept in the computer's memory (`places_plan`).
+pub fn rates_cut_by(lp: &LoadPlan, m: &Machine) -> Option<Vec<(usize, f64)>> {
+    let sp = lp.spread.as_ref().filter(|sp| !sp.across && sp.devices.len() > 1 && sp.places.is_empty())?;
+    let of: Vec<(usize, f64)> = sp.devices.iter().filter_map(|&d| Some((d as usize, m.devices.get(d as usize)?.rate_known()))).collect();
+    sizing::rate_classes(&of.iter().map(|r| r.1).collect::<Vec<_>>()).map(|_| of)
+}
+
 /// `fit`'s lines for where the chosen plan puts the model on a machine of several GPUs (`placement_of`): each GPU's part and bytes, how its stages or slices
 /// meet (over the GPUs' direct links, or through the computer's memory), and what the computer's memory holds of the model. Empty on a machine of one GPU (the
 /// plan's own line says it) or where no plan of the loader's was chosen.
@@ -4528,6 +4562,11 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
             false => format!("  GPU {} ({}, {} free): {what}{bytes}\n", p.gpu, d.name, gb(d.free)),
         };
     }
+    if let Some(r) = rates_cut_by(lp, m) {
+        let each: Vec<String> =
+            r.iter().map(|(g, r)| format!("{} {} at {:.0} GB/s", if cluster { "machine" } else { "GPU" }, g + cluster as usize, r / GB)).collect();
+        s += &format!("  the faster hold more layers ({})\n", each.join(", "));
+    }
     if cluster && used <= 1 {
         s += "  one machine holds the whole model: it needs no cluster\n";
     }
@@ -4567,6 +4606,7 @@ pub fn placement_json(c: Option<&Candidate>, m: &Machine, nl: usize) -> Option<s
             serde_json::json!({
                 "gpu": p.gpu, "name": m.devices[p.gpu].name, "free_bytes": m.devices[p.gpu].free, "holds": holds,
                 "layers": layers.iter().map(|&(a, b)| serde_json::json!([a, b])).collect::<Vec<_>>(), "embedding": embedding, "head": head, "bytes": p.bytes,
+                "reads_gbs": Some(m.devices[p.gpu].rate_known() / GB).filter(|r| *r > 0.0),
             })
         })
         .collect();
@@ -5230,7 +5270,7 @@ pub mod sizing {
         hbm: bool,
         twelve: bool,
     ) -> crate::ffi::Result<((Vec<u64>, u64), Option<(Vec<usize>, Vec<i32>)>, bool, bool)> {
-        Ok(fit_table_with(&crate::sizes::Table::from_dir(dir).map_err(crate::ffi::Error)?, nl, room, hbm, twelve, &split::hb_layer_bytes(dir, nl)?, &[]))
+        Ok(fit_table_with(&crate::sizes::Table::from_dir(dir).map_err(crate::ffi::Error)?, nl, room, &[], hbm, twelve, &split::hb_layer_bytes(dir, nl)?, &[]))
     }
 
     /// `fit` of a table of tensors (src/sizes.rs).
@@ -5242,16 +5282,17 @@ pub mod sizing {
         hbm: bool,
         twelve: bool,
     ) -> ((Vec<u64>, u64), Option<(Vec<usize>, Vec<i32>)>, bool, bool) {
-        fit_table_with(table, nl, room, hbm, twelve, &[], &[])
+        fit_table_with(table, nl, room, &[], hbm, twelve, &[], &[])
     }
 
     /// `fit_table`, each layer's bytes more by `extra`'s (a hummingbird directory's experts, which no table lists: `split::hb_layer_bytes`), a stage beginning
-    /// only at a layer `starts` keeps (`plan_cuts_at`; every layer where it is empty).
-    #[allow(clippy::type_complexity)]
+    /// only at a layer `starts` keeps (`plan_cuts_at`; every layer where it is empty), the GPUs' `rates` weighed (`plan_cuts_rated`; empty: not known).
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub fn fit_table_with(
         table: &crate::sizes::Table,
         nl: usize,
         room: &[(i32, u64)],
+        rates: &[f64],
         hbm: bool,
         twelve: bool,
         extra: &[u64],
@@ -5265,13 +5306,13 @@ pub mod sizing {
         if hbm {
             for (f8, twelve) in [(split::PLAIN_PCT, twelve), (split::PLAIN_PCT, false), (split::CODED_PCT, twelve)] {
                 let b = bytes(f8, if twelve { split::TWELVE_PCT } else { split::TIERED_PCT });
-                if let Some(c) = plan_cuts_at(&b.0, b.1, room, starts) {
+                if let Some(c) = plan_cuts_rated(&b.0, b.1, room, rates, starts) {
                     return (b, Some(c), f8 == split::CODED_PCT, twelve);
                 }
             }
         }
         let coded = bytes(split::CODED_PCT, split::TIERED_PCT);
-        let cut = plan_cuts_at(&coded.0, coded.1, room, starts);
+        let cut = plan_cuts_rated(&coded.0, coded.1, room, rates, starts);
         let switched = hbm && cut.is_some();
         (coded, cut, switched, false)
     }
@@ -5455,6 +5496,87 @@ pub mod sizing {
         let groups: Vec<u64> = firsts.iter().enumerate().map(|(i, &f)| per[f..firsts.get(i + 1).copied().unwrap_or(per.len())].iter().sum()).collect();
         let (cuts, devices) = plan_cuts(&groups, base, room)?;
         Some((cuts.into_iter().map(|c| firsts[c]).collect(), devices))
+    }
+
+    /// How far apart two GPUs' memory rates are before the layers follow them: below it they are taken as equally fast (the same card measures a few percent apart
+    /// from one computer to the next), and the layers follow the GPUs' memory alone.
+    pub const RATES_APART: f64 = 1.15;
+
+    /// The rates of `rates` in classes of equally fast GPUs (`RATES_APART` from each class's fastest), each its class's fastest; None where they are all of one
+    /// class, or one of them is not known.
+    pub(crate) fn rate_classes(rates: &[f64]) -> Option<Vec<f64>> {
+        // (nor is a megabyte a second any GPU's)
+        if rates.iter().any(|r| !r.is_finite() || *r < 1e6) {
+            return None;
+        }
+        let mut order: Vec<usize> = (0..rates.len()).collect();
+        order.sort_by(|&a, &b| rates[b].total_cmp(&rates[a]));
+        let (mut classes, mut head) = (rates.to_vec(), f64::INFINITY);
+        for k in order {
+            if head > rates[k] * RATES_APART {
+                head = rates[k];
+            }
+            classes[k] = head;
+        }
+        classes.iter().any(|c| *c != classes[0]).then_some(classes)
+    }
+
+    /// `plan_cuts_at` over GPUs that read their memory at `rates` bytes a second (the GPUs of `room`, in its order). A token goes through every stage, one after the
+    /// other, and each reads its layers' bytes once, so where the GPUs differ (`rate_classes`) the cuts are those of the least time a token takes in all: a
+    /// faster GPU holds as many layers as its room takes. Every GPU keeps a layer, and between GPUs equally fast the fullest is as empty as it can be. Where
+    /// they are equally fast, or a rate is not known, or one GPU holds the whole model: `plan_cuts_at`'s own.
+    pub fn plan_cuts_rated(per: &[u64], base: u64, room: &[(i32, u64)], rates: &[f64], starts: &[bool]) -> Option<(Vec<usize>, Vec<i32>)> {
+        let by_room = plan_cuts_at(per, base, room, starts);
+        if by_room.as_ref().is_some_and(|(cuts, _)| cuts.is_empty()) || rates.len() != room.len() {
+            return by_room;
+        }
+        let Some(classes) = rate_classes(rates) else { return by_room };
+        by_time(per, base, room, &classes, starts).or(by_room)
+    }
+
+    /// The cuts of `plan_cuts_rated` where the rates differ: of every way to cut the layers over all the GPUs in order that their rooms hold, the one of the
+    /// least time in all, and of those the one whose fullest GPU is the least full. None where no way holds them.
+    pub(crate) fn by_time(per: &[u64], base: u64, room: &[(i32, u64)], rates: &[f64], starts: &[bool]) -> Option<(Vec<usize>, Vec<i32>)> {
+        let (n, stages) = (per.len(), room.len());
+        let mut upto = vec![0u64; n + 1];
+        for l in 0..n {
+            upto[l + 1] = upto[l].saturating_add(per[l]);
+        }
+        // (picoseconds a megabyte: whole numbers, so that two ways of one time are one time)
+        let slow: Vec<u128> = rates.iter().map(|r| (1e18 / r).round() as u128).collect();
+        // best[l]: the layers before `l` on the stages so far: their time, the fullest GPU's share of its room (in parts of 2^32), and where the last stage began
+        let mut best: Vec<Option<(u128, u128)>> = vec![None; n + 1];
+        best[0] = Some((0, 0));
+        let mut began = vec![vec![0usize; n + 1]; stages];
+        for (k, &(_, cap)) in room.iter().enumerate() {
+            let mut next: Vec<Option<(u128, u128)>> = vec![None; n + 1];
+            for end in k + 1..=n + k + 1 - stages {
+                if end < n && !starts.get(end).copied().unwrap_or(true) || (k + 1 == stages && end != n) {
+                    continue;
+                }
+                for from in k..end {
+                    let Some((time, full)) = best[from] else { continue };
+                    let held =
+                        (upto[end] - upto[from]).saturating_add(if k == 0 { base / 2 } else { 0 }).saturating_add(if end == n { base - base / 2 } else { 0 });
+                    if held > cap {
+                        continue;
+                    }
+                    let way = (time + held as u128 * slow[k], full.max(((held as u128) << 32) / cap.max(1) as u128));
+                    if next[end].is_none_or(|b| way < b) {
+                        (next[end], began[k][end]) = (Some(way), from);
+                    }
+                }
+            }
+            best = next;
+        }
+        best[n]?;
+        let (mut cuts, mut at) = (Vec::new(), n);
+        for k in (1..stages).rev() {
+            at = began[k][at];
+            cuts.push(at);
+        }
+        cuts.reverse();
+        Some((cuts, room.iter().map(|r| r.0).collect()))
     }
 
     /// The layers a stage of the model whose config.json is `c` (parsed once) may begin at, of its `nl`: every one but a layer whose latent attention takes the
@@ -5882,7 +6004,18 @@ pub mod sizing {
 
     /// The GPU `run` picked, as a plan sees it, and the computer's memory the experts may take.
     pub(crate) fn target(gpu: &Gpu) -> Target {
-        Target { ordinal: gpu.ordinal, name: gpu.name.clone(), cc: gpu.cc, total: gpu.total, free: gpu.free, host: crate::offload::host_memory(), cublas: None }
+        // (of several GPUs, the rate a plan over them cuts its layers by: the one `Machine::probe` read, kept from the GPU's first use here)
+        let rate = if gpu.count > 1 { crate::plan::rate_here(gpu) } else { 0.0 };
+        Target {
+            ordinal: gpu.ordinal,
+            name: gpu.name.clone(),
+            cc: gpu.cc,
+            total: gpu.total,
+            free: gpu.free,
+            host: crate::offload::host_memory(),
+            cublas: None,
+            rate,
+        }
     }
 
     /// The layout and the fit of a model on a GPU: what `prepare` settles before it downloads a thing, and `preflight` before it says the engine will run the model. `packed`: the layout of a
@@ -6741,7 +6874,7 @@ pub mod sizing {
         crate::support::context_check(&name, lv.row, lv.max_pos, asked)?;
         // (its layers in stages at this level: where its row cuts them and its loader loads a stage, `LevelOf::layers`; the GPUs, this one where none are given)
         let stages = lv.layers.as_ref().filter(|_| lv.row.cuts_at(tag));
-        let one = [Target { ordinal: 0, name: gpu.to_string(), cc: (0, 0), total: free, free, host, cublas: None }];
+        let one = [Target { ordinal: 0, name: gpu.to_string(), cc: (0, 0), total: free, free, host, cublas: None, rate: 0.0 }];
         let devs = if devs.is_empty() { &one[..] } else { devs };
         if a.flag("split").is_some() {
             let Some(cut) = stages else {
@@ -6979,6 +7112,7 @@ pub mod sizing {
         let nl = cut.whole.len();
         // (each GPU's room less its engine's work; and less the vision tower's room, which the GPU of the first stage keeps: any of them may be that one)
         let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, t.free.saturating_sub(LOSSY_WORK + lv.tower + reserve_of(t.free)))).collect();
+        let rates: Vec<f64> = devs.iter().map(|t| t.rate).collect();
         let (starts, rest) = (stage_starts(c, nl), lv.weights.saturating_sub(cut.whole.iter().sum()));
         let top = LOSSY_CTX.min(lv.max_pos.max(LOSSY_MIN_CTX));
         let tries: Vec<usize> = match asked {
@@ -6993,7 +7127,7 @@ pub mod sizing {
             for &ctx in &tries {
                 let kv: Vec<u64> = crate::dynamic::layer_rooms(&cut.low, ctx, lv.chunk).iter().map(|k| k * seqs as u64).collect();
                 let per: Vec<u64> = cut.whole.iter().zip(&kv).map(|(w, k)| w + k).collect();
-                if let Some((cuts, devices)) = plan_cuts_at(&per, rest, &room, &starts) {
+                if let Some((cuts, devices)) = plan_cuts_rated(&per, rest, &room, &rates, &starts) {
                     return Ok(staged(lv, cut, layout, ctx, &kv, devs, cuts, devices, None, seqs));
                 }
             }
@@ -7001,7 +7135,7 @@ pub mod sizing {
         for ctx in tries {
             let kv = crate::dynamic::layer_rooms(&cut.low, ctx, lv.chunk);
             let per: Vec<u64> = cut.whole.iter().zip(&kv).map(|(w, k)| w + k).collect();
-            if let Some((cuts, devices)) = plan_cuts_at(&per, rest, &room, &starts) {
+            if let Some((cuts, devices)) = plan_cuts_rated(&per, rest, &room, &rates, &starts) {
                 return Ok(staged(lv, cut, layout, ctx, &kv, devs, cuts, devices, None, 1));
             }
             let seq = kv.iter().sum::<u64>();
@@ -8775,6 +8909,7 @@ pub mod sizing {
         // (the vision tower's room for an image, which the GPU of the first stage keeps free beside its pools (#996): any of them may be that one)
         let tower = crate::runtime::describe::describe_config(c).map_or(0, |d| tower_room(&d, c));
         room.iter_mut().for_each(|r| r.1 = r.1.saturating_sub(tower));
+        let rates: Vec<f64> = room.iter().map(|r| devs.iter().find(|t| t.ordinal == r.0).map_or(0.0, |t| t.rate)).collect();
         let hb_experts = match hb_dir {
             Some(d) => crate::dynamic::split::hb_layer_bytes(d, nl).map_err(cannot)?,
             None => Vec::new(),
@@ -8804,7 +8939,7 @@ pub mod sizing {
         };
         let place = |kv: &[u64]| {
             let extra: Vec<u64> = (0..nl).map(|l| kv[l] + hb_experts.get(l).copied().unwrap_or(0)).collect();
-            crate::dynamic::split::fit_table_with(table, nl, &room, twelve_faster, takes_twelve, &extra, &starts)
+            crate::dynamic::split::fit_table_with(table, nl, &room, &rates, twelve_faster, takes_twelve, &extra, &starts)
         };
         // (a server's users are held where one GPU holds the whole model beside their least (`SeqRoom::least_bytes`: one sequence's context and every user's states
         // beside); where it does not, the layers cut over GPUs hold one sequence, as a run's)
