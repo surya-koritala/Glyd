@@ -57,6 +57,11 @@ pub fn takes(name: &str, dev: i32) -> Result<()> {
     Ok(())
 }
 
+/// Where the integrated GPU at PCI address `at` has its `total` bytes from.
+pub fn shared_pool(total: u64, at: Option<&str>) -> crate::shared::Pool {
+    crate::shared::amd_pool(total, at.and_then(|at| crate::shared::carve_out(std::path::Path::new("/sys"), at)))
+}
+
 /// `Device::tensor_map`.
 pub fn tensor_map(_: u64, _: (u64, u64, u64), _: (u32, u32)) -> Result<TensorMap> {
     err("tensor maps are Hopper's: not in an AMD build")
@@ -161,6 +166,7 @@ unsafe extern "C" fn get_attribute(v: *mut c_int, attr: c_int, dev: c_int) -> c_
         75 => 23,
         76 => 61,
         16 => 63,
+        18 => 16,
         10 => 87,
         _ => return 1, // (hipErrorInvalidValue: one the engine does not ask)
     };

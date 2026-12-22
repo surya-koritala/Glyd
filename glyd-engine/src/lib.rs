@@ -212,6 +212,8 @@ pub mod sampler;
 pub mod sched;
 pub mod server;
 pub mod service;
+/// A GPU that has no memory of its own (DGX Spark, Jetson, Strix Halo): what of the computer's it may take.
+pub mod shared;
 #[cfg(feature = "dev")]
 pub mod ship;
 pub mod sizes;
