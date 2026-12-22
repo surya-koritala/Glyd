@@ -4,6 +4,7 @@
 
 use crate::device::{Attr, CudaDevice as D, Device, HostMem};
 use crate::ffi::{err, CuEvent, CuFunction, CuGraph, CuGraphExec, CuModule, Result, Stream};
+use crate::shared::Pool;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -50,6 +51,8 @@ pub struct Gpu {
     /// How many GPUs the driver shows (CUDA_VISIBLE_DEVICES applied), and this one's place among them.
     pub count: i32,
     pub ordinal: i32,
+    /// It has no memory of its own and uses the computer's (src/shared.rs): where from. Its `free` is then what a load may take of that.
+    pub shares: Option<Pool>,
 }
 
 pub struct Dev {
@@ -64,6 +67,20 @@ pub struct Dev {
     ctx: *mut c_void,
     /// Its context is its own (`new_own`): `let_go` destroys it.
     own: bool,
+    /// `Gpu::shares` of its GPU.
+    shares: Option<Pool>,
+}
+
+/// Where GPU `ordinal`, `total` bytes by the driver's count, has its memory from where it has none of its own (src/shared.rs); None for one that has.
+fn shares(ordinal: i32, total: u64) -> Option<Pool> {
+    let whole = D::device(ordinal).and_then(|dev| D::attribute(dev, Attr::Integrated)).is_ok_and(|v| v != 0);
+    whole.then(|| crate::vendor::shared_pool(total, pci_address(ordinal).as_deref()))
+}
+
+/// The driver's (free, total) of a GPU that `shares` the computer's memory or has its own, as Glyd counts them.
+fn counted(shares: Option<Pool>, (free, total): (usize, usize)) -> (usize, usize) {
+    let free = shares.map_or(free, |p| p.free(total as u64, free as u64, crate::shared::available(), crate::plan::host_margin()) as usize);
+    (free, total)
 }
 
 impl Dev {
@@ -112,7 +129,9 @@ impl Dev {
         let name = D::name(dev)?;
         let (major, minor, sms) = (D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?, D::attribute(dev, Attr::Sms)?);
         let (free, total) = D::mem_info()?;
-        Ok(Gpu { name, cc: (major, minor), sms, total: total as u64, free: free as u64, driver: version, count, ordinal })
+        let shares = shares(ordinal, total as u64);
+        let (free, total) = counted(shares, (free, total));
+        Ok(Gpu { name, cc: (major, minor), sms, total: total as u64, free: free as u64, driver: version, count, ordinal, shares })
     }
 
     /// Every GPU the driver shows, as `probe` reports it (one that cannot be read is left out; where none can, the first one's error). Each holds a context of its own after this, which `release` lets go
@@ -286,7 +305,8 @@ impl Dev {
         if let (true, Some(e)) = (module.is_null(), refused) {
             return Err(e);
         }
-        Ok(Dev { ordinal, name, cc: (major, minor), sms, total_mem: total, stream: s, module, ctx, own })
+        let shares = shares(ordinal, total as u64);
+        Ok(Dev { ordinal, name, cc: (major, minor), sms, total_mem: total, stream: s, module, ctx, own, shares })
     }
 
     /// A kernel of kernels/engine.cu by name.
@@ -312,9 +332,10 @@ impl Dev {
         D::stream_sync(self.stream)
     }
 
-    /// (free, total) device memory of this Dev's GPU in bytes, whichever context is current on the thread (it is the same after).
+    /// (free, total) device memory of this Dev's GPU in bytes, whichever context is current on the thread (it is the same after); of a GPU that uses the computer's
+    /// memory, what a load may take of it.
     pub fn mem_info(&self) -> Result<(usize, usize)> {
-        in_ctx(self.ctx as usize, D::mem_info)
+        in_ctx(self.ctx as usize, D::mem_info).map(|m| counted(self.shares, m))
     }
 
     /// This Dev let go of what it made: its stream and the engine's module it loaded (the kernels `here` looked up in its context are looked up again, from a
@@ -1564,7 +1585,8 @@ mod tests {
     #[test]
     fn a_command_is_held_to_the_gpus_it_names() {
         use super::{Dev, Gpu};
-        let gpu = |ordinal: i32, free: u64| Gpu { name: "A10G".into(), cc: (8, 6), sms: 80, total: 24 << 30, free, driver: 13000, count: 4, ordinal };
+        let gpu =
+            |ordinal: i32, free: u64| Gpu { name: "A10G".into(), cc: (8, 6), sms: 80, total: 24 << 30, free, driver: 13000, count: 4, ordinal, shares: None };
         // (GPU 3 has the most room: a command that names GPU 1 is given GPU 1 alone)
         let all = || vec![gpu(0, 10 << 30), gpu(1, 20 << 30), gpu(2, 20 << 30), gpu(3, 23 << 30)];
         let let_go = std::cell::RefCell::new(Vec::new());

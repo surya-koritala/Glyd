@@ -22,6 +22,7 @@ static_assert(hipDeviceAttributeComputeCapabilityMajor == $(number 75), "the com
 static_assert(hipDeviceAttributeComputeCapabilityMinor == $(number 76), "the compute capability's second part");
 static_assert(hipDeviceAttributeMultiprocessorCount == $(number 16), "the multiprocessors");
 static_assert(hipDeviceAttributeWarpSize == $(number 10), "the warp size");
+static_assert(hipDeviceAttributeIntegrated == $(number 18), "a GPU that shares the computer's memory");
 static_assert(hipDevP2PAttrNativeAtomicSupported == $p2p, "atomic operations between GPUs");
 static_assert(hipStreamNonBlocking == 1 && hipStreamCaptureModeRelaxed == 2, "a stream and its capture");
 static_assert(hipHostMallocPortable == 1 && hipHostMallocMapped == 2, "pinned memory");

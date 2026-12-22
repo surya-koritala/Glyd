@@ -448,6 +448,7 @@ impl Machine {
                 gs.into_iter()
                     .map(|g| {
                         let mut d = Device::listed(g.name, vendor, g.cc, g.total, g.free, g.driver);
+                        d.unified |= g.shares.is_some();
                         if let Some(r) = probed(&d.name, g.ordinal) {
                             d.stream = Some(r.stream_gbs);
                             ram_bandwidth.get_or_insert(r.ram_gbs);

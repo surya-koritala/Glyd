@@ -20,6 +20,8 @@ use std::ffi::{c_char, c_int, c_void};
 pub enum Attr {
     WarpSize = 10,
     Sms = 16,
+    /// Whether the GPU has no memory of its own and uses the computer's (1).
+    Integrated = 18,
     /// Windows' TCC mode (1) or a display driver, WDDM (0).
     Tcc = 35,
     CcMajor = 75,
