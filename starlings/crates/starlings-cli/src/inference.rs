@@ -5,8 +5,8 @@ use starlings_protocol::{
     ChatRequest, ControlRequest, FixtureMode, GenerationId, InvocationId, Operation, RequestId,
 };
 use starlings_security::{
-    Action, ClientAdmission, ClientResponse, EnrolledWorker, Error, GenerationBinding,
-    GenerationStream, IncomingClient, Scope,
+    Action, Begun, ClientAdmission, ClientResponse, EnrolledWorker, Error, GenerationBinding,
+    GenerationStream, IncomingClient, PASSED_PATH, PassedChat, Scope,
 };
 use std::{
     sync::mpsc,
@@ -56,7 +56,21 @@ pub fn admit(
     admission: &ClientAdmission,
     binding: &GenerationBinding,
 ) -> Result<(ChatRequest, ClientResponse)> {
+    let (chat, _, response) = admit_from(incoming, admission, binding, false)?;
+    Ok((chat, response))
+}
+/// How a request came: from its client (None), or passed by a machine of the cluster, with what
+/// its client has of the answer where another coordinator began it (#582).
+pub type Passed = Option<Option<Begun>>;
+/// `admit`, of a cluster's API, where the cluster's machines pass requests too (`passes`).
+pub fn admit_from(
+    incoming: IncomingClient,
+    admission: &ClientAdmission,
+    binding: &GenerationBinding,
+    passes: bool,
+) -> Result<(ChatRequest, Passed, ClientResponse)> {
     let mut chat = None;
+    let mut passed = None;
     let (_, response) = incoming.prepare_with_reasons(
         admission,
         &Scope {
@@ -64,15 +78,24 @@ pub fn admit(
             action: Action::Infer,
         },
         |request| {
-            if request.method != "POST" || request.path != "/v1/chat/completions" {
-                return Err((Error::Invalid, None));
-            }
+            let given;
+            let body = match request.path.as_str() {
+                "/v1/chat/completions" if request.method == "POST" => &request.body,
+                PASSED_PATH if request.method == "POST" && passes => {
+                    let PassedChat { request, begun } =
+                        serde_json::from_value(request.body.clone())
+                            .map_err(|e| (Error::from(e), None))?;
+                    (given, passed) = (request, Some(begun));
+                    &given
+                }
+                _ => return Err((Error::Invalid, None)),
+            };
             // #1316: a field missing or not taken is named (a bare 403 before)
-            if let Some((error, why)) = refused_field(&request.body, binding.model.as_str()) {
+            if let Some((error, why)) = refused_field(body, binding.model.as_str()) {
                 return Err((error, Some(why)));
             }
             let validated: ChatRequest = starlings_protocol::decode(
-                &serde_json::to_vec(&request.body).map_err(|e| (Error::from(e), None))?,
+                &serde_json::to_vec(body).map_err(|e| (Error::from(e), None))?,
                 FixtureMode::Reject,
             )
             .map_err(|e| {
@@ -83,11 +106,25 @@ pub fn admit(
                     )),
                 )
             })?;
+            if let Some(Some(begun)) = &passed
+                && !goes_on(begun, &validated)
+            {
+                return Err((Error::Invalid, None));
+            }
             chat = Some(validated);
             Ok(())
         },
     )?;
-    Ok((chat.ok_or(Error::Invalid)?, response))
+    Ok((chat.ok_or(Error::Invalid)?, passed, response))
+}
+
+/// Whether `begun` can be the start of a streamed answer to `chat` (its tokens are the first
+/// stage's to check).
+fn goes_on(begun: &Begun, chat: &ChatRequest) -> bool {
+    chat.stream == Some(true)
+        && (1..=64).contains(&begun.id.len())
+        && begun.id.bytes().all(|b| b.is_ascii_graphic())
+        && (1..=chat.max_tokens.get() as usize).contains(&begun.made.len())
 }
 
 /// The fields a cluster's chat request takes, in words.

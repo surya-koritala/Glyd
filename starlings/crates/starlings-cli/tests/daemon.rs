@@ -6347,6 +6347,18 @@ fn gate_of(state: &Path) -> PathBuf {
     state.with_file_name("gate")
 }
 
+/// A stream's usage and the reason it ended.
+#[cfg(all(feature = "test-backend", unix))]
+fn usage(sse: &str) -> (serde_json::Value, serde_json::Value) {
+    let last = sse.lines().rev().find(|l| l.contains("\"usage\""));
+    let last = last.and_then(|l| l.strip_prefix("data: "));
+    let last: serde_json::Value = serde_json::from_str(last.unwrap_or("null")).unwrap();
+    (
+        last["usage"].clone(),
+        last["choices"][0]["finish_reason"].clone(),
+    )
+}
+
 /// `Tamper::Lost`'s part once three machines serve: `join` starts machine 2 again.
 #[cfg(all(feature = "test-backend", unix))]
 fn lose_a_machine<P>(
@@ -6379,15 +6391,6 @@ fn lose_a_machine<P>(
     // eighth token, and is killed there. Its client gets the rest from the two left, the whole
     // answer the same as without the loss (each token of the stand-in's "REPEAT" answer follows
     // from all those before it).
-    let usage = |sse: &str| {
-        let last = sse.lines().rev().find(|l| l.contains("\"usage\""));
-        let last = last.and_then(|l| l.strip_prefix("data: "));
-        let last: serde_json::Value = serde_json::from_str(last.unwrap_or("null")).unwrap();
-        (
-            last["usage"].clone(),
-            last["choices"][0]["finish_reason"].clone(),
-        )
-    };
     let long = || chat("REPEAT abc abd", 30);
     let whole = long();
     let prompt = usage(&whole).0["prompt_tokens"].as_u64().unwrap();
@@ -6436,14 +6439,14 @@ fn lose_a_machine<P>(
 }
 
 /// `Tamper::Standby`'s part once three machines serve. `states` and `logs`: each machine's;
-/// `start` starts one again (its front at a port of its own, where it says so); `ask(front)` asks
-/// a machine's API with the token `up` gave.
+/// `start` starts one again; `ask(front, words, tokens)` asks a machine's API, each at a port of its
+/// own, with the token `up` gave.
 #[cfg(all(feature = "test-backend", unix))]
 fn stand_in<P>(
     states: &[PathBuf],
     logs: &[PathBuf],
     fronts: [u16; 3],
-    ask: impl Fn(u16) -> String,
+    ask: impl Fn(u16, &str, u32) -> String + Sync,
     start: impl Fn(usize, &Path) -> P,
 ) {
     let said = |machine: usize, words: &str, times: usize| {
@@ -6476,7 +6479,7 @@ fn stand_in<P>(
     let served = |front: u16| {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let reply = ask(front);
+            let reply = ask(front, "hello", 8);
             if sse_text(&reply) == "ffffffff" {
                 break;
             }
@@ -6530,20 +6533,59 @@ fn stand_in<P>(
     // (machine 3 answers the cluster's API too, whichever machine coordinates)
     said(2, "The cluster's API is on this machine too", 1);
     served(fronts[2]);
-    kill_all_of(&states[0]);
-    let lost = Instant::now();
+    // Two answers are in flight at the machines that stay as the first is lost: machine 3's
+    // client has the first tokens of its own (machine 2's engine stops at the eighth), the
+    // standby's client has none yet, or some. Both get the whole answer, as without the loss.
+    let long = |front: u16| ask(front, "REPEAT abc abd", 30);
+    let whole = long(fronts[2]);
+    assert!(sse_text(&whole).len() > 12, "{whole}");
+    assert!(!whole.contains(": made"), "{whole}");
+    let prompt = usage(&whole).0["prompt_tokens"].as_u64().unwrap();
+    let gate = gate_of(&states[0]);
+    fs::write(gate.join("arm"), format!("decode {}", prompt + 7)).unwrap();
+    let lost = thread::scope(|threads| {
+        let third = threads.spawn(|| long(fronts[2]));
+        let deadline = Instant::now() + Duration::from_secs(9);
+        while !gate.join("reached").exists() {
+            assert!(Instant::now() < deadline, "the answer never got there");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let second = threads.spawn(|| long(fronts[1]));
+        thread::sleep(Duration::from_millis(300));
+        kill_all_of(&states[0]);
+        let lost = Instant::now();
+        fs::remove_file(gate.join("arm")).unwrap();
+        for (asked, waited) in [(third, true), (second, false)] {
+            let reply = asked.join().unwrap();
+            assert_eq!(sse_text(&reply), sse_text(&whole), "{reply}");
+            assert_eq!(usage(&reply), usage(&whole), "{reply}");
+            assert!(!waited || reply.contains(": waiting\n\n"), "{reply}");
+            assert_eq!(reply.matches("HTTP/1.1 200").count(), 1, "{reply}");
+            assert_eq!(
+                reply.matches("\"role\":\"assistant\"").count(),
+                1,
+                "{reply}"
+            );
+            assert!(!reply.contains(": made"), "{reply}");
+            assert!(reply.trim_end().ends_with("data: [DONE]"), "{reply}");
+        }
+        eprintln!("both answers whole after {:?}", lost.elapsed());
+        lost
+    });
+    let log = log_text(states[1].join("coordinator/daemon.log"));
+    assert!(log.contains("PIPELINE_TAKES_OVER tokens="), "{log}");
     said(1, "TAKING OVER: ", 1);
     eprintln!("took over after {:?}", lost.elapsed());
     said(1, "PLANNING AGAIN with this machine, machine 3 ", 1);
     said(1, "READY: open ", 1);
-    served(fronts[0]);
+    served(fronts[1]);
     eprintln!("served again after {:?}", lost.elapsed());
     served(fronts[2]);
     // The first machine is back, and starts as it stopped: as the coordinator.
     let first = start(0, &logs[0]);
     let deadline = Instant::now() + Duration::from_secs(60);
     while !log_text(&logs[0]).contains("Another machine coordinates the cluster now") {
-        let reply = ask(fronts[1]);
+        let reply = ask(fronts[0], "hello", 8);
         // (it answers there again once it follows: the one it follows does)
         assert!(
             !reply.contains("data: ")
@@ -6576,7 +6618,7 @@ fn stand_in<P>(
     kill_all_of(&states[1]);
     said(0, "TAKING OVER: ", 1);
     said(0, "READY: open ", 1);
-    served(fronts[1]);
+    served(fronts[0]);
     served(fronts[2]);
     // (started again, it goes on as what it is now: machine 2 follows)
     let second = start(1, &logs[1]);
@@ -6842,7 +6884,8 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     // jobs running side by side on one machine do not meet on 9741
     let base = test_ports(48).to_string();
     // (`Tamper::Standby`: the API's port on the last machine, which shares this one's loopback)
-    let third = test_ports(2);
+    // (the API of machines 2 and 3, on one test machine)
+    let (second, third) = (test_ports(2), test_ports(2));
     // Nested state paths must still fit the Unix socket path bound on macOS.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -6992,15 +7035,14 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 Tamper::Ranges => Some(serde_json::json!({"/ranges": [[0, 2], [2, 2]]})),
                 Tamper::Unreached => Some(serde_json::json!({"/hosts/0": "127.0.0.2"})),
             };
-            if tamper == Tamper::Lost && k == 1 {
+            if matches!(tamper, Tamper::Lost | Tamper::Standby) && k == 1 {
                 fs::create_dir_all(gate_of(&state)).unwrap();
                 joining.env("STARLINGS_TEST_PHASE_GATE", gate_of(&state));
             }
             if tamper == Tamper::Standby {
                 joining.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
-                if k == 2 {
-                    joining.env("STARLINGS_TEST_FRONT_PORT", third.to_string());
-                }
+                let own = if k == 1 { second } else { third };
+                joining.env("STARLINGS_TEST_FRONT_PORT", own.to_string());
             }
             if let Some(change) = change.filter(|_| k + 1 == machines) {
                 joining.env("STARLINGS_TEST_PLAN_CHANGE", change.to_string());
@@ -7180,7 +7222,8 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 return reply;
             };
             socket
-                .set_read_timeout(Some(Duration::from_secs(30)))
+                // (an answer that waits for the next coordinator before its first text is silent)
+                .set_read_timeout(Some(Duration::from_secs(90)))
                 .unwrap();
             write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {chat}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", token.bearer(), body.len()).unwrap();
             socket.write_all(&body).unwrap();
@@ -7253,24 +7296,23 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             return;
         }
         if tamper == Tamper::Standby {
-            // (two coordinators on one test machine: the first's front moves as it starts again)
-            let moved = test_ports(2);
             let states = [state.clone(), peer_state(1), peer_state(2)];
             let logs = [log_path.clone(), peers[0].1.clone(), peers[1].1.clone()];
             stand_in(
                 &states,
                 &logs,
-                [front, moved, third],
-                |front| ask_at(front, "hello", 8),
+                [front, second, third],
+                ask_at,
                 |machine, log| {
                     let out = fs::File::create(log).unwrap();
                     let mut again = if machine == 0 {
                         let mut again = command();
-                        again.env("STARLINGS_TEST_FRONT_PORT", moved.to_string());
+                        again.env("STARLINGS_TEST_FRONT_PORT", front.to_string());
                         again
                     } else {
                         let mut again = Command::new(BIN);
                         again
+                            .env("STARLINGS_TEST_FRONT_PORT", second.to_string())
                             .env("PATH", &path)
                             .env("STARLINGS_TEST_PORT_BASE", &base)
                             .env("STARLINGS_TEST_REPLAN_SECONDS", "8")

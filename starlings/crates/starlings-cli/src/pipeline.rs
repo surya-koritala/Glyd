@@ -2153,6 +2153,9 @@ struct Answer {
     made: Vec<u32>,
     first_text: Option<f64>,
     resumed: u32,
+    /// Whether a machine of the cluster passes the answer on: it is told the tokens of each
+    /// piece, and goes on with them at the next coordinator where this one is lost (#582).
+    passed: bool,
 }
 impl Answer {
     fn client(&self) -> Result<&starlings_security::ClientStream> {
@@ -2183,9 +2186,16 @@ impl Answer {
         self.first_text
             .get_or_insert_with(|| self.begun.elapsed().as_secs_f64() * 1e3);
         if self.streams() {
-            let role = self.content.is_empty().then_some("assistant");
+            let first = self.content.is_empty() && self.made.is_empty();
+            let role = first.then_some("assistant");
             let event = self.chunk(serde_json::json!({"role": role, "content": text}), None);
-            self.stream()?.event(&serde_json::to_vec(&event)?)?;
+            let (event, prompt, passed) = (serde_json::to_vec(&event)?, self.prompt, self.passed);
+            let sse = self.stream()?;
+            if passed {
+                sse.event_of(&event, prompt, ids)?;
+            } else {
+                sse.event(&event)?;
+            }
         }
         self.content.push_str(text);
         self.made.extend(ids);
@@ -2299,7 +2309,8 @@ pub fn dispatch(
     let mut serving = serving(current);
     let mut epoch = reader.registry_epoch()?;
     let route = &serving.route;
-    let (chat, response) = crate::inference::admit(incoming, admission, &binding(route, epoch))?;
+    let (chat, passed, response) =
+        crate::inference::admit_from(incoming, admission, &binding(route, epoch), true)?;
     let request_id: RequestId = id()?;
     let temperature = chat.temperature.unwrap_or(0.0);
     let top_p = chat.top_p.unwrap_or(1.0);
@@ -2343,7 +2354,17 @@ pub fn dispatch(
         made: Vec::new(),
         first_text: None,
         resumed: 0,
+        passed: passed.is_some(),
     };
+    // (#582: one that another coordinator began goes on after what its client has)
+    if let Some(begun) = passed.flatten() {
+        log_line(&format!("PIPELINE_TAKES_OVER tokens={}", begun.made.len()));
+        (answer.id, answer.created) = (Some(begun.id), begun.created);
+        (answer.prompt, answer.made) = (begun.prompt, begun.made);
+        if let Some(finish) = answer.whole(route) {
+            return answer.finish(finish, answer.made.len() as u32);
+        }
+    }
     let mut until = None;
     loop {
         let (mut started, begun) = (false, Instant::now());

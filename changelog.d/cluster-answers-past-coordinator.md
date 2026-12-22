@@ -1,0 +1,1 @@
+- `glyd cluster` with `--standby`: an answer in flight at a machine that does not coordinate goes on where the coordinator is lost. The client's connection stays open, and the answer goes on after the tokens it has, at the machine that coordinates next. An answer to a client connected to the lost machine itself ends with it.

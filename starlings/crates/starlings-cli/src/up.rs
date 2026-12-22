@@ -100,7 +100,8 @@ fn members_at(address: SocketAddr) -> SocketAddr {
     SocketAddr::from((address.ip(), address.port() + 1))
 }
 /// The cluster's API on a machine that does not coordinate (#582), at the address it has on the
-/// one that does: each request is passed there. It ends as it is dropped.
+/// one that does: each request is passed there. It ends as it is dropped, and the requests it
+/// took go on to their answers' ends.
 struct Door {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -119,27 +120,28 @@ impl Door {
         let stopped = stop.clone();
         // (the one that took the last request is asked first)
         let places: Vec<SocketAddr> = coordinators.iter().copied().map(members_at).collect();
-        let places = std::sync::Mutex::new(places);
+        let shared = Arc::new((state, std::sync::Mutex::new(places)));
         let serve = move || {
-            thread::scope(|requests| {
-                while !stopped.load(Ordering::Relaxed) {
-                    let Ok(Some(asked)) = listener.try_accept() else {
-                        thread::sleep(Duration::from_millis(10));
-                        continue;
-                    };
-                    let (state, places) = (&state, &places);
-                    let pass = move || {
-                        let order = places.lock().map(|p| p.clone()).unwrap_or_default();
-                        if let Ok(took) = asked.pass(state, &order)
-                            && let Ok(mut places) = places.lock()
-                        {
-                            places.sort_by_key(|p| *p != took);
-                        }
-                    };
-                    // (none to be had: the client's connection closes)
-                    let _ = thread::Builder::new().spawn_scoped(requests, pass);
-                }
-            });
+            while !stopped.load(Ordering::Relaxed) {
+                let Ok(Some(asked)) = listener.try_accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let shared = shared.clone();
+                let pass = move || {
+                    let (state, places) = &*shared;
+                    let order = places.lock().map(|p| p.clone()).unwrap_or_default();
+                    if let Ok(took) = asked.pass(state, &order)
+                        && let Ok(mut places) = places.lock()
+                    {
+                        places.sort_by_key(|p| *p != took);
+                    }
+                };
+                // (none to be had: the client's connection closes. No one waits for it: as this
+                // machine takes over, its door closes, and the answers in flight here wait for
+                // the coordinator that it is then)
+                let _ = thread::Builder::new().spawn(pass);
+            }
         };
         let thread = thread::Builder::new()
             .name("cluster-api".into())

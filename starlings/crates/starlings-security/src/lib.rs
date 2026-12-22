@@ -14,6 +14,7 @@ mod passed;
 pub use admin::{AdminListener, AdminRequest, admin_call};
 pub use client::{ClientListener, ClientRequest, IncomingClient};
 pub use listener::{IncomingPeer, ListenerBudget, ListenerUsage, PeerListener};
+pub use passed::{Begun, PASSED_PATH, PassedChat};
 mod enrollment;
 pub mod network;
 pub mod probes;

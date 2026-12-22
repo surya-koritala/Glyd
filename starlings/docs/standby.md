@@ -60,10 +60,22 @@ another machine goes on in the first one's place. While none coordinates it is t
 The machine asked decides nothing: the coordinator checks the token, as for its own clients. The web
 UI is on the coordinator alone.
 
+## An answer whose coordinator is lost
+
+The machine asked keeps the request and the tokens its client has. Where the coordinator is lost before
+the answer's end, the client's connection stays open and says `: waiting` every 10 seconds, and the
+answer goes on, after those tokens, at the machine that coordinates next: the standby, or the first one
+where only its process ended and `up` started it again. The client gets one answer, with one id, each
+piece once and one usage. An answer of which the client has nothing yet, and one that does not stream,
+is asked for again from its start.
+
+It waits up to 300 seconds, and an answer that began goes on so twice at most. After that the stream
+ends with an error, as before.
+
 ## What ends
 
-What ends with the first machine: the requests it was answering, since their clients' connections were
-to it. A client asks again, at the machine that coordinates now.
+What ends with the first machine: the answers to clients that asked it directly, at its own address,
+since their connections were to it. A client asks again, at any machine that is left.
 
 ## When the first machine is back
 
