@@ -1,11 +1,11 @@
 //! R1a (#134): the GPU driver is called from the device layer alone. `ffi.rs` holds the driver's table, `device.rs` is the device layer's trait (`Device`) and its CUDA
-//! (and HIP) implementation over that table, and `dev.rs` (buffers, streams, events, graphs, kernels) asks the trait; every other file asks `dev` for what it needs (a
+//! (and HIP) implementation over that table, `vendor/` what NVIDIA's and AMD's drivers have each of their own, and `dev.rs` (buffers, streams, events, graphs, kernels) asks the trait; every other file asks `dev` for what it needs (a
 //! stream, an event, a thread bound to a GPU, peer access), so that a second device layer is one implementation of the trait and not a search of the tree.
 
 use std::path::Path;
 
 /// The files that may call `driver()`.
-const DEVICE_MODULE: [&str; 2] = ["src/device.rs", "src/ffi.rs"];
+const DEVICE_MODULE: [&str; 4] = ["src/device.rs", "src/ffi.rs", "src/vendor/cuda.rs", "src/vendor/rocm.rs"];
 
 fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
