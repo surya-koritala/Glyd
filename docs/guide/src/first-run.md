@@ -201,8 +201,8 @@ read from their recorded headers to what the family's description reads (not run
 | DeepSeek | no MLX release checked |
 | Muse | no MLX release checked |
 | Domyn Edge | no MLX release checked |
-| Granite | runs on a Mac's GPU as stored (an Apple M1 Max), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest |
-| Mellum | runs on a Mac's GPU as stored (an Apple M1 Max), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest |
+| Granite | runs on a Mac's GPU as stored (an Apple M1 Max and an M4), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest |
+| Mellum | runs on a Mac's GPU as stored (an Apple M1 Max and an M4), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest |
 | Aion | no MLX release checked |
 | LFM | its MLX releases decode to what its description reads (not run yet) |
 | MiMo | no MLX release checked |
@@ -218,12 +218,12 @@ read from their recorded headers to what the family's description reads (not run
 | A.X | no MLX release checked |
 | AliceAI | no MLX release checked |
 | Ricursive | no MLX release checked |
-| Nanbeige | runs on a Mac's GPU as stored (an Apple M1 Max), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest |
+| Nanbeige | runs on a Mac's GPU as stored (an Apple M1 Max and an M4), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest |
 | Dory | refused: its MLX conversion joins the attention's four products and the MLP's two into one matrix each, which are not split back yet |
 | LongCat | no MLX release checked |
 | Inkling | refused: its MLX conversions store the stacked experts without biases, which is not MLX's affine mode |
 | dots | no MLX release checked |
-| MiniCPM | runs on a Mac's GPU as stored (an Apple M1 Max), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest; decoded to 16 bits on the CPU backend, within 1.5% (an Apple M4) |
+| MiniCPM | runs on a Mac's GPU as stored (an Apple M1 Max and an M4), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest; decoded to 16 bits on the CPU backend, within 1.5% (an Apple M4) |
 | Alpamayo | no MLX release checked |
 | Ergo | no MLX release checked |
 | Intern | no MLX release checked |

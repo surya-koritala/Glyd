@@ -241,7 +241,7 @@ mod tests {
     }
 
     fn gpu(name: &str, cc: (i32, i32), free_gib: u64, driver: i32) -> Gpu {
-        Gpu { name: name.to_string(), cc, sms: 80, total: free_gib << 30, free: free_gib << 30, driver, count: 1, ordinal: 0 }
+        Gpu { name: name.to_string(), cc, sms: 80, total: free_gib << 30, free: free_gib << 30, driver, count: 1, ordinal: 0, shares: None }
     }
 
     fn qwen3_8b() -> Config {
