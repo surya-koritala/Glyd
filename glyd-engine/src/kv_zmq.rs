@@ -9,7 +9,13 @@
 //! The batch is vLLM's `KVEventBatch` as msgspec writes it: an array `[ts, events]`; each event a map with its `type` first, `BlockStored` (`block_hashes`,
 //! `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name`), `BlockRemoved` (`block_hashes`, `medium`), `AllBlocksCleared`. A
 //! block's hash is the low 64 bits of its name (`kv::block_hash`), an unsigned integer; `medium` is `GPU` or `CPU`. Not written: the fields vLLM leaves out
-//! when they are unset. Not built: vLLM's replay socket (a subscriber that missed batches reads `GET /v1/glyd/kv/events?after=N`, which has the gap flag).
+//! when they are unset.
+//!
+//! Beside it, on an endpoint of its own, vLLM's replay socket (`serve_replays`): a ROUTER that a subscriber asks, with a batch's number, for every batch from
+//! that one on. It is sent the batches the log still has as messages of the same three frames (an empty frame first, as a ROUTER answers a DEALER or a REQ),
+//! then one with no topic and no payload, numbered -1. Where the log has let some of them go, the first message is all the cache held by then in one batch,
+//! numbered as the last one let go (`kv_events::Log::replay`), so a router that starts long after the server knows every block it holds; vLLM's own buffer
+//! has nothing in that place.
 //!
 //! Bounds: `MAX_SUBSCRIBERS` subscribers, `MAX_FROM_ONE` of one address; a peer that subscribes to nothing the server publishes within ten seconds is
 //! dropped; each subscriber has a queue of 1,000 messages
@@ -255,8 +261,9 @@ const SUBSCRIBE_WAIT: Duration = Duration::from_secs(10);
 const MAX_HANDSHAKES: usize = 16;
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(5);
 
-/// The handshake with a peer that has just connected: the greetings, the READYs. The peer's greeting must be ZMTP's (its signature, version 3 or later).
-fn handshake(s: &mut TcpStream) -> std::io::Result<()> {
+/// The handshake of a socket of type `kind` with a peer that has just connected: the greetings, the READYs. The peer's greeting must be ZMTP's (its
+/// signature, version 3 or later).
+fn handshake(s: &mut TcpStream, kind: &str) -> std::io::Result<()> {
     s.write_all(&greeting())?;
     // (the whole of it within `HANDSHAKE_WAIT`: every read is given what is left of that time, so a peer that sends a byte now and then is not
     // waited for byte by byte)
@@ -266,7 +273,7 @@ fn handshake(s: &mut TcpStream) -> std::io::Result<()> {
     if theirs[0] != 0xff || theirs[9] != 0x7f || theirs[10] < 3 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a ZMTP 3 peer"));
     }
-    timed.s.write_all(&ready("PUB"))?;
+    timed.s.write_all(&ready(kind))?;
     let (flags, _) = read_frame(&mut timed, 512)?;
     match flags & 4 != 0 {
         true => Ok(()),
@@ -274,7 +281,8 @@ fn handshake(s: &mut TcpStream) -> std::io::Result<()> {
     }
 }
 
-/// A peer's bytes read against a deadline: each read waits for what is left until `until` and no longer, and fails once it has passed.
+/// A peer's bytes read and written against a deadline: each read or write waits for what is left until `until` and no longer (a write for `WRITE_WAIT` at
+/// most), and fails once it has passed.
 struct Timed<'a> {
     s: &'a mut TcpStream,
     until: std::time::Instant,
@@ -288,6 +296,20 @@ impl Read for Timed<'_> {
         }
         self.s.set_read_timeout(Some(left))?;
         self.s.read(buf)
+    }
+}
+
+impl Write for Timed<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the peer reads too slowly"));
+        }
+        self.s.set_write_timeout(Some(left.min(WRITE_WAIT)))?;
+        self.s.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.s.flush()
     }
 }
 
@@ -341,6 +363,113 @@ pub fn bind_address(endpoint: &str) -> Result<String, String> {
     Ok(format!("{}:{port}", if host == "*" { "0.0.0.0" } else { host }))
 }
 
+/// The peers of a socket of type `kind` taken from `listener` by a thread from now on, each one's handshake and then `then` on a thread of its own, a
+/// bounded number of handshakes at once: a peer that says nothing keeps no one else out.
+fn accept(listener: TcpListener, kind: &'static str, then: impl Fn(TcpStream) + Send + Sync + 'static) -> Result<(), String> {
+    let then = Arc::new(then);
+    let take = move || {
+        let shaking = Arc::new(AtomicUsize::new(0));
+        for mut s in listener.incoming().flatten() {
+            if shaking.fetch_add(1, Ordering::AcqRel) >= MAX_HANDSHAKES {
+                shaking.fetch_sub(1, Ordering::AcqRel);
+                continue;
+            }
+            let (shaking_here, then) = (shaking.clone(), then.clone());
+            let spawned = std::thread::Builder::new().name("glyd-kv-zmq-peer".into()).spawn(move || {
+                s.set_nodelay(true).ok();
+                s.set_write_timeout(Some(WRITE_WAIT)).ok();
+                let shaken = handshake(&mut s, kind);
+                shaking_here.fetch_sub(1, Ordering::AcqRel);
+                if shaken.is_ok() {
+                    then(s);
+                }
+            });
+            if spawned.is_err() {
+                shaking.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    };
+    std::thread::Builder::new().name("glyd-kv-zmq-accept".into()).spawn(take).map(drop).map_err(|e| e.to_string())
+}
+
+/// `endpoint` bound, and the address it is at.
+fn bind(endpoint: &str) -> Result<(TcpListener, std::net::SocketAddr), String> {
+    let listener = TcpListener::bind(bind_address(endpoint)?).map_err(|e| format!("{endpoint}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    Ok((listener, addr))
+}
+
+/// The number of the message that ends a replay (vLLM's: -1 in eight bytes).
+const REPLAY_END: [u8; 8] = [0xff; 8];
+
+/// The peers a replay socket serves at once, `MAX_FROM_ONE` of one address; how long one that has connected may take to ask (and to ask again: a peer that
+/// does not is let go), and the longest one replay may take to be read.
+const MAX_REPLAYS: usize = 16;
+const ASK_WAIT: Duration = Duration::from_secs(30);
+const REPLAY_WAIT: Duration = Duration::from_secs(60);
+
+/// One message read from a peer: its frames, `most` of them at most, each of at most 512 bytes (commands passed over).
+fn read_message(s: &mut impl Read, most: usize) -> std::io::Result<Vec<Vec<u8>>> {
+    let mut frames = Vec::new();
+    loop {
+        let (flags, body) = read_frame(s, 512)?;
+        if flags & 4 != 0 {
+            continue;
+        }
+        frames.push(body);
+        if flags & 1 == 0 {
+            return Ok(frames);
+        }
+        if frames.len() >= most {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a message of more frames than a replay's request has"));
+        }
+    }
+}
+
+/// The cache's batches sent again to whoever asks on `endpoint` (the module's words; vLLM's replay socket): the address bound.
+pub fn serve_replays(rt: Arc<Context>, endpoint: &str, topic: String) -> Result<std::net::SocketAddr, String> {
+    if rt.kv_events.is_none() {
+        return Err(NOT_ON.to_string());
+    }
+    let (listener, addr) = bind(endpoint)?;
+    let peers: Arc<Mutex<Vec<Option<std::net::IpAddr>>>> = Arc::default();
+    accept(listener, "ROUTER", move |mut s| {
+        let Some(log) = rt.kv_events.as_ref() else { return };
+        let from = s.peer_addr().ok().map(|a| a.ip());
+        {
+            let mut all = peers.lock().unwrap_or_else(|e| e.into_inner());
+            if all.len() >= MAX_REPLAYS || all.iter().filter(|p| **p == from).count() >= MAX_FROM_ONE {
+                return;
+            }
+            all.push(from);
+        }
+        // (each request answered in turn until the peer leaves, asks something else or stops reading)
+        loop {
+            let asked = read_message(&mut Timed { s: &mut s, until: std::time::Instant::now() + ASK_WAIT }, 4);
+            // (an empty frame and the first batch's number: what a DEALER writes, and what a REQ socket makes of the number alone)
+            let first = match asked.as_deref() {
+                Ok([empty, n]) if empty.is_empty() && n.len() == 8 => u64::from_be_bytes(n[..].try_into().unwrap_or_default()),
+                _ => break,
+            };
+            let (batches, _) = log.replay(first.saturating_sub(1));
+            // (the whole answer within `REPLAY_WAIT`, whatever pace the peer reads at)
+            let mut out = Timed { s: &mut s, until: std::time::Instant::now() + REPLAY_WAIT };
+            let empty = frame(&[], true, false);
+            let sent = batches.iter().all(|b| out.write_all(&[&empty[..], &message(&topic, b.seq, &pack(b))].concat()).is_ok());
+            let end = [&empty[..], &empty, &frame(&REPLAY_END, true, false), &frame(&[], false, false)].concat();
+            if !sent || out.write_all(&end).is_err() {
+                break;
+            }
+        }
+        let _ = s.shutdown(std::net::Shutdown::Both);
+        let mut all = peers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = all.iter().position(|p| *p == from) {
+            all.swap_remove(i);
+        }
+    })?;
+    Ok(addr)
+}
+
 /// The cache's events published on `endpoint` under `topic` from now on: the address bound (its port where the endpoint's was 0). A thread takes the
 /// subscribers, another sends each batch of `log` as it comes to those whose prefix the topic begins with; a subscriber that connects later gets the
 /// batches from then on, as a PUB socket's does.
@@ -348,69 +477,42 @@ pub fn publish(rt: Arc<Context>, endpoint: &str, topic: String) -> Result<std::n
     if rt.kv_events.is_none() {
         return Err(NOT_ON.to_string());
     }
-    let listener = TcpListener::bind(bind_address(endpoint)?).map_err(|e| format!("{endpoint}: {e}"))?;
-    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (listener, addr) = bind(endpoint)?;
     let subs: Arc<Mutex<Vec<Sub>>> = Arc::default();
     let taken = subs.clone();
     let heard = topic.clone();
-    std::thread::Builder::new()
-        .name("glyd-kv-zmq-accept".into())
-        .spawn(move || {
-            let shaking = Arc::new(AtomicUsize::new(0));
-            for mut s in listener.incoming().flatten() {
-                // (each peer's handshake and its reading on a thread of its own, a bounded number of handshakes at once: a peer that says nothing
-                // keeps no one else from subscribing)
-                if shaking.fetch_add(1, Ordering::AcqRel) >= MAX_HANDSHAKES {
-                    shaking.fetch_sub(1, Ordering::AcqRel);
-                    continue;
-                }
-                let (taken, shaking_here, topic) = (taken.clone(), shaking.clone(), heard.clone());
-                let spawned = std::thread::Builder::new().name("glyd-kv-zmq-sub".into()).spawn(move || {
-                    s.set_nodelay(true).ok();
-                    s.set_write_timeout(Some(WRITE_WAIT)).ok();
-                    let shaken = handshake(&mut s);
-                    shaking_here.fetch_sub(1, Ordering::AcqRel);
-                    if shaken.is_err() {
-                        return;
-                    }
-                    let (Ok(out), Ok(mut wire), prefixes, gone) =
-                        (s.try_clone(), s.try_clone(), Arc::<Mutex<Vec<Vec<u8>>>>::default(), Arc::new(AtomicBool::new(false)))
-                    else {
-                        return;
-                    };
-                    let (queue, waiting) = std::sync::mpsc::sync_channel::<Arc<Vec<u8>>>(QUEUE);
-                    let queued = Arc::new(AtomicUsize::new(0));
-                    {
-                        let mut all = taken.lock().unwrap_or_else(|e| e.into_inner());
-                        // (the places are the live subscribers': one whose connection ended holds none)
-                        all.retain(|sub| !sub.gone.load(Ordering::Acquire));
-                        let from = s.peer_addr().ok().map(|a| a.ip());
-                        if all.len() >= MAX_SUBSCRIBERS || all.iter().filter(|sub| sub.from == from).count() >= MAX_FROM_ONE {
-                            return;
-                        }
-                        all.push(Sub { queue, queued: queued.clone(), from, out, prefixes: prefixes.clone(), gone: gone.clone() });
-                    }
-                    // (its writer: the messages of its queue, each write within `WRITE_WAIT`; a write that fails or stalls ends the subscriber)
-                    let written = gone.clone();
-                    let _ = std::thread::Builder::new().name("glyd-kv-zmq-write".into()).spawn(move || {
-                        for m in waiting {
-                            let ok = !written.load(Ordering::Acquire) && wire.write_all(&m).is_ok();
-                            queued.fetch_sub(m.len().min(queued.load(Ordering::Acquire)), Ordering::AcqRel);
-                            if !ok {
-                                break;
-                            }
-                        }
-                        written.store(true, Ordering::Release);
-                        let _ = wire.shutdown(std::net::Shutdown::Both);
-                    });
-                    read_subscriptions(s, prefixes, gone, topic.as_bytes());
-                });
-                if spawned.is_err() {
-                    shaking.fetch_sub(1, Ordering::AcqRel);
+    accept(listener, "PUB", move |s| {
+        let (Ok(out), Ok(mut wire), prefixes, gone) = (s.try_clone(), s.try_clone(), Arc::<Mutex<Vec<Vec<u8>>>>::default(), Arc::new(AtomicBool::new(false)))
+        else {
+            return;
+        };
+        let (queue, waiting) = std::sync::mpsc::sync_channel::<Arc<Vec<u8>>>(QUEUE);
+        let queued = Arc::new(AtomicUsize::new(0));
+        {
+            let mut all = taken.lock().unwrap_or_else(|e| e.into_inner());
+            // (the places are the live subscribers': one whose connection ended holds none)
+            all.retain(|sub| !sub.gone.load(Ordering::Acquire));
+            let from = s.peer_addr().ok().map(|a| a.ip());
+            if all.len() >= MAX_SUBSCRIBERS || all.iter().filter(|sub| sub.from == from).count() >= MAX_FROM_ONE {
+                return;
+            }
+            all.push(Sub { queue, queued: queued.clone(), from, out, prefixes: prefixes.clone(), gone: gone.clone() });
+        }
+        // (its writer: the messages of its queue, each write within `WRITE_WAIT`; a write that fails or stalls ends the subscriber)
+        let written = gone.clone();
+        let _ = std::thread::Builder::new().name("glyd-kv-zmq-write".into()).spawn(move || {
+            for m in waiting {
+                let ok = !written.load(Ordering::Acquire) && wire.write_all(&m).is_ok();
+                queued.fetch_sub(m.len().min(queued.load(Ordering::Acquire)), Ordering::AcqRel);
+                if !ok {
+                    break;
                 }
             }
-        })
-        .map_err(|e| e.to_string())?;
+            written.store(true, Ordering::Release);
+            let _ = wire.shutdown(std::net::Shutdown::Both);
+        });
+        read_subscriptions(s, prefixes, gone, heard.as_bytes());
+    })?;
     std::thread::Builder::new()
         .name("glyd-kv-zmq-publish".into())
         .spawn(move || {
@@ -615,14 +717,114 @@ mod tests {
         assert!(read_frame(&mut other, 1 << 20).is_err(), "nothing for a subscriber of another prefix");
     }
 
-    /// For a check against libzmq itself (not in the gate): publishes on GLYD_ZMQ_PORT for ten seconds, a batch every 100 ms.
+    /// A router that asks the replay socket (written here by hand, as a DEALER does it) for the batches from a number on is sent each, behind an empty frame, in
+    /// the published message's three frames, then the end's (no topic, -1, nothing); again on the same connection; and where the log has let the first go, all
+    /// that the cache held by then comes first. A request that is not one ends the connection, and one address holds `MAX_FROM_ONE` of them at most.
+    #[test]
+    fn a_router_asks_for_the_batches_again() {
+        let rt = Context::with_kv_events();
+        let log = rt.kv_events.as_ref().unwrap();
+        assert_eq!(serve_replays(Context::new(), "tcp://127.0.0.1:0", "kv@x".into()).unwrap_err(), NOT_ON);
+        let addr = serve_replays(rt.clone(), "tcp://127.0.0.1:0", "kv@pod-1@model".into()).unwrap();
+        let connect = || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(&greeting()).unwrap();
+            s.read_exact(&mut [0u8; 64])?;
+            s.write_all(&ready("DEALER")).unwrap();
+            let (flags, body) = read_frame(&mut s, 512)?;
+            assert!(flags & 4 != 0 && body.ends_with(b"ROUTER"));
+            Ok::<_, std::io::Error>(s)
+        };
+        // (what a replay from `first` sends: each batch's number and MessagePack)
+        let ask = |s: &mut TcpStream, first: u64| -> std::io::Result<Vec<(u64, Vec<u8>)>> {
+            s.write_all(&[frame(&[], true, false), frame(&first.to_be_bytes(), false, false)].concat())?;
+            let mut got = Vec::new();
+            loop {
+                let mut m = Vec::new();
+                loop {
+                    let (flags, body) = read_frame(s, 1 << 24)?;
+                    m.push(body);
+                    if flags & 1 == 0 {
+                        break;
+                    }
+                }
+                assert!(m.len() == 4 && m[0].is_empty(), "{} frames", m.len());
+                if m[3].is_empty() {
+                    assert_eq!((m[1].len(), &m[2][..]), (0, &REPLAY_END[..]));
+                    return Ok(got);
+                }
+                assert_eq!(m[1], b"kv@pod-1@model");
+                got.push((u64::from_be_bytes(m[2][..].try_into().unwrap()), m[3].clone()));
+            }
+        };
+        let stored = |k: u128| Event::Stored { blocks: vec![k], parent: (k > 1).then(|| k - 1), tokens: vec![k as u32; 16], medium: Medium::Gpu };
+        (1..=3).for_each(|k| log.push(vec![stored(k)]));
+        let packed = |after: u64| log.replay(after).0.iter().map(|b| (b.seq, pack(b))).collect::<Vec<_>>();
+        let mut s = connect().unwrap();
+        assert_eq!(ask(&mut s, 0).unwrap(), packed(0));
+        let from_3 = ask(&mut s, 3).unwrap();
+        assert_eq!((from_3.iter().map(|b| b.0).collect::<Vec<_>>(), &from_3), (vec![3, 4], &packed(2)));
+        assert_eq!(ask(&mut s, 9).unwrap(), [], "nothing yet from there on: the end alone");
+        (4..=2000).for_each(|k| log.push(vec![stored(k)]));
+        let got = ask(&mut s, 0).unwrap();
+        assert!(got == packed(0) && got.windows(2).all(|w| w[1].0 == w[0].0 + 1) && got.last().unwrap().0 == 2001);
+        let dump = Batch { seq: got[0].0, ts: log.replay(0).0[0].ts, events: log.replay(0).0[0].events.clone() };
+        assert!(got[0].1 == pack(&dump) && matches!(&dump.events[..], [Event::Cleared, Event::Stored { blocks, .. }] if blocks.len() as u64 == got[0].0 - 1));
+        // (not a request: the connection ends)
+        s.write_all(&frame(b"what", false, false)).unwrap();
+        assert!(read_frame(&mut s, 512).is_err());
+        let held: Vec<TcpStream> = (0..MAX_FROM_ONE + 4)
+            .filter_map(|_| {
+                let mut c = connect().ok()?;
+                ask(&mut c, 2001).ok().map(|_| c)
+            })
+            .collect();
+        assert_eq!(held.len(), MAX_FROM_ONE);
+        drop(held);
+        // (their places are free again once their threads see them gone)
+        assert!((0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            connect().is_ok_and(|mut c| ask(&mut c, 2001).is_ok())
+        }));
+    }
+
+    /// A peer that reads a little at a time, each write of the server's going through, still has only the time the whole answer is given.
+    #[test]
+    fn a_peer_that_reads_slowly_has_the_time_of_one_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut s, _) = listener.accept().unwrap();
+        let reads = std::thread::spawn(move || {
+            let mut some = vec![0u8; 256 << 10];
+            while peer.read(&mut some).is_ok_and(|n| n > 0) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let began = std::time::Instant::now();
+        let all = vec![0u8; 1 << 30];
+        let sent = Timed { s: &mut s, until: began + Duration::from_millis(300) }.write_all(&all);
+        assert!(sent.is_err() && began.elapsed() < WRITE_WAIT, "{:?} after {:?}", sent, began.elapsed());
+        drop(s);
+        reads.join().unwrap();
+    }
+
+    /// For a check against libzmq itself (not in the gate): publishes on GLYD_ZMQ_PORT for ten seconds, a batch every 100 ms, each a
+    /// `Cleared` at its end.
     #[test]
     #[ignore]
     fn publish_for_a_real_subscriber() {
         let port = std::env::var("GLYD_ZMQ_PORT").expect("GLYD_ZMQ_PORT");
         let rt = Context::with_kv_events();
         publish(rt.clone(), &format!("tcp://127.0.0.1:{port}"), "kv@pod-1@model".into()).unwrap();
+        // (and the replay socket on GLYD_ZMQ_REPLAY_PORT, after more batches than the log keeps)
         let log = rt.kv_events.as_ref().unwrap();
+        if let Ok(replay) = std::env::var("GLYD_ZMQ_REPLAY_PORT") {
+            for i in 0..1500u32 {
+                log.push(vec![Event::Stored { blocks: vec![1 << 40 | i as u128], parent: None, tokens: (i..i + 16).collect(), medium: Medium::Gpu }]);
+            }
+            serve_replays(rt.clone(), &format!("tcp://127.0.0.1:{replay}"), "kv@pod-1@model".into()).unwrap();
+        }
         for i in 0..100u32 {
             log.push(vec![
                 Event::Stored {

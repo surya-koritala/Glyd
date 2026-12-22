@@ -226,6 +226,11 @@ impl HostPages {
         self
     }
 
+    /// The names of the blocks held.
+    pub fn names(&self) -> Vec<u128> {
+        self.map.keys().copied().collect()
+    }
+
     /// The blocks by name of a store before this one (`named_only`), in place of what this one holds: within this one's limit, the least recently used
     /// evicted past it. A block is found by its name whichever step copied it out, where the steps are of one model at one level (`ModelStep::host_form`).
     pub fn take_in(&mut self, from: HostPages) {
