@@ -347,6 +347,63 @@ pub fn hopper() -> Result<&'static Hopper> {
     .map_err(|e| Error::of(Kind::NoDriver, e.clone()))
 }
 
+#[cfg(all(target_os = "linux", not(glyd_hip)))]
+table! {
+    pub struct Between {
+        fn cuIpcGetMemHandle(*mut IpcHandle, u64) -> c_int;
+        fn cuIpcOpenMemHandle_v2(*mut u64, IpcHandle, c_uint) -> c_int;
+    }
+}
+
+/// cuda.h's CUipcMemHandle: 64 bytes that name an allocation to another process of this computer.
+#[cfg(all(target_os = "linux", not(glyd_hip)))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IpcHandle([u8; 64]);
+
+/// The driver's calls that share GPU memory between processes (src/kept.rs).
+#[cfg(all(target_os = "linux", not(glyd_hip)))]
+fn between() -> Result<&'static Between> {
+    static B: OnceLock<std::result::Result<Between, String>> = OnceLock::new();
+    B.get_or_init(|| {
+        driver().map_err(|e| e.msg)?;
+        let h = dl::open(CUDA_DRIVER)?;
+        // SAFETY: libcuda's functions of these names and signatures (cuda.h, CUDA 11 on).
+        unsafe { Between::resolve(h) }
+    })
+    .as_ref()
+    .map_err(|e| Error::of(Kind::NoDriver, e.clone()))
+}
+
+/// The handle of the allocation at `at` (the whole of one, in the current context), in hexadecimal: what another process of this account opens it by.
+#[cfg(all(target_os = "linux", not(glyd_hip)))]
+pub fn ipc_handle(at: u64) -> Result<String> {
+    let mut h = IpcHandle([0; 64]);
+    // SAFETY: a host out-pointer; `at` is an allocation of the current context (the driver says an error of any other address).
+    unsafe { cu("cuIpcGetMemHandle", (between()?.cuIpcGetMemHandle)(&mut h, at))? };
+    Ok(h.0.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Another process's allocation, by its handle, mapped in the current context: its address there, for the context's life.
+#[cfg(all(target_os = "linux", not(glyd_hip)))]
+pub fn ipc_open(handle: &str) -> Result<u64> {
+    let mut h = IpcHandle([0; 64]);
+    let digits = handle.as_bytes();
+    let whole = digits.len() == 128
+        && h.0.iter_mut().zip(digits.as_chunks::<2>().0).all(|(b, d)| {
+            let two = std::str::from_utf8(d).ok().and_then(|t| u8::from_str_radix(t, 16).ok());
+            two.map(|v| *b = v).is_some()
+        });
+    if !whole {
+        return Err(Error("not a handle of GPU memory".into()));
+    }
+    let mut at = 0u64;
+    // (flag 1, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: the one there is, and driver 595 takes no call without it: invalid argument)
+    // SAFETY: a host out-pointer; the handle by value, as cuda.h has it.
+    unsafe { cu("cuIpcOpenMemHandle", (between()?.cuIpcOpenMemHandle_v2)(&mut at, h, 1))? };
+    Ok(at)
+}
+
 /// AMD GPUs: a build with GLYD_HIP=1 (build.rs: the kernels by hipcc, cfg `glyd_hip`) takes the driver's table from HIP's runtime, libamdhip64, whose functions take
 /// the driver API's calls with the same arguments and flags (the numbers of the flags the engine passes are the same in HIP: a non-blocking stream 1, a relaxed capture 2,
 /// portable pinned memory 1, mapped 2, an event without timing 2, an external record 1, "not ready" 600). Two calls differ: a device's attributes go by HIP's numbers, and a kernel

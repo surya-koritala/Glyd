@@ -268,17 +268,18 @@ fn gpus_pick(a: &Args) -> Done<(Gpu, Vec<Gpu>)> {
             Refusal::unsupported(format!("the GPU cannot be used: {}", e.msg), "Check that nvidia-smi shows it")
         }
     })?;
-    let g = machine::pick(&gpus).cloned().ok_or_else(|| Refusal::unsupported("the driver shows no GPU", "Check that nvidia-smi shows it"))?;
+    let mut g = machine::pick(&gpus).cloned().ok_or_else(|| Refusal::unsupported("the driver shows no GPU", "Check that nvidia-smi shows it"))?;
     for other in gpus.iter().map(|x| x.ordinal).filter(|&i| i != g.ordinal) {
         Dev::release(other);
     }
-    let all: Vec<Gpu> = gpus.into_iter().filter(|x| x.cc.0 >= 8).collect();
+    let mut all: Vec<Gpu> = gpus.into_iter().filter(|x| x.cc.0 >= 8).collect();
     if g.cc.0 < 8 {
         return Err(Refusal::unsupported(
             format!("{} (compute capability {}.{}) is older than the engine runs on", g.name, g.cc.0, g.cc.1),
             "glyd run needs the Ampere generation or newer: RTX 30 and 40 series, A10, A100, L4, L40S, H100",
         ));
     }
+    crate::kept::room(a, &mut g, &mut all)?;
     Ok((g, all))
 }
 
@@ -1391,6 +1392,8 @@ fn weights_stay(a: &Args) -> Option<&'static str> {
         Some("--lora-dir: the adapters loaded while it runs are on it")
     } else if a.has("with") {
         Some("--with: two models share it")
+    } else if a.has("keep-weights") {
+        Some("--keep-weights: a process of their own holds them")
     } else {
         None
     }
@@ -1665,6 +1668,10 @@ pub fn serve(a: &Args) -> i32 {
         if let Err(r) = server::share::begin(a) {
             return fail(&RefCell::new(Ui::new()), &r);
         }
+    }
+    // (weights that stay on the GPU between servers: refused where they could not, before anything is read)
+    if let Err(r) = crate::kept::asked(a) {
+        return fail(&RefCell::new(Ui::new()), &r);
     }
     if let Some(with) = a.flag("with") {
         return serve_two(a, with.to_string());
@@ -2773,6 +2780,7 @@ fn load_lossy(
         ui.borrow_mut().line(&format!("Note: {n}"));
     }
     // (how the weights are read and held: --load-mode, chosen for where the plan puts them)
+    crate::kept::open(a, &dir, &used.iter().map(|g| g.ordinal).collect::<Vec<_>>())?;
     for l in crate::load_mode::begin(a, &plan)? {
         ui.borrow_mut().line(&l);
     }
@@ -2785,7 +2793,7 @@ fn load_lossy(
         ui.borrow_mut().line(&l);
     }
     let (mut e, bytes, vocab) = opened?;
-    server::share::loaded(a, &dir).iter().for_each(|l| ui.borrow_mut().line(l));
+    crate::kept::done().iter().chain(&server::share::loaded(a, &dir)).for_each(|l| ui.borrow_mut().line(l));
     lora_on(&mut *e, &dir, &c, adapters, served, ui)?;
     loaded_report(&model, &c, &plan, &used, if plan.spread.is_some() { 0 } else { bytes as u64 });
     // (the model's first load on this GPU: a reply timed, its speeds measured here from then on)
@@ -3778,6 +3786,7 @@ fn load_dynamic(
         crate::ffi::Lib::find().and_then(|l| l.f8h_plain(Some(false))).map_err(cannot)?;
         ui.borrow_mut().line("Its FP8 matrices are held coded (the same values in about 7 bits of 8) for it to fit; as they are, they do not.");
     }
+    crate::kept::open(a, &dir, &devices)?;
     for l in crate::load_mode::begin(a, &plan)? {
         ui.borrow_mut().line(&l);
     }
@@ -3804,7 +3813,7 @@ fn load_dynamic(
         _ if plan.kv12 => return Err(cannot("a plan of 12-bit KV pages holds the whole model on one GPU")),
         _ => {}
     }
-    server::share::loaded(a, &dir).iter().for_each(|l| ui.borrow_mut().line(l));
+    crate::kept::done().iter().chain(&server::share::loaded(a, &dir)).for_each(|l| ui.borrow_mut().line(l));
     lora_on(&mut e, &dir, &c, adapters, served, ui)?;
     // (the weights the engine holds on one GPU; stages and layers across GPUs hold theirs on their own threads and say none: 0)
     let weights = crate::conv::Gen::held(&e).map_or(0, |h| h.weights);

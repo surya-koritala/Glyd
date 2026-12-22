@@ -117,6 +117,28 @@ impl RowStack {
         RowStack::from_buffers(j.tag, j.experts, j.rows, j.cols, data, scales)
     }
 
+    /// The experts of `j` copied to the GPU, into the memory that outlives this engine by `name` where there is one (src/kept.rs).
+    pub(crate) fn upload_as(name: &str, j: &RowsJoined) -> Result<RowStack> {
+        let words = [j.tag as u64, j.experts as u64, j.rows as u64, j.cols as u64];
+        let Some(bufs) = crate::kept::put(name, &[&j.data, &j.scales], &words)? else { return RowStack::upload(j) };
+        bufs.iter().zip(&j.from).for_each(|(b, from)| crate::held::note(b, from));
+        RowStack::of_kept(name, bufs, &words)
+    }
+
+    /// The experts kept by `name`, where they are.
+    pub(crate) fn kept(name: &str) -> Result<Option<RowStack>> {
+        crate::kept::get(name)?.map(|(bufs, words)| RowStack::of_kept(name, bufs, &words)).transpose()
+    }
+
+    fn of_kept(name: &str, bufs: Vec<Buf>, words: &[u64]) -> Result<RowStack> {
+        match (<[Buf; 2]>::try_from(bufs), words) {
+            (Ok([data, scales]), &[tag, experts, rows, cols]) => {
+                RowStack::from_buffers(tag as u32, experts as usize, rows as usize, cols as usize, data, scales)
+            }
+            _ => err(format!("{name}: kept as another thing than a stack of experts by rows")),
+        }
+    }
+
     /// The stack of experts whose codes and scales are in device memory already.
     pub fn from_buffers(tag: u32, experts: usize, rows: usize, cols: usize, data: Buf, scales: Buf) -> Result<RowStack> {
         let (data_stride, scale_stride) = row_strides(tag, rows, cols)?;
@@ -195,6 +217,23 @@ impl Down {
     }
 }
 
+fn by_rows(name: &str) -> String {
+    if name.is_empty() {
+        return String::new();
+    }
+    format!("{name} by rows")
+}
+
+impl Down {
+    /// The second matrices kept by `name` (`DownHost::upload_as`), where they are.
+    pub(crate) fn kept(name: &str) -> Result<Option<Down>> {
+        Ok(match ExpertStack::kept(name)? {
+            Some(s) => Some(Down::Block(s)),
+            None => RowStack::kept(&by_rows(name))?.map(Down::Rows),
+        })
+    }
+}
+
 /// A layer's second matrices on the host, every expert's pack joined, in the layout they are held in.
 pub enum DownHost {
     Block(Joined),
@@ -225,6 +264,14 @@ impl DownHost {
         Ok(match self {
             DownHost::Block(j) => Down::Block(ExpertStack::upload(j)?),
             DownHost::Rows(j) => Down::Rows(RowStack::upload(j)?),
+        })
+    }
+
+    /// `upload`, into the memory that outlives this engine by `name` where there is one (src/kept.rs; a row layout's by a name of its own).
+    pub(crate) fn upload_as(&self, name: &str) -> Result<Down> {
+        Ok(match self {
+            DownHost::Block(j) => Down::Block(ExpertStack::upload_as(name, j)?),
+            DownHost::Rows(j) => Down::Rows(RowStack::upload_as(&by_rows(name), j)?),
         })
     }
 

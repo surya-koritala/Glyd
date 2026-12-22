@@ -153,6 +153,18 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   asks for no key may have been told of any server, so those it names are sent none). Over plain `http` the key and the
   weights can be read on the way: use a private network, or TLS on the servers (`--tls-cert`). The bytes go from the GPU through the two computers' memory
   and the network between them. Not with `--with` (two models).
+- `--keep-weights MINUTES` (`glyd serve`, 1 to 1440) keeps the model's packed weights on the GPU when the server ends, so that one started again with the same
+  model and level uses them where they are and reads only the rest. A small process of this program holds them, one a GPU and an account, started by the first
+  server that asks; every server started with the flag attaches to it, two at once share one copy, and with no server for MINUTES it ends and the memory is
+  free. The start says how much was there already. `glyd keeper` says what is kept and who uses it, `glyd keeper stop` lets it go.
+  - What it keeps are the packed matrices and the stacks of packed experts, on every GPU of the plan. Small tensors, FP8 matrices as released, the hummingbird level,
+    layers and experts in the computer's memory and a draft model are loaded as ever.
+  - It holds one model at one level. Another model, another level, a changed file or another build of glyd starts it over, and while a server uses what it
+    holds, one that asks for another model is refused. A model streamed from a web server or a bucket is kept only with a list of its pieces (`glyd.chunks.json`).
+  - Linux and NVIDIA GPUs alone: the driver shares the memory between two processes of one account there. The keeper takes a few hundred megabytes of each GPU for its own
+    context, which the plan counts. It lives as long as what it was started in: a container's ends with the container, and a systemd unit's with the unit
+    unless that says `KillMode=process`. Do not end it by force while a server runs: the server's weights are its memory.
+  - Sleep level 2 is refused with it (the weights are not the server's to give back). Not with `--with`.
 - `glyd fit` says what each mode leaves: the bytes the driver pins, the bytes `lock` locks, and what stays in the page cache (`fit --json`'s `load`:
   `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). Two numbers, and they do not overlap: `pinned_bytes` is the
   host tier's experts and dense layers, which the driver page-locks in every mode; `locked_bytes` is what the mode `lock` locks (`lockable_bytes`, the files
