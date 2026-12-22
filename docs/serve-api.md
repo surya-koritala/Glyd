@@ -1997,7 +1997,8 @@ level (batched), random models of the sliding-window, recurrent, expert, latent-
 the refusals. `glyd-engine tpcheck DIR --exact` holds a model across GPUs to one GPU: every pass's logits and four replies at once, over
 two places on the job's GPU, sliced and in stages, for random models of each kind whose matrices are sliced.
 `benchmarks/gpu/rtx4080s-exact-replies-2026-12-06` has the batched way's measurement on a release. Not run: a GPU class other than an RTX
-4080 SUPER's, an L4's and an L40S's; GPUs of different models together.
+4080 SUPER's, an L4's and an L40S's; across GPUs, the two places of these checks were on one card, so neither separate cards nor GPUs of
+different models together.
 
 ## A request by its id: status and cancel
 
