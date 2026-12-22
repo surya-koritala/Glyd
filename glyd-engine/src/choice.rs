@@ -361,7 +361,7 @@ mod tests {
     use crate::tok::tests::toy;
 
     fn lp(token: u32) -> Lp {
-        Lp { token, logprob: -1.0, top: vec![] }
+        Lp { token, logprob: -1.0, top: vec![], rank: 1 }
     }
 
     /// The text of a choice as it comes: held back where it may begin a stop string, cut where one is found, the log-probabilities with the text that follows their tokens, the end token counted.

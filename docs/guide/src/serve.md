@@ -95,6 +95,7 @@ change, with no restart and no reply cut. A certificate that has expired, or a k
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version` | Ollama's API, for programs that talk to Ollama. `--ollama-port N` listens on Ollama's port too, where it is free. |
 | `GET /v1/models`, `/v1/models/ID` | The one model. `id` is the name you started it with. |
 | `POST /v1/glyd/tokenize`, `/v1/glyd/detokenize` | A request's prompt counted and, with `"return_tokens": true`, its token ids and a chat's rendered text; ids back to text. Nothing runs. Also at `/tokenize`, `/detokenize` and `/apply-template`. |
+| gRPC, with `--grpc-port N` | For a router that speaks gRPC to its engines: vLLM's services (NVIDIA Dynamo's sidecar asks them), Shepherd Model Gateway's, and gRPC's health service. [The API reference](api.md) has them. |
 | `GET /health` | `{"status":"ok"}`, no key needed. |
 | `GET /version` | `{"version": "..."}`, the build's version; no key needed. |
 | `GET /v1/glyd/info` | What the server is and holds: model, level, precision, device, limits, memory; and how it serves the model: the chat template, what the template can do (tools, thinking, a system message), the modalities and the defaults. `GET /props` says these as llama.cpp's clients read them, `/api/show` as Ollama's do. |

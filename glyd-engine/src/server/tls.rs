@@ -296,8 +296,19 @@ impl Tls {
     /// handshakes in flight (`Handshakes::place`: none where its address has its bound of them; at the bound of all, the oldest is let go for it); then the
     /// stream it is read and written through.
     pub async fn accept(&self, sock: tokio::net::TcpStream, within: Duration) -> io::Result<Stream> {
+        self.accept_with(sock, within, self.config()).await
+    }
+
+    /// `accept` for the gRPC listener (src/server/grpc.rs), which speaks HTTP/2 alone: the same certificate and checks, and `h2` the protocol agreed on.
+    pub async fn accept_h2(&self, sock: tokio::net::TcpStream, within: Duration) -> io::Result<Stream> {
+        let mut config = (*self.config()).clone();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        self.accept_with(sock, within, Arc::new(config)).await
+    }
+
+    async fn accept_with(&self, sock: tokio::net::TcpStream, within: Duration, config: Arc<ServerConfig>) -> io::Result<Stream> {
         let place = self.shakes.place(sock.peer_addr().ok().map(|a| a.ip()), None).ok_or_else(|| io::Error::other(BUSY))?;
-        let conn = rustls::ServerConnection::new(self.config()).map_err(io::Error::other)?;
+        let conn = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
         let mut s = Stream { io: sock, tls: conn, closing: false };
         tokio::select! {
             r = tokio::time::timeout(within, s.handshake()) => match r {

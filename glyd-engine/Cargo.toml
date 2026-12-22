@@ -47,6 +47,11 @@ rustls-native-certs = "0.8"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 # the front end of the server (src/frontend.rs): the connections, their keep-alive and their timeouts are tasks; the handlers of the answers stay on threads of their own
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+# the gRPC services (src/server/grpc.rs): HTTP/2 and the protocol buffers' messages, which are written by hand (no protoc); `http` and `bytes` are h2's own types
+h2 = "0.4"
+prost = "0.14"
+http = "1"
+bytes = "1"
 
 # Unix: O_NOFOLLOW and geteuid, for `glyd batch`'s results files, opened once and never through a link (src/batch.rs); the crate is in the tree already (tokio's)
 [target.'cfg(unix)'.dependencies]

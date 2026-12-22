@@ -207,7 +207,7 @@ async fn read_more<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>, until: t
 }
 
 /// A number for a request of the process (`REQUESTS`), as the id its answer carries.
-fn next_id() -> u64 {
+pub(super) fn next_id() -> u64 {
     REQUESTS.fetch_add(1, Ordering::SeqCst) + 1
 }
 
