@@ -10461,7 +10461,7 @@ pub(crate) mod tests {
                 match e {
                     Event::Cleared => held.clear(),
                     Event::Stored { blocks, medium, .. } => held.extend(blocks.into_iter().map(|k| (medium == Medium::Gpu, k))),
-                    Event::Removed { blocks, medium } => blocks.iter().for_each(|k| drop(held.remove(&(medium == Medium::Gpu, *k)))),
+                    Event::Removed { blocks, medium } => held.retain(|(gpu, k)| *gpu != (medium == Medium::Gpu) || !blocks.contains(k)),
                 }
             }
             held
