@@ -4619,8 +4619,10 @@ pub(crate) const OTHER_GUARDED: [&str; 8] =
 
 /// Whether the key guards `path` where the server has one: everything under `/v1` and `/api/`, the metrics, and the paths outside `/v1` that say what a prompt is or
 /// what the model is (`/props`, the description's other names), or that run it or end its requests (`OTHER_GUARDED`), and the other servers' routes Glyd has not.
+/// A path that asks for a reply is guarded whatever its name (`generates`), so that a new one cannot be left open by a list it is not on.
 fn guarded(path: &str) -> bool {
     path.starts_with("/v1")
+        || generates("POST", path, None)
         || path.starts_with("/api/")
         || path == "/metrics"
         || path == "/props"
@@ -9482,6 +9484,26 @@ pub(crate) mod tests {
         assert!(head.contains("Connection: close"), "{head}");
         let mut b = [0u8; 4];
         assert_eq!(r.read(&mut b).unwrap(), 0, "the server closed it");
+    }
+
+    /// Every route that runs the model, or says what a prompt or the model is, wants the key where the server has one, by its own words and under a wrong key too:
+    /// the routes that ask for a reply, the renders, the counts, the readers, the embeddings, and the other servers' routes. What is open is what is listed.
+    #[test]
+    fn every_route_but_the_open_ones_wants_the_key() {
+        let addr = serve_fake_as(Fake::new(64, 32), None, Operator::default(), 2, false, Some("k3y"), &[], crate::runtime::context::Context::new());
+        let posts = ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/api/chat", "/api/generate", GENERATE, COHERE_EMBED];
+        let groups = [&generate::RENDERS[..], &TOKEN_PATHS, &OTHER_GUARDED, &RANK_PATHS, &POOLED_PATHS, &sleep::SLEEP_PATHS, &sleep::WAKE_PATHS];
+        for path in posts.into_iter().chain(groups.into_iter().flatten().copied()) {
+            for with in [&[][..], &[("Authorization", "Bearer wrong")]] {
+                assert_eq!(ask(addr, "POST", path, with).0, 401, "POST {path} {with:?}");
+            }
+        }
+        for path in ["/metrics", "/props", "/v1/models", "/v1/glyd/info", "/v1/glyd/kv/events", "/v1/messages/render"] {
+            assert_eq!(ask(addr, "GET", path, &[]).0, 401, "GET {path}");
+        }
+        for path in ["/health", "/ready", "/version"] {
+            assert_ne!(ask(addr, "GET", path, &[]).0, 401, "GET {path}");
+        }
     }
 
     /// `--metrics-no-auth`: the metrics answer a router that sends no key, and nothing else does; a Host that is not this computer's is refused as before.
