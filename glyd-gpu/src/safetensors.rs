@@ -14,6 +14,7 @@ use crate::json::{self, Value};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Headers past this are refused (safetensors' own limit).
 const HEADER_LIMIT: u64 = 100_000_000;
@@ -69,7 +70,11 @@ impl File {
     /// `open`, where `only` (where given) says whether its tensors may be read (`File::withheld`).
     pub fn open_within(path: &Path, only: Option<&Only>) -> io::Result<File> {
         let mut f = std::fs::File::open(path).map_err(at(path))?;
-        let size = f.metadata().map_err(at(path))?.len();
+        // (a file whose tensors are read from elsewhere has only its header here: the whole file's size is the one its reader says)
+        let size = match away(path) {
+            Some(x) => x.size,
+            None => f.metadata().map_err(at(path))?.len(),
+        };
         let mut n8 = [0u8; 8];
         f.read_exact(&mut n8).map_err(|_| bad(path, "not a safetensors file"))?;
         let n = u64::from_le_bytes(n8);
@@ -149,6 +154,9 @@ impl File {
     /// A tensor's bytes into `out` (its length): through the program's reader past the page cache where it has set one (`set_uncached`).
     pub fn read_into(&self, t: &TensorInfo, out: &mut [u8]) -> io::Result<()> {
         self.readable()?;
+        if let Some(x) = away(&self.path) {
+            return (x.read)(t.offset, out).map_err(at(&self.path));
+        }
         if let Some(read) = uncached() {
             return read(&self.path, t.offset, out);
         }
@@ -161,6 +169,9 @@ impl File {
     /// cache from holding the rest, which every pinned allocation would otherwise have to reclaim and compact first.
     pub fn read_into_uncached(&self, t: &TensorInfo, out: &mut [u8]) -> io::Result<()> {
         self.readable()?;
+        if let Some(x) = away(&self.path) {
+            return (x.read)(t.offset, out).map_err(at(&self.path));
+        }
         if let Some(read) = uncached() {
             return read(&self.path, t.offset, out);
         }
@@ -193,6 +204,34 @@ pub fn set_uncached(read: Option<Uncached>) {
 /// The reader `set_uncached` set, where one is.
 pub fn uncached() -> Option<Uncached> {
     *UNCACHED.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Bytes of a file from an offset into a buffer, wherever they are.
+pub type ReadAt = dyn Fn(u64, &mut [u8]) -> io::Result<()> + Send + Sync;
+
+/// A weight file of which this computer holds the header alone, its tensors' bytes read from where the whole file is (a repo, a bucket: the engine's
+/// `--load-mode stream`): the whole file's size, and what reads a range of it.
+#[derive(Clone)]
+pub struct Away {
+    pub size: u64,
+    pub read: Arc<ReadAt>,
+}
+
+/// The files of this process whose tensors are elsewhere (`set_away`), by their canonical paths.
+static AWAY: std::sync::RwLock<Option<HashMap<PathBuf, Away>>> = std::sync::RwLock::new(None);
+
+/// From here on the tensors of the file at `path`, which holds a safetensors file's header and nothing after it, are read through `file`. What is told so
+/// is told by this process alone: nothing in a model's directory can say it, and a file of a header alone is refused by every other reader.
+pub fn set_away(path: &Path, file: Away) -> io::Result<()> {
+    let path = path.canonicalize().map_err(at(path))?;
+    AWAY.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(path, file);
+    Ok(())
+}
+
+/// Where the tensors of the file at `path` are read from, where they are not in it (`set_away`).
+pub fn away(path: &Path) -> Option<Away> {
+    let all = AWAY.read().unwrap_or_else(|e| e.into_inner());
+    all.as_ref()?.get(&path.canonicalize().ok()?).cloned()
 }
 
 /// Linux's posix_fadvise(POSIX_FADV_DONTNEED) on `len` bytes of `f` from `at` (0: to the end); elsewhere nothing. Advice: a failure changes nothing.
@@ -562,6 +601,35 @@ mod tests {
         assert!(file([(0, 4), (5, 10)], 10).unwrap_err().to_string().contains("b's bytes at 5"));
         assert!(file([(0, 5), (4, 10)], 10).unwrap_err().to_string().contains("where the tensor before ends at 5"));
         assert!(file([(0, 4), (4, 10)], 12).unwrap_err().to_string().contains("2 bytes past its last tensor"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file of its header alone: refused as cut short, and read whole through what `set_away` names, a range at its own place in the file.
+    #[test]
+    fn a_file_of_a_header_is_read_from_elsewhere() {
+        let dir = std::env::temp_dir().join(format!("glyd-gpu-st-away-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = r#"{"a":{"dtype":"U8","shape":[3],"data_offsets":[0,3]},"b":{"dtype":"U8","shape":[2,4],"data_offsets":[3,11]}}"#;
+        let mut whole = (h.len() as u64).to_le_bytes().to_vec();
+        whole.extend(h.as_bytes());
+        let head = whole.len();
+        whole.extend((0..11).map(|i| i * 3));
+        let p = dir.join("model.safetensors");
+        std::fs::write(&p, &whole[..head]).unwrap();
+        assert!(File::open(&p).is_err());
+        let file = whole.clone();
+        let read: Arc<ReadAt> = Arc::new(move |at: u64, out: &mut [u8]| {
+            out.copy_from_slice(&file[at as usize..at as usize + out.len()]);
+            Ok(())
+        });
+        set_away(&p, Away { size: whole.len() as u64, read }).unwrap();
+        let f = File::open(&p).unwrap();
+        for (name, t) in &f.tensors {
+            assert_eq!(f.read(t).unwrap(), whole[t.offset as usize..(t.offset + t.bytes) as usize], "{name}");
+        }
+        // (a size that is not the header's is refused as a file's is)
+        set_away(&p, Away { size: whole.len() as u64 - 1, read: away(&p).unwrap().read }).unwrap();
+        assert!(File::open(&p).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -2667,7 +2667,9 @@ impl LoadPlan {
         let locked = if choice.lock { tables } else { 0 };
         // (the weights read for the GPU: all but the host tier's and the disk tier's, which the experts' reads take past the cache in every mode)
         let for_gpu = self.weights.saturating_sub(self.host_tier()).saturating_sub(self.disk_bytes());
-        let page_cache = if choice.uncached { 0 } else { for_gpu } + if choice.lock { 0 } else { tables };
+        // (and all of them where they are streamed: they come from no file here)
+        let streamed = choice.mode == crate::load_mode::Mode::Stream;
+        let page_cache = if choice.uncached || streamed { 0 } else { for_gpu } + if choice.lock { 0 } else { tables };
         crate::load_mode::HostLoad { choice, pinned, lockable: tables, locked, page_cache }
     }
 

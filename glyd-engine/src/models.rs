@@ -387,6 +387,10 @@ pub fn resolve_args(a: &mut Args) -> Result<(), String> {
         return Ok(());
     }
     let Some(arg) = a.pos.get(1).cloned() else { return Ok(()) };
+    // (an address, a bucket's or a web server's, is no name: src/stream.rs)
+    if arg.contains("://") {
+        return Ok(());
+    }
     // (`rm` of a directory of the engine's cache by the name `ls` shows it, `gguf/STEM-KEY` or a pack's: no model's name)
     if a.pos[0] == "rm" && !arg.contains(':') && names_made(&arg) {
         return Ok(());

@@ -2,10 +2,16 @@
 //! computer can spare; src/offload.rs `HostMem`).
 
 use crate::ffi::{err, Error, Result};
+use glyd_gpu::safetensors;
+use std::collections::HashMap;
 use std::ffi::c_void;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The files mapped so far, one mapping each (`Mapping::tensor`).
+pub type Maps = HashMap<PathBuf, Arc<Mapping>>;
 
 #[cfg(unix)]
 extern "C" {
@@ -23,11 +29,13 @@ const MADV_RANDOM: i32 = 1;
 #[cfg(unix)]
 const MADV_WILLNEED: i32 = 3;
 
-/// A file's bytes at an address, unmapped when dropped; or bytes of pinned host memory (`Mapping::pinned`: a copy the GPU's copies read by DMA), freed when dropped.
+/// A file's bytes at an address, unmapped when dropped; or bytes of pinned host memory (`Mapping::pinned`: a copy the GPU's copies read by DMA), freed when dropped; or a
+/// tensor's bytes in plain memory (`tensor`, of a file that is not here).
 pub struct Mapping {
     pub ptr: *mut c_void,
     pub len: usize,
     pinned: Option<crate::dev::Pinned>,
+    held: Option<Vec<u8>>,
     // the ranges `lock_range` locked in RAM (offset, bytes), unlocked and taken off the load's count when the mapping goes
     locked: std::sync::Mutex<Vec<(usize, usize)>>,
 }
@@ -41,6 +49,13 @@ impl Mapping {
         // (a cluster's stage maps only the weight files its machine verified: `glyd_gpu::safetensors::only`)
         if !glyd_gpu::safetensors::allowed(path) {
             return err(format!("{}: a weight file this stage's machine did not verify (not of its layers)", path.display()));
+        }
+        // (a file streamed, src/stream.rs: its header alone is here)
+        if glyd_gpu::safetensors::away(path).is_some() {
+            return err(format!(
+                "{}: its weights are not on this computer (--load-mode stream), and this part of the model is read from its files as it runs",
+                path.display()
+            ));
         }
         let f = std::fs::File::open(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
         let len = f.metadata().map_err(|e| Error(format!("{}: {e}", path.display())))?.len() as usize;
@@ -60,13 +75,36 @@ impl Mapping {
         #[cfg(not(any(unix, windows)))]
         return err(format!("{}: cannot be mapped on this system", path.display()));
         #[cfg(any(unix, windows))]
-        Ok(Mapping { ptr, len, pinned: None, locked: Default::default() })
+        Ok(Mapping { ptr, len, pinned: None, held: None, locked: Default::default() })
     }
 
     /// `len` bytes of pinned host memory (cuMemHostAlloc, the context current), to be filled by the caller.
     pub fn pinned(len: usize) -> Result<Mapping> {
         let p = crate::dev::Pinned::new(len)?;
-        Ok(Mapping { ptr: p.ptr, len, pinned: Some(p), locked: Default::default() })
+        Ok(Mapping { ptr: p.ptr, len, pinned: Some(p), held: None, locked: Default::default() })
+    }
+
+    /// The bytes of the tensor `t` of the file `f`: the file's mapping, one for all its tensors (`maps`), and where in it they are; or, where the file is not on
+    /// this computer (`--load-mode stream`), the tensor's bytes alone, read into memory.
+    pub fn tensor(maps: &mut Maps, f: &safetensors::File, t: &safetensors::TensorInfo) -> Result<(Arc<Mapping>, usize, usize)> {
+        let bytes = t.bytes as usize;
+        if safetensors::away(&f.path).is_some() {
+            let mut held = f.read(t).map_err(|e| Error(e.to_string()))?;
+            let ptr = held.as_mut_ptr() as *mut c_void;
+            return Ok((Arc::new(Mapping { ptr, len: bytes, pinned: None, held: Some(held), locked: Default::default() }), 0, bytes));
+        }
+        let map = match maps.get(&f.path) {
+            Some(m) => m.clone(),
+            None => {
+                let m = Arc::new(Mapping::open(&f.path)?);
+                maps.insert(f.path.clone(), m.clone());
+                m
+            }
+        };
+        if (t.offset + t.bytes) as usize > map.len {
+            return err(format!("past the end of {}", f.path.display()));
+        }
+        Ok((map, t.offset as usize, bytes))
     }
 
     /// Whether the bytes are pinned host memory.
@@ -174,7 +212,7 @@ impl Drop for Mapping {
             // SAFETY: a range `lock_range` locked inside the mapping, which is still mapped here.
             unsafe { crate::load_mode::unlock_host((self.ptr as *const u8).add(offset), len) };
         }
-        if self.pinned.is_none() {
+        if self.pinned.is_none() && self.held.is_none() {
             // SAFETY: mapped by `open`, unmapped once.
             #[cfg(unix)]
             unsafe {

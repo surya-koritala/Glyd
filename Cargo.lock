@@ -1047,6 +1047,7 @@ version = "0.41.0"
 dependencies = [
  "flate2",
  "glyd-gpu",
+ "hmac",
  "libc",
  "libm",
  "llguidance",
