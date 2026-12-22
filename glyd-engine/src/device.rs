@@ -2,7 +2,7 @@
 //!
 //! `Device` is what a GPU vendor's device layer gives the engine: devices and their properties, contexts, memory and copies, pinned and
 //! registered host memory, streams, events, graphs, modules and kernel launches, peer access. `CudaDevice` implements it over the driver
-//! table `ffi.rs` loads at run time: NVIDIA's libcuda, or under `cfg(glyd_hip)` AMD's HIP runtime, whose functions the same table holds by
+//! table `ffi.rs` loads at run time: NVIDIA's libcuda, or in an AMD build AMD's HIP runtime (src/vendor), whose functions the same table holds by
 //! their HIP names. `dev.rs` (buffers, streams, events, graphs, kernels) reaches the driver through this trait alone, and is the only
 //! caller of it; every other file asks `dev.rs`.
 //!
@@ -261,8 +261,8 @@ pub trait Device {
     unsafe fn launch_clusters(f: Self::Function, grid: u32, threads: u32, smem: u32, cluster: u32, s: Self::Stream, args: &mut [*mut c_void]) -> Result<()>;
 }
 
-/// NVIDIA's device layer over libcuda's driver API, and AMD's over HIP's runtime in an AMD build (`cfg(glyd_hip)`: the same table, HIP's
-/// functions by CUDA's names).
+/// NVIDIA's device layer over libcuda's driver API, and AMD's over HIP's runtime in an AMD build (the same table, HIP's functions by CUDA's names:
+/// src/vendor, which has all that differs between the two).
 pub struct CudaDevice;
 
 /// An allocation's out-of-memory with its numbers: the driver's words (`said`: "cuMemAlloc: out of memory (2)", whose status stays last, where a reader
@@ -338,8 +338,7 @@ impl Device for CudaDevice {
     }
 
     fn peer_atomics(a: i32, b: i32) -> Result<bool> {
-        // (CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED; HIP counts the same names from 0)
-        let what = if cfg!(glyd_hip) { 2 } else { 3 };
+        let what = crate::vendor::P2P_ATOMICS;
         let mut can = 0;
         // SAFETY: a host out-pointer.
         unsafe { cu("cuDeviceGetP2PAttribute", (driver()?.cuDeviceGetP2PAttribute)(&mut can, what, a, b))? };
@@ -647,68 +646,18 @@ impl Device for CudaDevice {
         }
     }
 
-    #[cfg(not(glyd_hip))]
-    fn tensor_map(base: u64, (cols, rows, row_bytes): (u64, u64, u64), (box_cols, box_rows): (u32, u32)) -> Result<TensorMap> {
-        let h = crate::ffi::hopper()?;
-        let mut map = TensorMap([0; 16]);
-        let (dims, strides, boxes, unit) = ([cols, rows], [row_bytes], [box_cols, box_rows], [1u32, 1]);
-        // SAFETY: the map the driver writes, 128 bytes at an address aligned to 64 at least (the driver's rule for it); the arrays of the rank's lengths.
-        // 9: bf16, 0: no interleave, 3: the 128-byte swizzle, 3: L2's 256-byte promotion, 0: no NaN fill.
-        unsafe {
-            cu(
-                "cuTensorMapEncodeTiled",
-                (h.cuTensorMapEncodeTiled)(
-                    &mut map as *mut TensorMap as *mut c_void,
-                    9,
-                    2,
-                    base as *mut c_void,
-                    dims.as_ptr(),
-                    strides.as_ptr(),
-                    boxes.as_ptr(),
-                    unit.as_ptr(),
-                    0,
-                    3,
-                    3,
-                    0,
-                ),
-            )?
-        };
-        Ok(map)
+    fn tensor_map(base: u64, extent: (u64, u64, u64), tile: (u32, u32)) -> Result<TensorMap> {
+        crate::vendor::tensor_map(base, extent, tile)
     }
 
-    #[cfg(glyd_hip)]
-    fn tensor_map(_: u64, _: (u64, u64, u64), _: (u32, u32)) -> Result<TensorMap> {
-        crate::ffi::err("tensor maps are Hopper's: not in an AMD build")
-    }
-
-    #[cfg(not(glyd_hip))]
     unsafe fn max_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32, cluster: u32) -> Result<i32> {
-        let h = crate::ffi::hopper()?;
-        let mut attr = LaunchAttribute { id: 0, _pad: 0, value: [0; 16] };
-        let cfg = cluster_config(grid, threads, smem, cluster, Stream(std::ptr::null_mut()), &mut attr);
-        let mut n = 0;
-        // SAFETY: a function of a loaded module (the caller's contract); the configuration and its attribute live for the call; a host out-pointer.
-        unsafe { cu("cuOccupancyMaxActiveClusters", (h.cuOccupancyMaxActiveClusters)(&mut n, f, &cfg as *const LaunchConfig as *const c_void))? };
-        Ok(n)
+        // SAFETY: the caller's function (its contract).
+        unsafe { crate::vendor::max_clusters(f, grid, threads, smem, cluster) }
     }
 
-    #[cfg(glyd_hip)]
-    unsafe fn max_clusters(_: CuFunction, _: u32, _: u32, _: u32, _: u32) -> Result<i32> {
-        crate::ffi::err("clusters are Hopper's: not in an AMD build")
-    }
-
-    #[cfg(not(glyd_hip))]
     unsafe fn launch_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32, cluster: u32, s: Stream, args: &mut [*mut c_void]) -> Result<()> {
-        let h = crate::ffi::hopper()?;
-        let mut attr = LaunchAttribute { id: 0, _pad: 0, value: [0; 16] };
-        let cfg = cluster_config(grid, threads, smem, cluster, s, &mut attr);
-        // SAFETY: the caller's arguments (its contract); the configuration and its attribute live for the call.
-        unsafe { cu("cuLaunchKernelEx", (h.cuLaunchKernelEx)(&cfg as *const LaunchConfig as *const c_void, f, args.as_mut_ptr(), std::ptr::null_mut())) }
-    }
-
-    #[cfg(glyd_hip)]
-    unsafe fn launch_clusters(_: CuFunction, _: u32, _: u32, _: u32, _: u32, _: Stream, _: &mut [*mut c_void]) -> Result<()> {
-        crate::ffi::err("clusters are Hopper's: not in an AMD build")
+        // SAFETY: the caller's arguments (its contract).
+        unsafe { crate::vendor::launch_clusters(f, grid, threads, smem, cluster, s, args) }
     }
 }
 
@@ -719,34 +668,6 @@ impl Device for CudaDevice {
 #[cfg_attr(not(tensor_map_128), repr(C, align(64)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TensorMap(pub [u64; 16]);
-
-/// cuda.h's CUlaunchConfig and CUlaunchAttribute (one: the cluster's dimension, CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION 4), as cuLaunchKernelEx and
-/// cuOccupancyMaxActiveClusters take them (NVIDIA's alone: an AMD build launches no cluster).
-#[cfg(not(glyd_hip))]
-#[repr(C)]
-struct LaunchConfig {
-    grid: [u32; 3],
-    block: [u32; 3],
-    smem: u32,
-    stream: Stream,
-    attrs: *const LaunchAttribute,
-    num_attrs: u32,
-}
-
-#[cfg(not(glyd_hip))]
-#[repr(C)]
-struct LaunchAttribute {
-    id: u32,
-    _pad: u32,
-    value: [u32; 16],
-}
-
-#[cfg(not(glyd_hip))]
-fn cluster_config(grid: u32, threads: u32, smem: u32, cluster: u32, s: Stream, attr: &mut LaunchAttribute) -> LaunchConfig {
-    *attr = LaunchAttribute { id: 4, _pad: 0, value: [0; 16] };
-    attr.value[..3].copy_from_slice(&[cluster, 1, 1]);
-    LaunchConfig { grid: [grid, 1, 1], block: [threads, 1, 1], smem, stream: s, attrs: attr, num_attrs: 1 }
-}
 
 #[cfg(test)]
 mod tests {
@@ -768,12 +689,6 @@ mod tests {
         let attrs = [(Attr::WarpSize, 10), (Attr::Sms, 16), (Attr::Tcc, 35), (Attr::CcMajor, 75), (Attr::CcMinor, 76), (Attr::SmemOptin, 97)];
         assert!(attrs.iter().all(|&(a, n)| a as i32 == n));
         assert_eq!([HostMem::Pinned as u32, HostMem::Portable as u32, HostMem::Mapped as u32, HostMem::Shared as u32], [0, 1, 2, 3]);
-        // cuda.h's launch configuration and attribute: 56 and 72 bytes (the stream at 32, the attributes at 40)
-        #[cfg(not(glyd_hip))]
-        {
-            assert_eq!((std::mem::size_of::<super::LaunchConfig>(), std::mem::size_of::<super::LaunchAttribute>()), (56, 72));
-            assert_eq!((std::mem::offset_of!(super::LaunchConfig, stream), std::mem::offset_of!(super::LaunchConfig, num_attrs)), (32, 48));
-        }
         // cuda.h's CUtensorMap: 128 bytes, aligned to 128 by CUDA 13's toolkit and to 64 by CUDA 12's (the main fatbin's, build.rs's cfg)
         let align = if cfg!(tensor_map_128) { 128 } else { 64 };
         assert_eq!((std::mem::size_of::<super::TensorMap>(), std::mem::align_of::<super::TensorMap>()), (128, align));

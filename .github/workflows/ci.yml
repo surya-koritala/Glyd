@@ -1172,6 +1172,10 @@ jobs:
           echo "ROCM_PATH=$rocm" >> "$GITHUB_ENV"
           echo "HIPCC=$rocm/bin/hipcc" >> "$GITHUB_ENV"
           "$rocm/bin/hipcc" --version
+      # (the runtime came with the compiler: the engine's table of its functions and numbers is held to it, where no GPU can)
+      - name: The engine's table of HIP's runtime is the runtime's
+        if: steps.memo.outputs.cache-hit != 'true' && steps.bundle.outputs.cache-hit != 'true'
+        run: bash scripts/check_hip_runtime.sh
       - if: steps.memo.outputs.cache-hit != 'true'
         env:
           HIP_BUNDLE_DIR: ${{ runner.temp }}/hip-bundle

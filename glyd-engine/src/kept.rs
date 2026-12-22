@@ -24,7 +24,7 @@ pub fn asked(a: &Args) -> Done<Option<u64>> {
     let Some(m) = a.flag("keep-weights") else { return Ok(None) };
     let fix = "Give the minutes the weights stay on the GPU with no server that uses them, as --keep-weights 10";
     let n = m.parse::<u64>().ok().filter(|n| (1..=1440).contains(n)).ok_or_else(|| Refusal::new(format!("--keep-weights {m}: not 1 to 1440 minutes"), fix))?;
-    if !cfg!(all(target_os = "linux", not(glyd_hip))) {
+    if !crate::vendor::SHARES {
         return Err(Refusal::unsupported("--keep-weights needs Linux and an NVIDIA GPU: its driver shares GPU memory between processes there", ""));
     }
     if a.has("with") {
@@ -33,7 +33,7 @@ pub fn asked(a: &Args) -> Done<Option<u64>> {
     Ok(Some(n))
 }
 
-#[cfg(not(all(target_os = "linux", not(glyd_hip))))]
+#[cfg(not(target_os = "linux"))]
 mod here {
     use super::*;
 
@@ -138,7 +138,7 @@ pub(crate) fn put_pack(name: &str, p: Packed) -> Result<PackBuf> {
 }
 
 /// The keeper's own side: what it holds, by the names engines gave it. Its GPU is behind `Memory`, so that its rules are tested without one.
-#[cfg_attr(not(all(target_os = "linux", not(glyd_hip))), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod store {
     use glyd_gpu::json::{self, Value};
     use std::collections::{HashMap, HashSet};
@@ -331,7 +331,7 @@ mod store {
     }
 }
 
-#[cfg(all(target_os = "linux", not(glyd_hip)))]
+#[cfg(target_os = "linux")]
 mod here {
     use super::store::{Memory, Store};
     use super::*;
@@ -456,7 +456,7 @@ mod here {
                 let base = match open.get(&ctx) {
                     Some(p) => *p,
                     None => {
-                        let p = crate::ffi::ipc_open(handle).map_err(|e| {
+                        let p = crate::vendor::ipc_open(handle).map_err(|e| {
                             e.context("the driver does not give this server the GPU memory of the process that keeps the weights (in containers both need one): start it without --keep-weights")
                         })?;
                         open.insert(ctx, p);
@@ -674,7 +674,7 @@ mod here {
     impl Memory for Chunks {
         fn make(&mut self, bytes: u64) -> Option<(u64, String)> {
             let at = D::alloc(bytes as usize).ok()?;
-            match crate::ffi::ipc_handle(at) {
+            match crate::vendor::ipc_handle(at) {
                 Ok(h) => Some((at, h)),
                 Err(_) => {
                     self.free(at);

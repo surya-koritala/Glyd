@@ -142,27 +142,16 @@ pub type CuGraph = *mut c_void;
 pub type CuGraphExec = *mut c_void;
 pub type CuEvent = *mut c_void;
 
-/// The CUDA driver's library, cuBLAS's and, in an AMD build, Glyd's GPU library by the system's names for them (a CUDA build loads none: `Lib::find`).
-#[cfg(all(unix, not(glyd_hip)))]
-pub const CUDA_DRIVER: &str = "libcuda.so.1";
-#[cfg(all(windows, not(glyd_hip)))]
-pub const CUDA_DRIVER: &str = "nvcuda.dll";
+/// cuBLAS by the system's names for it (the driver's library and Glyd's GPU library are the vendor's: src/vendor).
 #[cfg(unix)]
 const CUBLAS: [&str; 2] = ["libcublas.so.13", "libcublas.so.12"];
 #[cfg(windows)]
 const CUBLAS: [&str; 2] = ["cublas64_13.dll", "cublas64_12.dll"];
 // (WebAssembly, the guide's calculator: it loads no library, `dl::open` refuses every one)
-#[cfg(all(not(any(unix, windows)), not(glyd_hip)))]
-pub const CUDA_DRIVER: &str = "libcuda";
 #[cfg(not(any(unix, windows)))]
 const CUBLAS: [&str; 1] = ["libcublas"];
-// (an AMD build: the library hipcc made of the same source, gpu/build_lib_hip.sh)
-#[cfg(all(unix, glyd_hip))]
-const GPU_LIB: [&str; 1] = ["libglyd_gpu_hip.so"];
-#[cfg(all(windows, glyd_hip))]
-const GPU_LIB: [&str; 1] = ["libglyd_gpu_hip.dll"];
 
-mod dl {
+pub(crate) mod dl {
     use std::ffi::{c_char, c_void};
     #[cfg(unix)]
     use std::ffi::{c_int, CStr, CString};
@@ -239,13 +228,13 @@ macro_rules! table {
             /// # Safety
             /// `h` is a handle of a library whose functions of these names have these signatures.
             #[allow(dead_code)]
-            unsafe fn resolve(h: *mut c_void) -> std::result::Result<$name, String> {
+            pub(crate) unsafe fn resolve(h: *mut c_void) -> std::result::Result<$name, String> {
                 Self::resolve_with(&|n| dl::sym(h, &format!("{n}\0")))
             }
 
             /// # Safety
             /// `find` gives, for a name, the address of a function of that name with the signature declared here (or null).
-            unsafe fn resolve_with(find: &dyn Fn(&str) -> *mut c_void) -> std::result::Result<$name, String> {
+            pub(crate) unsafe fn resolve_with(find: &dyn Fn(&str) -> *mut c_void) -> std::result::Result<$name, String> {
                 Ok($name { $( $f: {
                     let p = find(stringify!($f));
                     if p.is_null() { return Err(format!("no {}", stringify!($f))); }
@@ -261,6 +250,8 @@ macro_rules! table {
         }
     };
 }
+#[allow(unused_imports)] // (src/vendor/cuda.rs's tables; an AMD build has none beside the driver's)
+pub(crate) use table;
 
 table! {
     pub struct Driver {
@@ -324,247 +315,15 @@ table! {
     }
 }
 
-#[cfg(not(glyd_hip))]
-table! {
-    pub struct Hopper {
-        fn cuTensorMapEncodeTiled(*mut c_void, c_int, c_uint, *mut c_void, *const u64, *const u64, *const u32, *const u32, c_int, c_int, c_int, c_int) -> c_int;
-        fn cuLaunchKernelEx(*const c_void, CuFunction, *mut *mut c_void, *mut *mut c_void) -> c_int;
-        fn cuOccupancyMaxActiveClusters(*mut c_int, CuFunction, *const c_void) -> c_int;
-    }
-}
-
-/// The driver's calls for Hopper's kernels (tensor maps, clusters: CUDA 12 on), from the driver the table came from; an error where it has none.
-#[cfg(not(glyd_hip))]
-pub fn hopper() -> Result<&'static Hopper> {
-    static H: OnceLock<std::result::Result<Hopper, String>> = OnceLock::new();
-    H.get_or_init(|| {
-        driver().map_err(|e| e.msg)?;
-        let h = dl::open(CUDA_DRIVER)?;
-        // SAFETY: libcuda's functions of these names and signatures (cuda.h, CUDA 12.0 on).
-        unsafe { Hopper::resolve(h) }.map_err(|e| format!("{CUDA_DRIVER}: {e} (a driver of CUDA 12 or later has them)"))
-    })
-    .as_ref()
-    .map_err(|e| Error::of(Kind::NoDriver, e.clone()))
-}
-
-#[cfg(all(target_os = "linux", not(glyd_hip)))]
-table! {
-    pub struct Between {
-        fn cuIpcGetMemHandle(*mut IpcHandle, u64) -> c_int;
-        fn cuIpcOpenMemHandle_v2(*mut u64, IpcHandle, c_uint) -> c_int;
-    }
-}
-
-/// cuda.h's CUipcMemHandle: 64 bytes that name an allocation to another process of this computer.
-#[cfg(all(target_os = "linux", not(glyd_hip)))]
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct IpcHandle([u8; 64]);
-
-/// The driver's calls that share GPU memory between processes (src/kept.rs).
-#[cfg(all(target_os = "linux", not(glyd_hip)))]
-fn between() -> Result<&'static Between> {
-    static B: OnceLock<std::result::Result<Between, String>> = OnceLock::new();
-    B.get_or_init(|| {
-        driver().map_err(|e| e.msg)?;
-        let h = dl::open(CUDA_DRIVER)?;
-        // SAFETY: libcuda's functions of these names and signatures (cuda.h, CUDA 11 on).
-        unsafe { Between::resolve(h) }
-    })
-    .as_ref()
-    .map_err(|e| Error::of(Kind::NoDriver, e.clone()))
-}
-
-/// The handle of the allocation at `at` (the whole of one, in the current context), in hexadecimal: what another process of this account opens it by.
-#[cfg(all(target_os = "linux", not(glyd_hip)))]
-pub fn ipc_handle(at: u64) -> Result<String> {
-    let mut h = IpcHandle([0; 64]);
-    // SAFETY: a host out-pointer; `at` is an allocation of the current context (the driver says an error of any other address).
-    unsafe { cu("cuIpcGetMemHandle", (between()?.cuIpcGetMemHandle)(&mut h, at))? };
-    Ok(h.0.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// Another process's allocation, by its handle, mapped in the current context: its address there, for the context's life.
-#[cfg(all(target_os = "linux", not(glyd_hip)))]
-pub fn ipc_open(handle: &str) -> Result<u64> {
-    let mut h = IpcHandle([0; 64]);
-    let digits = handle.as_bytes();
-    let whole = digits.len() == 128
-        && h.0.iter_mut().zip(digits.as_chunks::<2>().0).all(|(b, d)| {
-            let two = std::str::from_utf8(d).ok().and_then(|t| u8::from_str_radix(t, 16).ok());
-            two.map(|v| *b = v).is_some()
-        });
-    if !whole {
-        return Err(Error("not a handle of GPU memory".into()));
-    }
-    let mut at = 0u64;
-    // (flag 1, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: the one there is, and driver 595 takes no call without it: invalid argument)
-    // SAFETY: a host out-pointer; the handle by value, as cuda.h has it.
-    unsafe { cu("cuIpcOpenMemHandle", (between()?.cuIpcOpenMemHandle_v2)(&mut at, h, 1))? };
-    Ok(at)
-}
-
-/// AMD GPUs: a build with GLYD_HIP=1 (build.rs: the kernels by hipcc, cfg `glyd_hip`) takes the driver's table from HIP's runtime, libamdhip64, whose functions take
-/// the driver API's calls with the same arguments and flags (the numbers of the flags the engine passes are the same in HIP: a non-blocking stream 1, a relaxed capture 2,
-/// portable pinned memory 1, mapped 2, an event without timing 2, an external record 1, "not ready" 600). Two calls differ: a device's attributes go by HIP's numbers, and a kernel
-/// needs no opt-in for its dynamic shared memory (a block takes up to the device's 64 KiB, RDNA 3 and 4; a launch asking more fails there).
-/// The choice is the build's, not the machine's: a binary holds one vendor's kernels, so the other vendor's runtime could not run it anyway, and the CUDA build stays as it was.
-#[cfg(glyd_hip)]
-mod hip {
-    use super::{dl, Driver};
-    use std::ffi::{c_int, c_void};
-    use std::sync::OnceLock;
-
-    #[cfg(unix)]
-    const LIBS: [&str; 2] = ["libamdhip64.so.7", "libamdhip64.so.6"];
-    #[cfg(windows)]
-    const LIBS: [&str; 2] = ["amdhip64_7.dll", "amdhip64_6.dll"];
-
-    /// The driver table's functions by HIP's names (ROCm 6.4 on: hipEventRecordWithFlags), all but the two adapters' below.
-    const NAMES: [(&str, &str); 55] = [
-        ("cuInit", "hipInit"),
-        ("cuDriverGetVersion", "hipDriverGetVersion"),
-        ("cuDeviceGet", "hipDeviceGet"),
-        ("cuDeviceGetCount", "hipGetDeviceCount"),
-        ("cuDeviceGetName", "hipDeviceGetName"),
-        ("cuDeviceTotalMem_v2", "hipDeviceTotalMem"),
-        ("cuDevicePrimaryCtxRetain", "hipDevicePrimaryCtxRetain"),
-        ("cuCtxCreate_v2", "hipCtxCreate"),
-        ("cuCtxDestroy_v2", "hipCtxDestroy"),
-        ("cuDevicePrimaryCtxRelease_v2", "hipDevicePrimaryCtxRelease"),
-        ("cuCtxSetCurrent", "hipCtxSetCurrent"),
-        ("cuCtxGetCurrent", "hipCtxGetCurrent"),
-        ("cuCtxGetDevice", "hipGetDevice"),
-        ("cuCtxSynchronize", "hipDeviceSynchronize"),
-        ("cuDeviceCanAccessPeer", "hipDeviceCanAccessPeer"),
-        ("cuDeviceGetP2PAttribute", "hipDeviceGetP2PAttribute"),
-        ("cuDeviceGetPCIBusId", "hipDeviceGetPCIBusId"),
-        ("cuCtxEnablePeerAccess", "hipCtxEnablePeerAccess"),
-        ("cuMemGetInfo_v2", "hipMemGetInfo"),
-        ("cuMemAlloc_v2", "hipMalloc"),
-        ("cuMemFree_v2", "hipFree"),
-        ("cuMemcpyHtoD_v2", "hipMemcpyHtoD"),
-        ("cuMemcpyHtoDAsync_v2", "hipMemcpyHtoDAsync"),
-        ("cuMemcpyDtoH_v2", "hipMemcpyDtoH"),
-        ("cuMemcpyDtoHAsync_v2", "hipMemcpyDtoHAsync"),
-        ("cuMemcpyDtoDAsync_v2", "hipMemcpyDtoDAsync"),
-        ("cuMemsetD8_v2", "hipMemsetD8"),
-        ("cuMemsetD8Async", "hipMemsetD8Async"),
-        ("cuMemHostAlloc", "hipHostMalloc"),
-        ("cuMemHostRegister_v2", "hipHostRegister"),
-        ("cuMemHostUnregister", "hipHostUnregister"),
-        ("cuMemFreeHost", "hipHostFree"),
-        ("cuStreamCreate", "hipStreamCreateWithFlags"),
-        ("cuStreamDestroy_v2", "hipStreamDestroy"),
-        ("cuStreamSynchronize", "hipStreamSynchronize"),
-        ("cuStreamBeginCapture_v2", "hipStreamBeginCapture"),
-        ("cuStreamEndCapture", "hipStreamEndCapture"),
-        ("cuGraphInstantiateWithFlags", "hipGraphInstantiateWithFlags"),
-        ("cuGraphLaunch", "hipGraphLaunch"),
-        ("cuGraphExecDestroy", "hipGraphExecDestroy"),
-        ("cuGraphDestroy", "hipGraphDestroy"),
-        ("cuEventCreate", "hipEventCreateWithFlags"),
-        ("cuEventRecord", "hipEventRecord"),
-        ("cuEventRecordWithFlags", "hipEventRecordWithFlags"),
-        ("cuEventQuery", "hipEventQuery"),
-        ("cuStreamWaitEvent", "hipStreamWaitEvent"),
-        ("cuEventSynchronize", "hipEventSynchronize"),
-        ("cuEventElapsedTime", "hipEventElapsedTime"),
-        ("cuEventDestroy_v2", "hipEventDestroy"),
-        ("cuModuleLoadData", "hipModuleLoadData"),
-        ("cuModuleGetFunction", "hipModuleGetFunction"),
-        ("cuModuleUnload", "hipModuleUnload"),
-        ("cuLaunchKernel", "hipModuleLaunchKernel"),
-        ("cuOccupancyMaxActiveBlocksPerMultiprocessor", "hipModuleOccupancyMaxActiveBlocksPerMultiprocessor"),
-        ("cuGetErrorString", "hipDrvGetErrorString"),
-    ];
-
-    static GET_ATTRIBUTE: OnceLock<usize> = OnceLock::new();
-
-    /// cuDeviceGetAttribute by HIP's numbers (ROCm 7.1's hipDeviceAttribute_t) for the attributes the engine asks: the compute capability (75, 76: gfx11 11.x, gfx12 12.x),
-    /// the multiprocessors (16: CUs) and the warp size (10: dev.rs refuses waves other than 32 lanes).
-    unsafe extern "C" fn get_attribute(v: *mut c_int, attr: c_int, dev: c_int) -> c_int {
-        let hip = match attr {
-            75 => 23,
-            76 => 61,
-            16 => 63,
-            10 => 87,
-            _ => return 1, // (hipErrorInvalidValue: one the engine does not ask)
-        };
-        match GET_ATTRIBUTE.get() {
-            // SAFETY: hipDeviceGetAttribute's address, of this signature.
-            Some(&f) => std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int>(f)(v, hip, dev),
-            None => 1,
-        }
-    }
-
-    unsafe extern "C" fn set_func_attribute(_f: *mut c_void, _attr: c_int, _v: c_int) -> c_int {
-        0
-    }
-
-    /// The table by `sym` (HIP's name to its address; the adapters' where HIP's differ).
-    ///
-    /// # Safety
-    /// `sym` gives the address of HIP's function of a name, with the signature HIP's headers give it, or null.
-    unsafe fn table(sym: &dyn Fn(&str) -> *mut c_void) -> Result<Driver, String> {
-        Driver::resolve_with(&|n| match n {
-            "cuDeviceGetAttribute" if !sym("hipDeviceGetAttribute").is_null() => get_attribute as *mut c_void,
-            "cuFuncSetAttribute" => set_func_attribute as *mut c_void,
-            _ => NAMES.iter().find(|p| p.0 == n).map_or(std::ptr::null_mut(), |p| sym(p.1)),
-        })
-    }
-
-    pub(super) fn driver() -> Result<Driver, String> {
-        let mut why = Vec::new();
-        for lib in LIBS {
-            match dl::open(lib) {
-                // SAFETY: the runtime's own functions by their names.
-                Ok(h) => unsafe {
-                    let _ = GET_ATTRIBUTE.set(dl::sym(h, "hipDeviceGetAttribute\0") as usize);
-                    return table(&|n| dl::sym(h, &format!("{n}\0"))).map_err(|e| format!("{lib}: {e}"));
-                },
-                Err(e) => why.push(e),
-            }
-        }
-        Err(format!("no HIP runtime ({})", why.join("; ")))
-    }
-
-    #[cfg(test)]
-    mod tests {
-        /// Every function of the driver table has its HIP name or an adapter (a name missing from NAMES would be a table that cannot be made).
-        #[test]
-        fn every_driver_function_has_a_hip_one() {
-            let got = std::cell::RefCell::new(Vec::new());
-            // SAFETY: nothing is called: every name is given the same non-null address.
-            let t = unsafe {
-                super::table(&|n| {
-                    got.borrow_mut().push(n.to_string());
-                    std::ptr::dangling_mut::<std::ffi::c_void>()
-                })
-            };
-            assert!(t.is_ok(), "{:?}", t.err());
-            assert_eq!(got.borrow().len(), super::NAMES.len() + 1); // (and hipDeviceGetAttribute's, for its adapter)
-        }
-    }
-}
-
 /// The driver, loaded and initialized once.
 pub fn driver() -> Result<&'static Driver> {
     static D: OnceLock<std::result::Result<Driver, (Kind, String)>> = OnceLock::new();
     D.get_or_init(|| {
-        #[cfg(glyd_hip)]
-        let d = hip::driver().map_err(|e| (Kind::NoDriver, e))?;
-        #[cfg(not(glyd_hip))]
-        let d = {
-            let h = dl::open(CUDA_DRIVER).map_err(|e| (Kind::NoDriver, format!("no CUDA driver ({e})")))?;
-            // SAFETY: libcuda's functions of these names (CUDA 11 on: the _v2 ones).
-            unsafe { Driver::resolve(h) }.map_err(|e| (Kind::NoDriver, format!("{CUDA_DRIVER}: {e}")))?
-        };
+        let d = crate::vendor::driver().map_err(|e| (Kind::NoDriver, e))?;
         // SAFETY: no pointers.
         match unsafe { (d.cuInit)(0) } {
             0 => Ok(d),
-            s if cfg!(glyd_hip) => Err((Kind::of_status(s), format!("hipInit: HIP error {s} (100: no AMD GPU the runtime can use)"))),
-            s => Err((Kind::of_status(s), format!("cuInit: CUDA error {s}"))),
+            s => Err((Kind::of_status(s), crate::vendor::init_words(s))),
         }
     })
     .as_ref()
@@ -682,17 +441,11 @@ table! {
     }
 }
 
-/// NVIDIA's NCCL, or in an AMD build AMD's RCCL, whose functions go by the same names: by the system's name for it, or the file `$GLYD_NCCL`. Opened at run
-/// time, never shipped (src/nccl.rs uses it).
-#[cfg(not(glyd_hip))]
-pub const NCCL: &str = "libnccl.so.2";
-#[cfg(glyd_hip)]
-pub const NCCL: &str = "librccl.so.1";
-
-/// The library's functions and the file they are from; what the loader said of each place where there is none.
+/// The collectives' library (`vendor::NCCL`, or the file `$GLYD_NCCL`; opened at run time, never shipped; src/nccl.rs uses it): its functions and the file they are
+/// from; what the loader said of each place where there is none.
 pub fn nccl() -> std::result::Result<(NcclApi, String), String> {
     let mut said = Vec::new();
-    for t in crate::tune!("GLYD_NCCL").into_iter().chain([NCCL.to_string()]) {
+    for t in crate::tune!("GLYD_NCCL").into_iter().chain([crate::vendor::NCCL.to_string()]) {
         // SAFETY: NCCL's functions of these names have these signatures (nccl.h, NCCL 2; rccl.h).
         match dl::open(&t).and_then(|h| unsafe { NcclApi::resolve(h) }.map_err(|e| format!("{t}: {e}"))) {
             Ok(api) => return Ok((api, t)),
@@ -721,7 +474,7 @@ impl Blas {
     fn candidates() -> Vec<String> {
         let mut tries: Vec<String> = Vec::new();
         // (an AMD build has no cuBLAS: a decoded matrix's product is the library's or the engine's own)
-        if cfg!(glyd_hip) || crate::tune!("GLYD_ENGINE_BLAS").is_some_and(|v| v == "off") {
+        if !crate::vendor::BLAS || crate::tune!("GLYD_ENGINE_BLAS").is_some_and(|v| v == "off") {
             return tries;
         }
         if let Some(p) = crate::tune!("GLYD_CUBLAS") {
@@ -892,27 +645,25 @@ impl Lib {
         if let Ok(p) = std::env::var("GLYD_GPU_LIB") {
             return if p == "none" { Ok(Lib::own()) } else { Lib::load(&p) };
         }
-        #[cfg(not(glyd_hip))]
-        return Ok(Lib::own());
-        #[cfg(glyd_hip)]
-        {
-            let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()));
-            let mut why = Vec::new();
-            for n in GPU_LIB {
-                let mut tries = Vec::new();
-                if let Some(b) = &beside {
-                    tries.push(b.join(n).to_string_lossy().into_owned());
-                }
-                tries.push(n.to_string());
-                for t in tries {
-                    match Lib::load(&t) {
-                        Ok(l) => return Ok(l),
-                        Err(e) => why.push(e.msg),
-                    }
+        if crate::vendor::GPU_LIBS.is_empty() {
+            return Ok(Lib::own());
+        }
+        let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()));
+        let mut why = Vec::new();
+        for n in crate::vendor::GPU_LIBS {
+            let mut tries = Vec::new();
+            if let Some(b) = &beside {
+                tries.push(b.join(n).to_string_lossy().into_owned());
+            }
+            tries.push(n.to_string());
+            for t in tries {
+                match Lib::load(&t) {
+                    Ok(l) => return Ok(l),
+                    Err(e) => why.push(e.msg),
                 }
             }
-            err(format!("Glyd's GPU library not found (set GLYD_GPU_LIB): {}", why.join("; ")))
         }
+        err(format!("Glyd's GPU library not found (set GLYD_GPU_LIB): {}", why.join("; ")))
     }
 
     /// The CUDA runtime the library was built with; None where no library is loaded (`GLYD_GPU_LIB=none`).
@@ -2713,8 +2464,7 @@ mod tests {
     /// choice is nothing to do.
     #[test]
     fn no_library_refuses_as_the_library_does() {
-        #[cfg(not(glyd_hip))]
-        if std::env::var_os("GLYD_GPU_LIB").is_none() {
+        if crate::vendor::GPU_LIBS.is_empty() && std::env::var_os("GLYD_GPU_LIB").is_none() {
             assert!(!Lib::find().unwrap().loaded(), "a CUDA build loads no library unless GLYD_GPU_LIB names one");
         }
         let own = Lib::own();
