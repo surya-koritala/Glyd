@@ -30,9 +30,9 @@ name: Release
 #                                  inputs and prints what it would do. Nothing public changes: no tag, no release, no PyPI, no image, no tap, no pull request,
 #                                  no site. (The signatures are real, of a branch: they are in Sigstore's public log, named by the branch, and no installer
 #                                  takes them for a release's.)
-#                                  -f rocm=true adds the AMD build: glyd for AMD GPUs (Linux x86_64) and its image, built and checked with no AMD GPU, kept as the run's
-#                                  artifact. No release has it: it is published once it has passed on AMD's cards (job rocm).
 #   -f task=install-check [-f tag=vX.Y.Z]   a published release installed as users install it, Homebrew too (run it after the tap is updated)
+#   -f task=rocm                   glyd for AMD GPUs (Linux x86_64) and its image alone, built and checked with no AMD GPU, kept as the run's artifact. No release has it:
+#                                  it is published once it has passed on AMD's cards (job rocm).
 #   -f task=consumer-bench         the consumer benchmarks of the ref against llama.cpp and Ollama on the GPU machine (by hand only)
 #
 # Where the jobs run: a release on GitHub's fresh machines, every job: its files are signed and published, and the project's own machines keep state between
@@ -50,7 +50,7 @@ on:
       task:
         description: "release: on a v* tag (--ref vX.Y.Z) publish it; on any other ref a rehearsal that publishes nothing. install-check: a published release installed as users install it. consumer-bench: the consumer benchmarks on the GPU machine"
         type: choice
-        options: [release, install-check, consumer-bench]
+        options: [release, install-check, rocm, consumer-bench]
         default: release
       tag:
         description: "install-check: the release to check, vX.Y.Z (default: the latest release)"
@@ -60,10 +60,6 @@ on:
         description: "A rehearsal's version, in this run only (X.Y.ZrcN, aN or bN; default: the next patch's rcN, N this run's number)"
         type: string
         default: ""
-      rocm:
-        description: "A rehearsal builds glyd for AMD GPUs and its image too (Linux x86_64; never published: it has not run on an AMD card yet)"
-        type: boolean
-        default: false
       untested_ok:
         description: "Emergencies only, on a tag: publish it although CI's full run has not passed on its commit"
         type: boolean
@@ -131,7 +127,7 @@ jobs:
           case "$EVENT/$task" in
             push/*) tag=$REF_NAME; publish=true ;;
             workflow_dispatch/release) if [ "$REF_TYPE" = tag ]; then tag=$REF_NAME; publish=true; fi ;;
-            workflow_dispatch/install-check | workflow_dispatch/consumer-bench) build=false ;;
+            workflow_dispatch/install-check | workflow_dispatch/rocm | workflow_dispatch/consumer-bench) build=false ;;
             *) fail "release.yml does not run on $EVENT ($task)" ;;
           esac
           sha=$GITHUB_SHA
@@ -149,8 +145,8 @@ jobs:
             # (the installers name the files by the version in Python's spelling: the tag is spelled so, v0.39.0rc1, never v0.39.0-rc.1)
             [ "$tag" = "v$version" ] || fail "$tag: a release's tag is v$version (the version as the installers spell it)"
             label=$tag
-          elif [ "$build" = true ]; then
-            # a rehearsal: this ref's files, under a throwaway pre-release version that exists only in this run
+          elif [ "$build" = true ] || [ "$task" = rocm ]; then
+            # a rehearsal (the AMD build is always one): this ref's files, under a throwaway pre-release version that exists only in this run
             cargo xtask bump-version --check
             base=$(cargo_version); base=${base%%[!0-9.]*}
             if [ -n "$INPUT_VERSION" ]; then v=$INPUT_VERSION; else IFS=. read -r x y z <<< "$base"; v="$x.$y.$((z + 1))rc$RUN_NUMBER"; fi
@@ -476,12 +472,12 @@ jobs:
 
   rocm:
     # glyd for AMD GPUs, Linux x86_64: the engine's kernels by ROCm's hipcc, one bundle of machine code for RDNA 3, RDNA 4, CDNA 3 and CDNA 4 (glyd-engine/build.rs), the
-    # program linked against them on glibc 2.28 as the engine job's is, its tarball, and the image with AMD's HIP runtime (docker/Dockerfile, target rocm). Asked for by
-    # hand and only in a rehearsal: no release has it until it has passed on AMD's cards. No machine of GitHub's has one, so what is checked here is that it is built,
+    # program linked against them on glibc 2.28 as the engine job's is, its tarball, and the image with AMD's HIP runtime (docker/Dockerfile, target rocm). By hand and
+    # alone (-f task=rocm), and never published: no release has it until it has passed on AMD's cards. No machine of GitHub's has one, so what is checked here is that it is built,
     # what it links, and that the program and the image start and say there is no GPU.
     name: AMD build and image (not released)
     needs: plan
-    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.publish != 'true' && inputs.rocm
+    if: needs.plan.outputs.task == 'rocm'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
