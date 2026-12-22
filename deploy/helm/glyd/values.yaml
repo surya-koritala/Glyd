@@ -231,6 +231,21 @@ autoscaling:
     concurrencyTarget: 100
     interceptorScaler: keda-add-ons-http-external-scaler.keda:9090
 
+# Pods for llm-d's router, whose endpoint picker sends a request to the pod that holds the most of its prompt in its cache (the guide's Kubernetes page, llm-d's
+# router; deploy/llm-d/router.values.yaml is the router's half). On, a pod carries the label the router knows its metrics by
+# (llm-d.ai/engine-type: glyd), publishes its cache's events and sends them again on request, and answers /metrics without the API key (the router sends none).
+llmd:
+  enabled: false
+  # The ports of the cache's events (--kv-events-zmq) and of their replay (--kv-events-replay)
+  eventsPort: 5557
+  replayPort: 5558
+  # Those two sockets have no authentication, as vLLM's have none, and carry the tokens of every prompt in the cache. A NetworkPolicy lets only the
+  # pods `from` names reach them (NetworkPolicy peers: [{podSelector: {matchLabels: {llm-d-router-standalone: my-router-epp}}}]); the API's port stays
+  # open to all. The cluster's network has to enforce policies. Off: whoever reaches the pod reads them.
+  networkPolicy:
+    enabled: true
+    from: []
+
 metrics:
   # A ServiceMonitor (Prometheus Operator) that scrapes /metrics with the API key from apiKey's Secret
   serviceMonitor:

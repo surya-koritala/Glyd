@@ -1,0 +1,13 @@
+# Pods for llm-d's router: the key by its Secret, the cache's events for the router's pods alone.
+model:
+  name: granite4.2:3b
+apiKey:
+  secretName: glyd-key
+replicas: 2
+llmd:
+  enabled: true
+  networkPolicy:
+    from:
+      - podSelector:
+          matchLabels:
+            llm-d-router-standalone: router-epp

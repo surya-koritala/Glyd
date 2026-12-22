@@ -3566,6 +3566,7 @@ impl Server {
             || crate::server::RANK_PATHS.contains(&path.as_str())
             || path == crate::server::COHERE_EMBED
             || crate::server::POOLED_PATHS.contains(&path.as_str())
+            || path == crate::server::GENERATE
             || not_served(&path).is_some();
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
@@ -3725,12 +3726,13 @@ impl Server {
             // (what Ollama's clients ask of the service itself: the models loaded, each with its own expiry)
             ("GET" | "HEAD", "/api/ps") => respond(&mut s, 200, "application/json", &self.pool.ollama_ps()),
             ("POST", p)
-                if (p.starts_with("/v1/") && !p.starts_with("/v1/responses/"))
+                if (p.starts_with("/v1/") && (!p.starts_with("/v1/responses/") || crate::server::renders(p)))
                     || p.starts_with("/api/")
                     || tokens
                     || crate::server::RANK_PATHS.contains(&p)
                     || p == crate::server::COHERE_EMBED
                     || crate::server::POOLED_PATHS.contains(&p)
+                    || p == crate::server::GENERATE
                     || matches!(p, "/invocations" | "/chat_tokenize" | "/parse_function_call" | "/separate_reasoning") =>
             {
                 // (a request for a model is in flight until its answer ends, and is not taken while the service drains)

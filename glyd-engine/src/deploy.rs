@@ -82,6 +82,13 @@ fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u1
     (head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0), rest.to_string())
 }
 
+/// The chart runs the release it is in: its `appVersion` is this program's version, so that a release that forgets the chart fails its checks.
+#[test]
+fn the_chart_runs_the_release_it_is_in() {
+    let chart = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/helm/glyd/Chart.yaml")).unwrap();
+    assert!(chart.contains(&format!("\nappVersion: \"{}\"\n", env!("CARGO_PKG_VERSION"))), "{chart}");
+}
+
 #[test]
 fn every_metric_the_deploy_files_name_is_one_the_server_answers() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("deploy").join("helm");

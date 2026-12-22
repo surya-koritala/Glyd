@@ -1846,6 +1846,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             return fail(ui, &Refusal::new(format!("--platform-routes: {why}"), "Name vertex, kserve or sagemaker, between commas (docs/serve-api.md)"))
         }
     }
+    crate::runtime::context::Context::current().metrics_open.store(a.has("metrics-no-auth"), std::sync::atomic::Ordering::Relaxed);
     // (and of its Responses API's store of finished responses)
     match responses_of(a) {
         Ok(b) => crate::runtime::context::Context::current().responses.set_bounds(b),

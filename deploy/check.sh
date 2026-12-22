@@ -40,6 +40,9 @@ grep -q '^kind: ScaledObject$' "$tmp/keda.yaml" && grep -q '^kind: HTTPScaledObj
   || fail "keda.yaml: a ScaledObject of five signals and the interceptor's, from zero, with the band; the HTTPScaledObject"
 grep -q '^kind: HorizontalPodAutoscaler$' "$tmp/hpa.yaml" && grep -q 'kind: LeaderWorkerSet' "$tmp/hpa.yaml" && [ "$(grep -c 'type: Pods$' "$tmp/hpa.yaml")" -ge 3 ] \
   || fail "hpa.yaml: an HPA of the LeaderWorkerSet over three signals"
+grep -q 'llm-d.ai/engine-type: glyd' "$tmp/llmd.yaml" && grep -q '^kind: NetworkPolicy$' "$tmp/llmd.yaml" && grep -q -- '--metrics-no-auth' "$tmp/llmd.yaml" \
+  && grep -q 'tcp://\*:5558' "$tmp/llmd.yaml" && ! grep -q 'kv-events' "$tmp/gpu.yaml" \
+  || fail "llmd.yaml: the router's label, the events and their replay, the policy that guards them; none of it where llmd is off"
 # (a workload whose replicas an autoscaler sets says none of its own, so an upgrade does not reset them)
 ! sed -n '/^kind: Deployment$/,/^---/p' "$tmp/keda.yaml" | grep -q '^  replicas:' || fail "keda.yaml: the Deployment says its replicas"
 # no secret's value in what the chart writes: the key, the Hub token and the TLS files are named by their Secrets
@@ -66,6 +69,8 @@ refused 'autoscaling.maxReplicas' --set model.name=m --set insecureNoAuth=true -
 refused 'KEDA only' --set model.name=m --set insecureNoAuth=true --set autoscaling.enabled=true --set autoscaling.engine=hpa --set autoscaling.targets.ttftP90Seconds=3
 refused 'give one signal at least' --set model.name=m --set insecureNoAuth=true --set autoscaling.enabled=true --set autoscaling.targets.queuedRequests=null \
   --set autoscaling.targets.queuedUncachedPromptTokens=null --set autoscaling.targets.kvCacheUsage=null
+refused 'llmd.networkPolicy.from: name the router' --set model.name=m --set insecureNoAuth=true --set llmd.enabled=true
+refused 'a port of its own for each' --set model.name=m --set insecureNoAuth=true --set llmd.enabled=true --set llmd.networkPolicy.enabled=false --set llmd.replayPort=5557
 # (the values' schema: an unknown key, such as a key's value pasted into values, is refused)
 refused 'additional properties' --set model.name=m --set apiKey.value=secret
 echo "deploy check: the chart lints, renders, meets the schemas and refuses what it should"

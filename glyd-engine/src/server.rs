@@ -91,7 +91,7 @@ const PAGE: &str = include_str!("../data/chat.html");
 const MAX_CHOICES: usize = 64;
 
 /// vLLM's token-in, token-out route (`generate`).
-const GENERATE: &str = "/inference/v1/generate";
+pub(crate) const GENERATE: &str = "/inference/v1/generate";
 
 pub struct Req {
     method: String,
@@ -4636,6 +4636,16 @@ fn guarded(path: &str) -> bool {
         || not_here(path).is_some()
 }
 
+/// The key a request for `path` is held to, where the server has one and it guards the path (`guarded`): the weights' own on their route (`share::key_for`),
+/// none on `/metrics` where the operator opened it (`--metrics-no-auth`).
+fn held_key<'a>(path: &str, ctx: &'a Ctx) -> Option<&'a [u8; 32]> {
+    let open = path == "/metrics" && ctx.rt.metrics_open.load(Ordering::Relaxed);
+    if open || !guarded(path) {
+        return None;
+    }
+    share::key_for(path, ctx.key.as_ref().as_ref())
+}
+
 /// Cohere's embedding route, as vLLM serves it (`embeddings::cohere`).
 pub(crate) const COHERE_EMBED: &str = "/v2/embed";
 
@@ -4654,7 +4664,6 @@ const CACHE: &str = "Glyd's prefix cache lets go of what is not used as room is 
 const SESSIONS: &str = "Glyd has no sessions: a conversation's next turn finds its start in the prefix cache, and cache_pin_seconds holds it there longer.";
 const PAUSE: &str = "Glyd does not pause its engine: a request is cancelled by its id (POST /v1/glyd/requests/ID/cancel, or /abort_request).";
 const PROFILE: &str = "Glyd's profiling is a development build's (GLYD_PROF=1 and GET /v1/glyd/prof), not a route of a release.";
-const RENDER: &str = "Glyd has no render or derender routes: POST /apply-template and /tokenize give a chat's prompt and its tokens.";
 const NATIVE: &str = "Glyd has no native generate route: POST /v1/completions takes a prompt or token ids and streams with \"stream\": true.";
 const BATCHES: &str = "Glyd has no batch API: send the requests themselves; it runs several at once.";
 const KSERVE: &str =
@@ -4699,13 +4708,8 @@ const NOT_HERE: &[(&str, &str)] = &[
     ("/resume", PAUSE),
     ("/start_profile", PROFILE),
     ("/stop_profile", PROFILE),
-    ("/v1/chat/completions/render", RENDER),
-    ("/v1/completions/render", RENDER),
-    ("/v1/messages/render", RENDER),
-    ("/v1/responses/render", RENDER),
     ("/generate", NATIVE),
     ("/generate_stream", NATIVE),
-    ("/inference/v1/generate", NATIVE),
     ("/vertex", "Glyd has no Vertex AI route: its API is OpenAI's, Anthropic's and Ollama's."),
     ("/vertex_generate", "Glyd has no Vertex AI route: its API is OpenAI's, Anthropic's and Ollama's."),
     ("/cohere/", "Glyd has no Cohere API: its API is OpenAI's, Anthropic's and Ollama's."),
@@ -4761,8 +4765,8 @@ fn counts(path: &str) -> bool {
 }
 
 /// vLLM's render routes (`generate::render`): a request answered with the token-in request it lowers to.
-fn renders(path: &str) -> bool {
-    matches!(path, "/v1/chat/completions/render" | "/v1/completions/render")
+pub(crate) fn renders(path: &str) -> bool {
+    generate::RENDERS.contains(&path)
 }
 
 /// The route a SageMaker `POST /invocations` stands for, by its body's keys as vLLM and SGLang read them: `messages` a chat, `prompt` a plain completion,
@@ -4890,7 +4894,7 @@ pub(crate) fn before_the_body(h: &Head, ctx: &Ctx) -> Option<(u16, String, Strin
     }
     let path = h.path.split('?').next().unwrap_or("");
     let auth = h.auth.clone().or_else(|| h.x_api_key.as_ref().map(|k| format!("Bearer {k}")));
-    if guarded(path) && h.method != "OPTIONS" && share::key_for(path, ctx.key.as_ref().as_ref()).is_some_and(|k| !key_matches(k, auth.as_deref())) {
+    if h.method != "OPTIONS" && held_key(path, ctx).is_some_and(|k| !key_matches(k, auth.as_deref())) {
         let cors = cors_headers(ctx.local_only, ctx.port, &h.origin, tls);
         return Some((401, format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(path)));
     }
@@ -4917,10 +4921,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     // (a managed platform's route, where the operator or the platform's environment turned it on: `platforms`; guarded by the key as the API is)
     let platform = ctx.rt.platforms.get().and_then(|p| p.route(&req.method, &path));
     // the API wants the key where there is one (the page and the health check do not; nor does an OPTIONS)
-    if (guarded(&path) || platform.is_some())
-        && req.method != "OPTIONS"
-        && share::key_for(&path, key.as_ref()).is_some_and(|k| !key_matches(k, req.auth.as_deref()))
-    {
+    let held = if platform.is_some() { key.as_ref() } else { held_key(&path, ctx) };
+    if req.method != "OPTIONS" && held.is_some_and(|k| !key_matches(k, req.auth.as_deref())) {
         ctx.rt.figures.refused(401);
         return respond_with(&mut *s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(&path).as_bytes());
     }
@@ -4932,7 +4934,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         return spawn_handler(s, media_client(&req), move |s| share::answer(s, &req));
     }
     // (past the check, a key the server has was matched: the one key a share per key may be keyed by)
-    req.key_verified = key.is_some() && guarded(&path) && req.method != "OPTIONS";
+    req.key_verified = held.is_some() && guarded(&path) && req.method != "OPTIONS";
     // (a JSON body's parsed form bounded and counted before any route parses it, held until this request is answered: #1156)
     req.parsed = match json_hold(&req) {
         Ok(h) => h,
@@ -5300,7 +5302,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             }
         }
         // (a stored response by its id: read, its input items, deleted, a cancel; the store is the model's, answered here)
-        (m, p) if p.starts_with("/v1/responses/") && not_here(p).is_none() => responses::by_id(&mut *s, &req, &ctx.rt, m, &p["/v1/responses/".len()..]),
+        (m, p) if p.starts_with("/v1/responses/") && not_here(p).is_none() && !renders(p) => {
+            responses::by_id(&mut *s, &req, &ctx.rt, m, &p["/v1/responses/".len()..])
+        }
         ("POST", p @ ("/v1/messages" | "/v1/messages/count_tokens")) => {
             let count = p.ends_with("count_tokens");
             if let Err(mut s) = send_job(tx, Job::Messages { s, req, count, id }) {
@@ -5327,7 +5331,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             }
         }
         (_, "/props") => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
-        (_, p) if counts(p) || decodes(p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
+        (_, p) if counts(p) || decodes(p) || renders(p) || p == GENERATE => {
+            respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
+        }
         // (another server's route that Glyd has not: what to use instead, not a 404)
         (_, p) if not_here(p).is_some() => respond_with(&mut *s, 501, "application/json", &cors, error_body(not_here(p).unwrap_or(""), 501).as_bytes()),
         _ => respond_with(&mut *s, 404, "application/json", &cors, error_body(&format!("Invalid URL ({} {path})", req.method), 404).as_bytes()),
@@ -6136,7 +6142,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 as_caller(req.auth.as_deref(), || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
                     Some(GENERATE) => generate::handle(&sh, &tx, s, &req),
-                    Some(p) if renders(p) => generate::render(&sh, &tx, s, &req, p == "/v1/chat/completions/render"),
+                    Some(p) if renders(p) => generate::render(&sh, &tx, s, &req, p),
                     Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
                     Some(COHERE_EMBED) => embeddings::cohere(&sh, &tx, s, &req),
                     Some("/pooling") => embeddings::pooling(&sh, &tx, s, &req),
@@ -9478,6 +9484,23 @@ pub(crate) mod tests {
         assert_eq!(r.read(&mut b).unwrap(), 0, "the server closed it");
     }
 
+    /// `--metrics-no-auth`: the metrics answer a router that sends no key, and nothing else does; a Host that is not this computer's is refused as before.
+    #[test]
+    fn metrics_opened_answer_without_the_key_and_nothing_else_does() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let rt = crate::runtime::context::Context::new();
+        rt.metrics_open.store(true, Ordering::Relaxed);
+        let addr = listen_in("127.0.0.1:0", "m", 4096, Some("k3y".into()), true, tx, Arc::new(AtomicBool::new(false)), Arc::default(), rt).unwrap();
+        for with in [&[][..], &[("Authorization", "Bearer wrong")], &[("Authorization", "Bearer k3y")]] {
+            assert_eq!(ask(addr, "GET", "/metrics", with).0, 200);
+        }
+        for path in ["/v1/models", "/v1/glyd/info", "/v1/glyd/kv/events", "/props", "/metrics/x/../../v1/models"] {
+            assert_ne!(ask(addr, "GET", path, &[]).0, 200, "{path}");
+        }
+        assert_eq!(ask(addr, "GET", "/v1/models", &[]).0, 401);
+        assert_eq!(ask(addr, "GET", "/metrics", &[("Host", "evil.example")]).0, 421);
+    }
+
     /// `/health` says the process is up, `/ready` that the model is loaded (200 `ready`; 503 `loading` where the server listens while it loads), `/metrics` is Prometheus's text format with the families an operator
     /// needs; with a key set the key guards `/metrics` and not the two probes (a load balancer has no key).
     #[test]
@@ -12808,7 +12831,7 @@ pub(crate) mod tests {
 
     /// The directory of a servable random model's tokenizer (one token a character, the chat markers one each) with `template` as its chat template.
     #[cfg(feature = "dev")]
-    fn serving_dir(tag: &str, template: &str) -> std::path::PathBuf {
+    pub(crate) fn serving_dir(tag: &str, template: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("glyd-tokens-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::logits::write_serving_files(&dir, template).unwrap();

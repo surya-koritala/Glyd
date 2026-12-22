@@ -242,7 +242,7 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 
 ## Operations: metrics, readiness and drain
 
-`GET /metrics` (guarded by the key where there is one: Prometheus takes `authorization: {credentials: ...}` in its scrape config) answers, from the first request on:
+`GET /metrics` (guarded by the key where there is one: Prometheus takes `authorization: {credentials: ...}` in its scrape config; `--metrics-no-auth` answers it without the key, for a router that sends none, as llm-d's) answers, from the first request on:
 
 | metric | kind | what |
 |---|---|---|
@@ -464,8 +464,7 @@ A route another server has and Glyd will not is 501, behind the key as the API i
 given as tensors in a request (SGLang's `/load_lora_adapter_from_tensors`: an adapter is loaded by name from `--lora-dir`, see LoRA adapters), weight
 updates (`/update_weights...`, `/checkpoint/...`; for the memory, see The server's sleep: `/release_memory` and `/resume_memory` are not among its names); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
 `/reset_encoder_cache`, `/flush_cache`); sessions (`/open_session`, `/close_session`); pausing (`/pause_generation`, `/continue_generation`, `/pause`,
-`/resume`); profiling (`/start_profile`, `/stop_profile`); render (`/v1/chat/completions/render`, `/v1/completions/render`, `/v1/messages/render`,
-`/v1/responses/render`); native generate routes (`/generate`, `/generate_stream`, `/inference/v1/generate`); Vertex AI (`/vertex`, `/vertex_generate`), unless its routes are on (Managed platforms, below);
+`/resume`); profiling (`/start_profile`, `/stop_profile`); native generate routes (`/generate`, `/generate_stream`); Vertex AI (`/vertex`, `/vertex_generate`), unless its routes are on (Managed platforms, below);
 Cohere (`/cohere/...`); batches (`/v1/messages/batches`, `/v1/batches`, `/v1/chat/completions/batch`); KServe's tensor routes (`/v2/models/...` unless its
 routes are on, below; `/v2/repository/...`); and TensorRT-LLM's, vLLM's and SGLang's own (`/kv_cache_events`, `/kv_event_sources`, `/energy_metrics`, `/_internal/tokenize`,
 `/scale_elastic_ep`, `/collective_rpc`, `/set_internal_state`, `/set_trace_level`, `/configure_logging`).
@@ -729,7 +728,8 @@ SMG's workers speak): the prompt comes as token ids and the answer goes back as 
 The answer: `{"request_id", "model", "created", "output_mode", "choices": [{"index", "finish_reason", "stop_reason", "token_ids"}], "usage"}`,
 with each choice's `text` beside its ids where the request says `"output_mode": "text"`. `sampling_params` takes the fields a completion takes under
 the same names (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stop_token_ids`, `max_tokens`, `min_tokens`, the three penalties,
-`logit_bias`, `ignore_eos`, `logprobs`, `n`, `truncate_prompt_tokens` and the detokenizing switches); another field there is refused by name. The
+`logit_bias`, `ignore_eos`, `logprobs`, `n`, `truncate_prompt_tokens`, the detokenizing switches, and `structured_outputs`, the form the reply is held to:
+`json`, `regex`, `choice`, `grammar` or `json_object`); another field there is refused by name. The
 request's `model`, `cache_salt` and `priority` are a completion's. It runs as `/v1/completions` of those ids runs: the same bounds, scheduler and
 cache, and the same refusals with their statuses.
 
@@ -739,11 +739,16 @@ it), then `data: [DONE]`.
 
 Not served yet, each refused 400 in words: `"output_mode": "derender"`, multimodal `features`, and KV or encoder-cache transfer parameters.
 
-The other half of that split is here too: `POST /v1/chat/completions/render` and `POST /v1/completions/render` take an ordinary request and answer
-with the generate request it lowers to (the prompt templated and tokenized, the request's sampling under `sampling_params`, nothing run): a chat
-one request, a completion a list of them, one a prompt. What a render does not carry into token ids (`tools`, `response_format` and the other
-constraints on the reply) is refused by name, not rendered without it. A request rendered here and sent to `/inference/v1/generate` gives the ids
-the request itself gives.
+The other half of that split is here too: `POST /v1/chat/completions/render`, `/v1/completions/render`, `/v1/messages/render` and
+`/v1/responses/render` take an ordinary request of their API and answer with the generate request it lowers to (the prompt templated and tokenized, the
+request's sampling under `sampling_params`, nothing run): a completion a list of them, one a prompt, the others one request. The ids are those the
+request itself runs: tools are written into the prompt by the model's template, and a response that goes on from a stored one has its whole
+conversation. This is what llm-d's router asks a server for before it chooses one by the prompts it holds. A request rendered here and sent to
+`/inference/v1/generate` gives the ids the request itself gives.
+
+A few things a request asks of its reply are not in token ids or sampling. A render names them in `not_carried`, and `/inference/v1/generate` refuses a
+request that has any, so that nothing asked is lost without a word: `tool_choice` where it forces a call, `tools` whose calls are held to a strict schema,
+a form of the reply or a bound on its thinking where the model thinks first, and images or clips (`messages.content`). Send such a request itself.
 
 ## Embeddings
 
