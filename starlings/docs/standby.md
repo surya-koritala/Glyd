@@ -48,6 +48,10 @@ The standby then plans the cluster again over the machines that answer it, as
 the API on its own `127.0.0.1:9750` with the same tokens. The web UI has a new link. The machines need
 not be started again.
 
+On three machines with one 24 GB GPU each, the standby coordinated 13.5 seconds after the first machine
+was killed. The model was planned over the two machines left and loaded again after 141 seconds, and gave
+the same text for the same prompt ([the record](../benchmarks/2026-12-21-standby-takeover/README.md)).
+
 ## Any machine takes a request
 
 Each machine of a cluster over several machines answers the API at its own
