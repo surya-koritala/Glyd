@@ -5342,6 +5342,18 @@ fn task_exists(name: &str) -> bool {
     sh("schtasks", &["/Query", "/TN", name])
 }
 
+/// The task's XML as Task Scheduler has it now; None where there is no such task. (Read by `schtasks`, which answers in tens of milliseconds: PowerShell's own
+/// first start can take half a minute. What it writes is one byte or two a character by its version: the tags are ASCII either way.)
+fn task_text(name: &str) -> Option<String> {
+    let out = std::process::Command::new("schtasks").args(["/Query", "/TN", name, "/XML"]).output().ok().filter(|o| o.status.success())?;
+    Some(out.stdout.iter().filter(|&&b| b != 0).map(|&b| char::from(b)).collect())
+}
+
+/// Whether a task's XML has a logon trigger that is not off (one that does not say is on).
+fn starts_at_logon(xml: &str) -> bool {
+    xml.split("<LogonTrigger").skip(1).any(|t| !t.split("</LogonTrigger>").next().unwrap_or_default().contains("<Enabled>false</Enabled>"))
+}
+
 /// The task made from its XML, written to a file of its own for `schtasks` to read and removed after; what `schtasks` said where it refused.
 fn task_create(name: &str, exe: &str, flags: &[String]) -> Result<(), String> {
     let file = std::env::temp_dir().join(format!("glyd-task-{}-{}.xml", std::process::id(), random_hex(4)));
@@ -5690,7 +5702,8 @@ fn at_login() -> Option<bool> {
         return None;
     }
     Some(if cfg!(windows) {
-        !task_exists(TASK) || powershell(&format!("if (-not ((Get-ScheduledTask -TaskName '{TASK}').Triggers | Where-Object Enabled)) {{ exit 1 }}"))
+        // (no task: the Run key's entry, which is for the start at logon alone)
+        task_text(TASK).is_none_or(|xml| starts_at_logon(&xml))
     } else if cfg!(target_os = "macos") {
         unit_path().is_file()
     } else {
@@ -9239,6 +9252,12 @@ pub(crate) mod tests {
         assert_eq!(one("Command"), ["C:\\Program Files\\Glyd\\glyd.exe"]);
         assert_eq!(one("Arguments"), ["service --background --chat-template &quot;C:\\t &amp; x\\a.jinja&quot;"]);
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>") && xml.trim_end().ends_with("</Task>"));
+        // (its start at login, read back: the trigger's own word, not the task's; a trigger that says nothing is on)
+        let trigger = "<LogonTrigger>\r\n      <Enabled>true</Enabled>";
+        assert!(starts_at_logon(&xml) && xml.contains(trigger));
+        assert!(!starts_at_logon(&xml.replace(trigger, "<LogonTrigger>\r\n      <Enabled>false</Enabled>")));
+        assert!(starts_at_logon(&xml.replace(trigger, "<LogonTrigger>")));
+        assert!(!starts_at_logon("<Task><Triggers /></Task>"));
         // (in the encoding the XML says: UTF-16 after its byte-order mark, a character past the first plane as two units)
         let bytes = utf16_file("<a>é😀</a>");
         assert_eq!(&bytes[..4], [0xFF, 0xFE, b'<', 0]);
@@ -9294,6 +9313,7 @@ pub(crate) mod tests {
             panic!("schtasks /Create /XML, as this account ({}): {why}", this_user());
         }
         assert!(task_exists(&name), "schtasks /Query");
+        assert!(task_text(&name).is_some_and(|xml| starts_at_logon(&xml)), "schtasks /Query /XML: {:?}", task_text(&name));
         assert!(task_delete(&name), "schtasks /Delete");
         assert!(!task_exists(&name));
         let command = task_command(&exe, &flags);

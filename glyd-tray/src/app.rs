@@ -114,20 +114,27 @@ impl App {
         self.change(|s| s.at_login = at_login);
     }
 
-    /// Why nothing answers: no glyd, a service that is not installed, or one that is stopped.
+    /// Why nothing answers: no glyd, a service that is not installed, or one that is stopped. What is known of the installed service is said at once, and
+    /// then looked at afresh (the system may take seconds to say it).
     fn look(&self) {
+        let say = || {
+            self.change(|s| {
+                let why = match (&self.glyd, s.at_login) {
+                    (None, _) => Service::NoGlyd,
+                    (_, None) => Service::NotInstalled,
+                    (_, Some(_)) => Service::Stopped,
+                };
+                // (a start or a stop that is under way says itself when it is done)
+                if !matches!(s.service, Service::Moving(_)) {
+                    s.gone(why);
+                }
+            })
+        };
+        if self.lock().at_login.is_some() {
+            say();
+        }
         self.at_login();
-        self.change(|s| {
-            let why = match (&self.glyd, s.at_login) {
-                (None, _) => Service::NoGlyd,
-                (_, None) => Service::NotInstalled,
-                (_, Some(_)) => Service::Stopped,
-            };
-            // (a start or a stop that is under way says itself when it is done)
-            if !matches!(s.service, Service::Moving(_)) {
-                s.gone(why);
-            }
-        });
+        say();
     }
 
     fn lost(&self, e: &Failed) {
