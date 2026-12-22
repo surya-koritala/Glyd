@@ -3,11 +3,12 @@
 //! those servers and not through here (src/stream.rs).
 //!
 //! - `POST /v1/glyd/holders` `{"pack": SHA256, "address": URL, "seconds": N}`: the server at URL holds the pack for N seconds from now (300 at most);
-//! - `GET /v1/glyd/holders?pack=SHA256`: `{"holders": [URL, ...]}`, the latest said first;
+//! - `GET /v1/glyd/holders?pack=SHA256`: `{"holders": [URL, ...], "keyed": BOOL}`, the latest said first, and whether the broker asks for the key: where it
+//!   does not, anyone could have named those servers, and a reader sends them no key;
 //! - `DELETE /v1/glyd/holders` with the POST's body: it holds it no longer.
 //!
 //! A pack is known by the SHA-256 of its list of pieces (`glyd.chunks.json`, src/chunks.rs), the list a reader holds each piece to: a holder that lies gives
-//! pieces that do not match, and is left. The broker, the servers that share and the machines that read have one key in common (`GLYD_WEIGHTS_KEY`), and
+//! pieces that do not match, and is left. No page's script is answered. The broker, the servers that share and the machines that read have one key in common (`GLYD_WEIGHTS_KEY`), and
 //! without one the broker answers this computer alone. What it keeps is in its memory: after a restart the servers say it again within a minute.
 
 use crate::args::Args;
@@ -41,7 +42,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 struct Holders(HashMap<(String, String), Instant>);
 
 impl Holders {
-    fn answer(&mut self, method: &str, query: &str, body: &[u8], now: Instant) -> (u16, String) {
+    fn answer(&mut self, method: &str, query: &str, body: &[u8], keyed: bool, now: Instant) -> (u16, String) {
         self.0.retain(|_, until| *until > now);
         let bad = |why: &str| (400, said("error", why));
         if method == "GET" {
@@ -49,7 +50,7 @@ impl Holders {
             let mut of: Vec<(&String, &Instant)> = self.0.iter().filter(|((p, _), _)| p == pack).map(|((_, a), until)| (a, until)).collect();
             of.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
             let list = of.iter().take(NAMED).map(|(a, _)| Value::from(a.as_str())).collect();
-            return (200, json::to_compact(&Value::Object(vec![("holders".into(), Value::Array(list))])));
+            return (200, json::to_compact(&Value::Object(vec![("holders".into(), Value::Array(list)), ("keyed".into(), Value::Bool(keyed))])));
         }
         if !matches!(method, "POST" | "DELETE") {
             return (405, said("error", "GET, POST or DELETE"));
@@ -92,27 +93,40 @@ pub fn is_address(s: &str) -> bool {
     rest.is_some_and(|r| !r.is_empty() && r.len() <= 255 && r.bytes().all(|c| c.is_ascii_alphanumeric() || b".-:[]_".contains(&c)))
 }
 
-/// One connection: a request read within `PATIENCE`, answered, closed.
-fn serve_one(s: TcpStream, kept: &Mutex<Holders>, key: Option<&str>) {
-    s.set_read_timeout(Some(PATIENCE)).ok();
+/// A connection read until a moment, however slowly its bytes come.
+struct Until(TcpStream, Instant);
+
+impl Read for Until {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        crate::server::read_until_deadline(&mut self.0, self.1, buf)
+    }
+}
+
+/// One connection: a request read whole within `PATIENCE`, answered, closed. `local`: the broker is on this computer's own address alone.
+fn serve_one(s: TcpStream, kept: &Mutex<Holders>, key: Option<&str>, local: bool) {
     s.set_write_timeout(Some(PATIENCE)).ok();
-    let mut r = BufReader::new((&s).take(80 << 10));
+    let Ok(reads) = s.try_clone() else { return };
+    let mut r = BufReader::new(Until(reads, Instant::now() + PATIENCE).take(80 << 10));
     let (code, body) = match crate::server::read_head(&mut r) {
         Ok(None) => return,
         Err((code, why)) => (code, said("error", &why)),
         Ok(Some(h)) => {
             let (path, query) = h.target();
-            if !h.has_key(key) {
+            if let Some((code, why)) = h.refused(local) {
+                (code, said("error", &why))
+            } else if !h.has_key(key) {
                 (401, said("error", "the key is needed as `Authorization: Bearer <key>`"))
             } else if path != PATH {
                 (404, said("error", "not found"))
+            } else if h.method() != "GET" && !h.is_json() {
+                (415, said("error", "the body is Content-Type: application/json"))
             } else if h.length() > BODY {
                 (413, said("error", "the request's body is too large"))
             } else {
                 let mut body = vec![0u8; h.length()];
                 match r.read_exact(&mut body) {
                     Err(_) => return,
-                    Ok(()) => kept.lock().unwrap_or_else(|e| e.into_inner()).answer(h.method(), query, &body, Instant::now()),
+                    Ok(()) => kept.lock().unwrap_or_else(|e| e.into_inner()).answer(h.method(), query, &body, key.is_some(), Instant::now()),
                 }
             }
         }
@@ -122,6 +136,7 @@ fn serve_one(s: TcpStream, kept: &Mutex<Holders>, key: Option<&str>) {
 
 /// The broker's loop on `l`: each connection on a thread of its own, `AT_ONCE` of them at most.
 fn listen(l: TcpListener, key: Option<String>) {
+    let local = l.local_addr().is_ok_and(|a| a.ip().is_loopback());
     let (kept, now, key) = (Arc::new(Mutex::new(Holders::default())), Arc::new(AtomicUsize::new(0)), Arc::new(key));
     for s in l.incoming() {
         let Ok(s) = s else {
@@ -134,7 +149,7 @@ fn listen(l: TcpListener, key: Option<String>) {
         }
         let (kept, mine, key) = (kept.clone(), now.clone(), key.clone());
         let started = std::thread::Builder::new().name("glyd-broker".into()).spawn(move || {
-            serve_one(s, &kept, key.as_deref());
+            serve_one(s, &kept, key.as_deref(), local);
             mine.fetch_sub(1, Ordering::SeqCst);
         });
         if started.is_err() {
@@ -177,7 +192,7 @@ pub fn cmd(a: &Args) -> i32 {
 }
 
 /// What goes to a broker, or comes from it: one request, with the key, its answer's body.
-fn ask(broker: &str, method: &str, query: &str, body: Option<&str>) -> Result<Value, String> {
+fn ask(broker: &str, key: Option<&str>, method: &str, query: &str, body: Option<&str>) -> Result<Value, String> {
     let url = format!("{}{PATH}{query}", broker.trim_end_matches('/'));
     if let Some(by) = crate::net::offline() {
         return Err(format!("offline ({by})"));
@@ -187,7 +202,7 @@ fn ask(broker: &str, method: &str, query: &str, body: Option<&str>) -> Result<Va
         b.http_status_as_error(false).max_redirects(0).timeout_connect(Some(Duration::from_secs(5))).timeout_global(Some(Duration::from_secs(20)))
     });
     // (never in plain http through a proxy, which would read it)
-    let auth = crate::server::share::key().filter(|_| via.is_none() || url.starts_with("https://")).map(|k| format!("Bearer {k}"));
+    let auth = key.filter(|_| via.is_none() || url.starts_with("https://")).map(|k| format!("Bearer {k}"));
     let agent = client.agent(via.as_ref());
     let got = match body {
         None => {
@@ -210,11 +225,12 @@ fn ask(broker: &str, method: &str, query: &str, body: Option<&str>) -> Result<Va
     }
 }
 
-/// The servers that hold `pack`, as the broker at `broker` has them.
-pub fn holders(broker: &str, pack: &str) -> Result<Vec<String>, String> {
-    let v = ask(broker, "GET", &format!("?pack={pack}"), None)?;
+/// The servers that hold `pack`, as the broker at `broker` has them, and whether it asked for the key: the key goes to none that a broker anyone can write to named.
+pub fn holders(broker: &str, key: Option<&str>, pack: &str) -> Result<(Vec<String>, bool), String> {
+    let v = ask(broker, key, "GET", &format!("?pack={pack}"), None)?;
     let all = v.get("holders").and_then(Value::as_array).ok_or("the broker's answer has no holders")?;
-    Ok(all.iter().filter_map(Value::as_str).filter(|a| is_address(a)).take(NAMED).map(str::to_string).collect())
+    let all = all.iter().filter_map(Value::as_str).filter(|a| is_address(a)).take(NAMED).map(str::to_string).collect();
+    Ok((all, v.get("keyed").and_then(Value::as_bool).unwrap_or(false)))
 }
 
 fn word(pack: &str, address: &str) -> String {
@@ -224,12 +240,12 @@ fn word(pack: &str, address: &str) -> String {
 
 /// This server at `address` holds `pack`: said to the broker now and every half a minute while the process runs. A broker that does not answer is asked again,
 /// and said once.
-pub fn register(broker: String, pack: String, address: String) {
+pub fn register(broker: String, key: Option<String>, pack: String, address: String) {
     let body = word(&pack, &address);
     let run = move || {
         let mut told = false;
         loop {
-            match ask(&broker, "POST", "", Some(&body)) {
+            match ask(&broker, key.as_deref(), "POST", "", Some(&body)) {
                 Ok(_) => {
                     if told {
                         eprintln!("glyd: the broker at {broker} answers again");
@@ -264,8 +280,8 @@ pub(crate) mod tests {
     }
 
     /// The broker is told that the server at `address` holds `pack`.
-    pub(crate) fn tell(broker: &str, pack: &str, address: &str) {
-        ask(broker, "POST", "", Some(&word(pack, address))).unwrap();
+    pub(crate) fn tell(broker: &str, key: Option<&str>, pack: &str, address: &str) {
+        ask(broker, key, "POST", "", Some(&word(pack, address))).unwrap();
     }
 
     /// What a server says holds for its time, is said again, and is taken back; one pack's servers are not another's.
@@ -274,17 +290,17 @@ pub(crate) mod tests {
         let (mut h, t) = (Holders::default(), Instant::now());
         let (a, b) = ("a".repeat(64), "b".repeat(64));
         let at = |s: u64| t + Duration::from_secs(s);
-        let mut ask = |m: &str, q: &str, body: &str, now: Instant| h.answer(m, q, body.as_bytes(), now);
+        let mut ask = |m: &str, q: &str, body: &str, now: Instant| h.answer(m, q, body.as_bytes(), true, now);
         assert_eq!(ask("POST", "", &word(&a, "http://10.0.0.1:11434/"), t), (200, r#"{"holds":"yes"}"#.into()));
         assert_eq!(ask("POST", "", &word(&a, "http://10.0.0.2:11434"), at(1)).0, 200);
         assert_eq!(ask("POST", "", &word(&b, "http://10.0.0.3:11434"), at(1)).0, 200);
         let of = |p: &str| format!("pack={p}");
-        assert_eq!(ask("GET", &of(&a), "", at(2)), (200, r#"{"holders":["http://10.0.0.2:11434","http://10.0.0.1:11434"]}"#.into()));
-        assert_eq!(ask("GET", &of(&b), "", at(2)).1, r#"{"holders":["http://10.0.0.3:11434"]}"#);
+        assert_eq!(ask("GET", &of(&a), "", at(2)), (200, r#"{"holders":["http://10.0.0.2:11434","http://10.0.0.1:11434"],"keyed":true}"#.into()));
+        assert_eq!(ask("GET", &of(&b), "", at(2)).1, r#"{"holders":["http://10.0.0.3:11434"],"keyed":true}"#);
         // (the first's time is over; the second is taken back)
-        assert_eq!(ask("GET", &of(&a), "", at(90)).1, r#"{"holders":["http://10.0.0.2:11434"]}"#);
+        assert_eq!(ask("GET", &of(&a), "", at(90)).1, r#"{"holders":["http://10.0.0.2:11434"],"keyed":true}"#);
         assert_eq!(ask("DELETE", "", &word(&a, "http://10.0.0.2:11434"), at(90)).0, 200);
-        assert_eq!(ask("GET", &of(&a), "", at(90)).1, r#"{"holders":[]}"#);
+        assert_eq!(ask("GET", &of(&a), "", at(90)).1, r#"{"holders":[],"keyed":true}"#);
         for (m, q, body) in [("GET", "pack=x", ""), ("GET", "", ""), ("POST", "", "{"), ("POST", "", r#"{"pack":"x","address":"http://h"}"#)] {
             assert_eq!(ask(m, q, body, t).0, 400, "{m} {q} {body}");
         }
@@ -301,16 +317,35 @@ pub(crate) mod tests {
         }
     }
 
-    /// Over HTTP: told, asked, and closed to a caller without the key.
+    /// Over HTTP: told, asked, and closed to a caller without the key; where it asks for none it says so, and it answers no page's script.
     #[test]
     fn a_broker_answers_who_has_its_key() {
         let (open, shut) = (started(None), started(Some("k")));
         let pack = "c".repeat(64);
-        assert_eq!(holders(&open, &pack), Ok(vec![]));
-        ask(&open, "POST", "", Some(&word(&pack, "http://10.0.0.9:1"))).unwrap();
-        assert_eq!(holders(&open, &pack), Ok(vec!["http://10.0.0.9:1".to_string()]));
-        ask(&open, "DELETE", "", Some(&word(&pack, "http://10.0.0.9:1"))).unwrap();
-        assert_eq!(holders(&open, &pack), Ok(vec![]));
-        assert!(holders(&shut, &pack).is_err_and(|e| e.contains("401")));
+        let nine = word(&pack, "http://10.0.0.9:1");
+        for (at, key, keyed) in [(&open, None, false), (&shut, Some("k"), true)] {
+            assert_eq!(holders(at, key, &pack), Ok((vec![], keyed)));
+            ask(at, key, "POST", "", Some(&nine)).unwrap();
+            assert_eq!(holders(at, key, &pack), Ok((vec!["http://10.0.0.9:1".to_string()], keyed)));
+            ask(at, key, "DELETE", "", Some(&nine)).unwrap();
+            assert_eq!(holders(at, key, &pack), Ok((vec![], keyed)));
+        }
+        assert!(holders(&shut, None, &pack).is_err_and(|e| e.contains("401")) && holders(&shut, Some("x"), &pack).is_err());
+
+        // a page elsewhere (its Origin), one whose name was pointed at this computer (its Host), and a form's body, which a page sends unasked
+        let host = open.strip_prefix("http://").unwrap();
+        let send = |head: &str| {
+            let mut s = TcpStream::connect(host).unwrap();
+            s.write_all(format!("POST {PATH} HTTP/1.1\r\n{head}Content-Length: {}\r\n\r\n{nine}", nine.len()).as_bytes()).unwrap();
+            let mut got = String::new();
+            let _ = s.read_to_string(&mut got);
+            got.split(' ').nth(1).unwrap_or("").to_string()
+        };
+        let json = "Content-Type: application/json\r\n";
+        assert_eq!(send(&format!("Host: {host}\r\nOrigin: http://evil.test\r\n{json}")), "403");
+        assert_eq!(send(&format!("Host: evil.test\r\n{json}")), "421");
+        assert_eq!(send(&format!("Host: {host}\r\nContent-Type: text/plain\r\n")), "415");
+        assert_eq!(holders(&open, None, &pack), Ok((vec![], false)));
+        assert_eq!(send(&format!("Host: {host}\r\n{json}")), "200");
     }
 }

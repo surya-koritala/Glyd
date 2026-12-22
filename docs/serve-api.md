@@ -149,7 +149,8 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
     word is taken for the files, and with it gone the load stops.
 
   All of them are given one key, `GLYD_WEIGHTS_KEY` in the environment: the route takes that key and not the server's API key, a server or a broker on an
-  address that other computers reach is refused without it, and it is sent to the servers the broker names and to no other host. Over plain `http` the key and the
+  address that other computers reach is refused without it, and it is sent to the broker and to the servers it names, and to no other host (a broker that
+  asks for no key may have been told of any server, so those it names are sent none). Over plain `http` the key and the
   weights can be read on the way: use a private network, or TLS on the servers (`--tls-cert`). The bytes go from the GPU through the two computers' memory
   and the network between them. Not with `--with` (two models).
 - `glyd fit` says what each mode leaves: the bytes the driver pins, the bytes `lock` locks, and what stays in the page cache (`fit --json`'s `load`:

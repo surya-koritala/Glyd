@@ -311,6 +311,16 @@ impl Head {
         self.len
     }
 
+    /// Why it is not answered on plain HTTP (`refusal`): a page's script, or a name that is not this computer's where the server is on its own address alone.
+    pub(crate) fn refused(&self, local_only: bool) -> Option<(u16, String)> {
+        refusal(&self.host, &self.origin, local_only, false)
+    }
+
+    /// Whether its body is said to be JSON, which no page can send elsewhere unasked.
+    pub(crate) fn is_json(&self) -> bool {
+        self.ctype.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+    }
+
     /// Whether it carries `key` as a bearer token, where there is one to carry.
     pub(crate) fn has_key(&self, key: Option<&str>) -> bool {
         key.is_none_or(|k| key_matches(&key_digest(k), self.auth.as_deref()))

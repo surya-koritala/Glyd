@@ -704,7 +704,7 @@ fn listener_setup(a: &Args) -> Done<()> {
 }
 
 /// `--uds PATH` (`GLYD_UDS`): the Unix socket the server listens on, in place of a port. None where it is not given (given empty is not given, as the TLS flags are).
-fn uds_of(a: &Args) -> Option<&str> {
+pub(crate) fn uds_of(a: &Args) -> Option<&str> {
     a.flag("uds").filter(|p| !p.is_empty())
 }
 

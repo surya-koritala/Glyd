@@ -51,7 +51,9 @@ pub fn key() -> Option<String> {
 /// broker where the address to tell it is not known.
 pub fn begin(a: &Args) -> Done<()> {
     let host = a.flag("host").unwrap_or("127.0.0.1");
-    let local = super::is_loopback_addr(host) || a.has("uds");
+    // (what the listener itself goes by: a socket's path given empty is no socket)
+    let uds = crate::cli::uds_of(a).is_some();
+    let local = uds || super::is_loopback_addr(host);
     if let Some(at) = a.flag("weights-address").filter(|at| !crate::broker::is_address(at.trim_end_matches('/'))) {
         return Err(Refusal::new(
             format!("--weights-address {at}: not the address of a server"),
@@ -61,10 +63,7 @@ pub fn begin(a: &Args) -> Done<()> {
     if a.has("with") {
         return Err(Refusal::new("--share-weights gives the files of one model, and --with serves two", "Leave out one of the two"));
     }
-    if a.has("weights-broker")
-        && !a.has("weights-address")
-        && (a.has("uds") || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|i| i.is_unspecified()))
-    {
+    if a.has("weights-broker") && !a.has("weights-address") && (uds || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|i| i.is_unspecified())) {
         return Err(Refusal::new(
             "--weights-broker is told where this server is reached, and it listens on every address of this computer",
             "Add --weights-address http://HOST:PORT, as another computer reaches this server",
@@ -138,7 +137,7 @@ pub fn loaded(a: &Args, dir: &Path) -> Vec<String> {
             }
         };
         let scheme = if super::tls::current().is_some() { "https" } else { "http" };
-        crate::broker::register(broker, pack, given.unwrap_or_else(|| format!("{scheme}://{at}")));
+        crate::broker::register(broker, key(), pack, given.unwrap_or_else(|| format!("{scheme}://{at}")));
     });
     if told.is_err() {
         lines.push("The broker is not told of them: this computer starts no more threads.".to_string());

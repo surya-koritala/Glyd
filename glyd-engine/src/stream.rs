@@ -525,8 +525,9 @@ fn broker_of(a: &crate::args::Args) -> Option<&str> {
 /// The servers that hold the pack whose list of its pieces is `list`, as the broker names them, that answer with its file `one`: what the line about them says.
 fn peers_of(broker: &str, key: Option<&str>, list: &[u8], one: &Listed) -> Vec<Peer> {
     let pack: String = chunks::hash(list).iter().map(|b| format!("{b:02x}")).collect();
-    let all = match crate::broker::holders(broker, &pack) {
-        Ok(all) => all,
+    let (all, key) = match crate::broker::holders(broker, key, &pack) {
+        // (a broker that asks for no key may have been told of any server: none it names is sent the key)
+        Ok((all, keyed)) => (all, key.filter(|_| keyed)),
         Err(e) => {
             eprintln!("glyd: the broker at {broker} names no servers ({e}); the weights are read from the model's own place");
             return Vec::new();
@@ -1021,10 +1022,10 @@ mod tests {
         assert!(gave[0] == 0 && gave[1] > 0 && origin >= 1, "{gave:?}, {origin}");
 
         // the broker names those that hold this pack; one that has not the file, or does not answer, is not among them
-        let broker = crate::broker::tests::started(None);
+        let broker = crate::broker::tests::started(Some("K"));
         let pack: String = chunks::hash(&list).iter().map(|b| format!("{b:02x}")).collect();
         for port in [one.port, gone] {
-            crate::broker::tests::tell(&broker, &pack, &at(port));
+            crate::broker::tests::tell(&broker, Some("K"), &pack, &at(port));
         }
         let named = peers_of(&broker, Some("K"), &list, &weights);
         assert_eq!(named.iter().map(|p| p.address.clone()).collect::<Vec<_>>(), [at(one.port)]);
