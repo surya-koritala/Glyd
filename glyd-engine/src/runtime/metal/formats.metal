@@ -378,3 +378,85 @@ kernel void gq_cb_product(device const float* x [[buffer(0)]], device const ucha
         y[(ulong)g.y * C + c] = s;
     }
 }
+
+// MLX's affine layout as its files store it (mlx.core.quantize): a matrix [rows, K], a row's codes `bits` (1 to 6, or 8) bits each in one little-endian
+// stream of 32-bit words (K bits / 32 words a row), a scale and a bias for each run of `group` codes, held in the file's own float type (`dt`: 0 bf16,
+// 1 f16, 2 f32). Weight (r, k) = scale q + bias. K and `group` are multiples of 32, so 32 codes are whole words and of one group.
+inline float gq_float(device const uchar* p, uint dt, ulong i) {
+    if (dt == 0) return gq_bf(((device const ushort*)p)[i]);
+    if (dt == 1) return float(((device const half*)p)[i]);
+    return ((device const float*)p)[i];
+}
+
+// 32 codes from the words at `c`.
+inline void gq_affine_codes(device const uint* c, uint bits, thread float* q) {
+    uint mask = (1u << bits) - 1;
+    for (uint i = 0; i < 32; i++) {
+        uint b = i * bits, sh = b & 31;
+        uint v = c[b >> 5] >> sh;
+        if (sh + bits > 32) v |= c[(b >> 5) + 1] << (32 - sh);
+        q[i] = float(v & mask);
+    }
+}
+
+// y[t, o] = sum_k x[t, k] W[o, k] for a matrix W [O, K] in MLX's layout: x [T, K] f32, y [T, O] f32. Groups (O, ceil(T / 8)): a SIMD group a row for up
+// to 8 tokens, its lanes over runs of 32 codes; a run gives scale (sum q x) + bias (sum x), so no weight is rounded (f32 sums).
+kernel void gq_affine_product(device const float* x [[buffer(0)]], device const uint* codes [[buffer(1)]], device const uchar* scales [[buffer(2)]],
+                              device const uchar* biases [[buffer(3)]], device float* y [[buffer(4)]], constant uint& K [[buffer(5)]],
+                              constant uint& O [[buffer(6)]], constant uint& T [[buffer(7)]], constant uint& bits [[buffer(8)]],
+                              constant uint& group [[buffer(9)]], constant uint& dt [[buffer(10)]], uint3 g [[threadgroup_position_in_grid]],
+                              uint l [[thread_index_in_simdgroup]]) {
+    uint t0 = g.y * GQ_TOKENS, nt = min(GQ_TOKENS, T - t0);
+    device const uint* w = codes + (ulong)g.x * (K / 32 * bits);
+    ulong run0 = (ulong)g.x * (K / group);
+    float acc[8];
+    for (uint t = 0; t < 8; t++) acc[t] = 0.0f;
+    float q[32];
+    for (uint r = l; r < K / 32; r += 32) {
+        gq_affine_codes(w + r * bits, bits, q);
+        float sc = gq_float(scales, dt, run0 + 32 * r / group), bi = gq_float(biases, dt, run0 + 32 * r / group);
+        for (uint t = 0; t < nt; t++) {
+            device const float* xr = x + (ulong)(t0 + t) * K + 32 * r;
+            float d = 0.0f, s = 0.0f;
+            for (uint i = 0; i < 32; i++) {
+                d = fma(xr[i], q[i], d);
+                s += xr[i];
+            }
+            acc[t] = fma(sc, d, fma(bi, s, acc[t]));
+        }
+    }
+    for (uint t = 0; t < nt; t++) {
+        float s = simd_sum(acc[t]);
+        if (l == 0) y[(ulong)(t0 + t) * O + g.x] = s;
+    }
+}
+
+// The experts' gather over a stack of E experts' [O, K] matrices in MLX's layout, end to end: y[j, at + o] = sum_k x[j / topk, k] W_e[o, k] for each pair
+// j (e = ids[j]), y [pairs, W]. Groups (O, pairs). An expert past the last gives zeros and reads no weight.
+kernel void gq_affine_gather(device const float* x [[buffer(0)]], device const uint* codes [[buffer(1)]], device const uchar* scales [[buffer(2)]],
+                             device const uchar* biases [[buffer(3)]], device float* y [[buffer(4)]], device const uint* ids [[buffer(5)]],
+                             constant uint& K [[buffer(6)]], constant uint& O [[buffer(7)]], constant uint& E [[buffer(8)]],
+                             constant uint& topk [[buffer(9)]], constant uint& bits [[buffer(10)]], constant uint& group [[buffer(11)]],
+                             constant uint& dt [[buffer(12)]], constant uint& W [[buffer(13)]], constant uint& at [[buffer(14)]],
+                             uint3 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    uint j = g.y, e = ids[j];
+    float acc = 0.0f;
+    if (e < E) {
+        ulong row = (ulong)e * O + g.x;
+        device const uint* w = codes + row * (K / 32 * bits);
+        ulong run0 = row * (K / group);
+        device const float* xr = x + (ulong)(j / topk) * K;
+        float q[32];
+        for (uint r = l; r < K / 32; r += 32) {
+            gq_affine_codes(w + r * bits, bits, q);
+            float d = 0.0f, s = 0.0f;
+            for (uint i = 0; i < 32; i++) {
+                d = fma(xr[32 * r + i], q[i], d);
+                s += xr[32 * r + i];
+            }
+            acc = fma(gq_float(scales, dt, run0 + 32 * r / group), d, fma(gq_float(biases, dt, run0 + 32 * r / group), s, acc));
+        }
+        acc = simd_sum(acc);
+    }
+    if (l == 0) y[(ulong)j * W + at + g.x] = acc;
+}
