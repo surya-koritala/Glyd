@@ -41,6 +41,7 @@ fn the_ladder_picks_lossless_then_lossy_then_experts_in_ram() {
         cores: 16,
         arch: "x86_64".into(),
         peer: true,
+        pairs: vec![],
     };
     let p = plan(&q9, &none, Ask::default());
     let c = chosen(&p);
@@ -837,6 +838,7 @@ fn intake_says_what_fit_says() {
             cores: 64,
             arch: "x86_64".into(),
             peer: true,
+            pairs: vec![],
         }
     };
     let h100 = Machine::preset("h100").unwrap();
@@ -858,7 +860,7 @@ fn intake_says_what_fit_says() {
         let on_any = exact_options(&a, model, &c, None, fam, &sh, &any, 1, false, 1024.0).unwrap().0;
         assert_eq!(said, on_any.iter().map(|o| (o.level, o.why.as_deref())).collect::<Vec<_>>(), "{name}: intake, then fit where a machine holds it");
         // (each level refused, on a machine of today: the plan `fit` prints of that level is its refusal, in the same words)
-        let (_, target, devs, reach) = sizing_inputs(&h100, false).unwrap();
+        let (_, target, devs, reach) = sizing_inputs(&a, &h100, false).unwrap();
         for o in on_any.iter().filter(|o| o.why.is_some()) {
             let on_h100 = sizing::size(&a, model, &c, o.level, &devs, &target, &*reach, 1).map(|_| ()).unwrap_err().what;
             assert_eq!(Some(on_h100.as_str()), o.why.as_deref(), "{name} at {}: fit on an H100", o.level);

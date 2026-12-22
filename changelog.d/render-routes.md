@@ -1,1 +1,0 @@
-- `POST /v1/chat/completions/render` and `POST /v1/completions/render`: an ordinary request answered with the token-in request it lowers to (vLLM's render routes), for a tier that renders prompts and sends `/inference/v1/generate` the ids.

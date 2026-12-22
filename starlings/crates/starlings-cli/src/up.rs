@@ -1333,7 +1333,14 @@ fn model_of(
     Ok((
         layers as u32,
         boundary_of(&described, &o.model)?,
-        described["device"].clone(),
+        // (with its computer's links, #194)
+        match described["device"].clone() {
+            serde_json::Value::Object(mut device) => {
+                device.insert("topology".into(), described["topology"].clone());
+                device.into()
+            }
+            other => other,
+        },
     ))
 }
 
@@ -1695,6 +1702,22 @@ fn reached(sample: &serde_json::Value) -> Option<bool> {
                 .then_some(false)
         }
     })
+}
+
+/// Says the links of the machine `peer`, once it has told them (#194): it measures the rate between
+/// the two first. One that does not is said, and the cluster goes on.
+fn say_links(coordinator: &Path, peer: &ApprovalCode, stop: &AtomicBool) {
+    let name = format!("machine {} ({})", peer.index + 1, peer.host);
+    let note = coordinator.join(crate::model_take::links_of(&peer.node));
+    let end = Instant::now() + Duration::from_secs(60);
+    while !note.exists() && Instant::now() < end && !stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let links = serde_json::from_value::<starlings_security::MachineLinks>(read_json(&note));
+    match links.ok().filter(|l| l.validate().is_ok()) {
+        Some(links) => println!("  {name}: {}", crate::model_take::links_words(&links)),
+        None => println!("  {name}: not said"),
+    }
 }
 
 /// Waits until the machine `peer` has taken the model's files from this one, `all` bytes (#450).
@@ -2556,6 +2579,15 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         let all = crate::model_take::bytes_of(&o.assets);
         for p in peers.iter().filter(|p| p.takes) {
             wait_taken(coordinator, p, all, &stop)?;
+        }
+        println!("Links:");
+        let own = crate::model_take::own_links(&device["topology"]);
+        println!(
+            "  this machine ({host}): {}",
+            crate::model_take::links_words(&own)
+        );
+        for p in &peers {
+            say_links(coordinator, p, &stop);
         }
         // The invitations are spent.
         for k in 1..stages {
@@ -3872,6 +3904,12 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
             model_of(&o, &describe_dir)?
         }
     };
+    crate::model_take::tell_links(
+        &worker,
+        members_at(endpoint),
+        &code.manifest,
+        crate::model_take::own_links(&device["topology"]),
+    );
     // Every machine's numbers, from the first machine once all are approved; this machine asks
     // its own engine for the plan of them.
     println!(

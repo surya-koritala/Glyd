@@ -1,1 +1,0 @@
-- A machine file that gives a free-memory figure near the top of a 64-bit number no longer stops `glyd fit` with an overflow (found by the fuzzer).

@@ -1,1 +1,0 @@
-- `POST /v1/score` with `label_token_ids` on a model that writes text: SGLang's scoring. Each item's row is its label tokens' probabilities as the next token after the query and the item (`apply_softmax`, `temperature`, `item_first`, `return_token_logprobs`), one pass a sequence and no decode. It was refused.

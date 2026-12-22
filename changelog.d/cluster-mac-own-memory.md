@@ -1,1 +1,0 @@
-- `glyd cluster`: Macs of unequal memory get stages in proportion to each one's own free memory; before, every Mac was planned with the least free memory of any of them, so a Mac with more took the same layers as the smallest. A machine file may give each GPU its own computer's free memory (`"ram_free_gib"` of a GPU).

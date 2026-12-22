@@ -139,7 +139,7 @@ fn no_engine_in(cmd: &str, image: Option<&str>) -> String {
     } else if cfg!(windows) {
         "Glyd's engine is not installed here: this glyd has the compression commands alone, and there is no glyd-engine beside it or on PATH. On Windows with an NVIDIA GPU, in PowerShell: irm https://getglyd.com/install.ps1 | iex"
     } else if cfg!(target_os = "macos") {
-        "Glyd's engine is not installed here: this glyd has the compression commands alone (as the PyPI package's and Homebrew's have), and there is no glyd-engine beside it or on PATH. On a Mac (Apple silicon) the release's own glyd has it and runs models on the CPU backend, correct and slow: curl -LsSf https://getglyd.com/install.sh | sh"
+        "Glyd's engine is not installed here: this glyd has the compression commands alone (as the PyPI package's and Homebrew's have), and there is no glyd-engine beside it or on PATH. On a Mac (Apple silicon) the release's own glyd has it and runs dense models on the Mac's GPU, the others on the CPU backend: curl -LsSf https://getglyd.com/install.sh | sh"
     } else {
         "Glyd's engine runs on Linux, Windows and macOS (Apple silicon), and this computer is none of them; this program compresses files here (glyd --help)"
     };

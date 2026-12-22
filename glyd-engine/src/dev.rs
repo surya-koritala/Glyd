@@ -1130,6 +1130,67 @@ pub fn can_reach(a: i32, b: i32) -> bool {
     D::can_access_peer(a, b).unwrap_or(false)
 }
 
+/// How GPU `a` meets GPU `b`, by the driver's word: whether it reads and writes the other's memory directly, and whether a link between the two GPUs carries
+/// that (NVLink, xGMI) rather than PCIe. False where the driver cannot say.
+pub fn pair_kind(a: i32, b: i32) -> (bool, bool) {
+    let direct = can_reach(a, b);
+    (direct, direct && D::device(a).and_then(|a| D::peer_atomics(a, D::device(b)?)).unwrap_or(false))
+}
+
+/// GPU `ordinal`'s PCI address as Linux's sysfs writes it (`0000:01:00.0`); None where the driver does not say.
+pub fn pci_address(ordinal: i32) -> Option<String> {
+    crate::topology::address(&D::pci_address(D::device(ordinal).ok()?).ok()?)
+}
+
+/// The rate of copies from GPU `a` to GPU `b`, bytes a second, measured now (64 MiB, 4 passes after one more): directly where they reach each other (`direct`),
+/// else through the computer's pinned memory, one half after the other, as two stages of a model hand their rows over. In contexts of its own, destroyed after.
+pub fn pair_rate(a: i32, b: i32, direct: bool) -> Result<f64> {
+    const BYTES: usize = 64 << 20;
+    const PASSES: usize = 4;
+    keeping_context(|| {
+        let (from, to) = (Dev::new_own(a)?, Dev::new_own(b)?);
+        let rate = (|| {
+            to.make_current()?;
+            let dst = Buf::zeroed(BYTES)?;
+            from.make_current()?;
+            let src = Buf::zeroed(BYTES)?;
+            let host = if direct {
+                // SAFETY: the other GPU's context, which this call made and holds to its end.
+                unsafe { D::enable_peer(to.ctx)? };
+                None
+            } else {
+                Some(Pinned::new(BYTES)?)
+            };
+            let pass = || -> Result<()> {
+                from.make_current()?;
+                match &host {
+                    // SAFETY: two live buffers of BYTES on GPUs that reach each other, waited for below.
+                    None => unsafe { copy_d2d_async(dst.ptr, src.ptr, BYTES, from.stream)? },
+                    // SAFETY: live buffers of BYTES; the stream is waited for before the host's bytes are read.
+                    Some(h) => unsafe { copy_d2h_async(h.ptr, src.ptr, BYTES, from.stream)? },
+                }
+                from.sync()?;
+                if let Some(h) = &host {
+                    to.make_current()?;
+                    // SAFETY: live buffers of BYTES, waited for below.
+                    unsafe { copy_h2d_async(dst.ptr, h.ptr, BYTES, to.stream)? };
+                    to.sync()?;
+                }
+                Ok(())
+            };
+            pass()?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..PASSES {
+                pass()?;
+            }
+            Ok((BYTES * PASSES) as f64 / t0.elapsed().as_secs_f64())
+        })();
+        from.let_go()?;
+        to.let_go()?;
+        rate
+    })
+}
+
 /// The calling thread works on GPU `ordinal` from now on, in its primary context (the one `Dev::new` retains for the process): a thread of the engine's that copies
 /// for it (the expert stores' copy threads).
 pub fn bind_thread(ordinal: i32) -> Result<()> {

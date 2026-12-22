@@ -76,6 +76,9 @@ pub struct Machine {
     /// as many of their drivers give none. Without it the planner cuts a model's layers into stages, which hand their rows over through the computer's memory,
     /// and never puts every layer across the GPUs.
     pub peer: bool,
+    /// How each two of this computer's GPUs meet, with the rate of a copy between them measured on their first use here (`topology::pairs_of`, #194); empty for
+    /// a described machine. `fit` says it; no plan is chosen by it yet.
+    pub pairs: Vec<crate::topology::Pair>,
 }
 
 /// Whether GPUs of these compute capabilities reach each other directly where nothing says so: the datacenter ones (A100, H100, B200: 8.0, 9.0, 10.0) do over
@@ -313,7 +316,7 @@ impl Machine {
         let arch = if name == "dgx-spark" { "aarch64" } else { "x86_64" }.into();
         let ram_free = (ram_gib * GIB) as u64;
         let peer = peer_by_class(&devices);
-        Some(Machine { name: name.into(), devices, ram_free, ram_total: total_of_free(ram_free), ram_bandwidth: ram_bw, cores, arch, peer })
+        Some(Machine { name: name.into(), devices, ram_free, ram_total: total_of_free(ram_free), ram_bandwidth: ram_bw, cores, arch, peer, pairs: Vec::new() })
     }
 
     pub const PRESETS: [&'static str; 13] = [
@@ -368,6 +371,7 @@ impl Machine {
         Ok(Machine {
             name: v.get("name").and_then(Value::as_str).unwrap_or("machine").into(),
             peer: v.get("peer").and_then(Value::as_bool).unwrap_or_else(|| peer_by_class(&devices)),
+            pairs: Vec::new(),
             devices,
             ram_free: (num(&v, "ram_free_gib").unwrap_or(16.0) * GIB) as u64,
             // ("ram_total_gib": the memory in all; where it is not said, what a described machine's free memory is seven eighths of)
@@ -422,6 +426,7 @@ impl Machine {
             arch: std::env::consts::ARCH.into(),
             // (no GPUs: none to reach another)
             peer: false,
+            pairs: Vec::new(),
         }
     }
 
@@ -458,9 +463,12 @@ impl Machine {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         // (the driver's word for every pair of its GPUs: one GPU, or none, reaches all the others it has)
         let ordinals: Vec<i32> = (0..devices.len() as i32).collect();
+        let named: Vec<(i32, String)> = ordinals.iter().map(|&o| (o, devices[o as usize].name.clone())).collect();
+        let pairs = crate::topology::pairs_of(&named, std::env::var_os("GLYD_NO_PROBE").is_none());
         Machine {
             name: "this computer".into(),
             peer: ordinals.len() < 2 || crate::dynamic::tp::reach(&ordinals),
+            pairs,
             devices,
             ram_free: crate::offload::host_memory().unwrap_or(8 << 30),
             ram_total: crate::offload::host_total().unwrap_or(8 << 30),
@@ -3744,11 +3752,28 @@ pub fn fit_cmd(a: &crate::args::Args) -> i32 {
     }
 }
 
+/// The GPUs `--devices` names (`--devices 2`, `--devices 0,1`): the command runs on these alone, a model that one GPU holds on the first of them
+/// with room, one that none holds cut over them. None: every GPU the driver shows. Err, in words, where the flag is not a list of numbers.
+pub(crate) fn devices_asked(a: &crate::args::Args) -> Result<Option<Vec<i32>>, crate::ui::Refusal> {
+    let Some(v) = a.flag("devices") else { return Ok(None) };
+    let list: Option<Vec<i32>> = v.split(',').map(|x| x.trim().parse::<i32>().ok().filter(|d| *d >= 0)).collect();
+    match list {
+        Some(l) if !l.is_empty() => Ok(Some(l)),
+        _ => Err(crate::ui::Refusal::new(
+            format!("--devices {v}: not a list of GPUs"),
+            "Name GPUs by their numbers as nvidia-smi shows them: --devices 0, or --devices 0,1",
+        )),
+    }
+}
+
 /// What the loaders' sizing is given of a machine: its main GPU's number, that GPU as a target, the GPUs the dynamic route uses (Ampere or newer) and whether they reach
 /// each other directly (the driver's word for this computer's GPUs asked, else the machine's own: `Machine::peer`).
 #[allow(clippy::type_complexity)]
-pub(crate) fn sizing_inputs(machine: &Machine, probed: bool) -> Option<(usize, Target, Vec<Target>, Box<dyn Fn(&[i32]) -> bool>)> {
-    let main = (0..machine.devices.len()).min_by_key(|&i| (std::cmp::Reverse(machine.devices[i].free), i))?;
+pub(crate) fn sizing_inputs(a: &crate::args::Args, machine: &Machine, probed: bool) -> Option<(usize, Target, Vec<Target>, Box<dyn Fn(&[i32]) -> bool>)> {
+    // (the GPUs `--devices` names alone, as `run` and `serve` look at them)
+    let asked = devices_asked(a).ok().flatten();
+    let named = |i: usize| asked.as_ref().is_none_or(|l| l.contains(&(i as i32)));
+    let main = (0..machine.devices.len()).filter(|&i| named(i)).min_by_key(|&i| (std::cmp::Reverse(machine.devices[i].free), i))?;
     let target = Target::of(&machine.devices[main], main as i32, Some(machine.ram_free));
     // (the dynamic route's GPUs: NVIDIA's of Ampere or newer, and a planned backend's (AMD's, Apple's), planned as the lossy route plans them on `target`.
     // An Apple GPU's compute capability is none (0.0): left out, the route counted no GPU of an Apple machine, and said penguin's "0 GPUs here have
@@ -3757,7 +3782,7 @@ pub(crate) fn sizing_inputs(machine: &Machine, probed: bool) -> Option<(usize, T
         .devices
         .iter()
         .enumerate()
-        .filter(|(_, d)| d.cc.0 >= 8 || d.vendor != Vendor::Nvidia)
+        .filter(|(i, d)| named(*i) && (d.cc.0 >= 8 || d.vendor != Vendor::Nvidia))
         .map(|(i, d)| Target::of(d, i as i32, Some(machine.ram_free)))
         .collect();
     let linked = machine.peer;
@@ -3780,7 +3805,7 @@ pub(crate) fn exact_options(
     probed: bool,
     positions: f64,
 ) -> Option<(Vec<Candidate>, Vec<crate::ui::Refusal>)> {
-    let (main, target, devs, reach) = sizing_inputs(machine, probed)?;
+    let (main, target, devs, reach) = sizing_inputs(a, machine, probed)?;
     let tries: Vec<&'static str> = match level {
         Some(l) => vec![l],
         None => dense_levels(fam, model, sh.is_moe()),
@@ -4127,6 +4152,14 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     };
     // (--device cpu: the CPU backend's plan, the machine's GPUs set aside, as `run --device cpu` loads it)
     let machine = if device_asked(a)?.is_some_and(RunsOn::in_host) { Machine { devices: Vec::new(), ..machine } } else { machine };
+    // (a GPU the machine does not have, named: refused, as `run` refuses it)
+    if let Some(d) = devices_asked(a)?.and_then(|l| l.into_iter().find(|&d| !machine.devices.is_empty() && d as usize >= machine.devices.len())) {
+        let last = machine.devices.len() - 1;
+        return Err(Refusal::new(
+            format!("--devices names GPU {d}: {} has {}", machine.name, if last == 0 { "GPU 0 alone".into() } else { format!("GPUs 0 to {last}") }),
+            "Name GPUs by their numbers as nvidia-smi shows them: --devices 0, or --devices 0,1",
+        ));
+    }
     // (the margin of the machine planned for, for every plan made here: `--host-margin`, else by its memory in all)
     let margin_for = MarginFor::machine(&machine, a)?;
     let margin = host_margin();
@@ -4281,7 +4314,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let chosen = p.chosen.as_ref().and_then(|c| levels_now.iter().copied().find(|l| *l == c.level));
     let asked = level.or(chosen).or_else(|| levels_now.first().copied());
     let ladder = asked.and_then(|asked| {
-        let (_, target, devs, reach) = sizing_inputs(&machine, probed)?;
+        let (_, target, devs, reach) = sizing_inputs(a, &machine, probed)?;
         let want = context.unwrap_or_else(|| fam.default_ctx.unwrap_or(LOSSY_CTX).min(sh.max_ctx));
         let size = |l: &'static str, ctx: usize| {
             let q = if ctx == want { a.clone() } else { a.with(&["context", "ctx"], ctx.to_string()) };
@@ -4295,7 +4328,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     // A named context is the longest the plan holds; only one past the model's own limit is refused)
     let mut refusal = refusal;
     if context.is_some() && p.chosen.is_none() && crate::support::machine(&machine).is_none() {
-        if let (Some(lp), Some((main, ..))) = (ladder.as_ref().and_then(|l| l.plan.clone()), sizing_inputs(&machine, probed)) {
+        if let (Some(lp), Some((main, ..))) = (ladder.as_ref().and_then(|l| l.plan.clone()), sizing_inputs(a, &machine, probed)) {
             let c = candidate_of(lp, &sh, &machine, main, ask.positions());
             match p.options.iter_mut().find(|o| o.level == c.level) {
                 Some(o) => *o = c.clone(),
@@ -4469,6 +4502,9 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
             if m.peer { "they reach each other directly" } else { "they do not reach each other directly" }
         ),
     };
+    if !m.pairs.is_empty() {
+        s += &format!("  {}\n", crate::topology::pairs_words(&m.pairs));
+    }
     for p in &parts {
         let d = &m.devices[p.gpu];
         let what = match &p.holds {
@@ -4534,7 +4570,8 @@ pub fn placement_json(c: Option<&Candidate>, m: &Machine, nl: usize) -> Option<s
             })
         })
         .collect();
-    Some(serde_json::json!({"peer": m.peer, "devices": parts}))
+    let pairs: Vec<_> = m.pairs.iter().map(crate::topology::Pair::json).collect();
+    Some(serde_json::json!({"peer": m.peer, "pairs": pairs, "devices": parts}))
 }
 
 /// What `fit` says of a plan: its JSON (`--json`), its text, and the refusal `run` would give, which `fit` says after either (and exits 3 by).
@@ -4582,28 +4619,36 @@ impl Launch {
         let base = format!("{quoted} --context {} --users {}", lp.context, lp.users);
         let list = |v: &[String]| v.join(",");
         // (the GPUs and the cuts, where the plan uses more than one of a computer's, or one that is not the first)
-        let place = match lp.spread.as_ref() {
-            Some(sp) if !sp.across && sp.devices.len() > 1 => {
+        let place_on = |devices: &[i32]| match lp.spread.as_ref() {
+            Some(sp) if !sp.across && devices.len() > 1 => {
                 format!(
                     " --split {} --devices {}",
                     list(&sp.cuts.iter().map(usize::to_string).collect::<Vec<_>>()),
-                    list(&sp.devices.iter().map(i32::to_string).collect::<Vec<_>>())
+                    list(&devices.iter().map(i32::to_string).collect::<Vec<_>>())
                 )
             }
-            Some(sp) if !sp.across && sp.devices.len() == 1 && m.devices.len() > 1 => format!(" --devices {}", sp.devices[0]),
+            Some(sp) if sp.across => String::new(),
+            _ if m.devices.len() > 1 => format!(" --devices {}", devices[0]),
             _ => String::new(),
         };
+        let devices = lp.spread.as_ref().map_or_else(|| vec![lp.first_gpu(c.placement.as_ref())], |sp| sp.devices.clone());
+        let place = place_on(&devices);
+        // (a pod is given its GPUs alone, numbered from 0 there)
+        let mut own = devices.clone();
+        own.sort_unstable();
+        own.dedup();
+        let in_pod: Vec<i32> = devices.iter().map(|d| own.iter().position(|o| o == d).unwrap_or(0) as i32).collect();
         if m.name == CLUSTER_NAME {
             let stages = lp.spread.as_ref().map_or(1, |sp| sp.devices.len());
             let cluster =
                 (stages > 1).then(|| format!("glyd cluster up --model {quoted} --machines {stages} --context {} --sessions {}", lp.context, lp.users));
             return Some(Launch { serve: None, cluster, helm: None });
         }
-        let gpus = lp.spread.as_ref().map_or(m.devices.len().min(1), |sp| sp.devices.len());
-        let extra = if place.is_empty() {
+        let gpus = if m.devices.is_empty() { 0 } else { own.len() };
+        let extra = if in_pod.len() < 2 || place.is_empty() {
             String::new()
         } else {
-            let words: Vec<String> = place.split_whitespace().map(|w| format!("\"{w}\"")).collect();
+            let words: Vec<String> = place_on(&in_pod).split_whitespace().map(|w| format!("\"{w}\"")).collect();
             format!(" --set-json 'server.extraArgs=[{}]'", words.join(","))
         };
         let helm = (gpus > 0).then(|| {
@@ -4737,7 +4782,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     // (a release at hummingbird whose directory its first run makes: what that run does, and about how long it takes, on this machine)
     if p.chosen.as_ref().is_some_and(|c| c.level == "hummingbird") && sizing::hb_unmade(model, f.family) {
         let made = crate::cli::model_config(model).and_then(|c| {
-            let (_, target, devs, reach) = sizing_inputs(&f.machine, a.flag("machine").is_none()).ok_or_else(|| crate::ui::Refusal::new("no GPU", ""))?;
+            let (_, target, devs, reach) = sizing_inputs(a, &f.machine, a.flag("machine").is_none()).ok_or_else(|| crate::ui::Refusal::new("no GPU", ""))?;
             sizing::hb_make(model, &c, &devs, &target, &*reach, f.machine.cores)
         });
         match made {
@@ -8785,7 +8830,9 @@ pub mod sizing {
             }
         }
         let ((per, base), cut, coded, mut twelve) = fitted;
-        let chosen = a.flag("split").is_some() || a.flag("devices").is_some();
+        // (a cut given by hand. `--devices` alone names the GPUs the plan is made over, which `devs` already is: taken as a hand-made cut it was stages
+        // over them with no layer to cut at, which `fit` stopped at)
+        let chosen = a.flag("split").is_some();
         // (one GPU where one holds the model: more only where it does not, #194)
         let on_one = matches!(&cut, Some((c, d)) if c.is_empty() && d.len() == 1);
         // (every layer across the GPUs, src/dynamic/tp.rs: by default on datacenter GPUs that reach each other directly, where no split is asked for and no

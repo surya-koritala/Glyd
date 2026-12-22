@@ -1,1 +1,0 @@
-- `glyd service`: a load that keeps weights in the computer's memory lets sleeping models go first where that memory is not free, so models that sleep never take memory a load needs.

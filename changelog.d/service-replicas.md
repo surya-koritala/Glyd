@@ -1,1 +1,0 @@
-- `glyd service`: `replicas = N` in a model's section of the config file runs N servers of the model, one a GPU (or the GPUs `devices` gives each), and gives each request to the one with the fewest requests in flight; a replica is loaded when the ones loaded are busy, and each leaves when idle as a model does. `glyd ps` shows each replica.

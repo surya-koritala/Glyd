@@ -1,1 +1,0 @@
-- The self-benchmark (`POST /v1/glyd/capacity/benchmark`) no longer starts beside a request that was just accepted (it counts a request from the moment it arrives, not from its first step), and a user who arrives while it runs ends it at once: the user is answered as usual and the benchmark answers the rounds it measured, the last marked `"yielded": true`.

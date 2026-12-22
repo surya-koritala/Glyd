@@ -1,1 +1,0 @@
-- `--draft DIR` takes a draft model of any family glyd runs, not only Gemma 4's assistant: a smaller model with the served model's tokenizer drafts while one reply runs alone, the served model checks every drafted token, and `fit` counts its memory. A draft model with another tokenizer is refused in words.

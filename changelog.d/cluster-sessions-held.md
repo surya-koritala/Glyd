@@ -1,1 +1,0 @@
-- `glyd cluster up` refuses, before any stage loads, a plan that holds fewer sessions at once than `--sessions` asks (a long context at a lossy level, where every session's keys and values do not fit beside the layers) and says how many fit; before, the stages were started with every session and the first one ran out of GPU memory while it loaded.

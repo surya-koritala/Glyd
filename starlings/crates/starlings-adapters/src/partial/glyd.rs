@@ -11,10 +11,12 @@ const HEAD_LIMIT: usize = 1024 * 1024;
 const BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The owner approves the actual descriptor separately from immutable package/asset identities.
-/// Hash the descriptor without its request `id`, `ok`, process `pid` and `incarnation`.
+/// Hash the descriptor without its request `id`, `ok`, process `pid` and `incarnation`, and
+/// without its computer's `topology`: a card's PCIe link runs slower while it is idle, and a
+/// network card's rate goes with its cable, so neither is what was approved (#194).
 pub fn descriptor_digest(value: &Value) -> Result<Digest> {
     let mut value = value.as_object().ok_or(Error::Invalid)?.clone();
-    for field in ["id", "ok", "pid", "incarnation"] {
+    for field in ["id", "ok", "pid", "incarnation", "topology"] {
         value.remove(field);
     }
     content_hash(&value).map_err(|_| Error::Invalid)
@@ -1560,6 +1562,22 @@ mod tests {
     /// then the layout's other tensors, each bf16 [rows, width]; a layout the pipeline does not
     /// carry is refused before a stage loads: later stages that read the token ids, more tensors
     /// than a message takes, widths that do not add up, a first tensor that is not the residual.
+    /// What moves on its own is not what an owner approves: an idle card's PCIe link at another
+    /// generation, a network card's cable out. The layers a stage describes are.
+    #[test]
+    fn a_computers_links_are_not_part_of_what_is_approved() {
+        let with = |generation: u8, mbps: Value, layers: Value| {
+            descriptor_digest(
+                &json!({"protocol": "glyd-range/1", "stage": {"layers": layers},
+                "topology": {"gpus": [{"link": {"generation": generation, "width": 16}}],
+                    "nics": [{"name": "eth0", "mbps": mbps}]}}),
+            )
+            .unwrap()
+        };
+        let approved = with(1, json!(25000), json!([0, 16]));
+        assert_eq!(approved, with(4, Value::Null, json!([0, 16])));
+        assert_ne!(approved, with(1, json!(25000), json!([0, 17])));
+    }
     #[test]
     fn the_boundary_is_the_engines_tensors_and_others_are_refused() {
         let d = |tensors: Value, bytes: u64, tokens: bool| json!({"boundary":{"dtype":"bf16","bytes_per_row":bytes,"tensors":tensors,"tokens":tokens}});

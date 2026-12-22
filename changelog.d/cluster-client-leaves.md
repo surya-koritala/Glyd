@@ -1,1 +1,0 @@
-- `glyd cluster`: a client that closes its connection during a long prompt ends only its own request; the engine finishes the step it is on and gives the session back. Before, the stage's engine was killed after 3 s and the stage refused every request until its machine's `join` was started again.

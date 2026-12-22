@@ -8,15 +8,16 @@ glyd fit granite4.2:3b            # the plan for this GPU, before anything is do
 glyd run granite4.2:3b            # download, pack, then a chat in the terminal and at http://localhost:8000
 ```
 
-On a Mac or a machine with no GPU the same commands run on the CPU backend ([Install](install.md#no-gpu-the-cpu-backend)): correct and
-slow, the release's weights as stored. Take a small model there, of 1B or 2B parameters:
+On a Mac the same commands run dense models on the Mac's GPU ([Install](install.md#on-a-mac)). On a machine with no GPU, and on a Mac for a model
+its GPU does not run yet, they run on the CPU backend ([Install](install.md#no-gpu-the-cpu-backend)): correct and slow, the release's weights as
+stored. Take a small model there, of 1B or 2B parameters:
 
 ```bash
 glyd fit LiquidAI/LFM3-1.7B-GGUF:Q4_K_M          # the CPU backend's plan: weights, keys and values, the margin for the system
 glyd run LiquidAI/LFM3-1.7B-GGUF:Q4_K_M --prompt "What is the capital of France?" --max-tokens 64
 ```
 
-On an Apple M1 Max that model (its Q4_K_M file, decoded and held as bf16: 3.2 GiB) loads in 3 seconds and writes about 8 tokens a second.
+On the CPU of an Apple M1 Max that model (its Q4_K_M file, decoded and held as bf16: 3.2 GiB) loads in 3 seconds and writes about 8 tokens a second.
 
 ## Names
 

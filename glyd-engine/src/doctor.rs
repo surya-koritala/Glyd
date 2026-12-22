@@ -238,6 +238,11 @@ impl Facts {
             Err(e) => Err(e.msg),
         };
         let wddm = gpus.as_ref().is_ok_and(|all| all.iter().any(|g| Dev::wddm(g.ordinal)));
+        // (how its GPUs meet, by the driver, with the rates a plan measured before; the doctor measures none)
+        let mut topology = crate::topology::probe();
+        if let Ok(all) = &gpus {
+            topology.pairs = crate::topology::pairs_of(&all.iter().map(|g| (g.ordinal, g.name.clone())).collect::<Vec<_>>(), false);
+        }
         let (hub_dir, cache) = (hub::hub_cache(), store::cache_root());
         let (hub_models, packed_models) = cached_models(&hub_dir, &store::packed_root());
         let h = hub::Hub::from_env();
@@ -273,7 +278,7 @@ impl Facts {
             hip: cfg!(glyd_hip),
             wddm,
             memlock: crate::os::lock_limit(),
-            topology: crate::topology::probe(),
+            topology,
             apple: crate::runtime::metal::probe(),
         }
     }
@@ -286,8 +291,9 @@ impl Facts {
             .as_ref()
             .map(|all| all.iter().map(|g| plan::Device::listed(g.name.clone(), vendor, g.cc, g.total, g.free, g.driver)).collect())
             .unwrap_or_default();
-        // (the doctor's facts hold no pair's peer access: its GPUs' class's word, as a described machine's)
-        let peer = plan::peer_by_class(&devices);
+        // (the driver's word for every pair, where it was asked; else the GPUs' class's, as a described machine's)
+        let pairs = self.topology.pairs.clone();
+        let peer = if pairs.is_empty() { plan::peer_by_class(&devices) } else { pairs.iter().all(|p| p.direct) };
         Machine {
             name: "this computer".into(),
             devices,
@@ -297,6 +303,7 @@ impl Facts {
             cores: self.threads.unwrap_or(4),
             arch: self.arch.clone(),
             peer,
+            pairs,
         }
     }
 }

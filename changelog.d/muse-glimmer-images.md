@@ -1,1 +1,0 @@
-- Muse Glimmer reads images: its vision tower, adapter and projection (the same tower as Muse Spark's) are read from the release's config, and an image part of a chat on the OpenAI, Anthropic or Ollama API is answered. Before, the tower was left unread and images were refused.

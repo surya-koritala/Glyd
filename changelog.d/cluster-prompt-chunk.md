@@ -1,1 +1,0 @@
-- `glyd cluster` reads a prompt in the chunk the engine's own plan gives the model, the one a single card's `glyd serve` reads it in, where it read 32 tokens a pass before. A long prompt takes far fewer passes between machines, and the plan prints the chunk. Every machine of a cluster must run this release: the chunk is part of the plan they compare.
