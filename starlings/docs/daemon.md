@@ -107,6 +107,14 @@ existing admission limits; no automatic issuance retry or longer deadline is add
 The result is a current observation, not a guarantee of future enrollment or
 network reachability. Generic `cluster status` alone cannot confirm issuance.
 
+`glyd cluster up` and `glyd cluster join` do these steps themselves. Where the joining
+machine has none of the model's files, `glyd cluster join --from-first` takes them from
+the first machine once its operator has approved this one, over TCP 9742 there (the port
+after the registry's, which the running cluster uses too). Each file is held to the
+SHA-256 that the join code vouches for; a copy that was cut off goes on from where it
+stopped, and the files stay in this machine's state directory, under `model/`, for its
+next start.
+
 On the joining machine:
 
 ```sh
