@@ -438,6 +438,10 @@ impl StageRoute {
 pub struct PipelineRoute {
     pub version: Version,
     pub listen: SocketAddr,
+    /// #582: where the cluster's other machines pass the requests asked at them. None, or absent
+    /// as in records approved before it: they do not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<SocketAddr>,
     pub plan: PlacementPlan,
     /// Each stage's generation and data listeners, in plan order.
     pub stages: Vec<PipelineStage>,
@@ -486,6 +490,9 @@ impl PipelineRoute {
         // stage predicts its steps from the plan alone).
         let stages = self.plan.stages.len();
         if !self.listen.ip().is_loopback()
+            || self
+                .members
+                .is_some_and(|a| !starlings_security::network::local_address(a, false))
             || self.plan.mode != starlings_protocol::PlacementPlanMode::LayerPipeline
             || !(2..=crate::pipeline::MAX_STAGES).contains(&stages)
             || self.stages.len() != stages

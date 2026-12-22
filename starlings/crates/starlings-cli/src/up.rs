@@ -62,17 +62,20 @@ fn base() -> u16 {
 fn registry_port() -> u16 {
     base()
 }
-/// The port of the chat API on this machine's own loopback, the web UI's after it (a test's
-/// machines share one loopback: a second coordinator there needs another).
+/// The port of the chat API on this machine's own loopback, the web UI's after it.
 fn front_port() -> u16 {
+    own_front_port().unwrap_or(base() + 9)
+}
+/// A test's machines share one loopback: each that answers the API there needs a port of its own.
+fn own_front_port() -> Option<u16> {
     #[cfg(any(debug_assertions, feature = "test-backend"))]
     if let Some(port) = std::env::var("STARLINGS_TEST_FRONT_PORT")
         .ok()
         .and_then(|p| p.parse::<u16>().ok())
     {
-        return port;
+        return Some(port);
     }
-    base() + 9
+    None
 }
 fn chat_address() -> String {
     format!("127.0.0.1:{}", front_port())
@@ -89,6 +92,71 @@ fn coordinator_port(place: usize) -> u16 {
     match place {
         0 => registry_port(),
         _ => stage_port(place) + 5,
+    }
+}
+/// Where a coordinator at `address` takes the requests that the cluster's other machines pass
+/// (#582).
+fn members_at(address: SocketAddr) -> SocketAddr {
+    SocketAddr::from((address.ip(), address.port() + 1))
+}
+/// The cluster's API on a machine that does not coordinate (#582), at the address it has on the
+/// one that does: each request is passed there. It ends as it is dropped.
+struct Door {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+impl Door {
+    /// `worker`: the state directory with this machine's identity; `coordinators`: where the
+    /// cluster's coordinator can be.
+    fn open(worker: &Path, coordinators: &[SocketAddr]) -> Result<Self> {
+        let state = PrivateDir::open(worker).map_err(|e| format!("{}: {e:?}", worker.display()))?;
+        let listener = starlings_security::ClientListener::bind(
+            chat_address().parse().map_err(|_| "chat address")?,
+            starlings_security::ListenerBudget::with_share(crate::pipeline::MAX_WAITING + 2),
+        )
+        .map_err(|e| format!("{}: {e:?}", chat_address()))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        // (the one that took the last request is asked first)
+        let places: Vec<SocketAddr> = coordinators.iter().copied().map(members_at).collect();
+        let places = std::sync::Mutex::new(places);
+        let serve = move || {
+            thread::scope(|requests| {
+                while !stopped.load(Ordering::Relaxed) {
+                    let Ok(Some(asked)) = listener.try_accept() else {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    let (state, places) = (&state, &places);
+                    let pass = move || {
+                        let order = places.lock().map(|p| p.clone()).unwrap_or_default();
+                        if let Ok(took) = asked.pass(state, &order)
+                            && let Ok(mut places) = places.lock()
+                        {
+                            places.sort_by_key(|p| *p != took);
+                        }
+                    };
+                    // (none to be had: the client's connection closes)
+                    let _ = thread::Builder::new().spawn_scoped(requests, pass);
+                }
+            });
+        };
+        let thread = thread::Builder::new()
+            .name("cluster-api".into())
+            .spawn(serve)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+impl Drop for Door {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 /// The plan stage's budgets beside what the engine plans of a stage's GPU (`cluster_plan::Plan`'s
@@ -1488,7 +1556,7 @@ fn ports(hosts: &[IpAddr], places: &[u32], sessions: u32) -> Vec<String> {
             0 => format!(
                 "{}: TCP {} from every other machine (the cluster), {} from {} (stage 0's data)",
                 name(0),
-                registry_port(),
+                port_words(coordinator_port(places[0] as usize), 2),
                 data(0),
                 name(n - 1)
             ),
@@ -1525,9 +1593,9 @@ fn print_ports(hosts: &[IpAddr], places: &[u32], sessions: u32, coordinators: &[
             "    (for either of two machines to coordinate: TCP {} on {} and TCP {} on {} from \
              every other machine, and each machine's requests port, the first's TCP {} too, from \
              both)",
-            first.port(),
+            port_words(first.port(), 2),
             first.ip(),
-            second.port(),
+            port_words(second.port(), 2),
             second.ip(),
             stage_port(0)
         );
@@ -2770,6 +2838,10 @@ impl Cluster {
         let pipeline = PipelineRoute {
             version: Version,
             listen: chat_address().parse().map_err(|_| "chat address")?,
+            members: (stages > 1 && self.o.machines > 1).then(|| {
+                let place = self.saved.me as usize;
+                members_at((self.saved.host, coordinator_port(place)).into())
+            }),
             plan,
             stages: endpoints,
             chunk_tokens: o.form.chunk(),
@@ -3946,6 +4018,33 @@ impl Joined {
     fn coordinator(&self) -> PathBuf {
         self.state.join("coordinator")
     }
+    /// The cluster's API on this machine, while it does not coordinate.
+    fn door(&self, saved: &SavedJoin) -> Option<Door> {
+        let mut coordinators = saved.coordinators.clone();
+        if coordinators.is_empty() {
+            coordinators.push((self.first, registry_port()).into());
+        }
+        let mine = SocketAddr::from((self.host, coordinator_port(self.index as usize)));
+        // (another machine of the cluster on this same host has the API's port)
+        let shares = |a: &SocketAddr| a.ip() == self.host && *a != mine;
+        if own_front_port().is_none() && coordinators.iter().any(shares) {
+            return None;
+        }
+        match Door::open(&self.worker, &coordinators) {
+            Ok(door) => {
+                println!(
+                    "The cluster's API is on this machine too, at http://{}/v1/chat/completions: \
+                     each request is passed to the machine that coordinates.",
+                    chat_address()
+                );
+                Some(door)
+            }
+            Err(e) => {
+                println!("The cluster's API is not on this machine: {e}");
+                None
+            }
+        }
+    }
     /// Where this machine's coordinator listens, where it is the cluster's standby (#582).
     fn standby_at(&self, saved: &SavedJoin) -> Option<SocketAddr> {
         let mine = SocketAddr::from((self.host, coordinator_port(self.index as usize)));
@@ -4068,6 +4167,7 @@ impl Joined {
     ) -> Result<Option<(Cluster, usize)>> {
         let mut revision = saved.revision;
         let mut placed = true;
+        let _door = self.door(&saved);
         loop {
             if planned_again(&self.worker, revision) {
                 println!("The cluster is planned again.");
@@ -4190,7 +4290,7 @@ mod tests {
         assert_eq!(
             super::ports(&hosts[..2], &[0, 1], 2),
             [
-                "machine 1 (10.0.0.4): TCP 9741 from every other machine (the cluster), \
+                "machine 1 (10.0.0.4): TCP 9741-9742 from every other machine (the cluster), \
                  9761-9762 from machine 2 (10.0.0.5) (stage 0's data)",
                 "machine 2 (10.0.0.5): TCP 9770 from machine 1 (10.0.0.4) (requests), 9771-9772 \
                  from machine 1 (10.0.0.4) (stage 1's data)",
@@ -4202,6 +4302,13 @@ mod tests {
             three[2],
             "machine 3 (10.0.0.6): TCP 9780 from machine 1 (10.0.0.4) (requests), 9781 from \
              machine 2 (10.0.0.5) (stage 2's data)"
+        );
+        // (#582: machine 2 coordinates, the first lost)
+        let taken = super::ports(&hosts[1..], &[1, 2], 1);
+        assert!(
+            taken[0].starts_with("machine 2 (10.0.0.5): TCP 9775-9776 from every"),
+            "{}",
+            taken[0]
         );
         // (#200: planned without machine 2, machine 3 keeps its name and its ports)
         let left = super::ports(&[hosts[0], hosts[2]], &[0, 2], 1);

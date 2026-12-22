@@ -76,6 +76,8 @@ impl StandingBy {
 struct Pipeline {
     config: crate::routes::PipelineRoute,
     listener: starlings_security::ClientListener,
+    /// Where the cluster's other machines pass the requests asked at them (#582).
+    members: Option<PeerListener>,
     /// The sessions the stages offer (GLY-190), each held by one request, and the requests
     /// waiting for one (#1308).
     sessions: Arc<crate::pipeline::Sessions>,
@@ -88,6 +90,7 @@ impl Pipeline {
     /// its own was lost.
     fn replace(&mut self, config: crate::routes::PipelineRoute) -> Result<()> {
         if config.listen != self.config.listen
+            || config.members != self.config.members
             || config.plan.cluster_id != self.config.plan.cluster_id
             || config.plan.manifest_digest != self.config.plan.manifest_digest
             || config.stages[0].more_data.len() != self.config.stages[0].more_data.len()
@@ -949,6 +952,17 @@ fn serve(
                     ListenerBudget::with_share(crate::pipeline::MAX_WAITING + 2),
                 )
                 .map_err(security)?,
+                // (a machine's share is what one machine's own clients have here)
+                members: route
+                    .members
+                    .map(|address| {
+                        PeerListener::bind(
+                            address,
+                            ListenerBudget::with_share(crate::pipeline::MAX_WAITING + 2),
+                        )
+                    })
+                    .transpose()
+                    .map_err(security)?,
                 sessions: Arc::new(crate::pipeline::Sessions::new(
                     route.stages[0].more_data.len() + 1,
                 )),
@@ -1271,6 +1285,22 @@ fn serve(
                             .map_err(|_| "THREAD_UNAVAILABLE")?,
                     );
                 }
+            }
+            if let Some(pipeline) = &runtime.pipeline
+                && let Some(members) = &pipeline.members
+                && let Ok(Some(incoming)) = members.try_accept()
+                && let Some(Ok(reader)) = runtime.authority.as_ref().map(|a| a.enrollment_reader())
+            {
+                let api = pipeline.config.listen;
+                workers.push(
+                    thread::Builder::new()
+                        .name("member-request".into())
+                        .spawn(move || {
+                            // (the request itself is admitted, and said, at the API's listener)
+                            let _ = incoming.passed(&reader, api);
+                        })
+                        .map_err(|_| "THREAD_UNAVAILABLE")?,
+                );
             }
             if let Some(ui) = &ui {
                 if ui_published.elapsed() >= Duration::from_secs(1) {
