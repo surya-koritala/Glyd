@@ -10,4 +10,4 @@ llmd:
     from:
       - podSelector:
           matchLabels:
-            llm-d-router-standalone: router-epp
+            llm-d-router-gateway: router-epp

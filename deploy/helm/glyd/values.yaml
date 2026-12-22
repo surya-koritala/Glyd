@@ -240,7 +240,7 @@ llmd:
   eventsPort: 5557
   replayPort: 5558
   # Those two sockets have no authentication, as vLLM's have none, and carry the tokens of every prompt in the cache. A NetworkPolicy lets only the
-  # pods `from` names reach them (NetworkPolicy peers: [{podSelector: {matchLabels: {llm-d-router-standalone: my-router-epp}}}]); the API's port stays
+  # pods `from` names reach them (NetworkPolicy peers: [{podSelector: {matchLabels: {llm-d-router-gateway: my-router-epp}}}]); the API's port stays
   # open to all. The cluster's network has to enforce policies. Off: whoever reaches the pod reads them.
   networkPolicy:
     enabled: true

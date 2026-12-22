@@ -237,6 +237,14 @@ impl Place {
             _ => None,
         }
     }
+
+    /// The commit the repo is read at, where it is one.
+    fn commit(&self) -> Option<String> {
+        match self {
+            Place::Hub { remote, .. } => Some(remote.commit.clone()).filter(|c| !c.is_empty()),
+            _ => None,
+        }
+    }
 }
 
 /// A weight file: its path in the model's directory, its bytes, where its pieces start (`cut`), and their hashes where the model has a list of them
@@ -453,6 +461,14 @@ fn opened(dir: &Path) -> Option<Arc<Streamed>> {
 /// Whether `dir` is the directory of a model whose weights this process reads from where they are.
 pub fn is(dir: &Path) -> bool {
     opened(dir).is_some()
+}
+
+/// What tells the weights of the model streamed in `dir` from changed ones of the same sizes: the Hub's commit, or the list of its pieces (whose hashes are part of
+/// the directory's name: `open_in`). None: it is not streamed; Some(None): nothing does.
+pub fn version(dir: &Path) -> Option<Option<String>> {
+    let s = opened(dir)?;
+    let listed = s.files.iter().all(|f| f.hashes.is_some()).then(|| "by its list".to_string());
+    Some(listed.or_else(|| s.place.commit()))
 }
 
 /// The model this process streams, as it is said; None where it streams none.

@@ -176,6 +176,8 @@ Flags:
 .br
 \-\-ipv6\-share\-prefix BITS
 .br
+\-\-keep\-weights MINUTES
+.br
 \-\-key\-policy JSON
 .br
 \-\-kv\-events\-replay ENDPOINT
@@ -749,6 +751,11 @@ Flags:
 .br
 \-\-port N
 .TP
+.B glyd keeper [stop]
+The weights kept on the GPUs between servers (glyd serve \-\-keep\-weights MINUTES); stop lets them go.
+.br
+A server started with \-\-keep\-weights leaves its packed weights with a small process, one a GPU, that holds them until no server has used them for that many minutes. This says what each holds and who uses it; glyd keeper stop ends those that no server uses, and their GPU memory is free.
+.TP
 .B glyd names [update]
 The model names (granite4.2, qwen3.8:27b, ...) and their Hub repos; update fetches the latest release's.
 .br
@@ -1292,6 +1299,9 @@ the answer as JSON on the standard output, for a program to read
 .TP
 .B \-\-keep\-alive TIME
 how long an idle model stays loaded: 90s, 5m, 2h, 0, never
+.TP
+.B \-\-keep\-weights MINUTES
+keep the model's packed weights on the GPU when this server ends, for the next one: a small process holds them (glyd keeper shows it), a server started again with the same model uses them where they are, and with no server for MINUTES they go (Linux, NVIDIA)
 .TP
 .B \-\-key\-policy JSON
 rules of the API keys, each named by 16 or more hex digits of its SHA\-256 (printf %s KEY | sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10], "requests_per_minute": 60, "tokens_per_minute": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry\-After

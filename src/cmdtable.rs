@@ -229,6 +229,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("ipv6-share-prefix", "BITS", "the IPv6 prefix that is one client address for the shares of one address (connections, request bodies, TLS handshakes): one IPv6 client is normally given a whole /64; 56 or 48 counts a site as one; an IPv4 address mapped into IPv6 is its IPv4 address").global("64").on(&["serve", "service"]),
     Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "names", "supports", "preflight", "bench"]),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m").on(&["service"]),
+    Flag::new("keep-weights", "MINUTES", "keep the model's packed weights on the GPU when this server ends, for the next one: a small process holds them (glyd keeper shows it), a server started again with the same model uses them where they are, and with no server for MINUTES they go (Linux, NVIDIA)").on(&["serve"]),
     Flag::new("key-policy", "JSON", "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10], \"requests_per_minute\": 60, \"tokens_per_minute\": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry-After").model("none").on(&["serve", "service"]),
     Flag::new("kv-events-replay", "ENDPOINT", "send the cache's events again to a router that asks, on a ZeroMQ ROUTER socket (vLLM's replay socket): the batches from the number it gives on, after all that the cache held before the first of them still kept: tcp://*:5558. Beside --kv-events-zmq, and like it without authentication: whoever reaches it reads the tokens of every prompt in the cache")
         .model("none")
@@ -592,6 +593,15 @@ pub const CMDS: &[Cmd] = &[
                  out of those servers' GPU memory, each piece held to the SHA-256 in the model's own list of its pieces (glyd.chunks.json). All of them are given \
                  one key in GLYD_WEIGHTS_KEY, which an address that other computers reach needs. It needs no GPU, and keeps what it knows in its memory: after a \
                  restart the servers tell it again within a minute.",
+        flags: &[],
+        own: &[],
+    },
+    Cmd {
+        name: "keeper",
+        args: "[stop]",
+        summary: "the weights kept on the GPUs between servers (glyd serve --keep-weights MINUTES); stop lets them go",
+        detail: "A server started with --keep-weights leaves its packed weights with a small process, one a GPU, that holds them until no server has used them for \
+                 that many minutes. This says what each holds and who uses it; glyd keeper stop ends those that no server uses, and their GPU memory is free.",
         flags: &[],
         own: &[],
     },

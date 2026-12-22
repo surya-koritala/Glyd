@@ -131,6 +131,7 @@ pub mod kcheck_hb;
 pub mod kcheck_moe;
 #[cfg(feature = "dev")]
 pub mod kcheck_nh;
+pub mod kept;
 pub mod kern;
 pub mod kern35;
 pub mod kern_glm;

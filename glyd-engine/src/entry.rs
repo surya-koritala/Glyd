@@ -35,6 +35,8 @@ pub const COMMANDS: &[&str] = &[
     "fit",
     "rangeworker",
     "broker",
+    "keeper",
+    "weightkeeper",
     "config",
     "completion",
 ];
@@ -193,6 +195,9 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         Some("serve") => std::process::exit(crate::cli::serve(&a)),
         // which servers hold which pack, for machines that load it from them (src/broker.rs)
         Some("broker") => std::process::exit(crate::broker::cmd(&a)),
+        // the weights kept between servers, and the process that keeps them (`serve --keep-weights` starts it)
+        Some("keeper") => std::process::exit(crate::kept::cmd(&a)),
+        Some("weightkeeper") => std::process::exit(crate::kept::run(&a)),
         Some("doctor") => std::process::exit(crate::cli::doctor(&a)),
         // what to give a program (Open WebUI, Continue, Claude Code, an SDK) so that it talks to the server that runs here
         Some("connect") => std::process::exit(crate::connect::connect(&a)),

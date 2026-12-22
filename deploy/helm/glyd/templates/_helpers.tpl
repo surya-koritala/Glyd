@@ -60,7 +60,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- end -}}
 {{- with .Values.llmd -}}
 {{- if and .enabled .networkPolicy.enabled (not .networkPolicy.from) -}}
-{{- fail "llmd.networkPolicy.from: name the router's pods, the only ones that may read the cache's events (they carry the tokens of every prompt in the cache, and their sockets have no authentication): [{podSelector: {matchLabels: {llm-d-router-standalone: RELEASE-epp}}}]; or set llmd.networkPolicy.enabled=false where something else keeps those ports closed" -}}
+{{- fail "llmd.networkPolicy.from: name the router's pods, the only ones that may read the cache's events (they carry the tokens of every prompt in the cache, and their sockets have no authentication): [{podSelector: {matchLabels: {llm-d-router-gateway: RELEASE-epp}}}]; or set llmd.networkPolicy.enabled=false where something else keeps those ports closed" -}}
 {{- end -}}
 {{- if and .enabled (or (eq (int .eventsPort) (int .replayPort)) (has (int $.Values.server.port) (list (int .eventsPort) (int .replayPort)))) -}}
 {{- fail "llmd.eventsPort and llmd.replayPort: a port of its own for each, beside server.port" -}}

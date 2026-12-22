@@ -1164,7 +1164,7 @@ jobs:
     timeout-minutes: 90
     container:
       image: nvidia/cuda:13.0.3-devel-ubuntu24.04
-      options: --gpus all -v glyd-ci-cache:/cache --memory=28g --memory-swap=28g
+      options: --gpus all --device /dev/nvidia0 --device /dev/nvidiactl --device /dev/nvidia-uvm -v glyd-ci-cache:/cache --memory=28g --memory-swap=28g
     permissions:
       contents: read
     env:
@@ -1310,7 +1310,7 @@ jobs:
     timeout-minutes: 300
     container:
       image: nvidia/cuda:13.0.3-devel-ubuntu24.04
-      options: --gpus all -v glyd-ci-cache:/cache --memory=28g --memory-swap=28g
+      options: --gpus all --device /dev/nvidia0 --device /dev/nvidiactl --device /dev/nvidia-uvm -v glyd-ci-cache:/cache --memory=28g --memory-swap=28g
     permissions:
       contents: read
     env:

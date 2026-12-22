@@ -458,7 +458,8 @@ pub(crate) mod tests {
         let d = base.join(format!("glyd-uds-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
-        d
+        // (by its real path, as the server names its socket: macOS's temporary folder is under /var, a link to /private/var)
+        d.canonicalize().unwrap()
     }
 
     fn mode(p: &Path) -> u32 {

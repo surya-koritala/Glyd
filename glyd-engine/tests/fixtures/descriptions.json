@@ -687,6 +687,14 @@
     "plan": "9745d24259b01df3",
     "family": "Layers"
   },
+  "headers/Nanbeige4.3-3B-oQ8e.json": {
+    "blocks": 44,
+    "tensors": 201,
+    "kinds": "1db416264f819cde",
+    "weights": "c43da3d4371a30c5",
+    "plan": "4a5820863792448e",
+    "family": "Layers"
+  },
   "headers/Nanbeige4.3-3B.json": {
     "blocks": 44,
     "tensors": 201,
@@ -829,6 +837,14 @@
     "kinds": "8109a68f5f167d79",
     "weights": "226c442c20413246",
     "plan": "22207448dad36b9e",
+    "family": "Layers"
+  },
+  "headers/granite-4.2-3b-MLX-w4e8.json": {
+    "blocks": 80,
+    "tensors": 363,
+    "kinds": "8849350bc0bf966d",
+    "weights": "036c3b080eb37fde",
+    "plan": "33f5f33ff1670642",
     "family": "Layers"
   },
   "headers/granite-4.2-3b-MXFP4A16-GPTQ.json": {
