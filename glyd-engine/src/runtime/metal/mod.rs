@@ -179,6 +179,32 @@ pub fn probe() -> Option<AppleGpu> {
     }
 }
 
+/// What the Apple GPU reads a matrix at, bytes a second: the backend's own product of one token with 256 MiB of bf16 weights, measured now (5 passes after one
+/// more); None on every other system, or where Metal does not run it.
+pub fn read_rate() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        let (rows, cols, passes) = (8192usize, 16384usize, 5usize);
+        let g = gpu::Gpu::open().ok()?;
+        let (x, w, y) = (g.buffer(4 * cols).ok()?, g.buffer(2 * rows * cols).ok()?, g.buffer(4 * rows).ok()?);
+        let pass = || -> crate::ffi::Result<()> {
+            let mut p = g.pass()?;
+            p.matmul(&x, &w, true, &y, rows, cols, 1)?;
+            p.wait()
+        };
+        pass().ok()?;
+        let t0 = std::time::Instant::now();
+        for _ in 0..passes {
+            pass().ok()?;
+        }
+        Some((2 * rows * cols * passes) as f64 / t0.elapsed().as_secs_f64())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod sys {
     use super::AppleGpu;

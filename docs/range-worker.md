@@ -103,6 +103,10 @@ at load in that layout (`i6` kestrel, `i5` linnet, `i4` wren, `mma` or `mma12` p
 standard input and output carry frames; its standard error is its own lines (the load's, errors'). `--no-graph` is a
 development build's.
 
+`glyd-engine rangeworker --rate [--device D]` takes no model: it prints one line of JSON, what this GPU reads its memory at (`reads_gbs`; measured on the
+GPU's first use on this computer and kept, null where it cannot be), and ends. Each machine of a cluster says it with its GPU's memory, and the plan gives
+a faster machine more of the layers.
+
 A frame: `[u32 head bytes][u32 body bytes][head][body]`, the lengths little-endian, the head UTF-8 JSON, the body raw bytes
 (the boundary tensors or the logits, never JSON numbers). A head is 1 byte to 1 MiB; a body at most `limits.max_body_bytes`
 (describe: the chunk's boundary or `--head-rows` rows of logits, whichever is more, at most 64 MiB). A length past its limit is refused

@@ -473,7 +473,7 @@ fn a_cached_models_users_come_before_its_places() {
                 (mid + 1, hi)
             }
         });
-        Target { ordinal: 0, name: "NVIDIA A10".into(), cc: (8, 6), total: free, free, host: None, cublas: Some(false) }
+        Target { ordinal: 0, name: "NVIDIA A10".into(), cc: (8, 6), total: free, free, host: None, cublas: Some(false), rate: 0.0 }
     };
     let host = Some(src.all + host_keep(src.all) + (1 << 30));
     let at = ctx.to_string();

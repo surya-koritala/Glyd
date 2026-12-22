@@ -145,7 +145,10 @@ pub fn rooms(m: &Machine, margin: u64) -> Vec<u64> {
     m.devices.iter().map(|g| g.free.min(g.ram_free.unwrap_or(m.ram_free).saturating_sub(margin))).collect()
 }
 
-pub fn stages(h: &Held, room: &[u64], ctx: usize, users: usize, starts: &[bool]) -> Result<(Vec<usize>, Vec<Stage>), String> {
+///
+/// Where the GPUs read their memory at `rates` that differ, the layers are cut for the least time a token takes through all of them
+/// (`sizing::plan_cuts_rated`'s rule, #200) where the stages so cut fit their GPUs; empty or equal rates leave the memory's share.
+pub fn stages(h: &Held, room: &[u64], rates: &[f64], ctx: usize, users: usize, starts: &[bool]) -> Result<(Vec<usize>, Vec<Stage>), String> {
     let (n, nl) = (room.len(), h.layers.len());
     let per = (ctx as u64).saturating_mul(users.max(1) as u64);
     let stage = |a: usize, b: usize| {
@@ -179,6 +182,20 @@ pub fn stages(h: &Held, room: &[u64], ctx: usize, users: usize, starts: &[bool])
     let cost = |l: usize| h.layers[l].0.saturating_add(h.layers[l].1.saturating_mul(per));
     let total: u64 =
         (0..nl).fold(0u64, |s, l| s.saturating_add(cost(l))).saturating_add(h.embed).saturating_add(h.rest).saturating_add(if h.tied { h.embed } else { 0 });
+    if let Some(classes) = super::sizing::rate_classes(rates).filter(|c| c.len() == n) {
+        let mut per: Vec<u64> = (0..nl).map(cost).collect();
+        per[0] = per[0].saturating_add(h.embed);
+        per[nl - 1] = per[nl - 1].saturating_add(h.rest).saturating_add(if h.tied { h.embed } else { 0 });
+        // (each process's own at most what the whole model's would be)
+        let left: Vec<(i32, u64)> = room.iter().enumerate().map(|(k, r)| (k as i32, r.saturating_sub(whole.own))).collect();
+        if let Some((cuts, _)) = super::sizing::by_time(&per, 0, &left, &classes, starts) {
+            let bounds: Vec<usize> = std::iter::once(0).chain(cuts).chain([nl]).collect();
+            let out: Vec<Stage> = bounds.windows(2).map(|w| stage(w[0], w[1])).collect();
+            if out.iter().zip(room).all(|(s, r)| fits(s, *r)) {
+                return Ok(((0..n).collect(), out));
+            }
+        }
+    }
     let all: u128 = room.iter().map(|&r| r as u128).sum::<u128>().max(1);
     let mut cuts = Vec::new();
     let (mut at, mut sum, mut share) = (0usize, h.embed as u128, 0u128);
@@ -284,7 +301,7 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
     let room = rooms(&m, margin);
     let starts = super::sizing::stage_starts(&config, held.layers.len());
     let n = m.devices.len();
-    let (devices, st) = match stages(&held, &room, ctx, users, &starts) {
+    let (devices, st) = match stages(&held, &room, &m.devices.iter().map(|d| d.rate_known()).collect::<Vec<_>>(), ctx, users, &starts) {
         Ok(x) => x,
         Err(why) => {
             let r = Refusal::unsupported(
@@ -358,9 +375,9 @@ mod tests {
     fn apple_gpus_take_stages_by_their_room() {
         let h = model(40, 100 << 20, 4 << 10);
         // (3.9 GiB of layers, 0.8 GiB of embedding and head; 4 KiB of keys and values a token a layer)
-        let whole = stages(&h, &[8 * GIB, 20 * GIB], 4096, 1, &[]).unwrap();
+        let whole = stages(&h, &[8 * GIB, 20 * GIB], &[], 4096, 1, &[]).unwrap();
         assert_eq!((whole.0, whole.1.len()), (vec![1], 1));
-        let (devices, st) = stages(&h, &[4 * GIB, 4 * GIB], 4096, 1, &[]).unwrap();
+        let (devices, st) = stages(&h, &[4 * GIB, 4 * GIB], &[], 4096, 1, &[]).unwrap();
         assert_eq!(devices, vec![0, 1]);
         assert_eq!((st[0].layers.0, st[1].layers.1, st[0].layers.1), (0, 40, st[1].layers.0));
         assert!((19..=21).contains(&st[0].layers.1), "{st:?}");
@@ -368,21 +385,27 @@ mod tests {
         assert_eq!(st[0].weights, (st[0].layers.1 as u64) * (100 << 20) + (400 << 20));
         assert_eq!(st[1].kv, (st[1].layers.1 - st[1].layers.0) as u64 * (4 << 10) * 4096);
         // (twice the room on the second: about twice the layers there)
-        let (_, st) = stages(&h, &[3 * GIB, 6 * GIB], 4096, 1, &[]).unwrap();
+        let (_, st) = stages(&h, &[3 * GIB, 6 * GIB], &[], 4096, 1, &[]).unwrap();
         assert!((10..=16).contains(&st[0].layers.1), "{st:?}");
+        // (a Mac that reads its memory at twice the other's rate: as many layers as its room takes, first or last, #200; equal rates: the rooms' share)
+        let six = [6 * GIB, 6 * GIB];
+        let of = |rates: &[f64]| stages(&h, &six, rates, 4096, 1, &[]).unwrap().1[0].layers.1;
+        assert!(of(&[240e9, 120e9]) >= 30 && of(&[120e9, 240e9]) <= 10, "{} {}", of(&[240e9, 120e9]), of(&[120e9, 240e9]));
+        assert_eq!(of(&[120e9, 120e9]), of(&[]));
+        assert!(stages(&h, &six, &[240e9, 120e9], 4096, 1, &[]).unwrap().1.iter().all(|s| s.need() <= 6 * GIB));
         // (two sessions: twice the keys and values)
-        let (_, two) = stages(&h, &[5 * GIB, 5 * GIB], 4096, 2, &[]).unwrap();
+        let (_, two) = stages(&h, &[5 * GIB, 5 * GIB], &[], 4096, 2, &[]).unwrap();
         assert_eq!(two[1].kv, 2 * ((two[1].layers.1 - two[1].layers.0) as u64 * (4 << 10) * 4096));
-        let e = stages(&h, &[GIB, GIB], 4096, 1, &[]).unwrap_err();
+        let e = stages(&h, &[GIB, GIB], &[], 4096, 1, &[]).unwrap_err();
         assert!(e.contains("needs") && e.contains("where its GPU has 1.0 GiB"), "{e}");
         // (a stage may begin only at even layers)
         let starts: Vec<bool> = (0..=40).map(|c| c % 2 == 0).collect();
-        let (_, st) = stages(&h, &[4 * GIB, 4 * GIB, 4 * GIB], 4096, 1, &starts).unwrap();
+        let (_, st) = stages(&h, &[4 * GIB, 4 * GIB, 4 * GIB], &[], 4096, 1, &starts).unwrap();
         assert!(st.iter().all(|s| s.layers.0 % 2 == 0), "{st:?}");
         let tied = Held { tied: true, ..h.clone() };
-        let (_, t) = stages(&tied, &[5 * GIB, 5 * GIB], 4096, 1, &[]).unwrap();
+        let (_, t) = stages(&tied, &[5 * GIB, 5 * GIB], &[], 4096, 1, &[]).unwrap();
         assert_eq!(t[1].weights, (t[1].layers.1 - t[1].layers.0) as u64 * (100 << 20) + (800 << 20));
-        assert!(stages(&h, &[GIB; 41], 16, 1, &[]).unwrap_err().contains("41 GPUs for 40 layers"));
+        assert!(stages(&h, &[GIB; 41], &[], 16, 1, &[]).unwrap_err().contains("41 GPUs for 40 layers"));
     }
 
     /// A context or count of sessions so large that the plan's sums pass u64 is a stage that does not fit, refused in words: never a panic (a debug build)
@@ -391,11 +414,11 @@ mod tests {
     fn huge_contexts_and_sessions_saturate_to_no_fit() {
         let h = model(40, 100 << 20, 4 << 10);
         for (ctx, users) in [(1usize << 62, 1usize), (4096, 1 << 40), (usize::MAX, usize::MAX)] {
-            let e = stages(&h, &[4 * GIB, 4 * GIB], ctx, users, &[]).unwrap_err();
+            let e = stages(&h, &[4 * GIB, 4 * GIB], &[], ctx, users, &[]).unwrap_err();
             assert!(e.contains("needs"), "{ctx} {users}: {e}");
         }
         let big = Held { layers: vec![(u64::MAX / 2, u64::MAX / 2); 4], embed: u64::MAX, rest: u64::MAX, tied: true };
-        assert!(stages(&big, &[u64::MAX, u64::MAX], 2, 2, &[]).unwrap_err().contains("needs"));
+        assert!(stages(&big, &[u64::MAX, u64::MAX], &[], 2, 2, &[]).unwrap_err().contains("needs"));
         let s = Stage { layers: (0, 1), weights: u64::MAX, kv: 5, own: 7 };
         assert_eq!(s.need(), u64::MAX);
     }
