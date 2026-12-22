@@ -126,9 +126,10 @@ the failure.
 
 ## backend ROCm (`backend-rocm`)
 
-AMD GPUs. A release build says `not in this build`: AMD runs in a development build made with `GLYD_HIP=1`. In that build the
-line says detected, and accepted or rejected with the reason; or not detected, where AMD's HIP runtime shows no GPU, and the `GPU` line
-then says what to check. A note, not counted.
+AMD GPUs. A release says `not in this build`: AMD's kernels are in a program made from source with `GLYD_HIP=1` (or `GLYD_HIP=also`,
+beside NVIDIA's). In that program the line says detected, and accepted or rejected with the reason; or not detected, where AMD's HIP
+runtime shows no GPU, and the `GPU` line then says what to check; or not used, where the program has both vendors' kernels and an
+NVIDIA GPU is here. A note, not counted.
 
 ## backend Metal (`backend-metal`)
 

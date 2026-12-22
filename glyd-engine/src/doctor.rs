@@ -137,8 +137,10 @@ pub struct Facts {
     pub listeners: Vec<Listener>,
     pub hub_models: Vec<Cached>,
     pub packed_models: Vec<Cached>,
-    /// This binary is the development build that runs AMD GPUs (GLYD_HIP=1).
+    /// The GPUs this program runs on here are AMD's, through HIP's runtime (src/vendor).
     pub hip: bool,
+    /// This program has kernels for AMD's GPUs (GLYD_HIP at its build; no release has them yet).
+    pub amd_kernels: bool,
     /// A GPU of the machine runs under Windows' WDDM (dev.rs `Dev::wddm`).
     pub wddm: bool,
     /// The system's limit of memory locked in RAM (`--load-mode lock`).
@@ -281,6 +283,7 @@ impl Facts {
             hub_models,
             packed_models,
             hip: crate::vendor::amd(),
+            amd_kernels: crate::backend::makes(plan::Vendor::Amd),
             wddm,
             memlock: crate::os::lock_limit(),
             topology,
@@ -594,6 +597,10 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         }
     } else if f.hip {
         check("backend-rocm", "backend ROCm", Status::Note, "not detected: this build has the kernels for AMD GPUs, and the HIP runtime shows none", None)
+    } else if f.amd_kernels {
+        // (AMD's runtime is not looked for beside an NVIDIA GPU: vendor::here)
+        let why = if cuda_seen { "the NVIDIA GPU here is used" } else { "no AMD GPU was found" };
+        check("backend-rocm", "backend ROCm", Status::Note, format!("not used: this program has kernels for AMD GPUs too, and {why}"), None)
     } else {
         check("backend-rocm", "backend ROCm", Status::Note, "not in this build (a development build with GLYD_HIP=1 runs AMD GPUs: ROADMAP V1)", None)
     });
@@ -1159,6 +1166,7 @@ mod tests {
             hub_models: vec![Cached { name: "google/gemma-4-12B-it".into(), bytes: 24 << 30 }],
             packed_models: vec![],
             hip: false,
+            amd_kernels: false,
             wddm: false,
             memlock: crate::os::LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
             topology: Default::default(),
@@ -1320,6 +1328,13 @@ mod tests {
         let cs = checks(&amd);
         assert!(cs.iter().any(|c| c.status == Status::Fail), "{cs:#?}");
         assert!(get(&cs, "backend-rocm")[0].found.contains("rejected") || get(&cs, "backend-rocm")[0].found.contains("accepted"));
+        // (one program with both vendors' kernels: NVIDIA's GPU used, or none here)
+        let mut both = healthy();
+        both.amd_kernels = true;
+        assert!(get(&checks(&both), "backend-rocm")[0].found.ends_with("and the NVIDIA GPU here is used"));
+        both.gpus = Ok(Vec::new());
+        assert!(get(&checks(&both), "backend-rocm")[0].found.ends_with("and no AMD GPU was found"));
+        assert!(get(&checks(&healthy()), "backend-rocm")[0].found.starts_with("not in this build"));
     }
 
     #[test]
