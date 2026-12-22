@@ -2109,7 +2109,9 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" 'http://127.0.0.1:8238/v1/glyd/
   as 32 digits, so the digits are the digest's bytes in reverse (`kv::block_hash`). A request's chain begins at its scope's root (`cache_salt`):
   the same hash over the text `glyd-kv-1` and the scope's key as 8 bytes, little-endian (`kv::block_root`; the key is 0 for no `cache_salt`, else the first 8 bytes of the salt's SHA-256 read little-endian, with the lowest bit set: `salt_of` in `src/server.rs`). `parent` null: the first stored block is its sequence's first.
 - Batch 1 is `{"type":"cleared"}`: the cache holds nothing when the server starts. The last 1,024 batches are kept; `gap: true`
-  says some after `after` are not, and a reader takes what it knew as cleared.
+  says some after `after` are not. The first batch of that answer then has the number of the last one let go and says all that the cache held after it:
+  `cleared`, then every block, each after the one before it in its sequence. So a reader that applies what it is given holds what the cache holds, from
+  whichever batch it asks, and `after=0` is a dump of the whole cache.
 - `medium` is the tier that holds the blocks now: `gpu`, or `cpu` for the host tier of KV pages (The host tier of KV pages, below): a block kept on the host as it
   leaves the GPU is `stored` on `cpu`, and one the host tier lets go for room is `removed` from `cpu`.
 - The schema is part of `glyd-serve/1`: a change that breaks it is a new API version.
@@ -2120,8 +2122,15 @@ three frames, the topic, the batch's number as eight bytes (big-endian) and vLLM
 indexer that reads vLLM's KV events (llm-d's) subscribes to it as to a vLLM pod. The topic is `kv@POD@MODEL` (the pod's `POD_IP`, `POD_NAME` or
 `HOSTNAME`, and the model's name) unless `--kv-events-topic` says another. A block's hash is the low 64 bits of its name; `medium` is `GPU` or `CPU`.
 The socket has no authentication (ZeroMQ's NULL mechanism, as vLLM's): bind it to an address only the router reaches. At most 64 subscribers, 8 of one address; one
-that does not read (1,000 messages or 64 MiB waiting), or that subscribes to no prefix of the topic within ten seconds, is dropped. vLLM's replay socket is not there: a subscriber that missed batches reads the HTTP route above, which says so
-(`gap`). Checked against libzmq 4.3.5 with a msgspec decoder of vLLM's shapes.
+that does not read (1,000 messages or 64 MiB waiting), or that subscribes to no prefix of the topic within ten seconds, is dropped. Checked against libzmq 4.3.5
+with a msgspec decoder of vLLM's shapes.
+
+A subscriber that came late or missed batches asks for them again at vLLM's replay socket (`--kv-events-replay tcp://*:5558`, beside `--kv-events-zmq`): a
+ROUTER socket that takes the number of a batch as eight bytes (big-endian) and sends every batch from it on, each as the PUB socket sends it, then a
+message whose number is eight bytes of 0xFF and whose batch is empty. Where batches from that number on are no longer kept, the first one sent says all that
+the cache held, as in the answer above, so a router that starts after the server learns the whole cache by asking for batch 0. It has no authentication
+either, and whoever reaches it reads the tokens of every prompt the cache holds: bind it, as the other, to an address only the router reaches. At most 16 askers at a time, 8 of one address; one that asks nothing within thirty seconds, or does not read for sixty, is dropped. Checked against libzmq 4.3.5
+(DEALER and REQ).
 
 ## The host tier of KV pages
 
