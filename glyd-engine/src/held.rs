@@ -140,6 +140,6 @@ mod tests {
     #[test]
     fn parts_move_with_their_pack() {
         let p = Part { file: Path::new("x").into(), at: 8, n: 4, to: 2 };
-        assert_eq!(moved(&[p.clone()], 100).collect::<Vec<_>>(), [Part { to: 102, ..p }]);
+        assert_eq!(moved(std::slice::from_ref(&p), 100).collect::<Vec<_>>(), [Part { to: 102, ..p }]);
     }
 }
