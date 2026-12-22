@@ -74,9 +74,8 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   held (Load modes, below): `auto` (the default), `mmap`, `lock`, `direct` or `stream`. llama.cpp's spellings are taken too, so its users' configs work: `mlock` and
   `mmap+mlock` as `lock`, `dio` as `direct`; its `none` (a plain read with no mapping) is refused in words, as is any other word (exit 1).
 - The environment it reads: GLYD_API_KEY (or VLLM_API_KEY; `--api-key` works but `ps` shows it), HF_HUB_CACHE or HF_HOME
-  for a Hub name, HF_HUB_OFFLINE=1. A directory needs nothing else: a CUDA build loads no GPU library (its kernels are its own),
-  so there is none to find (`GLYD_GPU_LIB=PATH` loads Glyd's library for the checks that compare with it; an AMD build looks for
-  `libglyd_gpu_hip` beside the program).
+  for a Hub name, HF_HUB_OFFLINE=1. A directory needs nothing else: the engine loads no GPU library (its kernels are its own),
+  so there is none to find (`GLYD_GPU_LIB=PATH` loads Glyd's library for the checks that compare with it).
 
 States:
 

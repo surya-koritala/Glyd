@@ -10,10 +10,6 @@ use std::sync::OnceLock;
 pub const VENDOR: Vendor = Vendor::Nvidia;
 /// The kernels the build carries, as /v1/glyd/info has them: for a CUDA 12 driver, or a newer one (build.rs).
 pub const KERNELS: &str = if crate::machine::KERNELS12 { "cuda12" } else { "cuda" };
-/// Whether the engine's own kernels (kernels/fold.cu) take the products and the KV cache's passes; else the GPU library's do.
-pub const FOLDED: bool = true;
-/// Glyd's GPU library by the system's names for it: none is looked for (`Lib::find`).
-pub const GPU_LIBS: &[&str] = &[];
 /// The most shared memory a block has, where every GPU of the vendor's has the same: the driver says each one's.
 pub const BLOCK_MEMORY: Option<u32> = None;
 /// Whether there is cuBLAS for a decoded matrix's product.
@@ -24,8 +20,9 @@ pub const SHARES: bool = cfg!(target_os = "linux");
 pub const P2P_ATOMICS: c_int = 3;
 /// NCCL by the system's name for it.
 pub const NCCL: &str = "libnccl.so.2";
-/// The fix of a GPU library that does not load: one is loaded only where GLYD_GPU_LIB names it (the kernels are the engine's own).
-pub const LIBRARY_FIX: &str = "Unset GLYD_GPU_LIB, which names a GPU library that does not load: the engine runs its own kernels without one";
+/// Its name, and the system's package that brings it.
+pub const NCCL_NAME: &str = "NCCL";
+pub const NCCL_PACKAGE: &str = "Ubuntu, with NVIDIA's CUDA repository: apt install libnccl2";
 
 /// The driver's library by the system's name for it.
 #[cfg(unix)]
@@ -41,6 +38,16 @@ pub fn driver() -> std::result::Result<Driver, String> {
     let h = dl::open(DRIVER).map_err(|e| format!("no CUDA driver ({e})"))?;
     // SAFETY: libcuda's functions of these names (CUDA 11 on: the _v2 ones).
     unsafe { Driver::resolve(h) }.map_err(|e| format!("{DRIVER}: {e}"))
+}
+
+/// The NVIDIA generation, as its compute capability, whose choice of kernels a GPU of compute capability `cc` takes: its own.
+pub fn like(cc: (i32, i32)) -> (i32, i32) {
+    cc
+}
+
+/// What a driver of version `v` (as `Gpu::driver` has it) runs, in words.
+pub fn runs(v: i32) -> String {
+    format!("CUDA {}.{}", v / 1000, v % 1000 / 10)
 }
 
 /// What the driver's refusal to start is said as.

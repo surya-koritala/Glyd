@@ -1,105 +1,69 @@
 #!/usr/bin/env bash
-# AMD bring-up (Linear GLY-344), one session on a rented RX 7900 XTX (gfx1100): the engine's HIP build from a tar of the branch, the GPU library, fast's download, the
-# engine's checks, one Strata chunk's teacher-forced logits (for a KL against the CUDA run's), tests/test_server.py, and bench/compare.py's chat tok/s and prompt times.
-# Not a Runpod pod (Runpod has no Radeon cards): a Vast.ai or TensorDock instance, Ubuntu 22.04 or 24.04 with ROCm 6.4 or newer (7.x preferred), /dev/kfd and /dev/dri
-# usable, at least 100 GB of disk and 64 GB of RAM. The contract is rp_run.sh's (~/results, DONE however it ends), and ~/results.tar.gz is left to copy back.
-# Uploaded beside it (the instance's home), made on the PC or the laptop:
-#   amd_src.tar     git archive -o amd_src.tar HEAD Cargo.toml Cargo.lock src third_party glyd-store glyd-gpu glyd-engine gpu research/lossy-2026 research/qwen-kld
-#   pub.tar         tar -cf pub.tar -C ~/glyd-ibis-next tools tests/test_server.py bench/compare.py   (the public repo: the chat page and the checks)
-#   strata_v1.json  ~/glyd-scratch/qwen-users/kld/strata_v1.json (its first chunk is read as kld_engine.py reads it)
-#   scp -P PORT tools/runpod/jobs/amd_job.sh amd_src.tar pub.tar strata_v1.json USER@HOST: && ssh -p PORT USER@HOST 'nohup bash amd_job.sh > job.log 2>&1 &'
-#   then, once ~/results/DONE is there: scp -P PORT USER@HOST:results.tar.gz . ; and destroy the instance.
-# MAX_MIN (default 150): the job's own cap; a step that would not end in time is cut or skipped, and the results are tarred whatever happens. GLYD_HIP_ARCHS: the
-# targets to build (default: the first gfx11 or gfx12 the box's GPU names, gfx1100 on an RX 7900 XTX). ROCM_PATH: where ROCm is (default /opt/rocm, else /opt/rocm-X.Y.Z).
-# ~/results: summary.txt (read it first), system.txt, build-engine.log, build-lib.log, download.log, doctor.txt, kld.txt with chunk0.f32 and chunk0.f32.json (chunk 0's
-# logits, 499 rows of 248,320 floats, and its NLL and decode tok/s), serve.log, test_server.txt, compare.txt (the prompt-time table), gpu.txt (VRAM every 5 s); DONE.
+# AMD bring-up: one session on a rented Radeon or Instinct machine. The engine's AMD build from a tar of the branch, its own checks of every kind of layer against the
+# CPU reference, the logits fixtures, and one small model answered, held to the CUDA run's numbers and timed.
+# The machine: Ubuntu 22.04 or 24.04 with ROCm 7, /dev/kfd and /dev/dri usable, 60 GB of disk and 32 GB of RAM.
+#   git archive -o amd_src.tar HEAD                                       (in the repository)
+#   scp -P PORT tools/runpod/jobs/amd_job.sh amd_src.tar USER@HOST: && ssh -p PORT USER@HOST 'nohup bash amd_job.sh > job.log 2>&1 &'
+#   once ~/results/DONE is there: scp -P PORT USER@HOST:results.tar.gz . ; and end the machine.
+# Beside it, if there: ref.json, `glyd quality MODEL --out ref.json` of an NVIDIA GPU, which this card's own is held to.
+# MAX_MIN (default 150): the job's own cap: a step that would not end in time is cut or skipped, and the results are packed whatever happens. MODEL (default
+# ibm-granite/granite-4.2-3b:penguin). GLYD_HIP_ARCHS: the targets (default: the first the machine's GPU names).
+# ~/results: summary.txt (read it first), system.txt, build.log, one .txt a check, bench.json, quality.json.
 set -u
-R=$HOME/results; mkdir -p "$R"; cd "$HOME"
-T0=$(date +%s); MAX_MIN=${MAX_MIN:-150}
-trap 'kill $(jobs -p) 2> /dev/null; tar -czf "$HOME/results.tar.gz" -C "$HOME" results 2> /dev/null; touch "$R/DONE"' EXIT
+R=$HOME/results; mkdir -p "$R"; cd "$HOME" || exit 1
+T0=$(date +%s); MAX_MIN=${MAX_MIN:-150}; MODEL=${MODEL:-ibm-granite/granite-4.2-3b:penguin}
+trap 'tar -czf "$HOME/results.tar.gz" -C "$HOME" results 2> /dev/null; touch "$R/DONE"' EXIT
 exec 3>&1  # (the job's own output: log lines go there and to summary.txt, never into a step's redirected log)
 log() { echo "$(date -u +%T) $*" | tee -a "$R/summary.txt" >&3; }
 left() { echo $((MAX_MIN * 60 - ($(date +%s) - T0))); }
-# step NAME SECONDS CMD...: a step under a time limit, never past the cap (skipped with less than 2 minutes left), its exit status logged
+# step NAME SECONDS CMD...: a step under a time limit, never past the cap (skipped with less than 2 minutes left), its output in NAME.txt and its exit status logged
 step() {
-    local n=$1 s=$2 l rc; shift 2
+    local n=$1 s=$2 rc l; shift 2
     l=$(left)
     if [ "$l" -lt 120 ]; then log "$n: skipped (the cap)"; return 99; fi
     [ "$s" -gt $((l - 60)) ] && s=$((l - 60))
-    timeout "$s" "$@"; rc=$?
-    log "$n: exit $rc$([ $rc = 124 ] && echo ' (timed out)')"
+    timeout "$s" "$@" > "$R/$n.txt" 2>&1; rc=$?
+    log "$n: exit $rc$([ $rc = 124 ] && echo ' (timed out)'); $(grep -v '^[[:space:]]*$' "$R/$n.txt" | tail -1 | cut -c1-200)"
     return $rc
 }
 RP=${ROCM_PATH:-$(ls -d /opt/rocm /opt/rocm-[0-9]* 2> /dev/null | head -1)}
-export PATH=$RP/bin:$HOME/.cargo/bin:$PATH LD_LIBRARY_PATH=$RP/lib:${LD_LIBRARY_PATH:-}
+export PATH=$RP/bin:$HOME/.cargo/bin:$PATH LD_LIBRARY_PATH=$RP/lib:${LD_LIBRARY_PATH:-} GLYD_NO_UPDATE_CHECK=1
 
-# ---- the box
+# ---- the machine
 as_root() { if [ "$(id -u)" = 0 ]; then "$@"; elif sudo -n true 2> /dev/null; then sudo "$@"; else return 1; fi; }
 {
-    echo "== os"; head -3 /etc/os-release; uname -r
-    echo "== rocm"; cat "$RP/.info/version" 2> /dev/null; ls -d /opt/rocm* 2> /dev/null; hipcc --version 2>&1 | head -3
-    echo "== gpu"; rocminfo 2>&1 | grep -E "Marketing Name|Name: +gfx|Compute Unit|Wavefront Size" | head -12; ls -l /dev/kfd /dev/dri 2>&1
-    echo "== user"; id; as_root true 2> /dev/null && echo "root or sudo: yes" || echo "root or sudo: no"
-    echo "== cpu, ram, disk"; nproc; free -g | head -2; df -h "$HOME" | tail -1
-    echo "== tools"; for t in cc gcc python3 curl tar cargo; do printf "%s: %s\n" "$t" "$(command -v $t || echo none)"; done
+    head -3 /etc/os-release; uname -r; cat "$RP/.info/version" 2> /dev/null; hipcc --version 2>&1 | head -3
+    rocminfo 2>&1 | grep -E "Marketing Name|Name: +gfx|Compute Unit|Wavefront Size" | head -12; ls -l /dev/kfd /dev/dri 2>&1
+    id; nproc; free -g | head -2; df -h "$HOME" | tail -1
 } > "$R/system.txt" 2>&1
-ROCM=$(cut -d- -f1 "$RP/.info/version" 2> /dev/null)
-ARCH=${GLYD_HIP_ARCHS:-$(rocminfo 2> /dev/null | grep -o -m1 "gfx1[12][0-9][0-9]")}
-log "box: $(rocminfo 2> /dev/null | grep -m1 'Marketing Name' | sed 's/.*Name: *//'), $ARCH, ROCm ${ROCM:-none}, $(nproc) threads, $(free -g | awk '/^Mem:/ {print $2}') GiB of RAM, $(df -h "$HOME" | awk 'END {print $4}') free"
-[ -n "$ROCM" ] && [ "$(printf '%s\n' 6.4 "$ROCM" | sort -V | head -1)" = 6.4 ] || { log "stop: ROCm 6.4 or newer is needed (the engine's driver table takes hipEventRecordWithFlags)"; exit 1; }
-[ -n "$ARCH" ] || { log "stop: rocminfo names no gfx11 or gfx12 GPU (set GLYD_HIP_ARCHS, and see system.txt)"; exit 1; }
+ARCH=${GLYD_HIP_ARCHS:-$(rocminfo 2> /dev/null | grep -oE -m1 "gfx(1[12][0-9]{2}|9[45]0|942)")}
+log "machine: $(rocminfo 2> /dev/null | grep 'Marketing Name' | grep -vi 'cpu\|ryzen\|epyc\|xeon' | head -1 | sed 's/.*Name: *//'), $ARCH, ROCm $(cut -d- -f1 "$RP/.info/version" 2> /dev/null), $(nproc) threads"
+[ -n "$ARCH" ] || { log "stop: rocminfo names no GPU this is written for (set GLYD_HIP_ARCHS, and see system.txt)"; exit 1; }
 [ -r /dev/kfd ] && [ -w /dev/kfd ] || { log "stop: /dev/kfd is not usable by $(id -un) (the render and video groups, or the container's --device flags)"; exit 1; }
-# a C compiler for the Rust build (crates with C in them, the linker) and Python for the checks: installed where the box lets us, else ROCm's clang as the compiler
-if ! command -v cc > /dev/null || ! command -v python3 > /dev/null; then
-    as_root apt-get update -qq > /dev/null 2>&1 && as_root apt-get install -y -qq build-essential python3 curl ca-certificates > "$R/apt.log" 2>&1
-fi
-if ! command -v cc > /dev/null && [ -x "$RP/llvm/bin/clang" ]; then
-    export CC=$RP/llvm/bin/clang CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$RP/llvm/bin/clang
-fi
-command -v python3 > /dev/null || { log "stop: no python3 and no way to install it"; exit 1; }
-if ! command -v cargo > /dev/null; then
-    step rustup 600 sh -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.1' > "$R/rustup.log" 2>&1 || exit 1
-fi
+command -v cc > /dev/null || { as_root apt-get update -qq && as_root apt-get install -y -qq build-essential curl ca-certificates; } > "$R/apt.log" 2>&1
+command -v cc > /dev/null || { log "stop: no C compiler and no way to install one"; exit 1; }
+command -v cargo > /dev/null || step rustup 600 sh -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal' || exit 1
 
-# ---- the builds: the engine (its kernels for $ARCH), then fast's download beside the library's build
-log "source: amd_src.tar sha256 $(sha256sum amd_src.tar | cut -c1-16)"
-rm -rf src pub && mkdir -p src pub && tar -xf amd_src.tar -C src && tar -xf pub.tar -C pub || { log "stop: the tars did not unpack"; exit 1; }
-cd "$HOME/src/glyd-engine"
-step build-engine 1800 env GLYD_HIP=1 GLYD_HIP_ARCHS="$ARCH" HIPCC="$(command -v hipcc)" cargo build --release > "$R/build-engine.log" 2>&1 || { tail -30 "$R/build-engine.log" >> "$R/summary.txt"; exit 1; }
-cd "$HOME"
-E=$HOME/src/target/release/glyd-engine
-("$E" qwenget glyd/Qwen3.8-Flash-Next-hummingbird "$HOME/m" --fast > "$R/download.log" 2>&1; echo $? > "$R/download.rc") &
-DL=$!
-step build-lib 2400 env HIPCC="$(command -v hipcc)" GLYD_HIP_ARCHS="$ARCH" bash "$HOME/src/gpu/build_lib_hip.sh" "$HOME/lib" > "$R/build-lib.log" 2>&1 || { tail -30 "$R/build-lib.log" >> "$R/summary.txt"; exit 1; }
-export GLYD_GPU_LIB=$HOME/lib/libglyd_gpu_hip.so
-HF_HUB_OFFLINE=1 timeout 120 "$E" doctor > "$R/doctor.txt" 2>&1
-log "doctor: $(grep -E '^  (GPU|GPU library) ' "$R/doctor.txt" | tr -s ' ' | tr '\n' ';')"
-while kill -0 $DL 2> /dev/null; do
-    if [ "$(left)" -lt 1800 ]; then kill $DL; log "download: stopped (the cap: 30 minutes kept for the runs)"; exit 1; fi
-    sleep 10
-done
-[ "$(cat "$R/download.rc" 2> /dev/null)" = 0 ] || { log "download failed: $(tail -c 300 "$R/download.log")"; exit 1; }
-log "download: $(du -sh "$HOME/m" | cut -f1) in $HOME/m"
-M=$HOME/m/model; P=$HOME/m/fast
+# ---- the build, and the table of HIP's functions against this ROCm's own
+rm -rf src && mkdir -p src && tar -xf amd_src.tar -C src || { log "stop: amd_src.tar did not unpack"; exit 1; }
+cd "$HOME/src" || exit 1
+ROCM_PATH=$RP step hip-table 120 bash scripts/check_hip_runtime.sh
+step build 3000 env GLYD_HIP=1 GLYD_HIP_ARCHS="$ARCH" HIPCC="$RP/bin/hipcc" cargo build --release -p glyd-engine --bin glyd-engine || exit 1
+E=$HOME/src/target/release/glyd-engine; cd "$HOME" || exit 1
 
-# ---- on the GPU
-(while sleep 5; do echo "$(date -u +%T) $( (amd-smi metric --mem-usage 2> /dev/null || rocm-smi --showmeminfo vram 2> /dev/null) | grep -iE 'used' | tr -s ' ' | tr '\n' ' ')" >> "$R/gpu.txt"; done) &
-# chunk 0 of the Strata texts, teacher-forced as kld_engine.py reads every chunk (its first half the prompt, the rest one row a pass), and its decode speed (512 tokens after 64, best of 3)
-python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); json.dump({"docs": d["docs"][:1], "names": d.get("names", [])[:1]}, open(sys.argv[2], "w"))' strata_v1.json chunk0.json
-step kld 1800 python3 "$HOME/src/research/qwen-kld/kld_engine.py" --tokens chunk0.json --out "$R/chunk0.f32" -- "$E" qwenserve "$M" "$P" > "$R/kld.txt" 2>&1
-log "kld: $(grep -E '^chunk|^decode' "$R/kld.txt" | tr '\n' ' ')"
-# the HTTP server: the public repo's checks and the prompt-time table (compare.py --speed-only: a short chat, a ~4K and a ~30K prompt)
-"$E" qwenserve "$M" "$P" --ctx 32768 --port 8080 --page "$HOME/pub/tools" > "$R/serve.log" 2>&1 &
-S=$!
-for _ in $(seq 1 180); do curl -sf http://127.0.0.1:8080/health > /dev/null && break; kill -0 $S 2> /dev/null || break; sleep 5; done
-if curl -sf http://127.0.0.1:8080/health > /dev/null; then
-    step test_server 1200 python3 "$HOME/pub/tests/test_server.py" --url http://127.0.0.1:8080 > "$R/test_server.txt" 2>&1
-    log "test_server.py: $(tail -1 "$R/test_server.txt")"
-    (cd "$R" && step compare 2400 python3 "$HOME/pub/bench/compare.py" --url http://127.0.0.1:8080 --model qwen3.8-flash-next --speed-only --note "RX 7900 XTX, HIP $ARCH, fast" > "$R/compare.txt" 2>&1)
-    grep -E '^\| ' "$R/compare.txt" | sort -u >> "$R/summary.txt"
-else
-    log "the server did not come up: $(tail -c 400 "$R/serve.log")"
-fi
-kill $S 2> /dev/null; wait $S 2> /dev/null
-grep -E "loaded in|places|ms a token|error|panick" "$R/serve.log" | cut -c1-260 | head -20 | sed 's/^/    /' >> "$R/summary.txt"
+# ---- the checks on the card: every kind of layer against the CPU reference, then the cache, the experts, several users
+step doctor 120 "$E" doctor
+step kindcheck 2400 "$E" kindcheck
+step roundcheck 900 "$E" roundcheck dense
+step keepcheck 900 "$E" keepcheck dense
+step moecheck 1200 "$E" moecheck
+step usercheck 900 "$E" usercheck dense --users 4 --level penguin
+step logitscheck 2400 "$E" logitscheck --fixtures "$HOME/src/glyd-engine/tests/logits"
+
+# ---- a real model
+step pull 1200 "$E" pull "$MODEL"
+step answer 600 "$E" run "$MODEL" --prompt "What is 17 + 25? Answer with the number only." --no-think
+step bench 1200 "$E" bench "$MODEL" --out "$R/bench.json"
+step quality 2400 "$E" quality "$MODEL" --out "$R/quality.json"
+[ -s "$HOME/ref.json" ] && step against-cuda 120 "$E" quality --card "$HOME/ref.json" "$R/quality.json"
 log "done in $((($(date +%s) - T0) / 60)) min"

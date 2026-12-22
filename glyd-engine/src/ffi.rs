@@ -638,32 +638,13 @@ impl Lib {
         Ok(Lib { api: Some(api), path: path.to_string() })
     }
 
-    /// The engine's GPU operations: the library `$GLYD_GPU_LIB` names, loaded (`none`: none); else, in a CUDA build, none (`Lib::own`: its own
-    /// kernels take every call; foldcheck loads the library by the variable to compare them with it), and in an AMD build, whose operations
-    /// are the library's still, libglyd_gpu_hip beside the executable, else by the loader's search.
+    /// The engine's GPU operations: the library `$GLYD_GPU_LIB` names, loaded (`none`: none; foldcheck compares the engine's kernels with it), else none
+    /// (`Lib::own`: the engine's own kernels take every call, on NVIDIA's GPUs and on AMD's).
     pub fn find() -> Result<Lib> {
         if let Ok(p) = std::env::var("GLYD_GPU_LIB") {
             return if p == "none" { Ok(Lib::own()) } else { Lib::load(&p) };
         }
-        if crate::vendor::GPU_LIBS.is_empty() {
-            return Ok(Lib::own());
-        }
-        let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()));
-        let mut why = Vec::new();
-        for n in crate::vendor::GPU_LIBS {
-            let mut tries = Vec::new();
-            if let Some(b) = &beside {
-                tries.push(b.join(n).to_string_lossy().into_owned());
-            }
-            tries.push(n.to_string());
-            for t in tries {
-                match Lib::load(&t) {
-                    Ok(l) => return Ok(l),
-                    Err(e) => why.push(e.msg),
-                }
-            }
-        }
-        err(format!("Glyd's GPU library not found (set GLYD_GPU_LIB): {}", why.join("; ")))
+        Ok(Lib::own())
     }
 
     /// The CUDA runtime the library was built with; None where no library is loaded (`GLYD_GPU_LIB=none`).
@@ -2459,13 +2440,13 @@ mod tests {
         assert!(far.kind == Kind::Other && far.status() == Some(2) && far.out_of_memory());
     }
 
-    /// With no library (a CUDA build's default) the engine says so, and a call its own kernels did not take is refused as the library refuses one
+    /// With no library (the default) the engine says so, and a call its own kernels did not take is refused as the library refuses one
     /// (cudaErrorInvalidValue, the call named as the library's error names it), before anything is launched; telling a library of layout H's
     /// choice is nothing to do.
     #[test]
     fn no_library_refuses_as_the_library_does() {
-        if crate::vendor::GPU_LIBS.is_empty() && std::env::var_os("GLYD_GPU_LIB").is_none() {
-            assert!(!Lib::find().unwrap().loaded(), "a CUDA build loads no library unless GLYD_GPU_LIB names one");
+        if std::env::var_os("GLYD_GPU_LIB").is_none() {
+            assert!(!Lib::find().unwrap().loaded(), "no library is loaded unless GLYD_GPU_LIB names one");
         }
         let own = Lib::own();
         assert!(!own.loaded() && own.cuda_version().is_none() && own.path.contains("its own kernels"));

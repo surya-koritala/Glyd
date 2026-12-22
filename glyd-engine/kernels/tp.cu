@@ -120,7 +120,7 @@ extern "C" __global__ void __launch_bounds__(256) tp_gather_ll(const uint4* src,
                 if ((a >> 32) == s && (bb >> 32) == s && (c2 >> 32) == s && (d >> 32) == s) break;
                 // (a GPU that has not come to this gather in 10 s: the group is broken, said and stopped)
                 if ((spin & 1023) == 0 && tp_ns() - t0 > 10000000000ull) {
-                    printf("tp_gather_ll: GPU %d block %d waited 10 s for GPU %d at gather %u (%d rows of %d vectors)\n", rank, b, q, s, rows, sl8);
+                    DEV_SAY("tp_gather_ll: GPU %d block %d waited 10 s for GPU %d at gather %u (%d rows of %d vectors)\n", rank, b, q, s, rows, sl8);
                     __trap();
                 }
             }

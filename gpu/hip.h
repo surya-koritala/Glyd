@@ -1,14 +1,20 @@
 // AMD GPUs through HIP: the CUDA names the engine's kernels (glyd-engine/kernels/engine.cu, build.rs with GLYD_HIP=1) and this library
 // (glyd_gpu.cu, build_lib_hip.sh) use, as HIP's, included in place of CUDA's headers when the compiler is HIP's (hipcc, or clang -x hip).
 // The kernels are written for 32-lane warps (lane = threadIdx.x & 31, masks of 32 bits, shuffles over 32 lanes): RDNA 3 and 4 (gfx11,
-// gfx12) run them as wave32, which the builds pin (-mno-wavefrontsize64); any other target is refused here, and a device whose waves are not
-// 32 wide by the engine (dev.rs). Inline PTX has its AMD form beside it (#if defined(__HIP_PLATFORM_AMD__)).
+// gfx12) run them as wave32, which the builds pin (-mno-wavefrontsize64); CDNA 3 and 4 (gfx942, gfx950), whose waves have 64 lanes, as two warps a
+// wave (below); any other target is refused here, and a device whose waves are neither by the engine (vendor/rocm.rs). Inline PTX has its AMD form
+// beside it (#if defined(__HIP_PLATFORM_AMD__)).
 #pragma once
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__GFX11__) && !defined(__GFX12__)
-#error "the AMD build is for RDNA 3 and 4 (gfx11, gfx12: wave32) alone"
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__GFX11__) || defined(__GFX12__)
+#elif defined(__gfx942__) || defined(__gfx950__)
+#define GLYD_WAVE64 1
+#else
+#error "the AMD build is for RDNA 3 and 4 (gfx11, gfx12) and CDNA 3 and 4 (gfx942, gfx950) alone"
+#endif
 #endif
 
 typedef __hip_bfloat16 __nv_bfloat16;
@@ -17,6 +23,50 @@ typedef __hip_bfloat162 __nv_bfloat162;
 __device__ __forceinline__ __nv_bfloat16 __float2bfloat16_rn(float x) { return __float2bfloat16(x); }
 __device__ __forceinline__ __nv_bfloat162 __floats2bfloat162_rn(float lo, float hi) { return __float22bfloat162_rn(make_float2(lo, hi)); }
 
+#if defined(GLYD_WAVE64)
+// A wave of 64 lanes is two warps of the kernels': threads 64 w to 64 w + 31 and the 32 after them. A shuffle stays in its own half (HIP's `width`, as CUDA's), a
+// vote is its half's word of the wave's, a reduction five exchanges in the half. The two run in step, one branch at a time where they part, so a warp never
+// waits in a loop for the other of its wave: the kernels whose warps have parts of their own (producers and consumers) give them out in twos.
+template <class T> __device__ __forceinline__ T glyd_shfl(T v, int lane, int width = 32) { return __shfl(v, lane, width); }
+#define __shfl_sync(mask, ...) glyd_shfl(__VA_ARGS__)
+#define __shfl_xor_sync(mask, ...) __shfl_xor(__VA_ARGS__, 32)
+#define __shfl_up_sync(mask, ...) __shfl_up(__VA_ARGS__, 32)
+#define __shfl_down_sync(mask, ...) __shfl_down(__VA_ARGS__, 32)
+__device__ __forceinline__ unsigned glyd_ballot(bool p) { return (unsigned)(__ballot(p) >> (__lane_id() & 32u)); }
+#define __ballot_sync(mask, p) glyd_ballot((p) != 0)
+#define __any_sync(mask, p) (glyd_ballot((p) != 0) != 0u)
+#define __all_sync(mask, p) (glyd_ballot((p) == 0) == 0u)
+#define __syncwarp(...) __syncwarp()
+#define GLYD_REDUCE(NAME, OP)                                                             \
+    template <class T> __device__ __forceinline__ T glyd_reduce_##NAME(T v) {             \
+        for (int o = 16; o > 0; o >>= 1) {                                                \
+            const T w = __shfl_xor(v, o, 32);                                             \
+            v = OP;                                                                       \
+        }                                                                                 \
+        return v;                                                                         \
+    }
+GLYD_REDUCE(add, v + w)
+GLYD_REDUCE(max, v > w ? v : w)
+GLYD_REDUCE(min, v < w ? v : w)
+#undef GLYD_REDUCE
+#define __reduce_add_sync(mask, v) glyd_reduce_add(v)
+#define __reduce_max_sync(mask, v) glyd_reduce_max(v)
+#define __reduce_min_sync(mask, v) glyd_reduce_min(v)
+// (the lanes of the warp that hold this one's value: a value a turn, its first lane's)
+template <class T> __device__ __forceinline__ unsigned glyd_match_any(T v) {
+    unsigned left = glyd_ballot(true), mine = 0;
+    while (left) {
+        const bool same = __shfl(v, __builtin_ctz(left), 32) == v;
+        const unsigned m = glyd_ballot(same);
+        if (same) mine = m;
+        left &= ~m;
+    }
+    return mine;
+}
+#define __match_any_sync(mask, v) glyd_match_any(v)
+#define GLYD_LANE() ((int)(__lane_id() & 31u))
+#define GLYD_SHFL(v, lane) __shfl(v, lane, 32)
+#else
 // The warp functions with a mask: one wave is the warp, every lane in it (HIP's own take 64-bit masks)
 #define __shfl_sync(mask, ...) __shfl(__VA_ARGS__)
 #define __shfl_xor_sync(mask, ...) __shfl_xor(__VA_ARGS__)
@@ -30,6 +80,32 @@ __device__ __forceinline__ __nv_bfloat162 __floats2bfloat162_rn(float lo, float 
 #define __reduce_max_sync(mask, v) __reduce_max_sync((unsigned long long)(mask), v)
 #define __reduce_min_sync(mask, v) __reduce_min_sync((unsigned long long)(mask), v)
 #define __match_any_sync(mask, v) ((unsigned)__match_any_sync((unsigned long long)(mask), v))
+#define GLYD_LANE() ((int)__lane_id())
+#define GLYD_SHFL(v, lane) __shfl(v, lane)
+#endif
+
+// CUDA's named barriers (bar.sync, bar.arrive), which AMD's GPUs have not: a count a barrier of the warps that have come, in shared memory. The one that waits
+// sleeps until its own turn's are all there; a block's waves are resident together, so the others go on meanwhile. The counts only grow, so a turn ends once.
+// A kernel that uses them calls glyd_bar_init first, every thread of the block.
+constexpr int GLYD_BARS = 16;
+__device__ __forceinline__ uint32_t* glyd_bars() {
+    __shared__ uint32_t come[GLYD_BARS];
+    return come;
+}
+__device__ __forceinline__ void glyd_bar_init() {
+    if (threadIdx.x < GLYD_BARS) glyd_bars()[threadIdx.x] = 0;
+    __syncthreads();
+}
+__device__ __forceinline__ uint32_t glyd_bar_come(int id) {
+    uint32_t before = 0;
+    __syncwarp();
+    if (GLYD_LANE() == 0) before = __hip_atomic_fetch_add(glyd_bars() + id, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_WORKGROUP);
+    return before;
+}
+__device__ __forceinline__ void glyd_bar_sync(int id, uint32_t warps) {
+    const uint32_t all = (GLYD_SHFL(glyd_bar_come(id), 0) / warps + 1) * warps;
+    while ((int32_t)(__hip_atomic_load(glyd_bars() + id, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_WORKGROUP) - all) < 0) __builtin_amdgcn_s_sleep(1);
+}
 
 // The cache-hinted loads as plain ones (and the read-only load of a bf16, which HIP's __ldg does not take)
 #define __ldcs(p) (*(p))
@@ -61,8 +137,6 @@ __device__ __forceinline__ void glyd_lds_put16(uint32_t a, uint4 v) {
 }
 
 // The tensor cores' warp operations (mma.sync, ldmatrix, movmatrix) as shuffles and FMAs
-#define GLYD_LANE() __lane_id()
-#define GLYD_SHFL(v, lane) __shfl(v, lane)
 #include "warp_emu.h"
 
 // Hopper's kernel parameters (TMA's tensor maps), for the declarations of its kernels alone: on AMD their bodies trap and the host never

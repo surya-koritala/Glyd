@@ -3388,7 +3388,7 @@ impl Dyn {
             }
         }
         // (the dense product's choice, by V8a's table: gpu_ops::dense_choice)
-        let (try_blas, may_own) = crate::gpu_ops::dense_choice(dev.cc, &want);
+        let (try_blas, may_own) = crate::gpu_ops::dense_choice(crate::vendor::like(dev.cc), &want);
         let blas = if decoding && try_blas { crate::ffi::Blas::find() } else { None };
         let own = decoding && may_own && (want == "own" || blas.is_none());
         // (the blocks' own matrices too: the experts')
@@ -3400,7 +3400,7 @@ impl Dyn {
         let hb_shapes: Vec<(usize, usize)> = big.mats.iter().filter_map(|m| if let Mat::Hb(h) = m { Some((h.rows, h.cols)) } else { None }).collect();
         let hbd = match hb_shapes.is_empty() {
             true => None,
-            false => Some(crate::hbd_mat::HbdKern::new(&dev, &hb_shapes, ch, dev.cc.0 >= 8 && crate::vendor::FOLDED)?),
+            false => Some(crate::hbd_mat::HbdKern::new(&dev, &hb_shapes, ch, crate::vendor::like(dev.cc).0 >= 8)?),
         };
         // the library's workspace: every row count a layer's product takes, the heads' at the rows they read, the draft model's at one row
         let mut shapes: Vec<(i64, i64, bool)> = packed.iter().map(|p| (p.pack.rows, p.pack.cols, p.pack.is_twelve())).collect();
