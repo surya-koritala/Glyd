@@ -24,10 +24,12 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
   thread, the hand-over through the computer's memory as between GPUs) and has run on four A10Gs: Qwen3.8-27B at penguin
   in the planner's four stages served four users at once, each reply the reply alone. How much faster the queue makes a
   long prompt on several GPUs is not measured.
-- Every layer across GPUs serves several users at once as stages do: each GPU holds every user's keys, values and states beside its share of the
-  weights (attention is not split), `serve --users N` holds as many as fit on every GPU (`fit` says where fewer), and each reply is the reply that request
-  gets alone across the GPUs. With its experts in the computer's memory it holds one. Held on small random models with two places of one GPU; on real
-  GPUs see below.
+- Every layer across GPUs serves several users at once as stages do. An attention whose heads share out runs by heads: each GPU
+  computes its own heads and holds their keys and values alone, so on two GPUs a user's cache is halved on each. The keys and values
+  of the other attentions (latent and compressed ones, one whose heads do not share out among the GPUs) and the recurrent states are
+  whole on every GPU. `serve --users N` holds as many as fit on every GPU (`fit` says where fewer), and each reply is the reply that
+  request gets alone across the GPUs. With its experts in the computer's memory it holds one. Held on small random models with two
+  places of one GPU; on real GPUs see below.
 - With layers split and one user, one GPU works at a time during decode. On datacenter GPUs that reach each other directly (A100, H100, B200), Kimi-K3
   and DeepSeek-V4 put every layer across all of them where no one GPU holds the model, so every GPU works on every token. The
   start checks two gathers of known values and refuses where the GPUs' writes to each other arrive wrong.
@@ -115,6 +117,10 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
 - A mixture of experts may be larger than the machines' GPUs together: each machine then keeps the experts of its own
   layers in its own memory and copies those a step asks for to its GPU. The plan counts each machine's memory apart: a
   machine with less of it gets fewer layers, and the experts need not fit in any one machine's.
+- Macs and NVIDIA machines can hold one model between them (a release at penguin, the lossless level, of a layout the Apple GPU
+  runs): the plan counts each machine's layers as its own GPU holds them, and the stages hand each other one tensor both can
+  read. The two kinds of GPU round their sums otherwise, so an answer can differ from one GPU's in its last bits; the plan
+  says so.
 - It answers as many requests at once as `--sessions` (1 or 2); each stage's memory is held once for all of them. One more
   request waits its turn (at most 16 waiting, for at most 60 s); past that it is answered 503 with `Retry-After`.
 - Every session has its own keys and values on every stage, for the whole context. Where the sessions asked do not all fit

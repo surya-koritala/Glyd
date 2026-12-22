@@ -141,6 +141,13 @@ approval code's boundary with its own before it approves, and each other machine
 plan's with its own; a mismatch (another build, or another config, on one machine) is
 refused with both machines named, before any stage starts.
 
+Macs and NVIDIA machines in one cluster are the exception: a Mac's stage hands on the residual
+alone and an NVIDIA machine's the residual and what the next layer adds to it. The engine's plan
+then says `boundary: residual`, every stage is launched with `rangeworker --boundary residual`,
+and what must agree between two machines is the residual tensor (its name and shape). Each
+machine's own GPU is still held to what its own engine describes. The two kinds of GPU round
+their sums otherwise, so these answers are not bit for bit one GPU's.
+
 Each other machine shows its GPU and asks before it sends its code, then shows the plan and asks
 before it serves its layers (`--yes` skips both). The first machine always asks for each other
 node's check before it approves it. Each machine runs only the stage its own operator confirmed.

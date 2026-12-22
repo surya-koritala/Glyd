@@ -16,12 +16,14 @@ pub mod experts;
 pub mod gemma4;
 pub mod glm;
 pub mod head;
+mod heads;
 pub mod hunyuan;
 pub mod images;
 pub mod inkling2;
 pub mod kimi;
 #[cfg(feature = "dev")]
 pub mod kindcheck;
+pub(crate) use heads::planned as planned_heads;
 pub mod kv12;
 mod kvhost;
 mod kvpages;
@@ -589,6 +591,12 @@ pub enum Op {
     Xielu {
         inter: usize,
         numbers: usize,
+    },
+    /// After an attention each GPU of a group runs for its own key-value heads (src/dynamic/heads.rs): Att's rows of this GPU's heads, `own` wide, gathered
+    /// into Att's rows of every head's, `whole` wide.
+    GatherHeads {
+        own: usize,
+        whole: usize,
     },
     /// Nothing (a model whose first operation is none)
     Nop,
@@ -1942,6 +1950,17 @@ fn load_part(
             ));
         }
     }
+    // (an attention whose heads share out among them: this GPU's heads' rows of its projection, their part of the cache: `heads::by_heads`)
+    let mut d = d;
+    let of_heads: Vec<Option<heads::Parts>> = match sl.filter(|_| !d.mats.is_empty()) {
+        Some(t) => {
+            let block: Vec<usize> =
+                d.mats.iter().map(|it| if crate::f8::released_shape_as(&ck, &it.members, &d.stored).is_some() { crate::f8::BLOCK } else { 64 }).collect();
+            heads::by_heads(&mut d, &t, &|k| block[k])
+        }
+        None => vec![None; d.mats.len()],
+    };
+    let d = d;
     let slice = |k: usize| sl.filter(|t| k != d.embed && t.slices(d.mats[k].rows, d.mats[k].cols));
     // (the layer whose operations multiply by each matrix: a layer in the computer's memory keeps its packed matrices there, src/dense_ram.rs)
     let mut layer_of: Vec<Option<usize>> = vec![None; d.mats.len()];
@@ -1960,6 +1979,12 @@ fn load_part(
     }
     let in_ram = |k: usize| layer_of[k].filter(|&l| placing.ram.in_ram(l));
     let one = |k: usize| -> Result<crate::weights::Packed> {
+        if let Some(parts) = &of_heads[k] {
+            let it = &d.mats[k];
+            let w = crate::weights::item_words_as(&ck, it, &d.stored)?;
+            let own: Vec<u16> = parts.iter().flat_map(|&(r0, rn)| &w[r0 * it.cols..(r0 + rn) * it.cols]).copied().collect();
+            return crate::weights::pack_words(&own, own.len() / it.cols, it.cols, level(k), &it.members.join(" + "));
+        }
         match slice(k) {
             // (a slice is of a Hub-format directory's matrix alone: `sl` is none for a saved one)
             Some(t) => {
@@ -2002,6 +2027,9 @@ fn load_part(
         }
     };
     let saved: Vec<bool> = (0..d.mats.len()).map(|k| coded[k].is_none() && as_f8(k).is_none() && held_as_saved(&d, k, &rows_of)).collect();
+    if let Some(k) = (0..d.mats.len()).find(|&k| saved[k] && of_heads[k].is_some()) {
+        return err(format!("{}: held as saved, whole, where its attention runs by heads across the GPUs", d.mats[k].members.join(" + ")));
+    }
     let mut packed: Vec<Option<PackBuf>> = (0..d.mats.len()).map(|_| None).collect();
     let mut hosted: Vec<Option<crate::weights::Packed>> = (0..d.mats.len()).map(|_| None).collect();
     let mut f8s: Vec<Option<crate::f8::F8Mat>> = (0..d.mats.len()).map(|_| None).collect();
@@ -2011,10 +2039,12 @@ fn load_part(
     // (the names the packed matrices are kept by for the next engine, and which the last one left on this thread's GPU)
     let names: Vec<String> = (0..d.mats.len())
         .map(|k| {
-            crate::kept::name(&ck.dir, || match slice(k) {
+            // (with the rows this GPU has of it: a slice of them, or its heads')
+            crate::kept::name(&ck.dir, || match (&of_heads[k], slice(k)) {
                 _ if in_ram(k).is_some() => String::new(),
-                Some(t) => format!("{} {} {}/{}", d.mats[k].members.join(" + "), level(k).name(), t.rank, t.n),
-                None => format!("{} {}", d.mats[k].members.join(" + "), level(k).name()),
+                (Some(parts), _) => format!("{} {} rows {parts:?}", d.mats[k].members.join(" + "), level(k).name()),
+                (None, Some(t)) => format!("{} {} {}/{}", d.mats[k].members.join(" + "), level(k).name(), t.rank, t.n),
+                (None, None) => format!("{} {}", d.mats[k].members.join(" + "), level(k).name()),
             })
         })
         .collect();
@@ -2022,9 +2052,17 @@ fn load_part(
     let read = |k: usize| -> Result<Read> {
         match as_f8(k) {
             Some((rows, cols)) => {
-                let (r0, rn) = f8_rows(k, rows)?;
-                let (q, sc) = crate::f8::released_as(&ck, &d.mats[k].members, (r0, rn), &d.stored)?;
-                Ok(Read::F8 { q, sc, rows: rn, cols, whole: rows })
+                let parts = match &of_heads[k] {
+                    Some(p) => p.clone(),
+                    None => vec![f8_rows(k, rows)?],
+                };
+                let (mut q, mut sc) = (Vec::new(), Vec::new());
+                for &at in &parts {
+                    let (bytes, scales) = crate::f8::released_as(&ck, &d.mats[k].members, at, &d.stored)?;
+                    q.extend(bytes);
+                    sc.extend(scales);
+                }
+                Ok(Read::F8 { q, sc, rows: parts.iter().map(|p| p.1).sum(), cols, whole: rows })
             }
             None if there[k] => Ok(Read::Kept),
             None => one(k).map(Read::Packed),
@@ -2043,14 +2081,18 @@ fn load_part(
             Read::F8 { q, sc, rows, cols, whole } => {
                 let lib = lib.as_ref().ok_or_else(|| Error("an FP8 matrix with no library to pack it".into()))?;
                 let mut m = crate::f8::F8Mat::pack(dev, lib, &q, &sc, rows, cols, cfg!(feature = "dev"))?;
-                if rows < whole {
+                if of_heads[k].is_some() {
+                    m.heads_of = whole;
+                } else if rows < whole {
                     m.tp_rows = whole;
                 }
                 f8s[k] = Some(m);
                 return Ok(());
             }
         };
-        if slice(k).is_some() {
+        if of_heads[k].is_some() {
+            b.heads_of = d.mats[k].rows;
+        } else if slice(k).is_some() {
             b.tp_rows = d.mats[k].rows;
         }
         packed[k] = Some(b);
@@ -2613,6 +2655,39 @@ pub(crate) fn state_words(d: &ModelDesc) -> String {
 /// (src/dynamic/range.rs) describes before it loads a weight.
 pub fn boundary_of(d: &ModelDesc) -> Vec<(Slot, usize)> {
     handed_over(d)
+}
+
+/// What a stage of `d` hands on where it hands on the residual alone, as a Mac's does (src/dynamic/range.rs `--boundary residual`, #200); None where its layers
+/// hand each other more than that, or read the pass's token ids.
+///
+/// Two shapes: a layer that leaves its last output for the next to add (`Op::NormAdd`, as the description's end), so the residual is their sum, which the
+/// next layer's norm then reads rounded; and one that has made its every add when it ends and begins with its norm of the residual, which is all the next
+/// layer reads of it: the residual as it is.
+pub fn residual_alone(d: &ModelDesc) -> Option<Alone> {
+    let slots = handed_over(d);
+    let (&(first, hidden), rest) = slots.split_first()?;
+    if first != Slot::X || d.layers.len() < 2 || reads_tokens(d, (0, d.layers.len())) {
+        return None;
+    }
+    let begins = |f: &dyn Fn(&Op) -> bool| d.layers.iter().skip(1).all(|ops| ops.first().is_some_and(f));
+    let rest_w = rest.iter().map(|x| x.1).sum();
+    if let ([(y, w)], Some((_, of, _))) = (rest, d.final_norm) {
+        let adds = |op: &Op| matches!(op, Op::NormAdd { y: of, .. } if of == y);
+        return (*w == hidden && of == *y && begins(&adds)).then_some(Alone { hidden, rest: rest_w, sum: true });
+    }
+    let norms = |op: &Op| matches!(op, Op::RmsNorm { x: Slot::X, y: Slot::H, .. });
+    let ends = d.layers[..d.layers.len() - 1].iter().all(|ops| matches!(ops.last(), Some(Op::GatedResidual { .. } | Op::Add { .. })));
+    let own = rest.iter().all(|x| matches!(x.0, Slot::H | Slot::D | Slot::O));
+    (own && d.final_norm.is_none() && begins(&norms) && ends).then_some(Alone { hidden, rest: rest_w, sum: false })
+}
+
+/// The residual a stage hands on alone (`residual_alone`): its width, the width of the slots left out, and whether it is the sum of the two (else the
+/// residual as it is, the slots left out read by no layer after the cut).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Alone {
+    pub hidden: usize,
+    pub rest: usize,
+    pub sum: bool,
 }
 
 /// Whether a stage of `d` holding `layers`, after the first, reads the pass's token ids (`stage_rows`: an n-gram embedding's rows, a hash-routed block of
@@ -3279,7 +3354,8 @@ impl Dyn {
         let (pos, st, lse) = (Buf::zeroed(4 * ch)?, Buf::zeroed(16)?, Buf::zeroed(4)?);
         let part = Buf::zeroed(rows_out * heads.max(1) * attn::SPLITS * (dmax + 2) * 4)?;
         let attns = || ops().filter_map(|op| if let Op::Attn(a) = op { Some(a) } else { None });
-        let ldec = attn::LibDecode::new(&lib, attns(), ch, rows_out.max(VERIFY_ROWS), ctx)?;
+        let every = d.layers.iter().flatten().filter_map(|op| if let Op::Attn(a) = op { Some(a) } else { None });
+        let ldec = attn::LibDecode::new(&lib, attns(), every, ch, rows_out.max(VERIFY_ROWS), ctx)?;
         // (one scratch for all the mixture-of-experts layers, made for a chunk's rows of a layer of each shape among them: in most families they are alike
         // and the first is all of them; Ling's differ by layer, a SwiGLU limit on some, and a layer with one has an activation of its own kernel, whose rows
         // a scratch made for a layer without one does not hold)
@@ -3383,7 +3459,7 @@ impl Dyn {
         // (exact replies: a prompt's rows take the prompt kernel's tile at every length, the head's too)
         if rows::exact() {
             for p in packed.iter().copied().chain(big.mats[d.lm].packed_opt()) {
-                need = need.max(crate::fold::tile_workspace(&p.pack)?.unwrap_or(0));
+                need = need.max(crate::fold::even_room(p.whole_rows(), p.pack.cols as usize));
             }
         }
         let ws = Buf::zeroed(need)?;
@@ -3783,7 +3859,7 @@ impl Dyn {
     }
 
     fn skinny_takes(&self, p: &PackBuf, m: usize) -> bool {
-        self.skinny_on && (1..=16).contains(&m) && p.pack.rows >= 2048 && crate::skinny::SkinnyKern::takes(&p.pack)
+        self.skinny_on && (1..=16).contains(&m) && p.whole_rows() >= 2048 && crate::skinny::SkinnyKern::takes(&p.pack)
     }
 
     /// The L2 prefetch of `kib` KiB of each first-wave block of `p` (where `lin` takes it skinny) and the spare blocks of `threads` that issue it (GLY-312).
@@ -3812,18 +3888,16 @@ impl Dyn {
             Mat::F8(f) => return f.linear(&self.lib, x, m, y, self.ws.ptr, self.ws.bytes, self.done.ptr, s),
             Mat::Hb(h) => return self.hb_lin(h, x, m, y),
         };
-        if self.exact_rows() {
-            return self.lin_exact(p, x, m, y);
-        }
+        let own = |y: u64| if self.even_sums() { self.lin_exact(p, x, m, y) } else { self.lin_whole(p, x, m, y) };
         // (this GPU's slice of the rows: its product, then every GPU's slices gathered into y: src/dynamic/tp.rs)
         if p.tp_rows > 0 {
             let c = tp::comm().ok_or_else(|| Error("a matrix sliced across GPUs, on a thread of no group of them".into()))?;
             let sl = p.pack.rows as usize;
             let t = c.temp(s, m * sl * 2)?;
-            self.lin_whole(p, x, m, t)?;
+            own(t)?;
             return c.gather(s, t, m, sl, y, p.tp_rows);
         }
-        self.lin_whole(p, x, m, y)
+        own(y)
     }
 
     /// `lin` of a dense model's matrix at the hummingbird level (src/hbd_mat.rs): the few-token product, in launches of 16 tokens; a prompt's chunk the
@@ -3858,43 +3932,34 @@ impl Dyn {
         crate::hb_dense::record(k, &it.members, m, &sq)
     }
 
-    /// `lin` where replies are exact (`rows::exact`): each row by the kernel of what it is, in launches whose plan no row count changes. The pass's leading rows that
-    /// decode (`dec`) in launches of at most `EXACT_ROWS` rows of the step product (`lin_whole` at those sizes: the skinny product or the library's step kernel, which
-    /// give a row the same bits at 1 to 16 rows, `roundcheck`); the rows after them, a prompt's, in tiles of the prompt kernel (`fold::tile_linear`: one tile a launch),
-    /// or where the matrix has no prompt kernel (`fold::tile_takes`, the matrix's own matter) by the step product too. Never the decoded matrix's dense product, whose
-    /// tile is picked by the rows.
-    unsafe fn lin_exact(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
-        if p.tp_rows > 0 {
-            return err(rows::EXACT_ONE_GPU);
-        }
-        let (wp, wb) = self.exact_ws()?;
-        let (s, xs, ys) = (self.dev.stream, (p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
-        let dec = self.dec.get().min(m);
-        let tiles = crate::fold::tile_takes(&p.pack);
-        let mut at = 0;
-        while at < m {
-            let prompt = at >= dec && tiles;
-            let most = if prompt { crate::fold::TILE as usize } else { rows::EXACT_ROWS };
-            let n = most.min(if at < dec { dec - at } else { m - at });
-            let (xa, ya) = (x + at as u64 * xs, y + at as u64 * ys);
-            if prompt {
-                if !crate::fold::tile_linear(&p.pack, xa, n as i64, ya, wp, wb, self.done.ptr, s)? {
-                    return err(format!(
-                        "exact replies: a product of {} by {} was not taken by the prompt kernel's tile ({n} rows, a workspace of {} bytes)",
-                        p.pack.rows, p.pack.cols, wb
-                    ));
-                }
-            } else if self.skinny_takes(p, n) {
-                self.skinny.gemv(s, &p.pack, xa, ya, n)?;
-            } else {
-                self.lib.linear(&p.pack, xa, n as i64, ya, self.ws.ptr, self.ws.bytes, self.done.ptr, s)?;
-            }
-            at += n;
-        }
-        Ok(())
+    /// Whether this engine's dense products add a row's sum as the whole matrix's row blocks all do (`lin_exact`): where replies are exact, held either way, and in an
+    /// embedding's pass.
+    fn even_sums(&self) -> bool {
+        rows::exact() || self.exact_pass.get()
     }
 
-    /// The workspace of `lin_exact`'s tiles: the engine's own where exact replies are on (sized for them at the start), else the larger of it and what the
+    /// `lin` where replies are exact (`rows::exact`), of a packed matrix as it is (a slice of one: its rows alone): each row by the kernel of what it is, in launches
+    /// whose plan no row count changes. The pass's leading rows that decode (`dec`) in launches of at most `EXACT_ROWS` rows of the step product (the skinny product,
+    /// or `fold::row_linear`), which give a row the same bits at 1 to 16 rows (`roundcheck`); the rows after them, a prompt's, in tiles of the prompt kernel
+    /// (`fold::tile_linear`: every tile cut alike), or where the matrix has no prompt kernel (`fold::tile_takes`, the matrix's own matter) by the step product too.
+    /// Never the decoded matrix's dense product, whose tile is picked by the rows. Every one of them cuts a sum over the columns alike in every row block of the whole matrix,
+    /// not by the rows of the matrix this GPU holds: a matrix sliced across GPUs of one model gives the bits it gives on one.
+    unsafe fn lin_exact(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
+        let (ws, whole) = (self.exact_ws()?, p.whole_rows());
+        let (s, xs, ys) = (self.dev.stream, (p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
+        let dec = self.dec.get().min(m);
+        let mut at = 0;
+        // (the rows that decode by the few-token kernel where it takes the matrix)
+        while at < m && self.skinny_takes(p, 1) && (at < dec || !crate::fold::tile_takes(&p.pack)) {
+            let n = rows::EXACT_ROWS.min(if at < dec { dec - at } else { m - at });
+            self.skinny.gemv(s, &p.pack, x + at as u64 * xs, y + at as u64 * ys, n)?;
+            at += n;
+        }
+        let (xa, ya) = (x + at as u64 * xs, y + at as u64 * ys);
+        crate::fold::even_linear(&self.lib, &p.pack, whole, xa, m - at, dec.saturating_sub(at), ya, ws, self.done.ptr, s)
+    }
+
+    /// The workspace of `lin_exact`'s products: the engine's own where exact replies are on (sized for them at the start), else the larger of it and what the
     /// model's matrices' tiles take, made once (an embedding pass's, `exact_pass`).
     fn exact_ws(&self) -> Result<(u64, usize)> {
         if rows::exact() {
@@ -3905,7 +3970,7 @@ impl Dyn {
         }
         let mut need = 0;
         for p in self.big.mats.iter().filter_map(Mat::packed_opt) {
-            need = need.max(crate::fold::tile_workspace(&p.pack)?.unwrap_or(0));
+            need = need.max(crate::fold::even_room(p.whole_rows(), p.pack.cols as usize));
         }
         let _ = self.exact_ws.set(if need > self.ws.bytes { Some(Buf::zeroed(need)?) } else { None });
         self.exact_ws()
@@ -3932,7 +3997,7 @@ impl Dyn {
     /// Whether a product of `m` rows decodes the matrix and multiplies dense (ModelDesc::decoded, where the model has that way: `decodes`), as Qwen3.5's engine.
     fn decoded_way(&self, p: &PackBuf, m: usize) -> Result<bool> {
         // (exact replies: never, the dense product's tile is picked by the pass's rows)
-        if (self.blas.is_none() && !self.own) || self.exact_rows() {
+        if (self.blas.is_none() && !self.own) || self.even_sums() {
             return Ok(false);
         }
         Dyn::decodes(&self.lib, self.gpu_code, self.decode_from, p, m)
@@ -4635,6 +4700,13 @@ impl Dyn {
                 self.kmoe.xielu(s, p.slot(Slot::Gu), p.slot(Slot::M), p.small[numbers].ptr, n, inter)?;
                 self.mark("MLP: xIELU")
             }
+            Op::GatherHeads { own, whole } => {
+                let c = tp::comm().ok_or_else(|| Error("an attention by heads across GPUs, on a thread of no group of them".into()))?;
+                let (t, y) = (c.temp(s, n * own * 2)?, p.slot(Slot::Att));
+                copy_d2d_async(t, y, n * own * 2, s)?;
+                c.gather(s, t, n, own, y, whole)?;
+                self.mark("attention: the heads' outputs gathered")
+            }
             Op::Nop => Ok(()),
             Op::Deep { set, last } => {
                 // (the model's own rows alone, and only where its images are open: else nothing is queued)
@@ -5190,7 +5262,9 @@ impl Dyn {
         // (the last stage's head rows: their candidates and sums are made of them when asked, as of one GPU's step's: `Split::top`, `Split::mass`)
         self.cands.fresh(if self.stage.last { head } else { 0 });
         self.dev.sync()?;
-        let one = n == 1 && self.graph.is_some() && !self.verifying.get();
+        // (exact replies: a prompt's chunk of one token is a prompt's row, not the step the graph holds: `stage_chunk` says which)
+        let step = self.dec.get() > 0 || !self.even_sums();
+        let one = n == 1 && step && self.graph.is_some() && !self.verifying.get();
         if one {
             self.st.write(0, &[at as i32])?;
         } else {

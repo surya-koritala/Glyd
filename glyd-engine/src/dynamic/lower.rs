@@ -8859,6 +8859,13 @@ mod tests {
             };
             let got: Vec<Slot> = handed_over(&d).into_iter().map(|x| x.0).collect();
             assert_eq!(got, want, "{}", d.family);
+            // (the residual alone, a Mac's stages' form: the sum where the next layer adds one slot to it, the residual where every add is made; #200)
+            let alone = super::super::residual_alone(&d);
+            let (adds, others) = (matches!(d.layers[1].first(), Some(Op::NormAdd { .. })), handed_over(&d)[1..].iter().map(|x| x.1).sum::<usize>());
+            match alone {
+                Some(a) => assert_eq!((a.sum, a.hidden, a.rest), (adds, d.hidden, others), "{}", d.family),
+                None => assert!(!adds || super::super::reads_tokens(&d, (0, d.layers.len())), "{}: {:?}", d.family, d.layers[1].first()),
+            }
             for (l, ops) in d.layers.iter().enumerate().skip(1).filter(|(_, o)| !o.is_empty()) {
                 match ops[0] {
                     Op::NormAdd { y, .. } => assert_eq!(got, [X, y], "{} layer {l}", d.family),

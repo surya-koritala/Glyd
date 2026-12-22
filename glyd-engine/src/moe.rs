@@ -2794,19 +2794,27 @@ impl MoeLayer {
     }
 }
 
-/// y [t, rows] = x [t, cols] by a pack, its slices gathered across the GPUs where it is this GPU's slice of the rows (src/dynamic/tp.rs).
+/// y [t, rows] = x [t, cols] by a pack, its slices gathered across the GPUs where it is this GPU's slice of the rows (src/dynamic/tp.rs). Where replies are exact,
+/// with its sums cut as the whole matrix's are (`fold::even_linear`), a slice's bits the whole matrix's.
 ///
 /// # Safety
 /// As `MoeLayer::route`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn linear_tp(lib: &Lib, p: &PackBuf, x: u64, t: usize, y: u64, ws: &Buf, done: &Buf, s: Stream) -> Result<()> {
+    let own = |y: u64| {
+        if !crate::dynamic::exact() {
+            return lib.linear(&p.pack, x, t as i64, y, ws.ptr, ws.bytes, done.ptr, s);
+        }
+        let rows = if t <= crate::fold::ROW_MOST as usize { t } else { 0 };
+        crate::fold::even_linear(lib, &p.pack, p.whole_rows(), x, t, rows, y, (ws.ptr, ws.bytes), done.ptr, s)
+    };
     if p.tp_rows == 0 {
-        return lib.linear(&p.pack, x, t as i64, y, ws.ptr, ws.bytes, done.ptr, s);
+        return own(y);
     }
     let c = crate::dynamic::tp::comm().ok_or_else(|| crate::ffi::Error("a matrix sliced across GPUs, on a thread of no group of them".into()))?;
     let sl = p.pack.rows as usize;
     let tmp = c.temp(s, t * sl * 2)?;
-    lib.linear(&p.pack, x, t as i64, tmp, ws.ptr, ws.bytes, done.ptr, s)?;
+    own(tmp)?;
     c.gather(s, tmp, t, sl, y, p.tp_rows)
 }
 
@@ -3179,6 +3187,11 @@ impl MoeScratch {
                         )?),
                     });
                 }
+                if crate::dynamic::exact() {
+                    for p in [&sx.up, &sx.down] {
+                        beside = beside.max(crate::fold::even_room(p.whole_rows(), p.pack.cols as usize));
+                    }
+                }
             }
         }
         let mut sc = MoeScratch::sized(dev, lib, &shapes, max_tokens, f8)?;
@@ -3236,6 +3249,10 @@ impl MoeScratch {
             for d in &z.dense {
                 need = need.max(lib.linear_workspace(false, d[1], d[2], t)?).max(lib.linear_workspace(true, d[1], d[2], t)?);
             }
+        }
+        // (exact replies: `linear_tp`'s products cut alike in every row block)
+        if crate::dynamic::exact() {
+            need = z.dense.iter().map(|d| crate::fold::even_room(d[1] as usize, d[2] as usize)).fold(need, usize::max);
         }
         Ok(MoeScratch {
             k: MoeKern::load(dev)?,

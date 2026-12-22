@@ -446,7 +446,11 @@ impl Dyn {
     /// A prompt chunk's rows through this stage of a model split across GPUs (`stage_rows`), and on the stage that drafts with a head of the model (the last) the
     /// head's rows of the chunk, as `prefill` hands them on one GPU (`draft_after_chunk`).
     pub fn stage_chunk(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
-        self.stage_rows(tokens, at, io, head)?;
+        // (a prompt's rows, as `prefill` says them: exact replies' kernels go by it, `Dyn::dec`)
+        self.dec.set(0);
+        let r = self.stage_rows(tokens, at, io, head);
+        self.dec.set(usize::MAX);
+        r?;
         // SAFETY: the stage's slots hold the chunk's rows (its pass just ran; `stage_rows` synchronized the stream).
         unsafe { self.draft_after_chunk(at, tokens, head > 0) }
     }

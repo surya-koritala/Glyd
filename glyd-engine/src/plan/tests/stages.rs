@@ -793,6 +793,9 @@ fn a_machine_of_several_gpus_is_one_placement() {
         assert!(sp.across && sp.nccl && sp.cuts.is_empty() && sp.devices == [0, 1, 2, 3], "{sp:?}");
         let text = placement_text(Some(c), &f.machine, f.shape.layers);
         assert!(text.contains("a slice of every layer (1/4 of the rows") && text.contains("gathered on every GPU by NCCL"), "{text}");
+        // (its attentions run by heads, #195: the four GPUs' keys and values are one GPU's, not four times them)
+        let of_all = c.load.as_ref().unwrap();
+        assert!(of_all.context == lp.context && of_all.users == lp.users && of_all.kv >= lp.kv && of_all.kv < 2 * lp.kv, "{} against {}", of_all.kv, lp.kv);
         let l = Launch::of(&q27, c, &f.machine).unwrap();
         assert!(l.serve.unwrap().ends_with(" --devices 0,1,2,3 --collectives nccl") && l.helm.is_none());
         let mut own = c.load.clone().unwrap();

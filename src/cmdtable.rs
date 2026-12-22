@@ -867,6 +867,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("block"),
     DevFlag::value("blocks"),
     DevFlag::value("bound"),
+    DevFlag::value("boundary"),
     DevFlag::value("box"),
     DevFlag::value("buf"),
     DevFlag::value("busy"),
