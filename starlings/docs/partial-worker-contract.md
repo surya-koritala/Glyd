@@ -59,7 +59,8 @@ borrowing bytes does not transfer cleanup ownership or authorize a native route.
 [pure wire control](evidence/GLY-185-borrowed-range-inputs.md).
 
 Approval binds the exact descriptor digest after excluding only request `id`,
-`ok`, process `pid` and `incarnation`, plus the existing `BoundaryContract`,
+`ok`, process `pid` and `incarnation`, and the computer's `topology` (its links'
+rates move on their own), plus the existing `BoundaryContract`,
 workload, payload and engine-byte limits. Each descriptor/prepare/status
 incarnation is checked locally. Opaque instance/session handles are never
 accepted from callers or reused across a broken connection. A new process
