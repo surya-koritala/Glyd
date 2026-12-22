@@ -12,7 +12,9 @@ For a release `vX.Y.Z`, on its GitHub release page:
 | File | What it is |
 |---|---|
 | `glyd-vX.Y.Z-PLATFORM.tar.gz`, `glyd-engine-vX.Y.Z-PLATFORM.tar.gz`, the wheels | the files themselves (`.sha256` beside each tarball, as before) |
-| `SHA256SUMS` and `SHA256SUMS-engine` | the SHA-256 of the compression program's tarballs and wheels, and of the engine's tarballs and Windows zip |
+| `glyd-core-vX.Y.Z-PLATFORM.tar.gz` | the engine with no GPU kernels in it, which the installers and `glyd update` take (from the release after 0.41.0) |
+| `glyd-backend-vX.Y.Z-PLATFORM-PACKAGE.tar.gz` | [a package of GPU kernels](backends.md), which that program fetches for the computer's GPU |
+| `SHA256SUMS` and `SHA256SUMS-engine` | the SHA-256 of the compression program's tarballs and wheels, and of the engine's tarballs, Windows zips and packages of kernels |
 | `FILE.sigstore.json` | a keyless [cosign](https://docs.sigstore.dev/) signature bundle for each tarball and for each `SHA256SUMS*` list |
 | `glyd-vX.Y.Z.cdx.json`, `glyd-engine-vX.Y.Z.cdx.json` | the same SBOM as CycloneDX JSON, for tools that read that form |
 | `glyd-vX.Y.Z.spdx.json`, `glyd-engine-vX.Y.Z.spdx.json` | an SBOM (SPDX 2.3) of the source the files were built from (the Rust crates in `Cargo.lock`) |
@@ -47,6 +49,10 @@ The identity is exact: the workflow (`release.yml`; `release-gpu.yml` for the en
 Or verify the list once and check the files against it: `cosign verify-blob` the same way on `SHA256SUMS` (and `SHA256SUMS-engine`), then `sha256sum -c SHA256SUMS --ignore-missing`.
 
 A file that was changed, or built by anything else, fails both: CI (`.github/workflows/ci.yml`, job `sign`) runs these commands on a test file, including a changed one that must fail.
+
+A package of GPU kernels has no `.sigstore.json` of its own: the signed `SHA256SUMS-engine` names it, and so does the program. The SHA-256 of
+each of its packages is written into the program when both are built, and it refuses a package that differs. Checking the program's signature
+checks its packages with it, on a computer with no network too.
 
 ## install.sh checks it for you
 

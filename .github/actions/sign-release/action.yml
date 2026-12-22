@@ -73,6 +73,8 @@ runs:
         cd "$DIR"
         for f in *.tar.gz *.zip "$SUMS"; do
           [ -e "$f" ] || continue
+          # (a package of GPU kernels is held to the SHA-256 in the program, which is signed; the signed list names it too: docs/backends.md)
+          case "$f" in glyd-backend-*) continue ;; esac
           cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
         done
         ls -l

@@ -28,6 +28,7 @@ macro_rules! tmark {
 }
 
 pub mod args;
+pub mod backend;
 pub mod batch;
 pub mod bench;
 pub mod broker;

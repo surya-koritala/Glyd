@@ -20,5 +20,6 @@ __pycache__/
 /docs/guide/src/api.md
 /docs/guide/src/service.md
 /docs/guide/src/tray.md
+/docs/guide/src/backends.md
 /docs/guide/src/config.md
 /docs/guide/src/day0-table.md

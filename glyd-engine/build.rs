@@ -147,14 +147,17 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NVCC12");
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_FATBIN_CACHE");
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_NVCC_THREADS");
-    // GLYD_ENGINE_FATBIN_CACHE=DIR: a fatbin found there (engine.fatbin, engine12.fatbin) is taken in place of compiling it, and one compiled is left there.
+    println!("cargo:rerun-if-env-changed=GLYD_ENGINE_CORE");
+    // GLYD_ENGINE_FATBIN_CACHE=DIR: a package's kernels found there (cuda13-ada.fatbin ...: `PACKAGES`) are taken in place of compiling them, and those compiled are left there.
     // The workflows key DIR's cache by the kernels' sources, this file and the toolkits, so a build whose kernels did not change skips nvcc; nothing else sets it.
     let cache = env::var_os("GLYD_ENGINE_FATBIN_CACHE").filter(|d| !d.is_empty()).map(PathBuf::from);
-    // GLYD_ENGINE_NVCC_THREADS=N: nvcc compiles N architectures at once (--threads N; each takes its own memory)
-    let threads = env::var("GLYD_ENGINE_NVCC_THREADS").ok().filter(|s| !s.trim().is_empty());
+    // GLYD_ENGINE_NVCC_THREADS=N: nvcc compiles N architectures at once (each takes its own memory)
+    let threads = env::var("GLYD_ENGINE_NVCC_THREADS").ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1).max(1);
+    // GLYD_ENGINE_CORE=1: the program without the kernels, which knows each package made with it by its sha256 and fetches the one its GPU takes (src/backend.rs)
+    let core = env::var_os("GLYD_ENGINE_CORE").is_some_and(|v| v == "1");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let out = out_dir.join("engine.fatbin");
-    std::fs::write(out_dir.join("engine12.fatbin"), b"").unwrap(); // (dev.rs embeds both; the second is empty unless NVCC12 built it)
+    let out = out_dir.join("engine.fatbin"); // (an AMD build's one)
+    println!("cargo:rustc-env=GLYD_KERNEL_SOURCES={}", sources_digest());
     let release = env::var_os("GLYD_ENGINE_RELEASE").is_some_and(|v| v == "1");
     if release && env::var_os("GLYD_ENGINE_LINEINFO").is_some() {
         panic!("GLYD_ENGINE_RELEASE=1 with GLYD_ENGINE_LINEINFO: a release build has no line information in its machine code");
@@ -162,6 +165,11 @@ fn main() {
     if env::var_os("GLYD_HIP").is_some_and(|v| v == "1") {
         println!("cargo:rustc-env=GLYD_ENGINE_SASS="); // (no NVIDIA machine code in an AMD build)
         hip(&out);
+        write_packages(
+            &out_dir,
+            &[Built { name: "hip-radeon".into(), toolkit: String::new(), archs: Vec::new(), ptx: 0, driver: 0, file: out.clone() }],
+            false,
+        );
         return;
     }
     // (WebAssembly, the guide's fit calculator: no GPU runs there, so no kernel is built for it, nvcc or none)
@@ -170,7 +178,7 @@ fn main() {
         if release {
             panic!("GLYD_ENGINE_RELEASE=1: no nvcc found (set NVCC or CUDA_HOME): a release build has its CUDA kernels");
         }
-        std::fs::write(&out, b"").unwrap();
+        write_packages(&out_dir, &[], false);
         println!("cargo:rustc-env=GLYD_ENGINE_SASS=");
         println!("cargo:rustc-cfg=no_kernels");
         if !wasm {
@@ -209,20 +217,18 @@ fn main() {
     // The binary's maps are aligned as the main fatbin's toolkit aligns them (cfg `tensor_map_128`), which a CUDA 12 fatbin's 64 divides; each nvcc's compile of
     // kernels/fold.cu holds its own cuda.h to the alignment said here for it (GLYD_TENSOR_MAP_ALIGN).
     let map_align = |nvcc: &Path| if major(nvcc) >= 13 { 128 } else { 64 };
-    // one fatbin of kernels/engine.cu by `nvcc` for `archs`: CUDA 13's compressed for size, CUDA 12's (`cuda12`) not compressed at all (a driver below CUDA 12.4 cannot read a
-    // compressed fatbin); the compute_89 PTX in a release build, and in a development build the compute_80 PTX
-    let fatbin = |nvcc: &Path, out: &Path, archs: &str, cuda12: bool| -> bool {
-        let name = out.file_name().expect("a fatbin's name");
-        if let Some(hit) = cache.as_ref().map(|c| c.join(name)).filter(|f| f.metadata().is_ok_and(|m| m.len() > 0)) {
-            std::fs::copy(&hit, out).unwrap_or_else(|e| panic!("{}: {e}", hit.display()));
-            println!("cargo:warning=glyd-engine: {} from GLYD_ENGINE_FATBIN_CACHE ({})", name.to_string_lossy(), hit.display());
-            return true;
+    // one package's kernels, kernels/engine.cu compiled by `nvcc` for `archs` (or as PTX): CUDA 13's compressed for size, CUDA 12's (`cuda12`) not compressed at all (a driver
+    // below CUDA 12.4 cannot read a compressed fatbin)
+    let compile = |nvcc: &Path, name: &str, codes: &[String], cuda12: bool| -> PathBuf {
+        let file = format!("{name}.fatbin");
+        let out = out_dir.join(&file);
+        if let Some(hit) = cache.as_ref().map(|c| c.join(&file)).filter(|f| f.metadata().is_ok_and(|m| m.len() > 0)) {
+            std::fs::copy(&hit, &out).unwrap_or_else(|e| panic!("{}: {e}", hit.display()));
+            println!("cargo:warning=glyd-engine: {name} from GLYD_ENGINE_FATBIN_CACHE ({})", hit.display());
+            return out;
         }
         let mut cmd = Command::new(nvcc);
-        if let Some(n) = &threads {
-            cmd.arg("--threads").arg(n.trim());
-        }
-        cmd.args(["-fatbin", "-O3", "-std=c++17", "--expt-relaxed-constexpr", "-o"]).arg(out);
+        cmd.args(["-fatbin", "-O3", "-std=c++17", "--expt-relaxed-constexpr", "-o"]).arg(&out);
         cmd.arg(format!("-DGLYD_TENSOR_MAP_ALIGN={}", map_align(nvcc)));
         if cfg!(windows) {
             // (MSVC says C++98 in `__cplusplus` whatever /std is, and cuda.h gives CUtensorMap its alignas only from C++11 on: without this a Windows compile
@@ -233,40 +239,89 @@ fn main() {
             cmd.arg("-lineinfo"); // (for a profiler: it makes the fatbin several times larger)
         }
         cmd.arg(if cuda12 { "--compress-mode=none" } else { "--compress-mode=size" });
-        for a in archs.split_whitespace() {
-            cmd.arg("-gencode").arg(format!("arch=compute_{a},code=sm_{a}"));
-        }
-        if release {
-            // (PTX for a GPU newer than these: the driver compiles it at load, where a release build would otherwise refuse the GPU)
-            cmd.arg("-gencode").arg("arch=compute_89,code=compute_89");
-        } else if archs.split_whitespace().any(|a| a == "80") {
-            // (a development build: the Ampere PTX, which a driver compiles for a GPU newer than these)
-            cmd.arg("-gencode").arg("arch=compute_80,code=compute_80");
+        for c in codes {
+            cmd.arg("-gencode").arg(c);
         }
         cmd.arg("kernels/engine.cu");
-        let ok = cmd.status().unwrap_or_else(|e| panic!("{}: {e}", nvcc.display())).success();
-        if let (true, Some(c)) = (ok, &cache) {
-            std::fs::create_dir_all(c).and_then(|_| std::fs::copy(out, c.join(name))).unwrap_or_else(|e| panic!("{}: {e}", c.display()));
+        if !cmd.status().unwrap_or_else(|e| panic!("{}: {e}", nvcc.display())).success() {
+            panic!("nvcc ({}) failed on kernels/engine.cu for {name}", nvcc.display());
         }
-        ok
+        if let Some(c) = &cache {
+            std::fs::create_dir_all(c).and_then(|_| std::fs::copy(&out, c.join(&file))).unwrap_or_else(|e| panic!("{}: {e}", c.display()));
+        }
+        out
+    };
+    // the packages of one toolkit: a generation's machine code each (`GENERATIONS`), and the PTX of a GPU newer than all of them, which the driver compiles at load
+    // (a release build: Ada's; a development build with Ampere's machine code: Ampere's)
+    let wanted = |nvcc: &Path, archs: &str, cuda12: bool| -> Vec<Built> {
+        let toolkit = major(nvcc);
+        let mut v: Vec<Built> = Vec::new();
+        for (generation, of) in GENERATIONS {
+            let here: Vec<&str> = archs.split_whitespace().filter(|a| of.contains(&number(a))).collect();
+            if !here.is_empty() {
+                // (Blackwell's code is CUDA 12.8's and later, which a driver of 12.8 loads; the others' a driver of 12.2)
+                let driver = if toolkit >= 13 {
+                    13000
+                } else if here.iter().any(|a| number(a) >= 100) {
+                    12080
+                } else {
+                    12020
+                };
+                v.push(Built {
+                    name: format!("cuda{toolkit}-{generation}"),
+                    toolkit: toolkit.to_string(),
+                    archs: here.iter().map(|a| a.to_string()).collect(),
+                    ptx: 0,
+                    driver,
+                    file: PathBuf::new(),
+                });
+            }
+        }
+        let ptx = if release {
+            89
+        } else if archs.split_whitespace().any(|a| a == "80") {
+            80
+        } else {
+            0
+        };
+        if ptx > 0 {
+            let driver = if toolkit >= 13 { 13000 } else { 12020 };
+            v.push(Built { name: format!("cuda{toolkit}-newer"), toolkit: toolkit.to_string(), archs: Vec::new(), ptx, driver, file: PathBuf::new() });
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let done = std::sync::Mutex::new(vec![PathBuf::new(); v.len()]);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(v.len()) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(b) = v.get(i) else { return };
+                    let codes: Vec<String> = match b.ptx {
+                        0 => b.archs.iter().map(|a| format!("arch=compute_{a},code=sm_{a}")).collect(),
+                        p => vec![format!("arch=compute_{p},code=compute_{p}")],
+                    };
+                    let file = compile(nvcc, &b.name, &codes, cuda12);
+                    done.lock().unwrap()[i] = file;
+                });
+            }
+        });
+        for (b, f) in v.iter_mut().zip(done.into_inner().unwrap()) {
+            b.file = f;
+        }
+        v
     };
     let primary12 = major(&nvcc) < 13;
-    if !fatbin(&nvcc, &out, &archs, primary12) {
-        panic!("nvcc failed on kernels/engine.cu");
-    }
+    let mut packages = wanted(&nvcc, &archs, primary12);
     if map_align(&nvcc) == 128 {
         println!("cargo:rustc-cfg=tensor_map_128");
     }
-    // the second fatbin, for drivers that report CUDA 12 (empty without NVCC12)
-    let out12 = out_dir.join("engine12.fatbin");
-    std::fs::write(&out12, b"").unwrap();
+    // the packages for drivers that report CUDA 12 (none without NVCC12)
     let mut kernels12 = primary12;
     if let Some(nvcc12) = env::var_os("NVCC12").map(PathBuf::from) {
         if major(&nvcc12) >= 13 {
             panic!("NVCC12={}: this nvcc is CUDA {}'s, not 12's", nvcc12.display(), major(&nvcc12));
         }
         let known12 = Command::new(&nvcc12).arg("--list-gpu-arch").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        // (Jetson Thor's sm_110 is CUDA 13's alone, and a driver that reports CUDA 12 runs no Thor: the CUDA 12 fatbin leaves it out)
+        // (Jetson Thor's sm_110 is CUDA 13's alone, and a driver that reports CUDA 12 runs no Thor: the CUDA 12 packages leave it out)
         const CUDA13_ONLY: &[&str] = &["110"];
         let wanted12: Vec<&str> = archs.split_whitespace().filter(|a| !CUDA13_ONLY.contains(&a.trim_end_matches(|c| c == 'a' || c == 'f'))).collect();
         // (Blackwell's code needs CUDA 12.8: the build refuses an older one, as the CUDA 13 build refuses an nvcc without it)
@@ -278,14 +333,81 @@ fn main() {
                 wanted12.iter().filter(|a| !archs12.contains(a)).copied().collect::<Vec<_>>().join(", ")
             );
         }
-        if !fatbin(&nvcc12, &out12, &archs12.join(" "), true) {
-            panic!("nvcc ({}) failed on kernels/engine.cu", nvcc12.display());
+        if !primary12 {
+            packages.extend(wanted(&nvcc12, &archs12.join(" "), true));
         }
         kernels12 = true;
     }
     if kernels12 {
         println!("cargo:rustc-cfg=kernels12");
     }
+    write_packages(&out_dir, &packages, core);
     // the machine code the binary carries, which the refusal of a GPU it has no code for says
     println!("cargo:rustc-env=GLYD_ENGINE_SASS={}", archs.split_whitespace().map(|a| format!("sm_{a}")).collect::<Vec<_>>().join(" "));
+}
+
+/// The GPU generations a package of kernels is made for: its name, and the compute capabilities of its machine code.
+const GENERATIONS: &[(&str, &[u32])] =
+    &[("turing", &[75]), ("ampere", &[80, 86, 87]), ("ada", &[89]), ("hopper", &[90]), ("blackwell", &[100, 103, 110, 120, 121])];
+
+/// The number of an architecture as nvcc names it (`90a`: 90).
+fn number(arch: &str) -> u32 {
+    arch.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap_or(0)
+}
+
+/// A package of kernels built: its name (`cuda13-ada`), the toolkit's major version, the machine code in it (or the PTX: `ptx`), the oldest driver that loads it (the CUDA version it
+/// reports) and the file.
+struct Built {
+    name: String,
+    toolkit: String,
+    archs: Vec<String>,
+    ptx: u32,
+    driver: i32,
+    file: PathBuf,
+}
+
+/// The table of the packages made with this build, `MADE` in OUT_DIR/packages.rs (src/backend.rs includes it): each with its kernels in the program or, in a `core` build, its sha256
+/// and size alone.
+fn write_packages(out_dir: &Path, packages: &[Built], core: bool) {
+    use sha2::Digest as _;
+    let mut t = String::from("pub static MADE: &[Made] = &[\n");
+    for b in packages {
+        let bytes = std::fs::read(&b.file).unwrap_or_else(|e| panic!("{}: {e}", b.file.display()));
+        let sha: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let archs: Vec<String> = b.archs.iter().map(|a| number(a).to_string()).collect();
+        let image = if core { "&[]".to_string() } else { format!("include_bytes!({:?})", b.file.display().to_string()) };
+        t.push_str(&format!(
+            "    Made {{ name: {:?}, toolkit: {:?}, archs: &[{}], ptx: {}, driver: {}, sha256: {sha:?}, size: {}, image: {image} }},\n",
+            b.name,
+            b.toolkit,
+            archs.join(", "),
+            b.ptx,
+            b.driver,
+            bytes.len()
+        ));
+    }
+    t.push_str("];\n");
+    t.push_str(&format!("/// Whether this program was built without its kernels (GLYD_ENGINE_CORE=1).\npub const CORE: bool = {core};\n"));
+    std::fs::write(out_dir.join("packages.rs"), t).unwrap();
+}
+
+/// The sha256 of the kernels' sources (the files' names and bytes, in order of name), which a package's manifest names.
+fn sources_digest() -> String {
+    use sha2::Digest as _;
+    let mut files: Vec<PathBuf> = ["kernels", "../gpu"]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "cu" || x == "h"))
+        .collect();
+    files.sort_by_key(|p| p.file_name().map(|n| n.to_owned()));
+    let mut h = sha2::Sha256::new();
+    for f in &files {
+        let bytes = std::fs::read(f).unwrap_or_default();
+        h.update(f.file_name().unwrap_or_default().to_string_lossy().as_bytes());
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(&bytes);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }

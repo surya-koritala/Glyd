@@ -22,6 +22,7 @@
 - [API reference](api.md)
 - [The background service](service.md)
 - [The icon in the menu bar](tray.md)
+- [Packages of GPU kernels](backends.md)
 - [The config file](config.md)
 - [Models](models.md)
 - [The model catalog](catalog.md)

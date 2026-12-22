@@ -26,6 +26,7 @@ glyd engine 0.36.1
   CPU           AMD Ryzen 7 7800X3D 8-Core Processor, 16 threads
   GPU           NVIDIA GeForce RTX 4080 SUPER (compute capability 8.9), 15.0 GiB free of 16.0 GiB; the driver runs CUDA 13.0
   driver        CUDA 13.0, the engine needs CUDA 13.0 (driver 580 or newer)
+  kernels       cuda13-ada, worth 105 here, loaded and run; after it cuda12-ada 100, cuda13-ampere 61, cuda12-ampere 56, cuda13-newer 15, cuda12-newer 10
   layout        mma (the default here: Ada: mma, the smallest layout, is as fast as mma12 (measured)); --layout mma12 for the other
   GPU library   none: the engine runs its own kernels
   cuBLAS        found (/usr/lib/libcublas.so.13): long prompts run through it
@@ -81,6 +82,13 @@ A line with no label, printed under `GPU` only when the GPU's compute capability
 
 The CUDA version the driver runs and the one the engine's kernels need. A problem (counted) when the line starts with
 `too old:`. Fix: update the NVIDIA driver to the version the line names (on Ubuntu `sudo ubuntu-drivers install`, then reboot).
+
+## kernels (`kernels`)
+
+The package of GPU kernels this GPU runs, what it is worth here, and the ones that would come after it ([Packages of GPU
+kernels](backends.md)). Each package is asked in a process of its own, loaded on the GPU and one of its kernels run, so one that
+crashes the driver takes nothing else with it: it is named here with what happened. With several GPUs there is a line for each.
+A failure when none runs. Fix: `glyd backend fetch`; `glyd backend list` says what each package lacks here.
 
 ## WDDM (`wddm`)
 

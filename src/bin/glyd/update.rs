@@ -237,6 +237,11 @@ pub fn assets(v: &Version, os: &str, arch: &str, engine: bool) -> Result<Vec<Ass
     })
 }
 
+/// The engine's bundle `a` without its GPU kernels (`glyd-core-*` for `glyd-engine-*`), which a release after 0.41.0 has beside it; None for another file.
+pub fn core_of(a: &Asset) -> Option<Asset> {
+    a.name.strip_prefix("glyd-engine-").map(|rest| Asset { name: format!("glyd-core-{rest}"), ..a.clone() })
+}
+
 /// The sha256 a release's list of sums (SHA256SUMS: `HASH  NAME` a line, `*NAME` for a binary file) gives `name`, in small letters.
 pub fn sum_of(sums: &str, name: &str) -> Option<String> {
     sums.lines().find_map(|l| {
@@ -974,7 +979,8 @@ mod online {
         let at = w.join(format!("v{}", v.text));
         std::fs::create_dir_all(&at).map_err(|e| format!("could not make {}: {e}", at.display()))?;
         let mut sums: Vec<(&str, String)> = Vec::new();
-        for a in files {
+        let mut files = files.to_vec();
+        for a in files.iter_mut() {
             let list_at = at.join(a.sums);
             if !sums.iter().any(|(n, _)| *n == a.sums) {
                 if !list_at.is_file() {
@@ -983,6 +989,10 @@ mod online {
                 sums.push((a.sums, std::fs::read_to_string(&list_at).map_err(|e| format!("{}: {e}", list_at.display()))?));
             }
             let list = &sums.iter().find(|(n, _)| *n == a.sums).expect("read above").1;
+            // (the engine without its GPU kernels, where the release has it: this GPU's are fetched below; docs/backends.md)
+            if let Some(core) = core_of(a).filter(|c| sum_of(list, &c.name).is_some()) {
+                *a = core;
+            }
             let want = sum_of(list, &a.name).ok_or_else(|| {
                 remove_any(&list_at);
                 format!("release {}'s {} does not list {}: nothing was changed", v.text, a.sums, a.name)
@@ -1014,7 +1024,7 @@ mod online {
         let new = at.join("new");
         remove_any(&new);
         std::fs::create_dir_all(&new).map_err(|e| e.to_string())?;
-        let laid = lay_out(&at, files, &new, exe);
+        let laid = lay_out(&at, &files, &new, exe);
         for i in 0..files.len() {
             remove_any(&at.join(format!("x{i}")));
         }
@@ -1022,6 +1032,13 @@ mod online {
         let said = version_of(&new.join(exe)).ok_or_else(|| format!("the new glyd does not start on this computer ({exe} --version): nothing was changed"))?;
         if said != *v {
             return Err(format!("the release's glyd says it is {}, not {}: nothing was changed", said.text, v.text));
+        }
+        // (this GPU's kernels for the new glyd, now, so that putting it in place asks nothing of the network: it fetches and checks its own)
+        if files.iter().any(|a| a.name.starts_with("glyd-core-")) {
+            let ok = Command::new(new.join(exe)).args(["backend", "fetch"]).status().is_ok_and(|s| s.success());
+            if !ok {
+                return Err("this GPU's kernels for the new glyd could not be fetched (above): nothing was changed".to_string());
+            }
         }
         mark(w, v)
     }
@@ -1914,6 +1931,68 @@ mod tests {
             assert_eq!(update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Install, &off, &web, &folder, sys), Ok(0));
             assert_eq!(at(), "0.36.2");
             assert_eq!(folders(&cli), ["cli", "cli.previous"]);
+        }
+
+        /// #160: a release that has the engine without its GPU kernels beside the whole one: the smaller is taken, and the new program fetches this GPU's kernels
+        /// before anything of the install is changed (here it writes down that it was asked). Where they cannot be fetched the install is as it was. A release
+        /// that has the whole one alone is taken as before.
+        #[cfg(unix)]
+        #[test]
+        fn a_release_with_the_kernels_apart_is_taken_with_this_gpus_alone() {
+            use std::os::unix::fs::PermissionsExt;
+            let t = Tmp::new("core");
+            let w = t.0.join("release");
+            std::fs::create_dir_all(&w).unwrap();
+            let asked = t.0.join("asked");
+            // the engine's tarball of `kind` (engine, core): a glyd that says `version`, and writes down each `glyd backend fetch` with who it is
+            let bundle = |kind: &str, version: &str, fetched: i32| {
+                let name = format!("glyd-{kind}-v{version}-linux-x86_64");
+                let d = w.join(&name);
+                std::fs::create_dir_all(&d).unwrap();
+                let body = format!(
+                    "#!/bin/sh\nif [ \"$1 $2\" = 'backend fetch' ]; then echo '{kind} {version}' >> '{}'; exit {fetched}; fi\necho 'glyd {version}'\n",
+                    asked.display()
+                );
+                std::fs::write(d.join("glyd"), body).unwrap();
+                std::fs::set_permissions(d.join("glyd"), std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::write(d.join("LICENSE"), "license").unwrap();
+                let file = format!("{name}.tar.gz");
+                assert!(std::process::Command::new("tar").arg("-czf").arg(w.join(&file)).arg("-C").arg(&w).arg(&name).status().unwrap().success());
+                (file.clone(), std::fs::read(w.join(&file)).unwrap())
+            };
+            let mut files = Vec::new();
+            for (v, core) in [("0.41.0", None), ("0.42.0", Some(0)), ("0.43.0", Some(1))] {
+                let mut codec = vec![tarball(&w, v, "linux-x86_64")];
+                let mut engine = vec![bundle("engine", v, 0)];
+                engine.extend(core.map(|c| bundle("core", v, c)));
+                for (list, of) in [("SHA256SUMS", &mut codec), ("SHA256SUMS-engine", &mut engine)] {
+                    let named: Vec<(&str, &[u8])> = of.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+                    files.push((format!("/releases/download/v{v}/{list}"), 200, sums(&named)));
+                    files.extend(of.iter().map(|(n, b)| (format!("/releases/download/v{v}/{n}"), 200, b.clone())));
+                }
+            }
+            let (base, seen) = server_cut(files, None);
+            let src = Source { repo: base, mirror: None };
+            let cli = installed_from(&w, "glyd-engine-v0.41.0-linux-x86_64.tar.gz", &t.0.join("home"));
+            let m = Method::Script { dir: cli.clone(), engine: true };
+            let set = Settings { skip_verify: true, ..Settings::default() };
+            let to = |from: &str, v2: &str| update(&m, &v(from), Some(&v(v2)), Mode::Install, &set, &Web::new(true), &src, ("linux", "x86_64"));
+            assert_eq!(to("0.41.0", "0.42.0"), Ok(0));
+            assert_eq!(says(&asked), "core 0.42.0\n", "the new program was asked for this GPU's kernels, once");
+            assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.42.0");
+            let paths: Vec<String> = seen.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
+            assert!(
+                paths.iter().any(|p| p.ends_with("glyd-core-v0.42.0-linux-x86_64.tar.gz")) && !paths.iter().any(|p| p.contains("glyd-engine-v0.42.0")),
+                "{paths:?}"
+            );
+            let e = to("0.42.0", "0.43.0").unwrap_err();
+            assert!(e.contains("kernels for the new glyd could not be fetched") && e.contains("nothing was changed"), "{e}");
+            assert_eq!((version_of(&cli.join("glyd")).unwrap().text.as_str(), staged(&cli, "glyd")), ("0.42.0", None));
+            // (and back to a release before them: the build the update replaced, or its whole engine)
+            std::fs::remove_dir_all(previous_of(&cli)).unwrap();
+            assert_eq!(to("0.42.0", "0.41.0"), Ok(0));
+            assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.41.0");
+            assert_eq!(says(&asked), "core 0.42.0\ncore 0.43.0\n");
         }
 
         /// The folders beside an install's folder, by name.

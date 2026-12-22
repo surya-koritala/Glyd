@@ -37,6 +37,8 @@ pub const COMMANDS: &[&str] = &[
     "broker",
     "keeper",
     "weightkeeper",
+    "backend",
+    "backendprobe",
     "config",
     "completion",
 ];
@@ -66,6 +68,8 @@ pub type Dev<'a> = Option<&'a dyn Fn(&str, &Args) -> Result<()>>;
 
 /// The program as `prog` ("glyd-engine" or "glyd"): `args` are the words after its name; an error is said as `prog: ...` and exits 1.
 pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
+    // (this program can be started again to ask a package of kernels in a process of its own; a library's host program cannot: src/backend.rs)
+    crate::backend::HOSTED.store(true, std::sync::atomic::Ordering::Relaxed);
     keep_buffers();
     if let Err(e) = run(prog, Args::from(args), dev) {
         // (a refusal that names the program and the command already, as a flag's, is said as it is: `glyd run: --x is not a flag of this command`)
@@ -198,6 +202,9 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         // the weights kept between servers, and the process that keeps them (`serve --keep-weights` starts it)
         Some("keeper") => std::process::exit(crate::kept::cmd(&a)),
         Some("weightkeeper") => std::process::exit(crate::kept::run(&a)),
+        // the packages of GPU kernels: which are here and what each is worth, one fetched, installed from a file or removed; and one of them asked, in its own process
+        Some("backend") => std::process::exit(crate::backend::cmd(&a)),
+        Some("backendprobe") => std::process::exit(crate::backend::probe_cmd(&a)),
         Some("doctor") => std::process::exit(crate::cli::doctor(&a)),
         // what to give a program (Open WebUI, Continue, Claude Code, an SDK) so that it talks to the server that runs here
         Some("connect") => std::process::exit(crate::connect::connect(&a)),
