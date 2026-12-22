@@ -84,7 +84,7 @@ use crate::launch;
 use crate::runtime::config::ModelConfig;
 use crate::runtime::kinds::Rounding;
 use crate::sched::Sample;
-use crate::weights::{choose_layout, ordered, upload_bytes, upload_packed, Item, Layout, PackBuf};
+use crate::weights::{choose_layout, ordered, upload_bytes, Item, Layout, PackBuf};
 pub use attn::AttnOp;
 use glyd_gpu::safetensors::Checkpoint;
 pub use mla::{Cand, IdxKeys, IdxPick, IdxScore, KeyNorm, MlaIn, MlaIndexer, MlaOp, PickTrace};
@@ -6213,7 +6213,7 @@ pub fn prodcheck(a: &crate::args::Args) -> Result<()> {
         _ => ((0..rows * cols).map(|_| bf(((rnd() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.04)).collect(), rows, cols),
     };
     let x: Vec<u16> = (0..m * cols).map(|_| bf(((rnd() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0)).collect();
-    let pk = upload_packed(crate::weights::pack_words(&w, rows, cols, layout, "prodcheck")?)?;
+    let pk = crate::weights::upload_packed(crate::weights::pack_words(&w, rows, cols, layout, "prodcheck")?)?;
     let (xb, yb) = (Buf::new(m * cols * 2)?, Buf::zeroed(m * rows * 2)?);
     xb.write(0, &x)?;
     let need = lib.linear_workspace(pk.pack.is_twelve(), pk.pack.rows, pk.pack.cols, m as i64)?;
@@ -6261,7 +6261,7 @@ pub fn prodbench(a: &crate::args::Args) -> Result<()> {
             (Layout::Tiered, m) => crate::weights::read_lossless(&ck, m, key, it.rows, it.cols)?,
             (l, m) => crate::weights::read_v7(&ck, m, *l, &[(key, it.rows)], it.cols)?,
         };
-        upload_packed(pk)
+        crate::weights::upload_packed(pk)
     };
     let gbs = crate::report::bandwidth(&dev, 2, 20)?;
     println!("{}: copy {gbs:.1} GB/s; {} layout {:?}, the first {layers} layers' matrices, one row", dev.name, c.layers, v7.0);
