@@ -530,7 +530,7 @@ fn prepare(a: &Args, ui: &RefCell<Ui>) -> Done<PathBuf> {
             return Err(penguin_only(&name, family, &model));
         }
         crate::plan::sizing::name_pack(&a);
-        let dir = dynamic_dir(&model, &name, family, layout == Layout::Hummingbird, ui)?;
+        let dir = dynamic_dir(&a, &model, &name, family, layout == Layout::Hummingbird, ui)?;
         dynamic_plan(&a, &name, family, &dir, layout == Layout::Hummingbird)?;
         return Ok(dir);
     }
@@ -3370,7 +3370,7 @@ pub(crate) fn fetch_published(model: &str, mode: crate::qwen4x::PackMode, ui: &R
 
 /// The hummingbird directory of a model on the dynamic route (src/hb_pack.rs): MODEL itself where it is one, else its pre-packed repo
 /// (`glyd/NAME-hummingbird`) where it is here, else downloaded where `ui` is given and the Hub has it; or the refusal that says how to pack it.
-fn hb_dir_for(model: &str, name: &str, family: &str, ui: Option<&RefCell<Ui>>) -> Done<PathBuf> {
+fn hb_dir_for(a: &Args, model: &str, name: &str, family: &str, ui: Option<&RefCell<Ui>>) -> Done<PathBuf> {
     // (a family whose experts come from a codes pack at the hummingbird level: the model's own directory, its pack beside its weights)
     if codes_row(family) {
         let dir = if Path::new(model).join("config.json").exists() { Some(PathBuf::from(model)) } else { Source::find(model).ok().map(|s| s.dir) };
@@ -3419,7 +3419,7 @@ fn hb_dir_for(model: &str, name: &str, family: &str, ui: Option<&RefCell<Ui>>) -
     // (none here, none published: made here from the release by a run (`make_hb`); `preflight` sizes the directory it would make (`plan::sizing::hb_planned`))
     if made_here {
         return match ui {
-            Some(ui) => make_hb(model, name, ui),
+            Some(ui) => make_hb(a, model, name, ui),
             None => crate::plan::sizing::hb_planned(model)?.map(|(d, _)| d).ok_or_else(|| {
                 Refusal::unsupported(
                     format!("{name} ({family}) at the hummingbird level is made by its first run from the release, whose files' headers cannot be read now"),
@@ -3440,7 +3440,7 @@ fn hb_dir_for(model: &str, name: &str, family: &str, ui: Option<&RefCell<Ui>>) -
 /// the release downloaded where it is not here (the disks checked first for it and the directory), the corpus pass planned on this machine's GPUs
 /// (`plan::sizing::corpus_plan`: every expert on them, or a block level's expert cache of some places a layer), what it takes said before it starts
 /// (`plan::sizing::hb_make_steps`), then the pass and the pack, each step's lines as it goes.
-fn make_hb(model: &str, name: &str, ui: &RefCell<Ui>) -> Done<PathBuf> {
+fn make_hb(a: &Args, model: &str, name: &str, ui: &RefCell<Ui>) -> Done<PathBuf> {
     let source = match Source::find(model) {
         Ok(s) => s,
         Err(_) => {
@@ -3537,7 +3537,7 @@ fn check_dynamic(a: &Args, model: &str, family: &str, layout: Layout, ui: &RefCe
     let room = rooms(&gpus);
     let all = room.iter().map(|r| r.1).sum::<u64>();
     let local = if hb {
-        Some(hb_dir_for(model, &name, family, None)?)
+        Some(hb_dir_for(a, model, &name, family, None)?)
     } else if Path::new(model).join("config.json").exists() {
         Some(PathBuf::from(model))
     } else {
@@ -3619,9 +3619,9 @@ fn check_dynamic(a: &Args, model: &str, family: &str, layout: Layout, ui: &RefCe
 
 /// The directory the dynamic route reads MODEL from, made ready (a run's first step, and `glyd prepare`'s): its hummingbird directory where `hb` (`hb_dir_for`),
 /// else the model's own, the cache's copy, else downloaded.
-fn dynamic_dir(model: &str, name: &str, family: &str, hb: bool, ui: &RefCell<Ui>) -> Done<PathBuf> {
+fn dynamic_dir(a: &Args, model: &str, name: &str, family: &str, hb: bool, ui: &RefCell<Ui>) -> Done<PathBuf> {
     if hb {
-        return hb_dir_for(model, name, family, Some(ui));
+        return hb_dir_for(a, model, name, family, Some(ui));
     }
     if Path::new(model).join("config.json").exists() {
         return Ok(PathBuf::from(model));
@@ -3684,7 +3684,7 @@ fn load_dynamic(
     let hb = layout == Layout::Hummingbird;
     crate::plan::sizing::name_pack(a);
     let adapters = lora_asked(a, served)?;
-    let dir = dynamic_dir(model, &name, family, hb, ui)?;
+    let dir = dynamic_dir(a, model, &name, family, hb, ui)?;
     let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
     let nl = c.layers().unwrap_or(0);
