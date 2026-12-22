@@ -1,1 +1,0 @@
-- `glyd connect --tls-ca FILE` finds a server that serves HTTPS (`--tls-cert`), checking its certificate against the authority in FILE, and prints `https://` lines that name the file to trust.

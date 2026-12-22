@@ -1,1 +1,0 @@
-- `glyd cluster up`: a context that does not hold every session at the level asked is refused with the longest context that does, where the cluster can run it (`--ctx N`), also where the engine would plan the model whole on one GPU at a short context; before, such a refusal named no context.

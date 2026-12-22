@@ -1,1 +1,0 @@
-- `glyd cluster up`: the port another machine's stage takes requests on is tried as soon as that machine's join code is pasted, and said at once where nothing answers there (a firewall that drops it); once that stage has started, a port that does not answer three tries in a row (about six seconds) stops the start, where it was tried for a minute.

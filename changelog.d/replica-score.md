@@ -1,1 +1,0 @@
-- `glyd service`: among a model's busy replicas a request goes to the one of the lowest load by what each replica says of itself (its running and waiting sequences, and its KV cache's use), not only the requests in flight to it.

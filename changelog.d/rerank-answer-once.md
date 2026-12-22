@@ -1,1 +1,0 @@
-- A rerank answer that echoes its documents is written once into one buffer of the size it takes, so the server holds the answer and not a second copy of every result while it is made.

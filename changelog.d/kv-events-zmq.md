@@ -1,1 +1,0 @@
-- `glyd serve --kv-events-zmq tcp://*:5557`: the cache's events (blocks stored and removed, with their tokens) are published on a ZeroMQ PUB socket in vLLM's KV event format, so a router that reads vLLM's events (llm-d's KV cache indexer) reads Glyd's. `--kv-events-topic` sets the topic (default `kv@POD@MODEL`). The events must be on (`GLYD_ENGINE_KV_EVENTS=1`).

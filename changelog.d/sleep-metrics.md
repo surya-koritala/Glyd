@@ -1,1 +1,0 @@
-- `glyd service`: the models that sleep and their wakes are in its `/metrics` (`glyd_service_models_sleeping`, `glyd_service_sleep_bytes`, `glyd_service_wake_seconds`, `glyd_service_last_wake_seconds`) and in `glyd ps`, which lists what sleeps and how long the last wake took.

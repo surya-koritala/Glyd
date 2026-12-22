@@ -1,1 +1,0 @@
-- A request cancelled by its id (`/v1/glyd/requests/ID/cancel`), by a cancel of every request, or by its client leaving now ends with the finish reason `cancelled` (Ollama's `done_reason` too) instead of `stop`, so a client can tell a cancel from a natural end.

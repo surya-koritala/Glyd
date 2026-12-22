@@ -1,1 +1,0 @@
-- Releases carry a CycloneDX SBOM beside the SPDX one (`glyd-vX.Y.Z.cdx.json`, `glyd-engine-vX.Y.Z.cdx.json`). `docs/verify-releases.md` states the provenance level (SLSA Build Level 2) and how it is checked, and CI builds `glyd` twice from separate copies of the source and fails where the two binaries differ.

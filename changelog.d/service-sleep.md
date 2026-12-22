@@ -1,1 +1,0 @@
-- `glyd service --sleep-memory GIB`: a model unloaded for being idle sleeps: its weight files stay in the computer's memory within that budget (the longest asleep gives way), so the next request for it loads from memory and not the disk. `/v1/models` says `sleeping`, `/v1/glyd/service` lists what sleeps, and the `ready` event says how long it slept. Linux and macOS.

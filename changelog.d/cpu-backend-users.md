@@ -1,1 +1,0 @@
-- `glyd serve --users N` on the CPU backend holds N conversations at once (4 by default, as on a GPU), each with its own keys and values; a step runs their tokens one after another, so each reply is what it would be alone, and the speed is shared between them. Before, the CPU backend served one request at a time.
