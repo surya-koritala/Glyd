@@ -71,7 +71,7 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   `--min-p X`, `--repetition-penalty X`, `--presence-penalty X` and `--frequency-penalty X` set the server's own (`defaults` of `/v1/glyd/info` says them).
 - `--access-log` writes a line for each request answered on the standard error (Operations, below).
 - `--load-mode MODE` (`GLYD_LOAD_MODE`, `load_mode` in the config file; `glyd run`, `glyd fit` and `glyd service` take it too) says how the weights are read and
-  held (Load modes, below): `auto` (the default), `mmap`, `lock` or `direct`. llama.cpp's spellings are taken too, so its users' configs work: `mlock` and
+  held (Load modes, below): `auto` (the default), `mmap`, `lock`, `direct` or `stream`. llama.cpp's spellings are taken too, so its users' configs work: `mlock` and
   `mmap+mlock` as `lock`, `dio` as `direct`; its `none` (a plain read with no mapping) is refused in words, as is any other word (exit 1).
 - The environment it reads: GLYD_API_KEY (or VLLM_API_KEY; `--api-key` works but `ps` shows it), HF_HUB_CACHE or HF_HOME
   for a Hub name, HF_HUB_OFFLINE=1. A directory needs nothing else: a CUDA build loads no GPU library (its kernels are its own),
@@ -100,6 +100,7 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | `lock` | as `mmap` | the mapped ones locked in RAM, so that the system never pages them out |
 | `direct` | read past the page cache: O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING on Windows (a file system that takes no direct reads is read as any file and its pages dropped after) | as `mmap` |
 | `auto` (default) | as `direct` where the plan keeps weights in the computer's memory (a mixture's experts, dense layers, tables read by rows), whose room the page cache would crowd; else as `mmap` | as `mmap` |
+| `stream` | read by ranges from where the model is, as it loads: no file of weights is written here (below) | as `mmap`; a table read by rows and experts on the disk are refused, as there is no file to read them from |
 
 - The host tier's experts and dense layers are pinned by the driver (page-locked) in every mode. What `lock` locks besides is the files mapped for the host's reads:
   the tables read by rows (the embedding's and the n-gram tables of a model that keeps them on the host) and the experts of a layer a codes pack leaves mapped.
@@ -113,6 +114,17 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   `glyd doctor` says the limit (`memlock`).
 - `direct` drops the pages of the model's files after the load where the system takes the advice (Linux; the pages a mapping still holds stay), which takes those of
   a file mapped for its upload (a GGUF's) too. On macOS and Windows a file mapped for its upload keeps its pages until the system needs the room.
+- `stream` is for a model that is not on this computer, where its disk is small or slow (a container, a machine rented for an hour). MODEL is a name of the Hub
+  (`glyd serve ORG/NAME:kestrel --load-mode stream`), a directory of a bucket (`s3://BUCKET/DIR`, with the credentials and the region the AWS tools read:
+  `AWS_ACCESS_KEY_ID` and its two companions, `~/.aws/credentials`, a container's or an instance's role; `AWS_ENDPOINT_URL` for another service that speaks
+  S3) or a directory of a web server that answers ranges (`https://HOST/DIR`; what follows a `?` in it is sent with every file). Its small files (the config, the
+  tokenizer) and the header of each weight file go to the cache (`streamed/`, some megabytes); each tensor is read into memory as the load asks for it, in
+  pieces of up to 8 MiB on up to 32 connections (`GLYD_DOWNLOAD_THREADS` sets another number), and packed or uploaded from there. A model of the Hub whose
+  level has a pre-packed repo is streamed from that. Every start reads the weights again. A model already on this computer is read from here, whatever the mode.
+  What it does not do: a download is held to the SHA-256 the Hub lists for each file, and a range cannot be: a stream is held to its connection's certificate and
+  to each range's length. Refused in words: a GGUF file, a quantized checkpoint that is decoded to a directory first, the hummingbird level where it is made
+  here (a pre-packed one is streamed), and a plan that reads tables or experts from the disk as it runs. `/v1/glyd/info`'s `load.streamed` has the bytes and the
+  requests read so far (null in every other mode).
 - `glyd fit` says what each mode leaves: the bytes the driver pins, the bytes `lock` locks, and what stays in the page cache (`fit --json`'s `load`:
   `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). Two numbers, and they do not overlap: `pinned_bytes` is the
   host tier's experts and dense layers, which the driver page-locks in every mode; `locked_bytes` is what the mode `lock` locks (`lockable_bytes`, the files

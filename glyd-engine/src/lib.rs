@@ -30,6 +30,9 @@ macro_rules! tmark {
 pub mod args;
 pub mod batch;
 pub mod bench;
+/// The client of an S3 bucket, the store's file (glyd-store/src/bucket.rs): a model streamed from a bucket is read with it (src/stream.rs).
+#[path = "../../glyd-store/src/bucket.rs"]
+pub mod bucket;
 /// The user guide's fit calculator: `fit` of a release given by its files, the library built for WebAssembly (docs/guide/src/fit-calculator.md).
 pub mod calculator;
 pub mod calib;
@@ -209,6 +212,8 @@ pub mod skinny;
 pub mod stacked;
 pub mod status;
 pub mod store;
+/// A model's weights read from the Hub, a bucket or a web server as it loads, with no copy on this computer's disk (`--load-mode stream`).
+pub mod stream;
 pub mod support;
 pub mod term;
 pub mod tiering;

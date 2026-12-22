@@ -9,7 +9,8 @@
 pub mod shared;
 
 pub use shared::{
-    no_proxy, offline, offline_by, parts, proxy_vars, roots, roots_with, route, route_with, set_offline, shown, why, Builder, Env, Roots, Via, CA_VARS,
+    agent, direct, no_proxy, offline, offline_by, parts, proxy_vars, roots, roots_with, route, route_with, set_offline, shown, why, Builder, Env, Roots, Via,
+    CA_VARS,
 };
 use std::sync::OnceLock;
 
@@ -26,6 +27,11 @@ pub struct Client(shared::Client);
 impl Client {
     pub fn new(tune: impl Fn(Builder) -> Builder + Send + Sync + 'static) -> Client {
         Client(shared::Client::new(move |b| tune(b.user_agent(NAME))))
+    }
+
+    /// The way to `url`: direct, or through the proxy the environment names for it.
+    pub fn route(&self, url: &str) -> Result<Option<Via>, String> {
+        self.0.route(url)
     }
 
     /// The agent of a route.

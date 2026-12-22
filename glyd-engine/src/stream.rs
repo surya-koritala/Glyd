@@ -1,0 +1,766 @@
+//! A model loaded from where its files are (#450, `--load-mode stream`): a repo of the Hugging Face Hub, a bucket of S3 or of a service that speaks it, or a
+//! directory of a web server. Nothing of its weights is written to this computer's disk: each tensor is read by ranges of its file, several at a time, into the
+//! memory it is packed or uploaded from.
+//!
+//! The model becomes a directory of the engine's cache that the loaders read as they read any (`resolve_args`, as a GGUF file becomes one: src/gguf.rs): its
+//! small files whole (config, tokenizer, templates, license), and of each weight file its safetensors header alone, whose tensors this process reads through
+//! `Streamed::read` (`glyd_gpu::safetensors::set_away`). No other process can take that directory for a model: a file of a header alone is refused.
+//!
+//! A file is read in pieces cut at its tensors (`cut`): a large tensor in pieces of `PIECE` bytes, small ones that follow each other together. A piece asked
+//! for whole goes straight into the caller's memory; one asked for in part is kept a while (`KEPT` of them), as its other tensors are asked for next.
+//!
+//! What a stream does not do: a downloaded file is held to the SHA-256 the Hub lists, which takes the whole file in its order; a range of one is held to its
+//! length and its connection's certificate alone. And what runs from the files after the load needs the files: a table read by rows, experts kept on the disk
+//! and a quantized checkpoint's decoded directory are refused (`refusal`).
+
+use crate::bucket::Bucket;
+use crate::hub::{self, Entry, Hub, HubError, Remote};
+use crate::ui::{fmt_time, gb, Done, Refusal, Ui};
+use crate::weights::Layout;
+use glyd_gpu::safetensors::{self, INDEX_NAMES, ONE_FILE};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The bytes a request asks for at most, a piece of a tensor.
+const PIECE: u64 = 8 << 20;
+/// The pieces read in part that are kept for the reads that follow: 256 MiB of them at most.
+const KEPT: usize = 32;
+/// Requests in flight at once, all the loaders' threads together (`GLYD_DOWNLOAD_THREADS` sets another number, as for a download).
+const REQUESTS: usize = 32;
+/// The first bytes asked of a weight file, which hold most headers whole; and a header's most (safetensors' own limit).
+const FIRST: u64 = 1 << 20;
+const HEADER: u64 = 100_000_000;
+/// A small file's most bytes (a tokenizer's is up to some 30 MB).
+const SMALL: u64 = 256 << 20;
+
+/// The small files a directory of a web server is asked for by name, as no listing of it can be had: what `hub::wanted` takes of a repo.
+const NAMES: [&str; 22] = [
+    "config.json",
+    "generation_config.json",
+    "glyd.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "tiktoken.model",
+    "vocab.json",
+    "merges.txt",
+    "added_tokens.json",
+    "special_tokens_map.json",
+    "chat_template.jinja",
+    "chat_template.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "video_preprocessor_config.json",
+    "model.safetensors.index.json",
+    "consolidated.safetensors.index.json",
+    "README.md",
+    "LICENSE",
+    "LICENSE.txt",
+    "NOTICE",
+];
+
+type Address = Arc<Mutex<(String, Instant)>>;
+
+/// Where a model's files are.
+enum Place {
+    /// A repo at one commit, and the storage's address of each file read so far.
+    Hub {
+        hub: Hub,
+        remote: Remote,
+        at: Mutex<HashMap<String, Address>>,
+    },
+    /// A directory of a web server: its address without a last slash, and what followed a `?` in it (a signature every file is asked with).
+    Web {
+        hub: Hub,
+        base: String,
+        query: String,
+    },
+    Bucket(Bucket),
+}
+
+/// A file as its place lists it: its path in the model's directory, and its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Listed {
+    path: String,
+    size: u64,
+}
+
+impl Place {
+    /// The place MODEL names: `s3://BUCKET/PREFIX`, or `https://HOST/DIR` (a file's address of the directory taken as the directory); None for any other name.
+    fn of(model: &str) -> Done<Option<Place>> {
+        if model.starts_with("s3://") {
+            let b = Bucket::new(model).map_err(|e| Refusal::new(format!("{model}: {e}"), "Give s3://BUCKET/DIRECTORY"))?;
+            return Ok(Some(Place::Bucket(b)));
+        }
+        if !(model.starts_with("https://") || model.starts_with("http://")) {
+            return Ok(None);
+        }
+        let (base, query) = model.split_once('?').map_or((model, String::new()), |(b, q)| (b, format!("?{q}")));
+        let base = base.strip_suffix("/config.json").unwrap_or(base).trim_end_matches('/').to_string();
+        Ok(Some(Place::Web { hub: Hub::from_env(), base, query }))
+    }
+
+    /// The model's files, those the engine reads: the small ones and the weight files.
+    fn list(&self) -> Result<(Vec<Listed>, Vec<Listed>), HubError> {
+        let listed = |files: Vec<Listed>| files.into_iter().partition(|f| !f.path.ends_with(".safetensors"));
+        match self {
+            Place::Hub { .. } => unreachable!("a repo is listed by the plan of its download"),
+            Place::Bucket(b) => {
+                let all = b.list().map_err(|e| HubError::Network(e.to_string()))?;
+                // (a bucket's keys as a repo's files, so that one rule says which are read: `hub::wanted`)
+                let files = all.into_iter().map(|(path, size)| Entry { path, size, blob: String::new(), sha256: None }).collect();
+                let remote = Remote {
+                    repo: String::new(),
+                    revision: String::new(),
+                    commit: String::new(),
+                    files,
+                    dtypes: Vec::new(),
+                    license: Default::default(),
+                    gated: None,
+                };
+                Ok(listed(hub::wanted(&remote).into_iter().map(|e| Listed { path: e.path, size: e.size }).collect()))
+            }
+            Place::Web { hub, .. } => {
+                let mut small = Vec::new();
+                for n in NAMES {
+                    if let Some(size) = hub.size_at(&self.url(n))? {
+                        small.push(Listed { path: n.to_string(), size });
+                    }
+                }
+                let mut weights: Vec<String> = Vec::new();
+                match INDEX_NAMES.iter().find(|n| small.iter().any(|f| f.path == **n)) {
+                    Some(n) => {
+                        let text = String::from_utf8(self.whole(n, SMALL)?).map_err(|_| HubError::Other(format!("{n}: not text")))?;
+                        weights.extend(hub::index_shards(&text)?.into_iter().map(|(s, _)| s));
+                    }
+                    None => weights.extend(ONE_FILE.iter().map(|n| n.to_string())),
+                }
+                let sharded = weights.len() > ONE_FILE.len();
+                let mut files = Vec::new();
+                for w in weights {
+                    match hub.size_at(&self.url(&w))? {
+                        Some(size) => files.push(Listed { path: w, size }),
+                        None if sharded => return Err(HubError::Other(format!("the index names {w}, which the server does not have"))),
+                        None => {}
+                    }
+                }
+                files.truncate(if sharded { usize::MAX } else { weights_of_one(&files) });
+                Ok((small, files))
+            }
+        }
+    }
+
+    /// The address of a file of a web server's directory.
+    fn url(&self, path: &str) -> String {
+        match self {
+            Place::Web { base, query, .. } => format!("{base}/{}{query}", path.replace(' ', "%20")),
+            _ => path.to_string(),
+        }
+    }
+
+    /// The whole of the small file `path`.
+    fn whole(&self, path: &str, size: u64) -> Result<Vec<u8>, HubError> {
+        if let Place::Web { hub, .. } = self {
+            return hub.whole(&self.url(path), size.max(1) + 1)?.ok_or_else(|| HubError::Other(format!("{path}: not there")));
+        }
+        let mut out = vec![0u8; size as usize];
+        if size > 0 {
+            self.range(path, size, 0, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Bytes `a .. a + out.len()` of the file `path` of `size` bytes.
+    fn range(&self, path: &str, size: u64, a: u64, out: &mut [u8]) -> Result<(), HubError> {
+        match self {
+            Place::Hub { hub, remote, at } => {
+                let e = remote.files.iter().find(|e| e.path == path).ok_or_else(|| HubError::Other(format!("{path}: not a file of {}", remote.repo)))?;
+                let address = {
+                    let mut all = at.lock().unwrap_or_else(|e| e.into_inner());
+                    match all.get(path) {
+                        Some(x) => x.clone(),
+                        None => {
+                            let x = Arc::new(Mutex::new((hub.location(remote, e)?, Instant::now())));
+                            all.insert(path.to_string(), x.clone());
+                            x
+                        }
+                    }
+                };
+                hub.range_into(remote, e, &address, a, out)
+            }
+            Place::Web { hub, .. } => hub.url_into(&self.url(path), size, a, out).map_err(|e| match e {
+                // (the address may carry a signature: the file is said by its name)
+                HubError::Denied(s) => HubError::Other(format!("{path}: the server answered {s}")),
+                e => e,
+            }),
+            Place::Bucket(b) => {
+                let r = b
+                    .request_with("GET", path, &[], &[], &[("range", format!("bytes={a}-{}", a + out.len() as u64 - 1))])
+                    .map_err(|e| HubError::Network(e.to_string()))?;
+                if !(r.status == 206 || (r.status == 200 && a == 0)) || r.body.len() != out.len() {
+                    return Err(HubError::Other(format!("{path}: the bucket answered {} {} ({} bytes of {})", r.status, r.code(), r.body.len(), out.len())));
+                }
+                out.copy_from_slice(&r.body);
+                Ok(())
+            }
+        }
+    }
+
+    /// The repo the model is, where it is one.
+    fn repo(&self) -> Option<&str> {
+        match self {
+            Place::Hub { remote, .. } => Some(&remote.repo),
+            _ => None,
+        }
+    }
+}
+
+/// Of the one-file names a server has, the first alone (`ONE_FILE`'s order).
+fn weights_of_one(files: &[Listed]) -> usize {
+    files.len().min(1)
+}
+
+/// The starts of a weight file's pieces, and its end: the header; then each tensor of `PIECE` bytes or more in pieces from its own start, and the smaller ones
+/// in the order of the file, as many together as come to no more than `PIECE`.
+fn cut(tensors: &[(u64, u64)], data: u64, size: u64) -> Vec<u64> {
+    let mut at = vec![0];
+    let mut open = data;
+    for &(a, n) in tensors {
+        if n >= PIECE || a + n - open > PIECE {
+            at.extend((a > open).then_some(open));
+            open = a;
+        }
+        while n >= PIECE && open < a + n {
+            at.push(open);
+            open = (open + PIECE).min(a + n);
+        }
+    }
+    at.extend((open < size).then_some(open));
+    at.push(size);
+    at.dedup();
+    at
+}
+
+/// A weight file: its path in the model's directory, its bytes, and where its pieces start (`cut`).
+struct Weights {
+    path: String,
+    size: u64,
+    starts: Vec<u64>,
+}
+
+/// A piece kept for the reads that follow: its file and its number there, and its bytes once they are here.
+struct Kept {
+    piece: (usize, usize),
+    bytes: Mutex<Option<Arc<Vec<u8>>>>,
+}
+
+/// A model read from where its files are.
+pub struct Streamed {
+    place: Place,
+    /// The model as it was given, and the bytes of its weight files.
+    name: String,
+    total: u64,
+    files: Vec<Weights>,
+    /// The requests that may still start, and who waits for one to end.
+    free: (Mutex<usize>, Condvar),
+    requests: usize,
+    kept: Mutex<Vec<Arc<Kept>>>,
+    asked: AtomicU64,
+    read: AtomicU64,
+    /// When the first byte was asked for, and when the last line about it was said.
+    began: OnceLock<Instant>,
+    said: Mutex<Instant>,
+}
+
+impl Streamed {
+    /// Bytes `a .. a + out.len()` of the weight file `f`, the pieces they are in read side by side.
+    fn read(&self, f: usize, a: u64, out: &mut [u8]) -> std::io::Result<()> {
+        let w = &self.files[f];
+        let b = a + out.len() as u64;
+        if b > w.size {
+            return Err(std::io::Error::other(format!("bytes {a}..{b} of a file of {}", w.size)));
+        }
+        let mut jobs = Vec::new();
+        let (mut c, mut rest, mut at) = (w.starts.partition_point(|&s| s <= a) - 1, out, a);
+        while at < b {
+            let end = w.starts[c + 1].min(b);
+            let (now, later) = rest.split_at_mut((end - at) as usize);
+            jobs.push((c, at, now));
+            (rest, at, c) = (later, end, c + 1);
+        }
+        let threads = jobs.len().min(self.requests);
+        let jobs = Mutex::new(jobs.into_iter());
+        let failed: Mutex<Option<HubError>> = Mutex::new(None);
+        let work = || loop {
+            let Some((c, at, out)) = jobs.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
+            if failed.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                break;
+            }
+            if let Err(e) = self.piece(f, c, at, out) {
+                failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+            }
+        };
+        if threads < 2 {
+            work();
+        } else {
+            std::thread::scope(|s| (0..threads).for_each(|_| drop(s.spawn(&work))));
+        }
+        match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            None => Ok(()),
+            Some(e) => Err(std::io::Error::other(format!("{} ({e})", self.name))),
+        }
+    }
+
+    /// The bytes from `at` of piece `c` of file `f` that `out` takes: the whole piece straight into it, or a part of the piece kept.
+    fn piece(&self, f: usize, c: usize, at: u64, out: &mut [u8]) -> Result<(), HubError> {
+        let (start, end) = (self.files[f].starts[c], self.files[f].starts[c + 1]);
+        if at == start && out.len() as u64 == end - start {
+            return self.ask(f, start, out);
+        }
+        let kept = {
+            let mut all = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let one = match all.iter().position(|k| k.piece == (f, c)) {
+                Some(i) => all.remove(i),
+                None => Arc::new(Kept { piece: (f, c), bytes: Mutex::new(None) }),
+            };
+            all.push(one.clone());
+            if all.len() > KEPT {
+                all.remove(0);
+            }
+            one
+        };
+        // (one thread asks for it while the others that want it wait here; one that failed is asked for again by the next)
+        let mut bytes = kept.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let held = match &*bytes {
+            Some(x) => x.clone(),
+            None => {
+                let mut new = vec![0u8; (end - start) as usize];
+                self.ask(f, start, &mut new)?;
+                bytes.insert(Arc::new(new)).clone()
+            }
+        };
+        drop(bytes);
+        let from = (at - start) as usize;
+        out.copy_from_slice(&held[from..from + out.len()]);
+        Ok(())
+    }
+
+    /// One request, once fewer than `requests` are in flight.
+    fn ask(&self, f: usize, a: u64, out: &mut [u8]) -> Result<(), HubError> {
+        self.began.get_or_init(Instant::now);
+        {
+            let mut free = self.free.0.lock().unwrap_or_else(|e| e.into_inner());
+            while *free == 0 {
+                free = self.free.1.wait(free).unwrap_or_else(|e| e.into_inner());
+            }
+            *free -= 1;
+        }
+        let w = &self.files[f];
+        let r = self.place.range(&w.path, w.size, a, out);
+        *self.free.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.free.1.notify_one();
+        r?;
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let read = self.read.fetch_add(out.len() as u64, Ordering::Relaxed) + out.len() as u64;
+        if let Ok(mut said) = self.said.try_lock() {
+            if said.elapsed() >= Duration::from_secs(10) {
+                *said = Instant::now();
+                eprintln!("glyd: {}: {} of {} read", self.name, gb(read), gb(self.total));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The models this process reads from where their files are, by their directories here.
+static OPEN: Mutex<Vec<(PathBuf, Arc<Streamed>)>> = Mutex::new(Vec::new());
+
+fn opened(dir: &Path) -> Option<Arc<Streamed>> {
+    let all = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    (!all.is_empty()).then(|| dir.canonicalize().ok()).flatten().and_then(|d| all.iter().find(|(p, _)| *p == d).map(|(_, s)| s.clone()))
+}
+
+/// Whether `dir` is the directory of a model whose weights this process reads from where they are.
+pub fn is(dir: &Path) -> bool {
+    opened(dir).is_some()
+}
+
+/// The model this process streams, as it is said; None where it streams none.
+pub fn from() -> Option<String> {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner()).last().map(|(_, s)| s.name.clone())
+}
+
+/// What has been read so far of the models streamed: the bytes and the requests (None where none is).
+pub fn read_so_far() -> Option<(u64, u64)> {
+    let all = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let sum = |f: &dyn Fn(&Streamed) -> &AtomicU64| all.iter().map(|(_, s)| f(s).load(Ordering::Relaxed)).sum::<u64>();
+    (!all.is_empty()).then(|| (sum(&|s| &s.read), sum(&|s| &s.asked)))
+}
+
+/// The line a load ends with where its weights were streamed: how much was read, of what, from where.
+pub fn read_line(dir: &Path) -> Option<String> {
+    let s = opened(dir)?;
+    let took = s.began.get().map_or(0.0, |t| t.elapsed().as_secs_f64());
+    Some(format!(
+        "Read {} of {} from {} in {}; nothing of its weights is on this disk.",
+        gb(s.read.load(Ordering::Relaxed)),
+        gb(s.total),
+        s.name,
+        fmt_time(took)
+    ))
+}
+
+/// Why the model streamed in this process cannot run at `plan`: what the plan reads from the model's files while it runs. None where nothing is streamed.
+pub fn refusal(plan: &crate::plan::LoadPlan) -> Option<Refusal> {
+    let name = from()?;
+    let what = match (plan.tables, plan.disk_bytes()) {
+        (0, 0) => return None,
+        (0, n) => format!("{} of its experts from the disk as the router asks for them", gb(n)),
+        (n, _) => format!("{} of its tables by rows from its files", gb(n)),
+    };
+    Some(Refusal::unsupported(
+        format!("{name} at the {} level reads {what} while it runs, and --load-mode stream keeps no weights on this disk", plan.level),
+        "Leave out --load-mode stream: the model is then downloaded",
+    ))
+}
+
+/// Why a level of the model in `dir` that is made here first, on the disk (`what`), is not made of a model streamed; None where `dir` is not one.
+pub fn unmade(dir: &str, what: &str) -> Option<Refusal> {
+    let s = opened(Path::new(dir))?;
+    Some(Refusal::unsupported(
+        format!("{} at the {what} level is made on this disk by its first run, and --load-mode stream keeps no weights here", s.name),
+        "Name another level (:penguin, :kestrel), or leave out --load-mode stream",
+    ))
+}
+
+/// The files of a place made a directory of `root` (`streamed/KEY/STEM`, KEY of the bytes in it) whose weight files are read from there: the directory.
+fn open_in(root: &Path, place: Place, name: &str, stem: &str, small: Vec<Listed>, weights: Vec<Listed>) -> Done<PathBuf> {
+    if weights.is_empty() {
+        return Err(Refusal::unsupported(
+            format!("{name} has no safetensors files, and --load-mode stream reads no other"),
+            "Leave out --load-mode stream: a GGUF file is downloaded, then mapped",
+        ));
+    }
+    if !small.iter().any(|f| f.path == "config.json") {
+        return Err(Refusal::new(format!("{name} has no config.json"), "Give the directory that holds the model's config.json and its weights"));
+    }
+    if let Some(f) = small.iter().chain(&weights).find(|f| safetensors::shard_path(&f.path).is_none()) {
+        return Err(Refusal::new(format!("{name}: {} is not a path under the model's directory", f.path), ""));
+    }
+    let whole = |f: &Listed| match f.size {
+        n if n > SMALL => Err(HubError::Other(format!("{}: {}, past a small file's {}", f.path, gb(n), gb(SMALL)))),
+        n => place.whole(&f.path, n),
+    };
+    let texts = side_by_side(&small, whole).map_err(|e| unread(name, e))?;
+    let heads = side_by_side(&weights, |f| header(&place, f)).map_err(|e| unread(name, e))?;
+    let files: Vec<(&str, &[u8])> =
+        small.iter().zip(&texts).map(|(f, b)| (f.path.as_str(), &b[..])).chain(weights.iter().zip(&heads).map(|(f, b)| (f.path.as_str(), &b[..]))).collect();
+    let mut h = Sha256::new();
+    for (path, bytes) in &files {
+        h.update((path.len() as u64).to_le_bytes());
+        h.update(path.as_bytes());
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    }
+    weights.iter().for_each(|w| h.update(w.size.to_le_bytes()));
+    let key: String = h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let (home, dir) = (root.join("streamed").join(&key), root.join("streamed").join(&key).join(stem));
+    if !dir.is_dir() {
+        let io = |e: std::io::Error| Refusal::new(format!("{}: {e}", home.display()), "");
+        std::fs::create_dir_all(&home).map_err(io)?;
+        let tmp = home.join(format!(".tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for (path, bytes) in &files {
+            let to = tmp.join(path);
+            to.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(io)?;
+            std::fs::write(&to, bytes).map_err(io)?;
+        }
+        // (another process may have made it meanwhile, the same bytes)
+        if std::fs::rename(&tmp, &dir).is_err() {
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+    let files = weights
+        .iter()
+        .zip(&heads)
+        .map(|(w, head)| {
+            let t = tensors(head, w.size).ok_or_else(|| Refusal::new(format!("{name}: {}: not a safetensors file", w.path), ""))?;
+            Ok(Weights { path: w.path.clone(), size: w.size, starts: cut(&t, head.len() as u64, w.size) })
+        })
+        .collect::<Done<Vec<Weights>>>()?;
+    let requests = crate::tune!("GLYD_DOWNLOAD_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(REQUESTS);
+    let streamed = Arc::new(Streamed {
+        place,
+        name: name.to_string(),
+        total: weights.iter().map(|w| w.size).sum(),
+        files,
+        free: (Mutex::new(requests), Condvar::new()),
+        requests,
+        kept: Mutex::new(Vec::new()),
+        asked: AtomicU64::new(0),
+        read: AtomicU64::new(0),
+        began: OnceLock::new(),
+        said: Mutex::new(Instant::now()),
+    });
+    let io = |e: std::io::Error| Refusal::new(e.to_string(), "");
+    for (i, w) in weights.iter().enumerate() {
+        let s = streamed.clone();
+        safetensors::set_away(&dir.join(&w.path), safetensors::Away { size: w.size, read: Arc::new(move |a, out| s.read(i, a, out)) }).map_err(io)?;
+    }
+    let real = dir.canonicalize().map_err(io)?;
+    let mut all = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(p, _)| *p != real);
+    all.push((real, streamed));
+    Ok(dir)
+}
+
+/// `one` of each of `files`, up to 16 at a time, in their order; or the first failure.
+fn side_by_side(files: &[Listed], one: impl Fn(&Listed) -> Result<Vec<u8>, HubError> + Sync) -> Result<Vec<Vec<u8>>, HubError> {
+    let next = AtomicUsize::new(0);
+    let got: Vec<Mutex<Option<Result<Vec<u8>, HubError>>>> = files.iter().map(|_| Mutex::new(None)).collect();
+    let work = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let (Some(f), Some(to)) = (files.get(i), got.get(i)) else { break };
+        let r = one(f);
+        *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+    };
+    std::thread::scope(|s| (0..files.len().min(16)).for_each(|_| drop(s.spawn(work))));
+    got.into_iter().map(|g| g.into_inner().unwrap_or(None).unwrap_or_else(|| Err(HubError::Other("a file was not read".into())))).collect()
+}
+
+/// A weight file's first bytes up to its data: its header's length and its header.
+fn header(place: &Place, f: &Listed) -> Result<Vec<u8>, HubError> {
+    if f.size < 8 {
+        return Err(HubError::Other(format!("{}: not a safetensors file", f.path)));
+    }
+    let mut out = vec![0u8; f.size.min(FIRST) as usize];
+    place.range(&f.path, f.size, 0, &mut out)?;
+    let n = u64::from_le_bytes(out[..8].try_into().unwrap_or_default());
+    if n > HEADER || n > f.size - 8 {
+        return Err(HubError::Other(format!("{}: not a safetensors file", f.path)));
+    }
+    let (have, want) = (out.len(), 8 + n as usize);
+    out.resize(want, 0);
+    if want > have {
+        place.range(&f.path, f.size, have as u64, &mut out[have..])?;
+    }
+    Ok(out)
+}
+
+/// The tensors of a file of `size` bytes by its header `head` (`header`): where each starts in the file and its bytes, in the file's order.
+fn tensors(head: &[u8], size: u64) -> Option<Vec<(u64, u64)>> {
+    let v = glyd_gpu::json::parse(std::str::from_utf8(&head[8..]).ok()?).ok()?;
+    let data = head.len() as u64;
+    let mut out = Vec::new();
+    for (name, t) in v.as_object()? {
+        if name != "__metadata__" {
+            let at = t.get("data_offsets")?.as_u64s()?;
+            let (a, b) = (data.checked_add(*at.first()?)?, data.checked_add(*at.get(1)?)?);
+            out.push((a, b.checked_sub(a).filter(|_| b <= size)?));
+        }
+    }
+    out.sort_unstable();
+    Some(out)
+}
+
+/// A place that could not be read, in words.
+fn unread(name: &str, e: HubError) -> Refusal {
+    Refusal::new(format!("cannot read {name} ({e})"), "Check the address, the network connection and the account it is read with, and run this again")
+}
+
+/// The Hub repo `repo` streamed, its files as `plan` listed them (`store::plan_on`): its directory.
+fn open_repo(root: &Path, plan: (Hub, Remote, Vec<Entry>), name: &str, ui: &RefCell<Ui>) -> Done<PathBuf> {
+    let (hub, remote, wanted) = plan;
+    let listed = |e: &Entry| Listed { path: e.path.clone(), size: e.size };
+    let (weights, small): (Vec<_>, Vec<_>) = wanted.iter().map(listed).partition(|f| f.path.ends_with(".safetensors"));
+    let license = crate::license::line(&remote.repo, &remote.license, hub.endpoint());
+    let stem = crate::levels::short_name(&remote.repo);
+    let dir = open_in(root, Place::Hub { hub, remote, at: Mutex::new(HashMap::new()) }, name, &stem, small, weights)?;
+    ui.borrow_mut().line(&license);
+    Ok(dir)
+}
+
+/// The pre-packed repo of the model streamed in `model` (its directory here) at `level`, streamed in its place: None where `model` is not streamed from a repo
+/// of the Hub, or the Hub has no such repo.
+pub fn packed(model: &str, level: Layout, ui: &RefCell<Ui>) -> Done<Option<PathBuf>> {
+    let Some(repo) = opened(Path::new(model)).and_then(|s| s.place.repo().map(str::to_string)) else { return Ok(None) };
+    let level = crate::levels::name_of(level);
+    let packed = crate::levels::packed_repo(&repo, level);
+    if packed == repo {
+        return Ok(None);
+    }
+    let Some(plan) = crate::store::hub_plan_packed(&packed, level, ui)? else { return Ok(None) };
+    open_repo(&crate::store::cache_root(), plan, &packed, ui).map(Some)
+}
+
+/// MODEL as the directory it is streamed through, the name it is said by (an address without what follows its `?`, which may be a signature) and its level's
+/// tag (`:kestrel`; empty where it has none); None where its files are on this computer, which are then read from here.
+fn resolve(model: &str, ui: &RefCell<Ui>) -> Done<Option<(String, String, String)>> {
+    let root = crate::store::cache_root();
+    let (path, tag) = match crate::levels::split_tag(model) {
+        (p, Some(_)) if crate::levels::parse(model, false).is_ok() => (p, &model[p.len()..]),
+        _ => (model, ""),
+    };
+    let (dir, name) = match Place::of(path)? {
+        Some(place) => {
+            if hub::offline() && !matches!(place, Place::Bucket(_)) {
+                let (what, fix) = hub::offline_refusal(path);
+                return Err(Refusal::new(what, fix));
+            }
+            let name = crate::net::shown(path.split('?').next().unwrap_or(path)).trim_end_matches('/').to_string();
+            ui.borrow_mut().status("Reading the model's details...");
+            let (small, weights) = place.list().map_err(|e| unread(&name, e))?;
+            let stem: String = crate::levels::short_name(&name).chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+            (open_in(&root, place, &name, if stem.is_empty() { "model" } else { &stem }, small, weights)?, name)
+        }
+        None if Path::new(path).exists() || glyd_gpu::save::Source::find(path).is_ok() => return Ok(None),
+        None => (open_repo(&root, crate::store::hub_plan_as(path, ui, true)?, path, ui)?, path.to_string()),
+    };
+    Ok(Some((dir.display().to_string(), name, tag.to_string())))
+}
+
+/// `run MODEL --load-mode stream` (`serve`, `batch`): MODEL read from here on as the directory it is streamed through. A bucket's or a web
+/// server's address with another load mode is refused: such a model is read in no other way. Some(the exit code) where it is refused.
+pub fn resolve_args(a: &mut crate::args::Args) -> Option<i32> {
+    if !matches!(a.pos.first().map(String::as_str), Some("run" | "serve" | "batch")) || a.has("help") {
+        return None;
+    }
+    let model = a.pos.get(1)?.clone();
+    let ui = RefCell::new(Ui::new());
+    let made = match a.flag("load-mode").and_then(crate::load_mode::Mode::parse) == Some(crate::load_mode::Mode::Stream) {
+        true => resolve(&model, &ui),
+        false if model.starts_with("s3://") => Err(Refusal::new(
+            format!("{model} is a bucket's address"),
+            "Add --load-mode stream: its weights are read from the bucket as the model loads, and nothing of them is written to the disk",
+        )),
+        false => Ok(None),
+    };
+    match made {
+        Ok(Some((dir, given, tag))) => {
+            crate::plan::note_folder(&dir, &given);
+            crate::plan::note_folder(&format!("{dir}{tag}"), &format!("{given}{tag}"));
+            a.pos[1] = format!("{dir}{tag}");
+            None
+        }
+        Ok(None) => None,
+        Err(r) => {
+            ui.borrow_mut().refuse(&r);
+            Some(r.code)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A safetensors file of the tensors `t` (name, bytes), its bytes made by a generator.
+    fn file(t: &[(&str, usize)]) -> Vec<u8> {
+        let mut at = 0;
+        let entries: Vec<String> = t
+            .iter()
+            .map(|(n, b)| {
+                at += b;
+                format!("\"{n}\":{{\"dtype\":\"U8\",\"shape\":[{b}],\"data_offsets\":[{},{at}]}}", at - b)
+            })
+            .collect();
+        let h = format!("{{{}}}", entries.join(","));
+        let mut out = (h.len() as u64).to_le_bytes().to_vec();
+        out.extend(h.as_bytes());
+        out.extend((0..at as u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8));
+        out
+    }
+
+    /// The pieces of a file: they cover it end to end, a large tensor's start at its own start, none is over `PIECE` bytes (the header's aside), and small
+    /// tensors share one.
+    #[test]
+    fn a_file_is_cut_at_its_tensors() {
+        let big = PIECE * 2 + 5;
+        let sizes = [100, 200, big, 7, PIECE - 1, 3, PIECE, 1, PIECE / 2, PIECE / 2, 1];
+        let mut at = 1000;
+        let t: Vec<(u64, u64)> = sizes
+            .iter()
+            .map(|&n| {
+                at += n;
+                (at - n, n)
+            })
+            .collect();
+        let starts = cut(&t, 1000, at);
+        assert_eq!((starts[0], starts[1], *starts.last().unwrap()), (0, 1000, at));
+        assert!(starts.windows(2).all(|w| w[0] < w[1]) && starts[1..].windows(2).all(|w| w[1] - w[0] <= PIECE), "{starts:?}");
+        for &(a, n) in &t {
+            assert!(n < PIECE || starts.contains(&a), "{a} {n}: {starts:?}");
+        }
+        // (the two first tensors in one piece)
+        assert_eq!(starts[2], 1300);
+        // (no tensors, and a tensor of no bytes)
+        assert_eq!((cut(&[], 40, 40), cut(&[(40, 0), (40, 6)], 40, 46)), (vec![0, 40], vec![0, 40, 46]));
+    }
+
+    /// A repo streamed: its directory has the small files whole and the weight files' headers alone; every tensor read through it is the repo's, whole, by rows
+    /// and from several threads; nothing but the headers and the small files is on the disk; and another process (one that was not told) reads no tensor there.
+    #[test]
+    fn a_repo_is_read_from_the_hub_and_not_kept() {
+        let n = PIECE as usize;
+        let one = file(&[("a", 1000), ("b", 2 * n + 77), ("c", 3000), ("d", 5)]);
+        let two = file(&[("e", n), ("f", 12)]);
+        let index = r#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00001-of-00002.safetensors","c":"model-00001-of-00002.safetensors","d":"model-00001-of-00002.safetensors","e":"model-00002-of-00002.safetensors","f":"model-00002-of-00002.safetensors"}}"#;
+        let files: Vec<(String, Vec<u8>)> = vec![
+            ("config.json".into(), b"{\"a\": 1}".to_vec()),
+            ("model.safetensors.index.json".into(), index.as_bytes().to_vec()),
+            ("model-00001-of-00002.safetensors".into(), one.clone()),
+            ("model-00002-of-00002.safetensors".into(), two.clone()),
+        ];
+        let (_mock, hub, root) = hub::tests::mock_with(files);
+        let remote = hub.list("org/model", "main").unwrap();
+        let wanted = hub::wanted(&remote);
+        let ui = RefCell::new(Ui::new());
+        let dir = open_repo(&root, (hub, remote, wanted), "org/model", &ui).unwrap();
+        assert!(is(&dir) && !is(&root) && dir.ends_with("model"));
+
+        let ck = safetensors::Checkpoint::open(&dir).unwrap();
+        let want = |f: &[u8], name: &str| {
+            let (_, t) = ck.get(name).unwrap();
+            f[t.offset as usize..(t.offset + t.bytes) as usize].to_vec()
+        };
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for (f, name) in [(&one, "d"), (&one, "a"), (&two, "f"), (&one, "b"), (&two, "e"), (&one, "c")] {
+                        assert!(ck.read(name).unwrap() == want(f, name), "{name}");
+                    }
+                });
+            }
+        });
+        // (a range inside a large tensor that starts and ends within pieces)
+        let (f, t) = ck.get("b").unwrap();
+        let part = safetensors::TensorInfo { offset: t.offset + 100, bytes: n as u64 + 9, ..t.clone() };
+        assert!(f.read(&part).unwrap() == one[part.offset as usize..(part.offset + part.bytes) as usize]);
+
+        let on_disk: u64 = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+        assert!(on_disk < 2000, "{on_disk} bytes");
+        assert!(read_so_far().unwrap().0 > 3 * PIECE && read_line(&dir).unwrap().contains("org/model"));
+        // (the same directory under another path, of which this process was told nothing: refused, and never read as zeros)
+        let copy = root.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::copy(dir.join("model-00002-of-00002.safetensors"), copy.join("model.safetensors")).unwrap();
+        assert!(safetensors::Checkpoint::open(&copy).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The places a model's address names, and the addresses of a web server's files.
+    #[test]
+    fn a_place_is_a_bucket_a_web_directory_or_a_name() {
+        assert!(matches!(Place::of("s3://bucket/dir/model").unwrap(), Some(Place::Bucket(_))));
+        assert!(Place::of("s3://").is_err());
+        assert!(Place::of("google/gemma-4-12B-it").unwrap().is_none() && Place::of("/models/x").unwrap().is_none());
+        let web = Place::of("https://files.test/models/x/config.json?sig=a%2Fb").unwrap().unwrap();
+        assert_eq!(web.url("model 1.safetensors"), "https://files.test/models/x/model%201.safetensors?sig=a%2Fb");
+        assert_eq!(Place::of("https://files.test/x/").unwrap().unwrap().url("config.json"), "https://files.test/x/config.json");
+    }
+}

@@ -22,6 +22,8 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 minijinja = { version = "3.1.0", features = ["builtins", "fuel", "json", "loop_controls", "multi_template", "preserve_order"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 sha2 = "0.11"
+# the signatures of a bucket's requests (src/stream.rs through glyd-store/src/bucket.rs)
+hmac = "0.13"
 # the CPU reference's exp, log, tanh, powf, sin and cos (src/runtime/reference): musl's, in Rust, the same bits on every computer, where each system's libm rounds some values otherwise
 libm = "0.2.16"
 # the built-in roots as certificates, for every outbound request (src/net.rs, below)

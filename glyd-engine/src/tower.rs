@@ -879,7 +879,7 @@ impl Stages {
     pub fn open(dir: &Path, t: &TowerDesc, roles: &VisionRoles, shapes: &std::collections::BTreeMap<String, Vec<usize>>, dev: &Dev) -> Result<Stages> {
         let steps = lower(t, roles)?;
         let ck = Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
-        let mut maps: HashMap<std::path::PathBuf, Arc<Mapping>> = HashMap::new();
+        let mut maps = crate::mapped::Maps::new();
         let mut src = HashMap::new();
         for (_, s) in roles.own.iter().chain(roles.blocks.iter().flatten()) {
             let crate::runtime::describe::Source::Tensor(name) = s else { return err(format!("the vision tower's tensor {s:?}: not one tensor")) };
@@ -889,18 +889,7 @@ impl Stages {
             if x.dtype != "BF16" || have != wanted || x.bytes != 2 * wanted {
                 return err(format!("{name}: {} {:?}, where BF16 {want:?} is wanted", x.dtype, x.shape));
             }
-            let map = match maps.get(&f.path) {
-                Some(m) => m.clone(),
-                None => {
-                    let m = Arc::new(Mapping::open(&f.path)?);
-                    maps.insert(f.path.clone(), m.clone());
-                    m
-                }
-            };
-            if (x.offset + x.bytes) as usize > map.len {
-                return err(format!("{name}: past the end of {}", f.path.display()));
-            }
-            src.insert(name.clone(), (map, x.offset as usize, x.bytes as usize));
+            src.insert(name.clone(), Mapping::tensor(&mut maps, f, x).map_err(|e| Error(format!("{name}: {}", e.msg)))?);
         }
         let attn = dev.typed::<crate::kt::vis_attn>()?;
         attn.allow_smem(ATTN_SMEM)?;

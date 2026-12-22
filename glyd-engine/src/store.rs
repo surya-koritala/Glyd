@@ -251,7 +251,10 @@ pub fn download(hub: &Hub, remote: &Remote, entries: &[Entry], model: &str, ui: 
             if free < need + (1 << 30) {
                 return Err(Refusal::new(
                     format!("the disk holding {} has {} left, and {} are to be downloaded", hub.cache().display(), gb(free), gb(need)),
-                    format!("Free some space, or keep the models on another drive: HF_HOME=/path/on/that/drive glyd run {model}"),
+                    format!(
+                        "Free some space, keep the models on another drive: HF_HOME=/path/on/that/drive glyd run {model}, or keep no copy of the weights: \
+                         glyd run {model} --load-mode stream"
+                    ),
                 ));
             }
         }

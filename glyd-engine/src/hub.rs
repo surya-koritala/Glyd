@@ -668,15 +668,74 @@ impl Hub {
         at: u64,
         done: &AtomicU64,
     ) -> Res<()> {
+        self.ranged(&e.path, e.size, &|| self.resolve(remote, e), url, a, len, done, &mut |got, bytes| {
+            file.write_all_at(bytes, at + got).map_err(|err| if err.raw_os_error() == Some(28) { other("the disk is full") } else { other(err) })
+        })
+    }
+
+    /// Bytes `a .. a + out.len()` of a file of the repo into `out` (a weight read straight into memory: src/stream.rs), tried again as a download's are.
+    pub fn range_into(&self, remote: &Remote, e: &Entry, url: &Mutex<(String, std::time::Instant)>, a: u64, out: &mut [u8]) -> Res<()> {
+        self.ranged(&e.path, e.size, &|| self.resolve(remote, e), url, a, out.len() as u64, &AtomicU64::new(0), &mut |got, bytes| {
+            out[got as usize..got as usize + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    /// The same of a file of `size` bytes at an address that is no repo's (`--load-mode stream` of a directory on a web server): the address is asked itself,
+    /// and no token goes to it.
+    pub fn url_into(&self, url: &str, size: u64, a: u64, out: &mut [u8]) -> Res<()> {
+        let at = Mutex::new((url.to_string(), std::time::Instant::now()));
+        self.ranged(&crate::net::shown(url), size, &|| Ok(url.to_string()), &at, a, out.len() as u64, &AtomicU64::new(0), &mut |got, bytes| {
+            out[got as usize..got as usize + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    /// The whole of a small file at `url` (up to `most` bytes), None where the server says there is none.
+    pub fn whole(&self, url: &str, most: u64) -> Res<Option<Vec<u8>>> {
+        let mut r = self.get(url, None)?;
+        match r.status().as_u16() {
+            200 => r.body_mut().with_config().limit(most).read_to_vec().map(Some).map_err(net),
+            403 | 404 | 410 => Ok(None),
+            s => Err(net(format!("{}: {s}", crate::net::shown(url)))),
+        }
+    }
+
+    /// The bytes of the file at `url`, by a range of its first one; None where the server says there is no such file.
+    pub fn size_at(&self, url: &str) -> Res<Option<u64>> {
+        let r = self.get(url, Some((0, 0)))?;
+        let said = r.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|n| n.trim().parse().ok());
+        match (r.status().as_u16(), said) {
+            (206, Some(n)) => Ok(Some(n)),
+            (200 | 206, _) => Err(other(format!("{}: the server does not do ranges", crate::net::shown(url)))),
+            (403 | 404 | 410, _) => Ok(None),
+            (s, _) => Err(net(format!("{}: {s}", crate::net::shown(url)))),
+        }
+    }
+
+    /// Bytes `a .. a + len` of the file `path` of `size` bytes at `url` (since when it is known; `again` gives it anew after a while, or where it was
+    /// refused), handed to `sink` as they come with how many came before them; a failed try is made again from the range's start.
+    #[allow(clippy::too_many_arguments)]
+    fn ranged(
+        &self,
+        path: &str,
+        size: u64,
+        again: &dyn Fn() -> Res<String>,
+        url: &Mutex<(String, std::time::Instant)>,
+        a: u64,
+        len: u64,
+        done: &AtomicU64,
+        sink: &mut dyn FnMut(u64, &[u8]) -> Res<()>,
+    ) -> Res<()> {
         let mut last = net("no try");
         for attempt in 0..TRIES {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_secs(1 << (attempt - 1).min(4)));
             }
             let target = {
-                let mut u = url.lock().unwrap();
+                let mut u = url.lock().unwrap_or_else(|e| e.into_inner());
                 if u.1.elapsed() > Duration::from_secs(600) || matches!(last, HubError::Denied(_)) {
-                    *u = (self.resolve(remote, e)?, std::time::Instant::now());
+                    *u = (again()?, std::time::Instant::now());
                 }
                 u.0.clone()
             };
@@ -684,13 +743,13 @@ impl Hub {
             let r = (|| -> Res<()> {
                 let mut resp = self.get(&target, Some((a, a + len - 1)))?;
                 let s = resp.status().as_u16();
-                if !(s == 206 || (s == 200 && a == 0 && len == e.size)) {
+                if !(s == 206 || (s == 200 && a == 0 && len == size)) {
                     return Err(if matches!(s, 401 | 403) {
                         HubError::Denied(s)
                     } else if s == 200 {
                         other("the server does not do ranges")
                     } else {
-                        net(format!("{}: {s}", e.path))
+                        net(format!("{path}: {s}"))
                     });
                 }
                 let mut r = resp.body_mut().as_reader();
@@ -702,10 +761,9 @@ impl Hub {
                     let want = buf.len().min((len - got) as usize);
                     let n = r.read(&mut buf[..want]).map_err(net)?;
                     if n == 0 {
-                        return Err(net(format!("{}: the connection ended {} bytes short", e.path, len - got)));
+                        return Err(net(format!("{path}: the connection ended {} bytes short", len - got)));
                     }
-                    file.write_all_at(&buf[..n], at + got)
-                        .map_err(|err| if err.raw_os_error() == Some(28) { other("the disk is full") } else { other(err) })?;
+                    sink(got, &buf[..n])?;
                     got += n as u64;
                     done.fetch_add(n as u64, Ordering::Relaxed);
                 }
