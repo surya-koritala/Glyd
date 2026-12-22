@@ -1,0 +1,2 @@
+- `glyd serve --kv-events-replay ENDPOINT` serves vLLM's replay socket beside `--kv-events-zmq`: a router that started after the server, or missed some of the cache's events, asks for them from a number on. Where they are no longer all kept, the first batch sent holds everything the cache held, so asking from 0 gives a router the whole cache. `GET /v1/glyd/kv/events?after=0` answers the same way.
+- `glyd serve` refuses `--kv-events-zmq` and `--kv-events-replay` before the model loads where the events are off or the endpoint does not read, not after.
