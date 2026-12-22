@@ -465,7 +465,7 @@ jobs:
           # recorded plans, the releases' headers, the configurations).
           if has '^glyd-engine/(src/(plan|sizes|costs|machine)\.rs|tests/fixtures/(plans_p2a\.json|headers/|qwen35_configs\.json|gemma4_12b_config\.json|glm5_next_config\.json|qwen4x_config\.json|glm_moe_dsa_config\.json))'; then out plans true; else out plans false; fi
           # (the kernels' compile, nvcc for every architecture and HIP: where the kernels, their headers or their build change)
-          if has '^(glyd-engine/kernels/|glyd-engine/build\.rs$|gpu/|xtask/src/kernel_regs\.rs$|scripts/ci_hipcc_cache\.sh$)'; then out kernels true; else out kernels false; fi
+          if has '^(glyd-engine/kernels/|glyd-engine/build\.rs$|gpu/|xtask/src/kernel_regs\.rs$|scripts/check_hip_runtime\.sh$)'; then out kernels true; else out kernels false; fi
           # (the site: the guide, what its generators read, the generators and the fit calculator; built on a pull request, deployed from main)
           if has '^(docs/|benchmarks/gates/|glyd-engine/tests/fixtures/headers/)|^glyd-engine/(src/(support|levels|machine|kvcal|plan|calculator)\.rs|src/runtime/(config|describe)\.rs|Cargo\.toml|models\.json)$|^benchmarks/gpu/rtx4080s-serve-probe-2026-10-19/README\.md$|^research/tp-8xa100-2026-10-22/README\.md$|^starlings/docs/service-adapter\.md$|^xtask/src/(gen_models|gen_reference|gate_docs|gen_fit_models)\.rs$|^scripts/(build_site|build_pages|build_fitcalc)\.sh$|^scripts/fitcalc_check\.mjs$'; then site=true; else site=false; fi
           out site "$site"
@@ -1116,7 +1116,7 @@ jobs:
         # (the temp folder too: the runner cleans it as its user before the next job, and leaves it where it cannot)
         run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
 
-  # The AMD build of the engine's kernels (GLYD_HIP=1: kernels/engine.cu by hipcc for one GPU of each generation, and the engine's Rust under cfg glyd_hip), compiled and not run:
+  # The packages of kernels for AMD's GPUs (GLYD_HIP=1: kernels/engine.cu by hipcc, a package a generation) and the engine with them, compiled and not run:
   # GitHub's machines have no AMD GPU, and ROCm's compiler from AMD's apt repository is all the build needs. As the kernels' compile: the full run's, and the gate's where a change touches the kernels.
   hip:
     name: HIP kernels compile (AMD)
@@ -1141,14 +1141,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/hip-compiled
           key: hip-compiled-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'glyd-engine/Cargo.toml', 'glyd-engine/src/**', 'glyd-gpu/**', 'gpu/*.h', 'Cargo.lock', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
-      # hipcc's bundle of code objects, by the content of what it compiles (the kernels, their HIP header, the build script that says how): a change to the engine's Rust code
-      # alone builds the crate against the bundle of an earlier compile (scripts/ci_hipcc_cache.sh), with no ROCm install and no kernel compile.
+      # hipcc's packages, by the content of what it compiles (the kernels, their HIP header, the build script that says how): a change to the engine's Rust code
+      # alone builds the crate with the packages of an earlier compile (GLYD_ENGINE_FATBIN_CACHE), with no ROCm install and no kernel compile.
       - id: bundle
         if: steps.memo.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
-          path: ${{ runner.temp }}/hip-bundle
-          key: hip-bundle-7.2.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/*.h') }}
+          path: ${{ runner.temp }}/amd-packages
+          key: amd-packages-7.2.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/*.h') }}
       - if: steps.memo.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
@@ -1180,11 +1180,8 @@ jobs:
         run: bash scripts/check_hip_runtime.sh
       - if: steps.memo.outputs.cache-hit != 'true'
         env:
-          HIP_BUNDLE_DIR: ${{ runner.temp }}/hip-bundle
-        run: |
-          export HIP_REAL="${HIPCC:-}"
-          export HIPCC="$PWD/scripts/ci_hipcc_cache.sh"
-          cargo build --profile ci -p glyd-engine
+          GLYD_ENGINE_FATBIN_CACHE: ${{ runner.temp }}/amd-packages
+        run: cargo build --profile ci -p glyd-engine
       - if: steps.memo.outputs.cache-hit != 'true'
         run: mkdir -p "$RUNNER_TEMP/hip-compiled" && date -u > "$RUNNER_TEMP/hip-compiled/at"
 

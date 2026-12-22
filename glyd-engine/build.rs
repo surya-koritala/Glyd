@@ -11,24 +11,52 @@
 // aligns a CUtensorMap to 128 bytes (CUDA 12's: 64), and src/device.rs's TensorMap follows it.
 // Every build keeps the names engine.cu gives its kernels (the source is open: a release build is this source as it reads).
 //
-// GLYD_HIP=1: AMD GPUs in place of NVIDIA's. kernels/engine.cu by hipcc (HIPCC: hipcc, or a script that runs a clang with HIP as hipcc would) as code objects (GLYD_HIP_ARCHS)
-// for one target a generation, bundled in the one file the HIP runtime loads (it takes the device's code object from the bundle): the default is every RDNA 3 GPU
-// (gfx11-generic: the RX 7000 cards, Strix Halo and the other 11.5 ones), every RDNA 4 one (gfx12-generic: the RX 9000 cards), CDNA 3 (gfx942: MI300A, MI300X, MI325X) and
-// CDNA 4 (gfx950: MI350X, MI355X). And the cfg `glyd_hip`, under which src/vendor takes the driver's table from HIP's runtime. No nvcc.
+// GLYD_HIP: the packages for AMD's GPUs, in place of NVIDIA's (`1`: no nvcc is needed) or beside them (`also`: one program for both). kernels/engine.cu by hipcc (HIPCC: hipcc, or a
+// script that runs a clang with HIP as hipcc would), a package a generation (`AMD_GENERATIONS`) with the code objects of its targets among GLYD_HIP_ARCHS: the default is every
+// RDNA 3 GPU (gfx11-generic: the RX 7000 cards, Strix Halo and the other 11.5 ones), every RDNA 4 one (gfx12-generic: the RX 9000 cards), CDNA 3 (gfx942: MI300A, MI300X,
+// MI325X) and CDNA 4 (gfx950: MI350X, MI355X). Which vendor's GPUs the program runs on it finds as it starts (src/vendor).
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The AMD build of the kernels (GLYD_HIP=1): one bundle of code objects at `out`.
-fn hip(out: &Path) {
+/// The packages for AMD's GPUs (GLYD_HIP), those the cache has taken from it, the others compiled side by side.
+fn amd_packages(out_dir: &Path, cache: Option<&Path>) -> Vec<Built> {
     let hipcc = PathBuf::from(env::var_os("HIPCC").unwrap_or_else(|| "hipcc".into()));
     let archs = env::var("GLYD_HIP_ARCHS").unwrap_or_else(|_| "gfx11-generic gfx12-generic gfx942 gfx950".to_string());
-    let mut cmd = Command::new(&hipcc);
+    let mut v: Vec<Built> = Vec::new();
+    for a in archs.split_whitespace() {
+        let Some((generation, _)) = AMD_GENERATIONS.iter().find(|(_, of)| a.starts_with(of)) else {
+            panic!("GLYD_HIP_ARCHS: {a} is of no generation the kernels are written for (gfx11, gfx12, gfx94, gfx95)");
+        };
+        let name = format!("rocm-{generation}");
+        if !v.iter().any(|b| b.name == name) {
+            // (what HIP says of a version: seven digits after the major one. 6.4: the first with every function the engine calls, and one that loads a generic target's code)
+            v.push(Built { name: name.clone(), amd: true, toolkit: String::new(), archs: Vec::new(), ptx: 0, driver: 60_400_000, file: PathBuf::new() });
+        }
+        v.iter_mut().find(|b| b.name == name).unwrap().archs.push(a.to_string());
+    }
+    std::thread::scope(|s| {
+        for b in &mut v {
+            let hipcc = &hipcc;
+            s.spawn(move || {
+                let file = format!("{}.fatbin", b.name);
+                b.file = out_dir.join(&file);
+                if !cached(cache, &file, &b.file) {
+                    hip(hipcc, &b.archs, &b.file);
+                    keep(cache, &file, &b.file);
+                }
+            });
+        }
+    });
+    v
+}
+
+/// One of AMD's packages: kernels/engine.cu for `archs`, one bundle of code objects at `out`, which the HIP runtime takes its GPU's from.
+fn hip(hipcc: &Path, archs: &[String], out: &Path) {
+    let mut cmd = Command::new(hipcc);
     // (the device code alone; the loops clang does not unroll are warned of by the hundred)
     cmd.args(["-x", "hip", "--cuda-device-only", "-O3", "-std=c++17", "-Wno-pass-failed", "-o"]).arg(out);
-    // (each kind of GPU by a process of its own, side by side: one after another they are minutes each)
-    cmd.arg(format!("-parallel-jobs={}", archs.split_whitespace().count().min(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1)));
-    for a in archs.split_whitespace() {
+    for a in archs {
         cmd.arg(format!("--offload-arch={a}"));
         if !a.starts_with("gfx9") {
             // (RDNA in waves of 32, the kernels' warps; CDNA has waves of 64 alone, two warps each: gpu/hip.h)
@@ -36,9 +64,23 @@ fn hip(out: &Path) {
         }
     }
     let ok =
-        cmd.arg("kernels/engine.cu").status().unwrap_or_else(|e| panic!("{}: {e} (GLYD_HIP=1 builds the AMD kernels with hipcc: set HIPCC)", hipcc.display()));
-    assert!(ok.success(), "{} failed on kernels/engine.cu", hipcc.display());
-    println!("cargo:rustc-cfg=glyd_hip");
+        cmd.arg("kernels/engine.cu").status().unwrap_or_else(|e| panic!("{}: {e} (GLYD_HIP builds the AMD kernels with hipcc: set HIPCC)", hipcc.display()));
+    assert!(ok.success(), "{} failed on kernels/engine.cu for {}", hipcc.display(), archs.join(" "));
+}
+
+/// Whether the kernels `file` are in GLYD_ENGINE_FATBIN_CACHE's folder, copied to `out` then.
+fn cached(cache: Option<&Path>, file: &str, out: &Path) -> bool {
+    let Some(hit) = cache.map(|c| c.join(file)).filter(|f| f.metadata().is_ok_and(|m| m.len() > 0)) else { return false };
+    std::fs::copy(&hit, out).unwrap_or_else(|e| panic!("{}: {e}", hit.display()));
+    println!("cargo:warning=glyd-engine: {} from GLYD_ENGINE_FATBIN_CACHE ({})", file.trim_end_matches(".fatbin"), hit.display());
+    true
+}
+
+/// The kernels at `out`, just compiled, left in that folder for the next build.
+fn keep(cache: Option<&Path>, file: &str, out: &Path) {
+    if let Some(c) = cache {
+        std::fs::create_dir_all(c).and_then(|_| std::fs::copy(out, c.join(file))).unwrap_or_else(|e| panic!("{}: {e}", c.display()));
+    }
 }
 
 fn find_nvcc() -> Option<PathBuf> {
@@ -139,7 +181,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GLYD_HIP");
     println!("cargo:rerun-if-env-changed=GLYD_HIP_ARCHS");
     println!("cargo:rerun-if-env-changed=HIPCC");
-    println!("cargo::rustc-check-cfg=cfg(glyd_hip)");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_ARCHS");
@@ -163,27 +204,27 @@ fn main() {
     // GLYD_ENGINE_CORE=1: the program without the kernels, which knows each package made with it by its sha256 and fetches the one its GPU takes (src/backend.rs)
     let core = env::var_os("GLYD_ENGINE_CORE").is_some_and(|v| v == "1");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let out = out_dir.join("engine.fatbin"); // (an AMD build's one)
     println!("cargo:rustc-env=GLYD_KERNEL_SOURCES={}", sources_digest());
     let release = env::var_os("GLYD_ENGINE_RELEASE").is_some_and(|v| v == "1");
     if release && env::var_os("GLYD_ENGINE_LINEINFO").is_some() {
         panic!("GLYD_ENGINE_RELEASE=1 with GLYD_ENGINE_LINEINFO: a release build has no line information in its machine code");
     }
-    if env::var_os("GLYD_HIP").is_some_and(|v| v == "1") {
+    let hip = env::var("GLYD_HIP").unwrap_or_default();
+    let amd = match hip.as_str() {
+        "" | "0" => Vec::new(),
+        "1" | "also" => amd_packages(&out_dir, cache.as_deref()),
+        other => panic!("GLYD_HIP={other}: 1 builds the kernels for AMD's GPUs in place of NVIDIA's, also builds them beside NVIDIA's"),
+    };
+    if hip == "1" {
         println!("cargo:rustc-env=GLYD_ENGINE_SASS="); // (no NVIDIA machine code in an AMD build)
-        hip(&out);
-        write_packages(
-            &out_dir,
-            &[Built { name: "hip-radeon".into(), toolkit: String::new(), archs: Vec::new(), ptx: 0, driver: 0, file: out.clone() }],
-            false,
-        );
+        write_packages(&out_dir, &amd, core);
         return;
     }
     // (WebAssembly, the guide's fit calculator: no GPU runs there, so no kernel is built for it, nvcc or none)
     let wasm = env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
     let Some(nvcc) = find_nvcc().filter(|_| !wasm) else {
-        if release {
-            panic!("GLYD_ENGINE_RELEASE=1: no nvcc found (set NVCC or CUDA_HOME): a release build has its CUDA kernels");
+        if release || !amd.is_empty() {
+            panic!("GLYD_ENGINE_RELEASE=1 or GLYD_HIP=also: no nvcc found (set NVCC or CUDA_HOME): such a build has its CUDA kernels");
         }
         write_packages(&out_dir, &[], false);
         println!("cargo:rustc-env=GLYD_ENGINE_SASS=");
@@ -229,9 +270,7 @@ fn main() {
     let compile = |nvcc: &Path, name: &str, codes: &[String], cuda12: bool| -> PathBuf {
         let file = format!("{name}.fatbin");
         let out = out_dir.join(&file);
-        if let Some(hit) = cache.as_ref().map(|c| c.join(&file)).filter(|f| f.metadata().is_ok_and(|m| m.len() > 0)) {
-            std::fs::copy(&hit, &out).unwrap_or_else(|e| panic!("{}: {e}", hit.display()));
-            println!("cargo:warning=glyd-engine: {name} from GLYD_ENGINE_FATBIN_CACHE ({})", hit.display());
+        if cached(cache.as_deref(), &file, &out) {
             return out;
         }
         let mut cmd = Command::new(nvcc);
@@ -253,9 +292,7 @@ fn main() {
         if !cmd.status().unwrap_or_else(|e| panic!("{}: {e}", nvcc.display())).success() {
             panic!("nvcc ({}) failed on kernels/engine.cu for {name}", nvcc.display());
         }
-        if let Some(c) = &cache {
-            std::fs::create_dir_all(c).and_then(|_| std::fs::copy(&out, c.join(&file))).unwrap_or_else(|e| panic!("{}: {e}", c.display()));
-        }
+        keep(cache.as_deref(), &file, &out);
         out
     };
     // the packages of one toolkit: a generation's machine code each (`GENERATIONS`), and the PTX of a GPU newer than all of them, which the driver compiles at load
@@ -276,6 +313,7 @@ fn main() {
                 };
                 v.push(Built {
                     name: format!("cuda{toolkit}-{generation}"),
+                    amd: false,
                     toolkit: toolkit.to_string(),
                     archs: here.iter().map(|a| a.to_string()).collect(),
                     ptx: 0,
@@ -293,7 +331,15 @@ fn main() {
         };
         if ptx > 0 {
             let driver = if toolkit >= 13 { 13000 } else { 12020 };
-            v.push(Built { name: format!("cuda{toolkit}-newer"), toolkit: toolkit.to_string(), archs: Vec::new(), ptx, driver, file: PathBuf::new() });
+            v.push(Built {
+                name: format!("cuda{toolkit}-newer"),
+                amd: false,
+                toolkit: toolkit.to_string(),
+                archs: Vec::new(),
+                ptx,
+                driver,
+                file: PathBuf::new(),
+            });
         }
         let next = std::sync::atomic::AtomicUsize::new(0);
         let done = std::sync::Mutex::new(vec![PathBuf::new(); v.len()]);
@@ -348,6 +394,7 @@ fn main() {
     if kernels12 {
         println!("cargo:rustc-cfg=kernels12");
     }
+    packages.extend(amd);
     write_packages(&out_dir, &packages, core);
     // the machine code the binary carries, which the refusal of a GPU it has no code for says
     println!("cargo:rustc-env=GLYD_ENGINE_SASS={}", archs.split_whitespace().map(|a| format!("sm_{a}")).collect::<Vec<_>>().join(" "));
@@ -357,15 +404,34 @@ fn main() {
 const GENERATIONS: &[(&str, &[u32])] =
     &[("turing", &[75]), ("ampere", &[80, 86, 87]), ("ada", &[89]), ("hopper", &[90]), ("blackwell", &[100, 103, 110, 120, 121])];
 
+/// AMD's generations a package is made for: its name, and what the names of its targets start with.
+const AMD_GENERATIONS: &[(&str, &str)] = &[("rdna3", "gfx11"), ("rdna4", "gfx12"), ("cdna3", "gfx94"), ("cdna4", "gfx95")];
+
+/// The GPUs an AMD target's code runs on, by the two numbers the HIP runtime says of one (gfx1150: 11 and 5: 115): a generic RDNA 3 target's are 11.0 and 11.5 (its GPUs are
+/// gfx1100 to gfx1103 and gfx1150 to gfx1153), every other target's its own.
+fn amd_gpus(target: &str) -> Vec<u32> {
+    match target {
+        "gfx11-generic" => vec![110, 115],
+        "gfx12-generic" => vec![120],
+        t => {
+            // (gfx942: 9.4, step 2; gfx1100: 11.0, step 0: the last digit is the step)
+            let digits = t.trim_start_matches("gfx");
+            let n = digits.get(..digits.len().saturating_sub(1)).and_then(|d| d.parse().ok());
+            vec![n.unwrap_or_else(|| panic!("GLYD_HIP_ARCHS: {t} is no target of the kernels'"))]
+        }
+    }
+}
+
 /// The number of an architecture as nvcc names it (`90a`: 90).
 fn number(arch: &str) -> u32 {
     arch.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap_or(0)
 }
 
-/// A package of kernels built: its name (`cuda13-ada`), the toolkit's major version, the machine code in it (or the PTX: `ptx`), the oldest driver that loads it (the CUDA version it
-/// reports) and the file.
+/// A package of kernels built: its name (`cuda13-ada`), whether it is for AMD's GPUs, the toolkit's major version (CUDA's), the machine code in it (or the PTX: `ptx`), the oldest
+/// driver that loads it (as the driver says its version) and the file.
 struct Built {
     name: String,
+    amd: bool,
     toolkit: String,
     archs: Vec<String>,
     ptx: u32,
@@ -381,10 +447,13 @@ fn write_packages(out_dir: &Path, packages: &[Built], core: bool) {
     for b in packages {
         let bytes = std::fs::read(&b.file).unwrap_or_else(|e| panic!("{}: {e}", b.file.display()));
         let sha: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-        let archs: Vec<String> = b.archs.iter().map(|a| number(a).to_string()).collect();
+        let gpus: Vec<u32> = if b.amd { b.archs.iter().flat_map(|a| amd_gpus(a)).collect() } else { b.archs.iter().map(|a| number(a)).collect() };
+        let archs: Vec<String> = gpus.iter().map(u32::to_string).collect();
+        let codes: Vec<String> = if b.amd { b.archs.clone() } else { gpus.iter().map(|a| format!("sm_{a}")).collect() };
+        let vendor = if b.amd { "Amd" } else { "Nvidia" };
         let image = if core { "&[]".to_string() } else { format!("include_bytes!({:?})", b.file.display().to_string()) };
         t.push_str(&format!(
-            "    Made {{ name: {:?}, toolkit: {:?}, archs: &[{}], ptx: {}, driver: {}, sha256: {sha:?}, size: {}, image: {image} }},\n",
+            "    Made {{ name: {:?}, vendor: Vendor::{vendor}, toolkit: {:?}, codes: &{codes:?}, archs: &[{}], ptx: {}, driver: {}, sha256: {sha:?}, size: {}, image: {image} }},\n",
             b.name,
             b.toolkit,
             archs.join(", "),

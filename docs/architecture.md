@@ -128,13 +128,13 @@ dynamic at the layer-kind boundary; nothing is generic over the backend engine-w
 | Backend | Kernels | Libraries | State |
 | :--- | :--- | :--- | :--- |
 | CUDA | `glyd-engine/kernels/*.cu`, `gpu/glyd_gpu.cu` (mma.sync, cp.async; wgmma on H100/H200), built as packages, one a CUDA and a generation of GPU: in the program, or fetched for the GPU there is (`src/backend.rs`, [backends.md](backends.md)) | cuBLAS(Lt) when present; CUTLASS/FlashInfer (V8a, M2); NCCL where asked for (`--collectives nccl`) | sm_75-sm_120 (Turing's products in fp16: `gpu/turing.h`), driver ≥ 535 (570 for Blackwell; a build with CUDA 13's kernels alone: 580), Linux x86_64; the default only on measured GPUs (S10) |
-| ROCm/HIP | the same sources through `gpu/hip.h` (tensor ops emulated today); wave64 and MFMA paths for CDNA | hipBLASLt, aiter, composable_kernel (V8b, M5b); RCCL planned | RDNA 3/4 development builds (`GLYD_HIP=1`); CDNA to do (M5b) |
+| ROCm/HIP | the same sources through `gpu/hip.h` (tensor ops emulated today), built as packages, one a generation of GPU; CDNA's waves of 64 are two warps | RCCL where asked for (`--collectives nccl`); hipBLASLt, aiter, composable_kernel (V8b, M5b) | RDNA 3/4 and CDNA 3/4, made from source (`GLYD_HIP=1`, or `also` beside NVIDIA's); in no release: run in an emulator, on no card yet |
 | Metal | Glyd's own Metal kernels (`glyd-engine/src/runtime/metal/*.metal`): the dense ops, Glyd's formats and MLX's affine one | none | Built for models of dense attention, MLP and mixture-of-experts blocks at the lossless level, and for MLX checkpoints as stored: several requests in one pass, a prompt cache in the unified memory. Correct first, not tuned; vision towers and recurrent blocks to do (M5a) |
 | CPU | AVX2, AVX-512, NEON (`cpu_*.rs`) | none | Experts beside a GPU; whole models with `--device cpu` (correct and slow) |
 
-The engine opens the driver at run time (`glyd-engine/src/ffi.rs`), and the vendor is a build-time choice, made in one place
-(`glyd-engine/src/vendor`: `cuda.rs` or `rocm.rs`, with the same names in both). The device layer over the driver's table
-(`device.rs`) is one for both, and no other source asks which vendor's build it is in. The release carries the engine's kernels twice, built with CUDA 13 (compressed) and CUDA 12.9 (not compressed, so that a driver of
+The engine opens the driver at run time (`glyd-engine/src/ffi.rs`), and the vendor is chosen then too, in one place
+(`glyd-engine/src/vendor`: `cuda.rs` and `rocm.rs`, each a table of the same answers): by the GPUs that are here and the packages
+of kernels the program knows. The device layer over the driver's table (`device.rs`) is one for both. The release carries the engine's kernels twice, built with CUDA 13 (compressed) and CUDA 12.9 (not compressed, so that a driver of
 CUDA 12.2 reads them), and no GPU library (a CUDA build loads none); the driver's version and the GPU pick the kernels (`backend.rs`), and the release build adds the compute_89 PTX so
 a GPU newer than the machine code still runs (P6). The core program of the release has none of them and fetches its GPU's.
 

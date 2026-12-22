@@ -137,8 +137,10 @@ pub struct Facts {
     pub listeners: Vec<Listener>,
     pub hub_models: Vec<Cached>,
     pub packed_models: Vec<Cached>,
-    /// This binary is the development build that runs AMD GPUs (GLYD_HIP=1).
+    /// The GPUs this program runs on here are AMD's, through HIP's runtime (src/vendor).
     pub hip: bool,
+    /// This program has kernels for AMD's GPUs (GLYD_HIP at its build; no release has them yet).
+    pub amd_kernels: bool,
     /// A GPU of the machine runs under Windows' WDDM (dev.rs `Dev::wddm`).
     pub wddm: bool,
     /// The system's limit of memory locked in RAM (`--load-mode lock`).
@@ -280,7 +282,8 @@ impl Facts {
             listeners: listeners(),
             hub_models,
             packed_models,
-            hip: crate::vendor::AMD,
+            hip: crate::vendor::amd(),
+            amd_kernels: crate::backend::makes(plan::Vendor::Amd),
             wddm,
             memlock: crate::os::lock_limit(),
             topology,
@@ -485,13 +488,12 @@ pub fn checks(f: &Facts) -> Vec<Check> {
                 "GPU",
                 Status::Ok,
                 format!(
-                    "{} (compute capability {}.{}), {} free of {}; the driver runs {}",
+                    "{} ({}), {} free of {}; the driver runs {}",
                     g.name,
-                    g.cc.0,
-                    g.cc.1,
+                    crate::backend::kind(m.devices.first().map_or(plan::Vendor::Nvidia, |d| d.vendor), g.cc),
                     gib(g.free),
                     gib(g.total),
-                    crate::vendor::runs(g.driver)
+                    (crate::vendor::here().runs)(g.driver)
                 ),
                 None,
             ));
@@ -506,9 +508,9 @@ pub fn checks(f: &Facts) -> Vec<Check> {
                     Status::Ok,
                     // (which ROCm an AMD build needs is said by its kernels' package, "Kernels" below)
                     if f.hip {
-                        crate::vendor::runs(g.driver)
+                        (crate::vendor::here().runs)(g.driver)
                     } else {
-                        format!("{}, the engine needs {}", crate::vendor::runs(g.driver), machine::driver_need(g.cc))
+                        format!("{}, the engine needs {}", (crate::vendor::here().runs)(g.driver), machine::driver_need(g.cc))
                     },
                     None,
                 )),
@@ -576,13 +578,13 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     let cuda_seen = main.is_some() && !f.hip;
     v.push(match (&main, &refusal) {
         (Some(g), None) if cuda_seen => {
-            check("backend-cuda", "backend CUDA", Status::Ok, format!("detected (driver {}), accepted", crate::vendor::runs(g.driver)), None)
+            check("backend-cuda", "backend CUDA", Status::Ok, format!("detected (driver {}), accepted", (crate::vendor::here().runs)(g.driver)), None)
         }
         (Some(g), Some(r)) if cuda_seen => check(
             "backend-cuda",
             "backend CUDA",
             Status::Note,
-            format!("detected (driver {}), rejected: {}", crate::vendor::runs(g.driver), r.what),
+            format!("detected (driver {}), rejected: {}", (crate::vendor::here().runs)(g.driver), r.what),
             Some(&r.fix),
         ),
         _ => check("backend-cuda", "backend CUDA", Status::Note, "not detected", None),
@@ -594,6 +596,10 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         }
     } else if f.hip {
         check("backend-rocm", "backend ROCm", Status::Note, "not detected: this build has the kernels for AMD GPUs, and the HIP runtime shows none", None)
+    } else if f.amd_kernels {
+        // (AMD's runtime is not looked for beside an NVIDIA GPU: vendor::here)
+        let why = if cuda_seen { "the NVIDIA GPU here is used" } else { "no AMD GPU was found" };
+        check("backend-rocm", "backend ROCm", Status::Note, format!("not used: this program has kernels for AMD GPUs too, and {why}"), None)
     } else {
         check("backend-rocm", "backend ROCm", Status::Note, "not in this build (a development build with GLYD_HIP=1 runs AMD GPUs: ROADMAP V1)", None)
     });
@@ -1159,6 +1165,7 @@ mod tests {
             hub_models: vec![Cached { name: "google/gemma-4-12B-it".into(), bytes: 24 << 30 }],
             packed_models: vec![],
             hip: false,
+            amd_kernels: false,
             wddm: false,
             memlock: crate::os::LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
             topology: Default::default(),
@@ -1320,6 +1327,13 @@ mod tests {
         let cs = checks(&amd);
         assert!(cs.iter().any(|c| c.status == Status::Fail), "{cs:#?}");
         assert!(get(&cs, "backend-rocm")[0].found.contains("rejected") || get(&cs, "backend-rocm")[0].found.contains("accepted"));
+        // (one program with both vendors' kernels: NVIDIA's GPU used, or none here)
+        let mut both = healthy();
+        both.amd_kernels = true;
+        assert!(get(&checks(&both), "backend-rocm")[0].found.ends_with("and the NVIDIA GPU here is used"));
+        both.gpus = Ok(Vec::new());
+        assert!(get(&checks(&both), "backend-rocm")[0].found.ends_with("and no AMD GPU was found"));
+        assert!(get(&checks(&healthy()), "backend-rocm")[0].found.starts_with("not in this build"));
     }
 
     #[test]

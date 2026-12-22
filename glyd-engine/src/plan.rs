@@ -440,7 +440,7 @@ impl Machine {
     }
 
     fn probe_now() -> Machine {
-        let vendor = crate::vendor::VENDOR;
+        let vendor = crate::vendor::here().vendor;
         let root = crate::store::cache_root();
         let mut ram_bandwidth = None;
         let devices: Vec<Device> = crate::dev::Dev::probe_asked()
@@ -1986,7 +1986,7 @@ pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, loss
         return Ok(f);
     }
     let f = at(*tries.last().unwrap_or(&want));
-    Err(format!("on the CPU it needs {} of the computer's memory ({}); {} are free", crate::ui::gib(f.need()), f.text(), crate::ui::gib(free)))
+    Err(format!("it needs {} of the computer's memory ({}); {} are free", crate::ui::gib(f.need()), f.text(), crate::ui::gib(free)))
 }
 
 /// The refusal of `name` whose CPU plan does not fit (`cpu_fit`'s `why`): `run`'s and `fit`'s words.
@@ -3442,7 +3442,7 @@ pub fn probed(name: &str, ordinal: i32) -> Option<Probed> {
 
 /// `Device::rate_known` of this computer's `gpu`.
 fn rate_here(gpu: &crate::dev::Gpu) -> f64 {
-    let vendor = crate::vendor::VENDOR;
+    let vendor = crate::vendor::here().vendor;
     let mut d = Device::listed(gpu.name.clone(), vendor, gpu.cc, gpu.total, gpu.free, gpu.driver);
     d.stream = probed(&gpu.name, gpu.ordinal).map(|r| r.stream_gbs);
     d.rate_known()

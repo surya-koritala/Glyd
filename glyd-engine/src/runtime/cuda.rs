@@ -161,7 +161,11 @@ impl<'e> Cuda<'e> {
     /// The backend over executor `e`, on the thread that holds it: its GPU, and its layers' pieces.
     pub fn over(e: &'e Dyn) -> Result<Cuda<'e>> {
         let d = &e.dev;
-        let devices = vec![DeviceInfo { vendor: "nvidia".into(), arch: format!("sm_{}{}", d.cc.0, d.cc.1), memory: d.total_mem as u64, unified: false }];
+        let (vendor, arch) = match crate::vendor::amd() {
+            true => ("amd", format!("gfx{}.{}", d.cc.0, d.cc.1)),
+            false => ("nvidia", format!("sm_{}{}", d.cc.0, d.cc.1)),
+        };
+        let devices = vec![DeviceInfo { vendor: vendor.into(), arch, memory: d.total_mem as u64, unified: false }];
         let thread = std::thread::current().id();
         Ok(Cuda { devices, pieces: pieces(&e.desc().layers)?, e: Bound { e, thread, _e: PhantomData } })
     }

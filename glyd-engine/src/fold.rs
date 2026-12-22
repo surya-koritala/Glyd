@@ -116,10 +116,17 @@ pub fn gpu_code(cc: (i32, i32), name: &str) -> i64 {
     (cc.0 * 10 + cc.1) as i64 + gpu_class(name)
 }
 
+/// The current context's GPU, and the compute capability whose kernels and launches it takes: its own on NVIDIA's, on AMD's the generation they are built like
+/// (`vendor::Side::like`; HIP's own numbers, 9.x to 12.x, are other NVIDIA GPUs'). Every choice in this file reads the GPU's number here alone.
+fn current_cc() -> Result<(i32, (i32, i32))> {
+    let dev = D::current_device()?;
+    Ok((dev, (crate::vendor::here().like)((D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?))))
+}
+
 /// The current context's GPU's code (glyd_gpu_gpu).
 pub fn current_gpu() -> Result<i32> {
-    let dev = D::current_device()?;
-    Ok(gpu_code((D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?), &D::name(dev)?) as i32)
+    let (dev, cc) = current_cc()?;
+    Ok(gpu_code(cc, &D::name(dev)?) as i32)
 }
 
 /// The routes' thresholds (the library's RouteMins), read once: from the environment in a development build (GLYD_WG_MIN, GLYD_WG_MAX,
@@ -1014,8 +1021,7 @@ fn big_plan(variant: i32, ada: bool, twelve: bool, turing: bool) -> (i64, i64, i
 fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<PromptRun>> {
     let Some(tag) = big_name(u) else { return Ok(None) };
     let twelve = matches!(u, Unpacker::Twelve { .. });
-    let dev = D::current_device()?;
-    let cc = (D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?);
+    let (dev, cc) = current_cc()?;
     let ada = cc == (8, 9) && gpu_class(&D::name(dev)?) == GEFORCE;
     let a100 = twelve && cc == (8, 0);
     let most = if a100 {
@@ -1244,8 +1250,7 @@ fn ws12_tile(mc: i64) -> (&'static str, i64, u32, u32) {
 /// memory, blocks, first token, tokens).
 #[allow(clippy::type_complexity)]
 fn mid12_runs(o: i64, k: i64, m: i64) -> Result<Option<(Vec<(&'static str, u32, u32, i64, i64, i64)>, usize)>> {
-    let dev = D::current_device()?;
-    let cc = (D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?);
+    let (dev, cc) = current_cc()?;
     if cc.0 < 8 || o % 64 != 0 || k < 1 || k % 64 != 0 || m < 0 {
         return Ok(None);
     }
@@ -1312,8 +1317,7 @@ unsafe fn mid12_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_by
 
 /// Whether this GPU takes Hopper's kernels (compute capability 9.0: the fatbin's sm_90a code; wg_device).
 fn hopper_gpu() -> Result<bool> {
-    let dev = D::current_device()?;
-    Ok(crate::vendor::like((D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?)) == (9, 0))
+    Ok(current_cc()?.1 == (9, 0))
 }
 
 /// Hopper's kernels' shapes (Tma12, TmaT, Wgp12, Wm12 in gpu/glyd_gpu_kernels.h, read by a host compiler): threads and shared memory.
@@ -1892,7 +1896,7 @@ unsafe fn kv_prefill_launch(p: KvPrefillParams, hg: i64, hv: i64, cs: Stream) ->
     use crate::launch;
     const PSP: i64 = 33;
     // (kvc::pf_keys: a tile's keys, one page for heads of 512 in the code of a GPU whose blocks have 64 KiB at most)
-    let keys = if hv == 4 && D::attribute(D::current_device()?, Attr::CcMajor)? < 8 { 16 } else { 32 };
+    let keys = if hv == 4 && current_cc()?.1 .0 < 8 { 16 } else { 32 };
     let groups = if hv == 4 { 2 } else { 4 };
     let shared = (2 * keys * (KV_D * hv + 8) * 2 + if hv > 1 { groups * hv * 16 * PSP * 4 } else { 0 }) as u32;
     let (g, b) = ([((p.n as i64 + 16 * groups - 1) / (16 * groups)) as u32, hg as u32, 1], [(32 * groups * hv) as u32, 1, 1]);
@@ -2436,8 +2440,7 @@ fn leaked(name: String) -> &'static str {
 /// The GPU's kind as the experts' plans read it: an HBM part (hbm_gpu: compute capability 8.0, 9.0 or 10.0), an H100 (9.0 and "H100" in its name), the A100's
 /// architecture (8.0).
 fn moe_gpu() -> Result<(bool, bool, bool)> {
-    let dev = D::current_device()?;
-    let (major, minor) = crate::vendor::like((D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?));
+    let (dev, (major, minor)) = current_cc()?;
     let hbm = minor == 0 && (8..=10).contains(&major);
     let h100 = (major, minor) == (9, 0) && name_words(&D::name(dev)?).contains(&("h100", true));
     Ok((hbm, h100, (major, minor) == (8, 0)))
@@ -2534,8 +2537,7 @@ fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bo
     if force == 1 || (force == 0 && (from < 0 || p < from * experts)) {
         return Ok(None);
     }
-    let dev = D::current_device()?;
-    if force == 0 && (D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?) != (8, 9) {
+    if force == 0 && current_cc()?.1 != (8, 9) {
         return Ok(None);
     }
     // (a tile a block along x, and every tiles-th on by the same block while the expert has pairs: twice the average expert's tiles, so that few blocks find
@@ -5149,6 +5151,15 @@ mod tests {
         let vals: Vec<(&str, i64)> =
             params.split(',').zip(args.split(',')).map(|(p, a)| Some((p.trim().strip_prefix("int ")?, a.trim().parse().ok()?))).collect::<Option<_>>()?;
         integer(expr, &|w| vals.iter().find(|(p, _)| *p == w).map(|v| v.1))
+    }
+
+    /// The GPU's number is read in `current_cc` alone: a choice made on AMD's own number took kernels its package has not (a prompt of a Radeon asked for the
+    /// blocks of 128 KiB that only a GPU of compute capability 8 and later has).
+    #[test]
+    fn a_gpus_number_is_read_in_one_place() {
+        let src = include_str!("fold.rs");
+        assert_eq!(src.matches(concat!("Attr::Cc", "Major")).count(), 1, "a choice in fold.rs reads the GPU's own number: current_cc() has the one to take");
+        assert_eq!(src.matches(concat!("Attr::Cc", "Minor")).count(), 1);
     }
 
     /// The prompt kernels' blocks (prompt_run's, mid12_runs' on an A100, the Hopper routes') are at most the threads their `__launch_bounds__` in
