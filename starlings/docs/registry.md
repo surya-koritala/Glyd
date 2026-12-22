@@ -26,7 +26,7 @@ membership, revocation tombstones and `registry_epoch`. That setting is a strict
 an incremented epoch with a new random incarnation after binding and validating its listeners, but before admitting any request. SQLite retains DELETE journaling and EXTRA synchronization. Overflow,
 corrupt records and storage failures refuse admission. Opening a second runtime
 against the same profile cannot obtain authority. Restoring a stale backup or
-cloning a profile to another machine is not a supported failover procedure.
+cloning a profile to another machine is not a supported failover procedure; [a standby](standby.md) is.
 
 Each remote profile adds protected `registry.lock` and `registry-fence.json`.
 The fence record contains `version`, `node`, `cluster`, `coordinator`, `boot`, and
@@ -130,7 +130,8 @@ A worker restart conservatively fences the entire cluster (at most 64 members).
 Client-role restarts do not fence compute workers. Per-worker plan incarnations are a future optimization only if restart churn is
 measured to require it. Compromised coordinators/enrolled reporters, duplicated
 private keys, same-user/root access and cloned/stale databases are outside this
-single-profile authority guarantee. There is no automatic failover.
+single-profile authority guarantee. A cluster set up with `--standby` replaces a lost coordinator
+([a standby coordinator](standby.md)); one without has no automatic failover.
 
 ## Expiry, partition and drain
 

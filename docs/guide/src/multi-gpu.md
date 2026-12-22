@@ -114,14 +114,22 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
   gives the session back. A stage whose engine stops (it died, or stayed silent past 75 s in one call) starts a new one by
   itself and serves the next request; after four stops in ten minutes it ends, and its machine's `join` is started again.
 - With three machines or more, one that stops answering for 30 seconds is planned without: the machines left load its layers
-  between them, where they hold the model, and requests are served again (503 with `Retry-After` meanwhile). It is planned with
-  again once it is back. The first machine, which runs `up`, is the one the cluster cannot lose.
+  between them, where they hold the model, and requests are served again (503 with `Retry-After` meanwhile). An answer that
+  had begun waits and goes on where it was. The machine is planned with again once it is back.
+- `up --standby 2` names machine 2 to coordinate where the first machine itself is lost: once more than half of the machines
+  no longer hear the first one, machine 2 plans the cluster again over those left and serves the same API with the same
+  token on its own 127.0.0.1:9750. The first machine, started again, follows it and stands by. The standby holds a copy of the
+  cluster's keys, so name a machine you trust as the first ([how it works](https://github.com/surya-koritala/Glyd/blob/main/starlings/docs/standby.md)).
+  Without `--standby` the first machine is the one the cluster cannot lose.
+- Every machine of the cluster answers the API at its own 127.0.0.1:9750 with the cluster's token: one that does not
+  coordinate passes the request to the one that does. A client on any of them asks its own machine and changes nothing where
+  the standby goes on in the first machine's place; while none coordinates it is answered 503 with `Retry-After`.
 - The chat listener on 127.0.0.1 takes 18 connections at once from all local callers together (what two sessions and the
   queue hold); one more is answered 503 with `Retry-After`.
 - The machines need one LAN with private addresses, and a request crosses every machine in a ring: the last stage sends to the
-  first. The first machine accepts TCP 9741 (the cluster) from every other machine and its stage's data ports (9761, and 9762
+  first. The first machine accepts TCP 9741-9742 (the cluster) from every other machine and its stage's data ports (9761, and 9762
   with two sessions) from the last machine; machine k+1 accepts its stage's port (9760 + 10k) from the first machine and its
-  data ports (the next one or two) from machine k. Two machines: 9741 and 9761-9762 from the second to the first, 9770-9772
+  data ports (the next one or two) from machine k. Two machines: 9741-9742 and 9761-9762 from the second to the first, 9770-9772
   the other way. `up` and `join` print this table for the machines at hand. Before it says READY, `up` tries every path a
   request takes, both ways, and a closed one stops it, naming the machine, the address and the port.
 - Each machine reads in full only the weight files of its own layers, once the plan is known, where the model came from the

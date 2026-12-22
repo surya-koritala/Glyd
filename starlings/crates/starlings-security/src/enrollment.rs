@@ -60,10 +60,10 @@ pub struct Identity {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SavedIdentity {
-    version: Version,
-    member: Member,
-    key: Vec<u8>,
+pub(crate) struct SavedIdentity {
+    pub version: Version,
+    pub member: Member,
+    pub key: Vec<u8>,
 }
 impl Identity {
     pub fn generate(cluster: ClusterId) -> Result<Self> {
@@ -325,13 +325,16 @@ impl EnrollmentReader {
         worker: NodeId,
         binding: crate::GenerationBinding,
     ) -> Result<crate::GenerationStream> {
-        let trust = Trust {
+        crate::GenerationStream::connect(socket, &self.identity, &self.trust()?, worker, binding)
+    }
+    /// The cluster's members as they are now.
+    pub(crate) fn trust(&self) -> Result<Trust> {
+        Ok(Trust {
             ca: self.ca.clone(),
             cluster: self.identity.cluster(),
             members: self.access.members()?,
             access: Some(self.access.clone()),
-        };
-        crate::GenerationStream::connect(socket, &self.identity, &trust, worker, binding)
+        })
     }
     pub(crate) fn receive(
         self,
@@ -495,11 +498,15 @@ impl InvitationIssuer {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SavedAuthority {
-    version: Version,
-    ca: Vec<u8>,
-    key: Vec<u8>,
+pub(crate) struct SavedAuthority {
+    pub version: Version,
+    pub ca: Vec<u8>,
+    pub key: Vec<u8>,
 }
+pub(crate) const SCHEMA: &str = "CREATE TABLE invitations (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, role TEXT NOT NULL);
+            CREATE TABLE members (node TEXT PRIMARY KEY, record BLOB NOT NULL);
+            CREATE TABLE clock (id INTEGER PRIMARY KEY CHECK(id=1), observed INTEGER NOT NULL);
+            INSERT INTO clock VALUES (1,0);";
 
 impl Authority {
     pub fn create(path: &Path) -> Result<Self> {
@@ -565,10 +572,7 @@ impl Authority {
         let database = open_database(path, &directory)?;
         phase("database_schema");
         let transaction = database.unchecked_transaction()?;
-        transaction.execute_batch("CREATE TABLE invitations (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, role TEXT NOT NULL);
-            CREATE TABLE members (node TEXT PRIMARY KEY, record BLOB NOT NULL);
-            CREATE TABLE clock (id INTEGER PRIMARY KEY CHECK(id=1), observed INTEGER NOT NULL);
-            INSERT INTO clock VALUES (1,0);")?;
+        transaction.execute_batch(SCHEMA)?;
         phase("member_insert");
         transaction.execute(
             "INSERT INTO members VALUES (?1,?2)",

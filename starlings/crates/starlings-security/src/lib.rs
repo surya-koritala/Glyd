@@ -10,6 +10,7 @@ pub use generation::{GenerationBinding, GenerationStream, GenerationWatch};
 mod streaming;
 pub use streaming::{ClientResponse, ClientStream, ClientWatch};
 mod listener;
+mod passed;
 pub use admin::{AdminListener, AdminRequest, admin_call};
 pub use client::{ClientListener, ClientRequest, IncomingClient};
 pub use listener::{IncomingPeer, ListenerBudget, ListenerUsage, PeerListener};
@@ -20,11 +21,13 @@ mod reconnect;
 mod registry;
 mod renewal;
 mod runtime;
+mod standby;
 pub use registry::{
     AuthorityEpoch, LinkSample, NodeStatus, NodeSummary, Notice, PendingHeartbeat, REGISTRY_TTL,
     RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView, RouteSummary,
     heartbeat_delay,
 };
+pub use standby::{Copy as CoordinatorCopy, Duty, SILENT, Standing};
 mod transport;
 pub use runtime::StateLock;
 

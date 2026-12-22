@@ -180,7 +180,8 @@ tombstone to its revoked current certificate. Control/data authorization is unch
 Persist startup epoch increments and known-worker boot changes before admission.
 A worker restart fences the global cluster; per-device plan incarnations are deferred
 until measured need. This is one configured coordinator with exclusive local state,
-not consensus, automatic failover or protection against cloned profiles.
+not consensus or protection against cloned profiles. One named standby may replace it
+([a standby coordinator](standby.md)): not an election, a majority of the machines asking it.
 
 Retain monotonic boot/sample high-water marks, but never restore freshness after
 restart. Repeated/omitted samples cannot freshen themselves. Receiver monotonic age
