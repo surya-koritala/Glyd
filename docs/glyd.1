@@ -740,6 +740,19 @@ Flags:
 .br
 \-\-report: a short report to share in public: the computer's lines, the MODELs named after it and the latest crash record
 .TP
+.B glyd backend [list | fetch [NAME ...] | install FILE | remove NAME | export DIR | retry]
+The packages of GPU kernels: what each is worth on this GPU, one fetched, installed from a file or removed.
+.br
+Glyd's GPU code comes as packages, one for each kind of GPU and each CUDA its driver may be of. list asks every package here what it is worth on this computer's GPUs, each in a process of its own (one that crashes takes nothing else with it), and marks the one used. fetch downloads this GPU's from the release, or the ones named, or \-\-all; install FILE takes one from a file, for a computer with no network; both hold it to the SHA\-256 this program was built with. remove NAME deletes a fetched one, remove \-\-old those of other versions. export DIR writes this program's packages as the release's files. A model that stops loading after an update goes on with what loaded it before, and list says so; retry lets it try the newer one again.
+.br
+Flags:
+.br
+\-\-all
+.br
+\-\-json
+.br
+\-\-old: the packages of other versions of Glyd (remove)
+.TP
 .B glyd broker
 Which servers hold which model, for machines that load it from them.
 .br
@@ -1191,7 +1204,7 @@ with an \-\-admission\-order other than fcfs, a request that has waited this lon
 the order within a priority, over the first 64 waiting requests: fcfs, as they come; lpm, the most prompt tokens found in the KV cache first; shortest\-prefill\-first, the fewest prompt tokens not found there first (SGLang's policies)
 .TP
 .B \-\-all
-everything, not only what is downloaded or loaded
+everything: not only what is downloaded or loaded, or this GPU's alone
 .TP
 .B \-\-allow\-pull
 the service fetches a model from the Hub when a request that carries the account's secret asks (POST /api/pull): a Hub model by name, never a path
@@ -1596,6 +1609,12 @@ The API key that guards /v1 of glyd serve and the service.
 .TP
 .B GLYD_CACHE
 Where packed models are kept.
+.TP
+.B GLYD_BACKEND
+The package of GPU kernels to use (glyd backend list names them), not the one that scores highest.
+.TP
+.B GLYD_BACKENDS
+Where fetched packages of GPU kernels are kept, in place of backends in the cache folder.
 .TP
 .B HF_TOKEN
 A Hugging Face token.

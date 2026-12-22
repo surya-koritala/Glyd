@@ -197,7 +197,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("access-log", "", "a line on the standard error for each request answered: where it came from, its method and path (no query, header or body), its status, its time and its id").global("off").on(&["serve"]),
     Flag::new("admission-aging", "SECS", "with an --admission-order other than fcfs, a request that has waited this long goes before the ones the order put ahead of it").model("10").on(&["serve", "service"]),
     Flag::new("admission-order", "ORDER", "the order within a priority, over the first 64 waiting requests: fcfs, as they come; lpm, the most prompt tokens found in the KV cache first; shortest-prefill-first, the fewest prompt tokens not found there first (SGLang's policies)").model("fcfs").on(&["serve", "service"]),
-    Flag::new("all", "", "everything, not only what is downloaded or loaded").on(&["ls", "stop"]),
+    Flag::new("all", "", "everything: not only what is downloaded or loaded, or this GPU's alone").on(&["ls", "stop", "backend"]),
     Flag::new("allow-pull", "", "the service fetches a model from the Hub when a request that carries the account's secret asks (POST /api/pull): a Hub model by name, never a path").global("off").on(&["service"]),
     Flag::new("allow-remote-manage", "", "the service takes a request that pulls, deletes, loads or unloads a model, or stops it, from an address that is not this computer's own (it still carries the account's secret)").global("off").on(&["service"]),
     Flag::new("allow-unsigned-local", "", "the service takes Ollama's own requests that pull, delete, create or copy a model (an unmodified Ollama client's) from this computer's own address without the account's secret, as Ollama does; from another address they carry it still").global("off").on(&["service"]),
@@ -603,7 +603,6 @@ pub const CMDS: &[Cmd] = &[
                  try the newer one again.",
         flags: &[],
         own: &[
-            Flag::new("all", "", "every package of this program, not this GPU's alone (fetch)"),
             Flag::new("old", "", "the packages of other versions of Glyd (remove)"),
         ],
     },

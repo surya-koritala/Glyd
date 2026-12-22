@@ -1933,6 +1933,68 @@ mod tests {
             assert_eq!(folders(&cli), ["cli", "cli.previous"]);
         }
 
+        /// #160: a release that has the engine without its GPU kernels beside the whole one: the smaller is taken, and the new program fetches this GPU's kernels
+        /// before anything of the install is changed (here it writes down that it was asked). Where they cannot be fetched the install is as it was. A release
+        /// that has the whole one alone is taken as before.
+        #[cfg(unix)]
+        #[test]
+        fn a_release_with_the_kernels_apart_is_taken_with_this_gpus_alone() {
+            use std::os::unix::fs::PermissionsExt;
+            let t = Tmp::new("core");
+            let w = t.0.join("release");
+            std::fs::create_dir_all(&w).unwrap();
+            let asked = t.0.join("asked");
+            // the engine's tarball of `kind` (engine, core): a glyd that says `version`, and writes down each `glyd backend fetch` with who it is
+            let bundle = |kind: &str, version: &str, fetched: i32| {
+                let name = format!("glyd-{kind}-v{version}-linux-x86_64");
+                let d = w.join(&name);
+                std::fs::create_dir_all(&d).unwrap();
+                let body = format!(
+                    "#!/bin/sh\nif [ \"$1 $2\" = 'backend fetch' ]; then echo '{kind} {version}' >> '{}'; exit {fetched}; fi\necho 'glyd {version}'\n",
+                    asked.display()
+                );
+                std::fs::write(d.join("glyd"), body).unwrap();
+                std::fs::set_permissions(d.join("glyd"), std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::write(d.join("LICENSE"), "license").unwrap();
+                let file = format!("{name}.tar.gz");
+                assert!(std::process::Command::new("tar").arg("-czf").arg(w.join(&file)).arg("-C").arg(&w).arg(&name).status().unwrap().success());
+                (file.clone(), std::fs::read(w.join(&file)).unwrap())
+            };
+            let mut files = Vec::new();
+            for (v, core) in [("0.41.0", None), ("0.42.0", Some(0)), ("0.43.0", Some(1))] {
+                let mut codec = vec![tarball(&w, v, "linux-x86_64")];
+                let mut engine = vec![bundle("engine", v, 0)];
+                engine.extend(core.map(|c| bundle("core", v, c)));
+                for (list, of) in [("SHA256SUMS", &mut codec), ("SHA256SUMS-engine", &mut engine)] {
+                    let named: Vec<(&str, &[u8])> = of.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+                    files.push((format!("/releases/download/v{v}/{list}"), 200, sums(&named)));
+                    files.extend(of.iter().map(|(n, b)| (format!("/releases/download/v{v}/{n}"), 200, b.clone())));
+                }
+            }
+            let (base, seen) = server_cut(files, None);
+            let src = Source { repo: base, mirror: None };
+            let cli = installed_from(&w, "glyd-engine-v0.41.0-linux-x86_64.tar.gz", &t.0.join("home"));
+            let m = Method::Script { dir: cli.clone(), engine: true };
+            let set = Settings { skip_verify: true, ..Settings::default() };
+            let to = |from: &str, v2: &str| update(&m, &v(from), Some(&v(v2)), Mode::Install, &set, &Web::new(true), &src, ("linux", "x86_64"));
+            assert_eq!(to("0.41.0", "0.42.0"), Ok(0));
+            assert_eq!(says(&asked), "core 0.42.0\n", "the new program was asked for this GPU's kernels, once");
+            assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.42.0");
+            let paths: Vec<String> = seen.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
+            assert!(
+                paths.iter().any(|p| p.ends_with("glyd-core-v0.42.0-linux-x86_64.tar.gz")) && !paths.iter().any(|p| p.contains("glyd-engine-v0.42.0")),
+                "{paths:?}"
+            );
+            let e = to("0.42.0", "0.43.0").unwrap_err();
+            assert!(e.contains("kernels for the new glyd could not be fetched") && e.contains("nothing was changed"), "{e}");
+            assert_eq!((version_of(&cli.join("glyd")).unwrap().text.as_str(), staged(&cli, "glyd")), ("0.42.0", None));
+            // (and back to a release before them: the build the update replaced, or its whole engine)
+            std::fs::remove_dir_all(previous_of(&cli)).unwrap();
+            assert_eq!(to("0.42.0", "0.41.0"), Ok(0));
+            assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.41.0");
+            assert_eq!(says(&asked), "core 0.42.0\ncore 0.43.0\n");
+        }
+
         /// The folders beside an install's folder, by name.
         fn folders(cli: &Path) -> Vec<String> {
             let mut v: Vec<String> =

@@ -13,8 +13,13 @@ use crate::{fail, py, usage, Res};
 use std::path::{Path, PathBuf};
 
 const GH: &str = "https://github.com/surya-koritala/Glyd";
-const PAGES: [(&str, &str); 4] =
-    [("docs/serve-api.md", "api.md"), ("docs/service.md", "service.md"), ("docs/tray.md", "tray.md"), ("docs/backends.md", "backends.md"), ("docs/config.md", "config.md")];
+const PAGES: [(&str, &str); 4] = [
+    ("docs/serve-api.md", "api.md"),
+    ("docs/service.md", "service.md"),
+    ("docs/tray.md", "tray.md"),
+    ("docs/backends.md", "backends.md"),
+    ("docs/config.md", "config.md"),
+];
 
 /// posixpath.normpath: no empty, `.` or `..` parts where they can go; a leading `/` (or exactly two) kept.
 pub fn normpath(p: &str) -> String {

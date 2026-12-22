@@ -1251,13 +1251,16 @@ impl Launcher for Processes {
     }
 
     /// The model's server started with this program and the kernels its GPU takes. One that does not load (for another reason than memory) is started again with
-    /// what it last loaded with, where that is something else: its other package of kernels, or the program the last `glyd update` replaced (#160). What it gave
-    /// way to is kept, said in the log and by `glyd backend list`, and used at once from then on, until the next version or `glyd backend retry`.
+    /// what it last loaded with, where that is something else: this version's other package of kernels, or the program the last `glyd update` replaced (#160). That
+    /// older program is started only where none of this one's kernels run on the GPU at all, which the packages themselves are asked, not the failure's words: a
+    /// model this version refuses is never handed to a version that did not. What it gave way to is kept, said in the log and by `glyd backend list`, and used at
+    /// once from then on, until the next version or `glyd backend retry`.
     fn start(&self, spec: &Spec) -> Result<Box<dyn Handle>, String> {
         use crate::backend::Again;
         // (a model's server downloads nothing: where this program carries no kernels, the GPU's are fetched here first)
         crate::backend::ready().map_err(|e| e.msg)?;
-        if let Some(to) = crate::backend::stands_back(&spec.arg) {
+        let may = |to: &Again| matches!(to, Again::Backend(_)) || crate::backend::none_run();
+        if let Some(to) = crate::backend::stands_back(&spec.arg).filter(&may) {
             if let Ok(h) = self.start_with(spec, Some(&to)) {
                 return Ok(h);
             }
@@ -1275,6 +1278,11 @@ impl Launcher for Processes {
             Err(e) => e,
         };
         let Some(to) = crate::backend::again(&spec.arg, now.as_deref()) else { return Err(why) };
+        if let (false, Again::Program { version, .. }) = (may(&to), &to) {
+            return Err(format!(
+                "{why}\n(it loaded with Glyd {version}, before the last update: glyd update {version} puts that version back, with no download)"
+            ));
+        }
         let with = match &to {
             Again::Backend(b) => format!("the kernels {b}"),
             Again::Program { version, .. } => format!("Glyd {version}, which the last update replaced"),

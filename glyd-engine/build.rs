@@ -165,7 +165,11 @@ fn main() {
     if env::var_os("GLYD_HIP").is_some_and(|v| v == "1") {
         println!("cargo:rustc-env=GLYD_ENGINE_SASS="); // (no NVIDIA machine code in an AMD build)
         hip(&out);
-        write_packages(&out_dir, &[Built { name: "hip-radeon".into(), toolkit: String::new(), archs: Vec::new(), ptx: 0, driver: 0, file: out.clone() }], false);
+        write_packages(
+            &out_dir,
+            &[Built { name: "hip-radeon".into(), toolkit: String::new(), archs: Vec::new(), ptx: 0, driver: 0, file: out.clone() }],
+            false,
+        );
         return;
     }
     // (WebAssembly, the guide's fit calculator: no GPU runs there, so no kernel is built for it, nvcc or none)
@@ -256,7 +260,13 @@ fn main() {
             let here: Vec<&str> = archs.split_whitespace().filter(|a| of.contains(&number(a))).collect();
             if !here.is_empty() {
                 // (Blackwell's code is CUDA 12.8's and later, which a driver of 12.8 loads; the others' a driver of 12.2)
-                let driver = if toolkit >= 13 { 13000 } else if here.iter().any(|a| number(a) >= 100) { 12080 } else { 12020 };
+                let driver = if toolkit >= 13 {
+                    13000
+                } else if here.iter().any(|a| number(a) >= 100) {
+                    12080
+                } else {
+                    12020
+                };
                 v.push(Built {
                     name: format!("cuda{toolkit}-{generation}"),
                     toolkit: toolkit.to_string(),
@@ -267,7 +277,13 @@ fn main() {
                 });
             }
         }
-        let ptx = if release { 89 } else if archs.split_whitespace().any(|a| a == "80") { 80 } else { 0 };
+        let ptx = if release {
+            89
+        } else if archs.split_whitespace().any(|a| a == "80") {
+            80
+        } else {
+            0
+        };
         if ptx > 0 {
             let driver = if toolkit >= 13 { 13000 } else { 12020 };
             v.push(Built { name: format!("cuda{toolkit}-newer"), toolkit: toolkit.to_string(), archs: Vec::new(), ptx, driver, file: PathBuf::new() });
@@ -331,7 +347,8 @@ fn main() {
 }
 
 /// The GPU generations a package of kernels is made for: its name, and the compute capabilities of its machine code.
-const GENERATIONS: &[(&str, &[u32])] = &[("turing", &[75]), ("ampere", &[80, 86, 87]), ("ada", &[89]), ("hopper", &[90]), ("blackwell", &[100, 103, 110, 120, 121])];
+const GENERATIONS: &[(&str, &[u32])] =
+    &[("turing", &[75]), ("ampere", &[80, 86, 87]), ("ada", &[89]), ("hopper", &[90]), ("blackwell", &[100, 103, 110, 120, 121])];
 
 /// The number of an architecture as nvcc names it (`90a`: 90).
 fn number(arch: &str) -> u32 {

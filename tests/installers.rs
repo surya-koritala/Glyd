@@ -382,6 +382,73 @@ fn install_sh_names_no_gpu_library_and_ends_on_the_cpu_where_no_gpu_answered() {
     assert!(gpu.starts_with("Next: glyd run granite4.2:3b ("), "{gpu}");
 }
 
+/// #160: install.sh on Linux takes the engine without its GPU kernels where the release has it, and asks the glyd it put in for this GPU's; a release from before
+/// that has the whole engine alone, which is taken as it was; and GLYD_ENGINE_TARBALL is either. `install_engine` is run by sh against releases in a folder, whose
+/// glyd writes down what it is asked.
+#[cfg(unix)]
+#[test]
+fn install_sh_takes_the_engine_without_its_kernels_and_asks_for_this_gpus() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = script("install.sh");
+    let funcs = ["fetch", "sha256_of", "verify_signature", "install_engine"].map(|n| sh_function(&install, n)).concat();
+    let dir = std::env::temp_dir().join(format!("glyd-install-core-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let release = dir.join("release");
+    std::fs::create_dir_all(&release).unwrap();
+    let sh = |line: String, env: &[(&str, String)]| {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(line).envs(env.iter().map(|(k, v)| (*k, v.as_str())));
+        let o = c.output().expect("sh runs");
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    for (kind, version) in [("engine", "0.41.0"), ("engine", "0.42.0"), ("core", "0.42.0")] {
+        let name = format!("glyd-{kind}-v{version}-linux-x86_64");
+        let d = release.join(&name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("glyd"), format!("#!/bin/sh\necho \"{kind} $*\" >> \"$ASKED\"\necho 'glyd {version}'\n")).unwrap();
+        std::fs::set_permissions(d.join("glyd"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(d.join("LICENSE"), "license").unwrap();
+        let line = format!(
+            "{}\ncd '{}' && tar -czf {name}.tar.gz {name} && sha256_of {name}.tar.gz > {name}.tar.gz.sha256",
+            sh_function(&install, "sha256_of"),
+            release.display()
+        );
+        assert!(sh(line, &[]).0);
+    }
+    let run = |version: &str, more: &[(&str, String)]| {
+        let (cli, bin, tmp, asked) = (dir.join("cli"), dir.join("bin"), dir.join("tmp"), dir.join("asked"));
+        for d in [&cli, &bin, &tmp] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let _ = std::fs::remove_file(&asked);
+        let head = "set -eu\nsay() { printf '==> %s\\n' \"$*\"; }\nwarn() { printf 'warn: %s\\n' \"$*\"; }\ndie() { printf 'die: %s\\n' \"$*\"; exit 1; }\narch=x86_64 REPO=none\n";
+        let mut env = vec![
+            ("GLYD_VERSION", version.to_string()),
+            ("GLYD_RELEASE_URL", format!("file://{}", release.display())),
+            ("GLYD_SKIP_VERIFY", "1".into()),
+            ("GLYD_NO_SERVICE", "1".into()),
+            ("ASKED", asked.display().to_string()),
+            ("cli", cli.display().to_string()),
+            ("bin", bin.display().to_string()),
+            ("tmp", tmp.display().to_string()),
+        ];
+        env.extend(more.iter().cloned());
+        let (ok, said) = sh(format!("{head}{funcs}\ninstall_engine"), &env);
+        assert!(ok, "{said}");
+        std::fs::read_to_string(&asked).unwrap_or_default()
+    };
+    let core = run("0.42.0", &[]);
+    assert!(core.contains("core backend fetch\n") && !core.contains("engine "), "{core}");
+    let before = run("0.41.0", &[]);
+    assert!(before.contains("engine --version") && !before.contains("backend"), "{before}");
+    let tarball = |kind: &str| [("GLYD_ENGINE_TARBALL", release.join(format!("glyd-{kind}-v0.42.0-linux-x86_64.tar.gz")).display().to_string())];
+    assert!(run("0.42.0", &tarball("core")).contains("core backend fetch\n"));
+    let whole = run("0.42.0", &tarball("engine"));
+    assert!(whole.contains("engine --version") && !whole.contains("backend"), "{whole}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The text of the sh function `NAME() { ... }` of a script: from its line to the closing brace at the start of a line.
 fn sh_function(text: &str, name: &str) -> String {
     let start = text.find(&format!("\n{name}() {{")).unwrap_or_else(|| panic!("no sh function {name}"));

@@ -94,7 +94,10 @@ pub fn ranked<'a>(made: &'a [Made], cc: (i32, i32), driver: i32, env: &dyn Fn(&s
     if let Some(name) = env("GLYD_BACKEND").map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
         let Some(m) = made.iter().find(|m| m.name == name) else {
             let all: Vec<&str> = made.iter().map(|m| m.name).collect();
-            return err(format!("GLYD_BACKEND={name}: this Glyd has no such package of kernels; it has {}", if all.is_empty() { "none".into() } else { all.join(", ") }));
+            return err(format!(
+                "GLYD_BACKEND={name}: this Glyd has no such package of kernels; it has {}",
+                if all.is_empty() { "none".into() } else { all.join(", ") }
+            ));
         };
         v.retain(|(x, _)| x.name == name);
         if v.is_empty() {
@@ -163,7 +166,11 @@ fn image(m: &'static Made, at: &Place) -> Result<&'static [u8]> {
     }
     let bytes = std::fs::read(file).map_err(|e| Error(format!("{}: {e}", file.display())))?;
     if sha256_of(&bytes) != m.sha256 {
-        return err(format!("{} is not the package this Glyd was built with (its sha256 differs): glyd backend remove {}, then glyd backend fetch", crate::os::tilde(file), m.name));
+        return err(format!(
+            "{} is not the package this Glyd was built with (its sha256 differs): glyd backend remove {}, then glyd backend fetch",
+            crate::os::tilde(file),
+            m.name
+        ));
     }
     let b: &'static [u8] = Box::leak(bytes.into_boxed_slice());
     read.insert(m.name, b);
@@ -532,10 +539,8 @@ pub struct Discovery {
 /// a GPU is never woken by two at once; then the full one of the best of each GPU, and of the next best where that one fails. A GPU that several packages report
 /// is one GPU, the best of them that ran its package's.
 pub fn discover(packages: &[(&str, bool)], ask: &dyn Ask) -> Discovery {
-    let mut rows: Vec<Row> = packages
-        .iter()
-        .map(|(name, here)| Row { name: name.to_string(), here: *here, quick: here.then(|| ask.ask(name, Pass::Quick)), full: None })
-        .collect();
+    let mut rows: Vec<Row> =
+        packages.iter().map(|(name, here)| Row { name: name.to_string(), here: *here, quick: here.then(|| ask.ask(name, Pass::Quick)), full: None }).collect();
     let mut gpus: Vec<(String, String)> = Vec::new();
     for r in &rows {
         if let Some(Answer::Said(v)) = &r.quick {
@@ -804,7 +809,13 @@ pub fn ready() -> Result<()> {
 pub fn all_that_gave_way() -> Vec<(String, String, String, String)> {
     let s = state_of(&state_file());
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-    s["gave_way"].as_object().into_iter().flatten().filter(|(_, g)| g["with"] == VERSION).map(|(m, g)| (m.clone(), text(&g["to"]), text(&g["backend"]), text(&g["why"]))).collect()
+    s["gave_way"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, g)| g["with"] == VERSION)
+        .map(|(m, g)| (m.clone(), text(&g["to"]), text(&g["backend"]), text(&g["why"])))
+        .collect()
 }
 
 /// What was found of the packages, and the models that gave way, forgotten: each is looked at and tried again.
@@ -920,6 +931,11 @@ pub fn listed() -> Option<Listed> {
     Some(Listed { found, gpus })
 }
 
+/// Whether there is a GPU here and none of this program's packages runs on it: each asked in a process of its own. (Where they cannot be asked: no.)
+pub fn none_run() -> bool {
+    listed().is_some_and(|l| !l.gpus.is_empty() && l.found.chosen.is_empty())
+}
+
 impl Listed {
     /// What `glyd doctor` says of each GPU's kernels: whether one runs there, and the packages with what each is worth, the ones that failed with how.
     pub fn doctor(&self) -> Vec<(bool, String)> {
@@ -962,7 +978,9 @@ impl Listed {
             for (m, r) in MADE.iter().zip(&self.found.rows) {
                 let said = r.full.as_ref().or(r.quick.as_ref());
                 let (points, why) = match said {
-                    Some(Answer::Said(v)) => v.iter().find(|g| g.gpu == on.gpu).map_or((0, "it did not name this GPU".to_string()), |g| (g.points, g.why.clone())),
+                    Some(Answer::Said(v)) => {
+                        v.iter().find(|g| g.gpu == on.gpu).map_or((0, "it did not name this GPU".to_string()), |g| (g.points, g.why.clone()))
+                    }
                     Some(other) => (0, other.trouble().unwrap_or_default()),
                     None => {
                         let s = score(m, on.cc, on.driver);
@@ -1028,11 +1046,17 @@ pub fn cmd(a: &crate::args::Args) -> i32 {
 fn asked(a: &crate::args::Args) -> std::result::Result<(), String> {
     let word = a.pos.get(1).map_or("list", String::as_str);
     let names = a.pos.get(2..).unwrap_or_default();
-    let of = |n: &String| MADE.iter().find(|m| m.name == n.as_str()).ok_or_else(|| format!("this Glyd has no package of kernels called {n}: glyd backend list names them"));
+    let of = |n: &String| {
+        MADE.iter().find(|m| m.name == n.as_str()).ok_or_else(|| format!("this Glyd has no package of kernels called {n}: glyd backend list names them"))
+    };
     if MADE.is_empty() && !matches!(word, "retry") {
         println!(
             "{}",
-            if cfg!(target_os = "macos") { "This Glyd's GPU code is Metal's, which is in the program: there are no packages of kernels to fetch." } else { "This build of Glyd has no GPU kernels." }
+            if cfg!(target_os = "macos") {
+                "This Glyd's GPU code is Metal's, which is in the program: there are no packages of kernels to fetch."
+            } else {
+                "This build of Glyd has no GPU kernels."
+            }
         );
         return Ok(());
     }
@@ -1044,7 +1068,10 @@ fn asked(a: &crate::args::Args) -> std::result::Result<(), String> {
                 println!("{}", l.json());
                 return Ok(());
             }
-            println!("Glyd {VERSION}'s GPU kernels{}, what each is worth here (0: it does not run), * the one used:", if CORE { ", one package for each kind of GPU" } else { ", all in the program" });
+            println!(
+                "Glyd {VERSION}'s GPU kernels{}, what each is worth here (0: it does not run), * the one used:",
+                if CORE { ", one package for each kind of GPU" } else { ", all in the program" }
+            );
             if l.gpus.is_empty() {
                 println!("  no NVIDIA GPU here (glyd doctor says why)");
             }
@@ -1052,7 +1079,10 @@ fn asked(a: &crate::args::Args) -> std::result::Result<(), String> {
                 println!("{line}");
             }
             for (m, to, backend, why) in all_that_gave_way() {
-                println!("{m} did not load with this Glyd ({why}): it runs with {}. glyd backend retry tries this one again.", if to == VERSION { backend } else { format!("Glyd {to}") });
+                println!(
+                    "{m} did not load with this Glyd ({why}): it runs with {}. glyd backend retry tries this one again.",
+                    if to == VERSION { backend } else { format!("Glyd {to}") }
+                );
             }
             Ok(())
         }
@@ -1213,7 +1243,10 @@ mod tests {
         let names = |r: Result<Vec<(&'static Made, Score)>>| r.map(|v| v.iter().map(|(m, _)| m.name).collect::<Vec<_>>()).map_err(|e| e.msg);
         assert_eq!(names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_BACKEND", " cuda12-ada "))), Ok(vec!["cuda12-ada"]));
         assert_eq!(names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_ENGINE_CUDA", "12"))), Ok(vec!["cuda12-ada", "cuda12-ampere", "cuda12-newer"]));
-        assert_eq!(names(ranked(RELEASE, (8, 9), 13000, &none)), Ok(vec!["cuda13-ada", "cuda12-ada", "cuda13-ampere", "cuda12-ampere", "cuda13-newer", "cuda12-newer"]));
+        assert_eq!(
+            names(ranked(RELEASE, (8, 9), 13000, &none)),
+            Ok(vec!["cuda13-ada", "cuda12-ada", "cuda13-ampere", "cuda12-ampere", "cuda13-newer", "cuda12-newer"])
+        );
         let e = names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_BACKEND", "cuda13-hopper"))).unwrap_err();
         assert!(e.contains("GLYD_BACKEND=cuda13-hopper does not run on this GPU: it has sm_90"), "{e}");
         let e = names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_BACKEND", "rocm"))).unwrap_err();
@@ -1242,7 +1275,16 @@ mod tests {
     }
 
     fn leaked(name: &'static str, kernels: &'static [u8]) -> Made {
-        Made { name, toolkit: "13", archs: &[89], ptx: 0, driver: 13000, sha256: Box::leak(sha256_of(kernels).into_boxed_str()), size: kernels.len() as u64, image: &[] }
+        Made {
+            name,
+            toolkit: "13",
+            archs: &[89],
+            ptx: 0,
+            driver: 13000,
+            sha256: Box::leak(sha256_of(kernels).into_boxed_str()),
+            size: kernels.len() as u64,
+            image: &[],
+        }
     }
 
     /// A package written as the release's file, the same bytes each time, is installed from the file or from a folder of them and read back; one that is changed,
@@ -1260,7 +1302,10 @@ mod tests {
         let Place::File(f) = place_in(&table[0], std::slice::from_ref(&to)) else { panic!("it is not found where it was put") };
         assert_eq!(image(&table[0], &Place::File(f.clone())).unwrap(), b"the kernels of ada, some of them");
         let about: Value = serde_json::from_slice(&std::fs::read(f.with_extension("json")).unwrap()).unwrap();
-        assert_eq!((about["name"].as_str(), about["sha256"].as_str(), about["machine_code"][0].as_str()), (Some("cuda13-ada"), Some(table[0].sha256), Some("sm_89")));
+        assert_eq!(
+            (about["name"].as_str(), about["sha256"].as_str(), about["machine_code"][0].as_str()),
+            (Some("cuda13-ada"), Some(table[0].sha256), Some("sm_89"))
+        );
         // a folder of them
         std::fs::write(from.join(asset(&table[1])), packed(&table[1], b"others")).unwrap();
         assert_eq!(install(&from, table, &to).unwrap().len(), 2);

@@ -20,7 +20,7 @@
 #   GLYD_VERSION      the release to install (default below; a pre-release is named here, e.g. 0.26.0rc3, and only that one is taken)
 #   GLYD_RELEASE_URL  a mirror (https://...) or a folder (file:///DIR) that holds the release's tarballs and their .sha256 files, in place of
 #                     the GitHub release's (a build of one's own, the release's tests before it exists)
-#   GLYD_ENGINE_TARBALL  a local glyd-engine-vX.Y.Z-PLATFORM.tar.gz to install in place of the release's (a build of one's own, the release's tests)
+#   GLYD_ENGINE_TARBALL  a local glyd-engine-vX.Y.Z-PLATFORM.tar.gz (every GPU's kernels in it) or glyd-core-... to install in place of the release's (a build of one's own, the release's tests)
 #   GLYD_SKIP_VERIFY 1: install a release's tarball without checking its signature (the sha256 is still checked). From release 0.34.0 each tarball
 #                     is signed by the release workflow that built it (Sigstore, keyless: docs/verify-releases.md); this installer checks that with cosign
 #                     (yours if you have one, else cosign $COSIGN_VERSION, downloaded and checked against its sha256) and stops on a tarball that is not signed
@@ -269,6 +269,8 @@ install_engine() {
   ename=glyd-engine-v$GLYD_VERSION-$eplat
   if [ -n "${GLYD_ENGINE_TARBALL:-}" ]; then
     say "Installing Glyd's engine from $GLYD_ENGINE_TARBALL (GLYD_ENGINE_TARBALL)"
+    # (either of the two: glyd-engine-* with every GPU's kernels in it, or glyd-core-*, whose kernels are fetched below; its folder is named as it is)
+    if tar -tzf "$GLYD_ENGINE_TARBALL" "glyd-core-v$GLYD_VERSION-$eplat/glyd" >/dev/null 2>&1; then ename=glyd-core-v$GLYD_VERSION-$eplat; fi
     cp "$GLYD_ENGINE_TARBALL" "$tmp/$ename.tar.gz" || die "could not read $GLYD_ENGINE_TARBALL."
   else
     eurl=${GLYD_RELEASE_URL:-$REPO/releases/download/v$GLYD_VERSION}

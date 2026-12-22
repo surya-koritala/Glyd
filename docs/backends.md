@@ -71,8 +71,13 @@ in the release's `SHA256SUMS` and have its build provenance as well.
 ## When a model stops loading after an update
 
 The background service keeps, for each model, the version of Glyd and the package it last loaded with. Where a model no longer loads,
-for another reason than memory, the service starts it with what loaded it last: the other package of the same version, or the
-program that the last `glyd update` replaced, which is kept for this. It says so in its log, and `glyd backend list` names the model
-and the reason. From then on the model starts that way at once.
+for another reason than memory, the service starts it with the other package of the same version, if that is what loaded it last.
+
+Where none of the new version's kernels run on the GPU at all, the service starts the model with the program that the last `glyd
+update` replaced, which is kept for this. The service asks the packages themselves whether they run, so a model that the new version
+refuses is never given to the older one: there the refusal is said, with the command that puts the older version back
+(`glyd update VERSION`).
+
+It says what it did in its log, and `glyd backend list` names the model and the reason. From then on the model starts that way at once.
 
 The next version of Glyd tries its own kernels first again. `glyd backend retry` does so without waiting for it.

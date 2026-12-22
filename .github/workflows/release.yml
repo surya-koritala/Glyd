@@ -1255,7 +1255,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: env.LOCAL == 'true'
         with:
-          pattern: "{tarballs-linux-x86_64,engine-bundle-linux-x86_64,signatures}"
+          pattern: "{tarballs-linux-x86_64,engine-bundle-linux-x86_64,engine-bundle-packages-linux-x86_64,signatures}"
           path: rel
           merge-multiple: true
       - name: sh scripts/install.sh
@@ -1264,7 +1264,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$LOCAL" = true ]; then
-            export GLYD_VERSION="$V" GLYD_RELEASE_URL="file://$PWD/rel" GLYD_VERIFY_IDENTITY="$SIGNER" GLYD_ENGINE_TARBALL="$PWD/rel/glyd-engine-v$V-linux-x86_64.tar.gz"
+            export GLYD_VERSION="$V" GLYD_RELEASE_URL="file://$PWD/rel" GLYD_VERIFY_IDENTITY="$SIGNER" GLYD_ENGINE_TARBALL="$PWD/rel/glyd-core-v$V-linux-x86_64.tar.gz"
           fi
           sh scripts/install.sh 2>&1 | tee install.log
           grep -q "Glyd's engine (Rust, no Python" install.log || { echo "::error::install.sh did not take the Rust-only path"; exit 1; }
@@ -1279,6 +1279,12 @@ jobs:
           line=$(glyd doctor 2>&1 | grep -m1 -E '^  GPU ') || true
           grep -qF "$name (compute capability $cc)" <<< "$line" || { echo "::error::glyd doctor's GPU line ($line) is not what install.sh found ($said)"; exit 1; }
           echo "install.sh found $name (compute capability $cc) and chose the engine; glyd doctor: $line"
+          # (the core program with this GPU's package of kernels fetched, and no other's: a release before the packages has the whole engine alone)
+          if glyd backend --help > /dev/null 2>&1; then
+            glyd backend list | tee backends.log
+            n=$(find "${XDG_CACHE_HOME:-$HOME/.cache}/glyd" -path '*/backends/*.fatbin' -type f | wc -l)
+            [ "$n" = 1 ] || { echo "::error::$n packages of kernels were fetched for one GPU"; exit 1; }
+          fi
       - name: glyd run, a first answer from the engine
         run: |
           set -euo pipefail

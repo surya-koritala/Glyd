@@ -259,7 +259,8 @@ impl Facts {
             }
         };
         let network = Network::probe(h.endpoint());
-        let kernels = if gpus.as_ref().is_ok_and(|all| !all.is_empty()) { crate::backend::listed().map(|l| l.doctor()).unwrap_or_default() } else { Vec::new() };
+        let kernels =
+            if gpus.as_ref().is_ok_and(|all| !all.is_empty()) { crate::backend::listed().map(|l| l.doctor()).unwrap_or_default() } else { Vec::new() };
         Facts {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -1150,7 +1151,11 @@ mod tests {
             memlock: crate::os::LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
             topology: Default::default(),
             apple: None,
-            kernels: vec![(true, "cuda13-ada, worth 105 here, loaded and run; after it cuda12-ada 100, cuda13-ampere 61, cuda12-ampere 56, cuda13-newer 15, cuda12-newer 10".into())],
+            kernels: vec![(
+                true,
+                "cuda13-ada, worth 105 here, loaded and run; after it cuda12-ada 100, cuda13-ampere 61, cuda12-ampere 56, cuda13-newer 15, cuda12-newer 10"
+                    .into(),
+            )],
         }
     }
 
