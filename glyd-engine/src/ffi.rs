@@ -607,6 +607,44 @@ table! {
     }
 }
 
+/// What NCCL's communicators are named by: 128 bytes the first GPU's makes and every other is given.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcclId(pub [u8; 128]);
+
+table! {
+    pub struct NcclApi {
+        fn ncclGetVersion(*mut c_int) -> c_int;
+        fn ncclGetUniqueId(*mut NcclId) -> c_int;
+        fn ncclCommInitRank(*mut *mut c_void, c_int, NcclId, c_int) -> c_int;
+        fn ncclCommDestroy(*mut c_void) -> c_int;
+        fn ncclCommAbort(*mut c_void) -> c_int;
+        fn ncclCommGetAsyncError(*mut c_void, *mut c_int) -> c_int;
+        fn ncclGetErrorString(c_int) -> *const c_char;
+        fn ncclAllGather(*const c_void, *mut c_void, usize, c_int, *mut c_void, Stream) -> c_int;
+    }
+}
+
+/// NVIDIA's NCCL, or in an AMD build AMD's RCCL, whose functions go by the same names: by the system's name for it, or the file `$GLYD_NCCL`. Opened at run
+/// time, never shipped (src/nccl.rs uses it).
+#[cfg(not(glyd_hip))]
+pub const NCCL: &str = "libnccl.so.2";
+#[cfg(glyd_hip)]
+pub const NCCL: &str = "librccl.so.1";
+
+/// The library's functions and the file they are from; what the loader said of each place where there is none.
+pub fn nccl() -> std::result::Result<(NcclApi, String), String> {
+    let mut said = Vec::new();
+    for t in crate::tune!("GLYD_NCCL").into_iter().chain([NCCL.to_string()]) {
+        // SAFETY: NCCL's functions of these names have these signatures (nccl.h, NCCL 2; rccl.h).
+        match dl::open(&t).and_then(|h| unsafe { NcclApi::resolve(h) }.map_err(|e| format!("{t}: {e}"))) {
+            Ok(api) => return Ok((api, t)),
+            Err(e) => said.push(e),
+        }
+    }
+    Err(said.join("; "))
+}
+
 /// NVIDIA's cuBLAS, where the machine has it (opened at run time, never shipped): the product of a matrix decoded to bf16 for a long prompt, as the vLLM plugin's route DECODE does.
 pub struct Blas {
     api: BlasApi,

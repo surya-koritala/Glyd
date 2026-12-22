@@ -1666,7 +1666,7 @@ pub fn serve(a: &Args) -> i32 {
         return fail(&ui, &r);
     }
     // (and a load mode that is none, or a host tier of KV pages that is no size)
-    if let Err(r) = crate::load_mode::of(a).and(crate::kv_host::asked(a)) {
+    if let Err(r) = crate::load_mode::of(a).and(crate::kv_host::asked(a)).and_then(|_| crate::nccl::ask(a)) {
         return fail(&ui, &r);
     }
     // the level is run's, read before the GPU is looked at; the name served keeps the tag (a variant's is its own: its base is what loads)
@@ -2176,7 +2176,7 @@ fn stdin_is_empty() -> bool {
 pub fn run(a: &Args) -> i32 {
     let ui = RefCell::new(Ui::new());
     status_file(a);
-    if let Err(r) = access_check(a) {
+    if let Err(r) = access_check(a).and_then(|_| crate::nccl::ask(a)) {
         return fail(&ui, &r);
     }
     let (a, layout) = match tagged(a).and_then(|(a, l, how)| {

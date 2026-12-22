@@ -24,7 +24,7 @@ What is planned:
 - A small core that downloads its backend, so that the AMD HIP runtime ships in a backend bundle (P7b); today an AMD build is a development build.
 - Adapting at run time when other programs take GPU memory, instead of refusing at start. Today an out-of-memory load is
   refused with the numbers.
-- Datacenter transports (NCCL, RCCL, NIXL) loaded when present. The engine uses none of them today.
+- Datacenter transports loaded when present. NCCL is, where `--collectives nccl` asks for it (`src/nccl.rs`); RCCL and NIXL are not yet.
 
 ## Adaptation
 
@@ -127,7 +127,7 @@ dynamic at the layer-kind boundary; nothing is generic over the backend engine-w
 
 | Backend | Kernels | Libraries | State |
 | :--- | :--- | :--- | :--- |
-| CUDA | `glyd-engine/kernels/*.cu`, `gpu/glyd_gpu.cu` (mma.sync, cp.async; wgmma on H100/H200) | cuBLAS(Lt) when present; CUTLASS/FlashInfer (V8a, M2); NCCL planned (C2a, M4) | sm_80-sm_120, driver ≥ 535 (570 for Blackwell; a build with CUDA 13's kernels alone: 580), Linux x86_64; the default only on measured GPUs (S10) |
+| CUDA | `glyd-engine/kernels/*.cu`, `gpu/glyd_gpu.cu` (mma.sync, cp.async; wgmma on H100/H200) | cuBLAS(Lt) when present; CUTLASS/FlashInfer (V8a, M2); NCCL where asked for (`--collectives nccl`) | sm_80-sm_120, driver ≥ 535 (570 for Blackwell; a build with CUDA 13's kernels alone: 580), Linux x86_64; the default only on measured GPUs (S10) |
 | ROCm/HIP | the same sources through `gpu/hip.h` (tensor ops emulated today); wave64 and MFMA paths for CDNA | hipBLASLt, aiter, composable_kernel (V8b, M5b); RCCL planned | RDNA 3/4 development builds (`GLYD_HIP=1`); CDNA to do (M5b) |
 | Metal | Glyd's own Metal kernels (`glyd-engine/src/runtime/metal/*.metal`): the dense ops and Glyd's formats | none | Built for models of dense attention, MLP and mixture-of-experts blocks at the lossless level: several requests in one pass, a prompt cache in the unified memory. Correct first, not tuned; vision towers and recurrent blocks to do (M5a) |
 | CPU | AVX2, AVX-512, NEON (`cpu_*.rs`) | none | Experts beside a GPU; whole models with `--device cpu` (correct and slow) |
@@ -140,8 +140,8 @@ a GPU newer than the machine code still runs (P6). The target is a small core th
 ## Build or reuse (split execution bottom)
 
 Used today: `tokenizers`, `minijinja` (chat templates), `flate2`, `sha2`, `ureq`, `llguidance` (constrained decoding, R5a), `tokio` (the async front end); the Hub client, safetensors reader and
-JSON parser are Glyd's own. Planned (all Apache-2.0/MIT/BSD): `cudarc` for NCCL
-(C2a), `mlx-c` (V3a), NIXL (after 1.0), and kernel libraries where they beat Glyd's own (`V8a` in M2: FlashInfer, CUTLASS,
+JSON parser are Glyd's own. NCCL is opened by Glyd's own declarations of its functions (`src/ffi.rs`), never
+shipped. Planned (all Apache-2.0/MIT/BSD): `mlx-c` (V3a), NIXL (after 1.0), and kernel libraries where they beat Glyd's own (`V8a` in M2: FlashInfer, CUTLASS,
 Marlin, cuBLASLt — including datacenter Blackwell `sm_100` standard dense/FP8/NVFP4 GEMMs; `V8b` in M5b: hipBLASLt, aiter
 and composable_kernel). Built here: the kernels for Glyd's compressed formats (one CUDA/HIP source tree, Metal
 kernels, Rust SIMD on CPU), 12-bit lossless KV attention, async MoE expert streaming, the KV block store and scheduler, the

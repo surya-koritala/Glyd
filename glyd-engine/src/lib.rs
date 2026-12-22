@@ -165,6 +165,8 @@ pub mod monitor;
 pub mod muse;
 #[cfg(feature = "dev")]
 pub mod muse_ref;
+/// NCCL (RCCL), where `--collectives nccl` has GPUs that share every layer gather with it.
+pub mod nccl;
 pub mod nemotron;
 pub mod net;
 pub mod offload;
