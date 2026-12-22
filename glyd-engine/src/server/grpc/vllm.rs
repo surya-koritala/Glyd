@@ -285,7 +285,7 @@ fn own(what: &str, route: &str) -> Status {
 }
 
 /// What the model was loaded from, which a router reads the tokenizer of: its repository where it came from one, else its directory on this computer.
-fn source_of(ctx: &Ctx) -> String {
+pub(super) fn source_of(ctx: &Ctx) -> String {
     let model = ctx.rt.info.get().and_then(|i| i.about.iter().find(|(k, _)| *k == "model"));
     let repo = model.and_then(|(_, m)| m.get("repo")?.as_str());
     let dir = || ctx.rt.rest.dir.get().map(|d| d.display().to_string());

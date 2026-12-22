@@ -3,7 +3,7 @@
 
 use super::pb::smg::*;
 use super::reply::{Body, Piece, PromptScored, Reply, Scored, Stop};
-use super::vllm::{abort, named};
+use super::vllm::{abort, named, source_of};
 use super::*;
 use std::path::{Path, PathBuf};
 
@@ -232,7 +232,7 @@ async fn model_info(call: &Call) -> Done {
         .filter_map(|k| Some((k, told.get("defaults")?.get(k).filter(|v| !matches!(v, Value::Null))?.clone())))
         .collect();
     call.say(&ModelInfo {
-        model_path: ctx.name.to_string(),
+        model_path: source_of(ctx),
         is_generation: ctx.rt.embedding.get().is_none(),
         max_context_length: ctx.window as u32,
         vocab_size: number(at("vocab_size")).unwrap_or(0) as u32,

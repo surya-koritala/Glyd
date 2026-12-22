@@ -623,6 +623,7 @@ fn smg_is_told_the_model_the_load_and_the_tokenizer() {
         assert!(get("HealthCheck").await.one::<s::HealthResponse>().healthy);
         let m: s::ModelInfo = get("GetModelInfo").await.one();
         assert_eq!((m.served_model_name.as_str(), m.model_type.as_str(), m.max_context_length, m.vocab_size), ("fake", "toy", 1024, 2048));
+        assert_eq!(m.model_path, "org/toy");
         assert_eq!((m.eos_token_ids.as_slice(), m.bos_token_id, m.is_generation, m.tokenizer_path.as_str()), (&[2, 3][..], 1, true, ""));
         assert!(json::parse(&m.default_sampling_params_json).unwrap().get("temperature").is_some(), "{}", m.default_sampling_params_json);
         let i: s::ServerInfo = get("GetServerInfo").await.one();
