@@ -9,7 +9,7 @@ readme = "README.md"
 keywords = ["compression", "storage", "s3", "zstd", "deduplication"]
 categories = ["compression"]
 license = "Apache-2.0"
-exclude = ["corpus/", "benchmarks/", "docs/codec/benchmarks/", "bindings/", "contrib/", "Formula/", "scripts/", ".github/", "glyd-store/", "glyd-net/", "gpu/", "glyd-gpu/", "glyd-engine/", "glyd-engine-c/", "ibis/", "starlings/", "fuzz/", "research/", "tools/", "cards/", "huggingface/", "ckpt/", "xtask/"]
+exclude = ["corpus/", "benchmarks/", "docs/codec/benchmarks/", "bindings/", "contrib/", "Formula/", "scripts/", ".github/", "glyd-store/", "glyd-net/", "glyd-tray/", "gpu/", "glyd-gpu/", "glyd-engine/", "glyd-engine-c/", "ibis/", "starlings/", "fuzz/", "research/", "tools/", "cards/", "huggingface/", "ckpt/", "xtask/"]
 
 [workspace]
 members = [
@@ -18,6 +18,8 @@ members = [
     "glyd-engine-c",
     # the one HTTP client of every program here: the proxy, the certificate authorities, the offline switch (glyd-engine, glyd-store and Starlings ask through it)
     "glyd-net",
+    # Glyd's icon in the menu bar or the system tray: a small program beside `glyd` with none of the engine in it (docs/tray.md)
+    "glyd-tray",
     # the repository's own tasks (`cargo xtask`: .cargo/config.toml): the standard library only
     "xtask",
     # Starlings (starlings/crates): edition 2024, rust-version 1.97.1 (the toolchain pinned for the whole workspace), rustfmt defaults (starlings/rustfmt.toml).

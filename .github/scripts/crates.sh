@@ -69,6 +69,7 @@ crate_of() {
     glyd-store/*) echo glyd-store ;;
     glyd-gpu/*) echo glyd-gpu ;;
     glyd-net/*) echo glyd-net ;;
+    glyd-tray/*) echo glyd-tray ;;
     xtask/*) echo xtask ;;
     starlings/crates/*/*) local r=${1#starlings/crates/}; echo "${r%%/*}" ;;
     starlings/fuzz/*) echo none ;;

@@ -21,6 +21,7 @@
 - [Troubleshooting](troubleshooting.md)
 - [API reference](api.md)
 - [The background service](service.md)
+- [The icon in the menu bar](tray.md)
 - [The config file](config.md)
 - [Models](models.md)
 - [The model catalog](catalog.md)

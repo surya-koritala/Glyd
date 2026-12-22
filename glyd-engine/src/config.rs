@@ -27,6 +27,8 @@ pub struct Section {
     pub replicas: Option<usize>,
     /// `[global]`'s `update_check`: whether `glyd run` and `glyd serve` look for a newer release when they start (src/update_check.rs).
     pub update_check: Option<bool>,
+    /// `[global]`'s `default_model`: the model of a request to the service that names none.
+    pub default_model: Option<String>,
 }
 
 /// The file, read: where it was, `[global]`'s flags and the models' sections in the order they are written.
@@ -34,8 +36,9 @@ pub struct Section {
 pub struct File {
     pub path: Option<PathBuf>,
     pub global: Vec<(&'static str, Val)>,
-    /// `[global]`'s `update_check` (a key that is no flag's).
+    /// `[global]`'s `update_check` and `default_model` (keys that are no flag's).
     pub update_check: Option<bool>,
+    pub default_model: Option<String>,
     pub models: Vec<Section>,
 }
 
@@ -142,6 +145,8 @@ impl File {
                     (true, "replicas", _) => return Err(wrong(&format!("a whole number from 1 to {}", crate::service::MAX_REPLICAS))),
                     (false, "update_check", toml::Value::Boolean(b)) => out.update_check = Some(*b),
                     (false, "update_check", _) => return Err(wrong("true or false")),
+                    (false, "default_model", toml::Value::String(m)) if !m.is_empty() => out.default_model = Some(m.clone()),
+                    (false, "default_model", _) => return Err(wrong("a model's name (glyd ls shows them)")),
                     _ => {
                         // (said in the words that help: the same key with a hyphen, or a key that is the server's own and not a model's)
                         let hint = if cmdtable::file_flags(false).any(|x| x.name == *k && x.key() != *k) {
@@ -164,6 +169,7 @@ impl File {
                     read("[global]", false, t, &mut g)?;
                     f.global = g.set;
                     f.update_check = g.update_check;
+                    f.default_model = g.default_model;
                 }
                 ("model", toml::Value::Table(models)) => {
                     for (name, section) in models {
@@ -437,15 +443,156 @@ pub fn show_json(r: &Resolved) -> String {
         "command": r.args.pos.first(),
         "model": if r.args.pos.first().is_some_and(|c| c == "serve") { r.args.pos.get(1) } else { None },
         "settings": settings,
+        "update_check": r.file.update_check.unwrap_or(true),
+        "default_model": r.file.default_model,
     })
     .to_string()
 }
 
-/// `glyd config show [serve | service] [MODEL] [flags]`, `glyd config path`, `glyd config schema`, `glyd config page`: the merged settings of a command with where
+/// `text`, a config file's, with `key` of `[global]` set to `value` (as TOML: `"10m"`, `true`), or taken out (None). Every other line stays as it is written, the
+/// comments with them. Err, in words, where the file as it is does not parse, where `key` or its value is none of the file's, or where the key is written in a
+/// form a line's change does not reach (over several lines): the file is then changed by hand.
+pub fn with_global(text: &str, key: &str, value: Option<&str>, at: &Path) -> Result<String, String> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err(format!("{key} is not a key of [global], the section glyd config set writes (glyd config page lists them); a model's own settings are written in {} by hand", at.display()));
+    }
+    let parse = |t: &str| t.parse::<toml::Table>().map_err(|e| format!("{}: {}", at.display(), e.message()));
+    let mut want = parse(text)?;
+    if want.get("global").is_none_or(|g| g.is_table()) {
+        let g = want.entry("global").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(g) = g {
+            match value {
+                Some(v) => {
+                    let v = parse(&format!("v = {v}")).ok().and_then(|mut t| t.remove("v")).ok_or_else(|| format!("{key}: {v} is not a value"))?;
+                    g.insert(key.to_string(), v);
+                }
+                None => {
+                    g.remove(key);
+                }
+            }
+        }
+    }
+    let of_key = |l: &str| l.trim_start().strip_prefix(key).is_some_and(|r| r.trim_start().starts_with('='));
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let head = lines.iter().position(|l| parse(l).is_ok() && l.trim_start().starts_with("[global]"));
+    let end = head.map(|h| lines[h + 1..].iter().position(|l| l.trim_start().starts_with('[')).map_or(lines.len(), |n| h + 1 + n));
+    let there = head.zip(end).and_then(|(h, e)| (h + 1..e).find(|i| of_key(&lines[*i])));
+    match (there, value) {
+        (Some(i), Some(v)) => {
+            // (a comment after the value stays: it begins at the first `#` the text before which is a whole setting)
+            let old = &lines[i];
+            let note = old.char_indices().filter(|(_, c)| *c == '#').map(|(n, _)| n).find(|n| parse(&old[..*n]).is_ok_and(|t| !t.is_empty()));
+            let indent = &old[..old.len() - old.trim_start().len()];
+            let new = format!("{indent}{key} = {v}{}", note.map_or(String::new(), |n| format!("  {}", &old[n..])));
+            lines[i] = new;
+        }
+        (Some(i), None) => {
+            lines.remove(i);
+        }
+        (None, None) => {}
+        (None, Some(v)) => match head.zip(end) {
+            // (after the section's last line that says something)
+            Some((h, e)) => {
+                let last = (h..e).rev().find(|i| !lines[*i].trim().is_empty()).unwrap_or(h);
+                lines.insert(last + 1, format!("{key} = {v}"));
+            }
+            None => {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.extend(["[global]".to_string(), format!("{key} = {v}")]);
+            }
+        },
+    }
+    let new = lines.join("\n") + if lines.is_empty() { "" } else { "\n" };
+    let same = |t: &toml::Table| {
+        // (a [global] with nothing in it is none)
+        let mut t = t.clone();
+        if t.get("global").and_then(toml::Value::as_table).is_some_and(toml::Table::is_empty) {
+            t.remove("global");
+        }
+        t
+    };
+    if !parse(&new).is_ok_and(|got| same(&got) == same(&want)) {
+        return Err(format!("{}: {key} is written there in a form this does not change: edit the file", at.display()));
+    }
+    File::parse(&new, at)?;
+    Ok(new)
+}
+
+/// `value` as `glyd config set` is given it, as TOML: what is a value there as it stands (`true`, `10`, `"5m"`, a list) or, where the key does not take it so, a
+/// string of it; a switch takes on and off too.
+fn toml_of(key: &str, value: &str) -> Vec<String> {
+    let switch = cmdtable::file_flags(false).any(|f| f.key() == key && f.kind() == Kind::Switch)
+        || cmdtable::GLOBAL_KEYS.iter().any(|k| k.name == key && k.kind == Kind::Switch);
+    if let (true, Some(on)) = (switch, switch_of(value)) {
+        return vec![on.to_string()];
+    }
+    // (a JSON string is a TOML basic string)
+    let quoted = serde_json::Value::from(value).to_string();
+    match format!("v = {value}").parse::<toml::Table>() {
+        Ok(_) => vec![value.to_string(), quoted],
+        Err(_) => vec![quoted],
+    }
+}
+
+/// Sets `key` of `[global]` in the config file at `path` to `value`, or takes it out (None): the file is made where there is none, and replaced whole, so
+/// that a reader sees the one or the other.
+pub fn set_in(path: &Path, key: &str, value: Option<&str>) -> Result<(), String> {
+    let key = key.replace('-', "_");
+    // (a link to the file stays a link)
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let wrong = |e: std::io::Error| format!("the config file {}: {e}", path.display());
+    let text = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        r => r.map_err(wrong)?,
+    };
+    let new = match value {
+        None => with_global(&text, &key, None, &path)?,
+        Some(v) => {
+            let tried: Vec<_> = toml_of(&key, v).iter().map(|v| with_global(&text, &key, Some(v), &path)).collect();
+            tried.iter().find_map(|r| r.clone().ok()).map_or_else(|| tried[0].clone(), Ok)?
+        }
+    };
+    if new == text {
+        return Ok(());
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(wrong)?;
+    let made = dir.join(format!(".config.toml.{}", std::process::id()));
+    let done = std::fs::write(&made, &new)
+        .and_then(|()| std::fs::metadata(&path).map_or(Ok(()), |m| std::fs::set_permissions(&made, m.permissions())))
+        .and_then(|()| std::fs::rename(&made, &path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&made);
+    }
+    done.map_err(wrong)
+}
+
+/// `glyd config show [serve | service] [MODEL] [flags]`, `glyd config set KEY VALUE`, `glyd config unset KEY`, `glyd config path`, `glyd config schema`, `glyd config page`: the merged settings of a command with where
 /// each came from, the place the file is looked for, the file's JSON schema and its page (both from the table of flags). The exit status.
 pub fn cmd(a: &Args) -> i32 {
     match a.pos.get(1).map(String::as_str) {
         Some("path") => println!("{}", default_path().display()),
+        Some(word @ ("set" | "unset")) => {
+            let (key, value) = (a.pos.get(2), a.pos.get(3));
+            let Some(key) = key.filter(|_| a.pos.len() == if word == "set" { 4 } else { 3 }) else {
+                eprintln!("glyd config: glyd config set KEY VALUE, or glyd config unset KEY: a key of the file's [global] (docs/config.md)");
+                return 1;
+            };
+            let named = a.flag("config").map(str::to_string).or_else(|| std::env::var("GLYD_CONFIG").ok()).filter(|p| !p.is_empty());
+            if named.as_deref() == Some("none") {
+                eprintln!("glyd config: the config file is none (--config, GLYD_CONFIG): there is none to change");
+                return 1;
+            }
+            let path = named.map_or_else(default_path, PathBuf::from);
+            if let Err(e) = set_in(&path, key, value.map(String::as_str)) {
+                eprintln!("glyd config: {e}");
+                return 1;
+            }
+            println!("{}: {}", path.display(), value.map_or_else(|| format!("{key} taken out"), |v| format!("{key} is {v}")));
+            println!("The service reads it when it starts: glyd service restart");
+        }
         Some("schema") => print!("{}", cmdtable::config_schema()),
         Some("page") => print!("{}", cmdtable::config_page()),
         Some("show") => {
@@ -472,7 +619,7 @@ pub fn cmd(a: &Args) -> i32 {
             }
         }
         _ => {
-            eprintln!("glyd config: show [serve | service] [MODEL], path, schema or page (glyd help config)");
+            eprintln!("glyd config: show [serve | service] [MODEL], set KEY VALUE, unset KEY, path, schema or page (glyd help config)");
             return 1;
         }
     }
@@ -531,6 +678,45 @@ context = 4096
         let mut f = r.args.flags.clone();
         f.sort();
         f
+    }
+
+    /// A key of `[global]` set, changed and taken out: the rest of the file stays as it was written, its comments too; what the file does not take is refused, and
+    /// so is a form a line's change does not reach.
+    #[test]
+    fn one_setting_is_changed_and_the_rest_of_the_file_stays_as_it_is() {
+        let at = Path::new("/etc/glyd/config.toml");
+        let set = |t: &str, k: &str, v: &str| with_global(t, k, Some(v), at);
+        let file = "# mine\n\n[global]\nhost = \"127.0.0.1\"  # this computer's\n  keep_alive = \"10m\" # a while, \"#\"\n\n[model.short]\nkeep_alive = 3600\n";
+        assert_eq!(set(file, "keep_alive", "\"1h\"").unwrap(), file.replace("keep_alive = \"10m\" # a", "keep_alive = \"1h\"  # a"));
+        assert_eq!(set(file, "max_loaded", "2").unwrap(), file.replace("\"#\"\n", "\"#\"\nmax_loaded = 2\n"));
+        assert_eq!(with_global(file, "keep_alive", None, at).unwrap(), file.replace("  keep_alive = \"10m\" # a while, \"#\"\n", ""), "the model's own stays");
+        assert_eq!(with_global(file, "port", None, at).unwrap(), file);
+        assert_eq!(set("", "keep_alive", "0").unwrap(), "[global]\nkeep_alive = 0\n");
+        assert!(set("", "service.port", "9000").unwrap_err().starts_with("service.port is not a key of [global]"));
+        assert_eq!(set("[model.short]\npin = true", "port", "9000").unwrap(), "[model.short]\npin = true\n\n[global]\nport = 9000\n");
+        for (t, k, v) in [
+            (file, "keep_alives", "1"),
+            (file, "max_loaded", "\"two\""),
+            (file, "keep_alive", "\"1h"),
+            ("[global]\nallowed_origins = [\n\"http://a\",\n]\n", "allowed_origins", "[\"http://b\"]"),
+            ("global = { port = 1 }\n", "port", "2"),
+            ("[global\n", "port", "2"),
+        ] {
+            assert!(set(t, k, v).is_err(), "{t} {k} {v}");
+        }
+        // (as the command is given it: a time, a number where the key takes a string, a switch)
+        let dir = std::env::temp_dir().join(format!("glyd-config-set-{}", std::process::id()));
+        let path = dir.join("glyd").join("config.toml");
+        for (k, v) in [("keep-alive", "1h"), ("fingerprint_value", "12"), ("allow_pull", "on"), ("max_loaded", "3"), ("update_check", "off")] {
+            set_in(&path, k, Some(v)).unwrap();
+        }
+        let want = "[global]\nkeep_alive = \"1h\"\nfingerprint_value = \"12\"\nallow_pull = true\nmax_loaded = 3\nupdate_check = false\n";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+        assert!(set_in(&path, "max_loaded", Some("many")).unwrap_err().contains("max_loaded"));
+        set_in(&path, "update_check", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), want.replace("update_check = false\n", ""));
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "nothing is left beside it");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// #566: one TOML file with a global section and a section for each model: a model's keys go over `[global]`'s for that model (a switch turned off too), a
@@ -726,6 +912,16 @@ context = 4096
         }
     }
 
+    /// `default_model` is a key of `[global]` alone, a model's name.
+    #[test]
+    fn default_model_is_a_key_of_global_alone() {
+        let p = Path::new("/etc/glyd/config.toml");
+        assert_eq!(File::parse("[global]\ndefault_model = \"a/x:wren\"\n", p).unwrap().default_model.as_deref(), Some("a/x:wren"));
+        for t in ["[global]\ndefault_model = \"\"\n", "[global]\ndefault_model = 3\n", "[model.m]\ndefault_model = \"a/x\"\n"] {
+            assert!(File::parse(t, p).unwrap_err().contains("default_model"), "{t}");
+        }
+    }
+
     /// #250: `update_check` is a key of `[global]` that no flag sets: true or false, read into the file's `update_check`, and refused in a model's section and for any
     /// other kind of value, in words. Every key the table gives `[global]` besides the flags is read.
     #[test]
@@ -739,7 +935,8 @@ context = 4096
         let e = File::parse("[model.m]\nupdate_check = false\n", p).unwrap_err();
         assert!(e.contains("[model.\"m\"] update_check: not a key of the config file (it is a key of [global] alone)"), "{e}");
         for k in cmdtable::GLOBAL_KEYS {
-            assert!(File::parse(&format!("[global]\n{} = true\n", k.name), p).is_ok(), "{}", k.name);
+            let v = if k.name == "default_model" { "\"a/x\"" } else { "true" };
+            assert!(File::parse(&format!("[global]\n{} = {v}\n", k.name), p).is_ok(), "{}", k.name);
         }
     }
 

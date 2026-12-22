@@ -44,6 +44,7 @@ class Glyd < Formula
       include.install "include/glyd.h"
     else
       bin.install "glyd", "glyd-store"
+      bin.install "glyd-tray" if File.exist?("glyd-tray")
       include.install "glyd.h"
     end
   end

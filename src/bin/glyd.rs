@@ -417,6 +417,60 @@ fn on_lost_output() {
     }));
 }
 
+/// `glyd tray [--print]`: the icon's program started and left to itself, where it is beside this one; what it said and its status where it ended at once (no
+/// tray on this desktop, an icon that is shown already). `--print` runs it here: the menu as text.
+fn tray(words: &[String]) -> i32 {
+    use std::process::{Command, Stdio};
+    if let Some(w) = words.iter().find(|w| *w != "--print") {
+        eprintln!("glyd tray: {w} is not a word of this command (glyd help tray)");
+        return 2;
+    }
+    let name = if cfg!(windows) { "glyd-tray.exe" } else { "glyd-tray" };
+    let exe = env::current_exe().and_then(|e| e.canonicalize()).ok().and_then(|e| Some(e.parent()?.join(name))).filter(|p| p.is_file());
+    let Some(exe) = exe else {
+        eprintln!("glyd tray: {name} is not beside this glyd: the releases for macOS, for Windows and for Linux with the engine have it (docs/tray.md)");
+        return 1;
+    };
+    let failed = |e: std::io::Error| {
+        eprintln!("glyd tray: {}: {e}", exe.display());
+        1
+    };
+    if !words.is_empty() {
+        return Command::new(&exe).args(words).status().map_or_else(failed, |s| s.code().unwrap_or(1));
+    }
+    let mut c = Command::new(&exe);
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    // (a group of its own: a Ctrl-C in this terminal is not its)
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    // (Windows: nor does it keep the output of this command open for whoever reads it to its end)
+    #[cfg(all(windows, feature = "engine"))]
+    let started = glyd_engine::os::win::without_inherited_std(|| c.spawn());
+    #[cfg(not(all(windows, feature = "engine")))]
+    let started = c.spawn();
+    let mut child = match started {
+        Ok(c) => c,
+        Err(e) => return failed(e),
+    };
+    for _ in 0..15 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(Some(s)) = child.try_wait() {
+            let mut said = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut e, &mut said);
+            }
+            if s.success() {
+                println!("The icon is shown already");
+            } else {
+                eprint!("{said}");
+            }
+            return s.code().unwrap_or(1);
+        }
+    }
+    println!("Glyd's icon is in the {} (its menu's Settings show it at every login)", if cfg!(target_os = "macos") { "menu bar" } else { "system tray" });
+    0
+}
+
 /// The program: `run`, and what it could not do said in words on standard error with status 1 (it was Rust's own print of the error,
 /// `Error: Os { code: 2, kind: NotFound, ... }`: `glyd version` said that). A first word that is no file and no command is named as that.
 fn main() {
@@ -486,6 +540,14 @@ fn run() -> io::Result<()> {
             return Ok(());
         }
         std::process::exit(update::main(&args[2..]));
+    }
+    // `glyd tray`: Glyd's icon in the menu bar or the system tray, the program glyd-tray beside this one (docs/tray.md); a file named tray is ./tray
+    if args[1] == "tray" && !Path::new(&args[1]).exists() {
+        if args[2..].iter().any(|a| a == "-h" || a == "--help") {
+            print!("{}", glyd::cmdtable::help("tray").unwrap_or_default());
+            return Ok(());
+        }
+        std::process::exit(tray(&args[2..]));
     }
     if args[1] == "config" && !Path::new(&args[1]).exists() && matches!(args.get(2).map(String::as_str), Some("schema" | "page")) {
         print!("{}", if args[2] == "schema" { glyd::cmdtable::config_schema() } else { glyd::cmdtable::config_page() });

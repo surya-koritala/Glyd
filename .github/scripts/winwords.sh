@@ -36,6 +36,8 @@ main() {
       glyd-engine/src/hub.rs | glyd-engine/src/gguf*.rs | glyd-engine/src/quantized.rs | glyd-engine/src/net.rs | glyd-net/src/*)
         words="$words hub:: gguf quantized:: net::" ;;
     esac
+    # (the icon's program has code of its own for each system: its unit tests are the job's anyway)
+    case "$f" in glyd-tray/*) words="$words none" ;; esac
     case "$f" in glyd-engine/src/*.rs | src/*.rs | glyd-net/src/*.rs) ;; *) continue ;; esac
     if [ "${CFG_ALL:-}" = 1 ] || has_cfg "$base" "$f"; then
       case "$f" in
@@ -71,6 +73,7 @@ selftest() {
   check "dynamic:: dynamic::range::" glyd-engine/src/dynamic/mod.rs glyd-engine/src/dynamic/range.rs
   check all glyd-engine/src/lib.rs
   check none src/update.rs
+  check none glyd-tray/src/ui/windows.rs
   check "plan::" src/update.rs glyd-engine/src/plan.rs
   check "" docs/x.md
   # (a name the author chose: never a word of its own)

@@ -570,6 +570,25 @@ impl Timer {
 
 // ---- the GPU's memory ----------------------------------------------------------------------------------------------------------------------------
 
+/// A program started beside this one, its output read or in a file. On Windows it gets no window where this process has no console of its own (the service that
+/// the scheduled task starts lets its go): a console program started by such a process opens a terminal window on the desktop, and ends when that is closed.
+pub(crate) fn beside(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        // SAFETY: GetConsoleWindow takes no argument and only says which window this process's console has.
+        if unsafe { GetConsoleWindow() }.is_null() {
+            // (CREATE_NO_WINDOW)
+            std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+        }
+    }
+    c
+}
+
 /// The GPUs' memory, (index, used, total) in bytes, as `nvidia-smi` says it: asked at most every 5 seconds, where there is one (empty where there is not, or it does not answer).
 fn gpu_memory() -> Vec<(u32, u64, u64)> {
     static CACHE: Mutex<Option<(Instant, Vec<(u32, u64, u64)>)>> = Mutex::new(None);
@@ -579,7 +598,7 @@ fn gpu_memory() -> Vec<(u32, u64, u64)> {
             return v.clone();
         }
     }
-    let v = std::process::Command::new("nvidia-smi")
+    let v = beside("nvidia-smi")
         .args(["--query-gpu=index,memory.used,memory.total", "--format=csv,noheader,nounits"])
         .output()
         .ok()

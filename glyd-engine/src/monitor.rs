@@ -218,7 +218,7 @@ impl Machine {
         let mut v = vec![None; KEYS.len()];
         let (mut gpu, mut ram) = (NO_GPU.to_string(), NO_RAM.to_string());
         let q = "name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,pcie.link.gen.current,pcie.link.width.current";
-        if let Ok(o) = std::process::Command::new("nvidia-smi").args([&format!("--query-gpu={q}"), "--format=csv,noheader,nounits"]).output() {
+        if let Ok(o) = crate::ops::beside("nvidia-smi").args([&format!("--query-gpu={q}"), "--format=csv,noheader,nounits"]).output() {
             let text = String::from_utf8_lossy(&o.stdout);
             let f: Vec<&str> = text.lines().next().unwrap_or("").split(',').map(str::trim).collect();
             if f.len() == 9 {
