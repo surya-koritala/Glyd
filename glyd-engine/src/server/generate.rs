@@ -310,6 +310,7 @@ fn head_of(req: &Req, path: &str, len: usize) -> Head {
         method: "POST".into(),
         path: path.into(),
         len,
+        chunked: false,
         expect: false,
         auth: req.auth.clone(),
         x_api_key: None,

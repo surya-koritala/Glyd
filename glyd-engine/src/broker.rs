@@ -120,6 +120,8 @@ fn serve_one(s: TcpStream, kept: &Mutex<Holders>, key: Option<&str>, local: bool
                 (404, said("error", "not found"))
             } else if h.method() != "GET" && !h.is_json() {
                 (415, said("error", "the body is Content-Type: application/json"))
+            } else if h.chunked() {
+                (411, said("error", "the request's body needs a Content-Length"))
             } else if h.length() > BODY {
                 (413, said("error", "the request's body is too large"))
             } else {

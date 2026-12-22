@@ -399,8 +399,19 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let until = tokio::time::Instant::now() + ctx.times.body;
         let mut share: Option<tokio::sync::OwnedSemaphorePermit> = None;
         let mut held = 0usize;
+        // (a body in chunks is put together as it comes: `buf` holds what is not read of it, and at its end the beginning of the next request)
+        let (mut chunks, mut body) = (h.chunked.then(super::chunked::Chunked::new), Vec::new());
         loop {
-            let have = buf.len().min(h.len);
+            let whole = match chunks.as_mut().map(|c| c.take(&mut buf, &mut body, most)) {
+                None => buf.len() >= h.len,
+                Some(Ok(end)) => end,
+                Some(Err((code, why))) => {
+                    crate::ops::refused(code);
+                    refused.say(&mut wr, code, &why, Some(&h)).await;
+                    return drain(&mut rd, &mut wr).await;
+                }
+            };
+            let have = if h.chunked { body.len() } else { buf.len().min(h.len) };
             // (the address's share of the bodies first: past it, 503 at once, the rest of the budget left to other clients)
             if have > held && !slot.hold_body(have - held) {
                 crate::ops::refused_for(503, "address_bodies");
@@ -435,7 +446,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 }
                 held = have;
             }
-            if buf.len() >= h.len {
+            if whole {
                 break;
             }
             match read_more(&mut rd, &mut buf, until).await {
@@ -450,7 +461,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
         // (the body's count goes with the body to its request: a route that lets the body go gives the count back, #1443; else it is held until the answer ends)
         let held = slot.body_held(share);
-        let body: Vec<u8> = buf.drain(..h.len).collect();
+        let body: Vec<u8> = if h.chunked { body } else { buf.drain(..h.len).collect() };
         let head_request = h.method == "HEAD";
         let mut req = super::req_held(h, body, held);
         req.most = most;

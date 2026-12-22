@@ -26,6 +26,8 @@ use std::time::Duration;
 
 mod adapters;
 mod anthropic;
+/// A request's body sent in chunks (src/server/chunked.rs), which the service reads too.
+pub(crate) mod chunked;
 mod embeddings;
 #[cfg(not(target_arch = "wasm32"))]
 mod frontend;
@@ -273,6 +275,8 @@ pub struct Head {
     method: String,
     path: String,
     len: usize,
+    /// Its body comes in chunks (`Transfer-Encoding: chunked`), its length said by none of its headers.
+    chunked: bool,
     expect: bool,
     auth: Option<String>,
     /// Anthropic's `x-api-key` header: the key as the Anthropic SDKs and Claude Code send it.
@@ -311,6 +315,11 @@ impl Head {
         self.len
     }
 
+    /// Whether its body comes in chunks, which `length` says nothing of.
+    pub(crate) fn chunked(&self) -> bool {
+        self.chunked
+    }
+
     /// Why it is not answered on plain HTTP (`refusal`): a page's script, or a name that is not this computer's where the server is on its own address alone.
     pub(crate) fn refused(&self, local_only: bool) -> Option<(u16, String)> {
         refusal(&self.host, &self.origin, local_only, false)
@@ -339,7 +348,7 @@ fn head_line(r: &mut impl BufRead, budget: &mut usize, buf: &mut Vec<u8>) -> std
 }
 
 /// A line of the head as it is taken: ended by CRLF, with no other CR, LF or NUL in it (#1130: a bare LF would be a header line here that what is in front,
-/// `glyd service` among them, read as part of another's value). Content-Length repeated and Transfer-Encoding are refused where they are read.
+/// `glyd service` among them, read as part of another's value). A Content-Length that is repeated, and one beside a Transfer-Encoding, are refused where they are read.
 fn strict_line(buf: &[u8]) -> std::result::Result<(), Rejected> {
     match buf.strip_suffix(b"\r\n") {
         Some(l) if !l.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) => Ok(()),
@@ -356,10 +365,13 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
     strict_line(&buf)?;
     let line = String::from_utf8_lossy(&buf).into_owned();
     let mut it = line.split_whitespace();
+    let (method, path) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+    let version = it.next().unwrap_or("").to_string();
     let mut h = Head {
-        method: it.next().unwrap_or("").to_string(),
-        path: it.next().unwrap_or("").to_string(),
+        method,
+        path,
         len: 0,
+        chunked: false,
         expect: false,
         auth: None,
         x_api_key: None,
@@ -399,7 +411,12 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
             length_seen = true;
             h.len = v.parse().map_err(|_| (413, "the request's body is larger than this server takes".to_string()))?;
         } else if low.starts_with("transfer-encoding:") {
-            return Err((400, "a request body with a Transfer-Encoding is not taken: send it with a Content-Length".to_string()));
+            // (`chunked`, once and alone, in a request of HTTP/1.1: another coding, a list of them, or one from an older client is read one way here and
+            // another by what is in front)
+            if h.chunked || !value.eq_ignore_ascii_case("chunked") || version != "HTTP/1.1" {
+                return Err((400, "of a request's Transfer-Encoding only `chunked` is taken, said once, in HTTP/1.1".to_string()));
+            }
+            h.chunked = true;
         } else if low.starts_with("content-type:") {
             h.ctype = value;
         } else if low.starts_with("content-encoding:") || low.starts_with("x-body-compressed:") {
@@ -435,6 +452,9 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
         } else if low.starts_with("expect:") && low.contains("100-continue") {
             h.expect = true;
         }
+    }
+    if h.chunked && length_seen {
+        return Err((400, "a request with both a Content-Length and a Transfer-Encoding is not taken".to_string()));
     }
     Ok(Some(h))
 }
@@ -8899,8 +8919,8 @@ pub(crate) mod tests {
     }
 
     /// The model's server takes a head of lines ended by CRLF alone (#1130): a bare LF or CR inside a line, a NUL, a line ended by LF alone, or a folded
-    /// line is refused 400, so that no header can reach it inside another's value past what is in front of it (`glyd service`). A repeated Content-Length
-    /// and a Transfer-Encoding stay refused, never one of them picked.
+    /// line is refused 400, so that no header can reach it inside another's value past what is in front of it (`glyd service`). A repeated Content-Length,
+    /// and one beside a Transfer-Encoding, are refused, never one of them picked.
     #[test]
     fn a_head_line_not_ended_by_crlf_or_holding_a_line_break_is_refused() {
         let (addr, _rx) = listen_bounded(conns::unshared(), None);
@@ -9397,8 +9417,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A request whose body's end is in doubt is refused (400), on a connection that is kept or not: a repeated Content-Length, one that is not a number, and a Transfer-Encoding (which this server
-    /// does not read) would each be read one way here and another by a proxy in front of it.
+    /// A request whose body's end is in doubt is refused (400), on a connection that is kept or not: a repeated Content-Length, one that is not a number, one beside a Transfer-Encoding, and a
+    /// Transfer-Encoding that is not `chunked` alone would each be read one way here and another by a proxy in front of it.
     #[test]
     fn an_ambiguous_body_length_is_refused() {
         let head = |t: &str| read_head(&mut BufReader::new(t.as_bytes())).err().map(|e| e.0);
@@ -9407,17 +9427,71 @@ pub(crate) mod tests {
         assert_eq!(head("POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n"), Some(400));
         assert_eq!(head("POST / HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\n"), Some(400));
         assert_eq!(head("POST / HTTP/1.1\r\nContent-Length:\r\n\r\n"), Some(400));
-        assert_eq!(head("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"), Some(400));
+        for coding in ["gzip", "gzip, chunked", "chunked, chunked", "xchunked", "", "chunked\r\nTransfer-Encoding: chunked"] {
+            assert_eq!(head(&format!("POST / HTTP/1.1\r\nTransfer-Encoding: {coding}\r\n\r\n")), Some(400), "{coding}");
+        }
+        assert_eq!(head("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"), Some(400));
+        assert_eq!(head("POST / HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"), Some(400));
+        assert_eq!(head("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n"), Some(400));
+        assert_eq!(head("POST / HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n"), None);
         assert_eq!(head("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n"), Some(413));
         assert_eq!(head("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n"), None, "one is fine");
         // and over the wire, on a connection that asked to be kept
         let (tx, _rx) = std::sync::mpsc::channel();
         let addr = listen_timed(Times::default(), tx);
-        for bad in ["Content-Length: 2\r\nContent-Length: 2", "Transfer-Encoding: chunked"] {
+        for bad in ["Content-Length: 2\r\nContent-Length: 2", "Content-Length: 2\r\nTransfer-Encoding: chunked", "Transfer-Encoding: chunked"] {
             let mut c = TcpStream::connect(addr).unwrap();
-            c.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n{bad}\r\n\r\n{{}}").as_bytes()).unwrap();
+            c.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n{bad}\r\n\r\n{{}}\r\n").as_bytes())
+                .unwrap();
             assert_eq!(raw_status(&mut c).0, 400, "{bad}");
         }
+    }
+
+    /// A body sent in chunks is the body (what llm-d's router and Envoy send): its answer is that of the same body with a length, the next request on the
+    /// connection is read from where it ends, and the bound of a body and an address's share of the bodies hold as they do for one with a length.
+    #[test]
+    fn a_body_in_chunks_is_the_body() {
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let body = r#"{"prompt":"hello there","max_tokens":4,"temperature":0}"#;
+        let cut = |by: usize| {
+            body.as_bytes().chunks(by).map(|c| format!("{:x}\r\n{}\r\n", c.len(), std::str::from_utf8(c).unwrap())).collect::<String>() + "0\r\n\r\n"
+        };
+        let text = |out: &str| {
+            at(&json::parse(out.split("\r\n\r\n").nth(1).unwrap().split("HTTP/1.1").next().unwrap()).unwrap(), &["choices", "0", "text"])
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let send = |c: &mut TcpStream, framing: &str, keep: &str, sent: &str| {
+            c.write_all(
+                format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: {keep}\r\n{framing}\r\n\r\n{sent}")
+                    .as_bytes(),
+            )
+            .unwrap();
+        };
+        let mut c = TcpStream::connect(addr).unwrap();
+        send(&mut c, &format!("Content-Length: {}", body.len()), "close", body);
+        let (st, whole) = raw_status(&mut c);
+        assert_eq!(st, 200, "{whole}");
+        for by in [1, 7, body.len()] {
+            // (two on one connection, the second sent with the first: what follows the last chunk is the next request)
+            let mut c = TcpStream::connect(addr).unwrap();
+            send(&mut c, "Transfer-Encoding: chunked", "keep-alive", &cut(by));
+            send(&mut c, "Transfer-Encoding: chunked", "close", &cut(by));
+            let (st, out) = raw_status(&mut c);
+            assert_eq!((st, out.matches("HTTP/1.1 200 OK").count()), (200, 2), "{out}");
+            assert_eq!(text(&out), text(&whole));
+        }
+        // a chunk that is said to pass the bound is refused by its size, none of it sent
+        let mut c = TcpStream::connect(addr).unwrap();
+        send(&mut c, "Transfer-Encoding: chunked", "close", "fffffffffff\r\n");
+        assert_eq!(raw_status(&mut c).0, 413);
+        // and what one address holds of bodies is counted as the chunks come
+        let conns = conns::Conns::new(conns::Limits { open: 8, per_address: 8, body_per_address: 1000 });
+        let (addr, _rx) = listen_bounded(conns, None);
+        let mut c = TcpStream::connect(addr).unwrap();
+        send(&mut c, "Transfer-Encoding: chunked", "close", &format!("7d0\r\n{}", "x".repeat(2000)));
+        assert_eq!(raw_status(&mut c).0, 503);
     }
 
     /// A client that sends more than the beginning of a next request while its answer is being made is let go, and its sequence with it (what it sent is not held without bound).
@@ -14255,6 +14329,18 @@ pub mod fuzzing {
     /// A KV file's bytes read as a restore reads them (#594): the token count and block count where they are one.
     pub fn kv_file(bytes: &[u8]) -> Result<(usize, usize), String> {
         super::kvfile::read(bytes).map(|f| (f.tokens.len(), f.blocks.len()))
+    }
+
+    /// A request's body in chunks, `by` bytes of it at a time: the body and what follows it, None where it is not at its end, or the status it is refused with.
+    pub fn chunked(raw: &[u8], by: usize) -> Result<Option<(Vec<u8>, Vec<u8>)>, u16> {
+        let (mut c, mut held, mut body, mut end) = (super::chunked::Chunked::new(), Vec::new(), Vec::new(), false);
+        for piece in raw.chunks(by) {
+            held.extend_from_slice(piece);
+            if !end {
+                end = c.take(&mut held, &mut body, 1 << 16).map_err(|e| e.0)?;
+            }
+        }
+        Ok(end.then_some((body, held)))
     }
 
     /// A KV transfer's bytes read as a receiver reads them (#201, src/server/kvwire.rs), every header accepted and the answers dropped: the blocks placed.
