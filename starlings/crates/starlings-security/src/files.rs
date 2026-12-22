@@ -16,10 +16,65 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     net::SocketAddr,
     path::PathBuf,
+    time::{Duration, Instant},
 };
 
 /// The most of a file read at once, and the permission looked at again.
 const PIECE: usize = 1 << 20;
+
+/// The most bytes sent to measure the rate between two machines.
+pub const RATE_BYTES: u64 = 64 << 20;
+
+/// What a machine says of its links (#194), and the rate to the first machine that it measured.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineLinks {
+    /// Each of its GPUs' PCIe links now: the generation and the lanes.
+    pub pcie: Vec<(u8, u8)>,
+    pub memory_nodes: u32,
+    pub cards: Vec<NetworkCard>,
+    /// Bits a second from the first machine to it, and the time of a question and its answer in
+    /// microseconds, over the cluster's own encrypted channel.
+    pub measured: Option<(Decimal, Decimal)>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkCard {
+    pub name: String,
+    /// Its rate in megabits a second, where the system says it.
+    pub mbps: Option<Decimal>,
+    pub rdma: bool,
+}
+impl MachineLinks {
+    /// Within what a computer has, and in names that are safe to print.
+    pub fn validate(&self) -> Result<()> {
+        let name = |n: &str| {
+            !n.is_empty()
+                && n.len() <= 15
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-:@".contains(&b))
+        };
+        let good = self.pcie.len() <= 64
+            && self
+                .pcie
+                .iter()
+                .all(|(g, w)| (1..=8).contains(g) && (1..=32).contains(w))
+            && (1..=1024).contains(&self.memory_nodes)
+            && self.cards.len() <= 64
+            && self.cards.iter().all(|c| name(&c.name));
+        if good { Ok(()) } else { Err(Error::Invalid) }
+    }
+}
+
+/// What a machine did on its connection to the first one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Took {
+    /// So many bytes of a file just sent to it.
+    Bytes(u64),
+    /// It holds every file.
+    Held,
+    Links(MachineLinks),
+}
 
 /// Each file of a model by its name: its bytes and their SHA-256.
 pub type Listing = BTreeMap<String, (u64, Digest)>;
@@ -42,6 +97,12 @@ enum What {
     },
     /// The machine that asks holds them all.
     Held,
+    /// So many bytes of nothing (`RATE_BYTES` at most), for the machine to time.
+    Rate {
+        bytes: Decimal,
+    },
+    /// The machine's links.
+    Links(MachineLinks),
 }
 /// So many bytes follow.
 #[derive(Serialize, Deserialize)]
@@ -122,13 +183,13 @@ impl ModelFiles {
 
 impl IncomingPeer {
     /// Gives a machine of the cluster the files it asks for, until it ends the connection. It must
-    /// be a member that may serve this model (`Scope`), at every piece. `sent`: the machine, the
-    /// bytes of a piece just sent to it, and whether it says that it holds every file.
+    /// be a member that may serve this model (`Scope`), at every piece. `told`: the machine, and
+    /// what it did.
     pub fn files(
         self,
         reader: &EnrollmentReader,
         files: &ModelFiles,
-        mut sent: impl FnMut(NodeId, u64, bool),
+        mut told: impl FnMut(NodeId, Took),
     ) -> Result<()> {
         let trust = reader.trust()?;
         let mut peer = self.authenticate(&reader.identity, &trust, Channel::Files)?;
@@ -157,11 +218,30 @@ impl IncomingPeer {
                 }
                 What::File { digest, from } => {
                     files.file(&mut peer, &scope, (&digest, from.0), |bytes| {
-                        sent(node, bytes, false)
+                        told(node, Took::Bytes(bytes))
                     })?;
                 }
                 What::Held => {
-                    sent(node, 0, true);
+                    told(node, Took::Held);
+                    peer.send_record(&Sent { bytes: Decimal(0) })?;
+                }
+                What::Rate { bytes } => {
+                    let mut left = bytes.0.min(RATE_BYTES);
+                    peer.send_record(&Sent {
+                        bytes: Decimal(left),
+                    })?;
+                    let nothing = vec![0; PIECE];
+                    while left > 0 {
+                        peer.with_access(&scope, || ())?;
+                        let want = left.min(PIECE as u64);
+                        peer.write_all(&nothing[..want as usize])?;
+                        left -= want;
+                    }
+                    peer.flush()?;
+                }
+                What::Links(links) => {
+                    links.validate()?;
+                    told(node, Took::Links(links));
                     peer.send_record(&Sent { bytes: Decimal(0) })?;
                 }
             }
@@ -237,6 +317,50 @@ impl FilesFrom {
         }
         Ok(())
     }
+    /// The rate from the other machine to this one, bits a second, and the time of a question and
+    /// its answer in microseconds, both measured now: the best of a few questions, then
+    /// `RATE_BYTES` after a first piece that opens the connection's window.
+    pub fn rate(&mut self) -> Result<(Decimal, Decimal)> {
+        let mut turn = Duration::MAX;
+        for _ in 0..5 {
+            let asked = Instant::now();
+            self.take(0)?;
+            turn = turn.min(asked.elapsed());
+        }
+        self.take(RATE_BYTES / 8)?;
+        let asked = Instant::now();
+        let bytes = self.take(RATE_BYTES)?;
+        let took = asked.elapsed().as_secs_f64().max(1e-6);
+        Ok((
+            Decimal((bytes as f64 * 8.0 / took) as u64),
+            Decimal(turn.as_micros() as u64),
+        ))
+    }
+    fn take(&mut self, bytes: u64) -> Result<u64> {
+        let all = self.ask(What::Rate {
+            bytes: Decimal(bytes),
+        })?;
+        if all > RATE_BYTES {
+            return Err(Error::Invalid);
+        }
+        let (mut left, mut piece) = (all, vec![0; PIECE]);
+        while left > 0 {
+            self.wire.reset_deadline();
+            let read = self
+                .wire
+                .read(&mut piece[..left.min(PIECE as u64) as usize])?;
+            if read == 0 {
+                return Err(Error::Transport);
+            }
+            left -= read as u64;
+        }
+        Ok(all)
+    }
+    /// Says this machine's links, and ends the connection.
+    pub fn links(mut self, links: MachineLinks) -> Result<()> {
+        self.ask(What::Links(links))?;
+        self.wire.finish()
+    }
     /// Says that this machine holds every file.
     pub fn held(mut self) -> Result<()> {
         self.ask(What::Held)?;
@@ -261,7 +385,7 @@ mod tests {
         node: NodeId,
         model: Digest,
         peers: PeerListener,
-        said: Mutex<Vec<(u64, bool)>>,
+        said: Mutex<Vec<Took>>,
     }
     impl Cluster {
         /// A coordinator and one machine, which may serve the model where `may`.
@@ -311,9 +435,9 @@ mod tests {
                     self.peers
                         .accept()
                         .unwrap()
-                        .files(&reader, files, |node, bytes, held| {
+                        .files(&reader, files, |node, took| {
                             assert_eq!(node, self.node);
-                            self.said.lock().unwrap().push((bytes, held));
+                            self.said.lock().unwrap().push(took);
                         })
                 });
                 let took = machine(FilesFrom::connect(
@@ -351,11 +475,72 @@ mod tests {
         assert_eq!(gave, Ok(()));
         assert!(took.0 == bytes && took.1 == bytes[PIECE + 5..] && took.2.is_empty());
         let said = cluster.said.lock().unwrap();
-        assert_eq!(said.last(), Some(&(0, true)));
+        assert_eq!(said.last(), Some(&Took::Held));
+        let sent = |took: &Took| match took {
+            Took::Bytes(bytes) => *bytes,
+            _ => 0,
+        };
         assert_eq!(
-            said.iter().map(|(bytes, _)| bytes).sum::<u64>(),
+            said.iter().map(sent).sum::<u64>(),
             (2 * bytes.len() - PIECE - 5) as u64
         );
+    }
+    /// A machine measures the rate to it and says its links; links no computer has, or a name that
+    /// is not safe to print, are refused.
+    #[test]
+    fn a_machine_says_its_links_and_the_rate_it_measured() {
+        let cluster = Cluster::new(Role::Worker, true);
+        let (files, _) = cluster.files(b"weights");
+        let good = MachineLinks {
+            pcie: vec![(4, 16)],
+            memory_nodes: 2,
+            cards: vec![NetworkCard {
+                name: "enp3s0f0".into(),
+                mbps: Some(Decimal(25_000)),
+                rdma: true,
+            }],
+            measured: None,
+        };
+        let (said, gave) = cluster.run(&files, |from| {
+            let mut from = from.unwrap();
+            let measured = Some(from.rate().unwrap());
+            let links = MachineLinks {
+                measured,
+                ..good.clone()
+            };
+            from.links(links.clone()).unwrap();
+            links
+        });
+        assert_eq!(gave, Ok(()));
+        let (bits, turn) = said.measured.unwrap();
+        assert!(
+            bits.0 > 10_000_000 && turn.0 < 1_000_000,
+            "{bits:?} {turn:?}"
+        );
+        assert_eq!(*cluster.said.lock().unwrap(), [Took::Links(said)]);
+        for bad in [
+            MachineLinks {
+                pcie: vec![(4, 0)],
+                ..good.clone()
+            },
+            MachineLinks {
+                memory_nodes: 0,
+                ..good.clone()
+            },
+            MachineLinks {
+                cards: vec![NetworkCard {
+                    name: "a\u{1b}[2J".into(),
+                    mbps: None,
+                    rdma: false,
+                }],
+                ..good.clone()
+            },
+        ] {
+            let (told, gave) = cluster.run(&files, |from| from.unwrap().links(bad));
+            assert!(told.is_err());
+            assert_eq!(gave, Err(Error::Invalid));
+        }
+        assert_eq!(cluster.said.lock().unwrap().len(), 1);
     }
     type Ask = dyn Fn(&mut FilesFrom) -> Result<()> + Sync;
     /// A machine that is no member that may serve this model gets nothing, not the listing either;
@@ -407,8 +592,7 @@ mod tests {
         let (peers, machine, authority) =
             (&cluster.peers, &cluster.machine, &mut cluster.authority);
         std::thread::scope(|threads| {
-            let gives =
-                threads.spawn(|| peers.accept().unwrap().files(&reader, &files, |_, _, _| ()));
+            let gives = threads.spawn(|| peers.accept().unwrap().files(&reader, &files, |_, _| ()));
             let takes = threads.spawn(move || {
                 let mut from = FilesFrom::connect(machine, address, model).unwrap();
                 let mut took = 0;

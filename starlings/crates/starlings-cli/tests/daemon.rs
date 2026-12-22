@@ -7194,6 +7194,25 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                     let said = log_text(peer_log);
                     assert!(said.contains(level), "{said}");
                 }
+                // (#194: each machine that joins says its links, with the rate it measured)
+                let own = "GPU on PCIe 4 x16; fix0 25.0 Gb/s, RDMA";
+                let measured = |words: &str| {
+                    words.contains(own) && words.ends_with(" there and back (measured)")
+                };
+                if fresh {
+                    let mut lines = text.lines().skip_while(|l| *l != "Links:").skip(1);
+                    let first = lines.next().unwrap_or_default();
+                    assert!(first.ends_with(own), "{text}");
+                    for (k, (_, peer_log)) in peers.iter().enumerate() {
+                        let line = lines.next().unwrap_or_default();
+                        let name = format!("  machine {} (127.0.0.1): ", k + 2);
+                        assert!(line.starts_with(&name) && measured(line), "{text}");
+                        let said = log_text(peer_log);
+                        let mut said = said.lines();
+                        let line = said.find(|l| l.starts_with("  this machine's links: "));
+                        assert!(line.is_some_and(measured), "{line:?}");
+                    }
+                }
                 if tamper == Tamper::Takes {
                     let said = log_text(&peers[0].1);
                     let took = said.contains("all here, each held to its SHA-256: ");

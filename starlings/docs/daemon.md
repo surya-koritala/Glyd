@@ -115,6 +115,13 @@ SHA-256 that the join code vouches for; a copy that was cut off goes on from whe
 stopped, and the files stay in this machine's state directory, under `model/`, for its
 next start.
 
+As it joins, each machine tells the first one its links: its GPUs' PCIe links, its memory
+nodes, and its network cards with their rates and whether each carries RDMA. It also
+measures the rate from the first machine to it and the time of a question and its answer,
+over the same encrypted connection (64 MB on that port). `glyd cluster up` prints them
+under `Links:`, and keeps them in the coordinator's state directory. A machine that
+cannot measure them says so, and the cluster starts without them.
+
 On the joining machine:
 
 ```sh

@@ -355,7 +355,10 @@ pub fn run() {
                 "ops": ["describe", "prepare", "commit", "begin_session", "run_chunk",
                     "status", "end_session", "tokenize", "detokenize"],
                 "files": files(std::path::Path::new(&value("--model")), &layers),
-                "device": device()}),
+                "device": device(),
+                "topology": {"gpus": [{"address": "0000:01:00.0", "vendor": "NVIDIA",
+                    "link": {"generation": 4, "width": 16}, "numa_node": 0}], "pairs": [],
+                    "numa_nodes": 1, "nics": [{"name": "fix0", "mbps": 25000, "rdma": true}]}}),
             // A model directory with a file `fixture-prepare-error` is refused at prepare in its
             // words (as the engine refuses an allocation the GPU does not have).
             "prepare"
