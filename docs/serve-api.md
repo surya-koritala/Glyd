@@ -1101,6 +1101,7 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `load.locked_bytes` | 7 |
 | `load.mode` | 7 |
 | `load.pinned_bytes` | 7 |
+| `load.streamed` | after 21 |
 | `load.uncached` | 7 |
 | `load.warnings` | 7 |
 | `memory.device_free_bytes` | 1 |

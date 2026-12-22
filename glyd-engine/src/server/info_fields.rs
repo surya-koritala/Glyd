@@ -8,7 +8,6 @@ pub(crate) enum Since {
     /// In the answer of this `info_version` and of every one after it: 1 is before the answer said a version, 2 to 21 the versions raised by hand.
     V(usize),
     /// Added after version 21. It has no number of its own: a client tells it by its key. Each one raises `info_version` by one.
-    #[allow(dead_code)] // (until the first field is added)
     Added,
 }
 
@@ -104,6 +103,7 @@ pub(crate) const INFO_FIELDS: &[(&str, Since)] = &[
     ("load.locked_bytes", V(7)),
     ("load.mode", V(7)),
     ("load.pinned_bytes", V(7)),
+    ("load.streamed", Added),
     ("load.uncached", V(7)),
     ("load.warnings", V(7)),
     ("memory.device_free_bytes", V(1)),
