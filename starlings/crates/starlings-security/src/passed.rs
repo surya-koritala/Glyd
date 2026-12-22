@@ -79,8 +79,25 @@ fn copy(
 
 /// Where a coordinator's API answers a chat request that a machine of the cluster passes
 /// (`PassedChat`): as it answers one at `/v1/chat/completions`, and each piece of a stream says the
-/// tokens it is of (`ClientStream::event_of`).
-pub const PASSED_PATH: &str = "/v1/cluster/answers";
+/// tokens it is of (`ClientStream::event_of`). Only for what `IncomingPeer::passed` brings, from a
+/// machine it authenticated: the API takes it with this process's own name after it
+/// (`passed_path`), and no client's request.
+const PASSED_PATH: &str = "/v1/cluster/answers";
+/// Whether a request to this process's API is a chat request that a machine passes, by its path.
+pub fn is_passed(path: &str) -> bool {
+    // (the digests: how much of a guess is right is not to be timed)
+    let digest = |path: &str| starlings_protocol::byte_digest(path.as_bytes());
+    digest(path) == digest(passed_path())
+}
+/// The path at which this process's API takes a passed chat request. Its last part is drawn once a
+/// process and said to no one.
+pub(crate) fn passed_path() -> &'static str {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let name = || uuid::Uuid::new_v4().simple().to_string();
+        format!("{PASSED_PATH}/{}{}", name(), name())
+    })
+}
 const CHAT_PATH: &str = "/v1/chat/completions";
 /// A chat request as a machine of the cluster passes it.
 #[derive(Serialize, Deserialize)]
@@ -112,8 +129,8 @@ pub(crate) const MADE: &[u8] = b": made ";
 /// until the standby takes over, plans again and has loaded its layers, or until the first is
 /// back.
 const HOLD: Duration = Duration::from_secs(300);
-/// How often an answer that began goes on elsewhere. No more: a request that itself stops a
-/// coordinator would stop it each time.
+/// How often a request is asked for again after a coordinator that took it was lost. No more: one
+/// that itself stops a coordinator would stop it each time.
 const AGAIN: u32 = 2;
 /// How often the coordinators are tried meanwhile, and how often the client hears that its
 /// request waits.
@@ -328,6 +345,11 @@ impl IncomingClient {
                 return Err(error);
             }
         };
+        // (the machines' own path, which no client asks at)
+        if path.starts_with(PASSED_PATH) {
+            let _ = self.refuse(&Error::Invalid, false, None);
+            return Err(Error::Invalid);
+        }
         // (a body that is no JSON, or too long to pass with what goes with it, goes as it came:
         // the coordinator refuses the one and answers the other)
         let wrap = |begun: &Option<Begun>| -> Result<Vec<u8>> {
@@ -375,8 +397,10 @@ impl IncomingClient {
                         return Ok(*address);
                     }
                     Part::Lost { began } => {
+                        // (each that took the request counts, also one lost before its first
+                        // word: the request itself may be what stops it)
+                        again += 1;
                         if began {
-                            again += 1;
                             lost = None;
                             asked = wrap(&relay.begun)?;
                             request.body = asked.len() as u32;
@@ -470,7 +494,11 @@ impl IncomingPeer {
         let mut head = format!(
             "{} {} HTTP/1.1\r\nHost: {api}\r\nAuthorization: Bearer {}\r\n",
             request.method,
-            request.path,
+            if request.path == PASSED_PATH {
+                passed_path()
+            } else {
+                &request.path
+            },
             request.token.bearer()
         );
         if !body.is_empty() {
@@ -601,7 +629,7 @@ mod tests {
             let admission = self.authority.client_admission();
             let request = asked.prepare_with_errors(&admission, &self.scope, |request| {
                 assert_eq!(request.method, "POST");
-                assert_eq!(request.path, PASSED_PATH);
+                assert!(is_passed(&request.path));
                 let passed = serde_json::json!({"request": {"asked": "it"}, "begun": null});
                 assert_eq!(request.body, passed);
                 Ok(())
@@ -752,7 +780,7 @@ mod tests {
             let (request, response) = asked
                 .prepare_with_errors(&admission, &cluster.scope, |_| Ok(()))
                 .unwrap();
-            assert_eq!(request.path, PASSED_PATH);
+            assert!(is_passed(&request.path));
             let passed: PassedChat = serde_json::from_value(request.body).unwrap();
             assert_eq!(passed.request, serde_json::json!({"asked": "it"}));
             match run {
@@ -823,6 +851,65 @@ mod tests {
                 |text: &str| format!("data: {}\n\n", String::from_utf8(piece(text)).unwrap());
             let all = [said("a"), said("b"), said("c"), said("")].concat() + "data: [DONE]\n\n";
             assert_eq!(events, all);
+        });
+    }
+    /// The path of passed requests is no client's: refused at a machine, which passes nothing, and
+    /// no path of the coordinator's API that can be named.
+    #[test]
+    fn a_client_does_not_ask_at_the_path_of_passed_requests() {
+        let cluster = Cluster::new();
+        for path in [PASSED_PATH.to_owned(), format!("{PASSED_PATH}/x")] {
+            assert!(!is_passed(&path));
+            let reply = std::thread::scope(|threads| {
+                let machine = threads.spawn(|| {
+                    let asked = cluster.door.accept().unwrap();
+                    asked.pass(&cluster.machine, &[cluster.here()])
+                });
+                let door = cluster.door.local_addr().unwrap();
+                let mut socket = TcpStream::connect(door).unwrap();
+                let head = format!(
+                    "POST {path} HTTP/1.1\r\nHost: {door}\r\nAuthorization: Bearer {}\r\n\
+                     Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+                    cluster.token
+                );
+                socket.write_all(head.as_bytes()).unwrap();
+                let reply = whole(socket);
+                assert_eq!(machine.join().unwrap(), Err(Error::Invalid));
+                reply
+            });
+            assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+        }
+        assert!(is_passed(passed_path()));
+    }
+    /// A request that each coordinator it reaches is lost on, before its first word, is not asked
+    /// for without end.
+    #[test]
+    fn a_request_that_stops_its_coordinators_ends() {
+        let cluster = Cluster::new();
+        let api = cluster.api.local_addr().unwrap();
+        std::thread::scope(|threads| {
+            let machine = threads.spawn(|| {
+                let asked = cluster.door.accept().unwrap();
+                asked.pass(&cluster.machine, &[cluster.here()])
+            });
+            threads.spawn(|| {
+                let reader = cluster.authority.enrollment_reader().unwrap();
+                for _ in 0..=AGAIN {
+                    let _ = cluster.peers.accept().unwrap().passed(&reader, api);
+                }
+            });
+            threads.spawn(|| (0..=AGAIN).for_each(|_| drop(cluster.api.accept().unwrap())));
+            let door = cluster.door.local_addr().unwrap();
+            let mut socket = TcpStream::connect(door).unwrap();
+            let head = format!(
+                "POST {CHAT_PATH} HTTP/1.1\r\nHost: {door}\r\nAuthorization: Bearer {}\r\n\
+                 Content-Type: application/json\r\nContent-Length: 14\r\n\r\n{{\"asked\":\"it\"}}",
+                cluster.token
+            );
+            socket.write_all(head.as_bytes()).unwrap();
+            let reply = whole(socket);
+            assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+            assert_eq!(machine.join().unwrap(), Err(Error::Transport));
         });
     }
     /// A machine that is revoked passes nothing, and what it passes ends.

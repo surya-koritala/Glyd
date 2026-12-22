@@ -6,7 +6,7 @@ use starlings_protocol::{
 };
 use starlings_security::{
     Action, Begun, ClientAdmission, ClientResponse, EnrolledWorker, Error, GenerationBinding,
-    GenerationStream, IncomingClient, PASSED_PATH, PassedChat, Scope,
+    GenerationStream, IncomingClient, PassedChat, Scope,
 };
 use std::{
     sync::mpsc,
@@ -81,7 +81,10 @@ pub fn admit_from(
             let given;
             let body = match request.path.as_str() {
                 "/v1/chat/completions" if request.method == "POST" => &request.body,
-                PASSED_PATH if request.method == "POST" && passes => {
+                path if request.method == "POST"
+                    && passes
+                    && starlings_security::is_passed(path) =>
+                {
                     let PassedChat { request, begun } =
                         serde_json::from_value(request.body.clone())
                             .map_err(|e| (Error::from(e), None))?;

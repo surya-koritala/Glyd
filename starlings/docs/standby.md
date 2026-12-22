@@ -69,8 +69,9 @@ where only its process ended and `up` started it again. The client gets one answ
 piece once and one usage. An answer of which the client has nothing yet, and one that does not stream,
 is asked for again from its start.
 
-It waits up to 300 seconds, and an answer that began goes on so twice at most. After that the stream
-ends with an error, as before.
+It waits up to 300 seconds, and a request is asked for again twice at most: one that itself stops a
+coordinator would stop each it reaches. After that the stream ends with an error, or, where the client
+has nothing yet, with 503.
 
 ## What ends
 
