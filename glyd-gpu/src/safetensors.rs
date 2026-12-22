@@ -624,8 +624,8 @@ mod tests {
         });
         set_away(&p, Away { size: whole.len() as u64, read }).unwrap();
         let f = File::open(&p).unwrap();
-        for t in &f.tensors {
-            assert_eq!(f.read(t).unwrap(), whole[t.offset as usize..(t.offset + t.bytes) as usize], "{}", t.name);
+        for (name, t) in &f.tensors {
+            assert_eq!(f.read(t).unwrap(), whole[t.offset as usize..(t.offset + t.bytes) as usize], "{name}");
         }
         // (a size that is not the header's is refused as a file's is)
         set_away(&p, Away { size: whole.len() as u64 - 1, read: away(&p).unwrap().read }).unwrap();
