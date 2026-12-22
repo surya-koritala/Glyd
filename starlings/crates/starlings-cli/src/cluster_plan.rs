@@ -4,8 +4,10 @@
 //! the approved engine is asked `fit MODEL --machine FILE --json`. Its stages (`spread.cuts`, one
 //! GPU each) are the members' layers, at the level it plans (the one named, else the best that
 //! fits the members together; hummingbird only where named, and then refused: a stage does not
-//! load it). A plan the cluster cannot run is refused in words: experts or layers kept in the
-//! computer's memory, one layer split across GPUs, or a plan that leaves a member out.
+//! load it). Where the GPUs do not hold a mixture's experts, each member keeps those of its own
+//! layers in its computer's memory (`Form::kept`, #194). A plan the cluster cannot run is refused
+//! in words: whole layers kept in the computer's memory, one layer split across GPUs, or a plan
+//! that leaves a member out.
 //!
 //! A Mac is a member as its engine describes its Apple GPU (the Metal backend's view): its name,
 //! its memory the computer's, and Metal's working-set limit as the GPU's memory in all, what a
@@ -196,7 +198,34 @@ pub struct Form {
     /// chunk does not fit the context): `DEFAULT_CHUNK`. Read through `chunk()`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub chunk: u32,
+    /// Each stage's experts, in stage order, where the plan keeps a mixture's experts in every
+    /// machine's own memory (#194): empty, as in a record before it, where each GPU holds its
+    /// layers' experts whole. Read through `kept(stage)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<Kept>,
 }
+
+/// What a stage keeps of a mixture's experts in its computer's memory (the engine's
+/// `rangeworker --places N --host-bytes B`): how many of a layer's have a place on its GPU, and
+/// the bytes of all of its layers' in the computer's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kept {
+    pub places: u32,
+    pub host_bytes: u64,
+}
+
+impl Kept {
+    /// Within what a stage is started with: a place or more, of at most as many experts as a
+    /// layer of any model has, and no more bytes than a computer has (none: a stage whose layers
+    /// have no experts).
+    pub fn valid(&self) -> bool {
+        (1..=MAX_PLACES).contains(&self.places) && self.host_bytes <= MAX_RAM_BYTES
+    }
+}
+
+/// The most experts of a layer that a plan may give places on a GPU.
+const MAX_PLACES: u32 = 1 << 16;
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
@@ -218,6 +247,8 @@ struct FormRecord {
     fp8_coded: bool,
     #[serde(default)]
     chunk: u32,
+    #[serde(default)]
+    kept: Vec<Kept>,
 }
 
 impl TryFrom<FormRecord> for Form {
@@ -225,7 +256,12 @@ impl TryFrom<FormRecord> for Form {
     /// Only a form `Form::of` makes (or the default of a record before levels); the words name
     /// nothing of what came.
     fn try_from(r: FormRecord) -> Result<Self> {
-        if r.level == "penguin" && r.layout.is_empty() && !r.fp8_coded && r.chunk == 0 {
+        if r.level == "penguin"
+            && r.layout.is_empty()
+            && !r.fp8_coded
+            && r.chunk == 0
+            && r.kept.is_empty()
+        {
             return Ok(Self::default());
         }
         let refused = || "a level and form no stage loads".to_string();
@@ -237,7 +273,11 @@ impl TryFrom<FormRecord> for Form {
         if form.layout != r.layout || form.fp8_coded != r.fp8_coded || r.chunk > MAX_CHUNK {
             return Err(refused());
         }
+        if r.kept.len() > MAX_MEMBERS || !r.kept.iter().all(Kept::valid) {
+            return Err(refused());
+        }
         form.chunk = r.chunk;
+        form.kept = r.kept;
         Ok(form)
     }
 }
@@ -259,6 +299,7 @@ impl Default for Form {
             layout: String::new(),
             fp8_coded: false,
             chunk: 0,
+            kept: Vec::new(),
         }
     }
 }
@@ -288,6 +329,7 @@ impl Form {
             layout: layout.into(),
             fp8_coded: coded && level == "penguin",
             chunk: 0,
+            kept: Vec::new(),
         })
     }
 
@@ -315,6 +357,12 @@ impl Form {
         self
     }
 
+    /// What stage `k` keeps of its experts in its computer's memory; None where its GPU holds
+    /// them all.
+    pub fn kept(&self, k: usize) -> Option<Kept> {
+        self.kept.get(k).copied()
+    }
+
     /// The form as a person reads it: the level and what it holds.
     pub fn words(&self) -> String {
         let held = match self.layout.as_str() {
@@ -330,7 +378,12 @@ impl Form {
         } else {
             ""
         };
-        format!("{} ({held}{fp8})", self.level)
+        let kept = if self.kept.is_empty() {
+            ""
+        } else {
+            "; experts in each machine's memory"
+        };
+        format!("{} ({held}{fp8}{kept})", self.level)
     }
 }
 
@@ -550,9 +603,6 @@ pub fn read(
              machines yet; add a machine, or a GPU with more memory"
         ))
     };
-    if !p["experts"].is_null() {
-        return not_yet("experts kept in the computer's memory");
-    }
     let spread = &p["spread"];
     let whole = spread["cuts"].as_array().is_some_and(Vec::is_empty)
         && spread["devices"].as_array().is_some_and(|d| d.len() == 1);
@@ -570,10 +620,10 @@ pub fn read(
     if spread["across"] == true {
         return not_yet("every layer split across the GPUs");
     }
-    if spread["host_bytes"].as_u64().unwrap_or(0) > 0 || spread.get("dense_layers").is_some() {
-        return not_yet("layers or experts kept in the computer's memory");
+    if spread.get("dense_layers").is_some_and(|v| !v.is_null()) {
+        return not_yet("whole layers kept in the computer's memory");
     }
-    let form = Form::of(
+    let mut form = Form::of(
         p["level"].as_str().unwrap_or_default(),
         spread["twelve"] == true,
         spread["coded"] == true,
@@ -618,6 +668,7 @@ pub fn read(
         .windows(2)
         .map(|w| [w[0] as u32, w[1] as u32])
         .collect();
+    form.kept = kept(p, members)?;
     // (what each GPU holds of the model: `placement_gpus.devices[].bytes`, its layers the cut's)
     let parts = p["placement_gpus"]["devices"].as_array();
     let bytes = (0..n)
@@ -640,6 +691,36 @@ pub fn read(
         bytes,
         form,
     })
+}
+
+/// What each stage keeps of a mixture's experts in its computer's memory, as the engine's plan
+/// says (`spread.places`, `spread.host_per_stage`); none where it keeps none there. Refused where
+/// the plan does not say it for every stage, or gives a machine more than its memory free: the
+/// planner counts each machine's own (`machine()`'s `ram_free_gib` beside each GPU).
+fn kept(p: &serde_json::Value, members: &[Member]) -> Result<Vec<Kept>> {
+    let spread = &p["spread"];
+    if p["experts"].is_null() && spread["host_bytes"].as_u64().unwrap_or(0) == 0 {
+        return Ok(Vec::new());
+    }
+    let at = |field: &str, k: usize| spread[field][k].as_u64();
+    let all = |field: &str| spread[field].as_array().map(Vec::len) == Some(members.len());
+    if !all("places") || !all("host_per_stage") {
+        return Err("the engine's plan keeps experts in the computer's memory and does not say how many of each machine's".into());
+    }
+    members
+        .iter()
+        .enumerate()
+        .map(|(k, m)| {
+            at("places", k)
+                .and_then(|places| u32::try_from(places).ok())
+                .zip(at("host_per_stage", k))
+                .map(|(places, host_bytes)| Kept { places, host_bytes })
+                .filter(|kept| kept.valid() && kept.host_bytes <= m.ram)
+                .ok_or(format!(
+                    "the engine's plan does not say what experts stage {k} keeps in its machine's memory, within what that machine has free"
+                ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -990,6 +1071,62 @@ mod tests {
         assert!(e.contains("does not say how many sessions"), "{e}");
     }
 
+    /// #194: a mixture's experts in each machine's own memory: every stage's places and bytes are
+    /// in the plan's form (so in its code, its records and its check), and a plan that does not say
+    /// them for every machine, or gives one more than it has free, is refused.
+    #[test]
+    fn a_plan_keeps_each_stages_experts_in_its_own_machines_memory() {
+        let three = [member(10), member(10), member(10)];
+        let with = |places: serde_json::Value, host: serde_json::Value| {
+            let mut a = answer(stages(&[3, 7]));
+            a["experts"] = serde_json::json!({"places_per_layer": 8, "experts_per_layer": 256});
+            a["spread"]["places"] = places;
+            a["spread"]["host_bytes"] = (90 * GIB).into();
+            a["spread"]["host_per_stage"] = host;
+            read(&a, "", &three, 12)
+        };
+        let host = serde_json::json!([0, 40 * GIB, 50 * GIB]);
+        let form = with(serde_json::json!([8, 9, 10]), host.clone())
+            .unwrap()
+            .form;
+        assert_eq!(
+            form.kept(1),
+            Some(Kept {
+                places: 9,
+                host_bytes: 40 * GIB
+            })
+        );
+        assert_eq!((form.kept(0).unwrap().host_bytes, form.kept(3)), (0, None));
+        assert!(form.words().contains("experts in each machine's memory"));
+        let text = serde_json::to_string(&form).unwrap();
+        assert_eq!(serde_json::from_str::<Form>(&text).unwrap(), form);
+        for (from, to) in [
+            (r#""places":9"#, r#""places":0"#),
+            ("42949672960", "18446744073709551615"),
+        ] {
+            assert!(text.contains(from), "{text}");
+            assert!(serde_json::from_str::<Form>(&text.replace(from, to)).is_err());
+        }
+        // (a plan of no experts says nothing of them, as records before it)
+        let none = read(&answer(stages(&[3, 7])), "", &three, 12).unwrap().form;
+        assert!(none.kept.is_empty() && !serde_json::to_string(&none).unwrap().contains("kept"));
+        // (64 GiB free on each machine)
+        let e = with(
+            serde_json::json!([8, 9, 10]),
+            serde_json::json!([0, 0, 65 * GIB]),
+        )
+        .unwrap_err();
+        assert!(e.contains("what experts stage 2 keeps"), "{e}");
+        for (places, host) in [
+            (serde_json::json!([8, 9]), host.clone()),
+            (serde_json::json!([8, 9, 10]), serde_json::Value::Null),
+        ] {
+            let e = with(places, host).unwrap_err();
+            assert!(e.contains("does not say how many of each machine's"), "{e}");
+        }
+        assert!(with(serde_json::json!([8, 0, 10]), host).is_err());
+    }
+
     /// The engine's cuts are the members' layers; a plan the cluster does not run is refused in
     /// words.
     #[test]
@@ -1022,15 +1159,9 @@ mod tests {
         let mut whole = answer(stages(&[]));
         whole["spread"] = serde_json::Value::Null;
         refused(whole, "", "fits one of these GPUs");
-        let mut experts = answer(stages(&[3, 7]));
-        experts["experts"] = serde_json::json!({"ram": 1});
-        refused(experts, "", "experts kept in the computer's memory");
-        let mut s = stages(&[3, 7]);
-        s["host_bytes"] = (1u64 << 30).into();
-        refused(answer(s), "", "computer's memory");
         let mut s = stages(&[3, 7]);
         s["dense_layers"] = 2.into();
-        refused(answer(s), "", "computer's memory");
+        refused(answer(s), "", "whole layers kept in the computer's memory");
         let mut s = stages(&[]);
         s["across"] = true.into();
         s["devices"] = serde_json::json!([0, 1, 2]);
@@ -1096,6 +1227,7 @@ mod tests {
                     layout: layout.into(),
                     fp8_coded: fp8,
                     chunk: 0,
+                    kept: Vec::new(),
                 }
             );
             assert!(plan.form.words().starts_with(level));

@@ -294,6 +294,11 @@ pub struct StageRoute {
     /// says only that fits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fp8_coded: bool,
+    /// #194: what the stage keeps of a mixture's experts in its computer's memory, as the plan
+    /// says (the engine's `--places` and `--host-bytes`). None: its GPU holds them all, as in
+    /// records approved before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<crate::cluster_plan::Kept>,
     /// #1297: the digest of the cluster plan this stage is part of (its level and form, every
     /// stage's layers and the model files), which the stage reports back to the first machine in
     /// its samples (`PLAN_PROFILE`); the coordinator issues it a request only while it says the
@@ -375,6 +380,7 @@ impl StageRoute {
             })
             || self.environment.contains_key("GLYD_GPU_LIB") != self.gpu_library_sha256.is_some()
             || !(self.layout.is_empty() || STAGE_LAYOUTS.contains(&self.layout.as_str()))
+            || self.kept.is_some_and(|kept| !kept.valid())
             || !self.reach_is_a_stages()
         {
             return Err(Error::Denied);
@@ -426,6 +432,15 @@ impl StageRoute {
         }
         if self.fp8_coded {
             arguments.push("--fp8-coded".into());
+        }
+        // Its experts in the computer's memory, where its layers have any (#194).
+        if let Some(kept) = self.kept.filter(|kept| kept.host_bytes > 0) {
+            arguments.extend([
+                "--places".into(),
+                kept.places.to_string(),
+                "--host-bytes".into(),
+                kept.host_bytes.to_string(),
+            ]);
         }
         arguments
     }
@@ -693,6 +708,7 @@ mod tests {
             more_data_listen: vec![],
             layout: String::new(),
             fp8_coded: false,
+            kept: None,
             plan: None,
             reach: vec!["10.0.0.2:9771".parse().unwrap()],
         };
@@ -717,6 +733,27 @@ mod tests {
             "i5".into(),
             "--fp8-coded".into()
         ]));
+        // (#194: experts in the computer's memory; a stage whose layers have none is told nothing,
+        // and one of no places, or of more bytes than a computer has, is not approved)
+        let mut experts = stage.clone();
+        let kept = |places, host_bytes| Some(crate::cluster_plan::Kept { places, host_bytes });
+        experts.kept = kept(12, 1 << 34);
+        experts
+            .validate(&starlings_protocol::content_hash(&experts).unwrap())
+            .unwrap();
+        assert!(experts.arguments().ends_with(&[
+            "--places".into(),
+            "12".into(),
+            "--host-bytes".into(),
+            "17179869184".into()
+        ]));
+        experts.kept = kept(12, 0);
+        assert_eq!(experts.arguments(), stage.arguments());
+        for none in [kept(0, 1), kept(1, u64::MAX)] {
+            experts.kept = none;
+            let digest = starlings_protocol::content_hash(&experts).unwrap();
+            assert!(experts.validate(&digest).is_err());
+        }
         assert!(
             stage.validate(&digest).is_err(),
             "approval covers the record"

@@ -410,22 +410,25 @@ pub fn reach_profile(unreached: &[std::net::SocketAddr]) -> String {
     format!("{}{}", crate::routes::UNREACHED_PROFILE, places.join(","))
 }
 /// How a stage's sample names the plan it serves (`StageRoute::plan`) and what it loaded: its
-/// layers, layout and whether FP8 matrices are held coded (#1297).
+/// layers, layout and whether FP8 matrices are held coded (#1297), and the places of a layer's
+/// experts where its computer's memory keeps them (#194).
 pub fn plan_profiles(
     plan: &starlings_protocol::Digest,
     layers: [u32; 2],
     layout: &str,
     fp8_coded: bool,
+    kept: Option<crate::cluster_plan::Kept>,
 ) -> [String; 2] {
     [
         format!("{}{}", crate::routes::PLAN_PROFILE, plan.as_str()),
         format!(
-            "{}{}..{}:{}{}",
+            "{}{}..{}:{}{}{}",
             crate::routes::SERVES_PROFILE,
             layers[0],
             layers[1],
             if layout.is_empty() { "-" } else { layout },
-            if fp8_coded { ":fp8-coded" } else { "" }
+            if fp8_coded { ":fp8-coded" } else { "" },
+            kept.map_or(String::new(), |kept| format!(":places-{}", kept.places))
         ),
     ]
 }
@@ -482,6 +485,7 @@ pub fn qualify_sample(
             route.layers,
             &route.layout,
             route.fp8_coded,
+            route.kept,
         ));
     }
     sample.backends = vec![Backend {

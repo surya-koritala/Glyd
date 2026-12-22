@@ -1328,8 +1328,10 @@ pub fn open_tp_of(dir: &Path, m: &ModelConfig, o: &Opts, devices: &[i32]) -> Res
 /// `open` cuts into stages: its layers, end tokens and stage loader (`maker`: every expert on the stage's GPU, as its level holds it), and its description
 /// lowered from the config as that loader lowers it (`lowered_described`: the boundary's slots and widths, the vocabulary), before a weight is read. A
 /// description no loader cuts into stages is refused in words, by the loader's reason.
-pub fn ranged(dir: &Path, m: &ModelConfig, max_pos: usize) -> Result<(usize, Vec<i64>, MakeStage, ModelDesc)> {
-    let (nl, eos, make) = maker(dir, m)?;
+/// `caching`: the stage's experts in its computer's memory, that many places of a layer's on its GPU; None: every one on the GPU.
+pub fn ranged(dir: &Path, m: &ModelConfig, max_pos: usize, caching: Option<crate::hbg_store::HbCaching>) -> Result<(usize, Vec<i64>, MakeStage, ModelDesc)> {
+    let (nl, eos, load) = cached_stage(dir, m)?;
+    let make: MakeStage = std::sync::Arc::new(move |st, o: &Opts| load(st, o, caching.as_ref()));
     let (d, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
     let low = lowered_described(&d, nl, max_pos).map_err(|e| e.context(&label))?;
     Ok((nl, eos, make, low))

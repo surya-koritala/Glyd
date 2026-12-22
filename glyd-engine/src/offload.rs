@@ -4407,6 +4407,7 @@ mod tests {
                 disk: false,
                 across: 1,
                 starts: Vec::new(),
+                apart: Vec::new(),
             };
             expert_cache_with(&c, CacheAsk { least: Some(least), ..CacheAsk::default() }, &[(0, budget)], &[], None).ok().map(|k| k.places[0])
         };

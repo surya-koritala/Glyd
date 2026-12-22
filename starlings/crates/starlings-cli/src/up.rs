@@ -560,7 +560,12 @@ fn short(digest: &Digest) -> String {
 /// plan this machine made: refused, both named, where its plan differs.
 fn same_plan(
     sample: &serde_json::Value,
-    planned: (&Digest, [u32; 2], &cluster_plan::Form),
+    planned: (
+        &Digest,
+        [u32; 2],
+        &cluster_plan::Form,
+        Option<cluster_plan::Kept>,
+    ),
     place: &str,
 ) -> Result<()> {
     let profiles: Vec<&str> = sample["backends"][0]["execution_profiles"]
@@ -577,9 +582,9 @@ fn same_plan(
         said(crate::routes::PLAN_PROFILE),
         said(crate::routes::SERVES_PROFILE),
     );
-    let (check, range, form) = planned;
+    let (check, range, form, kept) = planned;
     // (what it says it loaded is compared too, not only printed)
-    let [_, loaded] = crate::stage::plan_profiles(check, range, &form.layout, form.fp8_coded);
+    let [_, loaded] = crate::stage::plan_profiles(check, range, &form.layout, form.fp8_coded, kept);
     let loaded = cluster_plan::shown(&loaded[crate::routes::SERVES_PROFILE.len()..], 80);
     if theirs.as_deref() == Some(check.as_str()) && serves.as_deref() == Some(loaded.as_str()) {
         return Ok(());
@@ -1229,7 +1234,7 @@ fn stage_route(
     o: &Options,
     total: Option<u32>,
     range: [u32; 2],
-    bytes: u64,
+    (bytes, kept): (u64, Option<cluster_plan::Kept>),
     (control, host, port, gpu): (IpAddr, IpAddr, u16, usize),
 ) -> Result<StageRoute> {
     let mut environment = BTreeMap::from([("CUDA_VISIBLE_DEVICES".to_owned(), gpu.to_string())]);
@@ -1285,6 +1290,7 @@ fn stage_route(
         more_data_listen: (1..o.sessions as u16).map(|s| at(port + 1 + s)).collect(),
         layout: o.form.layout.clone(),
         fp8_coded: o.form.fp8_coded,
+        kept,
         plan: None,
         // (set where the stage is placed, once the next stage's addresses are known)
         reach: Vec::new(),
@@ -1318,7 +1324,7 @@ fn model_of(
         o,
         None,
         [0, 1],
-        1,
+        (1, None),
         (
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -1352,7 +1358,7 @@ fn check_form(o: &Options, describe_dir: &Path) -> Result<()> {
         o,
         None,
         [0, 1],
-        1,
+        (1, None),
         (
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -1467,7 +1473,7 @@ fn local_stage(
     o: &Options,
     total: u32,
     range: [u32; 2],
-    (limit, planned): (u64, u64),
+    (limit, planned, kept): (u64, u64, Option<cluster_plan::Kept>),
     addresses: (IpAddr, IpAddr, u16, usize),
     describe_dir: &Path,
     plan: Option<&Digest>,
@@ -1476,7 +1482,7 @@ fn local_stage(
     if range[0] >= range[1] || range[1] > total {
         return Err("stage layers are outside this model".into());
     }
-    let mut stage = stage_route(o, Some(total), range, limit, addresses)?;
+    let mut stage = stage_route(o, Some(total), range, (limit, kept), addresses)?;
     // (#1308: the stage's memory once, for every session, and each session's own beside it)
     stage.stage_bytes = starlings_protocol::Decimal(held(planned));
     let most = u64::from(o.sessions)
@@ -2120,6 +2126,11 @@ struct SavedJoin {
     /// The plan's level and form (absent in a record before levels: penguin as the engine chose).
     #[serde(default)]
     form: cluster_plan::Form,
+    /// What this stage keeps of a mixture's experts in this computer's memory (#194:
+    /// `Form::kept` of its place in the plan); absent in a record before it, and where it keeps
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<cluster_plan::Kept>,
     /// The cluster plan's digest (`plan_check`), reported back to the first machine (#1297).
     #[serde(default)]
     plan: Option<Digest>,
@@ -2185,8 +2196,19 @@ fn print_plan(plan: &cluster_plan::Plan, members: &[Member], places: &[String]) 
             0 => String::new(),
             mb => format!(", reads {} GB/s", (f64::from(mb) / 1000.0).round()),
         };
+        let kept = plan
+            .form
+            .kept(k)
+            .filter(|kept| kept.host_bytes > 0)
+            .map_or(String::new(), |kept| {
+                format!(
+                    "; its experts, {}, in that machine's memory, {} of a layer's at once on the GPU",
+                    gib(kept.host_bytes),
+                    kept.places
+                )
+            });
         println!(
-            "  stage {k} on {}: layers {}..{}, about {} of {} free ({}{reads})",
+            "  stage {k} on {}: layers {}..{}, about {} of {} free ({}{reads}){kept}",
             places[k],
             range[0],
             range[1],
@@ -2929,7 +2951,7 @@ impl Cluster {
                 o,
                 layers,
                 ranges[k],
-                (saved.limits[k], bytes[k]),
+                (saved.limits[k], bytes[k], saved.form.kept(k)),
                 (control, saved.host, self.port(k), *gpu),
                 &self.state.join("describe"),
                 Some(&check),
@@ -3036,9 +3058,17 @@ impl Cluster {
             // (#1297: the coordinator issues a stage only while its sample says this plan)
             stage_profiles: ranges
                 .iter()
-                .map(|&r| {
-                    crate::stage::plan_profiles(&check, r, &o.form.layout, o.form.fp8_coded)
-                        .to_vec()
+                .enumerate()
+                .map(|(k, &r)| {
+                    let form = &o.form;
+                    crate::stage::plan_profiles(
+                        &check,
+                        r,
+                        &form.layout,
+                        form.fp8_coded,
+                        form.kept(k),
+                    )
+                    .to_vec()
                 })
                 .collect(),
         };
@@ -3185,7 +3215,12 @@ impl Cluster {
             // refuses with both named; the coordinator holds the same words on every request.
             // They are the stage's own word: an honest stage given another plan, or an older one
             // without them, is caught; one that says what it does not run is not.)
-            same_plan(&sample, (&records.check, ranges[k], &self.o.form), &place)?;
+            let form = &self.o.form;
+            same_plan(
+                &sample,
+                (&records.check, ranges[k], form, form.kept(k)),
+                &place,
+            )?;
         }
         // (#1310) Every path a request takes is tried before READY, and one that is closed is
         // named: this machine's requests to each other machine's stage, and each stage's
@@ -3242,7 +3277,12 @@ impl Cluster {
         self.saved.revision <= 1
             || same_plan(
                 sample,
-                (&records.check, self.saved.ranges[k], &self.o.form),
+                (
+                    &records.check,
+                    self.saved.ranges[k],
+                    &self.o.form,
+                    self.o.form.kept(k),
+                ),
                 "",
             )
             .is_ok()
@@ -3488,6 +3528,7 @@ impl Cluster {
             drafts: saved.drafts,
             manifest: saved.manifest.clone(),
             form: saved.form.clone(),
+            kept: saved.form.kept(at),
             plan: None,
             reach: Vec::new(),
             revision: saved.revision,
@@ -4235,6 +4276,7 @@ impl Joined {
             drafts: o.drafts,
             manifest: o.model_files.clone(),
             form: planned.form.clone(),
+            kept: planned.form.kept(at),
             plan: Some(check),
             reach: (0..o.sessions as u16)
                 .map(|s| SocketAddr::from((plan.hosts[next], port + 1 + s)))
@@ -4460,7 +4502,7 @@ impl Joined {
             o,
             self.layers,
             saved.range,
-            (saved.limit, saved.bytes),
+            (saved.limit, saved.bytes, saved.kept),
             (saved.host, saved.host, stage_port(saved.index as usize), 0),
             &self.state.join("describe"),
             saved.plan.as_ref(),
@@ -5260,11 +5302,12 @@ mod tests {
                 layers,
                 &form.layout,
                 form.fp8_coded,
+                form.kept(2),
             ));
             p
         };
         let place = "machine 3 (10.0.0.3)";
-        let ours = (&check, [6, 8], &wren);
+        let ours = (&check, [6, 8], &wren, None);
         super::same_plan(&sample(&profiles(&wren, &check, [6, 8])), ours, place).unwrap();
         // (the plan that machine got was changed to kestrel: it planned and loaded kestrel)
         let theirs = super::plan_check(&kestrel, &ranges, &hosts, &files).unwrap();
