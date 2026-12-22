@@ -1916,10 +1916,10 @@ hummingbird). Requests are still batched, a round is still one pass for the rows
 prompt is still gone on from. A row is computed by what it is:
 
 - a row that decodes takes the step product in launches of at most 16 rows, whose bits are the row's own at 1 to 16 rows;
-- a prompt's row takes one tile of the prompt kernel a launch (128 rows at most); the attention's prompt kernel whatever the chunk's
+- a prompt's row takes the prompt kernel in tiles of 128 rows, each tile cut alike whatever runs beside it; the attention's prompt kernel whatever the chunk's
   length, where a short chunk took the decode kernel;
-- both products cut a row's sum over the matrix's columns at places the whole matrix's shape gives, never the GPU or the number of the
-  matrix's rows a GPU holds (by default the cut fills the GPU);
+- both products cut a row's sum over the matrix's columns at the same places for every row, which the whole matrix's shape and the GPU's
+  model give, never the number of the matrix's rows a GPU holds (by default the cut fills the GPU, and differs from row to row);
 - the keys and values of a token are then one thing as a prompt's row and another as a decode step's. So the cache is gone on from where
   it holds prompts alone: a finished request's sequence is kept cut back to its prompt, blocks are found by name within prompts, and a
   conversation's next turn finds the turn before's prompt and reads that turn's reply again, as the same conversation sent whole does.
@@ -1932,7 +1932,7 @@ nothing kept, so a reply asked again and a next turn read their whole prompt aga
 
 **On more than one GPU**, layers cut over the GPUs or every matrix sliced across them (`--gpus`), requests share the GPUs a sequence a
 pass and nothing is kept, so a reply is the reply alone. With the mode it is one GPU's reply too, bit for bit, on GPUs of one model that
-read a prompt in chunks of one length and hold a context of one length: a row's sum is cut by the whole matrix's shape, so a slice of the rows adds it in the order the
+read a prompt in chunks of one length and hold a context of one length: a row's sum is cut as the whole matrix's is, so a slice of the rows adds it in the order the
 whole matrix does. Without the mode a slice is cut to fill its GPU, and its sums can differ from one GPU's in their last bits. A model
 whose matrices are held as released in FP8 is refused where they are sliced across the GPUs (its layers cut over them, `--split`, run), as
 the product of that format cuts its sums by the rows it is given. A cluster's machines (`glyd cluster`) do not take the flag.
@@ -1954,7 +1954,7 @@ medians of five):
 | :--- | ---: | ---: |
 | one user, 100-token prompt: first token, ms | 14.0 | 13.9 |
 | one user: decode, tokens/s | 125.9 | 125.9 |
-| one user, 6,000-token prompt: first token, s | 0.570 | 0.728 |
+| one user, 6,000-token prompt: first token, s | 0.578 | 0.646 |
 | 4 users: all users' tokens/s | 478.9 | 472.1 |
 | 4 users: first token p50 / p95, ms | 39.7 / 46.5 | 49.9 / 59.6 |
 | 16 users: all users' tokens/s | 1,560 | 1,528 |
@@ -1963,8 +1963,9 @@ medians of five):
 | their longest wait for a token, ms | 42 | 60 |
 | the arriving prompts' first token, median / last, ms | 44 / 76 | 66 / 113 |
 
-Decoding costs nothing: a row that decodes takes the kernel it took. Prompts cost: a long prompt is read 22% slower (its first token 28%
-later), and a first token under load comes 39% (median) to 48% (95th percentile) later, for 2% of the tokens a second. A conversation's
+Decoding costs nothing: a row that decodes takes the kernel it took. Prompts cost: a long prompt's first token comes 12% later (measured
+2026-12-22, its products now cut alike in every row block and run many tiles a launch; the other rows are from 2026-12-06, before that, when
+it came 28% later), and a first token under load came 39% (median) to 48% (95th percentile) later, for 2% of the tokens a second. A conversation's
 next turn reads the last reply again as part of its prompt (a reply of 500 tokens: about 60 ms here), where the default goes on from it.
 
 What it is refused for, at the start and in words (`exact replies (--exact-replies) are not held for this model: ...`), by neither way:

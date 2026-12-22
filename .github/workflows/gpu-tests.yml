@@ -491,7 +491,7 @@ jobs:
             GLYD_TP_MIN_MB=0 GLYD_TP_HOST=1 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0 || failed="$failed $c(host)"
             rm -rf "$RUNNER_TEMP/tp-$c"
           done
-          # (exact replies across the places, sliced and in stages: a row's sum cut by the whole matrix's shape, so the kinds whose passes differ from one GPU's by
+          # (exact replies across the places, sliced and in stages: a row's sum cut as the whole matrix's is, so the kinds whose passes differ from one GPU's by
           # default are its bits too, and each of four replies served at once is one GPU's; an attention whose heads share out runs by heads, its cache cut,
           # minimax's to one key-value head a place)
           for c in dense qwen35 nemotron qwen35moe glm minimax; do

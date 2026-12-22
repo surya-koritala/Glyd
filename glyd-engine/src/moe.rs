@@ -2769,7 +2769,7 @@ impl MoeLayer {
 }
 
 /// y [t, rows] = x [t, cols] by a pack, its slices gathered across the GPUs where it is this GPU's slice of the rows (src/dynamic/tp.rs). Where replies are exact,
-/// with its sums cut by the whole matrix's shape alone (`fold::even_linear`), a slice's bits the whole matrix's.
+/// with its sums cut as the whole matrix's are (`fold::even_linear`), a slice's bits the whole matrix's.
 ///
 /// # Safety
 /// As `MoeLayer::route`.
@@ -3224,7 +3224,7 @@ impl MoeScratch {
                 need = need.max(lib.linear_workspace(false, d[1], d[2], t)?).max(lib.linear_workspace(true, d[1], d[2], t)?);
             }
         }
-        // (exact replies: `linear_tp`'s products cut by the matrix's shape alone)
+        // (exact replies: `linear_tp`'s products cut alike in every row block)
         if crate::dynamic::exact() {
             need = z.dense.iter().map(|d| crate::fold::even_room(d[1] as usize, d[2] as usize)).fold(need, usize::max);
         }

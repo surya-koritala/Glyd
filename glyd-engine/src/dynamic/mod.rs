@@ -3877,7 +3877,7 @@ impl Dyn {
         crate::hb_dense::record(k, &it.members, m, &sq)
     }
 
-    /// Whether this engine's dense products add a row's sum as the matrix's shape alone says (`lin_exact`): where replies are exact, held either way, and in an
+    /// Whether this engine's dense products add a row's sum as the whole matrix's row blocks all do (`lin_exact`): where replies are exact, held either way, and in an
     /// embedding's pass.
     fn even_sums(&self) -> bool {
         rows::exact() || self.exact_pass.get()
@@ -3886,9 +3886,9 @@ impl Dyn {
     /// `lin` where replies are exact (`rows::exact`), of a packed matrix as it is (a slice of one: its rows alone): each row by the kernel of what it is, in launches
     /// whose plan no row count changes. The pass's leading rows that decode (`dec`) in launches of at most `EXACT_ROWS` rows of the step product (the skinny product,
     /// or `fold::row_linear`), which give a row the same bits at 1 to 16 rows (`roundcheck`); the rows after them, a prompt's, in tiles of the prompt kernel
-    /// (`fold::tile_linear`: one tile a launch), or where the matrix has no prompt kernel (`fold::tile_takes`, the matrix's own matter) by the step product too.
-    /// Never the decoded matrix's dense product, whose tile is picked by the rows. Every one of them cuts a sum over the columns by the whole matrix's shape,
-    /// not by the GPU or the rows of the matrix it holds: a matrix sliced across GPUs gives the bits it gives on one.
+    /// (`fold::tile_linear`: every tile cut alike), or where the matrix has no prompt kernel (`fold::tile_takes`, the matrix's own matter) by the step product too.
+    /// Never the decoded matrix's dense product, whose tile is picked by the rows. Every one of them cuts a sum over the columns alike in every row block of the whole matrix,
+    /// not by the rows of the matrix this GPU holds: a matrix sliced across GPUs of one model gives the bits it gives on one.
     unsafe fn lin_exact(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
         let (ws, whole) = (self.exact_ws()?, p.whole_rows());
         let (s, xs, ys) = (self.dev.stream, (p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
