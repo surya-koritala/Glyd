@@ -9,11 +9,14 @@
 //! A file is read in pieces cut at its tensors (`cut`): a large tensor in pieces of `PIECE` bytes, small ones that follow each other together. A piece asked
 //! for whole goes straight into the caller's memory; one asked for in part is kept a while (`KEPT` of them), as its other tensors are asked for next.
 //!
-//! What a stream does not do: a downloaded file is held to the SHA-256 the Hub lists, which takes the whole file in its order; a range of one is held to its
-//! length and its connection's certificate alone. And what runs from the files after the load needs the files: a table read by rows, experts kept on the disk
-//! and a quantized checkpoint's decoded directory are refused (`refusal`).
+//! A downloaded file is held to the SHA-256 the Hub lists, which takes the whole file in its order. A range is held to the pack's own list of its pieces'
+//! hashes, where the model has one (src/chunks.rs); else to its length and its connection's certificate alone.
+//!
+//! What a stream does not do: what runs from the files after the load needs the files. A table read by rows, experts kept on the disk and a quantized
+//! checkpoint's decoded directory are refused (`refusal`).
 
 use crate::bucket::Bucket;
+use crate::chunks::{self, cut, tensors, Hash, HEADER, PIECE};
 use crate::hub::{self, Entry, Hub, HubError, Remote};
 use crate::ui::{fmt_time, gb, Done, Refusal, Ui};
 use crate::weights::Layout;
@@ -26,23 +29,21 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The bytes a request asks for at most, a piece of a tensor.
-const PIECE: u64 = 8 << 20;
 /// The pieces read in part that are kept for the reads that follow: 256 MiB of them at most.
 const KEPT: usize = 32;
 /// Requests in flight at once, all the loaders' threads together (`GLYD_DOWNLOAD_THREADS` sets another number, as for a download).
 const REQUESTS: usize = 32;
-/// The first bytes asked of a weight file, which hold most headers whole; and a header's most (safetensors' own limit).
+/// The first bytes asked of a weight file, which hold most headers whole.
 const FIRST: u64 = 1 << 20;
-const HEADER: u64 = 100_000_000;
 /// A small file's most bytes (a tokenizer's is up to some 30 MB).
 const SMALL: u64 = 256 << 20;
 
 /// The small files a directory of a web server is asked for by name, as no listing of it can be had: what `hub::wanted` takes of a repo.
-const NAMES: [&str; 22] = [
+const NAMES: [&str; 23] = [
     "config.json",
     "generation_config.json",
     "glyd.json",
+    chunks::FILE,
     "tokenizer.json",
     "tokenizer_config.json",
     "tokenizer.model",
@@ -223,32 +224,13 @@ impl Place {
     }
 }
 
-/// The starts of a weight file's pieces, and its end: the header; then each tensor of `PIECE` bytes or more in pieces from its own start, and the smaller ones
-/// in the order of the file, as many together as come to no more than `PIECE`.
-fn cut(tensors: &[(u64, u64)], data: u64, size: u64) -> Vec<u64> {
-    let mut at = vec![0];
-    let mut open = data;
-    for &(a, n) in tensors {
-        if n >= PIECE || a + n - open > PIECE {
-            at.extend((a > open).then_some(open));
-            open = a;
-        }
-        while n >= PIECE && open < a + n {
-            at.push(open);
-            open = (open + PIECE).min(a + n);
-        }
-    }
-    at.extend((open < size).then_some(open));
-    at.push(size);
-    at.dedup();
-    at
-}
-
-/// A weight file: its path in the model's directory, its bytes, and where its pieces start (`cut`).
+/// A weight file: its path in the model's directory, its bytes, where its pieces start (`cut`), and their hashes where the model has a list of them
+/// (src/chunks.rs).
 struct Weights {
     path: String,
     size: u64,
     starts: Vec<u64>,
+    hashes: Option<Vec<Hash>>,
 }
 
 /// A piece kept for the reads that follow: its file and its number there, and its bytes once they are here.
@@ -318,7 +300,7 @@ impl Streamed {
     fn piece(&self, f: usize, c: usize, at: u64, out: &mut [u8]) -> Result<(), HubError> {
         let (start, end) = (self.files[f].starts[c], self.files[f].starts[c + 1]);
         if at == start && out.len() as u64 == end - start {
-            return self.ask(f, start, out);
+            return self.whole(f, c, out);
         }
         let kept = {
             let mut all = self.kept.lock().unwrap_or_else(|e| e.into_inner());
@@ -338,7 +320,7 @@ impl Streamed {
             Some(x) => x.clone(),
             None => {
                 let mut new = vec![0u8; (end - start) as usize];
-                self.ask(f, start, &mut new)?;
+                self.whole(f, c, &mut new)?;
                 bytes.insert(Arc::new(new)).clone()
             }
         };
@@ -346,6 +328,19 @@ impl Streamed {
         let from = (at - start) as usize;
         out.copy_from_slice(&held[from..from + out.len()]);
         Ok(())
+    }
+
+    /// Piece `c` of file `f`, held to its hash where the model has one: asked for once more where it is another's, then refused.
+    fn whole(&self, f: usize, c: usize, out: &mut [u8]) -> Result<(), HubError> {
+        let w = &self.files[f];
+        for _ in 0..2 {
+            self.ask(f, w.starts[c], out)?;
+            if w.hashes.as_ref().is_none_or(|h| h[c] == chunks::hash(out)) {
+                return Ok(());
+            }
+        }
+        let (a, b) = (w.starts[c], w.starts[c + 1]);
+        Err(HubError::Other(format!("{}: bytes {a} to {b} do not match the SHA-256 in {}: the file was changed or damaged", w.path, chunks::FILE)))
     }
 
     /// One request, once fewer than `requests` are in flight.
@@ -404,8 +399,9 @@ pub fn read_so_far() -> Option<(u64, u64)> {
 pub fn read_line(dir: &Path) -> Option<String> {
     let s = opened(dir)?;
     let took = s.began.get().map_or(0.0, |t| t.elapsed().as_secs_f64());
+    let held = if s.files.iter().all(|f| f.hashes.is_some()) { ", every piece held to its SHA-256" } else { "" };
     Some(format!(
-        "Read {} of {} from {} in {}; nothing of its weights is on this disk.",
+        "Read {} of {} from {} in {}{held}; nothing of its weights is on this disk.",
         gb(s.read.load(Ordering::Relaxed)),
         gb(s.total),
         s.name,
@@ -456,6 +452,25 @@ fn open_in(root: &Path, place: Place, name: &str, stem: &str, small: Vec<Listed>
     };
     let texts = side_by_side(&small, whole).map_err(|e| unread(name, e))?;
     let heads = side_by_side(&weights, |f| header(&place, f)).map_err(|e| unread(name, e))?;
+    // (a pack's list of its pieces: every weight file is in it, by its size and its header's hash, or the model is refused before anything is made of it)
+    let list = match small.iter().position(|f| f.path == chunks::FILE) {
+        None => None,
+        Some(i) => {
+            let wrong =
+                |e: String| Refusal::new(format!("{name}: {}: {e}", chunks::FILE), "Its files are not those it was made of: copy the model there again");
+            let text = std::str::from_utf8(&texts[i]).map_err(|_| wrong("not text".into()))?;
+            let mut list = chunks::List::parse(text).map_err(wrong)?;
+            let of = |(w, head): (&Listed, &Vec<u8>)| match list.0.remove(&w.path) {
+                None => Err(wrong(format!("{} is not in it", w.path))),
+                Some(p) if p.size() != w.size => Err(wrong(format!("{} has {} bytes in it, and {} there", w.path, p.size(), w.size))),
+                Some(p) if p.starts[1] != head.len() as u64 || p.hashes[0] != chunks::hash(head) => {
+                    Err(wrong(format!("the header of {} is another's", w.path)))
+                }
+                Some(p) => Ok(p),
+            };
+            Some(weights.iter().zip(&heads).map(of).collect::<Done<Vec<chunks::Pieces>>>()?)
+        }
+    };
     let files: Vec<(&str, &[u8])> =
         small.iter().zip(&texts).map(|(f, b)| (f.path.as_str(), &b[..])).chain(weights.iter().zip(&heads).map(|(f, b)| (f.path.as_str(), &b[..]))).collect();
     let mut h = Sha256::new();
@@ -483,12 +498,17 @@ fn open_in(root: &Path, place: Place, name: &str, stem: &str, small: Vec<Listed>
             let _ = std::fs::remove_dir_all(&tmp);
         }
     }
+    let mut listed = list.map(Vec::into_iter);
     let files = weights
         .iter()
         .zip(&heads)
         .map(|(w, head)| {
             let t = tensors(head, w.size).ok_or_else(|| Refusal::new(format!("{name}: {}: not a safetensors file", w.path), ""))?;
-            Ok(Weights { path: w.path.clone(), size: w.size, starts: cut(&t, head.len() as u64, w.size) })
+            let (starts, hashes) = match listed.as_mut().and_then(Iterator::next) {
+                Some(p) => (p.starts, Some(p.hashes)),
+                None => (cut(&t, head.len() as u64, w.size), None),
+            };
+            Ok(Weights { path: w.path.clone(), size: w.size, starts, hashes })
         })
         .collect::<Done<Vec<Weights>>>()?;
     let requests = crate::tune!("GLYD_DOWNLOAD_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(REQUESTS);
@@ -548,22 +568,6 @@ fn header(place: &Place, f: &Listed) -> Result<Vec<u8>, HubError> {
         place.range(&f.path, f.size, have as u64, &mut out[have..])?;
     }
     Ok(out)
-}
-
-/// The tensors of a file of `size` bytes by its header `head` (`header`): where each starts in the file and its bytes, in the file's order.
-fn tensors(head: &[u8], size: u64) -> Option<Vec<(u64, u64)>> {
-    let v = glyd_gpu::json::parse(std::str::from_utf8(&head[8..]).ok()?).ok()?;
-    let data = head.len() as u64;
-    let mut out = Vec::new();
-    for (name, t) in v.as_object()? {
-        if name != "__metadata__" {
-            let at = t.get("data_offsets")?.as_u64s()?;
-            let (a, b) = (data.checked_add(*at.first()?)?, data.checked_add(*at.get(1)?)?);
-            out.push((a, b.checked_sub(a).filter(|_| b <= size)?));
-        }
-    }
-    out.sort_unstable();
-    Some(out)
 }
 
 /// A place that could not be read, in words.
@@ -656,49 +660,7 @@ pub fn resolve_args(a: &mut crate::args::Args) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A safetensors file of the tensors `t` (name, bytes), its bytes made by a generator.
-    fn file(t: &[(&str, usize)]) -> Vec<u8> {
-        let mut at = 0;
-        let entries: Vec<String> = t
-            .iter()
-            .map(|(n, b)| {
-                at += b;
-                format!("\"{n}\":{{\"dtype\":\"U8\",\"shape\":[{b}],\"data_offsets\":[{},{at}]}}", at - b)
-            })
-            .collect();
-        let h = format!("{{{}}}", entries.join(","));
-        let mut out = (h.len() as u64).to_le_bytes().to_vec();
-        out.extend(h.as_bytes());
-        out.extend((0..at as u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8));
-        out
-    }
-
-    /// The pieces of a file: they cover it end to end, a large tensor's start at its own start, none is over `PIECE` bytes (the header's aside), and small
-    /// tensors share one.
-    #[test]
-    fn a_file_is_cut_at_its_tensors() {
-        let big = PIECE * 2 + 5;
-        let sizes = [100, 200, big, 7, PIECE - 1, 3, PIECE, 1, PIECE / 2, PIECE / 2, 1];
-        let mut at = 1000;
-        let t: Vec<(u64, u64)> = sizes
-            .iter()
-            .map(|&n| {
-                at += n;
-                (at - n, n)
-            })
-            .collect();
-        let starts = cut(&t, 1000, at);
-        assert_eq!((starts[0], starts[1], *starts.last().unwrap()), (0, 1000, at));
-        assert!(starts.windows(2).all(|w| w[0] < w[1]) && starts[1..].windows(2).all(|w| w[1] - w[0] <= PIECE), "{starts:?}");
-        for &(a, n) in &t {
-            assert!(n < PIECE || starts.contains(&a), "{a} {n}: {starts:?}");
-        }
-        // (the two first tensors in one piece)
-        assert_eq!(starts[2], 1300);
-        // (no tensors, and a tensor of no bytes)
-        assert_eq!((cut(&[], 40, 40), cut(&[(40, 0), (40, 6)], 40, 46)), (vec![0, 40], vec![0, 40, 46]));
-    }
+    use crate::chunks::tests::{file, listed};
 
     /// A repo streamed: its directory has the small files whole and the weight files' headers alone; every tensor read through it is the repo's, whole, by rows
     /// and from several threads; nothing but the headers and the small files is on the disk; and another process (one that was not told) reads no tensor there.
@@ -791,6 +753,39 @@ mod tests {
             assert!(std::fs::read(dir.join(&files[of].0)).unwrap() == files[of].1, "{name}: {}", files[of].0);
         }
         assert!(read_line(&dir).unwrap().contains(name));
+    }
+
+    /// A model with a list of its pieces: read as the files are, and said to be held to it; a list whose hash of a piece is another's refuses that piece's
+    /// tensors and no others; and one that is of other files, or lacks one, refuses the model before anything is read.
+    #[test]
+    fn a_stream_is_held_to_the_models_list_of_its_pieces() {
+        let open = |change: &dyn Fn(&mut chunks::List)| {
+            let mut files = model();
+            let mut list = listed(&files);
+            change(&mut list);
+            files.push((chunks::FILE.into(), list.text().into_bytes()));
+            let (mock, _, root) = hub::tests::mock_with(files);
+            let place = Place::of(&format!("http://localhost:{}/store", mock.port)).unwrap().unwrap();
+            let (small, weights) = place.list().unwrap();
+            open_in(&root, place, "it", "one", small, weights)
+        };
+        let two = "model-00002-of-00002.safetensors";
+        let dir = open(&|_| {}).unwrap();
+        let ck = safetensors::Checkpoint::open(&dir).unwrap();
+        assert!(["a", "b", "c"].iter().all(|t| ck.read(t).is_ok()) && read_line(&dir).unwrap().contains("held to its SHA-256"));
+
+        let ck = safetensors::Checkpoint::open(&open(&|l| l.0.get_mut(two).unwrap().hashes[1][0] ^= 1).unwrap()).unwrap();
+        assert!(ck.read("a").is_ok() && ck.read("b").is_ok());
+        let e = ck.read("c").unwrap_err().to_string();
+        assert!(e.contains(two) && e.contains("do not match the SHA-256"), "{e}");
+
+        let refused = |change: &dyn Fn(&mut chunks::List), why: &str| {
+            let e = open(change).unwrap_err().what;
+            assert!(e.contains(why), "{e}");
+        };
+        refused(&|l| l.0.get_mut(two).unwrap().hashes[0][0] ^= 1, "header");
+        refused(&|l| *l.0.get_mut(two).unwrap().starts.last_mut().unwrap() -= 1, "bytes in it");
+        refused(&|l| drop(l.0.remove(two)), "not in it");
     }
 
     /// A model in a directory of a web server: each file asked for by its name, with the signature the address has after its `?`, and never with the Hub's token;

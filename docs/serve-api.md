@@ -121,10 +121,18 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   tokenizer) and the header of each weight file go to the cache (`streamed/`, some megabytes); each tensor is read into memory as the load asks for it, in
   pieces of up to 8 MiB on up to 32 connections (`GLYD_DOWNLOAD_THREADS` sets another number), and packed or uploaded from there. A model of the Hub whose
   level has a pre-packed repo is streamed from that. Every start reads the weights again. A model already on this computer is read from here, whatever the mode.
-  What it does not do: a download is held to the SHA-256 the Hub lists for each file, and a range cannot be: a stream is held to its connection's certificate and
-  to each range's length. Refused in words: a GGUF file, a quantized checkpoint that is decoded to a directory first, the hummingbird level where it is made
+  A download is held to the SHA-256 the Hub lists for each file, and a range cannot be. A model that has a list of its pieces (`glyd.chunks.json`, below) is
+  read by those pieces, and each is held to its SHA-256 before a byte of it is used: one that is another's is asked for once more, then the load stops and
+  names it. A model without the list is held to its connection's certificate and to each range's length alone. Refused in words: a GGUF file, a quantized checkpoint that is decoded to a directory first, the hummingbird level where it is made
   here (a pre-packed one is streamed), and a plan that reads tables or experts from the disk as it runs. `/v1/glyd/info`'s `load.streamed` has the bytes and the
   requests read so far (null in every other mode).
+- `glyd.chunks.json` is a pack's list of its pieces, which `glyd-engine pack` and `ship` write beside the weights:
+  `{"format": "glyd-chunks/1", "files": {"model-00001-of-00002.safetensors": {"bytes": [...], "sha256": [...]}, ...}}`, each weight file's pieces in their order,
+  their bytes and their SHA-256. The first piece is the file's header; a tensor of 8 MiB or more starts a piece of its own and is cut every 8 MiB, and smaller
+  ones share a piece, so a tensor that two packs have alike gives the same pieces in both. A stream is held to it (above); `glyd verify` holds a pack's files to
+  it; and a download of a pack that has one takes the pieces that packs on this computer hold already (those in the Hub's cache that have a list too) from
+  them and only the rest from the network, says how much that was, and holds the file to the Hub's SHA-256 as ever. It guards against a file cut, changed or
+  damaged on its way, not against its publisher: it is no signature.
 - `glyd fit` says what each mode leaves: the bytes the driver pins, the bytes `lock` locks, and what stays in the page cache (`fit --json`'s `load`:
   `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). Two numbers, and they do not overlap: `pinned_bytes` is the
   host tier's experts and dense layers, which the driver page-locks in every mode; `locked_bytes` is what the mode `lock` locks (`lockable_bytes`, the files
