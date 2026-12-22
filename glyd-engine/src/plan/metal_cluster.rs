@@ -1,10 +1,12 @@
-//! The plan of a cluster of Macs (`glyd cluster`, #200): `fit MODEL --machine FILE` where every GPU of FILE is an Apple GPU. Each GPU is one stage on the
-//! Metal backend (`rangeworker` on a Mac), sized as that backend holds the model: the weights as the files store them (a matrix stored bf16 as bf16; f16,
-//! f32 and FP8 as f32, the backend's form of them; a save's packs as saved), every layer's keys and values in f32 for each session, and the process's
-//! own (`host_own`), within what the GPU may take of the computer's memory: its free bytes in the machine file (the working-set limit at most) and the
-//! computer's free memory less the margin kept for the system, the same memory, counted once. Every weight is resident: nothing is kept in the
-//! computer's memory apart, experts included (a stage that does not hold its layers whole is refused). The layers are cut where a stage may begin
-//! (`sizing::stage_starts`), each GPU's share in proportion to its room. Nothing here runs a kernel: the stage's own load checks again.
+//! The plan of a cluster with Macs in it (`glyd cluster`, #200): `fit MODEL --machine FILE` where a GPU of FILE is an Apple GPU, all of them or some beside
+//! NVIDIA's. Each GPU is one stage. An Apple GPU's runs on the Metal backend (`rangeworker` on a Mac), sized as that backend holds the model: the weights as the
+//! files store them (a matrix stored bf16 as bf16; f16, f32 and FP8 as f32, the backend's form of them; a save's packs as saved), every layer's keys and values
+//! in f32 for each session, and the process's own (`host_own`), within what the GPU may take of the computer's memory: its free bytes in the machine file (the
+//! working-set limit at most) and the computer's free memory less the margin kept for the system, the same memory, counted once. An NVIDIA GPU's runs on the
+//! dynamic engine, sized as its own planner sizes a stage of it: penguin's packs, keys, values and states in bf16, the engine's work and the GPU's reserve
+//! (`nvidia_held`). Every weight is resident: nothing is kept in the computer's memory apart, experts included (a stage that does not hold its layers whole is
+//! refused). The layers are cut where a stage may begin (`sizing::stage_starts`), by the GPUs' rates where they differ and else each as full as the others
+//! (`sizing::cheapest`). Nothing here runs a kernel: the stage's own load checks again.
 use super::{host_margin, host_own, FitReport, Machine, MarginFor, Vendor, SCHEMA};
 use crate::runtime::describe::{Described, Source};
 use crate::runtime::kinds::{Body, Mixer};
@@ -47,7 +49,7 @@ pub struct Held {
     pub tied: bool,
 }
 
-/// One Apple GPU's stage: its layers [a, b) and what it holds of the computer's memory.
+/// One GPU's stage: its layers [a, b) and what it holds of the GPU's memory (an Apple GPU's: the computer's).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stage {
     pub layers: (usize, usize),
@@ -134,88 +136,91 @@ pub fn held(dir: &Path, d: &Described) -> Result<Held, String> {
     Ok(Held { layers, embed, rest, tied: d.head.is_none() })
 }
 
-/// The stages of `h` over GPUs of `room` bytes each (what a stage may hold, its process's own included), at `ctx` tokens for `users` sessions: one where
-/// the GPU of the most room holds the whole model, else one a GPU, each GPU's share of the model's bytes in proportion to its room, cut only where a stage
-/// may begin (`starts`, empty: anywhere). Each stage holds its layers' weights, their keys and values for every session, the embedding on the first, the head
-/// and the final norm (and a tied head's embedding) on the last, and the process's own (`host_own` of its weights). Refused in words where a stage does not
-/// fit its GPU.
 /// Each GPU's room: its free bytes (the working set at most) and its own computer's free memory less the margin, the same memory counted once; each Mac of
 /// a cluster its own (`Device::ram_free`), else the machine's (#1316: the least of the members' for all gave unequal Macs equal shares).
 pub fn rooms(m: &Machine, margin: u64) -> Vec<u64> {
     m.devices.iter().map(|g| g.free.min(g.ram_free.unwrap_or(m.ram_free).saturating_sub(margin))).collect()
 }
 
-///
-/// Where the GPUs read their memory at `rates` that differ, the layers are cut for the least time a token takes through all of them
-/// (`sizing::plan_cuts_rated`'s rule, #200) where the stages so cut fit their GPUs; empty or equal rates leave the memory's share.
-pub fn stages(h: &Held, room: &[u64], rates: &[f64], ctx: usize, users: usize, starts: &[bool]) -> Result<(Vec<usize>, Vec<Stage>), String> {
-    let (n, nl) = (room.len(), h.layers.len());
-    let per = (ctx as u64).saturating_mul(users.max(1) as u64);
-    let stage = |a: usize, b: usize| {
-        // (every sum saturates: a huge context or count of sessions is a stage that does not fit, never one that wraps to fitting)
-        let mut w: u64 = h.layers[a..b].iter().fold(0u64, |s, x| s.saturating_add(x.0));
+/// What one GPU's stage holds, by its layers, as its backend holds them: each layer's weights and its keys, values and states for every session, what the
+/// first stage holds besides (the embedding), what the last does (the head and the final norm; a tied head's embedding where the first is another), and the
+/// process's own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Costs {
+    pub layers: Vec<(u64, u64)>,
+    pub first: u64,
+    pub last: u64,
+    pub tied: u64,
+    pub own: Own,
+}
+
+/// What a stage's process holds beside the model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Own {
+    /// By its weights' bytes (`host_own`), as a Mac's does.
+    OfWeights,
+    /// The same whatever its layers: an NVIDIA GPU's engine and reserve.
+    Fixed(u64),
+}
+
+impl Held {
+    /// The Metal backend's costs of the model at `ctx` tokens for `users` sessions.
+    pub fn costs(&self, ctx: usize, users: usize) -> Costs {
+        // (every product and sum saturates: a huge context or count of sessions is a stage that does not fit, never one that wraps to fitting)
+        let per = (ctx as u64).saturating_mul(users.max(1) as u64);
+        let layers = self.layers.iter().map(|&(w, kv)| (w, kv.saturating_mul(per))).collect();
+        Costs { layers, first: self.embed, last: self.rest, tied: if self.tied { self.embed } else { 0 }, own: Own::OfWeights }
+    }
+}
+
+impl Costs {
+    /// The stage of the layers `a..b`.
+    fn stage(&self, a: usize, b: usize) -> Stage {
+        let nl = self.layers.len();
+        let sum = |of: &dyn Fn(&(u64, u64)) -> u64| self.layers[a..b].iter().fold(0u64, |s, x| s.saturating_add(of(x)));
+        let mut weights = sum(&|x| x.0);
         if a == 0 {
-            w = w.saturating_add(h.embed);
+            weights = weights.saturating_add(self.first);
         }
         if b == nl {
-            w = w.saturating_add(h.rest).saturating_add(if h.tied && a > 0 { h.embed } else { 0 });
+            weights = weights.saturating_add(self.last).saturating_add(if a > 0 { self.tied } else { 0 });
         }
-        let kv = h.layers[a..b].iter().fold(0u64, |s, x| s.saturating_add(x.1.saturating_mul(per)));
-        Stage { layers: (a, b), weights: w, kv, own: host_own(w) }
-    };
-    if n == 0 {
+        let own = match self.own {
+            Own::OfWeights => host_own(weights),
+            Own::Fixed(bytes) => bytes,
+        };
+        Stage { layers: (a, b), weights, kv: sum(&|x| x.1), own }
+    }
+}
+
+/// The stages of a model over GPUs of `room` bytes each (what a stage may hold, its process's own included), each GPU's stage as its `costs` say: one where a
+/// GPU holds the whole model (the one of the most room that does), else one a GPU, in order, cut only where a stage may begin (`starts`, empty: anywhere).
+/// Where the GPUs read their memory at `rates` that differ, the layers are cut for the least time a token takes through all of them
+/// (`sizing::plan_cuts_rated`'s rule, #200); where they do not, or are not known, so that the fullest GPU is as empty as it can be. Refused in words where a
+/// stage does not fit its GPU.
+pub fn stages(costs: &[&Costs], room: &[u64], rates: &[f64], starts: &[bool]) -> Result<(Vec<usize>, Vec<Stage>), String> {
+    let n = room.len();
+    if n == 0 || costs.len() != n {
         return Err("no GPU".into());
     }
-    // (the GPU of the most room, the first of equals)
-    let main = (0..n).max_by_key(|&k| (room[k], std::cmp::Reverse(k))).unwrap_or(0);
-    let whole = stage(0, nl);
+    let nl = costs[0].layers.len();
     // (a saturated need is past every GPU, whatever its room says)
     let fits = |s: &Stage, r: u64| s.need() < u64::MAX && s.need() <= r;
-    if fits(&whole, room[main]) {
-        return Ok((vec![main], vec![whole]));
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&k| (std::cmp::Reverse(room[k]), k));
+    if let Some((k, whole)) = order.into_iter().map(|k| (k, costs[k].stage(0, nl))).find(|(k, s)| fits(s, room[*k])) {
+        return Ok((vec![k], vec![whole]));
     }
     if n > nl {
         return Err(format!("{n} GPUs for {nl} layers: a stage holds one layer at least"));
     }
-    let may = |c: usize| starts.get(c).copied().unwrap_or(true);
-    // (each layer's bytes as a stage holds them, the embedding with the first and the head with the last)
-    let cost = |l: usize| h.layers[l].0.saturating_add(h.layers[l].1.saturating_mul(per));
-    let total: u64 =
-        (0..nl).fold(0u64, |s, l| s.saturating_add(cost(l))).saturating_add(h.embed).saturating_add(h.rest).saturating_add(if h.tied { h.embed } else { 0 });
-    if let Some(classes) = super::sizing::rate_classes(rates).filter(|c| c.len() == n) {
-        let mut per: Vec<u64> = (0..nl).map(cost).collect();
-        per[0] = per[0].saturating_add(h.embed);
-        per[nl - 1] = per[nl - 1].saturating_add(h.rest).saturating_add(if h.tied { h.embed } else { 0 });
-        // (each process's own at most what the whole model's would be)
-        let left: Vec<(i32, u64)> = room.iter().enumerate().map(|(k, r)| (k as i32, r.saturating_sub(whole.own))).collect();
-        if let Some((cuts, _)) = super::sizing::by_time(&per, 0, &left, &classes, starts) {
-            let bounds: Vec<usize> = std::iter::once(0).chain(cuts).chain([nl]).collect();
-            let out: Vec<Stage> = bounds.windows(2).map(|w| stage(w[0], w[1])).collect();
-            if out.iter().zip(room).all(|(s, r)| fits(s, *r)) {
-                return Ok(((0..n).collect(), out));
-            }
-        }
-    }
-    let all: u128 = room.iter().map(|&r| r as u128).sum::<u128>().max(1);
-    let mut cuts = Vec::new();
-    let (mut at, mut sum, mut share) = (0usize, h.embed as u128, 0u128);
-    for (k, &r) in room.iter().enumerate().take(n - 1) {
-        share += r as u128;
-        let target = total as u128 * share / all;
-        // (the cut nearest this GPU's share of the bytes, leaving each GPU after it a layer)
-        let (mut best, mut best_d, mut run) = (None, u128::MAX, sum);
-        for c in at + 1..=nl - (n - 1 - k) {
-            run += cost(c - 1) as u128;
-            if may(c) && run.abs_diff(target) < best_d {
-                (best, best_d) = (Some((c, run)), run.abs_diff(target));
-            }
-        }
-        let (c, s) = best.ok_or_else(|| format!("no layer where stage {} may begin after layer {at}", k + 1))?;
-        cuts.push(c);
-        (at, sum) = (c, s);
-    }
-    let bounds: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain([nl]).collect();
-    let out: Vec<Stage> = bounds.windows(2).map(|w| stage(w[0], w[1])).collect();
+    let rated = super::sizing::rate_classes(rates).filter(|c| c.len() == n).unwrap_or_default();
+    let held = |k: usize, from: usize, end: usize| costs[k].stage(from, end).need();
+    let cut = |within: bool| super::sizing::cheapest(nl, room, if within { &rated } else { &[] }, starts, within, &held);
+    // (where no way fits, the one that comes the nearest says which GPU is short, and of what)
+    let cuts = cut(true).or_else(|| cut(false)).ok_or_else(|| format!("no way to cut {nl} layers over {n} GPUs where a stage may begin"))?;
+    let bounds: Vec<usize> = std::iter::once(0).chain(cuts).chain([nl]).collect();
+    let out: Vec<Stage> = bounds.windows(2).enumerate().map(|(k, w)| costs[k].stage(w[0], w[1])).collect();
     if let Some((k, s)) = out.iter().enumerate().find(|(k, s)| !fits(s, room[*k])) {
         return Err(format!(
             "stage {k} (layers {}..{}) needs {} ({} of weights, {} of keys and values, {} the process's own), where its GPU has {}",
@@ -231,17 +236,61 @@ pub fn stages(h: &Held, room: &[u64], rates: &[f64], ctx: usize, users: usize, s
     Ok(((0..n).collect(), out))
 }
 
-/// `fit MODEL --machine FILE` where FILE is a machine of Apple GPUs alone: the plan of a cluster of Macs (each GPU a Mac's, a stage each); None for any
-/// other machine (a preset, NVIDIA's, a mix), which `planned` plans.
+/// An NVIDIA GPU's costs of the model beside a Mac's, `free` bytes of it free: penguin's packs as the dynamic route's stages hold them
+/// (`sizing::split::layer_bytes_table`), the lowered layers' keys, values and states in bf16 for each session, the engine's work and the GPU's reserve. Refused in
+/// words where no stage of it runs there: a family whose layers are not cut over GPUs, layers that hand each other more than the residual and what is added to it
+/// (`dynamic::residual_alone`), or a state one session alone can have.
+fn nvidia_costs(
+    name: &str,
+    dir: &Path,
+    c: &crate::runtime::config::ModelConfig,
+    embed: &str,
+    (ctx, users): (usize, usize),
+    free: u64,
+) -> Result<Costs, Refusal> {
+    use super::sizing::{lowered, DYN_CHUNK};
+    use crate::dynamic::split;
+    let no = |why: String| {
+        Refusal::unsupported(format!("{name} on NVIDIA GPUs beside a Mac's: {why}"), "Start the cluster with machines of one kind: all Macs, or all NVIDIA's")
+    };
+    let row = crate::support::check_in(c, &dir.to_string_lossy(), name, "penguin")?;
+    if !row.split_levels.contains(&"penguin") {
+        return Err(no("this family's layers are not cut over GPUs".into()));
+    }
+    let low = lowered(name, c, ctx.saturating_add(DYN_CHUNK + 16))?;
+    let nl = low.layers.len();
+    if crate::dynamic::residual_alone(&low).is_none() {
+        return Err(no("its layers hand each other more than a residual and what is added to it, which a Mac's do not take".into()));
+    }
+    if users > 1 && crate::dynamic::one_sequence_op(&low).is_some() {
+        return Err(no("a stage of it holds one session".into()));
+    }
+    let table = crate::sizes::Table::from_dir(dir).map_err(|e| no(e.to_string()))?;
+    let (table, _) = crate::dynamic::tables::off_gpu(&table, c);
+    let (per, base) = split::layer_bytes_table(&table, nl, split::PLAIN_PCT, split::TIERED_PCT, &|_| true);
+    // (the embedding is looked up a row at a time, held as its rows are; the rest beside the layers is the last stage's)
+    let raw = table.rows.iter().find(|r| r.name == embed).map_or(0, |r| r.bytes);
+    let kv = crate::dynamic::layer_rooms(&low, ctx, DYN_CHUNK);
+    let layers = per.iter().enumerate().map(|(l, &w)| (w, kv.get(l).copied().unwrap_or(0u64).saturating_mul(users.max(1) as u64))).collect();
+    let own = free.saturating_sub(super::dynamic_room_for(free, users, ctx));
+    Ok(Costs { layers, first: raw, last: base.saturating_sub(raw * split::TIERED_PCT / 100), tied: 0, own: Own::Fixed(own) })
+}
+
+/// `fit MODEL --machine FILE` where FILE is a machine with an Apple GPU: the plan of a cluster of Macs, or of Macs beside NVIDIA machines, each GPU a computer's
+/// of its own, a stage each; None for any other machine (a preset, NVIDIA's alone), which `planned` plans.
 pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
     let Some(file) = a.flag("machine") else { return Ok(None) };
     if Machine::preset(file).is_some() {
         return Ok(None);
     }
     let Some(m) = std::fs::read_to_string(file).ok().and_then(|t| Machine::from_json(&t).ok()) else { return Ok(None) };
-    if m.devices.is_empty() || m.devices.iter().any(|d| d.vendor != Vendor::Apple || !d.unified) {
+    let apple = |d: &super::Device| d.vendor == Vendor::Apple && d.unified;
+    if !m.devices.iter().any(apple) || !m.devices.iter().all(|d| apple(d) || (d.vendor == Vendor::Nvidia && !d.unified)) {
         return Ok(None);
     }
+    let mixed = !m.devices.iter().all(apple);
+    // (whose GPUs they are, as the refusals and the plan say it)
+    let (whose, cluster) = if mixed { ("GPUs of Macs and NVIDIA machines", "a cluster with a Mac in it") } else { ("Apple GPUs", "a cluster of Macs") };
     let given = a.need(1, "MODEL").map_err(|e| Refusal::new(e.msg, "glyd-engine fit MODEL[:LEVEL] --machine FILE"))?;
     let (model, layout) = crate::levels::parse(given, a.has("lossy")).map_err(|e| Refusal::new(e.what, e.fix))?;
     let tagged = crate::levels::split_tag(given).1.is_some() || a.has("lossy");
@@ -249,7 +298,7 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
     let dir = Path::new(model);
     if !dir.join("config.json").exists() {
         return Err(Refusal::new(
-            format!("{name}: a cluster of Macs is planned from the model's files, and {model} is not a model's directory here"),
+            format!("{name}: {cluster} is planned from the model's files, and {model} is not a model's directory here"),
             "Give the directory of the release, or of a save at a level (glyd-engine pack MODEL OUT --layout i6)",
         ));
     }
@@ -261,6 +310,7 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
     let asked = tagged.then(|| layout.map_or("penguin", crate::levels::name_of));
     if let Some(asked) = asked.filter(|&l| l != level) {
         let fix = match level {
+            "penguin" if mixed => "Start it at penguin, or with machines of one kind".to_string(),
             "penguin" => {
                 format!("Save it at {asked} first and give the cluster the save: glyd-engine pack {model} OUT --layout {}", layout.map_or("i6", |l| l.name()))
             }
@@ -273,6 +323,12 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
         return Err(Refusal::unsupported(
             format!("{name}:{asked} on Apple GPUs: the Metal backend runs a release's own weights (penguin) or a save's packs at the save's level ({held})"),
             fix,
+        ));
+    }
+    if mixed && level != "penguin" {
+        return Err(Refusal::unsupported(
+            format!("{name}: a save at {level} has not been run on Macs and NVIDIA machines as stages of one model"),
+            "Give the cluster the release's own files (penguin), or start it with machines of one kind",
         ));
     }
     let config = crate::runtime::config::ModelConfig::load(dir)?;
@@ -298,17 +354,28 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
     })?;
     let _margin = MarginFor::machine(&m, a)?;
     let margin = host_margin();
-    let room = rooms(&m, margin);
+    let room: Vec<u64> = rooms(&m, margin).iter().zip(&m.devices).map(|(&r, d)| if apple(d) { r } else { d.free }).collect();
     let starts = super::sizing::stage_starts(&config, held.layers.len());
     let n = m.devices.len();
-    let (devices, st) = match stages(&held, &room, &m.devices.iter().map(|d| d.rate_known()).collect::<Vec<_>>(), ctx, users, &starts) {
+    let macs = held.costs(ctx, users);
+    let costs: Vec<Costs> = m
+        .devices
+        .iter()
+        .map(|g| if apple(g) { Ok(macs.clone()) } else { nvidia_costs(&name, dir, &config, &d.embed, (ctx, users), g.free) })
+        .collect::<Result<_, _>>()?;
+    let rates: Vec<f64> = m.devices.iter().map(|d| d.rate_known()).collect();
+    let backend = if mixed { "mixed" } else { "metal" };
+    let (devices, st) = match stages(&costs.iter().collect::<Vec<_>>(), &room, &rates, &starts) {
         Ok(x) => x,
         Err(why) => {
             let r = Refusal::unsupported(
-                format!("{name} does not fit these {n} Apple GPUs at {level} with {ctx} tokens of context for {users} session(s): {why}"),
-                "Less context (--context), fewer sessions, more Macs, or a save at a smaller level (glyd-engine pack MODEL OUT --layout i4)",
+                format!("{name} does not fit these {n} {whose} at {level} with {ctx} tokens of context for {users} session(s): {why}"),
+                match mixed {
+                    true => "Less context (--context), fewer sessions, or more machines",
+                    false => "Less context (--context), fewer sessions, more Macs, or a save at a smaller level (glyd-engine pack MODEL OUT --layout i4)",
+                },
             );
-            let json = serde_json::json!({"schema": SCHEMA, "model": given, "backend": "metal", "plan": null, "notes": [r.what.clone()]});
+            let json = serde_json::json!({"schema": SCHEMA, "model": given, "backend": backend, "plan": null, "notes": [r.what.clone()]});
             return Ok(Some(FitReport { json, text: String::new(), refusal: Some(r) }));
         }
     };
@@ -318,17 +385,19 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
         .iter()
         .zip(&devices)
         .map(|(s, &g)| {
-            let whole = st.len() == 1;
+            let (whole, mac) = (st.len() == 1, apple(&m.devices[g]));
+            // (an NVIDIA GPU's bytes are the model's alone, the engine's work and the reserve beside them, as its own planner says them; a Mac's its process's too)
             serde_json::json!({
                 "gpu": g, "name": m.devices[g].name, "free_bytes": m.devices[g].free, "holds": if whole { "whole" } else { "stages" },
+                "backend": if mac { "metal" } else { "cuda" },
                 "layers": if whole { Vec::new() } else { vec![[s.layers.0, s.layers.1]] }, "embedding": s.layers.0 == 0, "head": s.layers.1 == nl,
-                "bytes": s.need(), "weights_bytes": s.weights, "kv_bytes": s.kv, "own_bytes": s.own,
+                "bytes": if mac { s.need() } else { s.weights + s.kv }, "weights_bytes": s.weights, "kv_bytes": s.kv, "own_bytes": s.own,
             })
         })
         .collect();
-    let json = serde_json::json!({
-        "schema": SCHEMA, "model": given, "level": level, "backend": "metal", "context": ctx, "users": users,
-        "weights_bytes": st.iter().map(|s| s.weights).sum::<u64>(), "kv_bytes": st.iter().map(|s| s.kv).sum::<u64>(), "kv_format": "f32",
+    let mut json = serde_json::json!({
+        "schema": SCHEMA, "model": given, "level": level, "backend": backend, "context": ctx, "users": users,
+        "weights_bytes": st.iter().map(|s| s.weights).sum::<u64>(), "kv_bytes": st.iter().map(|s| s.kv).sum::<u64>(), "kv_format": if mixed { "f32 on a Mac, bf16 on an NVIDIA GPU" } else { "f32" },
         "margin_bytes": margin, "experts": null,
         "spread": {
             "cuts": cuts, "devices": devices, "across": false, "coded": false, "twelve": false, "places": [], "experts_per_layer": 0,
@@ -336,15 +405,34 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
         },
         "placement_gpus": {"peer": false, "devices": parts},
     });
-    let mut text = format!(
-        "{name} at {level} on the Metal backend of {} Apple GPU(s) (unified memory: each holds its stage in the computer's memory, within the GPU's \
-         working-set limit), {ctx} tokens of context for {users} session(s); keys and values in f32:\n",
-        st.len()
-    );
+    if mixed {
+        // (what every stage is started with, `rangeworker --boundary residual`; and the chunk one GPU reads a prompt in, which a Mac's passes take)
+        json["boundary"] = "residual".into();
+        json["chunk"] = super::sizing::DYN_CHUNK.into();
+    }
+    let mut text = match mixed {
+        false => format!(
+            "{name} at {level} on the Metal backend of {} Apple GPU(s) (unified memory: each holds its stage in the computer's memory, within the GPU's \
+             working-set limit), {ctx} tokens of context for {users} session(s); keys and values in f32:\n",
+            st.len()
+        ),
+        // (one GPU of them holds it whole)
+        true if st.len() == 1 => format!("{name} at {level} on one of {} {whose}, {ctx} tokens of context for {users} session(s):\n", room.len()),
+        true => format!(
+            "{name} at {level} over {} {whose}, a stage each, {ctx} tokens of context for {users} session(s). The stages hand on one tensor, the residual in \
+             bf16, and the two kinds of GPU round their sums otherwise, so a reply can differ from one GPU's in its last bits:\n",
+            st.len()
+        ),
+    };
     for (s, &g) in st.iter().zip(&devices) {
         text += &format!(
-            "  GPU {g} {}: layers {}..{}, {} of weights, {} of keys and values, {} the process's own: {} of {} it may take\n",
+            "  GPU {g} {}{}: layers {}..{}, {} of weights, {} of keys and values, {} the process's own: {} of {} it may take\n",
             m.devices[g].name,
+            match (mixed, apple(&m.devices[g])) {
+                (false, _) => "",
+                (true, true) => " (Metal)",
+                (true, false) => " (CUDA)",
+            },
             s.layers.0,
             s.layers.1,
             gib(s.weights),
@@ -354,7 +442,10 @@ pub fn report(a: &crate::args::Args) -> Result<Option<FitReport>, Refusal> {
             gib(room[g])
         );
     }
-    text += &format!("  {} kept for each computer's system (--host-margin GIB sets it)\n", gib(margin));
+    text += &match mixed {
+        false => format!("  {} kept for each computer's system (--host-margin GIB sets it)\n", gib(margin)),
+        true => format!("  {} kept for each Mac's system (--host-margin GIB sets it)\n", gib(margin)),
+    };
     Ok(Some(FitReport { json, text, refusal: None }))
 }
 
@@ -366,6 +457,37 @@ mod tests {
 
     fn model(layers: usize, w: u64, kv: u64) -> Held {
         Held { layers: vec![(w, kv); layers], embed: 4 * w, rest: 4 * w, tied: false }
+    }
+
+    /// The stages of Macs alone.
+    fn stages(h: &Held, room: &[u64], rates: &[f64], ctx: usize, users: usize, starts: &[bool]) -> Result<(Vec<usize>, Vec<Stage>), String> {
+        super::stages(&vec![&h.costs(ctx, users); room.len()], room, rates, starts)
+    }
+
+    /// A Mac beside an NVIDIA GPU, each stage counted as its own backend holds it: the same layers are more bytes on the Mac (bf16 whole, keys and values in
+    /// f32) than on the GPU (penguin's packs, bf16), whose engine and reserve are the same whatever its layers. Every layer is on one of them and each fits;
+    /// the faster GPU takes what its room holds, in either order; one that holds the model whole is given it; a stage too large is named with its bytes.
+    #[test]
+    fn a_mac_and_an_nvidia_gpu_are_each_counted_as_they_hold_a_stage() {
+        let mac = model(40, 100 << 20, 4 << 10).costs(4096, 1);
+        let gpu = Costs { layers: vec![(72 << 20, 8 << 20); 40], first: 400 << 20, last: 288 << 20, tied: 0, own: Own::Fixed(2 * GIB) };
+        let cut = |c: [&Costs; 2], room: [u64; 2], rates: &[f64]| super::stages(&c, &room, rates, &[]);
+        for (c, room, fast) in [([&gpu, &mac], [4 * GIB, 6 * GIB], [700e9, 120e9]), ([&mac, &gpu], [6 * GIB, 4 * GIB], [120e9, 700e9])] {
+            let (devices, st) = cut(c, room, &fast).unwrap();
+            assert_eq!((devices, st[0].layers.0, st[0].layers.1, st[1].layers.1), (vec![0, 1], 0, st[1].layers.0, 40), "{st:?}");
+            assert!(st.iter().zip(room).all(|(s, r)| s.need() <= r), "{st:?}");
+            let on_gpu = st.iter().find(|s| s.own == 2 * GIB).unwrap();
+            // (2 GiB beside its engine: 80 MiB a layer after the embedding or the head, as many as fit)
+            assert!((20..=22).contains(&(on_gpu.layers.1 - on_gpu.layers.0)), "{st:?}");
+            // (no rate known: each as full as the other)
+            let (_, even) = cut(c, room, &[]).unwrap();
+            let full: Vec<f64> = even.iter().zip(room).map(|(s, r)| s.need() as f64 / r as f64).collect();
+            assert!((full[0] - full[1]).abs() < 0.05, "{full:?}");
+        }
+        let (devices, st) = cut([&gpu, &mac], [16 * GIB, 6 * GIB], &[]).unwrap();
+        assert_eq!((devices, st.len(), st[0].layers), (vec![0], 1, (0, 40)));
+        let e = cut([&gpu, &mac], [3 * GIB, 3 * GIB], &[]).unwrap_err();
+        assert!(e.starts_with("stage ") && e.contains("where its GPU has 3.0 GiB"), "{e}");
     }
 
     /// A model the GPU of most room holds whole is one stage there; one that it does not is cut one stage a GPU, each GPU's share in proportion to its
@@ -384,9 +506,9 @@ mod tests {
         assert!(st.iter().all(|s| s.need() <= 4 * GIB && s.own >= GIB), "{st:?}");
         assert_eq!(st[0].weights, (st[0].layers.1 as u64) * (100 << 20) + (400 << 20));
         assert_eq!(st[1].kv, (st[1].layers.1 - st[1].layers.0) as u64 * (4 << 10) * 4096);
-        // (twice the room on the second: about twice the layers there)
+        // (twice the room on the second: about twice the layers there and more, a process's own GiB being more of the first's room)
         let (_, st) = stages(&h, &[3 * GIB, 6 * GIB], &[], 4096, 1, &[]).unwrap();
-        assert!((10..=16).contains(&st[0].layers.1), "{st:?}");
+        assert!((8..=12).contains(&st[0].layers.1), "{st:?}");
         // (a Mac that reads its memory at twice the other's rate: as many layers as its room takes, first or last, #200; equal rates: the rooms' share)
         let six = [6 * GIB, 6 * GIB];
         let of = |rates: &[f64]| stages(&h, &six, rates, 4096, 1, &[]).unwrap().1[0].layers.1;
@@ -539,5 +661,47 @@ mod tests {
         let (what, fix) = lossy.unwrap();
         assert!(what.contains("kestrel on Apple GPUs") && fix.contains("--layout i6"), "{what} / {fix}");
         assert!(nvidia);
+    }
+
+    /// `fit --machine FILE` of a Mac and an NVIDIA GPU, from a random dense release's files: a stage each, the Mac's on Metal and the GPU's on CUDA, what
+    /// every stage is started with said (`boundary`: the residual alone; `chunk`: one GPU's), each within its room; a release's lossy level is refused; a
+    /// machine with an AMD GPU among them is not this plan's.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn fit_plans_a_mac_beside_an_nvidia_gpu() {
+        let root = std::env::temp_dir().join(format!("glyd-mixed-cluster-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("granite");
+        crate::logits::granite_random(&model).unwrap();
+        // (four layers, 21 MB of weights and at 16,384 tokens 64 MiB of keys and values in bf16, 128 in f32: the GPU has room for 60 MiB of it beside its engine
+        // and reserve, the Mac for 100 beside its process's own GiB, so neither holds it whole)
+        let free = (0..8192u64).map(|m| m << 20).find(|&f| super::super::dynamic_room_for(f, 1, 16384) >= 60 << 20).unwrap() as f64 / GIB as f64;
+        let file = |other: &str| {
+            let mac = serde_json::json!({"name": "Apple M4", "vendor": "apple", "cc": [0, 0], "total_gib": 17.76, "free_gib": 1.0 + 100.0 / 1024.0, "unified": true, "ram_free_gib": 9.0});
+            let gpu =
+                serde_json::json!({"name": "G", "vendor": other, "cc": [8, 9], "total_gib": 8.0, "free_gib": free, "unified": false, "ram_free_gib": 9.0});
+            let f = root.join(format!("{other}.json"));
+            std::fs::write(&f, serde_json::json!({"name": "c", "peer": false, "ram_free_gib": 9.0, "gpus": [gpu, mac]}).to_string()).unwrap();
+            f
+        };
+        let fit = |tag: &str, m: &Path| {
+            let words = ["fit".to_string(), format!("{}{tag}", model.display()), "--machine".into(), m.display().to_string()];
+            report(&crate::args::Args::from(words.into_iter().chain(["--context", "16384"].map(String::from))))
+        };
+        let (both, lossy, amd) = (fit("", &file("nvidia")), fit(":kestrel", &file("nvidia")), fit("", &file("amd")));
+        let _ = std::fs::remove_dir_all(&root);
+        let r = both.unwrap_or_else(|e| panic!("{} / {}", e.what, e.fix)).unwrap();
+        assert!(r.refusal.is_none(), "{:?}", r.refusal.map(|x| x.what));
+        let j = &r.json;
+        assert_eq!((j["backend"].as_str(), j["boundary"].as_str(), j["chunk"].as_u64()), (Some("mixed"), Some("residual"), Some(256)), "{j}");
+        let d = j["placement_gpus"]["devices"].as_array().unwrap();
+        let said: Vec<_> = d.iter().map(|x| (x["backend"].as_str().unwrap(), x["holds"].as_str().unwrap())).collect();
+        assert_eq!(said, [("cuda", "stages"), ("metal", "stages")], "{j}");
+        assert_eq!(d[0]["layers"][0][1], d[1]["layers"][0][0], "{j}");
+        assert!(r.text.contains("(Metal): layers") && r.text.contains("(CUDA): layers") && r.text.contains("in its last bits"), "{}", r.text);
+        let lossy = lossy.err().unwrap();
+        assert!(lossy.what.contains("kestrel") && lossy.fix.contains("machines of one kind"), "{} / {}", lossy.what, lossy.fix);
+        assert!(amd.unwrap().is_none());
     }
 }
