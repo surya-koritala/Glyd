@@ -196,11 +196,16 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_FATBIN_CACHE");
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_NVCC_THREADS");
     println!("cargo:rerun-if-env-changed=GLYD_ENGINE_CORE");
+    println!("cargo:rerun-if-env-changed=GLYD_ENGINE_PACKAGES");
     // GLYD_ENGINE_FATBIN_CACHE=DIR: a package's kernels found there (cuda13-ada.fatbin ...: `PACKAGES`) are taken in place of compiling them, and those compiled are left there.
     // The workflows key DIR's cache by the kernels' sources, this file and the toolkits, so a build whose kernels did not change skips nvcc; nothing else sets it.
     let cache = env::var_os("GLYD_ENGINE_FATBIN_CACHE").filter(|d| !d.is_empty()).map(PathBuf::from);
     // GLYD_ENGINE_NVCC_THREADS=N: nvcc compiles N architectures at once (each takes its own memory)
     let threads = env::var("GLYD_ENGINE_NVCC_THREADS").ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1).max(1);
+    // GLYD_ENGINE_PACKAGES="cuda13-ada cuda12-ada": these packages of NVIDIA kernels alone, for a build that leaves them in GLYD_ENGINE_FATBIN_CACHE for another
+    // (release.yml's jobs, one for each generation, whose packages the programs of every system are then built with)
+    let only: Option<Vec<String>> =
+        env::var("GLYD_ENGINE_PACKAGES").ok().map(|v| v.split_whitespace().map(String::from).collect()).filter(|v: &Vec<_>| !v.is_empty());
     // GLYD_ENGINE_CORE=1: the program without the kernels, which knows each package made with it by its sha256 and fetches the one its GPU takes (src/backend.rs)
     let core = env::var_os("GLYD_ENGINE_CORE").is_some_and(|v| v == "1");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -341,6 +346,7 @@ fn main() {
                 file: PathBuf::new(),
             });
         }
+        v.retain(|b| only.as_ref().is_none_or(|o| o.contains(&b.name)));
         let next = std::sync::atomic::AtomicUsize::new(0);
         let done = std::sync::Mutex::new(vec![PathBuf::new(); v.len()]);
         std::thread::scope(|s| {
@@ -390,6 +396,9 @@ fn main() {
             packages.extend(wanted(&nvcc12, &archs12.join(" "), true));
         }
         kernels12 = true;
+    }
+    if let Some(name) = only.iter().flatten().find(|n| !packages.iter().any(|b| b.name == **n)) {
+        panic!("GLYD_ENGINE_PACKAGES: this build makes no package {name}");
     }
     if kernels12 {
         println!("cargo:rustc-cfg=kernels12");
