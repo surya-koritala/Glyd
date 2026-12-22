@@ -191,7 +191,9 @@ pub fn config_refusal(name: &str, c: &Config) -> Option<Refusal> {
 /// cache is to take (0 where it is made already); `models` and `cache`: the free bytes of the disks holding the two (None where that cannot be told); `same`: they are one filesystem, where
 /// the two sums add. A gibibyte is left over on each.
 pub fn disk_refusal(name: &str, models: Option<u64>, cache: Option<u64>, same: bool, download: u64, pack: u64) -> Option<Refusal> {
-    let fix = "Free some space, or keep the models on another drive: HF_HOME=/path/on/that/drive";
+    let fix =
+        "Free some space, keep the models on another drive: HF_HOME=/path/on/that/drive, or read the weights from the Hub as the model loads, with no copy \
+               on the disk: --load-mode stream";
     let short = |free: Option<u64>, need: u64| free.filter(|&f| need > 0 && f < need + SPARE);
     if same {
         let free = models.or(cache);
