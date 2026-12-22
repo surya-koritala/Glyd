@@ -693,6 +693,50 @@ fn with(v: &Value, key: &str, x: Value) -> Value {
     Value::Object(fields)
 }
 
+/// The turns the request goes on from (`previous_response_id`; `[]` where it names none): the stored text itself, shared with the store, not a copy. A chain past
+/// what this server goes on from is refused before it is read.
+pub(super) fn prior_of(sh: &Shared, req: &Req, v: &Value) -> std::result::Result<Arc<str>, Refused> {
+    let (store, scope) = (&sh.rt.responses, super::key_scope(req.auth.as_deref()));
+    Ok(match v.get("previous_response_id") {
+        None | Some(Value::Null) => Arc::from("[]"),
+        Some(Value::String(p)) => match store.get(p, &scope) {
+            // (one that runs in the background, or ended cancelled or failed, has no turns to go on from)
+            Some(k) if k.turns.is_empty() => {
+                let status = json::parse(&k.body).ok().and_then(|b| b.get("status").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+                return Err((400, format!("Previous response with id '{p}' cannot be continued: its status is {status}")));
+            }
+            Some(k) if k.turns.len() > chain_bytes(sh.window) => {
+                let (has, most) = (k.turns.len(), chain_bytes(sh.window));
+                return Err((
+                    400,
+                    format!("Previous response with id '{p}' holds {has} bytes of turns, more than the {most} this server goes on from ({CHAIN_BYTES_PER_TOKEN} a token of its context): send the turns that matter as input"),
+                ));
+            }
+            Some(k) => k.turns,
+            None => {
+                let off = if store.on() { why_gone(store, p, &scope) } else { " (this server keeps no responses: --responses-store 0)".to_string() };
+                return Err((404, format!("Previous response with id '{p}' not found.{off}")));
+            }
+        },
+        Some(_) => return Err((400, "previous_response_id must be a string".to_string())),
+    })
+}
+
+/// The chat request of the whole conversation: the turns `prior` holds, then the request's own input.
+pub(super) fn whole_of(v: &Value, prior: &str) -> std::result::Result<Value, Refused> {
+    let mut items: Vec<Value> = match json::parse(prior) {
+        Ok(Value::Array(turns)) => turns,
+        _ => Vec::new(),
+    };
+    let o = if items.is_empty() {
+        chat_of(v)
+    } else {
+        items.extend(input_items(v));
+        chat_of(&with(v, "input", Value::Array(items)))
+    };
+    o.map(|o| super::with_model(o, v)).map_err(|m| (400, m))
+}
+
 /// One Responses request on `s`.
 pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     let cors = req.cors.as_str();
@@ -717,32 +761,9 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     if background && v.get("stream").and_then(Value::as_bool) == Some(true) {
         return fail(s, cors, 400, "background with stream is not supported: send it without stream, and read the response by its id (GET /v1/responses/ID)");
     }
-    // (the turns it goes on from: the stored text itself, shared with the store, not a copy; a chain past what this server goes on from is refused before
-    // it is read)
-    let prior: Arc<str> = match v.get("previous_response_id") {
-        None | Some(Value::Null) => Arc::from("[]"),
-        Some(Value::String(p)) => match store.get(p, &scope) {
-            // (one that runs in the background, or ended cancelled or failed, has no turns to go on from)
-            Some(k) if k.turns.is_empty() => {
-                let status = json::parse(&k.body).ok().and_then(|b| b.get("status").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
-                return fail(s, cors, 400, &format!("Previous response with id '{p}' cannot be continued: its status is {status}"));
-            }
-            Some(k) if k.turns.len() > chain_bytes(sh.window) => {
-                let (has, most) = (k.turns.len(), chain_bytes(sh.window));
-                return fail(
-                    s,
-                    cors,
-                    400,
-                    &format!("Previous response with id '{p}' holds {has} bytes of turns, more than the {most} this server goes on from ({CHAIN_BYTES_PER_TOKEN} a token of its context): send the turns that matter as input"),
-                );
-            }
-            Some(k) => k.turns,
-            None => {
-                let off = if store.on() { why_gone(store, p, &scope) } else { " (this server keeps no responses: --responses-store 0)".to_string() };
-                return fail(s, cors, 404, &format!("Previous response with id '{p}' not found.{off}"));
-            }
-        },
-        Some(_) => return fail(s, cors, 400, "previous_response_id must be a string"),
+    let prior = match prior_of(sh, req, &v) {
+        Ok(prior) => prior,
+        Err((code, why)) => return fail(s, cors, code, &why),
     };
     let input_json = json::to_compact(&Value::Array(input_items(&v)));
     // (who a response in the background is counted for: the key the server verified, where it has one, and the client's address (the caller `glyd service`
@@ -756,23 +777,10 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
             return fail(s, cors, code, &why);
         }
     }
-    // (the stored turns, then this input: the chat request of the whole conversation, read once to make the prompt and let go of once it is made)
-    let o = {
-        let before: Vec<Value> = match json::parse(&prior) {
-            Ok(Value::Array(turns)) => turns,
-            _ => Vec::new(),
-        };
-        let whole = if before.is_empty() {
-            v.clone()
-        } else {
-            let mut items = before;
-            items.extend(input_items(&v));
-            with(&v, "input", Value::Array(items))
-        };
-        match chat_of(&whole) {
-            Ok(o) => super::with_model(o, &v),
-            Err(m) => return fail(s, cors, 400, &m),
-        }
+    // (the stored turns, then this input: read once to make the prompt and let go of once it is made)
+    let o = match whole_of(&v, &prior) {
+        Ok(o) => o,
+        Err((code, m)) => return fail(s, cors, code, &m),
     };
     // what is kept of a finished response: the response object, its input, and the turns a request that goes on from it begins with (the turns it went on
     // from, its input and its output, joined as text: nothing of them is read again)

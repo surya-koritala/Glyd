@@ -58,6 +58,14 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- if and .Values.metrics.serviceMonitor.enabled .Values.tls.secretName (not .Values.metrics.serviceMonitor.tlsConfig) -}}
 {{- fail "metrics.serviceMonitor.tlsConfig: with TLS on, say how Prometheus checks the server's certificate (ca from a Secret, serverName; a client certificate where tls.clientAuth is required); the chart weakens no check" -}}
 {{- end -}}
+{{- with .Values.llmd -}}
+{{- if and .enabled .networkPolicy.enabled (not .networkPolicy.from) -}}
+{{- fail "llmd.networkPolicy.from: name the router's pods, the only ones that may read the cache's events (they carry the tokens of every prompt in the cache, and their sockets have no authentication): [{podSelector: {matchLabels: {llm-d-router-gateway: RELEASE-epp}}}]; or set llmd.networkPolicy.enabled=false where something else keeps those ports closed" -}}
+{{- end -}}
+{{- if and .enabled (or (eq (int .eventsPort) (int .replayPort)) (has (int $.Values.server.port) (list (int .eventsPort) (int .replayPort)))) -}}
+{{- fail "llmd.eventsPort and llmd.replayPort: a port of its own for each, beside server.port" -}}
+{{- end -}}
+{{- end -}}
 {{- with .Values.autoscaling -}}
 {{- if .enabled -}}
 {{- if not (has .engine (list "keda" "hpa")) -}}
@@ -107,6 +115,9 @@ httpGet:
 metadata:
   labels:
     {{- include "glyd.selectorLabels" . | nindent 4 }}
+    {{- if $v.llmd.enabled }}
+    llm-d.ai/engine-type: glyd
+    {{- end }}
     {{- with $v.podLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
@@ -181,11 +192,29 @@ spec:
         - {{ $v.tls.clientAuth }}
         {{- end }}
         {{- end }}
+        {{- if $v.llmd.enabled }}
+        - --kv-events-zmq
+        - tcp://*:{{ $v.llmd.eventsPort }}
+        - --kv-events-replay
+        - tcp://*:{{ $v.llmd.replayPort }}
+        {{- if $v.apiKey.secretName }}
+        - --metrics-no-auth
+        {{- end }}
+        {{- end }}
         {{- range $v.server.extraArgs }}
         - {{ . | quote }}
         {{- end }}
-      {{- if or $v.apiKey.secretName $v.hubToken.secretName $v.server.extraEnv }}
+      {{- if or $v.apiKey.secretName $v.hubToken.secretName $v.server.extraEnv $v.llmd.enabled }}
       env:
+        {{- if $v.llmd.enabled }}
+        # (the cache's events on, under the topic kv@POD_IP@MODEL)
+        - name: GLYD_ENGINE_KV_EVENTS
+          value: "1"
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        {{- end }}
         {{- if $v.apiKey.secretName }}
         - name: GLYD_API_KEY
           valueFrom:
@@ -208,6 +237,14 @@ spec:
         - name: http
           containerPort: {{ $v.server.port }}
           protocol: TCP
+        {{- if $v.llmd.enabled }}
+        - name: kv-events
+          containerPort: {{ $v.llmd.eventsPort }}
+          protocol: TCP
+        - name: kv-replay
+          containerPort: {{ $v.llmd.replayPort }}
+          protocol: TCP
+        {{- end }}
       startupProbe:
         {{- include "glyd.probe" (dict "root" . "path" "/health") | nindent 8 }}
         periodSeconds: {{ $v.probes.startup.periodSeconds }}

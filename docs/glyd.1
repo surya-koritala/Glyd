@@ -242,6 +242,8 @@ Flags:
 .br
 \-\-media\-memory N
 .br
+\-\-metrics\-no\-auth
+.br
 \-\-min\-p X
 .br
 \-\-min\-read\-rate BYTES
@@ -1406,6 +1408,9 @@ fetch image URLs whose host is this computer or its network (llama.cpp's flag): 
 .TP
 .B \-\-media\-memory N
 the most bytes decoding a request's images and clips of audio may hold at once, all requests together (each item takes what its header says its decoding holds before it is decoded; a caller, by the address it connects from, a quarter of it): an item past a caller's share 413, one that finds no room in 10 s 429
+.TP
+.B \-\-metrics\-no\-auth
+answer /metrics without the API key, for a router or a scraper that sends none (llm\-d reads the metrics so); the key guards the rest as before. The metrics hold counts, times and the model's name, no text of a request
 .TP
 .B \-\-min\-p X
 the default min_p of a request that names none

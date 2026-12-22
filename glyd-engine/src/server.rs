@@ -26,6 +26,8 @@ use std::time::Duration;
 
 mod adapters;
 mod anthropic;
+/// A request's body sent in chunks (src/server/chunked.rs), which the service reads too.
+pub(crate) mod chunked;
 mod embeddings;
 #[cfg(not(target_arch = "wasm32"))]
 mod frontend;
@@ -91,7 +93,7 @@ const PAGE: &str = include_str!("../data/chat.html");
 const MAX_CHOICES: usize = 64;
 
 /// vLLM's token-in, token-out route (`generate`).
-const GENERATE: &str = "/inference/v1/generate";
+pub(crate) const GENERATE: &str = "/inference/v1/generate";
 
 pub struct Req {
     method: String,
@@ -273,6 +275,8 @@ pub struct Head {
     method: String,
     path: String,
     len: usize,
+    /// Its body comes in chunks (`Transfer-Encoding: chunked`), its length said by none of its headers.
+    chunked: bool,
     expect: bool,
     auth: Option<String>,
     /// Anthropic's `x-api-key` header: the key as the Anthropic SDKs and Claude Code send it.
@@ -311,6 +315,11 @@ impl Head {
         self.len
     }
 
+    /// Whether its body comes in chunks, which `length` says nothing of.
+    pub(crate) fn chunked(&self) -> bool {
+        self.chunked
+    }
+
     /// Why it is not answered on plain HTTP (`refusal`): a page's script, or a name that is not this computer's where the server is on its own address alone.
     pub(crate) fn refused(&self, local_only: bool) -> Option<(u16, String)> {
         refusal(&self.host, &self.origin, local_only, false)
@@ -339,7 +348,7 @@ fn head_line(r: &mut impl BufRead, budget: &mut usize, buf: &mut Vec<u8>) -> std
 }
 
 /// A line of the head as it is taken: ended by CRLF, with no other CR, LF or NUL in it (#1130: a bare LF would be a header line here that what is in front,
-/// `glyd service` among them, read as part of another's value). Content-Length repeated and Transfer-Encoding are refused where they are read.
+/// `glyd service` among them, read as part of another's value). A Content-Length that is repeated, and one beside a Transfer-Encoding, are refused where they are read.
 fn strict_line(buf: &[u8]) -> std::result::Result<(), Rejected> {
     match buf.strip_suffix(b"\r\n") {
         Some(l) if !l.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) => Ok(()),
@@ -356,10 +365,13 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
     strict_line(&buf)?;
     let line = String::from_utf8_lossy(&buf).into_owned();
     let mut it = line.split_whitespace();
+    let (method, path) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+    let version = it.next().unwrap_or("").to_string();
     let mut h = Head {
-        method: it.next().unwrap_or("").to_string(),
-        path: it.next().unwrap_or("").to_string(),
+        method,
+        path,
         len: 0,
+        chunked: false,
         expect: false,
         auth: None,
         x_api_key: None,
@@ -399,7 +411,12 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
             length_seen = true;
             h.len = v.parse().map_err(|_| (413, "the request's body is larger than this server takes".to_string()))?;
         } else if low.starts_with("transfer-encoding:") {
-            return Err((400, "a request body with a Transfer-Encoding is not taken: send it with a Content-Length".to_string()));
+            // (`chunked`, once and alone, in a request of HTTP/1.1: another coding, a list of them, or one from an older client is read one way here and
+            // another by what is in front)
+            if h.chunked || !value.eq_ignore_ascii_case("chunked") || version != "HTTP/1.1" {
+                return Err((400, "of a request's Transfer-Encoding only `chunked` is taken, said once, in HTTP/1.1".to_string()));
+            }
+            h.chunked = true;
         } else if low.starts_with("content-type:") {
             h.ctype = value;
         } else if low.starts_with("content-encoding:") || low.starts_with("x-body-compressed:") {
@@ -435,6 +452,9 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
         } else if low.starts_with("expect:") && low.contains("100-continue") {
             h.expect = true;
         }
+    }
+    if h.chunked && length_seen {
+        return Err((400, "a request with both a Content-Length and a Transfer-Encoding is not taken".to_string()));
     }
     Ok(Some(h))
 }
@@ -4619,8 +4639,10 @@ pub(crate) const OTHER_GUARDED: [&str; 8] =
 
 /// Whether the key guards `path` where the server has one: everything under `/v1` and `/api/`, the metrics, and the paths outside `/v1` that say what a prompt is or
 /// what the model is (`/props`, the description's other names), or that run it or end its requests (`OTHER_GUARDED`), and the other servers' routes Glyd has not.
+/// A path that asks for a reply is guarded whatever its name (`generates`), so that a new one cannot be left open by a list it is not on.
 fn guarded(path: &str) -> bool {
     path.starts_with("/v1")
+        || generates("POST", path, None)
         || path.starts_with("/api/")
         || path == "/metrics"
         || path == "/props"
@@ -4634,6 +4656,16 @@ fn guarded(path: &str) -> bool {
         || path == COHERE_EMBED
         || POOLED_PATHS.contains(&path)
         || not_here(path).is_some()
+}
+
+/// The key a request for `path` is held to, where the server has one and it guards the path (`guarded`): the weights' own on their route (`share::key_for`),
+/// none on `/metrics` where the operator opened it (`--metrics-no-auth`).
+fn held_key<'a>(path: &str, ctx: &'a Ctx) -> Option<&'a [u8; 32]> {
+    let open = path == "/metrics" && ctx.rt.metrics_open.load(Ordering::Relaxed);
+    if open || !guarded(path) {
+        return None;
+    }
+    share::key_for(path, ctx.key.as_ref().as_ref())
 }
 
 /// Cohere's embedding route, as vLLM serves it (`embeddings::cohere`).
@@ -4654,7 +4686,6 @@ const CACHE: &str = "Glyd's prefix cache lets go of what is not used as room is 
 const SESSIONS: &str = "Glyd has no sessions: a conversation's next turn finds its start in the prefix cache, and cache_pin_seconds holds it there longer.";
 const PAUSE: &str = "Glyd does not pause its engine: a request is cancelled by its id (POST /v1/glyd/requests/ID/cancel, or /abort_request).";
 const PROFILE: &str = "Glyd's profiling is a development build's (GLYD_PROF=1 and GET /v1/glyd/prof), not a route of a release.";
-const RENDER: &str = "Glyd has no render or derender routes: POST /apply-template and /tokenize give a chat's prompt and its tokens.";
 const NATIVE: &str = "Glyd has no native generate route: POST /v1/completions takes a prompt or token ids and streams with \"stream\": true.";
 const BATCHES: &str = "Glyd has no batch API: send the requests themselves; it runs several at once.";
 const KSERVE: &str =
@@ -4699,13 +4730,8 @@ const NOT_HERE: &[(&str, &str)] = &[
     ("/resume", PAUSE),
     ("/start_profile", PROFILE),
     ("/stop_profile", PROFILE),
-    ("/v1/chat/completions/render", RENDER),
-    ("/v1/completions/render", RENDER),
-    ("/v1/messages/render", RENDER),
-    ("/v1/responses/render", RENDER),
     ("/generate", NATIVE),
     ("/generate_stream", NATIVE),
-    ("/inference/v1/generate", NATIVE),
     ("/vertex", "Glyd has no Vertex AI route: its API is OpenAI's, Anthropic's and Ollama's."),
     ("/vertex_generate", "Glyd has no Vertex AI route: its API is OpenAI's, Anthropic's and Ollama's."),
     ("/cohere/", "Glyd has no Cohere API: its API is OpenAI's, Anthropic's and Ollama's."),
@@ -4761,8 +4787,8 @@ fn counts(path: &str) -> bool {
 }
 
 /// vLLM's render routes (`generate::render`): a request answered with the token-in request it lowers to.
-fn renders(path: &str) -> bool {
-    matches!(path, "/v1/chat/completions/render" | "/v1/completions/render")
+pub(crate) fn renders(path: &str) -> bool {
+    generate::RENDERS.contains(&path)
 }
 
 /// The route a SageMaker `POST /invocations` stands for, by its body's keys as vLLM and SGLang read them: `messages` a chat, `prompt` a plain completion,
@@ -4890,7 +4916,7 @@ pub(crate) fn before_the_body(h: &Head, ctx: &Ctx) -> Option<(u16, String, Strin
     }
     let path = h.path.split('?').next().unwrap_or("");
     let auth = h.auth.clone().or_else(|| h.x_api_key.as_ref().map(|k| format!("Bearer {k}")));
-    if guarded(path) && h.method != "OPTIONS" && share::key_for(path, ctx.key.as_ref().as_ref()).is_some_and(|k| !key_matches(k, auth.as_deref())) {
+    if h.method != "OPTIONS" && held_key(path, ctx).is_some_and(|k| !key_matches(k, auth.as_deref())) {
         let cors = cors_headers(ctx.local_only, ctx.port, &h.origin, tls);
         return Some((401, format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(path)));
     }
@@ -4917,10 +4943,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     // (a managed platform's route, where the operator or the platform's environment turned it on: `platforms`; guarded by the key as the API is)
     let platform = ctx.rt.platforms.get().and_then(|p| p.route(&req.method, &path));
     // the API wants the key where there is one (the page and the health check do not; nor does an OPTIONS)
-    if (guarded(&path) || platform.is_some())
-        && req.method != "OPTIONS"
-        && share::key_for(&path, key.as_ref()).is_some_and(|k| !key_matches(k, req.auth.as_deref()))
-    {
+    let held = if platform.is_some() { key.as_ref() } else { held_key(&path, ctx) };
+    if req.method != "OPTIONS" && held.is_some_and(|k| !key_matches(k, req.auth.as_deref())) {
         ctx.rt.figures.refused(401);
         return respond_with(&mut *s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(&path).as_bytes());
     }
@@ -4932,7 +4956,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         return spawn_handler(s, media_client(&req), move |s| share::answer(s, &req));
     }
     // (past the check, a key the server has was matched: the one key a share per key may be keyed by)
-    req.key_verified = key.is_some() && guarded(&path) && req.method != "OPTIONS";
+    req.key_verified = held.is_some() && guarded(&path) && req.method != "OPTIONS";
     // (a JSON body's parsed form bounded and counted before any route parses it, held until this request is answered: #1156)
     req.parsed = match json_hold(&req) {
         Ok(h) => h,
@@ -5300,7 +5324,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             }
         }
         // (a stored response by its id: read, its input items, deleted, a cancel; the store is the model's, answered here)
-        (m, p) if p.starts_with("/v1/responses/") && not_here(p).is_none() => responses::by_id(&mut *s, &req, &ctx.rt, m, &p["/v1/responses/".len()..]),
+        (m, p) if p.starts_with("/v1/responses/") && not_here(p).is_none() && !renders(p) => {
+            responses::by_id(&mut *s, &req, &ctx.rt, m, &p["/v1/responses/".len()..])
+        }
         ("POST", p @ ("/v1/messages" | "/v1/messages/count_tokens")) => {
             let count = p.ends_with("count_tokens");
             if let Err(mut s) = send_job(tx, Job::Messages { s, req, count, id }) {
@@ -5327,7 +5353,9 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             }
         }
         (_, "/props") => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
-        (_, p) if counts(p) || decodes(p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
+        (_, p) if counts(p) || decodes(p) || renders(p) || p == GENERATE => {
+            respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
+        }
         // (another server's route that Glyd has not: what to use instead, not a 404)
         (_, p) if not_here(p).is_some() => respond_with(&mut *s, 501, "application/json", &cors, error_body(not_here(p).unwrap_or(""), 501).as_bytes()),
         _ => respond_with(&mut *s, 404, "application/json", &cors, error_body(&format!("Invalid URL ({} {path})", req.method), 404).as_bytes()),
@@ -6136,7 +6164,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 as_caller(req.auth.as_deref(), || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
                     Some(GENERATE) => generate::handle(&sh, &tx, s, &req),
-                    Some(p) if renders(p) => generate::render(&sh, &tx, s, &req, p == "/v1/chat/completions/render"),
+                    Some(p) if renders(p) => generate::render(&sh, &tx, s, &req, p),
                     Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
                     Some(COHERE_EMBED) => embeddings::cohere(&sh, &tx, s, &req),
                     Some("/pooling") => embeddings::pooling(&sh, &tx, s, &req),
@@ -8891,8 +8919,8 @@ pub(crate) mod tests {
     }
 
     /// The model's server takes a head of lines ended by CRLF alone (#1130): a bare LF or CR inside a line, a NUL, a line ended by LF alone, or a folded
-    /// line is refused 400, so that no header can reach it inside another's value past what is in front of it (`glyd service`). A repeated Content-Length
-    /// and a Transfer-Encoding stay refused, never one of them picked.
+    /// line is refused 400, so that no header can reach it inside another's value past what is in front of it (`glyd service`). A repeated Content-Length,
+    /// and one beside a Transfer-Encoding, are refused, never one of them picked.
     #[test]
     fn a_head_line_not_ended_by_crlf_or_holding_a_line_break_is_refused() {
         let (addr, _rx) = listen_bounded(conns::unshared(), None);
@@ -9389,8 +9417,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A request whose body's end is in doubt is refused (400), on a connection that is kept or not: a repeated Content-Length, one that is not a number, and a Transfer-Encoding (which this server
-    /// does not read) would each be read one way here and another by a proxy in front of it.
+    /// A request whose body's end is in doubt is refused (400), on a connection that is kept or not: a repeated Content-Length, one that is not a number, one beside a Transfer-Encoding, and a
+    /// Transfer-Encoding that is not `chunked` alone would each be read one way here and another by a proxy in front of it.
     #[test]
     fn an_ambiguous_body_length_is_refused() {
         let head = |t: &str| read_head(&mut BufReader::new(t.as_bytes())).err().map(|e| e.0);
@@ -9399,17 +9427,71 @@ pub(crate) mod tests {
         assert_eq!(head("POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n"), Some(400));
         assert_eq!(head("POST / HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\n"), Some(400));
         assert_eq!(head("POST / HTTP/1.1\r\nContent-Length:\r\n\r\n"), Some(400));
-        assert_eq!(head("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"), Some(400));
+        for coding in ["gzip", "gzip, chunked", "chunked, chunked", "xchunked", "", "chunked\r\nTransfer-Encoding: chunked"] {
+            assert_eq!(head(&format!("POST / HTTP/1.1\r\nTransfer-Encoding: {coding}\r\n\r\n")), Some(400), "{coding}");
+        }
+        assert_eq!(head("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"), Some(400));
+        assert_eq!(head("POST / HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"), Some(400));
+        assert_eq!(head("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n"), Some(400));
+        assert_eq!(head("POST / HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n"), None);
         assert_eq!(head("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n"), Some(413));
         assert_eq!(head("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n"), None, "one is fine");
         // and over the wire, on a connection that asked to be kept
         let (tx, _rx) = std::sync::mpsc::channel();
         let addr = listen_timed(Times::default(), tx);
-        for bad in ["Content-Length: 2\r\nContent-Length: 2", "Transfer-Encoding: chunked"] {
+        for bad in ["Content-Length: 2\r\nContent-Length: 2", "Content-Length: 2\r\nTransfer-Encoding: chunked", "Transfer-Encoding: chunked"] {
             let mut c = TcpStream::connect(addr).unwrap();
-            c.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n{bad}\r\n\r\n{{}}").as_bytes()).unwrap();
+            c.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n{bad}\r\n\r\n{{}}\r\n").as_bytes())
+                .unwrap();
             assert_eq!(raw_status(&mut c).0, 400, "{bad}");
         }
+    }
+
+    /// A body sent in chunks is the body (what llm-d's router and Envoy send): its answer is that of the same body with a length, the next request on the
+    /// connection is read from where it ends, and the bound of a body and an address's share of the bodies hold as they do for one with a length.
+    #[test]
+    fn a_body_in_chunks_is_the_body() {
+        let addr = serve_fake(Fake::new(64, 32), None, 2);
+        let body = r#"{"prompt":"hello there","max_tokens":4,"temperature":0}"#;
+        let cut = |by: usize| {
+            body.as_bytes().chunks(by).map(|c| format!("{:x}\r\n{}\r\n", c.len(), std::str::from_utf8(c).unwrap())).collect::<String>() + "0\r\n\r\n"
+        };
+        let text = |out: &str| {
+            at(&json::parse(out.split("\r\n\r\n").nth(1).unwrap().split("HTTP/1.1").next().unwrap()).unwrap(), &["choices", "0", "text"])
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let send = |c: &mut TcpStream, framing: &str, keep: &str, sent: &str| {
+            c.write_all(
+                format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: {keep}\r\n{framing}\r\n\r\n{sent}")
+                    .as_bytes(),
+            )
+            .unwrap();
+        };
+        let mut c = TcpStream::connect(addr).unwrap();
+        send(&mut c, &format!("Content-Length: {}", body.len()), "close", body);
+        let (st, whole) = raw_status(&mut c);
+        assert_eq!(st, 200, "{whole}");
+        for by in [1, 7, body.len()] {
+            // (two on one connection, the second sent with the first: what follows the last chunk is the next request)
+            let mut c = TcpStream::connect(addr).unwrap();
+            send(&mut c, "Transfer-Encoding: chunked", "keep-alive", &cut(by));
+            send(&mut c, "Transfer-Encoding: chunked", "close", &cut(by));
+            let (st, out) = raw_status(&mut c);
+            assert_eq!((st, out.matches("HTTP/1.1 200 OK").count()), (200, 2), "{out}");
+            assert_eq!(text(&out), text(&whole));
+        }
+        // a chunk that is said to pass the bound is refused by its size, none of it sent
+        let mut c = TcpStream::connect(addr).unwrap();
+        send(&mut c, "Transfer-Encoding: chunked", "close", "fffffffffff\r\n");
+        assert_eq!(raw_status(&mut c).0, 413);
+        // and what one address holds of bodies is counted as the chunks come
+        let conns = conns::Conns::new(conns::Limits { open: 8, per_address: 8, body_per_address: 1000 });
+        let (addr, _rx) = listen_bounded(conns, None);
+        let mut c = TcpStream::connect(addr).unwrap();
+        send(&mut c, "Transfer-Encoding: chunked", "close", &format!("7d0\r\n{}", "x".repeat(2000)));
+        assert_eq!(raw_status(&mut c).0, 503);
     }
 
     /// A client that sends more than the beginning of a next request while its answer is being made is let go, and its sequence with it (what it sent is not held without bound).
@@ -9476,6 +9558,43 @@ pub(crate) mod tests {
         assert!(head.contains("Connection: close"), "{head}");
         let mut b = [0u8; 4];
         assert_eq!(r.read(&mut b).unwrap(), 0, "the server closed it");
+    }
+
+    /// Every route that runs the model, or says what a prompt or the model is, wants the key where the server has one, by its own words and under a wrong key too:
+    /// the routes that ask for a reply, the renders, the counts, the readers, the embeddings, and the other servers' routes. What is open is what is listed.
+    #[test]
+    fn every_route_but_the_open_ones_wants_the_key() {
+        let addr = serve_fake_as(Fake::new(64, 32), None, Operator::default(), 2, false, Some("k3y"), &[], crate::runtime::context::Context::new());
+        let posts = ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/api/chat", "/api/generate", GENERATE, COHERE_EMBED];
+        let groups = [&generate::RENDERS[..], &TOKEN_PATHS, &OTHER_GUARDED, &RANK_PATHS, &POOLED_PATHS, &sleep::SLEEP_PATHS, &sleep::WAKE_PATHS];
+        for path in posts.into_iter().chain(groups.into_iter().flatten().copied()) {
+            for with in [&[][..], &[("Authorization", "Bearer wrong")]] {
+                assert_eq!(ask(addr, "POST", path, with).0, 401, "POST {path} {with:?}");
+            }
+        }
+        for path in ["/metrics", "/props", "/v1/models", "/v1/glyd/info", "/v1/glyd/kv/events", "/v1/messages/render"] {
+            assert_eq!(ask(addr, "GET", path, &[]).0, 401, "GET {path}");
+        }
+        for path in ["/health", "/ready", "/version"] {
+            assert_ne!(ask(addr, "GET", path, &[]).0, 401, "GET {path}");
+        }
+    }
+
+    /// `--metrics-no-auth`: the metrics answer a router that sends no key, and nothing else does; a Host that is not this computer's is refused as before.
+    #[test]
+    fn metrics_opened_answer_without_the_key_and_nothing_else_does() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let rt = crate::runtime::context::Context::new();
+        rt.metrics_open.store(true, Ordering::Relaxed);
+        let addr = listen_in("127.0.0.1:0", "m", 4096, Some("k3y".into()), true, tx, Arc::new(AtomicBool::new(false)), Arc::default(), rt).unwrap();
+        for with in [&[][..], &[("Authorization", "Bearer wrong")], &[("Authorization", "Bearer k3y")]] {
+            assert_eq!(ask(addr, "GET", "/metrics", with).0, 200);
+        }
+        for path in ["/v1/models", "/v1/glyd/info", "/v1/glyd/kv/events", "/props", "/metrics/x/../../v1/models"] {
+            assert_ne!(ask(addr, "GET", path, &[]).0, 200, "{path}");
+        }
+        assert_eq!(ask(addr, "GET", "/v1/models", &[]).0, 401);
+        assert_eq!(ask(addr, "GET", "/metrics", &[("Host", "evil.example")]).0, 421);
     }
 
     /// `/health` says the process is up, `/ready` that the model is loaded (200 `ready`; 503 `loading` where the server listens while it loads), `/metrics` is Prometheus's text format with the families an operator
@@ -12808,7 +12927,7 @@ pub(crate) mod tests {
 
     /// The directory of a servable random model's tokenizer (one token a character, the chat markers one each) with `template` as its chat template.
     #[cfg(feature = "dev")]
-    fn serving_dir(tag: &str, template: &str) -> std::path::PathBuf {
+    pub(crate) fn serving_dir(tag: &str, template: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("glyd-tokens-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::logits::write_serving_files(&dir, template).unwrap();
@@ -14210,6 +14329,18 @@ pub mod fuzzing {
     /// A KV file's bytes read as a restore reads them (#594): the token count and block count where they are one.
     pub fn kv_file(bytes: &[u8]) -> Result<(usize, usize), String> {
         super::kvfile::read(bytes).map(|f| (f.tokens.len(), f.blocks.len()))
+    }
+
+    /// A request's body in chunks, `by` bytes of it at a time: the body and what follows it, None where it is not at its end, or the status it is refused with.
+    pub fn chunked(raw: &[u8], by: usize) -> Result<Option<(Vec<u8>, Vec<u8>)>, u16> {
+        let (mut c, mut held, mut body, mut end) = (super::chunked::Chunked::new(), Vec::new(), Vec::new(), false);
+        for piece in raw.chunks(by) {
+            held.extend_from_slice(piece);
+            if !end {
+                end = c.take(&mut held, &mut body, 1 << 16).map_err(|e| e.0)?;
+            }
+        }
+        Ok(end.then_some((body, held)))
     }
 
     /// A KV transfer's bytes read as a receiver reads them (#201, src/server/kvwire.rs), every header accepted and the answers dropped: the blocks placed.

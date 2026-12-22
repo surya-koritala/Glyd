@@ -2707,6 +2707,8 @@ impl<B: ModelStep> Sched<B> {
         // (a slot step's cache is its rooms: their count, and those in use)
         let pages = self.be.slots().unwrap_or_else(|| self.pager.pages());
         self.rt.figures.kv_pages.store(pages as u64, Relaxed);
+        // (in blocks of a page's tokens, which a router sizes its index by: a room holds a sequence of the window's length)
+        self.rt.figures.kv_blocks.store((self.be.slots().map_or(pages, |n| n * (self.be.window() / PAGE))) as u64, Relaxed);
         self.rt.figures.kv_pages_held.store(pages.saturating_sub(self.available()) as u64, Relaxed);
         if let Some(h) = &self.host {
             self.rt.figures.kv_host.set(&self.store);
@@ -6918,6 +6920,23 @@ pub(crate) mod tests {
             let (tokens, end) = collect(&rx);
             assert_eq!((tokens, end), (reference(&prompt(1, 8), 3 + AHEAD), Finish::Stopped), "one_step {one_step}");
         }
+    }
+
+    /// The cache's size in blocks, as a router's index of it is sized (`glyd_cache_config_info`): the pages, or what the rooms hold together, never the rooms' count.
+    #[test]
+    fn the_cache_says_its_size_in_blocks() {
+        let fig = crate::ops::figures();
+        // (the gauges are the process's, and the other tests' schedulers write them too: written again just before each read, until a read sees its own)
+        let s = Sched::new(SlotFake::new(3, 4096, 16), 3);
+        assert!((0..1000).any(|_| {
+            s.gauges();
+            fig.kv_blocks.load(Relaxed) == 3 * 256
+        }));
+        let s = Sched::new(Fake::new(77, 32), 4);
+        assert!((0..1000).any(|_| {
+            s.gauges();
+            fig.kv_blocks.load(Relaxed) == 77
+        }));
     }
 
     /// The metrics see what a sequence did: its first token and the gaps after it, its tokens, how it ended, and the cache's pages while it holds some (the counters are the process's, other tests add to them: at least these).

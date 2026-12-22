@@ -10,6 +10,7 @@
 //! or encoder-cache transfer parameters.
 
 use super::*;
+use tools::obj;
 
 /// What a handler writes, kept, for a request answered in another shape than the handler's; the client's leaving is the request's.
 struct Kept<'a> {
@@ -81,6 +82,13 @@ pub(super) fn completion_of(v: &Value) -> std::result::Result<(Value, bool), Str
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("`stream` must be true or false".into()),
     };
+    if let Some(left) = v.get(LEFT_OUT).and_then(Value::as_array).filter(|l| !l.is_empty()) {
+        let names: Vec<&str> = left.iter().filter_map(Value::as_str).collect();
+        return Err(format!(
+            "`{LEFT_OUT}`: this request was rendered without what it asks of the reply by {}, which token ids do not say: send the request itself",
+            names.join(", ")
+        ));
+    }
     for (k, what) in [("features", "multimodal features"), ("kv_transfer_params", "KV transfer"), ("ec_transfer_params", "encoder-cache transfer")] {
         if v.get(k).is_some_and(|x| !matches!(x, Value::Null)) {
             return Err(format!("`{k}` ({what}) is not served here yet"));
@@ -94,7 +102,7 @@ pub(super) fn completion_of(v: &Value) -> std::result::Result<(Value, bool), Str
                 if matches!(x, Value::Null) {
                     continue;
                 }
-                if !SAMPLING.contains(&k.as_str()) {
+                if !SAMPLING.contains(&k.as_str()) && k != FORM {
                     return Err(format!("`sampling_params.{k}` is not a field this route reads"));
                 }
                 body.push((k.clone(), x.clone()));
@@ -302,6 +310,7 @@ fn head_of(req: &Req, path: &str, len: usize) -> Head {
         method: "POST".into(),
         path: path.into(),
         len,
+        chunked: false,
         expect: false,
         auth: req.auth.clone(),
         x_api_key: None,
@@ -320,49 +329,97 @@ fn head_of(req: &Req, path: &str, len: usize) -> Head {
     }
 }
 
-/// What a chat or completion request asks of the reply that a render does not carry into token ids: refused by name, so that a tier that renders here
-/// does not lose it without a word.
-const NOT_RENDERED: &[&str] = &[
-    "tools",
-    "tool_choice",
-    "functions",
-    "response_format",
-    "structured_outputs",
-    "grammar",
-    "guided_json",
-    "guided_regex",
-    "guided_choice",
-    "guided_grammar",
-];
+/// The field of `sampling_params` that says the form the reply is held to (vLLM's `StructuredOutputsParams`).
+const FORM: &str = "structured_outputs";
 
-/// The generate request a rendered prompt makes: its token ids, the request's sampling under `sampling_params`, and the fields a generate request
-/// carries beside them.
-pub(super) fn rendered(v: &Value, ids: &Value, request_id: &str) -> Value {
-    let mut sampling: Vec<(String, Value)> = Vec::new();
-    for k in SAMPLING {
-        if let Some(x) = v.get(k).filter(|x| !matches!(x, Value::Null)) {
-            sampling.push(((*k).into(), x.clone()));
+/// The field of a rendered request that names what the request asks of the reply and its token ids and sampling do not say (`left_out`): a router that reads
+/// the ids passes it over, and `POST /inference/v1/generate` refuses a request that has any, so that nothing asked is lost without a word.
+const LEFT_OUT: &str = "not_carried";
+
+/// The form a request holds its reply to, under one of the names a chat or a completion gives it by, as `sampling_params` says it (`FORM`), with that name.
+fn form_of(v: &Value) -> Option<(&'static str, Value)> {
+    let set = |k: &str| v.get(k).filter(|x| !matches!(x, Value::Null));
+    if let Some(f) = set("response_format") {
+        match f.get("type").and_then(Value::as_str) {
+            Some("json_object") => return Some(("response_format", obj(vec![("json_object", Value::Bool(true))]))),
+            Some("json_schema") => return f.get("json_schema").and_then(|j| j.get("schema")).map(|s| ("response_format", obj(vec![("json", s.clone())]))),
+            _ => {}
         }
     }
-    // (a chat's bound on the reply under its newer name)
-    if !sampling.iter().any(|(k, _)| k == "max_tokens") {
-        if let Some(x) = v.get("max_completion_tokens").filter(|x| !matches!(x, Value::Null)) {
-            sampling.push(("max_tokens".into(), x.clone()));
+    if let Some(o) = set(FORM) {
+        return Some((FORM, o.clone()));
+    }
+    [("guided_json", "json"), ("guided_regex", "regex"), ("guided_choice", "choice"), ("guided_grammar", "grammar"), ("grammar", "grammar")]
+        .into_iter()
+        .find_map(|(k, name)| set(k).map(|x| (k, obj(vec![(name, x.clone())]))))
+}
+
+/// What the chat (`chat`) or completion `v` asks of its reply that its token ids and sampling do not say, by the fields' names: a call it forces (the prompt
+/// opens it and a grammar holds it), its calls held to a strict tool's schema, a form held once the thinking has closed or a bound on the thinking (where it
+/// closes is the chat's to know), and images or clips.
+fn left_out(sh: &Shared, v: &Value, chat: bool) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if !chat {
+        return out;
+    }
+    if let Some(t) = api_of(v, chat, sh.vocab).ok().and_then(|a| a.tools) {
+        match t.choice {
+            ToolChoice::Required | ToolChoice::Named(_) => out.push("tool_choice"),
+            ToolChoice::Auto if sh.operator.tool_strict.holds(&t).1 => out.push("tools"),
+            _ => {}
         }
+    }
+    let r = request_with(v, sh.window, &sh.defaults, &sh.operator.for_template(sh.chat.as_ref()));
+    if thinking_marks(sh).is_some() && r.thinking != Some(false) {
+        out.extend(form_of(v).filter(|_| !in_reasoning(v)).map(|(k, _)| k));
+        out.extend(BUDGET_FIELDS.into_iter().find(|k| v.get(k).is_some_and(|x| !matches!(x, Value::Null))));
+    }
+    let parts = v.get("messages").and_then(Value::as_array).into_iter().flatten().filter_map(|m| m.get("content").and_then(Value::as_array)).flatten();
+    if parts.filter_map(|p| p.get("type").and_then(Value::as_str)).any(|t| ["image", "video", "audio"].iter().any(|k| t.contains(k))) {
+        out.push("messages.content");
+    }
+    out
+}
+
+/// The generate request a rendered prompt makes: its token ids, the request's sampling under `sampling_params`, the fields a generate request carries beside
+/// them, and what it does not say of the request (`left_out`).
+pub(super) fn rendered(v: &Value, ids: &Value, request_id: &str, chat: bool, left: &[&'static str]) -> Value {
+    let given = |k: &str| v.get(k).filter(|x| !matches!(x, Value::Null)).cloned();
+    let mut sampling: Vec<(String, Value)> = Vec::new();
+    for k in SAMPLING {
+        let x = match *k {
+            // (a chat says whether, and how many beside it; a completion and a generate request how many)
+            "logprobs" if chat => given(k).filter(|on| on.as_bool() == Some(true)).map(|_| given("top_logprobs").unwrap_or(Value::from(0))),
+            // (a chat's bound on the reply under its newer name)
+            "max_tokens" => given(k).or_else(|| given("max_completion_tokens")),
+            _ => given(k),
+        };
+        if let Some(x) = x {
+            sampling.push(((*k).into(), x));
+        }
+    }
+    if let Some((_, form)) = form_of(v).filter(|(k, _)| !left.contains(k)) {
+        sampling.push((FORM.into(), form));
     }
     let mut o: Vec<(String, Value)> =
         vec![("request_id".into(), Value::from(request_id)), ("token_ids".into(), ids.clone()), ("sampling_params".into(), Value::Object(sampling))];
     for k in ["model", "stream", "stream_options", "cache_salt", "priority"] {
-        if let Some(x) = v.get(k).filter(|x| !matches!(x, Value::Null)) {
-            o.push((k.into(), x.clone()));
+        if let Some(x) = given(k) {
+            o.push((k.into(), x));
         }
+    }
+    if !left.is_empty() {
+        o.push((LEFT_OUT.into(), Value::Array(left.iter().map(|k| Value::from(*k)).collect())));
     }
     Value::Object(o)
 }
 
-/// `POST /v1/chat/completions/render` and `/v1/completions/render` (vLLM's routes of those names): an ordinary request answered with the generate
-/// request it lowers to, its prompt templated and tokenized here and nothing run: a chat one request, a completion a list of them, one a prompt.
-pub(super) fn render(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, chat: bool) {
+/// The routes that render a request (vLLM's of those names), one an API.
+pub(crate) const RENDERS: [&str; 4] = ["/v1/chat/completions/render", "/v1/completions/render", "/v1/messages/render", "/v1/responses/render"];
+
+/// `POST` of one of `RENDERS`: an ordinary request answered with the generate request it lowers to, its prompt templated and tokenized here and nothing run:
+/// a chat, a message or a response one request, a completion a list of them, one a prompt.
+pub(super) fn render(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, path: &str) {
     let cors = req.cors.as_str();
     let fail =
         |s: &mut dyn Conn, code: u16, why: &str| respond_with(s, code, "application/json", &retry_headers(cors, code, why), error_body(why, code).as_bytes());
@@ -371,26 +428,25 @@ pub(super) fn render(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         Ok(_) => return fail(s, 400, "the body is not a JSON object"),
         Err((code, why)) => return fail(s, code, &why),
     };
-    if let Some(k) = NOT_RENDERED.iter().find(|k| v.get(k).is_some_and(|x| !matches!(x, Value::Null))) {
-        return fail(
-            s,
+    let id = v.get("request_id").and_then(Value::as_str).map_or_else(|| format!("render-{}", crate::service::random_hex(12)), str::to_string);
+    // (a message or a response as the chat its own route makes of it)
+    let chat = path != "/v1/completions/render";
+    let v = match path {
+        "/v1/messages/render" => anthropic::openai_of(&v).map(|o| with_model(o, &v)).map_err(|why| (400, why)),
+        "/v1/responses/render" => responses::prior_of(sh, req, &v).and_then(|prior| responses::whole_of(&v, &prior)),
+        _ if chat != v.get("messages").is_some() => Err((
             400,
-            &format!(
-                "`{k}` is not rendered here yet: what it asks of the reply does not go into token ids, so the request is refused, not rendered without it"
-            ),
-        );
-    }
-    if chat != v.get("messages").is_some() {
-        return fail(
-            s,
-            400,
-            if chat {
-                "`messages` is needed: the conversation to render"
-            } else {
-                "`prompt` is needed, not `messages`: a chat is rendered at /v1/chat/completions/render"
+            match chat {
+                true => "`messages` is needed: the conversation to render".to_string(),
+                false => "`prompt` is needed, not `messages`: a chat is rendered at /v1/chat/completions/render".to_string(),
             },
-        );
-    }
+        )),
+        _ => Ok(v),
+    };
+    let v = match v {
+        Ok(v) => v,
+        Err((code, why)) => return fail(s, code, &why),
+    };
     // (the prompt's ids as the count of tokens gives them, which is how a completion of this request would make them)
     let Some((status, answer)) = run_kept(sh, tx, s, req, "/tokenize", &v, chat) else { return };
     if status != 200 {
@@ -400,16 +456,17 @@ pub(super) fn render(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let Some(tokens) = counted.get("tokens").filter(|t| t.as_array().is_some()) else {
         return fail(s, 500, "the prompt's tokens were not given");
     };
-    let id = v.get("request_id").and_then(Value::as_str).map_or_else(|| format!("render-{}", crate::service::random_hex(12)), str::to_string);
+    let left = left_out(sh, &v, chat);
     let out = if chat {
-        rendered(&v, tokens, &id)
+        rendered(&v, tokens, &id, chat, &left)
     } else {
         // (one prompt: its ids; several: a list of lists, a request each, numbered as vLLM numbers a completion's prompts)
         let lists: Vec<Value> = match tokens.as_array() {
             Some(l) if l.first().is_some_and(|x| x.as_array().is_some()) => l.to_vec(),
             _ => vec![tokens.clone()],
         };
-        Value::Array(lists.iter().enumerate().map(|(i, ids)| rendered(&v, ids, &if lists.len() == 1 { id.clone() } else { format!("{id}-{i}") })).collect())
+        let named = |i: usize| if lists.len() == 1 { id.clone() } else { format!("{id}-{i}") };
+        Value::Array(lists.iter().enumerate().map(|(i, ids)| rendered(&v, ids, &named(i), chat, &left)).collect())
     };
     respond_with(s, 200, "application/json", cors, json::to_compact(&out).as_bytes());
 }
@@ -521,9 +578,7 @@ mod tests {
         // several prompts: a request each
         let (code, r) = call(addr, "/v1/completions/render", r#"{"prompt":["w1","w2 w3"],"max_tokens":2}"#);
         assert!(code == 200 && json::parse(&r).unwrap().as_array().is_some_and(|l| l.len() == 2), "{r}");
-        // what is not rendered, and the wrong route
-        let (code, b) = call(addr, "/v1/completions/render", r#"{"prompt":"hi","response_format":{"type":"json_object"}}"#);
-        assert!(code == 400 && b.contains("`response_format` is not rendered here yet"), "{code} {b}");
+        // the wrong route
         let (code, b) = call(addr, "/v1/completions/render", r#"{"messages":[{"role":"user","content":"hi"}]}"#);
         assert!(code == 400 && b.contains("/v1/chat/completions/render"), "{code} {b}");
         let (code, b) = call(addr, "/v1/chat/completions/render", r#"{"prompt":"hi"}"#);
@@ -531,9 +586,84 @@ mod tests {
         // the fields a generate request carries beside the ids
         let v = json::parse(r#"{"model":"m","stream":true,"max_completion_tokens":9,"top_p":0.5,"n":null,"priority":0,"user":"u"}"#).unwrap();
         assert_eq!(
-            json::to_compact(&rendered(&v, &json::parse("[1,2]").unwrap(), "x")),
+            json::to_compact(&rendered(&v, &json::parse("[1,2]").unwrap(), "x", true, &[])),
             r#"{"request_id":"x","token_ids":[1,2],"sampling_params":{"top_p":0.5,"max_tokens":9},"model":"m","stream":true,"priority":0}"#
         );
+        let v =
+            json::parse(r#"{"logprobs":true,"top_logprobs":3,"response_format":{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"object"}}}}"#);
+        let v = v.unwrap();
+        assert_eq!(
+            json::to_compact(&rendered(&v, &json::parse("[1]").unwrap(), "x", true, &[])),
+            r#"{"request_id":"x","token_ids":[1],"sampling_params":{"logprobs":3,"structured_outputs":{"json":{"type":"object"}}}}"#
+        );
+        assert_eq!(
+            json::to_compact(&rendered(&v, &json::parse("[1]").unwrap(), "x", true, &["response_format"])),
+            r#"{"request_id":"x","token_ids":[1],"sampling_params":{"logprobs":3},"not_carried":["response_format"]}"#
+        );
+    }
+
+    /// The same conversation with its tools through each API's render route gives the token ids that API's own request runs: a chat, an Anthropic message, a
+    /// response (and one that goes on from a stored one). What the ids do not say is named, and a generate request that names any is refused.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn every_api_renders_the_tokens_its_own_request_runs() {
+        // (a tokenizer whose tokens are characters, so that two texts are two lists of ids)
+        let dir = super::super::tests::serving_dir("render", include_str!("../../tests/fixtures/chat_qwen38_tools.jinja"));
+        let (tok, chat) = (Tok::load(&dir).unwrap(), Chat::load(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = crate::runtime::context::Context::new();
+        rt.responses.set_bounds(super::super::stored::Bounds { count: 8, ..Default::default() });
+        let addr = super::super::tests::serve_step(crate::sched::tests::SlotFake::new(2, 16384, 256), 2, tok, chat, None, rt);
+        let ids = |r: &str| json::to_compact(json::parse(r).unwrap().get("token_ids").unwrap());
+        let ok = |path: &str, body: &str| {
+            let (code, r) = call(addr, path, body);
+            assert_eq!(code, 200, "{path}: {r}");
+            r
+        };
+        let schema = r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#;
+        let tools = format!(r#""tools":[{{"type":"function","function":{{"name":"get_weather","description":"w3","parameters":{schema}}}}}]"#);
+        let off = r#""chat_template_kwargs":{"enable_thinking":false}"#;
+        let said = r#"{"role":"system","content":"w7"},{"role":"user","content":"w1 w2"}"#;
+        let chat = ok("/v1/chat/completions/render", &format!(r#"{{"messages":[{said}],{tools},{off},"max_tokens":4}}"#));
+        assert!(!chat.contains("not_carried"), "calls the model makes of its own accord are in the ids: {chat}");
+        let whole = ok("/v1/chat/completions", &format!(r#"{{"messages":[{said}],{tools},{off},"max_tokens":1,"return_token_ids":true}}"#));
+        assert_eq!(ids(&chat), json::to_compact(json::parse(&whole).unwrap().get("prompt_token_ids").unwrap()));
+        let anthropic = format!(r#""tools":[{{"name":"get_weather","description":"w3","input_schema":{schema}}}]"#);
+        let message = ok(
+            "/v1/messages/render",
+            &format!(r#"{{"system":"w7","messages":[{{"role":"user","content":"w1 w2"}}],{anthropic},"thinking":{{"type":"disabled"}},"max_tokens":4}}"#),
+        );
+        assert_eq!(ids(&message), ids(&chat));
+        assert!(message.contains(r#""max_tokens":4"#), "{message}");
+        let flat = format!(r#""tools":[{{"type":"function","name":"get_weather","description":"w3","parameters":{schema}}}]"#);
+        let response = ok("/v1/responses/render", &format!(r#"{{"instructions":"w7","input":"w1 w2",{flat},"reasoning":{{"effort":"none"}}}}"#));
+        assert_eq!(ids(&response), ids(&chat));
+        // (a response that goes on from a stored one: its whole conversation)
+        let first = ok("/v1/responses", &format!(r#"{{"input":"w1",{off},"max_output_tokens":2,"temperature":0}}"#));
+        let id = json::parse(&first).unwrap().get("id").and_then(Value::as_str).unwrap().to_string();
+        let next = ok("/v1/responses/render", &format!(r#"{{"input":"w2","previous_response_id":"{id}",{off}}}"#));
+        assert!(ids(&next).len() > ids(&ok("/v1/responses/render", &format!(r#"{{"input":"w2",{off}}}"#))).len(), "{next}");
+        assert_eq!(call(addr, "/v1/responses/render", r#"{"input":"w2","previous_response_id":"resp_none"}"#).0, 404);
+        // (what the ids do not say)
+        let forced = ok("/v1/chat/completions/render", &format!(r#"{{"messages":[{said}],{tools},{off},"tool_choice":"required"}}"#));
+        assert!(forced.contains(r#""not_carried":["tool_choice"]"#), "{forced}");
+        let (code, b) = call(addr, "/inference/v1/generate", &forced);
+        assert!(code == 400 && b.contains("tool_choice") && b.contains("send the request itself"), "{code} {b}");
+        let form = r#""response_format":{"type":"json_object"}"#;
+        let thinks = ok("/v1/chat/completions/render", &format!(r#"{{"messages":[{said}],{form},"chat_template_kwargs":{{"enable_thinking":true}}}}"#));
+        let held = ok("/v1/chat/completions/render", &format!(r#"{{"messages":[{said}],{form},{off}}}"#));
+        assert!(held.contains(r#""structured_outputs":{"json_object":true}"#), "{held}");
+        assert_eq!(thinks.contains("not_carried"), !thinks.contains("structured_outputs"), "{thinks}");
+        // (a completion's form: carried under vLLM's name for it, and read by the generate route)
+        let form = ok("/v1/completions/render", r#"{"prompt":"w1","guided_choice":["w5","w9"],"max_tokens":3,"temperature":0}"#);
+        assert!(form.contains(r#""structured_outputs":{"choice":["w5","w9"]}"#) && !form.contains("not_carried"), "{form}");
+        assert!(completion_of(&json::parse(&form).unwrap().as_array().unwrap()[0]).unwrap().0.get("structured_outputs").is_some());
+        // (the method)
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        std::io::Write::write_all(&mut c, b"GET /v1/responses/render HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut c, &mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 405"), "{out}");
     }
 
     /// Through the server: token ids in, token ids out, the same ids a completion of that prompt returns; a refusal of the route in the API's error

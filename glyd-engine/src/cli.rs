@@ -1855,6 +1855,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             return fail(ui, &Refusal::new(format!("--platform-routes: {why}"), "Name vertex, kserve or sagemaker, between commas (docs/serve-api.md)"))
         }
     }
+    crate::runtime::context::Context::current().metrics_open.store(a.has("metrics-no-auth"), std::sync::atomic::Ordering::Relaxed);
     // (and of its Responses API's store of finished responses)
     match responses_of(a) {
         Ok(b) => crate::runtime::context::Context::current().responses.set_bounds(b),
@@ -2141,7 +2142,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                     }
                     if !open.is_empty() {
                         ui.borrow_mut().line(&format!(
-                            "Note: {} has no authentication (ZeroMQ's, as vLLM's): whoever reaches it reads the tokens of every prompt in the cache. Keep it on \
+                            "Note: no authentication on {} (ZeroMQ's, as vLLM's): whoever reaches it reads the tokens of every prompt in the cache. Keep it on \
                              a network only the router is on.",
                             open.join(" and ")
                         ));

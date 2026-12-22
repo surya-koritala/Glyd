@@ -26,6 +26,7 @@ the values' schema refuses a key it does not know, so a key's value pasted into 
 | PrometheusRule | `metrics.prometheusRule.enabled` | the alerts of the runbook below |
 | ConfigMap | `metrics.dashboard.enabled` | the Grafana dashboard, labelled `grafana_dashboard: "1"` for Grafana's sidecar |
 | LeaderWorkerSet | `leaderWorkerSet.enabled` | the pods as groups of one (below) |
+| NetworkPolicy | `llmd.enabled` | only llm-d's router reads the cache's events (below) |
 | test Pod | `helm test` | a completion of 4 tokens through the Service (plain HTTP; none with TLS on) |
 
 The settings an operator changes most:
@@ -49,7 +50,7 @@ The settings an operator changes most:
 
 `ghcr.io/surya-koritala/glyd:X.Y.Z` is glyd with the engine (Install: Docker), for linux/amd64 and linux/arm64, on NVIDIA's CUDA 12.9 base with
 cuBLAS; it runs on every NVIDIA driver from 535 on, so one image serves every CUDA version a node has. The chart runs the release of its
-`appVersion` unless `image.tag` names another (a digest pins it: `0.40.0@sha256:...`). The `-cpu` tags are the compression program alone and do not
+`appVersion` unless `image.tag` names another (a digest pins it: `0.41.0@sha256:...`). The `-cpu` tags are the compression program alone and do not
 serve. An image for AMD's ROCm comes when the engine runs on AMD cards.
 
 ## Memory in a pod
@@ -149,8 +150,7 @@ repository has recorded for the last part (start to ready, the model already dow
 | granite-4.2-3b on the CPU backend | none | 11 to 15 s | benchmarks/gpu/rtx4080s-audit-2026-12-09 |
 
 A first download is longer still (Qwen4-35B-A3B's 113.7 GB took 17 minutes there): keep the cache volume (`cache.keep`, the default) so that only
-the first start of a model downloads it. Faster cold starts (weights streamed from a replica that has them, and a sleep to host memory in place of
-zero) are planned; until then a floor of one replica (`minReplicas: 1`, the default) has no cold start at all.
+the first start of a model downloads it. A floor of one replica (`minReplicas: 1`, the default) has no cold start at all.
 
 ## Runbook
 
@@ -179,15 +179,50 @@ Autoscaling (`autoscaling.enabled`) has no alert of its own; what to look at whe
 | With scale to zero, a first request is refused after a while | no replica became ready within `scaleToZero.coldStartTimeout` (10 minutes), or the reply's headers took past `responseHeaderTimeout` | the new pod's events and log (no GPU node free, a download); raise the timeouts for a large model; a request that streams gets its headers at once |
 | With scale to zero, requests go straight to the Service and fail at 0 | the client does not go through the interceptor, or its Host is not one of `scaleToZero.hosts` | send to `keda-add-ons-http-interceptor-proxy` in KEDA's namespace with a listed Host |
 
+## Behind llm-d's router
+
+[llm-d](https://llm-d.ai)'s router sends each request to the replica whose cache holds the most of its prompt, weighed against the replicas' queues and
+the use of their caches: a conversation's next request, or another over the same documents, goes where its beginning is already computed, and does not
+run it again. It is worth its place from two replicas on, where prompts share long beginnings.
+
+```bash
+helm install granite deploy/helm/glyd -n llm --set model.name=granite4.2:3b --set apiKey.secretName=glyd-key --set replicas=3 --set llmd.enabled=true \
+  --set 'llmd.networkPolicy.from[0].podSelector.matchLabels.llm-d-router-gateway=router-epp'
+kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api-inference-extension/releases/download/v1.6.2/v1-manifests.yaml
+helm install router oci://ghcr.io/llm-d/charts/llm-d-router-standalone --version v1.1.0 -n llm -f deploy/llm-d/router.values.yaml \
+  --set 'router.modelServers.matchLabels.app\.kubernetes\.io/instance=granite' \
+  --set 'router.epp.pluginsConfig.plugins[0].parameters.modelName=granite4.2:3b'
+```
+
+Clients then send their requests to the router's Service (`router-epp`, port 8081) with the same API key, and with the model's name as `GET /v1/models`
+lists it, which is the name the router's index is kept by.
+
+What `llmd.enabled` gives the pods, and what the router does with it:
+
+- the label `llm-d.ai/engine-type: glyd`, by which the router reads Glyd's own metrics (`glyd_queue_depth`, `glyd_sequences_running`,
+  `glyd_kv_cache_usage_ratio`, `glyd_cache_config_info`); `--metrics-no-auth`, since it reads them without a key;
+- the cache's events in vLLM's format (`llmd.eventsPort`, 5557), and a socket that sends them again (`llmd.replayPort`, 5558): a router that starts after
+  the pods, or was started again, learns from it what their caches hold;
+- a NetworkPolicy that lets only `llmd.networkPolicy.from` reach those two ports. The events hold the tokens of the prompts in the cache and the
+  sockets have no authentication, so the chart asks for the router's pods by name; the cluster's network must be one that keeps NetworkPolicies.
+
+Where the cluster has a Gateway of the Gateway API that takes an InferencePool (Istio with `ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true`, for one), llm-d's
+`llm-d-router-gateway` chart is the router behind it, with the same values file and `--set provider.name=istio --set httpRoute.create=true`.
+
+The router asks a pod to render each request into tokens before it chooses (`/v1/chat/completions/render`, and the same for completions, `/v1/messages`
+and `/v1/responses`), with the request's own key. `deploy/llm-d/router.values.yaml` says each setting and why; its weights (3 for the prefix, 2 for the
+queue, 2 for the cache's use) are a beginning to change by your own load. `deploy/llmd_check.sh MODEL VALUES.yaml` installs both on a cluster and
+checks the routing.
+
 ## Several nodes: LeaderWorkerSet
 
 `leaderWorkerSet.enabled` makes the pods a LeaderWorkerSet (its controller must be installed): one group a replica, restarted whole, its leader
 serving. A group is one pod today: Glyd runs a model instance in one process on one node (a node's several GPUs included). A group of several nodes,
-whose workers hold parts of a model, waits for glyd cluster; the chart refuses a size other than 1.
+whose workers hold parts of a model, is not made by the chart yet; it refuses a size other than 1.
 
 ## What has run
 
-- Without a cluster, on every change of `deploy/`: `deploy/check.sh` (`helm lint --strict` and `helm template` of four sets of values, each object
+- Without a cluster, on every change of `deploy/`: `deploy/check.sh` (`helm lint --strict` and `helm template` of each set of values in `ci/`, each object
   checked by kubeconform against Kubernetes 1.34's schemas and the Prometheus Operator's, and the chart's refusals), and the engine's test that holds
   every metric the chart names to a server's `/metrics`.
 - On a throwaway single-node cluster (k3s 1.34, no GPU): the 0.40.0 image installed by the chart with the CPU backend and a small random model in a
@@ -196,4 +231,11 @@ whose workers hold parts of a model, waits for glyd cluster; the chart refuses a
   for 90 s (no failed probe, no restart); and as a LeaderWorkerSet of two groups (the LeaderWorkerSet controller 1.1.0). A Prometheus 3.17
   scraping the pod under load: every query of the dashboard parsed, 32 of its 35 returned data (the refusals and the GPU's memory had none to
   show), and the chart's nine alert rules loaded healthy (`promtool check rules` too).
-- No GPU node and no cloud cluster has run the chart yet, and no Grafana has drawn the dashboard.
+- On a one-node cluster with an NVIDIA L4 (k3s 1.37, NVIDIA's device plugin), beside kube-prometheus-stack: the 0.40.0 image installed by the chart with a
+  3B model, ready, `helm test`, the ServiceMonitor's target up, data for all 35 of the dashboard's queries, and the alert rules healthy.
+- On a GPU node (kind with Kubernetes 1.37 on an AWS machine with one NVIDIA L4, offered in time slices): three replicas of MiniCPM5-2B at penguin, and
+  llm-d's router 1.1.0 before them (`deploy/llmd_check.sh`). Requests of all four APIs went through it; of nine conversations' next requests nine found
+  their beginning in the cache, before and after the router was started again between the two (three of nine through the Service alone, and three of nine
+  after such a restart with the replay left out); and another pod reached the API but not the events. The same pods behind a Gateway (Istio 1.32) by an
+  InferencePool, with llm-d's gateway chart 1.1.0 and the same values: nine of nine.
+- Not run: replicas on GPUs or nodes of their own, a managed cloud cluster, the autoscaler and TLS on a cluster, and the dashboard looked at in a browser.
