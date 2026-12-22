@@ -1,0 +1,1 @@
+- On Windows the background service no longer opens an empty terminal window on the desktop for each model it loads (closing that window ended the model).

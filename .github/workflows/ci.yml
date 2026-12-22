@@ -446,7 +446,7 @@ jobs:
           crates=$(echo $crates); [ -n "$crates" ] || crates=all
           echo "the crates this change reaches: $crates"
           reach() { case " $crates " in *" all "* | *" $1 "*) return 0 ;; esac; return 1; }
-          if reach glyd || reach glyd-store || reach glyd-gpu; then out codec true; else out codec false; fi
+          if reach glyd || reach glyd-store || reach glyd-gpu || reach glyd-tray; then out codec true; else out codec false; fi
           if reach glyd-engine || reach glyd-engine-c || has '^(src/|tests/|benches/|examples/|build\.rs$)'; then engine=true; else engine=false; fi
           out engine "$engine"
           # (the engine's tests of minutes, after the merge: the ignored ones that hold a rule and glyd-engine/tests/after-merge.txt's; job engine-slow)
@@ -786,7 +786,7 @@ jobs:
           key: corpus-${{ hashFiles('scripts/download_corpus.sh') }}
       - run: bash scripts/download_corpus.sh
       # (glyd-gpu's Rust crate here too: seconds of its own, not worth a runner of the four)
-      - run: cargo test --profile ci --all-targets -p glyd -p glyd-store -p glyd-gpu
+      - run: cargo test --profile ci --all-targets -p glyd -p glyd-store -p glyd-gpu -p glyd-tray
       - run: cargo test --profile ci -p glyd --test regression_floors -- --nocapture
       - name: C ABI
         run: |
@@ -2147,10 +2147,10 @@ jobs:
       - name: Build the program and the store
         shell: bash
         run: cargo build --profile ci -p glyd --bin glyd && cargo build --profile ci -p glyd-store
-      - name: Unit tests of the codec, the store and glyd-gpu
+      - name: Unit tests of the codec, the store, glyd-gpu and the icon
         timeout-minutes: 15
         shell: bash
-        run: cargo test --profile ci -p glyd -p glyd-store -p glyd-gpu --lib --bins
+        run: cargo test --profile ci -p glyd -p glyd-store -p glyd-gpu -p glyd-tray --lib --bins
       - name: Program round trip
         shell: bash
         run: |
@@ -2201,10 +2201,10 @@ jobs:
       - name: Build the program and the store
         shell: bash
         run: cargo build --profile ci -p glyd --bin glyd && cargo build --profile ci -p glyd-store
-      - name: Unit tests of the codec, the store and glyd-gpu
+      - name: Unit tests of the codec, the store, glyd-gpu and the icon
         timeout-minutes: 15
         shell: bash
-        run: cargo test --profile ci -p glyd -p glyd-store -p glyd-gpu --lib --bins
+        run: cargo test --profile ci -p glyd -p glyd-store -p glyd-gpu -p glyd-tray --lib --bins
       - name: The engine's tests of the changed path code (the release build)
         if: needs.changes.outputs.winwords != 'none'
         timeout-minutes: 35
