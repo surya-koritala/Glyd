@@ -6,7 +6,7 @@
 
 use super::pb::vllm::*;
 use super::pb::vllm::{Form, Prompt};
-use super::reply::{ids, number, strings, Body, Finish, Piece, PromptScored, Reply, Stop};
+use super::reply::{Body, Finish, Piece, PromptScored, Reply, Stop};
 use super::*;
 
 /// The most tokens of a reply whose request says none (the schema's own words for a 0).
@@ -22,6 +22,8 @@ struct Told {
     scores: bool,
     prompt_ids: bool,
     prompt_scores: bool,
+    /// The most candidates of each of the prompt's tokens (-1: every one).
+    most: i64,
 }
 
 /// How many candidates of each token are listed: the likeliest so many, or the ones the request names.
@@ -38,10 +40,6 @@ fn listed(c: Option<CandidateTokens>) -> std::result::Result<Listed, Status> {
         Some(Select::TokenIds(l)) if l.ids.is_empty() => return Err(Status::invalid("candidates: token_ids names no token")),
         Some(Select::TokenIds(l)) => Listed::Named(l.ids),
     })
-}
-
-fn count(n: i64) -> Value {
-    Value::Number(n.to_string())
 }
 
 /// The name a request's `model` and `lora_name` run under: the adapter's where one is named, else the model's; another model's is not here.
@@ -90,90 +88,93 @@ fn completion_of(ctx: &Ctx, r: GenerateRequest) -> std::result::Result<(Body, us
         ));
     }
     let mut b = Body::default();
-    b.put("model", Value::from(model_of(ctx, &r.model, &r.lora_name)?.as_str()));
+    b.text("model", &model_of(ctx, &r.model, &r.lora_name)?);
     match r.prompt {
-        Some(Prompt::Text(t)) => b.put("prompt", Value::from(t.as_str())),
-        Some(Prompt::TokenIds(l)) if !l.ids.is_empty() => b.put("prompt", ids(&l.ids)),
+        Some(Prompt::Text(t)) => b.text("prompt", &t),
+        Some(Prompt::TokenIds(l)) if !l.ids.is_empty() => b.ids("prompt", &l.ids),
         _ => return Err(Status::invalid("a prompt is needed: text, or token_ids with at least one token")),
     }
-    b.float("temperature", r.temperature)?;
+    b.some_float("temperature", r.temperature)?;
     let s = r.sampling.unwrap_or_default();
     let n = (s.num_sequences as usize).max(1);
-    b.put("n", Value::from(n as u64));
+    b.count("n", s.num_sequences.max(1));
     if let Some(k) = s.top_k {
-        b.put("top_k", Value::from(u64::from(k)));
+        b.count("top_k", k);
     }
-    b.float("top_p", s.top_p)?;
-    b.float("min_p", s.min_p)?;
+    b.some_float("top_p", s.top_p)?;
+    b.some_float("min_p", s.min_p)?;
     if let Some(seed) = s.seed {
-        b.put("seed", count(seed));
+        b.count("seed", seed);
     }
     let d = r.decoding.unwrap_or_default();
     // (0 is each penalty's none; a repetition penalty's own none is 1, which a message that does not set it cannot say)
     for (k, x) in [("presence_penalty", d.presence_penalty), ("frequency_penalty", d.frequency_penalty), ("repetition_penalty", d.repetition_penalty)] {
         if x != 0.0 {
-            b.put(k, number(k, x)?);
+            b.float(k, x)?;
         }
     }
     b.bias(d.logit_bias.iter().map(|(&t, &x)| (i64::from(t), x)))?;
     if !d.allowed_token_ids.is_empty() {
-        b.put("allowed_token_ids", ids(&d.allowed_token_ids));
+        b.ids("allowed_token_ids", &d.allowed_token_ids);
     }
     if !d.bad_words_token_ids.is_empty() {
-        b.put("bad_words_token_ids", Value::Array(d.bad_words_token_ids.iter().map(|w| ids(&w.ids)).collect()));
+        b.lists_of_ids("bad_words_token_ids", &d.bad_words_token_ids);
     }
     if let Some(f) = d.structured_output.and_then(|s| s.kind).or_else(|| d.legacy_structured_output.map(Form::from)) {
-        b.form(f)?;
+        b.form(f);
     }
     let t = r.stopping.unwrap_or_default();
-    b.put("max_tokens", Value::from(u64::from(if t.max_new_tokens == 0 { MOST_NEW } else { t.max_new_tokens })));
+    b.count("max_tokens", if t.max_new_tokens == 0 { MOST_NEW } else { t.max_new_tokens });
     if t.min_new_tokens > 0 {
-        b.put("min_tokens", Value::from(u64::from(t.min_new_tokens)));
+        b.count("min_tokens", t.min_new_tokens);
     }
     if !t.stop_token_ids.is_empty() {
-        b.put("stop_token_ids", ids(&t.stop_token_ids));
+        b.ids("stop_token_ids", &t.stop_token_ids);
     }
     if !t.stop_strings.is_empty() {
-        b.put("stop", strings(&t.stop_strings));
+        b.strings("stop", &t.stop_strings);
     }
-    b.put("include_stop_str_in_output", Value::Bool(t.include_stop_strings));
-    b.put("ignore_eos", Value::Bool(t.ignore_eos));
+    b.flag("include_stop_str_in_output", t.include_stop_strings);
+    b.flag("ignore_eos", t.ignore_eos);
     if let Some(x) = t.thinking_token_budget {
-        b.put("thinking_token_budget", count(x.max(-1)));
+        b.count("thinking_token_budget", x.max(-1));
     }
     // (whether the reply begins inside the model's thinking, which a form waits for the end of and a budget counts: the router's word, else what the prompt's own tokens say)
     match r.engine_reasoning_gate.and_then(|g| g.reasoning_ended) {
-        Some(ended) => b.put("reasoning_ended", Value::Bool(ended)),
-        None if b.has("structured_outputs") || b.has("thinking_token_budget") => b.put("reasoning_ended", Value::from("prompt")),
+        Some(ended) => b.flag("reasoning_ended", ended),
+        None if b.has("structured_outputs") || b.has("thinking_token_budget") => b.text("reasoning_ended", "prompt"),
         None => {}
     }
-    let o = r.response.unwrap_or_default();
+    let (o, mut most) = (r.response.unwrap_or_default(), 0);
     if let Some(x) = o.skip_special_tokens {
-        b.put("skip_special_tokens", Value::Bool(x));
+        b.flag("skip_special_tokens", x);
     }
     if o.output_logprobs {
         match listed(o.output_candidates)? {
-            Listed::Top(k) => b.put("logprobs", count(k)),
+            Listed::Top(k) => b.count("logprobs", k),
             Listed::Named(l) => {
-                b.put("logprobs", count(0));
-                b.put("logprob_token_ids", ids(&l));
+                b.count("logprobs", 0);
+                b.ids("logprob_token_ids", &l);
             }
         }
     }
     if o.prompt_logprobs {
         match listed(o.prompt_candidates)? {
-            Listed::Top(k) => b.put("prompt_logprobs", count(k)),
+            Listed::Top(k) => {
+                b.count("prompt_logprobs", k);
+                most = k;
+            }
             Listed::Named(_) => return Err(Status::unimplemented("prompt_candidates: token_ids is not supported: top_n lists the likeliest")),
         }
     }
     if !kv.cache_salt.is_empty() {
-        b.put("cache_salt", Value::from(kv.cache_salt.as_str()));
+        b.text("cache_salt", &kv.cache_salt);
     }
     if r.truncate_prompt_tokens > 0 {
-        b.put("truncate_prompt_tokens", Value::from(u64::from(r.truncate_prompt_tokens)));
+        b.count("truncate_prompt_tokens", r.truncate_prompt_tokens);
     }
     if r.priority != 0 {
-        b.put("priority", count(i64::from(r.priority)));
+        b.count("priority", r.priority);
     }
     let told = Told {
         text: o.output_text.unwrap_or(true),
@@ -181,12 +182,13 @@ fn completion_of(ctx: &Ctx, r: GenerateRequest) -> std::result::Result<(Body, us
         scores: o.output_logprobs,
         prompt_ids: o.prompt_token_ids,
         prompt_scores: o.prompt_logprobs,
+        most,
     };
     Ok((b, n, told))
 }
 
 /// The prompt as a reply's first message says it: how many tokens, and as asked their ids and their scores (its first token has none: zeros, and no candidates).
-fn prompt_info(told: &Told, prompt: &[u32], scored: Option<Vec<Option<PromptScored>>>, most: i64) -> PromptInfo {
+fn prompt_info(told: &Told, prompt: &[u32], scored: Option<Vec<Option<PromptScored>>>) -> PromptInfo {
     let mut p = PromptInfo { num_prompt_tokens: prompt.len() as u32, ..PromptInfo::default() };
     if told.prompt_ids {
         p.token_ids = prompt.to_vec();
@@ -196,7 +198,7 @@ fn prompt_info(told: &Told, prompt: &[u32], scored: Option<Vec<Option<PromptScor
         p.logprobs.push(logprob);
         p.ranks.push(rank);
         // (the token itself is listed with the likeliest whether it is one of them or not: the candidates are the likeliest)
-        let within = |r: u32| most < 0 || i64::from(r) <= most;
+        let within = |r: u32| told.most < 0 || i64::from(r) <= told.most;
         let tokens = top.into_iter().filter(|t| within(t.2)).map(|(id, logprob, rank)| Candidate { id, logprob, rank }).collect();
         p.candidate_tokens.push(Candidates { tokens });
     }
@@ -251,21 +253,20 @@ pub(super) async fn inference(call: &Call, method: &str, (body, count): (Vec<u8>
         return Err(Status::invalid("x-data-parallel-rank: this server is one rank, 0"));
     }
     let r: GenerateRequest = read(&body)?;
-    drop((body, count));
+    drop(body);
     let id = named(&r.request_id)?;
     let (b, n, told) = completion_of(&call.ctx, r)?;
     if !stream && n > 1 {
         return Err(Status::invalid("num_sequences: Generate answers one sequence; GenerateStream answers several"));
     }
-    let most = b.0.iter().find(|(k, _)| k == "prompt_logprobs").and_then(|(_, v)| v.as_i64()).unwrap_or(0);
     // (a prompt's scores come with a whole answer alone: the reply is then one message a choice)
-    let mut reply = Reply::ask(call, b, n, stream && !told.prompt_scores, id).await?;
+    let mut reply = Reply::ask(call, b, n, stream && !told.prompt_scores, id, count).await?;
     let mut made = vec![0u32; n];
     let mut said = false;
     while let Some(mut p) = reply.next().await? {
         let mut m = GenerateResponse::default();
         if !std::mem::replace(&mut said, true) {
-            m.prompt_info = Some(prompt_info(&told, p.prompt.as_deref().unwrap_or(&[]), p.prompt_scored.take(), most));
+            m.prompt_info = Some(prompt_info(&told, p.prompt.as_deref().unwrap_or(&[]), p.prompt_scored.take()));
         }
         let cached = reply.usage.and_then(|u| u.cached);
         let Some(made) = made.get_mut(p.index as usize) else { continue };

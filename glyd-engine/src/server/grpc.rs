@@ -188,20 +188,46 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
     Ok(bound)
 }
 
-/// The calls a connection has open, and the word when one ends.
+/// The health service's stream, which a probe keeps open whether or not it has anything to ask: no work of the server's, so a connection with nothing else open is a quiet one
+/// (it gives way where the listener is full), and one has few of them, as it needs no key.
+const WATCH: &str = "/grpc.health.v1.Health/Watch";
+const WATCHES: usize = 8;
+
+/// The calls a connection has open, its watches apart (`WATCH`), and the word when one ends.
 #[derive(Default)]
 struct Open {
     calls: AtomicUsize,
+    watches: AtomicUsize,
     ended: tokio::sync::Notify,
 }
 
 /// A call among its connection's open ones, for as long as it is held.
-struct OpenCall(Arc<Open>);
+struct OpenCall {
+    of: Arc<Open>,
+    watch: bool,
+}
+
+impl OpenCall {
+    /// None: a watch past the few a connection has.
+    fn new(of: &Arc<Open>, watch: bool) -> Option<OpenCall> {
+        let one = OpenCall { of: of.clone(), watch };
+        let before = one.count().fetch_add(1, Ordering::SeqCst);
+        (!watch || before < WATCHES).then_some(one)
+    }
+
+    fn count(&self) -> &AtomicUsize {
+        if self.watch {
+            &self.of.watches
+        } else {
+            &self.of.calls
+        }
+    }
+}
 
 impl Drop for OpenCall {
     fn drop(&mut self) {
-        self.0.calls.fetch_sub(1, Ordering::SeqCst);
-        self.0.ended.notify_one();
+        self.count().fetch_sub(1, Ordering::SeqCst);
+        self.of.ended.notify_one();
     }
 }
 
@@ -250,9 +276,14 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(sock: S,
         };
         let end = tokio::select! {
             next = conn.accept() => match next {
-                Some(Ok((req, respond))) => {
-                    open.calls.fetch_add(1, Ordering::SeqCst);
-                    let one = OpenCall(open.clone());
+                Some(Ok((req, mut respond))) => {
+                    let Some(one) = OpenCall::new(&open, req.uri().path() == WATCH) else {
+                        let why = format!("a connection watches the server's health at most {WATCHES} times at once");
+                        let mut head = http::Response::builder().header("content-type", "application/grpc").body(()).unwrap_or_default();
+                        head.headers_mut().extend(end_of(&Err(Status::new(code::RESOURCE_EXHAUSTED, why))));
+                        let _ = respond.send_response(head, true);
+                        continue;
+                    };
                     let ctx = ctx.clone();
                     tokio::spawn(async move {
                         answer(req, respond, peer, local, ctx).await;
@@ -328,7 +359,7 @@ impl Call {
 
     /// The HTTP request `method path` with the JSON `body`, as this call's client would have sent it: answered by `dispatch`, under the call's key and address. `request_id`: the
     /// name the request goes by, the message's own where it has one.
-    pub async fn ask(&self, method: &str, path: &str, body: &str, request_id: Option<String>) -> std::result::Result<Asked, Status> {
+    pub async fn ask(&self, method: &str, path: &str, body: String, request_id: Option<String>) -> std::result::Result<Asked, Status> {
         let h = Head {
             method: method.to_string(),
             path: path.to_string(),
@@ -350,16 +381,16 @@ impl Call {
             caller: None,
             range: None,
         };
-        let held = held(&self.ctx, self.peer, body.len())?;
-        let mut req = req_held(h, body.as_bytes().to_vec(), Some(held));
-        // (what the operator bounds a body by, it was held to as a message; its JSON is longer than that)
-        req.most = req.most.max(body.len());
-        (req.peer, req.local) = (self.peer, self.local);
+        let (held, len) = (held(&self.ctx, self.peer, body.len())?, body.len());
         let l = logs::of(&self.ctx.rt);
         if l.requests {
-            let rid = answer_id(req.request_id.as_deref(), self.id);
+            let rid = answer_id(h.request_id.as_deref(), self.id);
             logs::say(&self.ctx.rt, &logs::request_line(&rid, method, path, body.as_bytes(), "", l.max_len));
         }
+        let mut req = req_held(h, body.into_bytes(), Some(held));
+        // (what the operator bounds a body by, it was held to as a message; its JSON is longer than that)
+        req.most = req.most.max(len);
+        (req.peer, req.local) = (self.peer, self.local);
         let (piped, rx, gone) = Piped::new();
         let (ctx, id) = (self.ctx.clone(), self.id);
         tokio::task::spawn_blocking(move || dispatch(Box::new(piped), req, &ctx, id));
@@ -369,7 +400,7 @@ impl Call {
     }
 
     /// The JSON a route answers with, where that is all it answers.
-    pub async fn ask_json(&self, method: &str, path: &str, body: &str, request_id: Option<String>) -> std::result::Result<Value, Status> {
+    pub async fn ask_json(&self, method: &str, path: &str, body: String, request_id: Option<String>) -> std::result::Result<Value, Status> {
         let whole = self.ask(method, path, body, request_id).await?.whole().await?;
         let text = String::from_utf8(whole).map_err(|_| Status::new(code::INTERNAL, "the answer is not text"))?;
         json::parse(&text).map_err(|e| Status::new(code::INTERNAL, format!("the answer is not JSON: {e}")))

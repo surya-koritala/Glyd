@@ -2,7 +2,7 @@
 //! the files of its tokenizer, writes each chat's prompt itself, and sends tokens to the worker its policy picks (by load, or by the cache's events).
 
 use super::pb::smg::*;
-use super::reply::{ids, number, strings, Body, Piece, PromptScored, Reply, Scored, Stop};
+use super::reply::{Body, Piece, PromptScored, Reply, Scored, Stop};
 use super::vllm::{abort, named};
 use super::*;
 use std::path::{Path, PathBuf};
@@ -45,13 +45,13 @@ fn completion_of(ctx: &Ctx, r: GenerateRequest) -> std::result::Result<(Body, us
         return Err(Status::invalid("data_parallel_rank: this server is one rank, 0"));
     }
     let mut b = Body::default();
-    b.put("model", Value::from(ctx.name.as_str()));
+    b.text("model", &ctx.name);
     let prompt = match r.input {
         Some(Input::Tokenized(t)) if !t.input_ids.is_empty() => t.input_ids,
         Some(Input::Text(_)) => return Err(Status::unimplemented("a prompt's text is not read here: its tokens are (tokenized), as the gateway sends them")),
         _ => return Err(Status::invalid("a prompt is needed: tokenized input with at least one token")),
     };
-    b.put("prompt", ids(&prompt));
+    b.ids("prompt", &prompt);
     let p = r.sampling_params.unwrap_or_default();
     let or_one = |x: f32| if x == 0.0 { 1.0 } else { x };
     for (k, x) in [
@@ -62,33 +62,33 @@ fn completion_of(ctx: &Ctx, r: GenerateRequest) -> std::result::Result<(Body, us
         ("presence_penalty", p.presence_penalty),
         ("repetition_penalty", or_one(p.repetition_penalty)),
     ] {
-        b.put(k, number(k, x)?);
+        b.float(k, x)?;
     }
-    b.put("top_k", Value::from(u64::from(p.top_k)));
+    b.count("top_k", p.top_k);
     // (none: as many as the context has room for after the prompt as it is run; a prompt that leaves none is refused for its own length)
     let run = p.truncate_prompt_tokens.and_then(|n| usize::try_from(n).ok()).map_or(prompt.len(), |n| prompt.len().min(n));
-    b.put("max_tokens", Value::from(p.max_tokens.map_or(ctx.window.saturating_sub(run).max(1) as u64, u64::from)));
-    b.put("min_tokens", Value::from(u64::from(p.min_tokens)));
+    b.count("max_tokens", p.max_tokens.map_or(ctx.window.saturating_sub(run).max(1) as i64, i64::from));
+    b.count("min_tokens", p.min_tokens);
     let n = (p.n as usize).max(1);
-    b.put("n", Value::from(n as u64));
+    b.count("n", p.n.max(1));
     if !p.stop.is_empty() {
-        b.put("stop", strings(&p.stop));
+        b.strings("stop", &p.stop);
     }
     if !p.stop_token_ids.is_empty() {
-        b.put("stop_token_ids", ids(&p.stop_token_ids));
+        b.ids("stop_token_ids", &p.stop_token_ids);
     }
-    b.put("skip_special_tokens", Value::Bool(p.skip_special_tokens));
-    b.put("ignore_eos", Value::Bool(p.ignore_eos));
-    b.put("include_stop_str_in_output", Value::Bool(p.include_stop_str_in_output));
+    b.flag("skip_special_tokens", p.skip_special_tokens);
+    b.flag("ignore_eos", p.ignore_eos);
+    b.flag("include_stop_str_in_output", p.include_stop_str_in_output);
     b.bias(p.logit_bias.iter().map(|(&t, &x)| (i64::from(t), x)))?;
     for (k, x) in [("logprobs", p.logprobs), ("prompt_logprobs", p.prompt_logprobs), ("truncate_prompt_tokens", p.truncate_prompt_tokens)] {
         if let Some(x) = x {
-            b.put(k, Value::Number(x.to_string()));
+            b.count(k, x);
         }
     }
     // (the seed's word without its sign, as its servicer gives it to vLLM: one number for one seed, and never the -1 that is none)
     if let Some(s) = p.seed {
-        b.put("seed", Value::from(u64::from(s as u32)));
+        b.count("seed", s as u32);
     }
     if let Some(c) = p.constraint {
         use pb::vllm::Form;
@@ -99,14 +99,14 @@ fn completion_of(ctx: &Ctx, r: GenerateRequest) -> std::result::Result<(Body, us
             Constraint::StructuralTag(s) => Form::StructuralTag(s),
             Constraint::JsonObject(x) => Form::JsonObject(x),
             Constraint::Choice(l) => Form::Choice(l),
-        })?;
+        });
         // (the form holds from the first token where the gateway says so; else from where the prompt's own thinking ends)
         if !p.grammar_from_first_token {
-            b.put("reasoning_ended", Value::from("prompt"));
+            b.text("reasoning_ended", "prompt");
         }
     }
     if let Some(s) = r.cache_salt.filter(|s| !s.is_empty()) {
-        b.put("cache_salt", Value::from(s.as_str()));
+        b.text("cache_salt", &s);
     }
     Ok((b, n))
 }
@@ -140,12 +140,12 @@ fn input_of(prompt: &[u32], scored: Option<Vec<Option<PromptScored>>>, most: i32
 /// `Generate`: a message a piece where the request is streamed, and each choice's end in one of its own, which carries the whole reply where it is not.
 async fn generate(call: &Call, (body, count): (Vec<u8>, conns::Held)) -> Done {
     let r: GenerateRequest = read(&body)?;
-    drop((body, count));
+    drop(body);
     let (id, stream) = (named(&r.request_id)?, r.stream);
     let params = r.sampling_params.clone().unwrap_or_default();
     let (listed, of_prompt) = (params.logprobs.unwrap_or(0) != 0, params.prompt_logprobs);
     let (b, n) = completion_of(&call.ctx, r)?;
-    let mut reply = Reply::ask(call, b, n, stream && of_prompt.is_none(), id).await?;
+    let mut reply = Reply::ask(call, b, n, stream && of_prompt.is_none(), id, count).await?;
     let mut prompt: Vec<u32> = Vec::new();
     while let Some(mut p) = reply.next().await? {
         if let Some(ids) = p.prompt.take() {
@@ -195,16 +195,19 @@ async fn embed(call: &Call, body: &[u8]) -> Done {
     let id = named(&r.request_id)?;
     let input =
         r.tokenized.map(|t| t.input_ids).filter(|l| !l.is_empty()).ok_or_else(|| Status::invalid("tokenized input with at least one token is needed"))?;
-    let b =
-        tools::obj(vec![("model", Value::from(call.ctx.name.as_str())), ("input", Value::Array(vec![ids(&input)])), ("encoding_format", Value::from("float"))]);
-    let v = call.ask_json("POST", "/v1/embeddings", &json::to_compact(&b), id).await?;
+    let n = input.len() as u32;
+    let mut b = Body::default();
+    b.text("model", &call.ctx.name);
+    b.lists_of_ids("input", &[pb::TokenIds { ids: input }]);
+    b.text("encoding_format", "float");
+    let v = call.ask_json("POST", "/v1/embeddings", b.json(), id).await?;
     let embedding: Vec<f32> = v
         .get("data")
         .and_then(Value::as_array)
         .and_then(|d| d.first()?.get("embedding")?.as_array())
         .map(|l| l.iter().filter_map(|x| if let Value::Number(n) = x { n.parse().ok() } else { None }).collect())
         .ok_or_else(|| Status::new(code::INTERNAL, "the answer has no embedding"))?;
-    call.say(&EmbedResponse { embedding_dim: embedding.len() as u32, embedding, prompt_tokens: input.len() as u32 }).await
+    call.say(&EmbedResponse { embedding_dim: embedding.len() as u32, embedding, prompt_tokens: n }).await
 }
 
 /// A JSON file of the model's directory; null where there is none, or it is not one.
@@ -220,7 +223,7 @@ async fn model_info(call: &Call) -> Done {
         tokio::task::spawn_blocking(move || (config_of(dir.as_deref(), "config.json"), config_of(dir.as_deref(), "generation_config.json")))
             .await
             .map_err(|e| Status::new(code::INTERNAL, e.to_string()))?;
-    let told = call.ask_json("GET", "/v1/glyd/info", "", None).await?;
+    let told = call.ask_json("GET", "/v1/glyd/info", String::new(), None).await?;
     let at = |k: &str| config.get(k).or_else(|| config.get("text_config").and_then(|t| t.get(k)));
     let number = |v: Option<&Value>| v.and_then(Value::as_i64).and_then(|x| i32::try_from(x).ok());
     let eos = generation.get("eos_token_id").or_else(|| at("eos_token_id"));
@@ -399,6 +402,10 @@ async fn events(call: &Call, r: SubscribeRequest) -> Done {
     if rt.kv_events.is_none() {
         return Err(Status::unimplemented("the cache's events are off: start the server with GLYD_ENGINE_KV_EVENTS=1"));
     }
+    static READING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(crate::kv_zmq::MAX_SUBSCRIBERS);
+    let _place = READING.try_acquire().map_err(|_| {
+        Status::new(code::RESOURCE_EXHAUSTED, format!("{} subscribers read the cache's events: as many as the server serves", crate::kv_zmq::MAX_SUBSCRIBERS))
+    })?;
     let mut after = r.start_sequence_number.saturating_sub(1);
     loop {
         call.there()?;

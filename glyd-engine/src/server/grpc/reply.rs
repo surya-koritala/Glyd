@@ -3,72 +3,123 @@
 
 use super::*;
 
-/// A JSON number of a message's `float`: the shortest that reads back as it. A client's infinity or NaN is no value of any field.
-pub(super) fn number(name: &str, x: f32) -> std::result::Result<Value, Status> {
+/// `x` as it is written in JSON, the shortest that reads back as it. A client's infinity or NaN is no value of any field.
+fn number(name: &str, x: f32) -> std::result::Result<String, Status> {
     if !x.is_finite() {
         return Err(Status::invalid(format!("{name} must be a finite number, not {x}")));
     }
-    Ok(Value::Number(format!("{x}")))
+    Ok(x.to_string())
 }
 
-pub(super) fn ids(l: &[u32]) -> Value {
-    Value::Array(l.iter().map(|&t| Value::from(u64::from(t))).collect())
-}
-
-pub(super) fn strings(l: &[String]) -> Value {
-    Value::Array(l.iter().map(|s| Value::from(s.as_str())).collect())
-}
-
-/// A request's body for `/v1/completions`, field by field.
+/// A request's body for `/v1/completions`, written as JSON's text a field at a time: a long prompt of ids is never a parsed value for each here, which its message's bytes would
+/// not have been counted for (`dispatch` counts them before it parses them: `json_hold`).
 #[derive(Default)]
-pub(super) struct Body(pub Vec<(String, Value)>);
+pub(super) struct Body {
+    text: String,
+    names: Vec<&'static str>,
+}
 
 impl Body {
-    pub fn put(&mut self, k: &str, v: Value) {
-        self.0.push((k.to_string(), v));
+    /// `k`, its value to be written after it.
+    fn name(&mut self, k: &'static str) -> &mut String {
+        self.names.push(k);
+        self.text.push(if self.text.is_empty() { '{' } else { ',' });
+        self.text.push_str(&jstr(k));
+        self.text.push(':');
+        &mut self.text
+    }
+
+    pub fn text(&mut self, k: &'static str, x: &str) {
+        let x = jstr(x);
+        self.name(k).push_str(&x);
+    }
+
+    pub fn flag(&mut self, k: &'static str, x: bool) {
+        self.name(k).push_str(if x { "true" } else { "false" });
+    }
+
+    pub fn count(&mut self, k: &'static str, x: impl Into<i64>) {
+        let x: i64 = x.into();
+        self.name(k).push_str(&x.to_string());
+    }
+
+    pub fn float(&mut self, k: &'static str, x: f32) -> Done {
+        let x = number(k, x)?;
+        self.name(k).push_str(&x);
+        Ok(())
     }
 
     /// `k` where the message sets it.
-    pub fn float(&mut self, k: &str, x: Option<f32>) -> Done {
-        if let Some(x) = x {
-            self.put(k, number(k, x)?);
-        }
-        Ok(())
+    pub fn some_float(&mut self, k: &'static str, x: Option<f32>) -> Done {
+        x.map_or(Ok(()), |x| self.float(k, x))
+    }
+
+    pub fn ids(&mut self, k: &'static str, l: &[u32]) {
+        let to = self.name(k);
+        list(to, l, |to, t| to.push_str(&t.to_string()));
+    }
+
+    pub fn lists_of_ids(&mut self, k: &'static str, l: &[pb::TokenIds]) {
+        let to = self.name(k);
+        list(to, l, |to, w| list(to, &w.ids, |to, t| to.push_str(&t.to_string())));
+    }
+
+    pub fn strings(&mut self, k: &'static str, l: &[String]) {
+        let to = self.name(k);
+        list(to, l, |to, s| to.push_str(&jstr(s)));
     }
 
     /// Added to every token's score by its id.
     pub fn bias(&mut self, of: impl Iterator<Item = (i64, f32)>) -> Done {
-        let each: Vec<(String, Value)> = of.map(|(t, x)| Ok((t.to_string(), number("logit_bias", x)?))).collect::<std::result::Result<_, Status>>()?;
+        let each: Vec<String> = of.map(|(t, x)| Ok(format!("\"{t}\":{}", number("logit_bias", x)?))).collect::<std::result::Result<_, Status>>()?;
         if !each.is_empty() {
-            self.put("logit_bias", Value::Object(each));
+            self.name("logit_bias").push_str(&format!("{{{}}}", each.join(",")));
         }
         Ok(())
     }
 
-    /// The form the reply is held to. `json` is a schema's text.
-    pub fn form(&mut self, f: pb::vllm::Form) -> Done {
+    /// The form the reply is held to. A schema goes as its text, which the completion reads.
+    pub fn form(&mut self, f: pb::vllm::Form) {
         use pb::vllm::Form;
-        let one = match f {
-            Form::Json(s) => ("json", json::parse(&s).map_err(|e| Status::invalid(format!("the JSON schema is not JSON: {e}")))?),
-            Form::Regex(s) => ("regex", Value::from(s.as_str())),
-            Form::Choice(c) => ("choice", strings(&c.choices)),
-            Form::Grammar(s) => ("grammar", Value::from(s.as_str())),
-            Form::JsonObject(true) => ("json_object", Value::Bool(true)),
+        let (k, x) = match f {
+            Form::Json(s) => ("json", jstr(&s)),
+            Form::Regex(s) => ("regex", jstr(&s)),
+            Form::Choice(c) => {
+                let mut l = String::new();
+                list(&mut l, &c.choices, |to, s| to.push_str(&jstr(s)));
+                ("choice", l)
+            }
+            Form::Grammar(s) => ("grammar", jstr(&s)),
+            Form::JsonObject(true) => ("json_object", "true".to_string()),
             // (a form that is said not to be asked for)
-            Form::JsonObject(false) => return Ok(()),
-            Form::StructuralTag(s) => ("structural_tag", Value::from(s.as_str())),
+            Form::JsonObject(false) => return,
+            Form::StructuralTag(s) => ("structural_tag", jstr(&s)),
         };
-        self.put("structured_outputs", tools::obj(vec![one]));
-        Ok(())
+        self.name("structured_outputs").push_str(&format!("{{\"{k}\":{x}}}"));
     }
 
     pub fn has(&self, k: &str) -> bool {
-        self.0.iter().any(|(n, _)| n == k)
+        self.names.contains(&k)
     }
 
-    pub fn json(self) -> String {
-        json::to_compact(&Value::Object(self.0))
+    pub fn json(mut self) -> String {
+        self.text.push(if self.text.is_empty() { '{' } else { '}' });
+        if self.text == "{" {
+            self.text.push('}');
+        }
+        self.text
     }
+}
+
+fn list<T>(to: &mut String, l: &[T], one: impl Fn(&mut String, &T)) {
+    to.push('[');
+    for (i, x) in l.iter().enumerate() {
+        if i > 0 {
+            to.push(',');
+        }
+        one(to, x);
+    }
+    to.push(']');
 }
 
 /// A token of the reply with what is said of it.
@@ -133,11 +184,11 @@ fn small(v: &Value) -> Option<u32> {
     v.as_u64().and_then(|x| u32::try_from(x).ok())
 }
 
-fn list(v: Option<&Value>) -> &[Value] {
+fn items(v: Option<&Value>) -> &[Value] {
     v.and_then(Value::as_array).unwrap_or(&[])
 }
 
-fn floats(v: &Value) -> f32 {
+fn float(v: &Value) -> f32 {
     match v {
         Value::Number(n) => n.parse().unwrap_or(f32::NEG_INFINITY),
         _ => f32::NEG_INFINITY,
@@ -162,14 +213,14 @@ fn usage_of(v: &Value) -> Option<Usage> {
 /// The scores a choice's `logprobs` and `token_ranks` hold.
 fn scored_of(c: &Value) -> Vec<Scored> {
     let Some(l) = c.get("logprobs").filter(|l| l.as_object().is_some()) else { return Vec::new() };
-    let (tops, ranks) = (list(l.get("top_logprobs")), list(c.get("token_ranks")));
-    list(l.get("token_logprobs"))
+    let (tops, ranks) = (items(l.get("top_logprobs")), items(c.get("token_ranks")));
+    items(l.get("token_logprobs"))
         .iter()
         .enumerate()
         .map(|(i, x)| Scored {
-            logprob: floats(x),
+            logprob: float(x),
             rank: ranks.get(i).and_then(small).unwrap_or(1),
-            top: tops.get(i).and_then(Value::as_object).unwrap_or(&[]).iter().filter_map(|(k, x)| Some((named(k)?, floats(x)))).collect(),
+            top: tops.get(i).and_then(Value::as_object).unwrap_or(&[]).iter().filter_map(|(k, x)| Some((named(k)?, float(x)))).collect(),
         })
         .collect()
 }
@@ -179,7 +230,7 @@ fn prompt_scored_of(c: &Value, ids: &[u32]) -> Option<Vec<Option<PromptScored>>>
     let l = c.get("prompt_logprobs")?.as_array()?;
     let one = |(i, at): (usize, &Value)| {
         let mut top: Vec<(u32, f32, u32)> =
-            at.as_object()?.iter().filter_map(|(k, e)| Some((k.parse().ok()?, e.get("logprob").map(floats)?, e.get("rank").and_then(small)?))).collect();
+            at.as_object()?.iter().filter_map(|(k, e)| Some((k.parse().ok()?, e.get("logprob").map(float)?, e.get("rank").and_then(small)?))).collect();
         let own = *top.iter().find(|t| Some(&t.0) == ids.get(i))?;
         top.sort_by_key(|t| t.2);
         Some(PromptScored { logprob: own.1, rank: own.2, top })
@@ -188,7 +239,7 @@ fn prompt_scored_of(c: &Value, ids: &[u32]) -> Option<Vec<Option<PromptScored>>>
 }
 
 fn piece_of(c: &Value) -> Piece {
-    let ids: Vec<u32> = list(c.get("token_ids")).iter().filter_map(small).collect();
+    let ids: Vec<u32> = items(c.get("token_ids")).iter().filter_map(small).collect();
     let finish = c.get("finish_reason").and_then(Value::as_str).map(|r| Finish {
         reason: r.to_string(),
         stop: match c.get("stop_reason") {
@@ -224,21 +275,30 @@ pub(super) struct Reply {
 }
 
 impl Reply {
-    /// Asks for the completion `body` (as `Body` made it, `n` choices), streamed where `stream`: the ids of its tokens and its usage are asked for with it.
-    pub async fn ask(call: &Call, mut body: Body, n: usize, stream: bool, request_id: Option<String>) -> std::result::Result<Reply, Status> {
+    /// Asks for the completion `body` (as `Body` made it, `n` choices), streamed where `stream`: the ids of its tokens and its usage are asked for with it. `count`: the message's
+    /// share of the bodies held, let go once the body made of it is counted in its place.
+    pub async fn ask(
+        call: &Call,
+        mut body: Body,
+        n: usize,
+        stream: bool,
+        request_id: Option<String>,
+        count: conns::Held,
+    ) -> std::result::Result<Reply, Status> {
         let scores = body.has("logprobs");
         for k in ["return_token_ids", "return_tokens_as_token_ids"] {
-            body.put(k, Value::Bool(true));
+            body.flag(k, true);
         }
         if stream {
-            body.put("stream", Value::Bool(true));
-            body.put("stream_options", tools::obj(vec![("include_usage", Value::Bool(true))]));
+            body.flag("stream", true);
+            body.name("stream_options").push_str(r#"{"include_usage":true}"#);
         }
         // (the name its client ends it by: the completion's own, and with it the log's)
         if let Some(id) = &request_id {
-            body.put("request_id", Value::from(id.as_str()));
+            body.text("request_id", id);
         }
-        let asked = call.ask("POST", "/v1/completions", &body.json(), request_id).await?;
+        let asked = call.ask("POST", "/v1/completions", body.json(), request_id).await?;
+        drop(count);
         let mut r =
             Reply { asked: None, scores, waiting: vec![Default::default(); n.max(1)], ready: Default::default(), open: n.max(1), last: None, usage: None };
         if stream && asked.status == 200 {
@@ -257,7 +317,7 @@ impl Reply {
         if let Some(u) = usage_of(v) {
             self.usage = Some(u);
         }
-        for c in list(v.get("choices")) {
+        for c in items(v.get("choices")) {
             let mut p = piece_of(c);
             let Some((ids, scored)) = self.waiting.get_mut(p.index as usize) else { continue };
             if self.scores {

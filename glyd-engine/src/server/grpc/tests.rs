@@ -390,6 +390,33 @@ fn the_health_service_says_the_drain() {
     });
 }
 
+/// Watches of the health need no key, so they hold nothing: a connection has a few, and one that has nothing else is closed where the listener needs its place.
+#[test]
+fn a_connection_that_only_watches_gives_way() {
+    let f = served(Fake::new(64, 32), Some("k"), true, crate::runtime::context::Context::new());
+    run_it(async {
+        let mut c = connect(f.grpc).await;
+        let mut open = Vec::new();
+        for i in 0..WATCHES + 2 {
+            std::future::poll_fn(|cx| c.poll_ready(cx)).await.unwrap();
+            let (answer, mut out) = c.send_request(request(f.grpc, &WATCH[1..], &[]), false).unwrap();
+            let _ = out.send_data(framed(&health::Request::default()), true);
+            let head = answer.await.unwrap();
+            let refused = head.headers().get("grpc-status").map(|s| s.to_str().unwrap().to_string());
+            assert_eq!(refused.as_deref(), (i >= WATCHES).then_some("8"), "watch {i}");
+            open.push((head, out));
+        }
+        // (with one place a listener of one, the next connection takes it from the one that only watches)
+        let of = Arc::new(Open::default());
+        let watch = OpenCall::new(&of, true).unwrap();
+        assert_eq!((of.calls.load(Ordering::SeqCst), of.watches.load(Ordering::SeqCst)), (0, 1), "a watch is no work");
+        let work = OpenCall::new(&of, false).unwrap();
+        assert_eq!(of.calls.load(Ordering::SeqCst), 1);
+        drop((watch, work));
+        assert_eq!((of.calls.load(Ordering::SeqCst), of.watches.load(Ordering::SeqCst)), (0, 0));
+    });
+}
+
 /// What `Control` says of the server, and what it refuses to do to it.
 #[test]
 fn control_says_what_is_served_and_changes_nothing() {
