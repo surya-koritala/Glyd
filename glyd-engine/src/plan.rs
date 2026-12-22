@@ -10213,6 +10213,25 @@ mod tests {
         crate::sizes::Table { rows }
     }
 
+    /// A plan's JSON has the fields and the values of the file `the_plans_are_the_recorded_ones` holds it to: three of its cases, planned in a moment, so that
+    /// a field added to the plan and not to the file is seen before a merge (the whole file takes minutes and is held after one).
+    #[test]
+    fn a_plan_has_the_fields_of_the_recorded_ones() {
+        let want: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&fixture("plans_p2a.json")).unwrap();
+        let dir = model_dir("p2a-few", "dense-64l", &with_rope(DENSE_64L));
+        if let Some(t) = released_tensors("dense-64l") {
+            header_only_checkpoint(&dir, &t);
+        }
+        let model = format!("{}:penguin", dir.to_str().unwrap());
+        for more in [&[][..], &["--users", "4"], &["--context", "8192"]] {
+            let words = [&["fit", &model, "--machine", "rtx4080s"], more].concat();
+            let plan = planned(&args(&words)).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+            let said: serde_json::Value = serde_json::from_str(&plan.json("dense-64l")).unwrap();
+            let case = format!("dense-64l rtx4080s penguin {}", more.join(" "));
+            assert_eq!(Some(&said), want.get(case.trim_end()), "{case}");
+        }
+    }
+
     /// A snapshot of the planner's own plans (tests/fixtures/plans_p2a.json): each family's fixture, on every preset, at every level this build has, alone and
     /// with --users 4, --context 8192 and 131072; the plan `run` loads, or its refusal in its words. It holds the planner to what it made when the file was last
     /// written, so a change in a plan is seen; it does not compare the planner with any other (the file began as the plans of the per-path planners this one
@@ -10224,7 +10243,8 @@ mod tests {
     /// DeepSeek-V4's DSpark releases, DeepSeek-V4-Flash-DSpark and DeepSeek-V4-Pro-DSpark, the model with its drafter, from their recorded headers.
     /// Written anew 2026-12-10 for Intern-S2-Mobius's plans alone: its banks of experts in the expert cache, each once, where the GPU does not hold them;
     /// and 2026-12-11 for granite-swash-3b-a600m's hummingbird plans alone (#429: its experts' level, refused before as the dense level's); and
-    /// (2026-12-11) Qwen4-35B-A3B on the L4 at its block levels, served to 4 and to 8 at 4,096 tokens (#1076: the case `serve` refused after its load).
+    /// (2026-12-11) Qwen4-35B-A3B on the L4 at its block levels, served to 4 and to 8 at 4,096 tokens (#1076: the case `serve` refused after its load);
+    /// and 2026-12-22 for the field that says NCCL gathers the slices (`Spread::nccl`, #193), false in every plan of the file.
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {
