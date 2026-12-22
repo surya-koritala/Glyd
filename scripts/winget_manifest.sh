@@ -35,6 +35,9 @@ sha=$(awk -v f="$zip" '$2 == f { print $1 }' "$tmp/SHA256SUMS-engine")
 printf '%s' "$sha" | grep -qE '^[0-9a-f]{64}$' || die "SHA256SUMS-engine of v$v does not list $zip"
 sha=$(printf '%s' "$sha" | tr 'a-f' 'A-F')
 
+# (the GPUs that release runs on: Turing's from the one after 0.41)
+case $v in 0.[0-9].* | 0.[123][0-9].* | 0.40.* | 0.41.*) gpus=Ampere ;; *) gpus=Turing ;; esac
+
 dir=$out/manifests/g/Glyd/Glyd/$v
 mkdir -p "$dir"
 top() {
@@ -82,7 +85,7 @@ License: Apache-2.0
 LicenseUrl: $REPO/blob/v$v/LICENSE
 ShortDescription: Compressed LLM inference for NVIDIA GPUs, and lossless file compression, in one program.
 Description: |-
-  glyd runs open large language models on an NVIDIA GPU (Turing or newer, driver 535 or newer) with their weights compressed, losslessly or at a
+  glyd runs open large language models on an NVIDIA GPU ($gpus or newer, driver 535 or newer) with their weights compressed, losslessly or at a
   level you choose: glyd run for a chat, glyd serve for an OpenAI-compatible API, glyd doctor to check the machine. It also compresses files.
   The program is not code-signed; the release's files are signed with Sigstore by the workflow that built them.
 Moniker: glyd
