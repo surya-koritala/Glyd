@@ -278,6 +278,7 @@ fn the_plan_counts_locked_bytes_and_the_page_cache_by_load_mode() {
         cuts: vec![],
         devices: vec![0],
         across: false,
+        nccl: false,
         coded: false,
         twelve: false,
         places: vec![8],

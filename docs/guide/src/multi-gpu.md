@@ -34,6 +34,12 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
 - GPUs that do not reach each other directly (many GeForce cards) can still put every layer across them: the slices are
   gathered through pinned memory of the computer that every GPU maps, with the same kernels. The planner does not choose
   that yet (it cuts such a machine's model into stages); a development build's `GLYD_TP=1` asks for it.
+- `--collectives nccl` puts every layer across the GPUs, whether or not they reach each other, and gathers the slices with NVIDIA's NCCL in place of
+  Glyd's own kernels. It opens the computer's `libnccl.so.2` as it starts (Ubuntu, with NVIDIA's CUDA repository: `apt install libnccl2`); Glyd ships
+  none, and refuses with that advice where there is none. It counts for a model no one GPU holds, of a family whose loader slices its matrices; `fit
+  MODEL --collectives nccl` shows the plan. NCCL takes about 0.2 GB of each GPU, which the plan sets aside. Run on four L40S cards that do not reach
+  each other: the random models of Kimi-K3 (two GPUs only), GLM-5.3-Flash, DeepSeek-V4, the described layers, Hunyuan and Inkling 2 gave the one-GPU
+  run's logits to the bit on two and four GPUs, and Qwen3.6-35B-A3B at penguin served four users at once, each reply the reply alone.
 - What has run where: every layer across GPUs over both paths, and for the families whose loaders slice their matrices
   (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, the described layers, Hunyuan, Inkling 2 and Muse Spark), is held on one GPU with
   virtual devices (two places of the group on GPU 0, each its own thread), every logit the one-GPU run's to the bit. On
@@ -66,7 +72,7 @@ On one 24 GB card the same model is whole, and `fit` says the other card holds n
 `fit --json` has the same as `placement_gpus`. To plan for a machine you do not have, describe it in a file and give it to
 `--machine`; `"peer"` says whether its GPUs reach each other directly (peer access). Where the file does not say, datacenter
 GPUs (A100, H100, B200) do and every other card (GeForce, L4, workstation cards) does not: such a machine's model is cut into
-stages and never put across the GPUs.
+stages, and put across the GPUs only with `--collectives nccl`.
 
 ```json
 {"name": "two 4090s", "ram_free_gib": 120, "peer": false,

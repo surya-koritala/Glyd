@@ -780,6 +780,32 @@ fn a_machine_of_several_gpus_is_one_placement() {
         "{sp:?}"
     );
     stages_fit(&lp, &m);
+    // (`--collectives nccl`, #193: every layer across the same four, which do not reach each other, the memory NCCL takes set aside and its time counted; the
+    // command says it, and a pod's image has none; a model one GPU holds stays on it, and layers cut by hand are not across)
+    {
+        let nccl = |name: &str, more: &[&str]| {
+            let model = format!("{name}:penguin");
+            planned(&args(&[&["fit", &model, "--machine", &l4, "--collectives", "nccl"], more].concat()))
+        };
+        let f = nccl(&q27, &[]).unwrap();
+        let c = f.plan.chosen.as_ref().unwrap();
+        let sp = c.load.as_ref().unwrap().spread.as_ref().unwrap();
+        assert!(sp.across && sp.nccl && sp.cuts.is_empty() && sp.devices == [0, 1, 2, 3], "{sp:?}");
+        let text = placement_text(Some(c), &f.machine, f.shape.layers);
+        assert!(text.contains("a slice of every layer (1/4 of the rows") && text.contains("gathered on every GPU by NCCL"), "{text}");
+        let l = Launch::of(&q27, c, &f.machine).unwrap();
+        assert!(l.serve.unwrap().ends_with(" --devices 0,1,2,3 --collectives nccl") && l.helm.is_none());
+        let mut own = c.load.clone().unwrap();
+        own.spread.as_mut().unwrap().nccl = false;
+        let (with, without) = (speed_of(&f.shape, &f.machine, 0, c.load.as_ref().unwrap()), speed_of(&f.shape, &f.machine, 0, &own));
+        assert!((1.0 / with - 1.0 / without - crate::nccl::step_s(f.shape.layers, 4)).abs() < 1e-9, "{with} {without}");
+        let one = nccl(&q9, &[]).unwrap().plan.chosen.unwrap().load.unwrap().spread.unwrap();
+        assert!(!one.across && !one.nccl && one.devices.len() == 1, "{one:?}");
+        let why = |f: crate::ui::Done<Planned>| f.map_or_else(|r| r.what, |f| f.refusal.map(|r| r.what).unwrap_or_default());
+        assert!(why(nccl(&q27, &["--split", "20", "--devices", "0,1"])).contains("--split cuts the layers"));
+        let mpi = fit_report(&args(&["fit", &q27, "--machine", &l4, "--collectives", "mpi"])).err().unwrap();
+        assert!(mpi.what.contains("own or nccl"), "{}", mpi.what);
+    }
     let (_, parts, _, _) = plan(&q27, "8xh100");
     assert!(whole_on_one(&parts) && parts.iter().filter(|p| p.holds == Holds::Nothing).count() == 7);
     // (GLM-5.3-Flash's experts, about 12 GB: on one 24 GB card)

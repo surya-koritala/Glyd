@@ -21,6 +21,8 @@ Flags:
 .br
 \-\-chat\-template FILE
 .br
+\-\-collectives WHICH
+.br
 \-\-context N
 .br
 \-\-device WHERE
@@ -123,6 +125,8 @@ Flags:
 \-\-chat\-template FILE
 .br
 \-\-chat\-template\-kwargs JSON
+.br
+\-\-collectives WHICH
 .br
 \-\-config FILE
 .br
@@ -661,6 +665,8 @@ Flags:
 .br
 \-\-cluster SPEC
 .br
+\-\-collectives WHICH
+.br
 \-\-context N
 .br
 \-\-device WHERE
@@ -1012,6 +1018,8 @@ Flags:
 .br
 \-\-chat\-template\-kwargs JSON
 .br
+\-\-collectives WHICH
+.br
 \-\-context N
 .br
 \-\-device WHERE
@@ -1179,6 +1187,9 @@ default arguments for the chat template, a JSON object ({"enable_thinking": fals
 .TP
 .B \-\-cluster SPEC
 plan for the machines of a glyd cluster before they are joined: each machine's free GPU memory in GiB, with its free computer memory after a colon where known (16,16,24 or 16:32,24:64); each machine's layers and bytes are printed
+.TP
+.B \-\-collectives WHICH
+for a model no one GPU holds: nccl puts every layer across the GPUs of this computer and gathers their slices with NVIDIA's NCCL (libnccl.so.2, found when asked for; glyd ships none); own leaves how the model is spread to the plan, and its gathers are glyd's own
 .TP
 .B \-\-config FILE
 the config file to read in place of the default one (docs/config.md); none reads no file

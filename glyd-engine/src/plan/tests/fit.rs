@@ -603,6 +603,7 @@ fn the_ladder_takes_its_steps_in_order_and_prices_them() {
         cuts: vec![],
         devices: vec![0],
         across: false,
+        nccl: false,
         coded: false,
         twelve: false,
         places: vec![26],
