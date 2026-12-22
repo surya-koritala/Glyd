@@ -61,7 +61,7 @@ Released and not there yet are listed apart. What has only run on one GPU, or ne
 - Operating: a Helm chart (one GPU node has run it; the autoscaler and several replicas have not), Prometheus metrics with a dashboard and
   alerts, traces, and SBOMs in SPDX and CycloneDX. `glyd cluster` (one model over several machines) is experimental.
 - For other programs: a Rust API and a C library (`glyd-engine-c`, ABI 1).
-- Hardware: NVIDIA Ampere to Blackwell on Linux x86_64, driver R535 or newer; Linux aarch64 built, not measured; Windows x86_64 in preview;
+- Hardware: NVIDIA Turing to Blackwell on Linux x86_64, driver R535 or newer; Linux aarch64 built, not measured; Windows x86_64 in preview;
   AMD RDNA 3 and 4 as a development build (`GLYD_HIP=1`); Apple silicon by Metal for dense models at penguin;
   other models there, and CPU-only machines, on the CPU backend.
 - Proof: real releases are checked on one RTX 4080 SUPER (16 GB) and an L4 (24 GB), with the records under `benchmarks/gpu/`; larger models rest
@@ -352,7 +352,7 @@ Extend the unified runtime to AMD GPUs (RDNA 3/4, Strix Halo, CDNA 3/4 MI300X/MI
 - [ ] V1 AMD RDNA 3/4 and Strix Halo: a beta first, then speed ([#184](https://github.com/surya-koritala/Glyd/issues/184))
 - [ ] V2 AMD CDNA 3/4 (MI300X, MI325X, MI355X) ([#185](https://github.com/surya-koritala/Glyd/issues/185))
 - [ ] V8b AMD kernel libraries where they are faster: hipBLASLt, aiter, composable_kernel ([#447](https://github.com/surya-koritala/Glyd/issues/447))
-- [ ] V5 NVIDIA Turing (sm_75): fp16 paths ([#190](https://github.com/surya-koritala/Glyd/issues/190))
+- [x] V5 NVIDIA Turing (sm_75): fp16 paths ([#190](https://github.com/surya-koritala/Glyd/issues/190))
 
 Gate: Per device (NVIDIA T4; AMD RX 7900 XTX, RX 9070 XT, Strix Halo, MI300X), the fitting M3 subset passes KL within the per-level threshold against the CUDA run with committed `benchmarks/` records; `P7b` downloads signed backend bundles cleanly.
 

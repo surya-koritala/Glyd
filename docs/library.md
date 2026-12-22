@@ -10,7 +10,7 @@ Two programs do every step below and exit 0 where it all held: [`glyd-engine/exa
 
 ## Building
 
-The engine needs an NVIDIA GPU of the Ampere generation or newer at run time, and its CUDA kernels are compiled into it when it is built: build on
+The engine needs an NVIDIA GPU of the Turing generation (compute capability 7.5) or newer at run time, and its CUDA kernels are compiled into it when it is built: build on
 a computer with the CUDA toolkit (`nvcc` on `PATH`, or `NVCC` or `CUDA_HOME` set). Without one the build succeeds and says
 `built without its CUDA kernels`, and such a library refuses to load a model. `GLYD_ENGINE_ARCHS=89` builds for one architecture (here an
 RTX 40 series card) instead of all of them, which is faster. Nothing of CUDA is linked: the driver is loaded when a model is opened.

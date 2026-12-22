@@ -69,19 +69,45 @@ __device__ __noinline__ float4 glyd_mma_bf16(float4 c, uint4 a, uint2 b) {
     return make_float4(s[0], s[1], s[2], s[3]);
 }
 
-// c += a (16x16 bf16, row) b (16x8 bf16, col), fp32 sums: on the tensor cores with the operands as fp16, where fp16 holds them. A tile with a value of 2^16 or
-// more (past fp16's end), or whose a or b has none of 2^-10 or more (fp16's steps of 2^-24 would show in it), is `glyd_mma_bf16`'s. In a tile fp16 takes, an
-// operand is off by 2^-25 at most, 2^-15 of the largest beside it; a bf16 itself is a value rounded to 2^-9 of it.
+// c += a (16x16 bf16, row) b (16x8 bf16, col), fp32 sums, where a tile holds values that fp16 does not take as they are (`glyd_mma_fp16`). A sum is of a's row and b's
+// column alone, so the row and the column alone say how it is made: a row or a column fp16 does not hold is one with a value of 2^16 or more (past fp16's end), or one
+// that is not all zeros and has no value of 2^-16 or more (fp16's steps of 2^-24 would show in it); a sum of one is `glyd_mma_bf16`'s, every other the tensor cores'.
+// No row's bits then turn on the rows that share its tile: a sequence says the same whatever runs beside it and wherever its passes were cut.
+__device__ __noinline__ float4 glyd_mma_tile(float4 c, uint4 a, uint2 b) {
+    constexpr uint32_t MAG = 0x7FFF7FFFu, TOP = 0x80008000u, END = 0x38803880u, SEEN = 0x48804880u;  // (0x8000 less 2^16, 0x4780, and less 2^-16, 0x3780)
+    // (a bit for each four lanes: lanes 4 r to 4 r + 3 hold rows r and r + 8 of a, and column r of b)
+    const auto held = [](uint32_t m) { return (m | m >> 1 | m >> 2 | m >> 3) & 0x11111111u; };
+    const auto bad = [&](uint32_t u, uint32_t v) {
+        const uint32_t x = u & MAG, y = v & MAG;
+        const uint32_t past = __ballot_sync(0xffffffffu, (((x + END) | (y + END)) & TOP) != 0);
+        const uint32_t seen = __ballot_sync(0xffffffffu, (((x + SEEN) | (y + SEEN)) & TOP) != 0);
+        const uint32_t some = __ballot_sync(0xffffffffu, (x | y) != 0);
+        return held(past) | (held(some) & ~held(seen));
+    };
+    const uint32_t r0 = bad(a.x, a.z), r8 = bad(a.y, a.w), cs = bad(b.x, b.y);
+    float h[4] = {c.x, c.y, c.z, c.w};
+    glyd_mma16816h(h, glyd_fp16x2(a.x), glyd_fp16x2(a.y), glyd_fp16x2(a.z), glyd_fp16x2(a.w), glyd_fp16x2(b.x), glyd_fp16x2(b.y));
+    if (!(r0 | r8 | cs)) return make_float4(h[0], h[1], h[2], h[3]);
+    const float4 f = glyd_mma_bf16(c, a, b);
+    const int lane = GLYD_LANE(), row = lane & 28, col = (lane & 3) * 8;  // (the bits of its rows, and of the first of its two columns)
+    const bool t0 = r0 >> row & 1, t8 = r8 >> row & 1, c0 = cs >> col & 1, c1 = cs >> (col + 4) & 1;
+    return make_float4(t0 | c0 ? f.x : h[0], t0 | c1 ? f.y : h[1], t8 | c0 ? f.z : h[2], t8 | c1 ? f.w : h[3]);
+}
+
+// c += a (16x16 bf16, row) b (16x8 bf16, col), fp32 sums: on the tensor cores with the operands as fp16. A tile whose every value is zero or from 2^-16 to 2^16 goes
+// straight there; one with any other is `glyd_mma_tile`'s, which makes the same sums of every row and column fp16 holds. There an operand is off by 2^-25 at most, 2^-9
+// of the largest beside it in its row; a bf16 itself is a value rounded to 2^-9 of it.
 __device__ __forceinline__ void glyd_mma_fp16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
     // (a half's magnitude, a bf16's bits without its sign, plus 0x8000 - LIMIT has its top bit set from LIMIT on, and carries into no other half)
-    constexpr uint32_t MAG = 0x7FFF7FFFu, TOP = 0x80008000u, END = 0x38803880u, SEEN = 0x45804580u;  // (0x8000 less 2^16, 0x4780, and less 2^-10, 0x3A80)
-    const uint32_t m0 = a[0] & MAG, m1 = a[1] & MAG, m2 = a[2] & MAG, m3 = a[3] & MAG, n0 = b0 & MAG, n1 = b1 & MAG;
-    const uint32_t past = (m0 + END) | (m1 + END) | (m2 + END) | (m3 + END) | (n0 + END) | (n1 + END);
-    const uint32_t as = (m0 + SEEN) | (m1 + SEEN) | (m2 + SEEN) | (m3 + SEEN), bs = (n0 + SEEN) | (n1 + SEEN);
-    if (!__any_sync(0xffffffffu, (past & TOP) != 0) && __any_sync(0xffffffffu, (as & TOP) != 0) && __any_sync(0xffffffffu, (bs & TOP) != 0)) {
+    constexpr uint32_t MAG = 0x7FFF7FFFu, TOP = 0x80008000u, END = 0x38803880u, SEEN = 0x48804880u, SOME = 0x7FFF7FFFu;
+    const auto odd = [](uint32_t w) {
+        const uint32_t m = w & MAG;
+        return ((m + SOME) & ~(m + SEEN)) | (m + END);
+    };
+    if (!__any_sync(0xffffffffu, ((odd(a[0]) | odd(a[1]) | odd(a[2]) | odd(a[3]) | odd(b0) | odd(b1)) & TOP) != 0)) {
         glyd_mma16816h(c, glyd_fp16x2(a[0]), glyd_fp16x2(a[1]), glyd_fp16x2(a[2]), glyd_fp16x2(a[3]), glyd_fp16x2(b0), glyd_fp16x2(b1));
     } else {
-        const float4 r = glyd_mma_bf16(make_float4(c[0], c[1], c[2], c[3]), make_uint4(a[0], a[1], a[2], a[3]), make_uint2(b0, b1));
+        const float4 r = glyd_mma_tile(make_float4(c[0], c[1], c[2], c[3]), make_uint4(a[0], a[1], a[2], a[3]), make_uint2(b0, b1));
         c[0] = r.x, c[1] = r.y, c[2] = r.z, c[3] = r.w;
     }
 }

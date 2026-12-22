@@ -74,7 +74,7 @@ one with a tag: `glyd run granite4.2:3b:wren`. The KV cache is bf16 pages; `GLYD
 
 | Vendor | System | GPUs | Status |
 | :--- | :--- | :--- | :--- |
-| NVIDIA | Linux&nbsp;x86_64 | Ampere to Blackwell: RTX 30, 40 and 50 series, RTX A-series and Ada, A100, L4, L40S, H100, H200, B200 | Supported |
+| NVIDIA | Linux&nbsp;x86_64 | Turing to Blackwell: RTX 20, 30, 40 and 50 series, RTX A-series and Ada, T4, A100, L4, L40S, H100, H200, B200 | Supported |
 | NVIDIA | Linux&nbsp;aarch64 | GH200, GB200, DGX Spark, Jetson Thor | Built, not&nbsp;measured |
 | NVIDIA | Windows&nbsp;x86_64 | The same GPUs as Linux x86_64 | Preview |
 | AMD | Linux&nbsp;x86_64 | RDNA 3 and 4 | Development&nbsp;build |
