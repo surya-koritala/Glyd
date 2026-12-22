@@ -1430,7 +1430,15 @@ impl Dyn {
         if self.paged.is_some() {
             self.host_out()?;
         }
-        let gone = self.paged.as_ref().map_or_else(Vec::new, |pg| pg.pages.names_held());
+        let mut gone = self.names_held_of();
+        // (#451: made again after `let_go_cache_of`: the room dense products decode into first, which the graphs read; an allocation the GPU has no memory for
+        // leaves the step asleep)
+        if let Some(a) = &self.asleep {
+            if self.scratch_w.bytes < a.decoded {
+                self.scratch_w = Buf::new(a.decoded)?;
+            }
+            gone.extend(&a.gone);
+        }
         let hosted = self.host_kv.is_some();
         // (the old pools given back before the new are made, so that what they held counts as free: the 12-bit pages and the tables here, the bf16 pools in `page`)
         (self.lossless, self.paged) = (None, None);
@@ -1452,7 +1460,34 @@ impl Dyn {
         }
         self.capture_rows()?;
         self.capture_pieces()?;
+        self.asleep = None;
         Ok(self.cache_bytes())
+    }
+
+    /// `ModelStep::let_go_cache` (#451): the pools of keys and values, their tables and the graphs over them given back, and the room dense products decode
+    /// into; `resize_cache_of` makes them all again. The names the pools held are told as gone with the pools made next.
+    pub(crate) fn let_go_cache_of(&mut self) -> Result<u64> {
+        if self.cache_full.is_none() {
+            return err("this engine's keys and values are not in pools made for serving: they are not given back");
+        }
+        self.dev.make_current()?;
+        self.dev.sync()?;
+        self.swap_sync()?;
+        let given = self.cache_bytes() + self.scratch_w.bytes as u64;
+        if self.paged.is_some() {
+            self.host_out()?;
+        }
+        self.asleep = Some(super::Asleep { gone: self.names_held_of(), decoded: self.scratch_w.bytes });
+        (self.lossless, self.paged) = (None, None);
+        self.rgraphs.clear();
+        self.pieces.clear();
+        (self.kc, self.vc, self.scratch_w) = (Buf::zeroed(4)?, Buf::zeroed(4)?, Buf::new(16)?);
+        Ok(given)
+    }
+
+    /// The names the pools hold (`ModelStep::names_held`).
+    pub(crate) fn names_held_of(&self) -> Vec<u128> {
+        self.paged.as_ref().map_or_else(Vec::new, |pg| pg.pages.names_held())
     }
 
     /// The tables of a pass's decode rows (`RowTabs`) for `users` sequences, the `groups` groups `group` makes of the rings, tables of `tlen` entries: None where no
@@ -3475,6 +3510,12 @@ impl ModelStep for Dyn {
     }
     fn resize_cache(&mut self, share: f64) -> Result<u64> {
         self.resize_cache_of(share)
+    }
+    fn names_held(&self) -> Vec<u128> {
+        self.names_held_of()
+    }
+    fn let_go_cache(&mut self) -> Result<u64> {
+        self.let_go_cache_of()
     }
     fn expert_cache_size(&self) -> Option<(u64, u64)> {
         self.expert_cache_bytes()

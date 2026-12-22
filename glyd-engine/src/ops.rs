@@ -1232,6 +1232,22 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         "1 while the server drains (SIGTERM): it takes no new request and lets those in flight end.",
         &one(u8::from(s.life.draining())),
     );
+    if s.engine {
+        // (#451: `server::sleep`)
+        let (now, (sleeps, wakes)) = (rt.rest.now(), rt.rest.counts());
+        family(
+            &mut o,
+            "glyd_sleep_level",
+            "gauge",
+            "0 while the server is awake, 1 while its KV cache is off the GPU, 2 while its weights are too.",
+            &one(now.level),
+        );
+        family(&mut o, "glyd_sleeps_total", "counter", "Times the server fell asleep.", &one(sleeps));
+        family(&mut o, "glyd_wakes_total", "counter", "Times the server woke.", &one(wakes));
+        if let Some(t) = now.woke_in {
+            family(&mut o, "glyd_last_wake_seconds", "gauge", "Seconds the server's last wake took.", &one(t));
+        }
+    }
     family(&mut o, "glyd_requests_in_flight", "gauge", "Requests taken and not yet answered to their end.", &one(s.life.inflight()));
     let reqs: Vec<_> = ROUTES.iter().zip(&f.requests).map(|(r, c)| (format!("{{api=\"{r}\"}}"), c.load(Relaxed).to_string())).collect();
     family(&mut o, "glyd_requests_total", "counter", "Requests taken for an API (chat_completions, completions, messages, responses, ollama).", &reqs);
