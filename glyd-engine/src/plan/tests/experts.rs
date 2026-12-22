@@ -571,7 +571,7 @@ fn a_named_level_of_the_bolt_release_is_that_level_or_a_refusal() {
     let sh = shape_of(model, &c).unwrap();
     let on = |gib: u64, asked: &'static str, named: bool| {
         let m = Machine { ram_free: gib << 30, ..Machine::preset("rtx4080s").unwrap() };
-        let (_, target, devs, reach) = sizing_inputs(&m, false).unwrap();
+        let (_, target, devs, reach) = sizing_inputs(&a, &m, false).unwrap();
         let size = |l: &'static str, ctx: usize| sizing::size(&a.with(&["context", "ctx"], ctx.to_string()), model, &c, l, &devs, &target, &*reach, 1);
         ladder(&sh, &m, fam, model, asked, named, 4096, &size)
     };

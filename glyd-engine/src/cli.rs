@@ -252,26 +252,12 @@ fn gpu_pick(a: &Args) -> Done<Gpu> {
     gpus_pick(a).map(|g| g.0)
 }
 
-/// The GPUs `--devices` names (`--devices 2`, `--devices 0,1`): the command runs on these alone, a model that one GPU holds on the first of them
-/// with room. None: every GPU the driver shows. Err, in words, where the flag is not a list of numbers.
-fn devices_asked(a: &Args) -> Done<Option<Vec<i32>>> {
-    let Some(v) = a.flag("devices") else { return Ok(None) };
-    let list: Option<Vec<i32>> = v.split(',').map(|x| x.trim().parse::<i32>().ok().filter(|d| *d >= 0)).collect();
-    match list {
-        Some(l) if !l.is_empty() => Ok(Some(l)),
-        _ => Err(Refusal::new(
-            format!("--devices {v}: not a list of GPUs"),
-            "Name GPUs by their numbers as nvidia-smi shows them: --devices 0, or --devices 0,1",
-        )),
-    }
-}
-
 /// `gpu_pick`'s GPU and every GPU of the Ampere generation or newer the driver shows, that one among them (a lossy level's layers cut into stages over them:
 /// `plan_level`); their contexts are made again by the stages that use them.
 fn gpus_pick(a: &Args) -> Done<(Gpu, Vec<Gpu>)> {
     // (the GPUs the command names, where it names some: a model that one GPU holds went to the GPU with the most room of all the machine's whatever
     // `--devices` said, so the replicas of a model, each started with a GPU of its own, shared one. Found on four A10Gs, 2026-12-21)
-    let asked = devices_asked(a)?;
+    let asked = crate::plan::devices_asked(a)?;
     let gpus = Dev::probe_named(asked.as_deref()).map_err(|e| {
         if e.kind == crate::ffi::Kind::NoDriver {
             Refusal::unsupported(
@@ -1138,7 +1124,7 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
         return same();
     }
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a).unwrap_or(1) } else { 1 };
-    let Some((_, target, devs, reach)) = crate::plan::sizing_inputs(&machine, true) else { return same() };
+    let Some((_, target, devs, reach)) = crate::plan::sizing_inputs(a, &machine, true) else { return same() };
     // (the context wanted: `--context`, or `--ctx`, its other name)
     let want = a.flag("context").or(a.flag("ctx")).and_then(|c| c.parse().ok()).unwrap_or_else(|| row.default_ctx.unwrap_or(LOSSY_CTX).min(sh.max_ctx));
     let size = |l: &'static str, ctx: usize| {
@@ -3332,9 +3318,10 @@ fn twelve_bit_pages(e: &mut crate::dynamic::Dyn, plan: &LoadPlan, dir: &Path, m:
     Ok(())
 }
 
-/// The GPUs the dynamic route uses (Ampere or newer, as the driver lists them) and the first, which the machine's checks are of.
-fn dynamic_gpus() -> Done<(Vec<Gpu>, Gpu)> {
-    let gpus: Vec<Gpu> = Dev::probe_asked()
+/// The GPUs the dynamic route uses (Ampere or newer, as the driver lists them; those `--devices` names, where it names some) and the first, which the
+/// machine's checks are of.
+fn dynamic_gpus(a: &Args) -> Done<(Vec<Gpu>, Gpu)> {
+    let gpus: Vec<Gpu> = Dev::probe_named(crate::plan::devices_asked(a)?.as_deref())
         .map_err(|e| Refusal::unsupported(format!("the GPU cannot be used: {}", e.msg), "Check that nvidia-smi shows it"))?
         .into_iter()
         .filter(|g| g.cc.0 >= 8)
@@ -3468,7 +3455,7 @@ fn make_hb(model: &str, name: &str, ui: &RefCell<Ui>) -> Done<PathBuf> {
         }
     };
     let c = model_config(model)?;
-    let (gpus, first) = dynamic_gpus()?;
+    let (gpus, first) = dynamic_gpus(a)?;
     let targets: Vec<Target> = gpus.iter().map(target).collect();
     let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
     let m = crate::plan::sizing::hb_make(model, &c, &targets, &target(&first), &crate::dynamic::tp::reach, cores)?
@@ -3545,7 +3532,7 @@ fn check_dynamic(a: &Args, model: &str, family: &str, layout: Layout, ui: &RefCe
     let hb = layout == Layout::Hummingbird;
     let level = if hb { "hummingbird" } else { "penguin" };
     crate::plan::sizing::name_pack(a);
-    let (gpus, _) = dynamic_gpus()?;
+    let (gpus, _) = dynamic_gpus(a)?;
     crate::ffi::Lib::find().map_err(cannot)?;
     let room = rooms(&gpus);
     let all = room.iter().map(|r| r.1).sum::<u64>();
@@ -3659,7 +3646,7 @@ fn codes_row(family: &str) -> bool {
 /// them and the plan.
 pub(crate) fn dynamic_plan(a: &Args, name: &str, family: &str, dir: &Path, hb: bool) -> Done<(Arc<ModelConfig>, Vec<Gpu>, Gpu, LoadPlan)> {
     let c = dir_config(dir, name)?;
-    let (gpus, first) = dynamic_gpus()?;
+    let (gpus, first) = dynamic_gpus(a)?;
     let targets: Vec<Target> = gpus.iter().map(target).collect();
     let plan = plan_in(a, name, family, dir, &c, hb, &targets)?;
     Ok((c, gpus, first, plan))

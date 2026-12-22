@@ -552,6 +552,32 @@ fn a_machine_of_several_gpus_is_one_placement() {
         matches!(&parts[0].holds, Holds::Stages { embedding: true, head: false, .. })
             && matches!(&parts[1].holds, Holds::Stages { embedding: false, head: true, .. })
     );
+    // (`--devices` alone: the GPUs the plan is made over. The one named holds the model; two named are cut as a machine of those two is; one the machine
+    // does not have is refused in words)
+    {
+        let on = |devices: &str, machine: &str| planned(&args(&["fit", &format!("{q9}:penguin"), "--machine", machine, "--devices", devices]));
+        let spread = |f: &Planned| f.plan.chosen.as_ref().unwrap().load.as_ref().unwrap().spread.clone().unwrap();
+        let third = spread(&on("2", &l4).unwrap());
+        assert!(third.cuts.is_empty() && third.devices == [2], "{third:?}");
+        for machine in [&geforce16, &l4] {
+            let f = on("0,1", machine).unwrap();
+            let sp = spread(&f);
+            assert!(!sp.across && sp.devices.len() == sp.cuts.len() + 1 && sp.devices.iter().all(|d| *d < 2), "{sp:?}");
+            placement_text(f.plan.chosen.as_ref(), &f.machine, f.shape.layers);
+        }
+        assert_eq!(spread(&on("0,1", &geforce16).unwrap()), sp);
+        // (the commands name the GPUs the plan is on; a pod has its GPUs alone, numbered from 0)
+        let run = |f: &Planned| Launch::of(&q9, f.plan.chosen.as_ref().unwrap(), &f.machine).unwrap();
+        let one = run(&on("2", &l4).unwrap());
+        assert!(one.serve.unwrap().ends_with(" --devices 2") && !one.helm.unwrap().contains("--devices"));
+        let q27 = planned(&args(&["fit", &format!("{}:penguin", model("Qwen3.8-27B")), "--machine", &l4, "--devices", "1,2,3"])).unwrap();
+        let (cuts, two) = (spread(&q27).cuts, run(&q27));
+        assert!(two.serve.unwrap().ends_with(&format!(" --split {},{} --devices 1,2,3", cuts[0], cuts[1])));
+        let helm = two.helm.unwrap();
+        assert!(helm.contains("gpu.count=3") && helm.contains("\"--devices\",\"0,1,2\""), "{helm}");
+        let no = on("0,7", &l4).err().unwrap().what;
+        assert!(no.starts_with("--devices names GPU 7: ") && no.ends_with(" has GPUs 0 to 3"), "{no}");
+    }
     // (#194, `glyd fit --cluster`: the same model planned for two machines of 12 GiB of GPU memory each is cut in two stages, said a machine
     // a line as `glyd cluster up` gives each its layers; one machine that holds it whole needs no cluster; what the spec refuses)
     {
