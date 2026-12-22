@@ -44,6 +44,8 @@ pub struct Context {
     /// The managed platforms' routes the operator or the platform's environment turned on (`--platform-routes`, `AIP_PREDICT_ROUTE`; #593,
     /// `server::platforms`): none, the routes as before.
     pub platforms: std::sync::OnceLock<crate::server::platforms::Platforms>,
+    /// Whether `/metrics` answers with no key where the server has one (`--metrics-no-auth`): a router or a scraper that sends none.
+    pub metrics_open: AtomicBool,
     /// The bytes of answers the managed platforms' requests hold now, in all and by client (`server::platforms::Spend`).
     pub platform_held: crate::server::platforms::Held,
     /// The Responses API's finished responses, kept for `previous_response_id` and `GET /v1/responses/ID` (`server::stored`): each model's own, bounded
@@ -291,6 +293,7 @@ impl Context {
             tracks: Mutex::new(std::collections::VecDeque::new()),
             admission: OnceLock::new(),
             platforms: Default::default(),
+            metrics_open: AtomicBool::new(false),
             platform_held: Default::default(),
             responses: Default::default(),
             kv_files: Default::default(),

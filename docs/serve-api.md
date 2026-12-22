@@ -254,7 +254,7 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 
 ## Operations: metrics, readiness and drain
 
-`GET /metrics` (guarded by the key where there is one: Prometheus takes `authorization: {credentials: ...}` in its scrape config) answers, from the first request on:
+`GET /metrics` (guarded by the key where there is one: Prometheus takes `authorization: {credentials: ...}` in its scrape config; `--metrics-no-auth` answers it without the key, for a router that sends none, as llm-d's) answers, from the first request on:
 
 | metric | kind | what |
 |---|---|---|
@@ -284,7 +284,7 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 | `glyd_kv_cache_bytes`, `glyd_kv_cache_planned_bytes`, `glyd_expert_cache_bytes`, `glyd_expert_cache_planned_bytes` | gauge | the KV cache's pools now and as planned (smaller while another program wants the GPU's memory), the expert cache's places on the GPU now and as loaded (where a model has them) |
 | `glyd_sequences_most`, `glyd_capacity_sequences{tokens}` | gauge | the sequences the scheduler runs at once at most, and how many more sequences of `tokens` tokens fit now (Capacity, below) |
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
-| `glyd_cache_config_info{block_size,num_gpu_blocks}`, `glyd_kv_offload_config_info{cpu_kv_cache_size_tokens}` | gauge (1) | for a router's endpoint picker (the Gateway API inference extension's model-server protocol, llm-d): a KV page's tokens and the pages, and the host tier's room in tokens, as labels, in the shape of vLLM's `vllm:cache_config_info` and `vllm:kv_offload_config_info`. With `glyd_queue_depth` (queued), `glyd_sequences_running` (running) and `glyd_kv_cache_usage_ratio` (0 to 1) they are the protocol's attributes |
+| `glyd_cache_config_info{block_size,num_gpu_blocks}`, `glyd_kv_offload_config_info{cpu_kv_cache_size_tokens}` | gauge (1) | for a router's endpoint picker (the Gateway API inference extension's model-server protocol, llm-d): a KV block's tokens and the blocks the whole cache holds (a model whose sequences are slots: its slots' together), and the host tier's room in tokens, as labels, in the shape of vLLM's `vllm:cache_config_info` and `vllm:kv_offload_config_info`. With `glyd_queue_depth` (queued), `glyd_sequences_running` (running) and `glyd_kv_cache_usage_ratio` (0 to 1) they are the protocol's attributes |
 | `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` | gauge | the host tier of KV pages: its bound, the bytes and blocks it holds (where it is on: The host tier of KV pages, below) |
 | `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` | counter | blocks kept on the host as they left the GPU, copied back for a prompt, and let go for room |
 | `glyd_responses_stored`, `glyd_responses_stored_bytes`, `glyd_responses_background` | gauge | the Responses API's store (where it keeps any: /v1/responses, below): the responses it keeps, the bytes it holds (theirs and those of the ones running in the background), and those running in the background |
@@ -389,7 +389,7 @@ Each client address has a share of what the server holds, so that one cannot tak
 
 Through `glyd service`, each caller has its own share at the model's server, not one for all: the service sends each request on from this computer's own address with a line `X-Glyd-Caller: ADDRESS KEY TIME MAC`, the caller's address as the service saw it (an IPv6 one by its prefix, as above), the key it matched (a digest, `-` for none), and the MAC of this account's service secret over them, the model's port and the request's id. The model's server reads that line only from this computer's own address and only with a good MAC from the last minute whose key is the request's own; then the request's connection, its body's bytes, its media decoding, a platform request's bytes and a background response's places count in that caller's share, and the access line says that caller's address. Any other such line (from another address, without the secret, for another request or port, stale, or sent twice) is not read and the request counts as its own address's, as before: a program on this computer that reaches the model's server directly is one client, 127.0.0.1. The MAC's key is derived from the secret (an HMAC of a fixed label), not the secret itself. Both the service and the model's server refuse (400) a request whose request line or a header holds a CR, LF or NUL, or whose header line is folded onto the last; the model's server also refuses a head line that does not end in CRLF, so no header can be slipped past the service inside another's value. The service drops any `X-Glyd-Caller` line its own clients send before adding its own, and its own listener holds each address to its share of its connections first. The secret is never sent, and no log line or metric label holds the line.
 
-Behind a proxy or load balancer that is every client's one address (a reverse proxy on the same computer is 127.0.0.1), give `--max-connections-per-address 0 --max-body-bytes-per-address 0`: no share, the proxy's own limits stand for its clients. A request to a route that needs the key, without it, is answered 401 before its body is read, and one with another Host or Origin is refused before its body too: neither holds any of the budget. A request with a repeated or non-numeric `Content-Length`, or with a `Transfer-Encoding`, is refused 400. A client that disconnects while its reply is being made ends the sequence: the engine does not go on generating for nobody. A client that reads slowly holds back the thread that writes its answer (a pipe of 64 chunks sits between them), not memory.
+Behind a proxy or load balancer that is every client's one address (a reverse proxy on the same computer is 127.0.0.1), give `--max-connections-per-address 0 --max-body-bytes-per-address 0`: no share, the proxy's own limits stand for its clients. A request to a route that needs the key, without it, is answered 401 before its body is read, and one with another Host or Origin is refused before its body too: neither holds any of the budget. A body comes with a `Content-Length` or in chunks (`Transfer-Encoding: chunked`, as Envoy and the inference gateways built on it send one); a request with a repeated or non-numeric `Content-Length`, with both, with another `Transfer-Encoding`, or whose chunks are not as RFC 9112 writes them is refused 400. A client that disconnects while its reply is being made ends the sequence: the engine does not go on generating for nobody. A client that reads slowly holds back the thread that writes its answer (a pipe of 64 chunks sits between them), not memory.
 
 What a request holds in memory, and the whole-server bound. A request's body is counted as it arrives, in its address's share (`--max-body-bytes-per-address`,
 256 MiB) and in the server's whole (1 GiB, whatever the number of addresses: the shares add up with the addresses, the whole does not). A JSON body is
@@ -476,8 +476,7 @@ A route another server has and Glyd will not is 501, behind the key as the API i
 given as tensors in a request (SGLang's `/load_lora_adapter_from_tensors`: an adapter is loaded by name from `--lora-dir`, see LoRA adapters), weight
 updates (`/update_weights...`, `/checkpoint/...`; for the memory, see The server's sleep: `/release_memory` and `/resume_memory` are not among its names); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
 `/reset_encoder_cache`, `/flush_cache`); sessions (`/open_session`, `/close_session`); pausing (`/pause_generation`, `/continue_generation`, `/pause`,
-`/resume`); profiling (`/start_profile`, `/stop_profile`); render (`/v1/chat/completions/render`, `/v1/completions/render`, `/v1/messages/render`,
-`/v1/responses/render`); native generate routes (`/generate`, `/generate_stream`, `/inference/v1/generate`); Vertex AI (`/vertex`, `/vertex_generate`), unless its routes are on (Managed platforms, below);
+`/resume`); profiling (`/start_profile`, `/stop_profile`); native generate routes (`/generate`, `/generate_stream`); Vertex AI (`/vertex`, `/vertex_generate`), unless its routes are on (Managed platforms, below);
 Cohere (`/cohere/...`); batches (`/v1/messages/batches`, `/v1/batches`, `/v1/chat/completions/batch`); KServe's tensor routes (`/v2/models/...` unless its
 routes are on, below; `/v2/repository/...`); and TensorRT-LLM's, vLLM's and SGLang's own (`/kv_cache_events`, `/kv_event_sources`, `/energy_metrics`, `/_internal/tokenize`,
 `/scale_elastic_ep`, `/collective_rpc`, `/set_internal_state`, `/set_trace_level`, `/configure_logging`).
@@ -741,7 +740,8 @@ SMG's workers speak): the prompt comes as token ids and the answer goes back as 
 The answer: `{"request_id", "model", "created", "output_mode", "choices": [{"index", "finish_reason", "stop_reason", "token_ids"}], "usage"}`,
 with each choice's `text` beside its ids where the request says `"output_mode": "text"`. `sampling_params` takes the fields a completion takes under
 the same names (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `stop_token_ids`, `max_tokens`, `min_tokens`, the three penalties,
-`logit_bias`, `ignore_eos`, `logprobs`, `n`, `truncate_prompt_tokens` and the detokenizing switches); another field there is refused by name. The
+`logit_bias`, `ignore_eos`, `logprobs`, `n`, `truncate_prompt_tokens`, the detokenizing switches, and `structured_outputs`, the form the reply is held to:
+`json`, `regex`, `choice`, `grammar` or `json_object`); another field there is refused by name. The
 request's `model`, `cache_salt` and `priority` are a completion's. It runs as `/v1/completions` of those ids runs: the same bounds, scheduler and
 cache, and the same refusals with their statuses.
 
@@ -751,11 +751,16 @@ it), then `data: [DONE]`.
 
 Not served yet, each refused 400 in words: `"output_mode": "derender"`, multimodal `features`, and KV or encoder-cache transfer parameters.
 
-The other half of that split is here too: `POST /v1/chat/completions/render` and `POST /v1/completions/render` take an ordinary request and answer
-with the generate request it lowers to (the prompt templated and tokenized, the request's sampling under `sampling_params`, nothing run): a chat
-one request, a completion a list of them, one a prompt. What a render does not carry into token ids (`tools`, `response_format` and the other
-constraints on the reply) is refused by name, not rendered without it. A request rendered here and sent to `/inference/v1/generate` gives the ids
-the request itself gives.
+The other half of that split is here too: `POST /v1/chat/completions/render`, `/v1/completions/render`, `/v1/messages/render` and
+`/v1/responses/render` take an ordinary request of their API and answer with the generate request it lowers to (the prompt templated and tokenized, the
+request's sampling under `sampling_params`, nothing run): a completion a list of them, one a prompt, the others one request. The ids are those the
+request itself runs: tools are written into the prompt by the model's template, and a response that goes on from a stored one has its whole
+conversation. This is what llm-d's router asks a server for before it chooses one by the prompts it holds. A request rendered here and sent to
+`/inference/v1/generate` gives the ids the request itself gives.
+
+A few things a request asks of its reply are not in token ids or sampling. A render names them in `not_carried`, and `/inference/v1/generate` refuses a
+request that has any, so that nothing asked is lost without a word: `tool_choice` where it forces a call, `tools` whose calls are held to a strict schema,
+a form of the reply or a bound on its thinking where the model thinks first, and images or clips (`messages.content`). Send such a request itself.
 
 ## Embeddings
 

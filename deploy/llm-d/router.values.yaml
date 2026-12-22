@@ -1,0 +1,84 @@
+# Values for llm-d's router in front of the chart's pods (deploy/helm/glyd with llmd.enabled). The router asks a pod to render each request into
+# token ids, keeps an index of what every pod's cache holds from the pods' own events, and sends the request to the pod that holds the most of its
+# prompt, weighed against each one's queue and the use of its cache. Tried with the router's chart v1.1.0:
+#
+#   helm install my-router oci://ghcr.io/llm-d/charts/llm-d-router-standalone --version v1.1.0 -n llm -f deploy/llm-d/router.values.yaml \
+#     --set 'router.modelServers.matchLabels.app\.kubernetes\.io/instance=GLYD-RELEASE' \
+#     --set 'router.epp.pluginsConfig.plugins[0].parameters.modelName=MODEL'
+#
+# MODEL is the model's name as GET /v1/models lists it, and as clients ask for it: the index is kept by that name. The glyd release's
+# llmd.networkPolicy.from names the router's pods, which are labelled llm-d-router-gateway: my-router-epp. The guide's Kubernetes page has the whole of it.
+router:
+  modelServers:
+    targetPorts:
+      - number: 8000 # the chart's server.port
+    matchLabels:
+      app.kubernetes.io/name: glyd
+  epp:
+    pluginsConfigFile: glyd-plugins.yaml
+    pluginsConfig:
+      apiVersion: llm-d.ai/v1
+      kind: EndpointPickerConfig
+      plugins:
+        # (first, so that --set reaches the model's name)
+        - type: token-producer
+          parameters:
+            modelName: "" # the model's name (above)
+            vllm:
+              # each request rendered by one of the pods (/v1/chat/completions/render, and the others of that name), with the request's own API key
+              endpointDiscovery:
+                attemptTimeout: 2s
+              messagesRenderMode: native
+              responsesRenderMode: native
+        - type: metrics-data-source
+        # Glyd's metrics by their own names. The pods carry llm-d.ai/engine-type: glyd.
+        - type: core-metrics-extractor
+          parameters:
+            defaultEngine: glyd
+            engineConfigs:
+              - name: glyd
+                queuedRequestsSpec: glyd_queue_depth
+                runningRequestsSpec: glyd_sequences_running
+                kvUsageSpec: glyd_kv_cache_usage_ratio
+                cacheInfoSpec: glyd_cache_config_info
+                cacheTotalTokensSpec: glyd_kv_offload_config_info
+                cacheTotalTokensLabelName: cpu_kv_cache_size_tokens
+        - type: endpoint-notification-source
+        - type: precise-prefix-cache-producer
+          parameters:
+            tokenProcessorConfig:
+              # The size of a block of Glyd's cache. A larger one loses what a reply adds to the cache: its blocks come one at a time, and the router
+              # drops an event shorter than a block of its own.
+              blockSizeTokens: 16
+              hashAlgorithm: xxh64
+            speculativeIndexing: true
+            kvEventsConfig:
+              engineType: vllm # Glyd publishes vLLM's format
+              topicFilter: "kv@"
+              discoverPods: true
+              podDiscoveryConfig:
+                socketPort: 5557 # the chart's llmd.eventsPort
+                # what a pod's cache held before the router came, and what the router missed (llmd.replayPort)
+                replaySocketPort: 5558
+        - type: prefix-cache-scorer
+          parameters:
+            prefixMatchInfoProducerName: precise-prefix-cache-producer
+        - type: queue-scorer
+        - type: kv-cache-utilization-scorer
+      dataLayer:
+        sources:
+          - pluginRef: metrics-data-source
+            extractors:
+              - pluginRef: core-metrics-extractor
+          - pluginRef: endpoint-notification-source
+            extractors:
+              - pluginRef: precise-prefix-cache-producer
+      schedulingProfiles:
+        - name: default
+          plugins:
+            - pluginRef: prefix-cache-scorer
+              weight: 3
+            - pluginRef: queue-scorer
+              weight: 2
+            - pluginRef: kv-cache-utilization-scorer
+              weight: 2

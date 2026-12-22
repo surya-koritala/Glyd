@@ -2428,7 +2428,7 @@ fn head_ok(head: &[u8]) -> bool {
     }
 }
 
-/// A request read from `s`: its head (capped), and its body by Content-Length (capped; a chunked body is refused).
+/// A request read from `s`: its head (capped), and its body by Content-Length or in chunks (capped).
 fn read_request(s: &mut Stream, times: &crate::server::Times) -> Result<Request, (u16, String)> {
     // (the head within its time (HEAD_TIMEOUT) and the body within its time (BODY_TIMEOUT) after it, each the whole: a client that sends a byte a minute, in plain or
     // over TLS, does not hold the connection; a write waits WRITE_TIMEOUT)
@@ -2458,17 +2458,23 @@ fn read_request(s: &mut Stream, times: &crate::server::Times) -> Result<Request,
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or("").split(' ');
     let (method, path) = (first.next().unwrap_or("").to_string(), first.next().unwrap_or("").to_string());
+    let version = first.next().unwrap_or("");
     if method.is_empty() || !path.starts_with('/') {
         return Err((400, "not an HTTP request".into()));
     }
     let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect();
     let mut req = Request { method, path, headers, body: Vec::new() };
-    if req.header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
-        return Err((411, "a request body needs a Content-Length (chunked requests are not taken)".into()));
+    // (as the model's server reads it: `chunked`, once and alone, with no Content-Length beside it, in HTTP/1.1; what is passed on has a length)
+    let codings: Vec<&str> = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")).map(|(_, v)| v.as_str()).collect();
+    if !codings.is_empty()
+        && (codings.len() > 1 || !codings[0].eq_ignore_ascii_case("chunked") || version != "HTTP/1.1" || req.header("content-length").is_some())
+    {
+        return Err((400, "of a request's Transfer-Encoding only `chunked` is taken, said once, in HTTP/1.1 and with no Content-Length".into()));
     }
+    let chunked = !codings.is_empty();
     let len: usize = req.header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
     // (curl sends this for a body over a kilobyte and waits a second for the answer)
-    if req.header("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) && len > 0 {
+    if req.header("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) && (len > 0 || chunked) {
         let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
     }
     if len > MAX_BODY {
@@ -2476,15 +2482,26 @@ fn read_request(s: &mut Stream, times: &crate::server::Times) -> Result<Request,
     }
     let mut body = buf[end + 4..].to_vec();
     let body_until = std::time::Instant::now() + times.body;
-    while body.len() < len {
+    let mut chunks = chunked.then(crate::server::chunked::Chunked::new);
+    loop {
+        // (a body in chunks is put together as it comes, `body` holding what is not read of it)
+        let whole = match chunks.as_mut() {
+            Some(c) => c.take(&mut body, &mut req.body, MAX_BODY)?,
+            None => body.len() >= len,
+        };
+        if whole {
+            break;
+        }
         let n = s.read_until(body_until, &mut byte).map_err(|e| crate::server::read_failure(&e))?;
         if n == 0 {
             return Err((400, "the connection closed before the body was whole".into()));
         }
         body.extend_from_slice(&byte[..n]);
     }
-    body.truncate(len);
-    req.body = body;
+    if !chunked {
+        body.truncate(len);
+        req.body = body;
+    }
     Ok(req)
 }
 
@@ -2496,7 +2513,6 @@ fn reason(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
-        411 => "Length Required",
         408 => "Request Timeout",
         413 => "Payload Too Large",
         421 => "Misdirected Request",
@@ -3566,6 +3582,7 @@ impl Server {
             || crate::server::RANK_PATHS.contains(&path.as_str())
             || path == crate::server::COHERE_EMBED
             || crate::server::POOLED_PATHS.contains(&path.as_str())
+            || path == crate::server::GENERATE
             || not_served(&path).is_some();
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
@@ -3725,12 +3742,13 @@ impl Server {
             // (what Ollama's clients ask of the service itself: the models loaded, each with its own expiry)
             ("GET" | "HEAD", "/api/ps") => respond(&mut s, 200, "application/json", &self.pool.ollama_ps()),
             ("POST", p)
-                if (p.starts_with("/v1/") && !p.starts_with("/v1/responses/"))
+                if (p.starts_with("/v1/") && (!p.starts_with("/v1/responses/") || crate::server::renders(p)))
                     || p.starts_with("/api/")
                     || tokens
                     || crate::server::RANK_PATHS.contains(&p)
                     || p == crate::server::COHERE_EMBED
                     || crate::server::POOLED_PATHS.contains(&p)
+                    || p == crate::server::GENERATE
                     || matches!(p, "/invocations" | "/chat_tokenize" | "/parse_function_call" | "/separate_reasoning") =>
             {
                 // (a request for a model is in flight until its answer ends, and is not taken while the service drains)
@@ -7410,6 +7428,35 @@ pub(crate) mod tests {
         }
         assert_eq!(f.starts.load(Ordering::SeqCst), starts, "no model was loaded for them");
         sv.pool.shutdown();
+    }
+
+    /// A body sent in chunks is read whole by the service, which passes it on with a length (`send_up`); one whose end another reader could take elsewhere is
+    /// refused, its Transfer-Encoding beside a Content-Length among them.
+    #[test]
+    fn the_service_reads_a_body_in_chunks() {
+        let read = |sent: String| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            c.write_all(sent.as_bytes()).unwrap();
+            drop(c);
+            let mut s = Stream::Plain(l.accept().unwrap().0);
+            read_request(&mut s, &crate::server::Times::default()).map(|r| String::from_utf8(r.body).unwrap()).map_err(|e| e.0)
+        };
+        let body = r#"{"model":"a/x","prompt":"hello"}"#;
+        for by in [1, 9, body.len()] {
+            let cut: String = body.as_bytes().chunks(by).map(|c| format!("{:X}\r\n{}\r\n", c.len(), std::str::from_utf8(c).unwrap())).collect();
+            assert_eq!(read(format!("POST /v1/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{cut}0\r\n\r\n")).as_deref(), Ok(body));
+        }
+        for (framing, sent) in [
+            ("Transfer-Encoding: chunked\r\nContent-Length: 5", "0\r\n\r\n"),
+            ("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "0\r\n\r\n"),
+            ("Transfer-Encoding: gzip, chunked", "0\r\n\r\n"),
+            ("Transfer-Encoding: gzip", ""),
+            ("Transfer-Encoding: chunked", "{}"),
+            ("Transfer-Encoding: chunked", "5\r\nhel"),
+        ] {
+            assert_eq!(read(format!("POST /v1/completions HTTP/1.1\r\nHost: x\r\n{framing}\r\n\r\n{sent}")), Err(400), "{framing} {sent:?}");
+        }
     }
 
     /// Model servers that are real front ends (`server::frontend`) on this computer, each held to `conns`; their engines' queues are kept and never read, so

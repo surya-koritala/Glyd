@@ -238,6 +238,23 @@
         }
       }
     },
+    "llmd": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "eventsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "replayPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "networkPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "from": { "type": "array", "items": { "type": "object" } }
+          }
+        }
+      }
+    },
     "metrics": {
       "type": "object",
       "additionalProperties": false,
