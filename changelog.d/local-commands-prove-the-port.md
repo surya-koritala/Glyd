@@ -1,4 +1,0 @@
-- `glyd connect` sends `GLYD_API_KEY` to a server on this computer only once it proves this account's secret (a `glyd serve` or the service), not because its refusal reads like Glyd's; over TLS the certificate is the proof, as before.
-- `glyd kv`, `glyd ps`, `glyd stop`, `glyd service pin|unpin|stop` and `glyd run` through the service send their request on the same connection the server proved the secret on, so nothing can take the port between the check and the request; and each answer is read within one deadline for the whole and at most 64 MiB (a listener that sends a byte at a time, or without end, no longer holds the command).
-- `glyd service` takes a model's server only once it proves the account's secret for its port, before any key, caller line or abort goes to it.
-- `glyd bench` lets the server it starts bind a port of its own (`--port 0`) and reads it from the server's log, in place of choosing a port and letting it go first.

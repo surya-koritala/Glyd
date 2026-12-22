@@ -1,1 +1,0 @@
-- The pre-packed `glyd/Qwen3.8-27B-kestrel` download now loads, on one GPU and with its layers cut into stages over several: its files name the text model `model.layers.*` while its config names it `model.language_model.*`, and the loader now reads the files' names ("no tensor model.language_model.layers.0.linear_attn.in_proj_qkv.weight" before).

@@ -1,1 +1,0 @@
-- `serve` of a model at a lossy level cut into stages over several GPUs now holds `--users` sequences at once where they fit beside the stages, as penguin's stages do; before, such a server ran its users one after another. Where they do not fit, it holds one and `fit` says so.

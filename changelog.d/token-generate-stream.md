@@ -1,1 +1,0 @@
-- `POST /inference/v1/generate` streams (`"stream": true`): each event carries the ids of its own tokens in the route's shape.

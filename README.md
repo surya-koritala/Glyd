@@ -78,10 +78,10 @@ one with a tag: `glyd run granite4.2:3b:wren`. The KV cache is bf16 pages; `GLYD
 | NVIDIA | Linux&nbsp;aarch64 | GH200, GB200, DGX Spark, Jetson Thor | Built, not&nbsp;measured |
 | NVIDIA | Windows&nbsp;x86_64 | The same GPUs as Linux x86_64 | Preview |
 | AMD | Linux&nbsp;x86_64 | RDNA 3 and 4 | Development&nbsp;build |
-| Apple | macOS | M-series Macs | CPU&nbsp;backend (slow); Metal [planned](ROADMAP.md) |
+| Apple | macOS | M-series Macs | Preview: dense models at penguin on the Mac's GPU, the others on the CPU&nbsp;backend (slow) |
 | None (CPU&nbsp;only) | x86_64, arm64 | | CPU&nbsp;backend (slow) |
 
-NVIDIA GPUs need driver R535 or newer (R570 for Blackwell). The AMD build is made from source with `GLYD_HIP=1`. Where no GPU is found, or
+NVIDIA GPUs need driver R535 or newer (R570 for Blackwell). The AMD build is made from source with `GLYD_HIP=1`. Where no GPU is found, for a model the Mac's GPU does not run yet, or
 with `--device cpu`, a model runs on the CPU backend: the engine's reference arithmetic, correct and slow, at the lossless level
 and at kestrel, linnet and wren
 ([Install](docs/guide/src/install.md#no-gpu-the-cpu-backend)). `glyd doctor` checks a machine and says what to fix.
@@ -89,7 +89,7 @@ and at kestrel, linnet and wren
 | Setup | What runs | Status |
 | :--- | :--- | :--- |
 | Several GPUs, one machine | Layers split or shared across the GPUs; mixture-of-experts experts in RAM and on NVMe | Supported |
-| Several machines | One model across computers with [Starlings](starlings/), becoming `glyd cluster` | Beta |
+| Several machines | One model across computers with `glyd cluster` ([Starlings](starlings/)) | Experimental |
 
 ## Supported model families
 

@@ -1,1 +1,0 @@
-- `glyd cluster up` and `join` show a 128-bit cluster check (32 hex digits) in place of 64 bits, and a `--state-dir` that is refused no longer leaves empty folders behind.

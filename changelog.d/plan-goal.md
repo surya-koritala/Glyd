@@ -1,1 +1,0 @@
-- `--goal latency | throughput | max-context` on `glyd fit`, `run` and `serve`: where no level is named, the level is chosen for the goal among those that load (the fastest for one user, the fastest that holds every user in GPU memory, or the longest context). With no goal: the highest level that loads, as before.

@@ -1,1 +1,0 @@
-- An Unlimited OCR release whose config was re-saved by transformers' own class (its text model in `text_config`, as `JW-Hubs/Unlimited-OCR-W4A16-GPTQ` has it) is described as the original release is; it was refused for keeping its text model there.

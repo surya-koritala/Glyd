@@ -34,11 +34,13 @@ fit. [Serving](serve.md) and [connecting tools](tools.md) to use it from other p
 
 ## What runs today
 
-- NVIDIA Ampere or newer (RTX 30 series and up, A10, A100, L4, L40S, H100), Linux x86_64, driver 580 or newer.
+- NVIDIA Ampere or newer (RTX 30 series and up, A10, A100, L4, L40S, H100), Linux x86_64, driver 535 or newer (570 for Blackwell).
 - The families are on the [Models](models.md) page, generated from the code.
 - A 180B mixture of experts on one 12-16 GB GPU: [Ibis](ibis.md).
+- Apple silicon: dense models on the Mac's GPU, a preview ([Install](install.md#on-a-mac)).
+- A machine with no GPU: every family on the CPU backend, correct and slow.
 
-Not yet: macOS and CPU-only engines. Windows is a preview and aarch64 is built but not yet measured. AMD is a development build.
+Windows is a preview and aarch64 is built but not yet measured. AMD is a development build.
 
 ## Pages
 

@@ -1,1 +1,0 @@
-- The config file's `devices` can be set in a model's own section, not only in `[global]`: a model's GPUs, and with `replicas` the GPUs its replicas share out.

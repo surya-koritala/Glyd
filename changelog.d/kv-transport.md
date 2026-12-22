@@ -1,1 +1,0 @@
-- A conversation's KV blocks can be sent from one engine to another (`KvTransport`, over TCP or TLS): the receiver checks whose blocks they are before it takes one, places each block as it comes, and the sender is told when all are placed. Lossless pages cross as they are held. No route of `glyd serve` uses it yet.
