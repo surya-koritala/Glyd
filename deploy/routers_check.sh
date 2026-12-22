@@ -41,6 +41,9 @@ words() { local i; for i in $(seq 1 120); do printf 'k%s ' "$(printf '%s-%s-%s' 
 talk() { ask "$1" "$(body "{\"role\":\"system\",\"content\":\"$(words "$2")\"},$(user "$3")" 2)"; }
 running() { local i n=0; for i in 1 2; do n=$((n + $(curl -s "http://127.0.0.1:$((base + i))/metrics" | awk '/^vllm:num_requests_running/ { n = int($NF) } END { print n + 0 }'))); done; echo "$n"; }
 
+# the prompt tokens the two servers have found in their caches (a router's own answer need not say it: Dynamo 1.6's does not)
+found() { local i; for i in 1 2; do curl -s "http://127.0.0.1:$((base + i))/metrics"; done | awk '/^glyd_prefix_cache_hit_tokens_total/ { n += $NF } END { print n + 0 }'; }
+
 servers=()
 serve() {
   GLYD_SERVICE=0 GLYD_ENGINE_KV_EVENTS=1 GLYD_ENGINE_CACHED_USAGE=1 begin "glyd$1" "$glyd" serve "$model" --served-model-name checked --port $((base + $1)) --grpc-port $((base + 10 + $1)) \
@@ -53,7 +56,7 @@ serve 1 "$@"
 serve 2 "$@"
 
 check() {
-  local name=$1 url=$2 q r want c n=0
+  local name=$1 url=$2 q r want c had n=0
   q=$(user "Name three rivers of Europe and the sea each one flows into.")
   want=$(ask "http://127.0.0.1:$((base + 1))" "$(body "$q" 48)") || fail "Glyd's own answer"
   r=$(ask "$url" "$(body "$q" 48)") || fail "$name: a chat"
@@ -70,8 +73,9 @@ check() {
   for c in 1 2 3 4 5 6 7 8 9; do talk "$url" "$name-$c" "hello" > /dev/null || fail "$name: a conversation's first request"; done
   sleep 2
   for c in 4 8 1 6 3 9 2 7 5; do
+    had=$(found)
     r=$(talk "$url" "$name-$c" "and now?") || fail "$name: a conversation's next request"
-    [ $((10 * $(number cached_tokens "$r" || echo 0))) -lt $((8 * $(number prompt_tokens "$r"))) ] || n=$((n + 1))
+    [ $((10 * ($(found) - had))) -lt $((8 * $(number prompt_tokens "$r"))) ] || n=$((n + 1))
   done
   say "$name: $n of 9 conversations' next requests found their start in the cache"
   [ "$n" = 9 ] || fail "$name does not send them where their start is"
@@ -87,7 +91,8 @@ up() {
     dynamo)
       mkdir -p "$tmp/found"
       export DYN_DISCOVERY_BACKEND=file DYN_FILE_KV="$tmp/found"
-      begin dynamo "$py" -m dynamo.frontend --router-mode kv --http-host 127.0.0.1 --http-port $((base + 5))
+      # (a sidecar whose server went stays known until it stops too, as it does with their pod: a request sent there goes on to another, once)
+      begin dynamo "$py" -m dynamo.frontend --router-mode kv --migration-limit 1 --http-host 127.0.0.1 --http-port $((base + 5))
       for i in 1 2; do DYN_SYSTEM_PORT=$((base + 40 + i)) begin "sidecar$i" "$py" -m dynamo.vllm.sidecar --grpc-endpoint "127.0.0.1:$((base + 10 + i))"; done
       url=http://127.0.0.1:$((base + 5)) ;;
     smg)

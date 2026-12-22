@@ -798,6 +798,10 @@ its own deadline (`grpc-timeout`) ends its request at the engine.
   to whoever has the server's key.
 - `GetTokenizer` sends the tokenizer's files of the served model (and its chat template and configs, never its weights), so SMG needs no copy of the model.
 
+`deploy/routers_check.sh MODEL` runs two servers behind each router on one computer with a GPU and checks what comes through: a chat's text and prompt are those of
+the HTTP API, whole and streamed; a schema is kept; a conversation's next request goes where its start is cached; a client that goes ends its request; with a server
+stopped the other answers. It passes with Dynamo 1.6.0 (`--router-mode kv`, and `--migration-limit 1` for the last) and SMG 1.17.1 (`--policy cache_aware`).
+
 ## Embeddings
 
 `glyd serve` of an embedding model answers `POST /v1/embeddings` (OpenAI's form) and Ollama's `POST /api/embed` and `POST /api/embeddings`. A release is an
