@@ -715,6 +715,29 @@ impl ExpertStack {
         ExpertStack::from_buffers(j.tag, j.tiers, j.experts, j.rows, j.cols, data, scales)
     }
 
+    /// The experts of `j` copied to the GPU, into the memory that outlives this engine by `name` where there is one (src/kept.rs).
+    pub(crate) fn upload_as(name: &str, j: &Joined) -> Result<ExpertStack> {
+        let [a, b, c] = j.tiers.map(u64::from);
+        let words = [j.tag as u64, a, b, c, j.experts as u64, j.rows as u64, j.cols as u64];
+        let Some(bufs) = crate::kept::put(name, &[&j.data, &j.scales], &words)? else { return ExpertStack::upload(j) };
+        bufs.iter().zip(&j.from).for_each(|(b, from)| crate::held::note(b, from));
+        ExpertStack::of_kept(name, bufs, &words)
+    }
+
+    /// The experts kept by `name`, where they are.
+    pub(crate) fn kept(name: &str) -> Result<Option<ExpertStack>> {
+        crate::kept::get(name)?.map(|(bufs, words)| ExpertStack::of_kept(name, bufs, &words)).transpose()
+    }
+
+    fn of_kept(name: &str, bufs: Vec<Buf>, words: &[u64]) -> Result<ExpertStack> {
+        match (<[Buf; 2]>::try_from(bufs), words) {
+            (Ok([data, scales]), &[tag, a, b, c, experts, rows, cols]) => {
+                ExpertStack::from_buffers(tag as u32, [a, b, c].map(|x| x as u32), experts as usize, rows as usize, cols as usize, data, scales)
+            }
+            _ => err(format!("{name}: kept as another thing than a stack of experts")),
+        }
+    }
+
     /// The stack of experts whose codes and scales are in device memory already (`experts` strides each: `expert_strides`).
     pub fn from_buffers(tag: u32, tiers: [u32; 3], experts: usize, rows: usize, cols: usize, data: Buf, scales: Buf) -> Result<ExpertStack> {
         let (data_stride, scale_stride) = expert_strides(tag, rows, cols)?;

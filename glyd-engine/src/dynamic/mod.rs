@@ -84,7 +84,7 @@ use crate::launch;
 use crate::runtime::config::ModelConfig;
 use crate::runtime::kinds::Rounding;
 use crate::sched::Sample;
-use crate::weights::{choose_layout, ordered, upload_bytes, upload_packed, Item, Layout, PackBuf};
+use crate::weights::{choose_layout, ordered, upload_bytes, Item, Layout, PackBuf};
 pub use attn::AttnOp;
 use glyd_gpu::safetensors::Checkpoint;
 pub use mla::{Cand, IdxKeys, IdxPick, IdxScore, KeyNorm, MlaIn, MlaIndexer, MlaOp, PickTrace};
@@ -1888,7 +1888,15 @@ pub(crate) fn host_pack(
 /// on the GPU by the thread that holds it.
 enum Read {
     Packed(crate::weights::Packed),
-    F8 { q: Vec<u8>, sc: Vec<f32>, rows: usize, cols: usize, whole: usize },
+    /// On the GPU already, by the engine before this one (src/kept.rs).
+    Kept,
+    F8 {
+        q: Vec<u8>,
+        sc: Vec<f32>,
+        rows: usize,
+        cols: usize,
+        whole: usize,
+    },
 }
 
 /// `d`'s weights from `dir`: a saved directory's packs as saved (under the first member's name where the save merged the members, else each member's), a matrix
@@ -2028,6 +2036,19 @@ fn load_part(
     let lib = if (0..d.mats.len()).any(|k| want.is_none_or(|w| w[k]) && as_f8(k).is_some()) { Some(Lib::find()?) } else { None };
     // (a stage of a split model loads only the matrices its layers multiply by; a table on the host is not packed)
     let ks: Vec<usize> = (0..d.mats.len()).filter(|&k| want.is_none_or(|w| w[k]) && !saved[k] && !tables::on_host(&d, k) && coded[k].is_none()).collect();
+    // (the names the packed matrices are kept by for the next engine, and which the last one left on this thread's GPU)
+    let names: Vec<String> = (0..d.mats.len())
+        .map(|k| {
+            // (with the rows this GPU has of it: a slice of them, or its heads')
+            crate::kept::name(&ck.dir, || match (&of_heads[k], slice(k)) {
+                _ if in_ram(k).is_some() => String::new(),
+                (Some(parts), _) => format!("{} {} rows {parts:?}", d.mats[k].members.join(" + "), level(k).name()),
+                (None, Some(t)) => format!("{} {} {}/{}", d.mats[k].members.join(" + "), level(k).name(), t.rank, t.n),
+                (None, None) => format!("{} {}", d.mats[k].members.join(" + "), level(k).name()),
+            })
+        })
+        .collect();
+    let there: Vec<bool> = names.iter().map(|n| crate::kept::has(n)).collect();
     let read = |k: usize| -> Result<Read> {
         match as_f8(k) {
             Some((rows, cols)) => {
@@ -2043,14 +2064,20 @@ fn load_part(
                 }
                 Ok(Read::F8 { q, sc, rows: parts.iter().map(|p| p.1).sum(), cols, whole: rows })
             }
+            None if there[k] => Ok(Read::Kept),
             None => one(k).map(Read::Packed),
         }
     };
     ordered(ks.len(), threads, 2 * threads.max(1), &|i| read(ks[i]), |i, r| {
         crate::status::STATUS.beat();
         let k = ks[i];
-        let pk = match r {
-            Read::Packed(pk) => pk,
+        let mut b = match r {
+            Read::Kept => crate::kept::kept_pack(&names[k])?.ok_or_else(|| Error(format!("{}: no longer kept", names[k])))?,
+            Read::Packed(pk) if in_ram(k).is_some() => {
+                hosted[k] = Some(pk);
+                return Ok(());
+            }
+            Read::Packed(pk) => crate::kept::put_pack(&names[k], pk)?,
             Read::F8 { q, sc, rows, cols, whole } => {
                 let lib = lib.as_ref().ok_or_else(|| Error("an FP8 matrix with no library to pack it".into()))?;
                 let mut m = crate::f8::F8Mat::pack(dev, lib, &q, &sc, rows, cols, cfg!(feature = "dev"))?;
@@ -2063,11 +2090,6 @@ fn load_part(
                 return Ok(());
             }
         };
-        if in_ram(k).is_some() {
-            hosted[k] = Some(pk);
-            return Ok(());
-        }
-        let mut b = upload_packed(pk)?;
         if of_heads[k].is_some() {
             b.heads_of = d.mats[k].rows;
         } else if slice(k).is_some() {
@@ -6191,7 +6213,7 @@ pub fn prodcheck(a: &crate::args::Args) -> Result<()> {
         _ => ((0..rows * cols).map(|_| bf(((rnd() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.04)).collect(), rows, cols),
     };
     let x: Vec<u16> = (0..m * cols).map(|_| bf(((rnd() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0)).collect();
-    let pk = upload_packed(crate::weights::pack_words(&w, rows, cols, layout, "prodcheck")?)?;
+    let pk = crate::weights::upload_packed(crate::weights::pack_words(&w, rows, cols, layout, "prodcheck")?)?;
     let (xb, yb) = (Buf::new(m * cols * 2)?, Buf::zeroed(m * rows * 2)?);
     xb.write(0, &x)?;
     let need = lib.linear_workspace(pk.pack.is_twelve(), pk.pack.rows, pk.pack.cols, m as i64)?;
@@ -6239,7 +6261,7 @@ pub fn prodbench(a: &crate::args::Args) -> Result<()> {
             (Layout::Tiered, m) => crate::weights::read_lossless(&ck, m, key, it.rows, it.cols)?,
             (l, m) => crate::weights::read_v7(&ck, m, *l, &[(key, it.rows)], it.cols)?,
         };
-        upload_packed(pk)
+        crate::weights::upload_packed(pk)
     };
     let gbs = crate::report::bandwidth(&dev, 2, 20)?;
     println!("{}: copy {gbs:.1} GB/s; {} layout {:?}, the first {layers} layers' matrices, one row", dev.name, c.layers, v7.0);

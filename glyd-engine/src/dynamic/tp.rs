@@ -953,7 +953,7 @@ impl Drop for Tp {
 /// layer across the GPUs of `--tp` (with `--split`: its layers cut at CUT into two stages on the first two GPUs of `--tp`, the slots a cut hands over between them),
 /// the same tokens through both (a decode step a token, then the whole list as a prompt in chunks): their logits compared value for value. Across the GPUs, a run
 /// that gathered nothing fails (no matrix of the model was sliced: a small model's are where GLYD_TP_MIN_MB=0); GLYD_TP_HOST=1 gathers through the computer's
-/// memory, as GPUs with no peer access do. `--users N`: N prompts at once through the scheduler across the GPUs, each reply its reply alone there (and how many are the one-GPU reply).
+/// memory, as GPUs with no peer access do. `--keep-weights MINUTES`: the matrices stay on the GPUs for the next run. `--users N`: N prompts at once through the scheduler across the GPUs, each reply its reply alone there (and how many are the one-GPU reply).
 /// `--exact`: with exact replies (`rows::exact`), whose products are cut by the matrices' shapes alone: every reply is then to be the one-GPU reply.
 #[cfg(feature = "dev")]
 pub fn check(a: &crate::args::Args) -> Result<()> {
@@ -961,6 +961,8 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     let dir = std::path::Path::new(a.need(1, "DIR")?);
     let gpus = tp_args(a)?.unwrap_or_else(|| vec![0, 0]);
     crate::nccl::ask(a).map_err(|r| Error(r.what))?;
+    // (--keep-weights MINUTES: the matrices stay on the GPUs for the next run of this check, whose logits, by their digest, must be this one's: src/kept.rs)
+    crate::kept::open(a, dir, &gpus.iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>()).map_err(|r| Error(r.what))?;
     let exact = a.has("exact");
     super::set_exact(exact);
     let n: usize = a.num("tokens", 24)?;
@@ -996,6 +998,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     };
     tp.take_exact()?;
     println!("{}", tp.describe());
+    crate::kept::done().iter().for_each(|l| println!("{l}"));
     let g0 = GATHERS.load(std::sync::atomic::Ordering::Relaxed);
     let got = run(&mut tp)?;
     let gathers = GATHERS.load(std::sync::atomic::Ordering::Relaxed) - g0;
@@ -1015,6 +1018,13 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         }
     }
     println!("{same} of {} passes the same to the bit", want.len());
+    let digest = |all: &[Vec<f32>]| {
+        crate::chunks::hash(&all.iter().flatten().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())[..6]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    println!("the logits: {} on one GPU, {} across", digest(&want), digest(&got));
     // (#138: the model across the GPUs served by the scheduler as a step of one slot: a greedy reply through it against the reply alone)
     let (alone, via) = super::split::sched_reply(&mut tp, &toks[..toks.len().min(8)], 16)?;
     println!("{} the layers across the GPUs through the scheduler: {via:?}, alone {alone:?}", if alone == via { "PASS" } else { "FAIL" });

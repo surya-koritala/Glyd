@@ -1002,17 +1002,28 @@ pub(crate) fn ordered<T: Send>(
 
 /// A matrix packed in host memory, copied to the GPU.
 pub(crate) fn upload_packed(p: Packed) -> Result<PackBuf> {
-    let (data, b1, b2) = (upload_bytes(&p.data)?, upload_bytes(&p.b1)?, upload_bytes(&p.b2)?);
-    [&data, &b1, &b2].into_iter().zip(&p.from).for_each(|(b, from)| crate::held::note(b, from));
-    let bytes = data.bytes + b1.bytes + b2.bytes;
-    let words = match p.words {
-        Words::Tiered { tiers, .. } => Words::Tiered { blocks: b1.ptr, block_base: b2.ptr, tiers },
-        Words::Twelve { sym, .. } => Words::Twelve { exc: b1.ptr, exc_base: b2.ptr, sym },
-    };
-    Ok(PackBuf { pack: Pack { data: data.ptr, words, rows: p.rows as i64, cols: p.cols as i64 }, bytes, tp_rows: 0, heads_of: 0, _bufs: [data, b1, b2] })
+    let bufs = [upload_bytes(&p.data)?, upload_bytes(&p.b1)?, upload_bytes(&p.b2)?];
+    bufs.iter().zip(&p.from).for_each(|(b, from)| crate::held::note(b, from));
+    Ok(PackBuf::of(bufs, p.words, p.rows, p.cols))
 }
 
 impl PackBuf {
+    /// A pack whose three buffers are on the GPU already, of `words` (their addresses are the buffers').
+    pub(crate) fn of(bufs: [Buf; 3], words: Words, rows: usize, cols: usize) -> PackBuf {
+        let [data, b1, b2] = bufs.each_ref().map(|b| b.ptr);
+        let words = match words {
+            Words::Tiered { tiers, .. } => Words::Tiered { blocks: b1, block_base: b2, tiers },
+            Words::Twelve { sym, .. } => Words::Twelve { exc: b1, exc_base: b2, sym },
+        };
+        PackBuf {
+            pack: Pack { data, words, rows: rows as i64, cols: cols as i64 },
+            bytes: bufs.iter().map(|b| b.bytes).sum(),
+            tp_rows: 0,
+            heads_of: 0,
+            _bufs: bufs,
+        }
+    }
+
     /// The matrix as the GPU holds it: its buffers read back and decoded on the host ([rows, cols], bf16). A lossless layout's alone (the tiered one by its
     /// tag, the 12-bit one): a check's, which holds what a lossless level loaded to the checkpoint's bits.
     pub fn words(&self) -> Result<Vec<u16>> {

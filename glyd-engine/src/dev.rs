@@ -694,6 +694,8 @@ pub struct Buf {
     at: u64,
     len: usize,
     ctx: usize,
+    /// Another process's memory (src/kept.rs), which is not freed here.
+    lent: bool,
 }
 
 /// The context current on this thread (0: none).
@@ -830,7 +832,19 @@ impl Buf {
         // (at least one byte is taken)
         let p = D::alloc(bytes)?;
         held_add(ctx, bytes as u64, false);
-        Ok(Buf { ptr: p, bytes, at: p, len: bytes, ctx })
+        Ok(Buf { ptr: p, bytes, at: p, len: bytes, ctx, lent: false })
+    }
+
+    /// `bytes` bytes at `at` in the context current on this thread, memory another process holds and shares (src/kept.rs): read and written as this one's own, and
+    /// left where it is when the buffer goes.
+    ///
+    /// # Safety
+    /// The bytes are mapped in this context for as long as the buffer lives.
+    pub unsafe fn lent(at: u64, bytes: usize) -> Result<Buf> {
+        crate::load_watch::gpu_alloc(bytes as u64)?;
+        let ctx = current_ctx()?;
+        held_add(ctx, bytes as u64, false);
+        Ok(Buf { ptr: at, bytes, at, len: bytes, ctx, lent: true })
     }
 
     /// The context it is in.
@@ -840,7 +854,7 @@ impl Buf {
 
     /// A buffer of no bytes that holds nothing (a stand-in where a kernel's argument is not read).
     pub fn none() -> Buf {
-        Buf { ptr: 0, bytes: 0, at: 0, len: 0, ctx: 0 }
+        Buf { ptr: 0, bytes: 0, at: 0, len: 0, ctx: 0, lent: false }
     }
 
     pub fn zeroed(bytes: usize) -> Result<Buf> {
@@ -939,6 +953,10 @@ impl Drop for Buf {
         }
         // (weights another machine may be reading: src/held.rs)
         crate::held::gone(self.ctx, self.at, self.len as u64);
+        if self.lent {
+            held_add(self.ctx, self.len as u64, true);
+            return;
+        }
         let free = || {
             // SAFETY: allocated by Buf::new, freed once.
             unsafe { D::free(self.at) }
