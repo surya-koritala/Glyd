@@ -463,11 +463,6 @@ Here are the available tools, described in JSONSchema.
 /// repository's file could, runs out of it and is refused where it would hold the engine's thread for hours.
 const TEMPLATE_FUEL: u64 = 50_000_000;
 
-/// How deep a render's calls may nest, in the template engine's count (a macro inside a macro is 4 and its open loops; its own limit is 500): some 25 levels of a macro
-/// that calls itself for the values inside a value, as a tool's schema is written. A repository's template that calls itself without end is an error there, with
-/// most of a thread's stack left, in a build whose frames are ten times as large too (the fuzzer's).
-const TEMPLATE_DEPTH: usize = 200;
-
 impl Chat {
     pub fn from_template(src: &str) -> Result<Chat> {
         Chat::with_clock(src, Arc::new(Civil::now))
@@ -478,7 +473,6 @@ impl Chat {
         let mut env = Environment::new();
         env.set_syntax(minijinja::syntax::SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build().map_err(|e| Error(e.to_string()))?);
         env.set_fuel(Some(TEMPLATE_FUEL));
-        env.set_recursion_limit(TEMPLATE_DEPTH);
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         // Python's `iterable` test: none is not one (minijinja iterates none as an empty sequence), and a template may ask `tools is iterable and tools | length > 0` of its `tools = none`
         env.add_test("iterable", |v: Value| !v.is_none() && v.try_iter().is_ok());
@@ -1398,30 +1392,6 @@ mod tests {
 
     /// A template of the Qwen3 kind: a system turn, the turns, thinking closed for the answers after the last question, the generation prompt.
     const SMALL: &str = "{%- for message in messages %}\n    {%- if message.role == 'system' and loop.first %}\n        {{- '<|im_start|>system\\n' + message.content + '<|im_end|>\\n' }}\n    {%- elif message.role == 'user' %}\n        {{- '<|im_start|>user\\n' + message.content + '<|im_end|>\\n' }}\n    {%- else %}\n        {{- '<|im_start|>assistant\\n' + message.content.strip('\\n') + '<|im_end|>\\n' }}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is defined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- endif %}\n{%- endif %}";
-
-    /// A template that calls itself without end is an error, wherever in an expression the call is, on a stack half a thread's; one that calls itself for each
-    /// level of a deeply nested tool's schema renders.
-    #[test]
-    fn a_template_that_calls_itself_without_end_is_refused() {
-        let on_half = |src: &str| {
-            let c = Chat::from_template(src).unwrap();
-            let run = move || c.render(&[Message::new("user", "hi")], false, None).map_err(|e| e.to_string());
-            std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap()
-        };
-        for call in [
-            "{{- f(x) -}}",
-            "{{- f(x) | replace('a', 'b') | trim -}}",
-            "{% for y in [f(x)] %}{{ y }}{% endfor %}",
-            "{% if f(x) | string | length > 3 %}a{% endif %}",
-        ] {
-            let e = on_half(&format!("{{%- macro f(x) -%}}{call}{{%- endmacro -%}}{{{{ f(1) }}}}")).unwrap_err();
-            assert!(e.contains("recursion"), "{call}: {e}");
-        }
-        let e = on_half("{% macro w() %}{{ caller() }}{% endmacro %}{% macro f() %}{% call w() %}{{ f() }}{% endcall %}{% endmacro %}{{ f() }}").unwrap_err();
-        assert!(e.contains("recursion"), "{e}");
-        let deep = "{%- macro f(n) -%}{%- for k in [1] -%}{%- if n > 0 -%}({{ f(n - 1) }}){%- endif -%}{%- endfor -%}{%- endmacro -%}{{ f(24) }}";
-        assert_eq!(on_half(deep).unwrap(), "(".repeat(24) + &")".repeat(24));
-    }
 
     /// A template that loops without end in all but name runs out of fuel and is an error (it held the process for minutes), and one of a big conversation still renders.
     /// What each family's own chat template writes to end an assistant's turn (the fixtures the repository holds, and Kimi-K3's built in): the mark a

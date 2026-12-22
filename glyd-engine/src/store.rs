@@ -206,10 +206,11 @@ pub fn folder_shards<'a>(remote: &'a Remote, index: &str, config: Option<&str>) 
     Ok(hub::shards(remote, Some(index), &keep)?.into_iter().filter(|e| e.path.contains('/')).collect())
 }
 
-/// The level a glyd.json (text) names where it is a glyd-v7 save's.
+/// The level a glyd.json (text) names where it is a glyd-v7 save's, by its name now (a save made under an earlier name of the level says that one).
 fn glyd_v7_level(glyd_json: &str) -> Option<String> {
     let m = glyd_gpu::json::parse(glyd_json).ok()?;
-    (m.get("format")?.as_str()? == "glyd-v7").then(|| m.get("level")?.as_str().map(str::to_string))?
+    let level = (m.get("format")?.as_str()? == "glyd-v7").then(|| m.get("level")?.as_str())??;
+    Some(crate::levels::by_name(level).map_or(level, |l| l.name).to_string())
 }
 
 /// The pre-packed repo `repo` of a model at `level` (kestrel or linnet), planned as `hub_plan` plans a model, or None where the Hub has no such repo or it is not a glyd-v7 save of that level
@@ -929,6 +930,8 @@ mod tests {
         );
         // the Hub's repo falls back to the bf16 model: another level, another format, no glyd.json, one that cannot be read
         assert!(packed_files(&remote(files.clone()), Some(&v7("kestrel")), "linnet").is_none());
+        // (a repo packed before its level was renamed)
+        assert!(packed_files(&remote(files.clone()), Some(&v7(crate::levels::FORMER[0].0)), "linnet").is_some());
         assert!(packed_files(&remote(files.clone()), Some("{\"format\": \"glyd-v4\", \"level\": \"linnet\"}"), "linnet").is_none());
         assert!(packed_files(&remote(files[1..].to_vec()), Some(&v7("linnet")), "linnet").is_none());
         assert!(packed_files(&remote(files), None, "linnet").is_none());
