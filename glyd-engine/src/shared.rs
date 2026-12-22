@@ -127,6 +127,8 @@ mod tests {
         assert_eq!(amd_pool(96 * G, None), Pool::Limited);
     }
 
+    /// (Linux's folders by name: Windows takes no `:` in one)
+    #[cfg(unix)]
     #[test]
     fn the_carve_out_is_read_from_the_gpus_own_folder() {
         let sys = std::env::temp_dir().join(format!("glyd-shared-{}", std::process::id()));
@@ -136,6 +138,10 @@ mod tests {
         assert_eq!(carve_out(&sys, "0000:c4:00.0"), Some(G / 2));
         assert_eq!(carve_out(&sys, "0000:c5:00.0"), None);
         std::fs::remove_dir_all(&sys).unwrap();
+    }
+
+    #[test]
+    fn a_linux_inside_windows_is_known_by_its_kernel() {
         assert!(is_wsl("6.6.87.2-microsoft-standard-WSL2") && !is_wsl("6.14.0-1015-nvidia"));
     }
 
