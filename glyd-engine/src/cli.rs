@@ -1037,6 +1037,22 @@ fn about(
     ]
 }
 
+/// `about`'s device where the model runs on the Metal backend: the Apple GPU called `name`, in place of the CPU backend's cores (its arithmetic is f32, as `about` says without
+/// an NVIDIA GPU; its sums are too).
+fn on_metal(about: &mut [(&'static str, Value)], name: &str) {
+    use crate::tools::obj;
+    let text = |t: &str| Value::from(t);
+    for (key, value) in about {
+        match (*key, value) {
+            ("device", device) => *device = obj(vec![("kind", text("metal")), ("name", text(name)), ("arch", text(std::env::consts::ARCH))]),
+            ("precision", Value::Object(fields)) => {
+                fields.iter_mut().filter(|(k, _)| *k == "sums").for_each(|(_, v)| *v = text("fp32"));
+            }
+            _ => (),
+        }
+    }
+}
+
 /// MODEL's level (its tag, or --lossy), before anything reads the model; the args are given back with the model without its tag. A glyd-v7 directory is a lossy level's packs: it runs at its own level, or the one asked if that is the same.
 fn tagged(a: &Args) -> Done<(Args, Option<Layout>, Asked)> {
     // (this computer's margin for the system, for every plan and load of the command: `--host-margin`, else by its memory in all)
@@ -3070,7 +3086,8 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
         );
         let info = (!served.is_empty()).then(|| {
             let weights = "penguin level: the release's weights as stored (lossless), on the Metal backend".to_string();
-            let about = about(served, &dir, requested(served, a.has("lossy")), level_name(layout), true, &weights, held.as_ref(), None);
+            let mut about = about(served, &dir, requested(served, a.has("lossy")), level_name(layout), true, &weights, held.as_ref(), None);
+            on_metal(&mut about, &g.name);
             server::Info { about, gpu: None, held, concurrency: users, window: fit.context, refused: &[], started }
         });
         let vocab = cd.num("vocab_size").unwrap_or(0);
@@ -6571,6 +6588,23 @@ mod tests {
         let none = crate::tools::obj(about("m", &root, None, "penguin", true, "w", None, Some(&gpu("g", (8, 9), 15))));
         assert_eq!(none.get("precision").and_then(|p| p.get("kv")), Some(&Value::Null));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// On a Mac's GPU /v1/glyd/info names that GPU, and nothing of the CPU backend's.
+    #[test]
+    fn the_info_names_a_macs_gpu() {
+        let root = std::env::temp_dir().join(format!("glyd-engine-cli-metalinfo-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut said = about("m", &root, None, "penguin", true, "w", None, None);
+        on_metal(&mut said, "Apple M1 Max");
+        std::fs::remove_dir_all(&root).unwrap();
+        let said = crate::tools::obj(said);
+        let field = |a: &str, b: &str| said.get(a).and_then(|x| x.get(b)).cloned();
+        assert_eq!((field("device", "kind"), field("device", "name")), (Some(Value::from("metal")), Some(Value::from("Apple M1 Max"))));
+        assert_eq!(
+            (field("device", "threads"), field("precision", "sums"), field("precision", "activations")),
+            (None, Some(Value::from("fp32")), Some(Value::from("f32")))
+        );
     }
 
     /// #177: a model read from a quantized GGUF file is never called lossless: /v1/glyd/info lists the file's quantized types (`model.gguf_quantized`, kept in
