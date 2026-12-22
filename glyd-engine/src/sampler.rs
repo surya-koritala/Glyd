@@ -1827,6 +1827,20 @@ pub struct Lp {
     pub logprob: f64,
     /// The `k` likeliest tokens and their log-probabilities, the likeliest first (equal ones by the smaller token).
     pub top: Vec<(u32, f64)>,
+    /// The token's place among all of the row's, 1 the likeliest: where the row was not read whole and the token is past the candidates the GPU gave of it, the
+    /// least it can be (one past them).
+    pub rank: u32,
+}
+
+/// `token`'s place among the likeliest of a row, largest first (`Lp::rank`): one past them where it is not there.
+pub fn rank_among(cands: &[(u32, f32)], token: u32) -> u32 {
+    cands.iter().position(|c| c.0 == token).unwrap_or(cands.len()) as u32 + 1
+}
+
+/// `token`'s place in the whole row (`Lp::rank`), equal logits by the smaller token.
+pub fn rank_in(row: &[f32], token: u32) -> u32 {
+    let Some(&x) = row.get(token as usize) else { return row.len() as u32 + 1 };
+    row.iter().enumerate().filter(|&(i, &y)| y > x || (y == x && (i as u32) < token)).count() as u32 + 1
 }
 
 /// The log-sum-exp of a row of logits about its largest, in f64: what a log-probability is a logit less.
@@ -1854,7 +1868,7 @@ pub fn logprobs_of(row: &[f32], token: u32, k: usize, cands: Option<&[(u32, f32)
             idx.into_iter().map(|t| (t, row[t as usize] as f64 - lse)).collect()
         }
     };
-    Lp { token, logprob, top }
+    Lp { token, logprob, top, rank: rank_in(row, token) }
 }
 
 /// The first largest of `l` (torch.argmax's choice among equals).

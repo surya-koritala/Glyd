@@ -6,7 +6,8 @@
 //! type, then messages as frames), which is all a PUB socket needs. A subscriber's subscriptions (a message whose first byte is 1 and the rest a topic's
 //! prefix; 0 takes one back) are read as they come, and a batch goes to the subscribers whose prefix its topic begins with.
 //!
-//! The batch is vLLM's `KVEventBatch` as msgspec writes it: an array `[ts, events]`; each event a map with its `type` first, `BlockStored` (`block_hashes`,
+//! The batch is vLLM's `KVEventBatch` as msgspec writes it: an array `[ts, events, data_parallel_rank]` (0, a Glyd server being one rank: vLLM's publisher
+//! always sets it, and Dynamo reads no batch without it); each event a map with its `type` first, `BlockStored` (`block_hashes`,
 //! `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name`), `BlockRemoved` (`block_hashes`, `medium`), `AllBlocksCleared`. A
 //! block's hash is the low 64 bits of its name (`kv::block_hash`), an unsigned integer; `medium` is `GPU` or `CPU`. Not written: the fields vLLM leaves out
 //! when they are unset.
@@ -111,7 +112,7 @@ fn medium(m: Medium) -> &'static str {
 /// A batch as vLLM's `KVEventBatch` in MessagePack (the module's words).
 pub fn pack(b: &Batch) -> Vec<u8> {
     let mut o = Vec::with_capacity(64);
-    mp_array(&mut o, 2);
+    mp_array(&mut o, 3);
     o.push(0xcb);
     o.extend(b.ts.to_be_bytes());
     mp_array(&mut o, b.events.len());
@@ -158,6 +159,7 @@ pub fn pack(b: &Batch) -> Vec<u8> {
             }
         }
     }
+    mp_uint(&mut o, 0);
     o
 }
 
@@ -552,7 +554,7 @@ pub fn publish(rt: Arc<Context>, endpoint: &str, topic: String) -> Result<std::n
 mod tests {
     use super::*;
 
-    /// A batch in MessagePack is vLLM's `KVEventBatch` as msgspec writes it: `[ts, events]`, each event a map whose first key is its `type`, the
+    /// A batch in MessagePack is vLLM's `KVEventBatch` as msgspec writes it: `[ts, events, data_parallel_rank]`, each event a map whose first key is its `type`, the
     /// fields in vLLM's order, a block's hash the low 64 bits of its name, the unset fields nil where vLLM writes them and left out where it does.
     #[test]
     fn a_batch_is_vllms_event_batch_in_messagepack() {
@@ -566,7 +568,7 @@ mod tests {
             ],
         };
         let got = pack(&b);
-        let mut want: Vec<u8> = vec![0x92, 0xcb];
+        let mut want: Vec<u8> = vec![0x93, 0xcb];
         want.extend(1.5f64.to_be_bytes());
         want.push(0x93);
         let s = |o: &mut Vec<u8>, t: &str| {
@@ -604,6 +606,8 @@ mod tests {
         want.push(0x81);
         s(&mut want, "type");
         s(&mut want, "AllBlocksCleared");
+        // the rank
+        want.push(0);
         assert_eq!(got, want);
     }
 

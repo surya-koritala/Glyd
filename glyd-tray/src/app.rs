@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 const LOOK: Duration = Duration::from_secs(2);
 /// How often a service that holds a model is asked what it is doing (a request that begins or ends is no event).
 const ASK: Duration = Duration::from_secs(15);
+/// How often while none is: a model that `glyd pull` or `glyd rm` brought or took is no event of the service's.
+const IDLE: Duration = Duration::from_secs(60);
 /// How long a model's load may take.
 const LOAD: Duration = Duration::from_secs(60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -165,14 +167,19 @@ impl App {
         let app = self.clone();
         std::thread::spawn(move || {
             let mut looked: Option<Instant> = None;
+            let mut asked = Instant::now();
             loop {
                 if looked.is_none_or(|t| t.elapsed() >= DAY) {
                     looked = Some(Instant::now());
                     app.update(false);
                 }
                 std::thread::sleep(ASK);
-                let holds = app.lock().models.iter().any(|m| m.loaded());
-                if holds {
+                let (runs, holds) = {
+                    let s = app.lock();
+                    (s.service == Service::Running, s.models.iter().any(|m| m.loaded()))
+                };
+                if holds || (runs && asked.elapsed() >= IDLE) {
+                    asked = Instant::now();
                     // (a service that does not answer is the events' to notice)
                     let _ = app.ask();
                 }

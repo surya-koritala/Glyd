@@ -4693,17 +4693,20 @@ impl<B: ModelStep> Sched<B> {
             (Some(c), Some(m)) if m > 0.0 && !c.is_empty() => Some(c[0].1 as f64 + m.ln()),
             _ => None,
         };
-        let top: Vec<(u32, f64)> = match lse {
-            Some(lse) => self.be.gather(row, &want)?.into_iter().map(|(u, x)| (u, x as f64 - lse)).collect(),
+        let (top, rank): (Vec<(u32, f64)>, u32) = match lse {
+            Some(lse) => {
+                let rank = self.be.top_raw(row).map_or(1, |c| crate::sampler::rank_among(&c, tok));
+                (self.be.gather(row, &want)?.into_iter().map(|(u, x)| (u, x as f64 - lse)).collect(), rank)
+            }
             None => {
                 let logits = self.be.logits(row)?;
                 self.stats.row_reads += 1;
                 let lse = crate::sampler::log_sum_exp(&logits);
-                want.iter().filter_map(|&u| logits.get(u as usize).map(|&x| (u, x as f64 - lse))).collect()
+                (want.iter().filter_map(|&u| logits.get(u as usize).map(|&x| (u, x as f64 - lse))).collect(), crate::sampler::rank_in(&logits, tok))
             }
         };
         let logprob = top.first().filter(|x| x.0 == tok).map_or(f64::NEG_INFINITY, |x| x.1);
-        Ok(Lp { token: tok, logprob, top })
+        Ok(Lp { token: tok, logprob, top, rank })
     }
 
     /// Token `tok`'s log-probability in row `row` of the step, of the model's row, and the `k` likeliest tokens': the token's logit and the k likeliest from the row's own
@@ -4717,7 +4720,8 @@ impl<B: ModelStep> Sched<B> {
             if let (Some(x), Some(m)) = (x, self.be.raw_mass(row)) {
                 if m > 0.0 {
                     let lse = c[0].1 as f64 + m.ln();
-                    return Ok(Lp { token: tok, logprob: x as f64 - lse, top: c[..k].iter().map(|&(u, y)| (u, y as f64 - lse)).collect() });
+                    let top = c[..k].iter().map(|&(u, y)| (u, y as f64 - lse)).collect();
+                    return Ok(Lp { token: tok, logprob: x as f64 - lse, top, rank: crate::sampler::rank_among(&c, tok) });
                 }
             }
         }
@@ -8313,7 +8317,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        fn check<B: ModelStep>(s: &mut Sched<B>, p: &[u32], what: &str) {
+        fn check<B: ModelStep>(s: &mut Sched<B>, p: &[u32], by_top: bool, what: &str) {
             let (plain_lps, plain, finish) = go(s, p, None);
             assert_eq!((plain.clone(), finish), (reference(p, 6), Finish::Length), "{what}");
             let (lps, toks, _) = go(s, p, Some(2));
@@ -8322,7 +8326,11 @@ pub(crate) mod tests {
             assert_eq!(reply_part, plain_lps.as_slice(), "the reply's own log-probabilities follow the prompt's ({what})");
             for (j, lp) in prompt_part.iter().enumerate() {
                 let at = j + 1;
-                assert_eq!(*lp, crate::sampler::logprobs_of(&row_of(next_of(&p[..at])), p[at], 2, None), "place {at} ({what})");
+                let whole = crate::sampler::logprobs_of(&row_of(next_of(&p[..at])), p[at], 2, None);
+                assert_eq!(*lp, Lp { rank: lp.rank, ..whole.clone() }, "place {at} ({what})");
+                // (past the candidates the GPU gave, the rank is the least it can be: one past them)
+                let given = if by_top { crate::sampler::emu::top(&row_of(next_of(&p[..at]))).len() as u32 } else { u32::MAX };
+                assert_eq!(lp.rank, whole.rank.min(given.saturating_add(1)), "place {at}'s rank ({what})");
             }
             let sum = |l: &[Lp]| l.iter().map(|x| x.logprob).sum::<f64>();
             assert_eq!(sum(prompt_part), sum(&go(s, p, Some(0)).0[..p.len() - 1]), "a second run scores the text the same ({what})");
@@ -8330,14 +8338,14 @@ pub(crate) mod tests {
         for gpu_top in [true, false] {
             let mut f = Fake::new(64, 32);
             f.gpu_top = gpu_top;
-            check(&mut Sched::new(f, 4), &p, &format!("two passes, gpu_top {gpu_top}"));
+            check(&mut Sched::new(f, 4), &p, gpu_top, &format!("two passes, gpu_top {gpu_top}"));
         }
         let mut f = Fake::new(64, 32);
         (f.one_step, f.batch) = (true, 8);
-        check(&mut Sched::new(f, 4), &p, "one step");
+        check(&mut Sched::new(f, 4), &p, false, "one step");
         let mut f = SlotFake::new(2, 256, 16);
         (f.one_step, f.batch) = (true, 2);
-        check(&mut Sched::new(f, 2), &p, "slots");
+        check(&mut Sched::new(f, 2), &p, false, "slots");
     }
 
     /// The step is told each sequence's prompt length as it takes a slot (`ModelStep::prompt_len`), before its first chunk: the request's whole prompt,
