@@ -950,7 +950,7 @@ fn about(
     let source = crate::quantized::lossy_source(&dir.to_string_lossy()).or_else(|| crate::quantized::lossy_source(served));
     let lossless = lossless && source.is_none();
     let weights = &match &source {
-        Some((q, kind)) => format!("{level} level: {}", crate::quantized::lossy_words(q, kind)),
+        Some((q, kind)) => format!("{level} level: {}", crate::quantized::lossy_words(q, kind, crate::quantized::native_held(dir).is_some())),
         None => weights.to_string(),
     };
     // (a GGUF file in a converter's merged form: said too, with what was merged and where the release is)
@@ -966,6 +966,8 @@ fn about(
     let revision = repo.as_ref().and(dir.file_name().and_then(|n| n.to_str()).map(str::to_string));
     let mut paths: Vec<PathBuf> =
         std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect()).unwrap_or_default();
+    // (a directory that stands for an MLX checkpoint read as stored: the checkpoint's own weight files are what is served)
+    paths.extend(crate::quantized::native_files(dir));
     paths.sort();
     let files = paths.iter().map(|p| {
         // (a weight file streamed: its header alone is here, and the whole file's checksum is nobody's to say)
@@ -3005,7 +3007,9 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let free = metal.as_ref().map_or(free, |g| crate::runtime::metal::budget(g, free));
     // (`serve --users N`: N sequences at once, a slot each, their keys and values each their own; `run` has one)
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
-    let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, None) } else { sh };
+    // (an MLX checkpoint read as stored: its codes' bytes; another directory's tensors are looked at below, once its files are here)
+    let native = Some(Path::new(&base)).filter(|p| metal.is_some() && crate::quantized::native_held(p).is_some());
+    let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, native) } else { sh };
     let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, packed, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
     let why = if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) { "--device cpu" } else { "no GPU was found" };
     match &metal {
@@ -3017,11 +3021,12 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
     let line = match packed {
         _ if metal.is_some() => {
-            format!("Plan: penguin (lossless) on the Metal backend: {}.", fit.text().replace("the computer's memory", "the unified memory"))
+            let fit = fit.text().replace("the computer's memory", "the unified memory");
+            host_plan_line(crate::quantized::lossy_source(&base).as_ref(), "the Metal backend", native.is_some(), &fit)
         }
         true => cpu_level_line(level_name(layout), &fit.text()),
         // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
-        false => cpu_plan_line(crate::quantized::lossy_source(&base).as_ref(), &fit.text()),
+        false => host_plan_line(crate::quantized::lossy_source(&base).as_ref(), "the CPU", false, &fit.text()),
     };
     ui.borrow_mut().line(&line);
     // (the release's own directory: here, in the cache, else downloaded, the disks checked first)
@@ -3131,14 +3136,16 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     Ok((Box::new(e), tok, chat, defaults, vocab, line, info))
 }
 
-/// The CPU backend's plan line: penguin, lossless where the weights are the release's; where they are a quantized GGUF file's or checkpoint's, decoded
-/// (`source`: `quantized::lossy_source`), as lossy as it is, as the line before it and `/v1/glyd/info` say.
-fn cpu_plan_line(source: Option<&(String, &'static str)>, fit: &str) -> String {
+/// The plan line of a model in the computer's memory `on` the CPU backend or a Mac's GPU: penguin, lossless where the weights are the release's; where they
+/// are a quantized GGUF file's or checkpoint's (`source`: `quantized::lossy_source`), decoded or held as stored (`native`), as lossy as it is, as the line
+/// before it and `/v1/glyd/info` say.
+fn host_plan_line(source: Option<&(String, &'static str)>, on: &str, native: bool, fit: &str) -> String {
     match source {
-        None => format!("Plan: penguin (lossless) on the CPU: {fit}."),
+        None => format!("Plan: penguin (lossless) on {on}: {fit}."),
         Some((q, kind)) => {
             let what = if *kind == "GGUF file" { "file" } else { "checkpoint" };
-            format!("Plan: penguin on the CPU, the quantized {kind}'s weights ({q}) decoded, as lossy as the {what}: {fit}.")
+            let how = if native { "as stored" } else { "decoded" };
+            format!("Plan: penguin on {on}, the quantized {kind}'s weights ({q}) {how}, as lossy as the {what}: {fit}.")
         }
     }
 }
@@ -6450,15 +6457,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The CPU backend's plan line says lossless only of the release's weights: of a quantized GGUF file's or checkpoint's, decoded, it says they are as
+    /// The plan line of the CPU backend and a Mac's GPU says lossless only of the release's weights: of a quantized GGUF file's or checkpoint's, decoded, it says they are as
     /// lossy as the file (the audit of 2026-12-09 read `Plan: penguin (lossless) on the CPU` of LFM3-1.7B-GGUF:Q4_K_M, after the line that said it was lossy).
     #[test]
-    fn the_cpu_plan_line_says_lossless_only_of_the_releases_weights() {
-        assert_eq!(cpu_plan_line(None, "F"), "Plan: penguin (lossless) on the CPU: F.");
-        let gguf = cpu_plan_line(Some(&("Q4_K".to_string(), "GGUF file")), "F");
+    fn the_host_plan_line_says_lossless_only_of_the_releases_weights() {
+        assert_eq!(host_plan_line(None, "the CPU", false, "F"), "Plan: penguin (lossless) on the CPU: F.");
+        let gguf = host_plan_line(Some(&("Q4_K".to_string(), "GGUF file")), "the CPU", false, "F");
         assert!(!gguf.contains("lossless") && gguf.contains("quantized GGUF file's weights (Q4_K)") && gguf.contains("as lossy as the file"), "{gguf}");
-        let ckpt = cpu_plan_line(Some(&("GPTQ int4".to_string(), "checkpoint")), "F");
+        let ckpt = host_plan_line(Some(&("GPTQ int4".to_string(), "checkpoint")), "the CPU", false, "F");
         assert!(!ckpt.contains("lossless") && ckpt.contains("as lossy as the checkpoint"), "{ckpt}");
+        // (a Mac's GPU: the same of what it holds, an MLX checkpoint's matrices as stored; it said lossless of every one)
+        let mlx = host_plan_line(Some(&("MLX affine INT4".to_string(), "checkpoint")), "the Metal backend", true, "F");
+        assert!(!mlx.contains("lossless") && mlx.contains("on the Metal backend") && mlx.contains("as stored, as lossy as the checkpoint"), "{mlx}");
     }
 
     /// The start lines of run, serve and prepare name a model by `plan::said_name`: no function of this file takes `short_name` of MODEL for the name its

@@ -129,7 +129,7 @@ dynamic at the layer-kind boundary; nothing is generic over the backend engine-w
 | :--- | :--- | :--- | :--- |
 | CUDA | `glyd-engine/kernels/*.cu`, `gpu/glyd_gpu.cu` (mma.sync, cp.async; wgmma on H100/H200) | cuBLAS(Lt) when present; CUTLASS/FlashInfer (V8a, M2); NCCL where asked for (`--collectives nccl`) | sm_80-sm_120, driver ≥ 535 (570 for Blackwell; a build with CUDA 13's kernels alone: 580), Linux x86_64; the default only on measured GPUs (S10) |
 | ROCm/HIP | the same sources through `gpu/hip.h` (tensor ops emulated today); wave64 and MFMA paths for CDNA | hipBLASLt, aiter, composable_kernel (V8b, M5b); RCCL planned | RDNA 3/4 development builds (`GLYD_HIP=1`); CDNA to do (M5b) |
-| Metal | Glyd's own Metal kernels (`glyd-engine/src/runtime/metal/*.metal`): the dense ops and Glyd's formats | none | Built for models of dense attention, MLP and mixture-of-experts blocks at the lossless level: several requests in one pass, a prompt cache in the unified memory. Correct first, not tuned; vision towers and recurrent blocks to do (M5a) |
+| Metal | Glyd's own Metal kernels (`glyd-engine/src/runtime/metal/*.metal`): the dense ops, Glyd's formats and MLX's affine one | none | Built for models of dense attention, MLP and mixture-of-experts blocks at the lossless level, and for MLX checkpoints as stored: several requests in one pass, a prompt cache in the unified memory. Correct first, not tuned; vision towers and recurrent blocks to do (M5a) |
 | CPU | AVX2, AVX-512, NEON (`cpu_*.rs`) | none | Experts beside a GPU; whole models with `--device cpu` (correct and slow) |
 
 The engine opens the driver at run time (`glyd-engine/src/ffi.rs`), but the vendor is a build-time choice today

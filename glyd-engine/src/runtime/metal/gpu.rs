@@ -49,6 +49,8 @@ pub const KERNELS: &[&str] = &[
     "gq_rows_product",
     "gq_cb_decode",
     "gq_cb_product",
+    "gq_affine_product",
+    "gq_affine_gather",
     "moe_route",
     "silu_halves",
     "moe_sum",
@@ -227,6 +229,30 @@ pub struct CbRef<'a> {
     pub bits: u32,
     pub n: usize,
     pub c: usize,
+}
+
+/// A matrix W [rows, cols] in MLX's affine layout as its kernels read it: `bits` a code (1 to 6, or 8), a scale and a bias a run of `group` columns in the
+/// file's float type (`dt`: 0 bf16, 1 f16, 2 f32).
+#[derive(Clone, Copy)]
+pub struct AfRef<'a> {
+    pub codes: &'a Buf,
+    pub scales: &'a Buf,
+    pub biases: &'a Buf,
+    pub bits: u32,
+    pub group: usize,
+    pub dt: u32,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// An affine matrix's buffers held to what its kernels reach over its rows and columns; its layout to the one they read.
+fn affine_reach(kernel: &'static str, p: &AfRef) -> Result<()> {
+    let AfRef { codes, scales, biases, bits, group, dt, rows, cols } = *p;
+    if !matches!(bits, 1..=6 | 8) || dt > 2 || group == 0 || group % 32 != 0 || cols == 0 || cols % group != 0 {
+        return err(format!("Metal {kernel}: MLX's layout of {bits} bits in groups of {group} over {cols} columns"));
+    }
+    let runs = sz(&[if dt == 2 { 4 } else { 2 }, rows, cols / group]);
+    need(kernel, &[(codes, 0, sz(&[4, rows, cols / 32, bits as usize]), "codes"), (scales, 0, runs, "scales"), (biases, 0, runs, "biases")])
 }
 
 /// The most experts a router's choice takes, and the most it chooses (`moe_route`'s loop: a token's choice is topk x experts x topk steps of one lane).
@@ -633,6 +659,69 @@ impl Pass<'_> {
             self.run("gq_cb_product", &a, if turned { (c / 32, tokens, 1) } else { (n, tokens, 1) })?;
         }
         Ok(())
+    }
+
+    /// y [tokens, rows] = x [tokens, cols] times the MLX affine matrix `p` turned.
+    pub fn gq_affine_product(&mut self, x: &Buf, p: &AfRef, y: &Buf, tokens: usize) -> Result<()> {
+        affine_reach("gq_affine_product", p)?;
+        need("gq_affine_product", &[(x, 0, sz(&[4, tokens, p.cols]), "input"), (y, 0, sz(&[4, tokens, p.rows]), "output")])?;
+        let a = [
+            Arg::B(x),
+            Arg::B(p.codes),
+            Arg::B(p.scales),
+            Arg::B(p.biases),
+            Arg::B(y),
+            Arg::U32(u(p.cols)?),
+            Arg::U32(u(p.rows)?),
+            Arg::U32(u(tokens)?),
+            Arg::U32(p.bits),
+            Arg::U32(u(p.group)?),
+            Arg::U32(p.dt),
+        ];
+        self.run("gq_affine_product", &a, (p.rows, tokens.div_ceil(8), 1))
+    }
+
+    /// The experts' gather over the MLX affine stack `p` of `experts` matrices end to end: columns `at` to `at + rows / experts` of y [pairs, width], pair j
+    /// the row j / topk of x times expert ids[j]'s matrix turned (an id past the last gives zeros).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gq_affine_gather(
+        &mut self,
+        x: &Buf,
+        p: &AfRef,
+        ids: &Buf,
+        y: &Buf,
+        pairs: usize,
+        topk: usize,
+        experts: usize,
+        (width, at): (usize, usize),
+    ) -> Result<()> {
+        affine_reach("gq_affine_gather", p)?;
+        let o = if experts > 0 && p.rows % experts == 0 { p.rows / experts } else { 0 };
+        if o == 0 || topk == 0 || pairs % topk != 0 || at.checked_add(o).is_none_or(|e| e > width) {
+            return err(format!("Metal gq_affine_gather: {pairs} pairs, {topk} a token, over {experts} experts of {} rows, at {at} of {width}", p.rows));
+        }
+        need(
+            "gq_affine_gather",
+            &[(x, 0, sz(&[4, pairs / topk, p.cols]), "input"), (ids, 0, sz(&[4, pairs]), "experts"), (y, 0, sz(&[4, pairs, width]), "output")],
+        )?;
+        let a = [
+            Arg::B(x),
+            Arg::B(p.codes),
+            Arg::B(p.scales),
+            Arg::B(p.biases),
+            Arg::B(y),
+            Arg::B(ids),
+            Arg::U32(u(p.cols)?),
+            Arg::U32(u(o)?),
+            Arg::U32(u(experts)?),
+            Arg::U32(u(topk)?),
+            Arg::U32(p.bits),
+            Arg::U32(u(p.group)?),
+            Arg::U32(p.dt),
+            Arg::U32(u(width)?),
+            Arg::U32(u(at)?),
+        ];
+        self.run("gq_affine_gather", &a, (o, pairs, 1))
     }
 
     /// A mixture of experts' choice of each of `tokens` tokens: logits [tokens, experts] to ids and weights [tokens, topk] (`score` as moe.metal's). The

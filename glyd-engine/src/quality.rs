@@ -605,9 +605,9 @@ pub fn fit_block_of(model: &str, levels_shown: &[&str], recognised: bool) -> (St
         }
         if let (Some((q, kind)), true) = (&quantized, levels::by_name(l).is_some_and(|x| x.lossless)) {
             let what = if *kind == "GGUF file" { "file" } else { "checkpoint" };
-            s += &format!(
-                "  {l:<12} every weight is the quantized {kind}'s ({q}), decoded and held as bf16: as lossy as the {what}, not the release's weights\n"
-            );
+            // (an MLX checkpoint on a Mac's GPU: its matrices held as stored)
+            let how = if crate::quantized::native_held(std::path::Path::new(model)).is_some() { "held as stored" } else { "decoded and held as bf16" };
+            s += &format!("  {l:<12} every weight is the quantized {kind}'s ({q}), {how}: as lossy as the {what}, not the release's weights\n");
             let key = if *kind == "GGUF file" { "gguf_quantized" } else { "checkpoint_quantized" };
             j.insert(l.into(), json!({"lossless": false, key: q}));
             continue;

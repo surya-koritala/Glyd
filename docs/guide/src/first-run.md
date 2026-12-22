@@ -181,6 +181,11 @@ MLX's channels last is read at the release's shape; and the norms that the Qwen3
 value (the layers' input and post-attention norms, the query and key norms, the final norm) are taken back to it. The vision tower of an
 mlx-vlm checkpoint is held in MLX's own layout and is not read: the text model runs, and `run` says so.
 
+On a Mac, a model the Metal backend runs (dense attention, MLP and mixture-of-experts blocks) is not decoded: its GPU multiplies by the codes, scales and
+biases as the files store them, each matrix at its own bits. The model takes the memory its files take, `glyd fit` counts the same bytes, and no copy is
+written to the cache (a small folder there points at the checkpoint, which must stay where it is). `--device cpu`, a lossy level (`:kestrel`) and
+`glyd cluster` still make the 16-bit copy.
+
 Each family's MLX checkpoints, as far as they have been checked: run on Apple hardware against MLX's own logits of the same checkpoint,
 read from their recorded headers to what the family's description reads (not run), refused with the reason, or not checked:
 
@@ -196,8 +201,8 @@ read from their recorded headers to what the family's description reads (not run
 | DeepSeek | no MLX release checked |
 | Muse | no MLX release checked |
 | Domyn Edge | no MLX release checked |
-| Granite | no MLX release checked |
-| Mellum | its MLX releases decode to what its description reads (not run yet) |
+| Granite | runs on a Mac's GPU as stored (an Apple M1 Max), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest |
+| Mellum | runs on a Mac's GPU as stored (an Apple M1 Max), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest |
 | Aion | no MLX release checked |
 | LFM | its MLX releases decode to what its description reads (not run yet) |
 | MiMo | no MLX release checked |
@@ -213,12 +218,12 @@ read from their recorded headers to what the family's description reads (not run
 | A.X | no MLX release checked |
 | AliceAI | no MLX release checked |
 | Ricursive | no MLX release checked |
-| Nanbeige | no MLX release checked |
+| Nanbeige | runs on a Mac's GPU as stored (an Apple M1 Max), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest |
 | Dory | refused: its MLX conversion joins the attention's four products and the MLP's two into one matrix each, which are not split back yet |
 | LongCat | no MLX release checked |
 | Inkling | refused: its MLX conversions store the stacked experts without biases, which is not MLX's affine mode |
 | dots | no MLX release checked |
-| MiniCPM | loads; run on an Apple M4, its logits MLX's own within 1.5% of the largest |
+| MiniCPM | runs on a Mac's GPU as stored (an Apple M1 Max), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest; decoded to 16 bits on the CPU backend, within 1.5% (an Apple M4) |
 | Alpamayo | no MLX release checked |
 | Ergo | no MLX release checked |
 | Intern | no MLX release checked |
@@ -230,8 +235,8 @@ As with a GGUF file:
 - The weights are the checkpoint's quantized ones: the model is as lossy as the checkpoint is, and no command calls it lossless. `run`,
   `serve` and `fit` say so when they read it; `fit`'s quality lines and `/v1/glyd/info` (`model.checkpoint_quantized`, `level.lossless`)
   say it again.
-- Memory and speed are a 16-bit model's at the level it runs at: nothing runs from the packed integers on the GPU yet. The first run
-  decodes the checkpoint into a directory of the cache (`$GLYD_CACHE/quantized/`, 2 bytes a weight).
+- Memory and speed are a 16-bit model's at the level it runs at: nothing but an MLX checkpoint on a Mac's GPU runs from the packed integers yet. The
+  first run decodes the checkpoint into a directory of the cache (`$GLYD_CACHE/quantized/`, 2 bytes a weight).
 - Refused, by name: AWQ at other than 4 bits, in another layout than GEMM, or without zero points; GPTQ at 3 bits or in the Marlin
   layout; compressed-tensors' other forms (integers other than 8 bits unpacked, blocks that are not square), sparsity and transforms; MLX's other modes (`mxfp4`, `mxfp8`,
   `nvfp4`); bitsandbytes' 4-bit codes stored in another type than bytes. Other float forms (a release's own FP8 with block scales, MXFP4 under

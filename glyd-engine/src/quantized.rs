@@ -78,6 +78,10 @@ pub const VERSION: &str = "quantized-1";
 /// The file a directory made of a quantized checkpoint keeps of where it came from.
 const SOURCE: &str = "quantized-source.json";
 
+/// The file a directory that stands for a quantized checkpoint read as stored keeps of it (`stand_in`): where the checkpoint is, its files as they were, and
+/// the bytes its weights hold when they are held as stored.
+const NATIVE: &str = "quantized-native.json";
+
 /// E2M1's values, the low three bits the magnitude and the fourth the sign.
 const E2M1: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
 
@@ -283,6 +287,63 @@ pub fn mlx_affine(codes: &[u8], scales: &[f32], biases: &[f32], bits: u32, group
         }
     }
     Ok(out)
+}
+
+/// An MLX affine matrix [rows, cols] as its file stores it (`mlx_affine` says how it reads): its codes' bytes, and its scales' and biases' in the float
+/// type `dtype` (BF16, F16 or F32).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Affine {
+    pub rows: usize,
+    pub cols: usize,
+    pub bits: u32,
+    pub group: usize,
+    pub dtype: String,
+    pub codes: Vec<u8>,
+    pub scales: Vec<u8>,
+    pub biases: Vec<u8>,
+}
+
+impl Affine {
+    /// Whether its buffers are its shape's, in a layout the Metal kernels read: 32 codes whole words of one group.
+    pub fn is_valid(&self) -> bool {
+        let width = match self.dtype.as_str() {
+            "BF16" | "F16" => 2,
+            "F32" => 4,
+            _ => return false,
+        };
+        let runs = |b: &[u8]| Some(b.len()) == self.rows.checked_mul(self.cols / self.group).and_then(|n| n.checked_mul(width));
+        MLX_BITS.contains(&self.bits)
+            && self.group > 0
+            && self.group % 32 == 0
+            && self.rows > 0
+            && self.cols > 0
+            && self.cols % self.group == 0
+            && Some(self.codes.len()) == self.rows.checked_mul(self.cols / 32 * self.bits as usize * 4)
+            && runs(&self.scales)
+            && runs(&self.biases)
+    }
+
+    /// Its weights in f32 (`mlx_affine`).
+    pub fn decoded(&self) -> Res<Vec<f32>> {
+        let f = |b: &[u8]| floats(&self.dtype, b).ok_or_else(|| format!("scales stored as {}", self.dtype));
+        mlx_affine(&self.codes, &f(&self.scales)?, &f(&self.biases)?, self.bits, self.group, self.rows, self.cols)
+    }
+
+    /// Matrices of one layout end to end, their rows one after another (a layer's experts); None where they are not of one layout.
+    pub fn stacked(parts: Vec<Affine>) -> Option<Affine> {
+        let mut it = parts.into_iter();
+        let mut a = it.next()?;
+        for p in it {
+            if (p.cols, p.bits, p.group, &p.dtype) != (a.cols, a.bits, a.group, &a.dtype) {
+                return None;
+            }
+            a.rows += p.rows;
+            a.codes.extend(p.codes);
+            a.scales.extend(p.scales);
+            a.biases.extend(p.biases);
+        }
+        Some(a)
+    }
 }
 
 /// `a * b` in f32, a subnormal product flushed to a zero of its sign, as bitsandbytes' dequantising kernels compute it (CUDA's `__fmul_rn` under
@@ -1414,8 +1475,13 @@ pub fn lossy_source(dir: &str) -> Option<(String, &'static str)> {
 
 /// What `/v1/glyd/info`'s `precision.weights`, a run's first lines and `fit`'s quality line say of a level whose weights are those of a quantized
 /// `kind` (`lossy_source`) that holds `q`.
-pub fn lossy_words(q: &str, kind: &str) -> String {
-    if kind == "GGUF file" {
+/// `native`: held as its files store them (`native_held`).
+pub fn lossy_words(q: &str, kind: &str, native: bool) -> String {
+    if native {
+        format!(
+            "the weights of a quantized checkpoint ({q}), held and multiplied as its files store them: as lossy as the checkpoint, not the release's weights"
+        )
+    } else if kind == "GGUF file" {
         format!("the weights of a quantized GGUF file ({q}), each tensor decoded to llama.cpp's values and held as bf16: as lossy as the file, not the release's weights")
     } else {
         format!(
@@ -1717,6 +1783,7 @@ fn kept(name: &str, size: u64) -> bool {
         && !glyd_gpu::safetensors::INDEX_NAMES.contains(&name)
         && !WEIGHTS.iter().any(|w| name.ends_with(w))
         && name != SOURCE
+        && name != NATIVE
         && size <= 64 << 20
 }
 
@@ -1758,6 +1825,16 @@ fn made_name(label: &str, dir: &Path, key: &str) -> PathBuf {
     PathBuf::from(format!("{}-{key}", sanitized(&last)))
 }
 
+/// A checkpoint's weight files as they are: each one's name, bytes and time of its last change.
+fn stamp_of(ck: &Checkpoint) -> String {
+    let one = |f: &glyd_gpu::safetensors::File| {
+        let m = std::fs::metadata(&f.path).ok();
+        let secs = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        format!("{}:{}:{secs}", f.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), m.map_or(0, |m| m.len()))
+    };
+    ck.files.iter().map(one).collect::<Vec<_>>().join(",")
+}
+
 /// The 16-bit Hugging Face directory of the quantized checkpoint in `dir` (called `label`), made under `root` where it is not there, or None where the
 /// checkpoint is not one of this module's stored forms: its config without the quantization, its small files, and model.safetensors with every matrix
 /// decoded. A form not decoded is refused before anything is written.
@@ -1768,19 +1845,11 @@ pub fn materialize(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> 
     if let Some(t) = towers_said(label, r.layout.as_ref()) {
         log(&t);
     }
-    let stamp: Vec<String> =
-        r.ck.files
-            .iter()
-            .map(|f| {
-                let m = std::fs::metadata(&f.path).ok();
-                let secs = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-                format!("{}:{}:{secs}", f.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), m.map_or(0, |m| m.len()))
-            })
-            .collect();
+    let stamp = stamp_of(&r.ck);
     let mut h = Sha256::new();
     h.update(VERSION.as_bytes());
     h.update(r.text.as_bytes());
-    h.update(stamp.join(",").as_bytes());
+    h.update(stamp.as_bytes());
     let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
     let out = root.join(made_name(label, dir, &key));
     let source = json::to_python(
@@ -1788,7 +1857,7 @@ pub fn materialize(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> 
             ("model".into(), J::String(label.to_string())),
             ("method".into(), J::String(r.scheme.name())),
             ("quantized".into(), J::String(types)),
-            ("files".into(), J::String(stamp.join(","))),
+            ("files".into(), J::String(stamp)),
         ]),
         2,
     );
@@ -1829,6 +1898,238 @@ pub fn materialize(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> 
         // (another run made it first)
         let _ = std::fs::remove_dir_all(&tmp);
         if !out.join("model.safetensors").exists() {
+            return Err(Refusal::new(format!("{}: cannot be made", out.display()), ""));
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The bytes a value of an MLX scale stored as `dtype` takes, of the types the Metal kernels read.
+fn scale_width(dtype: &str) -> Option<u64> {
+    match dtype {
+        "BF16" | "F16" => Some(2),
+        "F32" => Some(4),
+        _ => None,
+    }
+}
+
+/// Whether the Metal kernels multiply by the matrix `o` as its file stores it (`Affine::is_valid`'s layout: whole words of one group every 32 codes, its
+/// scales and biases of one float type), of a checkpoint whose tensors are `t`: its bits, its group and its scales' type.
+fn as_stored(o: &Out, t: &Tensors) -> Option<(u32, usize, String)> {
+    let From::Mlx { bits, group } = o.from else { return None };
+    let x = o.name.strip_suffix(".weight").unwrap_or(&o.name);
+    let dtype = |s: &str| t.get(&format!("{x}.{s}")).map(|(d, _)| d.clone());
+    let d = dtype("scales").filter(|d| scale_width(d).is_some() && dtype("biases").as_ref() == Some(d))?;
+    let k = *o.shape.get(1)? as usize;
+    (MLX_BITS.contains(&bits) && group > 0 && group % 32 == 0 && k % group == 0).then_some((bits, group, d))
+}
+
+/// The bytes the matrices of `outs` that a run of the described model `d` holds take on the GPU as their files store them (`as_stored`; another matrix as
+/// the 16-bit copy has it): the embedding, the head where it is its own and every block's.
+fn held_as_stored(outs: &[Out], t: &Tensors, d: &crate::runtime::describe::Described) -> u64 {
+    let read: std::collections::BTreeSet<String> =
+        d.blocks.iter().flatten().flat_map(|(_, s)| s.names()).chain([d.embed.clone()]).chain(d.head.clone()).collect();
+    outs.iter()
+        .filter(|o| o.shape.len() >= 2 && read.contains(&o.name))
+        .map(|o| match as_stored(o, t) {
+            Some((bits, group, dtype)) => o.shape[0] * (o.shape[1] / 8 * bits as u64 + 2 * (o.shape[1] / group as u64) * scale_width(&dtype).unwrap_or(4)),
+            None => 2 * o.shape.iter().product::<u64>(),
+        })
+        .sum()
+}
+
+/// A checkpoint in MLX's affine layout read as its files store it, for a backend that multiplies by the codes themselves (the Metal backend's `AfMat`):
+/// its tensors by the release's names, a matrix's codes, scales and biases (`affine`), or any tensor's values as the 16-bit copy would hold them (`tensor`).
+pub struct Native {
+    r: Read,
+    at: BTreeMap<String, usize>,
+    tensors: Tensors,
+    label: String,
+    failed: std::cell::RefCell<Option<String>>,
+}
+
+impl Native {
+    /// The checkpoint in `dir` (called `label`); None where it is not in MLX's affine layout.
+    pub fn read(dir: &Path, label: &str) -> Done<Option<Native>> {
+        let Some(r) = read_dir(dir, label)?.filter(|r| r.scheme.method == Method::Mlx) else { return Ok(None) };
+        let at = r.outs.iter().enumerate().map(|(i, o)| (o.name.clone(), i)).collect();
+        let tensors = tensors_of(&r.ck);
+        Ok(Some(Native { r, at, tensors, label: label.to_string(), failed: Default::default() }))
+    }
+
+    /// The checkpoint the directory `dir` stands for (`stand_in`), None where `dir` stands for none; refused where its files are gone or are no longer the
+    /// ones the directory was made of.
+    pub fn open(dir: &Path) -> Done<Option<Native>> {
+        let Some(v) = std::fs::read_to_string(dir.join(NATIVE)).ok().and_then(|t| json::parse(&t).ok()) else { return Ok(None) };
+        let get = |k: &str| v.get(k).and_then(J::as_str).map(str::to_string);
+        let (Some(at), Some(label), Some(files)) = (get("dir"), get("model"), get("files")) else {
+            return Err(Refusal::new(
+                format!("{}: a planning directory: it names no checkpoint to load", dir.display()),
+                "Name the model itself: glyd run MODEL",
+            ));
+        };
+        let gone = |what: &str| Refusal::new(format!("{label}: its checkpoint in {at} {what}"), "Name the model again: glyd run MODEL");
+        let n = Native::read(Path::new(&at), &label)?.ok_or_else(|| gone("is not there"))?;
+        match stamp_of(&n.r.ck) == files {
+            true => Ok(Some(n)),
+            false => Err(gone("has changed since the model was named")),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Its tensors' names, as its release names them.
+    pub fn names(&self) -> std::collections::BTreeSet<String> {
+        self.at.keys().cloned().collect()
+    }
+
+    /// The matrix `name` as the files store it; None where it is not one the kernels read so (`as_stored`).
+    pub fn affine(&self, name: &str) -> crate::ffi::Result<Option<Affine>> {
+        let Some(o) = self.at.get(name).map(|&i| &self.r.outs[i]) else { return Ok(None) };
+        let Some((bits, group, dtype)) = as_stored(o, &self.tensors) else { return Ok(None) };
+        let x = name.strip_suffix(".weight").unwrap_or(name);
+        let read = |s: &str| self.r.ck.read(&format!("{x}.{s}")).map_err(|e| crate::ffi::Error(format!("{}: {x}.{s}: {e}", self.label)));
+        let (codes, scales, biases) = (read("weight")?, read("scales")?, read("biases")?);
+        let a = Affine { rows: o.shape[0] as usize, cols: o.shape[1] as usize, bits, group, dtype, codes, scales, biases };
+        match a.is_valid() {
+            true => Ok(Some(a)),
+            false => crate::ffi::err(format!("{}: {name}: its codes, scales or biases are not its shape's", self.label)),
+        }
+    }
+
+    /// Tensor `name`'s shape and values as the 16-bit copy would hold them (`write_safetensors`); None where there is none, or where it cannot be read, which
+    /// `failure` says.
+    pub fn tensor(&self, name: &str) -> Option<(Vec<usize>, Vec<f32>)> {
+        let o = &self.r.outs[*self.at.get(name)?];
+        match self.values(o) {
+            Ok(v) => Some((o.shape.iter().map(|&d| d as usize).collect(), v)),
+            Err(e) => {
+                self.failed.borrow_mut().get_or_insert(e.what);
+                None
+            }
+        }
+    }
+
+    /// Why a tensor asked for could not be read, where one could not.
+    pub fn failure(&self) -> Option<String> {
+        self.failed.borrow().clone()
+    }
+
+    fn values(&self, o: &Out) -> Done<Vec<f32>> {
+        let ck = &self.r.ck;
+        if !matches!(o.from, From::Copy | From::LessOne) {
+            let v = decode(ck, &self.r.scheme, o, &self.label)?;
+            return Ok(v.into_iter().map(|x| f32::from_bits((bf16_nearest(x) as u32) << 16)).collect());
+        }
+        let bytes = ck.read(&o.name).map_err(|e| Refusal::new(format!("{}: {}: {e}", self.label, o.name), ""))?;
+        let stored = ck.get(&o.name).map_or_else(String::new, |(_, t)| t.dtype.clone());
+        let v = match o.from {
+            From::LessOne => floats(&stored, &bytes).map(|v| v.into_iter().map(|x| x - 1.0).collect()),
+            _ => {
+                let (d, b) = copied(&stored, o.shape.len(), bytes);
+                floats(d, &b)
+            }
+        };
+        v.ok_or_else(|| refused(&self.label, format!("{}: values stored as {stored}", o.name)))
+    }
+}
+
+/// The bytes the weights take as stored of the checkpoint the directory `dir` stands for (`stand_in`, `plan_dir`); None for another directory.
+pub fn native_held(dir: &Path) -> Option<u64> {
+    json::parse(&std::fs::read_to_string(dir.join(NATIVE)).ok()?).ok()?.get("held")?.as_u64()
+}
+
+/// The weight files of the checkpoint the directory `dir` stands for; none for another directory.
+pub fn native_files(dir: &Path) -> Vec<PathBuf> {
+    let v = std::fs::read_to_string(dir.join(NATIVE)).ok().and_then(|t| json::parse(&t).ok());
+    let (Some(at), Some(files)) = (v.as_ref().and_then(|v| v.get("dir")?.as_str()), v.as_ref().and_then(|v| v.get("files")?.as_str())) else {
+        return Vec::new();
+    };
+    files.split(',').filter_map(|f| f.rsplitn(3, ':').nth(2)).map(|f| Path::new(at).join(f)).collect()
+}
+
+/// Whether this command's model runs on this computer's Apple GPU, whose kernels multiply by an MLX checkpoint's own codes: at the lossless level (none
+/// other is asked), on this computer alone. `level`: MODEL's own (`:kestrel`).
+fn on_metal(a: &Args, level: &str) -> bool {
+    matches!(level, "" | ":penguin")
+        && matches!(crate::plan::device_asked(a), Ok(None | Some(crate::plan::RunsOn::Metal)))
+        && !["workers", "cluster", "machine", "level", "lossy"].iter().any(|f| a.has(f))
+        && crate::runtime::metal::probe().is_some()
+}
+
+/// The description of the model whose made config is `made` (`config_made`) and whose tensors are `outs`, where the Metal backend runs it.
+fn metal_runs(made: &str, outs: &[Out]) -> Option<crate::runtime::describe::Described> {
+    let c = crate::runtime::config::ModelConfig::parse(made).ok()?;
+    crate::runtime::metal::runs(&c).ok()?;
+    let names = outs.iter().map(|o| o.name.clone()).collect();
+    crate::runtime::describe::describe_config_in(&c, Some(&names)).ok()
+}
+
+/// What a command says of an MLX checkpoint `label` it runs as stored: what it holds (`types`) and the bytes its weights take.
+fn said_native(label: &str, types: &str, held: u64) -> String {
+    format!(
+        "glyd: {label} holds quantized weights: {types}. This Mac's GPU multiplies by its codes, scales and biases as its files store them: {} of weights, and no \
+         16-bit copy is made; the model is as lossy as the checkpoint is, not the release's weights",
+        crate::ui::gib(held)
+    )
+}
+
+/// The tensors of the 16-bit copy `outs` describe, as `fit` reads them from a directory without weights.
+fn table_of(outs: &[Out]) -> crate::sizes::Table {
+    let row = |o: &Out| {
+        let (dtype, size) = if o.from == From::LessOne { ("F32", 4) } else { ("BF16", 2) };
+        crate::sizes::Row { name: o.name.clone(), dtype: dtype.to_string(), shape: o.shape.clone(), bytes: o.shape.iter().product::<u64>() * size }
+    };
+    crate::sizes::Table { rows: outs.iter().map(row).collect() }
+}
+
+/// The directory that stands for the MLX checkpoint in `dir` (called `label`) on a Mac whose GPU reads its matrices as stored, made under `root` where it is
+/// not there: its config without the quantization and its small files, as a 16-bit copy has them, and where the checkpoint is (`Native::open`) in place of a
+/// copy of its weights. None where the checkpoint is in another form, or is of a model the Metal backend does not run.
+pub(crate) fn stand_in(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> Done<Option<PathBuf>> {
+    let Some(n) = Native::read(dir, label)? else { return Ok(None) };
+    let made = config_made(&n.r.config);
+    let Some(d) = metal_runs(&made, &n.r.outs) else { return Ok(None) };
+    let (types, held, stamp) = (held(&n.r.scheme, &n.r.outs), held_as_stored(&n.r.outs, &n.tensors, &d), stamp_of(&n.r.ck));
+    log(&said_native(label, &types, held));
+    if let Some(t) = towers_said(label, n.r.layout.as_ref()) {
+        log(&t);
+    }
+    let at = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let text = |fields: Vec<(&str, J)>| json::to_python(&J::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()), 2);
+    let s = |v: &str| J::String(v.to_string());
+    let native = text(vec![("model", s(label)), ("dir", s(&at.to_string_lossy())), ("files", s(&stamp)), ("held", J::Number(held.to_string()))]);
+    let mut h = Sha256::new();
+    for part in [VERSION, "as stored", &n.r.text, &native] {
+        h.update(part.as_bytes());
+    }
+    let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let out = root.join(made_name(label, dir, &key));
+    if std::fs::read_to_string(out.join(NATIVE)).is_ok_and(|t| t == native) {
+        return Ok(Some(out));
+    }
+    let io = |e: std::io::Error| Refusal::new(format!("{}: {e}", out.display()), "");
+    let parent = out.parent().unwrap_or(root);
+    let tmp = parent.join(format!(".tmp-{}-{key}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(io)?;
+    std::fs::write(tmp.join("config.json"), &made).map_err(io)?;
+    for e in std::fs::read_dir(dir).map_err(io)?.flatten() {
+        let (name, meta) = (e.file_name().to_string_lossy().into_owned(), std::fs::metadata(e.path()));
+        if meta.is_ok_and(|m| m.is_file() && kept(&name, m.len())) {
+            std::fs::copy(e.path(), tmp.join(&name)).map_err(io)?;
+        }
+    }
+    std::fs::write(tmp.join(SOURCE), text(vec![("model", s(label)), ("method", s(&n.r.scheme.name())), ("quantized", s(&types))])).map_err(io)?;
+    table_of(&n.r.outs).write(&tmp.join(crate::sizes::GGUF_TENSORS));
+    std::fs::write(tmp.join(NATIVE), &native).map_err(io)?;
+    let _ = std::fs::remove_dir_all(&out);
+    if std::fs::rename(&tmp, &out).is_err() {
+        // (another run made it first)
+        let _ = std::fs::remove_dir_all(&tmp);
+        if !out.join(NATIVE).exists() {
             return Err(Refusal::new(format!("{}: cannot be made", out.display()), ""));
         }
     }
@@ -1895,7 +2196,9 @@ fn write_safetensors(r: &Read, out: &Path, label: &str) -> Done<()> {
 
 /// A planning command's directory for a quantized checkpoint (what `fit`, `supports`, `preflight` and `costs` read of a model: its config.json, its
 /// generation_config.json and its tensors by their headers), made under `root` where it is not there: the same refusals as a run's, and no weights, so
-/// that nothing is read of the data. None where the checkpoint is not one of this module's stored forms.
+/// that nothing is read of the data. None where the checkpoint is not one of this module's stored forms. `native`: for this Mac's GPU, which holds an MLX
+/// checkpoint's matrices as stored where it runs the model: the bytes they take are kept beside the table (`native_held`).
+#[allow(clippy::too_many_arguments)]
 pub fn plan_dir(
     config_text: &str,
     hf_quant: Option<&str>,
@@ -1903,6 +2206,7 @@ pub fn plan_dir(
     tensors: &Tensors,
     label: &str,
     root: &Path,
+    native: bool,
     log: &dyn Fn(&str),
 ) -> Done<Option<PathBuf>> {
     let Ok(config) = json::parse(config_text) else { return Ok(None) };
@@ -1911,27 +2215,27 @@ pub fn plan_dir(
     let (config, tensors, own, layout) = viewed(&scheme, &config, tensors, label)?;
     let Some(outs) = outs_viewed(&scheme, &tensors, label, &own, layout.as_ref())? else { return Ok(None) };
     let types = held(&scheme, &outs);
-    log(&said(label, &scheme, &types));
+    let made = config_made(&config);
+    let native = match native && scheme.method == Method::Mlx {
+        true => metal_runs(&made, &outs).map(|d| held_as_stored(&outs, &tensors, &d)),
+        false => None,
+    };
+    log(&native.map_or_else(|| said(label, &scheme, &types), |b| said_native(label, &types, b)));
     if let Some(t) = towers_said(label, layout.as_ref()) {
         log(&t);
     }
     let source = json::to_python(&J::Object(vec![("model".into(), J::String(label.to_string())), ("quantized".into(), J::String(types))]), 2);
-    let made = config_made(&config);
-    let table = crate::sizes::Table {
-        rows: outs
-            .iter()
-            .map(|o| {
-                let (dtype, size) = if o.from == From::LessOne { ("F32", 4) } else { ("BF16", 2) };
-                crate::sizes::Row { name: o.name.clone(), dtype: dtype.to_string(), shape: o.shape.clone(), bytes: o.shape.iter().product::<u64>() * size }
-            })
-            .collect(),
-    };
+    let table = table_of(&outs);
     let mut h = Sha256::new();
     h.update(VERSION.as_bytes());
     h.update(made.as_bytes());
     h.update(generation.unwrap_or("").as_bytes());
     h.update(source.as_bytes());
     h.update(table.total_bytes().to_le_bytes());
+    if let Some(b) = native {
+        h.update(b"as stored");
+        h.update(b.to_le_bytes());
+    }
     let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
     let dir = root.join(made_name(label, Path::new(label), &key));
     if !dir.join("config.json").exists() {
@@ -1946,6 +2250,9 @@ pub fn plan_dir(
         std::fs::write(tmp.join("config.json"), &made).map_err(io)?;
         std::fs::write(tmp.join(SOURCE), &source).map_err(io)?;
         table.write(&tmp.join(crate::sizes::GGUF_TENSORS));
+        if let Some(b) = native {
+            std::fs::write(tmp.join(NATIVE), format!("{{\"held\": {b}}}\n")).map_err(io)?;
+        }
         if std::fs::rename(&tmp, &dir).is_err() {
             let _ = std::fs::remove_dir_all(&tmp);
         }
@@ -1960,19 +2267,23 @@ pub fn plan_dir(
 /// None where MODEL is not one of these. `plan`: for a planning command (`plan_dir`): the directory has the config and the tensors' table alone, and a
 /// repo that is not downloaded is read by its files' headers.
 pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<String>> {
-    resolve_checked(model, log, plan, &|_, _| Ok(()))
+    resolve_in(model, log, plan, false, &|_, _| Ok(()), &crate::store::cache_root(), &Hub::from_env)
 }
 
-/// `resolve`, `check` asked of a repo's config.json (its text, and the repo's name) before its checkpoint is downloaded.
-fn resolve_checked(model: &str, log: &dyn Fn(&str), plan: bool, check: &dyn Fn(&str, &str) -> Done<()>) -> Done<Option<String>> {
-    resolve_in(model, log, plan, check, &crate::store::cache_root(), &Hub::from_env)
+/// `resolve` for the arguments `a` of a command that runs or plans MODEL here: on a Mac whose GPU runs it (`on_metal`), an MLX checkpoint is read as its
+/// files store it, and the directory stands for it (`stand_in`) in place of a 16-bit copy.
+pub fn resolve_for(a: &Args, model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<String>> {
+    let native = on_metal(a, split_level(model).1);
+    resolve_in(model, log, plan, native, &|_, _| Ok(()), &crate::store::cache_root(), &Hub::from_env)
 }
 
-/// `resolve_checked` with the engine's cache `cache` and the Hub `hub` (the environment's, or a test's).
+/// `resolve_for` with the engine's cache `cache` and the Hub `hub` (the environment's, or a test's), `native` said, and `check` asked of a repo's config.json
+/// (its text, and the repo's name) before its checkpoint is downloaded.
 fn resolve_in(
     model: &str,
     log: &dyn Fn(&str),
     plan: bool,
+    native: bool,
     check: &dyn Fn(&str, &str) -> Done<()>,
     cache: &Path,
     hub: &dyn Fn() -> Hub,
@@ -1994,10 +2305,15 @@ fn resolve_in(
                 &tensors_of(&ck),
                 label,
                 &cache.join("quantized-plan"),
+                native,
                 log,
             )?
         } else {
-            materialize(dir, label, &cache.join("quantized"), log)?
+            match native {
+                true => stand_in(dir, label, &cache.join("quantized-native"), log)?,
+                false => None,
+            }
+            .map_or_else(|| materialize(dir, label, &cache.join("quantized"), log), |d| Ok(Some(d)))?
         };
         Ok(made.map(|d| format!("{}{level}", d.display())))
     };
@@ -2037,7 +2353,7 @@ fn resolve_in(
     if plan {
         let Ok(table) = crate::sizes::Table::from_hub(&hub, &remote) else { return Ok(None) };
         let tensors: Tensors = table.rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
-        let dir = plan_dir(&text, hf.as_deref(), fetch("generation_config.json").as_deref(), &tensors, path, &cache.join("quantized-plan"), log)?;
+        let dir = plan_dir(&text, hf.as_deref(), fetch("generation_config.json").as_deref(), &tensors, path, &cache.join("quantized-plan"), native, log)?;
         return Ok(dir.map(|d| format!("{}{level}", d.display())));
     }
     check(&text, path)?;
@@ -2085,8 +2401,16 @@ fn pull_in(repo: &str, log: &dyn Fn(&str), cache: &Path, hub: &dyn Fn() -> Hub) 
         let config = json::parse(text).map_err(|e| Refusal::new(format!("{name}: config.json: {e}"), ""))?;
         crate::cli::supported(name, &config_made(&config))
     };
-    let Some(dir) = resolve_in(repo, log, false, &check, cache, hub)? else { return Ok(None) };
+    let native = on_metal(&Args { pos: Vec::new(), flags: Vec::new() }, split_level(repo).1);
+    let Some(dir) = resolve_in(repo, log, false, native, &check, cache, hub)? else { return Ok(None) };
     let at = Path::new(split_level(&dir).0);
+    if let Some(held) = native_held(at) {
+        return Ok(Some(format!(
+            "Pulled {repo}: its quantized weights ({}, {}), which glyd run and glyd serve read as stored on this Mac's GPU: as lossy as the checkpoint",
+            of(&at.to_string_lossy()).unwrap_or_default(),
+            crate::ui::gib(held)
+        )));
+    }
     Ok(Some(format!(
         "Pulled {repo}: its quantized weights ({}) decoded into {} ({:.1} GB of bf16 weights), which glyd run and glyd serve read: as lossy as the checkpoint",
         of(&at.to_string_lossy()).unwrap_or_default(),
@@ -2104,7 +2428,10 @@ pub fn resolve_args(a: &mut Args) -> Option<i32> {
         _ => return None,
     };
     let model = a.pos.get(1)?.clone();
-    match resolve(&model, &|s| eprintln!("{s}"), plan) {
+    // (`run`, `serve` and `fit`: the commands that load on a Mac's GPU, or plan for it)
+    let on_gpu = matches!(a.pos[0].as_str(), "run" | "serve" | "fit");
+    let log = |s: &str| eprintln!("{s}");
+    match if on_gpu { resolve_for(a, &model, &log, plan) } else { resolve(&model, &log, plan) } {
         Ok(Some(dir)) => {
             // (fit and serve name the model as it was given, not by the cache's folder)
             if plan {
@@ -2440,7 +2767,7 @@ mod tests {
         assert_eq!(of(&dir).as_deref(), Some("AWQ INT4 (1 matrices)"));
         assert_eq!(of(&format!("{dir}:kestrel")).as_deref(), Some("AWQ INT4 (1 matrices)"));
         let (q, kind) = lossy_source(&dir).unwrap();
-        assert!(lossy_words(&q, kind).contains("as lossy as the checkpoint, not the release's weights"));
+        assert!(lossy_words(&q, kind, false).contains("as lossy as the checkpoint, not the release's weights"));
         assert_eq!(materialize(&src, "src", &root.join("cache"), &log).unwrap().unwrap(), made);
         assert!(lossy_source(&src.to_string_lossy()).is_none());
         std::fs::remove_dir_all(&root).unwrap();
@@ -2776,7 +3103,7 @@ mod tests {
         assert_eq!(ck.get("model.layers.0.self_attn.q_proj.weight").unwrap().1.shape, vec![2, 128]);
         assert_eq!(read("model.norm.weight"), rounded(vec![1.0, 0.5, 0.25, 2.0]));
         let (q, kind) = lossy_source(&made.to_string_lossy()).unwrap();
-        assert!(q.contains("MLX affine INT4") && lossy_words(&q, kind).contains("as lossy as the checkpoint, not the release's weights"));
+        assert!(q.contains("MLX affine INT4") && lossy_words(&q, kind, false).contains("as lossy as the checkpoint, not the release's weights"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2808,7 +3135,7 @@ mod tests {
         // (fit's directory: the config without the block, the tensors as bf16, said lossy)
         let root = std::env::temp_dir().join(format!("glyd-mlx-plan-{}", std::process::id()));
         let said = std::cell::RefCell::new(Vec::new());
-        let dir = plan_dir(h["config"].as_str().unwrap(), None, None, &t, "mlx-community/MiniCPM5-2B-mlx-4Bit", &root, &|x: &str| {
+        let dir = plan_dir(h["config"].as_str().unwrap(), None, None, &t, "mlx-community/MiniCPM5-2B-mlx-4Bit", &root, false, &|x: &str| {
             said.borrow_mut().push(x.to_string())
         })
         .unwrap()
@@ -3008,8 +3335,8 @@ mod tests {
         let said = std::cell::RefCell::new(Vec::<String>::new());
         let log = |l: &str| said.borrow_mut().push(l.to_string());
         // (its config.json alone names no form: what `fit` planned, the release's weights as stored)
-        assert_eq!(plan_dir(config, None, None, &t, "nvidia/Cosmos3-Edge-FP8", &root, &log).unwrap(), None);
-        let dir = plan_dir(config, hf, None, &t, "nvidia/Cosmos3-Edge-FP8", &root, &log).unwrap().expect("a form it decodes");
+        assert_eq!(plan_dir(config, None, None, &t, "nvidia/Cosmos3-Edge-FP8", &root, false, &log).unwrap(), None);
+        let dir = plan_dir(config, hf, None, &t, "nvidia/Cosmos3-Edge-FP8", &root, false, &log).unwrap().expect("a form it decodes");
         assert!(said.borrow().iter().any(|l| l.contains("holds quantized weights: ModelOpt FP8 (336 matrices)")), "{:?}", said.borrow());
         let words = ["fit", dir.to_str().unwrap(), "--machine", "l4"].map(String::from);
         let f = crate::plan::fit_report(&crate::args::Args::from(words)).unwrap_or_else(|r| panic!("{}", r.what));
@@ -3231,7 +3558,7 @@ mod tests {
     /// largest distance from MLX's logits, over MLX's largest logit, is at most GLYD_MLX_BOUND (default 5e-2), and the greedy token is MLX's wherever
     /// MLX's first two logits are further apart than twice that distance. GLYD_MLX_RELEASE, where it is given: the release's own directory on the
     /// CPU backend through the same tokens, its distance from the checkpoint's said (what the quantization costs; not bounded). Needs the
-    /// checkpoints and MLX's logits on disk (skip in the gate).
+    /// checkpoints and MLX's logits on disk (skip in the gate). GLYD_MLX_METAL: on a Mac's GPU from the checkpoint's own codes (`mlx_on_metal`).
     #[test]
     #[ignore]
     fn an_mlx_checkpoint_is_mlxs_logits() {
@@ -3255,7 +3582,11 @@ mod tests {
         let mlx: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let vocab = meta["shape"][1].as_u64().unwrap() as usize;
         let root = std::env::temp_dir().join(format!("glyd-mlx-logits-{}", std::process::id()));
-        let made = materialize(&dir, &dir.to_string_lossy(), &root, &|x| println!("{x}")).unwrap().expect("an MLX checkpoint");
+        // (GLYD_MLX_METAL: read as stored, no 16-bit copy made)
+        let made = match env("GLYD_MLX_METAL") {
+            Some(_) => PathBuf::new(),
+            None => materialize(&dir, &dir.to_string_lossy(), &root, &|x| println!("{x}")).unwrap().expect("an MLX checkpoint"),
+        };
         // (each position's logits from the prompt's last on, the sequence's tokens fed as they are)
         let steps = |d: &Path| -> Vec<Vec<f32>> {
             let c = ModelConfig::load(d).unwrap();
@@ -3274,7 +3605,7 @@ mod tests {
             let top = b.iter().fold(0f32, |m, x| m.max(x.abs()));
             a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / top
         };
-        let ours = steps(&made);
+        let ours = if env("GLYD_MLX_METAL").is_some() { mlx_on_metal(&dir, &root, &ids, prompt) } else { steps(&made) };
         assert_eq!(ours.len() * vocab, mlx.len(), "positions of MLX's logits");
         let (mut worst, mut same) = (0f32, 0);
         for (i, g) in ours.iter().enumerate() {
@@ -3311,6 +3642,41 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `an_mlx_checkpoint_is_mlxs_logits` on this Mac's GPU, the checkpoint in `dir` read as stored (`stand_in`, made under `root`): each position's logits
+    /// from the prompt's last on. The bytes the plan counts are held to what Metal says the load took on the GPU: within 5% (#1090).
+    #[cfg(target_os = "macos")]
+    fn mlx_on_metal(dir: &Path, root: &Path, ids: &[u32], prompt: usize) -> Vec<Vec<f32>> {
+        use crate::runtime::metal::{gpu::Gpu, model::MetalModel, probe};
+        let on = stand_in(dir, &dir.to_string_lossy(), root, &|x| println!("{x}")).unwrap().expect("an MLX checkpoint the Metal backend runs");
+        let c = crate::runtime::config::ModelConfig::load(&on).unwrap();
+        let n = Native::open(&on).unwrap().unwrap();
+        let gpu = std::sync::Arc::new(Gpu::open().unwrap());
+        let (before, t0) = (probe().unwrap().allocated, std::time::Instant::now());
+        let (mut m, widths) = MetalModel::load_native(gpu, &on, &n, &c, ids.len() + 8).unwrap();
+        let (took, planned) = (probe().unwrap().allocated - before, native_held(&on).unwrap());
+        println!(
+            "on {}: loaded in {:.1} s; matrices {widths:?}; the plan counts {planned} bytes of weights, the model holds {}, Metal took {took} (scratch too)",
+            probe().unwrap().name,
+            t0.elapsed().as_secs_f64(),
+            m.weights_bytes()
+        );
+        assert_eq!(planned, m.weights_bytes() as u64);
+        assert!((took as f64 / planned as f64 - 1.0).abs() <= 0.05, "the plan's {planned} bytes against the {took} measured");
+        let mut out = Vec::new();
+        for (i, part) in ids[..prompt].chunks(m.chunk_tokens()).enumerate() {
+            out = vec![m.forward_last(0, part, i * m.chunk_tokens()).unwrap()];
+        }
+        for at in prompt..ids.len() - 1 {
+            out.push(m.forward_last(0, &[ids[at]], at).unwrap());
+        }
+        out
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn mlx_on_metal(_: &Path, _: &Path, _: &[u32], _: usize) -> Vec<Vec<f32>> {
+        panic!("GLYD_MLX_METAL: a Mac's")
     }
 
     /// An MLX checkpoint's names read backwards (`mlx_layout`): mlx-vlm's text model and head under the release's names and its tower left (with its
@@ -3496,6 +3862,8 @@ mod tests {
             ("GLM-5.3-Flash-4bit", 37338, 0),
             ("LFM3-1.7B-OptiQ-4bit", 154, 0),
             ("Mellum2.1-12B-A2.5B-Thinking-6bit", 5518, 0),
+            ("granite-4.2-3b-MLX-w4e8", 282, 0),
+            ("Nanbeige4.3-3B-oQ8e", 156, 0),
         ] {
             let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{f}.json"));
             let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();

@@ -3,7 +3,7 @@
 //! and values; the MLP's gate and up) is one pack on the GPU, each tensor a part of its rows. glyd.json and the safetensors are read as a file from
 //! anywhere: every number in them is checked before it sizes a read or a buffer.
 use super::gpu::{Buf, Gpu, Pass};
-use super::quant::QMat;
+use super::quant::{AfMat, QMat};
 use super::seam::Mat;
 use crate::ffi::{err, Error, Result};
 use glyd_gpu::pack::{self, Tiered, Twelve};
@@ -12,10 +12,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-/// A linear's weight on the GPU: a dense matrix (bf16 or f32, as the release stores it), or rows of a pack (all of them, or a merged pack's part).
+/// A linear's weight on the GPU: a dense matrix (bf16 or f32, as the release stores it), rows of a pack (all of them, or a merged pack's part), or an MLX
+/// checkpoint's matrix as its file stores it.
 pub enum Lin {
     Dense(Mat),
     Packed { m: Arc<QMat>, row0: usize, rows: usize },
+    Affine(AfMat),
 }
 
 impl Lin {
@@ -24,6 +26,7 @@ impl Lin {
         match self {
             Lin::Dense(m) => m.rows,
             Lin::Packed { rows, .. } => *rows,
+            Lin::Affine(m) => m.rows,
         }
     }
 
@@ -32,6 +35,7 @@ impl Lin {
         match self {
             Lin::Dense(m) => m.cols,
             Lin::Packed { m, .. } => m.cols,
+            Lin::Affine(m) => m.cols,
         }
     }
 
@@ -40,6 +44,7 @@ impl Lin {
         match self {
             Lin::Dense(m) => m.product(p, x, y, tokens),
             Lin::Packed { m, row0, rows } => m.product_rows(p, x, y, tokens, *row0, *rows),
+            Lin::Affine(m) => m.product(p, x, y, tokens),
         }
     }
 
@@ -48,6 +53,7 @@ impl Lin {
         match self {
             Lin::Dense(m) => m.bytes(),
             Lin::Packed { m, rows, .. } => m.bytes() * rows / m.rows,
+            Lin::Affine(m) => m.bytes(),
         }
     }
 }
