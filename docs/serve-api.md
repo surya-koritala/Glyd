@@ -2112,11 +2112,11 @@ The socket has no authentication (ZeroMQ's NULL mechanism, as vLLM's): bind it t
 that does not read (1,000 messages or 64 MiB waiting), or that subscribes to no prefix of the topic within ten seconds, is dropped. Checked against libzmq 4.3.5
 with a msgspec decoder of vLLM's shapes.
 
-A subscriber that came late or missed batches asks for them again at vLLM's replay socket (`--kv-events-replay tcp://*:5559`, beside `--kv-events-zmq`): a
+A subscriber that came late or missed batches asks for them again at vLLM's replay socket (`--kv-events-replay tcp://*:5558`, beside `--kv-events-zmq`): a
 ROUTER socket that takes the number of a batch as eight bytes (big-endian) and sends every batch from it on, each as the PUB socket sends it, then a
 message whose number is eight bytes of 0xFF and whose batch is empty. Where batches from that number on are no longer kept, the first one sent says all that
 the cache held, as in the answer above, so a router that starts after the server learns the whole cache by asking for batch 0. It has no authentication
-either. At most 16 askers at a time, 8 of one address; one that asks nothing within thirty seconds, or does not read for sixty, is dropped. Checked against libzmq 4.3.5
+either, and whoever reaches it reads the tokens of every prompt the cache holds: bind it, as the other, to an address only the router reaches. At most 16 askers at a time, 8 of one address; one that asks nothing within thirty seconds, or does not read for sixty, is dropped. Checked against libzmq 4.3.5
 (DEALER and REQ).
 
 ## The host tier of KV pages

@@ -281,7 +281,8 @@ fn handshake(s: &mut TcpStream, kind: &str) -> std::io::Result<()> {
     }
 }
 
-/// A peer's bytes read against a deadline: each read waits for what is left until `until` and no longer, and fails once it has passed.
+/// A peer's bytes read and written against a deadline: each read or write waits for what is left until `until` and no longer (a write for `WRITE_WAIT` at
+/// most), and fails once it has passed.
 struct Timed<'a> {
     s: &'a mut TcpStream,
     until: std::time::Instant,
@@ -295,6 +296,20 @@ impl Read for Timed<'_> {
         }
         self.s.set_read_timeout(Some(left))?;
         self.s.read(buf)
+    }
+}
+
+impl Write for Timed<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the peer reads too slowly"));
+        }
+        self.s.set_write_timeout(Some(left.min(WRITE_WAIT)))?;
+        self.s.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.s.flush()
     }
 }
 
@@ -436,16 +451,13 @@ pub fn serve_replays(rt: Arc<Context>, endpoint: &str, topic: String) -> Result<
                 Ok([empty, n]) if empty.is_empty() && n.len() == 8 => u64::from_be_bytes(n[..].try_into().unwrap_or_default()),
                 _ => break,
             };
-            let until = std::time::Instant::now() + REPLAY_WAIT;
             let (batches, _) = log.replay(first.saturating_sub(1));
+            // (the whole answer within `REPLAY_WAIT`, whatever pace the peer reads at)
+            let mut out = Timed { s: &mut s, until: std::time::Instant::now() + REPLAY_WAIT };
             let empty = frame(&[], true, false);
-            let sent = batches.iter().all(|b| {
-                let m = [&empty[..], &message(&topic, b.seq, &pack(b))].concat();
-                // (a chunk at a time, each within `WRITE_WAIT` and the whole within `REPLAY_WAIT`)
-                m.chunks(1 << 20).all(|c| std::time::Instant::now() < until && s.write_all(c).is_ok())
-            });
+            let sent = batches.iter().all(|b| out.write_all(&[&empty[..], &message(&topic, b.seq, &pack(b))].concat()).is_ok());
             let end = [&empty[..], &empty, &frame(&REPLAY_END, true, false), &frame(&[], false, false)].concat();
-            if !sent || s.write_all(&end).is_err() {
+            if !sent || out.write_all(&end).is_err() {
                 break;
             }
         }
@@ -775,6 +787,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             connect().is_ok_and(|mut c| ask(&mut c, 2001).is_ok())
         }));
+    }
+
+    /// A peer that reads a little at a time, each write of the server's going through, still has only the time the whole answer is given.
+    #[test]
+    fn a_peer_that_reads_slowly_has_the_time_of_one_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut s, _) = listener.accept().unwrap();
+        let reads = std::thread::spawn(move || {
+            let mut some = vec![0u8; 256 << 10];
+            while peer.read(&mut some).is_ok_and(|n| n > 0) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let began = std::time::Instant::now();
+        let all = vec![0u8; 1 << 30];
+        let sent = Timed { s: &mut s, until: began + Duration::from_millis(300) }.write_all(&all);
+        assert!(sent.is_err() && began.elapsed() < WRITE_WAIT, "{:?} after {:?}", sent, began.elapsed());
+        drop(s);
+        reads.join().unwrap();
     }
 
     /// For a check against libzmq itself (not in the gate): publishes on GLYD_ZMQ_PORT for ten seconds, a batch every 100 ms, each a

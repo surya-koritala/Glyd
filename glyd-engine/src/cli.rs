@@ -2105,10 +2105,13 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                 let _ = (&kv_topic, &mut published);
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(endpoint) = a.flag("kv-events-zmq").filter(|_| !std::mem::replace(&mut published, true)) {
+                    let mut open = Vec::new();
                     match crate::kv_zmq::publish(crate::runtime::context::Context::current(), endpoint, kv_topic.clone()) {
-                        Ok(at) => ui
-                            .borrow_mut()
-                            .line(&format!("The cache's events are published at tcp://{at} (ZeroMQ PUB, vLLM's KV event batches), topic {kv_topic}.")),
+                        Ok(at) => {
+                            open.extend((!at.ip().is_loopback()).then(|| format!("tcp://{at}")));
+                            ui.borrow_mut()
+                                .line(&format!("The cache's events are published at tcp://{at} (ZeroMQ PUB, vLLM's KV event batches), topic {kv_topic}."))
+                        }
                         Err(why) => {
                             let fix = "Set GLYD_ENGINE_KV_EVENTS=1 and give a free endpoint: --kv-events-zmq tcp://*:5557";
                             return fail(ui, &Refusal::new(format!("--kv-events-zmq {endpoint}: {why}"), fix));
@@ -2118,6 +2121,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                     if let Some(endpoint) = a.flag("kv-events-replay") {
                         match crate::kv_zmq::serve_replays(crate::runtime::context::Context::current(), endpoint, kv_topic.clone()) {
                             Ok(at) => {
+                                open.extend((!at.ip().is_loopback()).then(|| format!("tcp://{at}")));
                                 ui.borrow_mut().line(&format!("They are sent again to a router that asks at tcp://{at} (ZeroMQ ROUTER, vLLM's replay socket)."))
                             }
                             Err(why) => {
@@ -2125,6 +2129,13 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                                 return fail(ui, &Refusal::new(format!("--kv-events-replay {endpoint}: {why}"), fix));
                             }
                         }
+                    }
+                    if !open.is_empty() {
+                        ui.borrow_mut().line(&format!(
+                            "Note: {} has no authentication (ZeroMQ's, as vLLM's): whoever reaches it reads the tokens of every prompt in the cache. Keep it on \
+                             a network only the router is on.",
+                            open.join(" and ")
+                        ));
                     }
                 }
                 if let Some(k) = kept.take() {

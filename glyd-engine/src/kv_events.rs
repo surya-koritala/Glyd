@@ -81,7 +81,9 @@ struct Base {
 }
 
 impl Base {
-    fn fold(&mut self, b: Batch) {
+    fn fold(&mut self, b: Arc<Batch>) {
+        // (a reader may still hold it)
+        let b = Arc::try_unwrap(b).unwrap_or_else(|b| (*b).clone());
         (self.seq, self.ts) = (b.seq, b.ts);
         for e in b.events {
             match e {
@@ -142,13 +144,15 @@ fn dump(mut held: Vec<((u128, Medium), Arc<Held>)>) -> Vec<Event> {
 
 /// The last batches, numbered from 1, and what the cache held before them.
 struct Kept {
-    batches: VecDeque<Batch>,
+    batches: VecDeque<Arc<Batch>>,
     base: Base,
 }
 
 pub struct Log {
     inner: Mutex<Kept>,
     more: Condvar,
+    /// Held while a reader is given all that the cache held (`replay`): one such copy is made at a time, however many ask.
+    dumping: Mutex<()>,
 }
 
 impl Default for Log {
@@ -160,8 +164,8 @@ impl Default for Log {
 impl Log {
     /// A log whose first batch says the cache holds nothing.
     pub fn new() -> Log {
-        let first = Batch { seq: 1, ts: now(), events: vec![Event::Cleared] };
-        Log { inner: Mutex::new(Kept { batches: VecDeque::from([first]), base: Base::default() }), more: Condvar::new() }
+        let first = Arc::new(Batch { seq: 1, ts: now(), events: vec![Event::Cleared] });
+        Log { inner: Mutex::new(Kept { batches: VecDeque::from([first]), base: Base::default() }), more: Condvar::new(), dumping: Mutex::new(()) }
     }
 
     /// A step's events, as the next batch (none: no batch).
@@ -171,7 +175,7 @@ impl Log {
         }
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let seq = q.batches.back().map_or(1, |b| b.seq + 1);
-        q.batches.push_back(Batch { seq, ts: now(), events });
+        q.batches.push_back(Arc::new(Batch { seq, ts: now(), events }));
         while q.batches.len() > KEEP {
             if let Some(b) = q.batches.pop_front() {
                 q.base.fold(b);
@@ -183,23 +187,27 @@ impl Log {
 
     /// The batches after batch `after`, and whether some of them are no longer kept: then the first is numbered as the last one let go and holds, in place of
     /// them all, what the cache held once it was read (`dump`). Applied in order to anything a reader knew, the batches give what the cache holds.
-    pub fn replay(&self, after: u64) -> (Vec<Batch>, bool) {
+    pub fn replay(&self, after: u64) -> (Vec<Arc<Batch>>, bool) {
+        // (the batches and the blocks' records are shared, not copied, while the scheduler waits for the log)
+        let kept = |q: &Kept| -> Vec<Arc<Batch>> { q.batches.iter().filter(|b| b.seq > after).cloned().collect() };
         let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let kept: Vec<Batch> = q.batches.iter().filter(|b| b.seq > after).cloned().collect();
         if after >= q.base.seq {
-            return (kept, false);
+            return (kept(&q), false);
         }
-        // (the blocks' records are shared, not copied, while the scheduler waits for the log)
+        drop(q);
+        let _one = self.dumping.lock().unwrap_or_else(|e| e.into_inner());
+        let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = kept(&q);
         let held: Vec<_> = q.base.held.iter().map(|(k, h)| (*k, h.clone())).collect();
         let (seq, ts) = (q.base.seq, q.base.ts);
         drop(q);
-        let mut all = vec![Batch { seq, ts, events: dump(held) }];
+        let mut all = vec![Arc::new(Batch { seq, ts, events: dump(held) })];
         all.extend(kept);
         (all, true)
     }
 
     /// The batches after batch `after`, waiting up to `wait` for one where there is none yet; whether some after `after` are no longer kept; and the newest's number.
-    pub fn since(&self, after: u64, wait: Duration) -> (Vec<Batch>, bool, u64) {
+    pub fn since(&self, after: u64, wait: Duration) -> (Vec<Arc<Batch>>, bool, u64) {
         let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let newest = |q: &Kept| q.batches.back().map_or(0, |b| b.seq);
         let q = if newest(&q) <= after && !wait.is_zero() {
@@ -270,7 +278,7 @@ mod tests {
 
     /// What a reader holds by name who applies `batches` in order: each block's tier, tokens and the name before it. A stored block whose earlier one it does
     /// not hold is counted.
-    fn apply(state: &mut std::collections::BTreeMap<(u128, &'static str), (Option<u128>, Vec<u32>)>, batches: &[Batch]) -> usize {
+    fn apply(state: &mut std::collections::BTreeMap<(u128, &'static str), (Option<u128>, Vec<u32>)>, batches: &[Arc<Batch>]) -> usize {
         let mut orphans = 0;
         for e in batches.iter().flat_map(|b| &b.events) {
             match e {

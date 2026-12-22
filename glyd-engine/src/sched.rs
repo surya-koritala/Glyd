@@ -3163,15 +3163,29 @@ impl<B: ModelStep> Sched<B> {
     /// #451, a server's second level, whose engine is let go after this: the blocks of the conversations kept, those the step held by name among them, for
     /// the scheduler of the engine loaded in its place (`take_in`). None: the host tier is off.
     pub fn hand_over(&mut self) -> Result<Option<crate::kv_host::HostPages>> {
-        self.keep_named()?;
-        let on = self.host.is_some();
-        Ok(on.then(|| std::mem::replace(&mut self.store, crate::kv_host::HostPages::new(0)).named_only()))
+        let saved = self.keep_named();
+        self.kv_flush();
+        let kept = (saved.is_ok() && self.host.is_some()).then(|| std::mem::replace(&mut self.store, crate::kv_host::HostPages::new(0)).named_only());
+        if let Some(log) = &self.rt.kv_events {
+            // (the engine goes with the blocks its GPU holds: what is found by name from now on is what is handed over)
+            use crate::kv_events::{Event, Medium::Gpu};
+            let gone = self.be.names_held();
+            match kept {
+                Some(_) if gone.is_empty() => {}
+                Some(_) => log.push(vec![Event::Removed { blocks: gone, medium: Gpu }]),
+                None => log.push(vec![Event::Cleared]),
+            }
+        }
+        saved.map(|()| kept)
     }
 
     /// The blocks an earlier scheduler of the same model kept (`hand_over`), where this one's host tier is on.
     pub fn take_in(&mut self, kept: crate::kv_host::HostPages) {
         if self.host.is_some() {
             self.store.take_in(kept);
+        } else if let Some(log) = &self.rt.kv_events {
+            // (no tier to hold them: they are found no more)
+            log.push(vec![crate::kv_events::Event::Removed { blocks: kept.names(), medium: crate::kv_events::Medium::Cpu }]);
         }
         self.gauges();
     }
@@ -10434,6 +10448,50 @@ pub(crate) mod tests {
         let mut s = Sched::new(SlotFake::new(2, 512, 16), 2);
         assert!(s.rest().is_err() && !s.unmade());
         assert_eq!(ask_in(&mut s, &p, 20, 0).0, reference(&p, 20));
+    }
+
+    /// A router that reads the cache's events knows what a server asleep without its engine still finds: the blocks handed over to the host's memory, and none
+    /// of those that were on the GPU; nothing where no tier keeps them, or where the engine that wakes has none to take them in.
+    #[test]
+    fn the_events_say_what_a_sleep_without_the_engine_leaves() {
+        use crate::kv_events::{Event, Medium};
+        let holds = |rt: &Context| {
+            let mut held = std::collections::BTreeSet::new();
+            for e in rt.kv_events.as_ref().unwrap().replay(0).0.iter().flat_map(|b| b.events.clone()) {
+                match e {
+                    Event::Cleared => held.clear(),
+                    Event::Stored { blocks, medium, .. } => held.extend(blocks.into_iter().map(|k| (medium == Medium::Gpu, k))),
+                    Event::Removed { blocks, medium } => blocks.iter().for_each(|k| drop(held.remove(&(medium == Medium::Gpu, *k)))),
+                }
+            }
+            held
+        };
+        let p = prompt(1, 64);
+        for tier in [true, false] {
+            let rt = Context::with_kv_events();
+            let made = |tier: bool| {
+                let mut f = SlotFake::new(2, 512, 16);
+                (f.keeps, f.name_cap, f.cache_full, f.budget) = (true, Some(64), Some(1024), Some(1024));
+                let s = Sched::new(f, 2).in_context(rt.clone());
+                if tier {
+                    s.host_tier(1 << 20)
+                } else {
+                    s
+                }
+            };
+            let mut s = made(tier);
+            let (r, _) = ask_in(&mut s, &p, 20, 0);
+            let names = crate::kv::block_names(crate::kv::block_root(0), &[&p[..], &r[..r.len() - 1]].concat());
+            assert!(names.iter().all(|k| holds(&rt).contains(&(true, *k))), "on the GPU while it runs");
+            let kept = s.hand_over().unwrap();
+            assert_eq!(kept.is_some(), tier);
+            let on_host: std::collections::BTreeSet<_> = names.iter().filter(|_| tier).map(|k| (false, *k)).collect();
+            assert_eq!(holds(&rt), on_host, "tier {tier}");
+            if let Some(kept) = kept {
+                made(false).take_in(kept);
+                assert!(holds(&rt).is_empty(), "an engine with no tier took none of them in");
+            }
+        }
     }
 
     /// #569 where the step's memory is held by a kept sequence when the conversation comes back (rooms of a budget, as the executor's pools are on a GPU; a step
