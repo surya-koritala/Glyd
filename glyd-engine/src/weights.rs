@@ -349,6 +349,8 @@ pub(crate) struct Packed {
     pub(crate) words: Words,
     pub(crate) rows: usize,
     pub(crate) cols: usize,
+    /// What of it is a file's own bytes (src/held.rs).
+    pub(crate) from: crate::held::Origin,
 }
 
 pub(crate) fn i32_bytes(v: &[i32]) -> Vec<u8> {
@@ -490,6 +492,7 @@ pub(crate) fn pack_words(w: &[u16], rows: usize, cols: usize, layout: Layout, na
                 words: Words::Tiered { blocks: 0, block_base: 0, tiers: p.tiers },
                 rows,
                 cols,
+                from: Default::default(),
             })
         }
         // Six-bit block codes (lossy: the packer quantizes; its decode is the reference the GPU's matches)
@@ -504,6 +507,7 @@ pub(crate) fn pack_words(w: &[u16], rows: usize, cols: usize, layout: Layout, na
                 words: Words::Tiered { blocks: 0, block_base: 0, tiers: p.tiers },
                 rows,
                 cols,
+                from: Default::default(),
             })
         }
         // Five-bit block codes (lossy: the packer quantizes; its decode is the reference the GPU's matches)
@@ -518,6 +522,7 @@ pub(crate) fn pack_words(w: &[u16], rows: usize, cols: usize, layout: Layout, na
                 words: Words::Tiered { blocks: 0, block_base: 0, tiers: p.tiers },
                 rows,
                 cols,
+                from: Default::default(),
             })
         }
         // Four-bit block codes (lossy: the packer quantizes; its decode is the reference the GPU's matches)
@@ -532,6 +537,7 @@ pub(crate) fn pack_words(w: &[u16], rows: usize, cols: usize, layout: Layout, na
                 words: Words::Tiered { blocks: 0, block_base: 0, tiers: p.tiers },
                 rows,
                 cols,
+                from: Default::default(),
             })
         }
         // Exact four-bit block codes (lossless: a checkpoint trained to four bits, held bit for bit); a matrix that is not one keeps the smallest lossless layout
@@ -543,6 +549,7 @@ pub(crate) fn pack_words(w: &[u16], rows: usize, cols: usize, layout: Layout, na
                 words: Words::Tiered { blocks: 0, block_base: 0, tiers: p.tiers },
                 rows,
                 cols,
+                from: Default::default(),
             }),
             None => pack_words(w, rows, cols, Layout::Tiered, name),
         },
@@ -559,6 +566,7 @@ pub(crate) fn pack_words(w: &[u16], rows: usize, cols: usize, layout: Layout, na
                 words: Words::Tiered { blocks: 0, block_base: 0, tiers: p.tiers },
                 rows: cols,
                 cols: rows,
+                from: Default::default(),
             })
         }
         // The codebook rows and the Hummingbird level hold codes made apart (src/moe_hb.rs reads them from a directory), which no fit of bf16 weights makes
@@ -577,6 +585,7 @@ pub(crate) fn pack_words(w: &[u16], rows: usize, cols: usize, layout: Layout, na
                 words: Words::Tiered { blocks: 0, block_base: 0, tiers: p.tiers },
                 rows,
                 cols,
+                from: Default::default(),
             })
         }
         Layout::Tiered => match glyd_gpu::pack::pack_smallest_checked(w, rows, cols).ok_or_else(what)? {
@@ -588,6 +597,7 @@ pub(crate) fn pack_words(w: &[u16], rows: usize, cols: usize, layout: Layout, na
                 words: Words::Tiered { blocks: 0, block_base: 0, tiers: p.tiers },
                 rows,
                 cols,
+                from: Default::default(),
             }),
             glyd_gpu::pack::Packed::Twelve(p) => Ok(Packed {
                 data: p.data,
@@ -596,11 +606,20 @@ pub(crate) fn pack_words(w: &[u16], rows: usize, cols: usize, layout: Layout, na
                 words: Words::Twelve { exc: 0, exc_base: 0, sym: p.sym },
                 rows,
                 cols,
+                from: Default::default(),
             }),
         },
         Layout::Twelve => {
             let p = glyd_gpu::pack::pack_twelve_checked(w, rows, cols).ok_or_else(what)?;
-            Ok(Packed { data: p.data, b1: i32_bytes(&p.exc), b2: i32_bytes(&p.exc_base), words: Words::Twelve { exc: 0, exc_base: 0, sym: p.sym }, rows, cols })
+            Ok(Packed {
+                data: p.data,
+                b1: i32_bytes(&p.exc),
+                b2: i32_bytes(&p.exc_base),
+                words: Words::Twelve { exc: 0, exc_base: 0, sym: p.sym },
+                rows,
+                cols,
+                from: Default::default(),
+            })
         }
     }
 }
@@ -696,6 +715,13 @@ pub(crate) fn packed_bytes(ck: &Checkpoint, key: &str) -> Option<u64> {
     ["data", "blocks", third].iter().map(|s| ck.get(&format!("{key}.glyd_{s}")).map(|t| t.1.bytes)).sum()
 }
 
+/// Where the tensor `name`'s bytes from `skip` on are in its file, as `to` on of a buffer: what of a GPU another machine can read for the file's (src/held.rs).
+/// None where weights are not shared.
+pub(crate) fn part_of(ck: &Checkpoint, name: &str, to: u64, skip: u64) -> Option<crate::held::Part> {
+    let (f, t) = crate::held::on().then(|| ck.get(name)).flatten()?;
+    Some(crate::held::Part { file: f.path.canonicalize().ok()?.into(), at: t.offset + skip, n: t.bytes.saturating_sub(skip), to })
+}
+
 /// A matrix read from a glyd-v7 directory, each pack checked against its layout and its shape in the config first (`check_v7`): the layout its entry in glyd.json names, else `layout` (the directory's), so that a
 /// directory with packs in several block layouts is read as it is saved. The packs saved as `parts` (each its pack key and rows; one where the save fused them, as it does q, k, v and gate, up; else each part of a fused
 /// matrix is its own, joined here by rows: a pack is steps of 64 rows, whole row blocks in order, so its buffers join end to end, and in one layout). A pack in a row layout (an experts' down matrix: the
@@ -703,6 +729,7 @@ pub(crate) fn packed_bytes(ck: &Checkpoint, key: &str) -> Option<u64> {
 pub(crate) fn read_v7(ck: &Checkpoint, manifest: &Value, layout: Layout, parts: &[(&str, usize)], cols: usize) -> Result<Packed> {
     let (mut data, mut b1, mut b2, mut tiers, mut rows) = (Vec::new(), Vec::new(), Vec::new(), [0u32; 3], 0);
     let mut joined: Option<Layout> = None;
+    let mut from = crate::held::Origin::default();
     for &(key, r) in parts {
         let e = manifest.get("packs").and_then(|p| p.get(key)).ok_or_else(|| Error(format!("glyd.json: no pack {key}")))?;
         let own = match e.get("layout").and_then(Value::as_str) {
@@ -728,6 +755,11 @@ pub(crate) fn read_v7(ck: &Checkpoint, manifest: &Value, layout: Layout, parts: 
             *l = ck.get(n).ok_or_else(|| Error(format!("{}: no tensor {n}", ck.dir.display())))?.1.bytes;
         }
         check_v7(key, own, r, cols, &e.get("shape").and_then(Value::as_u64s).unwrap_or_default(), &t, lens)?;
+        let had = [data.len(), b1.len(), b2.len()];
+        // (each buffer's bytes are the file's, from where they start in the pack: the base's after the first part without the zero they share)
+        for (i, n) in names.iter().enumerate() {
+            from[i].extend(part_of(ck, n, had[i] as u64, if i == 2 && had[2] > 0 { 4 } else { 0 }));
+        }
         let [d, b, x] = names.map(|n| io(ck.read(&n)));
         data.extend(d?);
         b1.extend(b?);
@@ -742,9 +774,9 @@ pub(crate) fn read_v7(ck: &Checkpoint, manifest: &Value, layout: Layout, parts: 
         if parts.len() != 1 {
             return err(format!("glyd.json: {}: a matrix of {} parts in a row layout, which holds one weight", parts[0].0, parts.len()));
         }
-        return Ok(Packed { data, b1, b2, words: Words::Tiered { blocks: 0, block_base: 0, tiers }, rows: cols, cols: rows });
+        return Ok(Packed { data, b1, b2, words: Words::Tiered { blocks: 0, block_base: 0, tiers }, rows: cols, cols: rows, from });
     }
-    Ok(Packed { data, b1, b2, words: Words::Tiered { blocks: 0, block_base: 0, tiers }, rows, cols })
+    Ok(Packed { data, b1, b2, words: Words::Tiered { blocks: 0, block_base: 0, tiers }, rows, cols, from })
 }
 
 /// A matrix of a lossless (penguin) glyd-v7 directory, saved as one pack under `key`: tiered (`mma`) or 12-bit (`mma12`), whichever the
@@ -760,7 +792,9 @@ pub(crate) fn read_lossless(ck: &Checkpoint, manifest: &Value, key: &str, rows: 
         return err(format!("glyd.json: {key}: its shape is not the config's {rows} x {cols}"));
     }
     let words = words_of(layout, e, key)?;
-    let [data, b1, b2] = suffixes(layout).map(|s| io(ck.read(&format!("{key}.glyd_{s}"))));
+    let names = suffixes(layout).map(|s| format!("{key}.glyd_{s}"));
+    let from = names.each_ref().map(|n| part_of(ck, n, 0, 0).into_iter().collect());
+    let [data, b1, b2] = names.map(|n| io(ck.read(&n)));
     let (data, b1, b2) = (data?, b1?, b2?);
     let steps = rows / 64 * (cols / 16);
     let base: Vec<i32> = b2.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect();
@@ -782,7 +816,7 @@ pub(crate) fn read_lossless(ck: &Checkpoint, manifest: &Value, key: &str, rows: 
         Layout::Tiered => Words::Tiered { blocks: 0, block_base: 0, tiers: [words.0[0] as u32, words.0[1] as u32, words.0[2] as u32] },
         _ => Words::Twelve { exc: 0, exc_base: 0, sym: words.1 },
     };
-    Ok(Packed { data, b1, b2, words, rows, cols })
+    Ok(Packed { data, b1, b2, words, rows, cols, from })
 }
 
 /// A lossless directory saved as glyd-v4 in the tiered layout (`glyd-gpu pack`'s save; the glyd/NAME-penguin repos): its glyd.json. None for any other directory (a glyd-v7 `mma` save is `v7_manifest`'s).
@@ -969,6 +1003,7 @@ pub(crate) fn ordered<T: Send>(
 /// A matrix packed in host memory, copied to the GPU.
 pub(crate) fn upload_packed(p: Packed) -> Result<PackBuf> {
     let (data, b1, b2) = (upload_bytes(&p.data)?, upload_bytes(&p.b1)?, upload_bytes(&p.b2)?);
+    [&data, &b1, &b2].into_iter().zip(&p.from).for_each(|(b, from)| crate::held::note(b, from));
     let bytes = data.bytes + b1.bytes + b2.bytes;
     let words = match p.words {
         Words::Tiered { tiers, .. } => Words::Tiered { blocks: b1.ptr, block_base: b2.ptr, tiers },
@@ -1044,6 +1079,7 @@ pub fn upload_tiered(p: &glyd_gpu::pack::Tiered) -> Result<PackBuf> {
         words: Words::Tiered { blocks: 0, block_base: 0, tiers: p.tiers },
         rows: p.rows,
         cols: p.cols,
+        from: Default::default(),
     })
 }
 

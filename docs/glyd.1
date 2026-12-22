@@ -67,6 +67,8 @@ Flags:
 .br
 \-\-top\-p X
 .br
+\-\-weights\-broker URL
+.br
 \-\-yes
 .br
 \-\-chat: a chat where the standard input is not a terminal: its lines are the turns, not one prompt
@@ -284,6 +286,8 @@ Flags:
 .br
 \-\-served\-model\-name NAME[,NAME...]
 .br
+\-\-share\-weights
+.br
 \-\-sleep\-idle\-seconds SECS
 .br
 \-\-sleep\-level N
@@ -321,6 +325,10 @@ Flags:
 \-\-waiting\-timeout SECS
 .br
 \-\-watchdog\-timeout SECS
+.br
+\-\-weights\-address URL
+.br
+\-\-weights\-broker URL
 .br
 \-\-write\-deadline\-max SECS
 .br
@@ -724,6 +732,17 @@ Flags:
 .br
 \-\-report: a short report to share in public: the computer's lines, the MODELs named after it and the latest crash record
 .TP
+.B glyd broker
+Which servers hold which model, for machines that load it from them.
+.br
+A small server that keeps the addresses of the servers that share their model's files (glyd serve \-\-share\-weights \-\-weights\-broker URL), and nothing of the files. A machine that starts the same model with \-\-load\-mode stream \-\-weights\-broker URL asks it who has the model, and reads the weights out of those servers' GPU memory, each piece held to the SHA\-256 in the model's own list of its pieces (glyd.chunks.json). All of them are given one key in GLYD_WEIGHTS_KEY, which an address that other computers reach needs. It needs no GPU, and keeps what it knows in its memory: after a restart the servers tell it again within a minute.
+.br
+Flags:
+.br
+\-\-host ADDRESS
+.br
+\-\-port N
+.TP
 .B glyd names [update]
 The model names (granite4.2, qwen3.8:27b, ...) and their Hub repos; update fetches the latest release's.
 .br
@@ -1071,6 +1090,8 @@ Flags:
 \-\-top\-p X
 .br
 \-\-users N
+.br
+\-\-weights\-broker URL
 .br
 \-\-yes
 .br
@@ -1449,6 +1470,9 @@ the order the requests are served in (vLLM's flag): fcfs, as they come; priority
 .B \-\-served\-model\-name NAME[,NAME...]
 the name the model is served by, in place of the one it was given: in every answer, the model list and /v1/glyd/info; names after the first are listed as other names of it
 .TP
+.B \-\-share\-weights
+give this model's files to other computers that load it, at /v1/glyd/weights: the packed weights out of the GPU's memory, the rest from the files. They read them with \-\-load\-mode stream, by this server's address or from a broker (\-\-weights\-broker). The route takes a key of its own, GLYD_WEIGHTS_KEY in the environment, and not the server's API key; an address that other computers reach needs one
+.TP
 .B \-\-sleep\-idle\-seconds SECS
 give the GPU memory back once this long has passed with no request, and take it again at the next (llama.cpp's flag); the status routes do not count; \-1: never
 .TP
@@ -1511,6 +1535,12 @@ a sequence that has waited this long for its turn and not run is ended 503, `Req
 .TP
 .B \-\-watchdog\-timeout SECS
 a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off
+.TP
+.B \-\-weights\-address URL
+this server's address as other computers reach it, told to the broker of \-\-weights\-broker: http://HOST:PORT (from \-\-host and \-\-port where they say it)
+.TP
+.B \-\-weights\-broker URL
+the glyd broker at URL (http://HOST:11435): with \-\-share\-weights it is told that this server has the model, and with \-\-load\-mode stream it is asked who has it, and the weights are read from those servers first
 .TP
 .B \-\-write\-deadline\-max SECS
 the most seconds the whole of an answer of a stated length may take to write, whatever its length (see \-\-min\-read\-rate); 0: no ceiling
