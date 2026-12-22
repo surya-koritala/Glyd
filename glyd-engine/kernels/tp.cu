@@ -129,3 +129,13 @@ extern "C" __global__ void __launch_bounds__(256) tp_gather_ll(const uint4* src,
         }
     }
 }
+
+// tp_spread: the slices of every GPU as NCCL gathers them, one GPU's after another (src [n][rows, sl8]), into dst's rows (ld8 vectors apart), GPU q's at columns
+// q sl8.
+extern "C" __global__ void __launch_bounds__(256) tp_spread(const uint4* src, int rows, int sl8, uint4* dst, long long ld8, int n) {
+    const long long one = (long long)rows * sl8, total = one * n;
+    for (long long v = (long long)blockIdx.x * blockDim.x + threadIdx.x; v < total; v += (long long)gridDim.x * blockDim.x) {
+        const long long q = v / one, i = v % one;
+        dst[i / sl8 * ld8 + q * sl8 + i % sl8] = src[v];
+    }
+}

@@ -11,16 +11,22 @@
 //! are then pinned host memory every GPU maps (`Room::Host`), and the same kernels write and read it there over PCIe, a parity of a sender's room being
 //! written while the receiver reads the other (double-buffered). A development build's GLYD_TP_HOST=1 asks for it where the GPUs do reach each other, or
 //! are one GPU: what a check on a machine with one GPU runs (`tpcheck`).
+//!
+//! `--collectives nccl` gathers with NCCL in place of these kernels (src/nccl.rs): a communicator a channel, its id made by the first GPU's thread and given to
+//! the others through the group.
 
 use super::{Opts, Stage};
 use crate::dev::{Buf, Dev};
+use crate::ffi::NcclId;
 use crate::ffi::{err, Error, Result, Stream};
 use crate::launch;
+use crate::nccl::Communicator;
 use crate::sched::Sample;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// kernels/tp.cu's blocks a gather.
 const BLOCKS: usize = 16;
@@ -36,6 +42,8 @@ const CHANNELS: usize = 2;
 /// The bytes a matrix has at least for its rows to be sliced (a smaller one every GPU holds whole: its product is shorter than a gather). A development build's
 /// GLYD_TP_MIN_MB sets it.
 const MIN_BYTES: usize = 16 << 20;
+/// How long a GPU waits for another's slice (kernels/tp.cu's 10 s).
+const WAIT: Duration = Duration::from_secs(10);
 
 /// What the GPUs' threads share while they set up: the GPUs, and each one's staging and flags to tell the others.
 pub struct Group {
@@ -47,6 +55,12 @@ pub struct Group {
     /// Two places of the group on one GPU (a check on a machine with one): each gather waits for every place's thread to come to it first, as a place's
     /// allocation on that GPU waits for the other place's gather already spinning there.
     shared: bool,
+    /// The ids of the group's NCCL communicators, a channel each, where it gathers with NCCL (`--collectives nccl`): the first GPU's thread makes them.
+    nccl: Option<Mutex<Option<[NcclId; CHANNELS]>>>,
+    /// Every GPU's place in them, which a failed one's thread stops (`fail`).
+    joined: Mutex<Vec<Arc<crate::nccl::Handle>>>,
+    /// When a GPU's thread first answered the command being run with an error.
+    failed: Mutex<Option<Instant>>,
     /// What the GPUs' engines share beyond the gathers, made by the first that asks (`Comm::shared`): the expert cache's host tier and plans.
     extra: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
 }
@@ -61,18 +75,56 @@ impl Group {
             posted: Mutex::new(vec![None; devices.len()]),
             barrier: Meet::new(devices.len()),
             shared,
+            nccl: crate::nccl::asked().then(|| Mutex::new(None)),
+            joined: Mutex::new(Vec::new()),
+            failed: Mutex::new(None),
             extra: Mutex::new(None),
         })
+    }
+
+    /// How the GPUs gather, in words.
+    pub fn gathers(&self) -> String {
+        match (&self.nccl, crate::nccl::lib()) {
+            (Some(_), Ok(l)) => format!("by NCCL {}", l.version),
+            _ if self.host => "through the computer's memory".into(),
+            _ => "over their direct links".into(),
+        }
+    }
+
+    /// This GPU's place in each of the group's communicators (`Comm::join`, every GPU's thread at once).
+    fn communicators(&self, rank: usize) -> Result<Vec<Communicator>> {
+        let Some(ids) = &self.nccl else { return Ok(Vec::new()) };
+        if self.shared {
+            return err("NCCL takes a GPU once in a group, and one is named twice");
+        }
+        let poisoned = || Error("the GPUs' group is poisoned".into());
+        if rank == 0 {
+            let lib = crate::nccl::lib()?;
+            *ids.lock().map_err(|_| poisoned())? = Some([lib.id()?, lib.id()?]);
+        }
+        // (every thread is here before any joins: NCCL waits for all of a communicator's GPUs, and one that failed before would have it wait for ever)
+        self.barrier.wait()?;
+        let ids = ids.lock().map_err(|_| poisoned())?.ok_or_else(|| Error("the group's NCCL ids were not made".into()))?;
+        let mut out = Vec::new();
+        for id in ids {
+            let c = Communicator::join(id, self.devices.len(), rank)?;
+            self.joined.lock().map_err(|_| poisoned())?.push(c.handle());
+            out.push(c);
+        }
+        Ok(out)
     }
 
     /// A GPU's thread of the group has failed: every wait of the others' (now or later) fails too, instead of waiting for it.
     pub fn fail(&self) {
         self.barrier.fail();
+        self.stop();
     }
 
-    /// Whether the GPUs gather through the computer's memory (`Room::Host`) rather than over their direct links.
-    pub fn through_host(&self) -> bool {
-        self.host
+    /// NCCL's own waits have no end: a GPU that waits for a failed one's slice goes on from here, and every later gather of the group is an error.
+    fn stop(&self) {
+        let joined = self.joined.lock().map(|j| j.clone()).unwrap_or_default();
+        // (each in a thread of its own: stopping one waits until the group's others are being stopped too)
+        std::thread::scope(|s| joined.iter().for_each(|h| drop(s.spawn(|| h.stop()))));
     }
 }
 
@@ -150,6 +202,18 @@ struct Chan {
     ctr: Buf,
     tab: Buf,
     temp: RefCell<(Buf, Vec<Buf>)>,
+    /// Room for every GPU's slices as NCCL gives them (`Comm::by_nccl`), kept as `temp`'s.
+    all: RefCell<(Buf, Vec<Buf>)>,
+}
+
+/// The first `bytes` of a buffer that grows where it is too small; one outgrown is kept, as a captured graph may name it.
+fn grown(b: &RefCell<(Buf, Vec<Buf>)>, bytes: usize) -> Result<u64> {
+    let mut t = b.borrow_mut();
+    if t.0.bytes < bytes {
+        let old = std::mem::replace(&mut t.0, Buf::new(bytes.next_multiple_of(1 << 20))?);
+        t.1.push(old);
+    }
+    Ok(t.0.ptr)
 }
 
 /// This GPU's place among the GPUs of a group, and what it gathers with.
@@ -159,6 +223,9 @@ pub struct Comm {
     group: Arc<Group>,
     gather: crate::kt::tp_gather,
     gather_ll: Option<crate::kt::tp_gather_ll>,
+    spread: crate::kt::tp_spread,
+    /// This GPU in the group's NCCL communicators, a channel each (none: the group gathers with its own kernels).
+    nccl: Vec<Communicator>,
     ch: Vec<Chan>,
     streams: RefCell<Vec<Stream>>,
     min_bytes: usize,
@@ -190,21 +257,25 @@ impl Comm {
     pub fn join(g: &Arc<Group>, rank: usize, dev: &Dev) -> Result<Rc<Comm>> {
         let n = g.devices.len();
         // (GPUs that reach each other write each other's staging directly; others gather through the computer's memory, which needs no peer access)
-        if !g.host {
+        if !g.host && g.nccl.is_none() {
             for &peer in g.devices.iter().filter(|&&p| p != dev.ordinal) {
                 dev.reach_peer(peer).map_err(|e| Error(format!("{}: the layers across GPUs need it", e.msg)))?;
             }
         }
         dev.make_current()?;
+        let nccl = g.communicators(rank)?;
         let mut ch = Vec::new();
         for _ in 0..CHANNELS {
+            // (NCCL has rooms of its own)
+            let room = |bytes: usize| if g.nccl.is_some() { Room::new(false, 16) } else { Room::new(g.host, bytes) };
             ch.push(Chan {
-                _stage: Room::new(g.host, 2 * n * CAP)?,
-                flags: Room::new(g.host, n * BLOCKS * 4)?,
-                _ll: Room::new(g.host, 2 * n * BLOCKS * LL_SUB * 8)?,
+                _stage: room(2 * n * CAP)?,
+                flags: room(n * BLOCKS * 4)?,
+                _ll: room(2 * n * BLOCKS * LL_SUB * 8)?,
                 ctr: Buf::zeroed(BLOCKS * 4)?,
                 tab: Buf::new(3 * n * 8)?,
                 temp: RefCell::new((Buf::new(16)?, Vec::new())),
+                all: RefCell::new((Buf::new(16)?, Vec::new())),
             });
         }
         let mine: [[u64; 3]; CHANNELS] = std::array::from_fn(|c| [ch[c]._stage.ptr(), ch[c].flags.ptr(), ch[c]._ll.ptr()]);
@@ -229,6 +300,8 @@ impl Comm {
             group: g.clone(),
             gather: dev.typed()?,
             gather_ll,
+            spread: dev.typed()?,
+            nccl,
             ch,
             streams: RefCell::new(Vec::new()),
             min_bytes,
@@ -267,7 +340,7 @@ impl Comm {
                 return err(format!(
                     "GPU {} reads what GPU {d} wrote to it wrong: the GPUs' writes to each other ({}) do not arrive intact on this machine",
                     dev.ordinal,
-                    if self.group.host { "through the computer's memory" } else { "direct" }
+                    self.group.gathers()
                 ));
             }
         }
@@ -281,6 +354,20 @@ impl Comm {
         let mut x = self.group.extra.lock().map_err(|_| Error("the GPUs' group is poisoned".into()))?;
         let any = x.get_or_insert_with(|| Arc::new(make()) as Arc<dyn std::any::Any + Send + Sync>).clone();
         any.downcast::<T>().map_err(|_| Error("the GPUs' group shares something else".into()))
+    }
+
+    /// A command's answer, or what went wrong in the gathers of it that no call said (NCCL's own); a failure's time is kept for `Tp::all`.
+    fn told(&self, out: Out) -> Out {
+        let out = match (out.failure(), self.nccl.iter().try_for_each(Communicator::failed)) {
+            (None, Err(e)) => Out::Done(Err(e)),
+            _ => out,
+        };
+        if out.failure().is_some() {
+            if let Ok(mut f) = self.group.failed.lock() {
+                f.get_or_insert_with(Instant::now);
+            }
+        }
+        out
     }
 
     /// Every GPU's thread of the group comes here before any goes on: the engines are made before the first pass (whose gathers would otherwise spin on a
@@ -319,12 +406,26 @@ impl Comm {
 
     /// Room for `bytes` of this GPU's slice of a product on stream `s` (grown where too small; a buffer outgrown is kept, as a captured graph may name it).
     pub fn temp(&self, s: Stream, bytes: usize) -> Result<u64> {
-        let mut t = self.chan(s)?.temp.borrow_mut();
-        if t.0.bytes < bytes {
-            let old = std::mem::replace(&mut t.0, Buf::new(bytes.next_multiple_of(1 << 20))?);
-            t.1.push(old);
+        grown(&self.chan(s)?.temp, bytes)
+    }
+
+    /// `gather` by NCCL's communicator `nc` of channel `c`: one row goes where it belongs at once, the GPUs' slices of it being side by side there; more rows come
+    /// a GPU's after another's, and are put into y's rows from there (kernels/tp.cu tp_spread).
+    ///
+    /// # Safety
+    /// As `gather`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn by_nccl(&self, nc: &Communicator, c: &Chan, s: Stream, x: u64, m: usize, sl: usize, y: u64, ld: usize) -> Result<()> {
+        let bytes = m * sl * 2;
+        if m == 1 {
+            // SAFETY: the caller's buffers.
+            return unsafe { nc.all_gather(s, x, y, bytes) };
         }
-        Ok(t.0.ptr)
+        let all = grown(&c.all, self.n * bytes)?;
+        // SAFETY: the caller's x; `all` has room for every GPU's.
+        unsafe { nc.all_gather(s, x, all, bytes)? };
+        let blocks = (self.n * bytes / 16).div_ceil(256).clamp(1, 4096) as u32;
+        launch!(self.spread, [blocks, 1, 1], [256, 1, 1], s; all, m as i32, (sl / 8) as i32, y, (ld / 8) as i64, self.n as i32)
     }
 
     /// y [m, n sl] (rows `ld` values apart) of every GPU's slice x [m, sl] (this one's here), on stream `s`: this GPU's columns rank sl on.
@@ -348,6 +449,10 @@ impl Comm {
         }
         if self.rank == 0 {
             GATHERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(i) = self.streams.borrow().iter().position(|x| x.0 == s.0).filter(|&i| i < self.nccl.len()) {
+            // SAFETY: the caller's buffers, of the sizes checked above.
+            return unsafe { self.by_nccl(&self.nccl[i], c, s, x, m, sl, y, ld) };
         }
         // (a piece of rows a call, the blocks as many as its vectors take of a block's region: SUB bytes each)
         let piece = (CAP / (sl * 2)).max(1);
@@ -442,6 +547,15 @@ enum Out {
     Row(super::split::RowGot),
 }
 
+impl Out {
+    fn failure(&self) -> Option<&Error> {
+        match self {
+            Out::Done(Err(e)) | Out::Sample(Err(e)) | Out::Logits(Err(e)) | Out::Logprob(Err(e)) | Out::Passed(Err(e)) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 struct Worker {
     tx: Option<Sender<Cmd>>,
     rx: Receiver<Out>,
@@ -467,8 +581,7 @@ pub struct Tp {
     chunk: usize,
     ctx: usize,
     eos: Vec<i64>,
-    /// The group gathers through the computer's memory (`Group::through_host`).
-    host: bool,
+    group: Arc<Group>,
 }
 
 fn gone() -> Error {
@@ -506,6 +619,7 @@ impl Tp {
                         }
                     };
                     let _ = otx.send(Out::Done(Ok(())));
+                    let group = comm();
                     while let Ok(c) = crx.recv() {
                         let out = match c {
                             Cmd::Reset => Out::Done(e.select(0).and_then(|_| e.reset())),
@@ -525,6 +639,10 @@ impl Tp {
                             Cmd::Logprob(l) => Out::Logprob(e.logprob(l)),
                             Cmd::Describe => Out::Text(e.describe()),
                             Cmd::Row(a) => Out::Row(super::split::row_ask(&mut e, a)),
+                        };
+                        let out = match &group {
+                            Some(g) => g.told(out),
+                            None => out,
                         };
                         if otx.send(out).is_err() {
                             break;
@@ -550,35 +668,45 @@ impl Tp {
             let pick = errs.iter().position(|e| !e.msg.contains("another GPU's thread")).unwrap_or(0);
             return Err(errs.swap_remove(pick));
         }
-        let mut tp =
-            Tp { w, n: 0, more: Vec::new(), planned: None, many: false, chunk: o.chunk.max(1), ctx: o.ctx.div_ceil(16) * 16, eos, host: g.through_host() };
+        let mut tp = Tp { w, n: 0, more: Vec::new(), planned: None, many: false, chunk: o.chunk.max(1), ctx: o.ctx.div_ceil(16) * 16, eos, group: g };
         tp.many = matches!(tp.one(Cmd::Many)?, Out::Flag(true));
         Ok(tp)
     }
 
     /// `c` to every GPU's thread (at once: their gathers wait for each other), the first one's answer, or the first error any gave.
     fn all(&self, c: impl Fn() -> Cmd) -> Result<Out> {
+        self.group.failed.lock().map(|mut f| *f = None).unwrap_or(());
         for wk in &self.w {
             wk.tx.as_ref().ok_or_else(gone)?.send(c()).map_err(|_| gone())?;
         }
         let mut first = None;
         let mut bad = None;
         for wk in &self.w {
-            let o = wk.rx.recv().map_err(|_| gone())?;
-            let failed = match &o {
-                Out::Done(Err(e)) => Some(e.msg.clone()),
-                Out::Sample(Err(e)) => Some(e.msg.clone()),
-                Out::Logits(Err(e)) => Some(e.msg.clone()),
-                Out::Logprob(Err(e)) => Some(e.msg.clone()),
-                Out::Passed(Err(e)) => Some(e.msg.clone()),
-                _ => None,
-            };
-            bad = bad.or(failed);
+            let o = self.answer(wk)?;
+            bad = bad.or(o.failure().map(|e| e.msg.clone()));
             first.get_or_insert(o);
         }
         match bad {
             Some(e) => Err(Error(e)),
             None => first.ok_or_else(gone),
+        }
+    }
+
+    /// A GPU's answer to the command being run. One that waits in a gather of NCCL's for a GPU that has failed has `WAIT` to answer, as a gather of the
+    /// engine's own kernels gives it: then the group is stopped.
+    fn answer(&self, wk: &Worker) -> Result<Out> {
+        loop {
+            match wk.rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(o) => return Ok(o),
+                Err(RecvTimeoutError::Disconnected) => return Err(gone()),
+                Err(RecvTimeoutError::Timeout) => {
+                    let ended = self.w.iter().any(|w| w.h.as_ref().is_some_and(|h| h.is_finished()));
+                    let failed = self.group.failed.lock().ok().and_then(|f| *f);
+                    if ended || failed.is_some_and(|t| t.elapsed() > WAIT) {
+                        self.group.stop();
+                    }
+                }
+            }
         }
     }
 
@@ -725,11 +853,7 @@ impl Tp {
             Ok(Out::Text(t)) => t,
             _ => "gone".into(),
         };
-        format!(
-            "{} GPUs, every layer sliced across them, gathered {}; GPU 0: {first}",
-            self.w.len(),
-            if self.host { "through the computer's memory" } else { "over their direct links" }
-        )
+        format!("{} GPUs, every layer sliced across them, gathered {}; GPU 0: {first}", self.w.len(), self.group.gathers())
     }
 
     pub fn capacity(&self) -> usize {
@@ -800,7 +924,7 @@ impl Drop for Tp {
     }
 }
 
-/// `tpcheck DIR [--tp 0,0] [--split CUT] [--tokens 24] [--chunk 64] [--ctx 1024] [--users N]` (development): the model of `dir` on the first GPU of `--tp` alone and then with every
+/// `tpcheck DIR [--tp 0,0] [--collectives nccl] [--split CUT] [--tokens 24] [--chunk 64] [--ctx 1024] [--users N]` (development): the model of `dir` on the first GPU of `--tp` alone and then with every
 /// layer across the GPUs of `--tp` (with `--split`: its layers cut at CUT into two stages on the first two GPUs of `--tp`, the slots a cut hands over between them),
 /// the same tokens through both (a decode step a token, then the whole list as a prompt in chunks): their logits compared value for value. Across the GPUs, a run
 /// that gathered nothing fails (no matrix of the model was sliced: a small model's are where GLYD_TP_MIN_MB=0); GLYD_TP_HOST=1 gathers through the computer's
@@ -810,6 +934,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     use super::split::{config_num, open, open_tp, tp_args, Run};
     let dir = std::path::Path::new(a.need(1, "DIR")?);
     let gpus = tp_args(a)?.unwrap_or_else(|| vec![0, 0]);
+    crate::nccl::ask(a).map_err(|r| Error(r.what))?;
     let n: usize = a.num("tokens", 24)?;
     let o = Opts { ctx: a.num("ctx", 1024)?, chunk: a.num("chunk", 64)?, graph: !a.has("no-graph"), device: gpus[0], layout: a.layout()? };
     let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
@@ -906,6 +1031,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
 #[cfg(feature = "dev")]
 pub fn bench(a: &crate::args::Args) -> Result<()> {
     use super::split::{open, open_tp, split_args, tp_args, Run};
+    crate::nccl::ask(a).map_err(|r| Error(r.what))?;
     let dir = std::path::Path::new(a.need(1, "DIR")?);
     let steps: usize = a.num("steps", 128)?;
     let o = Opts { ctx: a.num("ctx", 4096)?, chunk: a.num("chunk", 256)?, graph: !a.has("no-graph"), device: 0, layout: a.layout()? };
@@ -997,13 +1123,55 @@ pub fn bench(a: &crate::args::Args) -> Result<()> {
     Ok(())
 }
 
-/// `tpgather [--tp 0,1] [--reps 2000]` (development): the gather's own time on the GPUs of `--tp`, each a thread, for slices a decode step and a prompt
+/// `tpgather --lost`: the group's last GPU does not come to a gather and its thread fails 2 s later: every other GPU's thread ends, with an error, in place of
+/// waiting for it for as long as the gather would.
+#[cfg(feature = "dev")]
+fn gather_lost(g: &Arc<Group>) -> Result<()> {
+    let n = g.devices.len();
+    let hs: Vec<_> = (0..n)
+        .map(|rank| {
+            let g = g.clone();
+            std::thread::spawn(move || -> Result<(f64, Result<()>)> {
+                let dev = Dev::new(g.devices[rank])?;
+                let c = Comm::join(&g, rank, &dev)?;
+                let (x, y) = (Buf::zeroed(4608 * 2)?, Buf::zeroed(4608 * n * 2)?);
+                c.barrier()?;
+                let t0 = Instant::now();
+                if rank + 1 == n {
+                    std::thread::sleep(Duration::from_secs(2));
+                    g.fail();
+                    return Ok((0.0, err("lost")));
+                }
+                // SAFETY: live buffers of those sizes on this GPU.
+                let r = unsafe { c.gather(dev.stream, x.ptr, 1, 4608, y.ptr, 4608 * n) }
+                    .and_then(|_| dev.sync())
+                    .and_then(|_| c.nccl.iter().try_for_each(Communicator::failed));
+                Ok((t0.elapsed().as_secs_f64(), r))
+            })
+        })
+        .collect();
+    for (rank, h) in hs.into_iter().enumerate() {
+        let (s, r) = h.join().map_err(|_| Error("a GPU's thread panicked".into()))??;
+        println!("GPU {rank}: {}", r.as_ref().map_or_else(|e| format!("an error after {s:.1} s: {}", e.msg), |_| format!("no error after {s:.1} s")));
+        if r.is_ok() {
+            return err("a gather one GPU never came to gave no error");
+        }
+    }
+    println!("PASS every other GPU ended");
+    Ok(())
+}
+
+/// `tpgather [--tp 0,1] [--collectives nccl] [--reps 2000] [--lost]` (development): the gather's own time on the GPUs of `--tp`, each a thread, for slices a decode step and a prompt
 /// chunk gather (rows x a GPU's columns): launched one after another, and as a graph of 100 replayed.
 #[cfg(feature = "dev")]
 pub fn gather_bench(a: &crate::args::Args) -> Result<()> {
     let gpus = super::split::tp_args(a)?.unwrap_or_else(|| vec![0, 1]);
+    crate::nccl::ask(a).map_err(|r| Error(r.what))?;
     let reps: usize = a.num("reps", 2000)?;
     let g = Group::new(&gpus);
+    if a.has("lost") {
+        return gather_lost(&g);
+    }
     let shapes: [(usize, usize); 5] = [(1, 896), (1, 4608), (16, 768), (64, 4608), (1024, 4608)];
     let hs: Vec<_> = gpus
         .iter()
