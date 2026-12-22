@@ -399,14 +399,19 @@ fn a_connection_that_only_watches_gives_way() {
         let mut open = Vec::new();
         for i in 0..WATCHES + 2 {
             std::future::poll_fn(|cx| c.poll_ready(cx)).await.unwrap();
-            let (answer, mut out) = c.send_request(request(f.grpc, &WATCH[1..], &[]), false).unwrap();
+            let (answer, mut out) = c.send_request(request(f.grpc, "grpc.health.v1.Health/Watch", &[]), false).unwrap();
             let _ = out.send_data(framed(&health::Request::default()), true);
             let head = answer.await.unwrap();
             let refused = head.headers().get("grpc-status").map(|s| s.to_str().unwrap().to_string());
             assert_eq!(refused.as_deref(), (i >= WATCHES).then_some("8"), "watch {i}");
             open.push((head, out));
         }
-        // (with one place a listener of one, the next connection takes it from the one that only watches)
+        assert_eq!(asked_of("/grpc.health.v1.Health/Watch"), WATCH);
+        assert_eq!(
+            asked_of("//grpc.health.v1.Health/Watch"),
+            ("", "grpc.health.v1.Health/Watch"),
+            "no other form of the path is a watch, nor is answered as one"
+        );
         let of = Arc::new(Open::default());
         let watch = OpenCall::new(&of, true).unwrap();
         assert_eq!((of.calls.load(Ordering::SeqCst), of.watches.load(Ordering::SeqCst)), (0, 1), "a watch is no work");

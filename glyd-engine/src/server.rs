@@ -633,30 +633,42 @@ pub const PARSED_VALUE_BYTES: usize = 128;
 const PARSED_UNCOUNTED: usize = 1 << 20;
 
 /// What a JSON text holds, read without parsing it: its values (`MAX_JSON_VALUES`' count) and its deepest nesting. Bytes that are not JSON are read as
-/// JSON's tokens would be (the route refuses them after, in its own words).
+/// JSON's tokens would be (the route refuses them after, in its own words). `within`: about how many values its strings that may be JSON themselves hold
+/// (a schema or a call's arguments given as text, which a route parses too), a string being one where it starts as an object or an array does, or
+/// with an escape, which may stand for either.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shape {
     pub values: usize,
     pub depth: usize,
+    pub within: usize,
 }
 
 /// `Shape` of `body`, in one pass over its bytes, allocating nothing.
 pub fn json_shape(body: &[u8]) -> Shape {
     let (mut sh, mut depth, mut in_string, mut escaped, mut in_scalar) = (Shape::default(), 0usize, false, false, false);
+    // (of the string being read: whether its first character is still to come, and whether it may be JSON)
+    let (mut starts, mut json) = (false, false);
     for &b in body {
         if in_string {
+            if starts && !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                (starts, json) = (false, matches!(b, b'{' | b'[' | b'\\'));
+            }
             if escaped {
                 escaped = false;
+                // (a character written by its number may be a comma)
+                sh.within += usize::from(json && b == b'u');
             } else if b == b'\\' {
                 escaped = true;
             } else if b == b'"' {
                 in_string = false;
+            } else if json && matches!(b, b',' | b':' | b'{' | b'[') {
+                sh.within += 1;
             }
             continue;
         }
         match b {
             b'"' => {
-                (in_string, in_scalar) = (true, false);
+                (in_string, in_scalar, starts, json) = (true, false, true, false);
                 sh.values += 1;
             }
             b'[' | b'{' => {
@@ -702,7 +714,7 @@ fn json_hold(req: &Req) -> std::result::Result<Option<conns::Held>, (u16, &'stat
             format!("the body holds {} JSON values, past the {MAX_JSON_VALUES} a request may (a prompt of token ids is a value a token)", sh.values),
         ));
     }
-    let n = sh.values.saturating_mul(PARSED_VALUE_BYTES);
+    let n = sh.values.saturating_add(sh.within).saturating_mul(PARSED_VALUE_BYTES);
     if n < PARSED_UNCOUNTED {
         return Ok(None);
     }
@@ -7482,12 +7494,29 @@ pub(crate) mod tests {
     /// numbers, words and containers each one value.
     #[test]
     fn a_json_bodys_values_and_depth_are_read_without_parsing_it() {
-        assert_eq!(json_shape(br#"{"a":[1,2.5e3,-3],"b":"x\"]}[,","c":{"d":null,"e":true}}"#), Shape { values: 14, depth: 2 });
-        assert_eq!(json_shape(b"[]"), Shape { values: 1, depth: 1 });
-        assert_eq!(json_shape(b" 7 "), Shape { values: 1, depth: 0 });
-        assert_eq!(json_shape(format!("[{}]", vec!["0"; 1000].join(",")).as_bytes()), Shape { values: 1001, depth: 1 });
+        assert_eq!(json_shape(br#"{"a":[1,2.5e3,-3],"b":"x\"]}[,","c":{"d":null,"e":true}}"#), Shape { values: 14, depth: 2, within: 0 });
+        assert_eq!(json_shape(b"[]"), Shape { values: 1, depth: 1, within: 0 });
+        assert_eq!(json_shape(b" 7 "), Shape { values: 1, depth: 0, within: 0 });
+        assert_eq!(json_shape(format!("[{}]", vec!["0"; 1000].join(",")).as_bytes()), Shape { values: 1001, depth: 1, within: 0 });
         assert_eq!(json_shape(format!("{}{}", "[".repeat(300), "]".repeat(300)).as_bytes()).depth, 300);
-        assert_eq!(json_shape(br#""\\" 1"#), Shape { values: 2, depth: 0 }, "an escaped backslash ends no string early");
+        assert_eq!(json_shape(br#""\\" 1"#), Shape { values: 2, depth: 0, within: 0 }, "an escaped backslash ends no string early");
+        // (a string that may be JSON itself: a schema, a call's arguments; prose is none, whatever its commas)
+        let within = |t: &str| json_shape(t.as_bytes()).within;
+        assert_eq!(within(r#"{"guided_json":"{\"enum\":[1,2,3]}","prompt":"one, two: three [4]"}"#), 5);
+        assert_eq!((within(r#"" [1,2]""#), within(r#""\u005b1\u002c2\u005d""#), within(r#""""#)), (2, 3, 0));
+    }
+
+    /// A schema given as text is counted as what it parses to, as the same schema given as an object is.
+    #[test]
+    fn json_within_a_bodys_string_is_counted_before_it_is_parsed() {
+        let c = conns::Conns::new(conns::Limits { open: 64, per_address: 0, body_per_address: 4 << 20 });
+        let held = |body: String| {
+            let sh = json_shape(body.as_bytes());
+            c.hold_or(Some("192.0.2.7".parse().unwrap()), (sh.values + sh.within) * PARSED_VALUE_BYTES).is_ok()
+        };
+        let schema = |n: usize| format!(r#"{{\"enum\":[{}]}}"#, vec!["1"; n].join(","));
+        assert!(held(format!(r#"{{"guided_json":"{}"}}"#, schema(1000))));
+        assert!(!held(format!(r#"{{"guided_json":"{}"}}"#, schema(40_000))), "80 kB of text that parses to more than the address may hold");
     }
 
     /// A JSON body is bounded before any route parses it (#1156): past `MAX_JSON_VALUES` values 413, nested past `MAX_JSON_DEPTH` 400, each in words,

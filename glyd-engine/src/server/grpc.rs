@@ -190,8 +190,13 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
 
 /// The health service's stream, which a probe keeps open whether or not it has anything to ask: no work of the server's, so a connection with nothing else open is a quiet one
 /// (it gives way where the listener is full), and one has few of them, as it needs no key.
-const WATCH: &str = "/grpc.health.v1.Health/Watch";
+const WATCH: (&str, &str) = (HEALTH, "Watch");
 const WATCHES: usize = 8;
+
+/// The service and the method a path names, `/SERVICE/METHOD` (a path of any other form names neither): read here alone, so that what a call is counted as is what it is answered as.
+fn asked_of(path: &str) -> (&str, &str) {
+    path.strip_prefix('/').and_then(|p| p.split_once('/')).unwrap_or_default()
+}
 
 /// The calls a connection has open, its watches apart (`WATCH`), and the word when one ends.
 #[derive(Default)]
@@ -277,18 +282,18 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(sock: S,
         let end = tokio::select! {
             next = conn.accept() => match next {
                 Some(Ok((req, mut respond))) => {
-                    let Some(one) = OpenCall::new(&open, req.uri().path() == WATCH) else {
+                    if let Some(one) = OpenCall::new(&open, asked_of(req.uri().path()) == WATCH) {
+                        let ctx = ctx.clone();
+                        tokio::spawn(async move {
+                            answer(req, respond, peer, local, ctx).await;
+                            drop(one);
+                        });
+                    } else {
                         let why = format!("a connection watches the server's health at most {WATCHES} times at once");
                         let mut head = http::Response::builder().header("content-type", "application/grpc").body(()).unwrap_or_default();
                         head.headers_mut().extend(end_of(&Err(Status::new(code::RESOURCE_EXHAUSTED, why))));
                         let _ = respond.send_response(head, true);
-                        continue;
-                    };
-                    let ctx = ctx.clone();
-                    tokio::spawn(async move {
-                        answer(req, respond, peer, local, ctx).await;
-                        drop(one);
-                    });
+                    }
                     false
                 }
                 // (the client closed it, or broke the protocol: h2 has said so to it)
@@ -656,7 +661,7 @@ async fn answer(req: http::Request<RecvStream>, mut respond: SendResponse<Buf>, 
         ctx: ctx.clone(),
         out: tx,
     };
-    let ranked = path.strip_prefix('/').and_then(|p| p.strip_prefix(ENGINE)) == Some("/Generate");
+    let ranked = asked_of(&path) == (ENGINE, "Generate");
     let work = run(call, &path, &mut body);
     tokio::pin!(work);
     let mut out: Option<SendStream<Buf>> = None;
@@ -726,7 +731,7 @@ const ENGINE: &str = "vllm.grpc.engine.VllmEngine";
 /// A call's checks and its method. The Host, the Origin and the key are the HTTP API's rules (`before_the_body`): a health check needs no key, as `/health` needs none, every other
 /// method the server's key where it has one.
 async fn run(call: Call, path: &str, body: &mut RecvStream) -> Done {
-    let (service, method) = path.trim_start_matches('/').split_once('/').unwrap_or((path, ""));
+    let (service, method) = asked_of(path);
     let open = service == HEALTH || (service == ENGINE && method == "HealthCheck");
     let h = Head {
         method: "POST".to_string(),
