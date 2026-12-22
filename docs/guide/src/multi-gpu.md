@@ -115,6 +115,10 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
 - A mixture of experts may be larger than the machines' GPUs together: each machine then keeps the experts of its own
   layers in its own memory and copies those a step asks for to its GPU. The plan counts each machine's memory apart: a
   machine with less of it gets fewer layers, and the experts need not fit in any one machine's.
+- Macs and NVIDIA machines can hold one model between them (a release at penguin, the lossless level, of a layout the Apple GPU
+  runs): the plan counts each machine's layers as its own GPU holds them, and the stages hand each other one tensor both can
+  read. The two kinds of GPU round their sums otherwise, so an answer can differ from one GPU's in its last bits; the plan
+  says so.
 - It answers as many requests at once as `--sessions` (1 or 2); each stage's memory is held once for all of them. One more
   request waits its turn (at most 16 waiting, for at most 60 s); past that it is answered 503 with `Retry-After`.
 - Every session has its own keys and values on every stage, for the whole context. Where the sessions asked do not all fit

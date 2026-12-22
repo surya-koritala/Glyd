@@ -89,7 +89,7 @@ where the model has them, as before this change; their boundary is not reduced t
 ## The process and its protocol
 
 ```
-glyd-engine rangeworker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--places N --host-bytes B] [--cpu-threads N] [--no-graph]
+glyd-engine rangeworker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--places N --host-bytes B] [--cpu-threads N] [--no-graph] [--boundary slots|residual]
 ```
 
 MODEL is a directory (a glyd/NAME-LEVEL snapshot, a lossless glyd-v4 save, or a bf16 checkpoint packed at load) or a Hub
@@ -287,6 +287,26 @@ difference and exits 1.
 Each run's SHA-256 of (tokens, logits) is printed. On a random model: `glyd-engine logitsmodel qwen35 DIR --servable` (the
 tokenizer and chat template `--workers` needs; `qwen35-wide` is the other dense shape), then `glyd-engine rangecheck DIR:linnet
 --workers [--sessions 2]` (the verify chunks are checked at linnet only).
+
+## Macs and NVIDIA GPUs in one pipeline: `--boundary residual`
+
+A stage on the Apple GPU hands on one tensor (below) and a stage on an NVIDIA GPU the slots above. `--boundary residual` makes
+an NVIDIA GPU's stage speak the Mac's form: it hands on the residual alone (`residual` [rows, hidden], bf16), with its last
+layer's output added to it, and takes that from the stage before. `slots`, the default, is the form above; a stage on the
+Apple GPU takes `residual` only, which is what it does without the flag. `glyd cluster` gives it to every stage where the
+machines are Macs and NVIDIA ones, and the plan's JSON says it (`"boundary": "residual"`).
+
+- It is for two shapes of layer. In one, each layer ends by adding to the residual and the next begins with its norm
+  (Granite's layout): the residual is already the one bf16 tensor a later layer reads, so a cut between NVIDIA GPUs changes no
+  bit. In the other, a layer hands on the residual and one output that the next layer adds as it norms the two (plain dense,
+  Qwen3.5's layout and mixtures of experts of that shape): one GPU norms that sum before it is rounded, and here it is
+  rounded to bf16 at each cut, so the last bits can differ. Any other model is refused at start with the tensors it hands on.
+- With a Mac in the pipeline no model is bit for bit one NVIDIA GPU's answer: the Apple GPU's own arithmetic differs in the
+  last bits. The same cut on the same machines gives the same bits each time.
+- `rangecheck MODEL --workers --boundary residual` checks it on one GPU: the stages are given the whole model's tokens one by
+  one, their logits must be within 5e-2 of its largest at every step, their own token must be its token or one it has no
+  further below than that step's rounding (a tie; it prints how many), and a second session must give the first's to the bit. `--worker-exe A,B` names a program for each stage, such as
+  one that starts the worker on another machine.
 
 ## On a Mac: the Apple GPU
 

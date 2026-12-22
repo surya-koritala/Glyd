@@ -1290,6 +1290,7 @@ fn stage_route(
         more_data_listen: (1..o.sessions as u16).map(|s| at(port + 1 + s)).collect(),
         layout: o.form.layout.clone(),
         fp8_coded: o.form.fp8_coded,
+        residual: o.form.residual,
         kept,
         plan: None,
         // (set where the stage is placed, once the next stage's addresses are known)
@@ -1416,14 +1417,26 @@ fn same_kind(member: &Member, boundary: &serde_json::Value, name: &str) -> Resul
     ))
 }
 
+/// Whether a boundary is of a stage on Metal (a Mac's), whose stages hand on the residual alone.
+fn on_metal(boundary: &serde_json::Value) -> bool {
+    boundary["backend"] == "metal"
+}
+
 /// Every machine's engine describes the same boundary between stages, or none is started: a
-/// mismatch names both machines (an engine of another build, or another config, on one).
+/// mismatch names both machines (an engine of another build, or another config, on one). Where
+/// the stages hand on the residual alone (`residual`: Macs beside NVIDIA machines, #200), it is
+/// the residual that is the same, whatever else a machine's own stages would hand on; whether
+/// they may leave it out is the engine's to say, as it is started so.
 fn same_boundary(
     here: &serde_json::Value,
     there: &serde_json::Value,
+    residual: bool,
     names: (&str, &str),
 ) -> Result<()> {
-    if here == there {
+    let first = |b: &serde_json::Value| {
+        Some(b["tensors"][0].clone()).filter(|t| t["name"] == "residual" && b["tokens"] != true)
+    };
+    if here == there || residual && first(here).is_some() && first(here) == first(there) {
         return Ok(());
     }
     let shown = |v: &serde_json::Value| {
@@ -2172,6 +2185,13 @@ fn validate_ranges(ranges: &[[u32; 2]], stages: usize, layers: u32) -> Result<()
 /// What lossless means across machines (#1316), printed under a lossless level's plan.
 fn lossless_words(form: &cluster_plan::Form) -> String {
     let chunk = form.chunk();
+    // (#200: a Mac's stage adds up a product's terms in another order than an NVIDIA GPU's)
+    if form.residual {
+        return "  lossless weights: every stage holds the release's own. Macs and NVIDIA GPUs round \
+                a sum's last bits otherwise, so an answer can part from one GPU's at a near tie; \
+                the same question gives this cluster's same answer again"
+            .to_owned();
+    }
     let beside = if form.chunk == 0 {
         "one card's `glyd serve` reads a prompt in other chunks, and its greedy answer can part \
          from this one at a near tie"
@@ -2533,12 +2553,14 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
             }
             peer.member.validate().map_err(|e| format!("{name}: {e}"))?;
             if peer.takes {
-                same_kind(&peer.member, &boundary, &name)?;
+                // (its engine describes its stages once it has them, and it is held to its kind
+                // there, before it takes the plan: an NVIDIA machine may take them from a Mac)
                 println!("{name} has none of the model's files: it takes them from this machine.");
             } else {
                 same_boundary(
                     &boundary,
                     &peer.boundary,
+                    on_metal(&boundary) != on_metal(&peer.boundary),
                     (&format!("this machine ({host})"), &name),
                 )?;
                 same_kind(&peer.member, &peer.boundary, &name)?;
@@ -2959,6 +2981,7 @@ impl Cluster {
             same_boundary(
                 &self.boundary,
                 &described,
+                o.form.residual,
                 ("the model", &format!("stage {k}")),
             )?;
             locals.push((dir.clone(), stage));
@@ -4176,11 +4199,24 @@ impl Joined {
         let name = |k: usize| machine_words(places[k], plan.hosts[k]);
         for (k, m) in plan.members.iter().enumerate() {
             m.validate().map_err(|e| format!("{}: {e}", name(k)))?;
-            same_kind(m, &plan.boundary, &name(k))?;
+            // (its own engine's description where that is here: the first machine's and this
+            // one's; a third machine of the other kind was held to its own as it joined)
+            if k == at {
+                same_kind(m, &self.boundary, &name(k))?;
+            } else if k == 0 || !plan.form.residual {
+                same_kind(m, &plan.boundary, &name(k))?;
+            }
+        }
+        if plan.form.residual != cluster_plan::mixed(&plan.members) {
+            return Err(format!(
+                "{} plans what the stages hand each other for other machines than these",
+                name(0)
+            ));
         }
         same_boundary(
             &plan.boundary,
             &self.boundary,
+            plan.form.residual,
             (&name(0), &format!("this machine ({host})")),
         )?;
         // (the first machine's level: this one plans at it, and loads no other)
@@ -5008,16 +5044,28 @@ mod tests {
                     {"name": "h", "shape": ["rows", 4]}]}})
         };
         let b = super::boundary_of(&described(8), dir.path()).unwrap();
-        assert!(super::same_boundary(&b, &b, ("a", "b")).is_ok());
+        assert!(super::same_boundary(&b, &b, false, ("a", "b")).is_ok());
         let e = super::boundary_of(&described(16), dir.path()).unwrap_err();
         assert!(e.contains("16") && e.contains("hidden size of 8"), "{e}");
         let other = super::boundary_of(&described(16), Path::new("/nonexistent")).unwrap();
-        let e = super::same_boundary(&b, &other, ("machine 1 (10.0.0.1)", "machine 2 (10.0.0.2)"))
-            .unwrap_err();
+        let names = ("machine 1 (10.0.0.1)", "machine 2 (10.0.0.2)");
+        let e = super::same_boundary(&b, &other, false, names).unwrap_err();
         assert!(
             e.contains("machine 1 (10.0.0.1)") && e.contains("machine 2 (10.0.0.2)"),
             "{e}"
         );
+        // (#200: a Mac's stage hands on the residual alone: the same model's beside an NVIDIA
+        // machine's pair where they are to hand on that alone, and only there; another model's
+        // residual is not, nor one of layers that read the token ids too)
+        let alone = |w: u64, tokens: bool| {
+            serde_json::json!({"bytes_per_row": 2 * w, "tokens": tokens,
+            "backend": "metal", "tensors": [{"name": "residual", "shape": ["rows", w]}]})
+        };
+        assert!(super::on_metal(&alone(8, false)) && !super::on_metal(&b));
+        assert!(super::same_boundary(&b, &alone(8, false), true, names).is_ok());
+        assert!(super::same_boundary(&b, &alone(8, false), false, names).is_err());
+        assert!(super::same_boundary(&b, &alone(16, false), true, names).is_err());
+        assert!(super::same_boundary(&b, &alone(8, true), true, names).is_err());
     }
 
     #[test]

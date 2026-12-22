@@ -336,6 +336,98 @@ impl StageEngine for Dyn {
     }
 }
 
+/// A stage that hands on the residual alone and takes it (`--boundary residual`, #200), as a Mac's stages do, so that the two are stages of one model: the
+/// dynamic engine's stage, whose cut has more slots than that (`dynamic::residual_alone`). Where the next layer first adds one of them to the residual, the
+/// sum is made before the rows leave; its norm then reads the sum rounded to bf16, where one GPU's reads it before its rounding, so a reply is not one GPU's to
+/// the bit (the slots, the default, are). Where no layer after the cut reads them, they are left out, and the reply is one GPU's.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+struct Residual<E: StageEngine> {
+    e: E,
+    of: super::Alone,
+}
+
+/// The rows a stage takes, of a residual alone: the residual, and in the slots after it what adds nothing to it (-0, which leaves every value, a zero's sign
+/// too).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn widened(mut residual: Vec<u16>, of: &super::Alone) -> Vec<u16> {
+    let rows = residual.len() / of.hidden.max(1);
+    residual.resize(rows * (of.hidden + of.rest), 0x8000);
+    residual
+}
+
+/// The residual of a stage's rows (its slots one after another): with the slot after it added in bf16 where the next layer adds it (rounded once to the
+/// nearest, ties to even, as the next layer keeps the sum), else as it is.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn residual_of(mut rows: Vec<u16>, of: &super::Alone) -> Vec<u16> {
+    let n = rows.len() / (of.hidden + of.rest).max(1) * of.hidden;
+    if of.sum {
+        let (x, y) = rows.split_at_mut(n);
+        x.iter_mut().zip(y).for_each(|(a, b)| *a = crate::hb_codec::bf16(crate::hb_codec::f32_of(*a) + crate::hb_codec::f32_of(*b)));
+    }
+    rows.truncate(n);
+    rows
+}
+
+impl<E: StageEngine> Residual<E> {
+    /// `run` of the stage inside, on rows as it takes them; the residual of the rows it leaves. No rows where the stage is the first (it embeds the tokens);
+    /// what the last leaves in `io` nothing reads (its head's rows are asked for apart).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    fn around(&mut self, io: &mut Vec<u16>, run: impl FnOnce(&mut E, &mut Vec<u16>) -> Result<()>) -> Result<()> {
+        let mut rows = widened(std::mem::take(io), &self.of);
+        run(&mut self.e, &mut rows)?;
+        *io = residual_of(rows, &self.of);
+        Ok(())
+    }
+}
+
+impl<E: StageEngine> StageEngine for Residual<E> {
+    fn boundary(&self) -> Vec<(Slot, usize)> {
+        vec![(Slot::X, self.of.hidden)]
+    }
+    fn describe(&self) -> String {
+        self.e.describe()
+    }
+    fn layer_costs(&self) -> (Vec<(usize, usize, usize)>, usize, usize, usize) {
+        self.e.layer_costs()
+    }
+    fn state_bytes(&self) -> usize {
+        self.e.state_bytes()
+    }
+    fn allocated(&self) -> Vec<(&'static str, Value)> {
+        self.e.allocated()
+    }
+    fn select(&mut self, i: usize) -> Result<()> {
+        self.e.select(i)
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.e.reset()
+    }
+    fn session_bytes(&self) -> (u64, u64) {
+        self.e.session_bytes()
+    }
+    fn capacity(&self) -> usize {
+        self.e.capacity()
+    }
+    fn verified(&self) -> Option<(usize, usize)> {
+        self.e.verified()
+    }
+    fn rewind(&mut self, keep: usize) -> Result<()> {
+        self.e.rewind(keep)
+    }
+    fn verify_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
+        self.around(io, |e, io| e.verify_rows(tokens, at, io, head))
+    }
+    fn stage_rows(&mut self, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: usize) -> Result<()> {
+        self.around(io, |e, io| e.stage_rows(tokens, at, io, head))
+    }
+    fn head_out(&self, rows: usize, words: bool) -> Result<super::HeadOut> {
+        self.e.head_out(rows, words)
+    }
+    fn draw(&mut self, row: usize, sm: &mut Sampler) -> Result<(u32, f32)> {
+        self.e.draw(row, sm)
+    }
+}
+
 /// The stage's engine of the worker's setup: on a Mac the Metal backend's (its Apple GPU), elsewhere the dynamic engine's, with the last stage's head rows
 /// and a sequence a session.
 fn engine_of(s: &Setup) -> Result<Box<dyn StageEngine>> {
@@ -352,7 +444,10 @@ fn engine_of(s: &Setup) -> Result<Box<dyn StageEngine>> {
         }
         // (each session more: its own keys and values, states and graph)
         e.add_seqs(s.sessions - 1)?;
-        Ok(Box::new(e))
+        Ok(match s.residual.then(|| super::residual_alone(&s.model.desc)).flatten() {
+            Some(of) => Box::new(Residual { e, of }),
+            None => Box::new(e),
+        })
     }
 }
 
@@ -429,8 +524,11 @@ impl Model {
 struct Setup {
     dir: PathBuf,
     model: Model,
-    /// The boundary (`Model::boundary`) and its bytes a row.
+    /// The boundary (`Model::boundary`, or the residual alone where `residual`) and its bytes a row.
     boundary: Vec<(String, Slot, usize)>,
+    /// `--boundary residual`: the stage hands on the residual alone (`Residual`), as a Mac's does.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    residual: bool,
     bytes_per_row: usize,
     /// A stage after the first whose layers read the pass's token ids (`dynamic::reads_tokens`): its run_chunk carries them beside the boundary.
     tokens_in: bool,
@@ -686,7 +784,7 @@ const METAL: bool = cfg!(target_os = "macos");
 pub(crate) const METAL_CHUNK: usize = 512;
 pub(crate) const METAL_HEAD_ROWS: usize = 8;
 
-/// `worker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--no-graph]`: the stage on its standard input and output until `exit` or the end of the input.
+/// `worker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--boundary residual] [--no-graph]`: the stage on its standard input and output until `exit` or the end of the input.
 ///
 /// `worker --rate [--device D]`: no stage and no model, one line of JSON: what this GPU reads its memory at (`reads_gbs`: measured on its first use here, then
 /// kept; null where it cannot be), which a cluster's machine says of itself and the plan cuts the layers by (#200).
@@ -869,7 +967,25 @@ fn setup_of(a: &Args) -> Result<Setup> {
         return err(format!("--sessions {sessions}: 1 to {MAX_SESSIONS}"));
     }
     // (the Metal backend hands on the residual alone, its every add made: one bf16 tensor)
-    let boundary = if METAL { vec![("residual".to_string(), Slot::X, model.desc.hidden)] } else { model.boundary() };
+    // (an NVIDIA GPU's stage too where it is asked, `--boundary residual`: a cluster with a Mac in it, #200)
+    let own = model.boundary();
+    let residual = match a.flag("boundary") {
+        None | Some("slots") if !METAL => false,
+        None | Some("residual") => true,
+        Some("slots") => return err("--boundary slots: a stage on the Apple GPU hands on the residual alone (--boundary residual)"),
+        Some(other) => {
+            return err(format!("--boundary {other}: slots (what the model's layers hand each other) or residual (the residual alone, as a Mac's stages)"))
+        }
+    };
+    if residual && !METAL && super::residual_alone(&model.desc).is_none() {
+        let names: Vec<&str> = own.iter().map(|x| x.0.as_str()).collect();
+        return err(format!(
+            "--boundary residual: the layers of {} hand each other more than a residual and what is added to it ({}), so no stage of it runs beside a Mac's",
+            dir.display(),
+            names.join(", ")
+        ));
+    }
+    let boundary = if residual { vec![("residual".to_string(), Slot::X, model.desc.hidden)] } else { own };
     let bytes_per_row: usize = boundary.iter().map(|x| 2 * x.2).sum();
     // (in checked arithmetic: a product that wraps would pass the check)
     let chunk_bytes = o
@@ -898,6 +1014,7 @@ fn setup_of(a: &Args) -> Result<Setup> {
         dir,
         model,
         boundary,
+        residual,
         bytes_per_row,
         tokens_in,
         st,
@@ -2082,7 +2199,7 @@ fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((V
     Ok(((toks, rows), s.stats.row_reads))
 }
 
-/// `rangecheck MODEL[:level] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--device D] [--no-graph] [--workers [--worker-exe PATH] [--sessions 2]]` (docs/range-worker.md): the whole model's
+/// `rangecheck MODEL[:level] [--prompt 1024] [--new 256] [--cut L | --cuts A,B] [--ctx N] [--chunk N] [--device D] [--no-graph] [--workers [--worker-exe PATH] [--sessions 2] [--boundary residual]]` (docs/range-worker.md): the whole model's
 /// greedy tokens and logits of a random prompt, then the same through the stages chained in this process (`Split`, each stage's weights loaded once), then through worker processes with
 /// `--workers`; every step's logits and token compared bit for bit. `--sessions 2`: the workers hold two sessions, run a pass each in turn (plain, drafted, one cancelled
 /// and ended mid-way), each against its own whole-model run. Prints "all checks passed", or the first difference and exits 1.
@@ -2096,7 +2213,7 @@ pub fn rangecheck(a: &Args) -> Result<()> {
 }
 
 /// The largest difference of `got` from `want` over `want`'s largest magnitude.
-#[cfg(all(feature = "dev", target_os = "macos"))]
+#[cfg(feature = "dev")]
 fn rel(got: &[f32], want: &[f32]) -> f32 {
     let m = want.iter().fold(0f32, |m, x| m.max(x.abs())).max(f32::MIN_POSITIVE);
     got.iter().zip(want).fold(0f32, |e, (a, b)| e.max((a - b).abs())) / m
@@ -2357,6 +2474,94 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
 #[cfg(all(target_os = "macos", feature = "dev"))]
 const MAC_SAMPLED: [(&str, f64); 4] = [("temperature", 0.8), ("top_p", 0.95), ("top_k", 40.0), ("seed", 7.0)];
 
+/// The worker processes of `rangecheck --workers --boundary residual` (#200): every stage hands on the residual alone, as a Mac's beside an NVIDIA GPU, so a
+/// sum the next layer norms is rounded to bf16 where one GPU's is not (`dynamic::residual_alone`). Given the whole model's
+/// tokens one by one, their logits are within 5e-2 of its largest at every step (a Mac's rangecheck's bound) and their own token is its token, or one the whole model has
+/// no further below it than that step's rounding (a tie); and a second session on them gives the first's to the bit.
+#[cfg(feature = "dev")]
+fn residual_workers(
+    a: &Args,
+    exes: &[PathBuf],
+    dir: &Path,
+    bounds: &[(usize, usize)],
+    o: &Opts,
+    prompt: &[u32],
+    whole: &(Vec<u32>, Vec<Vec<f32>>),
+) -> Result<()> {
+    let mut flags = ram_args(a);
+    flags.extend(["--boundary".to_string(), "residual".to_string()]);
+    let exe = |k: usize| exes.get(k).or(exes.last()).expect("a program");
+    let mut ws: Vec<Client> = bounds.iter().enumerate().map(|(k, &b)| Client::spawn(exe(k), dir, b, o, 1, 1, k, &flags)).collect::<Result<_>>()?;
+    for w in &mut ws {
+        let d = w.call("describe", vec![], vec![])?;
+        println!(
+            "{}: describe: boundary {}, device {}",
+            w.tag,
+            d.head.get("boundary").map(json::to_compact).unwrap_or_default(),
+            d.head.get("device").map(json::to_compact).unwrap_or_default()
+        );
+    }
+    for w in &mut ws {
+        let p = w.call("prepare", vec![], vec![])?;
+        w.instance = get_str(&p.head, "instance").unwrap_or("").to_string();
+        w.call("commit", vec![("instance", text(&w.instance.clone()))], vec![])?;
+    }
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        fresh(&mut ws)?;
+        let (mut at, mut r) = (0, None);
+        for ch in prompt.chunks(o.chunk) {
+            r = Some(chain(&mut ws, ch, at, at + ch.len() == prompt.len(), vec![])?);
+            at += ch.len();
+        }
+        let (mut toks, mut lg) = (Vec::new(), Vec::new());
+        let mut r = r.ok_or_else(|| Error("no token after the prompt".into()))?;
+        for i in 0..whole.0.len() {
+            let (tok, l) = picked(&r)?;
+            toks.push(tok);
+            lg.push(l);
+            // (the whole model's tokens, not the stages' own: past a tie the two would write other texts, with nothing left to compare)
+            if i + 1 < whole.0.len() {
+                r = chain(&mut ws, &[whole.0[i]], at, true, vec![])?;
+                at += 1;
+            }
+        }
+        runs.push((toks, lg));
+    }
+    let (mut worst, mut ties) = (0f32, 0);
+    for (i, (&tok, l)) in runs[0].0.iter().zip(&runs[0].1).enumerate() {
+        let (e, of) = (rel(l, &whole.1[i]), &whole.1[i]);
+        worst = worst.max(e);
+        // a tie: the whole model has the two tokens no further apart than the stages' rounding moved its logits, each of the two by `e` of the largest at most
+        let apart = of[whole.0[i] as usize] - of[tok as usize];
+        let largest = of.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let tie = apart <= 2.0 * e * largest;
+        ties += usize::from(tok != whole.0[i]);
+        if !tie || e > 5e-2 || l.iter().any(|x| !x.is_finite()) {
+            return err(format!(
+                "workers handing on the residual alone, token {i}: {tok} where the whole model gave {}, {apart} above it in its logits; off them by {e:.2e} of the \
+                 largest, {largest}",
+                whole.0[i]
+            ));
+        }
+    }
+    println!("{}", same("workers handing on the residual alone, a second session", &runs[0], &runs[1])?);
+    println!(
+        "workers handing on the residual alone, given the whole model's {} tokens: the largest distance from its logits {worst:.2e} of the largest; another \
+         token at {ties}, each a tie within that rounding",
+        whole.0.len()
+    );
+    for mut w in ws {
+        w.call("exit", vec![], vec![])?;
+        let (tag, code) = (w.tag.clone(), w.wait()?);
+        if code != 0 {
+            return err(format!("{tag}: exited with {code}"));
+        }
+    }
+    println!("all checks passed");
+    Ok(())
+}
+
 /// rangecheck on an NVIDIA GPU: the whole model, the stages in one process and the workers, bit for bit (above).
 #[cfg(feature = "dev")]
 fn rangecheck_cuda(a: &Args) -> Result<()> {
@@ -2531,6 +2736,14 @@ fn rangecheck_cuda(a: &Args) -> Result<()> {
             Some(p) => PathBuf::from(p),
             None => std::env::current_exe().map_err(|e| Error(format!("this program's path: {e}")))?,
         };
+        if a.flag("boundary").is_some_and(|b| b == "residual") {
+            // (`--worker-exe A,B`: a program a stage, another machine's worker behind one)
+            let exes: Vec<PathBuf> = match a.flag("worker-exe") {
+                Some(p) => p.split(',').map(PathBuf::from).collect(),
+                None => vec![exe],
+            };
+            return residual_workers(a, &exes, &dir, &bounds, &o, &prompt, &whole);
+        }
         let t0 = Instant::now();
         let mut ws: Vec<Client> =
             bounds.iter().enumerate().map(|(k, &b)| Client::spawn(&exe, &dir, b, &o, hk.max(1), sessions, k, &ram_args(a))).collect::<Result<_>>()?;
@@ -3206,6 +3419,25 @@ mod tests {
         }
         std::fs::remove_file(dir.join("model.safetensors")).unwrap();
         std::fs::write(dir.join("model.safetensors.index.json"), format!(r#"{{"weight_map":{{{}}}}}"#, map.join(","))).unwrap();
+    }
+
+    /// `--boundary residual` (#200): the rows a stage takes of a residual alone are that and -0 in the slots after it, which add nothing to any value, a zero's
+    /// sign too; what it hands on is the residual with the next layer's add made, rounded once to the nearest even, or the residual as it is; the first stage's
+    /// none is none.
+    #[test]
+    fn a_residual_alone_is_the_sum_or_the_residual() {
+        use super::super::Alone;
+        let w = crate::hb_codec::bf16;
+        let (pair, whole) = (Alone { hidden: 2, rest: 2, sum: true }, Alone { hidden: 2, rest: 6, sum: false });
+        let x = vec![w(1.0), w(-0.0), w(0.0), w(-3.5)];
+        assert_eq!(widened(x.clone(), &pair), [&x[..], &[0x8000; 4]].concat());
+        assert_eq!(widened(x.clone(), &whole).len(), 16);
+        assert_eq!((residual_of(widened(x.clone(), &pair), &pair), residual_of(widened(x.clone(), &whole), &whole)), (x.clone(), x.clone()));
+        assert!(widened(Vec::new(), &pair).is_empty() && residual_of(Vec::new(), &pair).is_empty());
+        // (1 + 2^-8 is halfway between two bf16 values: the even one; 1 + 3 2^-8 the next even)
+        let rows = vec![w(1.0), w(1.0), w(2f32.powi(-8)), w(3.0 * 2f32.powi(-8))];
+        assert_eq!(residual_of(rows.clone(), &pair), [w(1.0), w(1.0 + 2f32.powi(-6))]);
+        assert_eq!(residual_of([rows.clone(), rows].concat(), &whole), [w(1.0), w(1.0)]);
     }
 
     /// #1316: a stage names the weight files of its layers, the two layers either side and the first (and of what no layer holds), each with the byte
