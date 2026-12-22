@@ -68,17 +68,32 @@ pub struct Source {
     pub revision: Option<String>,
 }
 
-/// The Hugging Face hub cache: $HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub.
-fn hub_cache() -> PathBuf {
-    if let Some(p) = std::env::var_os("HF_HUB_CACHE") {
-        return p.into();
+/// One of the environment's variables (a test's made-up environment, else the process's); an empty one is none.
+type Var<'a> = &'a dyn Fn(&str) -> Option<std::ffi::OsString>;
+
+fn home_of(windows: bool, var: Var) -> std::ffi::OsString {
+    let var = |k: &str| var(k).filter(|v| !v.is_empty());
+    var("HOME").or_else(|| if windows { var("USERPROFILE") } else { None }).unwrap_or_default()
+}
+
+/// The user's home folder: $HOME (on Windows, where it is seldom set, %USERPROFILE%); empty where neither is set.
+pub fn home() -> std::ffi::OsString {
+    home_of(cfg!(windows), &|k| std::env::var_os(k))
+}
+
+fn hub_cache_of(windows: bool, var: Var) -> PathBuf {
+    let set = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(p) = set("HF_HUB_CACHE").or_else(|| set("HUGGINGFACE_HUB_CACHE")) {
+        return p;
     }
-    if let Some(p) = std::env::var_os("HF_HOME") {
-        return Path::new(&p).join("hub");
-    }
-    let cache =
-        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
-    cache.join("huggingface").join("hub")
+    let cache = || set("XDG_CACHE_HOME").unwrap_or_else(|| Path::new(&home_of(windows, var)).join(".cache"));
+    set("HF_HOME").unwrap_or_else(|| cache().join("huggingface")).join("hub")
+}
+
+/// The Hugging Face hub cache, as huggingface_hub names it: $HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub. The one place that says it: what
+/// downloads a model and what looks for it read the same folder.
+pub fn hub_cache() -> PathBuf {
+    hub_cache_of(cfg!(windows), &|k| std::env::var_os(k))
 }
 
 fn is_hash(s: &str) -> bool {
@@ -2220,6 +2235,25 @@ mod pack_compat;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cache's folder is a whole path on Windows too, where HOME is seldom set: a relative one is another folder wherever the program is started
+    /// (a service starts in the system's).
+    #[test]
+    fn the_hubs_cache_is_under_the_users_folder_on_every_system() {
+        let of = |windows: bool, set: &[(&str, &str)]| {
+            let set: Vec<(String, String)> = set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            hub_cache_of(windows, &move |k| set.iter().find(|(n, _)| n == k).map(|(_, v)| v.into()))
+        };
+        let under = |home: &str| Path::new(home).join(".cache").join("huggingface").join("hub");
+        assert_eq!(of(true, &[("USERPROFILE", "/users/ann")]), under("/users/ann"));
+        assert_eq!(of(true, &[("HOME", ""), ("USERPROFILE", "/users/ann")]), under("/users/ann"));
+        assert_eq!(of(true, &[("HOME", "/home/ann"), ("USERPROFILE", "/users/ann")]), under("/home/ann"));
+        assert_eq!(of(false, &[("HOME", "/home/ann"), ("USERPROFILE", "/users/ann")]), under("/home/ann"));
+        assert_eq!(of(false, &[("HOME", "/h"), ("XDG_CACHE_HOME", "/c")]), Path::new("/c").join("huggingface").join("hub"));
+        assert_eq!(of(false, &[("HOME", "/h"), ("XDG_CACHE_HOME", "/c"), ("HF_HOME", "/hf")]), Path::new("/hf").join("hub"));
+        assert_eq!(of(false, &[("HF_HOME", "/hf"), ("HUGGINGFACE_HUB_CACHE", "/old")]), Path::new("/old"));
+        assert_eq!(of(false, &[("HF_HUB_CACHE", "/hub"), ("HUGGINGFACE_HUB_CACHE", "/old")]), Path::new("/hub"));
+    }
 
     #[test]
     fn file_patterns() {
