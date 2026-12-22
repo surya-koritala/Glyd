@@ -1127,8 +1127,8 @@ jobs:
     timeout-minutes: 30
     env:
       GLYD_HIP: "1"
-      # (RDNA 3, RDNA 4 and CDNA 3, compiled side by side; the other cards of a generation take the same code)
-      GLYD_HIP_ARCHS: "gfx1100 gfx1201 gfx942"
+      # (RDNA 3, RDNA 4 and CDNA 3, compiled side by side: the build's own targets but CDNA 4's, which takes CDNA 3's path through the same sources)
+      GLYD_HIP_ARCHS: "gfx11-generic gfx12-generic gfx942"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

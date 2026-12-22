@@ -11,9 +11,10 @@
 // aligns a CUtensorMap to 128 bytes (CUDA 12's: 64), and src/device.rs's TensorMap follows it.
 // Every build keeps the names engine.cu gives its kernels (the source is open: a release build is this source as it reads).
 //
-// GLYD_HIP=1: AMD GPUs in place of NVIDIA's. kernels/engine.cu by hipcc (HIPCC: hipcc, or a script that runs a clang with HIP as hipcc would) as code objects for RDNA 3 and 4 in
-// wave32 and CDNA 3 (GLYD_HIP_ARCHS, default gfx1100 gfx1101 gfx1200 gfx1201 gfx942: the RX 7900, RX 7800/7700, RX 9060 and RX 9070 cards, and the Instinct MI300s), bundled in the
-// one file the HIP runtime loads (it takes the device's code object from the bundle), and the cfg `glyd_hip`, under which ffi.rs takes the driver's table from HIP's runtime. No nvcc is asked for.
+// GLYD_HIP=1: AMD GPUs in place of NVIDIA's. kernels/engine.cu by hipcc (HIPCC: hipcc, or a script that runs a clang with HIP as hipcc would) as code objects (GLYD_HIP_ARCHS)
+// for one target a generation, bundled in the one file the HIP runtime loads (it takes the device's code object from the bundle): the default is every RDNA 3 GPU
+// (gfx11-generic: the RX 7000 cards, Strix Halo and the other 11.5 ones), every RDNA 4 one (gfx12-generic: the RX 9000 cards), CDNA 3 (gfx942: MI300A, MI300X, MI325X) and
+// CDNA 4 (gfx950: MI350X, MI355X). And the cfg `glyd_hip`, under which src/vendor takes the driver's table from HIP's runtime. No nvcc.
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,7 +22,7 @@ use std::process::Command;
 /// The AMD build of the kernels (GLYD_HIP=1): one bundle of code objects at `out`.
 fn hip(out: &Path) {
     let hipcc = PathBuf::from(env::var_os("HIPCC").unwrap_or_else(|| "hipcc".into()));
-    let archs = env::var("GLYD_HIP_ARCHS").unwrap_or_else(|_| "gfx1100 gfx1101 gfx1200 gfx1201 gfx942".to_string());
+    let archs = env::var("GLYD_HIP_ARCHS").unwrap_or_else(|_| "gfx11-generic gfx12-generic gfx942 gfx950".to_string());
     let mut cmd = Command::new(&hipcc);
     // (the device code alone; the loops clang does not unroll are warned of by the hundred)
     cmd.args(["-x", "hip", "--cuda-device-only", "-O3", "-std=c++17", "-Wno-pass-failed", "-o"]).arg(out);
