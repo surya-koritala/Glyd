@@ -3108,7 +3108,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let why = match crate::plan::device_asked(a)? {
         Some(crate::plan::RunsOn::Cpu) => "--device cpu".to_string(),
         // (a driver without a GPU may be a GPU that is lost: its words are said)
-        _ => match crate::ffi::driver() {
+        _ => match Dev::count() {
             Err(e) if e.kind == crate::ffi::Kind::NoGpu => format!("no GPU was found: {}", e.msg),
             _ => "no GPU was found".to_string(),
         },
