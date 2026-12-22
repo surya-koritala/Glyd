@@ -626,6 +626,20 @@ fn resolve(model: &str, ui: &RefCell<Ui>) -> Done<Option<(String, String, String
     Ok(Some((dir.display().to_string(), name, tag.to_string())))
 }
 
+/// The refusal of a model named by a bucket's or a web server's address in another load mode than `stream`; None for any other name.
+fn address_refusal(model: &str) -> Option<Refusal> {
+    let (what, from) = match model.split_once("://")?.0 {
+        "s3" => ("a bucket's address", "the bucket"),
+        "http" | "https" => ("a web server's address", "there"),
+        _ => return None,
+    };
+    let fix = format!(
+        "Add --load-mode stream: its weights are read from {from} as the model loads, and nothing of them is written to the disk{}",
+        if from == "there" { ". A model of the Hugging Face Hub goes by its name, ORG/NAME" } else { "" }
+    );
+    Some(Refusal::new(format!("{} is {what}", hub::plain(model)), fix))
+}
+
 /// `run MODEL --load-mode stream` (`serve`, `batch`): MODEL read from here on as the directory it is streamed through. A bucket's or a web
 /// server's address with another load mode is refused: such a model is read in no other way. Some(the exit code) where it is refused.
 pub fn resolve_args(a: &mut crate::args::Args) -> Option<i32> {
@@ -636,11 +650,7 @@ pub fn resolve_args(a: &mut crate::args::Args) -> Option<i32> {
     let ui = RefCell::new(Ui::new());
     let made = match a.flag("load-mode").and_then(crate::load_mode::Mode::parse) == Some(crate::load_mode::Mode::Stream) {
         true => resolve(&model, &ui),
-        false if model.starts_with("s3://") => Err(Refusal::new(
-            format!("{} is a bucket's address", hub::plain(&model)),
-            "Add --load-mode stream: its weights are read from the bucket as the model loads, and nothing of them is written to the disk",
-        )),
-        false => Ok(None),
+        false => address_refusal(&model).map_or(Ok(None), Err),
     };
     match made {
         Ok(Some((dir, given, tag))) => {
@@ -725,6 +735,12 @@ mod tests {
         // (what a message calls it has no password and no signature)
         assert_eq!(hub::plain("https://me:pw@files.test/x/config.json?sig=a%2Fb"), "https://files.test/x/config.json");
         assert_eq!(Place::of("https://files.test/x/").unwrap().unwrap().url("config.json"), "https://files.test/x/config.json");
+        // (without --load-mode stream an address is refused, with what to add, and says no signature)
+        let r = address_refusal("https://files.test/x?sig=S3CRET").unwrap();
+        assert!(r.what == "https://files.test/x is a web server's address" && r.fix.contains("--load-mode stream") && r.fix.contains("ORG/NAME"), "{}", r.what);
+        assert!(
+            address_refusal("s3://bucket/x").unwrap().what.contains("a bucket's") && address_refusal("org/name").is_none() && address_refusal("/x").is_none()
+        );
     }
 
     /// A model of two weight files, a config, an index and an empty file.
