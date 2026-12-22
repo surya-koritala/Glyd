@@ -446,7 +446,9 @@ pub fn run(
                 let mut tries = 0;
                 loop {
                     match ask(line, &id) {
-                        Answer::Http { status: 429 | 503, retry_after, .. } if tries < RETRIES && !stopped() => {
+                        // (the run is ending, and a server loaded here drains with it: not this line's result, but one the next run sends)
+                        Answer::Http { status: 429 | 503, .. } if stopped() => break None,
+                        Answer::Http { status: 429 | 503, retry_after, .. } if tries < RETRIES => {
                             tries += 1;
                             pause(backoff(tries, retry_after));
                         }
@@ -1028,6 +1030,34 @@ mod tests {
             (backoff(1, None), backoff(3, None), backoff(9, None), backoff(1, Some(600))),
             (Duration::from_secs(1), Duration::from_secs(4), Duration::from_secs(16), Duration::from_secs(60))
         );
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A line that a busy or draining server does not take while the run is ending has no result: it is in neither file, and the next run sends it. (A run
+    /// stopped by SIGTERM drains its own server, which answers 503 to a line sent in that moment.)
+    #[test]
+    fn a_line_refused_as_the_run_ends_is_the_next_runs() {
+        let d = dir();
+        let (out, errors) = (d.join("o.jsonl"), d.join("e.jsonl"));
+        let lines = read_lines(&[chat("gone", "x"), chat("late", "y")].join("\n")).unwrap();
+        let both = std::sync::Barrier::new(2);
+        let first = AtomicUsize::new(0);
+        let ending = |l: &Line, id: &str| {
+            if l.custom_id == "gone" {
+                both.wait();
+                return Answer::Lost("the server went away".into());
+            }
+            if first.fetch_add(1, Ordering::SeqCst) == 0 {
+                both.wait();
+            }
+            Answer::Http { status: 503, request_id: id.into(), body: "{\"error\":{}}".into(), retry_after: None }
+        };
+        let (o, e) = files(&out, &errors);
+        let wait = |_| std::thread::sleep(Duration::from_millis(100));
+        let ended = run(&to_run(&lines, &HashSet::new(), false), 2, &ending, &wait, &o, &e, &quiet(2)).unwrap();
+        assert!(ended.stopped.is_some_and(|w| w.contains("the server went away")));
+        assert_eq!((ended.answered, ended.failed), (0, 0));
+        assert_eq!(to_run(&lines, &answered_by(&out, &errors), false).len(), 2, "both are sent by the next run");
         std::fs::remove_dir_all(d).unwrap();
     }
 
