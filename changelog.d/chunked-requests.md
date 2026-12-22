@@ -1,1 +1,2 @@
+### Fixed
 - `glyd serve` and `glyd service` take a request whose body comes in chunks (`Transfer-Encoding: chunked`), which was refused 400. Envoy sends a body so where something in front of the server reads or rewrites it, so every request through llm-d's router, or another gateway built on Envoy that does, was refused. The chunks are read strictly: a body whose end another reader could take elsewhere is refused, and its connection closed.
