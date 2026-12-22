@@ -194,7 +194,7 @@ fn a_named_context_no_level_holds_is_planned_as_run_loads_it() {
 }
 
 fn gpu_of(d: &Device, ordinal: i32) -> crate::dev::Gpu {
-    crate::dev::Gpu { name: d.name.clone(), cc: d.cc, sms: 0, total: d.total, free: d.free, driver: d.driver, count: 1, ordinal }
+    crate::dev::Gpu { name: d.name.clone(), cc: d.cc, sms: 0, total: d.total, free: d.free, driver: d.driver, count: 1, ordinal, shares: None }
 }
 
 /// A GGUF repo's quantization tag or a quantized checkpoint is planned from a folder of the cache that stands for it (`gguf::resolve_args`,
