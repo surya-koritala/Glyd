@@ -1,0 +1,1 @@
+- `glyd run MODEL:linnet` finds the pre-packed downloads that were made under the level's earlier name. It took them for another level's, downloaded the whole release and packed it on the machine.

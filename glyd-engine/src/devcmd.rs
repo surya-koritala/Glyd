@@ -150,7 +150,8 @@ fn memory_words(e: Error, tool: &str, dir: &str, what: &str) -> Error {
 /// The command a development build runs by name (`run`, `serve`, `doctor`, `login`, `supports`, `fetch` and `prepare` are main.rs's).
 pub fn run(cmd: &str, a: &Args) -> Result<()> {
     match cmd {
-        "pack" => cmd_pack(a),
+        // (a pack made to be put somewhere else: its pieces' hashes beside it, src/chunks.rs)
+        "pack" => cmd_pack(a).and_then(|()| glyd_engine::chunks::write(Path::new(a.need(2, "OUT")?), a.num("threads", 16usize)?)),
         "ship" => glyd_engine::ship::run(a),
         "hbtoy" => cmd_hbtoy(a),
         "calibrate-experts" => cmd_calibrate_experts(a),

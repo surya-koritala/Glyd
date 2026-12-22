@@ -60,6 +60,10 @@ reached() {
 crate_of() {
   case "$1" in
     *.md | docs/* | changelog.d/* | research/* | benchmarks/* | cards/* | tools/* | ibis/* | winget/* | docker/* | deploy/* | site/* | .github/* | LICENSE* | NOTICE* | .gitignore | .gitattributes) echo none ;;
+    # (files the engine takes by their path, with no edge to their crates in Cargo.lock: glyd-engine/src/lib.rs, src/net.rs)
+    glyd-store/src/bucket.rs) echo "glyd-store glyd-engine" ;;
+    glyd-net/src/net.rs) echo "glyd-net glyd-engine" ;;
+    src/cmdtable.rs) echo "glyd glyd-engine" ;;
     glyd-engine-c/*) echo glyd-engine-c ;;
     glyd-engine/*) echo glyd-engine ;;
     glyd-store/*) echo glyd-store ;;
@@ -216,6 +220,9 @@ L
   cp "$d/a.lock" "$d/Cargo.lock"
   out=$(cd "$d" && printf 'glyd-net/src/lib.rs\ndocs/x.md\n' | bash "$self" HEAD | xargs)
   [ "$out" = "glyd glyd-engine glyd-net glyd-store" ] || bad "glyd-net changed: want its dependents, got '$out'"
+  # case: the client of a bucket is the store's file and the engine's too
+  out=$(cd "$d" && echo glyd-store/src/bucket.rs | bash "$self" HEAD | xargs)
+  case " $out " in *" glyd-engine "*) ;; *) bad "bucket.rs changed: want glyd-engine among them, got '$out'" ;; esac
   out=$(cd "$d" && printf 'docs/x.md\nchangelog.d/a.md\n' | bash "$self" HEAD | xargs)
   [ "$out" = none ] || bad "docs alone: want none, got '$out'"
   # (--safe: a reading that fails or says nothing is all; a good one passes through)
