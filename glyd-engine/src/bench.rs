@@ -464,9 +464,7 @@ pub(crate) fn machine() -> Value {
     let q = smi("name,driver_version,memory.total,clocks.max.sm,clocks.max.memory,power.limit,compute_cap").unwrap_or_default();
     let f: Vec<&str> = q.split(',').map(str::trim).collect();
     let get = |i: usize| f.get(i).copied().unwrap_or("");
-    let cpu = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|t| t.lines().find(|l| l.starts_with("model name")).map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string()));
+    let cpu = crate::os::cpu_name();
     json!({"gpu": get(0), "driver": get(1), "memory_mib": num_of(get(2)), "max_sm_mhz": num_of(get(3)), "max_mem_mhz": num_of(get(4)), "power_limit_w": num_of(get(5)), "compute_capability": get(6),
         "cpu": cpu, "cpu_threads": std::thread::available_parallelism().map(|n| n.get()).ok(), "os": std::env::consts::OS, "arch": std::env::consts::ARCH})
 }

@@ -118,16 +118,7 @@ fn z_row(rng: &mut Rng) -> Vec<u16> {
 }
 
 fn cpu_name() -> String {
-    let run = |cmd: &str, args: &[&str]| {
-        std::process::Command::new(cmd).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    run("sysctl", &["-n", "machdep.cpu.brand_string"])
-        .or_else(|| {
-            std::fs::read_to_string("/proc/cpuinfo")
-                .ok()
-                .and_then(|t| t.lines().find(|l| l.starts_with("model name")).and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string()))
-        })
-        .unwrap_or_else(|| "an unknown processor".to_string())
+    crate::os::cpu_name().unwrap_or_else(|| "an unknown processor".to_string())
 }
 
 /// GB/s of memory that `threads` threads read, best of `reps`, from a buffer of `gib` GiB.

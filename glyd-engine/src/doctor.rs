@@ -118,9 +118,9 @@ pub struct Cached {
 pub struct Facts {
     pub os: String,
     pub arch: String,
-    /// The kernel's release (Linux: /proc/sys/kernel/osrelease); None where the system does not say.
+    /// The kernel's release (`os::kernel_release`); None where the system does not say.
     pub kernel: Option<String>,
-    /// The processor's model (Linux: /proc/cpuinfo's `model name`); None where the system does not say.
+    /// The processor's name (`os::cpu_name`); None where the system does not say.
     pub cpu: Option<String>,
     /// The threads this process may run on (`std::thread::available_parallelism`).
     pub threads: Option<usize>,
@@ -162,12 +162,6 @@ fn dir_of(p: &Path) -> Dir {
 pub fn parse_ram(text: &str) -> Option<(u64, u64)> {
     let kb = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024));
     Some((kb("MemTotal:")?, kb("MemAvailable:")?))
-}
-
-/// The processor's model of a /proc/cpuinfo's text: its first `model name` line.
-pub fn parse_cpu(text: &str) -> Option<String> {
-    let v = text.lines().find_map(|l| l.strip_prefix("model name")?.trim_start().strip_prefix(':'))?.trim();
-    (!v.is_empty()).then(|| v.to_string())
 }
 
 /// The `system` line: the operating system, its kernel's release and the architecture; `unknown` for a kernel the system does not say.
@@ -264,8 +258,8 @@ impl Facts {
         Facts {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
-            kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
-            cpu: std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|t| parse_cpu(&t)),
+            kernel: crate::os::kernel_release(),
+            cpu: crate::os::cpu_name(),
             threads: std::thread::available_parallelism().ok().map(|n| n.get()),
             gpus,
             library: crate::ffi::Lib::find().map(|l| l.path.clone()).map_err(|e| e.msg),
@@ -1359,9 +1353,6 @@ mod tests {
         assert_eq!(system_line("macos", None, "aarch64"), "macos, kernel unknown, aarch64");
         assert_eq!(cpu_line(Some("AMD Ryzen 7 7800X3D 8-Core Processor"), Some(16)), "AMD Ryzen 7 7800X3D 8-Core Processor, 16 threads");
         assert_eq!((cpu_line(None, Some(1)), cpu_line(None, None)), ("unknown, 1 thread".to_string(), "unknown, unknown threads".to_string()));
-        let info = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel\t\t: 97\nmodel name\t: AMD Ryzen 7 7800X3D 8-Core Processor\nmodel name\t: other\n";
-        assert_eq!(parse_cpu(info).as_deref(), Some("AMD Ryzen 7 7800X3D 8-Core Processor"));
-        assert_eq!((parse_cpu("processor\t: 0\nBogoMIPS\t: 2.00\n"), parse_cpu("model name\t:\n")), (None, None));
         let cs = checks(&healthy());
         let (words, code) = text(&cs);
         assert_eq!((cs[0].id, cs[1].id, code), ("system", "cpu", 0));

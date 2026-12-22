@@ -966,9 +966,7 @@ fn host_json() -> Value {
             .and_then(|v| v.parse::<u64>().ok())
             .map(|v| v * 1024)
     };
-    let cpu = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|t| t.lines().find(|l| l.starts_with("model name")).and_then(|l| l.split_once(':')).map(|x| x.1.trim().to_string()));
+    let cpu = crate::os::cpu_name();
     obj(vec![
         ("cpu", cpu.map_or(Value::Null, |c| Value::from(c.as_str()))),
         ("threads", num(std::thread::available_parallelism().map_or(0, |n| n.get() as u64))),
