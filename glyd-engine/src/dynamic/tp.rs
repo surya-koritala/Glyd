@@ -1,7 +1,8 @@
 //! A model's layers across the GPUs of one machine, every layer on all of them (tensor-parallel): each GPU holds a slice of the rows of every big matrix (a
 //! `PackBuf` or an `ExpertStack` whose `tp_rows` is the whole matrix's rows), runs its slice's product and gathers the others' slices over the GPUs' links
-//! (kernels/tp.cu), so that every GPU has the whole output; every other operation (norms, attention, the router, the small matrices) every GPU runs itself,
-//! on the same data. Each row of a product is the same sum as on one GPU, so a model gives one GPU's digits (the products' kernels as one GPU's choose them).
+//! (kernels/tp.cu), so that every GPU has the whole output; every other operation (norms, the router, the small matrices) every GPU runs itself, on the same
+//! data. An attention whose key-value heads share out among the GPUs each runs for its own heads, their keys and values alone in its cache
+//! (src/dynamic/heads.rs); any other every GPU runs whole. Each row of a product is the same sum as on one GPU, so a model gives one GPU's digits (the products' kernels as one GPU's choose them).
 //! A split by layers (`split::Split`) has one GPU work at a time; here all of them read their weights at once.
 //!
 //! Each GPU has a thread of its own (`Tp`), its engine and its `Comm`, which the thread holds (`comm`): the products find it there, so no call between needs to
@@ -482,7 +483,7 @@ impl Comm {
 pub struct Slicer {
     pub rank: usize,
     pub n: usize,
-    min_bytes: usize,
+    pub(super) min_bytes: usize,
 }
 
 impl Slicer {
@@ -568,7 +569,7 @@ struct Worker {
 /// A model with every layer on each of `devices`, a thread each: every command goes to all of them, and the first one's answer is the model's.
 ///
 /// It holds several sequences where the scheduler asks for them (#614, `ModelStep::slots`), as a split's stages do: each GPU's engine holds each sequence's
-/// keys, values and states (`Dyn::add_seqs`; attention is not sliced, so every GPU holds them whole), a pass names its sequence (`Dyn::select`), and a
+/// keys and values (`Dyn::add_seqs`; of its own heads where they share out among the GPUs, src/dynamic/heads.rs, else whole) and its states, a pass names its sequence (`Dyn::select`), and a
 /// decode step of several sequences is a pass a sequence, every GPU running the same passes in the same order (their gathers meet), the head's row of each
 /// kept at its place among the step's rows: each sequence's reply is its reply alone.
 pub struct Tp {

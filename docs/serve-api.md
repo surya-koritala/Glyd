@@ -1306,7 +1306,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
   (`limits.concurrency`), a model over several GPUs to as many as every GPU holds; a model with a draft model, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets,
-  bit for bit, whatever else runs, for every model on one GPU it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
+  bit for bit, whatever else runs, on one GPU or several, for every model it is not refused for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` runs every model the way that mode's one-a-pass way does: prompts run one a pass, a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
   experts' products differ in the last bits at several rows), and a request sent back to wait (for room, or for the KV cache made smaller while another
   program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
   some misses in its own order (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's release-format experts beside a GPU whose tensor
@@ -1924,17 +1924,18 @@ prompt is still gone on from. A row is computed by what it is:
   it holds prompts alone: a finished request's sequence is kept cut back to its prompt, blocks are found by name within prompts, and a
   conversation's next turn finds the turn before's prompt and reads that turn's reply again, as the same conversation sent whole does.
 
-**One a pass**, for every other model, and for every model on more than one GPU: experts, recurrent layers, latent and compressed attention, sliding windows, picked keys,
-matrices held as released in FP8, the hummingbird level. The server runs it as `GLYD_ENGINE_BATCH_PREFILL=0` runs any model: each prompt
+**One a pass**, for every other model, and for every model on more than one GPU: experts, recurrent layers, latent and compressed attention,
+sliding windows, picked keys, matrices held as released in FP8, the hummingbird level. The server runs it as `GLYD_ENGINE_BATCH_PREFILL=0` runs any model: each prompt
 in a pass of its own, in the chunks it has alone; the rows that decode in passes of at most 16 (the bits of 1 to 16 rows are each row's
 own), a model with experts one sequence a step (a product over the experts groups a pass's rows by expert, and its sums turn on that);
 nothing kept, so a reply asked again and a next turn read their whole prompt again.
 
 **On more than one GPU**, layers cut over the GPUs or every matrix sliced across them (`--gpus`), requests share the GPUs a sequence a
-pass and nothing is kept, so a reply is the reply alone. With the mode it is one GPU's reply too, bit for bit, on GPUs of one model: a
-row's sum is cut by the whole matrix's shape, so a slice of the rows adds it in the order the whole matrix does. Without the mode a slice
-is cut to fill its GPU, and its sums can differ from one GPU's in their last bits. A cluster's machines (`glyd cluster`) do not take the
-flag.
+pass and nothing is kept, so a reply is the reply alone. With the mode it is one GPU's reply too, bit for bit, on GPUs of one model that
+read a prompt in chunks of one length and hold a context of one length: a row's sum is cut by the whole matrix's shape, so a slice of the rows adds it in the order the
+whole matrix does. Without the mode a slice is cut to fill its GPU, and its sums can differ from one GPU's in their last bits. A model
+whose matrices are held as released in FP8 is refused where they are sliced across the GPUs (its layers cut over them, `--split`, run), as
+the product of that format cuts its sums by the rows it is given. A cluster's machines (`glyd cluster`) do not take the flag.
 
 Both ways, a request sent back to wait and run again from its tokens reads its prompt as a prompt and each token it wrote a step, as it
 first ran (by default the tokens it wrote are read in one prompt pass, whose kernels can round otherwise); one swapped to the computer's

@@ -451,6 +451,8 @@ pub(super) fn row_wise(op: &Op) -> bool {
             | Op::NormGate { .. }
             // (an image's rows added at its tokens: each row by its own mark)
             | Op::Deep { .. }
+            // (the pass's rows of every GPU's heads' outputs)
+            | Op::GatherHeads { .. }
             | Op::Nop
     )
 }
@@ -704,7 +706,24 @@ impl Dyn {
     /// batched way holds them (`batched_refusal`), or a refusal in words where neither way holds. A step across GPUs passes one sequence at a time and keeps no
     /// finished prompt, so a reply is the reply alone either way; the way picks the kernels, which are to be those one GPU picks: every GPU's word is asked, then
     /// told to all (`take_exact_part`).
+    ///
+    /// Refused where a slice's product is cut otherwise than the whole matrix's: the FP8 format's, whose grid is of the rows it is given.
     pub(super) fn exact_part(&self) -> Result<bool> {
+        let part = |m: &crate::f8::F8Mat| m.whole_n() != m.n;
+        let sliced = self.big.mats.iter().any(|m| matches!(m, super::Mat::F8(f) if part(f)))
+            || self.big.f8.iter().any(part)
+            || self
+                .big
+                .moe
+                .iter()
+                .filter_map(|b| b.resident())
+                .any(|(l, _)| l.f8.as_ref().is_some_and(|f| part(&f.up) || part(&f.down)) || l.shared8.as_ref().is_some_and(|(u, d)| part(u) || part(d)));
+        if sliced {
+            return err(exact_refused(
+                "its FP8 matrices are held as released and sliced across the GPUs, where a slice's sums are not added up as the whole matrix's are (its layers cut \
+                 over the GPUs, --split, hold every matrix whole)",
+            ));
+        }
         match self.exact_refusal() {
             Some(why) => err(exact_refused(&why)),
             None => Ok(self.batched_refusal().is_none()),
@@ -761,6 +780,7 @@ impl Dyn {
                 | Op::GateUpSilu { .. }
                 | Op::GatedAct { .. }
                 | Op::Add { .. }
+                | Op::GatherHeads { .. }
                 | Op::Nop => true,
                 _ => false,
             };

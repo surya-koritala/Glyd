@@ -16,12 +16,14 @@ pub mod experts;
 pub mod gemma4;
 pub mod glm;
 pub mod head;
+mod heads;
 pub mod hunyuan;
 pub mod images;
 pub mod inkling2;
 pub mod kimi;
 #[cfg(feature = "dev")]
 pub mod kindcheck;
+pub(crate) use heads::planned as planned_heads;
 pub mod kv12;
 mod kvhost;
 mod kvpages;
@@ -589,6 +591,12 @@ pub enum Op {
     Xielu {
         inter: usize,
         numbers: usize,
+    },
+    /// After an attention each GPU of a group runs for its own key-value heads (src/dynamic/heads.rs): Att's rows of this GPU's heads, `own` wide, gathered
+    /// into Att's rows of every head's, `whole` wide.
+    GatherHeads {
+        own: usize,
+        whole: usize,
     },
     /// Nothing (a model whose first operation is none)
     Nop,
@@ -1934,6 +1942,17 @@ fn load_part(
             ));
         }
     }
+    // (an attention whose heads share out among them: this GPU's heads' rows of its projection, their part of the cache: `heads::by_heads`)
+    let mut d = d;
+    let of_heads: Vec<Option<heads::Parts>> = match sl.filter(|_| !d.mats.is_empty()) {
+        Some(t) => {
+            let block: Vec<usize> =
+                d.mats.iter().map(|it| if crate::f8::released_shape_as(&ck, &it.members, &d.stored).is_some() { crate::f8::BLOCK } else { 64 }).collect();
+            heads::by_heads(&mut d, &t, &|k| block[k])
+        }
+        None => vec![None; d.mats.len()],
+    };
+    let d = d;
     let slice = |k: usize| sl.filter(|t| k != d.embed && t.slices(d.mats[k].rows, d.mats[k].cols));
     // (the layer whose operations multiply by each matrix: a layer in the computer's memory keeps its packed matrices there, src/dense_ram.rs)
     let mut layer_of: Vec<Option<usize>> = vec![None; d.mats.len()];
@@ -1952,6 +1971,12 @@ fn load_part(
     }
     let in_ram = |k: usize| layer_of[k].filter(|&l| placing.ram.in_ram(l));
     let one = |k: usize| -> Result<crate::weights::Packed> {
+        if let Some(parts) = &of_heads[k] {
+            let it = &d.mats[k];
+            let w = crate::weights::item_words_as(&ck, it, &d.stored)?;
+            let own: Vec<u16> = parts.iter().flat_map(|&(r0, rn)| &w[r0 * it.cols..(r0 + rn) * it.cols]).copied().collect();
+            return crate::weights::pack_words(&own, own.len() / it.cols, it.cols, level(k), &it.members.join(" + "));
+        }
         match slice(k) {
             // (a slice is of a Hub-format directory's matrix alone: `sl` is none for a saved one)
             Some(t) => {
@@ -1994,6 +2019,9 @@ fn load_part(
         }
     };
     let saved: Vec<bool> = (0..d.mats.len()).map(|k| coded[k].is_none() && as_f8(k).is_none() && held_as_saved(&d, k, &rows_of)).collect();
+    if let Some(k) = (0..d.mats.len()).find(|&k| saved[k] && of_heads[k].is_some()) {
+        return err(format!("{}: held as saved, whole, where its attention runs by heads across the GPUs", d.mats[k].members.join(" + ")));
+    }
     let mut packed: Vec<Option<PackBuf>> = (0..d.mats.len()).map(|_| None).collect();
     let mut hosted: Vec<Option<crate::weights::Packed>> = (0..d.mats.len()).map(|_| None).collect();
     let mut f8s: Vec<Option<crate::f8::F8Mat>> = (0..d.mats.len()).map(|_| None).collect();
@@ -2003,9 +2031,17 @@ fn load_part(
     let read = |k: usize| -> Result<Read> {
         match as_f8(k) {
             Some((rows, cols)) => {
-                let (r0, rn) = f8_rows(k, rows)?;
-                let (q, sc) = crate::f8::released_as(&ck, &d.mats[k].members, (r0, rn), &d.stored)?;
-                Ok(Read::F8 { q, sc, rows: rn, cols, whole: rows })
+                let parts = match &of_heads[k] {
+                    Some(p) => p.clone(),
+                    None => vec![f8_rows(k, rows)?],
+                };
+                let (mut q, mut sc) = (Vec::new(), Vec::new());
+                for &at in &parts {
+                    let (bytes, scales) = crate::f8::released_as(&ck, &d.mats[k].members, at, &d.stored)?;
+                    q.extend(bytes);
+                    sc.extend(scales);
+                }
+                Ok(Read::F8 { q, sc, rows: parts.iter().map(|p| p.1).sum(), cols, whole: rows })
             }
             None => one(k).map(Read::Packed),
         }
@@ -2018,7 +2054,9 @@ fn load_part(
             Read::F8 { q, sc, rows, cols, whole } => {
                 let lib = lib.as_ref().ok_or_else(|| Error("an FP8 matrix with no library to pack it".into()))?;
                 let mut m = crate::f8::F8Mat::pack(dev, lib, &q, &sc, rows, cols, cfg!(feature = "dev"))?;
-                if rows < whole {
+                if of_heads[k].is_some() {
+                    m.heads_of = whole;
+                } else if rows < whole {
                     m.tp_rows = whole;
                 }
                 f8s[k] = Some(m);
@@ -2030,7 +2068,9 @@ fn load_part(
             return Ok(());
         }
         let mut b = upload_packed(pk)?;
-        if slice(k).is_some() {
+        if of_heads[k].is_some() {
+            b.heads_of = d.mats[k].rows;
+        } else if slice(k).is_some() {
             b.tp_rows = d.mats[k].rows;
         }
         packed[k] = Some(b);
@@ -3259,7 +3299,8 @@ impl Dyn {
         let (pos, st, lse) = (Buf::zeroed(4 * ch)?, Buf::zeroed(16)?, Buf::zeroed(4)?);
         let part = Buf::zeroed(rows_out * heads.max(1) * attn::SPLITS * (dmax + 2) * 4)?;
         let attns = || ops().filter_map(|op| if let Op::Attn(a) = op { Some(a) } else { None });
-        let ldec = attn::LibDecode::new(&lib, attns(), ch, rows_out.max(VERIFY_ROWS), ctx)?;
+        let every = d.layers.iter().flatten().filter_map(|op| if let Op::Attn(a) = op { Some(a) } else { None });
+        let ldec = attn::LibDecode::new(&lib, attns(), every, ch, rows_out.max(VERIFY_ROWS), ctx)?;
         // (one scratch for all the mixture-of-experts layers, made for a chunk's rows of a layer of each shape among them: in most families they are alike
         // and the first is all of them; Ling's differ by layer, a SwiGLU limit on some, and a layer with one has an activation of its own kernel, whose rows
         // a scratch made for a layer without one does not hold)
@@ -4603,6 +4644,13 @@ impl Dyn {
             Op::Xielu { inter, numbers } => {
                 self.kmoe.xielu(s, p.slot(Slot::Gu), p.slot(Slot::M), p.small[numbers].ptr, n, inter)?;
                 self.mark("MLP: xIELU")
+            }
+            Op::GatherHeads { own, whole } => {
+                let c = tp::comm().ok_or_else(|| Error("an attention by heads across GPUs, on a thread of no group of them".into()))?;
+                let (t, y) = (c.temp(s, n * own * 2)?, p.slot(Slot::Att));
+                copy_d2d_async(t, y, n * own * 2, s)?;
+                c.gather(s, t, n, own, y, whole)?;
+                self.mark("attention: the heads' outputs gathered")
             }
             Op::Nop => Ok(()),
             Op::Deep { set, last } => {

@@ -491,6 +491,16 @@ jobs:
             GLYD_TP_MIN_MB=0 GLYD_TP_HOST=1 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0 || failed="$failed $c(host)"
             rm -rf "$RUNNER_TEMP/tp-$c"
           done
+          # (exact replies across the places, sliced and in stages: a row's sum cut by the whole matrix's shape, so the kinds whose passes differ from one GPU's by
+          # default are its bits too, and each of four replies served at once is one GPU's; an attention whose heads share out runs by heads, its cache cut,
+          # minimax's to one key-value head a place)
+          for c in dense qwen35 nemotron qwen35moe glm minimax; do
+            "$E" logitsmodel "$c" "$RUNNER_TEMP/tp-$c" || failed="$failed $c(model)"
+            for way in "--tp 0,0" "--split 1"; do
+              GLYD_TP_MIN_MB=0 "$E" tpcheck "$RUNNER_TEMP/tp-$c" $way --exact --users 4 || failed="$failed $c(exact, $way)"
+            done
+            rm -rf "$RUNNER_TEMP/tp-$c"
+          done
           [ -z "$failed" ] || { echo "every layer across two places differs from one GPU for:$failed"; exit 1; }
       - name: Exact replies (--exact-replies, logits/exact.rs; random plain dense models at every level batched, every logit of a row the same at every row count, chunking and cache state; a random model of each other kind one a pass) whole replies through the scheduler the replies alone, with requests sent back for room and for the KV cache made another size; the models the mode does not hold refused in words
         if: matrix.part == 2 && inputs.scope == 'all'
