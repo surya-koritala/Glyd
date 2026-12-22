@@ -1986,7 +1986,7 @@ pub fn cpu_fit_at(sh: &Shape, free: u64, asked: Option<usize>, most: usize, loss
         return Ok(f);
     }
     let f = at(*tries.last().unwrap_or(&want));
-    Err(format!("on the CPU it needs {} of the computer's memory ({}); {} are free", crate::ui::gib(f.need()), f.text(), crate::ui::gib(free)))
+    Err(format!("it needs {} of the computer's memory ({}); {} are free", crate::ui::gib(f.need()), f.text(), crate::ui::gib(free)))
 }
 
 /// The refusal of `name` whose CPU plan does not fit (`cpu_fit`'s `why`): `run`'s and `fit`'s words.
