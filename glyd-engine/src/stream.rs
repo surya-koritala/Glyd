@@ -612,7 +612,7 @@ fn resolve(model: &str, ui: &RefCell<Ui>) -> Done<Option<(String, String, String
                 let (what, fix) = hub::offline_refusal(path);
                 return Err(Refusal::new(what, fix));
             }
-            let name = crate::net::shown(path.split('?').next().unwrap_or(path)).trim_end_matches('/').to_string();
+            let name = hub::plain(path).trim_end_matches('/').to_string();
             ui.borrow_mut().status("Reading the model's details...");
             let (small, weights) = place.list().map_err(|e| unread(&name, e))?;
             let stem: String = crate::levels::short_name(&name).chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
@@ -635,7 +635,7 @@ pub fn resolve_args(a: &mut crate::args::Args) -> Option<i32> {
     let made = match a.flag("load-mode").and_then(crate::load_mode::Mode::parse) == Some(crate::load_mode::Mode::Stream) {
         true => resolve(&model, &ui),
         false if model.starts_with("s3://") => Err(Refusal::new(
-            format!("{model} is a bucket's address"),
+            format!("{} is a bucket's address", hub::plain(&model)),
             "Add --load-mode stream: its weights are read from the bucket as the model loads, and nothing of them is written to the disk",
         )),
         false => Ok(None),
@@ -761,6 +761,8 @@ mod tests {
         assert!(Place::of("google/gemma-4-12B-it").unwrap().is_none() && Place::of("/models/x").unwrap().is_none());
         let web = Place::of("https://files.test/models/x/config.json?sig=a%2Fb").unwrap().unwrap();
         assert_eq!(web.url("model 1.safetensors"), "https://files.test/models/x/model%201.safetensors?sig=a%2Fb");
+        // (what a message calls it has no password and no signature)
+        assert_eq!(hub::plain("https://me:pw@files.test/x/config.json?sig=a%2Fb"), "https://files.test/x/config.json");
         assert_eq!(Place::of("https://files.test/x/").unwrap().unwrap().url("config.json"), "https://files.test/x/config.json");
     }
 }

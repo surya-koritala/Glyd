@@ -50,6 +50,11 @@ fn net(e: impl std::fmt::Display) -> HubError {
     HubError::Network(e.to_string())
 }
 
+/// An address as a message names it: without a password before its host, and without what follows its `?`, which may be a signature.
+pub fn plain(url: &str) -> String {
+    crate::net::shown(url.split('?').next().unwrap_or(url))
+}
+
 fn other(e: impl std::fmt::Display) -> HubError {
     HubError::Other(e.to_string())
 }
@@ -685,7 +690,7 @@ impl Hub {
     /// and no token goes to it.
     pub fn url_into(&self, url: &str, size: u64, a: u64, out: &mut [u8]) -> Res<()> {
         let at = Mutex::new((url.to_string(), std::time::Instant::now()));
-        self.ranged(&crate::net::shown(url), size, &|| Ok(url.to_string()), &at, a, out.len() as u64, &AtomicU64::new(0), &mut |got, bytes| {
+        self.ranged(&plain(url), size, &|| Ok(url.to_string()), &at, a, out.len() as u64, &AtomicU64::new(0), &mut |got, bytes| {
             out[got as usize..got as usize + bytes.len()].copy_from_slice(bytes);
             Ok(())
         })
@@ -697,7 +702,7 @@ impl Hub {
         match r.status().as_u16() {
             200 => r.body_mut().with_config().limit(most).read_to_vec().map(Some).map_err(net),
             403 | 404 | 410 => Ok(None),
-            s => Err(net(format!("{}: {s}", crate::net::shown(url)))),
+            s => Err(net(format!("{}: {s}", plain(url)))),
         }
     }
 
@@ -707,9 +712,9 @@ impl Hub {
         let said = r.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|n| n.trim().parse().ok());
         match (r.status().as_u16(), said) {
             (206, Some(n)) => Ok(Some(n)),
-            (200 | 206, _) => Err(other(format!("{}: the server does not do ranges", crate::net::shown(url)))),
+            (200 | 206, _) => Err(other(format!("{}: the server does not do ranges", plain(url)))),
             (403 | 404 | 410, _) => Ok(None),
-            (s, _) => Err(net(format!("{}: {s}", crate::net::shown(url)))),
+            (s, _) => Err(net(format!("{}: {s}", plain(url)))),
         }
     }
 
