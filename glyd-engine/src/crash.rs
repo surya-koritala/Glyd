@@ -613,6 +613,7 @@ mod tests {
             driver: 13000,
             count: 1,
             ordinal: 0,
+            shares: None,
         }]);
         // (a panic that is caught on purpose leaves nothing)
         let _ = std::panic::catch_unwind(|| expected(|| panic!("a tokenizer that does not parse")));

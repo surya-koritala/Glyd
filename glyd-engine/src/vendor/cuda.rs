@@ -50,6 +50,11 @@ pub fn runs(v: i32) -> String {
     format!("CUDA {}.{}", v / 1000, v % 1000 / 10)
 }
 
+/// Where an integrated GPU has its memory from: the computer's, all of it.
+pub fn shared_pool(_total: u64, _at: Option<&str>) -> crate::shared::Pool {
+    crate::shared::Pool::System
+}
+
 /// What the driver's refusal to start is said as.
 pub fn init_words(status: c_int) -> String {
     format!("cuInit: CUDA error {status}")

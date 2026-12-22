@@ -295,7 +295,10 @@ impl Facts {
         let devices: Vec<plan::Device> = self
             .gpus
             .as_ref()
-            .map(|all| all.iter().map(|g| plan::Device::listed(g.name.clone(), vendor, g.cc, g.total, g.free, g.driver)).collect())
+            .map(|all| {
+                let listed = |g: &Gpu| plan::Device::listed(g.name.clone(), vendor, g.cc, g.total, g.free, g.driver);
+                all.iter().map(|g| plan::Device { unified: listed(g).unified || g.shares.is_some(), ..listed(g) }).collect()
+            })
             .unwrap_or_default();
         // (the driver's word for every pair, where it was asked; else the GPUs' class's, as a described machine's)
         let pairs = self.topology.pairs.clone();
@@ -448,6 +451,7 @@ pub const LINES: &[&str] = &[
     "backend-cpu",
     "machine",
     "budget",
+    "shared-memory",
     "ram",
     "memlock",
     "topology",
@@ -628,6 +632,9 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             ),
             None,
         ));
+        if let Some(pool) = g.shares {
+            v.push(check("shared-memory", "shared memory", Status::Note, crate::shared::words(pool, g.total, g.free, plan::host_margin()), None));
+        }
     }
     match f.ram {
         Some((total, avail)) => {
@@ -982,7 +989,7 @@ pub fn bundle(
                     serde_json::json!({
                         "ordinal": g.ordinal, "name": g.name, "compute_capability": format!("{}.{}", g.cc.0, g.cc.1), "driver_cuda": format!("{}.{}", g.driver / 1000, g.driver % 1000 / 10),
                         "total_bytes": g.total, "free_bytes": g.free, "reserve_bytes": plan::reserve_of(g.free), "lossy_work_bytes": plan::LOSSY_WORK,
-                        "dynamic_work_bytes": plan::dynamic_work_of(g.free),
+                        "dynamic_work_bytes": plan::dynamic_work_of(g.free), "shared_memory": g.shares.map(|p| p.word()),
                     })
                 })
                 .collect()
@@ -1032,6 +1039,7 @@ const REPORT_LINES: &[&str] = &[
     "backend-cpu",
     "machine",
     "budget",
+    "shared-memory",
     "ram",
     "memlock",
     "plan",
@@ -1119,7 +1127,7 @@ mod tests {
     use super::*;
 
     fn gpu(name: &str, cc: (i32, i32), total_gib: u64, free_gib: u64, driver: i32) -> Gpu {
-        Gpu { name: name.into(), cc, sms: 0, total: total_gib << 30, free: free_gib << 30, driver, count: 1, ordinal: 0 }
+        Gpu { name: name.into(), cc, sms: 0, total: total_gib << 30, free: free_gib << 30, driver, count: 1, ordinal: 0, shares: None }
     }
 
     /// A machine where everything is fine: an RTX 4080 SUPER, CUDA 13 driver, 56 GiB of memory, room on the disks, the Hub there, the ports free.

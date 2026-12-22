@@ -4881,7 +4881,7 @@ mod tests {
     }
 
     fn gpu(name: &str, cc: (i32, i32), free_gib: u64) -> Gpu {
-        Gpu { name: name.to_string(), cc, sms: 58, total: (free_gib + 1) << 30, free: free_gib << 30, driver: 13000, count: 1, ordinal: 0 }
+        Gpu { name: name.to_string(), cc, sms: 58, total: (free_gib + 1) << 30, free: free_gib << 30, driver: 13000, count: 1, ordinal: 0, shares: None }
     }
 
     fn args(v: &[&str]) -> Args {

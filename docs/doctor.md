@@ -163,6 +163,22 @@ experts' experts held in memory. A container's memory limit lowers what is avail
 2 GiB is left after the system's share. Fix: a smaller model or a lower level, more memory, or `--host-memory GIB`. Where the
 system does not say (a system that is not Linux or Windows), the line says so.
 
+## shared memory (`shared-memory`)
+
+Said where the GPU has no memory of its own and works in the computer's: NVIDIA's DGX Spark and Jetson, and AMD processors with a GPU
+in them, such as Strix Halo. It names whose memory it is, how much a model may take now, and how to change the limit.
+
+- **NVIDIA:** the GPU takes the computer's memory. The driver's own count of what is free leaves out the files the system keeps in
+  memory, which it gives back when asked. Glyd counts what the system says is available, less the margin kept for it
+  (`--host-margin GIB`).
+- **AMD, a part set apart by the firmware:** that part is the GPU's alone, and the driver's count stands. The firmware's setup changes
+  its size (UMA frame buffer size).
+- **AMD, with a small part set apart:** Linux gives the GPU the computer's memory up to a limit, half of it unless told otherwise.
+  Start Linux with `ttm.pages_limit=N` to raise it, in pages of 4 KiB (262144 are 1 GiB).
+
+Such a memory is counted once: experts are never moved "to the computer's memory", which they are in already. A Mac says the same in
+its Metal line.
+
 ## locked memory (`memlock`)
 
 The system's limit of memory a process may lock in RAM (`RLIMIT_MEMLOCK`, `ulimit -l`; on macOS also
