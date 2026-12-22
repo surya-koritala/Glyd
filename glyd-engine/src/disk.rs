@@ -111,6 +111,10 @@ pub struct DirectFile {
 
 impl DirectFile {
     pub fn open(path: &Path) -> io::Result<DirectFile> {
+        // (a file streamed, src/stream.rs: its header alone is here)
+        if glyd_gpu::safetensors::away(path).is_some() {
+            return Err(io::Error::other(format!("{}: its weights are not on this computer (--load-mode stream)", path.display())));
+        }
         // (a cluster's stage reads only the weight files its machine verified: `glyd_gpu::safetensors::only`)
         if !glyd_gpu::safetensors::allowed(path) {
             return Err(io::Error::new(

@@ -72,6 +72,8 @@ pub fn run(a: &Args) -> Result<()> {
                         }
                     }
                 }
+                // (its pieces' hashes beside them, the draft model's too: src/chunks.rs)
+                crate::chunks::write(&repo, a.num("threads", 16usize)?)?;
             }
             "verify" => {
                 if crate::cli::verify(&Args::from(["verify".to_string(), repo.display().to_string()])) != 0 {

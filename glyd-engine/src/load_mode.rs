@@ -27,10 +27,12 @@ pub enum Mode {
     Mmap,
     Lock,
     Direct,
+    /// The weights read from where the model is as it loads, with no copy on this computer's disk (src/stream.rs).
+    Stream,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 4] = [Mode::Auto, Mode::Mmap, Mode::Lock, Mode::Direct];
+    pub const ALL: [Mode; 5] = [Mode::Auto, Mode::Mmap, Mode::Lock, Mode::Direct, Mode::Stream];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -38,6 +40,7 @@ impl Mode {
             Mode::Mmap => "mmap",
             Mode::Lock => "lock",
             Mode::Direct => "direct",
+            Mode::Stream => "stream",
         }
     }
 
@@ -54,7 +57,8 @@ pub const ALIASES: [(&str, Mode); 3] = [("mlock", Mode::Lock), ("mmap+mlock", Mo
 
 /// `--load-mode` of `a` (auto where it is not given); a word that is none of the modes, nor llama.cpp's name of one, is refused.
 pub fn of(a: &Args) -> Done<Mode> {
-    const FIX: &str = "One of auto (the default), mmap, lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache); \
+    const FIX: &str = "One of auto (the default), mmap, lock (the weights kept in the computer's memory locked there) direct (the GPU's weights read past the page cache) or stream (the weights \
+                       of a model that is not on this computer read from the Hub, a bucket or a web server as it loads, with no copy on the disk); \
                        llama.cpp's mlock and mmap+mlock are taken as lock, dio as direct";
     match a.flag("load-mode") {
         None => Ok(Mode::Auto),
@@ -78,11 +82,11 @@ pub struct Choice {
 }
 
 /// The choice of `mode` for a plan that keeps `host_tier` bytes of weights in the computer's memory: `direct` reads past the cache, `lock` locks, `mmap` does
-/// neither, and `auto` reads past the cache where the plan has a host tier (a cache of the GPU's weights would crowd it) and locks nothing.
+/// neither (nor `stream`, whose bytes come from no file here), and `auto` reads past the cache where the plan has a host tier (a cache of the GPU's weights would crowd it) and locks nothing.
 pub fn choose(mode: Mode, host_tier: u64) -> Choice {
     let (uncached, lock) = match mode {
         Mode::Auto => (host_tier > 0, false),
-        Mode::Mmap => (false, false),
+        Mode::Mmap | Mode::Stream => (false, false),
         Mode::Lock => (false, true),
         Mode::Direct => (true, false),
     };
@@ -146,12 +150,21 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// would lock. The lines the start says of it (none for the default with nothing to say).
 pub fn begin(a: &Args, plan: &crate::plan::LoadPlan) -> Done<Vec<String>> {
     let mode = of(a)?;
+    if let Some(r) = crate::stream::refusal(plan) {
+        return Err(r);
+    }
     let choice = choose(mode, plan.host_tier());
     let mut st = State { choice, ..State::default() };
     glyd_gpu::safetensors::set_uncached(choice.uncached.then_some(crate::disk::read_uncached as glyd_gpu::safetensors::Uncached));
     let load = plan.host_load(choice);
     let mut lines = Vec::new();
-    if mode != Mode::Auto {
+    if mode == Mode::Stream {
+        // (a model already on this computer is read from here)
+        let from = crate::stream::from().map_or("the model's files are on this computer, and are read here".to_string(), |s| {
+            format!("the weights are read from {s} as the model loads, and nothing of them is written to this disk")
+        });
+        lines.push(format!("Load mode stream: {from}."));
+    } else if mode != Mode::Auto {
         lines.push(format!("Load mode {}: {}.", mode.name(), load.text()));
     }
     if choice.lock {
@@ -250,7 +263,11 @@ pub struct HostLoad {
 impl HostLoad {
     /// The plan's words for it.
     pub fn text(&self) -> String {
-        let gpu = if self.choice.uncached { "the GPU's weights read past the page cache" } else { "the GPU's weights read through the page cache" };
+        let gpu = match self.choice {
+            Choice { mode: Mode::Stream, .. } => "the weights of a model that is not on this computer read from where it is, none written to the disk",
+            Choice { uncached: true, .. } => "the GPU's weights read past the page cache",
+            _ => "the GPU's weights read through the page cache",
+        };
         format!(
             "{gpu}; {} pinned by the driver, {} locked by the load mode, {} left in the page cache",
             size(self.pinned),
@@ -281,6 +298,7 @@ pub fn report() -> serde_json::Value {
         "mode": st.choice.mode.name(), "uncached": st.choice.uncached, "lock": st.choice.lock,
         "locked_bytes": st.locked, "lock_refused_bytes": st.refused, "pinned_bytes": crate::dev::pinned_bytes(),
         "lock_limit_bytes": limit.bytes, "lock_limit": limit.what,
+        "streamed": crate::stream::read_so_far().map(|(bytes, requests)| json!({ "bytes": bytes, "requests": requests })),
         "warnings": st.warnings,
     })
 }

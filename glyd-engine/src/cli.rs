@@ -424,8 +424,10 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         None => Some(plan_level(a, model, layout, &*model_config(model)?, None, gpu, gpus, None)?),
         Some(_) => None,
     };
+    // (a model streamed, `--load-mode stream`: its pre-packed repo is streamed in its place where the Hub has one, and nothing is looked for on this disk)
+    let streamed = crate::stream::is(Path::new(model));
     if packed.is_none() {
-        packed = pre_packed(model, layout, ui)?;
+        packed = if streamed { crate::stream::packed(model, layout, ui)? } else { pre_packed(model, layout, ui)? };
     }
     let pack_bytes = first.as_ref().map_or(0, |p| p.weights);
     let dir = match &packed {
@@ -449,6 +451,15 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         // (the layout as packed: wren of a QAT checkpoint is the exact four-bit one)
         let layout = v7_level(model, v7_manifest(d).map_err(cannot)?.map(|m| m.0), Some(layout))?.unwrap_or(layout);
         return Ok((dir, packed, layout));
+    }
+    // (a release streamed at a level with no pre-packed repo: each matrix packed as it loads, and nothing written; the hummingbird level's directory is made on
+    // the disk, and is refused)
+    if streamed {
+        if let Some(r) = crate::stream::unmade(model, "hummingbird").filter(|_| layout == Layout::Hummingbird) {
+            return Err(r);
+        }
+        ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
+        return Ok((dir, None, layout));
     }
     // (penguin of a release the packer makes no lossless save of, experts stacked in one tensor a layer or a matrix stored turned, interleaved or in
     // another type than bf16: the release's own files, read as stored, each matrix packed as it loads; nothing is written to the cache)
@@ -957,12 +968,14 @@ fn about(
         std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect()).unwrap_or_default();
     paths.sort();
     let files = paths.iter().map(|p| {
-        let bytes = p.metadata().map_or(0, |m| m.len());
+        // (a weight file streamed: its header alone is here, and the whole file's checksum is nobody's to say)
+        let away = glyd_gpu::safetensors::away(p);
+        let bytes = away.as_ref().map_or_else(|| p.metadata().map_or(0, |m| m.len()), |x| x.size);
         let blob = std::fs::read_link(p)
             .ok()
             .and_then(|t| t.file_name()?.to_str().map(str::to_string))
             .filter(|b| b.len() == 64 && b.bytes().all(|c| c.is_ascii_hexdigit()));
-        let sha256 = blob.or_else(|| (bytes <= 64 << 20).then(|| hub::sha256_of(p).ok()).flatten());
+        let sha256 = blob.or_else(|| (away.is_none() && bytes <= 64 << 20).then(|| hub::sha256_of(p).ok()).flatten());
         obj(vec![
             ("name", Value::String(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
             ("bytes", Value::from(bytes)),
@@ -2762,6 +2775,9 @@ fn load_lossy(
     crate::load_watch::expect_gpu(on_gpu + plan.kv);
     let opened = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui);
     crate::load_mode::finish(&dir);
+    if let Some(l) = crate::stream::read_line(&dir) {
+        ui.borrow_mut().line(&l);
+    }
     let (mut e, bytes, vocab) = opened?;
     lora_on(&mut *e, &dir, &c, adapters, served, ui)?;
     loaded_report(&model, &c, &plan, &used, if plan.spread.is_some() { 0 } else { bytes as u64 });
@@ -3028,8 +3044,9 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
         (None, false) => release(ui)?,
         // (a lossy level: the pack in the cache or the Hub's pre-packed repo, else packed here from the release's files, once, into the cache, as a GPU's
         // first run packs it)
-        (None, true) => match pre_packed(&base, layout, ui)? {
+        (None, true) => match if crate::stream::is(Path::new(&base)) { crate::stream::packed(&base, layout, ui)? } else { pre_packed(&base, layout, ui)? } {
             Some(d) => d,
+            None if crate::stream::is(Path::new(&base)) => PathBuf::from(&base),
             None => {
                 let src = release(ui)?;
                 // (by its Hub name where it has one, as a GPU's first run names its pack in the cache)
@@ -3371,6 +3388,10 @@ pub(crate) fn fetch_published(model: &str, mode: crate::qwen4x::PackMode, ui: &R
 /// The hummingbird directory of a model on the dynamic route (src/hb_pack.rs): MODEL itself where it is one, else its pre-packed repo
 /// (`glyd/NAME-hummingbird`) where it is here, else downloaded where `ui` is given and the Hub has it; or the refusal that says how to pack it.
 fn hb_dir_for(a: &Args, model: &str, name: &str, family: &str, ui: Option<&RefCell<Ui>>) -> Done<PathBuf> {
+    // (a release streamed: a codes pack is read from its files while the model runs, and a directory made here is made on the disk)
+    if let Some(r) = crate::stream::unmade(model, "hummingbird").filter(|_| !Path::new(model).join("glyd.json").exists()) {
+        return Err(r);
+    }
     // (a family whose experts come from a codes pack at the hummingbird level: the model's own directory, its pack beside its weights)
     if codes_row(family) {
         let dir = if Path::new(model).join("config.json").exists() { Some(PathBuf::from(model)) } else { Source::find(model).ok().map(|s| s.dir) };
@@ -3757,6 +3778,9 @@ fn load_dynamic(
     crate::load_watch::expect_gpu(total + plan.kv);
     let opened = open_dynamic(a, &plan, &dir, &c);
     crate::load_mode::finish(&dir);
+    if let Some(l) = crate::stream::read_line(&dir) {
+        ui.borrow_mut().line(&l);
+    }
     let mut e = opened?.map_err(|e| {
         if e.out_of_memory() {
             Refusal::unsupported(
@@ -4185,6 +4209,15 @@ pub fn verify(a: &Args) -> i32 {
     };
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
     let t = Instant::now();
+    // (first what its list of pieces says, where it has one: every byte of its weight files)
+    match crate::chunks::check(&dir, threads) {
+        Ok(None) => {}
+        Ok(Some(n)) => println!("{}: its weight files match the SHA-256 of their {n} pieces in {}", dir.display(), crate::chunks::FILE),
+        Err(e) => {
+            eprintln!("glyd verify: FAILED: {}: {e}", dir.display());
+            return 1;
+        }
+    }
     match glyd_gpu::save::verify(&dir, threads, &glyd_gpu::save::Decoder::Cpu) {
         Ok(v) => {
             let m = std::fs::read_to_string(dir.join("glyd.json")).ok().and_then(|t| json::parse(&t).ok());

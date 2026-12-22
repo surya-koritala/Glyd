@@ -303,6 +303,7 @@ fn the_plan_counts_locked_bytes_and_the_page_cache_by_load_mode() {
     assert_eq!(at(Mode::Mmap), (64, 0, 36));
     assert_eq!(at(Mode::Lock), (64, 6, 30));
     assert_eq!(at(Mode::Direct), (64, 0, 6));
+    assert_eq!(at(Mode::Stream), (64, 0, 6), "a stream reads no file here");
     assert_eq!(at(Mode::Auto), at(Mode::Direct), "auto reads past the cache where the plan has a host tier");
     // a model wholly on the GPU: auto keeps the page cache (a reload reads from memory), and nothing is locked
     let mut gpu = one_gpu_plan(Kind::Qwen3, "linnet");
@@ -312,7 +313,7 @@ fn the_plan_counts_locked_bytes_and_the_page_cache_by_load_mode() {
     assert!(l.text().contains("read through the page cache") && l.text().contains("8.0 GiB left in the page cache"), "{}", l.text());
     assert_eq!(l.json(None)["page_cache_bytes"].as_u64(), Some(8 << 30));
     // (`fit --json`'s two numbers are the two things, as /v1/glyd/info's are: the pinned bytes are no part of what `lock` locks, in any mode)
-    for m in [Mode::Mmap, Mode::Lock, Mode::Direct, Mode::Auto] {
+    for m in Mode::ALL {
         let j = p.host_load(choose(m, p.host_tier())).json(None);
         let (pinned, locked, lockable) = (j["pinned_bytes"].as_u64().unwrap(), j["locked_bytes"].as_u64().unwrap(), j["lockable_bytes"].as_u64().unwrap());
         assert_eq!((pinned, lockable, locked), (64 << 30, 6 << 30, if m == Mode::Lock { lockable } else { 0 }), "{m:?}");

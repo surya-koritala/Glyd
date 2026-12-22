@@ -1122,7 +1122,7 @@ Flags:
 .B glyd verify MODEL | PATH
 Check a model's packed weights bit for bit.
 .br
-A model name is the engine's; a file or directory of packed weights is glyd\-gpu's.
+Every packed tensor is decoded and held to the SHA\-256 the pack says; first, where the pack has a list of its pieces (glyd.chunks.json), every byte of its weight files is held to that. A model name is the engine's; a file or directory of packed weights is glyd\-gpu's.
 .br
 Flags:
 .br
@@ -1288,7 +1288,7 @@ each model's license as its Hugging Face model card states it
 the most images and clips of audio a prompt may carry, as vLLM's flag gives them: {"image": 4, "audio": 2}
 .TP
 .B \-\-load\-mode MODE
-how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct
+how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) direct (the GPU's weights read past the page cache) or stream (run, serve and batch of a model that is not on this computer: its weights read as it loads from the Hub, from s3://BUCKET/DIR or from https://HOST/DIR, and never written to the disk). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct
 .TP
 .B \-\-long\-prefill\-token\-threshold N
 the most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none

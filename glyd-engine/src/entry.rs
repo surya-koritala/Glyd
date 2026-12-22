@@ -150,6 +150,10 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
             std::process::exit(1);
         }
     }
+    // a model that is not on this computer, with `--load-mode stream`: read from where it is through a directory of its small files and headers (src/stream.rs)
+    if let Some(code) = crate::stream::resolve_args(&mut a) {
+        std::process::exit(code);
+    }
     // a model given as a GGUF file (or a Hub repo of GGUF files) is read as a Hugging Face directory (src/gguf.rs)
     if let Some(code) = crate::gguf::resolve_args(&mut a) {
         std::process::exit(code);

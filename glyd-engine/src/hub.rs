@@ -4,6 +4,7 @@
 //! storage a file redirects to, and never in plain http through a proxy (`token_goes`). The Hub is HF_ENDPOINT's where a mirror is named; the proxy, the certificate
 //! authorities and the offline switch are src/net.rs's, and offline nothing here asks anything.
 
+use crate::chunks;
 use crate::os::FileExt;
 use glyd_gpu::json::Value;
 use sha2::{Digest, Sha256};
@@ -48,6 +49,26 @@ type Res<T> = std::result::Result<T, HubError>;
 
 fn net(e: impl std::fmt::Display) -> HubError {
     HubError::Network(e.to_string())
+}
+
+/// Of the bytes `a .. b`, those in none of `spans` (in their order, none over another).
+fn gaps(a: u64, b: u64, spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let (mut out, mut at) = (Vec::new(), a);
+    for &(s, e) in spans.iter().filter(|&&(s, e)| s < b && e > a) {
+        if s > at {
+            out.push((at, s));
+        }
+        at = at.max(e);
+    }
+    if at < b {
+        out.push((at, b));
+    }
+    out
+}
+
+/// An address as a message names it: without a password before its host, and without what follows its `?`, which may be a signature.
+pub fn plain(url: &str) -> String {
+    crate::net::shown(url.split('?').next().unwrap_or(url))
 }
 
 fn other(e: impl std::fmt::Display) -> HubError {
@@ -104,6 +125,8 @@ pub struct Hub {
     threads: usize,
     /// Set by whoever asked for the download to have it stop (`stop_on`): the service's pull whose client left (#563).
     stop: Option<Arc<AtomicBool>>,
+    /// The bytes of its downloads taken from packs on this computer in place of the network (`fetch`).
+    copied: AtomicU64,
 }
 
 /// What a download that was told to stop (`Hub::stop_on`) ends with: the ranges it fetched are kept, and the next download of the file goes on from them.
@@ -288,6 +311,7 @@ impl Hub {
             range: range.max(1),
             threads: threads.max(1),
             stop: None,
+            copied: AtomicU64::new(0),
         }
     }
 
@@ -334,7 +358,7 @@ impl Hub {
     /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong). Offline, nothing is asked.
     fn send(&self, url: &str, headers: &[(&str, String)]) -> Res<ureq::http::Response<ureq::Body>> {
         if let Some(by) = crate::net::offline().or_else(|| crate::plan::given_release(None).map(|_| "a release given by its files")) {
-            return Err(other(format!("offline ({by}): {} is not asked", crate::net::shown(url))));
+            return Err(other(format!("offline ({by}): {} is not asked", plain(url))));
         }
         let via = crate::net::route(url).map_err(other)?;
         let auth = self.token.as_ref().filter(|_| self.token_goes(url, via.is_some())).map(|t| format!("Bearer {t}"));
@@ -500,8 +524,17 @@ impl Hub {
         own_dirs(&snap).map_err(other)?;
         let total: u64 = wanted.iter().map(|e| e.size).sum();
         let done = AtomicU64::new(0);
-        for e in wanted {
+        // (a pack's list of its pieces first, where it has one: those that a pack here holds already are copied from it, src/chunks.rs)
+        let (first, rest): (Vec<&Entry>, Vec<&Entry>) = wanted.iter().partition(|e| e.path == chunks::FILE);
+        let mut here: Option<(chunks::List, chunks::Here)> = None;
+        for e in first.into_iter().chain(rest) {
             let link = snap.join(&e.path);
+            if here.is_none() && e.path.ends_with(".safetensors") && self.missing(remote, wanted) > 0 {
+                let list = chunks::List::of(&snap).unwrap_or_default();
+                let packs = if list.0.is_empty() { Vec::new() } else { self.packs_here(&remote.repo, &snap) };
+                let held = chunks::Here::of(packs, &list);
+                here = Some((list, held));
+            }
             if std::fs::metadata(&link).is_ok_and(|m| m.len() == e.size) {
                 done.fetch_add(e.size, Ordering::Relaxed);
                 continue;
@@ -510,7 +543,8 @@ impl Hub {
                 return Err(other(STOPPED));
             }
             progress(done.load(Ordering::Relaxed), total);
-            let blob = self.fetch_blob(remote, e, &blobs, &done, total, progress)?;
+            let known = here.as_ref().and_then(|(list, held)| list.0.get(&e.path).filter(|p| p.size() == e.size).map(|p| (p, held)));
+            let blob = self.fetch_blob(remote, e, &blobs, &done, total, progress, known)?;
             if let Some(dir) = link.parent() {
                 own_dirs(dir).map_err(other)?;
             }
@@ -545,8 +579,55 @@ impl Hub {
         format!("{}/{}/resolve/{}/{path}", self.endpoint, remote.repo, remote.commit)
     }
 
+    /// The cache's packs with a list of their pieces that a download of `repo` may take pieces from, but `but`: those of the same owner (a model's other
+    /// levels, a repo's other revisions). What a download does not ask for tells the server what is here already, so a list with the hashes of somebody
+    /// else's pieces (which any publisher can write) learns nothing of the other models on this computer.
+    fn packs_here(&self, repo: &str, but: &Path) -> Vec<PathBuf> {
+        let under = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+        let Some((owner, _)) = repo.split_once('/') else { return Vec::new() };
+        let owners = format!("models--{owner}--");
+        let repos = under(&self.cache).into_iter().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&owners)));
+        repos.flat_map(|repo| under(&repo.join("snapshots"))).filter(|d| d != but && d.join(chunks::FILE).is_file()).collect()
+    }
+
+    /// The bytes of this client's downloads that packs on this computer gave.
+    pub fn copied(&self) -> u64 {
+        self.copied.load(Ordering::Relaxed)
+    }
+
+    /// The pieces of a weight file that packs here hold (`known`: its pieces, and what is here), written into the file being downloaded, `lacks` saying
+    /// whether any of a piece is still to come: the spans written, in their order. A piece is held to its hash as it is read; one that is not its hash's is left.
+    fn copy_known(&self, file: &std::fs::File, known: (&chunks::Pieces, &chunks::Here), lacks: &dyn Fn(u64, u64) -> bool) -> Res<Vec<(u64, u64)>> {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for (a, n, h) in known.1.of_file(known.0) {
+            if self.stopped() {
+                return Err(other(STOPPED));
+            }
+            if !lacks(a, a + n) {
+                continue;
+            }
+            let Some(bytes) = known.1.get(&h, n) else { continue };
+            file.write_all_at(&bytes, a).map_err(|e| if e.raw_os_error() == Some(28) { other("the disk is full") } else { other(e) })?;
+            match spans.last_mut() {
+                Some(last) if last.1 == a => last.1 = a + n,
+                _ => spans.push((a, a + n)),
+            }
+        }
+        Ok(spans)
+    }
+
     #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // (as_chunks needs a newer compiler than some machines have)
-    fn fetch_blob(&self, remote: &Remote, e: &Entry, blobs: &Path, done: &AtomicU64, total: u64, progress: &dyn Fn(u64, u64)) -> Res<PathBuf> {
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_blob(
+        &self,
+        remote: &Remote,
+        e: &Entry,
+        blobs: &Path,
+        done: &AtomicU64,
+        total: u64,
+        progress: &dyn Fn(u64, u64),
+        known: Option<(&chunks::Pieces, &chunks::Here)>,
+    ) -> Res<PathBuf> {
         let blob = blobs.join(&e.blob);
         if std::fs::metadata(&blob).is_ok_and(|m| m.len() == e.size) {
             done.fetch_add(e.size, Ordering::Relaxed);
@@ -572,11 +653,22 @@ impl Hub {
             let _ = std::fs::remove_file(&map_path);
         }
         let range_len = |i: usize| (e.size - i as u64 * self.range).min(self.range);
-        let todo: Vec<usize> = (0..n).filter(|&i| !have[i]).collect();
         done.fetch_add(have.iter().enumerate().filter(|(_, &h)| h).map(|(i, _)| range_len(i)).sum::<u64>(), Ordering::Relaxed);
+        // (what packs here hold of it, then of each range the parts they do not: `parts`)
+        let spans = match known.filter(|k| !k.1.is_empty() && have.contains(&false)) {
+            Some(k) => self.copy_known(&file, k, &|a, b| (a / self.range..b.div_ceil(self.range)).any(|i| !have[i as usize]))?,
+            None => Vec::new(),
+        };
+        let parts = |i: usize| gaps(i as u64 * self.range, i as u64 * self.range + range_len(i), &spans);
+        let todo: Vec<usize> = (0..n).filter(|&i| !have[i]).collect();
+        let copied = todo.iter().map(|&i| range_len(i) - parts(i).iter().map(|(a, b)| b - a).sum::<u64>()).sum::<u64>();
+        done.fetch_add(copied, Ordering::Relaxed);
+        self.copied.fetch_add(copied, Ordering::Relaxed);
         if !todo.is_empty() {
             let map = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&map_path).map_err(other)?);
-            let url = Mutex::new((self.resolve(remote, e)?, std::time::Instant::now()));
+            // (a file that is here whole asks the network for nothing)
+            let url = if todo.iter().all(|&i| parts(i).is_empty()) { String::new() } else { self.resolve(remote, e)? };
+            let url = Mutex::new((url, std::time::Instant::now()));
             let next = AtomicUsize::new(0);
             let failed: Mutex<Option<HubError>> = Mutex::new(None);
             let work = || loop {
@@ -589,8 +681,7 @@ impl Hub {
                     break;
                 }
                 let i = todo[k];
-                let a = i as u64 * self.range;
-                match self.range_to(remote, e, &url, &file, a, range_len(i), a, done) {
+                match parts(i).into_iter().try_for_each(|(a, b)| self.range_to(remote, e, &url, &file, a, b - a, a, done)) {
                     Ok(()) => {
                         use std::io::Write;
                         let _ = map.lock().unwrap().write_all(&(i as u32).to_le_bytes());
@@ -668,15 +759,76 @@ impl Hub {
         at: u64,
         done: &AtomicU64,
     ) -> Res<()> {
+        self.ranged(&e.path, e.size, &|| self.resolve(remote, e), url, a, len, done, &mut |got, bytes| {
+            file.write_all_at(bytes, at + got).map_err(|err| if err.raw_os_error() == Some(28) { other("the disk is full") } else { other(err) })
+        })
+    }
+
+    /// Bytes `a .. a + out.len()` of a file of the repo into `out` (a weight read straight into memory: src/stream.rs), tried again as a download's are.
+    pub fn range_into(&self, remote: &Remote, e: &Entry, url: &Mutex<(String, std::time::Instant)>, a: u64, out: &mut [u8]) -> Res<()> {
+        self.ranged(&e.path, e.size, &|| self.resolve(remote, e), url, a, out.len() as u64, &AtomicU64::new(0), &mut |got, bytes| {
+            out[got as usize..got as usize + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    /// The same of a file of `size` bytes at an address that is no repo's (`--load-mode stream` of a directory on a web server): the address is asked itself,
+    /// and no token goes to it.
+    pub fn url_into(&self, url: &str, size: u64, a: u64, out: &mut [u8]) -> Res<()> {
+        let at = Mutex::new((url.to_string(), std::time::Instant::now()));
+        self.ranged(&plain(url), size, &|| Ok(url.to_string()), &at, a, out.len() as u64, &AtomicU64::new(0), &mut |got, bytes| {
+            out[got as usize..got as usize + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    /// The whole of a small file at `url` (up to `most` bytes), None where the server says there is none.
+    pub fn whole(&self, url: &str, most: u64) -> Res<Option<Vec<u8>>> {
+        let mut r = self.get(url, None)?;
+        match r.status().as_u16() {
+            200 => r.body_mut().with_config().limit(most).read_to_vec().map(Some).map_err(net),
+            403 | 404 | 410 => Ok(None),
+            s => Err(net(format!("{}: {s}", plain(url)))),
+        }
+    }
+
+    /// The bytes of the file at `url`, by a range of its first one; None where the server says there is no such file.
+    pub fn size_at(&self, url: &str) -> Res<Option<u64>> {
+        let r = self.get(url, Some((0, 0)))?;
+        let said = r.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|n| n.trim().parse().ok());
+        match (r.status().as_u16(), said) {
+            (206, Some(n)) => Ok(Some(n)),
+            // (a file of no bytes has no first one)
+            (416, _) => Ok(Some(0)),
+            (200 | 206, _) => Err(other(format!("{}: the server does not do ranges", plain(url)))),
+            (403 | 404 | 410, _) => Ok(None),
+            (s, _) => Err(net(format!("{}: {s}", plain(url)))),
+        }
+    }
+
+    /// Bytes `a .. a + len` of the file `path` of `size` bytes at `url` (since when it is known; `again` gives it anew after a while, or where it was
+    /// refused), handed to `sink` as they come with how many came before them; a failed try is made again from the range's start.
+    #[allow(clippy::too_many_arguments)]
+    fn ranged(
+        &self,
+        path: &str,
+        size: u64,
+        again: &dyn Fn() -> Res<String>,
+        url: &Mutex<(String, std::time::Instant)>,
+        a: u64,
+        len: u64,
+        done: &AtomicU64,
+        sink: &mut dyn FnMut(u64, &[u8]) -> Res<()>,
+    ) -> Res<()> {
         let mut last = net("no try");
         for attempt in 0..TRIES {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_secs(1 << (attempt - 1).min(4)));
             }
             let target = {
-                let mut u = url.lock().unwrap();
+                let mut u = url.lock().unwrap_or_else(|e| e.into_inner());
                 if u.1.elapsed() > Duration::from_secs(600) || matches!(last, HubError::Denied(_)) {
-                    *u = (self.resolve(remote, e)?, std::time::Instant::now());
+                    *u = (again()?, std::time::Instant::now());
                 }
                 u.0.clone()
             };
@@ -684,13 +836,13 @@ impl Hub {
             let r = (|| -> Res<()> {
                 let mut resp = self.get(&target, Some((a, a + len - 1)))?;
                 let s = resp.status().as_u16();
-                if !(s == 206 || (s == 200 && a == 0 && len == e.size)) {
+                if !(s == 206 || (s == 200 && a == 0 && len == size)) {
                     return Err(if matches!(s, 401 | 403) {
                         HubError::Denied(s)
                     } else if s == 200 {
                         other("the server does not do ranges")
                     } else {
-                        net(format!("{}: {s}", e.path))
+                        net(format!("{path}: {s}"))
                     });
                 }
                 let mut r = resp.body_mut().as_reader();
@@ -702,10 +854,9 @@ impl Hub {
                     let want = buf.len().min((len - got) as usize);
                     let n = r.read(&mut buf[..want]).map_err(net)?;
                     if n == 0 {
-                        return Err(net(format!("{}: the connection ended {} bytes short", e.path, len - got)));
+                        return Err(net(format!("{path}: the connection ended {} bytes short", len - got)));
                     }
-                    file.write_all_at(&buf[..n], at + got)
-                        .map_err(|err| if err.raw_os_error() == Some(28) { other("the disk is full") } else { other(err) })?;
+                    sink(got, &buf[..n])?;
                     got += n as u64;
                     done.fetch_add(n as u64, Ordering::Relaxed);
                 }
@@ -1348,10 +1499,28 @@ pub(crate) mod tests {
         } else if let Some(name) = path.strip_prefix(&format!("/org/model/resolve/{}/", "c".repeat(40))) {
             // the storage is another host name: localhost, not 127.0.0.1
             reply(&mut s, "302 Found", &format!("Location: http://localhost:{}/store/{name}\r\n", mock.port), b"");
-        } else if let Some(name) = path.strip_prefix("/store/") {
-            let Some(mut b) = find(name) else { return reply(&mut s, "404 Not Found", "", b"") };
-            if auth {
-                return reply(&mut s, "400 Bad Request", "", b"the storage got the token");
+        } else if let Some(query) = path.strip_prefix("/bucket/?") {
+            // (a service that speaks S3: the listing of what is under `models/one/`, in two pages)
+            if !auth || !query.contains("prefix=models%2Fone%2F") {
+                return reply(&mut s, "403 Forbidden", "", b"<Error><Code>AccessDenied</Code></Error>");
+            }
+            let second = query.contains("continuation-token=two");
+            let half = mock.files.len() / 2;
+            let page = if second { &mock.files[half..] } else { &mock.files[..half] };
+            let keys: String = page.iter().map(|(n, b)| format!("<Contents><Key>models/one/{n}</Key><Size>{}</Size></Contents>", b.len())).collect();
+            let more = if second { "" } else { "<IsTruncated>true</IsTruncated><NextContinuationToken>two</NextContinuationToken>" };
+            reply(&mut s, "200 OK", "", format!("<ListBucketResult>{keys}{more}</ListBucketResult>").as_bytes());
+        } else if let Some(name) = path.strip_prefix("/whole/") {
+            // (a web server that answers a range with the whole file)
+            let b = find(name.split('?').next().unwrap());
+            reply(&mut s, if b.is_some() { "200 OK" } else { "404 Not Found" }, "", &b.unwrap_or_default());
+        } else if let Some(name) = path.strip_prefix("/store/").or_else(|| path.strip_prefix("/bucket/models/one/")) {
+            let Some(mut b) = find(name.split('?').next().unwrap()) else { return reply(&mut s, "404 Not Found", "", b"") };
+            if auth != path.starts_with("/bucket/") {
+                return reply(&mut s, "400 Bad Request", "", b"the storage got the token, or the bucket no signature");
+            }
+            if b.is_empty() && range.is_some() {
+                return reply(&mut s, "416 Range Not Satisfiable", "", b"");
             }
             if *mock.corrupt.lock().unwrap() && name == "model.safetensors" {
                 b[10] ^= 1;

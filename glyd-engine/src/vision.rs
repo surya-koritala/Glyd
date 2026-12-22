@@ -2372,7 +2372,7 @@ impl Tower {
     pub fn open(dir: &Path, v: &VisionDesc, roles: &VisionRoles, dev: &Dev) -> Result<Tower> {
         Tower::takes(v)?;
         let ck = Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
-        let mut maps: HashMap<std::path::PathBuf, Arc<Mapping>> = HashMap::new();
+        let mut maps = crate::mapped::Maps::new();
         let mut src = HashMap::new();
         let (h, i, m) = (v.hidden as u64, v.inter as u64, (v.hidden * v.merge * v.merge) as u64);
         let p = v.patch as u64;
@@ -2429,18 +2429,7 @@ impl Tower {
             if t.dtype != "BF16" || (t.shape != shape && !flat) {
                 return err(format!("{name}: {} {:?}, where BF16 {shape:?} is wanted", t.dtype, t.shape));
             }
-            let map = match maps.get(&f.path) {
-                Some(m) => m.clone(),
-                None => {
-                    let m = Arc::new(Mapping::open(&f.path)?);
-                    maps.insert(f.path.clone(), m.clone());
-                    m
-                }
-            };
-            if (t.offset + t.bytes) as usize > map.len {
-                return err(format!("{name}: past the end of {}", f.path.display()));
-            }
-            src.insert(key, (map, t.offset as usize, t.bytes as usize));
+            src.insert(key, Mapping::tensor(&mut maps, f, t).map_err(|e| Error(format!("{name}: {}", e.msg)))?);
         }
         let attn = dev.typed::<crate::kt::vis_attn>()?;
         attn.allow_smem(ATTN_SMEM)?;
