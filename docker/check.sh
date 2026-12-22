@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Builds one of docker/Dockerfile's images from release VERSION's files and checks it on a machine with no GPU given to the container:
-#   bash docker/check.sh gpu|gpu-cuda13|cpu VERSION [TAG]      (TAG: the local name, default glyd-image)
+#   bash docker/check.sh gpu|gpu-cuda13|cpu|rocm VERSION [TAG]      (TAG: the local name, default glyd-image)
 # glyd --version is the release, a file goes through glyd and back, and glyd doctor (and, in the gpu image, glyd serve on 0.0.0.0 with no key) say what
 # they need. The release pipeline (.github/workflows/release.yml, job docker) runs it for each image and architecture before anything is pushed, and ci.yml
 # where a pull request changes docker/.
 #   GLYD_RELEASE_DIR  a folder with the release's files in place of the GitHub release (the pipeline's rehearsal, whose files are its run's): fetch.sh
 #                     lays them out here, their signatures and sha256 checked, and the image's fetch stage is that layout (a named build context)
 #   GLYD_VERIFY_REF   with GLYD_RELEASE_DIR: the ref the release workflow that signed them ran for (default refs/tags/vVERSION)
+#   GLYD_FETCHED      a folder laid out as fetch.sh does (out/rocm), in place of a release's files: the AMD build, which no release has yet
 set -euo pipefail
-target=${1:?gpu, gpu-cuda13 or cpu}
+target=${1:?gpu, gpu-cuda13, cpu or rocm}
 v=${2:?the release version, e.g. 0.37.0}
 tag=${3:-glyd-image}
 fail() { printf 'docker check: %s\n' "$*" >&2; exit 1; }
@@ -20,6 +21,8 @@ if [ -n "${GLYD_RELEASE_DIR:-}" ]; then
   fetched=$(mktemp -d)
   GLYD_VERSION="$v" GLYD_RELEASE_URL="file://$GLYD_RELEASE_DIR" GLYD_OUT="$fetched/out" sh fetch.sh
   docker build -f Dockerfile --target "$target" --build-arg "GLYD_VERSION=$v" --build-context "fetch=$fetched" -t "$tag" .
+elif [ -n "${GLYD_FETCHED:-}" ]; then
+  docker build -f Dockerfile --target "$target" --build-arg "GLYD_VERSION=$v" --build-context "fetch=$GLYD_FETCHED" -t "$tag" .
 else
   docker build -f Dockerfile --target "$target" --build-arg "GLYD_VERSION=$v" -t "$tag" .
 fi
@@ -33,7 +36,13 @@ rc=0; out=$(docker run --rm "$tag" doctor 2>&1) || rc=$?
 echo "$out"
 # (grep -q and head quit before the writer has finished, and under pipefail a pipe that breaks fails the pipeline: "write /dev/stdout: broken pipe" failed the gpu check at random,
 # so each reads the text from a variable by a here-string, and no pipe has a reader that leaves early)
-if [ "$target" = gpu ] || [ "$target" = gpu-cuda13 ]; then
+if [ "$target" = rocm ]; then
+  # (AMD's runtime is whole in the image: every library it names is there, and the program opens it and is told that there is no GPU)
+  missing=$(docker run --rm --entrypoint sh "$tag" -c 'ldd /opt/rocm/lib/libamdhip64.so.7' | grep 'not found' || true)
+  [ -z "$missing" ] || fail "the image's HIP runtime lacks libraries: $missing"
+  ! grep -q 'libamdhip64' <<< "$out" || fail "glyd doctor did not open the image's HIP runtime"
+fi
+if [ "$target" != cpu ]; then
   ver=$(docker run --rm "$tag" --version)
   grep -q '^engine: linked' <<< "$ver" || fail "the gpu image's glyd has no engine linked"
   # (since 0.38.0 a machine with no GPU runs models on the CPU backend: doctor says "none found" and exits 0; before, "none usable" and 1)
