@@ -9,6 +9,7 @@ pub mod glyd_costs;
 pub mod inference;
 pub mod link_record;
 pub mod model_files;
+mod model_take;
 pub mod pipeline;
 pub mod planning;
 pub mod routes;

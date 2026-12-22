@@ -152,9 +152,14 @@ pub enum Read<'a> {
 /// What a weight file's header is listed as beside it (`sealed_reading`): `NAME.safetensors#header`.
 const HEADER: &str = "#header";
 
+/// The model's files that `assets` lists, by name: its bytes and digest.
+pub fn of_model(assets: &Assets) -> impl Iterator<Item = (&String, &(u64, Digest))> {
+    assets.iter().filter(|(name, _)| !name.ends_with(HEADER))
+}
+
 /// The files of a model `assets` lists, its weight files' headers not counted.
 fn files(assets: &Assets) -> usize {
-    assets.keys().filter(|k| !k.ends_with(HEADER)).count()
+    of_model(assets).count()
 }
 
 /// A safetensors file's header (its 8-byte length and the JSON after it) as `assets` lists it: its

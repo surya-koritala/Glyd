@@ -24,6 +24,8 @@ pub enum Channel {
     Data,
     /// A request to the cluster's API, passed by one of its machines (`passed`, #582).
     Api,
+    /// A model's files, for a machine that has none (`files`, #450).
+    Files,
 }
 impl Channel {
     pub(crate) fn alpn(self) -> &'static [u8] {
@@ -31,6 +33,7 @@ impl Channel {
             Self::Control => b"starlings-control/1",
             Self::Data => b"starlings/1",
             Self::Api => b"starlings-api/1",
+            Self::Files => b"starlings-files/1",
         }
     }
 }
@@ -660,7 +663,7 @@ impl Wire {
         socket.remaining()?;
         socket.handshake_bytes = None;
         socket.deadline = deadline;
-        if [Channel::Data, Channel::Api]
+        if [Channel::Data, Channel::Api, Channel::Files]
             .iter()
             .any(|c| connection.alpn_protocol() == Some(c.alpn()))
         {
@@ -835,7 +838,12 @@ mod limits_tests {
         let (_temp, _, mut authority, files) = setup();
         let worker = enrolled(&mut authority, &files, crate::Role::Worker, "nodelay");
         let trust = authority.trust().unwrap();
-        for channel in [Channel::Control, Channel::Data, Channel::Api] {
+        for channel in [
+            Channel::Control,
+            Channel::Data,
+            Channel::Api,
+            Channel::Files,
+        ] {
             for initial in [false, true] {
                 let expected = channel != Channel::Control || initial;
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();

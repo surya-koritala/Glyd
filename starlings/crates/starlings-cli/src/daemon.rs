@@ -32,6 +32,14 @@ pub enum Launch {
     Pipeline(Box<crate::routes::PipelineRoute>),
     /// #582: a standby's coordinator, with the copy its machine's worker keeps in this file.
     Standby(PathBuf),
+    /// #450: a coordinator while its cluster forms, which gives the model's files to the machines
+    /// that have none.
+    Files(Box<crate::model_take::Gives>),
+}
+/// #450: the model's files as the coordinator gives them.
+struct Giving {
+    listener: PeerListener,
+    files: Arc<starlings_security::ModelFiles>,
 }
 /// #582: a standby's coordinator while it waits.
 struct StandingBy {
@@ -135,6 +143,7 @@ struct Runtime {
     route: Option<Route>,
     stage: Option<crate::stage::Owner>,
     pipeline: Option<Pipeline>,
+    giving: Option<Giving>,
     probe_server: Option<crate::links::Server>,
     probe_worker: Option<crate::links::Worker>,
 }
@@ -716,9 +725,12 @@ pub fn run(
         {
             return Err("WORKER_REQUIRED".into());
         }
-        Some(Launch::Coordinator(..) | Launch::Pipeline(..) | Launch::Standby(..))
-            if config.role != Role::Coordinator =>
-        {
+        Some(
+            Launch::Coordinator(..)
+            | Launch::Pipeline(..)
+            | Launch::Standby(..)
+            | Launch::Files(..),
+        ) if config.role != Role::Coordinator => {
             return Err("COORDINATOR_REQUIRED".into());
         }
         Some(Launch::Pipeline(r)) if r.plan.cluster_id != config.cluster => {
@@ -810,6 +822,7 @@ pub fn run(
             route: None,
             stage: None,
             pipeline: None,
+            giving: None,
             probe_server: None,
             probe_worker: None,
         },
@@ -968,6 +981,13 @@ fn serve(
                 )),
                 serving: Arc::new(crate::pipeline::Serving::new((*route).clone()).into()),
                 config: *route,
+            });
+        }
+        Some(Launch::Files(gives)) => {
+            runtime.giving = Some(Giving {
+                files: Arc::new(gives.files()?),
+                listener: PeerListener::bind(gives.listen, ListenerBudget::default())
+                    .map_err(security)?,
             });
         }
         Some(Launch::Standby(..)) | None => (),
@@ -1298,6 +1318,28 @@ fn serve(
                         .spawn(move || {
                             // (the request itself is admitted, and said, at the API's listener)
                             let _ = incoming.passed(&reader, api);
+                        })
+                        .map_err(|_| "THREAD_UNAVAILABLE")?,
+                );
+            }
+            if let Some(giving) = &runtime.giving
+                && let Ok(Some(incoming)) = giving.listener.try_accept()
+                && let Some(Ok(reader)) = runtime.authority.as_ref().map(|a| a.enrollment_reader())
+            {
+                let files = giving.files.clone();
+                let state = PrivateDir::open(&runtime.state).map_err(|_| "STATE_UNAVAILABLE")?;
+                workers.push(
+                    thread::Builder::new()
+                        .name("model-files".into())
+                        .spawn(move || {
+                            let gave = crate::model_take::give(incoming, &reader, &files, &state);
+                            // (one refused before it may have them asks again)
+                            if let Err(error) = gave {
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "MODEL_FILES_ENDED reason={error:?}"
+                                );
+                            }
                         })
                         .map_err(|_| "THREAD_UNAVAILABLE")?,
                 );
@@ -1961,6 +2003,7 @@ mod tests {
             route: None,
             stage: None,
             pipeline: None,
+            giving: None,
             probe_server: None,
             probe_worker: None,
         };
@@ -2051,6 +2094,7 @@ mod tests {
             route: None,
             stage: None,
             pipeline: None,
+            giving: None,
             probe_server: None,
             probe_worker: None,
         };

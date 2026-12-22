@@ -6303,6 +6303,15 @@ fn pipeline_fake_engine_a_plan_naming_another_first_machine_is_refused() {
     onboarding_with(2, Tamper::Unreached);
 }
 
+/// #450: a machine that has none of the model's files takes them from the first machine, beside one
+/// that has its own; started again, it serves from what it took.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; three interactive processes and saved restart"]
+fn pipeline_fake_engine_a_machine_takes_the_model_from_the_first() {
+    onboarding_with(3, Tamper::Takes);
+}
+
 /// #200, #582: one of three machines is killed while the cluster serves: the two left are planned
 /// again and answer, with the API and its token as they were; the lost one, started again, waits
 /// out of the plan until it is planned with again; and a coordinator that is killed is started
@@ -6640,6 +6649,8 @@ enum Tamper {
     LoneRestart,
     /// #1310: the last machine is told another address for the first machine.
     Unreached,
+    /// #450: machine 2 has none of the model's files, and takes them from the first.
+    Takes,
 }
 
 /// #1297: a client that asks every 0.2 s while it runs, through the coordinator's web UI (once
@@ -7028,7 +7039,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             let mut joining = Command::new(BIN);
             // (the last machine's plan changed on its way, where the test says so)
             let change = match tamper {
-                Tamper::None | Tamper::LoneRestart | Tamper::Lost | Tamper::Standby => None,
+                Tamper::None
+                | Tamper::LoneRestart
+                | Tamper::Lost
+                | Tamper::Standby
+                | Tamper::Takes => None,
                 Tamper::Level => {
                     Some(serde_json::json!({"/form": {"level": "kestrel", "layout": "i6"}}))
                 }
@@ -7047,22 +7062,19 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             if let Some(change) = change.filter(|_| k + 1 == machines) {
                 joining.env("STARLINGS_TEST_PLAN_CHANGE", change.to_string());
             }
+            let takes = tamper == Tamper::Takes && k == 1;
+            let (hub, model): (_, &[&str]) = match takes {
+                true => (root.join("no-hub"), &["join", "--from-first"]),
+                false => (cache.clone(), &["join", "--model", joined[k as usize - 1]]),
+            };
             let mut peer = Up(joining
                 .env("PATH", &path)
                 .env("STARLINGS_TEST_PORT_BASE", &base)
-                .env("HF_HUB_CACHE", &cache)
+                .env("HF_HUB_CACHE", &hub)
                 .arg("--state-dir")
                 .arg(peer_state(k))
-                .args([
-                    "join",
-                    "--model",
-                    joined[k as usize - 1],
-                    "--engine",
-                    BIN,
-                    "--host",
-                    "127.0.0.1",
-                    "--yes",
-                ])
+                .args(model)
+                .args(["--engine", BIN, "--host", "127.0.0.1", "--yes"])
                 .stdin(std::process::Stdio::piped())
                 .stdout(peer_log.try_clone().unwrap())
                 .stderr(peer_log)
@@ -7181,6 +7193,15 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                 for (_, peer_log) in &peers {
                     let said = log_text(peer_log);
                     assert!(said.contains(level), "{said}");
+                }
+                if tamper == Tamper::Takes {
+                    let said = log_text(&peers[0].1);
+                    let took = said.contains("all here, each held to its SHA-256: ");
+                    // (what it took once is not asked for again)
+                    assert_eq!(took, fresh, "{said}");
+                    assert!(!root.join("no-hub").exists());
+                    let up = text.contains("machine 2 (127.0.0.1) has the model's files.");
+                    assert_eq!(up, fresh, "{text}");
                 }
                 break;
             }

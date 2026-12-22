@@ -151,7 +151,7 @@ pub fn fingerprint(mut reader: impl Read, expected_bytes: u64) -> Result<Digest>
     hex_digest(hash.finalize().as_slice())
 }
 
-fn hex_digest(bytes: &[u8]) -> Result<Digest> {
+pub(crate) fn hex_digest(bytes: &[u8]) -> Result<Digest> {
     bytes
         .iter()
         .map(|b| format!("{b:02x}"))
