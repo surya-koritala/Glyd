@@ -906,6 +906,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("help"),
     DevFlag::value("hi"),
     DevFlag::value("home"),
+    DevFlag::value("host-bytes"),
     DevFlag::switch("huge"),
     DevFlag::value("ids"),
     DevFlag::switch("ignore-eos"),

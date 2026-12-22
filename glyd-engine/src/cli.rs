@@ -4650,6 +4650,7 @@ mod tests {
             host: None,
             cublas: Some(false),
             rate: 0.0,
+            own_host: None,
         };
         let host = Some(all + crate::plan::host_keep(all) + (1 << 30));
         let p =
@@ -6660,6 +6661,7 @@ mod tests {
             host: None,
             cublas: Some(false),
             rate: 0.0,
+            own_host: None,
         };
         let (mut counts, mut bad) = (Vec::new(), Vec::new());
         // (the text of each model's config.json is its own in this process: the planner's cache of a text parsed would hide its parse)

@@ -98,6 +98,14 @@ pub fn config_layers(model: &std::path::Path) -> Option<u64> {
         .as_u64()
 }
 
+/// The experts a layer has, as the model's config.json says (`num_experts`): the stand-in then plans
+/// them in each machine's memory, half of a layer's with a place on the GPU, a MiB each (#194).
+fn config_experts(model: &std::path::Path) -> Option<u64> {
+    let config: Value =
+        serde_json::from_slice(&std::fs::read(model.join("config.json")).ok()?).ok()?;
+    config["num_experts"].as_u64().filter(|&n| n > 1)
+}
+
 /// The stand-in's `fit MODEL --machine FILE --json`: the model's layers over the described GPUs
 /// in order, each GPU's share as its share of the free memory, as the engine's planner cuts a
 /// model no one GPU holds. Where a GPU is described with 1000 GiB or more free the model fits it
@@ -126,11 +134,11 @@ pub fn fit() {
         .and_then(|m| m.rsplit_once(':'))
         .map_or("penguin", |(_, l)| l)
         .to_owned();
-    let layers = args
+    let model = args
         .get(2)
-        .map(|m| m.rsplit_once(':').map_or(m.as_str(), |(dir, _)| dir))
-        .and_then(|m| config_layers(std::path::Path::new(m)))
-        .unwrap_or(2);
+        .map(|m| std::path::Path::new(m.rsplit_once(':').map_or(m.as_str(), |(dir, _)| dir)));
+    let layers = model.and_then(config_layers).unwrap_or(2);
+    let experts = model.and_then(config_experts);
     let plan = if free.is_empty() || free.len() as u64 > layers || free.iter().any(|&f| f < 1.0) {
         json!({"plan": null, "notes": ["nothing fits this machine"]})
     } else if free.iter().any(|&f| f >= 1000.0) {
@@ -159,10 +167,22 @@ pub fn fit() {
                     "bytes": (w[1] - w[0]) << 20})
             })
             .collect();
-        json!({"experts": null, "spread": {"cuts": cuts,
+        let mut plan = json!({"experts": null, "spread": {"cuts": cuts,
             "devices": (0..free.len()).collect::<Vec<_>>(), "across": false, "coded": false,
             "twelve": false, "host_bytes": 0},
-            "placement_gpus": {"peer": false, "devices": devices}})
+            "placement_gpus": {"peer": false, "devices": devices}});
+        if let Some(experts) = experts {
+            let host: Vec<u64> = bounds
+                .windows(2)
+                .map(|w| ((w[1] - w[0]) * experts) << 20)
+                .collect();
+            plan["experts"] =
+                json!({"places_per_layer": experts / 2, "experts_per_layer": experts});
+            plan["spread"]["places"] = json!(vec![experts / 2; host.len()]);
+            plan["spread"]["host_bytes"] = host.iter().sum::<u64>().into();
+            plan["spread"]["host_per_stage"] = json!(host);
+        }
+        plan
     };
     let mut plan = plan;
     if plan.get("plan").is_none() {
@@ -307,6 +327,15 @@ pub fn run() {
         if let Some(s) = at.and_then(|i| open.get_mut(i)) {
             (position, cancelled, rewind) = (s.position, s.cancelled, s.rewind);
             held = std::mem::take(&mut s.held);
+        }
+        // A stage of a mixture whose experts the plan keeps in the computer's memory loads only
+        // where it is told how many of them (#194).
+        if request["op"] == "prepare"
+            && let Some(experts) = config_experts(std::path::Path::new(&value("--model")))
+        {
+            let mine = layers.last().unwrap_or(&0) - layers.first().unwrap_or(&0);
+            assert_eq!(value("--places"), (experts / 2).to_string());
+            assert_eq!(value("--host-bytes"), ((mine * experts) << 20).to_string());
         }
         // A model directory with a file `fixture-prepare-ms` (a number) takes that long to
         // prepare, as the engine takes to load a release's layers.

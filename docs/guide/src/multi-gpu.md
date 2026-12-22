@@ -106,6 +106,9 @@ starlings join --model glyd/Qwen3.8-27B-linnet               # second machine: e
 ```
 
 - It opens a web UI and an OpenAI-style `/v1/chat/completions` on loopback (port 9750).
+- A mixture of experts may be larger than the machines' GPUs together: each machine then keeps the experts of its own
+  layers in its own memory and copies those a step asks for to its GPU. The plan counts each machine's memory apart: a
+  machine with less of it gets fewer layers, and the experts need not fit in any one machine's.
 - It answers as many requests at once as `--sessions` (1 or 2); each stage's memory is held once for all of them. One more
   request waits its turn (at most 16 waiting, for at most 60 s); past that it is answered 503 with `Retry-After`.
 - Every session has its own keys and values on every stage, for the whole context. Where the sessions asked do not all fit
