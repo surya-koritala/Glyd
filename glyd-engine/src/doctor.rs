@@ -389,7 +389,7 @@ pub const MATRIX: &[Failure] = &[
     },
     Failure { class: "GPU older than Turing", check: "gpu-age", fix: "Nothing on this card: T4, RTX 20 series and later, A10, A100, L4, L40S and H100 run" },
     Failure { class: "driver older than the engine's kernels", check: "driver", fix: "Update the NVIDIA driver to the version `glyd doctor` names (sudo ubuntu-drivers install, then reboot)" },
-    Failure { class: "GPU library not found", check: "gpu-library", fix: crate::vendor::LIBRARY_FIX },
+    Failure { class: "GPU library not found", check: "gpu-library", fix: "Unset GLYD_GPU_LIB, which names a GPU library that does not load: the engine runs its own kernels without one" },
     Failure {
         class: "AMD or Apple GPU, or an Arm computer",
         check: "machine",

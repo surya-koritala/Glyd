@@ -88,9 +88,9 @@ impl Dev {
         wddm_from(cfg!(windows), D::device(ordinal).and_then(|dev| D::attribute(dev, Attr::Tcc)).ok())
     }
 
-    /// The compute capability as a pair (major, minor).
+    /// The compute capability (major, minor) whose choices of layouts and kernels this GPU takes: its own on NVIDIA's.
     pub fn cc_pair(&self) -> (i32, i32) {
-        self.cc
+        crate::vendor::like(self.cc)
     }
 
     /// The GPU `ordinal`: its name, compute capability, memory (total and free now) and the driver's CUDA version. A look: the context current on this thread

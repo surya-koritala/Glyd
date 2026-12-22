@@ -108,11 +108,10 @@ other. Never a problem.
 
 ## GPU library (`gpu-library`)
 
-The GPU library in use. A CUDA build runs its own kernels and loads a library only where `GLYD_GPU_LIB` names one, so the usual
+The GPU library in use. The engine runs its own kernels and loads a library only where `GLYD_GPU_LIB` names one, so the usual
 line is `none: the engine runs its own kernels`. A problem (counted) when the line says `not found:` on a computer with a GPU (with
 none, a note: the CPU backend needs no GPU library). Fix: unset `GLYD_GPU_LIB`,
-which names a library that does not load. On an AMD development build: `bash gpu/build_lib_hip.sh target/release`, or
-`GLYD_GPU_LIB=/path/to/libglyd_gpu_hip.so`.
+which names a library that does not load.
 
 ## cuBLAS (`cublas`)
 

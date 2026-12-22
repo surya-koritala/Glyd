@@ -93,7 +93,7 @@ Each step lands alone, keeps `libglyd_gpu` loadable (the Python package needs it
   library refuses too, the layout of v0.27 and before in `unpack`, or a plan a development build's tuning variable asks for (a
   release build reads none). `GLYD_GPU_LIB=PATH` loads the library: `foldcheck` needs it as its reference, and the GPU job's checks
   of the library itself (`packcheck --gpu`, `glyd-gpu verify`) take it from `GLYD_GPU_LIB_BUILT`. Not run yet: Hopper's routes on an
-  H100. An AMD build loads `libglyd_gpu_hip` as before: its fold functions say false, nothing of them having run on an AMD GPU.
+  H100. An AMD build runs the engine's kernels as well (at the shapes of a GPU whose blocks have 64 KiB of shared memory, `GLYD_BLOCK64`) and loads no library.
 - **The builds' time** (measured 2026-11-25 on a rented A10 machine of 30 processors, nvcc 12.8, a development build for sm_80 and
   sm_86; a `ps` sample a second). Both compiles are one translation unit each, and an architecture of a unit is one `cicc` followed by
   one `ptxas`, each a single thread. `build.rs` ran the engine's two architectures one after the other: 501 s (`cicc` 149 and 148 s,

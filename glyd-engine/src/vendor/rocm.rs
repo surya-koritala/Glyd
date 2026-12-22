@@ -16,16 +16,9 @@ use std::sync::OnceLock;
 pub const VENDOR: Vendor = Vendor::Amd;
 /// The kernels the build carries, as /v1/glyd/info has them: AMD's code objects.
 pub const KERNELS: &str = "hip";
-/// Whether the engine's own kernels (kernels/fold.cu) take the products and the KV cache's passes; else the GPU library's do: they are the library's here still.
-pub const FOLDED: bool = false;
-/// Glyd's GPU library by the system's names for it: what hipcc made of the same source (gpu/build_lib_hip.sh).
-#[cfg(unix)]
-pub const GPU_LIBS: &[&str] = &["libglyd_gpu_hip.so"];
-#[cfg(not(unix))]
-pub const GPU_LIBS: &[&str] = &["libglyd_gpu_hip.dll"];
 /// The most shared memory a block has: RDNA's 64 KiB, on every GPU the kernels are written for.
 pub const BLOCK_MEMORY: Option<u32> = Some(64 << 10);
-/// Whether there is cuBLAS for a decoded matrix's product: no, it is the library's or the engine's own.
+/// Whether there is cuBLAS for a decoded matrix's product: no, it is the engine's own.
 pub const BLAS: bool = false;
 /// Whether the driver shares GPU memory between processes (src/kept.rs): not asked of HIP yet.
 pub const SHARES: bool = false;
@@ -33,8 +26,12 @@ pub const SHARES: bool = false;
 pub const P2P_ATOMICS: c_int = 2;
 /// RCCL by the system's name for it: its functions go by NCCL's names.
 pub const NCCL: &str = "librccl.so.1";
-/// The fix of a GPU library that does not load: the operations are the library's still.
-pub const LIBRARY_FIX: &str = "bash gpu/build_lib_hip.sh target/release, or GLYD_GPU_LIB=/path/to/libglyd_gpu_hip.so";
+
+/// The NVIDIA generation, as its compute capability, whose choice of kernels an AMD GPU takes: Turing's, with 64 KiB of shared memory a block, no copy into it that
+/// runs aside, and no bf16 tensor cores of NVIDIA's instructions. (HIP's own numbers, 9.x, 11.x and 12.x, are generations of NVIDIA's too, of other GPUs.)
+pub fn like(_cc: (i32, i32)) -> (i32, i32) {
+    (7, 5)
+}
 
 /// What the driver's refusal to start is said as.
 pub fn init_words(status: c_int) -> String {
