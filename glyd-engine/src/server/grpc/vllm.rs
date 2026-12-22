@@ -283,6 +283,14 @@ fn own(what: &str, route: &str) -> Status {
     )
 }
 
+/// What the model was loaded from, which a router reads the tokenizer of: its repository where it came from one, else its directory on this computer.
+fn source_of(ctx: &Ctx) -> String {
+    let model = ctx.rt.info.get().and_then(|i| i.about.iter().find(|(k, _)| *k == "model"));
+    let repo = model.and_then(|(_, m)| m.get("repo")?.as_str());
+    let dir = || ctx.rt.rest.dir.get().map(|d| d.display().to_string());
+    repo.map(str::to_string).or_else(dir).unwrap_or_else(|| ctx.name.to_string())
+}
+
 /// `vllm.Control`: what the server is, and a request's end.
 pub(super) async fn control(call: &Call, method: &str, body: &[u8]) -> Done {
     let ctx = &call.ctx;
@@ -315,10 +323,9 @@ pub(super) async fn control(call: &Call, method: &str, body: &[u8]) -> Done {
             .await
         }
         "GetModelInfo" => {
-            let name = ctx.name.to_string();
             call.say(&ModelInfo {
-                model_id: name.clone(),
-                served_model_name: name,
+                model_id: source_of(ctx),
+                served_model_name: ctx.name.to_string(),
                 served_model_aliases: ctx.rt.served_aliases.get().cloned().unwrap_or_default(),
                 supports_text_input: true,
                 supports_token_ids_input: true,

@@ -580,7 +580,8 @@ fn smg_is_told_the_model_the_load_and_the_tokenizer() {
     }
     let rt = crate::runtime::context::Context::with_kv_events();
     let _ = rt.rest.dir.set(dir.clone());
-    let _ = rt.info.set(Info { about: Vec::new(), gpu: None, held: None, concurrency: 4, window: 1024, refused: &[], started: crate::monitor::clock() });
+    let about = vec![("model", tools::obj(vec![("id", Value::from("fake")), ("repo", Value::from("org/toy"))]))];
+    let _ = rt.info.set(Info { about, gpu: None, held: None, concurrency: 4, window: 1024, refused: &[], started: crate::monitor::clock() });
     let f = served(Fake::new(64, 32), None, true, rt);
     run_it(async {
         let get = |m: &'static str| {
@@ -606,6 +607,8 @@ fn smg_is_told_the_model_the_load_and_the_tokenizer() {
         let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
         assert_eq!(names, ["chat_template.jinja", "config.json", "tokenizer.json"], "the weights are not among them");
         assert!(files[2].1 == big.as_bytes() && files[1].1 == config.as_bytes());
+        let of = ask(f.grpc, "vllm.Control/GetModelInfo", &pb::Seen {}).await.one::<v::ModelInfo>();
+        assert_eq!((of.model_id.as_str(), of.served_model_name.as_str()), ("org/toy", "fake"), "its tokenizer is read from its repository");
         for m in ["FlushCache", "StartProfile", "Nothing"] {
             assert_eq!(get(m).await.code, code::UNIMPLEMENTED, "{m}");
         }

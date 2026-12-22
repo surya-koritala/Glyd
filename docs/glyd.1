@@ -162,6 +162,8 @@ Flags:
 .br
 \-\-goal WORD
 .br
+\-\-grpc\-port N
+.br
 \-\-host ADDRESS
 .br
 \-\-host\-margin GIB
@@ -1263,6 +1265,9 @@ the default frequency_penalty of a request that names none
 .TP
 .B \-\-goal WORD
 what the plan is for, where no level is named: latency (the level predicted fastest for one user), throughput (the fastest that holds every user in GPU memory) or max\-context (the longest context)
+.TP
+.B \-\-grpc\-port N
+also serve gRPC on this port, for a router that speaks it to its engines: vLLM's services vllm.Inference and vllm.Control (NVIDIA Dynamo's sidecar), Shepherd Model Gateway's vllm.grpc.engine.VllmEngine, and grpc.health.v1.Health, under the server's own address, key and certificate
 .TP
 .B \-\-host ADDRESS
 the address to listen on (127.0.0.1 unless said; another address opens it to the network)
