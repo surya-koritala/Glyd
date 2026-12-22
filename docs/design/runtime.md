@@ -1205,6 +1205,6 @@ with expert parallelism across nodes (D4). That is a planner fact, not a runtime
    step of their own is R6's (#145) to settle with measurements.
 4. **Vision encoders.** An image's embeddings are computed before its prompt chunk; whether the encoder runs in the step or as a separate
    queue on the device is F2a's (#174).
-5. **HIP as a build or a run-time choice.** Today `cfg(glyd_hip)`. The seam allows both; P7b's kernel bundles decide.
+5. **HIP as a build or a run-time choice.** Settled: at run time. `glyd-engine/src/vendor` has a table for each vendor, chosen by the GPUs that are here and the packages of kernels the program knows.
 6. **The spikes.** #230's acceptance asks for one kind on CUDA, CPU and MLX. This document lands the design; the spikes are step 0 of the
    migration and #230 stays open until they run.

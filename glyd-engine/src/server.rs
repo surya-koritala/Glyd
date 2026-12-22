@@ -5798,7 +5798,7 @@ fn fingerprint_with(sh: &Shared, info: Option<&Info>, exact: bool) -> String {
     put("version", env!("CARGO_PKG_VERSION"));
     put("commit", option_env!("GLYD_SOURCE_COMMIT").unwrap_or(""));
     put("development", if cfg!(feature = "dev") { "1" } else { "0" });
-    put("kernels", crate::vendor::KERNELS);
+    put("kernels", crate::vendor::here().kernels);
     // (a description's parts without what names this run of it: the name typed, the level's tag as typed, the GPU's ordinal)
     let without = |v: &Value, drop: &str| match v {
         Value::Object(m) => Value::Object(m.iter().filter(|(k, _)| k != drop).cloned().collect()),

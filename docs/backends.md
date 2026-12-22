@@ -14,6 +14,21 @@ for each version of CUDA its driver may be of.
 
 The `cuda13` packages need a driver of the 580 series or newer, the `cuda12` ones an older driver (525 or newer; 570 for Blackwell).
 
+AMD's GPUs have packages of their own. No release has them yet, as no AMD card has run them: they are made from source
+(`GLYD_HIP=1`, or `GLYD_HIP=also` for one program with both vendors' packages).
+
+| Package | GPUs |
+|---|---|
+| `rocm-rdna3` | RX 7000 series, Strix Halo |
+| `rocm-rdna4` | RX 9000 series |
+| `rocm-cdna3` | MI300A, MI300X, MI325X |
+| `rocm-cdna4` | MI350X, MI355X |
+
+They need AMD's HIP runtime, of ROCm 6.4 or newer, which the system has as a package (`hip-runtime-amd`), as it has NVIDIA's driver.
+
+The program is the same for both vendors. It finds which GPUs are here when it starts, and takes a package for those. On a computer
+with an NVIDIA GPU and an AMD one it uses NVIDIA's; `GLYD_BACKEND=rocm-rdna3` uses AMD's.
+
 There are two builds of Glyd. The **full** one has every package in the program: nothing is downloaded, and it is what the Docker
 images and the library have. The **core** one has none, and is much smaller. `install.sh`, `install.ps1` and `glyd update` install
 the core one and fetch the one package this computer's GPU takes. A Mac's GPU code (Metal) is always in the program.

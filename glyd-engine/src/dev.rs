@@ -74,7 +74,7 @@ pub struct Dev {
 /// Where GPU `ordinal`, `total` bytes by the driver's count, has its memory from where it has none of its own (src/shared.rs); None for one that has.
 fn shares(ordinal: i32, total: u64) -> Option<Pool> {
     let whole = D::device(ordinal).and_then(|dev| D::attribute(dev, Attr::Integrated)).is_ok_and(|v| v != 0);
-    whole.then(|| crate::vendor::shared_pool(total, pci_address(ordinal).as_deref()))
+    whole.then(|| (crate::vendor::here().shared_pool)(total, pci_address(ordinal).as_deref()))
 }
 
 /// The driver's (free, total) of a GPU that `shares` the computer's memory or has its own, as Glyd counts them.
@@ -87,7 +87,7 @@ impl Dev {
     /// The most shared memory a block may ask for on this GPU once its kernel opts in (`Kernel::allow_smem`): CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
     /// (an AMD build: RDNA's 64 KiB).
     pub fn smem_optin(&self) -> Result<u32> {
-        if let Some(most) = crate::vendor::BLOCK_MEMORY {
+        if let Some(most) = crate::vendor::here().block_memory {
             return Ok(most);
         }
         Ok(D::attribute(D::device(self.ordinal)?, Attr::SmemOptin)? as u32)
@@ -96,7 +96,7 @@ impl Dev {
     /// Whether this GPU's machine code has the shapes that fit 64 KiB of shared memory a block (kernels/engine.cu GLYD_BLOCK64: Turing's and an AMD build's), which the
     /// host gives their sizes to. `smem64` is what chooses between kernels, for all the process's GPUs at once.
     pub fn block64(&self) -> bool {
-        crate::vendor::BLOCK_MEMORY.is_some_and(|b| b <= 64 << 10) || self.cc.0 < 8
+        crate::vendor::here().block_memory.is_some_and(|b| b <= 64 << 10) || self.cc.0 < 8
     }
 
     /// Whether GPU `ordinal` runs under Windows' WDDM (the display driver model: the memory it has is the card's and, past that, system memory the driver pages in without an error): on Windows, a
@@ -107,7 +107,7 @@ impl Dev {
 
     /// The compute capability (major, minor) whose choices of layouts and kernels this GPU takes: its own on NVIDIA's.
     pub fn cc_pair(&self) -> (i32, i32) {
-        crate::vendor::like(self.cc)
+        (crate::vendor::here().like)(self.cc)
     }
 
     /// The GPU `ordinal`: its name, compute capability, memory (total and free now) and the driver's CUDA version. A look: the context current on this thread
@@ -227,6 +227,7 @@ impl Dev {
         let dev = D::device(ordinal)?;
         Ok(crate::backend::On {
             gpu: pci_address(ordinal).unwrap_or_else(|| format!("gpu{ordinal}")),
+            vendor: crate::vendor::here().vendor,
             name: D::name(dev)?,
             cc: (D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?),
             driver: D::version()?,
@@ -277,7 +278,7 @@ impl Dev {
         let name = D::name(dev)?;
         let (major, minor, sms, total) =
             (D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?, D::attribute(dev, Attr::Sms)?, D::total_mem(dev)?);
-        crate::vendor::takes(&name, dev)?;
+        (crate::vendor::here().takes)(&name, dev)?;
         let s = D::stream()?;
         // (the package of kernels this GPU takes, and where the driver does not load it the next: src/backend.rs)
         let packages = match only {
@@ -698,7 +699,7 @@ pub fn smem64() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
         let small = |i: i32| D::device(i).and_then(|d| D::attribute(d, Attr::SmemOptin)).is_ok_and(|b| b <= 64 << 10);
-        crate::vendor::BLOCK_MEMORY.is_some_and(|b| b <= 64 << 10)
+        crate::vendor::here().block_memory.is_some_and(|b| b <= 64 << 10)
             || crate::tune!("GLYD_SMEM64").is_some_and(|v| v == "1")
             || (0..D::count().unwrap_or(0)).any(small)
     })

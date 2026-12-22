@@ -25,7 +25,7 @@ Every flag and variable: [REFERENCE.md](REFERENCE.md).
 ```bash
 cargo build --release -p glyd-engine                       # release features: --no-default-features
 NVCC=/usr/local/cuda/bin/nvcc GLYD_ENGINE_ARCHS="89" cargo build --release -p glyd-engine
-GLYD_HIP=1 cargo build --release -p glyd-engine           # AMD RDNA 3/4
+GLYD_HIP=1 cargo build --release -p glyd-engine           # AMD's GPUs alone; GLYD_HIP=also: beside NVIDIA's
 cargo test --release -p glyd-engine                        # host-side tests, no GPU needed
 ```
 

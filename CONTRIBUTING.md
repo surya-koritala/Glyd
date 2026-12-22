@@ -15,7 +15,7 @@ cargo build --release --workspace                      # codec, store, packer, e
 NVCC=/usr/local/cuda/bin/nvcc GLYD_ENGINE_ARCHS="89" \
   cargo build --release -p glyd-engine                 # engine with kernels for one GPU arch (CUDA 12.8+)
 bash gpu/build_lib.sh target/gpu                       # GPU library (libglyd_gpu_cudaN.so): what `foldcheck` compares the engine's kernels with (GLYD_GPU_LIB=PATH); a CUDA build of the engine loads none
-GLYD_HIP=1 cargo build --release -p glyd-engine        # AMD RDNA 3/4 (ROCm hipcc)
+GLYD_HIP=1 cargo build --release -p glyd-engine        # AMD's GPUs alone (ROCm hipcc); GLYD_HIP=also: beside NVIDIA's
 cargo build --release -p starlings-cli                  # cluster: target/release/starlings (Starlings is in the workspace; edition 2024, rustfmt defaults)
 ```
 

@@ -77,7 +77,7 @@ fn the_cpu_backend_plans_in_the_computers_memory() {
     assert_eq!(cpu_fit(&sh, tight, None, 32768).unwrap().context, 4096);
     assert!(cpu_fit(&sh, tight, Some(8192), 32768).is_err());
     let why = cpu_fit(&sh, gib, None, 32768).unwrap_err();
-    assert!(why.contains("on the CPU it needs") && why.contains("kept for the system") && why.contains("are free"), "{why}");
+    assert!(why.contains("it needs ") && why.contains("kept for the system") && why.contains("are free"), "{why}");
     // (a release in f32: four bytes a parameter)
     assert_eq!(cpu_bytes(&Shape { release_bits: 32.0, ..sh.clone() }, 0).0, 4_000_000_000);
     let a = |v: &str| crate::args::Args::from(["run", "m", "--device", v].map(String::from));

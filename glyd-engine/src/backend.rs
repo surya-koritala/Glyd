@@ -1,5 +1,5 @@
-//! The engine's GPU kernels as packages (#160), one for each toolkit and GPU generation (`cuda13-ada`, `cuda12-turing`): which of them a GPU takes, where they are,
-//! and the one that is not here fetched. docs/backends.md is the user's page of it.
+//! The engine's GPU kernels as packages (#160), one for each toolkit and GPU generation (`cuda13-ada`, `cuda12-turing`, `rocm-rdna3`): which of them a GPU takes, where
+//! they are, and the one that is not here fetched. docs/backends.md is the user's page of it.
 //!
 //! A package is data, the machine code of kernels/engine.cu, never a program: nothing in it runs on the computer itself. The full program carries every package
 //! made with it (build.rs, `write_packages`); the core program (GLYD_ENGINE_CORE=1) carries each one's sha256 and none of the kernels, and gets the one its GPU
@@ -11,6 +11,7 @@
 //! kept (`Record`) until the GPUs, the driver or the packages change.
 
 use crate::ffi::{err, Error, Result};
+use crate::plan::Vendor;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -18,12 +19,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// A package made with this program: its name, the toolkit's major version, the compute capabilities its machine code was compiled for (or that of its PTX), the
-/// oldest driver that loads it (the CUDA version it reports), the sha256 and size of its kernels, and the kernels themselves where the program carries them.
+/// A package made with this program: its name, whose GPUs it is for, the toolkit's major version (CUDA's), its machine code by the names the compiler gives each
+/// (`sm_89`, `gfx11-generic`), the GPUs that code runs on as their compute capability's digits (89; AMD's gfx11.0: 110) or those of its PTX, the oldest driver that loads
+/// it (as the driver reports its version), the sha256 and size of its kernels, and the kernels themselves where the program carries them.
 #[derive(Debug)]
 pub struct Made {
     pub name: &'static str,
+    pub vendor: Vendor,
     pub toolkit: &'static str,
+    pub codes: &'static [&'static str],
     pub archs: &'static [u32],
     pub ptx: u32,
     pub driver: i32,
@@ -42,6 +46,16 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const KERNELS: &str = "kernels.fatbin";
 const MANIFEST: &str = "manifest.json";
 
+/// Whether this program has kernels for a vendor's GPUs.
+pub fn makes(v: Vendor) -> bool {
+    MADE.iter().any(|m| m.vendor == v)
+}
+
+/// Whose GPUs the package called `name` is for.
+pub fn vendor_of(name: &str) -> Option<Vendor> {
+    MADE.iter().find(|m| m.name == name).map(|m| m.vendor)
+}
+
 // ---- what a package is worth on a GPU ----------------------------------------------------------------------------------------------------------------------
 
 /// What a package is worth on a GPU: 0 where it cannot run there, and why.
@@ -51,12 +65,25 @@ pub struct Score {
     pub why: String,
 }
 
-/// `m` on a GPU of compute capability `cc` under a driver that reports CUDA `driver`: its own machine code 100, that of an earlier GPU of its generation 50, PTX
-/// the driver compiles when it loads 10, and 5 more where the toolkit is as new as the driver. The highest is the one taken.
-pub fn score(m: &Made, cc: (i32, i32), driver: i32) -> Score {
+/// The kind of GPU in its vendor's words: NVIDIA's compute capability, AMD's gfx number (which the runtime gives as that).
+pub(crate) fn kind(v: Vendor, cc: (i32, i32)) -> String {
+    match v {
+        Vendor::Amd => format!("gfx{}.{}", cc.0, cc.1),
+        _ => format!("compute capability {}.{}", cc.0, cc.1),
+    }
+}
+
+/// `m` on a GPU of vendor `v` and compute capability `cc` under a driver that reports version `driver`: its own machine code 100, that of an earlier GPU of its generation
+/// 50, PTX the driver compiles when it loads 10, and 5 more where the toolkit is as new as the driver. The highest is the one taken.
+pub fn score(m: &Made, v: Vendor, cc: (i32, i32), driver: i32) -> Score {
     let none = |why: String| Score { points: 0, why };
-    if crate::vendor::AMD {
-        return Score { points: 100, why: "this build's own kernels".into() };
+    if m.vendor != v {
+        let of = |v: Vendor| if v == Vendor::Amd { "AMD" } else { "NVIDIA" };
+        return none(format!("it is for {}'s GPUs, and this one is {}'s", of(m.vendor), of(v)));
+    }
+    if driver < m.driver && v == Vendor::Amd {
+        let runs = crate::vendor::of(v).runs;
+        return none(format!("it needs {} or newer, and this computer has {}", runs(m.driver), runs(driver)));
     }
     if driver < m.driver {
         return none(format!(
@@ -72,15 +99,15 @@ pub fn score(m: &Made, cc: (i32, i32), driver: i32) -> Score {
     // (Hopper's code is for the one compute capability: it uses what no later one has)
     let near = m.archs.iter().copied().filter(|&a| a / 10 == gpu / 10 && a < gpu && a != 90).max();
     let (points, why) = if m.archs.contains(&gpu) {
-        (100, format!("machine code for this GPU (sm_{gpu})"))
-    } else if let Some(a) = near {
+        let code = if v == Vendor::Amd { m.codes.join(", ") } else { format!("sm_{gpu}") };
+        (100, format!("machine code for this GPU ({code})"))
+    } else if let Some(a) = near.filter(|_| v == Vendor::Nvidia) {
         (50 + a % 10, format!("machine code of its generation (sm_{a})"))
     } else if m.ptx > 0 && gpu >= m.ptx {
         (10, format!("PTX of compute capability {}.{}, which the driver compiles when it is first loaded", m.ptx / 10, m.ptx % 10))
     } else {
-        let has: Vec<String> = m.archs.iter().map(|a| format!("sm_{a}")).collect();
-        let has = if m.ptx > 0 { format!("PTX of compute capability {}.{}", m.ptx / 10, m.ptx % 10) } else { has.join(" ") };
-        return none(format!("it has {has}, and this GPU is of compute capability {}.{}", cc.0, cc.1));
+        let has = if m.ptx > 0 { format!("PTX of compute capability {}.{}", m.ptx / 10, m.ptx % 10) } else { m.codes.join(" ") };
+        return none(format!("it has {has}, and this GPU is of {}", kind(v, cc)));
     };
     let newest = m.toolkit.parse::<i32>().is_ok_and(|t| t == driver / 1000 || (t == 13 && driver >= 13000));
     Score { points: points + if newest { 5 } else { 0 }, why }
@@ -88,8 +115,8 @@ pub fn score(m: &Made, cc: (i32, i32), driver: i32) -> Score {
 
 /// The packages of `made` a GPU can run, the best first (of the same worth, as they were made), after what the environment names: GLYD_BACKEND=NAME that one
 /// alone, GLYD_ENGINE_CUDA=12 those of CUDA 12 where there is one.
-pub fn ranked<'a>(made: &'a [Made], cc: (i32, i32), driver: i32, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<(&'a Made, Score)>> {
-    let mut v: Vec<(&Made, Score)> = made.iter().map(|m| (m, score(m, cc, driver))).filter(|(_, s)| s.points > 0).collect();
+pub fn ranked<'a>(made: &'a [Made], of: Vendor, cc: (i32, i32), driver: i32, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<(&'a Made, Score)>> {
+    let mut v: Vec<(&Made, Score)> = made.iter().map(|m| (m, score(m, of, cc, driver))).filter(|(_, s)| s.points > 0).collect();
     v.sort_by_key(|(_, s)| std::cmp::Reverse(s.points));
     if let Some(name) = env("GLYD_BACKEND").map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
         let Some(m) = made.iter().find(|m| m.name == name) else {
@@ -101,7 +128,7 @@ pub fn ranked<'a>(made: &'a [Made], cc: (i32, i32), driver: i32, env: &dyn Fn(&s
         };
         v.retain(|(x, _)| x.name == name);
         if v.is_empty() {
-            return err(format!("GLYD_BACKEND={name} does not run on this GPU: {}", score(m, cc, driver).why));
+            return err(format!("GLYD_BACKEND={name} does not run on this GPU: {}", score(m, of, cc, driver).why));
         }
     } else if env("GLYD_ENGINE_CUDA").is_some_and(|c| c.trim() == "12") && v.iter().any(|(m, _)| m.toolkit == "12") {
         v.retain(|(m, _)| m.toolkit == "12");
@@ -202,9 +229,9 @@ pub fn manifest(m: &Made) -> Value {
         "name": m.name,
         "version": VERSION,
         "platform": platform(),
-        "vendor": if m.toolkit.is_empty() { "amd" } else { "nvidia" },
+        "vendor": if m.vendor == Vendor::Amd { "amd" } else { "nvidia" },
         "toolkit": m.toolkit,
-        "machine_code": m.archs.iter().map(|a| format!("sm_{a}")).collect::<Vec<_>>(),
+        "machine_code": m.codes,
         "ptx": (m.ptx > 0).then(|| format!("compute_{}", m.ptx)),
         "driver_min": m.driver,
         "sources": SOURCES,
@@ -638,6 +665,7 @@ fn keep(file: &Path, change: impl FnOnce(&mut Value)) {
 #[derive(Clone, Debug)]
 pub struct On {
     pub gpu: String,
+    pub vendor: Vendor,
     pub name: String,
     pub cc: (i32, i32),
     pub driver: i32,
@@ -649,10 +677,10 @@ pub fn kernels(on: &On) -> Result<Vec<(&'static Made, &'static [u8])>> {
     if MADE.is_empty() {
         return Ok(Vec::new());
     }
-    let ranked = ranked(MADE, on.cc, on.driver, &|k| std::env::var(k).ok())?;
+    let ranked = ranked(MADE, on.vendor, on.cc, on.driver, &|k| std::env::var(k).ok())?;
     let Some((best, _)) = ranked.first() else {
-        let why = MADE.iter().map(|m| format!("{}: {}", m.name, score(m, on.cc, on.driver).why)).collect::<Vec<_>>().join("; ");
-        return err(format!("none of this Glyd's kernels run on {} (compute capability {}.{}): {why}", on.name, on.cc.0, on.cc.1));
+        let why = MADE.iter().map(|m| format!("{}: {}", m.name, score(m, on.vendor, on.cc, on.driver).why)).collect::<Vec<_>>().join("; ");
+        return err(format!("none of this Glyd's kernels run on {} ({}): {why}", on.name, kind(on.vendor, on.cc)));
     };
     if place(best) == Place::Absent {
         // (one of less worth that is here does where the best cannot be fetched)
@@ -782,7 +810,7 @@ pub fn stands_back(model: &str) -> Option<Again> {
 /// The package this program takes on the first GPU here (what a model's server that has just failed ran), by what the driver says alone; None with no GPU.
 pub fn now_chosen() -> Option<String> {
     let on = crate::dev::Dev::seen(0).ok()?;
-    let ranked = ranked(MADE, on.cc, on.driver, &|k| std::env::var(k).ok()).ok()?;
+    let ranked = ranked(MADE, on.vendor, on.cc, on.driver, &|k| std::env::var(k).ok()).ok()?;
     let r = Record::read(&state_of(&state_file())["found"][&on.gpu]);
     let by_record = r.and_then(|r| r.chosen.into_iter().find(|(g, _)| *g == on.gpu)).map(|(_, n)| n).filter(|n| ranked.iter().any(|(m, _)| m.name == n));
     by_record.or_else(|| ranked.first().map(|(m, _)| m.name.to_string()))
@@ -795,7 +823,7 @@ pub fn ready() -> Result<()> {
     }
     for i in 0..crate::dev::Dev::count().unwrap_or(0) {
         let on = crate::dev::Dev::seen(i)?;
-        let ranked = ranked(MADE, on.cc, on.driver, &|k| std::env::var(k).ok())?;
+        let ranked = ranked(MADE, on.vendor, on.cc, on.driver, &|k| std::env::var(k).ok())?;
         if ranked.iter().all(|(m, _)| place(m) == Place::Absent) {
             if let Some((m, _)) = ranked.first() {
                 fetch(m, &|line| eprintln!("glyd service: {line}"))?;
@@ -870,7 +898,7 @@ fn probe(m: &'static Made, pass: Pass) -> Result<Vec<Said>> {
     let mut v = Vec::new();
     for i in 0..crate::dev::Dev::count()? {
         let on = crate::dev::Dev::seen(i)?;
-        let s = score(m, on.cc, on.driver);
+        let s = score(m, on.vendor, on.cc, on.driver);
         let (mut points, mut why) = (s.points, s.why);
         if pass == Pass::Full && points > 0 {
             match runs(i, m) {
@@ -947,7 +975,7 @@ impl Listed {
                 .zip(&self.found.rows)
                 .filter(|(m, _)| taken.is_none_or(|c| c.2 != m.name))
                 .filter_map(|(m, r)| {
-                    let s = score(m, on.cc, on.driver);
+                    let s = score(m, on.vendor, on.cc, on.driver);
                     let bad = r.full.as_ref().and_then(Answer::trouble).or_else(|| r.quick.as_ref().and_then(Answer::trouble));
                     match bad {
                         Some(why) => Some(format!("{} not used: {why}", m.name)),
@@ -972,7 +1000,7 @@ impl Listed {
         for on in &self.gpus {
             let taken = self.found.chosen.iter().find(|(g, ..)| *g == on.gpu).map(|c| c.2.as_str());
             if !one || all {
-                out.push(format!("{} ({}, compute capability {}.{}):", on.name, on.gpu, on.cc.0, on.cc.1));
+                out.push(format!("{} ({}, {}):", on.name, on.gpu, kind(on.vendor, on.cc)));
             }
             let mut rows: Vec<(u32, String)> = Vec::new();
             for (m, r) in MADE.iter().zip(&self.found.rows) {
@@ -983,7 +1011,7 @@ impl Listed {
                     }
                     Some(other) => (0, other.trouble().unwrap_or_default()),
                     None => {
-                        let s = score(m, on.cc, on.driver);
+                        let s = score(m, on.vendor, on.cc, on.driver);
                         (s.points, s.why)
                     }
                 };
@@ -1073,7 +1101,7 @@ fn asked(a: &crate::args::Args) -> std::result::Result<(), String> {
                 if CORE { ", one package for each kind of GPU" } else { ", all in the program" }
             );
             if l.gpus.is_empty() {
-                println!("  no NVIDIA GPU here (glyd doctor says why)");
+                println!("  no {}GPU here (glyd doctor says why)", if makes(Vendor::Amd) { "" } else { "NVIDIA " });
             }
             for line in l.lines(true) {
                 println!("{line}");
@@ -1092,15 +1120,15 @@ fn asked(a: &crate::args::Args) -> std::result::Result<(), String> {
             } else if names.is_empty() {
                 let gpus: Vec<On> = (0..crate::dev::Dev::count().unwrap_or(0)).filter_map(|i| crate::dev::Dev::seen(i).ok()).collect();
                 if gpus.is_empty() {
-                    println!("No NVIDIA GPU here: there are no kernels to fetch (glyd doctor says what is found).");
+                    println!("No GPU here that this Glyd has kernels for: there are none to fetch (glyd doctor says what is found).");
                     return Ok(());
                 }
                 let mut v: Vec<&'static Made> = Vec::new();
                 for on in &gpus {
-                    match ranked(MADE, on.cc, on.driver, &|k| std::env::var(k).ok()).map_err(|e| e.msg)?.first() {
+                    match ranked(MADE, on.vendor, on.cc, on.driver, &|k| std::env::var(k).ok()).map_err(|e| e.msg)?.first() {
                         Some((m, _)) if !v.iter().any(|x| x.name == m.name) => v.push(m),
                         Some(_) => {}
-                        None => println!("None of this Glyd's kernels run on {} (compute capability {}.{}).", on.name, on.cc.0, on.cc.1),
+                        None => println!("None of this Glyd's kernels run on {} ({}).", on.name, kind(on.vendor, on.cc)),
                     }
                 }
                 v
@@ -1178,8 +1206,19 @@ mod tests {
     use super::*;
 
     const fn made(name: &'static str, toolkit: &'static str, archs: &'static [u32], ptx: u32, driver: i32) -> Made {
-        Made { name, toolkit, archs, ptx, driver, sha256: "0000000000000000aa", size: 4, image: &[] }
+        // (what each is named by its compiler matters to the words alone: `score`'s test has two)
+        let codes: &[&str] = match archs {
+            [75] => &["sm_75"],
+            [90] => &["sm_90"],
+            _ => &[],
+        };
+        Made { name, vendor: Vendor::Nvidia, toolkit, codes, archs, ptx, driver, sha256: "0000000000000000aa", size: 4, image: &[] }
     }
+
+    const fn amd(name: &'static str, codes: &'static [&'static str], archs: &'static [u32]) -> Made {
+        Made { name, vendor: Vendor::Amd, toolkit: "", codes, archs, ptx: 0, driver: 60_400_000, sha256: "0000000000000000bb", size: 4, image: &[] }
+    }
+    const NV: Vendor = Vendor::Nvidia;
 
     /// The packages a release makes.
     static RELEASE: &[Made] = &[
@@ -1195,6 +1234,10 @@ mod tests {
         made("cuda12-hopper", "12", &[90], 0, 12020),
         made("cuda12-blackwell", "12", &[100, 120], 0, 12080),
         made("cuda12-newer", "12", &[], 89, 12020),
+        amd("rocm-rdna3", &["gfx11-generic"], &[110, 115]),
+        amd("rocm-rdna4", &["gfx12-generic"], &[120]),
+        amd("rocm-cdna3", &["gfx942"], &[94]),
+        amd("rocm-cdna4", &["gfx950"], &[95]),
     ];
 
     fn none(_: &str) -> Option<String> {
@@ -1202,7 +1245,7 @@ mod tests {
     }
 
     fn first(cc: (i32, i32), driver: i32) -> Option<&'static str> {
-        ranked(RELEASE, cc, driver, &none).unwrap().first().map(|(m, _)| m.name)
+        ranked(RELEASE, NV, cc, driver, &none).unwrap().first().map(|(m, _)| m.name)
     }
 
     /// Each GPU takes its own generation's machine code, of the toolkit its driver is as new as; a GPU newer than all of them the PTX; an older one nothing.
@@ -1230,10 +1273,28 @@ mod tests {
         assert_eq!((first((7, 0), 13000), first((6, 1), 13000), first((8, 9), 12000)), (None, None, None));
         // (a later toolkit's driver runs the newest there is)
         assert_eq!(first((8, 9), 14000), Some("cuda13-ada"));
-        let s = score(&RELEASE[2], (8, 9), 12040);
+        let s = score(&RELEASE[2], NV, (8, 9), 12040);
         assert_eq!((s.points, s.why.contains("CUDA 13.0 (the 580 series) or newer, and this one reports CUDA 12.4")), (0, true), "{}", s.why);
-        let s = score(&RELEASE[0], (8, 9), 13000);
+        let s = score(&RELEASE[0], NV, (8, 9), 13000);
         assert_eq!((s.points, s.why.as_str()), (0, "it has sm_75, and this GPU is of compute capability 8.9"));
+    }
+
+    /// AMD's GPUs take their own generation's package and none of NVIDIA's, whose compute capabilities they share numbers with (gfx9.0: Hopper's 9.0; gfx10.0 and
+    /// gfx12.0: Blackwell's), and NVIDIA's none of AMD's; a GPU with no package and a runtime too old for one are refused in AMD's words.
+    #[test]
+    fn a_vendors_gpus_take_its_own_packages_alone() {
+        let on = |cc, driver| ranked(RELEASE, Vendor::Amd, cc, driver, &none).unwrap().iter().map(|(m, _)| m.name).collect::<Vec<_>>();
+        for (cc, name) in [((11, 0), "rocm-rdna3"), ((11, 5), "rocm-rdna3"), ((12, 0), "rocm-rdna4"), ((9, 4), "rocm-cdna3"), ((9, 5), "rocm-cdna4")] {
+            assert_eq!(on(cc, 70_253_211), [name], "{cc:?}");
+        }
+        assert!(on((9, 0), 70_253_211).is_empty() && on((10, 3), 70_253_211).is_empty() && on((11, 0), 60_342_131).is_empty());
+        let why = |i: usize, v, cc, driver| score(&RELEASE[i], v, cc, driver).why;
+        assert_eq!(RELEASE[12].name, "rocm-rdna3");
+        assert_eq!(why(12, Vendor::Amd, (11, 0), 70_253_211), "machine code for this GPU (gfx11-generic)");
+        assert_eq!(why(12, Vendor::Amd, (12, 0), 70_253_211), "it has gfx11-generic, and this GPU is of gfx12.0");
+        assert_eq!(why(12, Vendor::Amd, (11, 0), 60_342_131), "it needs ROCm 6.4 or newer, and this computer has ROCm 6.3");
+        assert_eq!(why(12, NV, (12, 0), 13000), "it is for AMD's GPUs, and this one is NVIDIA's");
+        assert_eq!(why(4, Vendor::Amd, (12, 0), 70_253_211), "it is for NVIDIA's GPUs, and this one is AMD's");
     }
 
     /// GLYD_BACKEND names one package, refused in words where it does not run or is none of this program's; GLYD_ENGINE_CUDA=12 keeps to CUDA 12's.
@@ -1241,15 +1302,15 @@ mod tests {
     fn the_environment_names_a_package() {
         let with = |k: &'static str, v: &'static str| move |x: &str| (x == k).then(|| v.to_string());
         let names = |r: Result<Vec<(&'static Made, Score)>>| r.map(|v| v.iter().map(|(m, _)| m.name).collect::<Vec<_>>()).map_err(|e| e.msg);
-        assert_eq!(names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_BACKEND", " cuda12-ada "))), Ok(vec!["cuda12-ada"]));
-        assert_eq!(names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_ENGINE_CUDA", "12"))), Ok(vec!["cuda12-ada", "cuda12-ampere", "cuda12-newer"]));
+        assert_eq!(names(ranked(RELEASE, NV, (8, 9), 13000, &with("GLYD_BACKEND", " cuda12-ada "))), Ok(vec!["cuda12-ada"]));
+        assert_eq!(names(ranked(RELEASE, NV, (8, 9), 13000, &with("GLYD_ENGINE_CUDA", "12"))), Ok(vec!["cuda12-ada", "cuda12-ampere", "cuda12-newer"]));
         assert_eq!(
-            names(ranked(RELEASE, (8, 9), 13000, &none)),
+            names(ranked(RELEASE, NV, (8, 9), 13000, &none)),
             Ok(vec!["cuda13-ada", "cuda12-ada", "cuda13-ampere", "cuda12-ampere", "cuda13-newer", "cuda12-newer"])
         );
-        let e = names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_BACKEND", "cuda13-hopper"))).unwrap_err();
+        let e = names(ranked(RELEASE, NV, (8, 9), 13000, &with("GLYD_BACKEND", "cuda13-hopper"))).unwrap_err();
         assert!(e.contains("GLYD_BACKEND=cuda13-hopper does not run on this GPU: it has sm_90"), "{e}");
-        let e = names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_BACKEND", "rocm"))).unwrap_err();
+        let e = names(ranked(RELEASE, NV, (8, 9), 13000, &with("GLYD_BACKEND", "rocm"))).unwrap_err();
         assert!(e.contains("no such package of kernels; it has cuda13-turing, cuda13-ampere"), "{e}");
     }
 
@@ -1277,7 +1338,9 @@ mod tests {
     fn leaked(name: &'static str, kernels: &'static [u8]) -> Made {
         Made {
             name,
+            vendor: NV,
             toolkit: "13",
+            codes: &["sm_89"],
             archs: &[89],
             ptx: 0,
             driver: 13000,
