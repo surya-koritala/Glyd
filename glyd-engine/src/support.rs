@@ -873,7 +873,7 @@ pub static MLX: [MlxForms; 38] = {
 
 /// The guide's words for a family whose MLX checkpoints ran decoded, and as stored.
 const MLX_RUN: &str = "loads; run on an Apple M4, its logits MLX's own within 1.5% of the largest";
-const MLX_NATIVE: &str = "runs on a Mac's GPU as stored (an Apple M1 Max), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest";
+const MLX_NATIVE: &str = "runs on a Mac's GPU as stored (an Apple M1 Max and an M4), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest";
 
 impl MlxForms {
     /// The column's words for the family.
