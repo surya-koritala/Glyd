@@ -355,6 +355,65 @@ fn generation_plain(src: &str) -> String {
     out
 }
 
+/// The filter each value a namespace is given goes through (`held_apart`), and how deep such a value may nest.
+const HELD: &str = "glyd_held";
+const HELD_DEPTH: usize = 200;
+
+/// A template whose namespaces cannot hold a namespace: the value of each `{% set NS.NAME = VALUE %}` goes through the filter `HELD` (`held`). A namespace that
+/// holds itself (`{% set ns.x = [ns] %}`) has no end, and the template engine's printing of it takes the thread's whole stack, and the process with it. The tags
+/// are read by the engine's own tokenizer; a source it does not read is left as it is, for its own error.
+fn held_apart(src: &str) -> String {
+    use minijinja::machinery::{tokenize, Token};
+    let (mut out, mut done) = (String::with_capacity(src.len()), 0);
+    // (in a `set` tag: whether its target has a dot, and where its value starts)
+    let (mut opened, mut set): (bool, Option<(bool, Option<usize>)>) = (false, None);
+    for token in tokenize(src, false, Default::default()) {
+        let Ok((token, at)) = token else { return src.to_string() };
+        match (&token, &mut set) {
+            (Token::Ident("set"), None) if opened => set = Some((false, None)),
+            (Token::Dot, Some((dotted, None))) => *dotted = true,
+            // (`{% set ns.x | filter(a=1) %}`: a block's text, which is a string)
+            (Token::Pipe, Some((_, None))) => set = None,
+            (Token::Assign, Some((_, value @ None))) => *value = Some(at.end_offset as usize),
+            (Token::BlockEnd, Some((true, Some(from)))) => {
+                let end = at.start_offset as usize;
+                out.push_str(&src[done..*from]);
+                out.push_str(&format!(" ({})|{HELD} ", &src[*from..end]));
+                done = end;
+                set = None;
+            }
+            (Token::BlockEnd, _) => set = None,
+            _ => {}
+        }
+        opened = matches!(token, Token::BlockStart);
+    }
+    out + &src[done..]
+}
+
+/// The value `v`, which a namespace is given: refused where a namespace is in it, at any depth, or where it nests past `HELD_DEPTH` (`{% set ns.x = [ns.x] %}` in
+/// a loop: printed or dropped, a level of it is a frame of the stack).
+fn held(state: &minijinja::State, v: Value) -> std::result::Result<Value, minijinja::Error> {
+    let no = |m: String| Err(minijinja::Error::new(ErrorKind::InvalidOperation, m));
+    let mut left = vec![(v.clone(), 0)];
+    while let Some((x, depth)) = left.pop() {
+        let Some(o) = x.as_object() else { continue };
+        if o.type_name().ends_with("::Namespace") {
+            return no("a namespace is given a value that holds a namespace, and could hold itself".to_string());
+        }
+        if depth >= HELD_DEPTH {
+            return no(format!("a namespace is given a value nested more than {HELD_DEPTH} deep"));
+        }
+        let before = left.len();
+        match o.try_iter_pairs().filter(|_| x.kind() == minijinja::value::ValueKind::Map) {
+            Some(p) => left.extend(p.map(|(_, x)| (x, depth + 1))),
+            None => left.extend(o.try_iter().into_iter().flatten().map(|x| (x, depth + 1))),
+        }
+        // (an item costs what the template engine's own filters charge for one, of the render's `TEMPLATE_FUEL`)
+        state.consume_fuel(1 + (left.len() - before) as u64 / 2)?;
+    }
+    Ok(v)
+}
+
 /// Where a release whose chat format is code (its tokenizer's own, Qwen4's `encoding_qwen4.py`) keeps the Jinja template it gives other engines, beside
 /// the files at its top: the same text as its code writes (`qwen4_chat` makes the token ids its code makes of it).
 pub const COMPAT_TEMPLATE: &str = "tokenizer-compat/chat_template.jinja";
@@ -476,6 +535,7 @@ impl Chat {
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         // Python's `iterable` test: none is not one (minijinja iterates none as an empty sequence), and a template may ask `tools is iterable and tools | length > 0` of its `tools = none`
         env.add_test("iterable", |v: Value| !v.is_none() && v.try_iter().is_ok());
+        env.add_filter(HELD, held);
         env.add_function("raise_exception", |msg: String| -> std::result::Result<String, minijinja::Error> {
             Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
         });
@@ -516,7 +576,7 @@ impl Chat {
             }
             Ok(Value::from(s))
         });
-        env.add_template_owned("chat", generation_plain(src)).map_err(|e| Error(format!("the chat template: {e}")))?;
+        env.add_template_owned("chat", held_apart(&generation_plain(src))).map_err(|e| Error(format!("the chat template: {e}")))?;
         Ok(Chat {
             env,
             src: src.to_string(),
@@ -1392,6 +1452,37 @@ mod tests {
 
     /// A template of the Qwen3 kind: a system turn, the turns, thinking closed for the answers after the last question, the generation prompt.
     const SMALL: &str = "{%- for message in messages %}\n    {%- if message.role == 'system' and loop.first %}\n        {{- '<|im_start|>system\\n' + message.content + '<|im_end|>\\n' }}\n    {%- elif message.role == 'user' %}\n        {{- '<|im_start|>user\\n' + message.content + '<|im_end|>\\n' }}\n    {%- else %}\n        {{- '<|im_start|>assistant\\n' + message.content.strip('\\n') + '<|im_end|>\\n' }}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is defined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- endif %}\n{%- endif %}";
+
+    /// A template's namespace that holds itself, or nests without end, is an error where it is made (its printing took the thread's stack and the process); a macro
+    /// that calls itself without end is one too; and what the templates of models give their namespaces is given as it was.
+    #[test]
+    fn a_template_without_end_is_refused() {
+        let on_half = |src: &str| {
+            let c = Chat::from_template(src).unwrap();
+            let run = move || c.render(&[Message::new("user", "hi")], false, None).map_err(|e| e.to_string());
+            std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap()
+        };
+        for (value, print) in
+            [("ns", "{{ ns }}"), ("(ns,)", "{{ ns }}"), ("[{'a': ns}]", "{{ ns ~ '' }}"), ("1, ns", "{{ ns | string }}"), ("[ns] if ns else 2", "{{ [ns] }}")]
+        {
+            let e = on_half(&format!("{{% set ns = namespace(x=0) %}}{{%- set ns.x = {value} -%}}{print}")).unwrap_err();
+            assert!(e.contains("holds a namespace"), "{value}: {e}");
+        }
+        let e = on_half("{% set ns = namespace(x=0) %}{% for i in range(100000) %}{% set ns.x = [ns.x] %}{% endfor %}{{ ns }}").unwrap_err();
+        assert!(e.contains("deep"), "{e}");
+        let e = on_half("{% macro f(x) %}{{ f(x) | trim }}{% endmacro %}{{ f(1) }}").unwrap_err();
+        assert!(e.contains("recursion"), "{e}");
+        // (a tag's text in a comment, a string or raw text is no tag; a value over a string that ends a tag; the whitespace of each form)
+        for (src, want) in [
+            ("{% set ns = namespace(a='') %}[ {%- set ns.a = 'x %}' ~ messages[0]['content'] -%} ]{{ ns.a }}", "[]x %}hi"),
+            ("{% set ns = namespace(a=0, b=0) %}{% set ns.a, ns.b = 1, [2, 3] %}{{ ns.a }}{{ ns.b }}", "1[2, 3]"),
+            ("{% set ns = namespace(a=0) %}{# {% set ns.a = 1 %} #}{% raw %}{% set ns.a = 2 %}{% endraw %}{{ '{% set ns.a = 3 %}' }}{{ ns.a }}", "{% set ns.a = 2 %}{% set ns.a = 3 %}0"),
+            ("{% set ns = namespace(a=0) %}{% set ns.a | tojson(indent=2) %}abc{% endset %}{{ ns.a }}", "\"abc\""),
+            ("{% set ns = namespace(a=0) %}{% set ns.a = missing %}{% set ns.b = {'k': messages} if messages else none %}{{ ns.a is defined }}{{ ns.b.k[0].role }}", "Falseuser"),
+        ] {
+            assert_eq!(on_half(src).as_deref(), Ok(want), "{src}");
+        }
+    }
 
     /// A template that loops without end in all but name runs out of fuel and is an error (it held the process for minutes), and one of a big conversation still renders.
     /// What each family's own chat template writes to end an assistant's turn (the fixtures the repository holds, and Kimi-K3's built in): the mark a
