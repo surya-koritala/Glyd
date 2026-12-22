@@ -4,3 +4,4 @@
 
 ### Fixed
 - The Helm chart's default image was 0.40.0's; it is this release's, and a check holds the two together.
+- `glyd_cache_config_info` said the number of slots as the cache's blocks where a model's sequences are slots (4, for a cache of 2,048 blocks), so a router that sizes its index of a server's cache by it kept 4 blocks of each: it says the blocks.

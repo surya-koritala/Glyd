@@ -339,6 +339,8 @@ pub struct Figures {
     /// The cache's pages: all, and those a running sequence holds (set by the scheduler each round; 0 where the engine has no paged cache).
     pub kv_pages: AtomicU64,
     pub kv_pages_held: AtomicU64,
+    /// The blocks of `kv::PAGE` tokens the whole cache holds: its pages, or its rooms' together where a sequence has a room of its own.
+    pub kv_blocks: AtomicU64,
     /// The host tier of KV pages (src/kv_host.rs): its limit, what it holds and what it has done, set by the scheduler each round; why it is off where it was asked for.
     pub kv_host: crate::kv_host::Gauges,
     /// The prompt tokens of the requests an engine with no scheduler ran (the scheduler counts its own, the context's `sched`).
@@ -377,6 +379,7 @@ impl Figures {
             requests: [const { AtomicU64::new(0) }; 6],
             refused: Mutex::new(BTreeMap::new()),
             kv_pages: AtomicU64::new(0),
+            kv_blocks: AtomicU64::new(0),
             kv_pages_held: AtomicU64::new(0),
             kv_host: crate::kv_host::Gauges::new(),
             prompt_tokens: AtomicU64::new(0),
@@ -1440,13 +1443,13 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         family(&mut o, "glyd_kv_cache_pages", "gauge", "Pages of the KV cache.", &one(pages));
         family(&mut o, "glyd_kv_cache_pages_used", "gauge", "Pages of the KV cache that running sequences hold.", &one(held));
         family(&mut o, "glyd_kv_cache_usage_ratio", "gauge", "Used pages of the KV cache over all of them (0 to 1).", &one(held as f64 / pages as f64));
-        // (#203: what an endpoint picker sizes its prefix index by, in the shape of vLLM's vllm:cache_config_info: a page's tokens and the pages, as labels)
+        // (#203: what an endpoint picker sizes its prefix index by, in the shape of vLLM's vllm:cache_config_info: a block's tokens and the blocks, as labels)
         family(
             &mut o,
             "glyd_cache_config_info",
             "gauge",
-            "The KV cache's shape for a router's prefix index: block_size, the tokens a page holds; num_gpu_blocks, its pages.",
-            &[(format!("{{block_size=\"{}\",num_gpu_blocks=\"{pages}\"}}", crate::kv::PAGE), "1".to_string())],
+            "The KV cache's shape for a router's prefix index: block_size, a block's tokens; num_gpu_blocks, the blocks the whole cache holds.",
+            &[(format!("{{block_size=\"{}\",num_gpu_blocks=\"{}\"}}", crate::kv::PAGE, f.kv_blocks.load(Relaxed)), "1".to_string())],
         );
     }
     // (the caches' sizes, where the step says them, and how many more sequences fit now: #589)
@@ -1719,6 +1722,7 @@ mod tests {
         figures().ttft.observe(0.2);
         figures().token_gap.observe(0.01);
         figures().kv_pages.store(100, Relaxed);
+        figures().kv_blocks.store(2048, Relaxed);
         figures().kv_pages_held.store(25, Relaxed);
         let text = render(&State { model: "Qwen/Qwen3-8B", ready: true, life: &life, engine: true });
         for name in [
@@ -1765,7 +1769,7 @@ mod tests {
             render(&State { model: "m", ready: true, life: &life, engine: true }).contains("glyd_requests_refused_total{code=\"503\",reason=\"draining\"} ")
         );
         // (#203: the cache's shape for a router's prefix index, and the host tier's room in tokens once it holds a block to size it by)
-        assert!(text.contains("glyd_cache_config_info{block_size=\"16\",num_gpu_blocks=\"100\"} 1\n"), "{text}");
+        assert!(text.contains("glyd_cache_config_info{block_size=\"16\",num_gpu_blocks=\"2048\"} 1\n"), "{text}");
         let h = &figures().kv_host;
         let before = (h.limit.load(Relaxed), h.held.load(Relaxed), h.blocks.load(Relaxed));
         (h.limit.store(1 << 30, Relaxed), h.held.store(8 << 20, Relaxed), h.blocks.store(4, Relaxed));

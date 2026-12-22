@@ -2133,7 +2133,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                     }
                     if !open.is_empty() {
                         ui.borrow_mut().line(&format!(
-                            "Note: {} has no authentication (ZeroMQ's, as vLLM's): whoever reaches it reads the tokens of every prompt in the cache. Keep it on \
+                            "Note: no authentication on {} (ZeroMQ's, as vLLM's): whoever reaches it reads the tokens of every prompt in the cache. Keep it on \
                              a network only the router is on.",
                             open.join(" and ")
                         ));
