@@ -95,7 +95,7 @@ grep -q "were answered by an earlier run" "$tmp/b2.log" || { cat "$tmp/b2.log"; 
 echo "ci_batch: stopped by SIGTERM with $first of 1500 lines written, killed with $second"
 "$E" batch "$M" "$tmp/big" "$tmp/b.jsonl" --ctx 4096 --users 4 2> "$tmp/b3.log"
 code=$?
-[ "$code" = 0 ] || { cat "$tmp/b3.log"; fail "2: the last run's exit status $code"; }
+[ "$code" = 0 ] || { cat "$tmp/b3.log"; head -5 "$tmp/b.errors.jsonl" | cut -c1-600; fail "2: the last run's exit status $code"; }
 grep -q "were answered by an earlier run" "$tmp/b3.log" || { cat "$tmp/b3.log"; fail "2: the last run did not go on from the others"; }
 check "$tmp/big" "$tmp/b.jsonl" "$tmp/b.errors.jsonl" "" || fail "2: the answers after two stops"
 

@@ -1,0 +1,1 @@
+- Fixed: `glyd batch` stopped by SIGTERM could write a request as failed that its closing server had only refused (503) at that moment, and the next run then left it out. Such a request is now in neither file, and the next run sends it.
