@@ -337,7 +337,7 @@ impl Hub {
                 let plain_through_proxy = !to.0 && proxied;
                 if plain_through_proxy && self.token.is_some() && !TOKEN_HELD_SAID.swap(true, Ordering::Relaxed) {
                     eprintln!(
-                        "glyd: the Hugging Face token is not sent: {} is plain http and is asked through a proxy, which would read it (an https address for the mirror, or its host in NO_PROXY, sends it)",
+                        "glyd: the token is not sent to {}: it is plain http and is asked through a proxy, which would read the token (an https address, or its host in NO_PROXY, sends it)",
                         crate::net::shown(&self.endpoint)
                     );
                 }

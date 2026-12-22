@@ -601,7 +601,13 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         let why = if cuda_seen { "the NVIDIA GPU here is used" } else { "no AMD GPU was found" };
         check("backend-rocm", "backend ROCm", Status::Note, format!("not used: this program has kernels for AMD GPUs too, and {why}"), None)
     } else {
-        check("backend-rocm", "backend ROCm", Status::Note, "not in this build (a development build with GLYD_HIP=1 runs AMD GPUs: ROADMAP V1)", None)
+        check(
+            "backend-rocm",
+            "backend ROCm",
+            Status::Note,
+            "not in this build: the releases have kernels for NVIDIA's GPUs only so far (AMD's are built from source: docs/backends.md)",
+            None,
+        )
     });
     let metal = match (f.os == "macos", &f.apple) {
         (true, Some(g)) => format!(
@@ -668,7 +674,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     if !f.topology.is_empty() {
         let slow = f.topology.slow_links();
         let fix = (!slow.is_empty()).then(|| {
-            format!("A GPU's link runs below what the slot and the card allow ({}): reseat the card or move it to a full-width slot; weights load and spill slower over it", slow.join("; "))
+            format!("A GPU's link runs below what the slot and the card allow ({}): weights load and spill slower over it. Reseat the card or move it to a full-width slot; on a rented or virtual machine the link is its host's", slow.join("; "))
         });
         v.push(check("topology", "links", if slow.is_empty() { Status::Ok } else { Status::Note }, f.topology.words(), fix.as_deref()));
     }

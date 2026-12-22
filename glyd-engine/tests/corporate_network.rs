@@ -429,7 +429,7 @@ fn the_token_does_not_go_in_plain_http_through_a_proxy() {
     let env = vec![("HTTP_PROXY", proxy_address(&p)), ("HF_ENDPOINT", format!("http://{HUB_HOST}")), ("HF_TOKEN", TOKEN.to_string())];
     let (ok, printed) = glyd(&d, &["pull", REPO], &env);
     assert!(ok, "{printed}");
-    assert!(printed.contains("the Hugging Face token is not sent"), "{printed}");
+    assert!(printed.contains("the token is not sent to"), "{printed}");
     no_secrets(&printed);
     let asked = h.asked.lock().unwrap();
     assert!(!asked.is_empty() && asked.iter().all(|(_, auth)| auth.is_none()), "{asked:?}");
