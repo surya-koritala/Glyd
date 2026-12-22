@@ -65,11 +65,7 @@ impl FileExt for std::fs::File {
 
 /// The user's home folder: $HOME (on Windows, where it is seldom set, %USERPROFILE%); empty where neither is set.
 pub fn home() -> std::ffi::OsString {
-    #[cfg(windows)]
-    if std::env::var_os("HOME").filter(|v| !v.is_empty()).is_none() {
-        return std::env::var_os("USERPROFILE").unwrap_or_default();
-    }
-    std::env::var_os("HOME").unwrap_or_default()
+    glyd_gpu::save::home()
 }
 
 /// `p` as a line a user reads says it: a path under the home folder with `~` for that folder (`~/.cache/glyd/engine`), so that a line pasted into an issue

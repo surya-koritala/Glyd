@@ -134,12 +134,7 @@ pub const STOPPED: &str = "the download was stopped";
 
 /// The cache directory as huggingface_hub names it: $HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub.
 pub fn hub_cache() -> PathBuf {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(p) = var("HF_HUB_CACHE").or_else(|| var("HUGGINGFACE_HUB_CACHE")) {
-        return p;
-    }
-    let home = var("HF_HOME").unwrap_or_else(|| var("XDG_CACHE_HOME").unwrap_or_else(|| Path::new(&crate::os::home()).join(".cache")).join("huggingface"));
-    home.join("hub")
+    glyd_gpu::save::hub_cache()
 }
 
 /// Whether the note of a token that was not sent (`Hub::token_goes`) has been said.
