@@ -78,6 +78,10 @@ tokio = { version = "1", default-features = false, features = ["rt", "io-util", 
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "crypto"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 
+[build-dependencies]
+# (the sha256 of each package of kernels: build.rs, write_packages)
+sha2 = "0.11"
+
 [[bin]]
 name = "glyd-engine"
 path = "src/main.rs"

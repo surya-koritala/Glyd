@@ -147,6 +147,9 @@ pub struct Facts {
     pub topology: crate::topology::Topology,
     /// The Mac's GPU as Metal says it (`runtime::metal::probe`); None elsewhere.
     pub apple: Option<crate::runtime::metal::AppleGpu>,
+    /// The packages of GPU kernels asked in processes of their own (`backend::Listed::doctor`): for each GPU whether one runs there, and what each is worth.
+    /// Empty: no GPU, or a build with no packages to ask.
+    pub kernels: Vec<(bool, String)>,
 }
 
 fn dir_of(p: &Path) -> Dir {
@@ -256,6 +259,8 @@ impl Facts {
             }
         };
         let network = Network::probe(h.endpoint());
+        let kernels =
+            if gpus.as_ref().is_ok_and(|all| !all.is_empty()) { crate::backend::listed().map(|l| l.doctor()).unwrap_or_default() } else { Vec::new() };
         Facts {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -280,6 +285,7 @@ impl Facts {
             memlock: crate::os::lock_limit(),
             topology,
             apple: crate::runtime::metal::probe(),
+            kernels,
         }
     }
 
@@ -369,6 +375,8 @@ pub struct Failure {
     pub fix: &'static str,
 }
 
+/// The fix of a GPU no package of kernels runs on (#160).
+const KERNELS_FIX: &str = "glyd backend fetch gets this GPU's kernels; glyd backend list says what each package lacks here";
 const PROXY_FIX: &str = "Set it to the proxy's address: HTTPS_PROXY=http://HOST:PORT (http://USER:PASSWORD@HOST:PORT where it asks for them), or unset it";
 const CA_FIX: &str =
     "Name a PEM file of certificates (BEGIN CERTIFICATE blocks) in SSL_CERT_FILE, or a folder of them in SSL_CERT_DIR; unset a variable that names nothing";
@@ -424,6 +432,7 @@ pub const MATRIX: &[Failure] = &[
     Failure { class: "a server's port is in use", check: "server-port", fix: "Nothing: a server takes the next free port up to 8020; --port N chooses one" },
     Failure { class: "a proxy variable that holds no proxy's address", check: "proxy", fix: PROXY_FIX },
     Failure { class: "a certificate authority file that cannot be read or holds no certificate", check: "certificates", fix: CA_FIX },
+    Failure { class: "no package of GPU kernels runs on the GPU", check: "kernels", fix: KERNELS_FIX },
 ];
 
 /// The id of every line `doctor` can print, in the order it says them. docs/doctor.md has one section for each (`## LABEL (\`id\`)`), which the tests hold:
@@ -434,6 +443,7 @@ pub const LINES: &[&str] = &[
     "gpu",
     "gpu-age",
     "driver",
+    "kernels",
     "wddm",
     "gpus",
     "layout",
@@ -498,6 +508,12 @@ pub fn checks(f: &Facts) -> Vec<Check> {
                     format!("CUDA {}.{}, the engine needs {}", g.driver / 1000, g.driver % 1000 / 10, machine::driver_need(g.cc)),
                     None,
                 )),
+            }
+            for (runs, found) in &f.kernels {
+                v.push(match runs {
+                    true => check("kernels", "kernels", Status::Ok, found.clone(), None),
+                    false => check("kernels", "kernels", Status::Fail, found.clone(), Some(KERNELS_FIX)),
+                });
             }
             if f.wddm {
                 let (found, fix) = machine::wddm_note(&g.name, g.free, g.total);
@@ -1135,6 +1151,11 @@ mod tests {
             memlock: crate::os::LockLimit { bytes: None, what: "none: RLIMIT_MEMLOCK is unlimited".into() },
             topology: Default::default(),
             apple: None,
+            kernels: vec![(
+                true,
+                "cuda13-ada, worth 105 here, loaded and run; after it cuda12-ada 100, cuda13-ampere 61, cuda12-ampere 56, cuda13-newer 15, cuda12-newer 10"
+                    .into(),
+            )],
         }
     }
 
@@ -1274,6 +1295,9 @@ mod tests {
         let mut f = healthy();
         f.listeners[1].held_by = Some("python (pid 9)".into());
         case("server port taken", f, "server-port", Status::Note);
+        let mut f = healthy();
+        f.kernels = vec![(false, "none that runs here: cuda13-ada not used: its process crashed (signal: 11 (SIGSEGV))".into())];
+        case("no package of kernels runs", f, "kernels", Status::Fail);
         for x in MATRIX {
             assert!(seen.contains(x.check), "the matrix names {}: no case makes it", x.check);
         }

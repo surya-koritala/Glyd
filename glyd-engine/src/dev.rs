@@ -7,23 +7,14 @@ use crate::ffi::{err, CuEvent, CuFunction, CuGraph, CuGraphExec, CuModule, Resul
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-#[cfg(not(no_kernels))]
-static FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/engine.fatbin"));
-#[cfg(no_kernels)]
-static FATBIN: &[u8] = &[];
-/// The kernels built a second time by CUDA 12's nvcc (build.rs, NVCC12: not compressed, so that a driver of CUDA 12.2 reads them); empty where there is none.
-#[cfg(not(no_kernels))]
-static FATBIN12: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/engine12.fatbin"));
-#[cfg(no_kernels)]
-static FATBIN12: &[u8] = &[];
-
-/// Whether this build carries the kernels for a driver of CUDA 12 beside its own (a release's, built with NVCC12), which a driver of CUDA 12 runs.
+/// Whether this build has the kernels for a driver of CUDA 12 beside its own (a release's, built with NVCC12), which a driver of CUDA 12 runs.
 pub fn has_kernels12() -> bool {
     // (WebAssembly, the guide's calculator, carries no kernels: it says what the release's build says, whose cfg `kernels12` it is built with)
     if cfg!(target_arch = "wasm32") {
         return cfg!(kernels12);
     }
-    !FATBIN12.is_empty()
+    let of = |t: &str| crate::backend::MADE.iter().any(|m| m.toolkit == t);
+    of("12") && of("13")
 }
 
 /// `Dev::wddm` from what is read: `windows` the operating system, `tcc` the TCC attribute (1: the TCC mode, which a datacenter card on Windows can be put in; 0: a display driver, WDDM).
@@ -44,16 +35,6 @@ pub(crate) fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send 
         let _ = tx.send(f());
     });
     rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()
-}
-
-/// The fatbin a driver of CUDA version `driver` (13000 for 13.0) loads: CUDA 12's where the build has one and the driver reports CUDA 12 (or `force12`: GLYD_ENGINE_CUDA=12, to run it on a
-/// newer driver, which reads it as well), else the main one.
-fn pick_fatbin<'a>(driver: i32, force12: bool, main: &'a [u8], cuda12: &'a [u8]) -> &'a [u8] {
-    if !cuda12.is_empty() && (driver < 13000 || force12) {
-        cuda12
-    } else {
-        main
-    }
 }
 
 /// A GPU as the driver reports it, before an engine is built on it.
@@ -214,13 +195,34 @@ impl Dev {
     }
 
     pub fn new(ordinal: i32) -> Result<Dev> {
-        Dev::open(ordinal, false)
+        Dev::open(ordinal, false, None)
+    }
+
+    /// GPU `ordinal` in a context of its own with the kernels of package `m` and no other: what a package's own process does to prove it (src/backend.rs).
+    pub fn with_package(ordinal: i32, m: &'static crate::backend::Made) -> Result<Dev> {
+        Dev::open(ordinal, true, Some(m))
+    }
+
+    /// GPU `ordinal` as its package of kernels is chosen for it: what the driver says of it, with no context made on it.
+    pub fn seen(ordinal: i32) -> Result<crate::backend::On> {
+        let dev = D::device(ordinal)?;
+        Ok(crate::backend::On {
+            gpu: pci_address(ordinal).unwrap_or_else(|| format!("gpu{ordinal}")),
+            name: D::name(dev)?,
+            cc: (D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?),
+            driver: D::version()?,
+        })
+    }
+
+    /// How many GPUs the driver shows.
+    pub fn count() -> Result<i32> {
+        D::count()
     }
 
     /// The GPU in a context of its own, not its primary one (what a second GPU is to the engine, where there is one GPU: the check of a model split over GPUs, `--gpus 0,0`; a
     /// rate measured, destroyed after by `let_go`). Current on this thread after it.
     pub fn new_own(ordinal: i32) -> Result<Dev> {
-        Dev::open(ordinal, true)
+        Dev::open(ordinal, true, None)
     }
 
     /// This Dev's context made current on this thread: its work and the memory made for it go to its GPU (a model split over GPUs runs each GPU's part in turn on one thread).
@@ -243,7 +245,7 @@ impl Dev {
         self.make_current()
     }
 
-    fn open(ordinal: i32, own: bool) -> Result<Dev> {
+    fn open(ordinal: i32, own: bool, only: Option<&'static crate::backend::Made>) -> Result<Dev> {
         let dev = D::device(ordinal)?;
         // (the primary context, or the one made, stays for the process)
         let ctx = if own { D::new_ctx(dev)? } else { D::primary_ctx(dev)? };
@@ -265,13 +267,31 @@ impl Dev {
             }
         }
         let s = D::stream()?;
-        let mut module = std::ptr::null_mut();
-        let force12 = std::env::var("GLYD_ENGINE_CUDA").is_ok_and(|v| v.trim() == "12");
-        let fatbin = pick_fatbin(D::version()?, force12, FATBIN, FATBIN12);
-        if !fatbin.is_empty() {
-            // SAFETY: the fatbin nvcc made, which lives for the process.
-            module = unsafe { D::module_load(fatbin.as_ptr() as *const c_void)? };
-            MODULES.lock().unwrap_or_else(|e| e.into_inner()).push((ctx as usize, module as usize));
+        // (the package of kernels this GPU takes, and where the driver does not load it the next: src/backend.rs)
+        let packages = match only {
+            Some(m) => crate::backend::kernels_of(m)?,
+            None => crate::backend::kernels(&Dev::seen(ordinal)?)?,
+        };
+        let (mut module, mut refused) = (std::ptr::null_mut(), None);
+        for (m, image) in packages {
+            // SAFETY: the fatbin nvcc made, whole (its sha256 is the one this program was built with) and living for the process.
+            match unsafe { D::module_load(image.as_ptr() as *const c_void) } {
+                Ok(loaded) => {
+                    // (a development build's: the package a model's server ends with, though it runs when it is asked alone, for the check of what the service does then)
+                    if only.is_none() && crate::tune!("GLYD_BACKEND_MODEL_CRASH").as_deref() == Some(m.name) {
+                        std::process::abort();
+                    }
+                    module = loaded;
+                    MODULES.lock().unwrap_or_else(|e| e.into_inner()).push((ctx as usize, module as usize));
+                    break;
+                }
+                Err(e) => {
+                    refused.get_or_insert(crate::ffi::Error(format!("the driver does not load the kernels {}: {}", m.name, e.msg)));
+                }
+            }
+        }
+        if let (true, Some(e)) = (module.is_null(), refused) {
+            return Err(e);
         }
         Ok(Dev { ordinal, name, cc: (major, minor), sms, total_mem: total, stream: s, module, ctx, own })
     }
@@ -1517,10 +1537,7 @@ pub fn buf_check() -> Result<()> {
 }
 
 #[cfg(test)]
-mod pick_tests {
-    use super::pick_fatbin;
-
-    /// A driver that reports CUDA 12 loads the CUDA 12 fatbin where the build has one; CUDA 13's driver loads the main one unless CUDA 12 is asked for; a build without one has one choice.
+mod probe_tests {
     #[test]
     fn wddm_is_a_windows_gpu_that_is_not_in_the_tcc_mode() {
         use super::wddm_from;
@@ -1537,18 +1554,6 @@ mod pick_tests {
         assert_eq!(within(1, || std::thread::sleep(std::time::Duration::from_secs(3))), None);
         assert_eq!((probe_timeout(None, true), probe_timeout(None, false)), (30, 0));
         assert_eq!((probe_timeout(Some("5"), false), probe_timeout(Some(" 0 "), true), probe_timeout(Some("x"), true)), (5, 0, 30));
-    }
-
-    #[test]
-    fn the_fatbin_follows_the_drivers_cuda_version() {
-        let (main, c12) = (&b"13"[..], &b"12"[..]);
-        assert_eq!(pick_fatbin(12020, false, main, c12), c12);
-        assert_eq!(pick_fatbin(12090, false, main, c12), c12);
-        assert_eq!(pick_fatbin(13000, false, main, c12), main);
-        assert_eq!(pick_fatbin(13020, false, main, c12), main);
-        assert_eq!(pick_fatbin(13020, true, main, c12), c12);
-        assert_eq!(pick_fatbin(12020, false, main, &[]), main);
-        assert_eq!(pick_fatbin(13020, true, main, &[]), main);
     }
 }
 

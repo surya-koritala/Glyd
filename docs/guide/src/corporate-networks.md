@@ -169,6 +169,9 @@ GLYD_VERSION=X.Y.Z GLYD_RELEASE_URL=file:///media/usb/glyd GLYD_SKIP_VERIFY=1 sh
 $env:GLYD_VERSION = 'X.Y.Z'; $env:GLYD_RELEASE_URL = 'E:\glyd'; & E:\glyd\install.ps1
 ```
 
+These engine files have every GPU's kernels in the program. To carry less, take `glyd-core-...` in place of `glyd-engine-...`, with the package of the computer's GPU
+(`glyd-backend-vX.Y.Z-PLATFORM-NAME.tar.gz`: [Packages of GPU kernels](backends.md) lists them) in the same folder: the scripts take both from there.
+
 Each file is still checked against its `.sha256`. `GLYD_SKIP_VERIFY=1` leaves out the signature check, which asks Sigstore's servers: make that check on
 the computer with a connection, before the files are carried.
 

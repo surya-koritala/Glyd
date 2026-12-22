@@ -76,6 +76,13 @@ else {
     New-Item -ItemType Directory -Force $Tmp | Out-Null
     try {
         Say "Installing Glyd $GlydVersion for Windows x86_64 (the release's zip, checked against its sha256)"
+        # From the release after 0.41.0 the program without its GPU kernels, which come as a package for this computer's GPU (below; docs/backends.md); before it, all in one.
+        $core = "glyd-core-v$GlydVersion-windows-x86_64"
+        if (Test-Path -LiteralPath $Base) { if (Test-Path -LiteralPath (Join-Path $Base "$core.zip.sha256")) { $Name = $core } }
+        else {
+            curl.exe --proto '=https' --tlsv1.2 -fsSL --retry 3 -o (Join-Path $Tmp 'core.sha256') "$Base/$core.zip.sha256" 2>$null
+            if ($LASTEXITCODE -eq 0) { $Name = $core }
+        }
         foreach ($f in "$Name.zip", "$Name.zip.sha256") {
             $to = Join-Path $Tmp $f
             if (Test-Path -LiteralPath $Base) { Copy-Item -LiteralPath (Join-Path $Base $f) $to }
@@ -108,6 +115,11 @@ else {
         # glyd-engine.exe: the engine's old command line, which glyd takes the name it is started by for
         Copy-Item -Force -LiteralPath (Join-Path $Home_ 'glyd.exe') (Join-Path $Home_ 'glyd-engine.exe')
         Say "glyd $GlydVersion is installed in $Home_"
+        # This GPU's kernels, checked by the program against the sha256 it was built with (a computer with no NVIDIA GPU: none, and it says so)
+        if ($Name -like 'glyd-core-*') {
+            & (Join-Path $Home_ 'glyd.exe') backend fetch
+            if ($LASTEXITCODE) { Say "This GPU's kernels were not fetched (above): the first glyd run does it, or glyd backend fetch." }
+        }
         if ($env:GLYD_NO_PATH -ne '1') {
             $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
             if (($userPath -split ';') -notcontains $Home_) {

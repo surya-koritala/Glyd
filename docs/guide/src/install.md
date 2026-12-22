@@ -81,15 +81,19 @@ curl -LsSf https://raw.githubusercontent.com/surya-koritala/Glyd/v0.34.2/scripts
 The release has the engine bundles `glyd-engine-v0.34.2-linux-x86_64.tar.gz` and its `.sha256`
 ([releases](https://github.com/surya-koritala/Glyd/releases/tag/v0.34.2)).
 
+From the release after 0.41.0 the script takes the engine without its GPU kernels, `glyd-core-vX.Y.Z-PLATFORM.tar.gz`, and then fetches the one package of them this
+computer's GPU takes ([Packages of GPU kernels](backends.md)). `glyd-engine-vX.Y.Z-PLATFORM.tar.gz` has all of them in the program, for a computer with no network or
+one whose GPU changes: `GLYD_ENGINE_TARBALL=FILE` installs it.
+
 ## Windows
 
 ```powershell
 irm https://getglyd.com/install.ps1 | iex
 ```
 
-The script downloads the release's `glyd-engine-vX.Y.Z-windows-x86_64.zip`, checks it against the `.sha256` beside it, puts `glyd.exe` (its kernels are in
-the program, CUDA 13's and CUDA 12's, and the driver's version picks; where a zip also holds the GPU library DLLs, as an earlier build's did, it puts those there too) in `%LOCALAPPDATA%\Glyd`, adds that folder to your user PATH, and runs
-`glyd doctor`. No administrator rights. `$env:GLYD_RELEASE_URL` (a mirror or a folder), `$env:GLYD_VERSION`, `$env:GLYD_HOME` and `$env:GLYD_NO_PATH = '1'`
+The script downloads the release's `glyd-core-vX.Y.Z-windows-x86_64.zip`, checks it against the `.sha256` beside it, puts `glyd.exe` in `%LOCALAPPDATA%\Glyd`,
+fetches [the package of kernels](backends.md) this computer's GPU takes, adds that folder to your user PATH, and runs `glyd doctor`. Of a release up to 0.41.0 it
+takes `glyd-engine-vX.Y.Z-windows-x86_64.zip`, which has every kernel in the program. No administrator rights. `$env:GLYD_RELEASE_URL` (a mirror or a folder), `$env:GLYD_VERSION`, `$env:GLYD_HOME` and `$env:GLYD_NO_PATH = '1'`
 change where it reads from and writes to.
 
 winget: a manifest of each release's zip is in the repository (`winget/manifests/g/Glyd/Glyd/`). Once the package is in winget's own

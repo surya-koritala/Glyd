@@ -1238,6 +1238,19 @@ fn tail(path: &Path, lines: usize) -> String {
     v[v.len().saturating_sub(lines)..].join("\n")
 }
 
+/// Why a model's server did not start, in one line, of `start_with`'s error: how its process ended where that says it (a signal), else the last line of its log that
+/// is an error's, else how it ended.
+fn why_in_a_line(why: &str) -> String {
+    let ended =
+        why.lines().next().and_then(|l| l.split_once(" ended (")?.1.split_once(") before it was ready")).map(|(how, _)| format!("its process ended: {how}"));
+    match &ended {
+        Some(how) if how.contains("signal") => return how.clone(),
+        _ => {}
+    }
+    let said = why.lines().skip(1).filter(|l| l.starts_with("glyd: ") || l.starts_with("error")).last().map(str::to_string);
+    said.or(ended).unwrap_or_else(|| why.lines().next().unwrap_or_default().to_string())
+}
+
 impl Launcher for Processes {
     fn files(&self, spec: &Spec) -> Vec<(PathBuf, u64)> {
         weight_files(&crate::hub::hub_cache(), &store::packed_root(), spec)
@@ -1250,8 +1263,65 @@ impl Launcher for Processes {
         seen_of(&serde_json::from_str(&body).ok().filter(|_| code == 200)?)
     }
 
+    /// The model's server started with this program and the kernels its GPU takes. One that does not load (for another reason than memory) is started again with
+    /// what it last loaded with, where that is something else: this version's other package of kernels, or the program the last `glyd update` replaced (#160). That
+    /// older program is started only where none of this one's kernels run on the GPU at all, which the packages themselves are asked, not the failure's words: a
+    /// model this version refuses is never handed to a version that did not. What it gave way to is kept, said in the log and by `glyd backend list`, and used at
+    /// once from then on, until the next version or `glyd backend retry`.
     fn start(&self, spec: &Spec) -> Result<Box<dyn Handle>, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        use crate::backend::Again;
+        // (a model's server downloads nothing: where this program carries no kernels, the GPU's are fetched here first)
+        crate::backend::ready().map_err(|e| e.msg)?;
+        let may = |to: &Again| matches!(to, Again::Backend(_)) || crate::backend::none_run();
+        if let Some(to) = crate::backend::stands_back(&spec.arg).filter(&may) {
+            if let Ok(h) = self.start_with(spec, Some(&to)) {
+                return Ok(h);
+            }
+        }
+        let started = self.start_with(spec, None);
+        let now = crate::backend::now_chosen();
+        let why = match started {
+            Ok(h) => {
+                if let Some(b) = &now {
+                    crate::backend::worked(&spec.arg, b);
+                }
+                return Ok(h);
+            }
+            Err(e) if for_memory(&e) => return Err(e),
+            Err(e) => e,
+        };
+        let Some(to) = crate::backend::again(&spec.arg, now.as_deref()) else { return Err(why) };
+        if let (false, Again::Program { version, .. }) = (may(&to), &to) {
+            return Err(format!(
+                "{why}\n(it loaded with Glyd {version}, before the last update: glyd update {version} puts that version back, with no download)"
+            ));
+        }
+        let with = match &to {
+            Again::Backend(b) => format!("the kernels {b}"),
+            Again::Program { version, .. } => format!("Glyd {version}, which the last update replaced"),
+        };
+        eprintln!("glyd service: {} did not load ({}): it is started with {with}, which loaded it last", spec.arg, why.lines().next().unwrap_or_default());
+        match self.start_with(spec, Some(&to)) {
+            Ok(h) => {
+                crate::backend::gave_way(&spec.arg, &to, &why_in_a_line(&why));
+                Ok(h)
+            }
+            Err(_) => Err(why),
+        }
+    }
+
+    fn plan(&self, spec: &Spec, room: u64) -> Option<Need> {
+        need_of_fit(Processes::run_fit(spec, room)?.lines().rev().find(|l| l.trim_start().starts_with('{'))?)
+    }
+}
+
+impl Processes {
+    /// `Launcher::start`, with this program or with what `to` says.
+    fn start_with(&self, spec: &Spec, to: Option<&crate::backend::Again>) -> Result<Box<dyn Handle>, String> {
+        let exe = match to {
+            Some(crate::backend::Again::Program { exe, .. }) => exe.clone(),
+            _ => std::env::current_exe().map_err(|e| e.to_string())?,
+        };
         let dir = log_dir();
         let _ = std::fs::create_dir_all(&dir);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -1272,6 +1342,9 @@ impl Launcher for Processes {
         // (the worker never attaches to a service, or starts one)
         // (the worker downloads nothing: what a request may load is what `glyd pull` fetched)
         // (and its log's place: a crash record of the worker holds the log's last lines, src/crash.rs)
+        if let Some(crate::backend::Again::Backend(b)) = to {
+            cmd.env("GLYD_BACKEND", b);
+        }
         cmd.env("GLYD_SERVICE", "0")
             .env("GLYD_WORKER_LOG", &log)
             .env("HF_HUB_OFFLINE", "1")
@@ -1310,10 +1383,6 @@ impl Launcher for Processes {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-    }
-
-    fn plan(&self, spec: &Spec, room: u64) -> Option<Need> {
-        need_of_fit(Processes::run_fit(spec, room)?.lines().rev().find(|l| l.trim_start().starts_with('{'))?)
     }
 }
 
@@ -9375,5 +9444,16 @@ pub(crate) mod tests {
         assert!(got.contains(&command), "the Run key's value is the command as given: {got}");
         assert!(run_entry_delete(&name), "reg delete");
         assert!(!run_entry_exists(&name));
+    }
+
+    /// The one line of why a server did not start: a signal's, the log's last error, and never a line of the plan or of progress.
+    #[test]
+    fn why_a_server_did_not_start_is_said_in_one_line() {
+        let of = |how: &str, log: &str| format!("the worker for org/m:penguin ended ({how}) before it was ready; its log, /x/y.log:\n{log}");
+        let plan = "Plan: penguin level, 25792 tokens of context";
+        assert_eq!(why_in_a_line(&of("signal: 6 (SIGABRT) (core dumped)", plan)), "its process ended: signal: 6 (SIGABRT) (core dumped)");
+        assert_eq!(why_in_a_line(&of("exit status: 3", &format!("glyd: no kernels run on Tesla T4\n{plan}"))), "glyd: no kernels run on Tesla T4");
+        assert_eq!(why_in_a_line(&of("exit code: 0xc0000005", plan)), "its process ended: exit code: 0xc0000005");
+        assert_eq!(why_in_a_line("no such file"), "no such file");
     }
 }

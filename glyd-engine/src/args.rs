@@ -418,6 +418,7 @@ mod tests {
         // (the file, its function or "" for all of it, the commands it is read for, the flags read there that are another command's)
         const READ_FOR: &[(&str, &str, &[&str], &[&str])] = &[
             ("doctor.rs", "", &["doctor"], &[]),
+            ("backend.rs", "", &["backend"], &[]),
             ("connect.rs", "", &["connect"], &[]),
             ("costs.rs", "costs_json", &["costs", "preflight"], &[]),
             ("costs.rs", "tiers_cmd", &["rates"], &[]),
