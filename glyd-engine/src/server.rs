@@ -5072,7 +5072,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 req.peer,
                 ctx.port,
                 "POST",
-                p,
+                // (the query with the path: vLLM's names say the level and the mode there, and what is not signed could be changed)
+                &req.path,
                 &req.body.get(),
                 req.control.as_deref(),
             ) {

@@ -407,10 +407,13 @@ mod tests {
 
     /// A request: its status, its headers and its body. A POST has the account's secret where `auth`.
     fn ask(addr: SocketAddr, method: &str, path: &str, body: &str, auth: bool) -> (u16, String, String) {
+        let mac = || crate::service::control_auth(crate::service::tests::SECRET, addr.port(), method, path, body, crate::service::now_secs());
+        ask_with(addr, method, path, body, &if auth { format!("X-Glyd-Auth: {}\r\n", mac()) } else { String::new() })
+    }
+
+    /// `ask` with `auth`, a header's line or nothing.
+    fn ask_with(addr: SocketAddr, method: &str, path: &str, body: &str, auth: &str) -> (u16, String, String) {
         use std::io::{Read, Write};
-        let mac =
-            crate::service::control_auth(crate::service::tests::SECRET, addr.port(), method, path.split('?').next().unwrap(), body, crate::service::now_secs());
-        let auth = if auth { format!("X-Glyd-Auth: {mac}\r\n") } else { String::new() };
         let mut c = std::net::TcpStream::connect(addr).unwrap();
         let len = if method == "POST" { format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()) } else { String::new() };
         c.write_all(format!("{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}{len}Connection: close\r\n\r\n{body}").as_bytes()).unwrap();
@@ -472,6 +475,12 @@ mod tests {
         assert_eq!(rt.rest.counts(), (7, 7));
         assert_eq!(text(addr), before);
         assert_eq!(ask(addr, "GET", "/sleep", "", false).0, 405);
+        // the secret's proof is of the whole path: one made for a wait is not good for an abort, nor one for a level for the other
+        let mac = |path: &str| crate::service::control_auth(crate::service::tests::SECRET, addr.port(), "POST", path, "", crate::service::now_secs());
+        for (signed, sent) in [("/sleep", "/sleep?mode=abort"), ("/v1/glyd/sleep?level=1", "/v1/glyd/sleep?level=2")] {
+            let (st, _, b) = ask_with(addr, "POST", sent, "", &format!("X-Glyd-Auth: {}\r\n", mac(signed)));
+            assert!(st == 403 && !is_asleep(addr), "{sent} with the proof of {signed}: {st} {b}");
+        }
     }
 
     /// A wake that finds the GPU's memory taken: the request is answered 503 with `Retry-After`, the server sleeps on, and the next request wakes it once

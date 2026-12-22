@@ -2289,12 +2289,12 @@ It wakes at `POST /v1/glyd/wake`, or by itself at the next request that needs th
 `/v1/models`, `/props`, `/v1/glyd/info`, `/is_sleeping`) neither wake it nor count as use, and `/health` and `/ready` stay 200 while it sleeps. A request that finds the GPU's
 memory taken by another program is answered 503 with `Retry-After`; the server sleeps on, and the next request tries again.
 
-The other servers' names do the same, so their clients need no change: vLLM's `/sleep?level=1` and `/sleep?level=2` are both level 2 here (both free the weights; vLLM's
+The other servers' names do the same: vLLM's `/sleep?level=1` and `/sleep?level=2` are both level 2 here (both free the weights; vLLM's
 level 2 forgets them, and here they are the model's files), its `/release_kv_cache_memory` is level 1, `/wake_up` is the wake; level 0 and `mode=keep` are refused (400).
 SGLang's `/release_memory_occupation` is level 2, or level 1 with `"tags": ["kv_cache"]`, and `/resume_memory_occupation` is the wake.
 
 These requests change what the computer holds, so they are the account's own, as an adapter's load is: from this computer's address, with the account's secret in
-`X-Glyd-Auth` (LoRA adapters, below). A server with `--lora-dir` or `--with` keeps its weights on the GPU and sleeps at level 1 only (level 2 is refused, 409); an engine
+`X-Glyd-Auth` ([how it is made](service.md); the path signed is the one sent, its query with it). A client of another server's adds that header. A server with `--lora-dir` or `--with` keeps its weights on the GPU and sleeps at level 1 only (level 2 is refused, 409); an engine
 whose cache is not made another size (`cache_planned_bytes` 0 in `/v1/glyd/info`) does not sleep at level 1 (409).
 
 `memory.sleep` in `/v1/glyd/info` says how it stands: `is_sleeping`, `level`, `seconds`, `gpu_bytes_given_back`, `host_bytes_held`, `sleeps`, `wakes`, `last_wake_seconds`,
