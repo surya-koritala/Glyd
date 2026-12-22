@@ -707,8 +707,20 @@ mod here {
         locked(store).over(who);
     }
 
+    /// What the server that started this process had open, closed here: a file, a lock or a terminal of it, or of what started it in its turn, would stay held
+    /// for as long as the weights do.
+    fn close_what_was_handed_down() {
+        let names = std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten().map(|e| e.file_name());
+        let open: Vec<i32> = names.filter_map(|n| n.to_str()?.parse().ok()).filter(|&n| n > 2).collect();
+        for n in open {
+            // SAFETY: this process has opened nothing of its own yet (`run`'s first call), and the listing above is closed with its iterator.
+            unsafe { libc::close(n) };
+        }
+    }
+
     /// `glyd weightkeeper ORDINAL MINUTES SOCKET`: the keeper, as `start` runs it. It says one line, `ready` or why not, and nothing after.
     pub fn run(a: &Args) -> i32 {
+        close_what_was_handed_down();
         let run = || -> std::result::Result<(), String> {
             let word = |k: usize| a.pos.get(k).ok_or("glyd serve --keep-weights starts it".to_string());
             let ordinal: i32 = word(1)?.parse().map_err(|_| "no GPU's number")?;
