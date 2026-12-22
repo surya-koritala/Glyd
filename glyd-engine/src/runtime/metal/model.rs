@@ -7,7 +7,8 @@
 //!
 //! Like the CPU backend it is a scheduler's step of a sequence a slot (`ModelStep` in slot mode) and the `Gen` of `run`'s one answer: each slot has its own
 //! keys and values for the whole context, made the first time the slot is used.
-use super::gpu::{AttnShape, Buf, Gpu};
+use super::gpu::{AttnShape, Buf, Gpu, Pass};
+use super::quant::{AfMat, QMat};
 use super::saved::Lin;
 use super::seam::Mat;
 use crate::ffi::{err, Error, Result};
@@ -94,8 +95,7 @@ enum Layer {
     Moe {
         norm: NormW,
         router: Lin,
-        gate_up: std::sync::Arc<super::quant::QMat>,
-        down: std::sync::Arc<super::quant::QMat>,
+        held: Experts,
         experts: usize,
         topk: usize,
         inter: usize,
@@ -112,6 +112,129 @@ enum Layer {
         down: Lin,
         res: f32,
     },
+}
+
+/// A layer's experts on the GPU, every expert of a matrix end to end: a save's packs (the gate's and up's rows in one), or an MLX checkpoint's three stacks
+/// as its file stores them.
+enum Experts {
+    Packs { gate_up: Arc<QMat>, down: Arc<QMat> },
+    Affine { gate: AfMat, up: AfMat, down: AfMat },
+}
+
+impl Experts {
+    /// An expert's inner width, its matrices held to `e` experts on `d`; or why they are not.
+    fn inter(&self, e: usize, d: usize) -> Result<usize> {
+        let (rows, cols, down, inter, whole) = match self {
+            Experts::Packs { gate_up, down } => (gate_up.rows, gate_up.cols, down, gate_up.rows / e / 2, 64),
+            Experts::Affine { gate, up, down } => {
+                let inter = gate.rows / e;
+                let ok = inter > 0 && [gate, up].iter().all(|m| m.rows == e * inter && m.cols == d) && down.rows == e * d && down.cols == inter;
+                return match ok {
+                    true => Ok(inter),
+                    false => err(format!(
+                        "experts of [{}, {}], [{}, {}] and [{}, {}] for {e} experts on {d}: each two of [inter, {d}] and one of [{d}, inter]",
+                        gate.rows, gate.cols, up.rows, up.cols, down.rows, down.cols
+                    )),
+                };
+            }
+        };
+        if cols != d || down.cols != inter || down.rows != e * d || inter == 0 || inter % whole != 0 {
+            return err(format!(
+                "experts of [{rows}, {cols}] and [{}, {}] for {e} experts on {d}: each [2 inter, {d}] and [{d}, inter], inter whole row blocks of 64",
+                down.rows, down.cols
+            ));
+        }
+        Ok(inter)
+    }
+
+    /// The weights of every expert, and the bytes they hold.
+    fn weights(&self) -> usize {
+        match self {
+            Experts::Packs { gate_up, down } => gate_up.rows * gate_up.cols + down.rows * down.cols,
+            Experts::Affine { gate, up, down } => [gate, up, down].iter().map(|m| m.rows * m.cols).sum(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Experts::Packs { gate_up, down } => gate_up.bytes() + down.bytes(),
+            Experts::Affine { gate, up, down } => gate.bytes() + up.bytes() + down.bytes(),
+        }
+    }
+
+    /// The first products of `pairs` pairs, `topk` a token, expert `ids[j]`'s: y [pairs, 2 inter], the gate's then the up's.
+    #[allow(clippy::too_many_arguments)]
+    fn gate_up(&self, p: &mut Pass, x: &Buf, ids: &Buf, y: &Buf, pairs: usize, topk: usize, e: usize, inter: usize) -> Result<()> {
+        match self {
+            Experts::Packs { gate_up, .. } => gate_up.gather(p, x, ids, y, pairs, topk, e),
+            Experts::Affine { gate, up, .. } => {
+                gate.gather(p, x, ids, y, pairs, topk, e, (2 * inter, 0))?;
+                up.gather(p, x, ids, y, pairs, topk, e, (2 * inter, inter))
+            }
+        }
+    }
+
+    /// The experts' outputs of the pairs' activations `x` [pairs, inter]: y [pairs, d].
+    #[allow(clippy::too_many_arguments)]
+    fn down(&self, p: &mut Pass, x: &Buf, ids: &Buf, y: &Buf, pairs: usize, e: usize, d: usize) -> Result<()> {
+        match self {
+            Experts::Packs { down, .. } => down.gather(p, x, ids, y, pairs, 1, e),
+            Experts::Affine { down, .. } => down.gather(p, x, ids, y, pairs, 1, e, (d, 0)),
+        }
+    }
+}
+
+/// The name `MetalModel::affine_packs` gives every expert's `first`, the first expert's tensor of a matrix, in one stack.
+fn every_expert(first: &str) -> String {
+    format!("{first}[every expert]")
+}
+
+/// The embedding on the GPU, its rows read by the CPU from the memory both share: a dense matrix, or an MLX checkpoint's as its file stores it.
+enum Embed {
+    Dense(Mat),
+    Affine(AfMat),
+}
+
+impl Embed {
+    fn rows(&self) -> usize {
+        match self {
+            Embed::Dense(m) => m.rows,
+            Embed::Affine(m) => m.rows,
+        }
+    }
+
+    fn weights(&self) -> usize {
+        match self {
+            Embed::Dense(m) => m.rows * m.cols,
+            Embed::Affine(m) => m.rows * m.cols,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Embed::Dense(m) => m.bytes(),
+            Embed::Affine(m) => m.bytes(),
+        }
+    }
+
+    /// Row `r`'s `d` values, each times `scale`, at the end of `x`.
+    fn row(&self, r: usize, d: usize, scale: f32, x: &mut Vec<f32>) -> Result<()> {
+        let at = r * d;
+        match self {
+            Embed::Dense(e) if e.bf16 => x.extend(e.buf.read::<u16>()[at..at + d].iter().map(|&h| f32::from_bits((h as u32) << 16) * scale)),
+            Embed::Dense(e) => x.extend(e.buf.read::<f32>()[at..at + d].iter().map(|&v| v * scale)),
+            Embed::Affine(m) => x.extend(m.row(r)?.iter().map(|&v| v * scale)),
+        }
+        Ok(())
+    }
+
+    /// The tied head's product (`Mat::product`).
+    fn product(&self, p: &mut Pass, x: &Buf, y: &Buf, tokens: usize) -> Result<()> {
+        match self {
+            Embed::Dense(m) => m.product(p, x, y, tokens),
+            Embed::Affine(m) => m.product(p, x, y, tokens),
+        }
+    }
 }
 
 /// The scratch buffers of a pass of up to `rows` tokens.
@@ -151,7 +274,7 @@ enum Who<'a> {
     Each(&'a [(usize, usize)]),
 }
 
-/// A slot's sequence: its keys and values (one pair of buffers an attention block, the whole context's rows), its next position.
+/// A slot's sequence: its keys and values (one pair of buffers an attention block a time it runs, the whole context's rows), its next position.
 #[derive(Default)]
 struct Seq {
     held: usize,
@@ -229,10 +352,12 @@ pub struct MetalModel {
     /// The layers held (`Cut::WHOLE` where the model is whole).
     pub cut: Cut,
     layers: Vec<Layer>,
+    /// The blocks in the order a pass runs them: `layers` in order, a looped run's as often as it runs (each time with keys and values of its own).
+    run: Vec<Step>,
     /// The model's layer of each block held (a whole model's: the block's own number).
     layer_of: Vec<usize>,
     /// The embedding: the first stage's, or the last's where the head is tied to it; None on another stage.
-    embed: Option<Mat>,
+    embed: Option<Embed>,
     /// The final norm and the head's own scale, cap and correction: the last stage's.
     final_norm: Option<NormW>,
     head: Option<Lin>,
@@ -282,6 +407,30 @@ pub fn dense_only(d: &ModelDesc) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the Metal backend runs the model `d`: its blocks (`dense_only`), and its looped depth where it has one (`kinds::Looped`): a run of blocks run
+/// again over the same weights, each pass's attention with keys and values of its own, the residual between two passes as it is or under the final norm.
+pub fn runs_all(d: &Described) -> Result<()> {
+    use crate::runtime::kinds::{Between, Looped, PassCache};
+    dense_only(&d.desc)?;
+    let Some(l) = &d.looped else { return Ok(()) };
+    l.held_by(d.desc.blocks.len())?;
+    match (l.between, l.cache) {
+        (Between::AsIs | Between::FinalNorm, PassCache::Own) => Ok(()),
+        (_, PassCache::Last) => err(Looped::LAST_CACHE_NOT_RUN),
+        (Between::FinalNormPlusEntry | Between::Messages { .. }, _) => {
+            err("looped depth whose later passes start again from the run's entry, which the Metal backend does not run yet")
+        }
+    }
+}
+
+/// A block a pass of the GPU runs, in order: which of the layers held, and whether the residual goes through the final norm before it (the first block of a
+/// looped run's later pass, `Between::FinalNorm`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Step {
+    layer: usize,
+    renorm: bool,
 }
 
 /// A SwiGLU MLP with no bias, clamp, scales, norm or convolution.
@@ -499,6 +648,62 @@ impl MetalModel {
         Ok((packed, layouts))
     }
 
+    /// The MLX checkpoint `n` on the Apple GPU as its files store it: every matrix of a block, the embedding and the head in MLX's own codes, scales and
+    /// biases (`AfMat`), a layer's experts a stack a matrix, each multiplied without being decoded to 16 bits first; the rest (norms, a matrix the kernels do
+    /// not read, `quantized::Native::affine`) as a 16-bit copy of it holds them. `dir` holds its config and small files (`quantized::stand_in`). Returns the
+    /// model and how many matrices are held at each width of a code.
+    pub fn load_native(gpu: Arc<Gpu>, dir: &Path, n: &crate::quantized::Native, c: &ModelConfig, ctx: usize) -> Result<(MetalModel, Vec<(String, usize)>)> {
+        let names = n.names();
+        let what = |e: Error| e.context(&format!("{}: the Metal backend", n.label()));
+        let d = crate::runtime::describe::describe_config_in(c, Some(&names)).map_err(what)?;
+        d.check(&names, false).map_err(what)?;
+        let (packed, widths) = Self::affine_packs(&gpu, &d, n).map_err(what)?;
+        let src = |name: &str| n.tensor(name);
+        let mut m = Self::from_parts_cut(gpu, &d, &src, packed, ctx, Cut::WHOLE).map_err(|e| what(n.failure().map_or(e, Error)))?;
+        m.eos_of(dir, c);
+        Ok((m, widths))
+    }
+
+    /// The matrices of the described model `d` the checkpoint `n` holds in MLX's layout, on the GPU by name, a layer's experts as stacks (`every_expert`);
+    /// how many of each width of a code (`4-bit`).
+    #[allow(clippy::type_complexity)]
+    fn affine_packs(gpu: &Gpu, d: &Described, n: &crate::quantized::Native) -> Result<(std::collections::HashMap<String, Lin>, Vec<(String, usize)>)> {
+        use crate::runtime::describe::Source;
+        const ROLES: [&str; 11] = ["q", "k", "v", "o", "gate", "up", "down", "router", "shared_gate", "shared_up", "shared_down"];
+        let (mut out, mut widths) = (std::collections::HashMap::new(), std::collections::BTreeMap::<u32, usize>::new());
+        let mut put = |name: String, a: crate::quantized::Affine, matrices: usize| -> Result<()> {
+            *widths.entry(a.bits).or_default() += matrices;
+            out.insert(name.clone(), Lin::Affine(AfMat::of(gpu, &a).map_err(|e| e.context(&name))?));
+            Ok(())
+        };
+        for name in d.head.iter().chain([&d.embed]) {
+            if let Some(a) = n.affine(name)? {
+                put(name.clone(), a, 1)?;
+            }
+        }
+        for (role, s) in d.blocks.iter().flatten() {
+            match s {
+                Source::Tensor(name) if ROLES.contains(&role.as_str()) => {
+                    if let Some(a) = n.affine(name)? {
+                        put(name.clone(), a, 1)?;
+                    }
+                }
+                Source::Experts(v) => {
+                    for (at, first) in v.first().into_iter().flatten().enumerate() {
+                        let of: Vec<&String> = v.iter().filter_map(|e| e.get(at)).collect();
+                        let parts: Option<Vec<_>> = of.iter().map(|x| n.affine(x)).collect::<Result<_>>()?;
+                        let stack = parts.filter(|_| of.len() == v.len()).and_then(crate::quantized::Affine::stacked);
+                        if let Some(a) = stack {
+                            put(every_expert(first), a, of.len())?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((out, widths.into_iter().map(|(b, n)| (format!("{b}-bit"), n)).collect()))
+    }
+
     /// The end tokens of the model in `dir`.
     fn eos_of(&mut self, dir: &Path, c: &ModelConfig) {
         let generation = std::fs::read_to_string(dir.join("generation_config.json")).ok();
@@ -529,7 +734,10 @@ impl MetalModel {
         cut: Cut,
     ) -> Result<MetalModel> {
         let desc = d.desc.clone();
-        dense_only(&desc)?;
+        runs_all(d)?;
+        if d.looped.is_some() && !cut.whole() {
+            return err(crate::runtime::kinds::Looped::SPLIT_NOT_RUN);
+        }
         let dm = desc.hidden;
         let of_layer: Vec<usize> = match cut.whole() {
             true => (0..d.blocks.len()).collect(),
@@ -557,13 +765,14 @@ impl MetalModel {
         let embed = match cut.first || (cut.last && d.head.is_none()) {
             false => None,
             true => Some(match take(&mut packed, &d.embed, None, dm)? {
+                Some(Lin::Affine(m)) if m.rows >= desc.vocab => Embed::Affine(m),
                 Some(Lin::Packed { m, row0: 0, rows }) if rows == m.rows && rows >= desc.vocab => {
                     // (decoded once on the GPU, the CPU's bits, and held as a release's bf16 rows)
                     let buf = gpu.buffer(2 * m.rows * m.cols)?;
                     let mut p = gpu.pass()?;
                     m.unpack(&mut p, &buf)?;
                     p.wait()?;
-                    Mat { buf, rows: m.rows, cols: m.cols, bf16: true }
+                    Embed::Dense(Mat { buf, rows: m.rows, cols: m.cols, bf16: true })
                 }
                 Some(_) => return err(format!("{}: a pack of the embedding that is not its own rows", d.embed)),
                 None => {
@@ -571,7 +780,7 @@ impl MetalModel {
                     if es.len() != 2 || es[1] != dm || es[0] < desc.vocab {
                         return err(format!("{}: {es:?}, not [{}, {dm}]", d.embed, desc.vocab));
                     }
-                    Mat::new(&gpu, es[0], dm, &ev)?
+                    Embed::Dense(Mat::new(&gpu, es[0], dm, &ev)?)
                 }
             }),
         };
@@ -632,6 +841,9 @@ impl MetalModel {
                     crate::runtime::describe::Source::Rows(v) if stack_of(v.iter()).is_some_and(|n| packed.contains_key(&n)) => {
                         lins.insert(role.as_str(), stack_of(v.iter()).unwrap_or_default());
                     }
+                    // (an MLX checkpoint's experts, each matrix of theirs joined into one stack: `affine_packs`)
+                    crate::runtime::describe::Source::Experts(v)
+                        if v.first().is_some_and(|e| !e.is_empty() && e.iter().all(|n| packed.contains_key(&every_expert(n)))) => {}
                     crate::runtime::describe::Source::RowsOf(n, ranges) if packed.contains_key(n) => {
                         let (Some(Lin::Packed { m, row0, rows }), [(a, b)]) = (packed.get(n), &ranges[..]) else {
                             return err(format!("{n}: rows of a pack in one range"));
@@ -654,14 +866,29 @@ impl MetalModel {
             let mut experts_held = None;
             if let Body::Ffn(Ffn::Moe(m)) = &b.body {
                 let e = m.experts;
-                let mut whole = |role: &str| -> Result<std::sync::Arc<super::quant::QMat>> {
+                // (an MLX checkpoint's: the gate's, up's and down's stacks)
+                let mut stack = |role: &str, at: usize| -> Option<AfMat> {
+                    let v = roles.iter().find_map(|(r, s)| match s {
+                        crate::runtime::describe::Source::Experts(v) if r.as_str() == role => v.first()?.get(at),
+                        _ => None,
+                    })?;
+                    match packed.remove(&every_expert(v)) {
+                        Some(Lin::Affine(m)) => Some(m),
+                        _ => None,
+                    }
+                };
+                let affine = (stack("experts_gate_up", 0), stack("experts_gate_up", 1), stack("experts_down", 0));
+                let mut whole = |role: &str| -> Result<Arc<QMat>> {
                     match lins.get(role).and_then(|n| packed.remove(n)) {
                         Some(Lin::Packed { m, row0: 0, rows }) if rows == m.rows && rows % e == 0 => Ok(m),
                         Some(_) => err(format!("{role}: a pack that is not every expert's rows")),
                         None => err(format!("{role}: the Metal backend runs experts from a save's packs (a lossy level), not as stored")),
                     }
                 };
-                experts_held = Some((whole("experts_gate_up")?, whole("experts_down")?));
+                experts_held = Some(match affine {
+                    (Some(gate), Some(up), Some(down)) => Experts::Affine { gate, up, down },
+                    _ => Experts::Packs { gate_up: whole("experts_gate_up")?, down: whole("experts_down")? },
+                });
             }
             let si = parts.get("shared_gate").map(Lin::rows).or_else(|| p.get("shared_gate").map(|(s, _)| s[0])).unwrap_or(0);
             let mut mat = |p: &mut std::collections::HashMap<&str, (Vec<usize>, Vec<f32>)>, role: &str, rows: usize, cols: usize| -> Result<Lin> {
@@ -713,14 +940,8 @@ impl MetalModel {
                     let e = m.experts;
                     let norm = norm_w(&b.norm_in, p.remove("norm_in").map(|x| x.1), dm)?;
                     let router = mat(&mut p, "router", e, dm)?;
-                    let (gate_up, down) = experts_held.take().ok_or_else(|| Error("a mixture of experts with no experts".into()))?;
-                    let inter = gate_up.rows / e / 2;
-                    if gate_up.cols != dm || down.cols != inter || down.rows != e * dm || inter == 0 || inter % 64 != 0 {
-                        return err(format!(
-                            "experts of [{}, {}] and [{}, {}] for {e} experts on {dm}: each [2 inter, {dm}] and [{dm}, inter], inter whole row blocks of 64",
-                            gate_up.rows, gate_up.cols, down.rows, down.cols
-                        ));
-                    }
+                    let held = experts_held.take().ok_or_else(|| Error("a mixture of experts with no experts".into()))?;
+                    let inter = held.inter(e, dm)?;
                     let shared = match &m.shared {
                         Some(_) => Some((mat(&mut p, "shared_gate", si, dm)?, mat(&mut p, "shared_up", si, dm)?, mat(&mut p, "shared_down", dm, si)?)),
                         None => None,
@@ -733,8 +954,7 @@ impl MetalModel {
                     Layer::Moe {
                         norm,
                         router,
-                        gate_up,
-                        down,
+                        held,
                         experts: e,
                         topk: m.router.top_k,
                         inter,
@@ -754,14 +974,21 @@ impl MetalModel {
         let head_w = match (cut.last, &head, &embed) {
             (false, _, _) => 0,
             (true, Some(h), _) => h.rows() * h.cols(),
-            (true, None, e) => e.as_ref().map_or(0, |e| e.rows * e.cols),
+            (true, None, e) => e.as_ref().map_or(0, Embed::weights),
         };
-        let cost = Self::cost_of(&layers, head_w);
+        let run: Vec<Step> = match &d.looped {
+            None => (0..layers.len()).map(|layer| Step { layer, renorm: false }).collect(),
+            Some(l) => {
+                let normed = l.between == crate::runtime::kinds::Between::FinalNorm;
+                d.order().into_iter().map(|(layer, pass)| Step { layer, renorm: normed && pass > 0 && layer == l.blocks.0 }).collect()
+            }
+        };
+        let cost = Self::cost_of(run.iter().map(|s| &layers[s.layer]), head_w);
         let chunk = cost.chunk(ctx.max(1), CHUNK.min(ctx.max(1)))?;
         // (the logits' buffer holds every row the head's product writes: an own dense head is cut to the vocabulary's rows above; a packed head writes its
         // pack's rows, a tied head the embedding's; only the vocabulary's are read. A stage that is not the last has no head)
         let head_rows = match cut.last {
-            true => head.as_ref().map_or(embed.as_ref().map_or(0, |e| e.rows), Lin::rows),
+            true => head.as_ref().map_or(embed.as_ref().map_or(0, Embed::rows), Lin::rows),
             false => 0,
         };
         let scratch = Self::scratch(&gpu, &desc, &layers, chunk, head_rows, cut.last)?;
@@ -770,6 +997,7 @@ impl MetalModel {
             desc,
             cut,
             layers,
+            run,
             layer_of,
             embed,
             final_norm,
@@ -786,9 +1014,9 @@ impl MetalModel {
         })
     }
 
-    /// What a pass of these layers costs (`PassCost`): every matrix a token's products read (of experts, the chosen ones' share) and the head's
+    /// What a pass of these layers (in the order they run) costs (`PassCost`): every matrix a token's products read (of experts, the chosen ones' share) and the head's
     /// `head` weights; each attention's query width and window.
-    fn cost_of(layers: &[Layer], head: usize) -> super::PassCost {
+    fn cost_of<'a>(layers: impl Iterator<Item = &'a Layer>, head: usize) -> super::PassCost {
         let lin = |l: &Lin| (l.rows() * l.cols()) as f64;
         let mut c = super::PassCost { params: head as f64, attn: Vec::new() };
         for l in layers {
@@ -797,8 +1025,8 @@ impl MetalModel {
                     c.params += lin(q) + lin(k) + lin(v) + lin(o);
                     c.attn.push(((heads * hd.max(vd)) as f64, *window as usize));
                 }
-                Layer::Moe { router, gate_up, down, experts, topk, shared, .. } => {
-                    let all = (gate_up.rows * gate_up.cols + down.rows * down.cols) as f64;
+                Layer::Moe { router, held, experts, topk, shared, .. } => {
+                    let all = held.weights() as f64;
                     c.params += lin(router) + all * *topk as f64 / (*experts).max(1) as f64;
                     if let Some((a, b, d)) = shared {
                         c.params += lin(a) + lin(b) + lin(d);
@@ -873,30 +1101,31 @@ impl MetalModel {
             .map(|l| match l {
                 Layer::Attn { q, k, v, o, .. } => q.bytes() + k.bytes() + v.bytes() + o.bytes(),
                 Layer::Mlp { gate, up, down, .. } => gate.bytes() + up.bytes() + down.bytes(),
-                Layer::Moe { router, gate_up, down, shared, .. } => {
-                    router.bytes() + gate_up.bytes() + down.bytes() + shared.as_ref().map_or(0, |(g, u, d)| g.bytes() + u.bytes() + d.bytes())
+                Layer::Moe { router, held, shared, .. } => {
+                    router.bytes() + held.bytes() + shared.as_ref().map_or(0, |(g, u, d)| g.bytes() + u.bytes() + d.bytes())
                 }
             })
             .sum();
-        l + self.embed.as_ref().map_or(0, Mat::bytes) + self.head.as_ref().map_or(0, Lin::bytes)
+        l + self.embed.as_ref().map_or(0, Embed::bytes) + self.head.as_ref().map_or(0, Lin::bytes)
     }
 
-    /// Each layer's weights' bytes and its keys' and values' bytes a token (f32), by the model's layer up to the last held (zero for a layer before the
+    /// Each layer's weights' bytes and its keys' and values' bytes a token (f32; every pass's of a looped run), by the model's layer up to the last held (zero for a layer before the
     /// stage's); the embedding's and the head's bytes (a tied head's: none of its own).
     pub fn layer_costs(&self) -> (Vec<(usize, usize)>, usize, usize) {
         let mut out = vec![(0, 0); self.layer_of.last().map_or(0, |l| l + 1)];
-        for (l, &at) in self.layers.iter().zip(&self.layer_of) {
+        for (i, (l, &at)) in self.layers.iter().zip(&self.layer_of).enumerate() {
+            let passes = self.run.iter().filter(|s| s.layer == i).count();
             let (w, kv) = match l {
                 Layer::Attn { q, k, v, o, kv, hd, vd, .. } => (q.bytes() + k.bytes() + v.bytes() + o.bytes(), 4 * kv * (hd + vd)),
                 Layer::Mlp { gate, up, down, .. } => (gate.bytes() + up.bytes() + down.bytes(), 0),
-                Layer::Moe { router, gate_up, down, shared, .. } => {
-                    (router.bytes() + gate_up.bytes() + down.bytes() + shared.as_ref().map_or(0, |(g, u, d)| g.bytes() + u.bytes() + d.bytes()), 0)
+                Layer::Moe { router, held, shared, .. } => {
+                    (router.bytes() + held.bytes() + shared.as_ref().map_or(0, |(g, u, d)| g.bytes() + u.bytes() + d.bytes()), 0)
                 }
             };
             out[at].0 += w;
-            out[at].1 += kv;
+            out[at].1 += kv * passes;
         }
-        (out, self.embed.as_ref().map_or(0, Mat::bytes), self.head.as_ref().map_or(0, Lin::bytes))
+        (out, self.embed.as_ref().map_or(0, Embed::bytes), self.head.as_ref().map_or(0, Lin::bytes))
     }
 
     /// The bytes every slot's keys and values hold.
@@ -965,12 +1194,17 @@ impl MetalModel {
         self.seqs.len()
     }
 
-    /// The keys and values of the sequence in `slot` (every attention layer the model holds, the whole context), made where they are not yet: at its
+    /// The layers held, in the order a pass runs them (`run`).
+    fn in_order(&self) -> impl Iterator<Item = &Layer> {
+        self.run.iter().map(|s| &self.layers[s.layer])
+    }
+
+    /// The keys and values of the sequence in `slot` (every attention layer the model runs, the whole context), made where they are not yet: at its
     /// first pass, or before it (`make_all_caches`).
     fn make_caches(&mut self, slot: usize) -> Result<()> {
         if self.seqs[slot].kv.is_empty() {
             let mut kv = Vec::new();
-            for l in &self.layers {
+            for l in self.in_order() {
                 if let Layer::Attn { kv: n, hd, vd, .. } = l {
                     kv.push((self.gpu.buffer(4 * self.ctx * n * hd)?, self.gpu.buffer(4 * self.ctx * n * vd)?));
                 }
@@ -995,10 +1229,9 @@ impl MetalModel {
         self.ctx
     }
 
-    /// The bytes one slot's keys and values take (made at its first pass): every attention layer the stage holds, the whole context, f32.
+    /// The bytes one slot's keys and values take (made at its first pass): every attention layer the stage runs, the whole context, f32.
     pub fn kv_bytes_per_slot(&self) -> u64 {
-        self.layers
-            .iter()
+        self.in_order()
             .map(|l| match l {
                 Layer::Attn { kv, hd, vd, .. } => (4 * self.ctx * kv * (hd + vd)) as u64,
                 _ => 0,
@@ -1080,11 +1313,7 @@ impl MetalModel {
                     if tok as usize >= self.desc.vocab {
                         return err(format!("token {tok} past the vocabulary of {}", self.desc.vocab));
                     }
-                    let at = tok as usize * d;
-                    match e.bf16 {
-                        true => x.extend(e.buf.read::<u16>()[at..at + d].iter().map(|&h| f32::from_bits((h as u32) << 16) * scale)),
-                        false => x.extend(e.buf.read::<f32>()[at..at + d].iter().map(|&v| v * scale)),
-                    }
+                    e.row(tok as usize, d, scale, &mut x)?;
                 }
             }
             (StageIn::Rows(rows), false, _) => {
@@ -1105,8 +1334,12 @@ impl MetalModel {
         let norm = |p: &mut super::gpu::Pass, n: &NormW, x: &Buf, y: &Buf, dim: usize, rows: usize| p.rms_norm(x, 0, &n.w, y, dim, rows, n.eps, n.mode);
         let ctx = self.ctx;
         let mut block = 0;
-        for l in &self.layers {
-            match l {
+        for step in &self.run {
+            // (a looped run's next pass: the residual through the final norm, in place)
+            if let (true, Some(fw)) = (step.renorm, &self.final_norm) {
+                norm(&mut p, fw, &s.x, &s.x, d, t)?;
+            }
+            match &self.layers[step.layer] {
                 Layer::Attn { norm: nw, q, k, v, o, q_norm, k_norm, heads, kv, hd, vd, scale, rope, res, window, sinks } => {
                     let at = block;
                     block += 1;
@@ -1150,16 +1383,16 @@ impl MetalModel {
                     o.product(&mut p, &s.a, &s.o, t)?;
                     p.add_scaled(&s.x, &s.o, t * d, *res)?;
                 }
-                Layer::Moe { norm: nw, router, gate_up, down, experts, topk, inter, score, renorm, scale, shared, res } => {
+                Layer::Moe { norm: nw, router, held, experts, topk, inter, score, renorm, scale, shared, res } => {
                     let ms = s.moe.as_ref().ok_or_else(|| Error("a mixture of experts with no scratch of its own".into()))?;
                     let (pairs, i) = (t * topk, *inter);
                     // (each launch below holds its buffers to the numbers it is given: the launchers' checks)
                     norm(&mut p, nw, &s.x, &s.h, d, t)?;
                     router.product(&mut p, &s.h, &ms.logits, t)?;
                     p.moe_route(&ms.logits, &ms.ids, &ms.w, *experts, *topk, *score, *renorm, *scale, t)?;
-                    gate_up.gather(&mut p, &s.h, &ms.ids, &ms.gu, pairs, *topk, *experts)?;
+                    held.gate_up(&mut p, &s.h, &ms.ids, &ms.gu, pairs, *topk, *experts, i)?;
                     p.silu_halves(&ms.gu, &ms.act, pairs, i)?;
-                    down.gather(&mut p, &ms.act, &ms.ids, &ms.ey, pairs, 1, *experts)?;
+                    held.down(&mut p, &ms.act, &ms.ids, &ms.ey, pairs, *experts, d)?;
                     if let Some((sg, su, sd)) = shared {
                         let si = sg.rows();
                         sg.product(&mut p, &s.h, &s.g, t)?;
@@ -1207,7 +1440,7 @@ impl MetalModel {
         let (l, v) = (self.logits.as_ref().ok_or_else(|| Error("the last stage has no head".into()))?, self.desc.vocab);
         // (a row of the head's product is its rows wide: an own dense head's the vocabulary's, a packed or tied head's its pack's or the embedding's)
         let width = s.logits.bytes() / 4 / HEAD_ROWS;
-        let w = self.head.as_ref().map_or(self.embed.as_ref().map_or(v, |e| e.rows), Lin::rows).min(width);
+        let w = self.head.as_ref().map_or(self.embed.as_ref().map_or(v, Embed::rows), Lin::rows).min(width);
         let all = s.logits.read::<f32>();
         Ok(StageOut::Logits((0..k).map(|r| all[r * w..r * w + v].iter().enumerate().map(|(i, &z)| l.one_at(i, z)).collect()).collect()))
     }
@@ -1851,6 +2084,7 @@ pub(crate) mod tests {
         let name = |l: &Lin| match l {
             Lin::Dense(d) => format!("dense {}", if d.bf16 { "bf16" } else { "f32" }),
             Lin::Packed { m, .. } => format!("{:?}", m.fmt),
+            Lin::Affine(m) => format!("MLX {}-bit", m.bits),
         };
         for l in &m.layers {
             let lins: Vec<&Lin> = match l {
@@ -1937,6 +2171,188 @@ pub(crate) mod tests {
         t.insert(head, (vec![v - 1, h], fill("short head", (v - 1) * h, -0.1, 0.1)));
         let src = |n: &str| t.get(n).cloned();
         assert!(MetalModel::from_described(gpu, &d, &src, 64).is_err());
+    }
+
+    /// A small model of `cfg` as an MLX checkpoint in `dir`: every matrix in MLX's affine layout at `bits` in groups of `group` (the embedding and a router at
+    /// 8 bits, their own setting in the config's block), a layer's experts stacked as mlx-lm's switch layers name them, the norms as they are. Each tensor's
+    /// exact values, by the release's names.
+    fn mlx_checkpoint(dir: &Path, cfg: &serde_json::Value, bits: u32, group: usize, inters: (usize, usize)) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
+        use crate::quantized::Affine;
+        type Files = std::collections::BTreeMap<String, (String, Vec<u64>, Vec<u8>)>;
+        let d = crate::runtime::describe::describe(cfg).unwrap();
+        let (h, v) = (d.desc.hidden, d.desc.vocab);
+        let bf = |x: Vec<f32>| x.into_iter().map(crate::runtime::reference::bf16).collect::<Vec<f32>>();
+        let le = |x: &[f32]| x.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect::<Vec<u8>>();
+        let (mut values, mut files) = (HashMap::new(), Files::new());
+        let mut own = serde_json::Map::new();
+        let made = |name: &str, rows: usize, cols: usize, bits: u32| -> Affine {
+            let codes = fill(&format!("{name} codes"), rows * cols / 8 * bits as usize, 0.0, 255.99).iter().map(|&v| v as u8).collect();
+            // (weights over about +-sqrt(3 / columns), each group's range its own)
+            let most = (3.0 / cols as f32).sqrt();
+            let at = bf(fill(&format!("{name} ranges"), rows * cols / group, 0.5 * most, most));
+            let scales = bf(at.iter().map(|m| 2.0 * m / ((1u32 << bits) - 1) as f32).collect());
+            let biases: Vec<f32> = at.iter().map(|m| -m).collect();
+            Affine { rows, cols, bits, group, dtype: "BF16".into(), codes, scales: le(&scales), biases: le(&biases) }
+        };
+        let store = |files: &mut Files, x: &str, a: Affine, stack: Option<u64>| {
+            let shape = |last: usize| -> Vec<u64> {
+                let r = a.rows as u64 / stack.unwrap_or(1);
+                stack.into_iter().chain([r, last as u64]).collect()
+            };
+            let (words, runs) = (shape(a.cols / 32 * a.bits as usize), shape(a.cols / a.group));
+            files.insert(format!("{x}.weight"), ("U32".into(), words, a.codes));
+            files.insert(format!("{x}.scales"), ("BF16".into(), runs.clone(), a.scales));
+            files.insert(format!("{x}.biases"), ("BF16".into(), runs, a.biases));
+        };
+        let mut one = |files: &mut Files, name: &str, rows: usize, cols: usize, bits: u32| {
+            let a = made(name, rows, cols, bits);
+            values.insert(name.to_string(), (vec![rows, cols], a.decoded().unwrap()));
+            store(files, name.strip_suffix(".weight").unwrap(), a, None);
+        };
+        let mut norms: Vec<(String, usize)> = vec![(d.final_norm.clone(), h)];
+        let mut stacks = Vec::new();
+        one(&mut files, &d.embed, v, h, 8);
+        own.insert(d.embed.strip_suffix(".weight").unwrap().into(), serde_json::json!({"group_size": group, "bits": 8}));
+        if let Some(n) = &d.head {
+            one(&mut files, n, v, h, bits);
+        }
+        for (b, roles) in d.desc.blocks.iter().zip(&d.blocks) {
+            for (role, s) in roles {
+                match (&b.body, role.as_str(), s) {
+                    (_, "norm_in", Source::Tensor(n)) => norms.push((n.clone(), h)),
+                    (Body::Mixer(Mixer::Attention(a)), r, Source::Tensor(n)) => match r {
+                        "q" => one(&mut files, n, a.heads * a.head_dim, h, bits),
+                        "k" => one(&mut files, n, a.kv_heads * a.head_dim, h, bits),
+                        "v" => one(&mut files, n, a.kv_heads * a.v_head_dim, h, bits),
+                        "o" => one(&mut files, n, h, a.heads * a.v_head_dim, bits),
+                        "q_norm" | "k_norm" => norms.push((n.clone(), a.head_dim)),
+                        r => panic!("an attention role {r}"),
+                    },
+                    (Body::Ffn(Ffn::Moe(m)), "router", Source::Tensor(n)) => {
+                        one(&mut files, n, m.experts, h, 8);
+                        own.insert(n.strip_suffix(".weight").unwrap().into(), serde_json::json!({"group_size": group, "bits": 8}));
+                    }
+                    (_, "gate" | "up", Source::Tensor(n)) => one(&mut files, n, inters.0, h, bits),
+                    (_, "down", Source::Tensor(n)) => one(&mut files, n, h, inters.0, bits),
+                    (Body::Ffn(Ffn::Moe(_)), r, Source::Experts(e)) => {
+                        let (rows, cols) = if r == "experts_down" { (h, inters.1) } else { (inters.1, h) };
+                        for at in 0..e[0].len() {
+                            stacks.push((e.iter().map(|x| x[at].clone()).collect::<Vec<_>>(), rows, cols));
+                        }
+                    }
+                    (_, r, _) => panic!("a role {r}"),
+                }
+            }
+        }
+        for (names, rows, cols) in stacks {
+            let parts: Vec<Affine> = names.iter().map(|n| made(n, rows, cols, bits)).collect();
+            for (n, a) in names.iter().zip(&parts) {
+                values.insert(n.clone(), (vec![rows, cols], a.decoded().unwrap()));
+            }
+            let x = names[0].replace(".experts.0.", ".switch_mlp.");
+            store(&mut files, x.strip_suffix(".weight").unwrap(), Affine::stacked(parts).unwrap(), Some(names.len() as u64));
+        }
+        for (n, len) in norms {
+            let w = bf(fill(&n, len, 0.5, 1.5));
+            files.insert(n.clone(), ("BF16".into(), vec![len as u64], le(&w)));
+            values.insert(n, (vec![len], w));
+        }
+        std::fs::create_dir_all(dir).unwrap();
+        let list: Vec<(&str, &str, Vec<u64>, &[u8])> = files.iter().map(|(n, (t, s, b))| (n.as_str(), t.as_str(), s.clone(), &b[..])).collect();
+        crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "mlx".to_string())], &list).unwrap();
+        let mut c = cfg.clone();
+        own.extend([("group_size".to_string(), group.into()), ("bits".to_string(), bits.into())]);
+        c["quantization"] = own.clone().into();
+        c["quantization_config"] = own.into();
+        std::fs::write(dir.join("config.json"), c.to_string()).unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
+        values
+    }
+
+    /// #1090: an MLX checkpoint run on the Apple GPU from its own codes. Small models (Qwen's dense layout with a tied head, Granite's with its own,
+    /// Mellum's layers of experts beside a dense one, Nanbeige's layers run twice), at 3 to 8 bits with the embedding and the routers at 8: the directory that stands for each holds
+    /// no weights; the bytes the plan counts are the bytes the model holds, to the byte; and the logits are the reference's on the checkpoint's exact values
+    /// (`scale q + bias` in f32, never rounded to 16 bits) to 1e-4 of the largest, with its greedy tokens, for a prompt of 37 tokens in passes of 16 and eight
+    /// steps. Files changed or gone since then are refused.
+    #[test]
+    fn an_mlx_checkpoint_on_metal_runs_from_its_own_codes() {
+        use crate::quantized::{native_files, native_held, stand_in, Native};
+        let mellum = serde_json::json!({
+            "architectures": ["MellumForCausalLM"], "model_type": "mellum", "hidden_size": 256, "intermediate_size": 704, "moe_intermediate_size": 128,
+            "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 512, "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 4096, "hidden_act": "silu", "attention_bias": false, "norm_topk_prob": true, "num_experts": 6,
+            "num_experts_per_tok": 2, "sliding_window": 8, "tie_word_embeddings": false,
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+            "mlp_layer_types": ["sparse", "sparse", "dense", "sparse"],
+            "rope_parameters": {"full_attention": {"rope_type": "default", "rope_theta": 10000.0}, "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0}}
+        });
+        let root = std::env::temp_dir().join(format!("glyd-mlx-metal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gpu = Arc::new(Gpu::open().unwrap());
+        let nanbeige = |skip: bool| {
+            serde_json::json!({
+                "architectures": ["NanbeigeForCausalLM"], "model_type": "nanbeige", "hidden_size": 256, "intermediate_size": 704, "num_hidden_layers": 3,
+                "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 512, "rms_norm_eps": 1e-5, "rope_theta": 10000.0,
+                "max_position_embeddings": 4096, "hidden_act": "silu", "num_loops": 2, "skip_loop_final_norm": skip, "tie_word_embeddings": false
+            })
+        };
+        let models = [
+            ("dense, tied", config(true), 4, 64),
+            ("dense, own head", config(false), 3, 32),
+            ("experts", mellum, 6, 64),
+            ("looped", nanbeige(false), 4, 64),
+            ("looped, no norm between", nanbeige(true), 8, 64),
+        ];
+        for (what, cfg, bits, group) in models {
+            let src = root.join(what.replace([',', ' '], "-"));
+            let values = mlx_checkpoint(&src, &cfg, bits, group, (704, 128));
+            let said = std::cell::RefCell::new(String::new());
+            let log = |s: &str| said.borrow_mut().push_str(s);
+            let dir = stand_in(&src, "org/small", &root.join("cache"), &log).unwrap().expect("a model the Metal backend runs");
+            assert!(said.borrow().contains("no 16-bit copy is made") && said.borrow().contains("as lossy as the checkpoint"), "{}", said.borrow());
+            assert_eq!(stand_in(&src, "org/small", &root.join("cache"), &|_| {}).unwrap().as_ref(), Some(&dir), "found again");
+            assert!(!glyd_gpu::safetensors::holds_checkpoint(&dir) && dir.join("tokenizer_config.json").exists());
+            assert_eq!(native_files(&dir), [std::fs::canonicalize(&src).unwrap().join("model.safetensors")]);
+            let c = ModelConfig::load(&dir).unwrap();
+            let n = Native::open(&dir).unwrap().expect("it stands for the checkpoint");
+            let (mut m, widths) = MetalModel::load_native(gpu.clone(), &dir, &n, &c, 256).unwrap();
+            assert_eq!(native_held(&dir), Some(m.weights_bytes() as u64), "{what}: the plan's bytes and the model's");
+            assert!(widths.iter().any(|(w, k)| *w == format!("{bits}-bit") && *k > 7) && widths.iter().any(|(w, _)| w == "8-bit"), "{widths:?}");
+            let held16 = values.iter().filter(|(_, (s, _))| s.len() == 2).map(|(_, (_, v))| 2 * v.len()).sum::<usize>();
+            assert!(m.weights_bytes() * 16 < held16 * (bits as usize + 3), "{what}: {} bytes against a 16-bit copy's {held16}", m.weights_bytes());
+            m.chunk = 16;
+            let mut d = crate::runtime::describe::describe(&cfg).unwrap();
+            d.desc.f32_arithmetic();
+            let exact = |n: &str| values.get(n).cloned();
+            let mut want = RefModel::load(&d, &exact).unwrap();
+            let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
+            let mut got = Vec::new();
+            for (i, part) in prompt.chunks(16).enumerate() {
+                got = m.forward_last(0, part, i * 16).unwrap();
+            }
+            let (mut a, mut worst) = (want.forward_last(&prompt, 0).unwrap(), 0.0f32);
+            for step in 0..9 {
+                worst = worst.max(rel(&got, &a));
+                assert!(worst <= 1e-4, "{what}, step {step}: off the reference on the exact values by {worst:.2e}");
+                let t = crate::runtime::cpu::largest(&got).token;
+                assert_eq!(t, crate::runtime::cpu::largest(&a).token, "{what}, step {step}: the greedy token");
+                let pos = prompt.len() + step;
+                got = m.forward_last(0, &[t], pos).unwrap();
+                a = want.forward_last(&[t], pos as u32).unwrap();
+            }
+            println!("{what}: {} bytes held ({held16} as 16-bit), off the reference by at most {worst:.2e}", m.weights_bytes());
+            // (the checkpoint's file changed, then gone)
+            let file = src.join("model.safetensors");
+            let mut bytes = std::fs::read(&file).unwrap();
+            bytes.extend([0u8; 8]);
+            std::fs::write(&file, bytes).unwrap();
+            let refused = |dir: &Path| Native::open(dir).err().expect("refused").what;
+            let e = refused(&dir);
+            assert!(e.contains("org/small") && (e.contains("has changed") || e.contains("is not there")), "{e}");
+            std::fs::remove_file(&file).unwrap();
+            assert!(refused(&dir).contains("is not there"));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A tied head whose embedding has more rows than the vocabulary, and a packed head of more rows than it: the logits' buffer holds every row the head

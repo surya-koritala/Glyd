@@ -1031,7 +1031,8 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   file's, decoded and held as bf16: as lossy as the file, not the release's.
   `checkpoint_quantized` (version 16) is the same for a model read from a quantized safetensors checkpoint: its stored form and how many
   matrices it holds so (`AWQ INT4 (294 matrices)`, `MLX affine INT4 (groups of 64) (295 matrices)`), with `level.lossless` false and
-  `precision.weights` saying the weights are the checkpoint's, decoded and held as bf16.
+  `precision.weights` saying the weights are the checkpoint's, decoded and held as bf16; or, of an MLX checkpoint on a Mac's GPU, held and multiplied
+  as its files store them (its weight files are then in `files`).
   glyd.json holds each tensor's SHA-256 too. A file's `sha256` is the cache's blob name where the file is a link to one
   (the download checked it), else the file read at the start where it is 64 MiB or smaller, else null.
 - `level.requested` is the tag, `--lossy` (kestrel), or a glyd/NAME-LEVEL name; null where nothing asked for one (a

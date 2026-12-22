@@ -10,7 +10,7 @@
 //! the CUDA path makes before its decode), a 12-bit pack's exception runs rising and inside its list. A launch is held to the numbers its loops use
 //! (`QMat::product`, `QMat::unpack`: the activations', the output's and the pack's buffers against the rows, columns and tokens), and the kernels read a
 //! step's variable-length parts only below the lengths given.
-use super::gpu::{Buf, CbRef, Gpu, PackRef, Pass, RowsRef};
+use super::gpu::{AfRef, Buf, CbRef, Gpu, PackRef, Pass, RowsRef};
 use crate::ffi::{err, Result};
 use glyd_gpu::pack::{self, Tiered, Twelve};
 
@@ -286,6 +286,78 @@ impl QMat {
             true => Ok(()),
             false => err(format!("Metal: a pack of [{}, {}] whose buffers are shorter than its steps", self.rows, self.cols)),
         }
+    }
+}
+
+/// A matrix [rows, cols] (a row an output) of an MLX checkpoint on the GPU as its file stores it (`quantized::Affine`): the codes, a scale and a bias a
+/// group, multiplied without being decoded to 16 bits first (`gq_affine_product`).
+pub struct AfMat {
+    pub rows: usize,
+    pub cols: usize,
+    pub bits: u32,
+    pub group: usize,
+    dt: u32,
+    codes: Buf,
+    scales: Buf,
+    biases: Buf,
+}
+
+impl AfMat {
+    /// `a` held to its shape (`Affine::is_valid`) and put on the GPU.
+    pub fn of(gpu: &Gpu, a: &crate::quantized::Affine) -> Result<AfMat> {
+        if !a.is_valid() || a.rows > u32::MAX as usize || a.cols > u32::MAX as usize {
+            return no(format!("in MLX's layout of [{}, {}] at {} bits in groups of {} whose arrays are not its shape's", a.rows, a.cols, a.bits, a.group));
+        }
+        let dt = match a.dtype.as_str() {
+            "BF16" => 0,
+            "F16" => 1,
+            _ => 2,
+        };
+        let (codes, scales, biases) = (gpu.upload(&a.codes)?, gpu.upload(&a.scales)?, gpu.upload(&a.biases)?);
+        Ok(AfMat { rows: a.rows, cols: a.cols, bits: a.bits, group: a.group, dt, codes, scales, biases })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.codes.bytes() + self.scales.bytes() + self.biases.bytes()
+    }
+
+    fn af_ref(&self) -> AfRef<'_> {
+        let AfMat { rows, cols, bits, group, dt, codes, scales, biases } = self;
+        AfRef { codes, scales, biases, bits: *bits, group: *group, dt: *dt, rows: *rows, cols: *cols }
+    }
+
+    /// y [tokens, rows] = x [tokens, cols] times this matrix turned, in `p`.
+    pub fn product(&self, p: &mut Pass, x: &Buf, y: &Buf, tokens: usize) -> Result<()> {
+        match tokens {
+            0 => Ok(()),
+            _ => p.gq_affine_product(x, &self.af_ref(), y, tokens),
+        }
+    }
+
+    /// The experts' gather, in `p`, this matrix holding `experts` matrices end to end (`Pass::gq_affine_gather`): `place` is y's width and where in it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather(&self, p: &mut Pass, x: &Buf, ids: &Buf, y: &Buf, pairs: usize, topk: usize, experts: usize, place: (usize, usize)) -> Result<()> {
+        match pairs {
+            0 => Ok(()),
+            _ => p.gq_affine_gather(x, &self.af_ref(), ids, y, pairs, topk, experts, place),
+        }
+    }
+
+    /// Row `r`'s weights in f32, read by the CPU from the memory both share (an embedding's row).
+    pub fn row(&self, r: usize) -> Result<Vec<f32>> {
+        if r >= self.rows {
+            return no(format!("of {} rows has no row {r}", self.rows));
+        }
+        let (w, n) = (self.cols / 32 * self.bits as usize * 4, self.cols / self.group);
+        let run = |b: &Buf| -> Vec<f32> {
+            match self.dt {
+                0 => b.read::<u16>()[r * n..(r + 1) * n].iter().map(|&h| f32::from_bits((h as u32) << 16)).collect(),
+                1 => b.read::<u16>()[r * n..(r + 1) * n].iter().map(|&h| crate::gguf::f16_to_f32(h)).collect(),
+                _ => b.read::<f32>()[r * n..(r + 1) * n].to_vec(),
+            }
+        };
+        crate::quantized::mlx_affine(&self.codes.read::<u8>()[r * w..(r + 1) * w], &run(&self.scales), &run(&self.biases), self.bits, self.group, 1, self.cols)
+            .map_err(crate::ffi::Error)
     }
 }
 
@@ -630,6 +702,90 @@ mod tests {
         assert!(CbMat::of(&g, &bad, false).is_err());
     }
 
+    /// A random matrix in MLX's layout: codes of every value, scales and biases in `dtype`.
+    fn affine(name: &str, rows: usize, cols: usize, bits: u32, group: usize, dtype: &str) -> crate::quantized::Affine {
+        let codes = fill(&format!("{name} codes"), rows * cols / 8 * bits as usize, 0.0, 255.99).iter().map(|&v| v as u8).collect();
+        let runs = |what: &str, lo: f32, hi: f32| -> Vec<u8> {
+            let v = fill(&format!("{name} {what}"), rows * cols / group, lo, hi);
+            match dtype {
+                "BF16" => v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect(),
+                // (an f16 of the same few bits: a normal number of 10 bits of fraction, 2^-6 to 2^-5)
+                "F16" => v.iter().flat_map(|x| (((x < &0.0) as u16) << 15 | 9 << 10 | ((x.abs() * 1e5) as u16 & 0x3ff)).to_le_bytes()).collect(),
+                _ => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            }
+        };
+        let (scales, biases) = (runs("scales", 0.001, 0.02), runs("biases", -0.1, 0.0));
+        crate::quantized::Affine { rows, cols, bits, group, dtype: dtype.into(), codes, scales, biases }
+    }
+
+    /// MLX's affine matrices at every width of a code, in groups of 32, 64 and 128, their scales in each float type: the kernel's product is the
+    /// reference's over the CPU's decode (`mlx_affine`) to 1e-5, for one token and for more than a group's eight; a row read by the CPU is the decode's; the
+    /// experts' gather over a stack is each chosen expert's own product, written where it is asked, an expert past the last zeros; and what is not a
+    /// matrix of its shape is refused before the GPU sees it.
+    #[test]
+    fn mlx_matrices_on_metal_are_the_cpus_decode() {
+        let g = Gpu::open().unwrap();
+        let want = |a: &crate::quantized::Affine, x: &[f32]| -> Vec<f32> {
+            let w = a.decoded().unwrap();
+            x.chunks(a.cols).flat_map(|r| crate::runtime::reference::matvec(&w, a.cols, r)).collect()
+        };
+        for bits in crate::quantized::MLX_BITS {
+            for (group, dtype, rows, cols) in [(64, "BF16", 70, 1088), (32, "F16", 33, 96), (128, "F32", 5, 2560)] {
+                let a = affine(&format!("mlx {bits} {group}"), rows, cols, bits, group, dtype);
+                let m = AfMat::of(&g, &a).unwrap();
+                assert_eq!(m.bytes(), a.codes.len() + a.scales.len() + a.biases.len());
+                for tokens in [1usize, 11] {
+                    let x = fill(&format!("mlx x {bits} {group} {tokens}"), tokens * cols, -1.0, 1.0);
+                    let (xb, yb) = (g.upload(&x).unwrap(), g.buffer(4 * tokens * rows).unwrap());
+                    let mut p = g.pass().unwrap();
+                    m.product(&mut p, &xb, &yb, tokens).unwrap();
+                    p.wait().unwrap();
+                    let r = rel(&yb.read::<f32>()[..tokens * rows], &want(&a, &x));
+                    assert!(r <= 1e-5, "{bits} bits, groups of {group}, {dtype}, {tokens} tokens: off the reference by {r:.2e}");
+                }
+                let w = a.decoded().unwrap();
+                assert_eq!(m.row(rows - 1).unwrap(), w[(rows - 1) * cols..]);
+                assert!(m.row(rows).is_err());
+            }
+        }
+        // (the experts' gather: 3 experts of [40, 64] at 6 bits, two a token, into columns 8 to 48 of 50)
+        let (e, o, k, topk, width, at) = (3usize, 40usize, 64usize, 2usize, 50usize, 8usize);
+        let one: Vec<crate::quantized::Affine> = (0..e).map(|i| affine(&format!("mlx expert {i}"), o, k, 6, 32, "BF16")).collect();
+        let m = AfMat::of(&g, &crate::quantized::Affine::stacked(one.clone()).unwrap()).unwrap();
+        let x = fill("mlx gather x", 2 * k, -1.0, 1.0);
+        let ids = [2u32, 0, 7, 1];
+        let (xb, ib, yb) = (g.upload(&x).unwrap(), g.upload(&ids).unwrap(), g.buffer(4 * 4 * width).unwrap());
+        let mut p = g.pass().unwrap();
+        m.gather(&mut p, &xb, &ib, &yb, 4, topk, e, (width, at)).unwrap();
+        p.wait().unwrap();
+        for (j, &id) in ids.iter().enumerate() {
+            let y = &yb.read::<f32>()[j * width..(j + 1) * width];
+            assert!(y[..at].iter().chain(&y[at + o..]).all(|&v| v == 0.0), "pair {j} writes outside its place");
+            match one.get(id as usize) {
+                Some(a) => assert!(rel(&y[at..at + o], &want(a, &x[j / topk * k..(j / topk + 1) * k])) <= 1e-5, "pair {j}"),
+                None => assert!(y.iter().all(|&v| v == 0.0), "an expert past the last"),
+            }
+        }
+        let good = affine("mlx bad", 4, 64, 4, 32, "BF16");
+        assert!(good.is_valid());
+        for bad in [
+            crate::quantized::Affine { codes: good.codes[1..].to_vec(), ..good.clone() },
+            crate::quantized::Affine { scales: Vec::new(), ..good.clone() },
+            crate::quantized::Affine { group: 0, ..good.clone() },
+            crate::quantized::Affine { group: 16, ..good.clone() },
+            crate::quantized::Affine { bits: 7, ..good.clone() },
+            crate::quantized::Affine { cols: 48, ..good.clone() },
+            crate::quantized::Affine { dtype: "F64".into(), ..good.clone() },
+            crate::quantized::Affine { rows: usize::MAX, ..good.clone() },
+        ] {
+            assert!(AfMat::of(&g, &bad).is_err(), "{} rows, {} columns, {} bits, groups of {}", bad.rows, bad.cols, bad.bits, bad.group);
+        }
+        assert!(crate::quantized::Affine::stacked(vec![good.clone(), affine("mlx bad", 4, 64, 6, 32, "BF16")]).is_none());
+        let short = g.buffer(4 * 3).unwrap();
+        let mut p = g.pass().unwrap();
+        assert!(AfMat::of(&g, &good).unwrap().product(&mut p, &g.buffer(4 * 64).unwrap(), &short, 1).is_err(), "an output of three rows of four");
+    }
+
     /// One matrix of [2560, 2560] (a 3B model's attention output) multiplied by one token's activations, 50 times in one pass, in each format and as
     /// bf16 by the dense kernel (`matmul_bf16`): the time a product takes on the GPU with a pass's cost spread out, and the bytes a second it reads.
     /// A measurement, nothing tuned: not in the gate.
@@ -653,6 +809,11 @@ mod tests {
         let dense = super::super::seam::Mat::new(&g, rows, cols, &wf).unwrap();
         let t = time(&|p| dense.product(p, &x, &y, 1).unwrap());
         println!("dense bf16: {:.3} ms, {:.1} GB/s", 1e3 * t, (2 * rows * cols) as f64 / t / 1e9);
+        for bits in [4u32, 6, 8] {
+            let m = AfMat::of(&g, &affine("timed", rows, cols, bits, 64, "BF16")).unwrap();
+            let t = time(&|p| m.product(p, &x, &y, 1).unwrap());
+            println!("MLX {bits}-bit: {:.3} ms, {:.1} GB/s", 1e3 * t, m.bytes() as f64 / t / 1e9);
+        }
         let mats: Vec<(&str, QMat)> = vec![
             ("int6", QMat::of_tiered(&g, &pack::pack_int6_checked(&w, rows, cols).unwrap()).unwrap()),
             ("int5", QMat::of_tiered(&g, &pack::pack_int5_checked(&w, rows, cols).unwrap()).unwrap()),

@@ -540,8 +540,12 @@ fn load_and_serve(mut args: crate::args::Args, device: Option<i32>, cancel: Arc<
         if let Err(e) = crate::models::resolve_args(&mut args) {
             return fail(e);
         }
-        for resolve in [crate::gguf::resolve, crate::quantized::resolve] {
-            match resolve(&args.pos[1], &|_| {}, false) {
+        for quantized in [false, true] {
+            let made = match quantized {
+                false => crate::gguf::resolve(&args.pos[1], &|_| {}, false),
+                true => crate::quantized::resolve_for(&args, &args.pos[1], &|_| {}, false),
+            };
+            match made {
                 Ok(Some(dir)) => args.pos[1] = dir,
                 Ok(None) => {}
                 Err(r) => return fail(refusal_words(&r)),
