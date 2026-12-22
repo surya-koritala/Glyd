@@ -273,6 +273,8 @@ install_engine() {
   else
     eurl=${GLYD_RELEASE_URL:-$REPO/releases/download/v$GLYD_VERSION}
     say "Installing Glyd's engine, $GLYD_VERSION for $eplat (the release's tarball, checked against its sha256)"
+    # From the release after 0.41.0 the engine without its GPU kernels, which come as a package for this computer's GPU (below; docs/backends.md); before it, all in one.
+    if fetch "$eurl/glyd-core-v$GLYD_VERSION-$eplat.tar.gz.sha256" "$tmp/core.sha256" 2>/dev/null; then ename=glyd-core-v$GLYD_VERSION-$eplat; fi
     fetch "$eurl/$ename.tar.gz" "$tmp/$ename.tar.gz" || die "could not download $eurl/$ename.tar.gz: check the network, and that release $GLYD_VERSION has it ($REPO/releases)."
     fetch "$eurl/$ename.tar.gz.sha256" "$tmp/$ename.sha256" || die "could not download the engine's checksum ($eurl/$ename.tar.gz.sha256)."
     got=$(sha256_of "$tmp/$ename.tar.gz") || die "there is no sha256sum or shasum here to check the download with."
@@ -314,6 +316,10 @@ install_engine() {
   "$cli/glyd-engine" --version >/dev/null 2>&1 || die "Glyd's engine does not start on this machine ($cli/glyd-engine --version): it needs Linux with glibc 2.28 or newer."
   ln -sf "$cli/glyd-engine" "$bin/glyd-engine"
   say "$("$cli/glyd-engine" --version | head -n 1) is installed in $cli beside glyd (no Python)"
+  # This GPU's kernels, checked by the program against the sha256 it was built with (a computer with no NVIDIA GPU: none, and it says so)
+  case $ename in
+    glyd-core-*) "$cli/glyd" backend fetch || warn "this GPU's kernels were not fetched (above): the first glyd run does it, or glyd backend fetch." ;;
+  esac
   # The background service, a user unit of this account (no sudo): it answers on 127.0.0.1:11434 from now and at every login, loads a model when a request names one
   # (downloaded with glyd pull) and unloads it when it is idle. GLYD_NO_SERVICE=1: not installed. A release before 0.33 has none.
   if [ -z "${GLYD_NO_SERVICE:-}" ] && "$cli/glyd" service --help >/dev/null 2>&1 && "$cli/glyd" service install; then :; elif [ -z "${GLYD_NO_SERVICE:-}" ]; then

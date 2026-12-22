@@ -237,6 +237,11 @@ pub fn assets(v: &Version, os: &str, arch: &str, engine: bool) -> Result<Vec<Ass
     })
 }
 
+/// The engine's bundle `a` without its GPU kernels (`glyd-core-*` for `glyd-engine-*`), which a release after 0.41.0 has beside it; None for another file.
+pub fn core_of(a: &Asset) -> Option<Asset> {
+    a.name.strip_prefix("glyd-engine-").map(|rest| Asset { name: format!("glyd-core-{rest}"), ..a.clone() })
+}
+
 /// The sha256 a release's list of sums (SHA256SUMS: `HASH  NAME` a line, `*NAME` for a binary file) gives `name`, in small letters.
 pub fn sum_of(sums: &str, name: &str) -> Option<String> {
     sums.lines().find_map(|l| {
@@ -974,7 +979,8 @@ mod online {
         let at = w.join(format!("v{}", v.text));
         std::fs::create_dir_all(&at).map_err(|e| format!("could not make {}: {e}", at.display()))?;
         let mut sums: Vec<(&str, String)> = Vec::new();
-        for a in files {
+        let mut files = files.to_vec();
+        for a in files.iter_mut() {
             let list_at = at.join(a.sums);
             if !sums.iter().any(|(n, _)| *n == a.sums) {
                 if !list_at.is_file() {
@@ -983,6 +989,10 @@ mod online {
                 sums.push((a.sums, std::fs::read_to_string(&list_at).map_err(|e| format!("{}: {e}", list_at.display()))?));
             }
             let list = &sums.iter().find(|(n, _)| *n == a.sums).expect("read above").1;
+            // (the engine without its GPU kernels, where the release has it: this GPU's are fetched below; docs/backends.md)
+            if let Some(core) = core_of(a).filter(|c| sum_of(list, &c.name).is_some()) {
+                *a = core;
+            }
             let want = sum_of(list, &a.name).ok_or_else(|| {
                 remove_any(&list_at);
                 format!("release {}'s {} does not list {}: nothing was changed", v.text, a.sums, a.name)
@@ -1014,7 +1024,7 @@ mod online {
         let new = at.join("new");
         remove_any(&new);
         std::fs::create_dir_all(&new).map_err(|e| e.to_string())?;
-        let laid = lay_out(&at, files, &new, exe);
+        let laid = lay_out(&at, &files, &new, exe);
         for i in 0..files.len() {
             remove_any(&at.join(format!("x{i}")));
         }
@@ -1022,6 +1032,13 @@ mod online {
         let said = version_of(&new.join(exe)).ok_or_else(|| format!("the new glyd does not start on this computer ({exe} --version): nothing was changed"))?;
         if said != *v {
             return Err(format!("the release's glyd says it is {}, not {}: nothing was changed", said.text, v.text));
+        }
+        // (this GPU's kernels for the new glyd, now, so that putting it in place asks nothing of the network: it fetches and checks its own)
+        if files.iter().any(|a| a.name.starts_with("glyd-core-")) {
+            let ok = Command::new(new.join(exe)).args(["backend", "fetch"]).status().is_ok_and(|s| s.success());
+            if !ok {
+                return Err("this GPU's kernels for the new glyd could not be fetched (above): nothing was changed".to_string());
+            }
         }
         mark(w, v)
     }

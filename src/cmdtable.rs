@@ -234,7 +234,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("image-fetch-timeout", "SECS", "the most seconds an image or clip URL's fetch may take, its redirects and its body with it; a request's URLs together have twice it").model("30").on(&["serve", "service"]),
     Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off").on(&["serve", "service"]),
     Flag::new("ipv6-share-prefix", "BITS", "the IPv6 prefix that is one client address for the shares of one address (connections, request bodies, TLS handshakes): one IPv6 client is normally given a whole /64; 56 or 48 counts a site as one; an IPv4 address mapped into IPv6 is its IPv4 address").global("64").on(&["serve", "service"]),
-    Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "names", "supports", "preflight", "bench"]),
+    Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "backend", "names", "supports", "preflight", "bench"]),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m").on(&["service"]),
     Flag::new("keep-weights", "MINUTES", "keep the model's packed weights on the GPU when this server ends, for the next one: a small process holds them (glyd keeper shows it), a server started again with the same model uses them where they are, and with no server for MINUTES they go (Linux, NVIDIA)").on(&["serve"]),
     Flag::new("key-policy", "JSON", "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10], \"requests_per_minute\": 60, \"tokens_per_minute\": 100000}}; given, each priority's turns are shared among the keys by deficit round robin, and a key past its requests or tokens of a minute is answered 429 with Retry-After").model("none").on(&["serve", "service"]),
@@ -589,6 +589,22 @@ pub const CMDS: &[Cmd] = &[
             Flag::new("bundle", "[FILE]", "the same as one file to attach to an issue (glyd-doctor-DATE.json where no FILE is named)"),
             Flag::new("no-logs", "", "the bundle without the service's logs"),
             Flag::new("report", "", "a short report to share in public: the computer's lines, the MODELs named after it and the latest crash record"),
+        ],
+    },
+    Cmd {
+        name: "backend",
+        args: "[list | fetch [NAME ...] | install FILE | remove NAME | export DIR | retry]",
+        summary: "the packages of GPU kernels: what each is worth on this GPU, one fetched, installed from a file or removed",
+        detail: "Glyd's GPU code comes as packages, one for each kind of GPU and each CUDA its driver may be of. list asks every package here what it is worth on \
+                 this computer's GPUs, each in a process of its own (one that crashes takes nothing else with it), and marks the one used. fetch downloads this \
+                 GPU's from the release, or the ones named, or --all; install FILE takes one from a file, for a computer with no network; both hold it to the \
+                 SHA-256 this program was built with. remove NAME deletes a fetched one, remove --old those of other versions. export DIR writes this program's \
+                 packages as the release's files. A model that stops loading after an update goes on with what loaded it before, and list says so; retry lets it \
+                 try the newer one again.",
+        flags: &[],
+        own: &[
+            Flag::new("all", "", "every package of this program, not this GPU's alone (fetch)"),
+            Flag::new("old", "", "the packages of other versions of Glyd (remove)"),
         ],
     },
     Cmd {
@@ -1582,7 +1598,7 @@ pub fn man() -> String {
     for (c, t) in EXIT {
         s.push_str(&format!(".TP\n.B {c}\n{}\n", roff(t)));
     }
-    s.push_str(".SH ENVIRONMENT\n.TP\n.B GLYD_API_KEY\nThe API key that guards /v1 of glyd serve and the service.\n.TP\n.B GLYD_CACHE\nWhere packed models are kept.\n.TP\n.B HF_TOKEN\nA Hugging Face token.\n.TP\n.B GLYD_SERVICE_PORT\nThe service's port, for glyd ps, stop and run.\n");
+    s.push_str(".SH ENVIRONMENT\n.TP\n.B GLYD_API_KEY\nThe API key that guards /v1 of glyd serve and the service.\n.TP\n.B GLYD_CACHE\nWhere packed models are kept.\n.TP\n.B GLYD_BACKEND\nThe package of GPU kernels to use (glyd backend list names them), not the one that scores highest.\n.TP\n.B GLYD_BACKENDS\nWhere fetched packages of GPU kernels are kept, in place of backends in the cache folder.\n.TP\n.B HF_TOKEN\nA Hugging Face token.\n.TP\n.B GLYD_SERVICE_PORT\nThe service's port, for glyd ps, stop and run.\n");
     s.push_str(".TP\n.B GLYD_NO_UPDATE_CHECK\n1 stops glyd run and glyd serve from looking for a newer release when they start (update_check = false in the config file does too).\n");
     s.push_str(".TP\n.B GLYD_NO_UPDATE_DOWNLOAD\n1 stops glyd run and glyd serve from downloading a newer release in the background when they find one (the notice is still said; glyd update downloads it).\n");
     s.push_str(".TP\n.B GLYD_NO_CRASH_RECORD\n1 stops glyd run, serve and service from writing a record of a crash (a panic, or an engine error nothing can go on after) in the state folder. A record is sent nowhere; glyd doctor \\-\\-report includes the latest.\n");

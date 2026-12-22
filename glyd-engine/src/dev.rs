@@ -278,7 +278,6 @@ impl Dev {
             match unsafe { D::module_load(image.as_ptr() as *const c_void) } {
                 Ok(loaded) => {
                     module = loaded;
-                    crate::backend::loaded(ordinal, m);
                     MODULES.lock().unwrap_or_else(|e| e.into_inner()).push((ctx as usize, module as usize));
                     break;
                 }

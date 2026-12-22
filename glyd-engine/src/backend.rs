@@ -178,9 +178,14 @@ pub fn platform() -> String {
     format!("{os}-{}", if cfg!(target_os = "macos") { "arm64" } else { std::env::consts::ARCH })
 }
 
+/// This version as the release's files and its tag spell it: 0.42.0rc1 for Cargo's 0.42.0-rc.1.
+fn label() -> String {
+    VERSION.replace("-rc.", "rc").replace("-alpha.", "a").replace("-beta.", "b")
+}
+
 /// A package's file in the release.
 pub fn asset(m: &Made) -> String {
-    format!("glyd-backend-v{VERSION}-{}-{}.tar.gz", platform(), m.name)
+    format!("glyd-backend-v{}-{}-{}.tar.gz", label(), platform(), m.name)
 }
 
 /// What a package says of itself.
@@ -321,7 +326,7 @@ fn release_url() -> String {
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_string())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| format!("https://github.com/surya-koritala/Glyd/releases/download/v{VERSION}"))
+        .unwrap_or_else(|| format!("https://github.com/surya-koritala/Glyd/releases/download/v{}", label()))
 }
 
 /// `m` fetched from the release and put in `folder`; a second process that wants it waits for the first's.
@@ -337,7 +342,10 @@ pub fn fetch(m: &'static Made, say: &dyn Fn(&str)) -> Result<PathBuf> {
     }
     let by_file = "On a computer with a connection download it from the release, copy it here, and run glyd backend install FILE";
     let url = format!("{}/{}", release_url(), asset(m));
-    let local = url.strip_prefix("file://").map(PathBuf::from);
+    // (what is said of it: a mirror's address may hold a user and a password)
+    let shown = crate::net::shown(&url);
+    // (GLYD_RELEASE_URL may name a folder, as file:///DIR or, for install.ps1, as the folder itself)
+    let local = url.strip_prefix("file://").map(PathBuf::from).or_else(|| Path::new(&release_url()).is_dir().then(|| Path::new(&release_url()).join(asset(m))));
     if let (None, Some(by)) = (&local, crate::net::offline()) {
         return Err(bad(format!("nothing is downloaded offline ({by}). {by_file} ({})", asset(m))));
     }
@@ -347,7 +355,7 @@ pub fn fetch(m: &'static Made, say: &dyn Fn(&str)) -> Result<PathBuf> {
     if let Some(f) = there(&dir) {
         return Ok(f);
     }
-    say(&format!("Fetching this GPU's kernels: {} ({})", m.name, url));
+    say(&format!("Fetching this GPU's kernels: {} ({shown})", m.name));
     let bytes = match &local {
         Some(f) => std::fs::read(f).map_err(|e| bad(format!("{}: {e}", f.display())))?,
         None => {
@@ -357,12 +365,12 @@ pub fn fetch(m: &'static Made, say: &dyn Fn(&str)) -> Result<PathBuf> {
                 r.body_mut().as_reader().take(m.size + (1 << 20)).read_to_end(&mut v).map_err(|e| e.to_string())?;
                 Ok(v)
             };
-            ask().map_err(|e| bad(format!("{url}: {e}. {by_file}")))?
+            ask().map_err(|e| bad(format!("{shown}: {}. {by_file}", e.replace(&url, &shown))))?
         }
     };
-    let (got, kernels, about) = opened(&bytes, MADE).map_err(|e| bad(format!("{url}: {e}")))?;
+    let (got, kernels, about) = opened(&bytes, MADE).map_err(|e| bad(format!("{shown}: {e}")))?;
     if got.name != m.name {
-        return Err(bad(format!("{url} holds {}", got.name)));
+        return Err(bad(format!("{shown} holds {}", got.name)));
     }
     let to = put(&dir, m, &kernels, &about).map_err(|e| bad(format!("{}: {e}", dir.display())))?;
     say(&format!("{} is in {} ({:.1} MB)", m.name, crate::os::tilde(&to), kernels.len() as f64 / 1e6));
@@ -686,22 +694,6 @@ fn proven(on: &On, here: &[(&'static Made, Place)], ask: &dyn Ask) -> Record {
     r
 }
 
-/// The package whose kernels GPU `ordinal` runs in this process, once it is loaded.
-static LOADED: Mutex<Vec<(i32, &'static str)>> = Mutex::new(Vec::new());
-
-pub fn loaded(ordinal: i32, m: &'static Made) {
-    let mut v = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-    v.retain(|(o, _)| *o != ordinal);
-    v.push((ordinal, m.name));
-}
-
-/// The packages this process runs, one for each GPU it opened, each named once.
-pub fn in_use() -> Vec<&'static str> {
-    let mut v: Vec<&'static str> = LOADED.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, n)| *n).collect();
-    v.dedup();
-    v
-}
-
 // ---- what each model last ran with -------------------------------------------------------------------------------------------------------------------------
 
 /// What a model last loaded with: the program's version and where it is, and the package of kernels.
@@ -711,11 +703,9 @@ pub struct Worked {
     pub backend: String,
 }
 
-/// `model` loaded with this program and the kernels it runs now: kept, so that a later one it does not load with can give way to it.
-pub fn worked(model: &str) {
-    let used = in_use();
-    let Some(backend) = used.first() else { return };
-    worked_in(&state_file(), model, &Worked { version: VERSION.into(), backend: backend.to_string() });
+/// `model` loaded with this program and the kernels `backend`: kept, so that a later one it does not load with can give way to it.
+pub fn worked(model: &str, backend: &str) {
+    worked_in(&state_file(), model, &Worked { version: VERSION.into(), backend: backend.into() });
 }
 
 fn worked_in(file: &Path, model: &str, w: &Worked) {
@@ -782,6 +772,32 @@ pub fn stands_back(model: &str) -> Option<Again> {
         return Some(Again::Backend(backend));
     }
     previous_program().filter(|(_, v)| v == to).map(|(exe, version)| Again::Program { exe, version, backend })
+}
+
+/// The package this program takes on the first GPU here (what a model's server that has just failed ran), by what the driver says alone; None with no GPU.
+pub fn now_chosen() -> Option<String> {
+    let on = crate::dev::Dev::seen(0).ok()?;
+    let ranked = ranked(MADE, on.cc, on.driver, &|k| std::env::var(k).ok()).ok()?;
+    let r = Record::read(&state_of(&state_file())["found"][&on.gpu]);
+    let by_record = r.and_then(|r| r.chosen.into_iter().find(|(g, _)| *g == on.gpu)).map(|(_, n)| n).filter(|n| ranked.iter().any(|(m, _)| m.name == n));
+    by_record.or_else(|| ranked.first().map(|(m, _)| m.name.to_string()))
+}
+
+/// Before the service starts a model's server, which downloads nothing: the kernels of the GPUs here fetched where a core program has not got them.
+pub fn ready() -> Result<()> {
+    if !CORE {
+        return Ok(());
+    }
+    for i in 0..crate::dev::Dev::count().unwrap_or(0) {
+        let on = crate::dev::Dev::seen(i)?;
+        let ranked = ranked(MADE, on.cc, on.driver, &|k| std::env::var(k).ok())?;
+        if ranked.iter().all(|(m, _)| place(m) == Place::Absent) {
+            if let Some((m, _)) = ranked.first() {
+                fetch(m, &|line| eprintln!("glyd service: {line}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every model that gave way: its name, to what version and package, and why.
@@ -905,6 +921,34 @@ pub fn listed() -> Option<Listed> {
 }
 
 impl Listed {
+    /// What `glyd doctor` says of each GPU's kernels: whether one runs there, and the packages with what each is worth, the ones that failed with how.
+    pub fn doctor(&self) -> Vec<(bool, String)> {
+        let mut out = Vec::new();
+        for on in &self.gpus {
+            let taken = self.found.chosen.iter().find(|(g, ..)| *g == on.gpu);
+            let others: Vec<String> = MADE
+                .iter()
+                .zip(&self.found.rows)
+                .filter(|(m, _)| taken.is_none_or(|c| c.2 != m.name))
+                .filter_map(|(m, r)| {
+                    let s = score(m, on.cc, on.driver);
+                    let bad = r.full.as_ref().and_then(Answer::trouble).or_else(|| r.quick.as_ref().and_then(Answer::trouble));
+                    match bad {
+                        Some(why) => Some(format!("{} not used: {why}", m.name)),
+                        None => (s.points > 0).then(|| format!("{} {}{}", m.name, s.points, if r.here { "" } else { " (not fetched)" })),
+                    }
+                })
+                .collect();
+            let gpu = if self.gpus.len() > 1 { format!("{} ({}): ", on.name, on.gpu) } else { String::new() };
+            let rest = if others.is_empty() { String::new() } else { format!("; after it {}", others.join(", ")) };
+            out.push(match taken {
+                Some((_, _, name, points)) => (true, format!("{gpu}{name}, worth {points} here, loaded and run{rest}")),
+                None => (false, format!("{gpu}none that runs here{}", if others.is_empty() { String::new() } else { format!(": {}", others.join(", ")) })),
+            });
+        }
+        out
+    }
+
     /// Each package's line for each GPU: its name, where it is, what it is worth, and why; the one the GPU takes is marked.
     pub fn lines(&self, all: bool) -> Vec<String> {
         let mut out = Vec::new();
@@ -1168,8 +1212,8 @@ mod tests {
         let with = |k: &'static str, v: &'static str| move |x: &str| (x == k).then(|| v.to_string());
         let names = |r: Result<Vec<(&'static Made, Score)>>| r.map(|v| v.iter().map(|(m, _)| m.name).collect::<Vec<_>>()).map_err(|e| e.msg);
         assert_eq!(names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_BACKEND", " cuda12-ada "))), Ok(vec!["cuda12-ada"]));
-        assert_eq!(names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_ENGINE_CUDA", "12"))), Ok(vec!["cuda12-ada", "cuda12-newer"]));
-        assert_eq!(names(ranked(RELEASE, (8, 9), 13000, &none)), Ok(vec!["cuda13-ada", "cuda12-ada", "cuda13-newer", "cuda12-newer"]));
+        assert_eq!(names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_ENGINE_CUDA", "12"))), Ok(vec!["cuda12-ada", "cuda12-ampere", "cuda12-newer"]));
+        assert_eq!(names(ranked(RELEASE, (8, 9), 13000, &none)), Ok(vec!["cuda13-ada", "cuda12-ada", "cuda13-ampere", "cuda12-ampere", "cuda13-newer", "cuda12-newer"]));
         let e = names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_BACKEND", "cuda13-hopper"))).unwrap_err();
         assert!(e.contains("GLYD_BACKEND=cuda13-hopper does not run on this GPU: it has sm_90"), "{e}");
         let e = names(ranked(RELEASE, (8, 9), 13000, &with("GLYD_BACKEND", "rocm"))).unwrap_err();

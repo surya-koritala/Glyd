@@ -10,7 +10,7 @@ name: Release
 #                   packs and checks its tarballs; engine-windows-exe and engine-windows the Windows x86_64 glyd.exe and zip, installed by install.ps1
 #   sign            provenance, SBOM and Sigstore signatures of the compression program's files (this file's identity); sign-engine the engine's, in
 #                   release-gpu.yml (that file's identity, which every released verifier of the engine's files names: see its comment)
-#   release         the 31 files checked (names, sha256, signatures as the installers check them), attached to the GitHub release, which is made a draft
+#   release         the 76 files checked (names, sha256, signatures as the installers check them), attached to the GitHub release, which is made a draft
 #                   first where there is none and published once every file is there
 #   pypi            glyd on PyPI by trusted publishing (pypi.org trusts this file in the `pypi` environment; no token)
 #   docker          the images ghcr.io/surya-koritala/glyd:VERSION (the engine) and :VERSION-cpu, amd64 and arm64, built from the release's own files and
@@ -412,8 +412,10 @@ jobs:
           export NVCC12=/usr/local/cuda-12.9/bin/nvcc
           rustc --version; nvcc --version | tail -2; "$NVCC12" --version | tail -2
           export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo --remap-path-prefix=$HOME/.rustup=rustup"
-          # (the engine's compiled kernels from the Actions cache where they did not change; a release compiles them)
-          if [ "$PUBLISH" != true ]; then export GLYD_ENGINE_FATBIN_CACHE="$PWD/.fatbin"; fi
+          # (the engine's compiled kernels from the Actions cache where they did not change; a release compiles them, once: the folder is empty at its start, and the
+          # second program below takes the very packages the first one was built with)
+          if [ "$PUBLISH" = true ]; then rm -rf .fatbin; fi
+          export GLYD_ENGINE_FATBIN_CACHE="$PWD/.fatbin"
           time cargo build --release --locked -p glyd-engine --no-default-features
           mkdir engine && cp target/release/glyd-engine engine/
           # glyd, the one program: the compression program with this engine linked (its `engine` feature takes the engine's library without its development
@@ -423,18 +425,24 @@ jobs:
           # the system tray's icon beside it (glyd tray, docs/tray.md): pure Rust, no toolkit's library
           cargo build --release --locked -p glyd-tray
           cp target/release/glyd-tray engine/
+          # the packages of kernels as the release's files, and the core program, which has none of them inside but the SHA-256 of each (docs/backends.md)
+          engine/glyd backend export packages
+          time GLYD_ENGINE_CORE=1 cargo build --release --locked -p glyd --features engine --bin glyd
+          cp target/release/glyd engine/glyd-core
+          for f in packages/*.tar.gz; do GLYD_BACKENDS="$PWD/taken" engine/glyd-core backend install "$f"; done
+          [ "$(ls taken/*.fatbin | wc -l)" = 12 ] || { echo "the core program took $(ls taken) and not 12 packages"; exit 1; }
       - name: Check (glibc 2.28, the system's libraries only; stripped)
         run: |
           set -e
           source /opt/rh/gcc-toolset-13/enable
-          for f in engine/glyd-engine engine/glyd engine/glyd-tray; do
+          for f in engine/glyd-engine engine/glyd engine/glyd-core engine/glyd-tray; do
             needed=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
             top() { objdump -T "$f" | grep -oE "$1_[0-9]+(\.[0-9]+)*" | sed "s/$1_//" | sort -uV | tail -1; }
             echo "$f: $(stat -c %s "$f") bytes; needs $needed; GLIBC up to $(top GLIBC)"
             [ "$(printf '%s\n' "$(top GLIBC)" 2.28 | sort -V | tail -1)" = 2.28 ] || { echo "$f needs GLIBC $(top GLIBC), past 2.28"; exit 1; }
             ! readelf -S "$f" | grep -qE '\.symtab|\.debug' || { echo "$f is not stripped"; exit 1; }
           done
-          cd engine && sha256sum glyd-engine glyd glyd-tray > glyd-engine.sha256 && cat glyd-engine.sha256
+          cd engine && sha256sum glyd-engine glyd glyd-core glyd-tray > glyd-engine.sha256 && cat glyd-engine.sha256
       - if: needs.plan.outputs.publish != 'true' && steps.memo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
@@ -446,8 +454,14 @@ jobs:
           path: |
             engine/glyd-engine
             engine/glyd
+            engine/glyd-core
             engine/glyd-tray
             engine/glyd-engine.sha256
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-bundle-packages-${{ matrix.name }}
+          path: packages/*.tar.gz
           if-no-files-found: error
       - name: The workspace back to the runner's user (the container wrote it as root; the PC's next job cleans it as that user)
         if: always() && runner.environment == 'self-hosted'
@@ -490,16 +504,20 @@ jobs:
           (cd engine && sha256sum -c glyd-engine.sha256)
           # (the program links no GPU library: it opens the driver and cuBLAS by their system names, and its kernels are its own)
           if ldd engine/glyd | grep -i libglyd_gpu; then echo "glyd links Glyd's GPU library, which the engine no longer loads" >&2; exit 1; fi
-          d="glyd-engine-v$VERSION-$NAME"
-          mkdir -p "out/$d"
-          cp engine/glyd engine/glyd-tray "out/$d/"
-          cp glyd-engine/LICENSE "out/$d/LICENSE"
-          chmod +x "out/$d/glyd" "out/$d/glyd-tray"
-          # (the engine's old command: this program under that name, which it takes for the engine's command line; install.sh and ibis/tools/install.sh copy it)
-          ln -s glyd "out/$d/glyd-engine"
-          tar -C out --owner=0 --group=0 -czf "out/$d.tar.gz" "$d"
-          (cd out && sha256sum "$d.tar.gz" > "$d.tar.gz.sha256" && cat "$d.tar.gz.sha256" && tar -tzvf "$d.tar.gz")
-          if tar -tzf "out/$d.tar.gz" | grep -i libglyd_gpu; then echo "the tarball holds a GPU library, which the engine no longer loads" >&2; exit 1; fi
+          # (two of the same layout: glyd-engine-* with every package of kernels inside, and glyd-core-* with none, which install.sh and glyd update take)
+          for kind in engine core; do
+            d="glyd-$kind-v$VERSION-$NAME"
+            mkdir -p "out/$d"
+            if [ "$kind" = core ]; then cp engine/glyd-core "out/$d/glyd"; else cp engine/glyd "out/$d/glyd"; fi
+            cp engine/glyd-tray "out/$d/"
+            cp glyd-engine/LICENSE "out/$d/LICENSE"
+            chmod +x "out/$d/glyd" "out/$d/glyd-tray"
+            # (the engine's old command: this program under that name, which it takes for the engine's command line; install.sh and ibis/tools/install.sh copy it)
+            ln -s glyd "out/$d/glyd-engine"
+            tar -C out --owner=0 --group=0 -czf "out/$d.tar.gz" "$d"
+            (cd out && sha256sum "$d.tar.gz" > "$d.tar.gz.sha256" && cat "$d.tar.gz.sha256" && tar -tzvf "$d.tar.gz")
+            if tar -tzf "out/$d.tar.gz" | grep -i libglyd_gpu; then echo "the tarball holds a GPU library, which the engine no longer loads" >&2; exit 1; fi
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-bundle-${{ matrix.name }}
@@ -562,13 +580,29 @@ jobs:
           if ($env:PUBLISH -ne 'true') { cargo xtask bump-version $env:VERSION; if ($LASTEXITCODE) { throw 'bump-version failed' } }
           $env:NVCC = $nvcc13; $env:NVCC12 = $nvcc12
           # (the engine's kernels from the cache where they did not change; a release compiles them)
-          if ($env:PUBLISH -ne 'true') { $env:GLYD_ENGINE_FATBIN_CACHE = Join-Path $PWD '.fatbin' }
+          if ($env:PUBLISH -eq 'true' -and (Test-Path .fatbin)) { Remove-Item -Recurse -Force .fatbin }
+          $env:GLYD_ENGINE_FATBIN_CACHE = Join-Path $PWD '.fatbin'
           cargo build --release --locked -p glyd --features engine --bin glyd
           if ($LASTEXITCODE) { throw 'cargo build glyd failed' }
           # (the notification area's icon beside it, a program of its own: glyd tray, docs/tray.md)
           cargo build --release --locked -p glyd-tray
           if ($LASTEXITCODE) { throw 'cargo build glyd-tray failed' }
-          Get-ChildItem target\release\glyd.exe | Select-Object FullName, Length
+          # the packages of kernels as the release's files, and the core program, which has none of them inside but the SHA-256 of each (docs/backends.md)
+          New-Item -ItemType Directory -Force kept | Out-Null
+          Copy-Item target\release\glyd.exe kept\glyd.exe
+          & .\kept\glyd.exe backend export packages
+          if ($LASTEXITCODE) { throw 'glyd backend export failed' }
+          $env:GLYD_ENGINE_CORE = '1'
+          cargo build --release --locked -p glyd --features engine --bin glyd
+          if ($LASTEXITCODE) { throw 'cargo build of the core glyd failed' }
+          Copy-Item target\release\glyd.exe kept\glyd-core.exe
+          Copy-Item kept\glyd.exe target\release\glyd.exe
+          Copy-Item kept\glyd-core.exe target\release\glyd-core.exe
+          $env:GLYD_BACKENDS = Join-Path $PWD 'taken'
+          & .\kept\glyd-core.exe backend install packages
+          if ($LASTEXITCODE) { throw 'the core program did not take the packages' }
+          if (@(Get-ChildItem taken\*.fatbin).Count -ne 12) { throw 'the core program did not take 12 packages' }
+          Get-ChildItem target\release\glyd.exe, target\release\glyd-core.exe | Select-Object FullName, Length
       - if: needs.plan.outputs.publish != 'true' && steps.memo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
@@ -579,7 +613,13 @@ jobs:
           name: glyd-exe-windows
           path: |
             target/release/glyd.exe
+            target/release/glyd-core.exe
             target/release/glyd-tray.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-bundle-packages-windows
+          path: packages/*.tar.gz
           if-no-files-found: error
 
   engine-windows:
@@ -616,19 +656,24 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1).FullName
           if (-not $dumpbin) { throw "dumpbin.exe not found under $vs" }
-          $deps = & $dumpbin /dependents $exe target\release\glyd-tray.exe | Select-String -Pattern '\.dll' | ForEach-Object { $_.Line.Trim().ToLower() }
+          $deps = & $dumpbin /dependents $exe target\release\glyd-core.exe target\release\glyd-tray.exe | Select-String -Pattern '\.dll' | ForEach-Object { $_.Line.Trim().ToLower() }
           $deps
           $other = $deps | Where-Object { $_ -notmatch '^(kernel32|user32|advapi32|ws2_32|bcrypt|ntdll|userenv|shell32|ole32|oleaut32|crypt32|secur32|ncrypt|msvcrt|api-ms-win-.*|iphlpapi|dbghelp|gdi32|winmm|setupapi|cfgmgr32|rpcrt4|shlwapi|version|wintrust|ucrtbase|normaliz|psapi|propsys|mswsock|dnsapi|netapi32|bcryptprimitives|cabinet|pdh|combase)\.dll$' }
           if ($other) { throw "glyd.exe imports more than the system's DLLs: $other" }
-          $d = "glyd-engine-v$($env:VERSION)-windows-x86_64"
-          New-Item -ItemType Directory -Force "out\$d" | Out-Null
-          Copy-Item $exe "out\$d\glyd.exe"; Copy-Item $exe "out\$d\glyd-engine.exe"
-          Copy-Item target\release\glyd-tray.exe "out\$d\glyd-tray.exe"
-          Copy-Item glyd-engine\LICENSE "out\$d\LICENSE"
-          Compress-Archive -Path "out\$d" -DestinationPath "out\$d.zip"
-          $h = (Get-FileHash "out\$d.zip" -Algorithm SHA256).Hash.ToLower()
-          "$h  $d.zip" | Set-Content -NoNewline "out\$d.zip.sha256"
-          Get-Content "out\$d.zip.sha256"; Get-ChildItem out | Select-Object Name, Length
+          # (two of the same layout: glyd-engine-* with every package of kernels inside, and glyd-core-* with none, which install.ps1 and glyd update take)
+          foreach ($kind in 'engine', 'core') {
+            $d = "glyd-$kind-v$($env:VERSION)-windows-x86_64"
+            $from = if ($kind -eq 'core') { 'target\release\glyd-core.exe' } else { $exe }
+            New-Item -ItemType Directory -Force "out\$d" | Out-Null
+            Copy-Item $from "out\$d\glyd.exe"; Copy-Item $from "out\$d\glyd-engine.exe"
+            Copy-Item target\release\glyd-tray.exe "out\$d\glyd-tray.exe"
+            Copy-Item glyd-engine\LICENSE "out\$d\LICENSE"
+            Compress-Archive -Path "out\$d" -DestinationPath "out\$d.zip"
+            $h = (Get-FileHash "out\$d.zip" -Algorithm SHA256).Hash.ToLower()
+            "$h  $d.zip" | Set-Content -NoNewline "out\$d.zip.sha256"
+            Get-Content "out\$d.zip.sha256"
+          }
+          Get-ChildItem out | Select-Object Name, Length
           # the installer (scripts/install.ps1) on this zip, from a folder (GLYD_RELEASE_URL): it installs, and `glyd doctor` on a runner with no GPU says so in words
           # (first, PowerShell's own parser on the whole script: a parse error stops it before anything runs, on every path; v0.38.0's did)
           $tokens = $null; $errs = $null
@@ -720,11 +765,11 @@ jobs:
       label: ${{ needs.plan.outputs.label }}
 
   release:
-    # The 31 files: their names, their sha256 and their signatures checked as the installers check them (cosign, the workflow file that signed, at this run's
+    # The 76 files: their names, their sha256 and their signatures checked as the installers check them (cosign, the workflow file that signed, at this run's
     # ref), then (a release) attached to the GitHub release of the tag, a draft made first where there is none (its notes the CHANGELOG's section of the version;
     # a draft made by hand with its notes file is kept), and published once every file is there: a pre-release for an rc, "latest" for the newest version.
     # A rehearsal checks the same and prints what it would do.
-    name: The GitHub release (31 files)
+    name: The GitHub release (76 files)
     needs: [plan, cli, sign, sign-engine]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -766,7 +811,7 @@ jobs:
         run: |
           cp src/glyd-engine/models.json out/models.json
           (cd out && sha256sum models.json > models.json.sha256 && cat models.json.sha256)
-      - name: The 31 files, their sha256 and their signatures
+      - name: The 76 files, their sha256 and their signatures
         run: |
           set -euo pipefail
           fail() { printf '::error::%s\n' "$*"; exit 1; }
@@ -774,12 +819,18 @@ jobs:
           for p in linux-x86_64 linux-aarch64 macos-arm64; do want+=("glyd-$LABEL-$p.tar.gz" "glyd-$LABEL-$p.tar.gz.sha256" "glyd-$LABEL-$p.tar.gz.sigstore.json"); done
           for w in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_11_0_arm64; do want+=("glyd-$VERSION-py3-none-$w.whl"); done
           want+=(SHA256SUMS SHA256SUMS.sigstore.json "glyd-$LABEL.spdx.json" "glyd-$LABEL.cdx.json" models.json models.json.sha256)
-          for f in "glyd-engine-v$VERSION-linux-x86_64.tar.gz" "glyd-engine-v$VERSION-linux-aarch64.tar.gz" "glyd-engine-v$VERSION-windows-x86_64.zip"; do want+=("$f" "$f.sha256" "$f.sigstore.json"); done
+          for k in engine core; do
+            for f in "glyd-$k-v$VERSION-linux-x86_64.tar.gz" "glyd-$k-v$VERSION-linux-aarch64.tar.gz" "glyd-$k-v$VERSION-windows-x86_64.zip"; do want+=("$f" "$f.sha256" "$f.sigstore.json"); done
+          done
+          # (the packages of GPU kernels, which the core programs fetch: docs/backends.md; each is in SHA256SUMS-engine)
+          for p in linux-x86_64 linux-aarch64 windows-x86_64; do
+            for c in cuda13 cuda12; do for g in turing ampere ada hopper blackwell newer; do want+=("glyd-backend-v$VERSION-$p-$c-$g.tar.gz"); done; done
+          done
           want+=(SHA256SUMS-engine SHA256SUMS-engine.sigstore.json "glyd-engine-$LABEL.spdx.json" "glyd-engine-$LABEL.cdx.json")
-          [ "${#want[@]}" = 31 ] || fail "the list of a release's files has ${#want[@]}, not 31"
+          [ "${#want[@]}" = 76 ] || fail "the list of a release's files has ${#want[@]}, not 76"
           printf '%s\n' "${want[@]}" | sort > "$RUNNER_TEMP/want.txt"
           (cd out && ls -1) | sort > "$RUNNER_TEMP/have.txt"
-          diff "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/have.txt" || fail "the files are not the 31 a release has (above: < missing, > not a release's)"
+          diff "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/have.txt" || fail "the files are not the 76 a release has (above: < missing, > not a release's)"
           cd out
           for s in *.sha256; do sha256sum -c --strict "$s"; done
           sha256sum -c --strict SHA256SUMS
@@ -789,11 +840,11 @@ jobs:
           verify() { cosign verify-blob --bundle "$2.sigstore.json" --certificate-identity "$(who "$1")" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$2" > /dev/null 2>&1 \
             || fail "$2 is not signed by $(who "$1")"; echo "$2: signed by $(who "$1")"; }
           for f in glyd-"$LABEL"-*.tar.gz SHA256SUMS; do verify release.yml "$f"; done
-          for f in glyd-engine-v"$VERSION"-*.tar.gz glyd-engine-v"$VERSION"-*.zip SHA256SUMS-engine; do verify release-gpu.yml "$f"; done
+          for f in glyd-engine-v"$VERSION"-*.tar.gz glyd-engine-v"$VERSION"-*.zip glyd-core-v"$VERSION"-*.tar.gz glyd-core-v"$VERSION"-*.zip SHA256SUMS-engine; do verify release-gpu.yml "$f"; done
           # (the build provenance GitHub keeps, as docs/verify-releases.md has a user check it)
           gh attestation verify "glyd-$LABEL-linux-x86_64.tar.gz" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "$GITHUB_REF" > /dev/null
           gh attestation verify "glyd-engine-v$VERSION-linux-x86_64.tar.gz" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release-gpu.yml" --source-ref "$GITHUB_REF" > /dev/null
-          echo "the 31 files are a release's: names, sha256, signatures and provenance checked"
+          echo "the 76 files are a release's: names, sha256, signatures and provenance checked"
       - name: The release's notes (a draft made by hand keeps its own)
         run: |
           set -euo pipefail
@@ -832,7 +883,7 @@ jobs:
         run: |
           echo "a rehearsal publishes nothing. A release of tag v$VERSION would run:"
           echo "  gh release create v$VERSION --draft --verify-tag --title v$VERSION --notes-file notes.md   (where no release exists yet; the notes above)"
-          echo "  gh release upload v$VERSION --clobber <the 31 files above>"
+          echo "  gh release upload v$VERSION --clobber <the 76 files above>"
           echo "  gh release edit v$VERSION --draft=false --prerelease=<an rc> --latest=<the newest version>"
           ls -l out
 
