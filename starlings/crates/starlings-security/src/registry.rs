@@ -1072,6 +1072,12 @@ impl RegistryFence {
     pub fn status(&self) -> Result<(AuthorityEpoch, NodeStatus)> {
         Ok(self.lock()?.status())
     }
+    /// The addresses this machine asks its coordinator at: from its own configuration, never an
+    /// advertisement (`RegistryClient::configure_routes`).
+    pub fn coordinators(&self) -> Result<Vec<std::net::IpAddr>> {
+        let state = self.lock()?;
+        Ok(state.routes.iter().map(|r| r.0.destination.ip()).collect())
+    }
     pub fn topology(&self) -> Result<Vec<RouteSummary>> {
         self.topology_using(crate::network::selected_interface)
     }

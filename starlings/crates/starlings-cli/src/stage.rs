@@ -301,13 +301,15 @@ fn supervise(
             };
             match accepted {
                 Ok(Some(incoming)) => {
-                    // Only the coordinator (its enrollment address, or this host) opens a request;
-                    // anyone else on the network is dropped before the handshake, and a handshake
-                    // gets 2 s, so silent connections cannot hold this one accept loop (GLY-366).
-                    let coordinator = pin.endpoint().ip();
-                    if incoming
+                    // Only the coordinator (an address this machine asks it at, a standby's too
+                    // (#582), or this host) opens a request; anyone else on the network is
+                    // dropped before the handshake, and a handshake gets 2 s, so silent
+                    // connections cannot hold this one accept loop (GLY-366).
+                    let mut coordinators = fence.coordinators().map_err(security)?;
+                    coordinators.push(pin.endpoint().ip());
+                    if !incoming
                         .peer_ip()
-                        .is_none_or(|ip| ip != coordinator && !ip.is_loopback())
+                        .is_some_and(|ip| may_ask(ip, &coordinators))
                     {
                         continue;
                     }
@@ -495,4 +497,30 @@ pub fn qualify_sample(
         device_id: route.device_id.clone(),
         memory_pool_ids: vec![route.device_id.clone()],
     }];
+}
+
+/// Whether a machine at `ip` may open a request on this stage: one where the cluster's coordinator
+/// can be, or this host.
+fn may_ask(ip: std::net::IpAddr, coordinators: &[std::net::IpAddr]) -> bool {
+    ip.is_loopback() || coordinators.contains(&ip)
+}
+
+#[cfg(test)]
+mod tests {
+    /// #582: the first machine and the standby open requests on a stage, and no other machine.
+    /// (Every machine of the daemon tests is at 127.0.0.1, which always may.)
+    #[test]
+    fn a_stage_takes_requests_from_either_coordinator() {
+        let at = |ip: &str| ip.parse().unwrap();
+        let coordinators = [at("10.0.0.4"), at("10.0.0.5")];
+        for (ip, may) in [
+            ("10.0.0.4", true),
+            ("10.0.0.5", true),
+            ("127.0.0.1", true),
+            ("10.0.0.6", false),
+            ("fd00::4", false),
+        ] {
+            assert_eq!(super::may_ask(at(ip), &coordinators), may, "{ip}");
+        }
+    }
 }

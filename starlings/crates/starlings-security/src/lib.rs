@@ -10,6 +10,7 @@ pub use generation::{GenerationBinding, GenerationStream, GenerationWatch};
 mod streaming;
 pub use streaming::{ClientResponse, ClientStream, ClientWatch};
 mod listener;
+mod passed;
 pub use admin::{AdminListener, AdminRequest, admin_call};
 pub use client::{ClientListener, ClientRequest, IncomingClient};
 pub use listener::{IncomingPeer, ListenerBudget, ListenerUsage, PeerListener};

@@ -22,12 +22,15 @@ const RECHECK: Duration = Duration::from_millis(10);
 pub enum Channel {
     Control,
     Data,
+    /// A request to the cluster's API, passed by one of its machines (`passed`, #582).
+    Api,
 }
 impl Channel {
-    fn alpn(self) -> &'static [u8] {
+    pub(crate) fn alpn(self) -> &'static [u8] {
         match self {
             Self::Control => b"starlings-control/1",
             Self::Data => b"starlings/1",
+            Self::Api => b"starlings-api/1",
         }
     }
 }
@@ -289,6 +292,14 @@ impl PeerStream {
     #[cfg(test)]
     pub(crate) fn io_deadline(&self) -> Instant {
         self.wire.socket.deadline
+    }
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        self.check()?;
+        self.wire.reset_deadline();
+        self.wire.finish()
+    }
+    pub(crate) fn socket(&self) -> Result<TcpStream> {
+        self.wire.socket()
     }
     fn operation_deadline(&mut self) {
         self.wire.socket.deadline = self
@@ -649,7 +660,10 @@ impl Wire {
         socket.remaining()?;
         socket.handshake_bytes = None;
         socket.deadline = deadline;
-        if connection.alpn_protocol() == Some(Channel::Data.alpn()) {
+        if [Channel::Data, Channel::Api]
+            .iter()
+            .any(|c| connection.alpn_protocol() == Some(c.alpn()))
+        {
             socket.socket.set_nodelay(true)?;
         }
         Ok(Self { connection, socket })
@@ -668,6 +682,14 @@ impl Wire {
     }
     pub fn reset_deadline(&mut self) {
         self.socket.deadline = Instant::now() + TIMEOUT;
+    }
+    /// Says that nothing more comes, so that the peer's read ends (Ok(0)) and is not cut.
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        match &mut self.connection {
+            Connection::Client(conn) => conn.send_close_notify(),
+            Connection::Server(conn) => conn.send_close_notify(),
+        }
+        Ok(self.flush()?)
     }
 }
 impl Read for Wire {
@@ -813,9 +835,9 @@ mod limits_tests {
         let (_temp, _, mut authority, files) = setup();
         let worker = enrolled(&mut authority, &files, crate::Role::Worker, "nodelay");
         let trust = authority.trust().unwrap();
-        for channel in [Channel::Control, Channel::Data] {
+        for channel in [Channel::Control, Channel::Data, Channel::Api] {
             for initial in [false, true] {
-                let expected = channel == Channel::Data || initial;
+                let expected = channel != Channel::Control || initial;
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 let address = listener.local_addr().unwrap();
                 thread::scope(|threads| {
