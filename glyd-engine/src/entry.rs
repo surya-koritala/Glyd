@@ -37,6 +37,8 @@ pub const COMMANDS: &[&str] = &[
     "broker",
     "keeper",
     "weightkeeper",
+    "backend",
+    "backendprobe",
     "config",
     "completion",
 ];
@@ -198,6 +200,9 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         // the weights kept between servers, and the process that keeps them (`serve --keep-weights` starts it)
         Some("keeper") => std::process::exit(crate::kept::cmd(&a)),
         Some("weightkeeper") => std::process::exit(crate::kept::run(&a)),
+        // the packages of GPU kernels: which are here and what each is worth, one fetched, installed from a file or removed; and one of them asked, in its own process
+        Some("backend") => std::process::exit(crate::backend::cmd(&a)),
+        Some("backendprobe") => std::process::exit(crate::backend::probe_cmd(&a)),
         Some("doctor") => std::process::exit(crate::cli::doctor(&a)),
         // what to give a program (Open WebUI, Continue, Claude Code, an SDK) so that it talks to the server that runs here
         Some("connect") => std::process::exit(crate::connect::connect(&a)),
