@@ -16,7 +16,7 @@
 //! checkpoint's decoded directory are refused (`refusal`).
 
 use crate::bucket::Bucket;
-use crate::chunks::{self, cut, tensors, Hash, HEADER, PIECE};
+use crate::chunks::{self, cut, tensors, Hash, HEADER};
 use crate::hub::{self, Entry, Hub, HubError, Remote};
 use crate::ui::{fmt_time, gb, Done, Refusal, Ui};
 use crate::weights::Layout;
@@ -661,6 +661,7 @@ pub fn resolve_args(a: &mut crate::args::Args) -> Option<i32> {
 mod tests {
     use super::*;
     use crate::chunks::tests::{file, listed};
+    use crate::chunks::PIECE;
 
     /// A repo streamed: its directory has the small files whole and the weight files' headers alone; every tensor read through it is the repo's, whole, by rows
     /// and from several threads; nothing but the headers and the small files is on the disk; and another process (one that was not told) reads no tensor there.

@@ -2,7 +2,7 @@
 //! commands that make a pack to be published write it beside the weights (`write`: `pack`, `ship`), and two readers go by it:
 //!
 //! - a model streamed from where it is (src/stream.rs) reads those pieces, and holds each to its hash before a byte of it is used;
-//! - a download (src/hub.rs) takes from this computer's own packs the pieces they hold already (`Here`), and asks the Hub for the rest.
+//! - a download (src/hub.rs) takes the pieces that the same owner's packs in the cache hold already from them (`Here`), and asks the Hub for the rest.
 //!
 //! A tensor of a piece or more starts a piece of its own wherever it lies in a file, so the same tensor of two packs (a level's and another's, a model's and
 //! its next release's) gives the same pieces. A list is a claim about files that came with it: it guards against a file cut, changed or damaged on its way,
@@ -412,11 +412,12 @@ pub(crate) mod tests {
         let same = [("b", 1u8), ("c", 2u8)];
         let held = with(&[("x", 500), ("b", n + 40), ("c", 2 * n)], &same);
         let wanted = with(&[("y", 3000), ("c", 2 * n), ("z", 2000), ("b", n + 40)], &same);
-        for (case, changed) in [("whole", false), ("changed", true)] {
+        // (whole; one piece changed since its list was made; and another owner's pack, whose pieces are left alone: the requests would tell what is here)
+        for (case, owner, changed) in [("whole", "org", false), ("changed", "org", true), ("another's", "else", false)] {
             let mut files = vec![("config.json".to_string(), b"{}".to_vec()), ("model.safetensors".to_string(), wanted.clone())];
             files.push((FILE.into(), listed(&files).text().into_bytes()));
             let (mock, hub, root) = mock_with(files);
-            let other = root.join("models--org--other/snapshots/aaaa");
+            let other = root.join(format!("models--{owner}--other/snapshots/aaaa"));
             std::fs::create_dir_all(&other).unwrap();
             std::fs::write(other.join("model.safetensors"), &held).unwrap();
             write(&other, 2).unwrap();
@@ -445,7 +446,10 @@ pub(crate) mod tests {
                 })
                 .map(|(a, b)| b + 1 - a)
                 .sum();
-            let alike = 3 * PIECE + 40 - if changed { PIECE } else { 0 };
+            let alike = match owner {
+                "org" => 3 * PIECE + 40 - if changed { PIECE } else { 0 },
+                _ => 0,
+            };
             // (b's rest of 40 bytes is a piece of its own: b's start cuts the file, and nothing follows it)
             assert_eq!((hub.copied(), asked), (alike, wanted.len() as u64 - alike), "{case}");
             let _ = std::fs::remove_dir_all(&root);

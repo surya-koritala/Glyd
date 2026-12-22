@@ -531,7 +531,7 @@ impl Hub {
             let link = snap.join(&e.path);
             if here.is_none() && e.path.ends_with(".safetensors") && self.missing(remote, wanted) > 0 {
                 let list = chunks::List::of(&snap).unwrap_or_default();
-                let packs = if list.0.is_empty() { Vec::new() } else { self.packs_here(&snap) };
+                let packs = if list.0.is_empty() { Vec::new() } else { self.packs_here(&remote.repo, &snap) };
                 let held = chunks::Here::of(packs, &list);
                 here = Some((list, held));
             }
@@ -579,11 +579,15 @@ impl Hub {
         format!("{}/{}/resolve/{}/{path}", self.endpoint, remote.repo, remote.commit)
     }
 
-    /// The directories on this computer that may hold packs with a list of their pieces: the cache's snapshots but `but`, and the packs made here.
-    fn packs_here(&self, but: &Path) -> Vec<PathBuf> {
+    /// The cache's packs with a list of their pieces that a download of `repo` may take pieces from, but `but`: those of the same owner (a model's other
+    /// levels, a repo's other revisions). What a download does not ask for tells the server what is here already, so a list with the hashes of somebody
+    /// else's pieces (which any publisher can write) learns nothing of the other models on this computer.
+    fn packs_here(&self, repo: &str, but: &Path) -> Vec<PathBuf> {
         let under = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
-        let snapshots = under(&self.cache).into_iter().flat_map(|repo| under(&repo.join("snapshots")));
-        snapshots.chain(under(&crate::store::packed_root())).filter(|d| d != but && d.join(chunks::FILE).is_file()).collect()
+        let Some((owner, _)) = repo.split_once('/') else { return Vec::new() };
+        let owners = format!("models--{owner}--");
+        let repos = under(&self.cache).into_iter().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&owners)));
+        repos.flat_map(|repo| under(&repo.join("snapshots"))).filter(|d| d != but && d.join(chunks::FILE).is_file()).collect()
     }
 
     /// The bytes of this client's downloads that packs on this computer gave.

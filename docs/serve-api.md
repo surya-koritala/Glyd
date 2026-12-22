@@ -130,8 +130,9 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   `{"format": "glyd-chunks/1", "files": {"model-00001-of-00002.safetensors": {"bytes": [...], "sha256": [...]}, ...}}`, each weight file's pieces in their order,
   their bytes and their SHA-256. The first piece is the file's header; a tensor of 8 MiB or more starts a piece of its own and is cut every 8 MiB, and smaller
   ones share a piece, so a tensor that two packs have alike gives the same pieces in both. A stream is held to it (above); `glyd verify` holds a pack's files to
-  it; and a download of a pack that has one takes the pieces that packs on this computer hold already (those in the Hub's cache that have a list too) from
-  them and only the rest from the network, says how much that was, and holds the file to the Hub's SHA-256 as ever. It guards against a file cut, changed or
+  it; and a download of a pack that has one takes the pieces that the same owner's packs in the Hub's cache hold already (a model's other levels, a repo's
+  earlier revision, where they have a list too) from them and only the rest from the network, says how much that was, and holds the file to the Hub's SHA-256
+  as ever. Another owner's packs are not looked at: what a download leaves out tells the server what is here. It guards against a file cut, changed or
   damaged on its way, not against its publisher: it is no signature.
 - `glyd fit` says what each mode leaves: the bytes the driver pins, the bytes `lock` locks, and what stays in the page cache (`fit --json`'s `load`:
   `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). Two numbers, and they do not overlap: `pinned_bytes` is the
