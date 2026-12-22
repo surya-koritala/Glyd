@@ -803,6 +803,11 @@ pub enum MlxState {
     /// Run on Apple hardware: the CPU backend's logits of the checkpoint against MLX's own of the same checkpoint (`quantized`'s
     /// `an_mlx_checkpoint_is_mlxs_logits`); the recorded headers of its releases.
     Runs(&'static [&'static str]),
+    /// Run on a Mac's GPU from the checkpoint's own codes, no 16-bit copy made (`quantized::Native`): the Metal backend's logits against MLX's own of the
+    /// same checkpoint, MLX's arithmetic in 32 bits (the same check, GLYD_MLX_METAL); the recorded headers of its releases, or of their like.
+    Native(&'static [&'static str]),
+    /// Both: its text models from their own codes, and on the CPU backend.
+    RunsNative(&'static [&'static str]),
     /// The recorded headers of its MLX releases decode to what its description reads; not run.
     Decodes(&'static [&'static str]),
     /// Its MLX releases are refused, and why.
@@ -835,8 +840,8 @@ pub static MLX: [MlxForms; 38] = {
         mlx("DeepSeek", NotChecked),
         mlx("Muse", NotChecked),
         mlx("Domyn Edge", NotChecked),
-        mlx("Granite", NotChecked),
-        mlx("Mellum", Decodes(&["Mellum2.1-12B-A2.5B-Thinking-6bit"])),
+        mlx("Granite", Native(&["granite-4.2-3b-MLX-w4e8"])),
+        mlx("Mellum", Native(&["Mellum2.1-12B-A2.5B-Thinking-6bit"])),
         mlx("Aion", NotChecked),
         mlx("LFM", Decodes(&["LFM3-1.7B-OptiQ-4bit"])),
         mlx("MiMo", NotChecked),
@@ -852,12 +857,12 @@ pub static MLX: [MlxForms; 38] = {
         mlx("A.X", NotChecked),
         mlx("AliceAI", NotChecked),
         mlx("Ricursive", NotChecked),
-        mlx("Nanbeige", NotChecked),
+        mlx("Nanbeige", Native(&["Nanbeige4.3-3B-oQ8e"])),
         mlx("Dory", Refused("its MLX conversion joins the attention's four products and the MLP's two into one matrix each, which are not split back yet")),
         mlx("LongCat", NotChecked),
         mlx("Inkling", Refused("its MLX conversions store the stacked experts without biases, which is not MLX's affine mode")),
         mlx("dots", NotChecked),
-        mlx("MiniCPM", Runs(&["MiniCPM5-2B-mlx-4Bit", "MiniCPM-V-4.7-1B-4bit", "MiniCPM-V-4.7-35B-A3B-4bit"])),
+        mlx("MiniCPM", RunsNative(&["MiniCPM5-2B-mlx-4Bit", "MiniCPM-V-4.7-1B-4bit", "MiniCPM-V-4.7-35B-A3B-4bit"])),
         mlx("Alpamayo", NotChecked),
         mlx("Ergo", NotChecked),
         mlx("Intern", NotChecked),
@@ -866,11 +871,17 @@ pub static MLX: [MlxForms; 38] = {
     ]
 };
 
+/// The guide's words for a family whose MLX checkpoints ran decoded, and as stored.
+const MLX_RUN: &str = "loads; run on an Apple M4, its logits MLX's own within 1.5% of the largest";
+const MLX_NATIVE: &str = "runs on a Mac's GPU as stored (an Apple M1 Max), its logits MLX's own in 32-bit arithmetic within 0.001% of the largest";
+
 impl MlxForms {
     /// The column's words for the family.
     pub fn says(&self) -> String {
         match self.state {
-            MlxState::Runs(_) => "loads; run on an Apple M4, its logits MLX's own within 1.5% of the largest".to_string(),
+            MlxState::Runs(_) => MLX_RUN.to_string(),
+            MlxState::Native(_) => MLX_NATIVE.to_string(),
+            MlxState::RunsNative(_) => format!("{MLX_NATIVE}; decoded to 16 bits on the CPU backend, within 1.5% (an Apple M4)"),
             MlxState::Decodes(_) => "its MLX releases decode to what its description reads (not run yet)".to_string(),
             MlxState::Refused(why) => format!("refused: {why}"),
             MlxState::NotChecked => "no MLX release checked".to_string(),
@@ -1147,7 +1158,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         assert_eq!(MLX.iter().map(|m| m.family).collect::<Vec<_>>(), GGUF.iter().map(|g| g.family).collect::<Vec<_>>(), "README.md's families, in its order");
         for m in &MLX {
-            if let MlxState::Runs(f) | MlxState::Decodes(f) = m.state {
+            if let MlxState::Runs(f) | MlxState::Native(f) | MlxState::RunsNative(f) | MlxState::Decodes(f) = m.state {
                 assert!(!f.is_empty(), "{}: names no recorded header", m.family);
                 for h in f {
                     assert!(root.join(format!("glyd-engine/tests/fixtures/headers/{h}.json")).exists(), "{}: no recorded header {h}", m.family);

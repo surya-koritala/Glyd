@@ -1690,12 +1690,15 @@ pub fn remove_with(
 }
 
 /// The planning directories `fit` and the commands that plan made in the engine's cache `root` for `repo` (`gguf-plan/` for its GGUF files, `quantized-plan/`
-/// for its quantized checkpoint), taken out. They hold a config and a list of tensors, no weights, and are made again by the next `fit`.
+/// for its quantized checkpoint), and the ones a run on a Mac's GPU made for an MLX checkpoint it reads as stored (`quantized-native/`), taken out. They hold
+/// a config, a tokenizer and a list of tensors, no weights, and are made again by the next `fit` or run.
 fn drop_plans(root: &Path, repo: &str) {
     for d in crate::gguf::plans_of(&root.join("gguf-plan"), repo) {
         let _ = std::fs::remove_dir_all(d);
     }
-    let _ = std::fs::remove_dir_all(root.join("quantized-plan").join(dir_of_repo(repo)));
+    for made in ["quantized-plan", "quantized-native"] {
+        let _ = std::fs::remove_dir_all(root.join(made).join(dir_of_repo(repo)));
+    }
 }
 
 /// The GGUF files of quantization `quant` (lowercase, `q4_k_m`) of the repo `repo` (its directory `dir` in the Hub's cache `cache`) taken out:

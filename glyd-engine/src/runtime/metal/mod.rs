@@ -52,7 +52,7 @@ pub fn runs(c: &crate::runtime::config::ModelConfig) -> crate::ffi::Result<()> {
     let d = crate::runtime::describe::describe_config(c)?;
     #[cfg(target_os = "macos")]
     {
-        model::dense_only(&d.desc)
+        model::runs_all(&d)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -61,11 +61,16 @@ pub fn runs(c: &crate::runtime::config::ModelConfig) -> crate::ffi::Result<()> {
     }
 }
 
-/// The model in `dir` on the Apple GPU (`model::MetalModel`), for sequences of up to `ctx` tokens, `users` at once; a Mac's build alone.
+/// The model in `dir` on the Apple GPU (`model::MetalModel`), for sequences of up to `ctx` tokens, `users` at once; a Mac's build alone. A directory that
+/// stands for an MLX checkpoint (`quantized::Native::open`) is the checkpoint's own matrices as its files store them.
 pub fn load(dir: &std::path::Path, c: &crate::runtime::config::ModelConfig, ctx: usize, users: usize) -> crate::ffi::Result<Box<dyn crate::conv::Gen>> {
     #[cfg(target_os = "macos")]
     {
-        let mut m = model::MetalModel::load(std::sync::Arc::new(gpu::Gpu::open()?), dir, c, ctx)?;
+        let gpu = std::sync::Arc::new(gpu::Gpu::open()?);
+        let mut m = match crate::quantized::Native::open(dir).map_err(|r| crate::ffi::Error(r.what))? {
+            Some(n) => model::MetalModel::load_native(gpu, dir, &n, c, ctx)?.0,
+            None => model::MetalModel::load(gpu, dir, c, ctx)?,
+        };
         m.set_users(users);
         Ok(Box::new(m))
     }
