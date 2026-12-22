@@ -696,14 +696,15 @@ mod tests {
         assert_eq!((std::mem::size_of::<super::TensorMap>(), std::mem::align_of::<super::TensorMap>()), (128, align));
     }
 
-    /// Where there is no driver (a machine with no GPU, a CPU runner), a call is an error of the kind that says so, not a crash.
+    /// Where there is no driver, or one that shows no GPU (a machine with no GPU, a CPU runner), a call is an error of the kind that says so, not a crash.
     #[test]
-    fn without_a_driver_a_call_says_so() {
+    fn without_a_gpu_a_call_says_so() {
         if crate::ffi::driver().is_ok() {
             return;
         }
         for r in [CudaDevice::count().map(|_| ()), CudaDevice::alloc(1).map(|_| ()), CudaDevice::stream().map(|_| ())] {
-            assert_eq!(r.unwrap_err().kind, crate::ffi::Kind::NoDriver);
+            let e = r.unwrap_err();
+            assert!(e.no_gpu() && !e.sticky(), "{e:?}");
         }
     }
 }
