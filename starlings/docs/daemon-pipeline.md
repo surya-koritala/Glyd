@@ -180,8 +180,28 @@ with (or the best they hold, where none was named), from the GPUs they reported 
 A lost machine that answers again (its `join` still ran, or was started again with the same
 `--state-dir`) is told it is not in the plan. It frees its GPU and waits. Once it has answered for
 a minute, and ten minutes after the last plan, the cluster is planned again with it; where another
-machine is lost before that, with it at once. Every stage loads again for a plan, so requests that
-run then end.
+machine is lost before that, with it at once. Every stage loads again for a plan; a request that
+runs then waits, and goes on after it.
+
+A request whose answer had begun goes on. The first stage sends the coordinator each text with the
+tokens it is of. Where a stage's connection or its standing is lost, the coordinator keeps the
+client's connection and the tokens so far, and waits until every stage serves a plan again: the new
+one, or the same one where only an engine or a daemon was started again. Then the stages take the
+prompt and those tokens as one prompt, and the answer goes on after them:
+
+- a stream says `: waiting` (a comment, which a reader of events skips) at once and every 10
+  seconds; the text that follows continues it, and the usage counts the answer as one;
+- the draws are those of an unbroken answer: each is made from the seed and the token's place in
+  the answer. The tokens so far are run again as a prompt is, in chunks, whose last bits are not
+  always those of single steps: the answer is often the same one, and may take another turn where
+  two tokens are nearly as likely, as any rerun of a longer prompt may. Over three 24 GB cards a
+  30B model's greedy answer of 200 tokens was the same after an engine was killed at linnet and
+  after a machine was at kestrel, and took another turn in the two other cases;
+- it waits 300 seconds at most in all (`resume_seconds` in the pipeline's record; 0, or a record
+  without it, ends the request at once as before), and goes on twice at most, so that a request
+  that itself stops an engine does not stop it again and again;
+- a request without any text yet is answered 503 with Retry-After, as before, and one whose
+  coordinator ends is lost with its connection.
 
 `up.json` keeps the plan and every machine `up` started with, so `up` started again serves the
 last plan. Started again with a machine missing, it plans without it once the wait for that
@@ -190,8 +210,9 @@ machine ends. A setup saved before this keeps its first plan.
 The coordinator itself is one of the daemons `up` runs: if it ends on its own, `up` starts it
 again (as it does a stage; three times in ten minutes at most). The stages stay loaded and take
 its new epoch with their next heartbeats. The web UI has a new link then; the API and its tokens
-are the same. The machine that runs `up` is still the one the cluster cannot lose: with it goes
-its first stage, the API and the coordinator.
+are the same. The machine that runs `up` holds the API and the coordinator: without a standby the
+cluster stops with it. With one (`up --standby K`) another machine goes on in its place
+([a standby coordinator](standby.md)).
 
 Stage addresses must be private LAN addresses. Machines on public addresses, such as cloud pods,
 need a private network first.

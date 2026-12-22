@@ -3649,7 +3649,7 @@ fn test_ports(count: u32) -> u16 {
     const FIRST: u32 = 20_000;
     const BLOCK: u32 = 1_000;
     const BLOCKS: u32 = 12; // 20000..32000
-    const MOST: u32 = 40;
+    const MOST: u32 = 48;
     assert!((1..=MOST).contains(&count));
     static CLAIM: OnceLock<(u32, TcpListener)> = OnceLock::new();
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -3989,6 +3989,7 @@ fn pipeline_cluster(
         stop_tokens,
         draft_tokens,
         stage_profiles: vec![],
+        resume_seconds: 0,
     };
     let launch = |state: &Path, flag: &str, record: serde_json::Value, more: &[&str]| {
         PrivateDir::open(state)
@@ -6108,109 +6109,138 @@ fn pipeline_fake_engine_each_stage_reads_only_the_files_of_its_layers() {
     assert!(launch(0).is_ok() && launch(1).is_ok());
 }
 
-/// Full phase matrix is opt-in so ordinary CI retains the smaller restart regressions.
+/// Full phase matrix is opt-in so ordinary CI retains the smaller restart regressions. A quarter
+/// of it a test, so that they run side by side.
 #[cfg(all(feature = "test-backend", unix))]
 #[test]
-#[ignore = "explicit local or integration qualification; sixteen process-failure cases"]
-fn pipeline_fake_engine_phase_fault_matrix() {
-    for sessions in [1, 2] {
-        for stage in [0, 1] {
-            for target_engine in [false, true] {
-                for phase in ["prefill", "decode"] {
-                    eprintln!(
-                        "FAULT_CASE sessions={sessions} stage={stage} engine={target_engine} phase={phase}"
-                    );
-                    let temp = crate::private_tempdir().unwrap();
-                    let root = temp.path().canonicalize().unwrap();
-                    let engine = PathBuf::from(BIN).canonicalize().unwrap();
-                    let (mut stages, manifest, layers) = pipeline_stages_with(
-                        &engine,
-                        &root,
-                        &Default::default(),
-                        &[[0, 1], [1, 2]],
-                        (128, 4, 32, 40),
-                        sessions,
-                    );
-                    let gate = root.join("gate");
-                    fs::create_dir(&gate).unwrap();
-                    stages[stage].environment.insert(
-                        "STARLINGS_TEST_PHASE_GATE".into(),
-                        gate.to_str().unwrap().into(),
-                    );
-                    let mut cluster =
-                        pipeline_cluster(&stages, &manifest, layers, 5000, vec![], None, 0);
-                    fs::write(gate.join("arm"), phase).unwrap();
-                    let engine_pid = thread::scope(|threads| {
-                        let c = &cluster;
-                        let clients: Vec<_> = (0..sessions)
-                            .map(|_| {
-                                threads
-                                    .spawn(move || c.chat("fault barrier", 40, (0.0, 1.0, 1), true))
-                            })
-                            .collect();
-                        let deadline = Instant::now() + Duration::from_secs(4);
-                        let engine_pid: u32 = loop {
-                            if let Ok(pid) = fs::read_to_string(gate.join("reached"))
-                                && let Ok(pid) = pid.parse()
-                            {
-                                break pid;
-                            }
-                            assert!(Instant::now() < deadline, "phase not reached\n{}", c.logs());
-                            thread::sleep(Duration::from_millis(10));
-                        };
-                        let pid = if target_engine {
-                            engine_pid
-                        } else {
-                            c.workers[stage].child.id()
-                        };
-                        assert!(
-                            Command::new("kill")
-                                .args(["-9", &pid.to_string()])
-                                .status()
-                                .unwrap()
-                                .success()
-                        );
-                        // Let an orphaned stand-in observe its closed pipes. Native device cleanup
-                        // after daemon SIGKILL requires its separate hardware qualification.
-                        fs::remove_file(gate.join("arm")).unwrap();
-                        for client in clients {
-                            let (reply, elapsed) = client.join().unwrap();
-                            assert!(!reply.trim_end().ends_with("data: [DONE]"), "{reply}");
-                            assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
-                        }
-                        engine_pid
-                    });
-                    if target_engine {
-                        let deadline = Instant::now() + Duration::from_secs(8);
-                        while stage_state(&cluster.workers[stage])["state"] != "failed" {
-                            assert!(Instant::now() < deadline, "dead engine remained eligible");
-                            thread::sleep(Duration::from_millis(100));
-                        }
-                        mutation_once(&cluster.workers[stage].state, &["cluster", "stop"]);
-                        cluster.workers[stage].wait();
+#[ignore = "explicit local or integration qualification; four process-failure cases"]
+fn pipeline_fake_engine_phase_fault_matrix_first_stage() {
+    phase_faults(1, 0);
+}
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit local or integration qualification; four process-failure cases"]
+fn pipeline_fake_engine_phase_fault_matrix_last_stage() {
+    phase_faults(1, 1);
+}
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit local or integration qualification; four process-failure cases"]
+fn pipeline_fake_engine_phase_fault_matrix_first_stage_two_sessions() {
+    phase_faults(2, 0);
+}
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit local or integration qualification; four process-failure cases"]
+fn pipeline_fake_engine_phase_fault_matrix_last_stage_two_sessions() {
+    phase_faults(2, 1);
+}
+#[cfg(all(feature = "test-backend", unix))]
+fn phase_faults(sessions: u32, stage: usize) {
+    for target_engine in [false, true] {
+        for phase in ["prefill", "decode"] {
+            eprintln!(
+                "FAULT_CASE sessions={sessions} stage={stage} engine={target_engine} phase={phase}"
+            );
+            let temp = crate::private_tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let engine = PathBuf::from(BIN).canonicalize().unwrap();
+            let (mut stages, manifest, layers) = pipeline_stages_with(
+                &engine,
+                &root,
+                &Default::default(),
+                &[[0, 1], [1, 2]],
+                (128, 4, 32, 40),
+                sessions,
+            );
+            let gate = root.join("gate");
+            fs::create_dir(&gate).unwrap();
+            stages[stage].environment.insert(
+                "STARLINGS_TEST_PHASE_GATE".into(),
+                gate.to_str().unwrap().into(),
+            );
+            let mut cluster = pipeline_cluster(&stages, &manifest, layers, 5000, vec![], None, 0);
+            fs::write(gate.join("arm"), phase).unwrap();
+            let engine_pid = thread::scope(|threads| {
+                let c = &cluster;
+                let clients: Vec<_> = (0..sessions)
+                    .map(|_| {
+                        threads.spawn(move || c.chat("fault barrier", 40, (0.0, 1.0, 1), true))
+                    })
+                    .collect();
+                let deadline = Instant::now() + Duration::from_secs(4);
+                let engine_pid: u32 = loop {
+                    if let Ok(pid) = fs::read_to_string(gate.join("reached"))
+                        && let Ok(pid) = pid.parse()
+                    {
+                        break pid;
                     }
-                    relaunch(&mut cluster.workers[stage], "--stage", &[]);
-                    wait_stage_ready(&cluster, stage);
-                    thread::sleep(Duration::from_secs(4));
-                    let (reply, _) = cluster.chat("after restart", 8, (0.0, 1.0, 1), true);
-                    assert!(
-                        reply.trim_end().ends_with("data: [DONE]"),
-                        "{reply}\n{}",
-                        cluster.logs()
-                    );
-                    assert_eq!(sse_text(&reply), "ffffffff");
-                    // A departed stand-in must not remain alive after recovery.
-                    let gone = Command::new("kill")
-                        .args(["-0", &engine_pid.to_string()])
+                    assert!(Instant::now() < deadline, "phase not reached\n{}", c.logs());
+                    thread::sleep(Duration::from_millis(10));
+                };
+                let pid = if target_engine {
+                    engine_pid
+                } else {
+                    c.workers[stage].child.id()
+                };
+                assert!(
+                    Command::new("kill")
+                        .args(["-9", &pid.to_string()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                // Let an orphaned stand-in observe its closed pipes. Native device cleanup
+                // after daemon SIGKILL requires its separate hardware qualification.
+                fs::remove_file(gate.join("arm")).unwrap();
+                for client in clients {
+                    let (reply, elapsed) = client.join().unwrap();
+                    assert!(!reply.trim_end().ends_with("data: [DONE]"), "{reply}");
+                    assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+                }
+                engine_pid
+            });
+            if target_engine {
+                // (#1316: its stage starts another by itself; the daemon goes on)
+                let daemon = cluster.workers[stage].child.id().to_string();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let children = Command::new("pgrep")
+                        .args(["-P", &daemon])
                         .output()
                         .unwrap();
-                    assert!(
-                        !gone.status.success(),
-                        "old stand-in engine remains: {engine_pid}"
-                    );
-                    cluster.stop();
+                    let children = String::from_utf8_lossy(&children.stdout).into_owned();
+                    let mut pids = children.lines().map(|l| l.trim().parse::<u32>().unwrap());
+                    if pids.next().is_some_and(|now| now != engine_pid)
+                        && stage_state(&cluster.workers[stage])["state"] == "ready"
+                    {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "no new engine: {children:?}");
+                    thread::sleep(Duration::from_millis(100));
                 }
+            } else {
+                relaunch(&mut cluster.workers[stage], "--stage", &[]);
+                wait_stage_ready(&cluster, stage);
             }
+            thread::sleep(Duration::from_secs(4));
+            let (reply, _) = cluster.chat("after restart", 8, (0.0, 1.0, 1), true);
+            assert!(
+                reply.trim_end().ends_with("data: [DONE]"),
+                "{reply}\n{}",
+                cluster.logs()
+            );
+            assert_eq!(sse_text(&reply), "ffffffff");
+            // A departed stand-in must not remain alive after recovery.
+            let gone = Command::new("kill")
+                .args(["-0", &engine_pid.to_string()])
+                .output()
+                .unwrap();
+            assert!(
+                !gone.status.success(),
+                "old stand-in engine remains: {engine_pid}"
+            );
+            cluster.stop();
         }
     }
 }
@@ -6283,6 +6313,17 @@ fn pipeline_fake_engine_a_lost_machine_is_planned_without_and_with_again() {
     onboarding_with(3, Tamper::Lost);
 }
 
+/// #582: the machine that runs `up` is killed: its standby, machine 2, coordinates in its place,
+/// with the API and its token as they were. The first machine, started again, gives no answer of
+/// its own: it follows, is planned with again, and stands by; and coordinates again where machine
+/// 2 is killed in its turn.
+#[cfg(all(feature = "test-backend", unix))]
+#[test]
+#[ignore = "explicit onboarding qualification; three interactive processes"]
+fn pipeline_fake_engine_a_standby_coordinates_where_the_first_machine_is_lost() {
+    onboarding_with(3, Tamper::Standby);
+}
+
 /// Kills, at once, every process whose command line names `dir` as its state directory.
 #[cfg(all(feature = "test-backend", unix))]
 fn kill_all_of(dir: &Path) {
@@ -6298,6 +6339,13 @@ fn kill_all_of(dir: &Path) {
     }
 }
 
+/// Where a test stops machine 2's stand-in engine (`STARLINGS_TEST_PHASE_GATE`), beside `up`'s
+/// state.
+#[cfg(all(feature = "test-backend", unix))]
+fn gate_of(state: &Path) -> PathBuf {
+    state.with_file_name("gate")
+}
+
 /// `Tamper::Lost`'s part once three machines serve: `join` starts machine 2 again.
 #[cfg(all(feature = "test-backend", unix))]
 fn lose_a_machine<P>(
@@ -6305,9 +6353,10 @@ fn lose_a_machine<P>(
     state: &Path,
     lost: &Path,
     up_log: &Path,
-    ask: impl Fn() -> String,
+    chat: impl Fn(&str, u32) -> String + Sync,
     join: impl Fn(&Path) -> P,
 ) {
+    let ask = || chat("hello", 8);
     let said = |log: &Path, words: &str, times: usize| {
         let deadline = Instant::now() + Duration::from_secs(120);
         while log_text(log).matches(words).count() < times {
@@ -6325,7 +6374,43 @@ fn lose_a_machine<P>(
             serde_json::from_slice(&fs::read(state.join("up.json")).unwrap()).unwrap();
         saved["places"].clone()
     };
-    kill_all_of(lost);
+    // A request that streams as the machine is lost: the machine's engine stops at the answer's
+    // eighth token, and is killed there. Its client gets the rest from the two left, the whole
+    // answer the same as without the loss (each token of the stand-in's "REPEAT" answer follows
+    // from all those before it).
+    let usage = |sse: &str| {
+        let last = sse.lines().rev().find(|l| l.contains("\"usage\""));
+        let last = last.and_then(|l| l.strip_prefix("data: "));
+        let last: serde_json::Value = serde_json::from_str(last.unwrap_or("null")).unwrap();
+        (
+            last["usage"].clone(),
+            last["choices"][0]["finish_reason"].clone(),
+        )
+    };
+    let long = || chat("REPEAT abc abd", 30);
+    let whole = long();
+    let prompt = usage(&whole).0["prompt_tokens"].as_u64().unwrap();
+    assert!(sse_text(&whole).len() > 12, "{whole}");
+    let gate = gate_of(state);
+    fs::write(gate.join("arm"), format!("decode {}", prompt + 7)).unwrap();
+    let broken = thread::scope(|threads| {
+        let running = threads.spawn(long);
+        let deadline = Instant::now() + Duration::from_secs(9);
+        while !gate.join("reached").exists() {
+            assert!(Instant::now() < deadline, "the answer never got there");
+            thread::sleep(Duration::from_millis(5));
+        }
+        kill_all_of(lost);
+        fs::remove_file(gate.join("arm")).unwrap();
+        running.join().unwrap()
+    });
+    let log = log_text(state.join("coordinator/daemon.log"));
+    assert_eq!(sse_text(&broken), sse_text(&whole), "{broken}\n{log}");
+    assert_eq!(usage(&broken), usage(&whole), "{broken}");
+    assert!(broken.contains(": waiting\n\n"), "{broken}");
+    assert!(broken.trim_end().ends_with("data: [DONE]"), "{broken}");
+    assert!(log.contains("PIPELINE_WAITS reason="), "{log}");
+    assert!(log.contains("\"resumed\":1"), "{log}");
     said(up_log, "PLANNING AGAIN with this machine, machine 3 ", 1);
     said(up_log, "READY again.", 1);
     assert_eq!(places(), serde_json::json!([0, 2]));
@@ -6349,10 +6434,152 @@ fn lose_a_machine<P>(
     }
 }
 
+/// `Tamper::Standby`'s part once three machines serve. `states` and `logs`: each machine's;
+/// `start` starts one again (its front at a port of its own, where it says so); `ask(front)` asks
+/// a machine's API with the token `up` gave.
+#[cfg(all(feature = "test-backend", unix))]
+fn stand_in<P>(
+    states: &[PathBuf],
+    logs: &[PathBuf],
+    fronts: [u16; 2],
+    ask: impl Fn(u16) -> String,
+    start: impl Fn(usize, &Path) -> P,
+) {
+    let said = |machine: usize, words: &str, times: usize| {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while log_text(&logs[machine]).matches(words).count() < times {
+            let all: Vec<String> = (0..3)
+                .flat_map(|k| {
+                    let dir = &states[k];
+                    ["coordinator", "stage0", "stage"]
+                        .map(|d| dir.join(d).join("daemon.log"))
+                        .into_iter()
+                        .chain([logs[k].clone()])
+                })
+                .map(|l| {
+                    let text = log_text(&l);
+                    let tail: Vec<&str> = text.lines().rev().take(25).collect();
+                    let tail: Vec<&str> = tail.into_iter().rev().collect();
+                    format!("== {}\n{}", l.display(), tail.join("\n"))
+                })
+                .collect();
+            assert!(
+                Instant::now() < deadline,
+                "machine {} never said {words:?} {times} times\n{}",
+                machine + 1,
+                all.join("\n")
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let served = |front: u16| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let reply = ask(front);
+            if sse_text(&reply) == "ffffffff" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "not served: {reply}");
+            thread::sleep(Duration::from_millis(300));
+        }
+    };
+    let duties = |machine: usize| {
+        let nodes = Command::new(BIN)
+            .arg("--state-dir")
+            .arg(states[machine].join("coordinator"))
+            .args(["cluster", "nodes"])
+            .output()
+            .unwrap();
+        let nodes = String::from_utf8_lossy(&nodes.stdout).into_owned();
+        let nodes: serde_json::Value =
+            serde_json::from_str(nodes.strip_prefix("NODES: ").unwrap_or_default().trim())
+                .unwrap_or_default();
+        let duty = |state: &Path, stage: &str| {
+            let config = fs::read(state.join(stage).join("config.json")).unwrap();
+            let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+            let mut own = nodes.as_array().unwrap().iter();
+            let own = own.find(|n| n["node"] == config["node"]).unwrap();
+            own["duty"].clone()
+        };
+        [
+            duty(&states[0], "stage0"),
+            duty(&states[1], "stage"),
+            duty(&states[2], "stage"),
+        ]
+    };
+    said(1, "STANDING BY to coordinate the cluster", 1);
+    assert_eq!(
+        duties(0),
+        [
+            "coordinator".into(),
+            "standby".into(),
+            serde_json::Value::Null
+        ]
+    );
+    // (what the coordinator holds is copied with the standby's next heartbeat, the token `up` made
+    // last too)
+    let written = |file: PathBuf| fs::metadata(file).and_then(|m| m.modified()).unwrap();
+    let token = written(states[0].join("coordinator/token.json"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while written(states[1].join("stage/coordinator-copy.json")) <= token {
+        assert!(Instant::now() < deadline, "the token was not copied");
+        thread::sleep(Duration::from_millis(100));
+    }
+    thread::sleep(Duration::from_millis(500));
+    kill_all_of(&states[0]);
+    let lost = Instant::now();
+    said(1, "TAKING OVER: ", 1);
+    eprintln!("took over after {:?}", lost.elapsed());
+    said(1, "PLANNING AGAIN with this machine, machine 3 ", 1);
+    said(1, "READY: open ", 1);
+    served(fronts[0]);
+    eprintln!("served again after {:?}", lost.elapsed());
+    // The first machine is back, and starts as it stopped: as the coordinator.
+    let first = start(0, &logs[0]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !log_text(&logs[0]).contains("Another machine coordinates the cluster now") {
+        let reply = ask(fronts[1]);
+        assert!(!reply.contains("data: "), "two coordinators: {reply}");
+        assert!(
+            Instant::now() < deadline,
+            "it does not follow: {}",
+            log_text(&logs[0])
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    said(0, "STANDING BY to coordinate the cluster", 1);
+    said(
+        1,
+        "PLANNING AGAIN with machine 1 (127.0.0.1), this machine, machine 3 ",
+        1,
+    );
+    said(1, "READY again.", 1);
+    served(fronts[0]);
+    assert_eq!(
+        duties(1),
+        [
+            "standby".into(),
+            "coordinator".into(),
+            serde_json::Value::Null
+        ]
+    );
+    kill_all_of(&states[1]);
+    said(0, "TAKING OVER: ", 1);
+    said(0, "READY: open ", 1);
+    served(fronts[1]);
+    // (started again, it goes on as what it is now: machine 2 follows)
+    let second = start(1, &logs[1]);
+    said(1, "Another machine coordinates the cluster now", 1);
+    said(1, "STANDING BY to coordinate the cluster", 1);
+    drop((first, second));
+}
+
 #[cfg(all(feature = "test-backend", unix))]
 #[derive(Clone, Copy, PartialEq)]
 enum Tamper {
     None,
+    /// #582: the coordinator's machine is killed, which has a standby.
+    Standby,
     /// #200: a machine is killed, and started again.
     Lost,
     Level,
@@ -6602,7 +6829,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     let _ports = PORTS.lock().unwrap(); // `up` uses fixed operator ports.
     // ... at offsets (up to 32) from a base a test build moves: this binary's own ports, so that
     // jobs running side by side on one machine do not meet on 9741
-    let base = test_ports(40).to_string();
+    let base = test_ports(48).to_string();
     // Nested state paths must still fit the Unix socket path bound on macOS.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -6684,8 +6911,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             .args(["up", "--model", named])
             .args(["--machines", &machines.to_string(), "--host", "127.0.0.1"])
             .args(["--engine", BIN, "--ctx", "128", "--drafts", "0", "--yes"]);
-        if tamper == Tamper::Lost {
+        if matches!(tamper, Tamper::Lost | Tamper::Standby) {
             cmd.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
+        }
+        if tamper == Tamper::Standby {
+            cmd.args(["--standby", "2"]);
         }
         cmd
     };
@@ -6742,13 +6972,20 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
             let mut joining = Command::new(BIN);
             // (the last machine's plan changed on its way, where the test says so)
             let change = match tamper {
-                Tamper::None | Tamper::LoneRestart | Tamper::Lost => None,
+                Tamper::None | Tamper::LoneRestart | Tamper::Lost | Tamper::Standby => None,
                 Tamper::Level => {
                     Some(serde_json::json!({"/form": {"level": "kestrel", "layout": "i6"}}))
                 }
                 Tamper::Ranges => Some(serde_json::json!({"/ranges": [[0, 2], [2, 2]]})),
                 Tamper::Unreached => Some(serde_json::json!({"/hosts/0": "127.0.0.2"})),
             };
+            if tamper == Tamper::Lost && k == 1 {
+                fs::create_dir_all(gate_of(&state)).unwrap();
+                joining.env("STARLINGS_TEST_PHASE_GATE", gate_of(&state));
+            }
+            if tamper == Tamper::Standby {
+                joining.env("STARLINGS_TEST_REPLAN_SECONDS", "8");
+            }
             if let Some(change) = change.filter(|_| k + 1 == machines) {
                 joining.env("STARLINGS_TEST_PLAN_CHANGE", change.to_string());
             }
@@ -6915,25 +7152,28 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         .unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(state.join("up.json")).unwrap()).unwrap();
-        let body = serde_json::to_vec(&serde_json::json!({"model": saved["manifest"],
-            "messages": [{"role": "user", "content": "hello"}], "max_tokens": 8,
-            "temperature": 0.0, "top_p": 1.0, "seed": 1, "stream": true}))
-        .unwrap();
-        let chat = format!("127.0.0.1:{}", base.parse::<u16>().unwrap() + 9);
-        let ask = || {
+        let front = base.parse::<u16>().unwrap() + 9;
+        let ask_at = |front: u16, content: &str, tokens: u32| {
+            let chat = format!("127.0.0.1:{front}");
+            let body = serde_json::to_vec(&serde_json::json!({"model": saved["manifest"],
+                "messages": [{"role": "user", "content": content}], "max_tokens": tokens,
+                "temperature": 0.0, "top_p": 1.0, "seed": 1, "stream": true}))
+            .unwrap();
             let mut reply = String::new();
             let Ok(mut socket) = TcpStream::connect(&chat) else {
                 return reply;
             };
             socket
-                .set_read_timeout(Some(Duration::from_secs(10)))
+                .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             write!(socket, "POST /v1/chat/completions HTTP/1.1\r\nHost: {chat}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", token.bearer(), body.len()).unwrap();
             socket.write_all(&body).unwrap();
-            socket.read_to_string(&mut reply).unwrap();
+            // (where the coordinator is killed as it answers, the connection ends as it may)
+            let _ = socket.read_to_string(&mut reply);
             reply
         };
-        let reply = ask();
+        let ask = |content: &str, tokens: u32| ask_at(front, content, tokens);
+        let reply = ask("hello", 8);
         // (the daemons' logs, where the answer is not whole)
         let logs = || {
             let mut dirs = vec![
@@ -6990,6 +7230,45 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
                         .stdin(std::process::Stdio::piped())
                         .stdout(peer_log.try_clone().unwrap())
                         .stderr(peer_log)
+                        .spawn()
+                        .unwrap())
+                },
+            );
+            return;
+        }
+        if tamper == Tamper::Standby {
+            // (two coordinators on one test machine: the first's front moves as it starts again)
+            let moved = test_ports(2);
+            let states = [state.clone(), peer_state(1), peer_state(2)];
+            let logs = [log_path.clone(), peers[0].1.clone(), peers[1].1.clone()];
+            stand_in(
+                &states,
+                &logs,
+                [front, moved],
+                |front| ask_at(front, "hello", 8),
+                |machine, log| {
+                    let out = fs::File::create(log).unwrap();
+                    let mut again = if machine == 0 {
+                        let mut again = command();
+                        again.env("STARLINGS_TEST_FRONT_PORT", moved.to_string());
+                        again
+                    } else {
+                        let mut again = Command::new(BIN);
+                        again
+                            .env("PATH", &path)
+                            .env("STARLINGS_TEST_PORT_BASE", &base)
+                            .env("STARLINGS_TEST_REPLAN_SECONDS", "8")
+                            .env("HF_HUB_CACHE", &cache)
+                            .arg("--state-dir")
+                            .arg(peer_state(machine as u32))
+                            .args(["join", "--model", joined[machine - 1], "--engine", BIN])
+                            .args(["--yes"]);
+                        again
+                    };
+                    Up(again
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(out.try_clone().unwrap())
+                        .stderr(out)
                         .spawn()
                         .unwrap())
                 },

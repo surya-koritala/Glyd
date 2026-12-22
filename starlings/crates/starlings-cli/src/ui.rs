@@ -304,10 +304,12 @@ impl Shared {
                 "The pipeline's client listener did not answer",
             );
         };
-        // (a chat may first wait its turn for a session, #1308)
+        // (a chat may first wait its turn for a session, #1308, and go on after a lost stage,
+        // #200)
         let deadline = Instant::now()
             + crate::pipeline::WAIT_LIMIT
-            + Duration::from_millis(chat.lifetime_ms.into())
+            + Duration::from_secs(crate::pipeline::RESUME_MOST.into())
+            + Duration::from_millis(chat.lifetime_ms.into()) * (1 + crate::pipeline::RESUMES)
             + Duration::from_secs(15);
         relay(socket, upstream, deadline, &self.stop)
     }

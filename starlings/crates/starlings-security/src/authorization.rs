@@ -73,6 +73,11 @@ impl ClientToken {
 // ponytail: one policy lock for at most 64 members; shard only after measured contention.
 #[derive(Clone)]
 pub(crate) struct Access(Arc<Mutex<State>>);
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS revoked (node TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS grants (node TEXT PRIMARY KEY, scopes BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, node TEXT NOT NULL, scopes BLOB NOT NULL, expires INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS previous (node TEXT PRIMARY KEY, record BLOB NOT NULL, expires INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);";
 pub(crate) struct State {
     pub database: Connection,
     pub(crate) directory: PrivateDir,
@@ -211,11 +216,7 @@ impl Access {
         };
         let database = open_database(path, &directory)?;
         let transaction = database.unchecked_transaction()?;
-        transaction.execute_batch("CREATE TABLE IF NOT EXISTS revoked (node TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS grants (node TEXT PRIMARY KEY, scopes BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS tokens (hash TEXT PRIMARY KEY, node TEXT NOT NULL, scopes BLOB NOT NULL, expires INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS previous (node TEXT PRIMARY KEY, record BLOB NOT NULL, expires INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+        transaction.execute_batch(SCHEMA)?;
         let clock =
             transaction.query_row("SELECT observed FROM clock WHERE id=1", [], |r| r.get(0))?;
         transaction.commit()?;
@@ -594,6 +595,16 @@ impl State {
                 return Err(Error::Denied);
             }
             self.allows_memo(stage.node_id, &plan.manifest_digest, Action::Infer)?;
+        }
+        Ok(())
+    }
+    /// The machines enrolled now, for what most of them are (#582): counted only where a standby
+    /// makes that matter.
+    pub(crate) fn count_machines(&mut self) -> Result<()> {
+        if let Some(registry) = &mut self.registry
+            && registry.standby.is_some()
+        {
+            registry.machines = crate::standby::machines(&self.database)?;
         }
         Ok(())
     }

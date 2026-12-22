@@ -20,11 +20,13 @@ mod reconnect;
 mod registry;
 mod renewal;
 mod runtime;
+mod standby;
 pub use registry::{
     AuthorityEpoch, LinkSample, NodeStatus, NodeSummary, Notice, PendingHeartbeat, REGISTRY_TTL,
     RegistryClient, RegistryFence, RegistryRequest, ResourceSample, ResourceView, RouteSummary,
     heartbeat_delay,
 };
+pub use standby::{Copy as CoordinatorCopy, Duty, SILENT, Standing};
 mod transport;
 pub use runtime::StateLock;
 
