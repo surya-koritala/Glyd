@@ -456,12 +456,30 @@ impl SavedExperts {
             let t = f.get(n).ok_or_else(|| Error(format!("{}: no {n}", path.display())))?;
             f.read(t).map_err(|e| Error(format!("{}: {n}: {e}", path.display())))
         };
-        let ju = Joined { tag: up.tag, tiers: up.tiers, experts: up.experts, rows: up.rows, cols: up.cols, data: read("up.data")?, scales: read("up.scales")? };
+        let ju = Joined {
+            tag: up.tag,
+            tiers: up.tiers,
+            experts: up.experts,
+            rows: up.rows,
+            cols: up.cols,
+            data: read("up.data")?,
+            scales: read("up.scales")?,
+            from: Default::default(),
+        };
         let (data, scales) = (read("down.data")?, read("down.scales")?);
         let jd = if *rows_down {
-            DownHost::Rows(RowsJoined { tag: down.tag, experts: down.experts, rows: down.rows, cols: down.cols, data, scales })
+            DownHost::Rows(RowsJoined { tag: down.tag, experts: down.experts, rows: down.rows, cols: down.cols, data, scales, from: Default::default() })
         } else {
-            DownHost::Block(Joined { tag: down.tag, tiers: down.tiers, experts: down.experts, rows: down.rows, cols: down.cols, data, scales })
+            DownHost::Block(Joined {
+                tag: down.tag,
+                tiers: down.tiers,
+                experts: down.experts,
+                rows: down.rows,
+                cols: down.cols,
+                data,
+                scales,
+                from: Default::default(),
+            })
         };
         // (each matrix's bytes as its layout makes them for its shape: a file cut short or of another shape is refused, never read as experts)
         for (what, s, d, sc) in [("first", up, &ju.data[..], &ju.scales[..]), ("second", down, jd.bytes()[0], jd.bytes()[1])] {
@@ -1131,6 +1149,7 @@ impl Stacked<'_> {
                     words: Words::Tiered { blocks: 0, block_base: 0, tiers: t.tiers },
                     rows: t.rows,
                     cols: t.cols,
+                    from: Default::default(),
                 });
             }
         }
@@ -1212,8 +1231,8 @@ fn pack_as(ck: &Checkpoint, v7: V7, members: &[String], layout: Layout, st: &Sto
 }
 
 /// Expert `e`'s matrix of `s` ([rows, cols]) as a pack of `layout` (a row layout: its transpose, a row a neuron), as the checkpoint holds it (`pack_of`; its
-/// rows of the one tensor of them all, read alone).
-fn expert_pack(ck: &Checkpoint, v7: V7, s: &Stacked, e: usize, (rows, cols): (usize, usize), layout: Layout) -> Result<Tiered> {
+/// rows of the one tensor of them all, read alone), and what of it is a file's own bytes (src/held.rs).
+fn expert_pack(ck: &Checkpoint, v7: V7, s: &Stacked, e: usize, (rows, cols): (usize, usize), layout: Layout) -> Result<(Tiered, crate::held::Origin)> {
     let p = match s {
         Stacked::Each(v, st) => pack_as(ck, v7, &v[e], layout, st),
         Stacked::Then(a, n, b) => {
@@ -1224,7 +1243,7 @@ fn expert_pack(ck: &Checkpoint, v7: V7, s: &Stacked, e: usize, (rows, cols): (us
         }
     }?;
     let Words::Tiered { tiers, .. } = p.words else { return err(format!("{}: an expert that is not in a block or row layout", s.name_of(e))) };
-    Ok(Tiered { rows: p.rows, cols: p.cols, data: p.data, blocks: p.b1, block_base: Vec::new(), tiers })
+    Ok((Tiered { rows: p.rows, cols: p.cols, data: p.data, blocks: p.b1, block_base: Vec::new(), tiers }, p.from))
 }
 
 /// A block level's experts (`up`, `down`: their roles' tensors, `e` of them) of the kind `m`, each expert's two packs at `level` joined (`Joined`,
@@ -1239,6 +1258,8 @@ fn block_packs(up: &Stacked, down: &Stacked, ck: &Checkpoint, v7: V7, e: usize, 
     let rows = m.expert.act == kinds::Act::Relu2 && m.out_norm.is_none() && crate::tune!("GLYD_ENGINE_DENSE_DOWN").is_none();
     let down_layout = if rows { level.row_of().unwrap_or(level) } else { level };
     let (mut ups, mut downs): (Vec<Tiered>, Vec<Tiered>) = (Vec::new(), Vec::new());
+    // (what of each side's codes and scales is a file's own bytes, an expert's after the one's before it)
+    let mut from: [[Vec<crate::held::Part>; 2]; 2] = Default::default();
     ordered(
         2 * e,
         threads,
@@ -1247,12 +1268,16 @@ fn block_packs(up: &Stacked, down: &Stacked, ck: &Checkpoint, v7: V7, e: usize, 
             let (s, d, layout) = if k % 2 == 0 { (up, du, level) } else { (down, dd, down_layout) };
             expert_pack(ck, v7, s, k / 2, d, layout)
         },
-        |k, t| {
+        |k, (t, own)| {
+            for (i, n) in [t.data.len(), t.blocks.len()].into_iter().enumerate() {
+                from[k % 2][i].extend(crate::held::moved(&own[i], (k / 2 * n) as u64));
+            }
             (if k % 2 == 0 { &mut ups } else { &mut downs }).push(t);
             Ok(())
         },
     )?;
-    Ok((Joined::of(&ups.iter().collect::<Vec<_>>())?, DownHost::of(&downs)?))
+    let [up_from, down_from] = from;
+    Ok((Joined { from: up_from, ..Joined::of(&ups.iter().collect::<Vec<_>>())? }, DownHost::of(&downs)?.made_of(down_from)))
 }
 
 /// The host's half of a layer in the expert cache whose second matrices are in a row layout (`down`): the host computes the pairs of the experts that have no

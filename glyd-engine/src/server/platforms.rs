@@ -515,6 +515,7 @@ fn run_one(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, spend: &mut Spend, r
         tracestate: req.tracestate.clone(),
         request_id: None,
         caller: None,
+        range: None,
     };
     let mut one = req_of(head, body);
     (one.received, one.peer, one.client, one.most) = (req.received, req.peer, req.client, req.most);
@@ -1344,6 +1345,7 @@ mod tests {
                 tracestate: None,
                 request_id: rid.map(str::to_string),
                 caller: None,
+                range: None,
             };
             req_of(head, Vec::new())
         };

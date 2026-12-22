@@ -316,6 +316,7 @@ fn head_of(req: &Req, path: &str, len: usize) -> Head {
         tracestate: req.tracestate.clone(),
         request_id: None,
         caller: None,
+        range: None,
     }
 }
 

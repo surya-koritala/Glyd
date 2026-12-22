@@ -59,6 +59,8 @@ pub struct RowsJoined {
     pub cols: usize,
     pub data: Vec<u8>,
     pub scales: Vec<u8>,
+    /// What of the codes and of the scales is a file's own bytes (src/held.rs).
+    pub from: [Vec<crate::held::Part>; 2],
 }
 
 impl RowsJoined {
@@ -85,7 +87,7 @@ impl RowsJoined {
             data.extend_from_slice(&p.data);
             scales.extend_from_slice(&p.blocks);
         }
-        Ok(RowsJoined { tag, experts: packs.len(), rows: p0.rows, cols: p0.cols, data, scales })
+        Ok(RowsJoined { tag, experts: packs.len(), rows: p0.rows, cols: p0.cols, data, scales, from: Default::default() })
     }
 }
 
@@ -111,6 +113,7 @@ impl RowStack {
         let (data, scales) = (Buf::new(j.data.len())?, Buf::new(j.scales.len())?);
         data.write(0, &j.data)?;
         scales.write(0, &j.scales)?;
+        [&data, &scales].into_iter().zip(&j.from).for_each(|(b, from)| crate::held::note(b, from));
         RowStack::from_buffers(j.tag, j.experts, j.rows, j.cols, data, scales)
     }
 
@@ -207,6 +210,15 @@ impl DownHost {
         } else {
             Joined::of(&all).map(DownHost::Block)
         }
+    }
+
+    /// `from`: what of the codes and of the scales is a file's own bytes.
+    pub fn made_of(mut self, from: [Vec<crate::held::Part>; 2]) -> DownHost {
+        match &mut self {
+            DownHost::Block(j) => j.from = from,
+            DownHost::Rows(j) => j.from = from,
+        }
+        self
     }
 
     pub fn upload(&self) -> Result<Down> {

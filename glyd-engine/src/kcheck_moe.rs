@@ -1021,8 +1021,16 @@ fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Resul
     let distinct = 4usize;
     let up_w = bits(&floats(&r.bell(distinct * u * h, 0.05)).iter().map(|x| x - 0.0013).collect::<Vec<_>>());
     let (j, _) = pack_host(f, &up_w, distinct, u, h)?;
-    let tiled =
-        Joined { tag: j.tag, tiers: j.tiers, experts: e, rows: j.rows, cols: j.cols, data: j.data.repeat(e / distinct), scales: j.scales.repeat(e / distinct) };
+    let tiled = Joined {
+        tag: j.tag,
+        tiers: j.tiers,
+        experts: e,
+        rows: j.rows,
+        cols: j.cols,
+        data: j.data.repeat(e / distinct),
+        scales: j.scales.repeat(e / distinct),
+        from: Default::default(),
+    };
     let router = r.bell(e * hr, 0.09);
     let make = |down: Down| -> Result<MoeLayer> {
         let w = MoeWeights {

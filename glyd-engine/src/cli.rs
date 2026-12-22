@@ -427,7 +427,7 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
     // (a model streamed, `--load-mode stream`: its pre-packed repo is streamed in its place where the Hub has one, and nothing is looked for on this disk)
     let streamed = crate::stream::is(Path::new(model));
     if packed.is_none() {
-        packed = if streamed { crate::stream::packed(model, layout, ui)? } else { pre_packed(model, layout, ui)? };
+        packed = if streamed { crate::stream::packed(a, model, layout, ui)? } else { pre_packed(model, layout, ui)? };
     }
     let pack_bytes = first.as_ref().map_or(0, |p| p.weights);
     let dir = match &packed {
@@ -704,7 +704,7 @@ fn listener_setup(a: &Args) -> Done<()> {
 }
 
 /// `--uds PATH` (`GLYD_UDS`): the Unix socket the server listens on, in place of a port. None where it is not given (given empty is not given, as the TLS flags are).
-fn uds_of(a: &Args) -> Option<&str> {
+pub(crate) fn uds_of(a: &Args) -> Option<&str> {
     a.flag("uds").filter(|p| !p.is_empty())
 }
 
@@ -1659,6 +1659,12 @@ pub fn serve(a: &Args) -> i32 {
     match media_of(a) {
         Ok(m) => crate::vision::set_media(m),
         Err(r) => return fail(&RefCell::new(Ui::new()), &r),
+    }
+    // (the model's files for other computers: refused where they could not be given, before anything is read)
+    if a.has("share-weights") {
+        if let Err(r) = server::share::begin(a) {
+            return fail(&RefCell::new(Ui::new()), &r);
+        }
     }
     if let Some(with) = a.flag("with") {
         return serve_two(a, with.to_string());
@@ -2779,6 +2785,7 @@ fn load_lossy(
         ui.borrow_mut().line(&l);
     }
     let (mut e, bytes, vocab) = opened?;
+    server::share::loaded(a, &dir).iter().for_each(|l| ui.borrow_mut().line(l));
     lora_on(&mut *e, &dir, &c, adapters, served, ui)?;
     loaded_report(&model, &c, &plan, &used, if plan.spread.is_some() { 0 } else { bytes as u64 });
     // (the model's first load on this GPU: a reply timed, its speeds measured here from then on)
@@ -3044,7 +3051,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
         (None, false) => release(ui)?,
         // (a lossy level: the pack in the cache or the Hub's pre-packed repo, else packed here from the release's files, once, into the cache, as a GPU's
         // first run packs it)
-        (None, true) => match if crate::stream::is(Path::new(&base)) { crate::stream::packed(&base, layout, ui)? } else { pre_packed(&base, layout, ui)? } {
+        (None, true) => match if crate::stream::is(Path::new(&base)) { crate::stream::packed(a, &base, layout, ui)? } else { pre_packed(&base, layout, ui)? } {
             Some(d) => d,
             None if crate::stream::is(Path::new(&base)) => PathBuf::from(&base),
             None => {
@@ -3797,6 +3804,7 @@ fn load_dynamic(
         _ if plan.kv12 => return Err(cannot("a plan of 12-bit KV pages holds the whole model on one GPU")),
         _ => {}
     }
+    server::share::loaded(a, &dir).iter().for_each(|l| ui.borrow_mut().line(l));
     lora_on(&mut e, &dir, &c, adapters, served, ui)?;
     // (the weights the engine holds on one GPU; stages and layers across GPUs hold theirs on their own threads and say none: 0)
     let weights = crate::conv::Gen::held(&e).map_or(0, |h| h.weights);
