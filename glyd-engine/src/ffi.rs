@@ -280,6 +280,8 @@ table! {
         fn cuCtxDestroy_v2(*mut c_void) -> c_int;
         fn cuCtxSynchronize() -> c_int;
         fn cuDeviceCanAccessPeer(*mut c_int, c_int, c_int) -> c_int;
+        fn cuDeviceGetP2PAttribute(*mut c_int, c_int, c_int, c_int) -> c_int;
+        fn cuDeviceGetPCIBusId(*mut c_char, c_int, c_int) -> c_int;
         fn cuCtxEnablePeerAccess(*mut c_void, c_uint) -> c_int;
         fn cuMemGetInfo_v2(*mut usize, *mut usize) -> c_int;
         fn cuMemAlloc_v2(*mut u64, usize) -> c_int;
@@ -362,7 +364,7 @@ mod hip {
     const LIBS: [&str; 2] = ["amdhip64_7.dll", "amdhip64_6.dll"];
 
     /// The driver table's functions by HIP's names (ROCm 6.4 on: hipEventRecordWithFlags), all but the two adapters' below.
-    const NAMES: [(&str, &str); 53] = [
+    const NAMES: [(&str, &str); 55] = [
         ("cuInit", "hipInit"),
         ("cuDriverGetVersion", "hipDriverGetVersion"),
         ("cuDeviceGet", "hipDeviceGet"),
@@ -378,6 +380,8 @@ mod hip {
         ("cuCtxGetDevice", "hipGetDevice"),
         ("cuCtxSynchronize", "hipDeviceSynchronize"),
         ("cuDeviceCanAccessPeer", "hipDeviceCanAccessPeer"),
+        ("cuDeviceGetP2PAttribute", "hipDeviceGetP2PAttribute"),
+        ("cuDeviceGetPCIBusId", "hipDeviceGetPCIBusId"),
         ("cuCtxEnablePeerAccess", "hipCtxEnablePeerAccess"),
         ("cuMemGetInfo_v2", "hipMemGetInfo"),
         ("cuMemAlloc_v2", "hipMalloc"),

@@ -76,6 +76,9 @@ pub struct Machine {
     /// as many of their drivers give none. Without it the planner cuts a model's layers into stages, which hand their rows over through the computer's memory,
     /// and never puts every layer across the GPUs.
     pub peer: bool,
+    /// How each two of this computer's GPUs meet, with the rate of a copy between them measured on their first use here (`topology::pairs_of`, #194); empty for
+    /// a described machine. `fit` says it; no plan is chosen by it yet.
+    pub pairs: Vec<crate::topology::Pair>,
 }
 
 /// Whether GPUs of these compute capabilities reach each other directly where nothing says so: the datacenter ones (A100, H100, B200: 8.0, 9.0, 10.0) do over
@@ -313,7 +316,7 @@ impl Machine {
         let arch = if name == "dgx-spark" { "aarch64" } else { "x86_64" }.into();
         let ram_free = (ram_gib * GIB) as u64;
         let peer = peer_by_class(&devices);
-        Some(Machine { name: name.into(), devices, ram_free, ram_total: total_of_free(ram_free), ram_bandwidth: ram_bw, cores, arch, peer })
+        Some(Machine { name: name.into(), devices, ram_free, ram_total: total_of_free(ram_free), ram_bandwidth: ram_bw, cores, arch, peer, pairs: Vec::new() })
     }
 
     pub const PRESETS: [&'static str; 13] = [
@@ -368,6 +371,7 @@ impl Machine {
         Ok(Machine {
             name: v.get("name").and_then(Value::as_str).unwrap_or("machine").into(),
             peer: v.get("peer").and_then(Value::as_bool).unwrap_or_else(|| peer_by_class(&devices)),
+            pairs: Vec::new(),
             devices,
             ram_free: (num(&v, "ram_free_gib").unwrap_or(16.0) * GIB) as u64,
             // ("ram_total_gib": the memory in all; where it is not said, what a described machine's free memory is seven eighths of)
@@ -422,6 +426,7 @@ impl Machine {
             arch: std::env::consts::ARCH.into(),
             // (no GPUs: none to reach another)
             peer: false,
+            pairs: Vec::new(),
         }
     }
 
@@ -458,9 +463,12 @@ impl Machine {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         // (the driver's word for every pair of its GPUs: one GPU, or none, reaches all the others it has)
         let ordinals: Vec<i32> = (0..devices.len() as i32).collect();
+        let named: Vec<(i32, String)> = ordinals.iter().map(|&o| (o, devices[o as usize].name.clone())).collect();
+        let pairs = crate::topology::pairs_of(&named, std::env::var_os("GLYD_NO_PROBE").is_none());
         Machine {
             name: "this computer".into(),
             peer: ordinals.len() < 2 || crate::dynamic::tp::reach(&ordinals),
+            pairs,
             devices,
             ram_free: crate::offload::host_memory().unwrap_or(8 << 30),
             ram_total: crate::offload::host_total().unwrap_or(8 << 30),
@@ -4469,6 +4477,9 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
             if m.peer { "they reach each other directly" } else { "they do not reach each other directly" }
         ),
     };
+    if !m.pairs.is_empty() {
+        s += &format!("  {}\n", crate::topology::pairs_words(&m.pairs));
+    }
     for p in &parts {
         let d = &m.devices[p.gpu];
         let what = match &p.holds {
@@ -4534,7 +4545,8 @@ pub fn placement_json(c: Option<&Candidate>, m: &Machine, nl: usize) -> Option<s
             })
         })
         .collect();
-    Some(serde_json::json!({"peer": m.peer, "devices": parts}))
+    let pairs: Vec<_> = m.pairs.iter().map(crate::topology::Pair::json).collect();
+    Some(serde_json::json!({"peer": m.peer, "pairs": pairs, "devices": parts}))
 }
 
 /// What `fit` says of a plan: its JSON (`--json`), its text, and the refusal `run` would give, which `fit` says after either (and exits 3 by).

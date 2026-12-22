@@ -1,0 +1,1 @@
+- `glyd doctor` and `glyd fit` say how the GPUs of a machine meet: directly or through the computer's memory; over NVLink, a PCIe switch, the PCIe root or across memory nodes; and the rate of a copy between them, measured once and kept in the cache. `glyd fit --json` has it as `pairs`. (#194)

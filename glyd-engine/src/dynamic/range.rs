@@ -608,6 +608,8 @@ impl Setup {
                 true => apple_device(),
                 false => obj(vec![("backend", text("cuda")), ("ordinal", num(self.o.device))]),
             }),
+            // (its computer's links, #194: what a coordinator of several machines plans over)
+            ("topology", json::parse(&crate::topology::probe().json().to_string()).unwrap_or(Value::Null)),
         ]
     }
 }

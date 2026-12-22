@@ -172,6 +172,11 @@ system's own listing, with no driver call. A note (not counted) when a GPU's lin
 PCIe 4 x16`): weights load and spill over that link, so reseat the card or move it to a full-width slot. The line is left out where the
 system lists none (a container without `/sys`, macOS, Windows); a card whose rate the driver does not say reads `rate not said`.
 
+With two GPUs or more it also says how each two of them meet: `directly` where the driver lets each use the other's memory, else
+`through the computer's memory`; by a link of their own (NVLink, xGMI), over a PCIe switch, over the computer's PCIe root or across its memory
+nodes; and the rate of a copy between them. That rate is measured once, by the first `glyd fit`, `run` or `serve` on these GPUs, and kept in the
+cache (`rates/pairs.json`); `glyd fit` prints it with a plan over several GPUs.
+
 ## sample plan (`plan`)
 
 What this computer can run, shown on one small model: the plan `glyd run` would load for Granite 4.2 3B, whose `config.json` is in

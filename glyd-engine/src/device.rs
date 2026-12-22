@@ -66,6 +66,10 @@ pub trait Device {
     fn total_mem(dev: i32) -> Result<usize>;
     /// Whether GPU `a` can read and write GPU `b`'s memory directly.
     fn can_access_peer(a: i32, b: i32) -> Result<bool>;
+    /// Whether atomic operations go from GPU `a` to GPU `b` whole, which a link between the two GPUs carries (NVLink, xGMI) and PCIe does not.
+    fn peer_atomics(a: i32, b: i32) -> Result<bool>;
+    /// The GPU's PCI address, in the driver's letters (`00000000:01:00.0`, `0000:01:00.0`).
+    fn pci_address(dev: i32) -> Result<String>;
 
     // Contexts, one current a thread.
 
@@ -331,6 +335,23 @@ impl Device for CudaDevice {
         // SAFETY: a host out-pointer.
         unsafe { cu("cuDeviceCanAccessPeer", (driver()?.cuDeviceCanAccessPeer)(&mut can, a, b))? };
         Ok(can != 0)
+    }
+
+    fn peer_atomics(a: i32, b: i32) -> Result<bool> {
+        // (CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED; HIP counts the same names from 0)
+        let what = if cfg!(glyd_hip) { 2 } else { 3 };
+        let mut can = 0;
+        // SAFETY: a host out-pointer.
+        unsafe { cu("cuDeviceGetP2PAttribute", (driver()?.cuDeviceGetP2PAttribute)(&mut can, what, a, b))? };
+        Ok(can != 0)
+    }
+
+    fn pci_address(dev: i32) -> Result<String> {
+        let mut text = [0u8; 64];
+        // SAFETY: a host buffer of the length said, which the driver ends with a nul.
+        unsafe { cu("cuDeviceGetPCIBusId", (driver()?.cuDeviceGetPCIBusId)(text.as_mut_ptr().cast(), text.len() as c_int, dev))? };
+        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        Ok(String::from_utf8_lossy(&text[..end]).into_owned())
     }
 
     fn primary_ctx(dev: i32) -> Result<*mut c_void> {

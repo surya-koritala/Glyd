@@ -41,6 +41,7 @@ fn the_ladder_picks_lossless_then_lossy_then_experts_in_ram() {
         cores: 16,
         arch: "x86_64".into(),
         peer: true,
+        pairs: vec![],
     };
     let p = plan(&q9, &none, Ask::default());
     let c = chosen(&p);
@@ -837,6 +838,7 @@ fn intake_says_what_fit_says() {
             cores: 64,
             arch: "x86_64".into(),
             peer: true,
+            pairs: vec![],
         }
     };
     let h100 = Machine::preset("h100").unwrap();
