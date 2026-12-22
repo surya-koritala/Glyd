@@ -182,6 +182,8 @@ fn is_engine_command(cmd: &str) -> bool {
             | "names"
             | "rangeworker"
             | "broker"
+            | "keeper"
+            | "weightkeeper"
             | "config"
     )
 }

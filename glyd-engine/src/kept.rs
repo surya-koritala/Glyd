@@ -55,7 +55,7 @@ mod here {
     pub(super) fn take(_: &str, _: &[usize], _: Value) -> Result<Option<Vec<Buf>>> {
         Ok(None)
     }
-    pub(super) fn wrote(_: &str) {}
+    pub(super) fn wrote(_: &str, _: u64) {}
     pub fn run(_: &Args) -> i32 {
         eprintln!("glyd: kept weights need Linux and an NVIDIA GPU");
         2
@@ -98,7 +98,7 @@ pub(crate) fn put(name: &str, parts: &[&[u8]], words: &[u64]) -> Result<Option<V
     for (b, p) in bufs.iter().zip(parts) {
         b.write(0, p)?;
     }
-    here::wrote(name);
+    here::wrote(name, lens.iter().map(|&n| n as u64).sum());
     Ok(Some(bufs))
 }
 
@@ -415,6 +415,11 @@ mod here {
         all.iter().find(|(g, _)| D::device(*g).ok() == Some(here)).map(|(_, s)| s.clone())
     }
 
+    /// `session` for a thing by `name`: what has none is not kept (`super::name`).
+    fn named(name: &str) -> Option<Arc<Session>> {
+        (!name.is_empty()).then(session).flatten()
+    }
+
     fn numbers(v: &Value) -> Vec<u64> {
         v.as_array().unwrap_or(&[]).iter().filter_map(Value::as_u64).collect()
     }
@@ -509,8 +514,10 @@ mod here {
         let exe = std::env::current_exe().map_err(|e| Error(e.to_string()))?;
         let mut c = Command::new(exe);
         c.args(["weightkeeper", &ordinal.to_string(), &minutes.to_string()]).arg(at).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        // (the folder it was started in is not held by it; its key is for no other process's eyes)
-        c.current_dir("/").process_group(0).env_remove("GLYD_API_KEY").env_remove(crate::server::share::KEY);
+        // (the folder it was started in is not held by it, and no key of the server's is in its environment: what finds the GPU and its driver is all it gets)
+        let needs =
+            |k: &std::ffi::OsStr| k.to_str().is_some_and(|k| ["CUDA_", "NVIDIA_", "LD_"].iter().any(|p| k.starts_with(p)) || k == "HOME" || k == "PATH");
+        c.current_dir("/").process_group(0).env_clear().envs(std::env::vars_os().filter(|(k, _)| needs(k)));
         let mut child = c.spawn().map_err(|e| Error(format!("the keeper of the weights: {e}")))?;
         let mut said = String::new();
         if let Some(out) = child.stdout.take() {
@@ -554,6 +561,12 @@ mod here {
         files.sort();
         files.push(std::env::current_exe().map_err(io)?);
         h.update(dir.as_os_str().as_encoded_bytes());
+        // (weights that are read from elsewhere are no files here: what their place says of them)
+        if let Some(from) = crate::stream::version(&dir) {
+            h.update(from.ok_or_else(|| {
+                Error(format!("its weights are read from a place with no {}, so changed ones could not be told from those kept", crate::chunks::FILE))
+            })?);
+        }
         for f in files {
             let Ok(m) = f.metadata() else { continue };
             h.update(format!("\n{}\t{}\t{}.{}", f.display(), m.len(), m.mtime(), m.mtime_nsec()));
@@ -597,11 +610,11 @@ mod here {
 
     /// Whether the keeper of this thread's GPU has `name`.
     pub fn has(name: &str) -> bool {
-        session().is_some_and(|s| locked(&s.items).contains_key(name))
+        named(name).is_some_and(|s| locked(&s.items).contains_key(name))
     }
 
     pub(super) fn attach(name: &str) -> Result<Option<(Vec<Buf>, Value)>> {
-        let Some(s) = session() else { return Ok(None) };
+        let Some(s) = named(name) else { return Ok(None) };
         let items = locked(&s.items);
         let Some(i) = items.get(name) else { return Ok(None) };
         let bufs = s.buffers(&i.at)?;
@@ -613,19 +626,20 @@ mod here {
 
     /// Buffers of `lens` bytes in the keeper's memory for `name`; None where this process's own are to be used (no keeper, or it has no room, or has it being written).
     pub(super) fn take(name: &str, lens: &[usize], meta: Value) -> Result<Option<Vec<Buf>>> {
-        let Some(s) = session() else { return Ok(None) };
+        let Some(s) = named(name) else { return Ok(None) };
         let lens: Vec<Value> = lens.iter().map(|&n| (n as u64).into()).collect();
         let Ok(v) = s.ask(vec![("op", "take".into()), ("name", name.into()), ("bytes", Value::Array(lens)), ("meta", meta)]) else { return Ok(None) };
         s.learn(&v);
         s.buffers(&places(v.get("at"))).map(Some)
     }
 
-    /// What `take` gave for `name` is written.
-    pub(super) fn wrote(name: &str) {
-        let Some(s) = session() else { return };
+    /// What `take` gave for `name`, `bytes` of it, is written.
+    pub(super) fn wrote(name: &str, bytes: u64) {
+        let Some(s) = named(name) else { return };
         // (written means on the GPU: the copies are waited for, `Buf::write`)
         if s.ask(vec![("op", "wrote".into()), ("name", name.into())]).is_ok() {
             locked(&s.used).insert(name.to_string());
+            locked(&s.had).1 += bytes;
         }
     }
 
