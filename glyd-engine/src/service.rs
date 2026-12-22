@@ -1147,7 +1147,7 @@ const PLAN_TIMEOUT: Duration = Duration::from_secs(60);
 impl Processes {
     fn run_fit(spec: &Spec, room: u64) -> Option<String> {
         let exe = std::env::current_exe().ok()?;
-        let mut cmd = std::process::Command::new(&exe);
+        let mut cmd = crate::ops::beside(&exe);
         cmd.args(Processes::fit_words(spec));
         for f in crate::cmdtable::FLAGS.iter() {
             cmd.env_remove(f.env());
@@ -1262,7 +1262,7 @@ impl Launcher for Processes {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         let out = o.open(&log).map_err(|e| format!("{}: {e}", log.display()))?;
-        let mut cmd = std::process::Command::new(&exe);
+        let mut cmd = crate::ops::beside(&exe);
         cmd.args(Processes::words(spec));
         // (and no setting from the service's environment: the service has read the variables, and what they set for a model is in the flags; its own address
         // and port are not a model's)
@@ -1431,7 +1431,7 @@ pub fn parse_free_mib(out: &str) -> Option<u64> {
 
 impl Probe for NvidiaSmi {
     fn free_bytes(&self) -> Option<u64> {
-        let o = std::process::Command::new("nvidia-smi")
+        let o = crate::ops::beside("nvidia-smi")
             .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
             .stderr(std::process::Stdio::null())
             .output()
@@ -5345,7 +5345,7 @@ fn task_exists(name: &str) -> bool {
 /// The task's XML as Task Scheduler has it now; None where there is no such task. (Read by `schtasks`, which answers in tens of milliseconds: PowerShell's own
 /// first start can take half a minute. What it writes is one byte or two a character by its version: the tags are ASCII either way.)
 fn task_text(name: &str) -> Option<String> {
-    let out = std::process::Command::new("schtasks").args(["/Query", "/TN", name, "/XML"]).output().ok().filter(|o| o.status.success())?;
+    let out = crate::ops::beside("schtasks").args(["/Query", "/TN", name, "/XML"]).output().ok().filter(|o| o.status.success())?;
     Some(out.stdout.iter().filter(|&&b| b != 0).map(|&b| char::from(b)).collect())
 }
 
@@ -5354,12 +5354,39 @@ fn starts_at_logon(xml: &str) -> bool {
     xml.split("<LogonTrigger").skip(1).any(|t| !t.split("</LogonTrigger>").next().unwrap_or_default().contains("<Enabled>false</Enabled>"))
 }
 
-/// The task made from its XML, written to a file of its own for `schtasks` to read and removed after; what `schtasks` said where it refused.
+/// A task's XML with its logon triggers on or off, the rest of it as it is; None where it has none, or where a letter is not plain ASCII, which `task_text`
+/// does not read back as it was (a user's name, a path: `?` is what `schtasks` writes for a letter its code page lacks).
+fn with_start_at_logon(xml: &str, on: bool) -> Option<String> {
+    let xml = xml.trim_start_matches(['\u{ff}', '\u{fe}']);
+    let body = xml.split_once("?>").map_or(xml, |(_, body)| body);
+    if !xml.chars().all(|c| matches!(c, ' '..='~' | '\r' | '\n' | '\t')) || body.contains('?') {
+        return None;
+    }
+    let mut parts = xml.split("<LogonTrigger>");
+    let mut out = parts.next()?.to_string();
+    let mut any = false;
+    for part in parts {
+        let (trigger, rest) = part.split_once("</LogonTrigger>")?;
+        let trigger = trigger.replace("<Enabled>true</Enabled>", "").replace("<Enabled>false</Enabled>", "");
+        // (the schema has it first)
+        out += &format!("<LogonTrigger><Enabled>{on}</Enabled>{trigger}</LogonTrigger>{rest}");
+        any = true;
+    }
+    any.then_some(out)
+}
+
+/// The task made from its XML.
 fn task_create(name: &str, exe: &str, flags: &[String]) -> Result<(), String> {
+    task_from(name, &task_xml(&this_user(), exe, flags))
+}
+
+/// A task made, or the one of that name changed, from XML written to a file of its own for `schtasks` to read and removed after; what `schtasks` said where it
+/// refused. One that runs goes on.
+fn task_from(name: &str, xml: &str) -> Result<(), String> {
     let file = std::env::temp_dir().join(format!("glyd-task-{}-{}.xml", std::process::id(), random_hex(4)));
-    std::fs::write(&file, utf16_file(&task_xml(&this_user(), exe, flags))).map_err(|e| format!("{}: {e}", file.display()))?;
+    std::fs::write(&file, utf16_file(xml)).map_err(|e| format!("{}: {e}", file.display()))?;
     let args = schtasks_create_args(name, &file.to_string_lossy());
-    let out = std::process::Command::new("schtasks").args(&args).output();
+    let out = crate::ops::beside("schtasks").args(&args).output();
     let _ = std::fs::remove_file(&file);
     match out {
         Ok(o) if o.status.success() => Ok(()),
@@ -5719,7 +5746,11 @@ fn set_at_login(on: bool) -> Result<(), String> {
                 "the service starts from this account's Run key ({RUN_KEY}), which is for its start at logon alone: glyd service uninstall takes it out"
             ));
         }
-        // (the task is left as it is but for its trigger: one that runs goes on, and it can still be run by hand)
+        // (the task is left as it is but for its trigger: one that runs goes on, and it can still be run by hand; by `schtasks`, as PowerShell's commands for
+        // tasks can take over a minute to start)
+        if let Some(xml) = task_text(TASK).and_then(|xml| with_start_at_logon(&xml, on)) {
+            return task_from(TASK, &xml);
+        }
         let flag = if on { "$true" } else { "$false" };
         let change = format!(
             "$ErrorActionPreference = 'Stop'; $t = Get-ScheduledTask -TaskName '{TASK}'; $t.Triggers | ForEach-Object {{ $_.Enabled = {flag} }}; Set-ScheduledTask -InputObject $t | Out-Null"
@@ -9258,6 +9289,16 @@ pub(crate) mod tests {
         assert!(!starts_at_logon(&xml.replace(trigger, "<LogonTrigger>\r\n      <Enabled>false</Enabled>")));
         assert!(starts_at_logon(&xml.replace(trigger, "<LogonTrigger>")));
         assert!(!starts_at_logon("<Task><Triggers /></Task>"));
+        // (off and on again: the trigger alone, whether it said so before or not)
+        let off = with_start_at_logon(&xml, false).unwrap();
+        assert!(!starts_at_logon(&off) && starts_at_logon(&with_start_at_logon(&off, true).unwrap()));
+        assert_eq!(with_start_at_logon(&off, true).unwrap(), with_start_at_logon(&xml, true).unwrap());
+        assert_eq!(off.matches("<Enabled>").count(), xml.matches("<Enabled>").count());
+        assert!(!starts_at_logon(&with_start_at_logon("<Task><LogonTrigger><UserId>PC\\a</UserId></LogonTrigger></Task>", false).unwrap()));
+        assert_eq!(with_start_at_logon("<Task><Triggers /></Task>", true), None);
+        for user in ["Jos\u{e9}", "Jos?", "\u{1}_"] {
+            assert_eq!(with_start_at_logon(&xml.replace("<LogonTrigger>", &format!("<LogonTrigger><UserId>{user}</UserId>")), false), None, "{user}");
+        }
         // (in the encoding the XML says: UTF-16 after its byte-order mark, a character past the first plane as two units)
         let bytes = utf16_file("<a>é😀</a>");
         assert_eq!(&bytes[..4], [0xFF, 0xFE, b'<', 0]);
@@ -9314,6 +9355,15 @@ pub(crate) mod tests {
         }
         assert!(task_exists(&name), "schtasks /Query");
         assert!(task_text(&name).is_some_and(|xml| starts_at_logon(&xml)), "schtasks /Query /XML: {:?}", task_text(&name));
+        // (its start at logon off and on again, the program and its flags as they were)
+        let action = |xml: &str| xml.split_once("<Exec>").map(|(_, a)| a.split("</Exec>").next().unwrap_or_default().to_string());
+        let was = task_text(&name).unwrap();
+        for on in [false, true] {
+            let xml = with_start_at_logon(&task_text(&name).unwrap(), on).expect("a task of plain letters");
+            task_from(&name, &xml).unwrap_or_else(|why| panic!("schtasks /Create /XML, its own XML with the trigger {on}: {why}"));
+            let now = task_text(&name).unwrap();
+            assert_eq!((starts_at_logon(&now), action(&now)), (on, action(&was)));
+        }
         assert!(task_delete(&name), "schtasks /Delete");
         assert!(!task_exists(&name));
         let command = task_command(&exe, &flags);
