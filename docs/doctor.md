@@ -74,8 +74,8 @@ there and fails to read the GPU. Fix: check `nvidia-smi`; install a current NVID
 
 ## older than the engine runs on (`gpu-age`)
 
-A line with no label, printed under `GPU` only when the GPU's compute capability is below 8.0 (older than Ampere). A problem
-(counted). There is no fix on that card: RTX 30 series and later, A10, A100, L4, L40S and H100 run.
+A line with no label, printed under `GPU` only when the GPU's compute capability is below 7.5 (older than Turing). A problem
+(counted). There is no fix on that card: RTX 20 series and later, T4, A10, A100, L4, L40S and H100 run.
 
 ## driver (`driver`)
 

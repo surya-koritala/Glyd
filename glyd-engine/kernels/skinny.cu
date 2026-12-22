@@ -60,7 +60,7 @@ __device__ __forceinline__ SkPair sk_load_pair(const unsigned char* __restrict__
 // a second multiplies by the scale (rounded to bf16 once, as the library's dequantization does). The cost of a weight no longer grows with the rows: 2 to 3 instructions a weight at 4 to 6 bits, whatever the number of rows.
 
 __device__ __forceinline__ uint32_t sk_fma2(uint32_t a, uint32_t b, uint32_t c) {
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(GLYD_TURING)
     // (fp32 FMAs rounded to bf16: one rounding where the fp32 sum is exact, as in the uses below: 128 + code less its bias, a bf16 times a scale)
     return pack_bf16(fmaf(glyd_bf_lo(a), glyd_bf_lo(b), glyd_bf_lo(c)), fmaf(glyd_bf_hi(a), glyd_bf_hi(b), glyd_bf_hi(c)));
 #else

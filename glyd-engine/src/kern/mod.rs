@@ -84,8 +84,8 @@ const FUSED: [(&str, TileLoad, u32, u32, u32, u32, u32); 3] =
 
 fn tiles(dev: &Dev, list: &[(&'static str, TileLoad, u32, u32, u32, u32, u32)]) -> Result<Vec<Tile>> {
     list.iter()
-        // (an AMD build: the tiles whose shared memory fits a block's 64 KiB on RDNA 3 and 4)
-        .filter(|&&(_, _, bm, bn, bk, _, st)| !cfg!(glyd_hip) || (bm + bn) * bk * 2 * st <= 65536)
+        // (where a block has 64 KiB at most, `smem64`: the tiles whose shared memory fits)
+        .filter(|&&(_, _, bm, bn, bk, _, st)| !crate::dev::smem64() || (bm + bn) * bk * 2 * st <= 65536)
         .map(|&(name, load, bm, bn, bk, threads, st)| {
             let smem = (bm + bn) * bk * 2 * st;
             let k = load(dev)?;

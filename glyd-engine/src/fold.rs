@@ -740,10 +740,13 @@ fn even_most(units: i64, stages: i64, e: Even) -> i64 {
     (e.most / units.max(1)).clamp(1, (stages / e.least).max(1))
 }
 
+/// A step kernel's launch: its name, a block's threads and dynamic shared memory, the blocks, and the workspace in bytes.
+type StepGrid = (&'static str, u32, u32, i64, usize);
+
 /// The step product's blocks and workspace for W [o, k] of layout `u`, `m` tokens, kernel `p` (mma_gemm_mt and step_launch: as many blocks as fit at once,
 /// but at least 32 steps a block; their parts and the row blocks' sums, [blocks + o / 64][m][64] floats). `even`: the whole matrix's rows, where its K is cut
 /// alike in every row block (`even_parts`; the blocks past those that fit at once wait for a place).
-fn step_grid(u: Unpacker, p: StepK, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<(&'static str, u32, u32, i64, usize)>> {
+fn step_grid(u: Unpacker, p: StepK, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<StepGrid>> {
     let Some((name, threads, smem)) = step_kernel(u, p) else { return Ok(None) };
     let (per, sms) = per_sm(name, threads, smem)?;
     if let Some(whole) = even {
@@ -755,6 +758,21 @@ fn step_grid(u: Unpacker, p: StepK, o: i64, k: i64, m: i64, even: Option<i64>) -
     let (rb, total) = (o / 64, o / 64 * (k / 16));
     let nb = (per * sms).min(total / 32).max(1);
     Ok(Some((name, threads, smem, nb, ((nb + rb) * m * 64 * 4) as usize)))
+}
+
+/// The step product's launches for `m` tokens: the tokens of one, and every one's kernel. One launch of them all, or where a block has 64 KiB of shared memory at
+/// most (`small`; the kernel for 64 tokens takes 73 with the warps' tables) 32 tokens at a time, the last too by the 32-token kernel where 16 or fewer are left for
+/// it: that one adds up a row in the order the launch before does, so a row's bits do not turn on where the product was cut (48 tokens' last 16 are what they are
+/// in 64). None where the engine has no kernel of the layout.
+fn step_launches(u: Unpacker, k: i64, m: i64, small: bool) -> Option<(i64, StepK)> {
+    let one = if small { m.min(32) } else { m };
+    Some((one, step_plan(u, k, one)?))
+}
+
+/// The workspace the step product takes for `m` tokens (`step_grid`'s bytes for its first launch, which has the most tokens); None: no kernel of the layout here.
+fn step_need(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<usize>> {
+    let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(None) };
+    Ok(step_grid(u, p, o, k, one, even)?.map(|g| g.4))
 }
 
 /// The route the library takes W [o, k] (the 12-bit layout or not) for `m` tokens on this GPU (route_for, as mma_linear_run asks it); None in an AMD build
@@ -779,8 +797,7 @@ fn product_need(u: Unpacker, r: i32, o: i64, k: i64, m: i64) -> Result<Option<us
         if !step_ok(o, k, m) {
             return Ok(None);
         }
-        let Some(p) = step_plan(u, k, m) else { return Ok(None) };
-        Ok(step_grid(u, p, o, k, m, None)?.map(|g| g.4))
+        step_need(u, o, k, m, None)
     };
     match r {
         ROUTE_GEMM => step(),
@@ -841,18 +858,49 @@ pub unsafe fn linear(w: &Pack, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize,
 /// As `linear`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn step_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), even: Option<i64>, cs: Stream) -> Result<bool> {
-    use crate::dev::here;
-    use crate::kt;
-    use crate::launch;
     let (o, k) = (w.rows, w.cols);
     if !step_ok(o, k, m) {
         return Ok(false);
     }
-    let Some(p) = step_plan(u, k, m) else { return Ok(false) };
-    let Some((_, threads, smem, nb, bytes)) = step_grid(u, p, o, k, m, even)? else { return Ok(false) };
-    if done == 0 || (bytes > 0 && (ws == 0 || ws_bytes < bytes)) {
+    let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(false) };
+    let Some(first) = step_grid(u, p, o, k, one, even)? else { return Ok(false) };
+    if done == 0 || (first.4 > 0 && (ws == 0 || ws_bytes < first.4)) {
         return Ok(false);
     }
+    // (more than one run in the stream's order, one after the other in the same workspace; their blocks are the first's: of the kernel and W's shape)
+    let mut at = 0;
+    loop {
+        let from = |a: u64, row: i64| if a == 0 { 0 } else { a + (at * row * 2) as u64 };
+        let t = (m - at).min(one);
+        if !step_launch(u, w, (p, first), from(x, k), t, from(y, o), (ws, done), cs)? {
+            return Ok(false);
+        }
+        at += t;
+        if at >= m {
+            return Ok(true);
+        }
+    }
+}
+
+/// One launch of `step_linear` for `m` tokens: the kernel and its blocks (`step_grid`'s, whose workspace the caller has seen to).
+///
+/// # Safety
+/// As `linear`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_launch(
+    u: Unpacker,
+    w: &Pack,
+    (p, (_, threads, smem, nb, _)): (StepK, StepGrid),
+    x: u64,
+    m: i64,
+    y: u64,
+    (ws, done): (u64, u64),
+    cs: Stream,
+) -> Result<bool> {
+    use crate::dev::here;
+    use crate::kt;
+    use crate::launch;
+    let (o, k) = (w.rows, w.cols);
     let (g, b, pf) = ([nb as u32, 1, 1], [threads, 1, 1], pfd());
     macro_rules! mt {
         ($k1:ty, $k2:ty, $k4:ty; $($a:expr),+) => {
@@ -948,9 +996,11 @@ struct PromptRun {
 }
 
 /// The prompt kernel's shape for its variant (1, 2 or 3: prompt_run's), on GeForce Ada (stream-K) or not, of the 12-bit layout or not: (CW, PW, NB, RBB, CR,
-/// the kernel's tag; stream-K or a grid).
-fn big_plan(variant: i32, ada: bool, twelve: bool) -> (i64, i64, i64, i64, i64, &'static str, bool) {
+/// the kernel's tag; stream-K or a grid). `turing`: a block has 64 KiB of shared memory at most: one shape at any variant, 128
+/// tokens by one row block, two stages in 48 KiB.
+fn big_plan(variant: i32, ada: bool, twelve: bool, turing: bool) -> (i64, i64, i64, i64, i64, &'static str, bool) {
     match (variant, ada) {
+        _ if turing => (2, 4, 2, 1, 64, "v4", false),
         (3, _) if twelve => (8, 4, 2, 2, 64, "v3", false),
         (2, false) => (4, 4, 2, 1, 64, "v2", false),
         (_, false) => (4, 4, 3, 2, 64, "v1", false),
@@ -984,7 +1034,7 @@ fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<
     } else {
         1
     };
-    let (cw, pw, nb, rbb, cr, v, sk) = big_plan(variant, ada, twelve);
+    let (cw, pw, nb, rbb, cr, v, sk) = big_plan(variant, ada, twelve, cc.0 < 8);
     let name = leaked(format!("fold_{}_{tag}_{v}", if sk { "sk" } else { "big" }));
     let (threads, tm, smem) = big_shape(cw, pw, nb, rbb, cr);
     let (per_sm_blocks, sms) = per_sm(name, threads, smem)?;
@@ -1852,10 +1902,11 @@ unsafe fn kv_prefill_launch(p: KvPrefillParams, hg: i64, hv: i64, cs: Stream) ->
     use crate::dev::here;
     use crate::kt;
     use crate::launch;
-    const PKT: i64 = 32;
     const PSP: i64 = 33;
+    // (kvc::pf_keys: a tile's keys, one page for heads of 512 in the code of a GPU whose blocks have 64 KiB at most)
+    let keys = if hv == 4 && D::attribute(D::current_device()?, Attr::CcMajor)? < 8 { 16 } else { 32 };
     let groups = if hv == 4 { 2 } else { 4 };
-    let shared = (2 * PKT * (KV_D * hv + 8) * 2 + if hv > 1 { groups * hv * 16 * PSP * 4 } else { 0 }) as u32;
+    let shared = (2 * keys * (KV_D * hv + 8) * 2 + if hv > 1 { groups * hv * 16 * PSP * 4 } else { 0 }) as u32;
     let (g, b) = ([((p.n as i64 + 16 * groups - 1) / (16 * groups)) as u32, hg as u32, 1], [(32 * groups * hv) as u32, 1, 1]);
     let allow = |k: &crate::dev::Kernel| {
         if shared > 48 * 1024 && k.allow_smem(shared).is_err() {
@@ -2555,10 +2606,10 @@ pub unsafe fn moe(
     if twelve && moe_wg_from(h100) > 0 && t >= moe_wg_from(h100) && kk % 64 == 0 && o % if act != 0 { 128 } else { 64 } == 0 && act <= 1 && hopper_gpu()? {
         return Ok(false);
     }
-    // the plan's choices as mma_moe_run makes them, the variables at their defaults
+    // the plan's choices as mma_moe_run makes them, the variables at their defaults (and at most 32 tokens a group where a block has 64 KiB of shared memory)
     let mt = if t <= 16 {
         1
-    } else if t <= 32 {
+    } else if t <= 32 || crate::dev::smem64() {
         2
     } else {
         4
@@ -4770,6 +4821,21 @@ mod tests {
     }
 
     /// The class by name as glyd_gpu.h says, on the names the driver reports for these GPUs.
+    /// Where a block has 64 KiB of shared memory (Turing, an AMD GPU) a step's product past 32 tokens runs 32 at a time, each launch by the 32-token kernel, the
+    /// last of 16 tokens or fewer too: with the 16-token one a row's last bits turned on where its pass ended (keepcheck, on a T4). Elsewhere one launch, by its tokens.
+    #[test]
+    fn a_product_cut_in_launches_is_one_kernels() {
+        for u in [Unpacker::Tiered, Unpacker::Compact, Unpacker::Int6, Unpacker::Int4, Unpacker::Twelve { hb4: 0, xmax: 4 }] {
+            for m in 33..=64 {
+                assert_eq!(step_launches(u, 4096, m, true), Some((32, StepK::Mt(2))), "{u:?}, {m} tokens");
+                assert_eq!(step_launches(u, 4096, m, false), Some((m, StepK::Mt(4))), "{u:?}, {m} tokens");
+            }
+            for m in 0..=32 {
+                assert_eq!(step_launches(u, 4096, m, true), step_launches(u, 4096, m, false), "{u:?}, {m} tokens");
+            }
+        }
+    }
+
     #[test]
     fn a_gpus_class_is_read_from_its_name() {
         for (name, class) in [
@@ -5133,9 +5199,14 @@ mod tests {
             Unpacker::Twelve { hb4: 0, xmax: 4 },
         ];
         for (u, variant, ada) in layouts.into_iter().flat_map(|u| (1..=3).flat_map(move |v| [(u, v, false), (u, v, true)])) {
-            let (cw, pw, nb, rbb, cr, v, sk) = big_plan(variant, ada, matches!(u, Unpacker::Twelve { .. }));
-            let name = format!("fold_{}_{}_{v}", if sk { "sk" } else { "big" }, big_name(u).unwrap());
-            assert!(big_shape(cw, pw, nb, rbb, cr).0 as i64 <= bound(&name), "{name}");
+            for turing in [false, true] {
+                let (cw, pw, nb, rbb, cr, v, sk) = big_plan(variant, ada, matches!(u, Unpacker::Twelve { .. }), turing);
+                let name = format!("fold_{}_{}_{v}", if sk { "sk" } else { "big" }, big_name(u).unwrap());
+                let (threads, tile, smem) = big_shape(cw, pw, nb, rbb, cr);
+                assert!(threads as i64 <= bound(&name), "{name}");
+                // (Turing's: a tile as every GPU's first, and room in 64 KiB for the kernels' own tables beside it)
+                assert!(!turing || (tile == TILE && smem <= 62 << 10), "{name}: {tile} tokens, {smem} bytes");
+            }
         }
         for mc in [1, 32, 33, 64, 65, 96, 97, 128] {
             let (name, _, threads, _) = ws12_tile(mc);

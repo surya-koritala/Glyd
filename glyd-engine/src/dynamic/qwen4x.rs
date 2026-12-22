@@ -634,12 +634,12 @@ pub fn http(snap: &Path, pack: &Path, a: &crate::args::Args) -> Result<()> {
     let name = a.flag("name").unwrap_or("qwen3.8-flash-next").to_string();
     let ctx = a.either("context", "ctx", 33536usize)?;
     let users = users_of(a)?;
-    // (the GPUs named; none named: every GPU of the Ampere generation or newer, whose plan takes the one with the most room for the model whole, the GPU `fit`
+    // (the GPUs named; none named: every GPU of the Turing generation or newer, whose plan takes the one with the most room for the model whole, the GPU `fit`
     // and `serve` plan it on (GPU 0 alone where a cut is asked with none named, refused for want of a GPU for each part))
     let gpus = match gpus(a)? {
         Some(g) => g,
         None if a.flag("split").is_some() => vec![0],
-        None => Dev::probe_asked()?.into_iter().filter(|g| g.cc.0 >= 8).map(|g| g.ordinal).collect(),
+        None => Dev::probe_asked()?.into_iter().filter(|g| crate::machine::new_enough(g.cc)).map(|g| g.ordinal).collect(),
     };
     // (the plan, before anything listens or loads: the GPUs named, the pack's sidecars and the matrices' layouts as the flags select them (`Form`: four bits
     // with the attention and the LM head at five by default, as the release has been served))

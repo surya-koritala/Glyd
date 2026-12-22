@@ -1370,6 +1370,8 @@ pub fn kernels(a: &Args) -> Result<bool> {
     }
     println!("the experts' products by the step kernel and by the prompt kernel, bit for bit; rows {rows:?}, the first experts' pairs {KERNEL_PAIRS:?}");
     let (mut ok, mut prompt, mut products, mut values) = (true, 0, 0, 0);
+    // (a block of the prompt kernel takes 96 KiB of shared memory: a GPU whose blocks have 64 runs the step kernels alone, at every row count)
+    let alone = crate::dev::smem64();
     for case in &cases {
         for level in &levels {
             let e = match a.flag("dir") {
@@ -1384,7 +1386,7 @@ pub fn kernels(a: &Args) -> Result<bool> {
             let t = kernels_of(&e, &rows, every, verbose)?;
             println!(
                 "{} {case} {level}: {} stacks of experts ({} layers on another route), {} products, {} of them by both kernels, {} values, {} differ",
-                if t.differ == 0 && t.prompt > 0 { "ok  " } else { "FAIL" },
+                if t.differ == 0 && (t.prompt > 0 || alone) { "ok  " } else { "FAIL" },
                 t.stacks,
                 t.other,
                 t.products,
@@ -1392,14 +1394,18 @@ pub fn kernels(a: &Args) -> Result<bool> {
                 t.values,
                 t.differ
             );
-            ok &= t.differ == 0 && t.prompt > 0;
+            ok &= t.differ == 0 && (t.prompt > 0 || alone);
             (prompt, products, values) = (prompt + t.prompt, products + t.products, values + t.values);
         }
     }
     if a.has("time") {
         return Ok(true);
     }
-    if ok {
+    if ok && alone {
+        println!(
+            "the step products alone: this GPU's blocks have 64 KiB of shared memory, and the prompt kernel takes 96 ({products} products, {values} values)"
+        );
+    } else if ok {
         println!("the same bits by both kernels: {prompt} products of {products} ran on both ({values} values compared; the rest keep the step products at their shape)");
     } else {
         println!("FAILED: a value differs between the experts' two kernels, or the prompt kernel took no product of a model");

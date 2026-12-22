@@ -169,36 +169,57 @@ extern "C" __global__ void __launch_bounds__(1024) fold_moe_route_block(const in
         int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done, int pf) { \
         glib::mma_gemm_body<glib::Nib, MT>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, M, X, bias, Y, parts, done, pf); \
     }
+// (64 tokens a group take 73 KiB of shared memory with the warps' tables: a GPU whose blocks have 64 KiB runs 32 at a time, src/fold.rs)
 FOLD_GEMM_T(tiered, Tiered, 1, GEMM1_BLOCKS)
 FOLD_GEMM_T(tiered, Tiered, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_GEMM_T(tiered, Tiered, 4, 1)
+#endif
 FOLD_GEMM_T(compact, Compact, 1, GEMM1_BLOCKS)
 FOLD_GEMM_T(compact, Compact, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_GEMM_T(compact, Compact, 4, 1)
+#endif
 FOLD_GEMM_B(int6, Int6, 1, GEMM1_BLOCKS)
 FOLD_GEMM_B(int6, Int6, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_GEMM_B(int6, Int6, 4, 1)
+#endif
 FOLD_GEMM_B(int5, Int5, 1, GEMM1_BLOCKS)
 FOLD_GEMM_B(int5, Int5, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_GEMM_B(int5, Int5, 4, 1)
+#endif
 FOLD_GEMM_B(int4, Int4, 1, GEMM1_BLOCKS)
 FOLD_GEMM_B(int4, Int4, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_GEMM_B(int4, Int4, 4, 1)
+#endif
 FOLD_GEMM_B(fp4, Fp4, 1, GEMM1_BLOCKS)
 FOLD_GEMM_B(fp4, Fp4, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_GEMM_B(fp4, Fp4, 4, 1)
+#endif
 FOLD_GEMM_B(int3, Int3, 1, GEMM1_BLOCKS)
 FOLD_GEMM_B(int3, Int3, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_GEMM_B(int3, Int3, 4, 1)
+#endif
 FOLD_GEMM_4H(1, GEMM1_BLOCKS)
 FOLD_GEMM_4H(2, 1)
+#if !defined(GLYD_TURING)
 FOLD_GEMM_4H(4, 1)
+#endif
 FOLD_GEMM_4R(1, GEMM1_BLOCKS)
 FOLD_GEMM_4R(2, 1)
+#if !defined(GLYD_TURING)
 FOLD_GEMM_4R(4, 1)
+#endif
 FOLD_GEMM_12(1, GEMM1_BLOCKS)
 FOLD_GEMM_12(2, 1)
+#if !defined(GLYD_TURING)
 FOLD_GEMM_12(4, 1)
+#endif
 
 #define FOLD_STEP(NAME, SW) \
     extern "C" __global__ void __launch_bounds__(32 * glib::STEP_WARPS, glib::STEP_BLOCKS) fold_step_tiered_##NAME(const uint8_t* data, const uint8_t* blocks, \
@@ -297,12 +318,14 @@ FOLD_MOE_TIERED(2, 1, 0, 1)
 FOLD_MOE_TIERED(2, 1, 2, 1)
 FOLD_MOE_TIERED(2, 2, 0, 1)
 FOLD_MOE_TIERED(2, 2, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_MOE_TIERED(4, 0, 0, 1)
 FOLD_MOE_TIERED(4, 0, 2, 1)
 FOLD_MOE_TIERED(4, 1, 0, 1)
 FOLD_MOE_TIERED(4, 1, 2, 1)
 FOLD_MOE_TIERED(4, 2, 0, 1)
 FOLD_MOE_TIERED(4, 2, 2, 1)
+#endif
 #define FOLD_MOE_PLACED(MT, ACT, V, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_placed_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t per, int64_t stride, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
         glib::mma_moe_body<glib::TieredPlaced, MT, ACT, V>(glib::TieredPlaced{data, blocks, block_base, glib::Tiers{s1, s2, s3}, per, stride}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
@@ -325,12 +348,14 @@ FOLD_MOE_PLACED(2, 1, 0, 1)
 FOLD_MOE_PLACED(2, 1, 2, 1)
 FOLD_MOE_PLACED(2, 2, 0, 1)
 FOLD_MOE_PLACED(2, 2, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_MOE_PLACED(4, 0, 0, 1)
 FOLD_MOE_PLACED(4, 0, 2, 1)
 FOLD_MOE_PLACED(4, 1, 0, 1)
 FOLD_MOE_PLACED(4, 1, 2, 1)
 FOLD_MOE_PLACED(4, 2, 0, 1)
 FOLD_MOE_PLACED(4, 2, 2, 1)
+#endif
 #define FOLD_MOE_INT6(MT, ACT, V, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int6_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
         glib::mma_moe_body<glib::Int6, MT, ACT, V>(glib::Int6{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
@@ -353,12 +378,14 @@ FOLD_MOE_INT6(2, 1, 0, 1)
 FOLD_MOE_INT6(2, 1, 2, 1)
 FOLD_MOE_INT6(2, 2, 0, 1)
 FOLD_MOE_INT6(2, 2, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_MOE_INT6(4, 0, 0, 1)
 FOLD_MOE_INT6(4, 0, 2, 1)
 FOLD_MOE_INT6(4, 1, 0, 1)
 FOLD_MOE_INT6(4, 1, 2, 1)
 FOLD_MOE_INT6(4, 2, 0, 1)
 FOLD_MOE_INT6(4, 2, 2, 1)
+#endif
 #define FOLD_MOE_INT5(MT, ACT, V, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int5_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
         glib::mma_moe_body<glib::Int5, MT, ACT, V>(glib::Int5{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
@@ -381,12 +408,14 @@ FOLD_MOE_INT5(2, 1, 0, 1)
 FOLD_MOE_INT5(2, 1, 2, 1)
 FOLD_MOE_INT5(2, 2, 0, 1)
 FOLD_MOE_INT5(2, 2, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_MOE_INT5(4, 0, 0, 1)
 FOLD_MOE_INT5(4, 0, 2, 1)
 FOLD_MOE_INT5(4, 1, 0, 1)
 FOLD_MOE_INT5(4, 1, 2, 1)
 FOLD_MOE_INT5(4, 2, 0, 1)
 FOLD_MOE_INT5(4, 2, 2, 1)
+#endif
 #define FOLD_MOE_INT4(MT, ACT, V, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int4_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
         glib::mma_moe_body<glib::Int4, MT, ACT, V>(glib::Int4{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
@@ -409,12 +438,14 @@ FOLD_MOE_INT4(2, 1, 0, 1)
 FOLD_MOE_INT4(2, 1, 2, 1)
 FOLD_MOE_INT4(2, 2, 0, 1)
 FOLD_MOE_INT4(2, 2, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_MOE_INT4(4, 0, 0, 1)
 FOLD_MOE_INT4(4, 0, 2, 1)
 FOLD_MOE_INT4(4, 1, 0, 1)
 FOLD_MOE_INT4(4, 1, 2, 1)
 FOLD_MOE_INT4(4, 2, 0, 1)
 FOLD_MOE_INT4(4, 2, 2, 1)
+#endif
 #define FOLD_MOE_INT4H(MT, ACT, V, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_int4h_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
         glib::mma_moe_body<glib::Int4H, MT, ACT, V>(glib::Int4H{{data, scales}, base}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
@@ -437,12 +468,14 @@ FOLD_MOE_INT4H(2, 1, 0, 1)
 FOLD_MOE_INT4H(2, 1, 2, 1)
 FOLD_MOE_INT4H(2, 2, 0, 1)
 FOLD_MOE_INT4H(2, 2, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_MOE_INT4H(4, 0, 0, 1)
 FOLD_MOE_INT4H(4, 0, 2, 1)
 FOLD_MOE_INT4H(4, 1, 0, 1)
 FOLD_MOE_INT4H(4, 1, 2, 1)
 FOLD_MOE_INT4H(4, 2, 0, 1)
 FOLD_MOE_INT4H(4, 2, 2, 1)
+#endif
 // The tensor cores' sums as the experts' step products make them, for the host that replays them (src/cpu_fp4.rs mma_probe): a warp a tile, c = a b + c by the
 // library's own mma16816 (mma.sync m16n8k16, bf16 a and b, fp32 c), lane l's fragments a[4 l..], b[2 l..] and c[4 l..] of its tile, c written back in place.
 extern "C" __global__ void fold_mma_probe(const uint32_t* a, const uint32_t* b, float* c, int tiles) {
@@ -478,12 +511,14 @@ FOLD_MOE_FP4(2, 1, 0, 1)
 FOLD_MOE_FP4(2, 1, 2, 1)
 FOLD_MOE_FP4(2, 2, 0, 1)
 FOLD_MOE_FP4(2, 2, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_MOE_FP4(4, 0, 0, 1)
 FOLD_MOE_FP4(4, 0, 2, 1)
 FOLD_MOE_FP4(4, 1, 0, 1)
 FOLD_MOE_FP4(4, 1, 2, 1)
 FOLD_MOE_FP4(4, 2, 0, 1)
 FOLD_MOE_FP4(4, 2, 2, 1)
+#endif
 #define FOLD_MOE_FP4R(MT, ACT, V, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_fp4r_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
         glib::mma_moe_body<glib::Fp4R, MT, ACT, V>(glib::Fp4R{data, scales, ks, mg, sh}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
@@ -506,12 +541,14 @@ FOLD_MOE_FP4R(2, 1, 0, 1)
 FOLD_MOE_FP4R(2, 1, 2, 1)
 FOLD_MOE_FP4R(2, 2, 0, 1)
 FOLD_MOE_FP4R(2, 2, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_MOE_FP4R(4, 0, 0, 1)
 FOLD_MOE_FP4R(4, 0, 2, 1)
 FOLD_MOE_FP4R(4, 1, 0, 1)
 FOLD_MOE_FP4R(4, 1, 2, 1)
 FOLD_MOE_FP4R(4, 2, 0, 1)
 FOLD_MOE_FP4R(4, 2, 2, 1)
+#endif
 #define FOLD_MOE_TWELVE(MT, ACT, V, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_twelve_##MT##_##ACT##_##V(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
         glib::mma_moe_body<glib::Nib, MT, ACT, V>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
@@ -528,17 +565,19 @@ FOLD_MOE_TWELVE(2, 1, 0, 1)
 FOLD_MOE_TWELVE(2, 1, 2, 1)
 FOLD_MOE_TWELVE(2, 2, 0, 1)
 FOLD_MOE_TWELVE(2, 2, 2, 1)
+#if !defined(GLYD_TURING)
 FOLD_MOE_TWELVE(4, 0, 0, 1)
 FOLD_MOE_TWELVE(4, 0, 2, 1)
 FOLD_MOE_TWELVE(4, 1, 0, 1)
 FOLD_MOE_TWELVE(4, 1, 2, 1)
 FOLD_MOE_TWELVE(4, 2, 0, 1)
 FOLD_MOE_TWELVE(4, 2, 2, 1)
+#endif
 // The experts' products of a prompt's pairs (src/fold.rs `moe`, where an expert has many pairs): mma_moe_prompt_body, 128 pairs of an expert by two row blocks a
 // block of 256 threads, a weight decoded once for the 128, each sum's terms added in the order of the step products above (the same bits a pair by either
 // kernel: `glyd-engine moecheck --kernels`). A kernel a layout and activation (0 none, 1 SiLU, 2 GELU); an expert cache's places keep the step products. NVIDIA's alone (cp.async and ldmatrix as the
 // hardware has them).
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) && !defined(GLYD_TURING)  // (a block of it takes 96 KiB of shared memory)
 static_assert(glib::MoeP::THREADS == 256 && glib::MoeP::SHARED == 98304 && glib::MoeP::TM == 128, "fold.rs's MOEP_THREADS, MOEP_SHARED and MOEP_TILE");
 #define FOLD_MOEP_TIERED(ACT) \
     extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_tiered_##ACT(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
@@ -678,7 +717,7 @@ FOLD_F8H_ONE(plain, f8b_lin1_body, 1)
 
 // glyd_gpu_mma_linear's and _mma12_linear's prompt kernel (mma_gemm_big_any: the routes BIG, DECODE, AHEAD and SPLIT, K a multiple of 64) at the library's
 // default plans: mma_gemm_big_body in blocks of 128 tokens by two row blocks (v1), of 256 by one (v2) and, the 12-bit layout's on an A100, of 256 by two
-// with eight consumer warps (v3), K split over blocks as mma_gemm_grid_run splits it (finish_body adds the splits); on GeForce Ada mma_gemm_sk_body
+// with eight consumer warps (v3), on Turing of 128 by one (v4), K split over blocks as mma_gemm_grid_run splits it (finish_body adds the splits); on GeForce Ada mma_gemm_sk_body
 // (stream-K) in its two shapes; and the 12-bit layout's route MID (mma12_mid_any:
 // mma12_mid_body in tiles of 16, 32 and 64 tokens and two or four warpgroups, mma12_ws_body in an A100's four tiles of 32 to 128 tokens).
 // Their grids, splits and workspaces are Rust (src/fold.rs: prompt_run, mid12_runs), as the library's host code makes them, and foldcheck holds each
@@ -728,6 +767,19 @@ extern "C" __global__ void fold_finish(const float* y32, int64_t split, const __
     extern "C" __global__ void __launch_bounds__(32 * (CW + PW), 1) fold_sk_##NAME##_##TAG(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, int64_t M, const __nv_bfloat16* X, const __nv_bfloat16* bias, __nv_bfloat16* Y, float* parts, int* done) { \
         glib::mma_gemm_sk_body<glib::FMT, CW, PW, NB, RBB, CR, false>(glib::FMT{data, exc, exc_base, hb4, xmax}, O, K, M, X, bias, Y, parts, done); \
     }
+#if defined(GLYD_TURING)
+// (Turing: 128 tokens by one row block, two stages in 48 KiB: a block has 64 KiB at most there)
+FOLD_BIG_T(tiered, Tiered, 2, 4, 2, 1, false, v4)
+FOLD_BIG_T(compact, Compact, 2, 4, 2, 1, false, v4)
+FOLD_BIG_B(int6, Int6, 2, 4, 2, 1, false, v4)
+FOLD_BIG_B(int5, Int5, 2, 4, 2, 1, false, v4)
+FOLD_BIG_B(int4, Int4, 2, 4, 2, 1, false, v4)
+FOLD_BIG_4H(int4h, Int4H, 2, 4, 2, 1, false, v4)
+FOLD_BIG_B(fp4, Fp4, 2, 4, 2, 1, false, v4)
+FOLD_BIG_4R(fp4r, Fp4R, 2, 4, 2, 1, false, v4)
+FOLD_BIG_B(int3, Int3, 2, 4, 2, 1, false, v4)
+FOLD_BIG_12(twelve, Nib, 2, 4, 2, 1, false, v4)
+#else
 FOLD_BIG_T(tiered, Tiered, 4, 4, 3, 2, false, v1)
 FOLD_BIG_T(tiered, Tiered, 4, 4, 2, 1, false, v2)
 FOLD_SK_T(tiered, Tiered, 4, 4, 3, 2, 64, v1)
@@ -787,6 +839,7 @@ FOLD_WS12(4, 4, 5, 2, 1, 32)
 FOLD_WS12(4, 4, 4, 2, 2, 64)
 FOLD_WS12(4, 3, 4, 2, 3, 96)
 FOLD_WS12(8, 3, 4, 2, 2, 128)
+#endif
 
 // Hopper's (sm_90a) products as the library launches them by default: the 12-bit layout's route WG to 128 tokens (mma12_tma_body in tiles of 16 to
 // 128 tokens, two warpgroups) and past 128 (mma12_wgp_body, clusters of two, tiles of 192 and 256), the tiered layout's route WG (tiered_tma_body,

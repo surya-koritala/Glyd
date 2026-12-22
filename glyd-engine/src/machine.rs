@@ -100,11 +100,28 @@ fn is_mig(name: &str) -> bool {
     has_word(name, "MIG")
 }
 
-/// The GPU a run uses: the one with the most free memory among those new enough (an Ampere or a later one) that are not a MIG slice, and where there is none of those the freest of the new
+/// The oldest NVIDIA GPU the engine has kernels for, by its compute capability: Turing (T4, the RTX 20 series; gpu/turing.h has what it lacks of
+/// Ampere's machine code). Volta (7.0) is older: its tensor cores have not the products the kernels are made of.
+pub const OLDEST: (i32, i32) = (7, 5);
+
+/// Whether an NVIDIA GPU of compute capability `cc` is one the engine runs on.
+pub fn new_enough(cc: (i32, i32)) -> bool {
+    cc >= OLDEST
+}
+
+/// What is said of an older one, and what to do.
+pub fn too_old(name: &str, cc: (i32, i32)) -> (String, &'static str) {
+    (
+        format!("{name} (compute capability {}.{}) is older than the engine runs on", cc.0, cc.1),
+        "glyd run needs the Turing generation or newer: T4, RTX 20, 30, 40 and 50 series, A10, A100, L4, L40S, H100",
+    )
+}
+
+/// The GPU a run uses: the one with the most free memory among those new enough (`new_enough`) that are not a MIG slice, and where there is none of those the freest of the new
 /// enough, then the freest (the earlier release's choice, which this one keeps). With the same room, the first. The driver lists the GPUs CUDA_VISIBLE_DEVICES names, in its order, and no
 /// others.
 pub fn pick(gpus: &[Gpu]) -> Option<&Gpu> {
-    let capable: Vec<&Gpu> = gpus.iter().filter(|g| g.cc.0 >= 8).collect();
+    let capable: Vec<&Gpu> = gpus.iter().filter(|g| new_enough(g.cc)).collect();
     let usable: Vec<&Gpu> = capable.iter().copied().filter(|g| !is_mig(&g.name)).collect();
     let set = if !usable.is_empty() {
         usable
@@ -116,22 +133,19 @@ pub fn pick(gpus: &[Gpu]) -> Option<&Gpu> {
     set.into_iter().reduce(|best, g| if g.free > best.free { g } else { best })
 }
 
-/// Why this engine does not run a model on this GPU, or None where it does: a MIG slice or a card older than Ampere, the architecture of the computer (`ARCHS`), and the driver (CUDA 13, or
-/// 12.2 where the build carries CUDA 12's kernels). Every GPU of Ampere or later is the engine's, measured on or not (#214). `arch` is `std::env::consts::ARCH`.
+/// Why this engine does not run a model on this GPU, or None where it does: a MIG slice or a card older than Turing, the architecture of the computer (`ARCHS`), and the driver (CUDA 13, or
+/// 12.2 where the build carries CUDA 12's kernels). Every GPU of Turing or later is the engine's, measured on or not (#214, #190). `arch` is `std::env::consts::ARCH`.
 pub fn gpu_refusal(g: &Gpu, arch: &str) -> Option<Refusal> {
     gpu_refusal_on(ARCHS, g, arch)
 }
 
 fn gpu_refusal_on(archs: &[&str], g: &Gpu, arch: &str) -> Option<Refusal> {
-    let (major, minor) = g.cc;
     if is_mig(&g.name) {
         return Some(cannot(format!("{} is a MIG slice of a GPU, which this engine does not size", g.name), "Use the whole GPU"));
     }
-    if major < 8 {
-        return Some(cannot(
-            format!("{} (compute capability {major}.{minor}) is older than the engine runs on", g.name),
-            "glyd run needs the Ampere generation or newer: RTX 30 and 40 series, A10, A100, L4, L40S, H100",
-        ));
+    if !new_enough(g.cc) {
+        let (what, fix) = too_old(&g.name, g.cc);
+        return Some(cannot(what, fix));
     }
     if !archs.contains(&arch) {
         let what = if ARCHS_BUILT.contains(&arch) {
@@ -260,24 +274,25 @@ mod tests {
         assert_eq!(pick(&[a100.clone(), twin.clone()]).unwrap().ordinal, 0);
         assert_eq!(pick(&[twin.clone(), a100.clone()]).unwrap().ordinal, 1);
         // an older card with the most memory is not the one to use while a new enough one is there; a MIG slice is not either
-        let t4 = Gpu { ordinal: 0, ..gpu("Tesla T4", (7, 5), 90, 13000) };
-        assert_eq!(pick(&[t4.clone(), l4.clone()]).unwrap().ordinal, 1);
+        let v100 = Gpu { ordinal: 0, ..gpu("Tesla V100-SXM2-32GB", (7, 0), 90, 13000) };
+        assert_eq!(pick(&[v100.clone(), l4.clone()]).unwrap().ordinal, 1);
         let mig = Gpu { ordinal: 0, ..gpu("NVIDIA A100-SXM4-40GB MIG 1g.5gb", (8, 0), 100, 13000) };
         assert_eq!(pick(&[mig.clone(), l4.clone()]).unwrap().ordinal, 1);
         // where there is nothing else: the freest new enough (a MIG slice), then the freest of all
         assert_eq!(pick(std::slice::from_ref(&mig)).unwrap().ordinal, 0);
-        let t4b = Gpu { ordinal: 1, free: 8 << 30, ..t4.clone() };
-        assert_eq!(pick(&[t4b.clone(), t4.clone()]).unwrap().ordinal, 0);
+        let v100b = Gpu { ordinal: 1, free: 8 << 30, ..v100.clone() };
+        assert_eq!(pick(&[v100b.clone(), v100.clone()]).unwrap().ordinal, 0);
         assert!(pick(&[]).is_none());
     }
 
-    /// Every GPU of Ampere or later with a driver new enough is the engine's, whether it was measured on or not; a MIG slice, a card older than Ampere, an architecture the engine has
+    /// Every GPU of Turing or later with a driver new enough is the engine's, whether it was measured on or not; a MIG slice, a card older than Turing, an architecture the engine has
     /// not run on and an old driver are refused, in that order.
     #[test]
     #[cfg(not(kernels12))] // (a driver of CUDA 12.x is below this build's minimum only where it carries CUDA 13's kernels alone)
     fn every_reason_a_gpu_is_refused_for_and_the_order_they_are_said_in() {
         let said = |g: Gpu, arch: &str| gpu_refusal(&g, arch).map(|r| (r.code, r.what));
         for (name, cc) in [
+            ("Tesla T4", (7, 5)),
             ("NVIDIA L4", (8, 9)),
             ("NVIDIA A100-SXM4-80GB", (8, 0)),
             ("NVIDIA H100 80GB HBM3", (9, 0)),
@@ -293,8 +308,8 @@ mod tests {
         }
         // a slice, a card that is too old
         assert!(said(gpu("NVIDIA A100-SXM4-40GB MIG 1g.5gb", (8, 0), 5, 13000), "x86_64").unwrap().1.contains("MIG slice"));
-        let old = said(gpu("Tesla T4", (7, 5), 15, 13000), "x86_64").unwrap();
-        assert!(old.0 == 3 && old.1.contains("7.5") && old.1.contains("older"), "{old:?}");
+        let old = said(gpu("Tesla V100-SXM2-16GB", (7, 0), 15, 13000), "x86_64").unwrap();
+        assert!(old.0 == 3 && old.1.contains("7.0") && old.1.contains("older"), "{old:?}");
         // an aarch64 computer (a GH200 is a Grace and a Hopper) is planned as an x86_64 one: what its GPU decides, nothing for the architecture; another architecture is refused for itself
         let gh200 = gpu("NVIDIA GH200 480GB", (9, 0), 90, 13000);
         assert_eq!(said(gh200.clone(), "aarch64"), said(gh200, "x86_64"));

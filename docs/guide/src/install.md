@@ -4,11 +4,11 @@
 
 | Machine | What you get |
 | :--- | :--- |
-| Linux x86_64, NVIDIA Ampere or newer, driver 535 or newer (570 for Blackwell; 580 for a build with CUDA 13 kernels alone) | The engine: `run`, `serve`, `fit`, `doctor`. |
-| Linux x86_64, NVIDIA older than Ampere (Turing and before) | Refused: "older than the engine runs on". |
+| Linux x86_64, NVIDIA Turing or newer (RTX 20 series, T4 and later), driver 535 or newer (570 for Blackwell; 580 for a build with CUDA 13 kernels alone) | The engine: `run`, `serve`, `fit`, `doctor`. |
+| Linux x86_64, NVIDIA older than Turing (Volta, Pascal and before) | Refused: "older than the engine runs on". |
 | Linux aarch64 (Grace, Jetson, DGX Spark) | The engine, planned as on x86_64 and built and unit-tested for aarch64 (CI, no GPU); it has not run a model on one yet. |
 | macOS, Apple silicon | The engine: `run`, `serve`, `fit`, `doctor`. Dense models at the lossless level run on the Mac's GPU (Metal, from v0.41.0); the other kinds of model, and kestrel, linnet and wren, on the CPU backend, correct and slow (below). |
-| Windows x86_64, NVIDIA Ampere or newer, driver 535 or newer | From v0.34.0 a zip with `glyd.exe` (the engine linked in; its kernels are in the program, so no GPU library), and `install.ps1` (below). The release workflow builds it and installs it on a runner with no GPU; a first chat on a Windows GPU is still to be shown ([#159](https://github.com/surya-koritala/Glyd/issues/159)). [Ibis](ibis.md) has PowerShell scripts for its own model. |
+| Windows x86_64, NVIDIA Turing or newer, driver 535 or newer | From v0.34.0 a zip with `glyd.exe` (the engine linked in; its kernels are in the program, so no GPU library), and `install.ps1` (below). The release workflow builds it and installs it on a runner with no GPU; a first chat on a Windows GPU is still to be shown ([#159](https://github.com/surya-koritala/Glyd/issues/159)). [Ibis](ibis.md) has PowerShell scripts for its own model. |
 | AMD (RDNA 3 and 4) | A development build: `GLYD_HIP=1 cargo build --release -p glyd --features engine`. Not in releases. |
 | No GPU (Linux x86_64 or aarch64) | The engine on the CPU backend, as on a Mac (below): the engine's bundle, `--engine=cpu` with the release script. |
 
@@ -25,7 +25,7 @@ On Linux x86_64 with an NVIDIA GPU, the script installs `glyd` with the engine i
 also sets up the background service as a user unit of your account (see [Serving](serve.md)); `GLYD_NO_SERVICE=1` in front of
 `sh` leaves that out. Nothing it installs is Python, and no command of this guide starts Python.
 
-On a Mac it installs the release's `glyd` for the Mac, with the engine linked in ([On a Mac](#on-a-mac)). On Linux with no NVIDIA GPU, or one older than Ampere, it installs the file compression program, and with `--engine=cpu` the engine too,
+On a Mac it installs the release's `glyd` for the Mac, with the engine linked in ([On a Mac](#on-a-mac)). On Linux with no NVIDIA GPU, or one older than Turing, it installs the file compression program, and with `--engine=cpu` the engine too,
 which runs models there on the CPU backend.
 
 On Linux its first line says the GPU it found and what it installs for it, from `nvidia-smi`: the GPU's name, its driver and its compute capability.
@@ -263,7 +263,7 @@ Without `--features engine` the install is the file compression program alone.
   rest are its own commands. `cargo build --release -p glyd-engine` builds the engine's own program, `glyd-engine`: the same
   model commands (`pull`, `ls`, `rm` and the service too), no file compression.
 - The build finds `nvcc` on the PATH, or at `$NVCC`. Without one it builds without CUDA kernels and warns. The kernels are
-  built for Ampere, Ada and Hopper (`GLYD_ENGINE_ARCHS="80 86 89 90a"` is the default); `GLYD_ENGINE_ARCHS="89"` builds for one
+  built for Ampere, Ada and Hopper (`GLYD_ENGINE_ARCHS="80 86 89 90a"` is the default; a Turing card needs `75`); `GLYD_ENGINE_ARCHS="89"` builds for one
   architecture, which is quicker.
 - The engine's GPU kernels are in its own program: it loads no GPU library. `gpu/build_lib.sh DIR` writes the GPU library,
   `libglyd_gpu_cuda13.so`, into `DIR`. Nothing you install needs it, and no Python package loads it: `pip install glyd` installs

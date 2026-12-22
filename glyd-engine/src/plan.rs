@@ -2306,8 +2306,8 @@ fn backend_of(m: &Machine, main: usize) -> (String, Vec<String>) {
         Vendor::Amd => "ROCm/HIP (development build)".into(),
         Vendor::Apple => "Metal via MLX (planned, ROADMAP V3)".into(),
     };
-    if d0.vendor == Vendor::Nvidia && d0.cc.0 < 8 {
-        notes.push(format!("{} is older than Ampere: Turing and Volta support is ROADMAP V5", d0.name));
+    if d0.vendor == Vendor::Nvidia && !crate::machine::new_enough(d0.cc) {
+        notes.push(crate::machine::too_old(&d0.name, d0.cc).0);
     }
     (backend, notes)
 }
@@ -3811,7 +3811,7 @@ pub(crate) fn devices_asked(a: &crate::args::Args) -> Result<Option<Vec<i32>>, c
     }
 }
 
-/// What the loaders' sizing is given of a machine: its main GPU's number, that GPU as a target, the GPUs the dynamic route uses (Ampere or newer) and whether they reach
+/// What the loaders' sizing is given of a machine: its main GPU's number, that GPU as a target, the GPUs the dynamic route uses (Turing or newer) and whether they reach
 /// each other directly (the driver's word for this computer's GPUs asked, else the machine's own: `Machine::peer`).
 #[allow(clippy::type_complexity)]
 pub(crate) fn sizing_inputs(a: &crate::args::Args, machine: &Machine, probed: bool) -> Option<(usize, Target, Vec<Target>, Box<dyn Fn(&[i32]) -> bool>)> {
@@ -3820,14 +3820,14 @@ pub(crate) fn sizing_inputs(a: &crate::args::Args, machine: &Machine, probed: bo
     let named = |i: usize| asked.as_ref().is_none_or(|l| l.contains(&(i as i32)));
     let main = (0..machine.devices.len()).filter(|&i| named(i)).min_by_key(|&i| (std::cmp::Reverse(machine.devices[i].free), i))?;
     let target = Target::of(&machine.devices[main], main as i32, Some(machine.ram_free));
-    // (the dynamic route's GPUs: NVIDIA's of Ampere or newer, and a planned backend's (AMD's, Apple's), planned as the lossy route plans them on `target`.
+    // (the dynamic route's GPUs: NVIDIA's of Turing or newer, and a planned backend's (AMD's, Apple's), planned as the lossy route plans them on `target`.
     // An Apple GPU's compute capability is none (0.0): left out, the route counted no GPU of an Apple machine, and said penguin's "0 GPUs here have
     // 0.0 GiB free" and hummingbird's "0.0 GiB of memory is free" under a header listing the GPU and its free memory)
     let devs: Vec<Target> = machine
         .devices
         .iter()
         .enumerate()
-        .filter(|(i, d)| named(*i) && (d.cc.0 >= 8 || d.vendor != Vendor::Nvidia))
+        .filter(|(i, d)| named(*i) && (crate::machine::new_enough(d.cc) || d.vendor != Vendor::Nvidia))
         .map(|(i, d)| Target::of(d, i as i32, Some(machine.ram_free)))
         .collect();
     let linked = machine.peer;
