@@ -1401,10 +1401,12 @@ mod tests {
             silent) exit 0 ;;
             answers) echo 'a line of the driver'; echo '{"gpus":[{"gpu":"0000:01:00.0","name":"T4","points":105,"why":"'$2'"}]}' ;;
         esac"#;
-        let ask = Children { program: "/bin/sh".into(), words: vec!["-c".into(), script.into(), "sh".into()], limit: Duration::from_millis(1500) };
+        // (the short limit is the hanging one's alone: on a busy computer a process takes seconds to start)
+        let within = |limit| Children { program: "/bin/sh".into(), words: vec!["-c".into(), script.into(), "sh".into()], limit };
+        let ask = within(Duration::from_secs(120));
         let Answer::Crashed(how) = ask.ask("crashes", Pass::Quick) else { panic!("it crashed") };
         assert!(how.contains("11"), "{how}");
-        assert_eq!(ask.ask("hangs", Pass::Quick), Answer::Hung(1));
+        assert_eq!(within(Duration::from_millis(1500)).ask("hangs", Pass::Quick), Answer::Hung(1));
         assert_eq!(ask.ask("refuses", Pass::Quick), Answer::Refused("no driver".into()));
         assert!(matches!(ask.ask("silent", Pass::Quick), Answer::Crashed(_)));
         assert_eq!(ask.ask("answers", Pass::Full), Answer::Said(vec![Said { gpu: "0000:01:00.0".into(), name: "T4".into(), points: 105, why: "full".into() }]));
