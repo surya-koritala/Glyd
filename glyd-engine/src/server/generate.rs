@@ -122,6 +122,25 @@ pub(super) fn completion_of(v: &Value) -> std::result::Result<(Value, bool), Str
     Ok((Value::Object(body), text))
 }
 
+/// A choice of a completion's (`i`, where it does not say its place) in this route's shape: its token ids, what ended it, its text where asked for, and its
+/// log-probabilities where it has any.
+fn choice_of(i: usize, c: &Value, text: bool) -> Value {
+    let given = |k: &str| c.get(k).filter(|x| !matches!(x, Value::Null)).cloned();
+    let mut o: Vec<(String, Value)> = vec![
+        ("index".into(), given("index").unwrap_or(Value::from(i as u64))),
+        ("finish_reason".into(), given("finish_reason").unwrap_or(Value::Null)),
+        ("stop_reason".into(), given("stop_reason").unwrap_or(Value::Null)),
+        ("token_ids".into(), given("token_ids").unwrap_or(Value::Array(vec![]))),
+    ];
+    if text {
+        o.push(("text".into(), given("text").unwrap_or(Value::from(""))));
+    }
+    if let Some(l) = given("logprobs") {
+        o.push(("logprobs".into(), l));
+    }
+    Value::Object(o)
+}
+
 /// One event of a completion's stream in this route's shape: its choices' token ids (and text, where asked), the prompt's ids where the completion
 /// said them (its first chunk), the usage where it carries one.
 pub(super) fn event_of(chunk: &Value, text: bool, request_id: &str) -> String {
@@ -136,16 +155,7 @@ pub(super) fn event_of(chunk: &Value, text: bool, request_id: &str) -> String {
                     if let Some(p) = c.get("prompt_token_ids").filter(|p| !matches!(p, Value::Null)) {
                         prompt_ids = Some(p.clone());
                     }
-                    let mut o: Vec<(String, Value)> = vec![
-                        ("index".into(), c.get("index").cloned().unwrap_or(Value::from(i as u64))),
-                        ("finish_reason".into(), c.get("finish_reason").cloned().unwrap_or(Value::Null)),
-                        ("stop_reason".into(), c.get("stop_reason").cloned().unwrap_or(Value::Null)),
-                        ("token_ids".into(), c.get("token_ids").cloned().unwrap_or(Value::Array(vec![]))),
-                    ];
-                    if text {
-                        o.push(("text".into(), c.get("text").cloned().unwrap_or(Value::from(""))));
-                    }
-                    Value::Object(o)
+                    choice_of(i, c, text)
                 })
                 .collect()
         })
@@ -253,30 +263,8 @@ impl Conn for Streamed<'_> {
 
 /// The generate answer of a completion's: its choices' token ids (and text, where asked), its usage, the request's id.
 pub(super) fn answer_of(completion: &Value, text: bool, request_id: &str) -> String {
-    let choices: Vec<Value> = completion
-        .get("choices")
-        .and_then(Value::as_array)
-        .map(|cs| {
-            cs.iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let mut o: Vec<(String, Value)> = vec![
-                        ("index".into(), c.get("index").cloned().unwrap_or(Value::from(i as u64))),
-                        ("finish_reason".into(), c.get("finish_reason").cloned().unwrap_or(Value::Null)),
-                        ("stop_reason".into(), c.get("stop_reason").cloned().unwrap_or(Value::Null)),
-                        ("token_ids".into(), c.get("token_ids").cloned().unwrap_or(Value::Array(vec![]))),
-                    ];
-                    if text {
-                        o.push(("text".into(), c.get("text").cloned().unwrap_or(Value::from(""))));
-                    }
-                    if let Some(l) = c.get("logprobs").filter(|l| !matches!(l, Value::Null)) {
-                        o.push(("logprobs".into(), l.clone()));
-                    }
-                    Value::Object(o)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let choices: Vec<Value> =
+        completion.get("choices").and_then(Value::as_array).map(|cs| cs.iter().enumerate().map(|(i, c)| choice_of(i, c, text)).collect()).unwrap_or_default();
     let take = |k: &str| completion.get(k).cloned().unwrap_or(Value::Null);
     json::to_compact(&Value::Object(vec![
         ("request_id".into(), Value::from(request_id)),

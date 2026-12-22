@@ -725,6 +725,12 @@ fn unix_check(a: &Args) -> Done<()> {
             "Give --uds to each model's own glyd serve, with its own path",
         ));
     }
+    if a.has("grpc-port") {
+        return Err(Refusal::new(
+            "--uds: the server listens on the socket alone, and --grpc-port is a port",
+            "Leave --uds out to serve gRPC: the HTTP API is then on a port beside it",
+        ));
+    }
     if ["tls-cert", "tls-key", "tls-client-ca"].iter().any(|f| a.flag(f).is_some_and(|v| !v.is_empty())) {
         return Err(Refusal::new(
             "--uds: a Unix socket takes no TLS: it is the account's own, and a certificate is for a port",
@@ -761,6 +767,7 @@ fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, afte
             Ok(addr) => {
                 let _ = LISTENING.set(addr);
                 also_on_ollamas_port(a, &host, name, window, local_only, &tx);
+                listen_grpc(a, &host, name, window, local_only, &tx)?;
                 return Ok(addr);
             }
             Err(e) if e.msg.to_lowercase().contains("in use") && !explicit => continue,
@@ -800,6 +807,68 @@ fn also_on_ollamas_port(a: &Args, host: &str, name: &str, window: usize, local_o
         Ok(addr) => eprintln!("glyd: Ollama's API is also at {}://{addr}", if server::tls::current().is_some() { "https" } else { "http" }),
         Err(e) => eprintln!("glyd: --ollama-port {port}: {}: Ollama's API stays at the server's own port", e.msg),
     }
+}
+
+/// `--grpc-port PORT`: the gRPC services a router speaks to its engines (src/server/grpc.rs), on a port of their own beside the HTTP API's, under the same address, key and
+/// certificate. A port that cannot be had is a refusal: the router it was given for would find nothing there.
+#[cfg(not(target_arch = "wasm32"))]
+fn listen_grpc(a: &Args, host: &str, name: &str, window: usize, local_only: bool, tx: &mpsc::Sender<Job>) -> Done<()> {
+    let Some(p) = a.flag("grpc-port") else { return Ok(()) };
+    let fix = "Give a free port of its own, as --grpc-port 50051";
+    let port = p.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(|| Refusal::new(format!("--grpc-port {p}: not a port"), fix))?;
+    let at = server::grpc::listen(&format!("{host}:{port}"), name, window, api_key(a), local_only, tx.clone())
+        .map_err(|e| Refusal::new(format!("--grpc-port {port}: {}", e.msg), fix))?;
+    let tls = if server::tls::current().is_some() { " (TLS)" } else { "" };
+    eprintln!("glyd: the gRPC services for routers are at {at}{tls}: vllm.Inference, vllm.Control, vllm.grpc.engine.VllmEngine and grpc.health.v1.Health");
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn listen_grpc(_a: &Args, _host: &str, _name: &str, _window: usize, _local_only: bool, _tx: &mpsc::Sender<Job>) -> Done<()> {
+    Ok(())
+}
+
+/// The cache's events published where `--kv-events-zmq` and `--kv-events-replay` say, before the server listens: a router that asks it where they are (gRPC's
+/// `GetKvEventSources`) is told from its first answer on.
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_cache(ui: &RefCell<Ui>, a: &Args, topic: &str) -> Done<()> {
+    use crate::kv_events::Published;
+    let Some(endpoint) = a.flag("kv-events-zmq") else { return Ok(()) };
+    let rt = crate::runtime::context::Context::current();
+    let at = crate::kv_zmq::publish(rt.clone(), endpoint, topic.to_string()).map_err(|why| {
+        Refusal::new(format!("--kv-events-zmq {endpoint}: {why}"), "Set GLYD_ENGINE_KV_EVENTS=1 and give a free endpoint: --kv-events-zmq tcp://*:5557")
+    })?;
+    ui.borrow_mut().line(&format!("The cache's events are published at tcp://{at} (ZeroMQ PUB, vLLM's KV event batches), topic {topic}."));
+    // (and the socket a router that starts late, or missed some, asks for them again)
+    let again = match a.flag("kv-events-replay") {
+        None => None,
+        Some(endpoint) => {
+            let at = crate::kv_zmq::serve_replays(rt.clone(), endpoint, topic.to_string()).map_err(|why| {
+                Refusal::new(
+                    format!("--kv-events-replay {endpoint}: {why}"),
+                    "Give a free endpoint of its own beside --kv-events-zmq's: --kv-events-replay tcp://*:5558",
+                )
+            })?;
+            ui.borrow_mut().line(&format!("They are sent again to a router that asks at tcp://{at} (ZeroMQ ROUTER, vLLM's replay socket)."));
+            Some(at)
+        }
+    };
+    let _ = rt.kv_published.set(Published { endpoint: Published::endpoint_of(at), topic: topic.to_string(), replay: again.map(Published::endpoint_of) });
+    let open: Vec<String> = [Some(at), again].into_iter().flatten().filter(|at| !at.ip().is_loopback()).map(|at| format!("tcp://{at}")).collect();
+    if !open.is_empty() {
+        ui.borrow_mut().line(&format!(
+            "Note: no authentication on {} (ZeroMQ's, as vLLM's): whoever reaches it reads the tokens of every prompt in the cache. Keep it on \
+             a network only the router is on.",
+            open.join(" and ")
+        ));
+    }
+    Ok(())
+}
+
+/// (no sockets in the WebAssembly build, which has no server of this kind)
+#[cfg(target_arch = "wasm32")]
+fn publish_cache(_ui: &RefCell<Ui>, _a: &Args, _topic: &str) -> Done<()> {
+    Ok(())
 }
 
 /// The line that says a server is up: where it answers, and what to ask of it. A model that writes text has a chat page; an embedding model (`embedding`:
@@ -1781,7 +1850,7 @@ fn serve_two(a: &Args, with: String) -> i32 {
     }
     b.pos[1] = with.clone();
     // (the adapters, `--lora`, are the first model's: another model's products are not theirs)
-    b.flags.retain(|(k, _)| !matches!(k.as_str(), "with" | "with-port" | "port" | "status-file" | "ollama-port" | "lora"));
+    b.flags.retain(|(k, _)| !matches!(k.as_str(), "with" | "with-port" | "port" | "status-file" | "ollama-port" | "grpc-port" | "lora"));
     if let Some(p) = a.flag("with-port") {
         b.flags.push(("port".into(), Some(p.into())));
     }
@@ -2044,6 +2113,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         rt: crate::runtime::context::Context::current(),
     });
     server::describe(&shared);
+    if let Err(r) = publish_cache(ui, a, &kv_topic) {
+        return fail(ui, &r);
+    }
     // (on the Unix socket where `--uds` gives one, else on a port)
     #[cfg(unix)]
     let socket = match uds_of(a) {
@@ -2094,7 +2166,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     }
     // (#451: one turn for each engine: a server that slept with its weights off the GPU loads another in this one's place)
     let mut engine = Some(e);
-    let (mut kept, mut first, mut published) = (None, Vec::new(), false);
+    let (mut kept, mut first) = (None, Vec::new());
     loop {
         let Some(e) = engine.as_mut() else { return 0 };
         let left = match e.as_step(users) {
@@ -2109,44 +2181,6 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                 let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
                 if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
                     ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));
-                }
-                // (no sockets in the WebAssembly build, which has no server of this kind)
-                #[cfg(target_arch = "wasm32")]
-                let _ = (&kv_topic, &mut published);
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(endpoint) = a.flag("kv-events-zmq").filter(|_| !std::mem::replace(&mut published, true)) {
-                    let mut open = Vec::new();
-                    match crate::kv_zmq::publish(crate::runtime::context::Context::current(), endpoint, kv_topic.clone()) {
-                        Ok(at) => {
-                            open.extend((!at.ip().is_loopback()).then(|| format!("tcp://{at}")));
-                            ui.borrow_mut()
-                                .line(&format!("The cache's events are published at tcp://{at} (ZeroMQ PUB, vLLM's KV event batches), topic {kv_topic}."))
-                        }
-                        Err(why) => {
-                            let fix = "Set GLYD_ENGINE_KV_EVENTS=1 and give a free endpoint: --kv-events-zmq tcp://*:5557";
-                            return fail(ui, &Refusal::new(format!("--kv-events-zmq {endpoint}: {why}"), fix));
-                        }
-                    }
-                    // (and the socket a router that starts late, or missed some, asks for them again)
-                    if let Some(endpoint) = a.flag("kv-events-replay") {
-                        match crate::kv_zmq::serve_replays(crate::runtime::context::Context::current(), endpoint, kv_topic.clone()) {
-                            Ok(at) => {
-                                open.extend((!at.ip().is_loopback()).then(|| format!("tcp://{at}")));
-                                ui.borrow_mut().line(&format!("They are sent again to a router that asks at tcp://{at} (ZeroMQ ROUTER, vLLM's replay socket)."))
-                            }
-                            Err(why) => {
-                                let fix = "Give a free endpoint of its own beside --kv-events-zmq's: --kv-events-replay tcp://*:5558";
-                                return fail(ui, &Refusal::new(format!("--kv-events-replay {endpoint}: {why}"), fix));
-                            }
-                        }
-                    }
-                    if !open.is_empty() {
-                        ui.borrow_mut().line(&format!(
-                            "Note: no authentication on {} (ZeroMQ's, as vLLM's): whoever reaches it reads the tokens of every prompt in the cache. Keep it on \
-                             a network only the router is on.",
-                            open.join(" and ")
-                        ));
-                    }
                 }
                 if let Some(k) = kept.take() {
                     sched.take_in(k);
@@ -3123,6 +3157,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
             }
         },
     };
+    let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
     // (an embedding model or a reranker: its pooling from the release's files, its inputs run whole by the reference, read both ways where it reads so)
     embedding_of(&model, &dir, served)?;
     let cd = dir_config(&dir, &name)?;

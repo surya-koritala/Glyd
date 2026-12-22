@@ -77,19 +77,20 @@ pub fn text_logprobs(tok: &Tok, lps: &[Lp], as_ids: bool, offset: &mut usize) ->
 
 /// The prompt's log-probabilities as vLLM's clients read them (`prompt_logprobs`, #576): `null` for the prompt's first token (nothing comes before it), then for
 /// each of its other tokens an object keyed by token id (a string) of that token and the likeliest at its place, each with its `logprob`, its `rank` (1 the
-/// likeliest; a token that is not among the likeliest given is ranked after them, the least its rank can be) and its `decoded_token`.
+/// likeliest; a token that is not among the likeliest given has its place in the whole row, `Lp::rank`) and its `decoded_token`.
 pub fn prompt_logprobs(tok: &Tok, lps: &[Lp], as_ids: bool) -> String {
     let mut cache = HashMap::new();
     let mut out = vec!["null".to_string()];
     for lp in lps {
-        let rank = |x: f64| lp.top.iter().filter(|(_, y)| *y > x).count() + 1;
-        let mut entries = vec![(lp.token, lp.logprob)];
-        entries.extend(lp.top.iter().copied().filter(|(id, _)| *id != lp.token));
+        // (the likeliest are ranked as they are listed, equal ones too; the token itself is one of them, or has its own place in the row)
+        let place = |id: u32| lp.top.iter().position(|t| t.0 == id).map(|i| i as u32 + 1);
+        let mut entries = vec![(lp.token, lp.logprob, place(lp.token).unwrap_or(lp.rank))];
+        entries.extend(lp.top.iter().zip(1..).filter(|((id, _), _)| *id != lp.token).map(|(&(id, x), r)| (id, x, r)));
         let fields: Vec<String> = entries
             .iter()
-            .map(|&(id, x)| {
+            .map(|&(id, x, rank)| {
                 let t = token_text(tok, id, as_ids, &mut cache);
-                format!("\"{id}\":{{\"logprob\":{},\"rank\":{},\"decoded_token\":{}}}", lp_num(x), rank(x), jstr(&t))
+                format!("\"{id}\":{{\"logprob\":{},\"rank\":{rank},\"decoded_token\":{}}}", lp_num(x), jstr(&t))
             })
             .collect();
         out.push(format!("{{{}}}", fields.join(",")));
@@ -140,7 +141,8 @@ mod tests {
     #[test]
     fn log_probabilities_as_the_openai_api_writes_them() {
         let t = toy(&["Hi", " there", "é"]);
-        let lps = vec![Lp { token: 1, logprob: -0.25, top: vec![(1, -0.25), (2, -1.5)] }, Lp { token: 3, logprob: f64::NEG_INFINITY, top: vec![] }];
+        let lps =
+            vec![Lp { token: 1, logprob: -0.25, top: vec![(1, -0.25), (2, -1.5)], rank: 1 }, Lp { token: 3, logprob: f64::NEG_INFINITY, top: vec![], rank: 1 }];
         let want = "{\"content\":[{\"token\":\"Hi\",\"logprob\":-0.25,\"bytes\":[72,105],\"top_logprobs\":[{\"token\":\"Hi\",\"logprob\":-0.25,\"bytes\":[72,105]},{\"token\":\" there\",\"logprob\":-1.5,\"bytes\":[32,116,104,101,114,101]}]},{\"token\":\"é\",\"logprob\":-9999,\"bytes\":[195,169],\"top_logprobs\":[]}]}";
         assert_eq!(chat_logprobs(&t, &lps, false), want);
         assert_eq!(chat_logprobs(&t, &lps[..1], true), "{\"content\":[{\"token\":\"token_id:1\",\"logprob\":-0.25,\"bytes\":[116,111,107,101,110,95,105,100,58,49],\"top_logprobs\":[{\"token\":\"token_id:1\",\"logprob\":-0.25,\"bytes\":[116,111,107,101,110,95,105,100,58,49]},{\"token\":\"token_id:2\",\"logprob\":-1.5,\"bytes\":[116,111,107,101,110,95,105,100,58,50]}]}]}");
@@ -174,14 +176,15 @@ mod tests {
     #[test]
     fn the_prompts_log_probabilities_as_vllm_writes_them() {
         let t = toy(&["Hi", " there", "é"]);
-        let lps = vec![Lp { token: 2, logprob: -1.5, top: vec![(1, -0.25), (2, -1.5)] }, Lp { token: 3, logprob: -3.0, top: vec![(1, -0.5)] }];
+        let lps =
+            vec![Lp { token: 2, logprob: -1.5, top: vec![(1, -0.25), (2, -1.5)], rank: 1 }, Lp { token: 3, logprob: -3.0, top: vec![(1, -0.5)], rank: 7 }];
         assert_eq!(
             prompt_logprobs(&t, &lps, false),
             "[null,{\"2\":{\"logprob\":-1.5,\"rank\":2,\"decoded_token\":\" there\"},\"1\":{\"logprob\":-0.25,\"rank\":1,\"decoded_token\":\"Hi\"}},\
-             {\"3\":{\"logprob\":-3,\"rank\":2,\"decoded_token\":\"é\"},\"1\":{\"logprob\":-0.5,\"rank\":1,\"decoded_token\":\"Hi\"}}]"
+             {\"3\":{\"logprob\":-3,\"rank\":7,\"decoded_token\":\"é\"},\"1\":{\"logprob\":-0.5,\"rank\":1,\"decoded_token\":\"Hi\"}}]"
         );
-        assert!(prompt_logprobs(&t, &lps, true).contains("\"3\":{\"logprob\":-3,\"rank\":2,\"decoded_token\":\"token_id:3\"}"));
-        let reply = [Lp { token: 1, logprob: -0.1, top: vec![] }];
+        assert!(prompt_logprobs(&t, &lps, true).contains("\"3\":{\"logprob\":-3,\"rank\":7,\"decoded_token\":\"token_id:3\"}"));
+        let reply = [Lp { token: 1, logprob: -0.1, top: vec![], rank: 1 }];
         assert_eq!(
             echo_logprobs(&t, 1, &lps, &reply, false),
             "{\"text_offset\":[0,2,8,9],\"token_logprobs\":[null,-1.5,-3,-0.1],\"tokens\":[\"Hi\",\" there\",\"é\",\"Hi\"],\

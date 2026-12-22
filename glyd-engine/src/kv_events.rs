@@ -25,7 +25,26 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// The batches the log keeps.
-const KEEP: usize = 1024;
+pub(crate) const KEEP: usize = 1024;
+
+/// Where the events are published over ZeroMQ: the endpoints as a subscriber on another computer reads them (`tcp://*:PORT` where every address of this one is listened on: the
+/// subscriber puts the server's own in the star's place), and the topic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published {
+    pub endpoint: String,
+    pub topic: String,
+    pub replay: Option<String>,
+}
+
+impl Published {
+    /// The endpoint of a socket bound at `at`.
+    pub fn endpoint_of(at: std::net::SocketAddr) -> String {
+        if at.ip().is_unspecified() {
+            return format!("tcp://*:{}", at.port());
+        }
+        format!("tcp://{at}")
+    }
+}
 
 /// The tier that holds a block: the GPU's pages, or the host tier of KV pages (src/kv_host.rs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
