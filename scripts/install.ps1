@@ -1,7 +1,7 @@
 # Glyd's installer for Windows x86_64:   irm https://getglyd.com/install.ps1 | iex
 #
 # Installs glyd.exe (Glyd's engine linked in: `glyd run`, `serve`, `pull`, `fit`, `doctor`) and its GPU libraries (CUDA 13 and CUDA 12) from the release's zip, checked against the
-# sha256 the release lists, under %LOCALAPPDATA%\Glyd, puts that folder on your user PATH, and ends with `glyd doctor`. No admin rights, no Python. It needs an NVIDIA GPU (Ampere or
+# sha256 the release lists, under %LOCALAPPDATA%\Glyd, puts that folder on your user PATH, and ends with `glyd doctor`. No admin rights, no Python. It needs an NVIDIA GPU (Turing or
 # newer) with driver 535 or newer (570 for Blackwell). The download is not code-signed (Windows SmartScreen may ask): docs/verify-releases.md says how to check it instead.
 #
 #   $env:GLYD_VERSION      the release to install (default below)

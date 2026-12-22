@@ -58,7 +58,7 @@ Gate: A tag on main produces every release artifact; on a clean Linux machine wi
 | GPU CI on an L4 | L4 24 GB (sm_89) | AWS g6.xlarge | a GPU runner of the pool, by hand | 1 | AWS $0.8048/h | $0.80 |
 | GPU CI on an A10G | A10G 24 GB (sm_86) | AWS g5.xlarge | a GPU runner of the pool, by hand | 1 | AWS $1.006/h | $1.01 |
 | GPU CI on an L40S | L40S 48 GB (sm_89) | AWS g6e.xlarge | a GPU runner of the pool, by hand | 1 | AWS $1.861/h | $1.86 |
-| T4 is refused with a clear message (Turing, until V5) | T4 16 GB (sm_75) | AWS g4dn.xlarge | a GPU runner of the pool, by hand | 0.5 | AWS $0.526/h | $0.26 |
+| T4 runs (Turing, V5) | T4 16 GB (sm_75) | AWS g4dn.xlarge | a GPU runner of the pool, by hand | 0.5 | AWS $0.526/h | $0.26 |
 | Clean machine: `install.sh`, first token, no Python | an NVIDIA GPU with driver 580+, fresh Ubuntu 24.04 | AWS g6.xlarge | by hand (no script yet) | 0.75 | AWS $0.8048/h | $0.60 |
 | Windows and macOS compile and unit tests | none (no GPU) | GitHub-hosted | `ci.yml` matrix (S9, #213), automatic | 0.25 | free in a public repository | $0 |
 

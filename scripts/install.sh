@@ -5,7 +5,7 @@
 # `pull`, `fit` and the rest), from the release's tarballs, each checked against the sha256 the release lists and its signature; it sets up the
 # background service and ends with `glyd doctor`. On a Mac (Apple silicon) it installs the release's glyd for the Mac, checked the same way, whose
 # engine (linked in) runs dense models on the Apple GPU (from 0.41.0) and the others on the CPU backend (correct and slow). On a Linux machine with no
-# NVIDIA GPU, or one older than the engine runs on (Ampere or newer), it installs the compression program (glyd FILE -o OUT), and with --engine=cpu
+# NVIDIA GPU, or one older than the engine runs on (Turing or newer), it installs the compression program (glyd FILE -o OUT), and with --engine=cpu
 # Glyd's engine too, which runs models there on the CPU backend. On Linux it says first, in one line, the GPU it found (its name, its driver and its
 # compute capability, as nvidia-smi gives them) and what it installs for it; --engine=gpu|cpu|none chooses instead.
 #
@@ -207,7 +207,7 @@ gpu_found() {
 
 # What this installer puts in on Linux: sets choice to gpu (the compression program and Glyd's engine for an NVIDIA GPU), cpu (the program and the engine,
 # which runs models on the CPU backend) or none (the compression program alone), from the GPU found (gpu_found) or from GLYD_ENGINE (--engine=...), and
-# says in one line what it found and what it installs. A GPU of compute capability under 8.0 (older than Ampere) is one the engine does not run on.
+# says in one line what it found and what it installs. A GPU of compute capability under 7.5 (older than Turing) is one the engine does not run on.
 choose() {
   found=$(gpu_found)
   gname=${found%%|*}
@@ -222,9 +222,9 @@ choose() {
       if [ -z "$found" ]; then
         choice=none
         say "GPU: $seen: installing the compression program. --engine=cpu installs Glyd's engine too, which runs models on the CPU backend (correct and slow); with an NVIDIA GPU, install its driver first (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN, then reboot) and run this again."
-      elif [ -n "$gcc" ] && [ "${gcc%%.*}" -lt 8 ]; then
+      elif case "$gcc" in [1-6].* | 7.[0-4]) true ;; *) false ;; esac; then
         choice=none
-        say "GPU: $seen, older than Glyd's engine runs on (Ampere or newer): installing the compression program. --engine=cpu installs the engine too, which runs models on the CPU backend (correct and slow)."
+        say "GPU: $seen, older than Glyd's engine runs on (Turing or newer): installing the compression program. --engine=cpu installs the engine too, which runs models on the CPU backend (correct and slow)."
       else
         choice=gpu
         say "GPU: $seen: installing the compression program and Glyd's engine for this GPU."

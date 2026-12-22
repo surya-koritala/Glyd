@@ -353,7 +353,7 @@ jobs:
 
   engine:
     # Glyd's own engine: its release build (--no-default-features: none of a development build's commands or tuning variables), once for each Linux
-    # architecture, with CUDA 13's nvcc for its kernels (GLYD_ENGINE_RELEASE=1: machine code for sm_80, 86, 89, 90a, 100 and 120) and CUDA 12.9's beside it (the
+    # architecture, with CUDA 13's nvcc for its kernels (GLYD_ENGINE_RELEASE=1: machine code for sm_75, 80, 86, 89, 90a, 100 and 120) and CUDA 12.9's beside it (the
     # kernels a driver of CUDA 12 loads), stripped, on Rocky Linux 8 (glibc 2.28), with the build machine's paths remapped. It opens the CUDA driver at run time;
     # nothing else is linked. Checked here: its glibc, its libraries, and that it is stripped. Rust by rustup (its files checked against Rust's signed hashes).
     # A rehearsal takes the compiled kernels from the Actions cache where their sources did not change; a release compiles everything.

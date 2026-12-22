@@ -34,7 +34,7 @@ fit. [Serving](serve.md) and [connecting tools](tools.md) to use it from other p
 
 ## What runs today
 
-- NVIDIA Ampere or newer (RTX 30 series and up, A10, A100, L4, L40S, H100), Linux x86_64, driver 535 or newer (570 for Blackwell).
+- NVIDIA Turing or newer (RTX 20 series and up, T4, A10, A100, L4, L40S, H100), Linux x86_64, driver 535 or newer (570 for Blackwell).
 - The families are on the [Models](models.md) page, generated from the code.
 - A 180B mixture of experts on one 12-16 GB GPU: [Ibis](ibis.md).
 - Apple silicon: dense models on the Mac's GPU, a preview ([Install](install.md#on-a-mac)).

@@ -288,9 +288,12 @@ fn delta_case(t: &mut Tally, k: &Kern35, dev: &Dev, r: &mut Rng, nk: usize, nv: 
     let (got, got_s) = d.gpu(k, dev, false)?;
     t.rel(&format!("gated delta rule {what}, token by token: outputs (150 tokens)"), &got, &want, PLACE, true);
     t.rel(&format!("gated delta rule {what}, token by token: the state after"), &got_s, &want_s, 1e-4, false);
-    let (want_r, want_rs) = d.cpu(true);
+    // (a GPU whose blocks have 64 KiB runs the chunks token by token: the kernel for chunks takes more)
+    let chunks = !crate::dev::smem64();
+    let (want_r, want_rs) = d.cpu(chunks);
     let (got_c, got_cs) = d.gpu(k, dev, true)?;
-    t.rel(&format!("gated delta rule {what} in chunks of 64 (normed q, k in bf16): outputs (150 tokens: two chunks and 22)"), &got_c, &want_r, PLACE, true);
+    let of = if chunks { "in chunks of 64 (normed q, k in bf16)" } else { "asked in chunks of 64, run token by token (64 KiB of shared memory a block)" };
+    t.rel(&format!("gated delta rule {what} {of}: outputs (150 tokens: two chunks and 22)"), &got_c, &want_r, PLACE, true);
     t.rel(&format!("gated delta rule {what} in chunks: the state after"), &got_cs, &want_rs, 1e-4, false);
     t.rel(&format!("gated delta rule {what}: chunks against token by token (q, k in fp32), outputs"), &got_c, &got, 2e-2, true);
     let one = Delta::new(r, 1, nk, nv);

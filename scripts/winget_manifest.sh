@@ -82,7 +82,7 @@ License: Apache-2.0
 LicenseUrl: $REPO/blob/v$v/LICENSE
 ShortDescription: Compressed LLM inference for NVIDIA GPUs, and lossless file compression, in one program.
 Description: |-
-  glyd runs open large language models on an NVIDIA GPU (Ampere or newer, driver 535 or newer) with their weights compressed, losslessly or at a
+  glyd runs open large language models on an NVIDIA GPU (Turing or newer, driver 535 or newer) with their weights compressed, losslessly or at a
   level you choose: glyd run for a chat, glyd serve for an OpenAI-compatible API, glyd doctor to check the machine. It also compresses files.
   The program is not code-signed; the release's files are signed with Sigstore by the workflow that built them.
 Moniker: glyd

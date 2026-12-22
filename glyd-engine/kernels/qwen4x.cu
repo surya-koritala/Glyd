@@ -2479,15 +2479,23 @@ __device__ __forceinline__ void mma16816h(float (&c)[4], const uint32_t (&a)[4],
 #else
 // two floats as fp16 bits, the first in the low half
 __device__ __forceinline__ uint32_t qh2(float lo, float hi) {
+#if defined(GLYD_TURING)
+    return glyd_f16x2(lo, hi);
+#else
     uint32_t r;
     asm("cvt.rn.f16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo));
     return r;
+#endif
 }
 // c += a (16x16 f16, row) b (16x8 f16, col), fp32
 __device__ __forceinline__ void mma16816h(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(GLYD_TURING)
+    glyd_mma16816h(c, a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 #endif
 

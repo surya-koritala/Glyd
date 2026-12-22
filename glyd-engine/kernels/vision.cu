@@ -85,17 +85,22 @@ extern "C" __global__ void vis_rope96(const bf16* qkv, const int* pos, const flo
 }
 
 // The attention of each patch over every patch of its segment (no mask): q, k, v [H, N, VW], out [N, H D] (H the grid's y). fp32 softmax and sums, the probabilities rounded to bf16 for
-// the values (as FlashAttention does). A block takes 64 query rows of a head (4 warps of 16), the keys 64 at a time, K and V two tiles deep (cp.async), the scores and the output in
+// the values (as FlashAttention does). A block takes 64 query rows of a head (4 warps of 16), the keys 64 at a time, K and V two tiles deep (cp.async; one where a block has 64 KiB at most and a head is wider than 80), the scores and the output in
 // registers (mma.sync m16n8k16). sl2 = the softmax's scale * log2(e). The segments (seg [segments + 1]: their first rows, then N; the grid's z a segment): each patch's keys are its
-// segment's; no seg: one segment of the N rows. Dynamic shared memory: 320 rows of VW + 8.
+// segment's; no seg: one segment of the N rows. Dynamic shared memory: 320 rows of VW + 8 (one tile deep: 192).
 template <int VW>
 __device__ __forceinline__ void vis_attn_t(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v, bf16* __restrict__ out, int N, float sl2, int D, const int* seg) {
     constexpr int VS = VW + 8;  // a row of a tile in shared memory: an odd number of 16 bytes, so that ldmatrix's eight rows fall on distinct banks
     constexpr int CH = VW / 8;  // a row's 16-byte chunks
+#if defined(GLYD_BLOCK64)
+    constexpr int DEEP = VW > 80 ? 1 : 2;  // the tiles of keys and values in shared memory
+#else
+    constexpr int DEEP = 2;
+#endif
     extern __shared__ __align__(128) unsigned char vis_smem[];
     bf16* sQ = reinterpret_cast<bf16*>(vis_smem);  // [64][VS]
-    bf16* sK = sQ + 64 * VS;                       // [2][64][VS]
-    bf16* sV = sK + 2 * 64 * VS;                   // [2][64][VS]
+    bf16* sK = sQ + 64 * VS;                       // [DEEP][64][VS]
+    bf16* sV = sK + DEEP * 64 * VS;                // [DEEP][64][VS]
     const int base = seg ? seg[blockIdx.z] : 0, n = seg ? seg[blockIdx.z + 1] - base : N;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, h = blockIdx.y, q0 = blockIdx.x * 64;
     if (q0 >= n) return;  // (a segment shorter than the grid's longest: the whole block leaves)
@@ -126,16 +131,22 @@ __device__ __forceinline__ void vis_attn_t(const bf16* __restrict__ q, const bf1
     for (int i = 0; i < VW / 8; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
     for (int jb = 0; jb < nblk; jb++) {
-        if (jb + 1 < nblk) load_kv((jb + 1) & 1, jb + 1);
-        cp_commit();
-        cp_wait<1>();
+        if (DEEP == 2) {
+            if (jb + 1 < nblk) load_kv((jb + 1) & 1, jb + 1);
+            cp_commit();
+            cp_wait<1>();
+        } else {
+            if (jb) load_kv(0, jb);
+            cp_commit();
+            cp_wait<0>();
+        }
         __syncthreads();
         if (jb == 0) {
 #pragma unroll
             for (int ks = 0; ks < VW / 16; ks++) ldsm4(qa[ks], s_addr(sQ + (wrow + (mi & 1) * 8 + r8) * VS + (ks * 2 + (mi >> 1)) * 8));
         }
-        const bf16* cK = sK + (jb & 1) * 64 * VS;
-        const bf16* cV = sV + (jb & 1) * 64 * VS;
+        const bf16* cK = sK + (jb & (DEEP - 1)) * 64 * VS;
+        const bf16* cV = sV + (jb & (DEEP - 1)) * 64 * VS;
         float s[8][4];
 #pragma unroll
         for (int i = 0; i < 8; i++) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.f;

@@ -95,9 +95,11 @@ impl LibDecode {
     }
 }
 
-/// Dynamic shared memory of a warp kernel's block of head `d` and `rg` warps that score.
-pub(crate) fn rows_smem(d: usize, rg: usize) -> u32 {
-    ((KB * (d / 2 + 1) + KB * d / 2 + rg * d / 2) * 4) as u32
+/// Dynamic shared memory of a warp kernel's block of head `d` and `rg` warps that score (`block64`: on a GPU of `Dev::block64`, whose blocks hold half the keys
+/// of heads of 512; kernels/attn.cu at_kb).
+pub(crate) fn rows_smem(d: usize, rg: usize, block64: bool) -> u32 {
+    let kb = if block64 && d > 256 { KB / 2 } else { KB };
+    ((kb * (d / 2 + 1) + kb * d / 2 + rg * d / 2) * 4) as u32
 }
 
 /// A prompt block's rows of the kind's own prompt kernel (kernels/attn.cu PF_ROWS: a key-value head's query heads, token by token) and its keys a tile (PF_KT).
@@ -958,6 +960,7 @@ pub(crate) struct KernAttn {
     pf64: crate::kt::attn_pf64,
     pf128: crate::kt::attn_pf128,
     prompt_mask: crate::kt::attn_prompt_mask,
+    block64: bool,
     /// Whether prompt chunks take the tensor-core kernels (the kind's own for heads of 64 and 128, the library's for 256 and 512; a development build's GLYD_ATTN_FA=0:
     /// the warp kernels).
     pub fa: bool,
@@ -986,6 +989,7 @@ impl KernAttn {
             pf64: dev.typed()?,
             pf128: dev.typed()?,
             prompt_mask: dev.typed()?,
+            block64: dev.block64(),
             // (on. The figures that chose it are the kernels' before these, research/gemma4-kld/results-fa-2026-10-15: against transformers bf16 on gemma-4-31B QAT,
             // wikitext 32 x 512, KLD 0.0192 for g4_fa256 + g4_fa512b where g4_attn_t's was 0.0225. The kernel that runs now is not measured this way)
             fa: {
@@ -1007,7 +1011,7 @@ impl KernAttn {
             (&*k.rows192, 192),
             (&*k.parts192, 192),
         ] {
-            kern.allow_smem(rows_smem(d, MAX_G))?;
+            kern.allow_smem(rows_smem(d, MAX_G, k.block64))?;
         }
         Ok(k)
     }
@@ -1037,7 +1041,7 @@ impl KernAttn {
     pub(crate) unsafe fn decode(&self, s: Stream, a: &AttnArgs) -> Result<()> {
         let (n, d, nq, nk) = (a.n as u32, a.d as usize, a.nq as u32, a.nk as u32);
         let g = (nq / nk) as usize;
-        let (grid, block, smem) = ([n, nk, SPLITS as u32], [(32 * g.max(PART_WARPS)) as u32, 1, 1], rows_smem(d, g));
+        let (grid, block, smem) = ([n, nk, SPLITS as u32], [(32 * g.max(PART_WARPS)) as u32, 1, 1], rows_smem(d, g, self.block64));
         let parts = match d {
             64 => self.parts64.sig(),
             128 => self.parts128.sig(),
@@ -1110,7 +1114,7 @@ impl KernAttn {
         let (n, d, nk) = (a.n as usize, a.d as usize, a.nk as u32);
         let g = (a.nq / a.nk) as usize;
         let r = (16 / g).max(1);
-        let (grid, block, smem) = ([n.div_ceil(r) as u32, nk, 1], [(32 * r * g) as u32, 1, 1], rows_smem(d, r * g));
+        let (grid, block, smem) = ([n.div_ceil(r) as u32, nk, 1], [(32 * r * g) as u32, 1, 1], rows_smem(d, r * g, self.block64));
         let rows = match d {
             64 => self.rows64.sig(),
             128 => self.rows128.sig(),

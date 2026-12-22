@@ -757,6 +757,27 @@ fn step_grid(u: Unpacker, p: StepK, o: i64, k: i64, m: i64, even: Option<i64>) -
     Ok(Some((name, threads, smem, nb, ((nb + rb) * m * 64 * 4) as usize)))
 }
 
+/// The tokens of one launch of the step product for `m` tokens: all of them, or 32 at a time where a block has 64 KiB of shared memory at most (the kernel for 64
+/// takes 73 with the warps' tables).
+fn step_tokens(m: i64) -> i64 {
+    if crate::dev::smem64() {
+        m.min(32)
+    } else {
+        m
+    }
+}
+
+/// The workspace the step product takes for `m` tokens (`step_grid`'s bytes; the most of its launches', `step_tokens`); None: no kernel of the layout here.
+fn step_need(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<usize>> {
+    let (one, mut most) = (step_tokens(m), 0);
+    for t in [one, m - one].into_iter().filter(|&t| t > 0 || m == 0) {
+        let Some(p) = step_plan(u, k, t) else { return Ok(None) };
+        let Some(g) = step_grid(u, p, o, k, t, even)? else { return Ok(None) };
+        most = most.max(g.4);
+    }
+    Ok(Some(most))
+}
+
 /// The route the library takes W [o, k] (the 12-bit layout or not) for `m` tokens on this GPU (route_for, as mma_linear_run asks it); None in an AMD build
 /// (the library's own path there) or where it refuses the shape.
 fn this_route(twelve: bool, o: i64, k: i64, m: i64) -> Result<Option<i32>> {
@@ -779,8 +800,7 @@ fn product_need(u: Unpacker, r: i32, o: i64, k: i64, m: i64) -> Result<Option<us
         if !step_ok(o, k, m) {
             return Ok(None);
         }
-        let Some(p) = step_plan(u, k, m) else { return Ok(None) };
-        Ok(step_grid(u, p, o, k, m, None)?.map(|g| g.4))
+        step_need(u, o, k, m, None)
     };
     match r {
         ROUTE_GEMM => step(),
@@ -847,6 +867,15 @@ unsafe fn step_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_byt
     let (o, k) = (w.rows, w.cols);
     if !step_ok(o, k, m) {
         return Ok(false);
+    }
+    let one = step_tokens(m);
+    if one < m {
+        // (two launches in the stream's order, the workspace the most of the two)
+        if done == 0 || step_need(u, o, k, m, even)?.is_none_or(|need| need > 0 && (ws == 0 || ws_bytes < need)) {
+            return Ok(false);
+        }
+        let (at, room) = (|p: u64, row: i64| if p == 0 { 0 } else { p + (one * row * 2) as u64 }, (ws, ws_bytes, done));
+        return Ok(step_linear(u, w, x, one, y, room, even, cs)? && step_linear(u, w, at(x, k), m - one, at(y, o), room, even, cs)?);
     }
     let Some(p) = step_plan(u, k, m) else { return Ok(false) };
     let Some((_, threads, smem, nb, bytes)) = step_grid(u, p, o, k, m, even)? else { return Ok(false) };
@@ -948,9 +977,11 @@ struct PromptRun {
 }
 
 /// The prompt kernel's shape for its variant (1, 2 or 3: prompt_run's), on GeForce Ada (stream-K) or not, of the 12-bit layout or not: (CW, PW, NB, RBB, CR,
-/// the kernel's tag; stream-K or a grid).
-fn big_plan(variant: i32, ada: bool, twelve: bool) -> (i64, i64, i64, i64, i64, &'static str, bool) {
+/// the kernel's tag; stream-K or a grid). `turing`: a block has 64 KiB of shared memory at most: one shape at any variant, 128
+/// tokens by one row block, two stages in 48 KiB.
+fn big_plan(variant: i32, ada: bool, twelve: bool, turing: bool) -> (i64, i64, i64, i64, i64, &'static str, bool) {
     match (variant, ada) {
+        _ if turing => (2, 4, 2, 1, 64, "v4", false),
         (3, _) if twelve => (8, 4, 2, 2, 64, "v3", false),
         (2, false) => (4, 4, 2, 1, 64, "v2", false),
         (_, false) => (4, 4, 3, 2, 64, "v1", false),
@@ -984,7 +1015,7 @@ fn prompt_run(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<
     } else {
         1
     };
-    let (cw, pw, nb, rbb, cr, v, sk) = big_plan(variant, ada, twelve);
+    let (cw, pw, nb, rbb, cr, v, sk) = big_plan(variant, ada, twelve, cc.0 < 8);
     let name = leaked(format!("fold_{}_{tag}_{v}", if sk { "sk" } else { "big" }));
     let (threads, tm, smem) = big_shape(cw, pw, nb, rbb, cr);
     let (per_sm_blocks, sms) = per_sm(name, threads, smem)?;
@@ -1852,10 +1883,11 @@ unsafe fn kv_prefill_launch(p: KvPrefillParams, hg: i64, hv: i64, cs: Stream) ->
     use crate::dev::here;
     use crate::kt;
     use crate::launch;
-    const PKT: i64 = 32;
     const PSP: i64 = 33;
+    // (kvc::pf_keys: a tile's keys, one page for heads of 512 in the code of a GPU whose blocks have 64 KiB at most)
+    let keys = if hv == 4 && D::attribute(D::current_device()?, Attr::CcMajor)? < 8 { 16 } else { 32 };
     let groups = if hv == 4 { 2 } else { 4 };
-    let shared = (2 * PKT * (KV_D * hv + 8) * 2 + if hv > 1 { groups * hv * 16 * PSP * 4 } else { 0 }) as u32;
+    let shared = (2 * keys * (KV_D * hv + 8) * 2 + if hv > 1 { groups * hv * 16 * PSP * 4 } else { 0 }) as u32;
     let (g, b) = ([((p.n as i64 + 16 * groups - 1) / (16 * groups)) as u32, hg as u32, 1], [(32 * groups * hv) as u32, 1, 1]);
     let allow = |k: &crate::dev::Kernel| {
         if shared > 48 * 1024 && k.allow_smem(shared).is_err() {
@@ -2555,10 +2587,10 @@ pub unsafe fn moe(
     if twelve && moe_wg_from(h100) > 0 && t >= moe_wg_from(h100) && kk % 64 == 0 && o % if act != 0 { 128 } else { 64 } == 0 && act <= 1 && hopper_gpu()? {
         return Ok(false);
     }
-    // the plan's choices as mma_moe_run makes them, the variables at their defaults
+    // the plan's choices as mma_moe_run makes them, the variables at their defaults (and at most 32 tokens a group where a block has 64 KiB of shared memory)
     let mt = if t <= 16 {
         1
-    } else if t <= 32 {
+    } else if t <= 32 || crate::dev::smem64() {
         2
     } else {
         4
@@ -5133,9 +5165,14 @@ mod tests {
             Unpacker::Twelve { hb4: 0, xmax: 4 },
         ];
         for (u, variant, ada) in layouts.into_iter().flat_map(|u| (1..=3).flat_map(move |v| [(u, v, false), (u, v, true)])) {
-            let (cw, pw, nb, rbb, cr, v, sk) = big_plan(variant, ada, matches!(u, Unpacker::Twelve { .. }));
-            let name = format!("fold_{}_{}_{v}", if sk { "sk" } else { "big" }, big_name(u).unwrap());
-            assert!(big_shape(cw, pw, nb, rbb, cr).0 as i64 <= bound(&name), "{name}");
+            for turing in [false, true] {
+                let (cw, pw, nb, rbb, cr, v, sk) = big_plan(variant, ada, matches!(u, Unpacker::Twelve { .. }), turing);
+                let name = format!("fold_{}_{}_{v}", if sk { "sk" } else { "big" }, big_name(u).unwrap());
+                let (threads, tile, smem) = big_shape(cw, pw, nb, rbb, cr);
+                assert!(threads as i64 <= bound(&name), "{name}");
+                // (Turing's: a tile as every GPU's first, and room in 64 KiB for the kernels' own tables beside it)
+                assert!(!turing || (tile == TILE && smem <= 62 << 10), "{name}: {tile} tokens, {smem} bytes");
+            }
         }
         for mc in [1, 32, 33, 64, 65, 96, 97, 128] {
             let (name, _, threads, _) = ws12_tile(mc);

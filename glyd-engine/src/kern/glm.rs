@@ -48,7 +48,9 @@ pub fn mla_positions(smem: u32, ks: i32) -> usize {
 impl KernGlm {
     pub fn load(dev: &Dev) -> Result<KernGlm> {
         let chunk = dev.typed::<crate::kt::glm_kda_chunk>()?;
-        chunk.allow_smem(GM_CHUNK_SMEM)?;
+        if !crate::dev::smem64() {
+            chunk.allow_smem(GM_CHUNK_SMEM)?;
+        }
         Ok(KernGlm {
             hc: crate::dynamic::residual::KernRes::load(dev)?,
             conv: dev.typed()?,
@@ -116,7 +118,8 @@ impl KernGlm {
         launch!(self.rec_rows, [heads as u32, rows, 1], [128, 1, 1], s; xc, fg, dtb, alog, bb, sts, ss as i32, core, heads, bound)
     }
 
-    /// The delta rule of n rows for `heads` heads: token by token (a decode step: n = 1) or, `chunked`, in chunks of GM_L tokens. xc [n, 3 heads 128] the convolution's output, fg [n, heads 128] and bb [n, heads] the gates'
+    /// The delta rule of n rows for `heads` heads: token by token (a decode step: n = 1) or, `chunked`, in chunks of GM_L tokens (token by token
+    /// too where a block has less shared memory than a chunk takes, `dev::smem64`). xc [n, 3 heads 128] the convolution's output, fg [n, heads 128] and bb [n, heads] the gates'
     /// products, dtb and alog fp32, state fp32 [heads, 128, 128] read and written back, core [n, heads 128] the outputs.
     ///
     /// # Safety
@@ -137,7 +140,7 @@ impl KernGlm {
         heads: i32,
         bound: f32,
     ) -> Result<()> {
-        if chunked {
+        if chunked && !crate::dev::smem64() {
             launch!(self.chunk, [heads as u32, 2, 1], [256, 1, 1], smem GM_CHUNK_SMEM, s; xc, fg, dtb, alog, bb, state, core, n, heads, bound)
         } else {
             launch!(self.rec, [heads as u32, 1, 1], [128, 1, 1], s; xc, fg, dtb, alog, bb, state, core, n, heads, bound)

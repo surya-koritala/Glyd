@@ -396,7 +396,7 @@ pub fn dense_choice(cc: (i32, i32), want: &str) -> (bool, bool) {
     match want {
         "blas" => (true, false),
         "own" => (false, true),
-        "" => (cc != (8, 9), matches!(cc.0, 8 | 9)),
+        "" => (cc != (8, 9) && cc.0 >= 8, matches!(cc.0, 8 | 9)), // (Turing has no bf16 products, cuBLAS's neither: the fused kernels keep them)
         _ => (false, false),
     }
 }
@@ -412,6 +412,7 @@ mod tests {
         assert_eq!(dense_choice((8, 0), ""), (true, true));
         assert_eq!(dense_choice((9, 0), ""), (true, true));
         assert_eq!(dense_choice((12, 0), ""), (true, false));
+        assert_eq!(dense_choice((7, 5), ""), (false, false));
         assert_eq!(dense_choice((8, 9), "blas"), (true, false));
         assert_eq!(dense_choice((12, 0), "own"), (false, true));
     }

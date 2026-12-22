@@ -33,6 +33,9 @@ const ATTN_SMEM: u32 = 320 * 88 * 2;
 /// dynamic shared memory: 320 rows of 136 bf16.
 const MAX_HEAD128: usize = 128;
 const ATTN128_SMEM: u32 = 320 * 136 * 2;
+/// The two's on a GPU of `Dev::block64`, one tile of keys and values deep: 192 rows.
+const ATTN128_SMEM64: u32 = 192 * 136 * 2;
+const ATTN96_SMEM64: u32 = 192 * 104 * 2;
 /// The widest head of a windowed layer (kernels/vision.cu vis_attn96, vis_rope96: a head's channels padded to it), and its attention's dynamic shared
 /// memory: 320 rows of 104 bf16.
 const MAX_HEAD96: usize = 96;
@@ -728,6 +731,9 @@ struct Kerns {
     // (a tower of windowed layers': the heads and the attention of heads of up to 96 over segments, the adapter's pixel shuffle)
     rope96: crate::kt::vis_rope96,
     attn96: crate::kt::vis_attn96,
+    /// (its shared memory on this GPU, and the next one's)
+    smem96: u32,
+    smem128: u32,
     shuffle: crate::kt::tw_shuffle,
     // (the pixel shuffle's projector: an RMS norm rounded once, Nemotron-H's)
     rms1: crate::kt::au_rms,
@@ -894,9 +900,10 @@ impl Stages {
         let attn = dev.typed::<crate::kt::vis_attn>()?;
         attn.allow_smem(ATTN_SMEM)?;
         let attn96 = dev.typed::<crate::kt::vis_attn96>()?;
-        attn96.allow_smem(ATTN96_SMEM)?;
+        let (smem96, smem128) = if dev.block64() { (ATTN96_SMEM64, ATTN128_SMEM64) } else { (ATTN96_SMEM, ATTN128_SMEM) };
+        attn96.allow_smem(smem96)?;
         let attn128 = dev.typed::<crate::kt::vis_attn128>()?;
-        attn128.allow_smem(ATTN128_SMEM)?;
+        attn128.allow_smem(smem128)?;
         let k = Kerns {
             rms: dev.typed()?,
             add: dev.typed()?,
@@ -916,9 +923,11 @@ impl Stages {
             wattn_f: dev.typed()?,
             rope96: dev.typed()?,
             attn96,
+            smem96,
             shuffle: dev.typed()?,
             rms1: dev.typed()?,
             attn128,
+            smem128,
             gate_clamp: dev.typed()?,
         };
         let newline = if t.tiles.is_some() || t.projector.merger().is_some() { roles.tensor(None, "newline")?.to_string() } else { String::new() };
@@ -1860,7 +1869,7 @@ impl Stages {
                         launch!(self.k.rope96, [nn as u32, 1, 1], [256, 1, 1], s; from, pos, rot_b.ptr, qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, nn as i32, *heads as i32, hd as i32)?;
                         let sl2 = (1.0 / (hd as f32).sqrt()) * std::f32::consts::LOG2_E;
                         let to = if orders.contains_key(window) { mid.ptr } else { h.ptr };
-                        launch!(self.k.attn96, [(longest as u32).div_ceil(64), *heads as u32, segs as u32], [128, 1, 1], smem ATTN96_SMEM, s; qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, to, nn as i32, sl2, hd as i32, seg)?;
+                        launch!(self.k.attn96, [(longest as u32).div_ceil(64), *heads as u32, segs as u32], [128, 1, 1], smem self.k.smem96, s; qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, to, nn as i32, sl2, hd as i32, seg)?;
                         // (the windows' rows back in the blocks' order)
                         if let Some((_, back, ..)) = orders.get(window) {
                             launch!(self.k.pick, [n as u32, 1, 1], [256, 1, 1], s; mid.ptr, back.ptr, 1i32, 0u64, 0u64, h.ptr, ci)?;
@@ -2062,7 +2071,7 @@ impl Stages {
                         let sl2 = (1.0 / (hd as f32).sqrt()) * std::f32::consts::LOG2_E;
                         let blocks = [(n as u32).div_ceil(64), *heads as u32, 1];
                         if room == MAX_HEAD128 {
-                            launch!(self.k.attn128, blocks, [128, 1, 1], smem ATTN128_SMEM, s; qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, h.ptr, ni, sl2, hd as i32)?;
+                            launch!(self.k.attn128, blocks, [128, 1, 1], smem self.k.smem128, s; qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, h.ptr, ni, sl2, hd as i32)?;
                         } else {
                             launch!(self.k.attn, blocks, [128, 1, 1], smem ATTN_SMEM, s; qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, h.ptr, ni, sl2, hd as i32)?;
                         }

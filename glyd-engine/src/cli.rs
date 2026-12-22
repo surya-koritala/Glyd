@@ -252,7 +252,7 @@ fn gpu_pick(a: &Args) -> Done<Gpu> {
     gpus_pick(a).map(|g| g.0)
 }
 
-/// `gpu_pick`'s GPU and every GPU of the Ampere generation or newer the driver shows, that one among them (a lossy level's layers cut into stages over them:
+/// `gpu_pick`'s GPU and every GPU of the Turing generation or newer the driver shows, that one among them (a lossy level's layers cut into stages over them:
 /// `plan_level`); their contexts are made again by the stages that use them.
 fn gpus_pick(a: &Args) -> Done<(Gpu, Vec<Gpu>)> {
     // (the GPUs the command names, where it names some: a model that one GPU holds went to the GPU with the most room of all the machine's whatever
@@ -262,7 +262,7 @@ fn gpus_pick(a: &Args) -> Done<(Gpu, Vec<Gpu>)> {
         if e.kind == crate::ffi::Kind::NoDriver {
             Refusal::unsupported(
                 "no NVIDIA driver was found on this computer",
-                "glyd run needs an NVIDIA GPU of the Ampere generation or newer and its driver (https://www.nvidia.com/drivers). On a computer without one, glyd compresses files: glyd --help",
+                "glyd run needs an NVIDIA GPU of the Turing generation or newer and its driver (https://www.nvidia.com/drivers). On a computer without one, glyd compresses files: glyd --help",
             )
         } else {
             Refusal::unsupported(format!("the GPU cannot be used: {}", e.msg), "Check that nvidia-smi shows it")
@@ -272,12 +272,10 @@ fn gpus_pick(a: &Args) -> Done<(Gpu, Vec<Gpu>)> {
     for other in gpus.iter().map(|x| x.ordinal).filter(|&i| i != g.ordinal) {
         Dev::release(other);
     }
-    let mut all: Vec<Gpu> = gpus.into_iter().filter(|x| x.cc.0 >= 8).collect();
-    if g.cc.0 < 8 {
-        return Err(Refusal::unsupported(
-            format!("{} (compute capability {}.{}) is older than the engine runs on", g.name, g.cc.0, g.cc.1),
-            "glyd run needs the Ampere generation or newer: RTX 30 and 40 series, A10, A100, L4, L40S, H100",
-        ));
+    let mut all: Vec<Gpu> = gpus.into_iter().filter(|x| machine::new_enough(x.cc)).collect();
+    if !machine::new_enough(g.cc) {
+        let (what, fix) = machine::too_old(&g.name, g.cc);
+        return Err(Refusal::unsupported(what, fix));
     }
     crate::kept::room(a, &mut g, &mut all)?;
     Ok((g, all))
@@ -3439,18 +3437,18 @@ fn twelve_bit_pages(e: &mut crate::dynamic::Dyn, plan: &LoadPlan, dir: &Path, m:
     Ok(())
 }
 
-/// The GPUs the dynamic route uses (Ampere or newer, as the driver lists them; those `--devices` names, where it names some) and the first, which the
+/// The GPUs the dynamic route uses (Turing or newer, as the driver lists them; those `--devices` names, where it names some) and the first, which the
 /// machine's checks are of.
 fn dynamic_gpus(a: &Args) -> Done<(Vec<Gpu>, Gpu)> {
     let gpus: Vec<Gpu> = Dev::probe_named(crate::plan::devices_asked(a)?.as_deref())
         .map_err(|e| Refusal::unsupported(format!("the GPU cannot be used: {}", e.msg), "Check that nvidia-smi shows it"))?
         .into_iter()
-        .filter(|g| g.cc.0 >= 8)
+        .filter(|g| machine::new_enough(g.cc))
         .collect();
     let first = gpus
         .first()
         .cloned()
-        .ok_or_else(|| Refusal::unsupported("the driver shows no GPU of the Ampere generation or newer", "Check that nvidia-smi shows it"))?;
+        .ok_or_else(|| Refusal::unsupported("the driver shows no GPU of the Turing generation or newer", "Check that nvidia-smi shows it"))?;
     if let Some(r) = machine::gpu_refusal(&first, std::env::consts::ARCH) {
         return Err(r);
     }

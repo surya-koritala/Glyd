@@ -952,6 +952,8 @@ struct Nib {
 __device__ __forceinline__ void mma16816(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
 #if defined(__HIP_PLATFORM_AMD__)
     glyd_mma16816(c, a, b0, b1);  // (warp_emu.h: shuffles and FMAs)
+#elif defined(GLYD_TURING)
+    glyd_mma_fp16(c, a, b0, b1);  // (turing.h: fp16 products, or the same shuffles)
 #else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -1275,7 +1277,7 @@ constexpr int ring_slot() {
     if constexpr (has_stage<Fmt>::value) return Fmt::kStage;
     else return 0;
 }
-#if defined(__HIP_PLATFORM_AMD__)  // (AMD: cp_async16 copies when asked, so there is nothing to wait for)
+#if defined(__HIP_PLATFORM_AMD__) || defined(GLYD_TURING)  // (cp_async16 copies when asked there, so there is nothing to wait for)
 template <int N>
 __device__ __forceinline__ void cp_wait() {}
 __device__ __forceinline__ void cp_commit() {}
@@ -1758,7 +1760,11 @@ template <int THREADS> __device__ __forceinline__ void bar_sync(int) { __builtin
 template <int THREADS> __device__ __forceinline__ void bar_arrive(int) { __builtin_trap(); }
 #else
 __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, int bytes) {
+#if defined(GLYD_TURING)
+    glyd_cp16(dst, src, bytes != 0);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(bytes));
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t r[4], uint32_t addr) {
@@ -1858,6 +1864,9 @@ __device__ __forceinline__ void mma(float (&c)[4], uint32_t a0, uint32_t a1, uin
 #if defined(__HIP_PLATFORM_AMD__)
     const uint32_t a[4] = {a0, a1, a2, a3};
     glyd_mma16816(c, a, b0, b1);
+#elif defined(GLYD_TURING)
+    const uint32_t a[4] = {a0, a1, a2, a3};
+    glyd_mma_fp16(c, a, b0, b1);
 #else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -3573,8 +3582,14 @@ __global__ void __launch_bounds__(256) combine_kernel(const float* __restrict__ 
 // cap with none): its tiles are the pages' (the prefix in 32 keys from lo's page on, then the chunk's own from max(start, lo)), each key's values the cache's where it
 // is the call's (lo .. hi) and zeros elsewhere, as the pages' decode gives them; so where the cache holds what the pages hold, the outputs are the same bits.
 constexpr int PKT = 32;  // keys a tile: two pages
+// a tile's keys for a head of HALVES times 128 channels: two pages, but one for heads of 512 where a block has 64 KiB at most (two take 83 KiB there)
+#if defined(GLYD_BLOCK64)
+__host__ __device__ constexpr int pf_keys(int halves) { return halves == 4 ? PKT / 2 : PKT; }
+#else
+__host__ __device__ constexpr int pf_keys(int) { return PKT; }
+#endif
 constexpr int PSP = 33;  // a row's floats in the score shares (32 keys and one of padding)
-__host__ __device__ constexpr int pf_shared(int halves, int rg) { return 2 * PKT * (D * halves + 8) * 2 + (halves > 1 ? rg * halves * 16 * PSP * 4 : 0); }
+__host__ __device__ constexpr int pf_shared(int halves, int rg) { return 2 * pf_keys(halves) * (D * halves + 8) * 2 + (halves > 1 ? rg * halves * 16 * PSP * 4 : 0); }
 
 struct PrefillParams {
     const __nv_bfloat16* q;  // row t's query heads at q + t q_stride: [H G][DO]
@@ -3621,12 +3636,12 @@ __device__ __forceinline__ float pf_score(const PrefillParams& P, float x, bool 
 
 template <int HALVES, int RG>
 __device__ __forceinline__ void prefill_body(const PrefillParams P) {
-    constexpr int DO = D * HALVES, KS = DO + 8, NWP = RG * HALVES, BM = 16 * RG;
+    constexpr int DO = D * HALVES, KS = DO + 8, NWP = RG * HALVES, BM = 16 * RG, KT = pf_keys(HALVES), NJ = KT / 8;
     static_assert(RG % 2 == 0, "the fill: a tile's two pages over the warps of a task in steps of RG / 2");
     extern __shared__ __align__(16) unsigned char pf_sm[];
     __nv_bfloat16* Ks = reinterpret_cast<__nv_bfloat16*>(pf_sm);
-    __nv_bfloat16* Vs = Ks + PKT * KS;
-    [[maybe_unused]] float* Sp = reinterpret_cast<float*>(Vs + PKT * KS);
+    __nv_bfloat16* Vs = Ks + KT * KS;
+    [[maybe_unused]] float* Sp = reinterpret_cast<float*>(Vs + KT * KS);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3, m4 = lane >> 3;
     const int rg = warp / HALVES, hf = warp % HALVES;
     const int head = blockIdx.y, h = head / P.G, r0 = blockIdx.x * BM;
@@ -3636,7 +3651,7 @@ __device__ __forceinline__ void prefill_body(const PrefillParams P) {
     // (a bf16 cache: the chunk's own keys as rows of their own, read from the cache, so that its tiles are the pages' with the rows given)
     const bool rows = P.key || P.kc;
     const int end1 = rows ? start : hi, lo16 = lo & ~15, p1 = max(start, lo);
-    const int n0 = lo < end1 ? (end1 - lo16 + PKT - 1) / PKT : 0, n1 = rows ? (hi - p1 + PKT - 1) / PKT : 0;
+    const int n0 = lo < end1 ? (end1 - lo16 + KT - 1) / KT : 0, n1 = rows ? (hi - p1 + KT - 1) / KT : 0;
 
     // the queries' A fragments: rows ra (g) and rb (g + 8) of the warp's group, its 128 channels, 16 a step (zeros past n)
     const int ra = r0 + rg * 16 + g, rb = ra + 8;
@@ -3683,7 +3698,7 @@ __device__ __forceinline__ void prefill_body(const PrefillParams P) {
         uint4 hd;
         const uint32_t* pgw;  // the page's `used` word, directory and arena
     };
-    constexpr int NPW = 4 / RG;            // a tile's pages a warp fills
+    constexpr int NPW = KT / 8 / RG;            // a tile's pages a warp fills
     const int slot = warp / (2 * HALVES);  // its first
     Ahead nx[NPW];
     const auto load_page = [&](Ahead& a, int pg) {
@@ -3702,13 +3717,13 @@ __device__ __forceinline__ void prefill_body(const PrefillParams P) {
 
     for (int it = 0; it < n0 + n1; it++) {
         const bool paged = it < n0;
-        const int k0 = paged ? lo16 + PKT * it : p1 + PKT * (it - n0), kend = paged ? end1 : hi;
+        const int k0 = paged ? lo16 + KT * it : p1 + KT * (it - n0), kend = paged ? end1 : hi;
         __syncthreads();  // (the tile before is read)
         if (P.kc) {
             // (the bf16 cache: a key's values where it is the call's, from its window's first key to the tile's end; zeros elsewhere, as the pages give them)
             constexpr int C8 = DO / 8;
-            for (int c = threadIdx.x; c < 2 * PKT * C8; c += 32 * NWP) {
-                const int isv = c >= PKT * C8, cc = isv ? c - PKT * C8 : c, j = cc / C8, c8 = cc % C8, kp = k0 + j;
+            for (int c = threadIdx.x; c < 2 * KT * C8; c += 32 * NWP) {
+                const int isv = c >= KT * C8, cc = isv ? c - KT * C8 : c, j = cc / C8, c8 = cc % C8, kp = k0 + j;
                 uint4 v = make_uint4(0, 0, 0, 0);
                 if (kp >= lo && kp < kend) v = __ldg(reinterpret_cast<const uint4*>((isv ? P.vc : P.kc) + (place(kp) * P.HP / HALVES + h) * DO) + c8);
                 *reinterpret_cast<uint4*>((isv ? Vs : Ks) + j * KS + c8 * 8) = v;
@@ -3763,14 +3778,14 @@ __device__ __forceinline__ void prefill_body(const PrefillParams P) {
             if (it + 1 < n0) {  // the next tile's pages on their way while this one is computed
 #pragma unroll
                 for (int u = 0; u < NPW; u++) {
-                    const int pg = ((k0 + PKT) >> 4) + slot + u * (RG / 2);
+                    const int pg = ((k0 + KT) >> 4) + slot + u * (RG / 2);
                     if (16 * pg < end1) load_page(nx[u], pg);
                 }
             }
         } else {
             constexpr int C8 = DO / 8;  // a row's 16-byte chunks
-            for (int c = threadIdx.x; c < 2 * PKT * C8; c += 32 * NWP) {
-                const int isv = c >= PKT * C8, cc = isv ? c - PKT * C8 : c, j = cc / C8, c8 = cc % C8, kp = k0 + j;
+            for (int c = threadIdx.x; c < 2 * KT * C8; c += 32 * NWP) {
+                const int isv = c >= KT * C8, cc = isv ? c - KT * C8 : c, j = cc / C8, c8 = cc % C8, kp = k0 + j;
                 uint4 v = make_uint4(0, 0, 0, 0);
                 if (kp < hi) v = __ldg(reinterpret_cast<const uint4*>((isv ? P.value : P.key) + (int64_t)(kp - start) * (isv ? P.value_stride : P.key_stride) + (int64_t)h * DO) + c8);
                 *reinterpret_cast<uint4*>((isv ? Vs : Ks) + j * KS + c8 * 8) = v;
@@ -3781,11 +3796,11 @@ __device__ __forceinline__ void prefill_body(const PrefillParams P) {
         // S [16 rows][32 keys] = Q K^T over the warp's 128 channels: 4 n-tiles of 8 keys
         float s[4][4];
 #pragma unroll
-        for (int j = 0; j < 4; j++) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
+        for (int j = 0; j < NJ; j++) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
 #pragma unroll
         for (int ks = 0; ks < 8; ks++) {
 #pragma unroll
-            for (int np = 0; np < 2; np++) {
+            for (int np = 0; np < KT / 16; np++) {
                 uint32_t b[4];
                 ldsm4(b, Ks + (np * 16 + (m4 >> 1) * 8 + (lane & 7)) * KS + hf * D + ks * 16 + (m4 & 1) * 8);
                 mma(s[2 * np], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b[0], b[1]);
@@ -3795,7 +3810,7 @@ __device__ __forceinline__ void prefill_body(const PrefillParams P) {
         if constexpr (HALVES > 1) {  // the halves' shares summed in their order
             float* myS = Sp + (rg * HALVES + hf) * 16 * PSP;
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
+            for (int j = 0; j < NJ; j++) {
                 myS[g * PSP + j * 8 + 2 * t4] = s[j][0];
                 myS[g * PSP + j * 8 + 2 * t4 + 1] = s[j][1];
                 myS[(g + 8) * PSP + j * 8 + 2 * t4] = s[j][2];
@@ -3804,7 +3819,7 @@ __device__ __forceinline__ void prefill_body(const PrefillParams P) {
             __syncthreads();
             const float* gS = Sp + rg * HALVES * 16 * PSP;
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
+            for (int j = 0; j < NJ; j++) {
 #pragma unroll
                 for (int e = 0; e < 2; e++) {
                     const int col = j * 8 + 2 * t4 + e;
@@ -3822,7 +3837,7 @@ __device__ __forceinline__ void prefill_body(const PrefillParams P) {
         // the scores in log2 units, masked; the running maxima and sums (a row's 4 lanes share g)
         float mxa = ma, mxb = mb;
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
+        for (int j = 0; j < NJ; j++) {
 #pragma unroll
             for (int e = 0; e < 2; e++) {
                 const int kp = k0 + j * 8 + 2 * t4 + e;
@@ -3839,7 +3854,7 @@ __device__ __forceinline__ void prefill_body(const PrefillParams P) {
         const float ca = mxa == -INFINITY ? 1.f : ex2(ma - mxa), cb = mxb == -INFINITY ? 1.f : ex2(mb - mxb);
         float ta = 0.f, tb = 0.f;
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
+        for (int j = 0; j < NJ; j++) {
 #pragma unroll
             for (int e = 0; e < 2; e++) {
                 s[j][e] = mxa == -INFINITY ? 0.f : ex2(s[j][e] - mxa);
@@ -3865,7 +3880,7 @@ __device__ __forceinline__ void prefill_body(const PrefillParams P) {
         }
         // O += bf16(P) V: the probabilities as the A operand, 16 keys a step; V's rows through ldmatrix.trans
 #pragma unroll
-        for (int kk = 0; kk < 2; kk++) {
+        for (int kk = 0; kk < KT / 16; kk++) {
             const uint32_t a0 = pack_bf16x2(s[2 * kk][0], s[2 * kk][1]), a1 = pack_bf16x2(s[2 * kk][2], s[2 * kk][3]);
             const uint32_t a2 = pack_bf16x2(s[2 * kk + 1][0], s[2 * kk + 1][1]), a3 = pack_bf16x2(s[2 * kk + 1][2], s[2 * kk + 1][3]);
 #pragma unroll
@@ -4666,23 +4681,23 @@ struct F8Lin {
 };
 
 // cp.async of 4, 8 and 16 bytes (global to shared, not waited for: the 16 bytes past L1), a commit of the thread's copies so far, a wait for all of them
-// (the emulation: copies at once).
+// (the emulation and Turing: copies at once).
 __device__ __forceinline__ void f8_cp4(uint32_t* dst, const uint32_t* src) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && !defined(GLYD_TURING)
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src));
 #else
     *dst = *src;
 #endif
 }
 __device__ __forceinline__ void f8_cp8(uint32_t* dst, const uint32_t* src) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && !defined(GLYD_TURING)
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src));
 #else
     dst[0] = src[0], dst[1] = src[1];
 #endif
 }
 __device__ __forceinline__ void f8_cp16(void* dst, const void* src) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && !defined(GLYD_TURING)
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src));
 #else
     F8_ALIGN(dst, 16);
@@ -4691,23 +4706,23 @@ __device__ __forceinline__ void f8_cp16(void* dst, const void* src) {
 #endif
 }
 __device__ __forceinline__ void f8_cp_commit() {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && !defined(GLYD_TURING)
     asm volatile("cp.async.commit_group;\n" ::);
 #endif
 }
 __device__ __forceinline__ void f8_cp_wait0() {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && !defined(GLYD_TURING)
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 #endif
 }
 __device__ __forceinline__ void f8_cp_wait1() {  // all but the newest group in
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && !defined(GLYD_TURING)
     asm volatile("cp.async.wait_group 1;\n" ::: "memory");
 #endif
 }
 template <int N>
 __device__ __forceinline__ void f8_cp_wait() {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && !defined(GLYD_TURING)
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 #endif
 }
@@ -4719,7 +4734,7 @@ __device__ __forceinline__ uint32_t f8_bf_hi(uint32_t o) { return (f8_prmt(o, 0,
 // Two bf16 of X times 2^64, exactly (for |x| below 2^64): with the weights' 2^-120 the products are 2^-56 times the true ones, in fp32's normal range for
 // |x| down to 2^-64 (at 2^-120 alone, activations of about 2^-16 and below gave products in fp32's subnormal range, where the sums lose bits).
 __device__ __forceinline__ uint32_t f8_x64(uint32_t v) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && !defined(GLYD_TURING)
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(v), "r"(0x5F805F80u), "r"(0x80008000u));  // (v 2^64 + -0)
     return r;
@@ -4732,7 +4747,11 @@ __device__ __forceinline__ uint32_t f8_x64(uint32_t v) {
 // (mma.sync is warp-collective and these asm statements are not volatile, so the compiler may move or merge them: every guard around a call must stay
 // uniform across the warp, as each is.)
 __device__ __forceinline__ void f8_mma(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__)
+#if defined(GLYD_TURING)
+    // (these operands are scaled by 2^-120 and 2^64, past fp16 both ways: shuffles and FMAs)
+    const float4 r = glyd_mma_bf16(make_float4(c[0], c[1], c[2], c[3]), make_uint4(a0, a1, a2, a3), make_uint2(b0, b1));
+    c[0] = r.x, c[1] = r.y, c[2] = r.z, c[3] = r.w;
+#elif defined(__CUDA_ARCH__)
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
@@ -8394,7 +8413,7 @@ __global__ void __launch_bounds__((Mid12<NT, WG>::THREADS), 1) mma12_mid_kernel(
 
 // A 16-byte copy of data read once (W's steps): evicted from L2 first.
 __device__ __forceinline__ void cp_async16_once(uint32_t dst, const void* src, uint64_t pol) {
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(GLYD_TURING)
     (void)pol;
     cp_async16(dst, src, 16);
 #else

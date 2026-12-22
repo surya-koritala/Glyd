@@ -1101,11 +1101,9 @@ pub fn machine(m: &Machine) -> Option<Refusal> {
         Vendor::Apple => return Some(Refusal::unsupported(format!("{}: Apple GPUs are not supported yet", d.name), "See ROADMAP V3 (Metal through MLX)")),
         Vendor::Nvidia => {}
     }
-    if d.cc.0 < 8 {
-        return Some(Refusal::unsupported(
-            format!("{} (compute capability {}.{}) is older than the engine runs on", d.name, d.cc.0, d.cc.1),
-            "glyd run needs the Ampere generation or newer: RTX 30 and 40 series, A10, A100, L4, L40S, H100 (Turing: ROADMAP V5)",
-        ));
+    if !crate::machine::new_enough(d.cc) {
+        let (what, fix) = crate::machine::too_old(&d.name, d.cc);
+        return Some(Refusal::unsupported(what, fix));
     }
     if !ARCHS.contains(&m.arch.as_str()) {
         return Some(Refusal::unsupported(

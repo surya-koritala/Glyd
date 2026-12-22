@@ -24,7 +24,9 @@ pub struct Kern35 {
 impl Kern35 {
     pub fn load(dev: &Dev) -> Result<Kern35> {
         let chunk = dev.typed::<crate::kt::gdn_chunk>()?;
-        chunk.allow_smem(GDN_CHUNK_SMEM)?;
+        if !crate::dev::smem64() {
+            chunk.allow_smem(GDN_CHUNK_SMEM)?;
+        }
         Ok(Kern35 {
             rmsnorm: dev.typed()?,
             rmsnorm_add: dev.typed()?,
@@ -99,7 +101,8 @@ impl Kern35 {
         launch!(self.rec_rows, [nv as u32, rows, 1], [128, 1, 1], s; xc, c, ba, sba, a_log, dt_bias, sts, ss, core, nk, nv)
     }
 
-    /// The gated delta rule over n tokens: one after another, or in chunks of 64 (`chunked`).
+    /// The gated delta rule over n tokens: one after another, or in chunks of 64 (`chunked`; one after another too where a block has less shared memory than
+    /// a chunk takes, `dev::smem64`).
     ///
     /// # Safety
     /// As `rmsnorm`.
@@ -120,7 +123,7 @@ impl Kern35 {
         nk: i32,
         nv: i32,
     ) -> Result<()> {
-        if chunked {
+        if chunked && !crate::dev::smem64() {
             launch!(self.chunk, [nv as u32, 2, 1], [256, 1, 1], smem GDN_CHUNK_SMEM, s; xc, c, ba, sba, a_log, dt_bias, state, core, n, nk, nv)
         } else {
             launch!(self.rec, [nv as u32, 1, 1], [128, 1, 1], s; xc, c, ba, sba, a_log, dt_bias, state, core, n, nk, nv)
