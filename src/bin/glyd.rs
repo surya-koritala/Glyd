@@ -184,6 +184,8 @@ fn is_engine_command(cmd: &str) -> bool {
             | "broker"
             | "keeper"
             | "weightkeeper"
+            | "backend"
+            | "backendprobe"
             | "config"
     )
 }
@@ -1119,6 +1121,23 @@ mod tests {
         assert_eq!(route("cluster", &f), Route::Cluster);
         f.is_file = true;
         assert_eq!(route("cluster", &f), Route::Codec);
+    }
+
+    /// Every command the engine's own list has (glyd-engine/src/entry.rs) goes to the engine where there is one: one left out here would be taken for a file's name
+    /// by the compression program, which answers with its own help.
+    #[test]
+    fn every_command_of_the_engine_is_passed_to_it() {
+        let Ok(entry) = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("glyd-engine/src/entry.rs")) else { return };
+        let list = &entry[entry.find("COMMANDS: &[&str] = &[").expect("entry.rs has COMMANDS")..];
+        let list = &list[..list.find("];").unwrap()];
+        let words: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+        assert!(words.len() > 25 && words.contains(&"run"), "{words:?}");
+        // (`completion` is this program's own: it completes the compression commands too)
+        for cmd in words.into_iter().filter(|c| *c != "completion") {
+            let mut f = bare();
+            f.external = engine_program();
+            assert_eq!(route(cmd, &f), Route::EngineProgram(PathBuf::from("/opt/glyd/glyd-engine")).or_linked(), "{cmd}");
+        }
     }
 
     #[test]
