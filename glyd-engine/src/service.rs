@@ -1238,6 +1238,19 @@ fn tail(path: &Path, lines: usize) -> String {
     v[v.len().saturating_sub(lines)..].join("\n")
 }
 
+/// Why a model's server did not start, in one line, of `start_with`'s error: how its process ended where that says it (a signal), else the last line of its log that
+/// is an error's, else how it ended.
+fn why_in_a_line(why: &str) -> String {
+    let ended =
+        why.lines().next().and_then(|l| l.split_once(" ended (")?.1.split_once(") before it was ready")).map(|(how, _)| format!("its process ended: {how}"));
+    match &ended {
+        Some(how) if how.contains("signal") => return how.clone(),
+        _ => {}
+    }
+    let said = why.lines().skip(1).filter(|l| l.starts_with("glyd: ") || l.starts_with("error")).last().map(str::to_string);
+    said.or(ended).unwrap_or_else(|| why.lines().next().unwrap_or_default().to_string())
+}
+
 impl Launcher for Processes {
     fn files(&self, spec: &Spec) -> Vec<(PathBuf, u64)> {
         weight_files(&crate::hub::hub_cache(), &store::packed_root(), spec)
@@ -1290,7 +1303,7 @@ impl Launcher for Processes {
         eprintln!("glyd service: {} did not load ({}): it is started with {with}, which loaded it last", spec.arg, why.lines().next().unwrap_or_default());
         match self.start_with(spec, Some(&to)) {
             Ok(h) => {
-                crate::backend::gave_way(&spec.arg, &to, why.lines().last().unwrap_or(&why));
+                crate::backend::gave_way(&spec.arg, &to, &why_in_a_line(&why));
                 Ok(h)
             }
             Err(_) => Err(why),
@@ -9431,5 +9444,16 @@ pub(crate) mod tests {
         assert!(got.contains(&command), "the Run key's value is the command as given: {got}");
         assert!(run_entry_delete(&name), "reg delete");
         assert!(!run_entry_exists(&name));
+    }
+
+    /// The one line of why a server did not start: a signal's, the log's last error, and never a line of the plan or of progress.
+    #[test]
+    fn why_a_server_did_not_start_is_said_in_one_line() {
+        let of = |how: &str, log: &str| format!("the worker for org/m:penguin ended ({how}) before it was ready; its log, /x/y.log:\n{log}");
+        let plan = "Plan: penguin level, 25792 tokens of context";
+        assert_eq!(why_in_a_line(&of("signal: 6 (SIGABRT) (core dumped)", plan)), "its process ended: signal: 6 (SIGABRT) (core dumped)");
+        assert_eq!(why_in_a_line(&of("exit status: 3", &format!("glyd: no kernels run on Tesla T4\n{plan}"))), "glyd: no kernels run on Tesla T4");
+        assert_eq!(why_in_a_line(&of("exit code: 0xc0000005", plan)), "its process ended: exit code: 0xc0000005");
+        assert_eq!(why_in_a_line("no such file"), "no such file");
     }
 }
