@@ -188,6 +188,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `watchdog_timeout` | `--watchdog-timeout SECS` | `GLYD_WATCHDOG_TIMEOUT` | an integer | 300, or 20 times the plan's predicted step where that is longer | A step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off |
 | `write_deadline_max` | `--write-deadline-max SECS` | `GLYD_WRITE_DEADLINE_MAX` | an integer | 0 | The most seconds the whole of an answer of a stated length may take to write, whatever its length (see --min-read-rate); 0: no ceiling |
 | `yes` | `--yes` | `GLYD_YES` | true or false | off | Take the steps a level that does not load as asked needs, without asking |
+| `default_model` | none | none | a string | true | The model of a request to the service that names none, and the one its chat page (/chat) opens with |
 | `update_check` | none | none | true or false | true | False stops glyd run and glyd serve from looking for a newer release when they start (at most once a day, one line where one is out; GLYD_NO_UPDATE_CHECK=1 stops it too, and it is never made offline or where CI is set) |
 
 ## The keys of a model's section

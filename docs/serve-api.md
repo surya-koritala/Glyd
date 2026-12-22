@@ -1406,7 +1406,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   `token_ids` in each choice; streamed, `prompt_token_ids` in a choice's first chunk (its echo's where it echoes). The end-of-sequence or stop token that
   ended the reply is the last of its ids, as it is counted in `completion_tokens`; a stop string's end is not cut from the ids. Each choice also has, with its
   finish reason, `stop_reason` (vLLM's field): the stop string that ended it, or the id of the request's own stop token, else null; and with `logprobs`,
-  `token_ranks`, each token's place among all the model could have written there, 1 the likeliest.
+  `token_ranks`, each token's place among all the model could have written there, 1 the likeliest (past the 64 likeliest: 65, the least it can be, where the GPU gives those alone).
 - `glyd_resume_token_ids: [ids]` (chat and completions; one prompt, `n` 1): the request goes on with a reply another server of the same model
   began. The ids are that reply's tokens so far, as its stream gave them (`return_token_ids`); the prompt is the request's own. They follow the
   prompt as the reply's first tokens: a stream does not send them again, and a reply that is not streamed is the whole reply, read from all its
@@ -1415,8 +1415,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   write (greedy; sampled with the same `seed`, where the server runs with `--exact-replies`). Refused: with `continue_final_message`, `echo` or `prompt_logprobs`, an id past the vocabulary,
   as many ids as `max_tokens`, or no room left in the context. `glyd service` uses it to go on with a stream on another replica.
 - The prompt's log-probabilities (`prompt_logprobs: N`, 0 to the cap above, as vLLM takes it): the reply carries, for the prompt's first token `null` and for each other
-  token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token outside the N
-  likeliest is ranked N + 1, the least its rank can be) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
+  token an object keyed by token id of that token and the N likeliest at its place, each with its `logprob`, its `rank` (1 the likeliest; a token past the 64
+  likeliest of its place is ranked 65, the least its rank can be, where the GPU gives those alone) and its `decoded_token`: a plain completion's in each choice's `prompt_logprobs`, a chat's in the reply's
   own `prompt_logprobs`. A plain completion's `echo` with `logprobs` takes the same path: its `logprobs` list the prompt's tokens first, the first with `null`.
   Such a prompt is read whole and a token a step, since a block found in the cache holds no logits: it costs a decode step for each of its tokens, and its first
   choice reads it for all of a prompt's choices. A streamed request that asks for them is refused (400). Each token is named `token_id:N` where the request says

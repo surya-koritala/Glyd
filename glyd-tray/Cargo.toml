@@ -1,0 +1,29 @@
+# glyd-tray: Glyd's icon in the menu bar or the system tray (docs/tray.md). A small program beside `glyd`, with none of the engine in it: it asks the service
+# over its HTTP API and runs `glyd` for what is not the service's (its start, its settings, an update).
+[package]
+name = "glyd-tray"
+version = "0.0.0" # (the program says the root crate's: src/main.rs)
+edition = "2021"
+rust-version = "1.89"
+description = "Glyd's icon in the menu bar or the system tray: the service's state, its models, and its settings"
+repository = "https://github.com/surya-koritala/Glyd"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+serde_json = "1.0.151"
+sha2 = "0.11.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# (the StatusNotifierItem of KDE, GNOME's AppIndicator and the others, over D-Bus: no GTK, no C library)
+zbus = { version = "6.8.0", default-features = false, features = ["default-rt", "service"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+block2 = "0.6.2"
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "alloc", "block2", "objc2"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSObject", "NSData", "NSDate", "NSGeometry", "NSRunLoop", "NSThread"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSBitmapImageRep", "NSButton", "NSCell", "NSControl", "NSGraphics", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

@@ -44,6 +44,8 @@ header {
 .bar i { display: block; height: 100%; width: 0; background: var(--accent); }
 #meter.high .bar i { background: #d98b00; }
 #meter.full .bar i { background: #c0392b; }
+#pick { min-width: 0; max-width: 100%; border: 1px solid var(--line); background: transparent; color: var(--text); border-radius: 8px; padding: 4px 8px; font-size: 14px; }
+#pick[hidden] { display: none; }
 .ghost { border: 1px solid var(--line); background: transparent; border-radius: 8px; padding: 5px 12px; font-size: 14px; }
 .ghost:hover { background: var(--surface); }
 .ghost[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
@@ -127,7 +129,7 @@ textarea { flex: 1; border: 0; outline: 0; resize: none; background: transparent
 </head>
 <body>
 <header>
-  <div class="brand"><b>Glyd</b><span id="model">connecting&hellip;</span></div>
+  <div class="brand"><b>Glyd</b><span id="model">connecting&hellip;</span><select id="pick" aria-label="Model" hidden></select></div>
   <div class="tools">
     <span id="meter" title="Tokens of this conversation, against the model's window"><span id="used"></span><span class="bar"><i id="fill"></i></span></span>
     <label title="Let the model think before it answers (models that support it)"><input type="checkbox" id="think" checked> Thinking</label>
@@ -163,7 +165,7 @@ textarea { flex: 1; border: 0; outline: 0; resize: none; background: transparent
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const fmt = (n) => n.toLocaleString('en-US');
-const S = { model: '', window: 0, messages: [], busy: false, abort: null, used: 0 };
+const S = { model: '', many: false, window: 0, messages: [], busy: false, abort: null, used: 0 };
 const log = $('#log'), msgs = $('#msgs'), box = $('#box'), EMPTY = $('#empty');
 
 // ---- model text to DOM: as text nodes, never as HTML ----
@@ -648,7 +650,9 @@ async function send(text) {
   const ctl = new AbortController(); S.abort = ctl; setBusy(true); say('The model is answering');
   let reasoning = '', content = '', usage = 0, made = 0, finish = '', t0 = Date.now(), tFirst = 0, tThink = 0, frame = 0;
   const split = new Think();
-  const waiting = el('span', 'note', '\u2026'); bot.answer.append(waiting);
+  const model = S.model, waiting = el('span', 'note', '\u2026'); bot.answer.append(waiting);
+  // (behind the service a model may have to load first: said in place of the dots)
+  if (S.many) listed().then((l) => { const m = l.find((m) => m.id === model); if (m && m.status !== 'loaded' && waiting.textContent === '\u2026') waiting.textContent = 'Loading ' + model + '\u2026'; }).catch(() => {});
   const draw = () => {
     frame = 0;
     if (reasoning || content) waiting.remove();
@@ -672,7 +676,7 @@ async function send(text) {
   try {
     const r = await fetch('/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctl.signal,
-      body: JSON.stringify({ model: S.model, messages: S.messages, stream: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: $('#think').checked } }),
+      body: JSON.stringify({ model, messages: S.messages, stream: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: $('#think').checked } }),
     });
     if (!r.ok) {
       let msg = 'HTTP ' + r.status;
@@ -741,7 +745,7 @@ async function send(text) {
   if (content) S.messages.push({ role: 'assistant', content });
   else S.messages.pop();  // (thinking that never ended: no answer to keep, and no empty assistant turn)
   if (reasoning && !content) { bot.summary.textContent = 'Thinking'; }
-  if (usage) { S.used = usage; meter(); }
+  if (usage) { S.used = usage; meter(); if (S.many && !S.window) windowOf(model); }
   // (the answer's own figures: how long its first words took, and its tokens a second after them)
   if (tFirst && made > 1) bot.answer.append(el('div', 'note', 'First words in ' + ((tFirst - t0) / 1000).toFixed(1) + ' s · ' + fmt(Math.round((made - 1) / Math.max((tEnd - tFirst) / 1000, 1e-3))) + ' tokens/s'));
   if (finish === 'length') {
@@ -796,7 +800,8 @@ const num = (x, d) => (x == null ? '–' : (+x).toLocaleString('en-US', { maximu
 async function readStats() {
   let s;
   try {
-    const r = await fetch('/v1/glyd/status');
+    const r = await fetch('/v1/glyd/status' + (S.many ? '?autoload=false&model=' + encodeURIComponent(S.model) : ''));
+    if (S.many && !r.ok && r.status !== 401) { $('#statsLine').textContent = S.model + ' is not loaded: your first message loads it.'; return; }
     if (r.status === 401) { $('#statsLine').textContent = 'This server wants an API key, and this page does not send one.'; return; }
     if (!r.ok) { $('#statsLine').textContent = 'This server does not say its live figures (a Glyd before this page).'; return; }
     s = await r.json();
@@ -820,14 +825,34 @@ async function readStats() {
   $('#statsLine').textContent = parts.join(' · ');
 }
 
+async function listed() { return (await (await fetch('/v1/models')).json()).data; }
+// (behind the service the list has no windows: a loaded model's own server says its own)
+async function windowOf(model) {
+  try {
+    const d = await (await fetch('/props?autoload=false&model=' + encodeURIComponent(model))).json(), n = (d.default_generation_settings || {}).n_ctx || d.n_ctx;
+    if (n && S.model === model) { S.window = n; meter(); }
+  } catch (e) { /* the meter stays off */ }
+}
+function pick(d) {
+  S.model = d.id; S.window = d.max_model_len || 0;
+  $('#model').textContent = d.id + (S.window ? ' · ' + fmt(S.window) + '-token window' : '');
+  document.title = 'Glyd · ' + d.id;
+  meter();
+}
 (async () => {
   try {
     const r = await fetch('/v1/models');
     if (r.status === 401) { $('#model').textContent = 'needs an API key'; notice('This server wants an API key (it was started with --api-key), and this page does not send one. Use another client, or start the server without a key.'); box.focus(); return; }
-    const d = (await r.json()).data[0];
-    S.model = d.id; S.window = d.max_model_len || 0;
-    $('#model').textContent = d.id + (S.window ? ' · ' + fmt(S.window) + '-token window' : '');
-    document.title = 'Glyd · ' + d.id;
+    const list = (await r.json()).data;
+    S.many = !list.length || list.some((m) => m.status);  // (the service: every model that is downloaded, each with its state; a model's own server lists what it serves)
+    if (!list.length) { $('#model').textContent = 'no model here yet'; notice('No model is downloaded. Get one with glyd pull NAME, or from the Glyd icon, then open this page again.'); return; }
+    const asked = new URLSearchParams(location.search).get('model');
+    pick(list.find((m) => m.id === asked) || (S.many && (list.find((m) => m.default) || list.find((m) => m.status === 'loaded'))) || list[0]);
+    if (S.many) {
+      for (const m of list) $('#pick').append(new Option(m.id, m.id, false, m.id === S.model));
+      $('#model').hidden = true; $('#pick').hidden = false;
+      $('#pick').onchange = (e) => pick(list.find((m) => m.id === e.target.value));
+    }
   } catch (e) {
     $('#model').textContent = 'no model server';
     notice('Cannot reach the model server. If you started it with glyd run, check that it is still running in the terminal.');

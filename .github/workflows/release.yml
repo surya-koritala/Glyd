@@ -285,6 +285,9 @@ jobs:
           # (kept under its own name: the wheel's script is named after the file, and must be glyd)
           mkdir -p "$RUNNER_TEMP/codec" && cp target/release/glyd "$RUNNER_TEMP/codec/glyd"
           cargo build --release -p glyd --bin glyd --features engine
+          # (the menu bar's icon beside it, a program of its own: glyd tray, docs/tray.md)
+          cargo build --release -p glyd-tray
+          target/release/glyd-tray --version | grep -qx "glyd-tray $(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
           target/release/glyd --version | tee "$RUNNER_TEMP/version.txt"
           grep -q '^engine: linked' "$RUNNER_TEMP/version.txt" || { echo "the Mac's glyd has no engine linked"; exit 1; }
           # (no GPU here: doctor says the CPU backend runs the models, and fit plans one on it from its config alone)
@@ -296,6 +299,7 @@ jobs:
           DIR="glyd-$LABEL-${{ matrix.name }}"
           mkdir -p "$DIR"
           cp target/release/glyd target/release/glyd-store "$DIR/"
+          if [ -f target/release/glyd-tray ]; then cp target/release/glyd-tray "$DIR/"; fi
           cp target/release/libglyd_store.* target/release/libglyd.* "$DIR/" 2>/dev/null || true
           rm -f "$DIR"/*.d "$DIR"/*.rlib
           cp include/glyd.h LICENSE README.md "$DIR/"
@@ -416,18 +420,21 @@ jobs:
           # commands, the build just made, so cargo builds only glyd's own code now). The tarball (engine-bundle) holds it, and glyd-engine as a link to it.
           time cargo build --release --locked -p glyd --features engine --bin glyd
           cp target/release/glyd engine/
+          # the system tray's icon beside it (glyd tray, docs/tray.md): pure Rust, no toolkit's library
+          cargo build --release --locked -p glyd-tray
+          cp target/release/glyd-tray engine/
       - name: Check (glibc 2.28, the system's libraries only; stripped)
         run: |
           set -e
           source /opt/rh/gcc-toolset-13/enable
-          for f in engine/glyd-engine engine/glyd; do
+          for f in engine/glyd-engine engine/glyd engine/glyd-tray; do
             needed=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
             top() { objdump -T "$f" | grep -oE "$1_[0-9]+(\.[0-9]+)*" | sed "s/$1_//" | sort -uV | tail -1; }
             echo "$f: $(stat -c %s "$f") bytes; needs $needed; GLIBC up to $(top GLIBC)"
             [ "$(printf '%s\n' "$(top GLIBC)" 2.28 | sort -V | tail -1)" = 2.28 ] || { echo "$f needs GLIBC $(top GLIBC), past 2.28"; exit 1; }
             ! readelf -S "$f" | grep -qE '\.symtab|\.debug' || { echo "$f is not stripped"; exit 1; }
           done
-          cd engine && sha256sum glyd-engine glyd > glyd-engine.sha256 && cat glyd-engine.sha256
+          cd engine && sha256sum glyd-engine glyd glyd-tray > glyd-engine.sha256 && cat glyd-engine.sha256
       - if: needs.plan.outputs.publish != 'true' && steps.memo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
@@ -439,6 +446,7 @@ jobs:
           path: |
             engine/glyd-engine
             engine/glyd
+            engine/glyd-tray
             engine/glyd-engine.sha256
           if-no-files-found: error
       - name: The workspace back to the runner's user (the container wrote it as root; the PC's next job cleans it as that user)
@@ -484,9 +492,9 @@ jobs:
           if ldd engine/glyd | grep -i libglyd_gpu; then echo "glyd links Glyd's GPU library, which the engine no longer loads" >&2; exit 1; fi
           d="glyd-engine-v$VERSION-$NAME"
           mkdir -p "out/$d"
-          cp engine/glyd "out/$d/"
+          cp engine/glyd engine/glyd-tray "out/$d/"
           cp glyd-engine/LICENSE "out/$d/LICENSE"
-          chmod +x "out/$d/glyd"
+          chmod +x "out/$d/glyd" "out/$d/glyd-tray"
           # (the engine's old command: this program under that name, which it takes for the engine's command line; install.sh and ibis/tools/install.sh copy it)
           ln -s glyd "out/$d/glyd-engine"
           tar -C out --owner=0 --group=0 -czf "out/$d.tar.gz" "$d"
@@ -557,6 +565,9 @@ jobs:
           if ($env:PUBLISH -ne 'true') { $env:GLYD_ENGINE_FATBIN_CACHE = Join-Path $PWD '.fatbin' }
           cargo build --release --locked -p glyd --features engine --bin glyd
           if ($LASTEXITCODE) { throw 'cargo build glyd failed' }
+          # (the notification area's icon beside it, a program of its own: glyd tray, docs/tray.md)
+          cargo build --release --locked -p glyd-tray
+          if ($LASTEXITCODE) { throw 'cargo build glyd-tray failed' }
           Get-ChildItem target\release\glyd.exe | Select-Object FullName, Length
       - if: needs.plan.outputs.publish != 'true' && steps.memo.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
@@ -566,7 +577,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glyd-exe-windows
-          path: target/release/glyd.exe
+          path: |
+            target/release/glyd.exe
+            target/release/glyd-tray.exe
           if-no-files-found: error
 
   engine-windows:
@@ -603,13 +616,14 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1).FullName
           if (-not $dumpbin) { throw "dumpbin.exe not found under $vs" }
-          $deps = & $dumpbin /dependents $exe | Select-String -Pattern '\.dll' | ForEach-Object { $_.Line.Trim().ToLower() }
+          $deps = & $dumpbin /dependents $exe target\release\glyd-tray.exe | Select-String -Pattern '\.dll' | ForEach-Object { $_.Line.Trim().ToLower() }
           $deps
           $other = $deps | Where-Object { $_ -notmatch '^(kernel32|user32|advapi32|ws2_32|bcrypt|ntdll|userenv|shell32|ole32|oleaut32|crypt32|secur32|ncrypt|msvcrt|api-ms-win-.*|iphlpapi|dbghelp|gdi32|winmm|setupapi|cfgmgr32|rpcrt4|shlwapi|version|wintrust|ucrtbase|normaliz|psapi|propsys|mswsock|dnsapi|netapi32|bcryptprimitives|cabinet|pdh|combase)\.dll$' }
           if ($other) { throw "glyd.exe imports more than the system's DLLs: $other" }
           $d = "glyd-engine-v$($env:VERSION)-windows-x86_64"
           New-Item -ItemType Directory -Force "out\$d" | Out-Null
           Copy-Item $exe "out\$d\glyd.exe"; Copy-Item $exe "out\$d\glyd-engine.exe"
+          Copy-Item target\release\glyd-tray.exe "out\$d\glyd-tray.exe"
           Copy-Item glyd-engine\LICENSE "out\$d\LICENSE"
           Compress-Archive -Path "out\$d" -DestinationPath "out\$d.zip"
           $h = (Get-FileHash "out\$d.zip" -Algorithm SHA256).Hash.ToLower()
@@ -622,7 +636,7 @@ jobs:
           if ($errs.Count) { $errs | ForEach-Object { Write-Host "scripts\install.ps1:$($_.Extent.StartLineNumber): $($_.Message)" }; throw 'scripts\install.ps1 does not parse' }
           $env:GLYD_VERSION = $env:VERSION; $env:GLYD_RELEASE_URL = (Resolve-Path out).Path; $env:GLYD_HOME = Join-Path $PWD 'install-test'; $env:GLYD_NO_PATH = '1'
           & .\scripts\install.ps1
-          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'LICENSE-engine') {
+          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'glyd-tray.exe', 'LICENSE-engine') {
             if (-not (Test-Path (Join-Path $env:GLYD_HOME $f))) { throw "the installer did not put $f in $env:GLYD_HOME" }
           }
           # (glyd --version says the version as Cargo spells it: 0.39.0-rc.2 for the files' 0.39.0rc2)
@@ -634,9 +648,12 @@ jobs:
           # glyd update --check on the install: it finds install.ps1's install and says it is that release (it changes nothing)
           $u = & (Join-Path $env:GLYD_HOME 'glyd.exe') update $env:VERSION --check | Out-String; $u
           if ($u -notmatch 'install.ps1' -or $u -notmatch 'that release already') { throw "glyd update --check on the install says: $u" }
+          # the icon's menu as text: no service here, so it says that and offers to install it
+          $m = & (Join-Path $env:GLYD_HOME 'glyd.exe') tray --print | Out-String; $m
+          if ($m -notmatch 'the service is not installed' -or $m -notmatch 'Quit this icon') { throw "glyd tray --print on the install says: $m" }
           # and -Uninstall takes out what the install put in
           & .\scripts\install.ps1 -Uninstall
-          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'LICENSE-engine') {
+          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'glyd-tray.exe', 'LICENSE-engine') {
             if (Test-Path (Join-Path $env:GLYD_HOME $f)) { throw "install.ps1 -Uninstall left $f in $env:GLYD_HOME" }
           }
           # (doctor exits 1 here, rightly: this runner has no GPU. The step's result is the checks above, not doctor's exit code, which pwsh would return)

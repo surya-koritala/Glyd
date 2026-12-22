@@ -12,8 +12,13 @@ glyd ps                              # what is loaded, for how long, and when it
 glyd service pin granite4.2:3b                 # keep it loaded once it is loaded (glyd service unpin to let it go)
 glyd stop granite4.2:3b                        # unload it now (glyd stop --all)
 glyd run granite4.2:3b                         # a chat through the service (its model, no second copy on the GPU)
-glyd service install | uninstall | status | stop
+glyd service install | uninstall | status | start | stop | restart
+glyd service login off                         # do not start it at login (login on: start it; login alone says which)
+glyd tray                                      # an icon in the menu bar or the system tray for all of this
 ```
+
+`http://127.0.0.1:11434/chat` is a chat page over every model that is downloaded: the one chosen there is loaded as its first message is sent
+(`?model=NAME` in the address chooses one). [The icon in the menu bar](tray.md) opens it.
 
 The service is a supervisor: each model is a `glyd serve` of its own on a loopback port, so a model has the server's behaviour as it is (constrained decoding, tools, the
 kept KV cache) and leaves the GPU by its program ending, which frees all of its memory. The service passes the request through and streams the answer back.
@@ -51,6 +56,7 @@ for it under.
 [global]
 keep_alive = "10m"
 max_loaded = 2
+default_model = "granite4.2:3b"   # the model of a request that names none
 
 [model."granite4.2:3b"]
 level = "wren"            # a request for granite4.2:3b is served at wren
@@ -65,6 +71,10 @@ Each model's `glyd serve` is started with its section over `[global]`; a flag of
 `GLYD_KEEP_ALIVE=10m`, `GLYD_CONTEXT=8192`), goes over the file for every model. A key the file does not have stops the start, named; so does a model's section that its server would refuse (a chat template file that does not parse, with its line; a keep-alive that is no time). `glyd config show service`
 prints what the service would start with and where each value came from; `glyd config show serve NAME` the same for one model. `glyd service install` writes a
 `--config FILE` given to it into the unit with its whole path; the default file needs nothing. `glyd ps`, `stop` and `run` find a service whose port the file sets.
+
+`glyd config set KEY VALUE` changes one key of `[global]` and leaves the file's other lines as they are (`glyd config unset KEY` takes one out); `glyd service restart`
+starts the service again with it. A request that names no model is refused, unless `default_model` names the one it gets; `/v1/models` marks that one
+`"default": true`.
 
 ## Each model's keep-alive, loading and pins
 

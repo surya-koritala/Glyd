@@ -13,4 +13,4 @@
   (it was always null).
 - `--kv-events-zmq` and `--kv-events-replay`: a batch carries the data-parallel rank (0) after its events, as vLLM's does. Dynamo reads no batch without it.
 - JSON given as text inside a request's strings (a schema, a tool call's arguments) is counted in the memory held for requests before it is parsed.
-- `prompt_logprobs`: a token that is not among the likeliest listed has its true rank, not the least it could be.
+- `prompt_logprobs`: a token that is not among the likeliest listed has its rank among the 64 the GPU gives of a place, and past those the least it can be (65).
