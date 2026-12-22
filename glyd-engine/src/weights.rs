@@ -154,6 +154,9 @@ pub struct PackBuf {
     pub bytes: usize,
     /// The whole matrix's rows where this pack is this GPU's slice of them (src/dynamic/tp.rs: a product is gathered after it); 0: the whole matrix.
     pub tp_rows: usize,
+    /// The whole matrix's rows where this pack is this GPU's heads' rows of an attention's projection (src/dynamic/heads.rs: nothing is gathered after its
+    /// product); 0: not so.
+    pub heads_of: usize,
     _bufs: [Buf; 3],
 }
 
@@ -971,7 +974,7 @@ pub(crate) fn upload_packed(p: Packed) -> Result<PackBuf> {
         Words::Tiered { tiers, .. } => Words::Tiered { blocks: b1.ptr, block_base: b2.ptr, tiers },
         Words::Twelve { sym, .. } => Words::Twelve { exc: b1.ptr, exc_base: b2.ptr, sym },
     };
-    Ok(PackBuf { pack: Pack { data: data.ptr, words, rows: p.rows as i64, cols: p.cols as i64 }, bytes, tp_rows: 0, _bufs: [data, b1, b2] })
+    Ok(PackBuf { pack: Pack { data: data.ptr, words, rows: p.rows as i64, cols: p.cols as i64 }, bytes, tp_rows: 0, heads_of: 0, _bufs: [data, b1, b2] })
 }
 
 impl PackBuf {
@@ -1001,18 +1004,17 @@ impl PackBuf {
         Ok(out)
     }
 
-    /// The whole matrix's rows: `tp_rows` where it is a slice of them, else its own.
+    /// The whole matrix's rows: `tp_rows` where it is a slice of them, `heads_of` where it is a GPU's heads', else its own.
     pub fn whole_rows(&self) -> usize {
-        if self.tp_rows > 0 {
-            self.tp_rows
-        } else {
-            self.pack.rows as usize
+        match (self.tp_rows, self.heads_of) {
+            (0, 0) => self.pack.rows as usize,
+            (0, r) | (r, _) => r,
         }
     }
 
     /// A matrix whose bytes are elsewhere on the GPU (src/dense_ram.rs: the slot a layer in the computer's memory is copied into before it runs): its pack, no buffers of its own, no bytes counted.
     pub(crate) fn view(pack: Pack) -> Result<PackBuf> {
-        Ok(PackBuf { pack, bytes: 0, tp_rows: 0, _bufs: [Buf::new(16)?, Buf::new(16)?, Buf::new(16)?] })
+        Ok(PackBuf { pack, bytes: 0, tp_rows: 0, heads_of: 0, _bufs: [Buf::new(16)?, Buf::new(16)?, Buf::new(16)?] })
     }
 
     /// A matrix's shape and no weights (a matrix held in another format beside it, as `MoeLayer::shared8` holds the shared expert's): never multiplied by.
@@ -1027,6 +1029,7 @@ impl PackBuf {
             },
             bytes: 0,
             tp_rows: 0,
+            heads_of: 0,
             _bufs: bufs,
         })
     }

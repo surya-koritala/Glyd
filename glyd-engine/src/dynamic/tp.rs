@@ -1,7 +1,8 @@
 //! A model's layers across the GPUs of one machine, every layer on all of them (tensor-parallel): each GPU holds a slice of the rows of every big matrix (a
 //! `PackBuf` or an `ExpertStack` whose `tp_rows` is the whole matrix's rows), runs its slice's product and gathers the others' slices over the GPUs' links
-//! (kernels/tp.cu), so that every GPU has the whole output; every other operation (norms, attention, the router, the small matrices) every GPU runs itself,
-//! on the same data. Each row of a product is the same sum as on one GPU, so a model gives one GPU's digits (the products' kernels as one GPU's choose them).
+//! (kernels/tp.cu), so that every GPU has the whole output; every other operation (norms, the router, the small matrices) every GPU runs itself, on the same
+//! data. An attention whose key-value heads share out among the GPUs each runs for its own heads, their keys and values alone in its cache
+//! (src/dynamic/heads.rs); any other every GPU runs whole. Each row of a product is the same sum as on one GPU, so a model gives one GPU's digits (the products' kernels as one GPU's choose them).
 //! A split by layers (`split::Split`) has one GPU work at a time; here all of them read their weights at once.
 //!
 //! Each GPU has a thread of its own (`Tp`), its engine and its `Comm`, which the thread holds (`comm`): the products find it there, so no call between needs to
@@ -482,7 +483,7 @@ impl Comm {
 pub struct Slicer {
     pub rank: usize,
     pub n: usize,
-    min_bytes: usize,
+    pub(super) min_bytes: usize,
 }
 
 impl Slicer {
@@ -534,6 +535,9 @@ enum Cmd {
     Describe,
     /// A question of the last pass's head rows, answered on the first GPU's engine as one GPU's step answers it (`split::RowAsk`).
     Row(super::split::RowAsk),
+    /// Exact replies: whether this GPU's part is held the batched way (`Dyn::exact_part`), and the way every GPU takes (`Dyn::take_exact_part`).
+    ExactPart,
+    TakeExact(bool),
 }
 
 enum Out {
@@ -565,7 +569,7 @@ struct Worker {
 /// A model with every layer on each of `devices`, a thread each: every command goes to all of them, and the first one's answer is the model's.
 ///
 /// It holds several sequences where the scheduler asks for them (#614, `ModelStep::slots`), as a split's stages do: each GPU's engine holds each sequence's
-/// keys, values and states (`Dyn::add_seqs`; attention is not sliced, so every GPU holds them whole), a pass names its sequence (`Dyn::select`), and a
+/// keys and values (`Dyn::add_seqs`; of its own heads where they share out among the GPUs, src/dynamic/heads.rs, else whole) and its states, a pass names its sequence (`Dyn::select`), and a
 /// decode step of several sequences is a pass a sequence, every GPU running the same passes in the same order (their gathers meet), the head's row of each
 /// kept at its place among the step's rows: each sequence's reply is its reply alone.
 pub struct Tp {
@@ -639,6 +643,14 @@ impl Tp {
                             Cmd::Logprob(l) => Out::Logprob(e.logprob(l)),
                             Cmd::Describe => Out::Text(e.describe()),
                             Cmd::Row(a) => Out::Row(super::split::row_ask(&mut e, a)),
+                            Cmd::ExactPart => match e.exact_part() {
+                                Ok(b) => Out::Flag(b),
+                                Err(x) => Out::Done(Err(x)),
+                            },
+                            Cmd::TakeExact(b) => {
+                                e.take_exact_part(b);
+                                Out::Done(Ok(()))
+                            }
                         };
                         let out = match &group {
                             Some(g) => g.told(out),
@@ -713,6 +725,19 @@ impl Tp {
     fn one(&self, c: Cmd) -> Result<Out> {
         self.w[0].tx.as_ref().ok_or_else(gone)?.send(c).map_err(|_| gone())?;
         self.w[0].rx.recv().map_err(|_| gone())
+    }
+
+    /// Exact replies (`rows::exact`): refused in words where a GPU's part does not hold them, else the way every GPU takes, the same on all (every GPU holds
+    /// every layer, so the first one's answer is each one's).
+    pub(super) fn take_exact(&self) -> Result<()> {
+        if !super::rows::exact() {
+            return Ok(());
+        }
+        let batched = match self.all(|| Cmd::ExactPart)? {
+            Out::Flag(b) => b,
+            _ => return Err(gone()),
+        };
+        self.all(|| Cmd::TakeExact(batched)).map(|_| ())
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -924,17 +949,20 @@ impl Drop for Tp {
     }
 }
 
-/// `tpcheck DIR [--tp 0,0] [--collectives nccl] [--split CUT] [--tokens 24] [--chunk 64] [--ctx 1024] [--users N]` (development): the model of `dir` on the first GPU of `--tp` alone and then with every
+/// `tpcheck DIR [--tp 0,0] [--collectives nccl] [--split CUT] [--tokens 24] [--chunk 64] [--ctx 1024] [--users N] [--exact]` (development): the model of `dir` on the first GPU of `--tp` alone and then with every
 /// layer across the GPUs of `--tp` (with `--split`: its layers cut at CUT into two stages on the first two GPUs of `--tp`, the slots a cut hands over between them),
 /// the same tokens through both (a decode step a token, then the whole list as a prompt in chunks): their logits compared value for value. Across the GPUs, a run
 /// that gathered nothing fails (no matrix of the model was sliced: a small model's are where GLYD_TP_MIN_MB=0); GLYD_TP_HOST=1 gathers through the computer's
 /// memory, as GPUs with no peer access do. `--users N`: N prompts at once through the scheduler across the GPUs, each reply its reply alone there (and how many are the one-GPU reply).
+/// `--exact`: with exact replies (`rows::exact`), whose products are cut by the matrices' shapes alone: every reply is then to be the one-GPU reply.
 #[cfg(feature = "dev")]
 pub fn check(a: &crate::args::Args) -> Result<()> {
     use super::split::{config_num, open, open_tp, tp_args, Run};
     let dir = std::path::Path::new(a.need(1, "DIR")?);
     let gpus = tp_args(a)?.unwrap_or_else(|| vec![0, 0]);
     crate::nccl::ask(a).map_err(|r| Error(r.what))?;
+    let exact = a.has("exact");
+    super::set_exact(exact);
     let n: usize = a.num("tokens", 24)?;
     let o = Opts { ctx: a.num("ctx", 1024)?, chunk: a.num("chunk", 64)?, graph: !a.has("no-graph"), device: gpus[0], layout: a.layout()? };
     let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
@@ -957,6 +985,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     };
     let want = {
         let mut one = open(dir, &o, &[], &[gpus[0]])?;
+        one.take_exact()?;
         println!("one GPU: {}", one.describe());
         run(&mut one)?
     };
@@ -965,6 +994,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         Some(c) => open(dir, &o, &[c.parse().map_err(|_| Error(format!("--split {c}: a layer")))?], &[gpus[0], *gpus.get(1).unwrap_or(&gpus[0])])?,
         None => open_tp(dir, &o, &gpus)?,
     };
+    tp.take_exact()?;
     println!("{}", tp.describe());
     let g0 = GATHERS.load(std::sync::atomic::Ordering::Relaxed);
     let got = run(&mut tp)?;
@@ -1013,10 +1043,29 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         println!(
             "{} {users} prompts at once through the scheduler with the layers across the GPUs ({held} sequences held at once): {same} of {users} replies each \
              prompt's reply alone across the GPUs, token for token; {lone} of {users} of those the one-GPU reply",
-            if same == users && held == users { "PASS" } else { "FAIL" }
+            if same == users && held == users && (!exact || lone == users) { "PASS" } else { "FAIL" }
         );
         if held != users {
             return err(format!("the GPUs held {held} sequences, where {users} were asked for"));
+        }
+        if exact && lone < users {
+            let i = (0..users).find(|&i| one[i] != alone[i]).unwrap_or(0);
+            // (the same prompt outside the scheduler, on one GPU: which of the two the odd one is)
+            let mut e = open(dir, &o, &[], &[gpus[0]])?;
+            e.take_exact()?;
+            let mut t = e.prefill(&prompts[i])?.token;
+            let mut direct = vec![t];
+            while direct.len() < one[i].len() {
+                t = e.step(t)?.token;
+                direct.push(t);
+            }
+            return err(format!(
+                "exact replies: {} of {users} replies across the GPUs are not the one-GPU reply; prompt {i} of {} tokens: one GPU {:?}, across the GPUs {:?}, one GPU outside the scheduler {direct:?}",
+                users - lone,
+                prompts[i].len(),
+                one[i],
+                alone[i]
+            ));
         }
         if same < users {
             let first = (0..users).find(|&i| alone[i] != together[i]).unwrap_or(0);
