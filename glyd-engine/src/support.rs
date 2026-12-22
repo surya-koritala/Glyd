@@ -1092,8 +1092,8 @@ pub fn check_in(c: &ModelConfig, model: &str, name: &str, level: &str) -> Result
 pub fn machine(m: &Machine) -> Option<Refusal> {
     let d = crate::plan::first_most(&m.devices, |d| (d.free, std::cmp::Reverse(d.name.len())))?;
     match d.vendor {
-        // (the build for AMD's GPUs: what it does not run of them the load refuses, by the waves the runtime says: vendor::takes)
-        Vendor::Amd if crate::vendor::AMD => return None,
+        // (a program with kernels for AMD's GPUs: what it does not run of them the load refuses, by the packages it has and the waves the runtime says)
+        Vendor::Amd if crate::backend::makes(Vendor::Amd) => return None,
         Vendor::Amd => {
             return Some(Refusal::unsupported(
                 format!("{}: AMD GPUs run in development builds only (GLYD_HIP=1)", d.name),

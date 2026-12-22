@@ -6,7 +6,7 @@ use crate::plan::Vendor;
 use std::ffi::{c_int, c_uint, c_void};
 use std::sync::OnceLock;
 
-/// Whose GPUs the build runs on.
+/// Whose GPUs these are.
 pub const VENDOR: Vendor = Vendor::Nvidia;
 /// The kernels the build carries, as /v1/glyd/info has them: for a CUDA 12 driver, or a newer one (build.rs).
 pub const KERNELS: &str = if crate::machine::KERNELS12 { "cuda12" } else { "cuda" };
@@ -199,7 +199,7 @@ pub unsafe fn launch_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32,
 }
 
 /// cuda.h's CUlaunchConfig and CUlaunchAttribute (one: the cluster's dimension, CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION 4), as cuLaunchKernelEx and
-/// cuOccupancyMaxActiveClusters take them (NVIDIA's alone: an AMD build launches no cluster).
+/// cuOccupancyMaxActiveClusters take them.
 #[repr(C)]
 struct LaunchConfig {
     grid: [u32; 3],
@@ -221,6 +221,17 @@ fn cluster_config(grid: u32, threads: u32, smem: u32, cluster: u32, s: Stream, a
     *attr = LaunchAttribute { id: 4, _pad: 0, value: [0; 16] };
     attr.value[..3].copy_from_slice(&[cluster, 1, 1]);
     LaunchConfig { grid: [grid, 1, 1], block: [threads, 1, 1], smem, stream: s, attrs: attr, num_attrs: 1 }
+}
+
+/// (Where the driver shares no memory between processes, `SHARES`: nothing asks.)
+#[cfg(not(target_os = "linux"))]
+pub fn ipc_handle(_: u64) -> Result<String> {
+    crate::ffi::err("GPU memory is shared between processes on Linux alone")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn ipc_open(_: &str) -> Result<u64> {
+    crate::ffi::err("GPU memory is shared between processes on Linux alone")
 }
 
 #[cfg(test)]

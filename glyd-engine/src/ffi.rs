@@ -319,11 +319,11 @@ table! {
 pub fn driver() -> Result<&'static Driver> {
     static D: OnceLock<std::result::Result<Driver, (Kind, String)>> = OnceLock::new();
     D.get_or_init(|| {
-        let d = crate::vendor::driver().map_err(|e| (Kind::NoDriver, e))?;
+        let d = (crate::vendor::here().driver)().map_err(|e| (Kind::NoDriver, e))?;
         // SAFETY: no pointers.
         match unsafe { (d.cuInit)(0) } {
             0 => Ok(d),
-            s => Err((Kind::of_status(s), crate::vendor::init_words(s))),
+            s => Err((Kind::of_status(s), (crate::vendor::here().init_words)(s))),
         }
     })
     .as_ref()
@@ -445,7 +445,7 @@ table! {
 /// from; what the loader said of each place where there is none.
 pub fn nccl() -> std::result::Result<(NcclApi, String), String> {
     let mut said = Vec::new();
-    for t in crate::tune!("GLYD_NCCL").into_iter().chain([crate::vendor::NCCL.to_string()]) {
+    for t in crate::tune!("GLYD_NCCL").into_iter().chain([crate::vendor::here().nccl.to_string()]) {
         // SAFETY: NCCL's functions of these names have these signatures (nccl.h, NCCL 2; rccl.h).
         match dl::open(&t).and_then(|h| unsafe { NcclApi::resolve(h) }.map_err(|e| format!("{t}: {e}"))) {
             Ok(api) => return Ok((api, t)),
@@ -474,7 +474,7 @@ impl Blas {
     fn candidates() -> Vec<String> {
         let mut tries: Vec<String> = Vec::new();
         // (an AMD build has no cuBLAS: a decoded matrix's product is the library's or the engine's own)
-        if !crate::vendor::BLAS || crate::tune!("GLYD_ENGINE_BLAS").is_some_and(|v| v == "off") {
+        if !crate::vendor::here().blas || crate::tune!("GLYD_ENGINE_BLAS").is_some_and(|v| v == "off") {
             return tries;
         }
         if let Some(p) = crate::tune!("GLYD_CUBLAS") {

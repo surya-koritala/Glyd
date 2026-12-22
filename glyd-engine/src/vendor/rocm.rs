@@ -1,10 +1,9 @@
-//! AMD's side of `vendor`: HIP's runtime behind the driver's table, and what the kernels of an AMD build are.
+//! AMD's side of `vendor`: HIP's runtime behind the driver's table, and what the engine's kernels are on AMD's GPUs (build.rs, GLYD_HIP: made by hipcc).
 //!
-//! AMD GPUs: a build with GLYD_HIP=1 (build.rs: the kernels by hipcc, cfg `glyd_hip`) takes the driver's table from HIP's runtime, libamdhip64, whose functions take
-//! the driver API's calls with the same arguments and flags (the numbers of the flags the engine passes are the same in HIP: a non-blocking stream 1, a relaxed capture 2,
+//! The driver's table is HIP's runtime, libamdhip64, whose functions take the driver API's calls with the same arguments and flags (the numbers of the flags the engine passes are the same in HIP: a non-blocking stream 1, a relaxed capture 2,
 //! portable pinned memory 1, mapped 2, an event without timing 2, an external record 1, "not ready" 600). Two calls differ: a device's attributes go by HIP's numbers, and a kernel
 //! needs no opt-in for its dynamic shared memory (a block takes up to the device's 64 KiB, RDNA 3 and 4; a launch asking more fails there).
-//! The choice is the build's, not the machine's: a binary holds one vendor's kernels, so the other vendor's runtime could not run it anyway, and the CUDA build stays as it was.
+//! The runtime is the computer's own (the `hip-runtime-amd` package of ROCm 6.4 or later), as NVIDIA's driver is: a package of kernels is data and brings no library.
 
 use crate::device::TensorMap;
 use crate::ffi::{dl, err, CuFunction, Driver, Result, Stream};
@@ -12,9 +11,9 @@ use crate::plan::Vendor;
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 
-/// Whose GPUs the build runs on.
+/// Whose GPUs these are.
 pub const VENDOR: Vendor = Vendor::Amd;
-/// The kernels the build carries, as /v1/glyd/info has them: AMD's code objects.
+/// The kernels, as /v1/glyd/info has them: AMD's code objects.
 pub const KERNELS: &str = "hip";
 /// The most shared memory a block has: RDNA's 64 KiB, on every GPU the kernels are written for.
 pub const BLOCK_MEMORY: Option<u32> = Some(64 << 10);
@@ -47,7 +46,7 @@ pub fn init_words(status: c_int) -> String {
 }
 
 /// Whether the kernels are written for GPU `dev`, `name`; the reason they are not: a wave is a warp of 32 lanes (RDNA 3 and 4 in wave32) or two of them (CDNA 3
-/// and 4, whose waves have 64; gpu/hip.h). Whether this build has the GPU's machine code the runtime says as it loads the kernels.
+/// and 4, whose waves have 64; gpu/hip.h). Whether there is machine code for the GPU its packages say (src/backend.rs).
 pub fn takes(name: &str, dev: i32) -> Result<()> {
     use crate::device::{Attr, CudaDevice, Device};
     let lanes = CudaDevice::attribute(dev, Attr::WarpSize)?;
@@ -64,7 +63,7 @@ pub fn shared_pool(total: u64, at: Option<&str>) -> crate::shared::Pool {
 
 /// `Device::tensor_map`.
 pub fn tensor_map(_: u64, _: (u64, u64, u64), _: (u32, u32)) -> Result<TensorMap> {
-    err("tensor maps are Hopper's: not in an AMD build")
+    err("tensor maps are Hopper's: not on AMD's GPUs")
 }
 
 /// `Device::max_clusters`.
@@ -72,7 +71,7 @@ pub fn tensor_map(_: u64, _: (u64, u64, u64), _: (u32, u32)) -> Result<TensorMap
 /// # Safety
 /// As there.
 pub unsafe fn max_clusters(_: CuFunction, _: u32, _: u32, _: u32, _: u32) -> Result<i32> {
-    err("clusters are Hopper's: not in an AMD build")
+    err("clusters are Hopper's: not on AMD's GPUs")
 }
 
 /// `Device::launch_clusters`.
@@ -80,23 +79,26 @@ pub unsafe fn max_clusters(_: CuFunction, _: u32, _: u32, _: u32, _: u32) -> Res
 /// # Safety
 /// As there.
 pub unsafe fn launch_clusters(_: CuFunction, _: u32, _: u32, _: u32, _: u32, _: Stream, _: &mut [*mut c_void]) -> Result<()> {
-    err("clusters are Hopper's: not in an AMD build")
+    err("clusters are Hopper's: not on AMD's GPUs")
 }
 
 /// The handle of an allocation, for another process: not asked of HIP yet (`SHARES`).
 pub fn ipc_handle(_: u64) -> Result<String> {
-    err("GPU memory is not shared between processes in an AMD build")
+    err("GPU memory is not shared between processes on AMD's GPUs")
 }
 
 /// Another process's allocation, by its handle: as `ipc_handle`.
 pub fn ipc_open(_: &str) -> Result<u64> {
-    err("GPU memory is not shared between processes in an AMD build")
+    err("GPU memory is not shared between processes on AMD's GPUs")
 }
 
 #[cfg(unix)]
 const LIBS: [&str; 2] = ["libamdhip64.so.7", "libamdhip64.so.6"];
 #[cfg(windows)]
 const LIBS: [&str; 2] = ["amdhip64_7.dll", "amdhip64_6.dll"];
+// (WebAssembly, the guide's calculator: it loads no library)
+#[cfg(not(any(unix, windows)))]
+const LIBS: [&str; 2] = ["libamdhip64", "libamdhip64"];
 
 /// The driver table's functions by HIP's names (ROCm 6.4 on: hipEventRecordWithFlags), all but the two adapters' below.
 const NAMES: [(&str, &str); 55] = [

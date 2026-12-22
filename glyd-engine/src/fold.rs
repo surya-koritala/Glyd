@@ -1313,7 +1313,7 @@ unsafe fn mid12_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_by
 /// Whether this GPU takes Hopper's kernels (compute capability 9.0: the fatbin's sm_90a code; wg_device).
 fn hopper_gpu() -> Result<bool> {
     let dev = D::current_device()?;
-    Ok(crate::vendor::like((D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?)) == (9, 0))
+    Ok((crate::vendor::here().like)((D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?)) == (9, 0))
 }
 
 /// Hopper's kernels' shapes (Tma12, TmaT, Wgp12, Wm12 in gpu/glyd_gpu_kernels.h, read by a host compiler): threads and shared memory.
@@ -2437,7 +2437,7 @@ fn leaked(name: String) -> &'static str {
 /// architecture (8.0).
 fn moe_gpu() -> Result<(bool, bool, bool)> {
     let dev = D::current_device()?;
-    let (major, minor) = crate::vendor::like((D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?));
+    let (major, minor) = (crate::vendor::here().like)((D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?));
     let hbm = minor == 0 && (8..=10).contains(&major);
     let h100 = (major, minor) == (9, 0) && name_words(&D::name(dev)?).contains(&("h100", true));
     Ok((hbm, h100, (major, minor) == (8, 0)))

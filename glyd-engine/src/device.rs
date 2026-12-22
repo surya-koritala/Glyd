@@ -340,7 +340,7 @@ impl Device for CudaDevice {
     }
 
     fn peer_atomics(a: i32, b: i32) -> Result<bool> {
-        let what = crate::vendor::P2P_ATOMICS;
+        let what = crate::vendor::here().p2p_atomics;
         let mut can = 0;
         // SAFETY: a host out-pointer.
         unsafe { cu("cuDeviceGetP2PAttribute", (driver()?.cuDeviceGetP2PAttribute)(&mut can, what, a, b))? };
@@ -649,17 +649,17 @@ impl Device for CudaDevice {
     }
 
     fn tensor_map(base: u64, extent: (u64, u64, u64), tile: (u32, u32)) -> Result<TensorMap> {
-        crate::vendor::tensor_map(base, extent, tile)
+        (crate::vendor::here().tensor_map)(base, extent, tile)
     }
 
     unsafe fn max_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32, cluster: u32) -> Result<i32> {
         // SAFETY: the caller's function (its contract).
-        unsafe { crate::vendor::max_clusters(f, grid, threads, smem, cluster) }
+        unsafe { (crate::vendor::here().max_clusters)(f, grid, threads, smem, cluster) }
     }
 
     unsafe fn launch_clusters(f: CuFunction, grid: u32, threads: u32, smem: u32, cluster: u32, s: Stream, args: &mut [*mut c_void]) -> Result<()> {
         // SAFETY: the caller's arguments (its contract).
-        unsafe { crate::vendor::launch_clusters(f, grid, threads, smem, cluster, s, args) }
+        unsafe { (crate::vendor::here().launch_clusters)(f, grid, threads, smem, cluster, s, args) }
     }
 }
 
