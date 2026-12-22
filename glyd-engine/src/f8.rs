@@ -19,6 +19,9 @@ pub struct F8Mat {
     /// The whole matrix's rows (of an expert's, for a stack) where this one holds this GPU's slice of them (src/dynamic/tp.rs: a product is gathered after
     /// it); 0: the whole.
     pub tp_rows: usize,
+    /// The whole matrix's rows where this one holds this GPU's heads' rows of an attention's projection (src/dynamic/heads.rs: nothing is gathered after its
+    /// product); 0: not so.
+    pub heads_of: usize,
     /// Where the matrix is the expert cache's places for a stack's experts (`F8Places::places`, R12): an expert's rows and patches, each place's var words.
     pub place: Option<F8Place>,
 }
@@ -30,6 +33,9 @@ pub struct F8Place {
     pub patches: usize,
     pub var_words: usize,
 }
+
+/// Rows (and columns) of a block of the format: a slice of a matrix's rows is whole ones.
+pub const BLOCK: usize = 128;
 
 /// Rows a product takes a call.
 const ROWS: usize = 64;
@@ -82,7 +88,7 @@ impl F8Mat {
         dev.sync()?;
         let scale = upload_bytes(as_bytes(scales))?;
         let bytes = core.bytes + heads.bytes + var.bytes + scale.bytes;
-        Ok(F8Mat { h, core, heads, var, scale, n, k, bytes, tp_rows: 0, place: None })
+        Ok(F8Mat { h, core, heads, var, scale, n, k, bytes, tp_rows: 0, heads_of: 0, place: None })
     }
 
     /// The experts' product: this matrix the stack of `experts` matrices [n / experts, k], each pair of `plan` (pairs `t k`, `t` tokens of `k` choices, t at most 64) times its expert's into its row of
@@ -165,12 +171,11 @@ impl F8Mat {
         Ok((core, heads, var, scale))
     }
 
-    /// The whole matrix's rows: `tp_rows` where it is a slice of them, else its own.
+    /// The whole matrix's rows: `tp_rows` where it is a slice of them, `heads_of` where it is a GPU's heads', else its own.
     pub fn whole_n(&self) -> usize {
-        if self.tp_rows > 0 {
-            self.tp_rows
-        } else {
-            self.n
+        match (self.tp_rows, self.heads_of) {
+            (0, 0) => self.n,
+            (0, r) | (r, _) => r,
         }
     }
 
@@ -398,7 +403,7 @@ impl F8Places {
         let (core, heads, var, scale) = (Buf::new(slots * c)?, Buf::zeroed(slots * hd)?, Buf::zeroed(slots * v + 32)?, Buf::new(slots * s)?);
         let bytes = core.bytes + heads.bytes + var.bytes + scale.bytes;
         let place = Some(F8Place { rows: self.rows, patches: self.patches, var_words: self.var_words });
-        Ok(F8Mat { h: self.h, core, heads, var, scale, n: slots * self.rows, k: self.k, bytes, tp_rows: 0, place })
+        Ok(F8Mat { h: self.h, core, heads, var, scale, n: slots * self.rows, k: self.k, bytes, tp_rows: 0, heads_of: 0, place })
     }
 
     /// The two packs of the store for these experts and their places `m` (`places`): the core and the var, the heads and the scales.

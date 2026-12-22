@@ -383,7 +383,7 @@ fn step(cfg: &ModelConfig, ts: &[(String, String, Vec<u64>, u64)], n: usize, bf1
         }
     }
     s.products = every.len();
-    // attention's reads a token (every GPU its own: attention is not sliced): the cache at `pos` and the linear attention's states, read and written
+    // attention's reads a token (every GPU its own: a latent attention, a compressed one and a linear one are not cut by heads): the cache at `pos` and the linear attention's states, read and written
     let mt = cfg.text_type.as_str();
     if let Some(la) = cfg.text.get("linear_attn_config") {
         let full = la.get("full_attn_layers").and_then(u64s).map_or(0, |v| v.len());

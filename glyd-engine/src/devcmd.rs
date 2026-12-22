@@ -118,7 +118,7 @@
 //!                                                             --chain: each layer from the residual the executor's layer before it left; --sequence: the same on one sequence's rows (the logits cases'
 //!                                                             tokens), and each layer's residual against the reference's own run of them
 //!   glyd-engine kv12check [--dir DIR] [--case gemma4] [--level L] [--positions N] [--prompts K] [--prompt-tokens P] [--new T]   a model the executor runs (the case's random one, or DIR's) in bf16 pages and in the lossless 12-bit ones: the same bits (src/dynamic/kvpages.rs)
-//!   glyd-engine tpcheck DIR [--tp 0,0] [--split CUT] [--tokens 24] [--chunk 64] [--ctx 1024]   the model of DIR on one GPU, then with every layer across the GPUs of --tp (src/dynamic/tp.rs)
+//!   glyd-engine tpcheck DIR [--tp 0,0] [--split CUT] [--tokens 24] [--chunk 64] [--ctx 1024] [--users N] [--exact]   the model of DIR on one GPU, then with every layer across the GPUs of --tp (src/dynamic/tp.rs)
 //!   glyd-engine plancheck [--models M,M,...] [--loads 1k:1,4k:1,8k:1,1k:8] [--users 8] [--ctx N] [--runs 3] [--out DIR] [--records FILE] [--predict-only]   the planner against what this machine measures (src/plancheck.rs)
 //!   glyd-engine ship MODEL LEVEL DIR [--steps fetch,pack,draft,verify,measure,quality,card,upload] [--usage FILE] [--repo glyd/NAME]   a Hugging Face model to its Glyd repo; a lossy pack is uploaded only with a quality card that says publish (src/ship.rs)
 //!

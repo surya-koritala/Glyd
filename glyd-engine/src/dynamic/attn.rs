@@ -48,9 +48,18 @@ pub(super) struct LibDecode {
 }
 
 impl LibDecode {
-    /// For the description's attention layers (`ops`) on `rows` rows a pass at most, `drows` a decode call, a context of `ctx`; None where none takes it. The plan's
+    /// For the description's attention layers held here (`ops`, of the model's `all`) on `rows` rows a pass at most, `drows` a decode call, a context of
+    /// `ctx`; None where none takes it. The parts a head's keys are cut into are the whole model's (`AttnOp::kv_heads` of every layer): a GPU that holds some
+    /// of the layers, or some of their heads, gives the bits of one that holds them all. The plan's
     /// floor is set (the 12-bit pages' DECODE_FLOOR) where GLYD_KV_FLOOR does not set it.
-    pub fn new<'a>(lib: &crate::ffi::Lib, ops: impl Iterator<Item = &'a AttnOp>, rows: usize, drows: usize, ctx: usize) -> Result<Option<LibDecode>> {
+    pub fn new<'a>(
+        lib: &crate::ffi::Lib,
+        ops: impl Iterator<Item = &'a AttnOp>,
+        all: impl Iterator<Item = &'a AttnOp>,
+        rows: usize,
+        drows: usize,
+        ctx: usize,
+    ) -> Result<Option<LibDecode>> {
         let (mut heads, mut g, mut d, mut parts, mut kinds) = (0, 0, 0, 0, Vec::new());
         for a in ops.filter(|a| a.lib_decode()) {
             let p = a.dparts();
@@ -65,7 +74,8 @@ impl LibDecode {
         if std::env::var_os("GLYD_KV_FLOOR").is_none() {
             lib.kv_floor_set(super::kvpages::DECODE_FLOOR)?;
         }
-        let splits = lib.kv_decode_splits(1, heads as i64, ctx.div_ceil(16) as i64)?;
+        let of_all = all.filter(|a| a.lib_decode()).map(AttnOp::kv_heads).fold(heads, usize::max);
+        let splits = lib.kv_decode_splits(1, of_all as i64, ctx.div_ceil(16) as i64)?;
         let ws = crate::dev::Buf::zeroed(lib.kv_decode_workspace((drows * parts) as i64, heads as i64, g as i64, d as i64, splits)?)?;
         let lens = kinds.iter().map(|k| crate::dev::Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
         let first = kinds.iter().map(|k| crate::dev::Buf::new(4 * rows * k.1)).collect::<Result<_>>()?;
@@ -238,6 +248,8 @@ pub struct AttnOp {
     /// warp kernels' window centred on the row's position (kernels/attn.cu `AttnArgs::two`); a pass that reads in order has no key after a row, and the
     /// window is the plain one. False elsewhere.
     pub two_sided: bool,
+    /// The GPUs the attention's heads are shared out among, `nq` and `nk` those of one of them (`heads::by_heads`); 1: every head is here.
+    pub spread: usize,
 }
 
 /// Relative-position logits as an attention operation reads them (`AttnOp::rel`): the query's mix at column `off` of the projection's row, `dim` values a head,
@@ -306,6 +318,9 @@ impl std::fmt::Debug for AttnOp {
         }
         if self.two_sided {
             s.field("two_sided", &self.two_sided);
+        }
+        if self.spread != 1 {
+            s.field("spread", &self.spread);
         }
         s.finish()
     }
@@ -479,6 +494,7 @@ impl AttnOp {
             prompt_kept: None,
             dash: None,
             two_sided: a.two_sided,
+            spread: 1,
         })
     }
 
@@ -759,7 +775,12 @@ impl AttnOp {
     /// (its query heads in calls of 8), no soft-cap; the shapes the 12-bit pages take.
     pub(crate) fn lib_decode(&self) -> bool {
         let g = self.nq / self.nk;
-        self.d % 128 == 0 && self.d <= 512 && self.d != 384 && (g <= MAX_DG || (self.nk == 1 && g % MAX_DG == 0)) && self.softcap == 0.0 && !self.warp_only()
+        self.d % 128 == 0
+            && self.d <= 512
+            && self.d != 384
+            && (g <= MAX_DG || (self.kv_heads() == 1 && g % MAX_DG == 0))
+            && self.softcap == 0.0
+            && !self.warp_only()
     }
 
     /// Whether this attention runs on the kind's warp kernel (a prompt chunk) and its parts kernel with their merge (a decode row) alone: one with sinks, which
@@ -781,6 +802,12 @@ impl AttnOp {
     /// The decode's calls a row's query heads take (8 at most each).
     pub(crate) fn dparts(&self) -> usize {
         (self.nq / self.nk).div_ceil(MAX_DG)
+    }
+
+    /// The layer's key-value heads on every GPU they are shared out among: what a kernel, or the parts it cuts a head's keys into, is chosen by, so that a
+    /// GPU which holds some of the heads adds their keys as one that holds them all does.
+    pub(crate) fn kv_heads(&self) -> usize {
+        self.nk * self.spread
     }
 
     /// The q and k norms' small tensors, where they have weights.
