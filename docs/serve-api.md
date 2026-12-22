@@ -411,6 +411,8 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /chat_tokenize` | yes | TGI's: a chat request's prompt as the template wrote it (`templated_text`) and its tokens (`tokenize_response`: each one's `id`, its `text` and the bytes of `templated_text` it stands for, `start` and `stop`; a prompt with images has each token's `text` empty and its range 0, as TGI's are where it has none) |
 | `POST /parse_function_call` | yes | SGLang's: `text`, a reply as the model would write it, read for its tool calls as the server reads the model's replies (its tokens, its family's reader, its row of the table of parsers; Tool calls and thinking by family). `normal_text` is the text the calls leave, `calls` each call's `tool_index` (its tool's place in `tools`, -1 where the request lists none of its name), `name` and `parameters` (its arguments as JSON text). The model's own row reads it: a `tool_call_parser` named is not looked up |
 | `POST /separate_reasoning` | yes | SGLang's: `text` split into its thinking and its answer by the model's own marks: `reasoning_text` and `text`; with `return_blocks: true` also `reasoning_blocks`, `text_blocks` and `blocks` (`type` `reasoning` or `text`). A text that closes its thinking before it opens one began inside it (a template that opens the thinking in the prompt). A `reasoning_parser` named is not looked up |
+| `POST /v1/glyd/sleep`, `POST /v1/glyd/wake` | the account's secret, from this computer | the GPU memory given back while the server listens on, and taken again: see The server's sleep. vLLM's `/sleep`, `/wake_up` and `/release_kv_cache_memory` and SGLang's `/release_memory_occupation` and `/resume_memory_occupation` are the same |
+| `GET /is_sleeping` | yes | vLLM's: `{"is_sleeping": true}` or `false` |
 | `POST /abort_request` | yes | SGLang's: `rid` (a request's id, or a list of them) asks those requests to end, as a cancel does; with no `rid`, or `abort_all: true`, every request. 200 `{"aborted": N}` (an id no request has is 0, as SGLang answers 200); see A request by its id |
 
 A method an API path does not take is 405 (the health, readiness, metrics, stats and events paths answer 404 to it), a path there is not 404.
@@ -419,8 +421,7 @@ A route another server has and Glyd will not is 501, behind the key as the API i
 `glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): raw pooling and generative scoring
 (`/embeddings`, `/pooling`, `/encode`, `/generative_scoring`, `/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters
 given as tensors in a request (SGLang's `/load_lora_adapter_from_tensors`: an adapter is loaded by name from `--lora-dir`, see LoRA adapters), weight
-updates, sleep and memory release (`/update_weights...`, `/sleep`, `/wake_up`,
-`/is_sleeping`, `/release_memory...`, `/resume_memory...`, `/checkpoint/...`); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
+updates (`/update_weights...`, `/checkpoint/...`; for the memory, see The server's sleep: `/release_memory` and `/resume_memory` are not among its names); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
 `/reset_encoder_cache`, `/flush_cache`); sessions (`/open_session`, `/close_session`); pausing (`/pause_generation`, `/continue_generation`, `/pause`,
 `/resume`); profiling (`/start_profile`, `/stop_profile`); render (`/v1/chat/completions/render`, `/v1/completions/render`, `/v1/messages/render`,
 `/v1/responses/render`); native generate routes (`/generate`, `/generate_stream`, `/inference/v1/generate`); Vertex AI (`/vertex`, `/vertex_generate`), unless its routes are on (Managed platforms, below);
@@ -1123,6 +1124,7 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `memory.pressure.taken_bytes` | 15 |
 | `memory.pressure.words` | 15 |
 | `memory.scratch_bytes` | 1 |
+| `memory.sleep` | after 21 |
 | `memory.state_bytes` | 1 |
 | `memory.weights_bytes` | 1 |
 | `modalities.audio` | after 21 |
@@ -2262,6 +2264,43 @@ from the reply alone at a near tie (Exact replies, below); with `--exact-replies
 step, and its reply is the reply alone. The places are not the cause: they send no request back.
 
 The server's `state` stays `ready` throughout: a step without memory is not a failure of the engine (a lost GPU context still is).
+
+### The server's sleep
+
+A server nobody asks can give its GPU memory back and stay up: it listens on, and the next request finds the model there again. Two levels:
+
+| level | leaves the GPU | stays | the wake |
+| --- | --- | --- | --- |
+| 1 | the KV cache | the weights | the cache is made again |
+| 2 | the KV cache and the weights: the whole engine | nothing but what the driver keeps for a process (about 250 MiB) | the model is loaded again, from its files in the computer's memory where they are held |
+
+At level 2 the model's compressed files are held in the computer's memory where it has room for them and 2 GiB more; otherwise the server says so, and
+loads from the disk when it wakes. At both, the conversations' KV blocks go to the host tier of KV pages first (The host tier of KV pages, above) where it is on: a
+conversation that comes back after the wake goes on from them, as many as the tier has room for. No reply depends on a sleep.
+
+It sleeps:
+
+- by itself, with `--sleep-idle-seconds N` (llama.cpp's flag; off unless it is given): once no request has run or waited for N seconds, at `--sleep-level` (2 unless
+  it is given);
+- when it is told to: `POST /v1/glyd/sleep` with `{"level": 1}` or `{"level": 2}` (2 where none is given), the level in the body or the query. `mode` is vLLM's: `wait` (the
+  default: what runs ends first) or `abort` (it is cancelled). The answer comes once the server sleeps.
+
+It wakes at `POST /v1/glyd/wake`, or by itself at the next request that needs the model. The requests that ask how the server stands (`/health`, `/ready`, `/metrics`,
+`/v1/models`, `/props`, `/v1/glyd/info`, `/is_sleeping`) neither wake it nor count as use, and `/health` and `/ready` stay 200 while it sleeps. A request that finds the GPU's
+memory taken by another program is answered 503 with `Retry-After`; the server sleeps on, and the next request tries again.
+
+The other servers' names do the same: vLLM's `/sleep?level=1` and `/sleep?level=2` are both level 2 here (both free the weights; vLLM's
+level 2 forgets them, and here they are the model's files), its `/release_kv_cache_memory` is level 1, `/wake_up` is the wake; level 0 and `mode=keep` are refused (400).
+SGLang's `/release_memory_occupation` is level 2, or level 1 with `"tags": ["kv_cache"]`, and `/resume_memory_occupation` is the wake.
+
+These requests change what the computer holds, so they are the account's own, as an adapter's load is: from this computer's address, with the account's secret in
+`X-Glyd-Auth` ([how it is made](service.md); the path signed is the one sent, its query with it). A client of another server's adds that header. A server with `--lora-dir` or `--with` keeps its weights on the GPU and sleeps at level 1 only (level 2 is refused, 409); an engine
+whose cache is not made another size (`cache_planned_bytes` 0 in `/v1/glyd/info`) does not sleep at level 1 (409).
+
+`memory.sleep` in `/v1/glyd/info` says how it stands: `is_sleeping`, `level`, `seconds`, `gpu_bytes_given_back`, `host_bytes_held`, `sleeps`, `wakes`, `last_wake_seconds`,
+`last_wake_failed` (why the last wake did not end awake) and `after_idle` (the flags). `/props` says `is_sleeping`, as llama.cpp's does; `/metrics` has `glyd_sleep_level`,
+`glyd_sleeps_total`, `glyd_wakes_total` and `glyd_last_wake_seconds`. `glyd service` puts models to sleep by its own flag ([its page](service.md#models-that-sleep)): it ends
+the model's server, so that nothing of it stays on the GPU.
 
 ### Requests at once and the prompt cache on a Mac (the Metal backend)
 
