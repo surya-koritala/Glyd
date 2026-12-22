@@ -505,6 +505,58 @@ fn deepseek_v41_flash_plans_on_eight_h100s() {
     assert!(!cut(20).is_some_and(|w| w.contains("compressed part")), "{:?}", cut(20));
 }
 
+/// A cluster's machines each keep the experts of their own layers in their own memory (#194): DeepSeek-V4-Flash's 137 GiB of experts over two machines of 120
+/// GiB free, where one computer of 120 GiB holds them on no number of GPUs; a machine of less memory is given fewer layers; memories that do not hold them,
+/// each its own layers', are refused with what they hold.
+#[test]
+fn a_clusters_machines_keep_the_experts_of_their_own_layers() {
+    let (text, table) = recorded_release("DeepSeek-V4-Flash-0731");
+    let name = "DeepSeek-V4-Flash-0731";
+    let plan = |rams: &[u64], own: bool| {
+        let gpus: Vec<serde_json::Value> = rams
+            .iter()
+            .map(|r| {
+                let mut g = serde_json::json!({"name": "NVIDIA L4", "vendor": "nvidia", "cc": [8, 9], "total_gib": 22.5, "free_gib": 22.0, "cublas": true});
+                if own {
+                    g["ram_free_gib"] = (*r).into();
+                }
+                g
+            })
+            .collect();
+        let m = Machine::from_json(&serde_json::json!({"name": "c", "peer": false, "ram_free_gib": rams.iter().min(), "gpus": gpus}).to_string()).unwrap();
+        let devs: Vec<Target> = m.devices.iter().enumerate().map(|(i, d)| Target::of(d, i as i32, Some(m.ram_free))).collect();
+        sizing::size_dynamic(
+            &args(&["serve", name, "--context", "4096", "--users", "1"]),
+            name,
+            &table,
+            None,
+            &mc(&text),
+            "DeepSeek-V4",
+            &devs,
+            Some(m.ram_free),
+            &|_| false,
+        )
+    };
+    let within = |rams: &[u64]| {
+        let p = plan(rams, true).unwrap_or_else(|r| panic!("{rams:?}: {r:?}"));
+        let sp = p.spread.expect("in stages");
+        assert_eq!((sp.devices.len(), sp.places.len(), sp.host_per_stage.len()), (rams.len(), rams.len(), rams.len()), "{sp:?}");
+        assert_eq!(sp.host_per_stage.iter().sum::<u64>(), sp.host_bytes, "{sp:?}");
+        for (held, ram) in sp.host_per_stage.iter().zip(rams) {
+            assert!(*held > 0 && held + crate::plan::host_own(*held) + crate::plan::margin_there(ram << 30) <= ram << 30, "{rams:?}: {sp:?}");
+        }
+        sp
+    };
+    let even = within(&[120, 120]);
+    // (the same GPUs in one computer: all of the experts in its one memory)
+    assert!(plan(&[120, 120], false).unwrap_err().what.contains("keeps the experts its GPUs do not hold in the computer's memory: they take "));
+    let uneven = within(&[120, 60]);
+    assert!(uneven.cuts[0] > even.cuts[0] && uneven.host_per_stage[1] < even.host_per_stage[1], "{even:?} {uneven:?}");
+    within(&[60, 60, 60, 60]);
+    let r = plan(&[60, 60], true).unwrap_err();
+    assert!(r.what.starts_with("DeepSeek-V4-Flash-0731: each machine keeps the experts of its own layers in its memory: they take "), "{r:?}");
+}
+
 /// The plan refuses a split by the rule the loader keeps: a stage begins at a layer whose indexer is its own. On GLM-5.3's random case (a layer of its own and one more, then
 /// two that take its picks) `stage_starts` says what the loader says of the stage beginning at each layer, and the words are the loader's.
 #[test]

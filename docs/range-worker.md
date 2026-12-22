@@ -89,7 +89,7 @@ where the model has them, as before this change; their boundary is not reduced t
 ## The process and its protocol
 
 ```
-glyd-engine rangeworker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--no-graph]
+glyd-engine rangeworker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--places N --host-bytes B] [--cpu-threads N] [--no-graph]
 ```
 
 MODEL is a directory (a glyd/NAME-LEVEL snapshot, a lossless glyd-v4 save, or a bf16 checkpoint packed at load) or a Hub
@@ -99,7 +99,10 @@ bytes and the LM head's workspace for that many rows where it needs more (Qwen3.
 bytes more scratch, the workspace unchanged). `--sessions N` (1 or 2; 1 by default): the sessions open at once, each with
 its own KV, states and graph, made at `prepare` ([two sessions a stage](#two-sessions-a-stage---sessions-2)). `--layout L` packs a checkpoint
 at load in that layout (`i6` kestrel, `i5` linnet, `i4` wren, `mma` or `mma12` penguin; a saved directory keeps its own);
-`--fp8-coded` holds an FP8 release's matrices coded (the same values in about 7 bits of 8) where a plan says only that fits, as `serve` does. The worker loads nothing until `prepare`. Its
+`--fp8-coded` holds an FP8 release's matrices coded (the same values in about 7 bits of 8) where a plan says only that fits, as `serve` does. `--places N
+--host-bytes B` keeps a mixture's experts in this computer's memory, as `serve` does where the GPUs do not hold them: N of a layer's have a place on the
+GPU at once, and B is what every expert of the stage's layers takes in memory (the plan's `spread.places` and `spread.host_per_stage` of the stage; describe's
+`stage` then says both). It is refused before a weight is read where the computer has less memory free than they take with the worker's own. The worker loads nothing until `prepare`. Its
 standard input and output carry frames; its standard error is its own lines (the load's, errors'). `--no-graph` is a
 development build's.
 

@@ -1444,7 +1444,7 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
 // ---- the client: a worker process ---------------------------------------------------------------------------------------------------------------------------------------------
 
 /// The flags of a command line that say a stage's experts are in the computer's memory (`experts_ram`), as given: rangecheck's for its workers.
-#[cfg(all(feature = "dev", not(target_os = "macos")))]
+#[cfg(feature = "dev")]
 fn ram_args(a: &Args) -> Vec<String> {
     ["places", "host-bytes", "cpu-threads", "offload-mode"].iter().filter_map(|n| a.flag(n).map(|v| [format!("--{n}"), v.to_string()])).flatten().collect()
 }

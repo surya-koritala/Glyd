@@ -1866,6 +1866,12 @@ pub fn host_margin() -> u64 {
     })
 }
 
+/// The margin of one computer of several (a cluster's machine with `free` bytes of memory free): its own default, by its memory (`margin_of`), and no less
+/// than the plan's (`host_margin`: the least machine's, or what was asked).
+pub(crate) fn margin_there(free: u64) -> u64 {
+    margin_of(Some(total_of_free(free)), None).max(host_margin())
+}
+
 /// The most bytes of experts a server holds in `room` bytes of the computer's memory with its own besides them (`host_own`): `host_own` solved for
 /// the experts, below its cap and at it.
 pub fn host_holds(room: u64) -> u64 {
@@ -7847,8 +7853,10 @@ pub mod sizing {
         let one: Vec<(i32, u64)> = room.iter().copied().min_by_key(|r| r.1).into_iter().collect();
         let (at, ram_of) = if n > 1 { (&one[..], &[][..]) } else { (room, &c.ram[..]) };
         let (cuts, devices, places, held, freed) = if apart {
-            let caps: Vec<u64> =
-                room.iter().map(|r| c.apart.iter().find(|a| a.0 == r.0).map_or(0, |a| super::host_holds(a.1.saturating_sub(super::host_margin())))).collect();
+            let caps: Vec<u64> = room
+                .iter()
+                .map(|r| c.apart.iter().find(|a| a.0 == r.0).map_or(0, |a| super::host_holds(a.1.saturating_sub(super::margin_there(a.1)))))
+                .collect();
             let each: Vec<u64> = (0..nl).map(|l| c.places_bytes(l..l + 1, c.experts)).collect();
             let plan = |caps: &[u64]| places_plan_apart(&dense, c.base, &c.moe, room, c.place, c.experts, least, &c.starts, &c.own, caps, &each);
             match plan(&caps) {

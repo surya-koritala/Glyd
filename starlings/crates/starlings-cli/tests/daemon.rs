@@ -3794,6 +3794,7 @@ fn pipeline_stages_with(
                 // release's matrices coded. The whole-model reference takes the same.
                 layout: std::env::var("STARLINGS_RANGE_LAYOUT").unwrap_or_default(),
                 fp8_coded: std::env::var("STARLINGS_RANGE_FP8_CODED").is_ok_and(|v| v == "1"),
+                kept: None,
                 plan: None,
                 reach: vec![],
             };
@@ -6911,7 +6912,11 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
     let layer_count = machines.max(2);
     fs::write(
         model.join("config.json"),
-        format!(r#"{{"num_hidden_layers":{layer_count},"num_key_value_heads":1,"head_dim":4}}"#),
+        // (#194: three machines keep a mixture's experts, each its own layers' in its memory)
+        format!(
+            r#"{{"num_hidden_layers":{layer_count},"num_key_value_heads":1,"head_dim":4,"num_experts":{}}}"#,
+            if machines == 3 { 8 } else { 0 }
+        ),
     )
     .unwrap();
     fs::write(model.join("tokenizer.json"), b"{}").unwrap();
@@ -6963,7 +6968,7 @@ fn onboarding_with(machines: u32, tamper: Tamper) {
         ("fixture/model", &["fixture/model"; 7])
     };
     let level = if machines == 3 {
-        "level wren (four-bit codes)"
+        "level wren (four-bit codes; experts in each machine's memory)"
     } else {
         "level penguin"
     };
