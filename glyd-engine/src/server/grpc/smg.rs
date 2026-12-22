@@ -77,9 +77,9 @@ fn completion_of(ctx: &Ctx, r: GenerateRequest) -> std::result::Result<(Body, us
     if !p.stop_token_ids.is_empty() {
         b.ids("stop_token_ids", &p.stop_token_ids);
     }
-    b.flag("skip_special_tokens", p.skip_special_tokens);
-    b.flag("ignore_eos", p.ignore_eos);
-    b.flag("include_stop_str_in_output", p.include_stop_str_in_output);
+    b.truth("skip_special_tokens", p.skip_special_tokens);
+    b.truth("ignore_eos", p.ignore_eos);
+    b.truth("include_stop_str_in_output", p.include_stop_str_in_output);
     b.bias(p.logit_bias.iter().map(|(&t, &x)| (i64::from(t), x)))?;
     for (k, x) in [("logprobs", p.logprobs), ("prompt_logprobs", p.prompt_logprobs), ("truncate_prompt_tokens", p.truncate_prompt_tokens)] {
         if let Some(x) = x {

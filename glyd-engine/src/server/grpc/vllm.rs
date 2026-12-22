@@ -134,20 +134,20 @@ fn completion_of(ctx: &Ctx, r: GenerateRequest) -> std::result::Result<(Body, us
     if !t.stop_strings.is_empty() {
         b.strings("stop", &t.stop_strings);
     }
-    b.flag("include_stop_str_in_output", t.include_stop_strings);
-    b.flag("ignore_eos", t.ignore_eos);
+    b.truth("include_stop_str_in_output", t.include_stop_strings);
+    b.truth("ignore_eos", t.ignore_eos);
     if let Some(x) = t.thinking_token_budget {
         b.count("thinking_token_budget", x.max(-1));
     }
     // (whether the reply begins inside the model's thinking, which a form waits for the end of and a budget counts: the router's word, else what the prompt's own tokens say)
     match r.engine_reasoning_gate.and_then(|g| g.reasoning_ended) {
-        Some(ended) => b.flag("reasoning_ended", ended),
+        Some(ended) => b.truth("reasoning_ended", ended),
         None if b.has("structured_outputs") || b.has("thinking_token_budget") => b.text("reasoning_ended", "prompt"),
         None => {}
     }
     let (o, mut most) = (r.response.unwrap_or_default(), 0);
     if let Some(x) = o.skip_special_tokens {
-        b.flag("skip_special_tokens", x);
+        b.truth("skip_special_tokens", x);
     }
     if o.output_logprobs {
         match listed(o.output_candidates)? {

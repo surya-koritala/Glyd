@@ -34,7 +34,7 @@ impl Body {
         self.name(k).push_str(&x);
     }
 
-    pub fn flag(&mut self, k: &'static str, x: bool) {
+    pub fn truth(&mut self, k: &'static str, x: bool) {
         self.name(k).push_str(if x { "true" } else { "false" });
     }
 
@@ -287,10 +287,10 @@ impl Reply {
     ) -> std::result::Result<Reply, Status> {
         let scores = body.has("logprobs");
         for k in ["return_token_ids", "return_tokens_as_token_ids"] {
-            body.flag(k, true);
+            body.truth(k, true);
         }
         if stream {
-            body.flag("stream", true);
+            body.truth("stream", true);
             body.name("stream_options").push_str(r#"{"include_usage":true}"#);
         }
         // (the name its client ends it by: the completion's own, and with it the log's)
