@@ -398,8 +398,9 @@ pub fn ipc_open(handle: &str) -> Result<u64> {
         return Err(Error("not a handle of GPU memory".into()));
     }
     let mut at = 0u64;
+    // (flag 1, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: the one there is, and driver 595 takes no call without it: invalid argument)
     // SAFETY: a host out-pointer; the handle by value, as cuda.h has it.
-    unsafe { cu("cuIpcOpenMemHandle", (between()?.cuIpcOpenMemHandle_v2)(&mut at, h, 0))? };
+    unsafe { cu("cuIpcOpenMemHandle", (between()?.cuIpcOpenMemHandle_v2)(&mut at, h, 1))? };
     Ok(at)
 }
 

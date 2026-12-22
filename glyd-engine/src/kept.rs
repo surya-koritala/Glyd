@@ -455,7 +455,9 @@ mod here {
                 let base = match open.get(&ctx) {
                     Some(p) => *p,
                     None => {
-                        let p = crate::ffi::ipc_open(handle)?;
+                        let p = crate::ffi::ipc_open(handle).map_err(|e| {
+                            e.context("the driver does not give this server the GPU memory of the process that keeps the weights (in containers both need one): start it without --keep-weights")
+                        })?;
                         open.insert(ctx, p);
                         p
                     }
