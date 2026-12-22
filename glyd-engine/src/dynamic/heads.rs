@@ -124,7 +124,7 @@ pub(crate) fn by_heads(d: &mut ModelDesc, t: &Slicer, block: &dyn Fn(usize) -> u
         let mut i = 0;
         while i + 2 < ops.len() {
             i += 1;
-            let (Op::Linear { w, y: Slot::Proj, .. }, Op::Attn(a), Op::Linear { x: Slot::Att, .. }) = (&ops[i - 1], &ops[i], &ops[i + 1]) else { continue };
+            let (Op::Linear { w, y, .. }, Op::Attn(a), Op::Linear { x: Slot::Att, .. }) = (&ops[i - 1], &ops[i], &ops[i + 1]) else { continue };
             let (w, ring) = (*w, a.ring);
             let (rows, cols) = match d.mats.get(w) {
                 Some(it) => (it.rows, it.cols),
@@ -133,7 +133,15 @@ pub(crate) fn by_heads(d: &mut ModelDesc, t: &Slicer, block: &dyn Fn(usize) -> u
             };
             // (the matrix's rows are the attention's row, and it is one the loader packs in blocks: held as saved, it is whole on every GPU)
             let packed = rows == a.stride && cols.is_multiple_of(16) && w != d.embed && w != d.lm;
-            if a.src != Slot::Proj || uses[w] != 1 || touches[ring] != 1 || d.rings[ring].nk != a.nk || !packed || !t.slices(rows, cols) {
+            // (the plain dense kind's projection is in one slot, the Qwen3.5 layout's in another, which nothing after its attention reads either)
+            if a.src != *y
+                || !matches!(y, Slot::Proj | Slot::Mix)
+                || uses[w] != 1
+                || touches[ring] != 1
+                || d.rings[ring].nk != a.nk
+                || !packed
+                || !t.slices(rows, cols)
+            {
                 continue;
             }
             let Some((own, parts)) = cut(a, t, block(w)) else { continue };
@@ -201,6 +209,26 @@ mod tests {
         }
         rows.sort_unstable();
         assert!(rows.into_iter().eq(0..512));
+    }
+
+    /// The Qwen3.5 layout's attention, whose projection is in the slot its linear attention's is in too, the gate in the queries' rows: its layers of
+    /// attention are cut (the whole cache is theirs), its linear ones left as they are.
+    #[test]
+    fn the_qwen35_layouts_attention_is_cut_beside_its_linear_layers() {
+        let c = serde_json::json!({"architectures": ["Qwen3_5ForCausalLM"], "model_type": "qwen3_5_text", "hidden_size": 1024, "intermediate_size": 2048,
+            "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 256, "vocab_size": 1024, "rms_norm_eps": 1e-6,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"], "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128, "linear_num_key_heads": 8, "linear_num_value_heads": 8, "linear_value_head_dim": 128, "hidden_act": "silu",
+            "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25}, "max_position_embeddings": 4096,
+            "tie_word_embeddings": false});
+        let k = crate::runtime::describe::describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+        let whole = super::super::lower::qwen35(&k, vec![2], 4096, &super::super::Stage::whole(4)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let mut d = whole.clone();
+        assert_eq!(by_heads(&mut d, &slicer(1, 2), &|_| 64).iter().flatten().count(), 1);
+        let a = d.layers[3].iter().find_map(|o| if let Op::Attn(a) = o { Some(a) } else { None }).unwrap();
+        assert_eq!((a.src, a.nq, a.nk, a.kv_heads(), a.gate.map(|g| g.off)), (Slot::Mix, 4, 1, 2, Some(256)));
+        assert_eq!((d.rings[a.ring].nk, whole.rings[a.ring].nk), (1, 2));
+        assert_eq!(format!("{:?}", &d.layers[..3]), format!("{:?}", &whole.layers[..3]));
     }
 
     /// A description whose matrices are the loader's to list (as a plan sizes Nemotron-H's) is cut as the same one with them listed: the plan's room for the
