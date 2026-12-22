@@ -92,3 +92,30 @@ VOLUME ["/home/glyd/.cache"]
 EXPOSE 8000
 ENTRYPOINT ["glyd"]
 CMD ["--help"]
+
+# glyd for AMD GPUs, with AMD's HIP runtime (7.2.1), which the program opens as it opens NVIDIA's driver; the kernels are in the program. No release has this build yet, and
+# no tag of ghcr.io/surya-koritala/glyd is it: the release pipeline builds it by hand (release.yml, job rocm) and gives the folder it was laid out in for the fetch stage.
+#
+#   docker run --device /dev/kfd --device /dev/dri --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g /dev/dri/renderD128)" -p 8000:8000 -e GLYD_API_KEY=KEY IMAGE serve MODEL --host 0.0.0.0
+#
+# The host needs the amdgpu driver alone (Linux's own), no ROCm. RCCL, AMD's library between GPUs, is not in the image (1.1 GB): the engine's own copies stand in for it.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS rocm
+ARG GLYD_VERSION
+LABEL org.opencontainers.image.title="glyd (AMD GPUs)" \
+      org.opencontainers.image.description="Glyd for AMD GPUs: compressed LLM inference (the engine and the compression program)" \
+      org.opencontainers.image.source="https://github.com/surya-koritala/Glyd" \
+      org.opencontainers.image.url="https://getglyd.com" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${GLYD_VERSION}"
+COPY rocm.sh /tmp/rocm.sh
+RUN bash /tmp/rocm.sh hip-runtime-amd && rm -rf /tmp/rocm.sh /var/lib/apt/lists/*
+COPY --from=fetch /out/rocm/ /usr/local/lib/glyd/
+RUN ln -s /usr/local/lib/glyd/glyd /usr/local/lib/glyd/glyd-engine /usr/local/lib/glyd/glyd-store /usr/local/bin/ \
+ && useradd --create-home --uid 10001 --shell /usr/sbin/nologin glyd \
+ && mkdir -p /home/glyd/.cache && chown glyd:glyd /home/glyd/.cache
+USER glyd
+WORKDIR /home/glyd
+VOLUME ["/home/glyd/.cache"]
+EXPOSE 8000
+ENTRYPOINT ["glyd"]
+CMD ["--help"]

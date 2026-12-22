@@ -123,6 +123,7 @@ CUDA 12.9's, which older drivers run too.
 - `docker run --rm --gpus all ghcr.io/surya-koritala/glyd doctor` checks the machine as the container sees it; `--ulimit memlock=-1:-1` lifts the
   locked-memory limit doctor names.
 - The images are pushed when a release is published, from v0.37.0 on (`0.37.0` and `0.37.0-cpu`).
+- There is no image for AMD GPUs yet. The build and its image exist (`docker/Dockerfile`, target `rocm`), and are published once they have run on AMD's cards.
 
 ## Uninstalling
 
