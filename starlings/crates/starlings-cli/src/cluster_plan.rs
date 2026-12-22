@@ -132,16 +132,6 @@ pub fn machine(members: &[Member]) -> Result<serde_json::Value> {
     for m in members {
         m.validate()?;
     }
-    // A mix of Macs and NVIDIA machines is refused HERE, for now: a stage on Metal hands on one
-    // bf16 residual where a CUDA stage hands on the engine's described slots, and the two have not
-    // been run as stages of one model. Lift this once a mixed pair is proven (#200, box 4).
-    if members.iter().any(|m| m.vendor != members[0].vendor) {
-        return Err(
-            "a cluster of Macs and NVIDIA machines is not run yet (their stages hand each other \
-             the model's activations in different forms): start it with machines of one kind"
-                .into(),
-        );
-    }
     let g = |b: u64| b as f64 / GIB as f64;
     // (the least computer free memory of any member, for what the planner counts of the
     // machine as one; and each member's own beside its GPU, #1316: a Mac's GPU memory is its own
@@ -203,6 +193,17 @@ pub struct Form {
     /// layers' experts whole. Read through `kept(stage)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<Kept>,
+    /// Every stage hands on the residual alone (the engine's `rangeworker --boundary residual`),
+    /// as a Mac's always does: a cluster of Macs and NVIDIA machines, whose own stages hand on
+    /// the residual and what the next layer adds to it (#200).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub residual: bool,
+}
+
+/// Whether the machines are Macs and NVIDIA ones, whose stages must hand each other one form of
+/// the model's activations (`Form::residual`).
+pub fn mixed(members: &[Member]) -> bool {
+    members.iter().any(|m| m.vendor != members[0].vendor)
 }
 
 /// What a stage keeps of a mixture's experts in its computer's memory (the engine's
@@ -249,6 +250,8 @@ struct FormRecord {
     chunk: u32,
     #[serde(default)]
     kept: Vec<Kept>,
+    #[serde(default)]
+    residual: bool,
 }
 
 impl TryFrom<FormRecord> for Form {
@@ -261,6 +264,7 @@ impl TryFrom<FormRecord> for Form {
             && !r.fp8_coded
             && r.chunk == 0
             && r.kept.is_empty()
+            && !r.residual
         {
             return Ok(Self::default());
         }
@@ -278,6 +282,7 @@ impl TryFrom<FormRecord> for Form {
         }
         form.chunk = r.chunk;
         form.kept = r.kept;
+        form.residual = r.residual;
         Ok(form)
     }
 }
@@ -300,6 +305,7 @@ impl Default for Form {
             fp8_coded: false,
             chunk: 0,
             kept: Vec::new(),
+            residual: false,
         }
     }
 }
@@ -330,6 +336,7 @@ impl Form {
             fp8_coded: coded && level == "penguin",
             chunk: 0,
             kept: Vec::new(),
+            residual: false,
         })
     }
 
@@ -383,7 +390,12 @@ impl Form {
         } else {
             "; experts in each machine's memory"
         };
-        format!("{} ({held}{fp8}{kept})", self.level)
+        let residual = if self.residual {
+            "; one residual between Macs and NVIDIA machines"
+        } else {
+            ""
+        };
+        format!("{} ({held}{fp8}{kept}{residual})", self.level)
     }
 }
 
@@ -669,6 +681,15 @@ pub fn read(
         .map(|w| [w[0] as u32, w[1] as u32])
         .collect();
     form.kept = kept(p, members)?;
+    // (Macs beside NVIDIA machines: what every stage hands the next is the engine's to say)
+    form.residual = p["boundary"] == "residual";
+    if form.residual != mixed(members) {
+        return Err(
+            "the engine's plan does not say what the stages of Macs and NVIDIA machines hand \
+             each other: every machine needs the same Glyd build"
+                .into(),
+        );
+    }
     // (what each GPU holds of the model: `placement_gpus.devices[].bytes`, its layers the cut's)
     let parts = p["placement_gpus"]["devices"].as_array();
     let bytes = (0..n)
@@ -812,11 +833,11 @@ mod tests {
 
     /// A cluster of Macs is described to the planner as Apple GPUs with their real numbers (the
     /// working set as the memory in all, what a stage may take as free, their memory the
-    /// computer's, no cuBLAS); a mix of Macs and NVIDIA machines is refused in words; an Apple GPU
-    /// that says its memory is its own, or a compute capability, is not one; a member of a release
-    /// before the vendor was said is an NVIDIA one.
+    /// computer's, no cuBLAS), beside an NVIDIA machine too, each with its own computer's memory;
+    /// an Apple GPU that says its memory is its own, or a compute capability, is not one; a
+    /// member of a release before the vendor was said is an NVIDIA one.
     #[test]
-    fn macs_are_apple_gpus_with_their_numbers_and_a_mix_is_refused() {
+    fn macs_are_apple_gpus_with_their_numbers_beside_nvidias_too() {
         let m = machine(&[mac(12), mac(10)]).unwrap();
         assert_eq!(m["gpus"][0]["vendor"], "apple");
         assert_eq!(m["gpus"][0]["unified"], true);
@@ -832,10 +853,17 @@ mod tests {
             ),
             (Some("nvidia"), Some(true))
         );
-        for pair in [[mac(10), member(20)], [member(20), mac(10)]] {
-            let e = machine(&pair).unwrap_err();
-            assert!(e.contains("Macs and NVIDIA machines is not run yet"), "{e}");
-        }
+        let both = machine(&[mac(10), member(20)]).unwrap();
+        let kinds = |k: usize| {
+            (
+                both["gpus"][k]["vendor"].clone(),
+                both["gpus"][k]["unified"].clone(),
+            )
+        };
+        assert_eq!(kinds(0), ("apple".into(), true.into()));
+        assert_eq!(kinds(1), ("nvidia".into(), false.into()));
+        assert!(both["gpus"][0]["ram_free_gib"].is_number());
+        assert!(mixed(&[mac(10), member(20)]) && !mixed(&[mac(12), mac(10)]));
         assert!(
             Member {
                 unified: false,
@@ -861,8 +889,6 @@ mod tests {
             .validate()
             .is_err()
         );
-        let e = machine(&[mac(10), member(20)]).unwrap_err();
-        assert!(!e.contains("  "), "{e}");
         let old: Member = serde_json::from_str(
             r#"{"gpu":"NVIDIA L4","cc":[8,9],"total":25769803776,"free":1,"ram":1}"#,
         )
@@ -1228,6 +1254,7 @@ mod tests {
                     fp8_coded: fp8,
                     chunk: 0,
                     kept: Vec::new(),
+                    residual: false,
                 }
             );
             assert!(plan.form.words().starts_with(level));

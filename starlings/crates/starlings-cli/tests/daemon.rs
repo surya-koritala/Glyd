@@ -3794,6 +3794,7 @@ fn pipeline_stages_with(
                 // release's matrices coded. The whole-model reference takes the same.
                 layout: std::env::var("STARLINGS_RANGE_LAYOUT").unwrap_or_default(),
                 fp8_coded: std::env::var("STARLINGS_RANGE_FP8_CODED").is_ok_and(|v| v == "1"),
+                residual: std::env::var("STARLINGS_RANGE_BOUNDARY").is_ok_and(|v| v == "residual"),
                 kept: None,
                 plan: None,
                 reach: vec![],

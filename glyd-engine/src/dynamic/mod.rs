@@ -2595,6 +2595,39 @@ pub fn boundary_of(d: &ModelDesc) -> Vec<(Slot, usize)> {
     handed_over(d)
 }
 
+/// What a stage of `d` hands on where it hands on the residual alone, as a Mac's does (src/dynamic/range.rs `--boundary residual`, #200); None where its layers
+/// hand each other more than that, or read the pass's token ids.
+///
+/// Two shapes: a layer that leaves its last output for the next to add (`Op::NormAdd`, as the description's end), so the residual is their sum, which the
+/// next layer's norm then reads rounded; and one that has made its every add when it ends and begins with its norm of the residual, which is all the next
+/// layer reads of it: the residual as it is.
+pub fn residual_alone(d: &ModelDesc) -> Option<Alone> {
+    let slots = handed_over(d);
+    let (&(first, hidden), rest) = slots.split_first()?;
+    if first != Slot::X || d.layers.len() < 2 || reads_tokens(d, (0, d.layers.len())) {
+        return None;
+    }
+    let begins = |f: &dyn Fn(&Op) -> bool| d.layers.iter().skip(1).all(|ops| ops.first().is_some_and(f));
+    let rest_w = rest.iter().map(|x| x.1).sum();
+    if let ([(y, w)], Some((_, of, _))) = (rest, d.final_norm) {
+        let adds = |op: &Op| matches!(op, Op::NormAdd { y: of, .. } if of == y);
+        return (*w == hidden && of == *y && begins(&adds)).then_some(Alone { hidden, rest: rest_w, sum: true });
+    }
+    let norms = |op: &Op| matches!(op, Op::RmsNorm { x: Slot::X, y: Slot::H, .. });
+    let ends = d.layers[..d.layers.len() - 1].iter().all(|ops| matches!(ops.last(), Some(Op::GatedResidual { .. } | Op::Add { .. })));
+    let own = rest.iter().all(|x| matches!(x.0, Slot::H | Slot::D | Slot::O));
+    (own && d.final_norm.is_none() && begins(&norms) && ends).then_some(Alone { hidden, rest: rest_w, sum: false })
+}
+
+/// The residual a stage hands on alone (`residual_alone`): its width, the width of the slots left out, and whether it is the sum of the two (else the
+/// residual as it is, the slots left out read by no layer after the cut).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Alone {
+    pub hidden: usize,
+    pub rest: usize,
+    pub sum: bool,
+}
+
 /// Whether a stage of `d` holding `layers`, after the first, reads the pass's token ids (`stage_rows`: an n-gram embedding's rows, a hash-routed block of
 /// experts), which one process hands every stage: a range worker's stage is given them beside the boundary (src/dynamic/range.rs).
 pub fn reads_tokens(d: &ModelDesc, layers: (usize, usize)) -> bool {

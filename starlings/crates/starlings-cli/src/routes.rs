@@ -299,6 +299,11 @@ pub struct StageRoute {
     /// records approved before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<crate::cluster_plan::Kept>,
+    /// #200: the engine's `--boundary residual`: the stage hands on the residual alone, as a
+    /// Mac's always does, in a cluster of Macs and NVIDIA machines. False, as in records approved
+    /// before it: what the model's layers hand each other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub residual: bool,
     /// #1297: the digest of the cluster plan this stage is part of (its level and form, every
     /// stage's layers and the model files), which the stage reports back to the first machine in
     /// its samples (`PLAN_PROFILE`); the coordinator issues it a request only while it says the
@@ -432,6 +437,10 @@ impl StageRoute {
         }
         if self.fp8_coded {
             arguments.push("--fp8-coded".into());
+        }
+        // One form of the activations between a Mac's stages and an NVIDIA machine's (#200).
+        if self.residual {
+            arguments.extend(["--boundary".into(), "residual".into()]);
         }
         // Its experts in the computer's memory, where its layers have any (#194).
         if let Some(kept) = self.kept.filter(|kept| kept.host_bytes > 0) {
@@ -708,6 +717,7 @@ mod tests {
             more_data_listen: vec![],
             layout: String::new(),
             fp8_coded: false,
+            residual: false,
             kept: None,
             plan: None,
             reach: vec!["10.0.0.2:9771".parse().unwrap()],
@@ -733,6 +743,18 @@ mod tests {
             "i5".into(),
             "--fp8-coded".into()
         ]));
+        // (#200: a cluster of Macs and NVIDIA machines hands on the residual alone)
+        assert!(!stage.arguments().iter().any(|a| a == "--boundary"));
+        let mut beside = stage.clone();
+        beside.residual = true;
+        beside
+            .validate(&starlings_protocol::content_hash(&beside).unwrap())
+            .unwrap();
+        assert!(
+            beside
+                .arguments()
+                .ends_with(&["--boundary".into(), "residual".into()])
+        );
         // (#194: experts in the computer's memory; a stage whose layers have none is told nothing,
         // and one of no places, or of more bytes than a computer has, is not approved)
         let mut experts = stage.clone();
