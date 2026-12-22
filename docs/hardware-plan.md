@@ -205,7 +205,7 @@ These need a machine the owner buys or borrows. The issue ([#219](https://github
 | RX 7900 XTX, RX 9070 XT | M5b | No Vast.ai offer on 2026-11-20; Lambda and AWS have none |
 | Strix Halo | M5b | Not on any of the four |
 | MI300X | M5b | No offer on Lambda, AWS or Vast.ai; needs a provider outside these four, not priced here |
-| Windows 11 with an 8 GB or 16 GB GeForce | M1 | AWS Windows GPU instances have 16 GB (T4, refused until V5) or 24 GB; Windows VM offers on Vast.ai were not checked |
+| Windows 11 with an 8 GB or 16 GB GeForce | M1 | AWS Windows GPU instances have 16 GB (T4) or 24 GB; Windows VM offers on Vast.ai were not checked |
 | A laptop GPU | M1 | Only desktop parts are rented; a desktop card with the same memory stands in |
 | Apple M1 and M4, Metal | M5a | The owner's Mac covers one chip. AWS Mac Dedicated Hosts have a 24-hour minimum |
 | GH200, GB200 | M1 (P18) | GH200 is on Lambda at $2.59 per hour; GB200 is not in the four |

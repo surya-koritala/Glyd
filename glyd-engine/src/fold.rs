@@ -740,10 +740,13 @@ fn even_most(units: i64, stages: i64, e: Even) -> i64 {
     (e.most / units.max(1)).clamp(1, (stages / e.least).max(1))
 }
 
+/// A step kernel's launch: its name, a block's threads and dynamic shared memory, the blocks, and the workspace in bytes.
+type StepGrid = (&'static str, u32, u32, i64, usize);
+
 /// The step product's blocks and workspace for W [o, k] of layout `u`, `m` tokens, kernel `p` (mma_gemm_mt and step_launch: as many blocks as fit at once,
 /// but at least 32 steps a block; their parts and the row blocks' sums, [blocks + o / 64][m][64] floats). `even`: the whole matrix's rows, where its K is cut
 /// alike in every row block (`even_parts`; the blocks past those that fit at once wait for a place).
-fn step_grid(u: Unpacker, p: StepK, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<(&'static str, u32, u32, i64, usize)>> {
+fn step_grid(u: Unpacker, p: StepK, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<StepGrid>> {
     let Some((name, threads, smem)) = step_kernel(u, p) else { return Ok(None) };
     let (per, sms) = per_sm(name, threads, smem)?;
     if let Some(whole) = even {
@@ -757,25 +760,19 @@ fn step_grid(u: Unpacker, p: StepK, o: i64, k: i64, m: i64, even: Option<i64>) -
     Ok(Some((name, threads, smem, nb, ((nb + rb) * m * 64 * 4) as usize)))
 }
 
-/// The tokens of one launch of the step product for `m` tokens: all of them, or 32 at a time where a block has 64 KiB of shared memory at most (the kernel for 64
-/// takes 73 with the warps' tables).
-fn step_tokens(m: i64) -> i64 {
-    if crate::dev::smem64() {
-        m.min(32)
-    } else {
-        m
-    }
+/// The step product's launches for `m` tokens: the tokens of one, and every one's kernel. One launch of them all, or where a block has 64 KiB of shared memory at
+/// most (`small`; the kernel for 64 tokens takes 73 with the warps' tables) 32 tokens at a time, the last too by the 32-token kernel where 16 or fewer are left for
+/// it: that one adds up a row in the order the launch before does, so a row's bits do not turn on where the product was cut (48 tokens' last 16 are what they are
+/// in 64). None where the engine has no kernel of the layout.
+fn step_launches(u: Unpacker, k: i64, m: i64, small: bool) -> Option<(i64, StepK)> {
+    let one = if small { m.min(32) } else { m };
+    Some((one, step_plan(u, k, one)?))
 }
 
-/// The workspace the step product takes for `m` tokens (`step_grid`'s bytes; the most of its launches', `step_tokens`); None: no kernel of the layout here.
+/// The workspace the step product takes for `m` tokens (`step_grid`'s bytes for its first launch, which has the most tokens); None: no kernel of the layout here.
 fn step_need(u: Unpacker, o: i64, k: i64, m: i64, even: Option<i64>) -> Result<Option<usize>> {
-    let (one, mut most) = (step_tokens(m), 0);
-    for t in [one, m - one].into_iter().filter(|&t| t > 0 || m == 0) {
-        let Some(p) = step_plan(u, k, t) else { return Ok(None) };
-        let Some(g) = step_grid(u, p, o, k, t, even)? else { return Ok(None) };
-        most = most.max(g.4);
-    }
-    Ok(Some(most))
+    let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(None) };
+    Ok(step_grid(u, p, o, k, one, even)?.map(|g| g.4))
 }
 
 /// The route the library takes W [o, k] (the 12-bit layout or not) for `m` tokens on this GPU (route_for, as mma_linear_run asks it); None in an AMD build
@@ -861,27 +858,49 @@ pub unsafe fn linear(w: &Pack, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize,
 /// As `linear`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn step_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_bytes, done): (u64, usize, u64), even: Option<i64>, cs: Stream) -> Result<bool> {
-    use crate::dev::here;
-    use crate::kt;
-    use crate::launch;
     let (o, k) = (w.rows, w.cols);
     if !step_ok(o, k, m) {
         return Ok(false);
     }
-    let one = step_tokens(m);
-    if one < m {
-        // (two launches in the stream's order, the workspace the most of the two)
-        if done == 0 || step_need(u, o, k, m, even)?.is_none_or(|need| need > 0 && (ws == 0 || ws_bytes < need)) {
-            return Ok(false);
-        }
-        let (at, room) = (|p: u64, row: i64| if p == 0 { 0 } else { p + (one * row * 2) as u64 }, (ws, ws_bytes, done));
-        return Ok(step_linear(u, w, x, one, y, room, even, cs)? && step_linear(u, w, at(x, k), m - one, at(y, o), room, even, cs)?);
-    }
-    let Some(p) = step_plan(u, k, m) else { return Ok(false) };
-    let Some((_, threads, smem, nb, bytes)) = step_grid(u, p, o, k, m, even)? else { return Ok(false) };
-    if done == 0 || (bytes > 0 && (ws == 0 || ws_bytes < bytes)) {
+    let Some((one, p)) = step_launches(u, k, m, crate::dev::smem64()) else { return Ok(false) };
+    let Some(first) = step_grid(u, p, o, k, one, even)? else { return Ok(false) };
+    if done == 0 || (first.4 > 0 && (ws == 0 || ws_bytes < first.4)) {
         return Ok(false);
     }
+    // (more than one run in the stream's order, one after the other in the same workspace; their blocks are the first's: of the kernel and W's shape)
+    let mut at = 0;
+    loop {
+        let from = |a: u64, row: i64| if a == 0 { 0 } else { a + (at * row * 2) as u64 };
+        let t = (m - at).min(one);
+        if !step_launch(u, w, (p, first), from(x, k), t, from(y, o), (ws, done), cs)? {
+            return Ok(false);
+        }
+        at += t;
+        if at >= m {
+            return Ok(true);
+        }
+    }
+}
+
+/// One launch of `step_linear` for `m` tokens: the kernel and its blocks (`step_grid`'s, whose workspace the caller has seen to).
+///
+/// # Safety
+/// As `linear`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_launch(
+    u: Unpacker,
+    w: &Pack,
+    (p, (_, threads, smem, nb, _)): (StepK, StepGrid),
+    x: u64,
+    m: i64,
+    y: u64,
+    (ws, done): (u64, u64),
+    cs: Stream,
+) -> Result<bool> {
+    use crate::dev::here;
+    use crate::kt;
+    use crate::launch;
+    let (o, k) = (w.rows, w.cols);
     let (g, b, pf) = ([nb as u32, 1, 1], [threads, 1, 1], pfd());
     macro_rules! mt {
         ($k1:ty, $k2:ty, $k4:ty; $($a:expr),+) => {
@@ -4802,6 +4821,21 @@ mod tests {
     }
 
     /// The class by name as glyd_gpu.h says, on the names the driver reports for these GPUs.
+    /// Where a block has 64 KiB of shared memory (Turing, an AMD GPU) a step's product past 32 tokens runs 32 at a time, each launch by the 32-token kernel, the
+    /// last of 16 tokens or fewer too: with the 16-token one a row's last bits turned on where its pass ended (keepcheck, on a T4). Elsewhere one launch, by its tokens.
+    #[test]
+    fn a_product_cut_in_launches_is_one_kernels() {
+        for u in [Unpacker::Tiered, Unpacker::Compact, Unpacker::Int6, Unpacker::Int4, Unpacker::Twelve { hb4: 0, xmax: 4 }] {
+            for m in 33..=64 {
+                assert_eq!(step_launches(u, 4096, m, true), Some((32, StepK::Mt(2))), "{u:?}, {m} tokens");
+                assert_eq!(step_launches(u, 4096, m, false), Some((m, StepK::Mt(4))), "{u:?}, {m} tokens");
+            }
+            for m in 0..=32 {
+                assert_eq!(step_launches(u, 4096, m, true), step_launches(u, 4096, m, false), "{u:?}, {m} tokens");
+            }
+        }
+    }
+
     #[test]
     fn a_gpus_class_is_read_from_its_name() {
         for (name, class) in [
