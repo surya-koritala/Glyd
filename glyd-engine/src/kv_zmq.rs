@@ -649,20 +649,31 @@ mod tests {
         let log = rt.kv_events.as_ref().unwrap();
         assert_eq!(publish(Context::new(), "tcp://127.0.0.1:0", "kv@x".into()).unwrap_err(), NOT_ON);
         let addr = publish(rt.clone(), "tcp://127.0.0.1:0", "kv@pod-1@model".into()).unwrap();
-        let connect = |prefix: &[u8]| {
-            let mut s = TcpStream::connect(addr).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            s.write_all(&greeting()).unwrap();
+        let subscribe = |prefix: &[u8]| -> std::io::Result<TcpStream> {
+            let mut s = TcpStream::connect(addr)?;
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            s.write_all(&greeting())?;
             let mut theirs = [0u8; 64];
-            s.read_exact(&mut theirs).unwrap();
+            s.read_exact(&mut theirs)?;
             assert_eq!(theirs, greeting());
-            s.write_all(&ready("SUB")).unwrap();
-            let (flags, body) = read_frame(&mut s, 512).unwrap();
+            s.write_all(&ready("SUB"))?;
+            let (flags, body) = read_frame(&mut s, 512)?;
             assert!(flags & 4 != 0 && body.ends_with(b"PUB"));
             let mut sub = vec![1u8];
             sub.extend(prefix);
-            s.write_all(&frame(&sub, false, false)).unwrap();
-            s
+            s.write_all(&frame(&sub, false, false))?;
+            Ok(s)
+        };
+        // (a peer past the most at once is dropped, and those that just left are still counted on a busy machine: it comes again, as libzmq's does)
+        let connect = |prefix: &[u8]| {
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                match subscribe(prefix) {
+                    Ok(s) => return s,
+                    Err(e) => assert!(std::time::Instant::now() < until, "no subscription in 20 s: {e}"),
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         };
         let mut mine = connect(b"kv@");
         let mut other = connect(b"other");
