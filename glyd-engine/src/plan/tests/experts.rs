@@ -39,6 +39,7 @@ fn a_loaders_own_packs_are_planned_from_the_description() {
             disk: false,
             across: across.max(1),
             starts: if across > 1 { Vec::new() } else { sizing::stage_starts(m, nl) },
+            apart: Vec::new(),
         };
         if across > 1 {
             let n = across as u64;
@@ -829,4 +830,72 @@ fn a_release_of_experts_of_the_described_layers_at_hummingbird_is_sized_by_the_r
     let e = sizing::level_of(&args(&["run", "i"]), "i", "inkling", Layout::Hummingbird, &mc(&ink), None, None, Some(LOSSY_CTX)).err().unwrap();
     assert!(e.what.contains("experts every token takes"), "{e:?}");
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// The GPUs of several computers (a cluster's machines): each computer's memory holds the experts of its own GPU's layers, never the sum, and every machine
+/// holds a layer. Every cut of random cases against the rule's: it finds one where there is one, and none has more places a layer at its tightest stage.
+#[test]
+fn each_machine_holds_the_experts_of_its_own_layers() {
+    let mut seed = 7u64;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let (mut planned, mut refused) = (0, 0);
+    for _ in 0..600 {
+        let (nl, gpus, experts) = (3 + next(5) as usize, 2 + next(2) as usize, 4 + next(5) as usize);
+        let dense: Vec<u64> = (0..nl).map(|_| 5 + next(10)).collect();
+        let moe: Vec<bool> = (0..nl).map(|l| l > 0 || next(2) == 0).collect();
+        let (base, expert) = (next(12), 1 + next(4));
+        let room: Vec<(i32, u64)> = (0..gpus).map(|g| (g as i32, 20 + next(70))).collect();
+        let caps: Vec<u64> = (0..gpus).map(|_| next(120)).collect();
+        let each: Vec<u64> = moe.iter().map(|&m| if m { experts as u64 * expert } else { 0 }).collect();
+        // (the most places a layer the cut holds in every stage, one at least)
+        let fewest = |cuts: &[usize]| -> Option<u64> {
+            let bounds = [&[0], cuts, &[nl]].concat();
+            (1..=experts as u64)
+                .take_while(|&p| {
+                    bounds.windows(2).enumerate().all(|(k, w)| {
+                        let held: u64 = (w[0]..w[1]).map(|l| dense[l] + if moe[l] { p * expert } else { 0 }).sum::<u64>()
+                            + if k == 0 { base / 2 } else { 0 }
+                            + if k + 1 == gpus { base - base / 2 } else { 0 };
+                        held <= room[k].1 && each[w[0]..w[1]].iter().sum::<u64>() <= caps[k]
+                    })
+                })
+                .last()
+        };
+        let cuts = (1..gpus).fold(vec![vec![]], |all: Vec<Vec<usize>>, _| {
+            all.iter().flat_map(|c| (c.last().map_or(1, |l| l + 1)..nl).map(|x| [&c[..], &[x]].concat())).collect()
+        });
+        let best = cuts.iter().filter_map(|c| fewest(c)).max();
+        let got = sizing::places_plan_apart(&dense, base, &moe, &room, expert, experts, 1, &[], &[], &caps, &each);
+        assert_eq!(got.as_ref().and_then(|g| fewest(&g.0)), best, "{got:?}: {dense:?} {moe:?} {room:?} {caps:?}");
+        let Some((cuts, devices, places)) = got else {
+            refused += 1;
+            continue;
+        };
+        planned += 1;
+        assert_eq!(devices, (0..gpus as i32).collect::<Vec<_>>());
+        // (each stage's places fill its own GPU: one more a layer does not fit, or every expert has one)
+        for (k, w) in [&[0], &cuts[..], &[nl]].concat().windows(2).enumerate() {
+            let with = moe[w[0]..w[1]].iter().filter(|&&m| m).count() as u64;
+            let held = |p: usize| {
+                dense[w[0]..w[1]].iter().sum::<u64>()
+                    + with * p as u64 * expert
+                    + if k == 0 { base / 2 } else { 0 }
+                    + if k + 1 == gpus { base - base / 2 } else { 0 }
+            };
+            assert!(held(places[k]) <= room[k].1 && (places[k] == experts || held(places[k] + 1) > room[k].1), "{places:?}");
+        }
+    }
+    assert!(planned > 150 && refused > 150, "{planned} {refused}");
+    // (a machine of little memory takes the fewer layers; memories that hold the experts in the sum but not each its own are refused)
+    let (dense, moe, each) = ([10u64; 8], [true; 8], [100u64; 8]);
+    let cut =
+        |caps: [u64; 2], starts: &[bool]| sizing::places_plan_apart(&dense, 4, &moe, &[(0, 200), (1, 200)], 2, 50, 4, starts, &[], &caps, &each).map(|p| p.0);
+    assert_eq!(cut([200, 900], &[]), Some(vec![2]));
+    assert_eq!(cut([250, 550], &[]), None);
+    // (a stage begins only where one may)
+    let may: Vec<bool> = (0..8).map(|l| l % 3 == 0).collect();
+    assert_eq!(cut([500, 900], &may), Some(vec![3]));
 }

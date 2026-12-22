@@ -2461,11 +2461,13 @@ pub struct Target {
     pub cublas: Option<bool>,
     /// The rate its memory is read at, bytes a second (`Device::rate_known`); 0 where nothing says, and stages are then cut by the GPUs' memory alone.
     pub rate: f64,
+    /// The free memory of the computer this GPU is in, where the GPUs are of several computers (`Device::ram_free`, a cluster's machines); None: `host`'s.
+    pub own_host: Option<u64>,
 }
 
 impl Target {
     pub fn of(d: &Device, ordinal: i32, host: Option<u64>) -> Target {
-        Target { ordinal, name: d.name.clone(), cc: d.cc, total: d.total, free: d.free, host, cublas: d.cublas, rate: d.rate_known() }
+        Target { ordinal, name: d.name.clone(), cc: d.cc, total: d.total, free: d.free, host, cublas: d.cublas, rate: d.rate_known(), own_host: d.ram_free }
     }
 }
 
@@ -5426,6 +5428,73 @@ pub mod sizing {
         Some((starts[1..].to_vec(), room[..stages].iter().map(|r| r.0).collect(), places))
     }
 
+    /// `places_plan` where each GPU of `room` is in a computer of its own (a cluster's machines, in order): every one holds a layer at least, and the experts of
+    /// its layers, `each` layer's bytes of them all, are at most what its computer's memory holds (`caps`). Of all such cuts, the one whose stage of the
+    /// fewest places a layer has the most (and then the most places in all): the stages' GPUs may differ, so they are not filled in order as one computer's
+    /// are. Each stage's places are the most its GPU's room holds beside its layers' other bytes. The cuts, the GPUs, each stage's places; None where no cut
+    /// gives every machine its layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn places_plan_apart(
+        dense: &[u64],
+        base: u64,
+        moe: &[bool],
+        room: &[(i32, u64)],
+        expert: u64,
+        experts: usize,
+        least: usize,
+        may_start: &[bool],
+        own: &[(usize, u64)],
+        caps: &[u64],
+        each: &[u64],
+    ) -> Option<(Vec<usize>, Vec<i32>, Vec<usize>)> {
+        let (n, gpus) = (dense.len(), room.len());
+        let firsts: Vec<usize> = (0..n).filter(|&l| l == 0 || may_start.get(l).copied().unwrap_or(true)).chain(std::iter::once(n)).collect();
+        let of = |l: usize| own.get(l).copied().unwrap_or((experts, expert));
+        // (the most places a layer of the layers a..b on GPU g, and their count over the layers of experts; None where it does not hold them)
+        let stage = |g: usize, a: usize, b: usize| -> Option<(usize, u64)> {
+            let ends = if g == 0 { base / 2 } else { 0 } + if g + 1 == gpus { base - base / 2 } else { 0 };
+            let left = room[g].1.checked_sub(dense[a..b].iter().sum::<u64>() + ends)?;
+            if each[a..b].iter().sum::<u64>() > caps[g] {
+                return None;
+            }
+            let with: Vec<(usize, u64)> = (a..b).filter(|&l| moe[l]).map(of).collect();
+            let fits = |p: usize| with.iter().map(|&(count, bytes)| p.min(count) as u64 * bytes).sum::<u64>() <= left;
+            if with.is_empty() {
+                return Some((experts, 0));
+            }
+            let (mut lo, mut hi) = (least, experts.max(least));
+            if !fits(lo) {
+                return None;
+            }
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                (lo, hi) = if fits(mid) { (mid, hi) } else { (lo, mid - 1) };
+            }
+            Some((lo, with.iter().map(|&(count, _)| lo.min(count) as u64).sum()))
+        };
+        // (best[i]: the layers before firsts[i] on the GPUs so far: the fewest places of a stage, the places in all, where each stage starts)
+        let mut best: Vec<Option<(usize, u64, Vec<usize>)>> = vec![None; firsts.len()];
+        best[0] = Some((usize::MAX, 0, Vec::new()));
+        for g in 0..gpus {
+            let mut next = vec![None; firsts.len()];
+            for (i, from) in best.iter().enumerate() {
+                let Some((fewest, all, starts)) = from else { continue };
+                for (k, to) in next.iter_mut().enumerate().skip(i + 1) {
+                    let Some((places, count)) = stage(g, firsts[i], firsts[k]) else { continue };
+                    let (f, t) = ((*fewest).min(places), all + count);
+                    if to.as_ref().is_none_or(|(a, b, _): &(usize, u64, Vec<usize>)| (f, t) > (*a, *b)) {
+                        *to = Some((f, t, starts.iter().copied().chain([firsts[i]]).collect()));
+                    }
+                }
+            }
+            best = next;
+        }
+        let (_, _, starts) = best.pop()??;
+        let bounds: Vec<usize> = starts.iter().copied().chain([n]).collect();
+        let places = bounds.windows(2).enumerate().map(|(g, w)| stage(g, w[0], w[1]).map(|p| p.0)).collect::<Option<Vec<usize>>>()?;
+        Some((starts[1..].to_vec(), room.iter().map(|r| r.0).collect(), places))
+    }
+
     /// `places_plan`, and where it finds no room on one GPU, the last layers' dense matrices in the computer's memory (src/dense_ram.rs; `ram`: each layer's bytes that can be there), as few layers as fit: their bytes off the GPU,
     /// one slot of the largest of them on it. The cuts, their GPUs, each stage's places, how many layers are in the computer's memory, and the bytes that leaves off the GPU (theirs less the slot).
     #[allow(clippy::type_complexity)]
@@ -6015,6 +6084,7 @@ pub mod sizing {
             host: crate::offload::host_memory(),
             cublas: None,
             rate,
+            own_host: None,
         }
     }
 
@@ -6874,7 +6944,7 @@ pub mod sizing {
         crate::support::context_check(&name, lv.row, lv.max_pos, asked)?;
         // (its layers in stages at this level: where its row cuts them and its loader loads a stage, `LevelOf::layers`; the GPUs, this one where none are given)
         let stages = lv.layers.as_ref().filter(|_| lv.row.cuts_at(tag));
-        let one = [Target { ordinal: 0, name: gpu.to_string(), cc: (0, 0), total: free, free, host, cublas: None, rate: 0.0 }];
+        let one = [Target { ordinal: 0, name: gpu.to_string(), cc: (0, 0), total: free, free, host, cublas: None, rate: 0.0, own_host: None }];
         let devs = if devs.is_empty() { &one[..] } else { devs };
         if a.flag("split").is_some() {
             let Some(cut) = stages else {
@@ -7144,7 +7214,7 @@ pub mod sizing {
                 why = format!("it needs about {} of GPU memory at {ctx} tokens of context, and they have {} free", gib(lv.weights + seq + fixed), gib(free));
                 continue;
             };
-            let src = src.as_ref().map_err(String::clone)?;
+            let src = &CacheOf { apart: apart(devs), ..src.as_ref().map_err(String::clone)?.clone() };
             let least = 2 * src.top_k;
             let ask = CacheAsk { least: Some(least), ram_least: Some(least), host_memory: asked_host };
             match expert_cache_with(src, ask, &room, &kv, host) {
@@ -7162,6 +7232,7 @@ pub mod sizing {
                     gib(super::host_own(ram))
                 )
                 }
+                Err(CacheShort::Apart { hold }) => why = apart_words(src.all, hold),
                 Err(_) => {
                     let need = src.base + src.dense.iter().sum::<u64>() + seq + fixed + src.places_bytes(0..src.moe.len(), least);
                     why = format!(
@@ -7389,6 +7460,7 @@ pub mod sizing {
                 gib(need),
                 gib(h)
             )),
+            Err(CacheShort::Apart { hold }) => Err(apart_words(src.all, hold)),
             Err(CacheShort::Asked { ram, free: h }) => {
                 Err(format!("--host-memory {}: the computer has {} free and keeps {} of them for the system (--host-margin GIB sets that) and {} for the server's own", gib(ram), gib(h), gib(super::host_margin()), gib(super::host_own(ram))))
             }
@@ -7585,6 +7657,7 @@ pub mod sizing {
                 disk: layout == Layout::Hummingbird,
                 across: 1,
                 starts: stage_starts(m, nl),
+                apart: Vec::new(),
             })
         }
     }
@@ -7658,6 +7731,19 @@ pub mod sizing {
         pub disk: bool,
         pub across: usize,
         pub starts: Vec<bool>,
+        /// Where the GPUs are of several computers (a cluster's machines, `apart`): each GPU's number and its computer's free memory, which holds the experts of
+        /// that GPU's layers alone. Empty: the GPUs share one computer's memory.
+        pub apart: Vec<(i32, u64)>,
+    }
+
+    /// `CacheOf::apart` of the GPUs `devs`: more than one, each with the free memory of its own computer said.
+    pub(crate) fn apart(devs: &[Target]) -> Vec<(i32, u64)> {
+        let own: Vec<(i32, u64)> = devs.iter().filter_map(|t| Some((t.ordinal, t.own_host?))).collect();
+        if devs.len() > 1 && own.len() == devs.len() {
+            own
+        } else {
+            Vec::new()
+        }
     }
 
     impl CacheOf {
@@ -7714,13 +7800,15 @@ pub mod sizing {
 
     /// Why the expert-cache rule plans no cache, with its figures (each route says it in its own words): the computer's memory does not hold every expert
     /// (`free` of it free); `--host-memory` asks for more than the computer has free less `HOST_MARGIN`; what the computer's memory holds of them where the disk
-    /// holds the rest is less than the least (`least` bytes); the GPUs leave too little room for the least places beside the layers' weights and sequences.
+    /// holds the rest is less than the least (`least` bytes); the GPUs leave too little room for the least places beside the layers' weights and sequences;
+    /// the GPUs are of several computers (`CacheOf::apart`), whose memories, `hold` bytes of experts in all, do not hold each its own layers' experts.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum CacheShort {
         Memory { free: u64 },
         Asked { ram: u64, free: u64 },
         Held { ram: u64, least: u64 },
         Gpu,
+        Apart { hold: u64 },
     }
 
     /// The one rule of an expert cache, every route's (the dynamic route's penguin and hummingbird, a lossy level's experts in the computer's memory): the experts
@@ -7732,7 +7820,9 @@ pub mod sizing {
     /// Every layer across the GPUs (`c.across`): each GPU holds its share and the sequences' bytes whole, the least room of them sets the places, every GPU
     /// the same. Why not, with the figures, where the computer's memory or the GPUs hold too little.
     pub(crate) fn expert_cache_with(c: &CacheOf, ask: CacheAsk, room: &[(i32, u64)], kv: &[u64], host: Option<u64>) -> Result<Cached, CacheShort> {
-        if let Some(h) = host.filter(|&h| !c.disk && c.all + super::host_keep(c.all) > h) {
+        // (the GPUs of several computers: each computer's memory holds the experts of its own layers, less its margin and the server's own there)
+        let apart = !c.apart.is_empty() && !c.disk && c.across <= 1;
+        if let Some(h) = host.filter(|&h| !apart && !c.disk && c.all + super::host_keep(c.all) > h) {
             return Err(CacheShort::Memory { free: h });
         }
         // (the computer's memory for the experts: all of them, else (the disk holding the rest) what it gives, at least the least of each layer's)
@@ -7756,8 +7846,19 @@ pub mod sizing {
         let n = c.across.max(1);
         let one: Vec<(i32, u64)> = room.iter().copied().min_by_key(|r| r.1).into_iter().collect();
         let (at, ram_of) = if n > 1 { (&one[..], &[][..]) } else { (room, &c.ram[..]) };
-        let (cuts, devices, places, held, freed) =
-            places_plan_dense_own(&dense, c.base, &c.moe, at, c.place, c.experts, least, ram_of, &c.starts, &c.own).ok_or(CacheShort::Gpu)?;
+        let (cuts, devices, places, held, freed) = if apart {
+            let caps: Vec<u64> =
+                room.iter().map(|r| c.apart.iter().find(|a| a.0 == r.0).map_or(0, |a| super::host_holds(a.1.saturating_sub(super::host_margin())))).collect();
+            let each: Vec<u64> = (0..nl).map(|l| c.places_bytes(l..l + 1, c.experts)).collect();
+            let plan = |caps: &[u64]| places_plan_apart(&dense, c.base, &c.moe, room, c.place, c.experts, least, &c.starts, &c.own, caps, &each);
+            match plan(&caps) {
+                Some((cuts, devices, places)) => (cuts, devices, places, 0, 0),
+                None if plan(&vec![u64::MAX; room.len()]).is_some() => return Err(CacheShort::Apart { hold: caps.iter().sum() }),
+                None => return Err(CacheShort::Gpu),
+            }
+        } else {
+            places_plan_dense_own(&dense, c.base, &c.moe, at, c.place, c.experts, least, ram_of, &c.starts, &c.own).ok_or(CacheShort::Gpu)?
+        };
         let bounds: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain(std::iter::once(nl)).collect();
         let on_gpus = dense.iter().sum::<u64>() - freed + c.base + bounds.windows(2).zip(&places).map(|(w, &p)| c.places_bytes(w[0]..w[1], p)).sum::<u64>();
         if n > 1 {
@@ -7776,6 +7877,17 @@ pub mod sizing {
         Ok(Cached { cuts, devices, places, on_gpus, all: c.all, experts: c.experts, ram, dense: (held, ram_held(&c.ram, &dense, held)) })
     }
 
+    /// `CacheShort::Apart` in words: every expert's bytes, and what the computers' memories hold of them.
+    pub(crate) fn apart_words(all: u64, hold: u64) -> String {
+        format!(
+            "each machine keeps the experts of its own layers in its memory: they take {} in all, and the machines hold at most {} beside what each keeps for \
+             its system ({}) and the server's own",
+            gib(all),
+            gib(hold),
+            gib(super::host_margin())
+        )
+    }
+
     /// `expert_cache_with` on the dynamic route (a token's experts a layer at least; `host` None: none free), or the refusal `run` gives, in its words. `hb`: the
     /// model's row runs at the hummingbird level too (src/support.rs), the way out a refusal for the computer's memory then names; a row without it is not told of one.
     pub(crate) fn expert_cache(c: &CacheOf, room: &[(i32, u64)], name: &str, kv: &[u64], host: Option<u64>, hb: bool) -> Done<Cached> {
@@ -7790,6 +7902,10 @@ pub mod sizing {
                     super::host_need_words(c.all)
                 ),
                 "A machine with that much memory runs it",
+            ),
+            CacheShort::Apart { hold } => Refusal::unsupported(
+                format!("{name}: {}", apart_words(c.all, hold)),
+                "Add a machine, or start it on machines with more memory free",
             ),
             CacheShort::Memory { .. } => Refusal::unsupported(
                 format!(
@@ -7852,6 +7968,7 @@ pub mod sizing {
             disk: false,
             across: across.max(1),
             starts: if across > 1 { Vec::new() } else { stage_starts(m, nl) },
+            apart: Vec::new(),
         };
         if across > 1 {
             let n = across as u64;
@@ -7983,7 +8100,21 @@ pub mod sizing {
         let family = crate::dynamic::split::family_in(m).unwrap_or("");
         let ram = crate::dynamic::split::ram_bytes(dir, nl, family, crate::dynamic::split::CODED_PCT, bf16).map_err(cannot)?;
         let place = all / count.max(1) as u64;
-        Ok(CacheOf { dense, base, ram, moe, own: Vec::new(), place, experts, top_k: sh.topk, all, disk: true, across: 1, starts: stage_starts(m, nl) })
+        Ok(CacheOf {
+            dense,
+            base,
+            ram,
+            moe,
+            own: Vec::new(),
+            place,
+            experts,
+            top_k: sh.topk,
+            all,
+            disk: true,
+            across: 1,
+            starts: stage_starts(m, nl),
+            apart: Vec::new(),
+        })
     }
 
     /// A release's experts as the cache takes them, each the same bytes (src/tiering.rs, R12: DeepSeek-V4's FP4 experts; GLM-5.3-Flash's FP8 ones, each packed on
@@ -8022,7 +8153,21 @@ pub mod sizing {
         let family = crate::dynamic::split::family_in(m).unwrap_or("");
         let ram = crate::dynamic::split::ram_bytes_table(table, nl, family, crate::dynamic::split::CODED_PCT, bf16);
         let place = all / (layers * experts).max(1) as u64;
-        Ok(CacheOf { dense, base, ram, moe, own: Vec::new(), place, experts, top_k: sh.topk, all, disk: false, across: 1, starts: stage_starts(m, nl) })
+        Ok(CacheOf {
+            dense,
+            base,
+            ram,
+            moe,
+            own: Vec::new(),
+            place,
+            experts,
+            top_k: sh.topk,
+            all,
+            disk: false,
+            across: 1,
+            starts: stage_starts(m, nl),
+            apart: Vec::new(),
+        })
     }
 
     /// The plan `run` loads a model of a row whose experts come from a codes pack at the hummingbird level (`ExpertCache::Codes`: src/moe_cb.rs; the pack in
@@ -8143,6 +8288,7 @@ pub mod sizing {
             disk: true,
             across: 1,
             starts: stage_starts(c, nl),
+            apart: Vec::new(),
         })
     }
 
@@ -8241,7 +8387,7 @@ pub mod sizing {
                 CacheShort::Asked { ram, free: h } => {
                     Refusal::new(format!("--host-memory {}: the computer has {} free and keeps {} of them for the system (--host-margin GIB sets that) and {} for the server's own", gib(ram), gib(h), gib(super::host_margin()), gib(super::host_own(ram))), "")
                 }
-                CacheShort::Memory { .. } | CacheShort::Gpu => Refusal::unsupported(
+                CacheShort::Memory { .. } | CacheShort::Gpu | CacheShort::Apart { .. } => Refusal::unsupported(
                     format!(
                         "{name} at the hummingbird level: its weights besides the experts take {}, its sequences {} at {ctx} tokens, the engine's work {}, and the {gpus} {} {} free: no room for {} a layer for its experts ({} each)",
                         gib(always),
@@ -9031,7 +9177,8 @@ pub mod sizing {
             Some(packed_experts(table, c, nl, hbm, 1, tags)?)
         } else {
             None
-        };
+        }
+        .map(|s| CacheOf { apart: apart(devs), ..s });
         // (a server's users on one GPU beside the expert cache: every user's whole context first (`SeqRoom::plan` of them all, as the pools take them), the engine's
         // work next (`room` keeps it apart), the places what the GPU has left: --users is held, or refused in words with the numbers. Where the places fill more than
         // one GPU, the stages hold one sequence, as a run's)

@@ -387,10 +387,11 @@ struct Model {
 }
 
 impl Model {
-    /// The model of `dir` for sequences of up to `ctx` positions; refused in words where no loader cuts its description into stages.
-    fn load(dir: &Path, ctx: usize) -> Result<Model> {
+    /// The model of `dir` for sequences of up to `ctx` positions, its stages' experts in the computer's memory where `caching` says so; refused in words where
+    /// no loader cuts its description into stages.
+    fn load(dir: &Path, ctx: usize, caching: Option<crate::hbg_store::HbCaching>) -> Result<Model> {
         let m = ModelConfig::load(dir)?;
-        let (layers, eos, make, desc) = super::split::ranged(dir, &m, ctx)
+        let (layers, eos, make, desc) = super::split::ranged(dir, &m, ctx, caching)
             .map_err(|e| Error(format!("{}: {} (a range worker holds the stages `serve --split` cuts; this model's are not cut)", dir.display(), e.msg)))?;
         let starts = crate::plan::sizing::stage_starts(&m, layers);
         Ok(Model { layers, eos, make, desc, starts })
@@ -436,6 +437,8 @@ struct Setup {
     level: String,
     /// An FP8 release's matrices held coded (`--fp8-coded`: penguin's form where only that fits a plan, `Spread::coded`), else the GPU's own form (plain on an HBM GPU).
     fp8_coded: bool,
+    /// The stage's experts in the computer's memory (`experts_ram`): the places of a layer's on the GPU, and the bytes of all of them there, as the plan says.
+    ram: Option<(usize, u64)>,
     st: Stage,
     o: Opts,
     inc: u64,
@@ -593,7 +596,14 @@ impl Setup {
             ("incarnation", text(&format!("{:016x}", self.inc))),
             ("pid", num(std::process::id())),
             ("model", obj(vec![("dir", text(&self.dir.display().to_string())), ("family", text(self.model.desc.family)), ("layers", num(self.model.layers)), ("hidden", num(self.model.desc.hidden)), ("vocab", num(self.model.desc.vocab)), ("level", text(&self.level)), ("weights", self.weights())])),
-            ("stage", obj(vec![("layers", list([num(a), num(b)])), ("first", Value::Bool(self.st.first)), ("last", Value::Bool(self.st.last)), ("embedding", Value::Bool(self.st.first)), ("final_norm", Value::Bool(self.st.last)), ("lm_head", Value::Bool(self.st.last)), ("sampling", text(match (self.st.last, METAL) { (true, false) => "greedy (argmax of the bf16 logits); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step)", (true, true) => "greedy (argmax of the logits, f32 on the Apple GPU); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step), drawn on the host from the row's f32 logits", (false, _) => "none" }))])),
+            ("stage", obj({
+                let mut v = vec![("layers", list([num(a), num(b)])), ("first", Value::Bool(self.st.first)), ("last", Value::Bool(self.st.last)), ("embedding", Value::Bool(self.st.first)), ("final_norm", Value::Bool(self.st.last)), ("lm_head", Value::Bool(self.st.last)), ("sampling", text(match (self.st.last, METAL) { (true, false) => "greedy (argmax of the bf16 logits); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step)", (true, true) => "greedy (argmax of the logits, f32 on the Apple GPU); glyd serve's sampler on the last row where run_chunk asks (sampling: temperature, top_p, top_k, min_p, seed, step), drawn on the host from the row's f32 logits", (false, _) => "none" }))];
+                // (a stage that keeps its experts in the computer's memory: what the plan gave it)
+                if let Some((places, bytes)) = self.ram {
+                    v.extend([("places", num(places)), ("host_bytes", num(bytes))]);
+                }
+                v
+            })),
             ("boundary", self.boundary_json()),
             ("state", obj(vec![
                 ("kv", text(if METAL { "the stage's attention layers' keys and values, f32 (the Metal backend's), for context_tokens positions a session: made at prepare, overwritten by position" } else { "the stage's full-attention layers' keys and values, bf16, for context_tokens positions: the stage's, made at prepare, overwritten by position" })),
@@ -788,6 +798,36 @@ fn token_ids(ids: &[u64], vocab: usize) -> Result<Vec<u32>> {
         .ok_or_else(|| Error(format!("tokens: token ids, each below the vocabulary's {vocab}")))
 }
 
+/// `--places N --host-bytes B`: a stage of a mixture of experts whose experts its GPU does not hold (the plan's `spread.places` and `host_per_stage` of the
+/// stage): places of N of a layer's on the GPU and every one of its layers', B bytes, in this computer's memory, computed there or copied as `run` does
+/// (`--cpu-threads`). Refused before a weight is read where the computer has less free than they take beside what it keeps.
+fn experts_ram(a: &Args) -> Result<Option<(crate::hbg_store::HbCaching, u64)>> {
+    let bytes = a.num("host-bytes", 0u64)?;
+    let Some(places) = a.flag("places").map(|_| a.num("places", 0usize)).transpose()? else {
+        return if bytes == 0 { Ok(None) } else { err("--host-bytes: the experts' bytes of a stage that keeps them in the computer's memory (--places N)") };
+    };
+    if METAL {
+        return err("--places: a Mac's stage holds every expert on its Apple GPU");
+    }
+    if places == 0 || bytes == 0 {
+        return err(format!(
+            "--places {places} --host-bytes {bytes}: the places of a layer's experts on the GPU and the bytes of the stage's experts, 1 or more each"
+        ));
+    }
+    // (the plan kept the system's margin too; memory taken since then is not the stage's to refuse for until its own is not there)
+    let need = bytes.saturating_add(crate::plan::host_own(bytes));
+    if let Some(free) = crate::offload::host_memory().filter(|&f| f < need) {
+        return err(format!(
+            "the stage's experts take {} of this computer's memory, where it needs {} free and has {}",
+            crate::ui::gib(bytes),
+            crate::ui::gib(need),
+            crate::ui::gib(free)
+        ));
+    }
+    let offload = crate::offload::offload_args(a)?;
+    Ok(Some((crate::hbg_store::HbCaching { places, ram: None, offload, dense: 0 }, bytes)))
+}
+
 fn setup_of(a: &Args) -> Result<Setup> {
     let spec = a.flag("model").ok_or_else(|| Error("--model MODEL[:level] (a directory, or a Hub id in the cache)".into()))?;
     let (dir, layout) = resolve(spec)?;
@@ -805,7 +845,8 @@ fn setup_of(a: &Args) -> Result<Setup> {
     if o.chunk > chunk_most {
         return err(format!("--chunk {}: a pass on the Apple GPU is at most {chunk_most} tokens", o.chunk));
     }
-    let model = Model::load(&dir, o.ctx)?;
+    let ram = experts_ram(a)?;
+    let model = Model::load(&dir, o.ctx, ram.map(|r| r.0))?;
     if METAL {
         // (what the Metal backend runs, refused in words before a weight is read)
         crate::runtime::metal::runs(&ModelConfig::load(&dir)?).map_err(|e| Error(format!("{}: {}", dir.display(), e.msg)))?;
@@ -851,6 +892,7 @@ fn setup_of(a: &Args) -> Result<Setup> {
         files,
         level,
         fp8_coded: a.has("fp8-coded"),
+        ram: ram.map(|(c, bytes)| (c.places, bytes)),
         max_body,
         defaults: crate::sampler::generation_defaults(&dir),
         dir,
@@ -1401,6 +1443,12 @@ fn exec(op: &str, f: &Frame, s: &Setup, held: &mut Option<Held>, counter: &mut u
 
 // ---- the client: a worker process ---------------------------------------------------------------------------------------------------------------------------------------------
 
+/// The flags of a command line that say a stage's experts are in the computer's memory (`experts_ram`), as given: rangecheck's for its workers.
+#[cfg(all(feature = "dev", not(target_os = "macos")))]
+fn ram_args(a: &Args) -> Vec<String> {
+    ["places", "host-bytes", "cpu-threads", "offload-mode"].iter().filter_map(|n| a.flag(n).map(|v| [format!("--{n}"), v.to_string()])).flatten().collect()
+}
+
 /// A worker process this program started: `glyd-engine rangeworker` on a stage, its frames on pipes.
 #[cfg(feature = "dev")]
 pub struct Client {
@@ -1419,8 +1467,9 @@ pub struct Client {
 
 #[cfg(feature = "dev")]
 impl Client {
-    /// `exe worker --model DIR --layers A..B` with the options; stderr is this process's.
-    pub fn spawn(exe: &Path, dir: &Path, layers: (usize, usize), o: &Opts, head_rows: usize, sessions: usize, k: usize) -> Result<Client> {
+    /// `exe worker --model DIR --layers A..B` with the options, and `ram`'s flags (`ram_args`); stderr is this process's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(exe: &Path, dir: &Path, layers: (usize, usize), o: &Opts, head_rows: usize, sessions: usize, k: usize, ram: &[String]) -> Result<Client> {
         let mut c = std::process::Command::new(exe);
         c.arg("rangeworker")
             .arg("--model")
@@ -1440,6 +1489,7 @@ impl Client {
         if !o.graph {
             c.arg("--no-graph");
         }
+        c.args(ram);
         let mut child = c
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -2067,7 +2117,8 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
     let (dir, layout) = resolve(spec)?;
     let (np, new) = (a.num("prompt", 64usize)?, a.num("new", 16usize)?.max(1));
     let ctx = a.num("ctx", (np + new + 16).div_ceil(16) * 16)?;
-    let model = Model::load(&dir, ctx)?;
+    let ram = experts_ram(a)?;
+    let model = Model::load(&dir, ctx, ram.map(|r| r.0))?;
     let (nl, vocab) = (model.layers, model.desc.vocab);
     let cuts: Vec<usize> = match (a.flag("cuts"), a.flag("cut")) {
         (Some(v), _) => v.split(',').map(|x| x.trim().parse::<usize>().map_err(|_| Error(format!("--cuts {v}: layer numbers")))).collect::<Result<_>>()?,
@@ -2192,7 +2243,7 @@ fn rangecheck_metal(a: &Args) -> Result<()> {
         };
         let o = Opts { ctx, chunk, graph: true, device: 0, layout };
         let t0 = Instant::now();
-        let mut ws: Vec<Client> = bounds.iter().enumerate().map(|(k, &b)| Client::spawn(&exe, &dir, b, &o, 1, sessions, k)).collect::<Result<_>>()?;
+        let mut ws: Vec<Client> = bounds.iter().enumerate().map(|(k, &b)| Client::spawn(&exe, &dir, b, &o, 1, sessions, k, &[])).collect::<Result<_>>()?;
         for w in &mut ws {
             let d = w.call("describe", vec![], vec![])?;
             println!(
@@ -2313,7 +2364,8 @@ fn rangecheck_cuda(a: &Args) -> Result<()> {
     let (dir, layout) = resolve(spec)?;
     let (np, new) = (a.num("prompt", 1024usize)?, a.num("new", 256usize)?.max(1));
     let ctx = a.num("ctx", (np + new + 16).div_ceil(16) * 16)?;
-    let model = Model::load(&dir, ctx)?;
+    let ram = experts_ram(a)?;
+    let model = Model::load(&dir, ctx, ram.map(|r| r.0))?;
     let (nl, vocab) = (model.layers, model.desc.vocab);
     let bpr: usize = model.boundary().iter().map(|x| 2 * x.2).sum();
     let cuts: Vec<usize> = match (a.flag("cuts"), a.flag("cut")) {
@@ -2480,7 +2532,8 @@ fn rangecheck_cuda(a: &Args) -> Result<()> {
             None => std::env::current_exe().map_err(|e| Error(format!("this program's path: {e}")))?,
         };
         let t0 = Instant::now();
-        let mut ws: Vec<Client> = bounds.iter().enumerate().map(|(k, &b)| Client::spawn(&exe, &dir, b, &o, hk.max(1), sessions, k)).collect::<Result<_>>()?;
+        let mut ws: Vec<Client> =
+            bounds.iter().enumerate().map(|(k, &b)| Client::spawn(&exe, &dir, b, &o, hk.max(1), sessions, k, &ram_args(a))).collect::<Result<_>>()?;
         for w in &mut ws {
             let d = w.call("describe", vec![], vec![])?;
             println!("{}: describe: {}", w.tag, json::to_compact(&d.head));

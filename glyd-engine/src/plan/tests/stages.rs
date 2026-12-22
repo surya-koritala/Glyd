@@ -153,6 +153,7 @@ fn a_lossy_level_is_cut_into_stages_where_one_gpu_does_not_hold_it() {
         host: Some(64 << 30),
         cublas: None,
         rate: 0.0,
+        own_host: None,
     };
     let plan = |w: &[&str], devs: &[Target]| {
         sizing::lossy_plan_over(&args(w), "q", crate::weights::Layout::Int6, &c, None, devs[0].free, &devs[0].name, None, Some(64 << 30), devs)
@@ -210,6 +211,7 @@ fn a_lossy_level_in_stages_holds_a_servers_users() {
         host: Some(64 << 30),
         cublas: None,
         rate: 0.0,
+        own_host: None,
     };
     let two = [t(0), t(1)];
     let plan = |w: &[&str]| {
