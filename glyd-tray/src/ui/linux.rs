@@ -247,6 +247,13 @@ fn props(item: &Item, names: &[String]) -> Props {
         .collect()
 }
 
+/// What the panel is told of the menu itself, whose number is 0.
+fn whole(names: &[String]) -> Props {
+    let mut p = props(&Item::Menu { text: String::new(), items: vec![] }, names);
+    p.remove("label");
+    p
+}
+
 /// The lines as the panel's protocol nests them: each its number, what it is, and the lines in it, to `depth` (-1: all).
 fn nested(lines: &[Node], depth: i32, names: &[String]) -> Vec<OwnedVariant> {
     if depth == 0 {
@@ -330,8 +337,7 @@ impl Menu {
         let mut told = self.told();
         if parent == 0 {
             told.asked = told.revision;
-            let root = Item::Menu { text: String::new(), items: vec![] };
-            return Ok((told.revision, (0, props(&root, &["children-display".into()]), nested(&told.lines, depth, &names))));
+            return Ok((told.revision, (0, whole(&[]), nested(&told.lines, depth, &names))));
         }
         let n = told.find(parent).ok_or_else(|| no_line(parent))?;
         Ok((told.revision, (n.id, props(&n.item, &names), nested(&n.lines, depth, &names))))
@@ -339,7 +345,7 @@ impl Menu {
 
     fn get_group_properties(&self, ids: Vec<i32>, names: Vec<String>) -> Vec<(i32, Props)> {
         let told = self.told();
-        ids.into_iter().filter_map(|id| Some((id, props(&told.find(id)?.item, &names)))).collect()
+        ids.into_iter().filter_map(|id| Some((id, if id == 0 { whole(&names) } else { props(&told.find(id)?.item, &names) }))).collect()
     }
 
     fn get_property(&self, id: i32, name: String) -> fdo::Result<OwnedVariant> {

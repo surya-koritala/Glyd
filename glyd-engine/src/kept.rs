@@ -13,7 +13,7 @@
 use crate::args::Args;
 use crate::dev::{Buf, Gpu};
 use crate::ffi::{Error, Result, Words};
-use crate::ui::{gb, Done, Refusal};
+use crate::ui::{Done, Refusal};
 use crate::weights::{upload_packed, PackBuf, Packed};
 use glyd_gpu::json::Value;
 use std::path::{Path, PathBuf};
@@ -336,6 +336,7 @@ mod here {
     use super::store::{Memory, Store};
     use super::*;
     use crate::device::{CudaDevice as D, Device};
+    use crate::ui::gb;
     use glyd_gpu::json;
     use sha2::{Digest, Sha256};
     use std::collections::{HashMap, HashSet};

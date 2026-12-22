@@ -463,9 +463,13 @@ pub fn service_of(os: &str, home: &Path, config: &Path, uid: &str, task_exists: 
             })
         }
         "macos" => {
-            let plist = home.join("Library/LaunchAgents").join(format!("{LAUNCHD_LABEL}.plist"));
+            // (one that does not start at login, `glyd service login off`, has its agent's file beside its logs)
+            let plist = ["Library/LaunchAgents", ".local/state/glyd/logs"]
+                .map(|d| home.join(d).join(format!("{LAUNCHD_LABEL}.plist")))
+                .into_iter()
+                .find(|p| p.is_file());
             let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
-            plist.is_file().then(|| Service {
+            plist.map(|plist| Service {
                 what: format!("the launchd agent {LAUNCHD_LABEL}"),
                 running: vec!["launchctl".into(), "print".into(), target.clone()],
                 running_says: None,
@@ -1542,6 +1546,10 @@ mod tests {
         let s = service_of("macos", &home, &config, "501", &no_task).unwrap();
         assert_eq!(s.running, ["launchctl", "print", "gui/501/com.getglyd.glyd"]);
         assert_eq!((s.running_says, s.restart), (None, vec![words(&["launchctl", "kickstart", "-k", "gui/501/com.getglyd.glyd"])]));
+        let parked = home.join(".local/state/glyd/logs/com.getglyd.glyd.plist");
+        touch(&parked);
+        std::fs::remove_file(home.join("Library/LaunchAgents/com.getglyd.glyd.plist")).unwrap();
+        assert_eq!(service_of("macos", &home, &config, "501", &no_task).unwrap().unit.as_deref(), Some(parked.as_path()), "one that does not start at login");
         let s = service_of("windows", &home, &config, "", &|| true).unwrap();
         assert_eq!(s.running, ["powershell", "-NoProfile", "-NonInteractive", "-Command", "(Get-ScheduledTask -TaskName GlydService).State"]);
         assert_eq!(s.running_says, Some("Running"));
@@ -1549,6 +1557,7 @@ mod tests {
         // (the names glyd service install gives them)
         let svc = include_str!("../../../glyd-engine/src/service.rs");
         assert!(svc.contains(&format!("Library/LaunchAgents/{LAUNCHD_LABEL}.plist")), "launchd's label");
+        assert!(svc.contains(&format!("log_dir().join(\"{LAUNCHD_LABEL}.plist\")")), "and where it is while it does not start at login");
         assert!(svc.contains(&format!("const TASK: &str = \"{TASK}\";")), "the task's name");
         assert!(svc.contains(&format!("join(\"systemd/user/{UNIT}\")")), "the unit's name");
         // the port each unit names, which `glyd ps` is asked on

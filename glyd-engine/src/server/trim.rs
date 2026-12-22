@@ -18,6 +18,7 @@ pub const MOST: Duration = Duration::from_secs(30);
 static SEEN: AtomicU64 = AtomicU64::new(0);
 
 /// Pages given back so far (the times the allocator was asked).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub static TRIMS: AtomicU64 = AtomicU64::new(0);
 
 /// A request came: the thread trims once the server is idle again.
