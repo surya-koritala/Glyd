@@ -133,23 +133,26 @@ impl Place {
                     }
                 }
                 let mut weights: Vec<String> = Vec::new();
-                match INDEX_NAMES.iter().find(|n| small.iter().any(|f| f.path == **n)) {
+                let index = INDEX_NAMES.iter().find(|n| small.iter().any(|f| f.path == **n));
+                match index {
                     Some(n) => {
                         let text = String::from_utf8(self.whole(n, SMALL)?).map_err(|_| HubError::Other(format!("{n}: not text")))?;
                         weights.extend(hub::index_shards(&text)?.into_iter().map(|(s, _)| s));
                     }
                     None => weights.extend(ONE_FILE.iter().map(|n| n.to_string())),
                 }
-                let sharded = weights.len() > ONE_FILE.len();
                 let mut files = Vec::new();
                 for w in weights {
                     match hub.size_at(&self.url(&w))? {
                         Some(size) => files.push(Listed { path: w, size }),
-                        None if sharded => return Err(HubError::Other(format!("the index names {w}, which the server does not have"))),
+                        None if index.is_some() => return Err(HubError::Other(format!("the index names {w}, which the server does not have"))),
                         None => {}
                     }
                 }
-                files.truncate(if sharded { usize::MAX } else { weights_of_one(&files) });
+                // (of the names a model of one file has, the first alone)
+                if index.is_none() {
+                    files.truncate(1);
+                }
                 Ok((small, files))
             }
         }
@@ -218,11 +221,6 @@ impl Place {
             _ => None,
         }
     }
-}
-
-/// Of the one-file names a server has, the first alone (`ONE_FILE`'s order).
-fn weights_of_one(files: &[Listed]) -> usize {
-    files.len().min(1)
 }
 
 /// The starts of a weight file's pieces, and its end: the header; then each tensor of `PIECE` bytes or more in pieces from its own start, and the smaller ones
@@ -764,5 +762,60 @@ mod tests {
         // (what a message calls it has no password and no signature)
         assert_eq!(hub::plain("https://me:pw@files.test/x/config.json?sig=a%2Fb"), "https://files.test/x/config.json");
         assert_eq!(Place::of("https://files.test/x/").unwrap().unwrap().url("config.json"), "https://files.test/x/config.json");
+    }
+
+    /// A model of two weight files, a config, an index and an empty file.
+    fn model() -> Vec<(String, Vec<u8>)> {
+        let n = PIECE as usize;
+        let index = r#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00001-of-00002.safetensors","c":"model-00002-of-00002.safetensors"}}"#;
+        vec![
+            ("config.json".into(), b"{\"a\": 1}".to_vec()),
+            ("model.safetensors.index.json".into(), index.as_bytes().to_vec()),
+            ("model-00001-of-00002.safetensors".into(), file(&[("a", 1000), ("b", n + 77)])),
+            ("model-00002-of-00002.safetensors".into(), file(&[("c", n)])),
+            ("merges.txt".into(), Vec::new()),
+        ]
+    }
+
+    /// The model `files` opened from `place`: its tensors are the files', and the small files are there whole.
+    fn is_read(place: Place, name: &str, files: &[(String, Vec<u8>)], root: &Path) {
+        let (small, weights) = place.list().unwrap();
+        assert_eq!((small.len(), weights.len()), (3, 2), "{small:?} {weights:?}");
+        let dir = open_in(root, place, name, "one", small, weights).unwrap();
+        let ck = safetensors::Checkpoint::open(&dir).unwrap();
+        for (tensor, of) in [("a", 2), ("b", 2), ("c", 3)] {
+            let (_, t) = ck.get(tensor).unwrap();
+            assert!(ck.read(tensor).unwrap() == files[of].1[t.offset as usize..(t.offset + t.bytes) as usize], "{name}: {tensor}");
+        }
+        for of in [0, 1, 4] {
+            assert!(std::fs::read(dir.join(&files[of].0)).unwrap() == files[of].1, "{name}: {}", files[of].0);
+        }
+        assert!(read_line(&dir).unwrap().contains(name));
+    }
+
+    /// A model in a directory of a web server: each file asked for by its name, with the signature the address has after its `?`, and never with the Hub's token;
+    /// a server without ranges is refused in words that do not hold the signature.
+    #[test]
+    fn a_model_is_read_from_a_web_server() {
+        let files = model();
+        let (mock, _, root) = hub::tests::mock_with(files.clone());
+        let base = format!("http://localhost:{}", mock.port);
+        is_read(Place::of(&format!("{base}/store/?sig=SECRET")).unwrap().unwrap(), &format!("{base}/store"), &files, &root);
+        let asked = mock.log.lock().unwrap().clone();
+        assert!(asked.len() > 10 && asked.iter().all(|(path, _, auth)| path.ends_with("?sig=SECRET") && !auth), "{asked:?}");
+        let e = Place::of(&format!("{base}/whole/?sig=SECRET")).unwrap().unwrap().list().unwrap_err().to_string();
+        assert!(e.contains("does not do ranges"), "{e}");
+        assert!(!e.contains("SECRET"), "{e}");
+    }
+
+    /// A model in a bucket: its listing of two pages, and each file by signed ranges.
+    #[test]
+    fn a_model_is_read_from_a_bucket() {
+        let files = model();
+        let (mock, _, root) = hub::tests::mock_with(files.clone());
+        let creds = crate::bucket::Credentials { key: "K".into(), secret: "S".into(), token: None, expires: None };
+        let bucket = Bucket::new("s3://bucket/models/one/").unwrap().at(&format!("http://localhost:{}", mock.port), creds);
+        is_read(Place::Bucket(bucket), "s3://bucket/models/one", &files, &root);
+        assert!(mock.log.lock().unwrap().iter().all(|(path, _, signed)| path.starts_with("/bucket/") && *signed));
     }
 }

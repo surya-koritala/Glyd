@@ -604,6 +604,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A file of its header alone: refused as cut short, and read whole through what `set_away` names, a range at its own place in the file.
+    #[test]
+    fn a_file_of_a_header_is_read_from_elsewhere() {
+        let dir = std::env::temp_dir().join(format!("glyd-gpu-st-away-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = r#"{"a":{"dtype":"U8","shape":[3],"data_offsets":[0,3]},"b":{"dtype":"U8","shape":[2,4],"data_offsets":[3,11]}}"#;
+        let mut whole = (h.len() as u64).to_le_bytes().to_vec();
+        whole.extend(h.as_bytes());
+        let head = whole.len();
+        whole.extend((0..11).map(|i| i * 3));
+        let p = dir.join("model.safetensors");
+        std::fs::write(&p, &whole[..head]).unwrap();
+        assert!(File::open(&p).is_err());
+        let file = whole.clone();
+        let read: Arc<ReadAt> = Arc::new(move |at: u64, out: &mut [u8]| {
+            out.copy_from_slice(&file[at as usize..at as usize + out.len()]);
+            Ok(())
+        });
+        set_away(&p, Away { size: whole.len() as u64, read }).unwrap();
+        let f = File::open(&p).unwrap();
+        for t in &f.tensors {
+            assert_eq!(f.read(t).unwrap(), whole[t.offset as usize..(t.offset + t.bytes) as usize], "{}", t.name);
+        }
+        // (a size that is not the header's is refused as a file's is)
+        set_away(&p, Away { size: whole.len() as u64 - 1, read: away(&p).unwrap().read }).unwrap();
+        assert!(File::open(&p).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A consolidated checkpoint (Mistral's: `consolidated.safetensors.index.json` naming its shards `consolidated-NNNNN-of-MMMMM.safetensors`) is opened
     /// by its index as transformers' is, every tensor of its shards read where it names it; one of a single `consolidated.safetensors` too; and where both
     /// indexes are there, transformers' is the one read.

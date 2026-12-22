@@ -339,7 +339,7 @@ impl Hub {
     /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong). Offline, nothing is asked.
     fn send(&self, url: &str, headers: &[(&str, String)]) -> Res<ureq::http::Response<ureq::Body>> {
         if let Some(by) = crate::net::offline().or_else(|| crate::plan::given_release(None).map(|_| "a release given by its files")) {
-            return Err(other(format!("offline ({by}): {} is not asked", crate::net::shown(url))));
+            return Err(other(format!("offline ({by}): {} is not asked", plain(url))));
         }
         let via = crate::net::route(url).map_err(other)?;
         let auth = self.token.as_ref().filter(|_| self.token_goes(url, via.is_some())).map(|t| format!("Bearer {t}"));
@@ -712,6 +712,8 @@ impl Hub {
         let said = r.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|n| n.trim().parse().ok());
         match (r.status().as_u16(), said) {
             (206, Some(n)) => Ok(Some(n)),
+            // (a file of no bytes has no first one)
+            (416, _) => Ok(Some(0)),
             (200 | 206, _) => Err(other(format!("{}: the server does not do ranges", plain(url)))),
             (403 | 404 | 410, _) => Ok(None),
             (s, _) => Err(net(format!("{}: {s}", plain(url)))),
@@ -1411,10 +1413,28 @@ pub(crate) mod tests {
         } else if let Some(name) = path.strip_prefix(&format!("/org/model/resolve/{}/", "c".repeat(40))) {
             // the storage is another host name: localhost, not 127.0.0.1
             reply(&mut s, "302 Found", &format!("Location: http://localhost:{}/store/{name}\r\n", mock.port), b"");
-        } else if let Some(name) = path.strip_prefix("/store/") {
-            let Some(mut b) = find(name) else { return reply(&mut s, "404 Not Found", "", b"") };
-            if auth {
-                return reply(&mut s, "400 Bad Request", "", b"the storage got the token");
+        } else if let Some(query) = path.strip_prefix("/bucket/?") {
+            // (a service that speaks S3: the listing of what is under `models/one/`, in two pages)
+            if !auth || !query.contains("prefix=models%2Fone%2F") {
+                return reply(&mut s, "403 Forbidden", "", b"<Error><Code>AccessDenied</Code></Error>");
+            }
+            let second = query.contains("continuation-token=two");
+            let half = mock.files.len() / 2;
+            let page = if second { &mock.files[half..] } else { &mock.files[..half] };
+            let keys: String = page.iter().map(|(n, b)| format!("<Contents><Key>models/one/{n}</Key><Size>{}</Size></Contents>", b.len())).collect();
+            let more = if second { "" } else { "<IsTruncated>true</IsTruncated><NextContinuationToken>two</NextContinuationToken>" };
+            reply(&mut s, "200 OK", "", format!("<ListBucketResult>{keys}{more}</ListBucketResult>").as_bytes());
+        } else if let Some(name) = path.strip_prefix("/whole/") {
+            // (a web server that answers a range with the whole file)
+            let b = find(name.split('?').next().unwrap());
+            reply(&mut s, if b.is_some() { "200 OK" } else { "404 Not Found" }, "", &b.unwrap_or_default());
+        } else if let Some(name) = path.strip_prefix("/store/").or_else(|| path.strip_prefix("/bucket/models/one/")) {
+            let Some(mut b) = find(name.split('?').next().unwrap()) else { return reply(&mut s, "404 Not Found", "", b"") };
+            if auth != path.starts_with("/bucket/") {
+                return reply(&mut s, "400 Bad Request", "", b"the storage got the token, or the bucket no signature");
+            }
+            if b.is_empty() && range.is_some() {
+                return reply(&mut s, "416 Range Not Satisfiable", "", b"");
             }
             if *mock.corrupt.lock().unwrap() && name == "model.safetensors" {
                 b[10] ^= 1;

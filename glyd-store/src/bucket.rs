@@ -102,6 +102,13 @@ impl Bucket {
         })
     }
 
+    /// The same bucket at `endpoint` (`http://HOST:PORT`), asked with these credentials, whatever the environment says.
+    pub fn at(mut self, endpoint: &str, creds: Credentials) -> Bucket {
+        self.endpoint = Some(endpoint.trim_end_matches('/').to_string());
+        self.creds = Mutex::new(Some(creds));
+        self
+    }
+
     pub fn bucket(&self) -> &str {
         &self.bucket
     }
