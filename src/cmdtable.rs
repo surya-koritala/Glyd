@@ -987,6 +987,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("public"),
     DevFlag::switch("puzzle"),
     DevFlag::switch("random-tokens"),
+    DevFlag::switch("rate"),
     DevFlag::value("read"),
     DevFlag::value("reads"),
     DevFlag::switch("real"),

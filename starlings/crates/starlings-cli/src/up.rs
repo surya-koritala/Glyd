@@ -1094,6 +1094,7 @@ fn apple_gpu(device: &serde_json::Value, available: u64) -> Result<Member> {
         ram: available.min(cluster_plan::MAX_RAM_BYTES),
         vendor: cluster_plan::Vendor::Apple,
         unified: true,
+        reads: 0,
     };
     gpu.validate()?;
     Ok(gpu)
@@ -2179,8 +2180,13 @@ fn print_plan(plan: &cluster_plan::Plan, members: &[Member], places: &[String]) 
         println!("{}", lossless_words(&plan.form));
     }
     for (k, range) in plan.ranges.iter().enumerate() {
+        // (#200: what the plan gives a faster machine more layers by)
+        let reads = match members[k].reads {
+            0 => String::new(),
+            mb => format!(", reads {} GB/s", (f64::from(mb) / 1000.0).round()),
+        };
         println!(
-            "  stage {k} on {}: layers {}..{}, about {} of {} free ({})",
+            "  stage {k} on {}: layers {}..{}, about {} of {} free ({}{reads})",
             places[k],
             range[0],
             range[1],
@@ -2189,6 +2195,38 @@ fn print_plan(plan: &cluster_plan::Plan, members: &[Member], places: &[String]) 
             members[k].gpu
         );
     }
+}
+
+/// What this machine's engine measures its GPU `gpu` to read its memory at, in MB a second
+/// (`rangeworker --rate`, measured on the GPU's first use and kept by the engine); 0 where it does
+/// not say, and the plan goes by the makers' figure or the memory alone (#200).
+fn reads_at(o: &Options, gpu: usize) -> u32 {
+    let mut command = Command::new(&o.engine);
+    command
+        .args(["rangeworker", "--rate"])
+        .env_clear()
+        .envs(engine_environment(o))
+        .env("CUDA_VISIBLE_DEVICES", gpu.to_string())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // (where the engine keeps what it measured, and whether it may measure)
+    for name in [
+        "PATH",
+        "HOME",
+        "XDG_CACHE_HOME",
+        "GLYD_CACHE",
+        "GLYD_NO_PROBE",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let said = command.output().ok().map(|out| out.stdout);
+    said.filter(|out| out.len() <= 4096)
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out).ok())
+        .and_then(|v| v["reads_gbs"].as_f64())
+        .map_or(0, |gbs| (gbs * 1000.0).round() as u32)
+        .min(cluster_plan::MAX_READS)
 }
 
 pub fn run(state: &Path, args: &[OsString]) -> Result<()> {
@@ -2289,6 +2327,10 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         )
     } else if !many {
         (me, standby, level) = (0, None, o.level.clone());
+        let mut gpus = gpus.clone();
+        for (gpu, member) in gpus.iter_mut().enumerate().take(2) {
+            member.reads = reads_at(&o, gpu);
+        }
         let members: Vec<Member> = match gpus[..] {
             [ref a] => {
                 let half = Member {
@@ -2443,7 +2485,10 @@ fn coordinate(state: &Path, mut o: Options, first: &str) -> Result<()> {
         }
         println!("\nEach shows this cluster check; it must read the same there: {cluster}\n");
         // Each other machine's approval code, in any order: its place is in it.
-        let me = gpus[0].clone();
+        let me = Member {
+            reads: reads_at(&o, 0),
+            ..gpus[0].clone()
+        };
         let mut peers: Vec<Option<ApprovalCode>> = vec![None; stages - 1];
         while peers.iter().any(Option::is_none) {
             let left = peers.iter().filter(|p| p.is_none()).count();
@@ -3814,6 +3859,10 @@ pub fn join(state: &Path, args: &[OsString]) -> Result<()> {
         Some((_, _, device)) => gpus(device)?.swap_remove(0),
         None => nvidia_gpus()?.swap_remove(0),
     };
+    let me = Member {
+        reads: reads_at(&o, 0),
+        ..me
+    };
     println!(
         "Starlings: this machine joins the cluster at {endpoint} as machine {} of {}",
         index + 1,
@@ -4683,6 +4732,7 @@ mod tests {
         let liar = Member {
             vendor: cluster_plan::Vendor::Apple,
             unified: true,
+            reads: 0,
             cc: [0, 0],
             ..nvidia.clone()
         };

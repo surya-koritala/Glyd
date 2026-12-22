@@ -212,6 +212,14 @@ fn files(model: &std::path::Path, layers: &[u64]) -> Option<Value> {
 }
 
 pub fn run() {
+    // (what the engine says of its GPU before any model: `rangeworker --rate`)
+    if std::env::args().any(|a| a == "--rate") {
+        println!(
+            "{}",
+            json!({"schema": "glyd-rate/1", "name": "fixture", "reads_gbs": 640.25})
+        );
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     let value = |flag: &str| {
         args.iter()

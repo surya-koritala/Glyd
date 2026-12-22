@@ -677,7 +677,17 @@ pub(crate) const METAL_CHUNK: usize = 512;
 pub(crate) const METAL_HEAD_ROWS: usize = 8;
 
 /// `worker --model MODEL[:level] --layers A..B [--ctx N] [--chunk N] [--head-rows N] [--sessions N] [--device D] [--layout L] [--fp8-coded] [--no-graph]`: the stage on its standard input and output until `exit` or the end of the input.
+///
+/// `worker --rate [--device D]`: no stage and no model, one line of JSON: what this GPU reads its memory at (`reads_gbs`: measured on its first use here, then
+/// kept; null where it cannot be), which a cluster's machine says of itself and the plan cuts the layers by (#200).
 pub fn worker(a: &Args) -> Result<()> {
+    if a.has("rate") {
+        let (device, name) = (a.num("device", 0i32)?, crate::runtime::metal::probe().map(|g| g.name));
+        let name = name.or_else(|| crate::dev::Dev::probe(device).ok().map(|g| g.name));
+        let gbs = name.as_deref().and_then(|n| crate::plan::probed(n, device)).map(|r| r.stream_gbs);
+        println!("{}", serde_json::json!({"schema": "glyd-rate/1", "name": name, "reads_gbs": gbs}));
+        return Ok(());
+    }
     let setup = Arc::new(setup_of(a)?);
     // (#1316: the process opens no weight file of the model but its layers': a cluster's machine verifies only those)
     if !setup.files.all {

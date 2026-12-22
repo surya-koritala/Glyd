@@ -4641,7 +4641,16 @@ mod tests {
                 (mid + 1, hi)
             }
         });
-        let gpu = Target { ordinal: 0, name: "NVIDIA GeForce RTX 4080 SUPER".into(), cc: (8, 9), total: free.1, free: free.1, host: None, cublas: Some(false) };
+        let gpu = Target {
+            ordinal: 0,
+            name: "NVIDIA GeForce RTX 4080 SUPER".into(),
+            cc: (8, 9),
+            total: free.1,
+            free: free.1,
+            host: None,
+            cublas: Some(false),
+            rate: 0.0,
+        };
         let host = Some(all + crate::plan::host_keep(all) + (1 << 30));
         let p =
             size_dynamic(&args(&["run", "tiny", "--context", "16"]), "tiny", &table, Some(&dir), &mc(&text), "DeepSeek-V4", &[gpu], host, &|_| false).unwrap();
@@ -6642,8 +6651,16 @@ mod tests {
     fn a_models_config_is_parsed_once_by_fit_run_and_serve() {
         use crate::runtime::config::parses;
         let dir = std::env::temp_dir().join(format!("glyd-cli-parsed-once-{}", std::process::id()));
-        let big =
-            Target { ordinal: 0, name: "NVIDIA GeForce RTX 4080 SUPER".into(), cc: (8, 9), total: 16 << 30, free: 15 << 30, host: None, cublas: Some(false) };
+        let big = Target {
+            ordinal: 0,
+            name: "NVIDIA GeForce RTX 4080 SUPER".into(),
+            cc: (8, 9),
+            total: 16 << 30,
+            free: 15 << 30,
+            host: None,
+            cublas: Some(false),
+            rate: 0.0,
+        };
         let (mut counts, mut bad) = (Vec::new(), Vec::new());
         // (the text of each model's config.json is its own in this process: the planner's cache of a text parsed would hide its parse)
         let fresh = |case: &str, what: &str| {
