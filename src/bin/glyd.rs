@@ -181,6 +181,7 @@ fn is_engine_command(cmd: &str) -> bool {
             | "batch"
             | "names"
             | "rangeworker"
+            | "broker"
             | "config"
     )
 }

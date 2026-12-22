@@ -833,6 +833,11 @@ impl Buf {
         Ok(Buf { ptr: p, bytes, at: p, len: bytes, ctx })
     }
 
+    /// The context it is in.
+    pub fn context(&self) -> usize {
+        self.ctx
+    }
+
     /// A buffer of no bytes that holds nothing (a stand-in where a kernel's argument is not read).
     pub fn none() -> Buf {
         Buf { ptr: 0, bytes: 0, at: 0, len: 0, ctx: 0 }
@@ -932,6 +937,8 @@ impl Drop for Buf {
         if self.at == 0 {
             return;
         }
+        // (weights another machine may be reading: src/held.rs)
+        crate::held::gone(self.ctx, self.at, self.len as u64);
         let free = || {
             // SAFETY: allocated by Buf::new, freed once.
             unsafe { D::free(self.at) }
@@ -1354,6 +1361,19 @@ impl Side {
     pub fn sync(&self) -> Result<()> {
         D::stream_sync(self.stream)
     }
+}
+
+/// `out.len()` bytes of context `ctx` at `src` read into `out` beside what the engine runs: on a stream of their own, from any thread.
+///
+/// # Safety
+/// The bytes are allocated in that context and stay so until this returns.
+pub unsafe fn read_beside(ctx: usize, src: u64, out: &mut [u8]) -> Result<()> {
+    in_ctx(ctx, || {
+        let side = Side::new()?;
+        // SAFETY: the caller's: `out.len()` bytes at `src`; `out` is written until the stream is waited for, here.
+        let copied = unsafe { copy_d2h_async(out.as_mut_ptr() as *mut c_void, src, out.len(), side.stream) };
+        copied.and(side.sync())
+    })
 }
 
 impl Drop for Side {

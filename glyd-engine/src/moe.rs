@@ -346,6 +346,8 @@ pub struct Joined {
     pub cols: usize,
     pub data: Vec<u8>,
     pub scales: Vec<u8>,
+    /// What of the codes and of the scales is a file's own bytes (src/held.rs).
+    pub from: [Vec<crate::held::Part>; 2],
 }
 
 impl Joined {
@@ -372,7 +374,7 @@ impl Joined {
             data.extend_from_slice(&p.data);
             scales.extend_from_slice(&p.blocks);
         }
-        Ok(Joined { tag, tiers: p0.tiers, experts: packs.len(), rows: p0.rows, cols: p0.cols, data, scales })
+        Ok(Joined { tag, tiers: p0.tiers, experts: packs.len(), rows: p0.rows, cols: p0.cols, data, scales, from: Default::default() })
     }
 
     /// The pack of the stacked matrix [experts rows, cols] split back into `experts` experts (it is the same bytes).
@@ -393,7 +395,7 @@ impl Joined {
                 scale_bytes * experts as u64
             ));
         }
-        Ok(Joined { tag, tiers: p.tiers, experts, rows, cols: p.cols, data: p.data.clone(), scales: p.blocks.clone() })
+        Ok(Joined { tag, tiers: p.tiers, experts, rows, cols: p.cols, data: p.data.clone(), scales: p.blocks.clone(), from: Default::default() })
     }
 }
 
@@ -709,6 +711,7 @@ impl ExpertStack {
         let (data, scales) = (Buf::new(j.data.len())?, Buf::new(j.scales.len())?);
         data.write(0, &j.data)?;
         scales.write(0, &j.scales)?;
+        [&data, &scales].into_iter().zip(&j.from).for_each(|(b, from)| crate::held::note(b, from));
         ExpertStack::from_buffers(j.tag, j.tiers, j.experts, j.rows, j.cols, data, scales)
     }
 

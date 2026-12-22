@@ -44,6 +44,7 @@ mod generate;
 pub(crate) mod info_fields;
 mod ollama;
 mod rerank;
+pub mod share;
 pub mod sleep;
 /// `GET /api/version`'s answer, which the service gives too (src/service.rs).
 pub(crate) use ollama::version_json as ollama_version_json;
@@ -139,6 +140,8 @@ pub struct Req {
     /// Whether its bearer key is one the server verified (it has `--api-key`, and the key matched): what a share per key may be keyed by. A key a client
     /// chose on a server with none is not.
     key_verified: bool,
+    /// The bytes of a file it asks for (`share`).
+    range: Option<String>,
 }
 
 /// A request's body as it came, with what it holds of the bodies the server takes at once (its address's share and the server's whole: `conns::Held`).
@@ -289,6 +292,39 @@ pub struct Head {
     request_id: Option<String>,
     /// `glyd service`'s `X-Glyd-Caller` (`service::caller_check`), as it came; empty where the header came more than once (none of them is read then).
     caller: Option<String>,
+    /// The bytes of a file it asks for (`Range`), as it came: read where files are given (`share`).
+    range: Option<String>,
+}
+
+impl Head {
+    pub(crate) fn method(&self) -> &str {
+        &self.method
+    }
+
+    /// The path it asks for, and what follows a `?`.
+    pub(crate) fn target(&self) -> (&str, &str) {
+        self.path.split_once('?').unwrap_or((&self.path, ""))
+    }
+
+    /// Its body's bytes, as its Content-Length says.
+    pub(crate) fn length(&self) -> usize {
+        self.len
+    }
+
+    /// Why it is not answered on plain HTTP (`refusal`): a page's script, or a name that is not this computer's where the server is on its own address alone.
+    pub(crate) fn refused(&self, local_only: bool) -> Option<(u16, String)> {
+        refusal(&self.host, &self.origin, local_only, false)
+    }
+
+    /// Whether its body is said to be JSON, which no page can send elsewhere unasked.
+    pub(crate) fn is_json(&self) -> bool {
+        self.ctype.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+    }
+
+    /// Whether it carries `key` as a bearer token, where there is one to carry.
+    pub(crate) fn has_key(&self, key: Option<&str>) -> bool {
+        key.is_none_or(|k| key_matches(&key_digest(k), self.auth.as_deref()))
+    }
 }
 
 /// One line of the header block read into `buf` within what is left of `budget` (a line past it is refused where it is, never read to its end); false at the end of the input.
@@ -338,6 +374,7 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
         tracestate: None,
         request_id: None,
         caller: None,
+        range: None,
     };
     let (mut headers, mut length_seen) = (0, false);
     while head_line(r, &mut budget, &mut buf)? && buf != b"\r\n" {
@@ -393,6 +430,8 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
             h.request_id = request_id_of(&value);
         } else if low.starts_with("x-glyd-caller:") {
             h.caller = Some(if h.caller.is_some() { String::new() } else { value });
+        } else if low.starts_with("range:") {
+            h.range = Some(value);
         } else if low.starts_with("expect:") && low.contains("100-continue") {
             h.expect = true;
         }
@@ -511,6 +550,7 @@ fn req_held(h: Head, body: Vec<u8>, held: Option<conns::Held>) -> Req {
         most: crate::ops::MAX_BODY,
         key_verified: false,
         parsed: None,
+        range: h.range,
     }
 }
 
@@ -674,6 +714,7 @@ fn json_body(req: &Req) -> std::result::Result<Bytes, Refused> {
 fn status_text(code: u16) -> &'static str {
     match code {
         200 => "OK",
+        206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -682,6 +723,7 @@ fn status_text(code: u16) -> &'static str {
         408 => "Request Timeout",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
         421 => "Misdirected Request",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
@@ -702,7 +744,7 @@ fn respond_with(s: &mut dyn Conn, code: u16, ctype: &str, extra: &str, body: &[u
 
 /// A whole answer: its head (the headers of every answer, `extra` more, each ending in CRLF; `Connection: close` is the handler's word for the front end to make `keep-alive` where it keeps the
 /// connection) and its body.
-fn response_bytes(code: u16, ctype: &str, extra: &str, body: &[u8]) -> Vec<u8> {
+pub(crate) fn response_bytes(code: u16, ctype: &str, extra: &str, body: &[u8]) -> Vec<u8> {
     let mut out = response_head(code, ctype, extra, body.len()).into_bytes();
     out.extend_from_slice(body);
     out
@@ -4848,7 +4890,7 @@ pub(crate) fn before_the_body(h: &Head, ctx: &Ctx) -> Option<(u16, String, Strin
     }
     let path = h.path.split('?').next().unwrap_or("");
     let auth = h.auth.clone().or_else(|| h.x_api_key.as_ref().map(|k| format!("Bearer {k}")));
-    if guarded(path) && h.method != "OPTIONS" && ctx.key.as_ref().as_ref().is_some_and(|k| !key_matches(k, auth.as_deref())) {
+    if guarded(path) && h.method != "OPTIONS" && share::key_for(path, ctx.key.as_ref().as_ref()).is_some_and(|k| !key_matches(k, auth.as_deref())) {
         let cors = cors_headers(ctx.local_only, ctx.port, &h.origin, tls);
         return Some((401, format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(path)));
     }
@@ -4875,9 +4917,19 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     // (a managed platform's route, where the operator or the platform's environment turned it on: `platforms`; guarded by the key as the API is)
     let platform = ctx.rt.platforms.get().and_then(|p| p.route(&req.method, &path));
     // the API wants the key where there is one (the page and the health check do not; nor does an OPTIONS)
-    if (guarded(&path) || platform.is_some()) && req.method != "OPTIONS" && key.as_ref().is_some_and(|k| !key_matches(k, req.auth.as_deref())) {
+    if (guarded(&path) || platform.is_some())
+        && req.method != "OPTIONS"
+        && share::key_for(&path, key.as_ref()).is_some_and(|k| !key_matches(k, req.auth.as_deref()))
+    {
         ctx.rt.figures.refused(401);
         return respond_with(&mut *s, 401, "application/json", &format!("{cors}WWW-Authenticate: Bearer\r\n"), unauthorized_body(&path).as_bytes());
+    }
+    // (the model's files for a machine that loads it: under a key of their own, on a thread of the request's own)
+    if share::is_path(&path) {
+        if req.method != "GET" {
+            return respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes());
+        }
+        return spawn_handler(s, media_client(&req), move |s| share::answer(s, &req));
     }
     // (past the check, a key the server has was matched: the one key a share per key may be keyed by)
     req.key_verified = key.is_some() && guarded(&path) && req.method != "OPTIONS";

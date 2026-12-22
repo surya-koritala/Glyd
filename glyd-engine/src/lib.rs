@@ -30,6 +30,7 @@ macro_rules! tmark {
 pub mod args;
 pub mod batch;
 pub mod bench;
+pub mod broker;
 /// The client of an S3 bucket, the store's file (glyd-store/src/bucket.rs): a model streamed from a bucket is read with it (src/stream.rs).
 #[path = "../../glyd-store/src/bucket.rs"]
 pub mod bucket;
@@ -117,6 +118,7 @@ pub mod hbd_mat;
 pub mod hbg_store;
 #[cfg(feature = "dev")]
 pub mod hbpack;
+pub mod held;
 pub mod hub;
 #[cfg(feature = "dev")]
 pub mod intake;
