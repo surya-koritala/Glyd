@@ -114,7 +114,7 @@ breaks after a merge, fixing it comes first. GitHub's merge queue needs an organ
 
 | Jobs of `ci.yml` (and others) | Runners | Container |
 |---|---|---|
-| `gpu` (the GPU tests, `gpu-tests.yml`: two jobs side by side, each on a machine of its own), and `release.yml`'s install on a GPU | `GPU_TEST_RUNNER`'s pool, the PC's GPU runner among them | CUDA devel image, `--gpus all`, memory capped |
+| `gpu` (the GPU tests, `gpu-tests.yml`: two jobs side by side, each on a machine of its own), and `release.yml`'s install on a GPU | `GPU_TEST_RUNNER`'s pool, the PC's GPU runner among them | CUDA devel image, `--gpus all` and the GPU's device files by name (else a systemd reload on the machine, as its daily package upgrade does, takes the GPU from a running job), memory capped |
 | `gpu-bench` (by hand), and `release.yml`'s consumer bench | `GPU_RUNNER` (the PC's GPU runner) | the same, capped |
 | `codec`, `engine`, `plans`, `engine-release`, `msrv` | the PC's four CPU runners (`ci-cpu`; 8 cores and 12 GiB each, systemd's limits) | none (on the host: `.github/actions/pc-job` gives each its own home, 8 cargo jobs, and the engine's tests as many at once as 12 GiB holds) |
 | `changes`, `check`, `site`, `tree`, `signoff`, `gate`, `full`, `result`, `main-state`, `site-deploy` | the PC's two light runners (`ci-light`; 4 cores and 8 GiB each) | none |

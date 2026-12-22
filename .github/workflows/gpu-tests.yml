@@ -56,7 +56,9 @@ jobs:
     container:
       image: nvidia/cuda:13.0.3-devel-ubuntu24.04
       # (a named volume keeps the Hub cache, cargo's registry and the build between runs on a persistent machine)
-      options: --gpus all -v glyd-ci-cache:/cache --memory=28g --memory-swap=28g
+      # (the GPU's device files by name too: `--gpus all` alone loses the GPU when systemd reloads its units, as a daily package upgrade does, and the next
+      # step fails with "cuInit: CUDA error 100")
+      options: --gpus all --device /dev/nvidia0 --device /dev/nvidiactl --device /dev/nvidia-uvm -v glyd-ci-cache:/cache --memory=28g --memory-swap=28g
     env:
       HF_HOME: /cache/hf
       CARGO_HOME: /cache/cargo
