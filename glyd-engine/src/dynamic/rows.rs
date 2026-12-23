@@ -2466,7 +2466,7 @@ impl Dyn {
 
     /// Room for `slots` sequences' states at their marks.
     fn mark_room(&mut self, slots: usize) -> Result<()> {
-        self.snaps = (0..slots).map(|_| self.states.iter().map(|b| Buf::zeroed(b.bytes)).collect::<Result<Vec<_>>>()).collect::<Result<_>>()?;
+        self.snaps = snaps::copies(slots, &self.states.iter().map(|b| b.bytes).collect::<Vec<_>>())?;
         self.snap_n = vec![0; slots];
         Ok(())
     }

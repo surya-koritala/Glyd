@@ -3424,8 +3424,8 @@ impl Dyn {
         }
         let (kc, vc) = (Buf::zeroed(at as usize)?, Buf::zeroed(at_v.max(4) as usize)?);
         let states_used: std::collections::HashSet<usize> = ops().flat_map(Op::states).collect();
-        let states: Vec<Buf> =
-            d.states.iter().enumerate().map(|(i, &b)| Buf::zeroed(if whole || states_used.contains(&i) { b.max(4) } else { 4 })).collect::<Result<_>>()?;
+        let state_bytes: Vec<usize> = d.states.iter().enumerate().map(|(i, &b)| if whole || states_used.contains(&i) { b.max(4) } else { 4 }).collect();
+        let states = Buf::zeroed_parts(&state_bytes)?;
         let (heads, dmax) = d.heads();
         let hid = d.hidden;
         let scratch = Buf::new(64 * hid * 2)?;
@@ -5632,7 +5632,7 @@ impl Dyn {
     fn verify_room(&self) -> Result<Verify> {
         let d = &self.big.d;
         let ba = d.width(Slot::Ba);
-        let snap = self.states.iter().map(|b| Buf::new(b.bytes)).collect::<Result<_>>()?;
+        let snap = Buf::zeroed_parts(&self.states.iter().map(|b| b.bytes).collect::<Vec<_>>())?;
         let mine = self.stage.layers.0..self.stage.layers.1;
         let keep = d
             .layers
@@ -5688,7 +5688,7 @@ impl Dyn {
             }
         }
         for _ in 0..k {
-            let states = self.states.iter().map(|b| Buf::zeroed(b.bytes)).collect::<Result<_>>()?;
+            let states = Buf::zeroed_parts(&self.states.iter().map(|b| b.bytes).collect::<Vec<_>>())?;
             // (paged: every sequence's keys and values are in the pools, kc and vc; its own are its block tables)
             let (room, room_v) = if self.paged.is_some() { (4, 4) } else { (self.kc.bytes, self.vc.bytes) };
             self.seqs.push(Some(Seq {
