@@ -9270,6 +9270,7 @@ fn modernbert(tc: &Map<String, Value>, prefix: &str, mt: &str) -> Result<Describ
         "initializer_cutoff_factor",
         "layer_norm_eps",
         "mlp_dropout",
+        "pooling",
         "position_embedding_type",
         "reference_compile",
         "repad_logits_with_grad",

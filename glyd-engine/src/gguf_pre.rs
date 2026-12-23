@@ -299,7 +299,8 @@ pub const PRE: &[(&[&str], &[&str], bool, bool)] = &[
     (&["starcoder"], &[r#"\p{N}"#, r#"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)"#], false, false),
     (&["superbpe"], &[r#"\p{N}+"#, r#"(?=(\d{3})+(?!\d))"#], false, false),
     (
-        &["tekken", "pixtral"],
+        // (Nemotron 3.5 Embed's splits are Tekken's; its two replacements before them are `gguf_tok`'s)
+        &["tekken", "pixtral", "nemotron-3.5-embed"],
         &[
             r#"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"#,
         ],
