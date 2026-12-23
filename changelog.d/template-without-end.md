@@ -1,1 +1,0 @@
-- A chat template that stores a namespace inside itself (`{% set ns.x = [ns] %}`), or nests one without end, is refused with an error. It took the whole stack of the thread that rendered it, and the server stopped. A request cannot bring a template; a model's own file, or one given with `--chat-template-file`, could.

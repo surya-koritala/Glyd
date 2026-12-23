@@ -81,7 +81,7 @@ curl -LsSf https://raw.githubusercontent.com/surya-koritala/Glyd/v0.34.2/scripts
 The release has the engine bundles `glyd-engine-v0.34.2-linux-x86_64.tar.gz` and its `.sha256`
 ([releases](https://github.com/surya-koritala/Glyd/releases/tag/v0.34.2)).
 
-From the release after 0.41.0 the script takes the engine without its GPU kernels, `glyd-core-vX.Y.Z-PLATFORM.tar.gz`, and then fetches the one package of them this
+From v0.42.0 the script takes the engine without its GPU kernels, `glyd-core-vX.Y.Z-PLATFORM.tar.gz`, and then fetches the one package of them this
 computer's GPU takes ([Packages of GPU kernels](backends.md)). `glyd-engine-vX.Y.Z-PLATFORM.tar.gz` has all of them in the program, for a computer with no network or
 one whose GPU changes: `GLYD_ENGINE_TARBALL=FILE` installs it.
 

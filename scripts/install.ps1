@@ -15,7 +15,7 @@
 #                          (docs/guide/src/corporate-networks.md)
 param([switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
-$GlydVersion = if ($env:GLYD_VERSION) { $env:GLYD_VERSION } else { '0.41.0' }
+$GlydVersion = if ($env:GLYD_VERSION) { $env:GLYD_VERSION } else { '0.42.0' }
 $Repo = 'https://github.com/surya-koritala/Glyd'
 
 function Say($m) { Write-Host "==> $m" }
@@ -76,7 +76,7 @@ else {
     New-Item -ItemType Directory -Force $Tmp | Out-Null
     try {
         Say "Installing Glyd $GlydVersion for Windows x86_64 (the release's zip, checked against its sha256)"
-        # From the release after 0.41.0 the program without its GPU kernels, which come as a package for this computer's GPU (below; docs/backends.md); before it, all in one.
+        # From 0.42.0 the program without its GPU kernels, which come as a package for this computer's GPU (below; docs/backends.md); before it, all in one.
         $core = "glyd-core-v$GlydVersion-windows-x86_64"
         if (Test-Path -LiteralPath $Base) { if (Test-Path -LiteralPath (Join-Path $Base "$core.zip.sha256")) { $Name = $core } }
         else {
@@ -101,7 +101,7 @@ else {
         }
         New-Item -ItemType Directory -Force $Home_ | Out-Null
         # (a release before the engine took its kernels in holds the GPU library DLLs too; a later one, none)
-        # (glyd-tray.exe: the icon that glyd tray shows, from the release after 0.41.0)
+        # (glyd-tray.exe: the icon that glyd tray shows, from 0.42.0)
         $files = @('glyd.exe') + @('glyd-tray.exe', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll' | Where-Object { Test-Path -LiteralPath (Join-Path $src $_) })
         foreach ($f in $files) {
             # (a running glyd.exe cannot be overwritten: move it aside first)

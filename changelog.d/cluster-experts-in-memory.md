@@ -1,1 +1,0 @@
-- `glyd cluster` runs a mixture of experts whose experts do not fit the machines' GPUs: each machine keeps the experts of its own layers in its own memory, with places for the ones in use on its GPU. The plan counts each machine's memory apart, so the experts need not fit in any one machine's; `glyd fit --machine` plans the same for a described cluster. It was refused before.

@@ -1,1 +1,0 @@
-- `glyd doctor` names the processor on Arm computers and on Windows, and the kernel's version on Windows and macOS: it said "unknown" for them.
