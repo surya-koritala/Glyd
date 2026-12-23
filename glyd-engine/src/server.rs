@@ -7351,7 +7351,8 @@ pub(crate) mod tests {
         let stats = get(addr, "/stats", None);
         assert!(
             stats.contains("\"prefix_hit_tokens\":null,\"prefix_hit_rate_percent\":null")
-                && !get(addr, "/metrics", None).contains("glyd_prefix_cache_hit_tokens_total"),
+                && stats.contains("\"prefix_window_lost\":null,\"prefix_window_lost_tokens\":null")
+                && !get(addr, "/metrics", None).contains("glyd_prefix_cache_"),
             "{stats}"
         );
         // a scope: nothing of the requests with none; then its own
@@ -7391,6 +7392,12 @@ pub(crate) mod tests {
         assert!(first.is_none() && again.is_some_and(|n| n >= 32), "{first:?} {again:?}");
         let (stats, metrics) = (get(addr, "/stats", None), get(addr, "/metrics", None));
         assert!(stats.contains(&format!("\"prefix_hit_tokens\":{}", again.unwrap())) && metrics.contains("glyd_prefix_cache_hit_tokens_total"), "{stats}");
+        assert!(
+            stats.contains("\"prefix_window_lost\":0,\"prefix_window_lost_tokens\":0")
+                && metrics.contains("glyd_prefix_cache_window_lost_total 0")
+                && metrics.contains("glyd_prefix_cache_window_lost_tokens_total 0"),
+            "{stats}"
+        );
         // the same server without the operator's word
         assert_eq!(found(serve_fake_in(Fake::new(64, 32), None, 2, false, None, &[], crate::runtime::context::Context::new())), (None, None));
     }

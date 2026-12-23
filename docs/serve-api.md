@@ -263,6 +263,7 @@ used (a line says so where one is given), and `--with` and TLS are refused, befo
 | `glyd_caller_lines_total{outcome}` | counter | `glyd service`'s signed `X-Glyd-Caller` lines this server was sent: `read` (the request counted as that caller's) or `not_read` (counted as its own address's) |
 | `glyd_client_addresses` | gauge | client addresses that hold a connection now, each with its own share; through `glyd service` each caller is one |
 | `glyd_prompt_tokens_total`, `glyd_prefix_cache_hit_tokens_total`, `glyd_generated_tokens_total` | counter | prompt tokens run or found in the prefix cache, those found, tokens written |
+| `glyd_prefix_cache_window_lost_total`, `glyd_prefix_cache_window_lost_tokens_total` | counter | models with sliding-window layers: the sequences that found less of their start than the full-attention layers still held, because a sliding-window layer no longer had the window there, and the prompt tokens run again for it (0 on other models) |
 | `glyd_sequences_finished_total{reason}` | counter | `stop`, `length`, `stopped` (the client left or cancelled), `error` |
 | `glyd_time_to_first_token_seconds` | histogram | from the sequence reaching the scheduler to its first token (the queue and the prompt included) |
 | `glyd_time_per_output_token_seconds` | histogram | between two tokens of one reply |
@@ -494,7 +495,8 @@ leaves is found by them alone; requests with none are a scope of their own. The 
 the others' usage has no cached tokens, though the cache serves them. A server whose callers are all one user can be told so (`GLYD_ENGINE_CACHED_USAGE=1` in its
 environment, which `glyd service` passes to the models it starts) and then tells every request. The server's address does not decide this: one on this computer's own address
 may answer callers from anywhere, behind a proxy. The same holds for the server's own count of the tokens found: `prefix_hit_tokens` and `prefix_hit_rate_percent` of `/stats` are
-null, and `/metrics` has no `glyd_prefix_cache_hit_tokens_total`, unless the server was told its callers are one user.
+null, and `/metrics` has no `glyd_prefix_cache_hit_tokens_total`, unless the server was told its callers are one user. So too the count of the starts lost for a window
+(`prefix_window_lost` and `prefix_window_lost_tokens`, and the two `glyd_prefix_cache_window_lost` metrics).
 
 What a finished request leaves is kept until the server needs its place, the oldest going first. `cache_pin_seconds` (a number up to 3600) asks that what this request leaves
 goes after the others' for that long; it is a preference among what is kept and never makes another request wait. The Anthropic endpoint sets it from `cache_control` (300, or
@@ -502,6 +504,11 @@ goes after the others' for that long; it is a preference among what is kept and 
 the server finds the blocks of 16 tokens a prompt begins with by what they hold, whether the request that ran them is still running, is kept, has grown far past them or has ended,
 for as long as their memory has not been needed for something else; the Qwen3.5 layout (its Gated DeltaNet layers beside paged attention) finds the start any earlier request ran by the
 states it keeps at every chunk of a prompt, in a pool of fixed size made at load (512 MB by default, boundaries every chunk; a development build's `GLYD_ENGINE_STATE_SNAP_MB` and `GLYD_ENGINE_STATE_EVERY` set them), and so does Nemotron-H with its Mamba-2 states.
+On a model with sliding-window layers a start is found only where those layers still hold the window behind its end. So the blocks a sequence's window has moved past are the first
+used again, before the last window of any conversation kept beside it; the windows a later request is likely to go on from (behind a prompt's end, behind the end of a start
+that was found, and behind one that was lost and run again) are kept as a finished request's blocks are. The sliding-window layers' part of the cache holds a window and a
+prompt chunk for each of `--users`: past that many conversations longer than it, the oldest windows go (to the host tier of KV pages, below, where it is on). `prefix_window_lost` of `/stats` counts the sequences that found less
+than the full-attention layers held for a window lost, and `prefix_window_lost_tokens` the tokens run again for it.
 A request that comes while another still runs the start waits for it rather than running the same tokens beside it. `GLYD_ENGINE_KEEP=0` empties a finished request's slot at once, so
 nothing is kept for a conversation's next turn.
 
@@ -2298,8 +2305,16 @@ that tier, so that a request that begins with them after a restart has them copi
 ## The scheduler
 
 The engine's thread runs the sequences of up to `--users` requests at once, a round at a time: waiting sequences are let in while there are places and room,
-a chunk of a prompt is run, and the sequences that decode take a step. These settings change that, each off where it is not set (each a flag, its `GLYD_`
-variable and its config key; `glyd service` passes them to each model). A reply is the same with or without them; what they change is when its tokens come.
+a chunk of a prompt is run, and the sequences that decode take a step.
+
+Prompts are read in the order they were let in, and a long one does not hold up the short ones behind it: while the oldest prompt has more to run than a pass
+that prompts share holds (512 tokens), those with at most a quarter as much to run have up to half of each pass, the shortest first, and the oldest has the
+rest. A follow-up of a few hundred tokens then has its first token after a pass or two, not after the whole of a 30,000-token prompt, and the long prompt goes
+on in every pass. (Where the model's prompts share no pass they run one after another, as before; `--long-prefill-token-threshold` puts its own rule in the
+place of this one.)
+
+These settings change the rounds, each off where it is not set (each a flag, its `GLYD_` variable and its config key; `glyd service` passes them to each
+model). A reply is the same with or without them; what they change is when its tokens come.
 
 - `--max-num-active-seqs N` (vLLM's): at most N sequences run at once, fewer than `--users`, which sizes the step; the others wait their turn.
 - `--long-prefill-token-threshold N` (vLLM's): a prompt runs at most N tokens in a step where another sequence is there (running or waiting), so a long

@@ -699,13 +699,17 @@ the pool; attention kinds read pages through the pool's decode, as today's `kv_d
   per token; per block costs at most 15 tokens of a match and matches the paging unit.
 - Hashes are of tokens, so a block has one name whether it is stored 12-bit, bf16 or in transit. Lost or heavy blocks are not
   published (as today).
-- **As built on the description executor:** a pool finds its full blocks by name; a named block no sequence holds stays, with its
-  bytes, until the pool needs a block (the oldest first; a sequence gives its blocks up last block first, so a chain loses its end
-  before its start). `Pages::adopt` gives an empty sequence the longest start a step can go on from: every block before in a full
-  group, the window behind in a sliding one. So a start is found whoever holds it, or no one: a system prompt after the conversation
-  that ran it has grown far past it (its sliding layers gave those blocks back) or has ended. A block is never written once named:
-  a cut back into one takes its name away. A finished sequence still stays in its slot where one is free (it goes on to the token,
-  where names go on to the block), and gives the slot up first.
+- **As built on the description executor:** a pool finds its full blocks by name; a named block no sequence holds stays, with
+  its bytes, until the pool needs a block (the oldest first; a sequence gives its blocks up last block first, so a chain loses
+  its end before its start). In a sliding group the blocks a sequence's window has passed go before all of those, so a long
+  prompt is read into the blocks it leaves behind before it takes other conversations' last windows; except the windows a later
+  request is likely to go on from (behind the prompt's end, behind the end of a start found by name, and behind one the full
+  groups held and a sliding group had lost), which wait with the others. `Pages::adopt` gives an empty sequence the longest
+  start a step can go on from: every block before in a full group, the window behind in a sliding one. So a start is found
+  whoever holds it, or no one: a system prompt after the conversation that ran it has grown far past it (its sliding layers gave
+  those blocks back) or has ended. A block is never written once named: a cut back into one takes its name away. A finished
+  sequence still stays in its slot where one is free (it goes on to the token, where names go on to the block), and gives the
+  slot up first.
 - Recurrent layers cannot resume from a block of KV: their state must be snapshotted. A snapshot is a slot copy at a block boundary, and
   its size decides the policy: Qwen3.5-9B's GDN state is 50 MB a sequence (24 layers x 32 x 128 x 128 fp32), Kimi-K3's KDA state is 434 MB (69 layers x 96 x 128 x 128
   fp32), the KV of ~16,000 MLA tokens. Snapshots are therefore taken only at the end of a request's prompt and of its reply (where the

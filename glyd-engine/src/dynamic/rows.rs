@@ -3364,7 +3364,14 @@ impl ModelStep for Dyn {
         // (what an attention whose window keeps the prompt masks a row's keys by, `Dyn::prompt_is`: a sequence run again from its tokens, or copied back
         // from the host, is told again, its prompt's length and not what it wrote)
         match usize::try_from(slot) {
-            Ok(slot) => self.prompt_is(slot, Some(n)),
+            Ok(slot) => {
+                self.prompt_is(slot, Some(n));
+                // (and the window a next turn goes on from is kept: the one behind the prompt's end, `Pages::prompt_ends`)
+                let every = self.snap_every().max(BLOCK);
+                if let Some(pg) = self.paged.as_mut() {
+                    pg.pages.prompt_ends(slot, n, every);
+                }
+            }
             Err(_) if super::keeps_prompt(&self.big.d) => {
                 return err(format!(
                     "{}: a sequence in no slot, whose prompt's length its passes are not told",
@@ -3830,6 +3837,20 @@ impl ModelStep for Dyn {
             }
             _ => 0,
         }
+    }
+    /// What the full groups hold by name of the start past what the slot found (`Pages::whole`; a model with recurrent states: to a boundary whose states are kept),
+    /// and the window there kept as the sequence reads up to it again.
+    fn window_lost(&mut self, slot: i32, keys: &[u128], held: usize) -> usize {
+        let Some(pg) = self.paged.as_ref().filter(|pg| pg.pages.loses_windows() && self.shares_starts()) else { return 0 };
+        let whole = if self.cuts() {
+            pg.pages.whole(keys, self.chunk) * BLOCK
+        } else {
+            snaps::hit(keys, self.named.every, BLOCK, |j| self.kept_copy(keys, j).is_some(), |j| pg.pages.whole(&keys[..j], self.chunk))
+        };
+        if whole > held {
+            self.paged.as_mut().expect("above").pages.runs_again(slot as usize, whole);
+        }
+        whole.saturating_sub(held)
     }
     /// The blocks are the pools' as they are (their bytes are on the GPU whether a sequence holds them or they wait by name): the slot's tables name them, and the
     /// sequence is as long as they are.
