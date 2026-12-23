@@ -1230,7 +1230,26 @@ pub mod part {
         ("down_bias", "mlp.fc2.bias"),
     ];
     // ---- Cosmos3-Edge's SigLIP 2 tower (`kinds::PatchEmbed::BiasSmooth`) and its projector, under `model` (Alpamayo 2 Edge's: `vlm.model`); its layers
-    // as `TILE_LAYER` under `visual.encoder.layers.{l}`
+    // as `TILE_LAYER` under `visual.encoder.layers.{l}`, or, in a conversion that names every attention and MLP of the checkpoint as diffusers does,
+    // as `COSMOS_TOWER_LAYER`
+    pub const COSMOS_TOWER_LAYER: Roles = &[
+        ("norm_in", "layer_norm1.weight"),
+        ("norm_in_bias", "layer_norm1.bias"),
+        ("q", "self_attn.to_q.weight"),
+        ("q_bias", "self_attn.to_q.bias"),
+        ("k", "self_attn.to_k.weight"),
+        ("k_bias", "self_attn.to_k.bias"),
+        ("v", "self_attn.to_v.weight"),
+        ("v_bias", "self_attn.to_v.bias"),
+        ("o", "self_attn.out_proj.weight"),
+        ("o_bias", "self_attn.out_proj.bias"),
+        ("norm_ffn", "layer_norm2.weight"),
+        ("norm_ffn_bias", "layer_norm2.bias"),
+        ("up", "mlp.up_proj.weight"),
+        ("up_bias", "mlp.up_proj.bias"),
+        ("down", "mlp.down_proj.weight"),
+        ("down_bias", "mlp.down_proj.bias"),
+    ];
     pub const COSMOS_TOWER: Roles = &[
         ("patch", "visual.embeddings.patch_embedding.weight"),
         ("patch_bias", "visual.embeddings.patch_embedding.bias"),

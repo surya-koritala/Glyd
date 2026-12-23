@@ -677,11 +677,11 @@ impl Prep {
             _ => None,
         };
         let half = |k: &str| pc.get(k).is_none_or(|a| a.as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|x| float(x) == Some(0.5))));
-        let size = |k: &str| pc.get("size").and_then(|s| s.get(k)).and_then(Value::as_u64).map_or(40, |x| x as usize);
+        let square = |k: &str| pc.get("size").and_then(|s| s.get(k)).and_then(Value::as_u64).map_or(40, |x| x as usize);
         let class = pc.get("image_processor_type").and_then(Value::as_str);
         let rescale: f64 = pc.get("rescale_factor").and_then(float).unwrap_or(1.0 / 255.0);
         if class.is_some_and(|c| c != "Inkling2ImageProcessor")
-            || (size("height"), size("width")) != (side, side)
+            || (square("height"), square("width")) != (side, side)
             || !half("image_mean")
             || !half("image_std")
             || (rescale - 1.0 / 255.0).abs() > 1e-12
@@ -1117,7 +1117,7 @@ impl Prep {
         let (p, mut pc) = settings(dir)?;
         // (dots3.note's file keeps its image processor's settings under `vision_config`, beside its audio's; its processor is Ling 3's kind, one resize
         // between `min_pixels` and `max_pixels` as Pillow does it, then a mean and a deviation a channel)
-        let nested = pc.get("vision_config").filter(|v| v.is_object()).cloned();
+        let nested = pc.get("vision_config").filter(|v| v.as_object().is_some()).cloned();
         let dots = nested.is_some();
         if let Some(v) = nested {
             pc = v;
@@ -4483,7 +4483,7 @@ mod tests {
             ("cosmos-vl", "<|vision_start|><|image_pad|><|vision_end|>", 192),
             ("inkling2-vl", "<|message_user|><|content_image|><|unused_200054|><|end_message|>", 130),
             ("step5-vl", "<im_patch>", 5 * 4 * 4 + 16),
-            ("dots-vl", "<|img|><|imgpad|><|endofimg|>", 252),
+            ("dots-vl", "<|img|><|imgpad|><|endofimg|>", 13 * 18),
             ("retrieval-vl", "[IMG]", 8 * 6),
             ("muse", "<|patch|>", 221),
         ] {
@@ -4508,6 +4508,10 @@ mod tests {
             .unwrap_or_else(|e| panic!("{case}: {}", e.msg));
             crate::logits::write_seeing_files(&dir, case).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
             let (d, _) = crate::runtime::describe::describe_dir(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            // (a tower the GPU's kernels take: a small model they refuse is one no check runs)
+            if let Some(t) = &d.tower {
+                crate::tower::takes(t).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            }
             let prep = match (&d.tower, &d.desc.vision) {
                 (Some(t), _) => Prep::load_stages(&dir, t, Some(1 << 20)),
                 (None, Some(v)) => Prep::load(&dir, v, Some(1 << 20)),

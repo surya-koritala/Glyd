@@ -1706,6 +1706,24 @@ pub(crate) mod tests {
         assert_eq!(pairs.project_at(&once.after[1], Rounding::Once), once.out);
     }
 
+    /// A patch's experts (`kinds::TowerExperts`): the best by score plus each one's own number, in the experts' order, of two alike the earlier; their
+    /// weights by the scores alone, a share of their sum times the scale.
+    #[test]
+    fn a_patchs_experts_are_the_best_by_score_and_number() {
+        let kind = crate::runtime::kinds::TowerExperts { count: 4, picks: 2, scale: 1.0 };
+        // (scores 0.5, 0.75, 0.25 and 0.5)
+        let sums = [0.0, 3f32.ln(), -(3f32.ln()), 0.0];
+        let near = |got: Vec<(usize, f32)>, want: [(usize, f32); 2]| {
+            assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), want.map(|x| x.0));
+            assert!(got.iter().zip(want).all(|(g, w)| (g.1 - w.1).abs() < 1e-6), "{got:?} {want:?}");
+        };
+        near(kind.expert_picks(&sums, &[0.0; 4]), [(0, 0.4), (1, 0.6)]);
+        // (the third's own number brings it in: its weight is still by its score)
+        near(kind.expert_picks(&sums, &[0.0, 0.0, 1.0, 0.0]), [(1, 0.75), (2, 0.25)]);
+        let twice = crate::runtime::kinds::TowerExperts { scale: 2.0, ..kind };
+        near(twice.expert_picks(&sums, &[-1.0, 0.0, 0.0, 0.0]), [(1, 1.2), (3, 0.8)]);
+    }
+
     /// The blocks' order and its index are each other's inverse, a block's patches together.
     #[test]
     fn places_and_their_index() {

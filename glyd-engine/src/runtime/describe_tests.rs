@@ -7495,10 +7495,10 @@ fn cosmos3_nano_describes_its_text_model_in_the_unified_checkpoint() {
     assert_eq!((d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()), ("embed_tokens.weight", "norm.weight", Some("lm_head.weight")));
     let (have, held, named) = (header_names(&h), header_tensors(&h), d.names());
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
-    // (36 layers of 11 tensors, the embedding, the final norm and the head)
-    assert_eq!((named.len(), have.len()), (36 * 11 + 3, 1165));
+    // (36 layers of 11 tensors, the embedding, the final norm and the head; the tower's 27 blocks of 12, its patch product and table, its merger and three more)
+    assert_eq!((named.len(), have.len()), (36 * 11 + 3 + 27 * 12 + 3 + 4 * 6, 1165));
     assert!(named.contains("layers.35.self_attn.norm_q.weight") && named.contains("layers.0.self_attn.to_out.weight"));
-    assert!(!named.iter().any(|n| n.contains("moe_gen") || n.contains("add_") || n.starts_with("blocks.")));
+    assert!(!named.iter().any(|n| n.contains("moe_gen") || n.contains("add_")));
     assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), named, "a shape for every tensor described");
     for (n, want) in &d.shapes {
         assert_eq!(&held[n].1, want, "{n}");
@@ -7579,7 +7579,8 @@ fn cosmos3_edge_reads_its_config_as_the_releases_code_does() {
     };
     refused(of("vision_config", "zz_tower", 1.into()), "config key zz_tower is not understood");
     refused(of("vision_config", "num_patches", 200.into()), "a table of 200 places: not a tower of this kind");
-    refused(of("vision_config", "hidden_act", "relu".into()), "where the tower's MLP takes a GELU");
+    refused(of("vision_config", "hidden_act", "relu".into()), "activation relu is not supported");
+    refused(of("vision_config", "hidden_act", "silu".into()), "where the tower's MLP takes a GELU");
     refused(of("projector_config", "out_hidden_size", 256.into()), "projector_config");
     refused(of("projector_config", "use_postshuffle_norm", true.into()), "use_postshuffle_norm = true is not supported");
     let mut far = cosmos_tiny(serde_json::json!({}));
@@ -10157,7 +10158,7 @@ fn unlimited_ocr_2_refuses_what_it_does_not_take_by_name() {
 /// the vision encoder, its projector, a full layer's `ssmax_s`, and the three draft layers after the model's. No lowering takes it: the part it
 /// lacks is the regions indexer's, by name.
 #[test]
-fn step5_describes_its_layers_and_leaves_its_towers() {
+fn step5_describes_its_layers_and_its_tower() {
     use super::describe::{stack_members, Source};
     use super::kinds::Rounding;
     use super::kinds::{Act, Body, Clamp, Ffn, GateFrom, IndexForm, Indexer, Mixer, Norm, NormKind, NormWeight, OutGate, RopeScaling, RopeStyle, RouterScore};
@@ -10231,8 +10232,8 @@ fn step5_describes_its_layers_and_leaves_its_towers() {
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     // (the model's three, a layer's attention's eight, a full layer's indexer's seven, a dense layer's four, a layer of experts' nine, and a scale for
-    // each FP8 stack)
-    assert_eq!((read.len(), have.len()), (3 + 92 * 8 + 23 * 7 + 4 * 4 + 88 * 9 + 85 * 3, 2704));
+    // each FP8 stack; the vision encoder's and its projector's 667)
+    assert_eq!((read.len(), have.len()), (3 + 92 * 8 + 23 * 7 + 4 * 4 + 88 * 9 + 85 * 3 + 667, 2704));
     // (the experts' stacks: the gate's and the up's one role, each expert's rows of the one then of the other; the FP8 layers' scales)
     let role = |l: usize, r: &str| d.blocks[2 * l + 1].iter().find(|(x, _)| x == r).map(|(_, s)| s.clone()).unwrap();
     let (gate, up, down) =
@@ -10773,10 +10774,16 @@ fn alpamayo_unsaid_keys_are_its_classes() {
     let base = config_with(&c, serde_json::json!({"rope_theta": null}));
     assert_eq!(described_text(&base), described_text(&config_with(&c, serde_json::json!({"rope_theta": 500_000.0}))));
     assert_ne!(described_text(&base), described_text(&config_with(&c, serde_json::json!({"rope_theta": 10_000.0}))));
-    // (heads of 128 whatever the width: a model 2,560 wide of 64 heads is not one of heads of 40)
+    // (heads of 128 whatever the width: a model 2,560 wide of 64 heads is not one of heads of 40; no tower, whose rows are the release's width)
+    let blind = |c: &serde_json::Value| {
+        let mut c = c.clone();
+        c["vlm_config"].as_object_mut().unwrap().remove("vision_config");
+        c
+    };
+    let b = blind(&c);
     let narrow = serde_json::json!({"hidden_size": 2560, "head_dim": null});
-    assert_eq!(described_text(&config_with(&c, narrow.clone())), described_text(&config_with(&c, serde_json::json!({"hidden_size": 2560, "head_dim": 128}))));
-    let e = release_config("Alpamayo2-Edge");
+    assert_eq!(described_text(&config_with(&b, narrow.clone())), described_text(&config_with(&b, serde_json::json!({"hidden_size": 2560, "head_dim": 128}))));
+    let e = blind(&release_config("Alpamayo2-Edge"));
     let unsaid = config_with(&e, serde_json::json!({"hidden_size": 1024, "head_dim": null}));
     assert_eq!(described_text(&unsaid), described_text(&config_with(&e, serde_json::json!({"hidden_size": 1024, "head_dim": 128}))));
     let mut null = config_with(&e, serde_json::json!({"hidden_size": 2048}));

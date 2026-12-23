@@ -830,8 +830,9 @@ pub fn takes(t: &TowerDesc) -> Result<()> {
         return takes_windowed(t);
     }
     let Some(proj) = t.projector.mlp() else { return err("a vision tower of window projectors over no tiles: not this engine's") };
-    // (the patch product's columns are padded to the products' step: a patch's pixels need not be a multiple of it, but no wider than the tower)
-    if t.patches.dim() % STEP != 0 && t.patches.dim() > h {
+    // (the patch product's columns are padded to the products' step: a patch's pixels need not be a multiple of it, but no wider than the tower, whose
+    // buffer they are padded from; a product with a bias before the first norm pads its own from the middle buffer, which holds them: `middle`)
+    if t.patches.dim() % STEP != 0 && t.patches.dim() > h && !matches!(t.embed, PatchEmbed::BiasRms { .. }) {
         return err(format!("a vision tower of {h} channels whose patches are {} values: not this engine's", t.patches.dim()));
     }
     let mut widths = vec![h, h * t.patches.merge * t.patches.merge, proj.hidden, proj.out];
@@ -996,6 +997,13 @@ fn wide(t: &TowerDesc) -> usize {
         TowerOut::Convs(c) => (9 * h).div_ceil(4).max((9 * c.mid).max(c.out).div_ceil(16)),
     };
     layers.fold(t.patches.dim().next_multiple_of(STEP).max(last), usize::max)
+}
+
+/// The middle buffer's bf16 values a patch, of a tower with an MLP projector: an MLP's gated neurons or a row of the tower, and the patch's own pixels
+/// where the patch stage pads them from there (`Step::EmbedBiasRms`).
+fn middle(t: &TowerDesc) -> usize {
+    let pixels = if let PatchEmbed::BiasRms { .. } = t.embed { t.patches.dim() } else { 0 };
+    t.layers.iter().map(|l| l.inter).fold(t.hidden.max(pixels), usize::max)
 }
 
 /// The f32 sums a tower of slices' products leave, a patch: a row of the tower's width, or of a window merge's MLP a row a window.
@@ -1254,7 +1262,7 @@ impl Stages {
             let plain = t.layers.iter().filter_map(|l| if let TowerMixer::Plain { heads, .. } = l.mixer { Some(heads) } else { None }).max().unwrap_or(0);
             return 2 * weight_elems(t)
                 + (256 << 10)
-                + patches * (2 * (2 * h + wide(t) + h + 2 * h + 4 * h + w.out) + 48)
+                + patches * (2 * (h + h.max(t.patches.dim()) + wide(t) + h + 2 * h + 4 * h + w.out) + 48)
                 + 3 * plain * side * side * MAX_HEAD * 2
                 + (1 << 20);
         }
@@ -1263,7 +1271,7 @@ impl Stages {
             t.layers.iter().filter_map(|l| if let TowerMixer::Fused { experts: Some(x), .. } = l.mixer { Some(x.picks) } else { None }).max().unwrap_or(0);
         2 * weight_elems(t)
             + (64 << 10)
-            + patches * (2 * (h.max(t.projector.out()) + h + wide(t) + inter.max(h) + 3 * heads * head_room(t)) + 8 + 4 * read_sums(t) + 8 * picks)
+            + patches * (2 * (h.max(t.projector.out()) + h + wide(t) + middle(t) + 3 * heads * head_room(t)) + 8 + 4 * read_sums(t) + 8 * picks)
             + (1 << 20)
     }
 
@@ -2348,7 +2356,6 @@ impl Stages {
             return err("an image whose patches are not its grid's, or not this tower's");
         }
         let s = dev.stream;
-        let inter = t.layers.iter().map(|l| l.inter).max().unwrap_or(0);
         let heads_most = t
             .layers
             .iter()
@@ -2361,7 +2368,7 @@ impl Stages {
         let room = head_room(t);
         let wb = Buf::new(2 * weight_elems(t) + (64 << 10))?;
         let (x, h) = (Buf::new(n * hid.max(proj.out) * 2)?, Buf::new(n * hid * 2)?);
-        let (big, mid) = (Buf::new(n * wide(t) * 2)?, Buf::new(n * inter.max(hid) * 2)?);
+        let (big, mid) = (Buf::new(n * wide(t) * 2)?, Buf::new(n * middle(t) * 2)?);
         let qkv: Vec<Buf> = (0..3).map(|_| Buf::new((heads_most * n * room * 2).max(2))).collect::<Result<_>>()?;
         let sums = Buf::new((n * read_sums(t) * 4).max(4))?;
         // (a projector of no biases adds this row of zeros: its product's rows as they are)
@@ -2439,7 +2446,7 @@ impl Stages {
                         }
                         let pw = wb.ptr + pw as u64;
                         launch!(self.k.pad, grid(hid * pdp), [256, 1, 1], s; raw, pw, pd as i32, pdp as i32, (hid * pdp) as i64)?;
-                        // (the pixels in the middle buffer: a patch's are no more than the wider of the tower and its MLP, checked by `takes`)
+                        // (the pixels in the middle buffer, which is as wide as a patch's: `middle`)
                         copy_h2d_async(mid.ptr, img.patches.as_ptr() as *const _, img.patches.len() * 2, s)?;
                         launch!(self.k.pad, grid(n * pdp), [256, 1, 1], s; mid.ptr, big.ptr, pd as i32, pdp as i32, (n * pdp) as i64)?;
                         kern.gemm_f32(s, big.ptr, pw, sums.ptr, ni, ci, pdp as i32)?;
@@ -2741,6 +2748,39 @@ mod tests {
         refused(keys, "not whole");
         refused(TowerDesc { tiles: None, ..t.clone() }, "over no tiles");
         assert!(Stages::bytes(t, 3 * 16) > 2 * weight_elems(t));
+    }
+
+    /// dots3.note's tower lowers to its patch stage with a bias, and each layer to a norm, the attention of one product, a norm, the MLP or the routed experts,
+    /// and the place a check reads; its projector norms the rows twice. Its small model's: two layers of an MLP, one of 4 experts, one of 8. The buffer
+    /// its pixels go through is as wide as a patch's, which here is wider than the tower and its MLPs; a tower that pads them from its rows' own buffer
+    /// is refused where they are wider than it.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_tower_of_routed_experts_lowers_to_its_steps() {
+        let dir = std::env::temp_dir().join(format!("glyd-tower-routed-{}", std::process::id()));
+        crate::logits::random_model("dots-vl", &dir).unwrap();
+        let (d, _) = crate::runtime::describe::describe_dir(&dir).unwrap_or_else(|e| panic!("{}", e.msg));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (t, roles) = (d.tower.as_ref().expect("its tower"), d.vision.as_ref().expect("its roles"));
+        takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+        let steps = lower(t, roles).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(steps.len(), 1 + 4 * 5 + 1);
+        assert!(matches!(&steps[0], Step::EmbedBiasRms { bias, .. } if bias.starts_with("vision_encoder.") && bias.ends_with(".bias")), "{:?}", steps[0]);
+        assert!(matches!(&steps[2], Step::Attention { qkv, heads: 2, kv_heads: 2, q_norm: Some(_), .. } if qkv.len() == 1), "{:?}", steps[2]);
+        assert!(matches!(&steps[4], Step::Mlp { inter: 256, .. }) && steps[5] == Step::Seen { after: 1 });
+        for (at, count) in [(14, 4), (19, 8)] {
+            let Step::Experts { bias, experts, kind, inter: 192, .. } = &steps[at] else { panic!("{:?}", steps[at]) };
+            assert_eq!((experts.len(), kind.count, kind.picks), (count, count, 2));
+            assert!(bias.starts_with("vision_encoder.") && experts[count - 1].iter().all(|n| n.contains(&format!(".experts.{}.", count - 1))), "{experts:?}");
+        }
+        assert!(matches!(&steps[21], Step::Project { post: Some(_), hidden: 512, .. }), "{:?}", steps[21]);
+        assert!(Stages::bytes(t, 4 * 6) > 2 * weight_elems(t));
+        assert_eq!((t.hidden, t.patches.dim(), middle(t)), (128, 588, 588));
+        let mut own = t.clone();
+        own.patches.patch = 8;
+        assert_eq!(middle(&own), 256);
+        own = TowerDesc { embed: PatchEmbed::LinearRms { eps: 1e-5 }, ..t.clone() };
+        assert!(takes(&own).unwrap_err().msg.contains("whose patches are 588 values"));
     }
 
     /// A tower of slices lowers to its patch stage, each plain layer (a norm, the attention, a norm, the MLP, the place a check reads), the window

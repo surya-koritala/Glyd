@@ -32,9 +32,8 @@ pub(super) struct Flat<'a> {
     pub(super) h: Buf,
     pub(super) big: Buf,
     qkv: [Buf; 3],
-    /// Each patch's place in its tile (the learned row it takes: one tap of the four the kernel reads), and no rotary: every angle 0.
+    /// Each patch's place in its tile (the learned row it takes), and no rotary: every angle 0.
     idx: Buf,
-    wt: Buf,
     pos: Buf,
     rot: Buf,
 }
@@ -65,11 +64,9 @@ impl<'a> Flat<'a> {
         let (t, n) = (&st.t, tiles * tile);
         let heads = t.layers.iter().filter_map(|l| if let TowerMixer::Plain { heads, .. } = l.mixer { Some(heads) } else { None }).max().unwrap_or(1);
         let head = || Buf::new(heads * tile * MAX_HEAD * 2);
-        let idx: Vec<i32> = (0..n).flat_map(|i| [(i % tile) as i32; 4]).collect();
-        let wt: Vec<f32> = (0..n).flat_map(|_| [1.0f32, 0.0, 0.0, 0.0]).collect();
+        let idx: Vec<i32> = (0..n).map(|i| (i % tile) as i32).collect();
         let rot: Vec<f32> = (0..MAX_HEAD / 4).flat_map(|_| [1.0f32, 0.0]).collect();
-        let (wt_b, rot_b) = (Buf::new(wt.len() * 4)?, Buf::new(rot.len() * 4)?);
-        wt_b.write(0, &wt)?;
+        let rot_b = Buf::new(rot.len() * 4)?;
         rot_b.write(0, &rot)?;
         Ok(Flat {
             st,
@@ -80,11 +77,11 @@ impl<'a> Flat<'a> {
             wb: Buf::new(2 * weight_elems(t) + (256 << 10))?,
             cur: std::cell::Cell::new(0),
             x: Buf::new(n * t.hidden * 2)?,
-            h: Buf::new(n * t.hidden * 2)?,
+            // (the patches' pixels too, before the patch stage)
+            h: Buf::new(n * t.hidden.max(t.patches.dim()) * 2)?,
             big: Buf::new(n * wide(t) * 2)?,
             qkv: [head()?, head()?, head()?],
             idx: ints(&idx)?,
-            wt: wt_b,
             pos: ints(&vec![0i32; 2 * tile])?,
             rot: rot_b,
         })
@@ -184,9 +181,11 @@ impl<'a> Flat<'a> {
                     return err(format!("{} values of patches of {pd} for {n} patches", patches.len()));
                 }
                 let (pw, pb, table) = (self.put(patch)?, self.put(bias)?, self.put(pos)?);
-                copy_h2d_async(big, patches.as_ptr() as *const _, patches.len() * 2, s)?;
-                self.kern.gemm_fill(s, big, pw, h, n as i32, hid as i32, pd as i32)?;
-                launch!(k.embed, [n as u32, 1, 1], [256, 1, 1], s; h, pb, table, self.idx.ptr, self.wt.ptr, x, hid as i32, 4i32)?;
+                // (the product's f32 sums in the wide buffer, which holds three rows of bf16 a patch at the least; the product and its bias rounded once, as
+                // the release's convolution is, then the learned row added)
+                copy_h2d_async(h, patches.as_ptr() as *const _, patches.len() * 2, s)?;
+                self.kern.gemm_f32(s, h, pw, big, n as i32, hid as i32, pd as i32)?;
+                launch!(k.embed32, [n as u32, 1, 1], [256, 1, 1], s; big, pb, table, self.idx.ptr, x, hid as i32)?;
             }
             Step::Ln { norm, eps } => self.ln(x, h, norm, n, hid, *eps)?,
             Step::PlainAttention { qkv: names, biases, o, heads } => {
@@ -279,7 +278,11 @@ pub(super) fn page_bytes(t: &TowerDesc, g: &Routes, side: usize, patches: usize)
     let (h, (cell, _)) = (t.hidden, sizes(t, g));
     let heads = t.layers.iter().filter_map(|l| if let TowerMixer::Plain { heads, .. } = l.mixer { Some(heads) } else { None }).max().unwrap_or(0);
     let n = patches.min(TILES * side * side);
-    2 * weight_elems(t) + (256 << 10) + n * (2 * (3 * h + wide(t) + 2 * g.out.div_ceil(cell)) + 48) + 3 * heads * side * side * MAX_HEAD * 2 + (1 << 20)
+    2 * weight_elems(t)
+        + (256 << 10)
+        + n * (2 * (2 * h + h.max(t.patches.dim()) + wide(t) + 2 * g.out.div_ceil(cell)) + 48)
+        + 3 * heads * side * side * MAX_HEAD * 2
+        + (1 << 20)
 }
 
 impl Stages {

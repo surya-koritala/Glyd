@@ -6825,6 +6825,7 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
                 | TowerMixer::Windowed { .. }
                 | TowerMixer::Axial { .. }
                 | TowerMixer::Scaled { .. }
+                | TowerMixer::Fused { .. }
                 | TowerMixer::Clamped { .. } => {
                     unreachable!("the layers above are convolutions and attention")
                 }
@@ -7536,6 +7537,9 @@ fn cosmos_tower(mut d: Described, top: &Map<String, Value>, at: &str, have: Opti
     };
     let out = d.desc.hidden;
     let mut shapes = std::mem::take(&mut d.shapes);
+    // (a conversion's names of the tower's layers: `part::COSMOS_TOWER_LAYER`)
+    let renamed = have.is_some_and(|h| h.contains(&format!("{at}.visual.encoder.layers.0.self_attn.to_q.weight")));
+    let layer_names = if renamed { part::COSMOS_TOWER_LAYER } else { part::TILE_LAYER };
     let own = names::roles(part::COSMOS_TOWER, at, 0, all);
     shape_roles(
         &mut shapes,
@@ -7556,9 +7560,9 @@ fn cosmos_tower(mut d: Described, top: &Map<String, Value>, at: &str, have: Opti
     );
     let roles: Vec<Vec<(String, Source)>> = (0..n)
         .map(|l| {
-            let r = names::roles(part::TILE_LAYER, &format!("{at}.visual.encoder.layers.{l}"), 0, all);
+            let r = names::roles(layer_names, &format!("{at}.visual.encoder.layers.{l}"), 0, all);
             let mut want: Vec<(&str, Vec<usize>)> = vec![("up", vec![inter, hidden]), ("up_bias", vec![inter]), ("down", vec![hidden, inter])];
-            for (role, _) in part::TILE_LAYER {
+            for (role, _) in layer_names {
                 if !want.iter().any(|(w, _)| w == role) {
                     want.push((role, if ["q", "k", "v", "o"].contains(role) { vec![hidden, hidden] } else { vec![hidden] }));
                 }

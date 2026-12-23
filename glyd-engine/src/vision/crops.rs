@@ -291,25 +291,25 @@ mod tests {
             padded: false,
             crops: Some(CUT),
         };
-        let ppm = |w: usize, h: usize| [format!("P6 {w} {h} 255\n").into_bytes(), vec![200u8; w * h * 3]].concat();
+        let png = |w: usize, h: usize| crate::pixels::tests::png_rgb(w, h, &vec![200u8; w * h * 3]);
         // (120 x 25: a square of 120, no crops: the overview's 169 tokens between its marks)
-        let img = prep.image(&ppm(120, 25)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let img = prep.image(&png(120, 25)).unwrap_or_else(|e| panic!("{}", e.msg));
         let g = img.slices.as_ref().unwrap();
         assert_eq!((img.gh, img.gw, img.tokens(), g.grid, g.crops.as_slice()), (52 * 52, 1, 169, (0, 0), &[(52, 52)][..]));
         assert_eq!(g.text, [vec![3], vec![9; 169], vec![4]].concat());
         assert_eq!((img.runs(), img.patches.len()), (vec![169], 52 * 52 * 588));
         // (640 x 400: two crops, then the overview; the tokens as vLLM counts them, 81 + 2 a crop and 169 + 2)
-        let img = prep.image(&ppm(640, 400)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let img = prep.image(&png(640, 400)).unwrap_or_else(|e| panic!("{}", e.msg));
         let g = img.slices.as_ref().unwrap();
         assert_eq!((g.grid, img.runs(), g.text.len()), ((1, 2), vec![81, 81, 169], 2 * 83 + 171));
         assert_eq!(g.crops, [(36, 36), (36, 36), (52, 52)]);
         // (400 x 640: a mark after the first row of crops)
-        let img = prep.image(&ppm(400, 640)).unwrap_or_else(|e| panic!("{}", e.msg));
+        let img = prep.image(&png(400, 640)).unwrap_or_else(|e| panic!("{}", e.msg));
         let text = &img.slices.as_ref().unwrap().text;
         assert_eq!((text.len(), text[83], text.iter().filter(|&&x| x == 5).count()), (2 * 83 + 171 + 1, 5, 1));
         assert!(img.tokens() <= prep.most_tokens());
         // (6,000 x 40: 3,024 x 20 once shrunk, 151 crops of 20 pixels)
-        let e = prep.image(&ppm(6_000, 40)).map(|_| ()).unwrap_err().msg;
+        let e = prep.image(&png(6_000, 40)).map(|_| ()).unwrap_err().msg;
         assert!(e.contains("crops, more than the 96"), "{e}");
     }
 

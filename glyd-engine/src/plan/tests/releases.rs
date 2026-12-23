@@ -359,7 +359,7 @@ fn step5_is_sized_at_its_own_context_with_its_stacks_as_stored() {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
         assert!(plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none(), "{machine}: {plan:?}");
         let why = |level: &str| plan.options.iter().find(|o| o.level == level).and_then(|o| o.why.clone()).unwrap_or_default();
-        assert!(why("penguin").contains("at the penguin level takes about 519.2 GiB of GPU memory at 4096 tokens"), "{machine}: {}", why("penguin"));
+        assert!(why("penguin").contains("at the penguin level takes about 519.9 GiB of GPU memory at 4096 tokens"), "{machine}: {}", why("penguin"));
         assert!(["kestrel", "linnet", "wren"].iter().all(|l| why(l).contains(words)), "{machine}: {plan:?}");
         assert!(!plan.notes.iter().any(|n| n.contains("tokens of context in this release")), "{machine}: {:?}", plan.notes);
     }
@@ -392,7 +392,13 @@ fn alpamayo2_is_planned_as_its_text_model() {
         assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
         let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
         let names = d.names();
-        let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
+        // (the text model's; the tower's are read beside, and sized apart)
+        let of = |tower: bool| -> u64 {
+            let seen = |n: &str| n.contains(".visual.") || n.contains(".projector.");
+            table.rows.iter().filter(|r| names.contains(&r.name) && seen(&r.name) == tower).map(|r| r.bytes).sum()
+        };
+        let read = of(false);
+        assert_eq!(of(true), if name == "Alpamayo2-Edge" { 978_685_408 } else { 1_190_533_600 }, "{name}: the tower");
         let expert: u64 = table.rows.iter().filter(|r| r.name.starts_with("expert.")).map(|r| r.bytes).sum();
         (text, table.total_bytes(), read, expert)
     };
@@ -445,8 +451,12 @@ fn cosmos3_edge_is_planned_from_its_description_not_its_files() {
     assert_eq!(crate::support::family(&text, "Cosmos3-Edge").unwrap(), crate::support::Family::Layers);
     let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
     let names = d.names();
-    let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
-    let tower: u64 = table.rows.iter().filter(|r| r.name.starts_with("model.visual.") || r.name.starts_with("model.projector.")).map(|r| r.bytes).sum();
+    // (the text model's and, read beside it, the tower's)
+    let of = |tower: bool| -> u64 {
+        let seen = |n: &str| n.starts_with("model.visual.") || n.starts_with("model.projector.");
+        table.rows.iter().filter(|r| names.contains(&r.name) && seen(&r.name) == tower).map(|r| r.bytes).sum()
+    };
+    let (read, tower) = (of(false), of(true));
     assert_eq!((table.total_bytes(), read, tower), (7_717_999_456, 3_892_547_584, 978_685_408));
     let by_level: Vec<(u64, u64, u64, [u64; 2])> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
         .into_iter()

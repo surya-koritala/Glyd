@@ -2677,7 +2677,8 @@ pub fn residual_alone(d: &ModelDesc) -> Option<Alone> {
     let begins = |f: &dyn Fn(&Op) -> bool| d.layers.iter().skip(1).all(|ops| ops.first().is_some_and(f));
     let rest_w = rest.iter().map(|x| x.1).sum();
     if let ([(y, w)], Some((_, of, _))) = (rest, d.final_norm) {
-        let adds = |op: &Op| matches!(op, Op::NormAdd { y: of, .. } if of == y);
+        // (a layer an image's rows are added before makes the add by itself: `Op::Add`, the rows', its norm)
+        let adds = |op: &Op| matches!(op, Op::NormAdd { y: of, .. } | Op::Add { x: of } if of == y);
         return (*w == hidden && of == *y && begins(&adds)).then_some(Alone { hidden, rest: rest_w, sum: true });
     }
     let norms = |op: &Op| matches!(op, Op::RmsNorm { x: Slot::X, y: Slot::H, .. });

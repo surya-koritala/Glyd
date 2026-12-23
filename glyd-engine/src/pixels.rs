@@ -918,9 +918,14 @@ fn upsample(s: &[u8], c: &Comp, (w, h, hmax, vmax): (usize, usize, usize, usize)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A PNG of RGB8 rows (another module's tests' images).
+    pub(crate) fn png_rgb(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
+        png_of(w, h, 8, 2, 0, &rgb.chunks(3 * w).map(<[u8]>::to_vec).collect::<Vec<_>>(), 3)
+    }
 
     /// A PNG of `lines` (each line's bytes, filtered here with each filter in turn; an interlaced one's the passes' lines in order) at `depth` and `color`, a 4-color palette beside.
     fn png_of(w: usize, h: usize, depth: u8, color: u8, interlace: u8, lines: &[Vec<u8>], bpp: usize) -> Vec<u8> {

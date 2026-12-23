@@ -309,6 +309,8 @@ pub fn run(a: &Args) -> Result<()> {
             TowerMixer::Windowed { .. } => "attention over windows",
             TowerMixer::Clamped { .. } => "attention with clamped MLP",
             TowerMixer::Scaled { .. } => "attention over the image with layer scales",
+            TowerMixer::Fused { experts: None, .. } => "attention of one product over the image",
+            TowerMixer::Fused { .. } => "attention of one product over the image with routed experts",
         })
         .collect();
     // (the layers the tower runs: all of them, or those up to the last one a window projector reads)
