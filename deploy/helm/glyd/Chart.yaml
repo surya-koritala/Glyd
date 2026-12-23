@@ -4,7 +4,7 @@ description: One model served by `glyd serve` on Kubernetes - its pods, service,
 type: application
 # The chart's own version; appVersion is the Glyd release whose image it runs by default (image.tag says another).
 version: 0.1.0
-appVersion: "0.42.0"
+appVersion: "0.43.0"
 # (1.30: the preStop sleep action, on by default)
 kubeVersion: ">=1.30.0-0"
 home: https://getglyd.com

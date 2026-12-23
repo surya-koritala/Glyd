@@ -1,1 +1,0 @@
-- GGUF files of Hy4 are read: its maker's own (`hyv4`) and those of llama.cpp's converter (`hy_v4`), their projections and experts split back into the release's own tensors. Files of Hy4 Flash are still refused by name: their converter stores two norms' weights as one product.

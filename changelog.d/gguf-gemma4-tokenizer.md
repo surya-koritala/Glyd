@@ -1,1 +1,0 @@
-- GGUF files of Gemma 4 run: their tokenizer kind (`gemma4`) is read, which every such file has and which was refused before.

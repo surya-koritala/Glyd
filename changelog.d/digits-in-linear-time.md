@@ -1,1 +1,0 @@
-- A prompt that is one very long number is tokenized in time that grows with its length for the models whose tokenizer groups digits in threes from the right (Mistral Large 4, Cohere's, and GGUF files of ERNIE 5.5 and SuperBPE models). It took time that grew with the square of the length.

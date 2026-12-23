@@ -1,1 +1,0 @@
-- Inkling 2 (both sizes) reads images: a picture is read at its own size, up to the server's image bound (`--image-pixels`, 1,048,576 pixels by default), and a transparent one is laid on gray squares, as the release's processor does.
