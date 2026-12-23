@@ -575,8 +575,8 @@ impl File {
 // ---- a header on record -----------------------------------------------------------------------------------------------------------------------
 
 /// The longest list and the longest text a recorded header holds whole; a longer one (a vocabulary, its merges and scores) is recorded by its length and
-/// its digest alone.
-const RECORD_LIST: usize = 64;
+/// its digest alone. A list with a value for each layer is held whole: a row reads it.
+const RECORD_LIST: usize = 128;
 const RECORD_TEXT: usize = 24 << 10;
 
 fn record_value(v: &Value) -> serde_json::Value {
@@ -942,6 +942,20 @@ fn undone(how: Values, v: f32, name: &str) -> Done<f32> {
                 return Err(Refusal::unsupported(format!("{name}: {v:e}, where the converter stores a decay as exp(A_log) (positive)"), ""));
             }
             (v as f64).ln() as f32
+        }
+        Values::LogInv => {
+            if !(v > 0.0 && v.is_finite()) {
+                return Err(Refusal::unsupported(format!("{name}: {v:e}, where the converter stores a frequency's divisor as exp(-alpha) (positive)"), ""));
+            }
+            let a = (0.0 - (v as f64).ln()) as f32;
+            // (the release's own, a bf16 value: the nearest one, where its exponential is the stored value within an ulp of the converter's)
+            let b = f32::from_bits((crate::hb_codec::bf16(a) as u32) << 16);
+            let made = (-(b as f64)).exp() as f32;
+            if (made.to_bits() as i64 - v.to_bits() as i64).abs() <= 1 {
+                b
+            } else {
+                a
+            }
         }
     })
 }

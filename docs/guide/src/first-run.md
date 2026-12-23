@@ -45,7 +45,7 @@ A GGUF file runs where it holds 16-bit weights (BF16, or F16 and F32 where every
 The model can be the file, any part of a split file, a directory of GGUF files or a Hub repo of them. Of several files the BF16 one is taken,
 else F32, F16, then the quantized one nearest the release (Q8_0, Q6_K, Q5_K_M, Q4_K_M ...); `MODEL:Q4_K_M` names one by its quantization, as
 llama.cpp and Ollama do. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
-layout, dense and with experts), Llama and Mistral's dense decoders, Gemma 4, EmbeddingGemma 2, Nemotron 3.5 Embed, ModernBERT's encoders and rerankers, Apertus 1.5, Granite, Domyn Edge, Mellum, Aion, Dory, Nanbeige, Ricursive, Beam,
+layout, dense and with experts), Llama and Mistral's dense decoders, Mistral Large, Gemma 4, EmbeddingGemma 2, Nemotron 3.5 Embed, ModernBERT's encoders and rerankers, Apertus 1.5, Granite, Domyn Edge, Mellum, Aion, Dory, Nanbeige, Ricursive, Beam,
 Flint, Bienenelfe, LFM, Cohere (its mixture of experts), MiniMax, Muse Glimmer, GLM-5.3, GLM-5.3-Flash, Ling, Nemotron 3 (its mixture of experts),
 Qwen 4 (Qwen3.8-Flash-Next and Qwen4), Inkling 2 (both sizes, Inkling 2 Loop's looped layers included) and AliceAI. The
 file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's converter changed undone
@@ -79,8 +79,8 @@ Glyd runs the model as the file holds it and says so wherever the weights are na
 server's `/v1/glyd/info`), with where the release's own weights are. Its outputs are the release's to a small rounding (each merged factor computed
 in f32 by the converter), and as lossy as the file's quantized types.
 
-A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark and Mistral Large's GGUFs hold values the converter changed past
-undoing, as Hy4 Flash's do, and AliceAI's
+A GGUF of another family is refused with the reason: Kimi, DeepSeek and Muse Spark's GGUFs hold values the converter changed past undoing, as Hy4
+Flash's do, and AliceAI's
 files written under the name `aliceai` (another converter's) as not holding the release's tensors.
 MiniCPM5's mixture of experts is refused by name: the engine does not run that family. Run their Hugging Face checkpoints instead.
 
@@ -92,7 +92,7 @@ form mapped (such a file is refused as an architecture of no family).
 | Gemma | read: `gemma4`, `gemma-embedding2` |
 | Qwen | read: `qwen3`, `qwen35`, `qwen35moe`, `qwen4exp` |
 | Llama | read: `llama` |
-| Mistral | read: `llama`; refused: `mistral-large4` |
+| Mistral | read: `llama`, `mistral-large4` |
 | Nemotron | read: `nemotron_h_moe`, `mistral3`; refused: `nemotron_h` |
 | Kimi | refused: `kimi-k3`, `kimi-k31` |
 | GLM | read: `glm-dsa`, `glm5-next` |
@@ -148,7 +148,7 @@ rounded to the nearest. What that means:
   repo, and `glyd rm REPO` (`glyd rm REPO:Q4_K_M` for one of its files, or `glyd rm FILE.gguf` for a file of your own, which stays) takes it
   out with its packed copies. The copy records its repo, so `glyd rm REPO` finds it after the repo's files are gone from the Hub's cache too;
   `glyd ls` lists what is left of models that are not downloaded under the name `glyd rm` takes.
-- A file with a type that is not decoded (the ternary ones, MXFP4, NVFP4) is refused, naming the
+- A file with a type that is not decoded (the ternary ones, NVFP4) is refused, naming the
   types it holds.
 - Where the release is on the Hub, its own weights are the better choice: the same memory, and lossless.
 - `glyd rm REPO` also takes out the planning folders `glyd fit` made for the repo (a few kilobytes each, not listed).
