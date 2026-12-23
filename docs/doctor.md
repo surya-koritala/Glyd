@@ -52,13 +52,13 @@ Everything glyd run needs is here.
 
 ## system (`system`)
 
-The operating system, the kernel's release and the processor's architecture. The kernel is read from
-`/proc/sys/kernel/osrelease`, so it is `unknown` on a system that is not Linux. Never a problem by itself: it is here because a
-bug report needs it. An architecture the engine is not built for is said on the `machine` line.
+The operating system, the kernel's release (on Windows its version and build, as `10.0.26100`) and the processor's architecture.
+What the system does not say is `unknown`. Never a problem by itself: it is here because a bug report needs it. An architecture the engine is not built for is said on the `machine` line.
 
 ## CPU (`cpu`)
 
-The processor's model (the first `model name` of `/proc/cpuinfo`) and the number of threads this process may run on. A
+The processor's name and the number of threads this process may run on. An Arm computer's Linux gives its cores as numbers: the
+name is looked up from them, with how many of each where there are two kinds, and a core not known is said by its numbers. A
 container's or a `taskset`'s limit lowers the number. What the system does not say is `unknown`. Never a problem.
 
 ## GPU (`gpu`)
