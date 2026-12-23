@@ -1,0 +1,1 @@
+- A short prompt no longer waits for the whole of a long one that is being read: the shorter prompts behind it have up to half of each pass, and the long one the rest.
