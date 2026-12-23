@@ -587,6 +587,7 @@ impl Hearing {
             clip: Some(Clip { samples, tokens, seconds }),
             newline: false,
             lines: false,
+            page: None,
         })
     }
 }

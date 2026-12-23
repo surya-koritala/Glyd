@@ -8,6 +8,9 @@
 //! The image's patches are in its blocks' order (`kinds::Patches`), each patch's pixels as the patch product reads them (channel, frame, row, column);
 //! the output is a row of the projector's `out` for each block, in the same order.
 
+mod routes;
+pub use routes::{RouteWeights, RouterWeights};
+
 use super::Libm;
 use super::{act, bf16, dot, matvec, silu, softmax};
 use crate::ffi::{err, Error, Result};
@@ -126,6 +129,8 @@ pub struct RefTower {
     prefix: Vec<f32>,
     /// GLM-5.3's convolution and merger (`TowerOut::Downsample`; `proj_norm` its RMS norm's weight).
     glm: Option<Box<GlmProj>>,
+    /// The connector of routes and its router (`TowerOut::Routes`).
+    routes: Option<Box<RouteWeights>>,
 }
 
 /// What `RefTower::run` gives: the rows of the image's tokens (f32 values, bf16 where the rounding is), and the patches' rows after the patch stage and
@@ -298,6 +303,26 @@ impl RefTower {
                     windows: Vec::new(),
                     prefix: Vec::new(),
                     glm: Some(Box::new(glm)),
+                    routes: None,
+                });
+            }
+            TowerOut::Routes(g) => {
+                return Ok(RefTower {
+                    t: t.clone(),
+                    patch,
+                    embed_norm,
+                    embed_bias,
+                    pos,
+                    layers,
+                    proj_norm: (Vec::new(), Vec::new()),
+                    proj_merged: None,
+                    proj_up: (Vec::new(), None),
+                    proj_mid: Vec::new(),
+                    proj_down: (Vec::new(), None),
+                    windows: Vec::new(),
+                    prefix: Vec::new(),
+                    glm: None,
+                    routes: Some(Box::new(RouteWeights::load(g, h, &|r, size| get(None, r, size))?)),
                 });
             }
             TowerOut::Shuffle(g) => {
@@ -321,6 +346,7 @@ impl RefTower {
                     windows: Vec::new(),
                     prefix: if pre > 0 { get(None, "prefix", pre * h)? } else { Vec::new() },
                     glm: None,
+                    routes: None,
                 });
             }
             TowerOut::Merger(g) => {
@@ -340,6 +366,7 @@ impl RefTower {
                     windows: Vec::new(),
                     prefix: Vec::new(),
                     glm: None,
+                    routes: None,
                 });
             }
             TowerOut::Adapter(a) => {
@@ -359,6 +386,7 @@ impl RefTower {
                     windows: Vec::new(),
                     prefix: Vec::new(),
                     glm: None,
+                    routes: None,
                 });
             }
             TowerOut::Windows(w) => {
@@ -406,6 +434,7 @@ impl RefTower {
                     windows,
                     prefix: Vec::new(),
                     glm: None,
+                    routes: None,
                 });
             }
         };
@@ -438,6 +467,7 @@ impl RefTower {
                 windows: Vec::new(),
                 prefix: Vec::new(),
                 glm: None,
+                routes: None,
             });
         }
         Ok(RefTower {
@@ -455,6 +485,7 @@ impl RefTower {
             windows: Vec::new(),
             prefix: Vec::new(),
             glm: None,
+            routes: None,
         })
     }
 
@@ -641,6 +672,7 @@ impl RefTower {
         }
         let out = match &t.projector {
             TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => self.project_grid(&x, gw, r),
+            TowerOut::Routes(_) => self.routed(&after, &embedded, None, r)?,
             TowerOut::Windows(w) => {
                 let mut out = Vec::new();
                 for (k, tap) in w.taps.iter().enumerate() {

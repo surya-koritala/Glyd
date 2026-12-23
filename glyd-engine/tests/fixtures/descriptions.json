@@ -881,33 +881,33 @@
   },
   "headers/granite-docling-v2-2b-FP8.json": {
     "blocks": 48,
-    "tensors": 218,
-    "kinds": "132cfe5fd657ba24",
-    "weights": "40009abfd1e76d77",
+    "tensors": 681,
+    "kinds": "c2aaaa0389160da4",
+    "weights": "2424998ec998b42f",
     "plan": "a927269900db6f89",
     "family": "Layers"
   },
   "headers/granite-docling-v2-2b-W8A8-INT8.json": {
     "blocks": 48,
-    "tensors": 218,
-    "kinds": "132cfe5fd657ba24",
-    "weights": "40009abfd1e76d77",
+    "tensors": 681,
+    "kinds": "c2aaaa0389160da4",
+    "weights": "2424998ec998b42f",
     "plan": "a927269900db6f89",
     "family": "Layers"
   },
   "headers/granite-docling-v2-2b.json": {
     "blocks": 48,
-    "tensors": 218,
-    "kinds": "132cfe5fd657ba24",
-    "weights": "40009abfd1e76d77",
+    "tensors": 681,
+    "kinds": "c2aaaa0389160da4",
+    "weights": "2424998ec998b42f",
     "plan": "a927269900db6f89",
     "family": "Layers"
   },
   "headers/granite-docling-v2-500m.json": {
     "blocks": 56,
-    "tensors": 254,
-    "kinds": "683e9201be578a42",
-    "weights": "5fa8b2b7c66a96c5",
+    "tensors": 504,
+    "kinds": "b4751033efbe69a9",
+    "weights": "a7a435e46eb3c461",
     "plan": "7879bff372acb9b9",
     "family": "Layers"
   },

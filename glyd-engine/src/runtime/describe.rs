@@ -4280,8 +4280,8 @@ fn granite_speech(c: &ModelConfig) -> Result<Described> {
 /// Granite Docling (`granite_docling`, GraniteDoclingForConditionalGeneration: granite-docling-v2), its text model alone: a `granite_docling_text` model,
 /// Granite's layout (`granite`) with its class's defaults (`GRANITE_DOCLING_TEXT`), under the release's names (`names::GRANITE_DOCLING`:
 /// `model.text_model.`, the head `lm_head`, the embedding as released). The deepstack features the release adds to the text's hidden states at an image's
-/// tokens after its first layers have no place in a prompt of text. Left unread, by name: the vision encoder and its connectors (`vision_config`), the
-/// router that picks a page's connector (`density_router_*`), the multi-token-prediction layers the release holds for serving engines
+/// tokens after its first layers have no place in a prompt of text. Its vision encoder, connector and router are described where the config says them
+/// (`docling_tower`); else they are left unread, by name. Left unread besides: the multi-token-prediction layers the release holds for serving engines
 /// (`num_mtp_layers` of them, `mtp.`), which the release's class does not load, and the copy of the tied head the 2B release holds (`lm_head`, equal to
 /// the embedding).
 fn granite_docling(c: &ModelConfig) -> Result<Described> {
@@ -4292,7 +4292,182 @@ fn granite_docling(c: &ModelConfig) -> Result<Described> {
     let known = ["text_config", "vision_config", "density_router_hidden_size", "density_router_threshold", "density_router_loss_weight", "tie_word_embeddings"];
     top_keys(&c.top, top, &known)?;
     let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
-    granite_dense(&c.text, "model.text_model.", mt, tied_top, &names::GRANITE_DOCLING, &GRANITE_DOCLING_TEXT, &["num_mtp_layers"])
+    docling_tower(granite_dense(&c.text, "model.text_model.", mt, tied_top, &names::GRANITE_DOCLING, &GRANITE_DOCLING_TEXT, &["num_mtp_layers"])?, c)
+}
+
+/// Granite Docling's tower, connector and router (`kinds::TowerDesc` with `kinds::Routes`; transformers' modeling_granite_docling.py) added to its text
+/// model's description `d`: a page read as tiles of `vision_config.image_size` pixels (the grid the image processor's), a SigLIP vision transformer
+/// over each tile (a patch product with a bias, a learned row a place, plain layers, its last norm), the connector's coarse route of blocks of
+/// `scale_factor` patches a side and, with `use_fine_route`, its fine one of half that; a set of rows for each layer of `deepstack_visual_indexes`, the
+/// i-th added after the text model's layer i (before layer i + 1), beside the main one; the density router where `density_router_hidden_size` is set.
+/// `d` as it is where `vision_config` says nothing: the text model alone. Refused in words: tiles its patches or its blocks do not divide, rows of
+/// another width than the text's, a router with no fine route to pick.
+fn docling_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
+    use crate::runtime::kinds::{
+        ImagePositions, PageRouter, PatchEmbed, Patches, RouteTap, Routes, Splice, Tiles, TowerDesc, TowerLayer, TowerMixer, TowerOut,
+    };
+    let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let Some(Value::Object(v)) = top("vision_config").filter(|v| v.as_object().is_some_and(|o| !o.is_empty())) else { return Ok(d) };
+    let k = Keys::new(v, "vision_config");
+    let _ = (k.raw("model_type"), k.raw("attention_dropout"), k.raw("initializer_range"), k.raw("dtype"));
+    let or = |key: &str, x: usize| -> Result<usize> { Ok(k.opt_usize(key)?.unwrap_or(x)) };
+    let (hidden, inter, n, heads) = (or("hidden_size", 768)?, or("intermediate_size", 3072)?, or("num_hidden_layers", 12)?, or("num_attention_heads", 12)?);
+    let (side, patch, channels, out, block) =
+        (or("image_size", 512)?, or("patch_size", 16)?, or("num_channels", 3)?, or("out_hidden_size", 1024)?, or("scale_factor", 4)?);
+    let eps = k.opt_f64("layer_norm_eps")?.unwrap_or(1e-6) as f32;
+    let tower_act = act(k.str("hidden_act")?.unwrap_or("gelu_pytorch_tanh"))?;
+    let two = k.bool("use_fine_route", true)?;
+    let after: Vec<usize> = match k.raw("deepstack_visual_indexes").filter(|x| !x.is_null()) {
+        None => vec![3, 7, 10],
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| x.as_u64().map(|x| x as usize + 1))
+            .collect::<Option<_>>()
+            .ok_or_else(|| Error("vision_config: deepstack_visual_indexes: not a list of the encoder's layers".into()))?,
+        Some(x) => return err(format!("vision_config: deepstack_visual_indexes {x}: not a list")),
+    };
+    k.finish()?;
+    let fine = two.then_some(block / 2);
+    let grid = if patch > 0 { side / patch } else { 0 };
+    let whole = |b: usize| b > 0 && grid % b == 0;
+    if [hidden, inter, n, heads, side, patch, channels, grid].contains(&0)
+        || hidden % heads != 0
+        || side % patch != 0
+        || !whole(block)
+        || !fine.is_none_or(whole)
+    {
+        return err(format!(
+            "vision_config: a tower of {n} layers of {heads} heads over {hidden}, tiles of {side} pixels in patches of {patch}, blocks of {block} patches a side: not a tower of this kind"
+        ));
+    }
+    if out != d.desc.hidden || out % 4 != 0 {
+        return err(format!("vision_config: rows of {out} values for a text model {} wide", d.desc.hidden));
+    }
+    // (the i-th tapped layer's rows go in after the text's layer i: before the next; the class takes the taps in the encoder's order)
+    let text_layers = d.desc.blocks.len() / 2;
+    if after.iter().any(|&a| a > n) || after.windows(2).any(|w| w[0] >= w[1]) || after.len() >= text_layers {
+        return err(format!(
+            "vision_config: deepstack_visual_indexes after layers {after:?} of {n}, for a text model of {text_layers} layers: each must be a later layer of the encoder, one a layer of the text model"
+        ));
+    }
+    let router = match c.top.get("density_router_hidden_size").filter(|x| !x.is_null()).map(|x| x.as_u64().filter(|&x| x > 0)) {
+        None => None,
+        Some(Some(_)) if fine.is_none() => return err("density_router_hidden_size: a router beside a connector of one route"),
+        Some(Some(h)) => {
+            let threshold = c.top.get("density_router_threshold").and_then(Value::as_f64).unwrap_or(0.4);
+            Some(PageRouter { hidden: h as usize, threshold })
+        }
+        Some(None) => return err("density_router_hidden_size: not a whole number above 0"),
+    };
+    let image_token = match top("image_token_id").map_or(Some(100_337), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("image_token_id {t:?}: the image token must be one of the vocabulary's {}", d.desc.vocab)),
+    };
+    let at = part::ROUTE_TOWER_AT;
+    let mut own = names::roles(part::TILE_TOWER, at, 0, all);
+    own.extend(names::roles(part::ROUTES, at, 0, all));
+    let mut shapes = std::mem::take(&mut d.shapes);
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, channels, patch, patch]),
+            ("patch_bias", vec![hidden]),
+            ("pos", vec![grid * grid, hidden]),
+            ("proj_norm", vec![hidden]),
+            ("proj_norm_bias", vec![hidden]),
+            ("route_in", vec![hidden]),
+            ("route_in_bias", vec![hidden]),
+            ("route_mid", vec![out]),
+            ("route_mid_bias", vec![out]),
+            ("route_down", vec![out, out]),
+            ("route_out", vec![out]),
+            ("route_out_bias", vec![out]),
+        ],
+    );
+    for (route, b) in [("coarse", Some(block)), ("fine", fine)].into_iter().filter_map(|(r, b)| b.map(|b| (r, b))) {
+        let (wide, at) = (hidden * b * b, format!("{at}.connector.{route}"));
+        let product = format!("{at}.{}", part::ROUTE_PRODUCT);
+        shapes.insert(product.clone(), vec![out, wide]);
+        own.push((format!("{route}.up"), Source::Tensor(product)));
+        for i in 0..after.len() {
+            let r = names::roles(part::ROUTE_TAP, &format!("{at}.deepstack_mergers.{i}"), 0, all);
+            shape_roles(
+                &mut shapes,
+                &r,
+                &[
+                    ("norm", vec![wide]),
+                    ("norm_bias", vec![wide]),
+                    ("up", vec![out, wide]),
+                    ("up_bias", vec![out]),
+                    ("down", vec![out, out]),
+                    ("down_bias", vec![out]),
+                ],
+            );
+            own.extend(r.into_iter().map(|(role, src)| (format!("{route}.{i}.{role}"), src)));
+        }
+    }
+    if let Some(g) = &router {
+        let r = names::roles(part::ROUTER, part::ROUTER_AT, 0, all);
+        shape_roles(
+            &mut shapes,
+            &r,
+            &[
+                ("att", vec![1, hidden]),
+                ("att_bias", vec![1]),
+                ("norm", vec![hidden]),
+                ("norm_bias", vec![hidden]),
+                ("up", vec![g.hidden, hidden]),
+                ("up_bias", vec![g.hidden]),
+                ("down", vec![1, g.hidden]),
+                ("down_bias", vec![1]),
+            ],
+        );
+        own.extend(r.into_iter().map(|(role, src)| (format!("router.{role}"), src)));
+    }
+    let blocks = plain_layers(&mut shapes, at, n, hidden, inter);
+    d.shapes = shapes;
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels, patch, frames: 1, merge: 1, frame_major: false },
+        hidden,
+        embed: PatchEmbed::BiasPositions { side: grid },
+        layers: vec![TowerLayer { mixer: TowerMixer::Plain { heads, act: tower_act }, inter, eps }; n],
+        projector: TowerOut::Routes(Routes {
+            norm_eps: eps,
+            eps: 1e-5,
+            block,
+            fine,
+            router,
+            scale: d.desc.embed.scale as f32,
+            out,
+            taps: after.iter().enumerate().map(|(i, &after)| RouteTap { after, layer: i + 1 }).collect(),
+        }),
+        splice: Splice { image_token, place: "<image>", positions: ImagePositions::Sequence, marks: None },
+        tiles: Some(Tiles { side, grids: Vec::new() }),
+        slices: None,
+    });
+    d.vision = Some(VisionRoles { own, blocks });
+    // (read from here on: the encoder and its connector, and the router where the config has one)
+    let routed = d.tower.as_ref().and_then(|t| t.projector.routes()).is_some_and(|r| r.router.is_some());
+    d.unread.retain(|u| u != &format!("{at}.") && !(routed && u == &format!("{}.", part::ROUTER_AT)));
+    Ok(d)
+}
+
+/// The roles of `n` plain layers (`names::part::TILE_LAYER`) under `{at}.encoder.layers`, `hidden` wide with an MLP of `inter`, their shapes put in `shapes`.
+fn plain_layers(shapes: &mut std::collections::BTreeMap<String, Vec<usize>>, at: &str, n: usize, hidden: usize, inter: usize) -> Vec<Vec<(String, Source)>> {
+    (0..n)
+        .map(|l| {
+            let r = names::roles(part::TILE_LAYER, &format!("{at}.encoder.layers.{l}"), 0, all);
+            let mut want: Vec<(&str, Vec<usize>)> = vec![("up", vec![inter, hidden]), ("up_bias", vec![inter]), ("down", vec![hidden, inter])];
+            for (role, _) in part::TILE_LAYER {
+                if !want.iter().any(|(w, _)| w == role) {
+                    want.push((role, if ["q", "k", "v", "o"].contains(role) { vec![hidden, hidden] } else { vec![hidden] }));
+                }
+            }
+            shape_roles(shapes, &r, &want);
+            r
+        })
+        .collect()
 }
 
 /// Granite Vision (`granite4_vision`, Granite4VisionForConditionalGeneration: granite-vision-5.0-4b), its text model alone: a `granite4_vision_text`
@@ -4494,19 +4669,7 @@ fn granite_vision_tower(mut d: Described, c: &ModelConfig) -> Result<Described> 
         shape_roles(&mut shapes, &r, &want);
         own.extend(r.into_iter().map(|(role, src)| (format!("p{k}.{role}"), src)));
     }
-    let roles: Vec<Vec<(String, Source)>> = (0..n)
-        .map(|l| {
-            let r = names::roles(part::TILE_LAYER, &format!("{at}.encoder.layers.{l}"), 0, all);
-            let mut want: Vec<(&str, Vec<usize>)> = vec![("up", vec![inter, hidden]), ("up_bias", vec![inter]), ("down", vec![hidden, inter])];
-            for (role, _) in part::TILE_LAYER {
-                if !want.iter().any(|(w, _)| w == role) {
-                    want.push((role, if ["q", "k", "v", "o"].contains(role) { vec![hidden, hidden] } else { vec![hidden] }));
-                }
-            }
-            shape_roles(&mut shapes, &r, &want);
-            r
-        })
-        .collect();
+    let roles = plain_layers(&mut shapes, at, n, hidden, inter);
     d.shapes = shapes;
     d.tower = Some(TowerDesc {
         patches: Patches { channels, patch, frames: 1, merge: 1, frame_major: false },

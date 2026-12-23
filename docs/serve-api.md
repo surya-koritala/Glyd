@@ -2519,6 +2519,12 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   a modality other than these two is refused at the start), `--image-fetch-timeout SECS`, `--max-image-fetch-size BYTES` (a data: URL's image too). A model with no vision tower
   fetches none: an `image_url` part and Ollama's `images` are refused (400, `a message part of type "image_url": this model reads text only`), and an
   Anthropic `image` block too (400, `a content block of type "image": this model reads text only`).
+- An image's sides may differ 200 times at most, whatever the model that reads it.
+- A model that reads pages by two routes (Granite Docling's: a page is a grid of tiles and the whole page, each tile 64 tokens by the coarse route or 256
+  by the fine one, for dense pages): the release's router picks the route of each page from the page itself, before the prompt's tokens are counted, so
+  `/tokenize` and `usage` say the tokens of the route it took. A request sets it for its pages with vLLM's field, `"mm_processor_kwargs": {"fine_route":
+  true}` (or `false`), and no router is asked. Any other key of `mm_processor_kwargs`, and `fine_route` asked of a model without the two routes, is
+  refused 400 in words.
 - The clips of a model that reads audio: at most 60 seconds and 25 MB a clip, 16 a prompt unless `--limit-mm-per-prompt` says another (Audio in a chat, above).
 - Decoding media. An image is at most 50 M pixels (a phone's 48 M; PIL warns past 89 M and refuses past twice that; llama.cpp's reader bounds each side
   at 16,777,216 and not the whole), a clip at most 60 s by the samples it has and at most 512 M multiplications of resampling (a minute at the usual

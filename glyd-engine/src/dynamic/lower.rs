@@ -561,10 +561,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         None if m.embed.scale == 1.0 => Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: nw, eps },
         None => Op::EmbedNorm { scale: bf16_round(m.embed.scale), norm },
     };
-    // (the text layers a tower's window projectors add their rows before, a set each: `kinds::Tap::layer`; or, the Qwen-VL tower's with deepstack
+    // (the text layers a tower adds its sets of rows before, a set each: `kinds::TowerDesc::set_layers`; or, the Qwen-VL tower's with deepstack
     // mergers (`kinds::VisionDesc::deep`), its merger's set before the first layer and merger k's before layer k)
-    let deep_sets: Vec<usize> = match (d.tower.as_ref().and_then(|t| t.projector.windows()), m.vision.as_ref().filter(|v| !v.deep.is_empty())) {
-        (Some(w), _) => w.taps.iter().map(|t| t.layer).collect(),
+    let deep_sets: Vec<usize> = match (d.tower.as_ref().and_then(|t| t.set_layers()), m.vision.as_ref().filter(|v| !v.deep.is_empty())) {
+        (Some(at), _) => at,
         (None, Some(v)) => (0..v.sets()).collect(),
         (None, None) => Vec::new(),
     };

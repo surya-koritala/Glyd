@@ -2591,7 +2591,9 @@ impl Patches {
 /// An image read as square tiles of `side` pixels (the LLaVA-NeXT processors' "anyres"): the image resized whole to one tile, the base tile, with no
 /// regard for its shape; then, of `grids` (each a height and a width in pixels, whole tiles), the one that keeps the most of the image's pixels (and
 /// wastes the fewest of its own): the image resized into it keeping its shape, centred, the rest black, cut into its tiles in row order. The tower
-/// reads each tile alone, the base tile first.
+/// reads each tile alone, the base tile first. With no `grids`, a page of tiles (Granite Docling's processor, `Routes`' tower): the grid the image
+/// processor's settings choose for the image's shape, the image resized to it whole with no regard for its shape, its tiles in row order, then the
+/// image resized to one tile, where the grid is more than one (`vision::PageCut`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tiles {
     pub side: usize,
@@ -2809,6 +2811,8 @@ pub enum TowerOut {
     Shuffle(Shuffle),
     /// One row a block of patches through a 2 x 2 convolution and a gated merger (`Downsample`).
     Downsample(Downsample),
+    /// Rows for several of the text model's layers, a row a block of patches, of one of two sizes of block that a router picks (`Routes`).
+    Routes(Routes),
 }
 
 impl std::fmt::Debug for TowerOut {
@@ -2820,6 +2824,7 @@ impl std::fmt::Debug for TowerOut {
             TowerOut::Merger(m) => m.fmt(f),
             TowerOut::Shuffle(m) => m.fmt(f),
             TowerOut::Downsample(m) => m.fmt(f),
+            TowerOut::Routes(m) => m.fmt(f),
         }
     }
 }
@@ -2834,6 +2839,7 @@ impl TowerOut {
             TowerOut::Merger(m) => m.out,
             TowerOut::Shuffle(m) => m.out,
             TowerOut::Downsample(m) => m.out,
+            TowerOut::Routes(m) => m.out,
         }
     }
 
@@ -2841,7 +2847,7 @@ impl TowerOut {
     pub fn mlp(&self) -> Option<&Projector> {
         match self {
             TowerOut::Mlp(p) => Some(p),
-            TowerOut::Windows(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => None,
+            _ => None,
         }
     }
 
@@ -2849,7 +2855,7 @@ impl TowerOut {
     pub fn windows(&self) -> Option<&Windows> {
         match self {
             TowerOut::Windows(w) => Some(w),
-            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => None,
+            _ => None,
         }
     }
 
@@ -2857,7 +2863,7 @@ impl TowerOut {
     pub fn adapter(&self) -> Option<&Adapter> {
         match self {
             TowerOut::Adapter(a) => Some(a),
-            TowerOut::Mlp(_) | TowerOut::Windows(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => None,
+            _ => None,
         }
     }
 
@@ -2884,6 +2890,72 @@ impl TowerOut {
             _ => None,
         }
     }
+
+    /// The connector of two routes, where it is one.
+    pub fn routes(&self) -> Option<&Routes> {
+        match self {
+            TowerOut::Routes(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+/// Granite Docling's way into the text (transformers' `GraniteDoclingVisionModel`'s `post_layernorm`, `GraniteDoclingConnector` and
+/// `GraniteDoclingDensityRouter`): a page read as tiles (`Tiles` with no grids), a tile's patches brought down in blocks of `block` a side (the coarse
+/// route) or of `fine` (the fine one, four times the rows where it is half of `block`), the whole page by one route. The rows an image gives the text
+/// are sets: the main one, in the place of its tokens' embeddings, and one a tap of `taps`, added to the residual at its tokens before a layer of the
+/// text model.
+///  - the main set: a LayerNorm with a bias of each patch's row after the last layer (roles `proj_norm`, `proj_norm_bias`, eps `norm_eps`: the tower's
+///    last norm) and another of that (`route_in`, `route_in_bias`, eps `eps`); each block of patches as one row of its patches' rows side by side in
+///    the block's row order; the route's product with no bias into `out` (`coarse.up`, or `fine.up`); the fixed sine and cosine row of the block's
+///    place in its tile added (`sincos_rows`, in bf16); a LayerNorm (`route_mid`, `route_mid_bias`), the GELU (erf), a product with no bias
+///    (`route_down`), a LayerNorm (`route_out`, `route_out_bias`): the text model's width. The set times `scale` (the text's embedding multiplier,
+///    which the release's text model puts on every input's row), rounded, is what the text reads.
+///  - tap k's: the patches' rows after the tap's layer, as that layer leaves them; each block of them side by side; the route's own LayerNorm of that
+///    row (`coarse.{k}.norm`, `coarse.{k}.norm_bias`, or `fine.`), a product with a bias into `out` (`.up`, `.up_bias`), the GELU, and one of `out`
+///    to `out` (`.down`, `.down_bias`).
+///
+/// The route is the caller's, or the router's (`router`) where the release has one, or the coarse one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Routes {
+    pub norm_eps: f32,
+    pub eps: f32,
+    pub block: usize,
+    pub fine: Option<usize>,
+    pub router: Option<PageRouter>,
+    pub scale: f32,
+    pub out: usize,
+    pub taps: Vec<RouteTap>,
+}
+
+/// One of `Routes`' taps: the tower's rows after `after` of its layers, its set's rows added before the text model's layer `layer`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RouteTap {
+    pub after: usize,
+    pub layer: usize,
+}
+
+/// The router of `Routes`: of a page's rows after the tower's last norm, each tile's patches weighed by the softmax over them of a product to one number
+/// (roles `router.att`, `router.att_bias`) and summed, the tiles' mean, a LayerNorm (`router.norm`, `router.norm_bias`, `Routes::eps`), a product into
+/// `hidden` (`router.up`, `router.up_bias`), the GELU and a product to one number (`router.down`, `router.down_bias`): the page takes the fine route
+/// where its sigmoid is at least `threshold`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageRouter {
+    pub hidden: usize,
+    pub threshold: f64,
+}
+
+/// The fixed rows of the places of a grid of `side` x `side` blocks, `width` wide, in row order (`Routes`; transformers'
+/// `GraniteDoclingPositionEmbedding`): the first half of a row of the place's column c and the second of its row, each half the sines and then the
+/// cosines of c w^j over its quarter (w^j = 10000^(-j / quarter)), in f64, then f32.
+pub fn sincos_rows(side: usize, width: usize) -> Vec<f32> {
+    let quarter = width / 4;
+    let omega: Vec<f64> = (0..quarter).map(|j| 1.0 / 10_000f64.powf(j as f64 / quarter as f64)).collect();
+    let half = |at: usize| {
+        let turn = |f: fn(f64) -> f64| omega.iter().map(move |w| f(at as f64 * w) as f32).collect::<Vec<f32>>();
+        [turn(f64::sin), turn(f64::cos)].concat()
+    };
+    (0..side * side).flat_map(|i| [half(i % side), half(i / side)].concat()).collect()
 }
 
 /// GLM-5.3's way into the text (transformers' `Glm5NextVisionModel`'s `post_layernorm`, `downsample` and `merger`, `Glm5NextVisionPatchMerger`): an RMS
@@ -3095,9 +3167,20 @@ impl TowerDesc {
         self.layers.iter().take(l + 1).map(|x| if let TowerMixer::WindowMerge { window, .. } = x.mixer { window } else { 1 }).product()
     }
 
-    /// The sets of rows an image gives the text: one, or one a window projector.
+    /// The sets of rows an image gives the text: one, or one a window projector, or the main one and one a tap of a connector of routes.
     pub fn sets(&self) -> usize {
-        self.projector.windows().map_or(1, |w| w.taps.len())
+        self.set_layers().map_or(1, |l| l.len())
+    }
+
+    /// The layers of the text model a tower's sets of rows are added before, a set each, in the sets' order: a window projector's (`Tap::layer`), or
+    /// a connector of routes' main set before the first layer and each tap's before its own; None where the image's rows are written over its
+    /// tokens' embeddings.
+    pub fn set_layers(&self) -> Option<Vec<usize>> {
+        match &self.projector {
+            TowerOut::Windows(w) => Some(w.taps.iter().map(|t| t.layer).collect()),
+            TowerOut::Routes(r) => Some(std::iter::once(0).chain(r.taps.iter().map(|t| t.layer)).collect()),
+            _ => None,
+        }
     }
 
     /// The patches a side of a tile and the rows a side a tile gives each set (a tower of tiles with window projectors), else None.

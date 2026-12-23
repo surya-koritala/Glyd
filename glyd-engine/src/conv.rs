@@ -404,6 +404,10 @@ pub trait Gen {
     /// The plan the loader took: `as_step` holds at most its `users` sequences, their keys, values and states in its `kv` bytes (src/plan.rs `LoadPlan`); an engine no
     /// plan sized takes what the GPU's free memory leaves.
     fn take_plan(&mut self, _users: usize, _kv: u64) {}
+    /// The route of the page `img` picked by the model's router (`dynamic::Dyn::look`), before its place in the prompt is made: an engine with none does nothing.
+    fn look(&mut self, _img: &crate::vision::Image) -> Result<()> {
+        Ok(())
+    }
     /// The images of the next `reply`'s prompt, in order (each one's place in the prompt as many image tokens as its rows): an engine whose model has a vision
     /// tower reads them; any other refuses them.
     fn see(&mut self, images: Vec<std::sync::Arc<crate::vision::Image>>) -> Result<()> {

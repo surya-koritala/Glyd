@@ -3669,6 +3669,9 @@ impl ModelStep for Dyn {
     fn hidden_room(&self) -> (usize, usize) {
         Dyn::hidden_room(self)
     }
+    fn look(&mut self, img: &crate::vision::Image) -> Result<()> {
+        Dyn::look(self, img)
+    }
     /// An input read both ways: up to the context where its layers take one longer than a pass (`hidden_long`), else a pass's.
     fn both_most(&self) -> usize {
         match self.long_both_not() {

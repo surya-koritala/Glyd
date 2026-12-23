@@ -3189,6 +3189,16 @@ impl Dyn {
             }
             Ok(Some(v)) => {
                 match (&v.prep.tiles, &v.prep.slices) {
+                    _ if v.prep.pages.is_some() => {
+                        let cut = v.prep.pages.as_ref().expect("matched");
+                        eprintln!(
+                            "images: as pages of up to {} tiles of {} x {} pixels, up to {} tokens each",
+                            cut.most_tiles(),
+                            cut.side,
+                            cut.side,
+                            v.prep.most_tokens()
+                        )
+                    }
                     (Some((t, _)), _) => {
                         eprintln!("images: as tiles of {} x {} pixels, up to {} tokens each", t.side, t.side, v.prep.most_tokens())
                     }
@@ -3232,6 +3242,14 @@ impl Dyn {
     /// Whether the model reads images (its description's vision tower is open).
     pub fn sees(&self) -> bool {
         self.vis.is_some()
+    }
+
+    /// The route of the page `img` picked where its model has a router and nothing has said one (`Images::look`): before its place in a prompt is made.
+    pub fn look(&mut self, img: &crate::vision::Image) -> Result<()> {
+        match &self.vis {
+            Some(v) => v.look(&self.dev, &self.kern, img),
+            None => Ok(()),
+        }
     }
 
     /// The images of the next `reply`'s prompt (`prompt`, each image's place in it as many image tokens as its rows): read by the tower as the prompt runs. No
@@ -6099,6 +6117,10 @@ impl crate::conv::Gen for Dyn {
 
     fn take_plan(&mut self, users: usize, kv: u64) {
         Dyn::take_plan(self, users, kv);
+    }
+
+    fn look(&mut self, img: &crate::vision::Image) -> Result<()> {
+        Dyn::look(self, img)
     }
 
     fn see(&mut self, images: Vec<std::sync::Arc<crate::vision::Image>>) -> Result<()> {

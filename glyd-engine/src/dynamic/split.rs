@@ -876,6 +876,13 @@ impl crate::conv::Gen for Run {
             }
         }
     }
+    /// The engine's own, on one GPU (a page's rows are read where the model is whole on one: src/dynamic/images.rs).
+    fn look(&mut self, img: &crate::vision::Image) -> Result<()> {
+        match self {
+            Run::One(e) => e.look(img),
+            Run::Split(_) | Run::Tp(_) => Ok(()),
+        }
+    }
     /// The engine's own images (src/dynamic/images.rs), on one GPU or cut into stages (the next reply's: `Split::reply` tells every stage); every layer across
     /// GPUs reads none yet.
     fn see(&mut self, images: Vec<std::sync::Arc<crate::vision::Image>>) -> Result<()> {

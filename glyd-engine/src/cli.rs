@@ -2423,6 +2423,8 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
             .iter()
             .map(|p| prep.image(&std::fs::read(p).map_err(|e| crate::ffi::Error(format!("{p}: {e}")))?).map(std::sync::Arc::new))
             .collect::<crate::ffi::Result<_>>()?;
+        // (a page's route picked first, where the model has a router: its place is as long as its tokens)
+        read.iter().try_for_each(|i| talk.e.look(i))?;
         let ids = crate::vision::expand(&talk.prompt_ids(&messages, &request)?, prep.image_token, &read)?;
         talk.e.see(read)?;
         Ok(Some(ids))

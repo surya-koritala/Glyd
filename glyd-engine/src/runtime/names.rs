@@ -1268,6 +1268,42 @@ pub mod part {
     pub const WINDOW_MEAN_AT: &str = "model.layerwise_projectors";
     pub const WINDOW_CORNER_AT: &str = "model.spatial_projectors";
 
+    // ---- Granite Docling's tower of a page's tiles (`kinds::Routes`), under `model.vision_model`: its patch stage and plain layers as `TILE_TOWER` and
+    // `TILE_LAYER`; its last norm and its connector's, under `model.vision_model`; its router, under `model.density_router`
+    pub const ROUTE_TOWER_AT: &str = "model.vision_model";
+    pub const ROUTES: Roles = &[
+        ("proj_norm", "post_layernorm.weight"),
+        ("proj_norm_bias", "post_layernorm.bias"),
+        ("route_in", "connector.ln_in.weight"),
+        ("route_in_bias", "connector.ln_in.bias"),
+        ("route_mid", "connector.ln_mid.weight"),
+        ("route_mid_bias", "connector.ln_mid.bias"),
+        ("route_down", "connector.mlp_fc2.weight"),
+        ("route_out", "connector.ln_out.weight"),
+        ("route_out_bias", "connector.ln_out.bias"),
+    ];
+    /// A route's product, and one of its taps' mergers, under `model.vision_model.connector.{route}` and its `.deepstack_mergers.{k}`.
+    pub const ROUTE_PRODUCT: &str = "projection.weight";
+    pub const ROUTE_TAP: Roles = &[
+        ("norm", "layer_norm.weight"),
+        ("norm_bias", "layer_norm.bias"),
+        ("up", "linear_1.weight"),
+        ("up_bias", "linear_1.bias"),
+        ("down", "linear_2.weight"),
+        ("down_bias", "linear_2.bias"),
+    ];
+    pub const ROUTER_AT: &str = "model.density_router";
+    pub const ROUTER: Roles = &[
+        ("att", "att.weight"),
+        ("att_bias", "att.bias"),
+        ("norm", "norm.weight"),
+        ("norm_bias", "norm.bias"),
+        ("up", "fc1.weight"),
+        ("up_bias", "fc1.bias"),
+        ("down", "fc2.weight"),
+        ("down_bias", "fc2.bias"),
+    ];
+
     // ---- MiniCPM-V 4.7's SigLIP tower of slices (`kinds::TowerDesc` with `Slices`), under `model.vision_tower` (its patch stage as `TILE_TOWER`, its
     // plain layers as `TILE_LAYER` under `encoder.layers.{l}`), its window merge (`kinds::TowerMixer::WindowMerge`) and its merger into the text's width
     /// The window merge, under `model.vision_tower.vit_merger`.

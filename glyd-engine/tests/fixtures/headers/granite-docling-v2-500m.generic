@@ -1,2 +1,2 @@
-outcome: equal
-why: Granite's dense layout read from its files, with families/granite_docling.toml: the draft layers, the vision model and the density router left unread, as the builder reads it
+outcome: differs: the vision tower
+why: Granite's dense layout read from its files, with families/granite_docling.toml: the draft layers, the vision model and the density router left unread, as the builder reads it; the builder reads the tower, its connector and the router too, which no policy of the generic reading names

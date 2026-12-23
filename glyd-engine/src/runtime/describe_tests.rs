@@ -3322,10 +3322,11 @@ fn granite_speech_describes_its_text_model_and_leaves_its_encoder() {
 /// Granite Docling's text model: granite-docling-v2-500m and -2b (their recorded headers) describe as the dense Granite layout under the release's names
 /// (`model.text_model.`), the head the embedding: the 500M's 28 layers of 16 query heads over 4 of 64, its parts x 0.263, the scores x 1/64, the logits /
 /// 4; the 2B's 24 layers of heads of 128, x 0.22, 1/128, / 8; both the embedding x 12 and the rotary at base 1e7. Every tensor read is the checkpoint's at
-/// its shape; the rest are the vision encoder's and connectors', the router's (the 500M's), the three draft layers' (`mtp.`) and the 2B's copy of the tied
-/// head (`lm_head`), left by name.
+/// its shape. The tower beside it: SigLIP 2's layers over tiles of 512 pixels, the connector's rows into the text's width and before its layers 1, 2 and 3,
+/// by two routes and a router (the 500M's) or by one (the 2B's). The rest are the three draft layers' (`mtp.`) and the 2B's copy of the tied head
+/// (`lm_head`), left by name.
 #[test]
-fn granite_docling_describes_its_text_model_and_leaves_its_tower_and_drafts() {
+fn granite_docling_describes_its_text_model_its_tower_and_its_routes() {
     use super::kinds::{Body, Mixer, Residual};
     for (name, blocks, hd, residual, scale, logits, router) in
         [("granite-docling-v2-500m", 56, 64, 0.263, 0.015625, 0.25, true), ("granite-docling-v2-2b", 48, 128, 0.22, 0.0078125, 0.125, false)]
@@ -3350,11 +3351,27 @@ fn granite_docling_describes_its_text_model_and_leaves_its_tower_and_drafts() {
         }
         d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
         let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
-        let parts = ["model.vision_model.", "model.density_router.", "mtp.layers.", "lm_head.weight"];
+        let parts = ["mtp.layers.", "lm_head.weight"];
         assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p))), "{name}: {left:?}");
         let seen = |p: &str| left.iter().any(|n| n.starts_with(p));
-        assert_eq!(parts.map(seen), [true, router, true, !router], "{name}");
+        assert_eq!(parts.map(seen), [true, !router], "{name}");
         assert_eq!(left.iter().filter(|n| n.ends_with(".eh_proj.weight")).count(), 3, "{name}: its three draft layers");
+        // (its tower: tiles of 512 pixels, the 500M release's 12 layers and two routes with a router, the 2B's 27 layers and one route)
+        use super::kinds::{Act, ImagePositions, PageRouter, PatchEmbed, Patches, RouteTap, Routes, Splice, TowerLayer, TowerMixer, TowerOut};
+        let t = d.tower.as_ref().expect("its tower");
+        let (hidden, heads, inter, layers, out, taps) = if router { (768, 12, 3072, 12, 1024, [4, 8, 11]) } else { (1152, 16, 4304, 27, 2048, [9, 17, 25]) };
+        assert_eq!((t.hidden, t.patches), (hidden, Patches { channels: 3, patch: 16, frames: 1, merge: 1, frame_major: false }), "{name}");
+        assert_eq!(t.embed, PatchEmbed::BiasPositions { side: 32 }, "{name}");
+        assert_eq!(t.layers, vec![TowerLayer { mixer: TowerMixer::Plain { heads, act: Act::GeluTanh }, inter, eps: 1e-6 }; layers], "{name}");
+        let taps: Vec<RouteTap> = taps.iter().enumerate().map(|(i, &after)| RouteTap { after, layer: i + 1 }).collect();
+        let (block, fine, picks) = if router { (4, Some(2), Some(PageRouter { hidden: 128, threshold: 0.4 })) } else { (2, None, None) };
+        let want = Routes { norm_eps: 1e-6, eps: 1e-5, block, fine, router: picks, scale: 12.0, out, taps };
+        assert_eq!(t.projector, TowerOut::Routes(want), "{name}");
+        assert_eq!(t.splice, Splice { image_token: 100_337, place: "<image>", positions: ImagePositions::Sequence, marks: None }, "{name}");
+        assert_eq!((t.sets(), t.set_layers(), t.tiles.as_ref().map(|x| x.side)), (4, Some(vec![0, 1, 2, 3]), Some(512)), "{name}");
+        crate::tower::takes(t).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        let roles = d.vision.as_ref().expect("its roles");
+        assert_eq!(roles.tensor(None, "coarse.1.up").unwrap(), "model.vision_model.connector.coarse.deepstack_mergers.1.linear_1.weight", "{name}");
     }
 }
 

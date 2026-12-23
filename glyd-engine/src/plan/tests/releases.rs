@@ -78,7 +78,8 @@ fn minicpm_v_is_planned_as_its_text_model() {
 /// the computer's memory (wren whole takes about 18.4 GiB; #636). Granite Speech 5.0 2B:
 /// 5.04 GB of files, 3.67 GB of them its text model (the speech encoder, its projector and the encoder's projection onto the vocabulary held at no
 /// level), penguin over its 16,384 positions on every preset GPU. Granite Docling v2 500M and 2B: 1.15 and 5.37 GB of files, 0.77 and 3.47 GB their text
-/// models (the vision encoder, the router, the draft layers and the 2B's copy of its tied head held at no level), penguin over 32,768 tokens everywhere.
+/// models (the vision tower with its connector and router is a tower of stages', read from the save for each page and held on no GPU between pages; the
+/// draft layers and the 2B's copy of its tied head are held at no level), penguin over 32,768 tokens everywhere.
 /// Granite Vision 5.0 4B: 7.99 GB of files, 6.81 GB of them its text model (the SigLIP tower, the newline row and the window projectors are a
 /// tower of stages', read from the save for each image and held on no GPU between images; penguin 4.59 GB, wren 1.93), penguin on every preset
 /// GPU, over 14,068 tokens on the laptop's RTX 4060 (17,321 before the room its tower takes for an image of the most pixels was planned, #996).
@@ -197,7 +198,13 @@ fn granite_dense_releases_are_sized_as_their_text_models() {
         // (a tower of stages' tensors are read for each image and held on no GPU: the text model's are what a level sizes)
         let tower: std::collections::BTreeSet<String> =
             d.vision.iter().flat_map(|v| v.own.iter().chain(v.blocks.iter().flatten())).flat_map(|(_, s)| s.names()).collect();
-        assert_eq!(tower.len(), if name == "granite-vision-5.0-4b" { 708 } else { 0 }, "{name}");
+        let of_tower = match name {
+            "granite-vision-5.0-4b" => 708,
+            "granite-docling-v2-500m" => 250,
+            "granite-docling-v2-2b" => 463,
+            _ => 0,
+        };
+        assert_eq!(tower.len(), of_tower, "{name}");
         let names = d.names();
         let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name) && !tower.contains(&r.name)).map(|r| r.bytes).sum();
         assert_eq!((table.total_bytes(), read), (files, bf16), "{name}");

@@ -2716,8 +2716,8 @@ pub fn granite_speech_random(out: &Path) -> Result<()> {
 pub const GRANITE_SPEECH_SEED: u64 = 0x2026_1201_0000_0725;
 
 /// Granite Docling's small model, its text model alone (`granite_random`'s layout with each block's output times 0.263 and the logits over 4, the head the
-/// embedding) under the release's names (`model.text_model.`). Its config is the release's with a small vision encoder's and router's keys and three draft
-/// layers counted, whose tensors it has none of. The family's case, no release's.
+/// embedding) under the release's names (`model.text_model.`). Its config is the release's with no vision encoder or router (`docling_vl_random` has
+/// them) and three draft layers counted, whose tensors it has none of. The family's case, no release's.
 pub fn granite_docling_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/granite_docling_tiny_manifest.json"), out, GRANITE_DOCLING_SEED, true, "Granite Docling model")
 }
@@ -4290,6 +4290,10 @@ fn with_tower(out: &Path, c: &Value, seed: u64) -> Result<()> {
             || name.ends_with("norm1.weight")
             || name.ends_with("norm2.weight")
             || name.ends_with("layernorm.weight")
+            || name.ends_with("layer_norm.weight")
+            || name.ends_with("layer_norm1.weight")
+            || name.ends_with("layer_norm2.weight")
+            || name.contains(".connector.ln_")
             || name.ends_with("q_norm.weight")
             || name.ends_with("k_norm.weight")
         {
@@ -4366,6 +4370,23 @@ pub fn intern_vl_random(out: &Path) -> Result<()> {
 
 /// The seed of `intern_vl_random`'s tower.
 pub const INTERN_VL_SEED: u64 = 0x2026_1223_0000_0152;
+
+/// Granite Docling's small model for its pages (`logitsmodel docling-vl`, not a case of the logits checks): `granite_docling_random`'s text model with a
+/// small tower of the release's kind, its connector's two routes and its router: tiles of 64 pixels in patches of 16, four plain layers 128 wide, rows of
+/// a tile's 2 x 2 blocks by the coarse route and of its 4 x 4 patches by the fine one, a tap after each of the first three layers.
+pub fn docling_vl_random(out: &Path) -> Result<()> {
+    granite_docling_random(out)?;
+    let mut c = config_of(out)?;
+    let d = c["text_config"]["hidden_size"].as_u64().unwrap_or(512);
+    c["density_router_hidden_size"] = json!(16);
+    c["vision_config"] = json!({"model_type": "granite_docling_vision", "deepstack_visual_indexes": [0, 1, 2], "hidden_act": "gelu_pytorch_tanh",
+        "hidden_size": 128, "image_size": 64, "intermediate_size": 256, "layer_norm_eps": 1e-6, "num_attention_heads": 2, "num_channels": 3,
+        "num_hidden_layers": 4, "out_hidden_size": d, "patch_size": 16, "scale_factor": 2, "use_fine_route": true});
+    with_tower(out, &c, DOCLING_VL_SEED)
+}
+
+/// The seed of `docling_vl_random`'s tower.
+pub const DOCLING_VL_SEED: u64 = 0x2026_1223_0000_0726;
 
 /// Intern-S2-Mobius's small model, its text model under its wrapper (`interns2_mobius`, the release's: its vision tower drawn in `intern_vl_random` alone):
 /// the Qwen3.5 layout with experts, 1,024 wide, three Gated DeltaNet layers (16 key heads and 32 value heads, as the release has them) and a gated full
@@ -6807,12 +6828,12 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "docling-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
                 return write_seeing_files(dir, base)
             }
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, ling-vl, intern-vl, docling-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -6834,6 +6855,8 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
     let id = |k: &str| c.get(k).and_then(Value::as_u64).map(|x| x as usize).ok_or_else(|| Error(format!("{case}: config.json has no {k}")));
     let tower = |k: &str| c.get("vision_config").and_then(|v| v.get(k)).cloned().ok_or_else(|| Error(format!("{case}: vision_config has no {k}")));
     let halves = json!([0.5, 0.5, 0.5]);
+    // (Granite Docling's places of a page's tiles, 16 rows of 16)
+    let places: Vec<String> = (0..256).map(|i| format!("<row_{}_col_{}>", i / 16 + 1, i % 16 + 1)).collect();
     let whole = || -> Result<Value> {
         Ok(json!({"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true, "image_mean": halves, "image_std": halves,
             "merge_size": tower("spatial_merge_size")?, "patch_size": tower("patch_size")?, "temporal_patch_size": tower("temporal_patch_size")?,
@@ -6954,6 +6977,23 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
             ],
             whole()?,
         ),
+        // (Granite Docling's: the release's template and its page processor's settings, a tile the small tower's; each place of a tile, the marks around
+        // it and two newlines a token each, as the release's tokenizer has them)
+        "docling-vl" => {
+            let side = tower("image_size")?;
+            let mut marks: Vec<(&str, usize)> = places.iter().enumerate().map(|(i, p)| (p.as_str(), 3800 + i)).collect();
+            marks.extend([("<fake_token_around_image>", 4060), ("<global-img>", 4061), ("\n\n", 4062), ("<|start_of_role|>", 4063)]);
+            marks.extend([("<|end_of_role|>", 4064), ("<|end_of_text|>", 4065), ("<image>", id("image_token_id")?)]);
+            (
+                include_str!("../tests/fixtures/chat_granite_docling.jinja"),
+                marks,
+                json!({"crop_to_patches": true, "dense_max_aspect": 2.5, "dense_max_patches": 54, "dense_max_scale": 0.75, "dense_min_aspect": 1.2,
+                    "do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true, "fine_route": false,
+                    "image_mean": [0.48145466, 0.4578275, 0.40821073], "image_std": [0.26862954, 0.26130258, 0.27577711],
+                    "image_processor_type": "GraniteDoclingImageProcessor", "max_patches": 32, "min_patches": 1, "resample": 3,
+                    "rescale_factor": 1.0 / 255.0, "size": {"height": side, "width": side}}),
+            )
+        }
         "lfm3-vl" => (
             include_str!("../tests/fixtures/chat_lfm3_vl.jinja"),
             vec![("<|vision_start|>", id("vision_start_token_id")?), ("<|vision_end|>", id("vision_end_token_id")?), ("<|image|>", id("image_token_id")?)],
@@ -7091,8 +7131,8 @@ pub fn write_serving_files_at(dir: &Path, template: &str, extra: &[(&str, usize)
     let vocab: serde_json::Map<String, Value> = tokens.iter().map(|(i, n, _)| (n.clone(), json!(i))).collect();
     let added: Vec<Value> = tokens
         .iter()
-        // (special tokens as `<|...|>`, and Mistral's as `[IMG]`)
-        .filter(|(i, n, _)| *i > 0 && (n.starts_with('<') || n.starts_with('[')) && n.len() > 1)
+        // (special tokens as `<|...|>`, and Mistral's as `[IMG]`; two newlines where a model's text has them as one token)
+        .filter(|(i, n, _)| *i > 0 && (n.starts_with('<') || n.starts_with('[') || n == "\n\n") && n.len() > 1)
         .map(|(i, n, special)| json!({"id": i, "content": n, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special}))
         .collect();
     let tok = json!({"version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": null,
@@ -10693,6 +10733,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "glm-vl" => glm_vl_random(dir),
         "ling-vl" => ling_vl_random(dir),
         "intern-vl" => intern_vl_random(dir),
+        "docling-vl" => docling_vl_random(dir),
         "qwen35moe" => qwen35moe_random(dir),
         "qwen35moe-st" => qwen35moe_stacked(dir, None),
         "dense" => dense_random(dir),

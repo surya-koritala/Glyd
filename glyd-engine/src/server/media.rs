@@ -230,7 +230,8 @@ pub(crate) fn stop_asked() -> bool {
 }
 
 /// An image part's picture, as the tower reads it (`Prep::image`), within the budget: its URL fetched (`vision::fetch_with`), its cost read from its
-/// header (`pixels::cost`: the decoder's peak, the resize's two copies of its RGB rows, the most patches the processor makes), then decoded.
+/// header (`pixels::cost`: the decoder's peak, the resize's two copies of its RGB rows, the most patches the processor makes; a page's by its own grid of
+/// tiles, `vision::PageCut::room`), then decoded.
 pub(crate) fn image(prep: &Prep, url: &str, m: &Media) -> Result<Arc<Image>> {
     read(&BUDGET, ("image", url), || crate::vision::fetch_with(url, m), |b| image_cost(prep, b), |b| prep.image(b))
 }
@@ -238,6 +239,10 @@ pub(crate) fn image(prep: &Prep, url: &str, m: &Media) -> Result<Arc<Image>> {
 /// The bytes decoding the picture `b` for `prep` holds at its peak (`image`).
 pub(crate) fn image_cost(prep: &Prep, b: &[u8]) -> Result<usize> {
     let (w, h, peak) = crate::pixels::cost(b).map_err(Error)?;
+    // (a page's tiles, resized to a shape of their own: what its own grid holds)
+    if let Some(cut) = &prep.pages {
+        return Ok(peak.saturating_add(6usize.saturating_mul(w).saturating_mul(h)).saturating_add(cut.room(h, w)));
+    }
     Ok(peak + 6 * w * h + prep.max_pixels * 3 * prep.frames.max(1) * 2)
 }
 
@@ -290,7 +295,8 @@ fn read(
     let mut permit = budget.take(client, need, mine, Instant::now() + WAIT, &stop_asked)?;
     let img = Arc::new(decode(&b)?);
     drop(b);
-    permit.decoded(img.patches.len() * 2 + img.clip.as_ref().map_or(0, |c| c.samples.len() * 2));
+    // (a page's rows too, which its model's router leaves with it before its prompt is made: `vision::Page::keep`)
+    permit.decoded(img.patches.len() * 2 + img.clip.as_ref().map_or(0, |c| c.samples.len() * 2) + img.page.as_ref().map_or(0, |p| p.rows_most()));
     SCOPE.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut() {
             s.held.push(permit);
@@ -540,6 +546,7 @@ mod tests {
             clip: None,
             lines: false,
             newline: false,
+            page: None,
         };
         let one = |key: &str| {
             read(
@@ -605,6 +612,7 @@ mod tests {
                                 clip: None,
                                 newline: false,
                                 lines: false,
+                                page: None,
                             })
                         },
                     )

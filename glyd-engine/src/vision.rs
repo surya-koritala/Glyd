@@ -26,6 +26,9 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+mod pages;
+pub use pages::{nearest_grid, Dense, Marks, Page, PageCut};
+
 /// The widest head the tower's attention kernel takes (kernels/vision.cu VHD: a head's channels padded to it).
 const MAX_HEAD: usize = 80;
 /// Bytes an image's file may be (its pixels: `pixels::MAX_PIXELS`).
@@ -131,6 +134,8 @@ pub struct Prep {
     pub norm: Option<([f32; 3], [f32; 3])>,
     /// The tokens' positions are about the image's own (`kinds::VisionDesc::centred`).
     pub centred: bool,
+    /// The image read as a page of tiles (`PageCut`, a tower whose way into the text is `kinds::Routes`); None: as the fields above say.
+    pub pages: Option<PageCut>,
 }
 
 /// An image as GLM-5.3's processor reads it (transformers' `Glm5NextImageProcessor`): the canvas its `smart_resize` gives (`glm_canvas`: sides whole
@@ -332,6 +337,8 @@ pub struct Image {
     /// A clip of audio in an image's stead (`audio::Hearing::clip`): its samples for the audio tower and its tokens; `gh`, `gw` and `patches` none.
     /// A prompt's media are images and clips alike from here on (each its place in the prompt, its rows written over its tokens' embeddings).
     pub clip: Option<crate::audio::Clip>,
+    /// An image read as a page of tiles: its grid, its marks and its route (`gh` the patches' rows of all the tiles, `gw` a tile's columns).
+    pub page: Option<Page>,
 }
 
 /// The tiles of an image read as tiles (`kinds::Tiles`), beside its base tile: the grid's `rows` x `cols` tiles, the rows of the text a side a tile
@@ -550,6 +557,9 @@ impl Image {
         if let Some(c) = &self.clip {
             return c.tokens;
         }
+        if let Some(p) = &self.page {
+            return p.tiles() * p.side() * p.side();
+        }
         if let Some(s) = &self.slices {
             return s.crops.iter().map(|&(r, c)| s.crop_tokens(r, c)).sum();
         }
@@ -562,13 +572,24 @@ impl Image {
         }
     }
 
-    /// The runs of image tokens its place in the text is, in order: one, or one a crop of an image of slices.
+    /// The runs of image tokens its place in the text is, in order: one, or one a crop of an image of slices, or one a tile of a page.
     pub fn runs(&self) -> Vec<usize> {
+        if let Some(p) = &self.page {
+            return vec![p.side() * p.side(); p.tiles()];
+        }
         match &self.slices {
             Some(s) => s.crops.iter().map(|&(r, c)| s.crop_tokens(r, c)).collect(),
             // (a run a row of blocks, the marks between them)
             None if self.lines => vec![self.gw / self.merge; self.gh / self.merge],
             None => vec![self.tokens()],
+        }
+    }
+
+    /// What tells its rows from another image's for the prompt cache: the key of its bytes and how they are read, a page's by its route.
+    pub fn seen_key(&self) -> u64 {
+        match &self.page {
+            Some(p) if p.is_fine() => !self.key,
+            _ => self.key,
         }
     }
 
@@ -593,6 +614,9 @@ impl Prep {
         }
         if let Some(s) = &t.slices {
             return Prep::load_slices(dir, t, s);
+        }
+        if let (Some(tiles), Some(r)) = (&t.tiles, t.projector.routes()) {
+            return Prep::load_pages(dir, t, tiles.side, r);
         }
         if let (Some(tiles), Some((_, per))) = (&t.tiles, t.tile_rows()) {
             return Prep::load_tiles(dir, t, tiles, per);
@@ -679,6 +703,7 @@ impl Prep {
             glm: None,
             norm: None,
             centred: false,
+            pages: None,
         })
     }
 
@@ -749,6 +774,7 @@ impl Prep {
             glm: Some(GlmCut { least, most, mean: mean.map(|m| m * 255.0), std: std.map(|d| d * 255.0) }),
             norm: None,
             centred: false,
+            pages: None,
         })
     }
 
@@ -786,7 +812,7 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, cut.least, cut.most, "glm").hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None, clip: None, newline: false, lines: false })
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None, clip: None, newline: false, lines: false, page: None })
     }
 
     /// How a tower of RADIO's patch stage reads an image (`GridCut`): Nemotron 3.5's processor's settings (preprocessor_config.json, else
@@ -853,6 +879,7 @@ impl Prep {
             glm: None,
             norm: None,
             centred: false,
+            pages: None,
         })
     }
 
@@ -883,7 +910,20 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, cut.least, cut.most, "grid").hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: Some(cut.marks), clip: None, newline: false, lines: false })
+        Ok(Image {
+            gh,
+            gw,
+            patches,
+            merge: m,
+            key: k.finish(),
+            tiles: None,
+            slices: None,
+            marks: Some(cut.marks),
+            clip: None,
+            newline: false,
+            lines: false,
+            page: None,
+        })
     }
 
     /// An image's bytes as Pixtral's processor reads them (`PixCut`): decoded, resized, normalized, cut into patches in its blocks' order.
@@ -919,7 +959,20 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, cut.longest, "pixtral").hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: Some(cut.marks), clip: None, newline: false, lines: true })
+        Ok(Image {
+            gh,
+            gw,
+            patches,
+            merge: m,
+            key: k.finish(),
+            tiles: None,
+            slices: None,
+            marks: Some(cut.marks),
+            clip: None,
+            newline: false,
+            lines: true,
+            page: None,
+        })
     }
 
     /// The image bounds of the model in `dir` whose tower cuts an image as `cut`: the image processor's settings (preprocessor_config.json, else
@@ -990,6 +1043,7 @@ impl Prep {
             glm: None,
             norm,
             centred: false,
+            pages: None,
         })
     }
 
@@ -1052,6 +1106,7 @@ impl Prep {
             glm: None,
             norm: None,
             centred: false,
+            pages: None,
         })
     }
 
@@ -1123,6 +1178,7 @@ impl Prep {
             glm: None,
             norm: None,
             centred: false,
+            pages: None,
         })
     }
 
@@ -1187,6 +1243,7 @@ impl Prep {
             glm: None,
             norm: None,
             centred: false,
+            pages: None,
         })
     }
 
@@ -1224,7 +1281,20 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, cut.most, "tokens").hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: cut.marks, clip: None, newline: false, lines: false })
+        Ok(Image {
+            gh,
+            gw,
+            patches,
+            merge: m,
+            key: k.finish(),
+            tiles: None,
+            slices: None,
+            marks: cut.marks,
+            clip: None,
+            newline: false,
+            lines: false,
+            page: None,
+        })
     }
 
     /// The most tokens an image is in the text.
@@ -1237,6 +1307,10 @@ impl Prep {
         }
         if let Some(c) = &self.grid {
             return c.most / (self.merge * self.merge);
+        }
+        if let Some(c) = &self.pages {
+            let side = c.fine.unwrap_or(c.per).max(c.per);
+            return c.most_tiles() * side * side;
         }
         // (Pixtral's: the most blocks a side, a row's mark beside its blocks)
         if let Some(c) = &self.pixtral {
@@ -1262,7 +1336,8 @@ impl Prep {
     fn image_tiles(&self, bytes: &[u8], tiles: &crate::runtime::kinds::Tiles, per: usize) -> Result<Image> {
         let (w, h, rgb) = crate::pixels::rgb(bytes).map_err(Error)?;
         let (side, p) = (tiles.side, self.patch);
-        if w == 0 || h == 0 || side % p != 0 {
+        shaped(w, h)?;
+        if side % p != 0 {
             return err(format!("an image of {w} x {h} for tiles of {side} pixels in patches of {p}"));
         }
         let grid = best_grid(h, w, &tiles.grids).ok_or_else(|| Error(format!("an image of {w} x {h}: no grid of tiles takes it")))?;
@@ -1315,6 +1390,7 @@ impl Prep {
             clip: None,
             newline: false,
             lines: false,
+            page: None,
         })
     }
 
@@ -1323,7 +1399,8 @@ impl Prep {
     fn image_slices(&self, bytes: &[u8], s: &crate::runtime::kinds::Slices, numbered: Option<Numbered>) -> Result<Image> {
         let (w, h, rgb) = crate::pixels::rgb(bytes).map_err(Error)?;
         let (p, cell, marks) = (self.patch, s.cell(self.patch), s.marks()?);
-        if w == 0 || h == 0 || s.block != cell * p || !matches!(cell, 2 | 4) {
+        shaped(w, h)?;
+        if s.block != cell * p || !matches!(cell, 2 | 4) {
             return err(format!("an image of {w} x {h} for crops in blocks of {} pixels in patches of {p}", s.block));
         }
         let grid = sliced_grid(h, w, s.most, s.scale);
@@ -1395,11 +1472,15 @@ impl Prep {
             clip: None,
             newline: false,
             lines: false,
+            page: None,
         })
     }
 
     /// An image's bytes as the tower reads them: decoded, resized, normalized, cut into patches.
     pub fn image(&self, bytes: &[u8]) -> Result<Image> {
+        if let Some(cut) = &self.pages {
+            return self.image_page(bytes, cut);
+        }
         if let Some(cut) = self.glm {
             return self.image_glm(bytes, cut);
         }
@@ -1450,7 +1531,20 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, self.min_pixels, self.max_pixels).hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None, clip: None, newline: self.newline, lines: false })
+        Ok(Image {
+            gh,
+            gw,
+            patches,
+            merge: m,
+            key: k.finish(),
+            tiles: None,
+            slices: None,
+            marks: None,
+            clip: None,
+            newline: self.newline,
+            lines: false,
+            page: None,
+        })
     }
 }
 
@@ -1747,14 +1841,21 @@ pub(crate) fn base64_within(s: &str, most: usize, what: &str) -> Result<Vec<u8>>
     Ok(out)
 }
 
+/// An image of `w` x `h` pixels of a shape the readers take: its longer side at most 200 times its shorter (the bound Qwen's processor has, `smart_resize`).
+/// A strip a pixel wide resized to a tile's width would hold hundreds of times its own pixels.
+fn shaped(w: usize, h: usize) -> Result<()> {
+    if w == 0 || h == 0 || h.max(w) as f64 / h.min(w) as f64 > 200.0 {
+        return err(format!("an image of {w} x {h}: its sides may differ 200 times at most"));
+    }
+    Ok(())
+}
+
 /// The processor's smart_resize: each side rounded (half to even) to a multiple of `factor` (a block of patches: 32), then scaled down or up, keeping the aspect,
 /// where the pixels are past the bounds. The processor's rounding can leave a grid past `max_pixels` where a side is under a block (a long thin picture's
 /// short side raised to a block beside its long one): here the blocks are never more than the `max_pixels` / `factor`² a tower is sized for
 /// (`Prep::most_tokens`), the longer side then lowered to the blocks that fit beside the other. Refused where no grid of a block a side fits.
 fn smart_resize(h: usize, w: usize, min_pixels: usize, max_pixels: usize, factor: usize) -> Result<(usize, usize)> {
-    if h.max(w) as f64 / h.min(w) as f64 > 200.0 {
-        return err(format!("an image of {w} x {h}: its sides may differ 200 times at most"));
-    }
+    shaped(w, h)?;
     let f = factor as f64;
     let (hf, wf) = (h as f64, w as f64);
     let (mut hb, mut wb) = ((hf / f).round_ties_even() * f, (wf / f).round_ties_even() * f);
@@ -2080,6 +2181,12 @@ pub fn expand_media(ids: &[u32], image: u32, audio: Option<u32>, imgs: &[Arc<Ima
             out.push(t);
             continue;
         };
+        // (a page of tiles: each tile's marks and its tokens)
+        if let Some(p) = &item.page {
+            out.extend(p.ids(token));
+            order.push(item.clone());
+            continue;
+        }
         match (&item.slices, item.marks) {
             // (an image of lines, Pixtral's: a row of blocks' tokens, then the break's mark; the last row's the end's)
             (None, Some([brk, end])) if item.lines => {
@@ -3165,6 +3272,7 @@ mod tests {
             glm: None,
             norm: None,
             centred: false,
+            pages: None,
         };
         assert_eq!(prep.most_tokens(), 1 + 2 * 2);
         let mut png = vec![0u8; 0];
@@ -3309,7 +3417,7 @@ mod tests {
     }
 
     /// A grey picture of `w` x `h` pixels as the smallest PNG (stored blocks, at most 65,535 bytes each).
-    fn grey_png(w: usize, h: usize) -> Vec<u8> {
+    pub(super) fn grey_png(w: usize, h: usize) -> Vec<u8> {
         let raw: Vec<u8> = (0..h).flat_map(|y| std::iter::once(0).chain((0..3 * w).map(move |x| ((x + y) % 251) as u8))).collect();
         let adler = raw.iter().fold((1u32, 0u32), |(a, b), &v| ((a + v as u32) % 65521, (b + (a + v as u32) % 65521) % 65521));
         let mut z = vec![0x78, 0x01];
@@ -3368,6 +3476,7 @@ mod tests {
             glm: None,
             norm: None,
             centred: false,
+            pages: None,
         };
         let tokens = Prep { min_pixels: 28 * 28, max_pixels: 16 * 28 * 28, patch: 14, tokens: Some(TokenCut { most: 16, marks: Some([5, 6]) }), ..plain(0, 0) };
         let pixtral = Prep {
@@ -3444,7 +3553,20 @@ mod tests {
         assert_eq!((p[0], p[11], p[12], next), ([0, -1, -1], [0, 2, 1], [1; 3], 3));
         // the template's one place an image, made as long as its tokens
         let img = |gh, gw| {
-            Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None, slices: None, marks: None, clip: None, newline: false, lines: false })
+            Arc::new(Image {
+                gh,
+                gw,
+                patches: Vec::new(),
+                merge: 2,
+                key: 0,
+                tiles: None,
+                slices: None,
+                marks: None,
+                clip: None,
+                newline: false,
+                lines: false,
+                page: None,
+            })
         };
         assert_eq!(expand(&[1, 9, 2, 9, 3], 9, &[img(2, 4), img(4, 2)]).unwrap(), [1, 9, 9, 2, 9, 9, 3]);
         assert!(expand(&[1, 9, 9], 9, &[img(2, 2)]).is_err());
@@ -3514,6 +3636,7 @@ mod tests {
             glm: None,
             norm: None,
             centred: false,
+            pages: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (26, 34, 2, 221, 26 * 34 * 1176));
@@ -3622,6 +3745,7 @@ mod tests {
             glm: None,
             norm: None,
             centred: false,
+            pages: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 1_179_648));
@@ -3662,6 +3786,7 @@ mod tests {
             glm: None,
             norm: None,
             centred: false,
+            pages: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.patches.len()), (72, 24, 1, 1_327_104));
@@ -3692,6 +3817,7 @@ mod tests {
             glm: None,
             norm: None,
             centred: false,
+            pages: None,
         }
     }
 
@@ -4005,7 +4131,8 @@ mod tests {
     /// id config.json names, the release's chat template writes an image part as that place, and the fixture's picture is as many tokens as the
     /// family's arithmetic says for the small tower (LFM3-VL's: 512 x 384 pixels in blocks of 32; Granite Vision's: tiles of 64 pixels, two rows a
     /// side a tile, the base tile and the kept part of a grid of 1 x 2 tiles with a newline a row; MiniCPM-V 4.7's: the release's thumbnail of 28 x
-    /// 36 patches; MiniCPM-OCR's: the same thumbnail, a token a block of 2 x 2 patches; GLM-5.3's: the canvas of 392 x 504 pixels, a token a block of 28; Ling 3's and Intern-S2-Mobius's: blocks of 32; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
+    /// 36 patches; MiniCPM-OCR's: the same thumbnail, a token a block of 2 x 2 patches; GLM-5.3's: the canvas of 392 x 504 pixels, a token a block of 28; Ling 3's and Intern-S2-Mobius's: blocks of 32; Granite Docling's: a page of 6 x 8 tiles
+    /// of 64 pixels and the whole page as one more, four tokens each by the coarse route; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
     #[cfg(feature = "dev")]
     #[test]
     fn the_small_models_that_read_images_are_servable() {
@@ -4017,6 +4144,7 @@ mod tests {
             ("glm-vl", "<|begin_of_image|><|image|><|end_of_image|>", 252),
             ("ling-vl", "<|vision_start|><|image_pad|><|vision_end|>", 192),
             ("intern-vl", "<|vision_start|><|image_pad|><|vision_end|>", 192),
+            ("docling-vl", "<image>", (6 * 8 + 1) * 4),
             ("muse", "<|patch|>", 221),
         ] {
             let dir = std::env::temp_dir().join(format!("glyd-seeing-{}-{case}", std::process::id()));
@@ -4028,6 +4156,7 @@ mod tests {
                 "glm-vl" => crate::logits::glm_vl_random(&dir),
                 "ling-vl" => crate::logits::ling_vl_random(&dir),
                 "intern-vl" => crate::logits::intern_vl_random(&dir),
+                "docling-vl" => crate::logits::docling_vl_random(&dir),
                 "muse" => crate::muse_ref::random(&dir),
                 _ => crate::logits::granite_vision_random(&dir),
             }
@@ -4049,8 +4178,11 @@ mod tests {
             let ids = tok.encode_with(&format!("a{place}b"), false).unwrap();
             assert_eq!(ids.iter().filter(|&&i| i == prep.image_token).count(), 1, "{case}: {ids:?}");
             assert!(!ids.contains(&0), "{case}: {ids:?}");
-            // (an image of slices' place has its marks too: its number's three and the thumbnail's two; Muse Spark's its two)
-            let marks = if img.slices.is_some() {
+            // (an image of slices' place has its marks too: its number's three and the thumbnail's two; Muse Spark's its two; a page's each tile's two, a
+            // newline a row of tiles, the last mark)
+            let marks = if let Some(p) = &img.page {
+                2 * p.tiles() + p.rows + 1
+            } else if img.slices.is_some() {
                 5
             } else if img.marks.is_some() {
                 2

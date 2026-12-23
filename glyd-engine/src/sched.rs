@@ -734,6 +734,11 @@ pub trait ModelStep {
     fn embeds_beside(&self) -> bool {
         false
     }
+    /// The route of the page `img` picked where the model has a router and nothing has said one (src/tower/tiled.rs `Stages::look`), between the scheduler's
+    /// rounds: a step with none does nothing.
+    fn look(&mut self, _img: &crate::vision::Image) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// What the scheduler has done (read by the server's /stats): prompt tokens run or found in the cache, sequences sent back to wait for pages, steps and the rows in them.
@@ -1166,6 +1171,9 @@ impl ModelStep for &mut dyn ModelStep {
     fn embeds_beside(&self) -> bool {
         (**self).embeds_beside()
     }
+    fn look(&mut self, img: &crate::vision::Image) -> Result<()> {
+        (**self).look(img)
+    }
 }
 
 /// An embedding request's inputs for the engine's thread (`Sched::embed`): each input's tokens, whether the model reads both ways, and where the hidden
@@ -1330,9 +1338,9 @@ fn image_scope(salt: u64, images: &[Arc<crate::vision::Image>], adapter: u32) ->
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     if adapter == 0 {
-        (salt, images.iter().map(|i| i.key).collect::<Vec<u64>>()).hash(&mut h);
+        (salt, images.iter().map(|i| i.seen_key()).collect::<Vec<u64>>()).hash(&mut h);
     } else {
-        (salt, images.iter().map(|i| i.key).collect::<Vec<u64>>(), "lora", adapter).hash(&mut h);
+        (salt, images.iter().map(|i| i.seen_key()).collect::<Vec<u64>>(), "lora", adapter).hash(&mut h);
     }
     h.finish() | 1
 }
@@ -2374,6 +2382,11 @@ impl<B: ModelStep> Sched<B> {
         }
         let rows = vec![None; e.inputs.len()];
         self.embeds.push_back(Queued { e, at: std::time::Instant::now(), rows, next: 0 });
+    }
+
+    /// The route of a page picked by the model's router (`ModelStep::look`), between the scheduler's rounds.
+    pub fn look_page(&mut self, img: &crate::vision::Image) -> Result<()> {
+        self.be.look(img)
     }
 
     /// Whether embedding inputs wait for a pass (`embed_round`).
