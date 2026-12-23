@@ -11318,6 +11318,116 @@ fn embeddinggemma_2_reads_both_ways_on_the_reference() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// ModernBERT's encoder by its releases' configs (hindsight-ai/hs-embed-1's and hs-rerank-1's, OPI-PIB/PolDense-400M's of the class's older keys, read
+/// 2026-12-22): alone its names have no prefix, under a head's class `model.`, the head left by name; the embedding through a LayerNorm; the first
+/// attention with no norm; q, k and v rows of one matrix and the gate and up of another; the sliding layers' window its radius to either side; a rotary for
+/// each kind of layer. Its shapes are hs-embed-1's (its safetensors header). Refused in words: a bias, a layer of another kind.
+#[test]
+fn modernbert_is_an_encoder_of_layer_norms() {
+    use super::kinds::{Act, Body, Ffn, Mixer, NormKind};
+    let config: serde_json::Value = serde_json::from_str(
+        r#"{
+        "architectures": ["ModernBertModel"], "attention_bias": false, "attention_dropout": 0.0, "bos_token_id": 2, "classifier_activation": "gelu",
+        "classifier_bias": false, "classifier_dropout": 0.0, "classifier_pooling": "mean", "cls_token_id": 1, "decoder_bias": true,
+        "deterministic_flash_attn": false, "dtype": "float32", "embedding_dropout": 0.0, "eos_token_id": 1, "global_attn_every_n_layers": 3,
+        "gradient_checkpointing": false, "hidden_activation": "gelu", "hidden_size": 384, "initializer_cutoff_factor": 2.0, "initializer_range": 0.02,
+        "intermediate_size": 1152, "layer_norm_eps": 1e-05,
+        "layer_types": ["full_attention", "sliding_attention", "sliding_attention", "full_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        "local_attention": 128, "mask_token_id": 4, "max_position_embeddings": 8192, "mlp_bias": false, "mlp_dropout": 0.0, "model_type": "modernbert",
+        "norm_bias": false, "norm_eps": 1e-05, "num_attention_heads": 6, "num_hidden_layers": 7, "pad_token_id": 0, "position_embedding_type": "sans_pos",
+        "repad_logits_with_grad": false, "rope_parameters": {"full_attention": {"rope_theta": 160000, "rope_type": "default"},
+            "sliding_attention": {"rope_theta": 160000, "rope_type": "default"}}, "sep_token_id": 1, "sparse_pred_ignore_index": -100,
+        "sparse_prediction": false, "tie_word_embeddings": true, "transformers_version": "5.16.1", "vocab_size": 256000, "global_rope_theta": 160000.0,
+        "local_rope_theta": 160000.0
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(super::config::family_of(&config.to_string()), Some(crate::support::Family::Layers));
+    let d = describe(&config).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.vocab, d.desc.head.tied), (14, 384, 256_000, true));
+    let attn = |d: &super::describe::Described, l: usize| match &d.desc.blocks[2 * l].body {
+        Body::Mixer(Mixer::Attention(a)) => a.clone(),
+        b => panic!("{b:?}"),
+    };
+    let (g, s) = (attn(&d, 0), attn(&d, 1));
+    assert_eq!((g.window, g.two_sided, g.heads, g.head_dim, g.rope.as_ref().unwrap().theta), (None, false, 6, 64, 160_000.0));
+    assert_eq!((s.window, s.two_sided, s.rope.as_ref().unwrap().theta), (Some(65), true, 160_000.0));
+    assert_eq!(
+        (d.desc.blocks[0].norm_in.kind, d.desc.blocks[1].norm_in.kind, d.desc.blocks[2].norm_in.kind),
+        (NormKind::Identity, NormKind::Layer, NormKind::Layer)
+    );
+    assert_eq!((d.desc.embed.norm, d.desc.final_norm.eps), (Some(d.desc.final_norm), 1e-5));
+    assert!(matches!(&d.desc.blocks[1].body, Body::Ffn(Ffn::Mlp(p)) if p.gated && p.act == Act::Gelu));
+    for (n, s) in [
+        ("embeddings.tok_embeddings.weight", vec![256_000, 384]),
+        ("embeddings.norm.weight", vec![384]),
+        ("layers.0.attn.Wqkv.weight", vec![1152, 384]),
+        ("layers.0.attn.Wo.weight", vec![384, 384]),
+        ("layers.0.mlp_norm.weight", vec![384]),
+        ("layers.0.mlp.Wi.weight", vec![2304, 384]),
+        ("layers.0.mlp.Wo.weight", vec![384, 1152]),
+        ("layers.6.attn_norm.weight", vec![384]),
+        ("final_norm.weight", vec![384]),
+    ] {
+        assert_eq!(d.shapes.get(n), Some(&s), "{n}");
+    }
+    assert!(!d.shapes.contains_key("layers.0.attn_norm.weight"));
+    assert_eq!((d.shapes.len(), d.names().len()), (3 + 7 * 5 + 6, 3 + 7 * 5 + 6));
+    // (under a head's class: the names' prefix, and the head's tensors left by name; the older keys, with no list of the layers' kinds)
+    let mut c = config.clone();
+    for k in ["layer_types", "rope_parameters"] {
+        c.as_object_mut().unwrap().remove(k);
+    }
+    c["architectures"] = serde_json::json!(["ModernBertForSequenceClassification"]);
+    c["hidden_activation"] = serde_json::json!("gelu_pytorch_tanh");
+    c["local_rope_theta"] = serde_json::json!(10000.0);
+    c["is_causal"] = serde_json::json!(false);
+    c["causal_mask"] = serde_json::json!(false);
+    let r = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(r.shapes.contains_key("model.layers.1.attn_norm.weight") && r.unread.iter().any(|u| u == "head.") && r.unread.iter().any(|u| u == "classifier."));
+    let kinds: Vec<(bool, f64)> = (0..7).map(|l| (attn(&r, l).two_sided, attn(&r, l).rope.unwrap().theta)).collect();
+    let (f, w) = ((false, 160_000.0), (true, 10_000.0));
+    assert_eq!(kinds, [f, w, w, f, w, w, f]);
+    assert!(matches!(&r.desc.blocks[1].body, Body::Ffn(Ffn::Mlp(p)) if p.act == Act::GeluTanh));
+    for (k, v) in [("norm_bias", serde_json::json!(true)), ("layer_types", serde_json::json!(["linear_attention"])), ("is_causal", serde_json::json!(true))] {
+        let mut c = config.clone();
+        c[k] = v;
+        let e = describe(&c).unwrap_err();
+        assert!(e.msg.contains(if k == "layer_types" { "layer type" } else { k }), "{k}: {}", e.msg);
+    }
+}
+
+/// ModernBERT's small encoder on the CPU reference: every token's row reads the tokens after it, a sliding layer's within its radius alone.
+#[cfg(feature = "dev")]
+#[test]
+fn modernbert_reads_both_ways_on_the_reference() {
+    let dir = std::env::temp_dir().join(format!("glyd-mbert-ref-{}", std::process::id()));
+    crate::logits::modernbert_random(&dir).unwrap();
+    let d = super::describe::describe_dir(&dir).unwrap().0;
+    let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+    let mut m = RefModel::load(&d, &|n: &str| super::reference::model::checkpoint_tensor(&ck, n)).unwrap();
+    let toks: Vec<u32> = (0..24).map(|i| 5 + i * 31).collect();
+    let mut later = toks.clone();
+    later[20] = 9;
+    let (a, b) = (m.hidden_rows(&toks, true).unwrap(), m.hidden_rows(&later, true).unwrap());
+    assert!(a.len() == 24 && a.iter().flatten().all(|v| v.is_finite()));
+    assert_ne!(a[0], b[0], "the first row reads the 21st token (the full layers do)");
+    // (layer 1's attention block alone, a radius of 8: row 11 reads no key of row 20, row 12 does)
+    let x: Vec<f32> = (0..24 * 256).map(|i| ((i * 37 % 101) as f32 / 101.0 - 0.5) * 2.0).collect();
+    let mut moved = x.clone();
+    moved[20 * 256..21 * 256].iter_mut().for_each(|v| *v = -*v + 0.25);
+    let pos: Vec<u32> = (0..24).collect();
+    let run = |m: &mut RefModel, x: &[f32]| {
+        let mut y = x.to_vec();
+        m.layers[2].forward_both(&pos, 23, &toks, &mut y).unwrap();
+        y
+    };
+    let (whole, after) = (run(&mut m, &x), run(&mut m, &moved));
+    assert_eq!(whole[..12 * 256], after[..12 * 256], "rows 0 to 11 read no key of row 20");
+    assert_ne!(whole[12 * 256..13 * 256], after[12 * 256..13 * 256], "row 12 reads row 20's key");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// GLM-5.3's vision tower (its Flash release's recorded header): patches of 14 two frames deep through a product with a bias, 24 layers of 16 heads of
 /// 64 with their q, k and v one product with a bias, the heads normed and turned by the 2-D rotary, an MLP of 4,096 clamped at 10, the 2 x 2
 /// convolution into the text's 4,096 and the merger of 10,240; the image's tokens at their places in the sequence, `<|image|>` between the template's

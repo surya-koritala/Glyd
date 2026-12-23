@@ -98,6 +98,27 @@ pub fn refused(hub: &Hub, model: &str, remote: Option<&Remote>) -> Refusal {
     }
 }
 
+/// Whether every parameter the Hub counts is a 32-bit float, a float16 or a bf16: what the loader reads as they are, each matrix rounded to bf16.
+fn floats_alone(dtypes: &[(String, u64)]) -> bool {
+    !dtypes.is_empty() && dtypes.iter().all(|(d, n)| *n == 0 || matches!(d.as_str(), "F32" | "F16" | "BF16" | "I64" | "I32"))
+}
+
+/// `check_dtypes` with the model's config.json (`config`, read where a refusal needs it): an encoder (`embed::is_encoder`) in whole floats is run, its
+/// matrices rounded to bf16 as they are read; any other is refused as `check_dtypes` says.
+pub fn dtypes_refused(
+    model: &str,
+    weights: u64,
+    dtypes: &[(String, u64)],
+    packed: bool,
+    config: impl FnOnce() -> Option<serde_json::Value>,
+) -> Option<Refusal> {
+    let refused = check_dtypes(model, weights, dtypes, packed)?;
+    match floats_alone(dtypes) && config().is_some_and(|c| crate::embed::is_encoder(&c)) {
+        true => None,
+        false => Some(refused),
+    }
+}
+
 /// A checkpoint that is not bf16 (the Hub counts the parameters of each dtype; `weights` is the safetensors' bytes), refused in words: Glyd packs bf16 weights. `packed`: a repo whose glyd.json says
 /// glyd-v7, whose buffers are bytes and words of packs, not weights.
 pub fn check_dtypes(model: &str, weights: u64, dtypes: &[(String, u64)], packed: bool) -> Option<Refusal> {
@@ -190,7 +211,8 @@ pub fn plan_on(hub: Hub, model: &str, exact: bool) -> Done<(Hub, Remote, Vec<Ent
         ));
     }
     let packed = remote.files.iter().any(|e| e.path == "glyd.json") && hub.text(model, "main", "glyd.json").ok().is_some_and(|t| glyd_v7_level(&t).is_some());
-    if let Some(r) = check_dtypes(model, weights, &remote.dtypes, packed || exact) {
+    let config = || hub.text(model, &remote.commit, "config.json").ok().and_then(|t| serde_json::from_str(&t).ok());
+    if let Some(r) = dtypes_refused(model, weights, &remote.dtypes, packed || exact, config) {
         return Err(r);
     }
     Ok((hub, remote, wanted))
@@ -869,6 +891,14 @@ mod tests {
         assert!(f32.what.contains("32-bit"), "{}", f32.what);
         let f16 = check_dtypes("x", 16_000_000_000, &d(&[("F16", 8_000_000_000)]), false).unwrap();
         assert!(f16.what.contains("float16"), "{}", f16.what);
+        // (an encoder in whole floats is run, its matrices rounded as they are read; a decoder, and an encoder stored in codes, are refused as before)
+        let read =
+            |kind: &'static str, dt: &[(&str, u64)]| dtypes_refused("x", 16_000_000_000, &d(dt), false, || Some(serde_json::json!({ "model_type": kind })));
+        for dt in [[("F32", 4_000_000_000)], [("F16", 8_000_000_000)]] {
+            assert!(read("modernbert", &dt).is_none() && read("llama", &dt).is_some(), "{dt:?}");
+        }
+        assert!(read("modernbert", &[("I8", 15_000_000_000), ("F32", 100_000_000)]).is_some());
+        assert!(dtypes_refused("x", 16_000_000_000, &d(&[("F16", 8_000_000_000)]), false, || None).is_some());
     }
 
     #[test]

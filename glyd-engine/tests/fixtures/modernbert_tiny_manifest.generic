@@ -1,0 +1,2 @@
+outcome: refused: config keys hidden_activation, norm_bias, local_attention
+why: an encoder: every token reads every other, within a window on both sides in its sliding layers, which the generic reading (a decoder's) does not describe; the keys it stops at are the family's own

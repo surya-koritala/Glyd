@@ -10,6 +10,7 @@ pub mod deepseek_v4;
 mod draft_model;
 pub use draft_model::DraftModel;
 pub mod dense;
+pub mod encoder;
 pub(crate) mod entry;
 pub mod ernie;
 pub mod experts;
@@ -1688,6 +1689,8 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
             "F32" if form_f32(f) || matches!(f, SmallForm::Row(..) | SmallForm::Rounded) => {
                 Ok(b.as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect())
             }
+            // (an encoder's norm released in fp16: rounded to the bf16 its operation reads)
+            "F16" if matches!(f, SmallForm::Rounded) => Ok(b.as_chunks::<2>().0.iter().map(|x| crate::gguf::f16_to_f32(u16::from_le_bytes(*x))).collect()),
             d => err(format!("{name}: {d}, where {} is read", if form_f32(f) { "bf16 or fp32" } else { "bf16" })),
         }
     };

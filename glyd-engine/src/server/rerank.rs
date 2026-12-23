@@ -14,11 +14,11 @@
 //!   tokens' probabilities as the next token after the query and the item, one pass a sequence and no decode.
 //!
 //! A reranker's pair is laid out as its release says (`PairForm::Messages`: a `query` and a `document` message through its chat template, tokenized with
-//! no special tokens added); its scores are its score head's, put through the release's activation unless the request asks for them raw (vLLM's
+//! no special tokens added; `PairForm::Texts`: its tokenizer's two texts); its scores are its score head's, put through the release's activation unless the request asks for them raw (vLLM's
 //! `use_activation: false`, TEI's `raw_scores: true`). An embedding model scores a pair by the cosine of the two inputs' vectors, as vLLM's bi-encoder
 //! scoring does; it has no labels to classify by. A model that writes text is refused in words.
 
-use super::embeddings::{count_answer, openai_inputs, send_counted, vectors, Counted, Input, ITEM};
+use super::embeddings::{count_answer, held_count, held_tokens, openai_inputs, send_counted, vectors, Counted, Input, ITEM};
 use super::*;
 use crate::embed::FLOAT_BYTES;
 use crate::embed::{PairForm, Spec as Pooled};
@@ -29,8 +29,8 @@ pub(crate) const PATHS: [&str; 9] = ["/rerank", "/v1/rerank", "/v2/rerank", "/re
 /// Why `name`, a model that writes text, scores nothing.
 pub(crate) fn not_reranker(name: &str) -> String {
     format!(
-        "{name} is a model that writes text, not a reranker or an embedding model: its release says no score head (no sentence-transformers CrossEncoder \
-         with a Dense module) and no pooling, so it scores no documents. Serve a reranker (or an embedding model, whose scores are its vectors' cosines)."
+        "{name} is a model that writes text, not a reranker or an embedding model: its release says no score head (no sentence-transformers CrossEncoder, \
+         no *ForSequenceClassification checkpoint) and no pooling, so it scores no documents. Serve a reranker (or an embedding model, whose scores are its vectors' cosines)."
     )
 }
 
@@ -72,13 +72,37 @@ fn texts_of(v: &Value, key: &str) -> std::result::Result<Vec<String>, String> {
 }
 
 /// The tokens of a reranker's pair as its release lays it out: the chat template's `query` and `document` messages, tokenized with no special tokens
-/// added. Past what an input may have: cut to it where `truncate`, else refused.
-fn pair_tokens(sh: &Shared, spec: &Pooled, query: &str, doc: &str, truncate: bool) -> std::result::Result<Vec<u32>, (u16, String)> {
-    let Some(PairForm::Messages) = spec.rank.as_ref().map(|r| &r.pairs) else { return Err((500, "the model lays out no pairs".to_string())) };
-    let chat = sh.chat.as_ref().ok_or((500, format!("{} has no chat template, which lays out its query and document", sh.name)))?;
-    let text = chat.render(&[Message::new("query", query), Message::new("document", doc)], false, None).map_err(|e| (400, e.msg))?;
-    let mut t = if truncate { sh.tok.encode_kept(&text, false, spec.most(), false).map(|k| k.0) } else { sh.tok.encode_with(&text, false) }
-        .map_err(|e| (400, e.msg))?;
+/// added, or the tokenizer's own pair of two texts, `query`'s tokens kept in `read` for its next document. Past what an input may have: cut to it where
+/// `truncate`, else refused.
+fn pair_tokens<'a>(
+    sh: &Shared,
+    spec: &Pooled,
+    read: &mut Option<(&'a str, crate::tok::Side)>,
+    query: &'a str,
+    doc: &str,
+    truncate: bool,
+) -> std::result::Result<Vec<u32>, (u16, String)> {
+    let mut t = match spec.rank.as_ref().map(|r| &r.pairs) {
+        Some(PairForm::Messages) => {
+            let chat = sh.chat.as_ref().ok_or((500, format!("{} has no chat template, which lays out its query and document", sh.name)))?;
+            let text = chat.render(&[Message::new("query", query), Message::new("document", doc)], false, None).map_err(|e| (400, e.msg))?;
+            if truncate {
+                sh.tok.encode_kept(&text, false, spec.most(), false).map(|k| k.0)
+            } else {
+                sh.tok.encode_with(&text, false)
+            }
+        }
+        Some(PairForm::Texts) => {
+            let keep = truncate.then(|| spec.most());
+            if read.as_ref().is_none_or(|(q, _)| *q != query) {
+                *read = Some((query, sh.tok.pair_side(query, keep).map_err(|e| (400, e.msg))?));
+            }
+            let side = &read.as_ref().ok_or((500, "a query not read".to_string()))?.1;
+            sh.tok.join_pair(side, doc, keep)
+        }
+        None => return Err((500, "the model lays out no pairs".to_string())),
+    }
+    .map_err(|e| (400, e.msg))?;
     held(&mut t, spec.most(), truncate)?;
     Ok(t)
 }
@@ -126,7 +150,8 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// The score of each pair (query, document), the first label's where the model has several, and the tokens read: a reranker's through its head (put
-/// through its activation where `activate`), an embedding model's the cosine of the two vectors.
+/// through its activation where `activate`), an embedding model's the cosine of the two vectors. The operator's bounds are held as the pairs are tokenized
+/// (their count before any is, their tokens after each), so that a long query against a list past them is not tokenized for each of its documents.
 fn pair_scores(
     sh: &Shared,
     tx: &Sender<Job>,
@@ -135,10 +160,17 @@ fn pair_scores(
     activate: bool,
     truncate: bool,
 ) -> std::result::Result<(Vec<f32>, usize), (u16, String)> {
+    let bounds = sh.rt.admission();
+    held_count(bounds, pairs.len())?;
     match &spec.rank {
         Some(rank) => {
-            let inputs: Vec<Vec<u32>> = pairs.iter().map(|(q, d)| pair_tokens(sh, spec, q, d, truncate)).collect::<std::result::Result<_, _>>()?;
-            let used = inputs.iter().map(Vec::len).sum();
+            let (mut inputs, mut used, mut read) = (Vec::with_capacity(pairs.len()), 0, None);
+            for (q, d) in pairs {
+                let t = pair_tokens(sh, spec, &mut read, q, d, truncate)?;
+                used += t.len();
+                held_tokens(bounds, used)?;
+                inputs.push(t);
+            }
             let scores = vectors(sh, tx, spec, inputs)?
                 .into_iter()
                 .map(|mut s| {
@@ -160,8 +192,13 @@ fn pair_scores(
                     }
                 }
             }
-            let inputs: Vec<Vec<u32>> = texts.iter().map(|t| text_tokens(sh, spec, t, truncate)).collect::<std::result::Result<_, _>>()?;
-            let used = inputs.iter().map(Vec::len).sum();
+            let (mut inputs, mut used) = (Vec::with_capacity(texts.len()), 0);
+            for t in &texts {
+                let t = text_tokens(sh, spec, t, truncate)?;
+                used += t.len();
+                held_tokens(bounds, used)?;
+                inputs.push(t);
+            }
             let v = vectors(sh, tx, spec, inputs)?;
             let at = |t: &str| texts.iter().position(|x| *x == t).unwrap_or(0);
             Ok((pairs.iter().map(|(q, d)| cosine(&v[at(q)], &v[at(d)])).collect(), used))

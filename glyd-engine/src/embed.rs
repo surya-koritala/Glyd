@@ -10,7 +10,12 @@
 //! A reranker is the same with a score head: sentence-transformers' CrossEncoder (`config_sentence_transformers.json`'s `model_type`), whose Dense
 //! module after the pooling gives one score a label (`Rank`). Its input is a query and a document laid out as the release says: its Transformer module
 //! takes them as messages (`sentence_bert_config.json`'s `message` modality), a `query` and a `document`, rendered by the release's chat template
-//! (Nemotron 3.5 Rerank's `query: ...` / `passage: ...`) and tokenized with no special tokens added, as transformers' `apply_chat_template` does.
+//! (Nemotron 3.5 Rerank's `query: ...` / `passage: ...`) and tokenized with no special tokens added, as transformers' `apply_chat_template` does; else they
+//! are its tokenizer's two texts, put together by its own pair template.
+//!
+//! A score head may be the checkpoint's own (transformers' `*ForSequenceClassification`), with sentence-transformers' files that name no pooling or with none
+//! (`Spec::head`): ModernBERT's pools as its config says, then a product, its activation, a LayerNorm and the classifier; a decoder's is one product
+//! (`score`) of the last token's row.
 
 use crate::ffi::{err, Error, Result};
 use serde_json::Value;
@@ -18,8 +23,15 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 /// The text models that read their input both ways by their type, whose configs say no `is_causal` (transformers' attention class has it false):
-/// EmbeddingGemma 2's.
-pub const ENCODERS: [&str; 1] = ["embedding_gemma2_text"];
+/// EmbeddingGemma 2's and ModernBERT's.
+pub const ENCODERS: [&str; 2] = ["embedding_gemma2_text", "modernbert"];
+
+/// Whether a config's text model is an encoder by its type (`ENCODERS`): one published in 32-bit floats or float16 as often as in bf16, whose weights the
+/// loader rounds to bf16 as it reads them.
+pub fn is_encoder(config: &serde_json::Value) -> bool {
+    let text = config.get("text_config").unwrap_or(config);
+    text.get("model_type").and_then(serde_json::Value::as_str).is_some_and(|t| ENCODERS.contains(&t))
+}
 
 /// How the token rows of an input become one vector (sentence-transformers' Pooling modes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +96,9 @@ pub enum Act {
     Sigmoid,
     /// Over the scores of one input together (a reranker's of several labels).
     Softmax,
+    /// The GELU by erf, and by tanh: a checkpoint's own head's (`classifier_activation`).
+    Gelu,
+    GeluTanh,
 }
 
 impl Act {
@@ -105,6 +120,8 @@ impl Act {
             Act::Identity => {}
             Act::Tanh => v.iter_mut().for_each(|x| *x = x.tanh()),
             Act::Sigmoid => v.iter_mut().for_each(|x| *x = (1.0 / (1.0 + (-*x as f64).exp())) as f32),
+            Act::Gelu => v.iter_mut().for_each(|x| *x = crate::runtime::reference::act(crate::runtime::kinds::Act::Gelu, *x)),
+            Act::GeluTanh => v.iter_mut().for_each(|x| *x = crate::runtime::reference::act(crate::runtime::kinds::Act::GeluTanh, *x)),
             Act::Softmax => {
                 let top = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
                 let sum: f64 = v.iter().map(|&x| (x as f64 - top).exp()).sum();
@@ -115,7 +132,7 @@ impl Act {
 }
 
 /// sentence-transformers' Dense module after the pooling: `act(W x + b)`, W [out, in] as its folder's `model.safetensors` holds it (as f32), its products
-/// in f64 sums rounded once.
+/// in f64 sums rounded once; a checkpoint's own head's (`Spec::head`) may have a LayerNorm after its activation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dense {
     pub inputs: usize,
@@ -123,6 +140,8 @@ pub struct Dense {
     w: Vec<f32>,
     b: Option<Vec<f32>>,
     pub act: Act,
+    /// A LayerNorm after the activation, its weight [out] and its eps, no bias.
+    norm: Option<(Vec<f32>, f32)>,
 }
 
 impl Dense {
@@ -136,6 +155,12 @@ impl Dense {
             })
             .collect();
         self.act.apply(&mut y);
+        if let Some((w, eps)) = &self.norm {
+            let n = y.len() as f64;
+            let mean = y.iter().map(|&x| x as f64).sum::<f64>() / n;
+            let by = (y.iter().map(|&x| (x as f64 - mean).powi(2)).sum::<f64>() / n + *eps as f64).sqrt();
+            y.iter_mut().zip(w).for_each(|(x, &w)| *x = ((*x as f64 - mean) / by * w as f64) as f32);
+        }
         y
     }
 }
@@ -146,10 +171,12 @@ pub enum PairForm {
     /// Two messages, roles `query` and `document`, rendered by the release's chat template, tokenized with no special tokens added (sentence-transformers'
     /// `message` modality, as the release's own recipe renders them with transformers' `apply_chat_template`).
     Messages,
+    /// The tokenizer's two texts, put together by its own pair template (`Tok::encode_pair`: ModernBERT's `<bos> query <eos> document <eos>`).
+    Texts,
 }
 
-/// A reranker's score head, as its release says it (sentence-transformers' CrossEncoder): the labels its last Dense module gives a score each, the
-/// activation of its scores (`activation_fn`), how a query and a document are laid out.
+/// A reranker's score head, as its release says it (sentence-transformers' CrossEncoder, or the checkpoint's own): the labels its last Dense module gives a
+/// score each, the activation of its scores (`activation_fn`), how a query and a document are laid out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rank {
     /// The labels, in the order of the scores (config.json's `id2label`; `LABEL_0` ... where it names none).
@@ -240,11 +267,26 @@ impl Spec {
         };
         let hidden = key("hidden_size").and_then(Value::as_u64).map(|n| n as usize);
         let st = json_file(dir, "config_sentence_transformers.json")?;
-        let cross = st.as_ref().and_then(|s| s.get("model_type")).and_then(Value::as_str) == Some("CrossEncoder");
-        let said = match json_file(dir, "modules.json")? {
+        let mut cross = st.as_ref().and_then(|s| s.get("model_type")).and_then(Value::as_str) == Some("CrossEncoder");
+        // (a class whose checkpoint has the score head: read where no module says a pooling)
+        let arch = cfg.get("architectures").and_then(|a| a.get(0)).and_then(Value::as_str).unwrap_or("");
+        let classifies = arch.ends_with("ForSequenceClassification");
+        let listed = json_file(dir, "modules.json")?;
+        let pools = listed
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|m| m.iter().any(|e| e.get("type").and_then(Value::as_str).is_some_and(|t| t.rsplit('.').next() == Some("Pooling"))));
+        let said = match listed {
+            _ if classifies && !pools => {
+                cross = true;
+                Some(Self::head(dir, arch, text, hidden.ok_or_else(|| Error("config.json: a score head and no hidden_size".into()))?)?)
+            }
             Some(m) => Self::modules(dir, &m, cross)?,
             None if cross => {
-                return err("config_sentence_transformers.json says a CrossEncoder and the release has no modules.json: its score head is not said")
+                return err(format!(
+                    "config_sentence_transformers.json says a CrossEncoder, the release has no modules.json and its model ({arch:?}) is none whose \
+                     checkpoint has a score head: its score head is not said"
+                ))
             }
             None => match key("pooling") {
                 Some(p) => {
@@ -310,6 +352,9 @@ impl Spec {
             _ => None,
         };
         let bert = json_file(dir, "sentence_bert_config.json")?;
+        if bert.as_ref().and_then(|b| b.get("do_lower_case")).and_then(Value::as_bool) == Some(true) {
+            return err("sentence_bert_config.json: do_lower_case true: a text put into lower case before the tokenizer is not read yet");
+        }
         let seq = bert.as_ref().and_then(|b| b.get("max_seq_length").and_then(Value::as_u64)).map(|n| n as usize);
         let rank = match cross {
             true => Some(Self::rank(&cfg, st.as_ref(), bert.as_ref(), dense.last().map_or(width, |d| d.outputs))?),
@@ -351,8 +396,60 @@ impl Spec {
         }))
     }
 
-    /// A CrossEncoder's score head (`scores`: its last module's outputs, one a label): the labels from the config's `id2label` (the text model's, else the
-    /// top level's), the activation from config_sentence_transformers.json's `activation_fn`, the pairs' layout from sentence_bert_config.json's modalities.
+    /// The score head in the checkpoint of `arch`, a `*ForSequenceClassification`, as transformers' class of the name runs it on the final normed rows:
+    ///
+    /// - ModernBERT's: the pooling `classifier_pooling` names (`cls` where it names none, or `mean`), then `head.dense`, `classifier_activation`,
+    ///   `head.norm` (a LayerNorm) and `classifier`;
+    /// - any other's: `score`, one product of the last token's row, or of the pooling the config's own `pooling` names.
+    fn head(dir: &Path, arch: &str, text: &Value, hidden: usize) -> Result<Modules> {
+        let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(format!("the checkpoint: {e}")))?;
+        let word = |k: &str, or: &str| -> Result<String> {
+            match text.get(k).filter(|v| !v.is_null()) {
+                None => Ok(or.to_string()),
+                Some(v) => v.as_str().map(str::to_string).ok_or_else(|| Error(format!("config.json: {k} is not a string"))),
+            }
+        };
+        let pooled = |k: &str, or: &str| -> Result<Pooling> {
+            let n = word(k, or)?;
+            Pooling::named(&n).ok_or_else(|| Error(format!("config.json: {k} {n:?} is none of the modes read (cls, mean, max, lasttoken)")))
+        };
+        // (a product by its name: [out, `inputs`], and its bias where it has one)
+        let product = |name: &str, act: Act, norm: Option<(Vec<f32>, f32)>| -> Result<Dense> {
+            let f = format!("{name}.weight");
+            let (shape, w) = crate::formats::tensor(&ck, &f).ok_or_else(|| Error(format!("the checkpoint of a {arch} has no {f}, its score head's")))?;
+            let [outputs, inputs] = shape[..] else { return err(format!("{f} of shape {shape:?}, where a product is")) };
+            if inputs != hidden || outputs == 0 || norm.as_ref().is_some_and(|n| n.0.len() != outputs) {
+                return err(format!("{f} of shape {shape:?}, where the model's hidden width is {hidden}"));
+            }
+            let b = crate::formats::tensor(&ck, &format!("{name}.bias")).map(|b| b.1);
+            if b.as_ref().is_some_and(|b| b.len() != outputs) {
+                return err(format!("{name}.bias is not {outputs} values"));
+            }
+            Ok(Dense { inputs, outputs, w, b, act, norm })
+        };
+        let (pooling, dense) = if arch == "ModernBertForSequenceClassification" {
+            let a = word("classifier_activation", "gelu")?;
+            let act = match a.as_str() {
+                "gelu" => Act::Gelu,
+                "gelu_pytorch_tanh" => Act::GeluTanh,
+                "tanh" => Act::Tanh,
+                _ => return err(format!("config.json: classifier_activation {a:?} is none read (gelu, gelu_pytorch_tanh, tanh)")),
+            };
+            let eps = text.get("norm_eps").and_then(Value::as_f64).unwrap_or(1e-5) as f32;
+            let (_, w) = crate::formats::tensor(&ck, "head.norm.weight").ok_or_else(|| Error(format!("the checkpoint of a {arch} has no head.norm.weight")))?;
+            if crate::formats::tensor(&ck, "head.norm.bias").is_some() {
+                return err("head.norm.bias: a LayerNorm's bias in a score head is not read yet");
+            }
+            (pooled("classifier_pooling", "cls")?, vec![product("head.dense", act, Some((w, eps)))?, product("classifier", Act::Identity, None)?])
+        } else {
+            (pooled("pooling", "lasttoken")?, vec![product("score", Act::Identity, None)?])
+        };
+        Ok(Modules { pooling, include_prompt: true, width: hidden, dense, normalize: false, from: "config.json".to_string() })
+    }
+
+    /// A reranker's score head (`scores`: its last module's outputs, one a label): the labels from the config's `id2label` (the text model's, else the
+    /// top level's), the activation from config_sentence_transformers.json's `activation_fn` (else the config's, where sentence-transformers' earlier
+    /// releases wrote it, or what its `problem_type` implies), the pairs' layout from sentence_bert_config.json's modalities.
     fn rank(cfg: &Value, st: Option<&Value>, bert: Option<&Value>, scores: usize) -> Result<Rank> {
         let id2label = cfg.get("text_config").and_then(|t| t.get("id2label")).or_else(|| cfg.get("id2label")).and_then(Value::as_object);
         let labels: Vec<String> = match id2label {
@@ -373,23 +470,30 @@ impl Spec {
         if labels.len() != scores {
             return err(format!("a CrossEncoder of {scores} scores (its last module's width) and {} labels in config.json's id2label", labels.len()));
         }
-        let act = match st.and_then(|s| s.get("activation_fn")).filter(|v| !v.is_null()) {
-            Some(a) => {
-                let a = a.as_str().ok_or_else(|| Error("config_sentence_transformers.json: activation_fn is not a string".into()))?;
-                Act::named(a).filter(|_| a.starts_with("torch.nn.")).ok_or_else(|| {
-                    Error(format!("config_sentence_transformers.json: activation_fn {a:?} is none of torch's Identity, Sigmoid, Softmax or Tanh"))
-                })?
+        let named = [
+            ("config_sentence_transformers.json: activation_fn", st.and_then(|s| s.get("activation_fn"))),
+            ("config.json: sentence_transformers.activation_fn", cfg.get("sentence_transformers").and_then(|s| s.get("activation_fn"))),
+            ("config.json: sbert_ce_default_activation_function", cfg.get("sbert_ce_default_activation_function")),
+        ];
+        let act = match named.into_iter().find_map(|(at, v)| v.filter(|v| !v.is_null()).map(|v| (at, v))) {
+            Some((at, a)) => {
+                let a = a.as_str().ok_or_else(|| Error(format!("{at} is not a string")))?;
+                Act::named(a)
+                    .filter(|_| a.starts_with("torch.nn."))
+                    .ok_or_else(|| Error(format!("{at} {a:?} is none of torch's Identity, Sigmoid, Softmax or Tanh")))?
             }
-            None if scores == 1 => Act::Sigmoid,
-            None => Act::Softmax,
+            None => match cfg.get("problem_type").and_then(Value::as_str) {
+                Some("regression") => Act::Identity,
+                Some("multi_label_classification") => Act::Sigmoid,
+                _ if scores == 1 => Act::Sigmoid,
+                _ => Act::Softmax,
+            },
         };
-        // (sentence-transformers' message modality: the pair as a `query` and a `document` message through the chat template, as vLLM reads it too)
+        // (sentence-transformers' message modality: the pair as a `query` and a `document` message through the chat template, as vLLM reads it too; without
+        // it, the tokenizer's two texts)
         let modalities = bert.and_then(|b| b.get("modality_config")).and_then(Value::as_object);
         if !modalities.is_some_and(|m| m.iter().any(|(k, _)| k == "message")) {
-            return err(
-                "a CrossEncoder whose pairs are its tokenizer's two texts (sentence_bert_config.json names no `message` modality): this pair layout is not \
-                 read yet; a CrossEncoder that takes its pairs as query and document messages through its chat template is",
-            );
+            return Ok(Rank { labels, act, pairs: PairForm::Texts });
         }
         if let Some(k) = bert.and_then(|b| b.get("processing_kwargs")).and_then(|p| p.get("chat_template")).filter(|v| !v.is_null()) {
             let named = k.get("chat_template").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != "default");
@@ -434,8 +538,8 @@ impl Spec {
         }
         let Some(path) = pool else {
             if cross {
-                return err("modules.json names no Pooling module in a CrossEncoder: its score head is the checkpoint's own (sentence-transformers' \
-                     sequence-classification Transformer), which is not read yet");
+                return err("modules.json names no Pooling module in a CrossEncoder, and its model is none whose checkpoint has a score head \
+                     (transformers' *ForSequenceClassification)");
             }
             return Ok(None);
         };
@@ -487,7 +591,7 @@ impl Spec {
         if shape != [outputs, hidden] {
             return err(format!("{name} of shape {shape:?}, where the config says [{outputs}, {hidden}]"));
         }
-        Ok(Dense { inputs: hidden, outputs, w, b: None, act: Act::Identity })
+        Ok(Dense { inputs: hidden, outputs, w, b: None, act: Act::Identity, norm: None })
     }
 
     /// A Dense module of the release, from its folder `path`: its `config.json` (in and out features, the bias, the activation) and its weights
@@ -531,7 +635,7 @@ impl Spec {
         if st.tensors.len() != 1 + b.is_some() as usize {
             return err(format!("{path}/model.safetensors: tensors besides linear.weight and linear.bias"));
         }
-        Ok(Dense { inputs, outputs, w, b, act })
+        Ok(Dense { inputs, outputs, w, b, act, norm: None })
     }
 
     /// The prompt a request names (`input_type`, as vLLM's and Cohere's embedding requests and NVIDIA's embedding API name it): the release's prompt of
@@ -1082,14 +1186,18 @@ pub(crate) mod tests {
         let mut q = vec![0.0f32, -2.5];
         Act::Sigmoid.apply(&mut q);
         close(&q, &[0.5, 1.0 / (1.0 + 2.5f32.exp())]);
-        // (refused in words: pairs as the tokenizer's two texts, a named template, no Dense module, a Normalize module, labels that are not its scores,
-        // an activation that is not torch's)
+        // (no `message` modality: the pairs are the tokenizer's two texts)
+        let plain = files.map(|(f, t)| (f, if f == "sentence_bert_config.json" { r#"{"max_seq_length":512}"# } else { t }));
+        let s3 = Spec::read(&release_with(&plain, &head())).unwrap().unwrap();
+        assert_eq!((s3.rank.unwrap().pairs, s3.release_most), (PairForm::Texts, Some(512)));
+        // (refused in words: a named template, no Dense module, a Normalize module, labels that are not its scores, an activation that is not torch's, texts
+        // in lower case)
         let refused = |swap: &[(&str, &str)], said: &str, with_head: bool| {
             let f: Vec<(&str, &str)> = files.iter().map(|&(f, t)| (f, swap.iter().find(|s| s.0 == f).map_or(t, |s| s.1))).collect();
             let e = Spec::read(&release_with(&f, &if with_head { head() } else { Vec::new() })).unwrap_err();
             assert!(e.msg.contains(said), "{said}: {e}");
         };
-        refused(&[("sentence_bert_config.json", r#"{"max_seq_length":512}"#)], "its tokenizer's two texts", true);
+        refused(&[("sentence_bert_config.json", r#"{"max_seq_length":512,"do_lower_case":true}"#)], "do_lower_case", true);
         refused(
             &[("sentence_bert_config.json", r#"{"modality_config":{"message":{}},"processing_kwargs":{"chat_template":{"chat_template":"rerank"}}}"#)],
             "a named template",
@@ -1112,5 +1220,50 @@ pub(crate) mod tests {
         refused(&[("config.json", r#"{"hidden_size":2,"id2label":{"0":"a","1":"b"}}"#)], "1 scores", true);
         refused(&[("config_sentence_transformers.json", r#"{"model_type":"CrossEncoder","activation_fn":"my.Act"}"#)], "activation_fn", true);
         refused(&[("modules.json", r#"[{"path":"","type":"sentence_transformers.models.Transformer"}]"#)], "no Pooling module in a CrossEncoder", false);
+    }
+
+    /// A score head stored in the checkpoint alone, by hand on the rows [1, 2], [3, 4], [5, 6]: ModernBERT's (the mean [3, 4] through `head.dense` [[1, 0],
+    /// [0, -0.5]] to [3, -2], a GELU, a LayerNorm times [2, 1] and the classifier [1, 0.5] + 0.25), with sentence-transformers' files that say its
+    /// activation alone or with none (sigmoid of one label); a decoder's, one product of the last row. The weights of a release in fp16.
+    #[test]
+    fn a_score_head_is_read_from_the_checkpoint() {
+        let config = r#"{"architectures":["ModernBertForSequenceClassification"],"model_type":"modernbert","hidden_size":2,"norm_eps":1e-5,
+            "classifier_pooling":"mean","classifier_activation":"gelu","id2label":{"0":"LABEL_0"}}"#;
+        let weights: [(&str, &[u64], &[f32]); 4] = [
+            ("head.dense.weight", &[2, 2], &[1.0, 0.0, 0.0, -0.5]),
+            ("head.norm.weight", &[2], &[2.0, 1.0]),
+            ("classifier.weight", &[1, 2], &[1.0, 0.5]),
+            ("classifier.bias", &[1], &[0.25]),
+        ];
+        let at = |files: &[(&str, &str)], w: &[(&str, &[u64], &[f32])]| Spec::read(&release_with(files, &[("model.safetensors", safetensors(w))]));
+        let s = at(&[("config.json", config)], &weights).unwrap().unwrap();
+        let r = s.rank.clone().unwrap();
+        assert_eq!((r.act, r.pairs, s.both_ways, s.pooling, s.normalize, s.dims()), (Act::Sigmoid, PairForm::Texts, true, Pooling::Mean, false, 1));
+        // (the GELU of 3 and of -2: 2.995950, -0.045500; their LayerNorm is +1 and -1 but for eps)
+        let (a, b) = (2.995_950_3f64, -0.045_500_26f64);
+        let (m, dev) = ((a + b) / 2.0, (((a - b) / 2.0).powi(2) + 1e-5).sqrt());
+        let want = (2.0 * (a - m) / dev + 0.5 * (b - m) / dev + 0.25) as f32;
+        close(&s.pool(&ROWS).unwrap(), &[want]);
+        // (sentence-transformers' file of a CrossEncoder that says the activation and no modules)
+        let st = ("config_sentence_transformers.json", r#"{"model_type":"CrossEncoder","activation_fn":"torch.nn.modules.linear.Identity"}"#);
+        assert_eq!(at(&[("config.json", config), st], &weights).unwrap().unwrap().rank.unwrap().act, Act::Identity);
+        // (its class's own pooling where the config says none, and the activation the earlier files keep in the config)
+        let old = config.replace(r#""classifier_pooling":"mean""#, r#""sentence_transformers":{"activation_fn":"torch.nn.modules.activation.Tanh"}"#);
+        let o = at(&[("config.json", &old)], &weights).unwrap().unwrap();
+        assert_eq!((o.pooling, o.rank.unwrap().act), (Pooling::Cls, Act::Tanh));
+        // (a decoder's: `score` of the last token's row, two labels)
+        let decoder = r#"{"architectures":["LlamaForSequenceClassification"],"model_type":"llama","hidden_size":2,"id2label":{"0":"no","1":"yes"}}"#;
+        let d = at(&[("config.json", decoder)], &[("score.weight", &[2, 2], &[1.0, 0.0, 0.0, 2.0])]).unwrap().unwrap();
+        close(&d.pool(&ROWS).unwrap(), &[5.0, 12.0]);
+        assert_eq!((d.pooling, d.both_ways, d.rank.unwrap().act), (Pooling::LastToken, false, Act::Softmax));
+        // (refused in words: a head the checkpoint lacks, a width that is not the model's, an activation of another kind)
+        for (files, w, said) in [
+            (config.to_string(), &weights[..1], "head.norm.weight"),
+            (config.replace(r#""hidden_size":2"#, r#""hidden_size":4"#), &weights[..], "hidden width is 4"),
+            (config.replace(r#":"gelu""#, r#":"mish""#), &weights[..], "classifier_activation"),
+        ] {
+            let e = at(&[("config.json", &files)], w).unwrap_err();
+            assert!(e.msg.contains(said), "{said}: {e}");
+        }
     }
 }

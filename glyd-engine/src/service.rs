@@ -3000,7 +3000,8 @@ fn pull_plan(
     if crate::dynamic::split::family_in(&c).is_none() {
         crate::cli::supported_in(&name, &c).map_err(said)?;
         let weights: u64 = wanted.iter().filter(|e| e.path.ends_with(".safetensors")).map(|e| e.size).sum();
-        if let Some(r) = store::check_dtypes(repo, weights, &remote.dtypes, remote.files.iter().any(|e| e.path == "glyd.json")) {
+        let parsed = || serde_json::from_str(&config).ok();
+        if let Some(r) = store::dtypes_refused(repo, weights, &remote.dtypes, remote.files.iter().any(|e| e.path == "glyd.json"), parsed) {
             return Err(said(r));
         }
     }
