@@ -2784,6 +2784,7 @@ mod tests {
             "a delta and latent attention model",
             "a latent attention model",
             "an Inkling 2 model",
+            "encoder layers",
             "normalized layers",
             "plain dense",
         ];

@@ -94,6 +94,9 @@ pub enum Get {
     /// graph for these files turns the rotary at the magnitude `rope.scaling.yarn_attn_factor` says (1 where it says none), which is the release's
     /// `mscale` over its `mscale_all_dim` where the two are equal: `mscale` is written as `mscale_all_dim`.
     ScalingMla,
+    /// `Scaling`'s, of a file whose converter writes YaRN's `mscale_all_dim` as it is (Ministral 3's), and whose `mscale`, which it does not write, is 1:
+    /// every release of the family has it so, and llama.cpp's graph takes it so.
+    ScalingAll,
     /// `Scaling`'s, of a file that may hold Llama 3's instead, which the converter writes as no key but as a table of what each frequency is divided by
     /// (this stored tensor): the parameters that make the table (`llama3_of`), else refused. Needs the table's values.
     ScalingOf(&'static str),
@@ -127,6 +130,8 @@ pub enum Get {
     Letters(&'static str, &'static str, &'static str),
     /// A text where the file gives it (a mode the family names in words: Dory's `recurrent_kv_cache_mode`).
     S(&'static str),
+    /// A list of texts where the file gives it, as an object of each by its number (a classifier's `id2label`).
+    Labels(&'static str),
     /// Per layer, the name of the layer's character in a text of one character a layer, as many as the layers (Dory's `layer_pattern`: `S` a sliding
     /// attention, `*` a full one, `-` an MLP). A character with no name here is refused.
     Chars(&'static str, &'static [(char, &'static str)]),
@@ -317,6 +322,16 @@ const LLAMA_QK: Names = &[
     ("blk.{L}.attn_q.bias", "model.layers.{L}.self_attn.q_proj.bias", &[Op::Rope("num_attention_heads")]),
     ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[Op::Rope("num_key_value_heads")]),
     ("blk.{L}.attn_k.bias", "model.layers.{L}.self_attn.k_proj.bias", &[Op::Rope("num_key_value_heads")]),
+];
+
+/// ModernBERT's keys: its window whole, as the config says it; every nth layer full (`global_attn_every_n_layers`); a rotary's base for each sort of layer.
+const MODERNBERT_KEYS: Keys = &[
+    ("norm_eps", Get::F("attention.layer_norm_epsilon")),
+    ("local_attention", Get::U("attention.sliding_window")),
+    ("global_attn_every_n_layers", Get::U("attention.sliding_window_pattern")),
+    ("global_rope_theta", Get::F("rope.freq_base")),
+    ("local_rope_theta", Get::Fo("rope.freq_base_swa")),
+    ("hidden_activation", Get::S("hidden_activation")),
 ];
 
 /// Granite Swash's keys, dense or with experts: Llama's and its window (the family's four scales are `GRANITE_SCALES`).
@@ -573,6 +588,104 @@ pub const ROWS: &[Row] = &[
         )],
         tensors: &[LLAMA_QK, &[("rope_freqs.weight", "", &[])]],
         refuse: &[("blk.{L}.ffn_gate_exps.weight", "a mixture of experts of the Mixtral kind, which is not a family of the engine")],
+        ints: &[],
+        floats: &[],
+        merged: "",
+    },
+    // Ministral 3's retrieval models (Nemotron 3.5 Embed's): Llama's layer with the queries' and keys' rows turned, every token reading every other
+    // (`attention.causal` false), the pooling in the file. The queries' scale by position (`attention.temperature_scale`) is 1 below YaRN's original
+    // context, past which the embedding path takes no input. A file of the family's text model says no `attention.causal` and is refused by its
+    // description. The tower is a file of its own, and the release's prompts are in neither.
+    Row {
+        archs: &["mistral3"],
+        when: None,
+        family: "Ministral 3 (retrieval)",
+        architecture: "Ministral3Model",
+        model_type: "ministral3",
+        keys: &[
+            DENSE_KEYS,
+            &[
+                ("is_causal", Get::Bo("attention.causal")),
+                ("pooling", Get::Named("pooling_type", POOLING)),
+                ("attention_bias", Get::Lit("false")),
+                ("rope_parameters.rope_theta", Get::F("rope.freq_base")),
+                ("rope_parameters", Get::ScalingAll),
+                ("rope_parameters.llama_4_scaling_beta", Get::F("attention.temperature_scale")),
+                ("llama_4_scaling.beta", Get::F("attention.temperature_scale")),
+                ("llama_4_scaling.original_max_position_embeddings", Get::U("rope.scaling.original_context_length")),
+            ],
+        ],
+        splits: &[],
+        tensors: &[&[
+            ("blk.{L}.attn_q.weight", "layers.{L}.self_attn.q_proj.weight", &[Op::Rope("num_attention_heads")]),
+            ("blk.{L}.attn_k.weight", "layers.{L}.self_attn.k_proj.weight", &[Op::Rope("num_key_value_heads")]),
+        ]],
+        refuse: &[],
+        ints: &[],
+        floats: &[],
+        merged: "",
+    },
+    // ModernBERT with a classifier (its rerankers): the encoder and the score head, the release's tensors, nothing changed.
+    Row {
+        archs: &["modern-bert"],
+        when: Some("cls.output.weight"),
+        family: "ModernBERT (a classifier)",
+        architecture: "ModernBertForSequenceClassification",
+        model_type: "modernbert",
+        keys: &[
+            MODERNBERT_KEYS,
+            &[
+                ("classifier_pooling", Get::Named("classifier.pooling_type", POOLING)),
+                ("classifier_activation", Get::S("classifier.activation")),
+                ("id2label", Get::Labels("classifier.output_labels")),
+            ],
+        ],
+        splits: &[],
+        tensors: &[&[
+            ("token_embd.weight", "model.embeddings.tok_embeddings.weight", &[]),
+            ("token_embd_norm.weight", "model.embeddings.norm.weight", &[]),
+            ("output_norm.weight", "model.final_norm.weight", &[]),
+            ("blk.{L}.attn_norm.weight", "model.layers.{L}.attn_norm.weight", &[]),
+            ("blk.{L}.attn_qkv.weight", "model.layers.{L}.attn.Wqkv.weight", &[]),
+            ("blk.{L}.attn_output.weight", "model.layers.{L}.attn.Wo.weight", &[]),
+            ("blk.{L}.ffn_norm.weight", "model.layers.{L}.mlp_norm.weight", &[]),
+            ("blk.{L}.ffn_up.weight", "model.layers.{L}.mlp.Wi.weight", &[]),
+            ("blk.{L}.ffn_down.weight", "model.layers.{L}.mlp.Wo.weight", &[]),
+            ("cls.weight", "head.dense.weight", &[]),
+            ("cls.bias", "head.dense.bias", &[]),
+            ("cls.norm.weight", "head.norm.weight", &[]),
+            ("cls.output.weight", "classifier.weight", &[]),
+            ("cls.output.bias", "classifier.bias", &[]),
+        ]],
+        refuse: &[],
+        ints: &[],
+        floats: &[],
+        merged: "",
+    },
+    // ModernBERT's encoder alone (an embedding model's): the same tensors with no prefix, its pooling in the file; a masked token's head, which a
+    // converter keeps where the release has one, under the release's names (no pass of the engine reads it).
+    Row {
+        archs: &["modern-bert"],
+        when: None,
+        family: "ModernBERT",
+        architecture: "ModernBertModel",
+        model_type: "modernbert",
+        keys: &[MODERNBERT_KEYS, &[("pooling", Get::Named("pooling_type", POOLING))]],
+        splits: &[],
+        tensors: &[&[
+            ("token_embd.weight", "embeddings.tok_embeddings.weight", &[]),
+            ("token_embd_norm.weight", "embeddings.norm.weight", &[]),
+            ("output_norm.weight", "final_norm.weight", &[]),
+            ("blk.{L}.attn_norm.weight", "layers.{L}.attn_norm.weight", &[]),
+            ("blk.{L}.attn_qkv.weight", "layers.{L}.attn.Wqkv.weight", &[]),
+            ("blk.{L}.attn_output.weight", "layers.{L}.attn.Wo.weight", &[]),
+            ("blk.{L}.ffn_norm.weight", "layers.{L}.mlp_norm.weight", &[]),
+            ("blk.{L}.ffn_up.weight", "layers.{L}.mlp.Wi.weight", &[]),
+            ("blk.{L}.ffn_down.weight", "layers.{L}.mlp.Wo.weight", &[]),
+            ("cls.weight", "head.dense.weight", &[]),
+            ("cls.norm.weight", "head.norm.weight", &[]),
+        ]],
+        refuse: &[],
         ints: &[],
         floats: &[],
         merged: "",
@@ -1958,7 +2071,7 @@ pub fn keys_of(row: &Row) -> Vec<(String, Get, bool)> {
 impl Get {
     /// Whether it reads a rope's scaling (`rope.scaling.*`).
     pub fn scales(&self) -> bool {
-        matches!(self, Get::Scaling | Get::ScalingMla | Get::ScalingOf(_))
+        matches!(self, Get::Scaling | Get::ScalingMla | Get::ScalingAll | Get::ScalingOf(_))
     }
 }
 
@@ -2312,6 +2425,14 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     None => None,
                     Some(v) => Some(Value::from(v.as_str().ok_or_else(|| Refusal::new(format!("{arch}.{k}: not a text"), ""))?)),
                 },
+                Get::Labels(k) => match key(k) {
+                    None => None,
+                    Some(M::Array(a)) => {
+                        let label = |x: &M| x.as_str().map(Value::from).ok_or_else(|| Refusal::new(format!("{arch}.{k}: not a list of texts"), ""));
+                        Some(Value::Object(a.iter().enumerate().map(|(i, x)| Ok((i.to_string(), label(x)?))).collect::<Done<_>>()?))
+                    }
+                    Some(_) => return Err(Refusal::new(format!("{arch}.{k}: not a list"), "")),
+                },
                 Get::Chars(k, names) => match key(k) {
                     None => None,
                     Some(v) => {
@@ -2375,7 +2496,7 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     Some(_) => return Err(Refusal::new(format!("{arch}.{k}: not a list"), "")),
                     None => None,
                 },
-                Get::Scaling | Get::ScalingMla | Get::ScalingOf(_) => {
+                Get::Scaling | Get::ScalingMla | Get::ScalingAll | Get::ScalingOf(_) => {
                     let ty = key("rope.scaling.type").and_then(M::as_str);
                     let table = if let Get::ScalingOf(t) = *get { g.tensor(t) } else { None };
                     match ty {
@@ -2427,9 +2548,14 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                                 return Err(Refusal::unsupported("YaRN with an extrapolation factor (rope.scaling.yarn_ext_factor): not supported", ""));
                             }
                             // (DeepSeek's converter writes mscale_all_dim as 0.1 times it, and another as it is: read where the row says whose it is)
-                            match (key("rope.scaling.yarn_log_multiplier"), matches!(get, Get::ScalingMla)) {
+                            match (key("rope.scaling.yarn_log_multiplier"), get) {
                                 (None, _) => {}
-                                (Some(x), true) => {
+                                (Some(x), Get::ScalingAll) => {
+                                    let all = x.as_f64().ok_or_else(|| Refusal::new(format!("{arch}.rope.scaling.yarn_log_multiplier: not a number"), ""))?;
+                                    m.insert("mscale".into(), number(1.0)?);
+                                    m.insert("mscale_all_dim".into(), number(all)?);
+                                }
+                                (Some(x), Get::ScalingMla) => {
                                     let all = x.as_f64().ok_or_else(|| Refusal::new(format!("{arch}.rope.scaling.yarn_log_multiplier: not a number"), ""))?;
                                     let m_all = mscale_all_dim(all).ok_or_else(|| {
                                         Refusal::new(format!("{arch}.rope.scaling.yarn_log_multiplier: {all:e}, not 0.1 times a number of f32 the file could have made it of"), "")
@@ -2437,7 +2563,7 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                                     m.insert("mscale".into(), number(m_all)?);
                                     m.insert("mscale_all_dim".into(), number(m_all)?);
                                 }
-                                (Some(_), false) => {
+                                (Some(_), _) => {
                                     return Err(Refusal::unsupported(
                                         "YaRN with mscale_all_dim (rope.scaling.yarn_log_multiplier): not read from GGUF yet",
                                         "Run the model's Hugging Face checkpoint (safetensors) instead",
@@ -3685,6 +3811,11 @@ mod tests {
                             m.insert(k.into(), Meta::Str(x.into()));
                         }
                     }
+                    (Get::Labels(k), 0) => {
+                        if let Some(o) = v.and_then(Value::as_object) {
+                            m.insert(k.into(), Meta::Strs((0..o.len()).map(|i| o[&i.to_string()].as_str().unwrap().to_string()).collect()));
+                        }
+                    }
                     (Get::Chars(k, names), 0) => {
                         if let Some(a) = v.and_then(Value::as_array) {
                             let of = |x: &Value| names.iter().find(|(_, n)| x.as_str() == Some(n)).unwrap_or_else(|| panic!("{path}: {x}")).0;
@@ -3820,11 +3951,14 @@ mod tests {
                         m.insert("attention.key_length".into(), Meta::U32(h as u32));
                         m.insert("attention.value_length".into(), Meta::U32(h as u32));
                     }
-                    (Get::Scaling | Get::ScalingMla | Get::ScalingOf(_), 0) => {
+                    (Get::Scaling | Get::ScalingMla | Get::ScalingAll | Get::ScalingOf(_), 0) => {
                         let o = v.and_then(Value::as_object);
                         // (DeepSeek's converter: YaRN's mscale_all_dim as 0.1 times it, mscale not written)
                         if let (Get::ScalingMla, Some(x)) = (*get, o.and_then(|o| o.get("mscale_all_dim")).and_then(Value::as_f64)) {
                             m.insert("rope.scaling.yarn_log_multiplier".into(), Meta::F32((0.1 * x) as f32));
+                        }
+                        if let (Get::ScalingAll, Some(x)) = (*get, o.and_then(|o| o.get("mscale_all_dim")).and_then(Value::as_f64)) {
+                            m.insert("rope.scaling.yarn_log_multiplier".into(), Meta::F32(x as f32));
                         }
                         let ty = o.and_then(|o| o.get("rope_type").or(o.get("type"))).and_then(Value::as_str).unwrap_or("default");
                         if ty == "linear" || ty == "yarn" {
@@ -4343,11 +4477,26 @@ mod tests {
         let mt = cfg["model_type"].as_str().unwrap_or_default().to_string();
         // (the row of the architecture, of the release's model type where several rows share it)
         let of = |r: &&Row| r.archs.contains(&arch);
-        let row =
-            ROWS.iter().find(|r| of(r) && (r.model_type == mt || ROWS.iter().filter(of).count() == 1)).unwrap_or_else(|| panic!("no row of {arch} for {mt}"));
+        // (and of its class, where two rows share the type too: a model with a head and without)
+        let class = cfg["architectures"][0].as_str().unwrap_or_default();
+        let row = ROWS
+            .iter()
+            .find(|r| of(r) && r.model_type == mt && r.architecture == class)
+            .or_else(|| ROWS.iter().find(|r| of(r) && (r.model_type == mt || ROWS.iter().filter(of).count() == 1)))
+            .unwrap_or_else(|| panic!("no row of {arch} for {mt}"));
         let dir = temp(arch);
         let mut ts = release_with(&cfg, wide, 0x5eed_0000 + arch.len() as u64, more);
         held_by_blocks(row, &cfg, &mut ts);
+        // (a classifier's score head, which the description leaves to the embedding path)
+        if class == "ModernBertForSequenceClassification" {
+            let h = cu(&cfg, "hidden_size") as u64;
+            for (name, shape) in
+                [("head.dense.weight", vec![h, h]), ("head.norm.weight", vec![h]), ("classifier.weight", vec![1, h]), ("classifier.bias", vec![1])]
+            {
+                let v = (0..shape.iter().product::<u64>()).map(|i| (i % 7) as f32 * 0.25 - 0.5).collect();
+                ts.insert(name.into(), T { shape, wide: false, v, ints: None });
+            }
+        }
         if exact_logs {
             for (_, t) in ts.iter_mut().filter(|(n, t)| n.ends_with("A_log") && t.wide) {
                 for x in t.v.iter_mut() {
@@ -4696,6 +4845,86 @@ mod tests {
         let mut cfg = manifest("apertus")["text_config"].clone();
         cfg["architectures"] = serde_json::json!(["Apertus1p5TextForCausalLM"]);
         round_trip("apertus", cfg, &[], &[], false);
+    }
+
+    /// Ministral 3's retrieval text model (Nemotron 3.5 Embed's), a small random one: YaRN with its `mscale_all_dim`, the queries' scale by position and the
+    /// pooling from the file. A file of the family's text model (one that says no `attention.causal`) is refused as its description is.
+    #[test]
+    fn a_ministral3_retrieval_gguf_is_its_release() {
+        let cfg = serde_json::json!({"architectures": ["Ministral3Model"], "model_type": "ministral3", "is_causal": false, "pooling": "mean", "hidden_size": 64,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "intermediate_size": 96, "vocab_size": 256,
+            "hidden_act": "silu", "rms_norm_eps": 1e-5, "tie_word_embeddings": true, "max_position_embeddings": 4096, "attention_bias": false,
+            "llama_4_scaling": {"beta": 0.1, "original_max_position_embeddings": 256}, "rope_parameters": {"rope_type": "yarn", "rope_theta": 1000000.0,
+            "factor": 16.0, "original_max_position_embeddings": 256, "beta_fast": 32.0, "beta_slow": 1.0, "mscale": 1.0, "mscale_all_dim": 1.0,
+            "llama_4_scaling_beta": 0.1}});
+        round_trip("mistral3", cfg, &[], &[], false);
+    }
+
+    /// Two released files' recorded headers, each held to its release's config as its own repo has it: Nemotron 3.5 Embed 1B's BF16 file (its text model
+    /// alone, which the release holds in Mistral 3's wrapper) and a ModernBERT reranker's Q8_0 file. Every tensor the description reads is in the file at
+    /// its shape, and past them only the reranker's score head is. Nemotron's file without its `attention.causal` is refused as a model that writes text.
+    #[test]
+    fn the_released_retrieval_ggufs_are_their_releases() {
+        let of = |c: &Value| text(&crate::runtime::describe::describe(c).unwrap_or_else(|e| panic!("{}", e.msg)));
+        let nemotron = serde_json::json!({"architectures": ["Ministral3Model"], "attention_dropout": 0.0, "bos_token_id": 1, "eos_token_id": 2,
+            "head_dim": 128, "hidden_act": "silu", "hidden_size": 2048, "initializer_range": 0.02, "intermediate_size": 6144, "is_causal": false,
+            "llama_4_scaling": {"beta": 0.1, "original_max_position_embeddings": 16384}, "max_position_embeddings": 262144, "model_type": "ministral3",
+            "nemo_version": "0.3.0rc0", "num_attention_heads": 24, "num_hidden_layers": 16, "num_key_value_heads": 8, "pad_token_id": 11, "pooling": "avg",
+            "rms_norm_eps": 1e-05, "rope_parameters": {"apply_yarn_scaling": false, "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0,
+            "llama_4_scaling_beta": 0.1, "mscale": 1.0, "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384, "rope_theta": 1000000.0,
+            "rope_type": "yarn", "type": "yarn"}, "sliding_window": null, "tie_word_embeddings": true, "vocab_size": 131072});
+        let reranker = serde_json::json!({"architectures": ["ModernBertForSequenceClassification"], "attention_bias": false, "classifier_activation": "gelu",
+            "classifier_bias": false, "classifier_pooling": "mean", "global_attn_every_n_layers": 3, "hidden_activation": "gelu", "hidden_size": 384,
+            "id2label": {"0": "LABEL_0"}, "intermediate_size": 1152, "layer_norm_eps": 1e-05, "local_attention": 128, "max_position_embeddings": 8192,
+            "mlp_bias": false, "model_type": "modernbert", "norm_bias": false, "norm_eps": 1e-05, "num_attention_heads": 6, "num_hidden_layers": 22,
+            "rope_parameters": {"full_attention": {"rope_theta": 160000, "rope_type": "default"}, "sliding_attention": {"rope_theta": 160000,
+            "rope_type": "default"}}, "tie_word_embeddings": true, "vocab_size": 256000});
+        for (file, family, release, head) in [
+            ("nemotron-3.5-embed-1B-bf16", "Ministral 3 (retrieval)", &nemotron, &[][..]),
+            (
+                "multilingual-reranker-small-v1.2-Q8_0",
+                "ModernBERT (a classifier)",
+                &reranker,
+                &["classifier.bias", "classifier.weight", "head.dense.weight", "head.norm.weight"][..],
+            ),
+        ] {
+            let mut g = recorded_gguf(file);
+            let (row, mine, outs) = crate::gguf::read(&g, &|_| None).unwrap_or_else(|e| panic!("{file}: {}", e.what));
+            assert_eq!((row.family, row.merged), (family, ""), "{file}");
+            assert_eq!(of(&mine), of(release), "{file}");
+            assert_eq!(runs_as(&mine), runs_as(release), "{file}");
+            let d = crate::runtime::describe::describe(&mine).unwrap();
+            let table = crate::sizes::Table::from_gguf(&outs);
+            let mut have: BTreeMap<&str, Vec<u64>> = table.rows.iter().map(|r| (r.name.as_str(), r.shape.clone())).collect();
+            for n in d.names() {
+                let want: Vec<u64> = d.shapes[&n].iter().map(|&x| x as u64).collect();
+                assert_eq!(have.remove(n.as_str()), Some(want), "{file}: {n}");
+            }
+            assert_eq!(have.keys().copied().collect::<Vec<_>>(), head, "{file}");
+            if head.is_empty() {
+                assert_eq!((&mine["pooling"], &mine["llama_4_scaling"]), (&Value::from("mean"), &release["llama_4_scaling"]));
+                g.meta.retain(|(k, _)| k != "mistral3.attention.causal");
+                let e = crate::gguf::read(&g, &|_| None).err().map(|e| e.what).unwrap_or_default();
+                assert!(e.contains(crate::runtime::describe::MINISTRAL3_TEXT_NOT_READ), "{e}");
+            } else {
+                assert_eq!((&mine["classifier_pooling"], &mine["classifier_activation"]), (&Value::from("mean"), &Value::from("gelu")));
+                assert_eq!(mine["id2label"], release["id2label"]);
+            }
+        }
+    }
+
+    /// ModernBERT, a small random one of each class: with a classifier, whose head's tensors and settings are in the file, and its encoder alone.
+    #[test]
+    fn a_modernbert_gguf_is_its_release() {
+        let mut cfg = serde_json::json!({"architectures": ["ModernBertForSequenceClassification"], "model_type": "modernbert", "hidden_size": 64,
+            "num_hidden_layers": 4, "num_attention_heads": 4, "intermediate_size": 96, "vocab_size": 256, "norm_eps": 1e-5, "tie_word_embeddings": true,
+            "max_position_embeddings": 4096, "local_attention": 16, "global_attn_every_n_layers": 3, "global_rope_theta": 160000.0,
+            "local_rope_theta": 10000.0, "hidden_activation": "gelu", "classifier_pooling": "mean", "classifier_activation": "gelu",
+            "id2label": {"0": "LABEL_0"}});
+        round_trip("modern-bert", cfg.clone(), &[], &[], false);
+        cfg["architectures"] = serde_json::json!(["ModernBertModel"]);
+        cfg["pooling"] = "cls".into();
+        round_trip("modern-bert", cfg, &[], &[], false);
     }
 
     /// Apertus 1.5 8B's GGUF (`faruk-zahiragic/Apertus-v1.5-8B-GGUF`), its header recorded: the release's text model as its 8B config describes it, the
