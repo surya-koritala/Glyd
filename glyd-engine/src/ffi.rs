@@ -22,6 +22,9 @@ pub enum Kind {
     OutOfMemory,
     /// This computer has no GPU driver to load.
     NoDriver,
+    /// The driver is here and shows no GPU: `cuInit`'s and `hipInit`'s status 100 (a cloud image with the driver and no GPU, `CUDA_VISIBLE_DEVICES` empty).
+    /// A GPU lost later, under a call that had one, is `Device`'s.
+    NoGpu,
     /// The request's own doing: a prompt longer than the context, or than the cache holds with nothing else running. The server answers it 400; every other kind is the server's (500).
     Request,
     /// A bound the operator set ended the request (it waited or ran longer than the server lets one: `ops::Admission`): answered 503, as a server that is busy.
@@ -102,6 +105,11 @@ impl Error {
             Kind::OutOfMemory => Some(2),
             _ => self.msg.rsplit_once('(').and_then(|(_, n)| n.strip_suffix(')')).and_then(|n| n.parse().ok()),
         }
+    }
+
+    /// Whether it says that this computer has no GPU to use: no driver, or one that shows none.
+    pub fn no_gpu(&self) -> bool {
+        matches!(self.kind, Kind::NoDriver | Kind::NoGpu)
     }
 
     /// Whether the GPU had no memory for what was asked of it.
@@ -323,6 +331,7 @@ pub fn driver() -> Result<&'static Driver> {
         // SAFETY: no pointers.
         match unsafe { (d.cuInit)(0) } {
             0 => Ok(d),
+            100 => Err((Kind::NoGpu, (crate::vendor::here().init_words)(100))),
             s => Err((Kind::of_status(s), (crate::vendor::here().init_words)(s))),
         }
     })
