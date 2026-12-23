@@ -2518,7 +2518,7 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
             let pictures = match prep {
                 Some(prep) if !urls.images.is_empty() => {
                     crate::vision::within(urls.images.len(), &media)?;
-                    urls.images.iter().map(|u| media::image(prep, u, &media)).collect::<Result<Vec<_>>>()?
+                    urls.images.iter().map(|u| media::image(prep, u, urls.images.len(), &media)).collect::<Result<Vec<_>>>()?
                 }
                 _ => Vec::new(),
             };
@@ -2532,6 +2532,9 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
             routed(sh, &pictures, route_of(v, prep).map_err(|e| Error::of(crate::ffi::Kind::Request, e))?)?;
             let image_token = prep.map_or(u32::MAX, |p| p.image_token);
             (ids, images) = crate::vision::expand_media(&ids, image_token, hearing.map(|h| h.token), &pictures, &clips)?;
+            if let Some(prep) = prep.filter(|_| !pictures.is_empty()) {
+                prep.pages_marked(&ids)?;
+            }
         }
         return Ok(vec![Prompt { ids, text, in_thinking, prefix, images, dropped: 0 }]);
     }

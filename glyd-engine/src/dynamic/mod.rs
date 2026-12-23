@@ -3193,6 +3193,19 @@ impl Dyn {
             }
             Ok(Some(v)) => {
                 match (&v.prep.tiles, &v.prep.slices) {
+                    _ if v.prep.views.is_some() => {
+                        let c = v.prep.views.expect("matched");
+                        eprintln!(
+                            "images: as an overview of {} x {} pixels and up to {} crops of {} x {}{}, up to {} tokens an image",
+                            c.whole,
+                            c.whole,
+                            c.most,
+                            c.side,
+                            c.side,
+                            if c.each { "" } else { " of an image alone in its prompt" },
+                            v.prep.most_tokens()
+                        )
+                    }
                     _ if v.prep.crops.is_some() => {
                         let c = v.prep.crops.expect("matched");
                         eprintln!(
@@ -5308,6 +5321,7 @@ impl Dyn {
         } else {
             self.pos.write(0, &(0..n).map(|i| (at + i) as i32).collect::<Vec<i32>>())?;
         }
+        self.pages_told(self.seq, at, tokens)?;
         self.rope_write(&(0..n).map(|i| (self.seq, (at + i) as i64)).collect::<Vec<_>>())?;
         let pp = if one { self.st.ptr } else { self.pos.ptr };
         self.start.set(at);
@@ -5788,6 +5802,7 @@ impl Dyn {
             let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
             self.dev.sync()?;
             self.pos.write(0, &pos)?;
+            self.pages_told(self.seq, self.n, &tokens[at..at + n])?;
             self.rope_write(&pos.iter().map(|&p| (self.seq, p as i64)).collect::<Vec<_>>())?;
             let last = at + n == tokens.len();
             let pp = self.pos.ptr;
@@ -5876,6 +5891,7 @@ impl Dyn {
         }
         self.dev.sync()?;
         self.st.write(0, &[self.n as i32])?;
+        self.pages_told(self.seq, self.n, &[token])?;
         self.rope_write(&[(self.seq, self.n as i64)])?;
         let st = self.st.ptr;
         // SAFETY: live buffers; the graph was captured on them.
@@ -6055,6 +6071,7 @@ impl Dyn {
         let n = seq.len();
         let pos: Vec<i32> = (0..n).map(|i| (n0 + i) as i32).collect();
         self.pos.write(0, &pos)?;
+        self.pages_told(self.seq, n0, &seq)?;
         self.rope_write(&pos.iter().map(|&p| (self.seq, p as i64)).collect::<Vec<_>>())?;
         let pp = self.pos.ptr;
         // SAFETY: live buffers sized for k + 1 rows; the tokens are read after the synchronize.

@@ -381,6 +381,16 @@ pub fn stacked_f8_blocks(d: &Described) -> bool {
     d.fp8_block.is_some() && d.blocks.iter().flatten().any(|(r, s)| r.starts_with("experts_") && s.names().iter().any(stack))
 }
 
+/// The page axis of an attention's rotary (`kinds::PageAxis`) where the model reads its images as pages (`kinds::ImagePositions::Pages`): the pairs that turn
+/// by the page then turn, each at its own frequency. None: a rotary with no such axis, or a model of text alone, all of page 0.
+pub(super) fn page_axis(d: &Described, a: &crate::runtime::kinds::Attn) -> Option<crate::runtime::kinds::PageAxis> {
+    let paged = d.tower.as_ref().is_some_and(|t| matches!(t.splice.positions, crate::runtime::kinds::ImagePositions::Pages { .. }));
+    match a.indexer.as_ref().map(|ix| &ix.form) {
+        Some(crate::runtime::kinds::IndexForm::Dash(x)) if paged => Some(x.pages),
+        _ => None,
+    }
+}
+
 pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> {
     use super::SmallForm;
     use crate::runtime::kinds::{Act, Collapse, IndexForm, NormKind, NormWeight, Residual, RopeScaling};
@@ -701,8 +711,17 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 Some(r) => {
                     // (a scaled rotary: the frequencies and the factor the reference makes of the kind, a table of them)
                     // (and DASH's rotary where its exponents are over the pairs that turn alone: the frequencies the reference makes of the kind)
-                    let scaled = (r.scaling != RopeScaling::None || r.freq_dim != r.dim).then(|| crate::runtime::reference::rope::inv_freq(r));
-                    let t = Rope { theta: r.theta, dim: r.dim, pairs: r.freqs, trig64: false, scaled, learned: None };
+                    let mut scaled = (r.scaling != RopeScaling::None || r.freq_dim != r.dim).then(|| crate::runtime::reference::rope::inv_freq(r));
+                    let mut pairs = r.freqs;
+                    // (beside a tower whose images are pages: the page's pairs in the table too, each at its own frequency, a row a page)
+                    if let Some(p) = page_axis(d, a) {
+                        let (mut f, af) = crate::runtime::reference::rope::inv_freq(r);
+                        for (j, f) in f.iter_mut().skip(r.freqs).enumerate() {
+                            *f = (1.0 / crate::runtime::reference::Libm::lpowf(p.theta, j as f64 / p.pairs as f64)) as f32;
+                        }
+                        (pairs, scaled) = (r.dim / 2, Some((f, af)));
+                    }
+                    let t = Rope { theta: r.theta, dim: r.dim, pairs, trig64: false, scaled, learned: None };
                     Some(match ropes.iter().position(|x| (x.theta, x.dim, x.pairs) == (t.theta, t.dim, t.pairs) && x.scaled == t.scaled) {
                         Some(i) => i,
                         None => {
@@ -825,9 +844,9 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             };
             // (DASH sparse attention: the router's query and a key a token are two products of the block's input, stacked as one (rows the library packs: zero
             // rows after them); a token's router key and a block's summary are rings after the attention's. In fp32, as the reference of the kind; the
-            // rotary the attention's, which the kernel makes of its theta: the pairs that turn by position, the page's pairs not turned (a prompt of text
-            // is all of page 0; an image is refused with the towers the model does not read). A query's remote blocks are every one behind its local
-            // window: `image_only` asks for the blocks of its page's image tokens where it has any, and a prompt of text has none)
+            // rotary the attention's, which the kernel makes of its theta: the pairs that turn by position, and the page's pairs by the page where the model
+            // reads images as pages (`Dyn::rope3`), else not turned (a prompt of text is all of page 0). A query's remote blocks are every one behind its
+            // local window, or where it has any those of its page's image tokens (`image_only`), and a prompt of text has none)
             let dash = match &a.indexer {
                 Some(ix @ crate::runtime::kinds::Indexer { form: IndexForm::Dash(d), .. }) => {
                     let Some(r) = a.rope.as_ref() else {
@@ -851,7 +870,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                         return err(format!(
                             "{what}: layer {l}'s DASH router of {ix:?} under a rotary of {r:?} (a vision tower {}): the kernels take a (1 + w) RMS norm, a head of a \
                              multiple of 32 up to 1,024, blocks of up to {} positions that divide a page's 16 or are a multiple of them, up to {} blocks under \
-                             the entmax, a rotary in halves with no scaling whose pairs are the positions' and the page's, and a prompt of text ({})",
+                             the entmax, a rotary in halves with no scaling whose pairs are the positions' and the page's, and images that are pages ({})",
                             m.vision.is_some(),
                             crate::kern::qwen4x::DASH_BLOCK,
                             crate::kern::qwen4x::DASH_TOP_M,
@@ -865,7 +884,14 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             let mut attn = match (a.sinks, sparse.is_some() || regions.is_some()) {
                 // (DASH: the attention over the masks and the biases its router's pick writes, `AttnOp::dash`; its window, where it has one, is the local
                 // one that keeps the prompt, which the pick is told)
-                _ if dash.is_some() => AttnOp::dash(a, Slot::Proj, ring, table, qk).map_err(|e| e.context(&format!("{what}: layer {l}")))?,
+                _ if dash.is_some() => {
+                    let mut op = AttnOp::dash(a, Slot::Proj, ring, table, qk).map_err(|e| e.context(&format!("{what}: layer {l}")))?;
+                    // (images that are pages: the page's pairs turn too, by the rows' second position: `Dyn::rope3`)
+                    if let (Some(_), Some(r)) = (page_axis(d, a), op.rope.as_mut()) {
+                        r.pairs = r.span / 2;
+                    }
+                    op
+                }
                 // (a window that keeps the prompt, Unlimited OCR's: the attention over the whole context reading the masks its own kernel writes of each
                 // row's prompt and window, `AttnOp::prompt_kept`)
                 _ if a.prompt_kept => AttnOp::prompt_kept(a, Slot::Proj, ring, table, qk).map_err(|e| e.context(&format!("{what}: layer {l}")))?,
@@ -1057,6 +1083,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                         theta: r.theta,
                         freq_dim: r.freq_dim,
                         turned: r.freqs,
+                        pages: d.pages.theta,
                         eps: d.norm.eps,
                         keys,
                         sums,
@@ -7167,8 +7194,10 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/unlimited_ocr_2_tiny_manifest.json")).unwrap()).unwrap();
         let text = manifest["config"].as_str().unwrap();
-        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
         let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        // (the small model's tensors are its text model's: no tower is read)
+        let config: serde_json::Value = serde_json::from_str(text).unwrap();
+        let kinds = crate::runtime::describe::describe_held(&config, &have).unwrap_or_else(|e| panic!("{}", e.msg));
         kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(kinds.names(), have);
         for t in manifest["tensors"].as_array().unwrap() {
@@ -7179,9 +7208,12 @@ mod tests {
         let (released, _) = header("Unlimited-OCR-2.json");
         let rk = crate::runtime::describe::describe(&serde_json::from_str(&released).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
         let names = |ops: &[Op]| ops.iter().map(super::super::rows::op_name).collect::<Vec<_>>();
-        // (head, key-value heads, block, the rows of a summary, remote blocks read, the local window in blocks, the pairs that turn, their exponents' span)
-        for (d, max_pos, layers, (hd, nk, block, span, keep, local, turned, freq_dim)) in
-            [(&kinds, 4096, 4, (128, 4, 4, 4, 3, 2, 63, 126)), (&rk, 131_072, 12, (128, 10, 32, 16, 12, 4, 63, 126))]
+        // (the release reads images as pages: the attention's rotary turns the page's pair too, by the row's page; the text model alone leaves it)
+        assert!(kinds.tower.is_none() && rk.tower.is_some());
+        // (head, key-value heads, block, the rows of a summary, remote blocks read, the local window in blocks, the pairs that turn by position, their
+        // exponents' span, the pairs of the attention's rotary)
+        for (d, max_pos, layers, (hd, nk, block, span, keep, local, turned, freq_dim, pairs)) in
+            [(&kinds, 4096, 4, (128, 4, 4, 4, 3, 2, 63, 126, 63)), (&rk, 131_072, 12, (128, 10, 32, 16, 12, 4, 63, 126, 64))]
         {
             use super::super::split::{runs, runs_with, DENSE_RUNS, ERNIE_RUNS, GATED_DELTA_RUNS, PLAIN_RUNS};
             assert!(runs_with(d, DENSE_RUNS).is_ok());
@@ -7191,8 +7223,10 @@ mod tests {
             assert_eq!(runs(d).unwrap_err().msg, Dash::NOT_RUN);
             let m = dense(d, vec![1], max_pos).unwrap_or_else(|e| panic!("{}", e.msg));
             assert_eq!((m.max_pos, m.layers.len(), m.rings.len()), (max_pos, layers, 3 * layers));
-            assert_eq!(m.ropes.iter().map(|r| (r.theta, r.dim, r.pairs)).collect::<Vec<_>>(), [(1e4, hd, turned)]);
+            assert_eq!(m.ropes.iter().map(|r| (r.theta, r.dim, r.pairs)).collect::<Vec<_>>(), [(1e4, hd, pairs)]);
             assert_eq!(m.ropes[0].scaled.is_some(), freq_dim != hd);
+            // (the page's one pair turns by the page itself, its theta to the power of 0)
+            assert_eq!(m.ropes[0].scaled.as_ref().map(|(f, by)| (f[turned], *by)), Some((if pairs > turned { 1.0 } else { 0.0 }, 1.0)));
             assert!(super::super::keeps_prompt(&m) && super::super::kv12::shapes(&m).iter().all(Option::is_none));
             assert_eq!((m.width(Slot::Qr), m.width(Slot::Iq)), ((2 * hd).div_ceil(64) * 64, 2 * hd));
             for (l, ops) in m.layers.iter().enumerate() {
@@ -7200,10 +7234,10 @@ mod tests {
                 assert_eq!(names(ops)[at - 2..at + 4], ["Linear", "Linear", "IdxDash", "IdxPick", "Attn", "Linear"], "layer {l}");
                 let (Op::IdxDash(x), Op::IdxPick(p), Op::Attn(a)) = (&ops[at], &ops[at + 1], &ops[at + 2]) else { panic!("layer {l}") };
                 assert_eq!((a.dash, a.window, a.kept, a.prompt_kept, a.nk, a.d), (Some((block, local * block)), 0, None, None, nk, hd), "layer {l}");
-                assert_eq!((a.warp_only(), a.lib_decode(), a.rope.map(|r| (r.span, r.pairs))), (true, false, Some((hd, turned))), "layer {l}");
+                assert_eq!((a.warp_only(), a.lib_decode(), a.rope.map(|r| (r.span, r.pairs))), (true, false, Some((hd, pairs))), "layer {l}");
                 assert_eq!(
-                    (x.dim, x.block, x.span, x.row, x.theta, x.freq_dim, x.turned, x.eps),
-                    (hd, block, span, (2 * hd).div_ceil(64) * 64, 1e4, freq_dim, turned, 1e-6),
+                    (x.dim, x.block, x.span, x.row, x.theta, x.freq_dim, x.turned, x.pages, x.eps),
+                    (hd, block, span, (2 * hd).div_ceil(64) * 64, 1e4, freq_dim, turned, 256.0, 1e-6),
                     "layer {l}"
                 );
                 assert_eq!((x.keys, x.sums), (a.ring + 1, a.ring + 2), "layer {l}");

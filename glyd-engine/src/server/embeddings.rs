@@ -598,9 +598,11 @@ fn seen_of(sh: &Shared, ids: Vec<u32>, urls: &[String]) -> std::result::Result<S
     let made = || -> Result<Seen> {
         let media = crate::vision::media();
         crate::vision::within(urls.len(), &media)?;
-        let images = urls.iter().map(|u| media::image(prep, u, &media)).collect::<Result<Vec<_>>>()?;
+        let images = urls.iter().map(|u| media::image(prep, u, urls.len(), &media)).collect::<Result<Vec<_>>>()?;
         routed(sh, &images, None)?;
-        crate::vision::expand_media(&ids, prep.image_token, None, &images, &[])
+        let made = crate::vision::expand_media(&ids, prep.image_token, None, &images, &[])?;
+        prep.pages_marked(&made.0)?;
+        Ok(made)
     };
     made().map_err(|e| (prompt_status(&e), e.msg))
 }

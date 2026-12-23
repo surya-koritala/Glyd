@@ -1327,6 +1327,110 @@ pub mod part {
         ("down_bias", "mlp.c_proj.bias"),
         ("scale_ffn", "ls_2.gamma"),
     ];
+    // ---- Unlimited OCR's two towers in a row (`kinds::PatchEmbed::Deep`) and its projector (`kinds::Beside`), named from the top as the release spells them;
+    // the first's layers under `model.sam_model.blocks.{i}`, the second's under `model.vision_model.transformer.layers.{l}`
+    pub const UNLIMITED_TOWER: Roles = &[
+        ("patch", "model.sam_model.patch_embed.proj.weight"),
+        ("patch_bias", "model.sam_model.patch_embed.proj.bias"),
+        ("pos", "model.sam_model.pos_embed"),
+        ("neck", "model.sam_model.neck.0.weight"),
+        ("neck_norm", "model.sam_model.neck.1.weight"),
+        ("neck_norm_bias", "model.sam_model.neck.1.bias"),
+        ("neck_mix", "model.sam_model.neck.2.weight"),
+        ("neck_mix_norm", "model.sam_model.neck.3.weight"),
+        ("neck_mix_norm_bias", "model.sam_model.neck.3.bias"),
+        ("half", "model.sam_model.net_2.weight"),
+        ("quarter", "model.sam_model.net_3.weight"),
+        ("class", "model.vision_model.embeddings.class_embedding"),
+        ("class_pos", "model.vision_model.embeddings.position_embedding.weight"),
+        ("embed_norm", "model.vision_model.pre_layrnorm.weight"),
+        ("embed_norm_bias", "model.vision_model.pre_layrnorm.bias"),
+        ("proj_down", "model.projector.layers.weight"),
+        ("proj_down_bias", "model.projector.layers.bias"),
+        ("newline", "model.image_newline"),
+        ("closing", "model.view_seperator"),
+    ];
+    pub const UNLIMITED_STEM_LAYER: Roles = &[
+        ("norm_in", "norm1.weight"),
+        ("norm_in_bias", "norm1.bias"),
+        ("qkv", "attn.qkv.weight"),
+        ("qkv_bias", "attn.qkv.bias"),
+        ("o", "attn.proj.weight"),
+        ("o_bias", "attn.proj.bias"),
+        ("rel_h", "attn.rel_pos_h"),
+        ("rel_w", "attn.rel_pos_w"),
+        ("norm_ffn", "norm2.weight"),
+        ("norm_ffn_bias", "norm2.bias"),
+        ("up", "mlp.lin1.weight"),
+        ("up_bias", "mlp.lin1.bias"),
+        ("down", "mlp.lin2.weight"),
+        ("down_bias", "mlp.lin2.bias"),
+    ];
+    pub const UNLIMITED_TOWER_LAYER: Roles = &[
+        ("norm_in", "layer_norm1.weight"),
+        ("norm_in_bias", "layer_norm1.bias"),
+        ("qkv", "self_attn.qkv_proj.weight"),
+        ("qkv_bias", "self_attn.qkv_proj.bias"),
+        ("o", "self_attn.out_proj.weight"),
+        ("o_bias", "self_attn.out_proj.bias"),
+        ("norm_ffn", "layer_norm2.weight"),
+        ("norm_ffn_bias", "layer_norm2.bias"),
+        ("up", "mlp.fc1.weight"),
+        ("up_bias", "mlp.fc1.bias"),
+        ("down", "mlp.fc2.weight"),
+        ("down_bias", "mlp.fc2.bias"),
+    ];
+    // ---- Kimi-K3's tower (`kinds::PatchEmbed::LinearEdgeTable` with no norm, `kinds::TowerMixer::Slim`) and its projector, named from the top; its
+    // layers under `vision_tower.encoder.blocks.{l}`
+    pub const KIMI_TOWER: Roles = &[
+        ("patch", "vision_tower.patch_embed.proj.weight"),
+        ("pos", "vision_tower.patch_embed.pos_emb.weight"),
+        ("post_norm", "vision_tower.encoder.final_layernorm.weight"),
+        ("proj_up", "mm_projector.proj.0.weight"),
+        ("proj_down", "mm_projector.proj.2.weight"),
+        ("out_norm", "mm_projector.post_norm.weight"),
+    ];
+    pub const KIMI_TOWER_LAYER: Roles = &[
+        ("norm_in", "norm0.weight"),
+        ("qkv", "wqkv.weight"),
+        ("o", "wo.weight"),
+        ("norm_ffn", "norm1.weight"),
+        ("up", "mlp.fc0.weight"),
+        ("down", "mlp.fc1.weight"),
+    ];
+    // ---- MiniMax-M3.1's tower (`kinds::PatchEmbed::LinearNorm`, `kinds::TowerMixer::Triaxial`) and its two MLPs (`kinds::Twofold`), named from the top;
+    // its layers under `vision_tower.vision_model.encoder.layers.{l}`
+    pub const MINIMAX_TOWER: Roles = &[
+        ("patch", "vision_tower.vision_model.embeddings.patch_embedding.weight"),
+        ("embed_norm", "vision_tower.vision_model.pre_layrnorm.weight"),
+        ("embed_norm_bias", "vision_tower.vision_model.pre_layrnorm.bias"),
+        ("each_up", "multi_modal_projector.linear_1.weight"),
+        ("each_up_bias", "multi_modal_projector.linear_1.bias"),
+        ("each_down", "multi_modal_projector.linear_2.weight"),
+        ("each_down_bias", "multi_modal_projector.linear_2.bias"),
+        ("proj_up", "patch_merge_mlp.linear_1.weight"),
+        ("proj_up_bias", "patch_merge_mlp.linear_1.bias"),
+        ("proj_down", "patch_merge_mlp.linear_2.weight"),
+        ("proj_down_bias", "patch_merge_mlp.linear_2.bias"),
+    ];
+    pub const MINIMAX_TOWER_LAYER: Roles = &[
+        ("norm_in", "layer_norm1.weight"),
+        ("norm_in_bias", "layer_norm1.bias"),
+        ("q", "self_attn.q_proj.weight"),
+        ("q_bias", "self_attn.q_proj.bias"),
+        ("k", "self_attn.k_proj.weight"),
+        ("k_bias", "self_attn.k_proj.bias"),
+        ("v", "self_attn.v_proj.weight"),
+        ("v_bias", "self_attn.v_proj.bias"),
+        ("o", "self_attn.out_proj.weight"),
+        ("o_bias", "self_attn.out_proj.bias"),
+        ("norm_ffn", "layer_norm2.weight"),
+        ("norm_ffn_bias", "layer_norm2.bias"),
+        ("up", "mlp.fc1.weight"),
+        ("up_bias", "mlp.fc1.bias"),
+        ("down", "mlp.fc2.weight"),
+        ("down_bias", "mlp.fc2.bias"),
+    ];
     /// A window Q-Former projector.
     pub const WINDOW: Roles = &[
         ("norm", "norm.weight"),

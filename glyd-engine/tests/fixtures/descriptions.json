@@ -402,7 +402,7 @@
   "headers/Inkling-2-Mini.json": {
     "blocks": 48,
     "tensors": 1116,
-    "kinds": "5b2c7eef2e84930c",
+    "kinds": "6dad41fb49922145",
     "weights": "bf38a22852ef7373",
     "plan": "634519fed1d86151",
     "family": "Ling"
@@ -410,7 +410,7 @@
   "headers/Inkling-2-Small-MXFP8.json": {
     "blocks": 96,
     "tensors": 1610,
-    "kinds": "c751a473078d5772",
+    "kinds": "0618604918a20992",
     "weights": "6644c0535057f48c",
     "plan": "e04e5ef4dcab2879",
     "family": "Ling"
@@ -441,17 +441,17 @@
   },
   "headers/Kimi-K3.1-Pro.json": {
     "blocks": 186,
-    "tensors": 497172,
-    "kinds": "81940886d9e9cdb8",
-    "weights": "5592132287361062",
+    "tensors": 497340,
+    "kinds": "35543cca9f731415",
+    "weights": "abe044883e0c871b",
     "plan": "1948d8c04addd58c",
     "family": "Kimi"
   },
   "headers/Kimi-K3.json": {
     "blocks": 186,
-    "tensors": 497052,
-    "kinds": "50fa1f61958e2259",
-    "weights": "a3da0b1d8d0d3966",
+    "tensors": 497220,
+    "kinds": "a91708bbe7815978",
+    "weights": "2d977a18ae96dfb5",
     "plan": "68b0d4fcd7227af7",
     "family": "Kimi"
   },
@@ -601,9 +601,9 @@
   },
   "headers/MiniMax-M3.1-Flash.json": {
     "blocks": 120,
-    "tensors": 67221,
-    "kinds": "f14c9a16563439b1",
-    "weights": "d9a5c827b4c57721",
+    "tensors": 67744,
+    "kinds": "1be5a6c971a09ad6",
+    "weights": "4059d002e3996330",
     "plan": "194189cdc0b77f67",
     "family": "Layers"
   },
@@ -778,16 +778,16 @@
   "headers/Step-5-Preview.json": {
     "blocks": 184,
     "tensors": 2630,
-    "kinds": "c043f7328ee76181",
+    "kinds": "156f511cb7c32d7e",
     "weights": "2f0367e51f11bf02",
     "plan": "b75df4af742583e9",
     "family": "Layers"
   },
   "headers/Unlimited-OCR-2.json": {
     "blocks": 24,
-    "tensors": 2294,
-    "kinds": "b75aed19e29d2bb6",
-    "weights": "e41b28b97142ca09",
+    "tensors": 2769,
+    "kinds": "0d52fd816db531af",
+    "weights": "898ed7ae63ae2c7c",
     "plan": "d7c707b222b840d0",
     "family": "Layers"
   },
@@ -801,9 +801,9 @@
   },
   "headers/Unlimited-OCR.json": {
     "blocks": 24,
-    "tensors": 2234,
-    "kinds": "dd8fd0ef0352f1f1",
-    "weights": "7b0d083e83d428b0",
+    "tensors": 2709,
+    "kinds": "a964b28bade7cb31",
+    "weights": "6e59d7386484b9a4",
     "plan": "a2f1416501b9a517",
     "family": "Layers"
   },

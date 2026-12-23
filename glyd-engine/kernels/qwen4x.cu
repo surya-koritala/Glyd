@@ -806,10 +806,11 @@ extern "C" __global__ void __launch_bounds__(256) qx_rg_pick(const float* iq, co
 // (wq, wk [ID]) in fp32, held to +-1e4 and rounded to bf16, and turned at the row's position p by the attention's rotary in bf16 arithmetic: pair k
 // (channels k and k + ID / 2) of the first F pairs by the angle p theta^(-2k / FD) (the frequency in fp64, rounded to fp32; the angle fp32; its cos and
 // sin in fp64, rounded to bf16), each product of a value and a cos or sin rounded to bf16 and their sum rounded to bf16; the pairs from F on not turned
-// (the page's, at page 0: a cos of 1 and a sin of 0 leave a bf16 value as it is). The query into iq [n, ID] fp32; the key into the row of position p of tk (through the row's block table, ml_row_tab). A row at a negative position (a graph's padding row)
+// (the page's, at page 0: a cos of 1 and a sin of 0 leave a bf16 value as it is). With `rpos` (null: none) the rows' places in pages [n, 6] (src/vision/walk.rs):
+// the first F pairs turn by the row's place within its page, rpos[6 t], and pair F + j of the P after them by the page, rpos[6 t + 1], at PT^(-j / P). The query into iq [n, ID] fp32; the key into the row of position p of tk (through the row's block table, ml_row_tab). A row at a negative position (a graph's padding row)
 // turns nothing and writes no key. Block (row, part; part 1 the key), ID threads.
 extern "C" __global__ void qx_ds_prep(const bf16* x, int xs, const bf16* wq, const bf16* wk, double theta, int FD, int F, const int* pos, float* iq, float* tk, const int* ttab, long long tts,
-                                      int ID, float eps) {
+                                      int ID, float eps, double PT, const int* rpos) {
     const int t = blockIdx.x, hh = blockIdx.y, i = threadIdx.x, p = pos[t];
     __shared__ float nrm[1024];
     const float a = b2f(x[(size_t)t * xs + (size_t)hh * ID + i]);
@@ -818,8 +819,9 @@ extern "C" __global__ void qx_ds_prep(const bf16* x, int xs, const bf16* wq, con
     __syncthreads();
     float o = nrm[i];
     const int half = ID / 2, k = i < half ? i : i - half;
-    if (k < F && p >= 0) {
-        const float inv = (float)(1.0 / pow(theta, (double)(2 * k) / (double)FD)), ang = __fmul_rn((float)p, inv);
+    if (p >= 0 && (k < F || rpos)) {
+        const float inv = (float)(1.0 / (k < F ? pow(theta, (double)(2 * k) / (double)FD) : pow(PT, (double)(k - F) / (double)(half - F))));
+        const float ang = __fmul_rn((float)(rpos ? rpos[6 * t + (k < F ? 0 : 1)] : p), inv);
         const float c = qx_r((float)cos((double)ang)), sv = qx_r((float)sin((double)ang));
         const float mine = qx_r(__fmul_rn(nrm[i], c)), other = qx_r(__fmul_rn(nrm[i < half ? i + half : i - half], sv));
         o = qx_r(i < half ? __fsub_rn(mine, other) : __fadd_rn(mine, other));
@@ -870,10 +872,12 @@ extern "C" __global__ void qx_ds_sum(const float* tk, const int* ttab, long long
 // largest score left, the earlier block of equal ones), their prior the 1.5-entmax of their scores (z = (x - the largest) / 2; tau by the sorted values'
 // running mean and mean square), and the K best of those are read, each with the bias (ln max(prior, floor) - the mean of those logs) / sigma. The mask holds
 // the positions kp <= p within the window, and those before `prompt` of the blocks read. A padding row (a negative position), and a row whose blocks are more
-// than NB or whose positions are more than the mask's bits (neither is launched: the host refuses a context past the room), read nothing. 256 threads.
+// than NB or whose positions are more than the mask's bits (neither is launched: the host refuses a context past the room), read nothing. With `rpos` (null: none)
+// the rows' places in pages [rows, 6] (src/vision/walk.rs): the image tokens of the page row t reads are the positions rpos[6 t + 3] up to rpos[6 t + 4], side by
+// side, and where any remote block holds one of them the blocks that do are the row's remote blocks, no other scored. 256 threads.
 extern "C" __global__ void __launch_bounds__(256) qx_ds_pick(const float* iq, const float* tk, const int* ttab, long long tts, const float* sm, const int* stab, long long sts, const bf16* cls,
                                                              const int* pos, float* sc, unsigned* m, int t0, int nk, int ID, int B, int S, int K, int M, int local, int prompt, float by,
-                                                             float floor, float sigma, int NB, int W) {
+                                                             float floor, float sigma, int NB, int W, const int* rpos) {
     __shared__ float s_v[256];
     __shared__ int s_b[256];
     __shared__ float s_x[QX_DS_M];
@@ -891,12 +895,18 @@ extern "C" __global__ void __launch_bounds__(256) qx_ds_pick(const float* iq, co
     const int held = prompt / B + (prompt % B != 0);
     if (nrem > held) nrem = held;
     if (nrem < 0) nrem = 0;
+    // (of them, those that hold an image token of the row's page, where any does: from the first to the last, the tokens side by side)
+    int from = 0;
+    if (rpos && rpos[6 * t + 4] > rpos[6 * t + 3] && rpos[6 * t + 3] / B < nrem) {
+        from = rpos[6 * t + 3] / B;
+        nrem = min(nrem, (rpos[6 * t + 4] - 1) / B + 1);
+    }
     ttab = ml_row_tab(ttab, tts, t);
     stab = ml_row_tab(stab, sts, t);
     const float* q = iq + (size_t)t * ID;
     float* s = sc + (size_t)t * NB;
     const float inv = 1.f / sqrtf((float)ID);
-    for (int b = i; b < nrem; b += T) {
+    for (int b = from + i; b < nrem; b += T) {
         float d = 0.f;
         if (B * b + B <= prompt) {
             const float* k = sm + ml_place(stab, B * b + B - S) * (size_t)(ID / S);
@@ -927,12 +937,12 @@ extern "C" __global__ void __launch_bounds__(256) qx_ds_pick(const float* iq, co
         }
         s[b] = __fmul_rn(fminf(fmaxf(__fmul_rn(d, inv), -1e4f), 1e4f), by);
     }
-    const int mm = min(M, nrem);
+    const int mm = min(M, nrem - from);
     for (int r = 0; r < mm; r++) {
         __syncthreads();  // (the scores are written, and the round before's choice is out of them)
         float bv = -INFINITY;
         int bb = -1;
-        for (int b = i; b < nrem; b += T) {
+        for (int b = from + i; b < nrem; b += T) {
             const float v = s[b];
             if (bb < 0 || v > bv) {
                 if (v > -INFINITY) {

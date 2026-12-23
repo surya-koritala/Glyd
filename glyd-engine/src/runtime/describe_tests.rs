@@ -1380,10 +1380,71 @@ fn kimi_tensor(c: &serde_json::Value, name: &str) -> Option<(&'static str, Vec<u
     })
 }
 
+/// What Kimi-K3's image tower is in its releases (`describe::kimi_tower`), Kimi-K3's and Kimi-K3.1-Pro's the same: 27 layers 1,024 wide of 12 heads over
+/// 1,536 and 4,096 neurons of the tanh GELU, no bias, RMS norms at f32's epsilon (the class is built with none), patches of 14 pixels with no bias, a table
+/// of 64 x 64 places read bilinearly, and the projector: an RMS norm of the rows, a block of 2 x 2 of them through 4,096 GELU neurons into the text's 7,168,
+/// and an RMS norm at 1e-5 after. The kernels run it. A checkpoint of the text model alone has none, and another tower's settings are refused by name.
+#[test]
+fn kimi_k3s_image_tower_is_its_releases() {
+    use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerLayer, TowerMixer, TowerOut};
+    let config = |name: &str| -> serde_json::Value { serde_json::from_str(fixture(name)["config"].as_str().unwrap()).unwrap() };
+    let (cfg, newer) = (config("headers/Kimi-K3.json"), config("headers/Kimi-K3.1-Pro.json"));
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!((t.hidden, t.patches), (1024, Patches { channels: 3, patch: 14, frames: 1, merge: 2, frame_major: false, channel_last: false }));
+    assert_eq!(t.embed, PatchEmbed::LinearEdgeTable { side: 64, eps: None, class: false });
+    let mixer = TowerMixer::Slim { heads: 12, width: 1536, act: Act::GeluTanh, theta: 10_000.0 };
+    assert_eq!(t.layers, vec![TowerLayer { mixer, inter: 4096, eps: f32::EPSILON }; 27]);
+    let projector = Projector {
+        norm_eps: 0.0,
+        hidden: 4096,
+        act: Act::Gelu,
+        out: 7168,
+        bias: false,
+        merged_norm: None,
+        merging: false,
+        post_norm: None,
+        post_rms: Some(f32::EPSILON),
+        bare: true,
+        out_rms: Some(1e-5),
+    };
+    assert_eq!(t.projector, TowerOut::Mlp(projector));
+    let splice = Splice { image_token: 163_605, place: "<|media_pad|>", positions: ImagePositions::Sequence, marks: None, after_norm: false };
+    assert_eq!((t.splice, t.tiles.is_none(), t.slices.is_none(), t.crops.is_none()), (splice, true, true, true));
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    assert_eq!((roles.own.len(), roles.blocks.len()), (6, 27));
+    assert_eq!(roles.tensor(None, "out_norm").unwrap(), "mm_projector.post_norm.weight");
+    assert_eq!(roles.tensor(Some(26), "qkv").unwrap(), "vision_tower.encoder.blocks.26.wqkv.weight");
+    assert_eq!((&d.shapes["vision_tower.encoder.blocks.0.wqkv.weight"], &d.shapes["mm_projector.proj.2.weight"]), (&vec![4608, 1024], &vec![7168, 4096]));
+    let n = describe(&newer).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((&n.tower, format!("{:?}", n.vision)), (&d.tower, format!("{:?}", d.vision)));
+    // (its text model's tensors alone)
+    let text: BTreeSet<String> = d.names().into_iter().filter(|n| n.starts_with("language_model.")).collect();
+    let alone = super::describe::describe_held(&cfg, &text).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(alone.tower.is_none() && alone.vision.is_none() && alone.names().iter().all(|n| text.contains(n)));
+    let refused = |key: &str, x: serde_json::Value, want: &str| {
+        let mut c = cfg.clone();
+        c["vision_config"][key] = x;
+        let e = describe(&c).err().unwrap_or_else(|| panic!("{key}: described")).msg;
+        assert!(e.contains(want), "{key}: {e}");
+    };
+    refused("norm_type", "layernorm".into(), "norm_type");
+    refused("attn_bias", true.into(), "attn_bias");
+    refused("init_pos_emb_width", 32.into(), "init_pos_emb_width");
+    refused("merge_kernel_size", serde_json::json!([2, 1]), "merge_kernel_size");
+    refused("text_hidden_size", 4096.into(), "text_hidden_size");
+    refused("qkv_hidden_size", 1000.into(), "not a tower of this kind");
+    refused("use_deepstack", true.into(), "use_deepstack");
+    let mut c = cfg.clone();
+    c["media_placeholder_token_id"] = 163_840.into();
+    assert!(describe(&c).unwrap_err().msg.contains("one of the vocabulary's 163840"));
+}
+
 /// #333, Kimi-K3.1-Pro (released 2026-11-02; wrapper model type `kimi_k31`, text model Kimi-K3's `kimi_linear`): its released config.json describes, by its
 /// keys alone, a weight map that is its safetensors index (497,340 tensors in 96 files, 1,561,217,377,280 bytes, the index's total: its file headers recorded
-/// by ranges, no weight read). Every tensor the description reads is there at the dtype and shape the config's numbers make it, and every tensor there is read
-/// but the vision tower and its projector (168, which the language model does not run). It differs from Kimi-K3 (headers/Kimi-K3.json) in 120 tensors, the
+/// by ranges, no weight read). Every tensor the description reads is there at the dtype and shape the config's numbers make it, and every tensor there is read,
+/// the image tower's and its projector's 168 among them (`kimi_k3s_image_tower_is_its_releases`). It differs from Kimi-K3 (headers/Kimi-K3.json) in 120 tensors, the
 /// sparse indexer's five (wq_b, wk, weights_proj, a key norm's weight and bias) on each of the 24 latent attention layers, and in nothing else: the
 /// description is Kimi-K3's but for `dsa_config`, whose keys are the indexer's heads (32 of 128), keys (LayerNorm-ed, with a bias), 2,048 picks, no rotary and
 /// no shared picks.
@@ -1405,21 +1466,20 @@ fn kimi_k31_pros_weight_map_is_its_index() {
         "the index's total size (its metadata, read by a range request: the 59 MB index is over the recorder's text limit)"
     );
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
-    // (what it does not read: the vision tower's 27 blocks of six tensors and its three, and the projector's three)
+    // (nothing left: the text model's, and the image tower's 27 blocks of six tensors and its three, and the projector's three)
     let names = d.names();
     let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
-    assert_eq!(left.len(), 27 * 6 + 3 + 3);
-    assert!(
-        left.iter().all(|n| n.starts_with("vision_tower.") || n.starts_with("mm_projector.")),
-        "{:?}",
-        left.iter().find(|n| !n.starts_with("vision_tower."))
-    );
-    assert_eq!((names.len(), d.mtp_layers, d.scales.len()), (497_172, 0, 92 * 896 * 3));
+    assert!(left.is_empty() && d.unread.is_empty(), "{left:?}, {:?}", d.unread);
+    let seeing = names.iter().filter(|n| n.starts_with("vision_tower.") || n.starts_with("mm_projector.")).count();
+    assert_eq!((names.len(), seeing, d.mtp_layers, d.scales.len()), (497_340, 27 * 6 + 3 + 3, 0, 92 * 896 * 3));
     // (every tensor read at its dtype and shape: the config's numbers, and the description's where it says them)
     for n in &names {
         let (dtype, shape, _) = &t[n];
-        let want = kimi_tensor(&cfg, n).unwrap_or_else(|| panic!("{n}: no tensor of the layout has this name"));
-        assert_eq!((dtype.as_str(), shape), (want.0, &want.1), "{n}");
+        match kimi_tensor(&cfg, n) {
+            Some(want) => assert_eq!((dtype.as_str(), shape), (want.0, &want.1), "{n}"),
+            // (the image tower's: bf16, its shape the description's below)
+            None => assert!(!n.starts_with("language_model.") && dtype == "BF16" && d.shapes.contains_key(n), "{n}: no tensor of the layout has this name"),
+        }
         // (a routed expert's matrix: its codes two to a byte, `[rows, cols / 2]`)
         if let Some(s) = d.shapes.get(n) {
             let stored = if d.scales.contains_key(n) { vec![s[0], s[1] / 2] } else { s.clone() };
@@ -4241,7 +4301,8 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
             merging: false,
             post_norm: None,
             post_rms: None,
-            bare: false
+            bare: false,
+            out_rms: None,
         })
     );
     assert!(t.tiles.is_none());
@@ -5633,6 +5694,7 @@ fn mistral_larges_vision_tower_is_described_from_its_config() {
         post_norm: None,
         post_rms: None,
         bare: false,
+        out_rms: None,
     };
     assert_eq!(t.projector, TowerOut::Mlp(proj));
     assert_eq!(
@@ -5988,7 +6050,7 @@ fn mistral_large_on_the_reference_steps_as_it_prompts_and_reads_each_of_its_form
 /// indexer: 4 index heads of 128, one a key head, keeping 16 blocks of 128 positions, the query's own among them. The first three layers a dense MLP of
 /// 12,288, the other 57 a mixture of 128 experts of 3,072 with one shared expert, 4 a token by the sigmoid with a choice bias, their sum doubled; the
 /// gpt-oss SwiGLU at 1.702 and a limit of 7 everywhere. The products FP8 with a byte's scale a run of 32, the experts NVFP4 with their runs' scales and
-/// the scales' own scale, the routers fp32; the vision tower, its projectors and the experts' input scales are left unread, and the checkpoint is read whole.
+/// the scales' own scale, the routers fp32; the image tower as the release has it; the experts' input scales are left unread, and the checkpoint is read whole.
 #[test]
 fn minimax_m3_1_flash_describes_its_sparse_attention_its_experts_and_its_stored_formats() {
     use super::kinds::{Act, Body, Clamp, Ffn, IndexForm, Mixer, Norm, Rope, RouterScore};
@@ -6079,7 +6141,8 @@ fn minimax_m3_1_flash_describes_its_sparse_attention_its_experts_and_its_stored_
             (_, None) if scale_names.contains(&n) => {}
             (_, None) => {
                 let router = n.ends_with("block_sparse_moe.gate.weight") || n.ends_with("e_score_correction_bias");
-                assert_eq!(dtype, if router { "F32" } else { "BF16" }, "{n} with no scales named");
+                let patches = n == "vision_tower.vision_model.embeddings.patch_embedding.weight";
+                assert_eq!(dtype, if router || patches { "F32" } else { "BF16" }, "{n} with no scales named");
                 assert_eq!(d.shapes.get(&n), Some(shape), "{n}");
                 plain += 1;
             }
@@ -6087,8 +6150,8 @@ fn minimax_m3_1_flash_describes_its_sparse_attention_its_experts_and_its_stored_
         }
     }
     // (60 layers of q, k, v, o and the indexer's two products, three dense MLPs and 57 shared experts of three matrices; 57 layers of 128 experts of three;
-    // 60 layers of two norms and four head norms, 57 routers and their biases, the embedding, the last norm and the head)
-    assert_eq!((fp8, fp4, plain), (60 * 6 + 3 * 3 + 57 * 3, 57 * 128 * 3, 60 * 6 + 57 * 2 + 3));
+    // 60 layers of two norms and four head norms, 57 routers and their biases, the embedding, the last norm and the head, and the vision tower's 523 tensors)
+    assert_eq!((fp8, fp4, plain), (60 * 6 + 3 * 3 + 57 * 3, 57 * 128 * 3, 60 * 6 + 57 * 2 + 3 + 523));
     let l = "language_model.model.layers.59";
     assert_eq!(d.shapes[&format!("{l}.self_attn.index_q_proj.weight")], [4 * 128, 6144]);
     assert_eq!(d.shapes[&format!("{l}.self_attn.index_k_proj.weight")], [128, 6144]);
@@ -6098,13 +6161,57 @@ fn minimax_m3_1_flash_describes_its_sparse_attention_its_experts_and_its_stored_
         format!("{l}.block_sparse_moe.shared_experts.up_proj.weight_scale_inv")
     );
     assert!(!d.scales.contains_key(&format!("{l}.block_sparse_moe.gate.weight")) && !d.scales.contains_key("language_model.lm_head.weight"));
-    // (left unread: the vision tower and its projectors, and each expert matrix's input scale)
-    assert_eq!(d.unread, ["vision_tower.", "multi_modal_projector.", "patch_merge_mlp.", "*.input_global_scale"]);
+    // (left unread: each expert matrix's input scale)
+    assert_eq!(d.unread, ["*.input_global_scale"]);
     assert_eq!(have.iter().filter(|n| n.ends_with(".input_global_scale")).count(), 57 * 128 * 3);
-    assert!(["vision_tower.", "multi_modal_projector.", "patch_merge_mlp."].iter().all(|p| have.iter().any(|n| n.starts_with(p))));
-    assert!(!d.names().iter().any(|n| n.ends_with(".input_global_scale") || !n.starts_with("language_model.")));
-    assert_eq!((have.len(), d.names().len()), (89_632, 67_221));
+    let seeing = d.names().iter().filter(|n| !n.starts_with("language_model.")).count();
+    assert!(!d.names().iter().any(|n| n.ends_with(".input_global_scale")));
+    assert_eq!((have.len(), d.names().len(), seeing), (89_632, 67_221 + 523, 11 + 32 * 16));
+    minimax_tower_is(&d);
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+}
+
+/// What MiniMax-M3.1's image tower is in its release (`describe::minimax_tower`): 32 layers 1,280 wide of 16 heads and 5,120 neurons of the exact GELU,
+/// LayerNorms at 1e-5, patches of 14 pixels two frames deep with a LayerNorm before the layers and none after, the rotary of three axes (frame, row,
+/// column), each row through 6,144 GELU neurons and then a block of 2 x 2 of them through 6,144 more. The kernels run it. A checkpoint of the text model
+/// alone has none, and another tower's settings are refused by name.
+fn minimax_tower_is(d: &super::describe::Described) {
+    use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Splice, TowerLayer, TowerMixer, TowerOut, Twofold};
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!((t.hidden, t.patches), (1280, Patches { channels: 3, patch: 14, frames: 2, merge: 2, frame_major: false, channel_last: false }));
+    assert_eq!(t.embed, PatchEmbed::LinearNorm { eps: 1e-5 });
+    let mixer = TowerMixer::Triaxial { heads: 16, act: Act::Gelu, theta: 10_000.0 };
+    assert_eq!(t.layers, vec![TowerLayer { mixer, inter: 5120, eps: 1e-5 }; 32]);
+    assert_eq!(t.projector, TowerOut::Twofold(Twofold { hidden: 6144, act: Act::Gelu, out: 6144 }));
+    let place = "]<]start of image[>[]<]image[>[]<]end of image[>[";
+    assert_eq!(t.splice, Splice { image_token: 200_025, place, positions: ImagePositions::Sequence, marks: None, after_norm: false });
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    assert_eq!((roles.own.len(), roles.blocks.len()), (11, 32));
+    assert_eq!(roles.tensor(None, "each_down_bias").unwrap(), "multi_modal_projector.linear_2.bias");
+    assert_eq!(roles.tensor(Some(31), "o").unwrap(), "vision_tower.vision_model.encoder.layers.31.self_attn.out_proj.weight");
+    assert_eq!(d.shapes["patch_merge_mlp.linear_1.weight"], [6144, 4 * 6144]);
+    let cfg: serde_json::Value = serde_json::from_str(fixture("headers/MiniMax-M3.1-Flash.json")["config"].as_str().unwrap()).unwrap();
+    let text: BTreeSet<String> = d.names().into_iter().filter(|n| n.starts_with("language_model.")).collect();
+    let alone = super::describe::describe_held(&cfg, &text).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(alone.tower.is_none() && alone.vision.is_none() && alone.names().iter().all(|n| text.contains(n)));
+    let refused = |at: &str, key: &str, x: serde_json::Value, want: &str| {
+        let mut c = cfg.clone();
+        match at {
+            "" => c[key] = x,
+            _ => c[at][key] = x,
+        }
+        let e = describe(&c).err().unwrap_or_else(|| panic!("{key}: described")).msg;
+        assert!(e.contains(want), "{key}: {e}");
+    };
+    refused("vision_config", "rope_mode", "2d".into(), "rope_mode");
+    refused("vision_config", "num_channels", 1.into(), "patches of 14 pixels of 1 channels");
+    refused("vision_config", "use_cls", true.into(), "use_cls");
+    refused("", "vision_feature_layer", (-2).into(), "vision_feature_layer");
+    refused("", "projector_hidden_act", "silu".into(), "take GELUs");
+    refused("", "image_token_index", 200_064.into(), "one of the vocabulary's 200064");
+    let blocks = serde_json::json!({"image_token_compression_method": "patch_merge", "spatial_merge_size": 4, "temporal_patch_size": 2});
+    refused("", "img_token_compression_config", blocks, "blocks of 4 and 2 frames, where vision_config says 2 and 2");
 }
 
 /// A small config of the MiniMax M3 layout with `keys` over its text model's (a key `sparse`: over its `sparse_attention_config`'s; `top`: over the
@@ -7384,6 +7491,7 @@ fn cosmos_tower_is(d: &super::describe::Described, at: &str) {
         post_norm: Some(1e-6),
         post_rms: None,
         bare: false,
+        out_rms: None,
     };
     assert_eq!(t.projector, TowerOut::Mlp(p), "{at}");
     let place = "<|vision_start|><|image_pad|><|vision_end|>";
@@ -8283,7 +8391,7 @@ fn inkling2_tower_is(d: &super::describe::Described, out: usize) {
     use super::kinds::{Act, Angles, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerLayer, TowerMixer, TowerOut};
     let t = d.tower.as_ref().expect("no tower");
     assert_eq!((t.hidden, t.patches), (1024, Patches { channels: 3, patch: 20, frames: 1, merge: 2, frame_major: false, channel_last: true }));
-    assert_eq!(t.embed, PatchEmbed::LinearEdgeTable { side: 32, eps: 1e-5, class: true });
+    assert_eq!(t.embed, PatchEmbed::LinearEdgeTable { side: 32, eps: Some(1e-5), class: true });
     let mixer = TowerMixer::Scaled { heads: 16, act: Act::Gelu, theta: 10_000.0, first: 1, angles: Angles::Exact };
     assert_eq!(t.layers, vec![TowerLayer { mixer, inter: 4096, eps: 1e-5 }; 23]);
     let p = Projector {
@@ -8297,6 +8405,7 @@ fn inkling2_tower_is(d: &super::describe::Described, out: usize) {
         post_norm: None,
         post_rms: None,
         bare: true,
+        out_rms: None,
     };
     assert_eq!(t.projector, TowerOut::Mlp(p));
     let place = super::describe::INKLING2_IMAGE_PLACE;
@@ -9570,7 +9679,8 @@ fn minicpm_v_describes_its_tower_of_slices() {
             merging: false,
             post_norm: None,
             post_rms: None,
-            bare: false
+            bare: false,
+            out_rms: None,
         })
     );
     assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Canvas, marks: None, after_norm: false });
@@ -9648,7 +9758,8 @@ fn minicpm_ocr_describes_its_tower_of_slices_without_the_window_merge() {
             merging: false,
             post_norm: None,
             post_rms: None,
-            bare: false
+            bare: false,
+            out_rms: None,
         })
     );
     assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Sequence, marks: None, after_norm: false });
@@ -9685,11 +9796,12 @@ fn minicpm_ocr_describes_its_tower_of_slices_without_the_window_merge() {
 /// release's names (`model.`, the head `lm_head`): 10 heads of 128 over 10 key heads, no norms on the queries and keys, the rotary over the whole head
 /// in halves at base 10,000 with no scaling (the config says neither: the class's), the scores x 1 / sqrt(128), and on every layer a window of 128
 /// positions that keeps the prompt; the first layer's feed-forward the gated SiLU MLP of 6,848, the other eleven 64 experts of 896, 6 a token by the
-/// softmax of their logits with no choice bias, not divided by their sum and not scaled, beside the two shared experts as one MLP of 1,792. Every
-/// tensor read is the checkpoint's at its shape; the rest are the SAM and CLIP encoders', the projector's and the two vectors', left by name. The
-/// release's `model.safetensors` is a second copy of its one shard and is not in the record's table (`hub::second_copy`).
+/// softmax of their logits with no choice bias, not divided by their sum and not scaled, beside the two shared experts as one MLP of 1,792; and its two
+/// towers and what follows them (`unlimited_ocr_tower_is`). Every tensor read is the checkpoint's at its shape; the one left is CLIP's own patch
+/// product, which no reader runs. The release's `model.safetensors` is a second copy of its one shard and is not in the record's table
+/// (`hub::second_copy`).
 #[test]
-fn unlimited_ocr_describes_its_text_model_and_leaves_its_towers() {
+fn unlimited_ocr_describes_its_text_model_and_its_towers() {
     use super::kinds::{Act, Body, Ffn, Mixer, Residual, RopeScaling, RopeStyle, RouterScore};
     let h = fixture("headers/Unlimited-OCR.json");
     let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
@@ -9739,15 +9851,36 @@ fn unlimited_ocr_describes_its_text_model_and_leaves_its_towers() {
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     // (the embedding, the final norm and the head; six tensors a layer's attention and norms; the first layer's MLP; a router, a shared MLP and 64
-    // experts of three matrices in each of the others)
-    assert_eq!((read.len(), have.len()), (3 + 12 * 6 + 3 + 11 * (1 + 3 + 64 * 3), 2710));
+    // experts of three matrices in each of the others; the towers')
+    assert_eq!((read.len(), have.len()), (3 + 12 * 6 + 3 + 11 * (1 + 3 + 64 * 3) + UNLIMITED_TOWER_TENSORS, 2710));
     assert_eq!(d.shapes["model.layers.0.mlp.gate_proj.weight"], vec![6848, 1280]);
     assert_eq!(d.shapes["model.layers.11.mlp.shared_experts.down_proj.weight"], vec![1280, 1792]);
     assert_eq!(d.shapes["model.layers.1.mlp.gate.weight"], vec![64, 1280]);
     let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
-    let parts = ["model.sam_model.", "model.vision_model.", "model.projector.", "model.image_newline", "model.view_seperator"];
-    assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p))), "{left:?}");
-    assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [179, 293, 2, 1, 1]);
+    assert_eq!(left, ["model.vision_model.embeddings.patch_embedding.weight"]);
+    unlimited_ocr_tower_is(&d, 32, false);
+    // (a checkpoint of the text model's tensors alone, the wrapper's config: no tower, its names left)
+    let m = crate::runtime::config::ModelConfig::from_value(&cfg).unwrap();
+    let text: BTreeSet<String> = have.iter().filter(|n| !UNLIMITED_TOWER_PARTS.iter().any(|p| n.starts_with(p))).cloned().collect();
+    let bare = super::describe::describe_config_in(&m, Some(&text)).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(bare.tower.is_none() && bare.vision.is_none() && bare.unread.contains(&"model.sam_model.".to_string()));
+    // (a tower of another kind is refused in words)
+    for (at, v, want) in [
+        ("/vision_config/model_name", serde_json::json!("other"), "model_name"),
+        ("/vision_config/image_size", serde_json::json!(1000), "image_size 1000"),
+        ("/vision_config/width/sam_vit_b/global_attn_indexes", serde_json::json!([2, 5, 8]), "whole at [2, 5, 8]"),
+        ("/vision_config/width/sam_vit_b/downsample_channels", serde_json::json!([512]), "two convolutions' channels"),
+        ("/vision_config/width/clip-l-14-224/heads", serde_json::json!(15), "15 heads over 1024"),
+        ("/projector_config/projector_type", serde_json::json!("downsample_mlp_gelu"), "projector_type"),
+        ("/projector_config/input_dim", serde_json::json!(1024), "input_dim"),
+        ("/tile_tag", serde_json::json!("1D"), "tile_tag"),
+        ("/global_view_pos", serde_json::json!("tail"), "global_view_pos"),
+    ] {
+        let mut c = cfg.clone();
+        *c.pointer_mut(at).unwrap_or_else(|| panic!("{at}")) = v;
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(want), "{at}: {e}");
+    }
     // (the record: the two files the Hub lists, one tensor table)
     let listed: Vec<&str> = h["listed_safetensors"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
     assert_eq!(listed, ["model-00001-of-000001.safetensors", "model.safetensors"]);
@@ -9881,10 +10014,39 @@ fn unlimited_ocr_refuses_what_it_does_not_take_by_name() {
     assert!(describe(&nested).unwrap_err().msg.contains("language_config and at the top"));
 }
 
+/// The tensors of Unlimited OCR's towers and what follows them that are read: 19 of their own, 14 of each of the first tower's 12 layers and 12 of each of
+/// the second's 24.
+const UNLIMITED_TOWER_TENSORS: usize = 19 + 12 * 14 + 24 * 12;
+const UNLIMITED_TOWER_PARTS: [&str; 5] = ["model.sam_model.", "model.vision_model.", "model.projector.", "model.image_newline", "model.view_seperator"];
+
+/// What Unlimited OCR's image towers are in its releases (`describe::unlimited_ocr_tower`): a tower of 12 layers 768 wide of 12 heads over windows of 14
+/// patches of 16 pixels, every third over the whole square, brought down to 1,024 channels; 24 layers 1,024 wide of 16 heads and 4,096 neurons of quick
+/// GELU after it, with CLIP's table of 16 x 16 places; both towers' rows side by side through one product into the text's 1,280; an overview of 1,024
+/// pixels and up to `most` crops of 640, of every image of a prompt (`each`) or of one alone. The kernels run it.
+fn unlimited_ocr_tower_is(d: &super::describe::Described, most: usize, each: bool) {
+    use super::kinds::{Act, Beside, DeepStem, PatchEmbed, TowerLayer, TowerMixer, TowerOut, Views};
+    let t = d.tower.as_ref().expect("no tower");
+    let stem =
+        DeepStem { hidden: 768, layers: 12, heads: 12, inter: 3072, window: 14, every: 3, neck: 256, mid: 512, side: 64, eps: 1e-6, table: 16, pre_eps: 1e-5 };
+    assert_eq!((t.hidden, t.patches.patch, t.embed), (1024, 16, PatchEmbed::Deep(stem)));
+    assert_eq!(t.layers, vec![TowerLayer { mixer: TowerMixer::Plain { heads: 16, act: Act::QuickGelu }, inter: 4096, eps: 1e-5 }; 24]);
+    assert_eq!((&t.projector, t.views), (&TowerOut::Beside(Beside { out: 1280 }), Some(Views { whole: 1024, side: 640, most, each })));
+    let (place, positions) = match each {
+        true => ("<PAGE><image>", super::kinds::ImagePositions::Pages { marker: 128_827 }),
+        false => ("<image>", super::kinds::ImagePositions::Sequence),
+    };
+    assert_eq!((t.splice.image_token, t.splice.place, t.splice.positions), (128_815, place, positions));
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    assert_eq!((roles.own.len(), roles.blocks.len()), (19 + 12 * 14, 24));
+    assert_eq!(roles.tensor(None, "stem.11.rel_w").unwrap(), "model.sam_model.blocks.11.attn.rel_pos_w");
+    assert_eq!(roles.tensor(Some(23), "qkv_bias").unwrap(), "model.vision_model.transformer.layers.23.self_attn.qkv_proj.bias");
+}
+
 /// Unlimited OCR re-saved by transformers' own class (`JW-Hubs/Unlimited-OCR-W4A16-GPTQ`, 2026-10-20: its text model `unlimited_ocr_text` in `text_config`,
 /// its matrices GPTQ INT4 in groups of 32, decoded to 16 bits at load) describes as the original release does, its layers and names the same: the
 /// keys transformers' class writes (`head_dim`, `mlp_bias`, `rope_parameters`, `layer_types`, `mlp_layer_types`) are read and held to the rest (#549).
-/// It was refused for keeping its text model in `text_config`.
+/// It was refused for keeping its text model in `text_config`. Its towers, under that class's names, are left.
 #[test]
 fn unlimited_ocr_as_transformers_class_saves_it_describes_as_the_release() {
     let quantized = fixture("headers/Unlimited-OCR-W4A16-GPTQ.json");
@@ -9896,7 +10058,9 @@ fn unlimited_ocr_as_transformers_class_saves_it_describes_as_the_release() {
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     let release = fixture("headers/Unlimited-OCR.json");
     let r = describe(&serde_json::from_str(release["config"].as_str().unwrap()).unwrap()).unwrap();
-    assert_eq!((format!("{:?}", d.desc), d.names()), (format!("{:?}", r.desc), r.names()));
+    let text = |d: &super::describe::Described| d.names().into_iter().filter(|n| !UNLIMITED_TOWER_PARTS.iter().any(|p| n.starts_with(p))).collect::<Vec<_>>();
+    assert_eq!((format!("{:?}", d.desc), text(&d)), (format!("{:?}", r.desc), text(&r)));
+    assert!(d.tower.is_none() && r.tower.is_some());
     // (a key of the class that says another model than the keys around it is refused by name)
     let text: serde_json::Value = serde_json::from_str(quantized["config"].as_str().unwrap()).unwrap();
     for (key, v, words) in [
@@ -9920,10 +10084,10 @@ fn unlimited_ocr_as_transformers_class_saves_it_describes_as_the_release() {
 /// config's `rope_theta` 500,000 and its YaRN scaling are read by no attention); a router of one head of 128 a layer, normed by one plus a weight at
 /// 1e-6, reading 12 remote blocks of the 16 best, its scale 128 and its floor 1e-4 in every layer, sigma 1, one page pair at base 256 folded modulo
 /// 2, the remote blocks an image's of the query's page where any is. The feed-forwards are the first release's. Every tensor read is the
-/// checkpoint's at its shape: the first release's and five of the router's a layer. Left by name: the towers, and a layer's four tensors of the
-/// earlier indexer the readers drop. The dense lowering takes it; any other names DASH as the part it lacks.
+/// checkpoint's at its shape: the first release's, its towers' too, and five of the router's a layer. Left by name: two of CLIP's own that no reader
+/// runs, and a layer's four tensors of the earlier indexer the readers drop. The dense lowering takes it; any other names DASH as the part it lacks.
 #[test]
-fn unlimited_ocr_2_describes_its_dash_attention_and_leaves_its_towers() {
+fn unlimited_ocr_2_describes_its_dash_attention_and_its_towers() {
     use super::kinds::{Body, Dash, Ffn, IndexForm, Mixer, Norm, PageAxis, RopeScaling, RopeStyle};
     let h = fixture("headers/Unlimited-OCR-2.json");
     let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
@@ -9977,17 +10141,17 @@ fn unlimited_ocr_2_describes_its_dash_attention_and_leaves_its_towers() {
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     // (the first release's tensors, and five of the router's a layer)
-    assert_eq!((read.len(), have.len()), (3 + 12 * 6 + 3 + 11 * (1 + 3 + 64 * 3) + 12 * 5, 2819));
+    assert_eq!((read.len(), have.len()), (3 + 12 * 6 + 3 + 11 * (1 + 3 + 64 * 3) + 12 * 5 + UNLIMITED_TOWER_TENSORS, 2819));
     assert_eq!(d.shapes["model.layers.0.self_attn.dash_router.q_proj.weight"], vec![128, 1280]);
     assert_eq!(d.shapes["model.layers.11.self_attn.dash_router.k_proj.weight"], vec![128, 1280]);
     for part in ["q_norm.weight", "k_norm.weight", "head_cls"] {
         assert_eq!(d.shapes[&format!("model.layers.5.self_attn.dash_router.{part}")], vec![128], "{part}");
     }
     let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
-    let parts = ["model.sam_model.", "model.vision_model.", "model.projector.", "model.image_newline", "model.view_seperator"];
     let earlier = |n: &str| ["q_proj", "k_proj", "q_norm", "k_norm"].iter().any(|p| n.ends_with(&format!(".self_attn.indexer.{p}.weight")));
-    assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p)) || earlier(n)), "{left:?}");
-    assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [179, 294, 2, 1, 1]);
+    let clip: Vec<&str> = left.iter().map(|n| n.as_str()).filter(|n| !earlier(n)).collect();
+    assert_eq!(clip, ["model.vision_model.embeddings.patch_embedding.weight", "model.vision_model.embeddings.position_ids"]);
+    unlimited_ocr_tower_is(&d, 16, true);
     assert_eq!(left.iter().filter(|n| earlier(n)).count(), 12 * 4);
     // (its type is the described layers' row's: the dense lowering runs it, and every other refuses it by DASH's name; `plan.rs` holds what `fit` says)
     assert_eq!(crate::runtime::config::ModelConfig::from_value(&cfg).unwrap().family(), Some(crate::support::Family::Layers));
@@ -10302,7 +10466,7 @@ fn step5_tower_is(d: &super::describe::Described) {
     use super::kinds::{Act, Angles, Convs, Crops, ImagePositions, PatchEmbed, Patches, Splice, TowerLayer, TowerMixer, TowerOut};
     let t = d.tower.as_ref().expect("no tower");
     assert_eq!((t.hidden, t.patches), (1536, Patches { channels: 3, patch: 14, frames: 1, merge: 4, frame_major: false, channel_last: false }));
-    assert_eq!(t.embed, PatchEmbed::LinearEdgeTable { side: 52, eps: 1e-5, class: false });
+    assert_eq!(t.embed, PatchEmbed::LinearEdgeTable { side: 52, eps: Some(1e-5), class: false });
     let mixer = TowerMixer::Scaled { heads: 16, act: Act::QuickGelu, theta: 10_000.0, first: 0, angles: Angles::Rounded };
     assert_eq!(t.layers, vec![TowerLayer { mixer, inter: 8960, eps: 1e-5 }; 47]);
     assert_eq!(t.projector, TowerOut::Convs(Convs { mid: 3072, wide: 6144, out: 4096 }));
