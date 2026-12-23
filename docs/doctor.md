@@ -27,7 +27,7 @@ glyd engine 0.36.1
   GPU           NVIDIA GeForce RTX 4080 SUPER (compute capability 8.9), 15.0 GiB free of 16.0 GiB; the driver runs CUDA 13.0
   driver        CUDA 13.0, the engine needs CUDA 13.0 (driver 580 or newer)
   kernels       cuda13-ada, worth 105 here, loaded and run; after it cuda12-ada 100, cuda13-ampere 61, cuda12-ampere 56, cuda13-newer 15, cuda12-newer 10
-  layout        mma (the default here: Ada: mma, the smallest layout, is as fast as mma12 (measured)); --layout mma12 for the other
+  layout        mma for dense models at penguin (the default here: Ada: mma, the smallest layout, is as fast as mma12 (measured)); --layout mma12 for the other
   GPU library   none: the engine runs its own kernels
   cuBLAS        found (/usr/lib/libcublas.so.13): long prompts run through it
   backend CUDA  detected (driver CUDA 13.0), accepted

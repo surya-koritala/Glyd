@@ -277,6 +277,8 @@ fn gpus_pick(a: &Args) -> Done<(Gpu, Vec<Gpu>)> {
         let (what, fix) = machine::too_old(&g.name, g.cc);
         return Err(Refusal::unsupported(what, fix));
     }
+    // (a package of kernels asked for by name that does not run here: said before a plan or a download, not once the model is loading)
+    crate::backend::named_runs(g.ordinal).map_err(|e| Refusal::unsupported(e.msg, "glyd backend list shows the packages and what each is worth here"))?;
     crate::kept::room(a, &mut g, &mut all)?;
     Ok((g, all))
 }
@@ -2701,7 +2703,7 @@ fn weights_said(loaded: u64, planned: u64) -> String {
     }
 }
 
-/// The glyd-v7 directory of MODEL at `layout` that needs no packing here, or None (said in a line where the Hub has none): the pack in the cache, else the pre-packed repo (`packed_repo`) in the Hub cache or downloaded.
+/// The glyd-v7 directory of MODEL at `layout` that needs no packing here, or None (said in a line where the Hub has none and the release is not here either): the pack in the cache, else the pre-packed repo (`packed_repo`) in the Hub cache or downloaded.
 /// A local directory, and a pre-packed repo given by its own name, are not looked up.
 fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<PathBuf>> {
     if Path::new(model).join("config.json").exists() || levels::repo_level(model).is_some() {
@@ -2723,7 +2725,10 @@ fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<Path
         return Ok(Some(d));
     }
     let Some((hub, remote, wanted)) = store::hub_plan_packed(&repo, level, ui)? else {
-        ui.borrow_mut().line(&no_pre_packed(&said_name(model), level));
+        // (said where the release itself is still to be downloaded, which it explains; one that is here is packed or read next, and that line says so)
+        if Source::find(model).is_err() {
+            ui.borrow_mut().line(&no_pre_packed(&said_name(model), level));
+        }
         return Ok(None);
     };
     store::download(&hub, &remote, &wanted, &repo, ui)?;

@@ -1,0 +1,2 @@
+- `GLYD_BACKEND=NAME` with a package of kernels that does not run on this computer's GPU is refused before a model is planned or downloaded; it was refused once the plan was printed.
+- `glyd run` says that there is no pre-packed download only where the model is still to be downloaded; it said so of one already on the computer too. `glyd doctor` says which models its layout line is about.
