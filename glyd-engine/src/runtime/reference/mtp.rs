@@ -280,7 +280,8 @@ mod tests {
     /// `block` tokens from main_x of 2 target layers; a Markov rank of 4, and a confidence head.
     fn head(block: usize) -> RefDSpark {
         let s = StreamsP { streams: 2, sinkhorn_iters: 20, eps: 1e-6, norm_eps: 1e-6, rounding: Rounding::F32, lagged: true, eps_outside: false, apart: None };
-        let rope = Rope { theta: 10000.0, dim: 4, freqs: 2, freq_dim: 4, style: RopeStyle::Interleaved, scaling: RopeScaling::None, mrope: None };
+        let rope =
+            Rope { theta: 10000.0, dim: 4, freqs: 2, freq_dim: 4, style: RopeStyle::Interleaved, scaling: RopeScaling::None, mrope: None, alternate: false };
         let c = Comp {
             heads: 2,
             head_dim: 8,

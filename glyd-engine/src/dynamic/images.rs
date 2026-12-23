@@ -1,8 +1,8 @@
 //! The executor's input stage of images, for a description with a vision tower (`runtime::kinds::VisionDesc`; src/vision.rs, whatever the family): each
 //! sequence's images (`set`) run through the tower when a pass first reads their rows, the tower's rows written over their tokens' embedding rows in X
 //! (`Dyn::stage_images`), and every row of the sequence turned by its M-RoPE position (`vision::positions`, transformers' `get_rope_index`): text from position p
-//! takes (p, p, p), an image's tokens (p, p + row, p + column), the text after it p + the larger of the image's rows and columns, the rows past the prompt
-//! going on from its last position. A pass's rows' positions are given to the kernels that turn rows by their position (the attention's preparation, the
+//! takes (p, p, p), an image's tokens (p, p + row, p + column), the text after it p + the larger of the image's rows and columns (or Ling 3's, about the
+//! image's own position: `kinds::VisionDesc::centred`), the rows past the prompt going on from its last position. A pass's rows' positions are given to the kernels that turn rows by their position (the attention's preparation, the
 //! mean-pooled indexer's queries and pools: `Dyn::rope3`): [rows, 6] i32, a row's (t, h, w) and its pool's first token's (the pool's key turns by it), each
 //! rotary angle taking its row of the plain table from the position its section turns by (`kinds::Rope::mrope_axis`): the release's engine's own rows
 //! (`vision::rope_rows`, which it wrote into per-sequence tables), bit for bit. A tower of stages (`kinds::TowerDesc`, src/tower.rs) whose rows take their
@@ -31,7 +31,7 @@ pub struct Images {
     pub prep: Prep,
     /// The rows turn by M-RoPE positions (the Qwen-VL tower's); else each by its place in the sequence, as with no image.
     mrope: bool,
-    /// Two bits an angle of the rotary: the position (0 t, 1 h, 2 w) its section turns by.
+    /// The sections of the rotary for the kernels (`mrope_axes`): the position (0 t, 1 h, 2 w) each angle turns by.
     axes: u64,
     /// The mean-pooled indexer's pools' tokens (1: no such indexer): a pool's key turns by its first token's position.
     block: usize,
@@ -73,8 +73,8 @@ pub(super) struct Deep {
 }
 
 struct SeqImages {
-    pos: Vec<[u32; 3]>,
-    next: u32,
+    pos: Vec<[i32; 3]>,
+    next: i32,
     images: Vec<Seen>,
 }
 
@@ -113,9 +113,13 @@ impl AnyTower {
 /// set before a model is loaded.
 pub static MAX_PIXELS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
-/// The M-RoPE map of the text's rotary for the kernels (two bits an angle: the position its section turns by), for a model whose images' tokens
+/// The map's top bit: the sections alternate (`kinds::Rope::alternate`, Ling 3's), its low 16 bits then the angles that turn by a row or a column.
+const ALTERNATE: u64 = 1 << 63;
+
+/// The M-RoPE map of the text's rotary for the kernels (its sections' limits, 16 bits each, or `ALTERNATE`'s), for a model whose images' tokens
 /// take three positions: every attention's rotary the same M-RoPE of at most `MOST_ANGLES` angles, the executor's tables of as many; else refused
-/// in words.
+/// in words. Positions about the image's own (`kinds::VisionDesc::centred`) are below 0 near a prompt's start, which the latent attention's rotary
+/// alone turns by (kernels/mla.cu `mla_rope`): any other beside them is refused.
 fn mrope_axes(k: &crate::runtime::describe::Described, d: &ModelDesc, label: &str) -> Result<u64> {
     let ropes: Vec<&crate::runtime::kinds::Rope> = k
         .desc
@@ -133,15 +137,29 @@ fn mrope_axes(k: &crate::runtime::describe::Described, d: &ModelDesc, label: &st
     if ropes.iter().any(|r| *r != rope) || rope.mrope.is_none() || pairs > MOST_ANGLES || d.ropes.iter().any(|r| r.pairs != pairs) {
         return err(format!("{label}: a vision tower with rotaries of {ropes:?}: the executor's images take one M-RoPE of at most {MOST_ANGLES} angles"));
     }
-    // (the sections' limits, which give each angle's position as `kinds::Rope::mrope_axis` does: interleaved)
-    let [_, h, w] = rope.mrope.unwrap_or_default();
-    let map = (3 * h as u64).min(0xffff) | ((3 * w as u64).min(0xffff) << 16);
+    let latent = |b: &crate::runtime::kinds::Block| !matches!(&b.body, crate::runtime::kinds::Body::Mixer(crate::runtime::kinds::Mixer::Attention(_)));
+    if k.desc.vision.as_ref().is_some_and(|v| v.centred) && !k.desc.blocks.iter().all(latent) {
+        return err(format!("{label}: a vision tower whose tokens' positions are about the image's own beside an attention that is not a latent one"));
+    }
+    let map = sections_map(rope);
     debug_assert!((0..pairs).all(|i| rope.mrope_axis(i) == mrope_ax(map, i)));
     Ok(map)
 }
 
+/// The map of `rope`'s sections (`mrope_axes`): the limits that give each angle's position as `kinds::Rope::mrope_axis` does.
+fn sections_map(rope: &crate::runtime::kinds::Rope) -> u64 {
+    let [_, h, w] = rope.mrope.unwrap_or_default();
+    match rope.alternate {
+        true => ALTERNATE | ((h + w) as u64).min(0xffff),
+        false => (3 * h as u64).min(0xffff) | ((3 * w as u64).min(0xffff) << 16),
+    }
+}
+
 /// The position angle `k` turns by under the map `mrope_axes` makes (kernels/attn.cu `mrope_ax`, the kernels' reading of it).
 fn mrope_ax(map: u64, k: usize) -> usize {
+    if map & ALTERNATE != 0 {
+        return if (k as u64) < (map & 0xffff) { 1 + k % 2 } else { 0 };
+    }
     match k % 3 {
         1 if (k as u64) < (map & 0xffff) => 1,
         2 if (k as u64) < ((map >> 16) & 0xffff) => 2,
@@ -342,9 +360,10 @@ impl Images {
         let (pos, next) = match (self.mrope, &self.prep.slices) {
             (true, Some((s, _))) => {
                 let crops: Vec<(usize, usize)> = images.iter().flat_map(|i| i.slices.as_ref().map(|g| g.crops.clone()).unwrap_or_default()).collect();
-                crate::vision::canvas_positions(prompt, t, s, &crops)?
+                let (pos, next) = crate::vision::canvas_positions(prompt, t, s, &crops)?;
+                (pos.into_iter().map(|p| p.map(|x| x as i32)).collect(), next as i32)
             }
-            (true, None) => crate::vision::positions(prompt, t, &grids)?,
+            (true, None) => crate::vision::positions(prompt, t, &grids, self.prep.centred)?,
             (false, _) => (Vec::new(), 0),
         };
         let mut runs = found.into_iter();
@@ -359,13 +378,32 @@ impl Images {
     }
 
     /// The position (t, h, w) row `p` of the sequence in `slot` turns by.
-    fn at(&self, slot: usize, p: usize) -> [u32; 3] {
+    fn at(&self, slot: usize, p: usize) -> [i32; 3] {
         match self.seqs.get(&slot) {
             Some(s) if p < s.pos.len() => s.pos[p],
-            Some(s) => [s.next + (p - s.pos.len()) as u32; 3],
-            None => [p as u32; 3],
+            Some(s) => [s.next + (p - s.pos.len()) as i32; 3],
+            None => [p as i32; 3],
         }
     }
+}
+
+/// A check's: the keys of one layer that turn by their positions (`Dyn::turned_rows`).
+#[cfg(feature = "dev")]
+pub struct Turned {
+    pub what: String,
+    /// A row's channels, a head's among them, and the first turned channel of a head.
+    pub width: usize,
+    pub head: usize,
+    pub at: usize,
+    /// The channels the rotary's frequencies are made over, the pairs turned, and whether a pair is two channels side by side (else `span` / 2 apart).
+    pub span: usize,
+    pub pairs: usize,
+    pub interleaved: bool,
+    pub theta: f64,
+    /// The tokens a row covers.
+    pub covers: usize,
+    /// The rows, bf16.
+    pub rows: Vec<u16>,
 }
 
 impl Dyn {
@@ -384,7 +422,7 @@ impl Dyn {
             }
             let p = p as usize;
             let (own, first) = (v.at(slot, p), v.at(slot, p - p % v.block));
-            w.extend(own.iter().chain(&first).map(|&x| x as i32));
+            w.extend(own.iter().chain(&first));
         }
         // SAFETY: the buffer holds `v.rows` rows of 6 (checked above); the pageable vector is copied before the call returns, and the copy is ordered before the
         // pass's work on the stream (and after the passes before it, which read the buffer).
@@ -401,25 +439,32 @@ impl Dyn {
     }
 
     /// A check's: the keys the selected sequence's first `n` positions left that turn by their positions, each layer's in order: an attention's keys ([n, kv
-    /// heads, head], its pairs (i, i + span / 2) of i < `pairs` turned) and a mean-pooled indexer's pools' keys ([n / block, dim], the first 2 `pairs` channels
-    /// turned): (what, a row's width, a head's width, span, pairs, the theta of its table, the tokens a row covers, bf16 rows). The sequence's own rooms (a
+    /// heads, head], its pairs (i, i + span / 2) of i < `pairs` turned), a mean-pooled indexer's pools' keys ([n / block, dim], the first 2 `pairs` channels
+    /// turned) and a latent attention's rows ([n, latent + shared key part], the shared key part's interleaved pairs turned). The sequence's own rooms (a
     /// paged engine's pools are not read here).
     #[cfg(feature = "dev")]
-    pub fn turned_rows(&self, n: usize) -> Result<Vec<(String, usize, usize, usize, usize, f64, usize, Vec<u16>)>> {
+    pub fn turned_rows(&self, n: usize) -> Result<Vec<Turned>> {
         if self.paged.is_some() {
             return err("turned_rows: a paged engine's keys are in its pools");
         }
         let mut out = Vec::new();
         for (l, op) in self.big.d.layers.iter().enumerate() {
             for op in op {
-                let (what, ring, width, head, span, pairs, theta, covers) = match op {
+                let (what, ring, width, head, at, span, pairs, theta, covers) = match op {
                     Op::Attn(a) => match a.rope {
-                        Some(r) => (format!("layer {l}'s attention keys"), a.ring, a.nk * a.d, a.d, r.span, r.pairs, self.big.d.ropes[r.table].theta, 1),
+                        Some(r) => (format!("layer {l}'s attention keys"), a.ring, a.nk * a.d, a.d, 0, r.span, r.pairs, self.big.d.ropes[r.table].theta, 1),
+                        None => continue,
+                    },
+                    Op::Mla(a) => match a.rot {
+                        Some(r) => {
+                            let w = a.kv_rank + a.rope;
+                            (format!("layer {l}'s shared key part"), a.ring, w, w, a.kv_rank, a.rope, a.rope / 2, self.big.d.ropes[r.table].theta, 1)
+                        }
                         None => continue,
                     },
                     Op::IdxMean { dim, block, rope, pools, .. } => {
                         let r = &self.big.d.ropes[*rope];
-                        (format!("layer {l}'s indexer pools"), *pools, *dim, *dim, 2 * r.pairs, r.pairs, r.theta, *block)
+                        (format!("layer {l}'s indexer pools"), *pools, *dim, *dim, 0, 2 * r.pairs, r.pairs, r.theta, *block)
                     }
                     _ => continue,
                 };
@@ -431,7 +476,7 @@ impl Dyn {
                 // SAFETY: the ring's first `rows` rows (a room of its own: row p at p), read after the stream is synchronized.
                 unsafe { crate::dev::copy_d2h_async(v.as_mut_ptr() as *mut _, self.cache(ring).0, v.len() * 2, self.dev.stream)? };
                 self.dev.sync()?;
-                out.push((what, width, head, span, pairs, theta, covers, v));
+                out.push(Turned { what, width, head, at, span, pairs, interleaved: matches!(op, Op::Mla(_)), theta, covers, rows: v });
             }
         }
         Ok(out)
@@ -548,13 +593,12 @@ mod tests {
     use super::*;
 
     /// The kernels' map of the M-RoPE's sections gives every angle the position `kinds::Rope::mrope_axis` gives it, past 32 angles too: North's heads of
-    /// 128 (64 angles, sections 24, 20 and 20) and Qwen3.8-Flash-Next's 32 angles (sections 11, 11 and 10).
+    /// 128 (64 angles, sections 24, 20 and 20) and Qwen3.8-Flash-Next's 32 angles (sections 11, 11 and 10); and Ling 3's, which alternate (8, 12 and 12).
     #[test]
     fn the_sections_map_gives_each_angle_its_position() {
-        for (pairs, sections) in [(64usize, [24usize, 20, 20]), (32, [11, 11, 10])] {
-            let rope = crate::runtime::kinds::Rope { mrope: Some(sections), ..crate::runtime::kinds::Rope::plain(10_000.0, 2 * pairs) };
-            let [_, h, w] = sections;
-            let map = (3 * h as u64) | ((3 * w as u64) << 16);
+        for (pairs, sections, alternate) in [(64usize, [24usize, 20, 20], false), (32, [11, 11, 10], false), (32, [8, 12, 12], true)] {
+            let rope = crate::runtime::kinds::Rope { mrope: Some(sections), alternate, ..crate::runtime::kinds::Rope::plain(10_000.0, 2 * pairs) };
+            let map = sections_map(&rope);
             assert!((0..pairs).all(|i| rope.mrope_axis(i) == mrope_ax(map, i)), "{sections:?}");
             // (each section's angles: as many as it says)
             assert_eq!([0, 1, 2].map(|x| (0..pairs).filter(|&i| mrope_ax(map, i) == x).count()), sections, "{sections:?}");

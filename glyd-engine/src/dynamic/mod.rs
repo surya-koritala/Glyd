@@ -20,6 +20,8 @@ pub mod head;
 mod heads;
 pub mod hunyuan;
 pub mod images;
+#[cfg(feature = "dev")]
+pub use images::Turned;
 pub mod inkling2;
 pub mod kimi;
 #[cfg(feature = "dev")]

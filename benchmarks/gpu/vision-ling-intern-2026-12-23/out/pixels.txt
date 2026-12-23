@@ -1,0 +1,12 @@
+== ling
+transformers 5.18.0 Qwen2VLImageProcessorPil at BailingMM2ImageProcessor's settings: 4096 to 1048576 pixels, mean [0.48145466, 0.4578275, 0.40821073], deviation [0.26862954, 0.26130258, 0.27577711]
+shapes: 500 x 375 (PNG), grid [1, 24, 32], 192 tokens: 1179648 of 1179648 values the processor's rounded to bf16; largest difference from its f32 values 0.007543
+tall: 300 x 900 (PNG), grid [1, 56, 18], 252 tokens: 1548288 of 1548288 values the processor's rounded to bf16; largest difference from its f32 values 0.007543
+photo: 1024 x 683 (JPEG), grid [1, 42, 64], 672 tokens: 4128768 of 4128768 values the processor's rounded to bf16; largest difference from its f32 values 0.007543
+shapes-photo: 1500 x 1125 (JPEG), grid [1, 54, 72], 972 tokens: 5971968 of 5971968 values the processor's rounded to bf16; largest difference from its f32 values 0.007543
+== mobius
+transformers 5.18.0 Qwen2VLImageProcessor at Qwen2VLImageProcessorFast's settings: 65536 to 1048576 pixels, mean [0.5, 0.5, 0.5], deviation [0.5, 0.5, 0.5]
+shapes: 500 x 375 (PNG), grid [1, 24, 32], 192 tokens: 1179648 of 1179648 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+tall: 300 x 900 (PNG), grid [1, 56, 18], 252 tokens: 1548288 of 1548288 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+photo: 1024 x 683 (JPEG), grid [1, 42, 64], 672 tokens: 4128768 of 4128768 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+shapes-photo: 1500 x 1125 (JPEG), grid [1, 54, 72], 972 tokens: 5971968 of 5971968 values the processor's rounded to bf16; largest difference from its f32 values 0.001930

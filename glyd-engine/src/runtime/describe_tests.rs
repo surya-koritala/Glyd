@@ -4396,7 +4396,7 @@ fn lfm3_on_the_reference_is_causal_keeps_its_taps_and_steps_as_it_prompts() {
 /// head). Its first two feed-forwards are gated MLPs and the other 40 are 512 experts in 8 groups of which 4 are kept, the best 8 divided by their sum
 /// and times 2.5, beside a shared MLP; the experts' SwiGLU limit holds the activated gate, 4 on the last seven layers, and the shared MLP's 5 then 7 on
 /// the last eight. Its draft layer is a draft head of a latent attention and experts with no limit. Every shape is the checkpoint's, every FP8 tensor
-/// of the header has its scales named and no other has, and the checkpoint is read whole but the vision tower and its projector.
+/// of the header has its scales named and no other has, and the checkpoint is read whole, with the vision tower and its projector.
 #[test]
 fn ling_3_2_air_describes_its_two_mixers_its_experts_and_its_draft_head() {
     use super::kinds::{Act, Body, Clamp, Decay, Ffn, GateFrom, LinearKind, Mixer, MtpInput, OutGate, Rope, RopeStyle, RouterScore};
@@ -4405,8 +4405,10 @@ fn ling_3_2_air_describes_its_two_mixers_its_experts_and_its_draft_head() {
     let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.final_norm.eps, d.desc.embed.scale, d.fp8_block), (84, false, 1e-6, 1.0, Some(128)));
     assert_eq!((d.desc.hidden, d.desc.vocab, d.convention), (2560, 157184, "Ling"));
-    let rope = Rope { style: RopeStyle::Interleaved, ..Rope::plain(6e6, 64) };
+    // (beside the tower the rotary says the images' sections: the first 24 angles the row's and the column's in turn, the last 8 the temporal one's)
+    let rope = Rope { style: RopeStyle::Interleaved, mrope: Some([8, 12, 12]), alternate: true, ..Rope::plain(6e6, 64) };
     assert_eq!(d.desc.rope, Some(rope.clone()));
+    assert_eq!([0, 1, 22, 23, 24, 31].map(|i| rope.mrope_axis(i)), [1, 2, 1, 2, 0, 0]);
     let gate = Some(OutGate { act: Act::Sigmoid, from: GateFrom::Head, norm: None });
     let (mut delta, mut latent, mut dense, mut sparse) = (0, 0, 0, 0);
     for (i, b) in d.desc.blocks.iter().enumerate() {
@@ -4497,10 +4499,33 @@ fn ling_3_2_air_describes_its_two_mixers_its_experts_and_its_draft_head() {
     assert_eq!(tensors["model.layers.42.attention.g_proj.weight"].0, "F8_E4M3");
     assert_eq!(d.shapes["model.layers.5.attention.g_proj.weight"], [32, 2560]);
     assert_eq!(d.shapes["model.layers.0.attention.k_conv1d.weight"], [4096, 1, 4]);
-    assert_eq!(d.unread, ["model.visual.", "linear_proj."]);
-    assert!(have.iter().any(|n| n.starts_with("model.visual.")) && have.contains("linear_proj.0.weight"));
-    assert!(!d.names().iter().any(|n| n.starts_with("model.visual.") || n.starts_with("linear_proj.")));
+    // (the tower: the Qwen-VL one, its merger a LayerNorm and the projector's two products, the text's width between them; an image's positions about its own)
+    let v = d.desc.vision.as_ref().expect("its tower");
+    assert_eq!((v.blocks, v.hidden, v.heads, v.inter, v.act, v.patch, v.frames, v.merge, v.table), (27, 1152, 16, 4304, Act::GeluTanh, 16, 2, 2, 48));
+    assert_eq!((v.mid, v.out, v.centred, v.image_token, v.sets()), (2560, 2560, true, 157_157, 1));
+    let own = d.vision.as_ref().unwrap();
+    assert_eq!((own.tensor(None, "merge_up").unwrap(), own.tensor(None, "merge_down_bias").unwrap()), ("linear_proj.0.weight", "linear_proj.2.bias"));
+    assert_eq!((d.shapes["linear_proj.0.weight"].as_slice(), d.shapes["linear_proj.2.weight"].as_slice()), (&[2560, 4608][..], &[2560, 2560][..]));
+    assert!(crate::vision::Tower::takes(v).is_ok() && d.unread.is_empty(), "{:?}", d.unread);
+    assert_eq!(d.names().iter().filter(|n| n.starts_with("model.visual.") || n.starts_with("linear_proj.")).count(), 27 * 12 + 9);
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (a conversion of the text model alone, no tower among its tensors: the text model as it was described before the tower was read, its rotary plain)
+    let text: BTreeSet<String> = have.iter().filter(|n| !n.starts_with("model.visual.") && !n.starts_with("linear_proj.")).cloned().collect();
+    let t = super::describe::describe_held(&cfg, &text).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(t.desc.vision.is_none() && t.vision.is_none());
+    assert_eq!(
+        (t.desc.rope.clone(), t.unread.clone()),
+        (Some(Rope { mrope: None, alternate: false, ..rope.clone() }), vec!["model.visual.".to_string(), "linear_proj.".to_string()])
+    );
+    // (a tower whose merger has products of its own, or a config that says no sections: refused by name)
+    let refused = |f: &dyn Fn(&mut serde_json::Value), why: &str| {
+        let mut c = cfg.clone();
+        f(&mut c);
+        let e = describe(&c).err().unwrap_or_else(|| panic!("not refused: {why}")).msg;
+        assert!(e.contains(why), "{why}: {e}");
+    };
+    refused(&|c| c["vision_config"]["disable_merger_proj"] = false.into(), "disable_merger_proj is not true");
+    refused(&|c| drop(c["text_config"].as_object_mut().unwrap().remove("mrope_section")), "no mrope_section");
     // (its layers have a loader of the dynamic route, the latent attention's with plain residuals, and lower whole: each of the 35 delta layers' two
     // states a sequence (4,096 channels of q, k and v each, their last three inputs in bf16; 32 heads of 128 x 128 in fp32), a ring of latents for each of
     // the 7 latent layers, 40 blocks of experts; every matrix and small tensor the operations index is one of the description's)
@@ -4613,7 +4638,7 @@ fn ling_3_0_tiny_describes_its_switched_off_keys_read() {
     assert_eq!(described_text(&none), described_text(&c));
 }
 
-/// A small config of the Ling layout in its wrapper with `keys` over its text config: five layers in groups of two (layers 1 and 3 latent attentions,
+/// A small config of the Ling layout in its wrapper, with no tower, and `keys` over its text config: five layers in groups of two (layers 1 and 3 latent attentions,
 /// and layer 4, past the last whole group), the first layer's feed-forward dense and the others 8 experts in 2 groups; a limit on the activated gate
 /// on the last two layers.
 fn ling_tiny(keys: serde_json::Value) -> serde_json::Value {
@@ -4637,7 +4662,7 @@ fn ling_tiny(keys: serde_json::Value) -> serde_json::Value {
     }
     serde_json::json!({
         "architectures": ["BailingMoeV3VLForConditionalGeneration"], "model_type": "bailing_moe_v3_vl", "tie_word_embeddings": false, "norm_query_embeds": false,
-        "image_token_id": 60, "vision_config": {"model_type": "qwen3_moe_vit", "depth": 2}, "text_config": text,
+        "image_token_id": 60, "vision_config": null, "text_config": text,
     })
 }
 
@@ -8649,8 +8674,8 @@ fn alice_ai_reads_its_config_as_its_reader_does() {
 /// Intern-S2-Mobius as released (its recorded header): the Qwen3.5 layout, 40 layers of 2,048, three Gated DeltaNet layers (16 key heads and 32
 /// value heads of 128) then a gated full attention (16 query heads over 2 of 256), each with its own gated shared expert of 512; its routers and routed
 /// experts in 4 banks of 2,560 experts of 512, 8 a token by the softmax over the experts, layer l reading bank l mod 4. A bank is named once, in its
-/// first reader's feed-forward block (layers 0 to 3), and the others read that block's (`Moe::experts_from`); no layer scale. The vision tower and the
-/// draft layer are left by name. Every tensor of the checkpoint is read at its shape, or left. The Qwen3.5 layout's lowering alone runs the banks: a later
+/// first reader's feed-forward block (layers 0 to 3), and the others read that block's (`Moe::experts_from`); no layer scale. The vision tower is the
+/// Qwen-VL one, read where the checkpoint holds it; the draft layer is left by name. Every tensor of the checkpoint is read at its shape, or left. The Qwen3.5 layout's lowering alone runs the banks: a later
 /// reader's operation names its bank's block (`MoeOp::bank`), and a stage that holds a reader and not its bank is refused.
 #[test]
 fn interns2_mobius_describes_its_release() {
@@ -8687,6 +8712,16 @@ fn interns2_mobius_describes_its_release() {
         assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (the tower: Qwen3-VL's, with no deepstack merger; an image's tokens turn by the rows' and columns' positions, the sections interleaved)
+    let v = d.desc.vision.as_ref().expect("its tower");
+    assert_eq!((v.blocks, v.hidden, v.heads, v.inter, v.patch, v.frames, v.merge, v.table), (27, 1152, 16, 4304, 16, 2, 2, 48));
+    assert_eq!((v.mid, v.out, v.centred, v.image_token, v.sets()), (4608, 2048, false, 248_056, 1));
+    assert_eq!(d.desc.rope.as_ref().map(|r| (r.mrope, r.alternate)), Some((Some([11, 11, 10]), false)));
+    assert!(crate::vision::Tower::takes(v).is_ok() && !d.unread.iter().any(|n| n.starts_with("model.visual")), "{:?}", d.unread);
+    let text_alone: BTreeSet<String> = have.iter().filter(|n| !n.starts_with("model.visual.")).cloned().collect();
+    let t = super::describe::describe_held(&serde_json::from_str(text).unwrap(), &text_alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(t.desc.vision.is_none() && t.unread.iter().any(|n| n == "model.visual."), "{:?}", t.unread);
+    assert!(t.desc.blocks == d.desc.blocks && t.desc.rope == d.desc.rope);
     // (each bank's three tensors once: 12 of the names, where 40 layers of their own would name 120)
     assert_eq!(d.names().iter().filter(|n| n.contains(".meta_mlp.")).count(), 12);
     // (the bank is the Qwen3.5 layout's lowering's alone: refused by its name for the others)

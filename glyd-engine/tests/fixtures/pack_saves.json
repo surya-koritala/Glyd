@@ -553,7 +553,7 @@
     },
     "intern i6": {
       "files": {
-        "config.json": "e097c9621f38feaf85cb428d023bfd8f1cc9dd9e74bb44881df37df87784c5d6",
+        "config.json": "c22a32632f1a0224fa6a36dbb2633c8cd91cdccc43b50be72505f780ca1938a2",
         "glyd.json": "577d06600e245c248c2b0848857a8d22b5bbfe113fafb1b673c2f9590380fa25",
         "model.safetensors": "a27b730644222ec11191a079de69c8467ee5422a9f6f4e107a16e8a8c94f9f30"
       },
@@ -561,7 +561,7 @@
     },
     "intern i5": {
       "files": {
-        "config.json": "e097c9621f38feaf85cb428d023bfd8f1cc9dd9e74bb44881df37df87784c5d6",
+        "config.json": "c22a32632f1a0224fa6a36dbb2633c8cd91cdccc43b50be72505f780ca1938a2",
         "glyd.json": "2e30ae65219482b9a0bc216547850c26744a0734de553f80e04daec855d04f91",
         "model.safetensors": "4e00ccc842f7465a152768e2e372f461b7595a8056ff2b66eb4044112822481f"
       },
@@ -569,7 +569,7 @@
     },
     "intern i4": {
       "files": {
-        "config.json": "e097c9621f38feaf85cb428d023bfd8f1cc9dd9e74bb44881df37df87784c5d6",
+        "config.json": "c22a32632f1a0224fa6a36dbb2633c8cd91cdccc43b50be72505f780ca1938a2",
         "glyd.json": "701676a7ed1a3ef497ca45196a501be5cd44a5e2df0a5127ef19ef66567806a9",
         "model.safetensors": "170a17bcd97ab19c9b58092742ea8063bc174b26f65b03d5df91a28a6ebd63ce"
       },
@@ -580,7 +580,7 @@
     },
     "intern i3": {
       "files": {
-        "config.json": "e097c9621f38feaf85cb428d023bfd8f1cc9dd9e74bb44881df37df87784c5d6",
+        "config.json": "c22a32632f1a0224fa6a36dbb2633c8cd91cdccc43b50be72505f780ca1938a2",
         "glyd.json": "2782b5017d2934a4cf48e67f7e9be720b1ebe7d93f1f9e6f59e51baff0265ff5",
         "model.safetensors": "6eebd926925d37a904ca396968e9d1d518bf0c899337e424e1bd1dd3c07fea4e"
       },

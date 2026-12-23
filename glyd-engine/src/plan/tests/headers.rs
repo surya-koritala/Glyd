@@ -52,12 +52,12 @@ fn a_mistral_large_release_is_planned_from_its_header() {
     }
 }
 
-/// Ling as released, by its recorded header: its products FP8 with fp32 scales a block of 128 (`X.weight_scale_inv`), held as released; its vision tower
-/// and its projector not the model's, nor its draft layer (the layer past its 42, which the release runs without). 129.3 GB of files (0.9 GB of them the
+/// Ling as released, by its recorded header: its products FP8 with fp32 scales a block of 128 (`X.weight_scale_inv`), held as released; its vision
+/// tower and projector the model's too, its draft layer (the layer past its 42, which the release runs without) not. 129.3 GB of files (0.9 GB of them the
 /// tower, 3.1 GB the draft layer), 248.8 GB of bf16; on the GPUs its FP8 matrices take layout H's packs, 9 bits a value on an HBM GPU, so the model
 /// holds more than its files' bytes there (140.9 GB on eight H100s). `fit` plans its penguin on the dynamic route: on a machine of H100s its layers
 /// cut over seven of them, every expert on the GPUs; on one A100 or H100 of 80 GB with 200 GiB of memory, its 40 layers of 512 experts (112.5 GiB) in
-/// the computer's memory with 332 places a layer on the GPU (310 before the route's work was the executor's measured one, #1081); the cards of 16 and
+/// the computer's memory with 331 places a layer on the GPU (332 with no room for its vision tower's weights and work); the cards of 16 and
 /// 24 GB with 56 GiB of memory hold none.
 #[test]
 fn a_ling_release_is_planned_from_its_header() {
@@ -71,7 +71,7 @@ fn a_ling_release_is_planned_from_its_header() {
     let plans = release_plans("Ling-3.2-air", &["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s"]);
     assert_eq!(plans[0].1, Ok(("penguin", None, vec![7, 13, 19, 25, 31, 37], vec![0, 1, 2, 3, 4, 5, 6])), "{plans:?}");
     for (m, p) in &plans[1..3] {
-        assert_eq!(p, &Ok(("penguin", Some((40, 512, 332, 120_825_446_400)), vec![], vec![0])), "{m}");
+        assert_eq!(p, &Ok(("penguin", Some((40, 512, 331, 120_825_446_400)), vec![], vec![0])), "{m}");
     }
     for (m, p) in &plans[3..] {
         assert!(p.as_ref().is_err_and(|w| w.contains("they take 112.5 GiB")), "{m}: {p:?}");
@@ -88,7 +88,7 @@ fn a_ling_release_with_the_wrappers_yarn_is_planned_as_before_and_keeps_its_posi
     let plans = release_plans("Ling-3.2-air-yarn", &["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s"]);
     assert_eq!(plans[0].1, Ok(("penguin", None, vec![7, 13, 19, 25, 31, 37], vec![0, 1, 2, 3, 4, 5, 6])), "{plans:?}");
     for (m, p) in &plans[1..3] {
-        assert_eq!(p, &Ok(("penguin", Some((40, 512, 332, 120_825_446_400)), vec![], vec![0])), "{m}");
+        assert_eq!(p, &Ok(("penguin", Some((40, 512, 331, 120_825_446_400)), vec![], vec![0])), "{m}");
     }
     for (m, p) in &plans[3..] {
         assert!(p.as_ref().is_err_and(|w| w.contains("they take 112.5 GiB")), "{m}: {p:?}");
@@ -157,10 +157,10 @@ fn an_interns2_mobius_release_is_planned_from_its_header() {
         ("h100", whole()),
         ("a100-80g", whole()),
         ("dgx-spark", whole()),
-        ("a6000", (Some(2341), [Some(0); 3], "kestrel")),
-        ("2x3090", (Some(931), [Some(1943), Some(2331), Some(0)], "wren")),
-        ("rtx4090", (Some(919), [Some(1922), Some(2306), Some(0)], "wren")),
-        ("rtx4080s", (Some(457), [Some(1103), Some(1338), Some(1679)], "penguin")),
+        ("a6000", (Some(2332), [Some(0); 3], "kestrel")),
+        ("2x3090", (Some(922), [Some(1927), Some(2312), Some(0)], "wren")),
+        ("rtx4090", (Some(910), [Some(1906), Some(2288), Some(0)], "wren")),
+        ("rtx4080s", (Some(448), [Some(1087), Some(1319), Some(1656)], "penguin")),
         ("l4", (None, [None, None, Some(0)], "wren")),
     ] {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{m}: {e:?}")).plan;
