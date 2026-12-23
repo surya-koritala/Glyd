@@ -390,7 +390,11 @@ fn planned(
     quantized: &dyn Fn(&str) -> bool,
     export: bool,
 ) -> Result<String> {
-    let d = crate::runtime::describe::describe_config(c)?;
+    let mut d = crate::runtime::describe::describe_config(c)?;
+    // (a copy of the text model alone, whose config says a vision tower all the same: the checkpoint holds none, and its save copies none)
+    if held.is_some_and(|h| h.vision.is_none()) {
+        (d.vision, d.tower, d.desc.vision) = (None, None, None);
+    }
     let rows = match held {
         Some(h) => crate::runtime::describe::stacked_rows(&d, h)?,
         None => Rows::new(),
@@ -2215,6 +2219,8 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&root);
+        let refused = refused.iter().map(|r| r.replace(&root.display().to_string(), "ROOT")).collect::<Vec<_>>();
+        println!("refused:\n{}", refused.join("\n"));
         assert!(types.is_empty(), "DENSE_CASES says another model type than the case's config: {types:?}");
         assert!(differ.is_empty(), "saves that do not load as their sources:\n{}", differ.join("\n"));
         // (LFM's two attention layers at each block level, and LFM3-VL's, the same layers under the wrapper's names: q, k and v as saved, the gate and the
@@ -2227,8 +2233,6 @@ mod tests {
             "the matrices read as a pack and the rows after it: LFM's two attention layers, LFM3-VL's two, Muse Glimmer's four, Beam's six and Step5's \
              four, at three levels, and LFM's, LFM3-VL's and Muse Glimmer's at penguin"
         );
-        let refused = refused.iter().map(|r| r.replace(&root.display().to_string(), "ROOT")).collect::<Vec<_>>();
-        println!("refused:\n{}", refused.join("\n"));
         // (every lossy level of the row saves, the experts a release stacks a layer too (Granite Swash's as stored, Ergo's turned, Inkling's interleaved):
         // what is refused is penguin's save in the tiered layout, of a release with fp32 tensors or experts stacked)
         let lossy: Vec<&String> = refused.iter().filter(|r| !r.split(':').next().is_some_and(|at| at.ends_with(" penguin"))).collect();

@@ -4535,16 +4535,18 @@ mod tests {
                 2 * g.crops.len() + g.grid.0 - 1
             } else if img.slices.is_some() {
                 5
-            } else if img.marks.is_some() {
-                2
             } else if img.lines {
                 img.gh / img.merge
+            } else if img.marks.is_some() {
+                2
             } else {
                 0
             };
             assert_eq!(expand(&ids, prep.image_token, &[Arc::new(img)]).unwrap().len(), ids.len() + tokens + marks - 1, "{case}");
             let chat = crate::chat::Chat::load(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg)).unwrap_or_else(|| panic!("{case}: no chat template"));
-            assert!(chat.writes_image_as(place), "{case}: {:?}", chat.image_part());
+            // (the embedding model's template puts a space after an image's place)
+            let written = if case == "retrieval-vl" { "[IMG] " } else { place };
+            assert!(chat.writes_image_as(written), "{case}: {:?}", chat.image_part());
             assert_eq!(chat.image_part().is_none(), case == "inkling2-vl", "{case}");
             std::fs::remove_dir_all(&dir).unwrap();
         }

@@ -16,7 +16,7 @@ use super::*;
 /// text model it runs: 3,892,547,584 bytes of bf16, its 227 tensors' and no more, the tower and the generator held at no level. Its weights at
 /// penguin, kestrel, linnet and wren: 2.63, 1.59, 1.35 and 1.10 GB; no state; a token's keys and values 28 layers of 8 heads of 128, 114,688 bytes
 /// in bf16 (87,780 in the 12-bit pages). `fit` plans it at penguin, one user over 32,768 tokens (its keys and values 3.76 GB), on the 16 and 24 GB
-/// cards, an L4 and an H100 alike; on a laptop's RTX 4060 of 8 GB at penguin too, over 29,518 tokens.
+/// cards, an L4 and an H100 alike; on a laptop's RTX 4060 of 8 GB at penguin too, over 26,169 tokens (its tower's working memory held beside them).
 /// MiniCPM-V as released, by its recorded headers, is the Qwen3.5 layout's row by its wrapper's model type, sized as the text model it runs: its vision
 /// tower and merger (1.10 GB in the 1B's files, 1.11 GB in the 35B-A3B's) at no level. MiniCPM-V 4.7 1B: 3.11 GB of files, 2.01 GB of bf16 in its text
 /// model; `fit` plans its penguin on the dynamic route, one GPU, over 32,768 tokens on the 16 and 24 GB cards, an L4 and a laptop's RTX 4060 (its
@@ -380,9 +380,9 @@ fn step5_is_sized_at_its_own_context_with_its_stacks_as_stored() {
 /// Alpamayo 2 as released, by its recorded headers, is a family of described layers sized as the text model of its vision-language model, its vision tower
 /// and its action expert held at no level. Edge: 5.30 GB of files (0.40 GB of them the action expert), 3.93 GB of bf16 in its text model; its weights at
 /// penguin, kestrel, linnet and wren 2.65, 1.60, 1.36 and 1.11 GB, no state, a token's keys and values 28 layers of 8 heads of 128 (114,688 bytes in bf16,
-/// 87,780 in the 12-bit pages); `fit` plans it at penguin over 32,768 tokens on the 16 and 24 GB cards, an L4 and an H100, over 29,320 on a laptop's RTX
-/// 4060. Super: 71.6 GB of files (4.83 GB the action expert), 65.6 GB of bf16; penguin over 32,768 tokens on an H100, wren on an RTX 4090 (over 15,158
-/// tokens) and an L4 (11,062); an RTX 4080 SUPER and a laptop's RTX 4060 hold no level of it whole (wren takes about 20.3 GiB), and run it at wren with
+/// 87,780 in the 12-bit pages); `fit` plans it at penguin over 32,768 tokens on the 16 and 24 GB cards, an L4 and an H100, over 25,971 on a laptop's RTX
+/// 4060 (its tower's working memory held beside them). Super: 71.6 GB of files (4.83 GB the action expert), 65.6 GB of bf16; penguin over 32,768 tokens on an H100, wren on an RTX 4090 (over 13,773
+/// tokens) and an L4 (9,677); an RTX 4080 SUPER and a laptop's RTX 4060 hold no level of it whole (wren takes about 20.3 GiB), and run it at wren with
 /// its last layers' matrices in the computer's memory (#636).
 #[test]
 fn alpamayo2_is_planned_as_its_text_model() {
@@ -429,13 +429,13 @@ fn alpamayo2_is_planned_as_its_text_model() {
         by_level,
         [(2_650_194_660, read, 0, per, 28), (1_602_478_496, read, 0, per, 28), (1_357_111_712, read, 0, per, 28), (1_111_744_928, read, 0, per, 28)]
     );
-    for (machine, context) in [("rtx4080s", 32_768), ("rtx4090", 32_768), ("l4", 32_768), ("h100", 32_768), ("rtx4060-laptop", 29_320)] {
+    for (machine, context) in [("rtx4080s", 32_768), ("rtx4090", 32_768), ("l4", 32_768), ("h100", 32_768), ("rtx4060-laptop", 25_971)] {
         assert_eq!(fit("Alpamayo2-Edge", &text, machine), Ok(("penguin", context, 2_650_194_660)), "{machine}");
     }
     let (text, files, read, expert) = sized("Alpamayo2-Super");
     assert_eq!((files, read, expert), (71_627_868_644, 65_602_889_728, 4_834_445_316));
     let got: Vec<_> = ["h100", "rtx4090", "l4", "rtx4080s", "rtx4060-laptop"].iter().map(|m| fit("Alpamayo2-Super", &text, m)).collect();
-    assert_eq!(got[..3], [Ok(("penguin", 32_768, 44_282_390_528)), Ok(("wren", 15_158, 18_574_788_582)), Ok(("wren", 11_062, 18_574_788_582))]);
+    assert_eq!(got[..3], [Ok(("penguin", 32_768, 44_282_390_528)), Ok(("wren", 13_773, 18_574_788_582)), Ok(("wren", 9_677, 18_574_788_582))]);
     assert!(got[3..].iter().all(|r| matches!(r, Ok(("wren", _, 18_574_788_582)))), "{got:?}");
     let dir = model_dir("described", "Alpamayo2-Super", &text);
     let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().plan;
@@ -473,7 +473,7 @@ fn cosmos3_edge_is_planned_from_its_description_not_its_files() {
     let per = [28 * 2 * 8 * 128 * 2, 87_780];
     assert_eq!(by_level, [(2_627_545_418, read, 0, per), (1_588_784_092, read, 0, per), (1_345_514_460, read, 0, per), (1_102_244_828, read, 0, per)]);
     let dir = model_dir("described", "Cosmos3-Edge", &text);
-    for (machine, context) in [("rtx4080s", 32_768), ("rtx4090", 32_768), ("l4", 32_768), ("h100", 32_768), ("rtx4060-laptop", 29_518)] {
+    for (machine, context) in [("rtx4080s", 32_768), ("rtx4090", 32_768), ("l4", 32_768), ("h100", 32_768), ("rtx4060-laptop", 26_169)] {
         let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap_or_else(|e| panic!("{machine}: {e:?}"));
         let lp = p.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{machine}: no plan"));
         assert_eq!(
