@@ -1344,6 +1344,20 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
     // (told only where the server tells its requests what they found: `Context::tell_cached`, as /stats)
     if rt.tell_cached.load(Relaxed) {
         family(&mut o, "glyd_prefix_cache_hit_tokens_total", "counter", "Prompt tokens found in the prefix cache.", &one(v[1]));
+        family(
+            &mut o,
+            "glyd_prefix_cache_window_lost_total",
+            "counter",
+            "Sequences let in that found less of their start than the full-attention layers held, a sliding-window layer no longer having the window there.",
+            &one(v[35]),
+        );
+        family(
+            &mut o,
+            "glyd_prefix_cache_window_lost_tokens_total",
+            "counter",
+            "Prompt tokens those sequences ran again that the full-attention layers held.",
+            &one(v[36]),
+        );
     }
     family(&mut o, "glyd_generated_tokens_total", "counter", "Tokens written to replies.", &one(f.tokens_out.load(Relaxed)));
     f.ttft.render(
