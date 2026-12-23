@@ -1,0 +1,1 @@
+- Offline, a model whose folder is in the cache with a file missing is refused by the name of that file and with the command that fetches it (`glyd pull MODEL`). The message spoke of the Hub before.

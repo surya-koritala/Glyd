@@ -200,11 +200,65 @@ pub fn repo_folder(cache: &Path, repo: &str) -> PathBuf {
     cache.join(format!("models--{}", repo.replace('/', "--")))
 }
 
-/// A model that is not on this computer, offline: what asked for no network, and what to copy where.
+/// The first file the folder of `repo` in the Hub's cache `cache` lacks of those a run reads, by its path in the folder: the name of its main revision, that
+/// revision's snapshot or its config.json, a file the snapshot links to whose bytes are gone, a shard its index names, or any weights at all. None where
+/// there is no such folder, or it lacks none of them; a folder of GGUF files has no config.json to lack.
+pub fn lacking(cache: &Path, repo: &str) -> Option<String> {
+    let folder = repo_folder(cache, repo);
+    if !folder.is_dir() {
+        return None;
+    }
+    let Ok(revision) = std::fs::read_to_string(folder.join("refs").join("main")) else { return Some("refs/main".into()) };
+    let at = format!("snapshots/{}", revision.trim());
+    let snap = folder.join("snapshots").join(revision.trim());
+    let Ok(files) = std::fs::read_dir(&snap) else { return Some(at) };
+    let mut names: Vec<String> = files.flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    let whole = |n: &str| snap.join(n).metadata().is_ok();
+    // (a published hummingbird repo keeps its config and weights in folders of their own, `cli::fetch_published`)
+    if snap.join("model").join("config.json").exists() {
+        return None;
+    }
+    if !names.iter().any(|n| n.ends_with(".gguf")) && !whole("config.json") {
+        return Some(format!("{at}/config.json"));
+    }
+    // (Mistral's consolidated copy beside the shards is not read: `wanted`)
+    let both = names.iter().any(|n| n.ends_with(".safetensors") && !n.starts_with("consolidated"));
+    let read = |n: &str| [".safetensors", ".gguf", ".json", ".jinja", ".model"].iter().any(|x| n.ends_with(x)) && !(both && n.starts_with("consolidated"));
+    if let Some(gone) = names.iter().find(|n| read(n) && !whole(n)) {
+        return Some(format!("{at}/{gone}"));
+    }
+    // (a shard in a folder may be left out of a download on purpose: `wanted_reading`; and a checkpoint in one file needs none of an index's)
+    let Ok(index) = std::fs::read_to_string(snap.join(glyd_gpu::safetensors::INDEX_NAMES[0])) else {
+        let weights = names.iter().any(|n| n.ends_with(".safetensors") || n.ends_with(".gguf"));
+        return (!weights).then(|| format!(".safetensors file in {at}"));
+    };
+    if whole("model.safetensors") {
+        return None;
+    }
+    let gone = index_shards(&index).ok()?.into_iter().map(|(s, _)| s).find(|s| !s.contains('/') && !whole(s))?;
+    Some(format!("{at}/{gone}"))
+}
+
+/// A model that is not on this computer, or whose folder in the Hub's cache lacks a file (`lacking`), offline: what asked for no network, the file, and the
+/// command that fetches it, with what to copy where.
 pub fn offline_refusal(model: &str) -> (String, String) {
-    let by = crate::net::offline().unwrap_or("HF_HUB_OFFLINE");
-    let folder = repo_folder(&hub_cache(), model);
+    offline_refusal_in(&hub_cache(), model, crate::net::offline().unwrap_or("HF_HUB_OFFLINE"))
+}
+
+/// `offline_refusal` with the Hub's cache `cache`, offline by `by`.
+fn offline_refusal_in(cache: &Path, model: &str, by: &str) -> (String, String) {
+    let folder = repo_folder(cache, model);
     let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(gone) = lacking(cache, model) {
+        return (
+            format!("{model} is not whole on this computer: {} has no {gone}, and nothing is downloaded offline ({by})", folder.display()),
+            format!(
+                "With a connection run glyd pull {model}, which fetches what is missing; or run it on another computer and copy the folder {name} from its Hub cache into {} here",
+                cache.display()
+            ),
+        );
+    }
     (
         format!("{model} is not on this computer, and nothing is downloaded offline ({by})"),
         format!(
@@ -1867,6 +1921,51 @@ pub(crate) mod tests {
         if cfg!(any(target_os = "linux", windows)) {
             assert!(disk_free(&std::env::temp_dir()).unwrap() > 1 << 20);
         }
+    }
+
+    /// A folder of the Hub's cache that is there and lacks a file: offline the refusal names the file and the command that fetches it, and says nothing of
+    /// what the Hub has. A whole one lacks none, whatever it keeps that a run does not read.
+    #[test]
+    fn a_cached_folder_that_lacks_a_file_is_refused_offline_by_the_files_name() {
+        const REPO: &str = "org/small";
+        let d = std::env::temp_dir().join(format!("glyd-hub-lacking-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let said = |gone: &str| {
+            assert_eq!(lacking(&d, REPO).as_deref(), Some(gone));
+            let (what, fix) = offline_refusal_in(&d, REPO, "--offline");
+            assert!(what.contains(&format!("has no {gone}, and nothing is downloaded offline (--offline)")) && !what.contains("Hub"), "{what}");
+            assert!(fix.contains("glyd pull org/small, which fetches what is missing"), "{fix}");
+        };
+        assert_eq!(lacking(&d, REPO), None);
+        assert!(offline_refusal_in(&d, REPO, "--offline").0.contains("org/small is not on this computer"));
+        let folder = repo_folder(&d, REPO);
+        std::fs::create_dir_all(folder.join("refs")).unwrap();
+        said("refs/main");
+        std::fs::write(folder.join("refs/main"), "abc\n").unwrap();
+        said("snapshots/abc");
+        let snap = folder.join("snapshots/abc");
+        std::fs::create_dir_all(&snap).unwrap();
+        said("snapshots/abc/config.json");
+        std::fs::write(snap.join("config.json"), "{}").unwrap();
+        said(".safetensors file in snapshots/abc");
+        // (a shard in a folder is left out of a download where no tensor of it is read)
+        let index = r#"{"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors", "c": "tower/model.safetensors"}}"#;
+        std::fs::write(snap.join("model.safetensors.index.json"), index).unwrap();
+        std::fs::write(snap.join("model-00001-of-00002.safetensors"), "1").unwrap();
+        said("snapshots/abc/model-00002-of-00002.safetensors");
+        std::fs::write(snap.join("model-00002-of-00002.safetensors"), "2").unwrap();
+        assert_eq!(lacking(&d, REPO), None);
+        // (a link whose bytes are gone; one that no run reads is no loss)
+        #[cfg(unix)]
+        {
+            for n in ["consolidated.safetensors", "README.md"] {
+                std::os::unix::fs::symlink("../../blobs/gone", snap.join(n)).unwrap();
+            }
+            assert_eq!(lacking(&d, REPO), None);
+            std::os::unix::fs::symlink("../../blobs/gone", snap.join("tokenizer.json")).unwrap();
+            said("snapshots/abc/tokenizer.json");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A checkpoint a repo holds twice at its top, one file under two names (baidu/Unlimited-OCR's `model.safetensors` beside

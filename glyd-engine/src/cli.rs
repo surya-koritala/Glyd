@@ -437,9 +437,9 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
     let dir = match &packed {
         Some(d) => d.clone(),
         None if Path::new(model).join("config.json").exists() => PathBuf::from(model),
-        None => match Source::find(model) {
-            Ok(s) => s.dir,
-            Err(_) => {
+        None => match store::held(model)? {
+            Some(s) => s.dir,
+            None => {
                 let (hub, remote, wanted) = store::hub_plan(model, ui)?;
                 first_run_checks(&name, pack_bytes, layout, None, hub.missing(&remote, &wanted))?;
                 store::download(&hub, &remote, &wanted, model, ui)?;
@@ -3193,9 +3193,9 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
         if Path::new(&base).join("config.json").exists() {
             return Ok(PathBuf::from(&base));
         }
-        match Source::find(&base) {
-            Ok(s) => Ok(s.dir),
-            Err(_) => {
+        match store::held(&base)? {
+            Some(s) => Ok(s.dir),
+            None => {
                 let (hub, remote, wanted) = store::hub_plan_as(&base, ui, true)?;
                 first_run_checks(&name, 0, Layout::Tiered, None, hub.missing(&remote, &wanted))?;
                 store::download(&hub, &remote, &wanted, &base, ui)?;
@@ -3638,9 +3638,9 @@ fn hb_dir_for(a: &Args, model: &str, name: &str, family: &str, ui: Option<&RefCe
 /// (`plan::sizing::corpus_plan`: every expert on them, or a block level's expert cache of some places a layer), what it takes said before it starts
 /// (`plan::sizing::hb_make_steps`), then the pass and the pack, each step's lines as it goes.
 fn make_hb(a: &Args, model: &str, name: &str, ui: &RefCell<Ui>) -> Done<PathBuf> {
-    let source = match Source::find(model) {
-        Ok(s) => s,
-        Err(_) => {
+    let source = match store::held(model)? {
+        Some(s) => s,
+        None => {
             let (hub, remote, wanted) = store::hub_plan_as(model, ui, true)?;
             // (the download and the directory made of it, against the disks before anything is fetched: the directory's bytes from the release's headers)
             let dir_bytes = crate::plan::sizing::hb_planned(model)?
@@ -3823,9 +3823,9 @@ fn dynamic_dir(a: &Args, model: &str, name: &str, family: &str, hb: bool, ui: &R
     if Path::new(model).join("config.json").exists() {
         return Ok(PathBuf::from(model));
     }
-    match Source::find(model) {
-        Ok(s) => Ok(s.dir),
-        Err(_) => {
+    match store::held(model)? {
+        Some(s) => Ok(s.dir),
+        None => {
             let (hub, remote, wanted) = store::hub_plan_as(model, ui, true)?;
             store::download(&hub, &remote, &wanted, model, ui)?;
             Ok(Source::find(model).map_err(cannot)?.dir)
@@ -4087,8 +4087,8 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
     if Path::new(model).join("config.json").exists() {
         return read(Path::new(model).join("config.json"));
     }
-    if let Ok(s) = Source::find(model) {
-        return read(s.dir.join("config.json"));
+    if let Some(config) = Source::find(model).ok().map(|s| s.dir.join("config.json")).filter(|p| p.exists()) {
+        return read(config);
     }
     // (a model whose published packs are here and whose release is not: the config.json beside the packs' weights, the release's own)
     if store::looks_like_repo(model) {
@@ -4128,6 +4128,11 @@ fn dir_config(dir: &Path, name: &str) -> Done<Arc<ModelConfig>> {
         Some(t) => t,
         None => std::fs::read_to_string(dir.join("config.json")).map_err(|e| cannot(format!("{}: {e}", dir.display())))?,
     };
+    // (offline the Hub was not asked: nothing is said of what it has, but which file is missing here)
+    if store::looks_like_repo(model) && crate::net::offline().is_some() {
+        let (what, fix) = hub::offline_refusal(model);
+        return Err(Refusal::new(what, fix));
+    }
     let c = model_config_of(&text, name)?;
     Ok(files_kept(&text, c, |c| c.with_files_in(dir)))
 }
@@ -4369,6 +4374,12 @@ pub fn fetch(a: &Args) -> i32 {
         Err(r) => fail(&ui, &r),
     }
 }
+        // (offline, a model that is here whole has nothing to fetch)
+        let here = if hub::offline() { store::held(model)? } else { None };
+        if let Some(s) = here {
+            ui.borrow_mut().line(&format!("{model} is on this computer already ({}); offline, the Hub was not asked for a newer one.", s.dir.display()));
+            return Ok(());
+        }
 
 /// MODEL's glyd save (a directory, or a Hub repo id in the local cache) checked bit for bit: every pack decoded on the CPU and
 /// every tensor against the sha256 glyd.json holds. Lossless (penguin) and wren of a checkpoint trained to four bits hold their
