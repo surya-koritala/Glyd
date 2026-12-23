@@ -1,0 +1,2 @@
+outcome: refused: config keys
+why: ModernBERT (an encoder of LayerNorms with two kinds of attention and a score head of its own): the family's own keys

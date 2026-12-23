@@ -1,7 +1,8 @@
 //! A GGUF's tokenizer as the files transformers would have (tokenizer.json, tokenizer_config.json), from its vocabulary, merges or scores, token types, special-token ids and chat template, so that
 //! `Tok::load` and `Chat::load` read it as they read any model's. Three kinds are read: byte-level BPE (`tokenizer.ggml.model` "gpt2", with the pre-tokenizer `tokenizer.ggml.pre` names:
 //! src/gguf_pre.rs), SentencePiece (`llama`: Llama 2, Mistral, Gemma), whose merges are derived from the pieces' scores as transformers' SentencePiece converter derives them, and Gemma 4's
-//! (`gemma4`: Gemma 4, EmbeddingGemma 2), SentencePiece's pieces with the release's own merges in the file. Any other kind is refused, naming it.
+//! (`gemma4`: Gemma 4, EmbeddingGemma 2), SentencePiece's pieces with the release's own merges in the file (mmBERT's too, `gpt2` by its
+//! kind and `mmbert` by its pre-tokenizer). Any other kind is refused, naming it.
 
 use crate::gguf::{Gguf, Value};
 use crate::gguf_pre::PRE;
@@ -46,10 +47,12 @@ pub fn files(g: &Gguf) -> Done<(String, String)> {
     let types = g.get("tokenizer.ggml.token_type").and_then(Value::as_array);
     let ty = |i: usize| types.and_then(|t| t.get(i)).and_then(Value::as_u64).unwrap_or(1);
     let tokenizer = match model {
+        // (mmBERT's, which its converter names byte-level: SentencePiece's pieces with the release's own merges, as Gemma 4's)
+        "gpt2" if g.str("tokenizer.ggml.pre") == Some("mmbert") => spm(g, &pieces, &ty, Pieces::Words(list("tokenizer.ggml.merges")?))?,
         "gpt2" => bpe(g, &pieces, &ty, list("tokenizer.ggml.merges")?)?,
-        "llama" => spm(g, &pieces, &ty, None)?,
+        "llama" => spm(g, &pieces, &ty, Pieces::Scored)?,
         // (the converter writes a few of the release's special tokens as user-defined ones, for llama.cpp's chat parser to see their text: special again)
-        "gemma4" => spm(g, &pieces, &|i| if ty(i) == USER { CONTROL } else { ty(i) }, Some(list("tokenizer.ggml.merges")?))?,
+        "gemma4" => spm(g, &pieces, &|i| if ty(i) == USER { CONTROL } else { ty(i) }, Pieces::Listed(list("tokenizer.ggml.merges")?))?,
         other => {
             return Err(refuse(format!(
                 "the GGUF's tokenizer is {other:?}: the engine reads byte-level BPE (\"gpt2\"), SentencePiece (\"llama\") and Gemma 4's (\"gemma4\") tokenizers from GGUF so far"
@@ -106,7 +109,11 @@ fn template(g: &Gguf, pieces: &[&str], default_bos: bool, always: bool) -> Optio
     let special = |p: &str, t: u32| obj(vec![("SpecialToken", obj(vec![("id", s(p)), ("type_id", n(t))]))]);
     let seq = |id: &str, t: u32| obj(vec![("Sequence", obj(vec![("id", s(id)), ("type_id", n(t))]))]);
     let side = |a: &str, t: u32| -> Vec<J> { bos.iter().map(|b| special(&b.1, t)).chain([seq(a, t)]).chain(eos.iter().map(|e| special(&e.1, t))).collect() };
-    let pair: Vec<J> = side("A", 0).into_iter().chain(side("B", 1)).collect();
+    // (a ModernBERT's pair, as its releases' tokenizers make it: one beginning token, and the end token, its separator, after each text)
+    let pair: Vec<J> = match g.str("general.architecture") == Some("modern-bert") {
+        true => side("A", 0).into_iter().chain([seq("B", 0)]).chain(eos.iter().map(|e| special(&e.1, 0))).collect(),
+        false => side("A", 0).into_iter().chain(side("B", 1)).collect(),
+    };
     let mut specials: Vec<(String, J)> = Vec::new();
     for (id, p) in bos.iter().chain(eos.iter()) {
         if !specials.iter().any(|(k, _)| k == p) {
@@ -125,6 +132,11 @@ fn with_template(post: J, template: Option<J>) -> J {
         Some(t) => obj(vec![("type", s("Sequence")), ("processors", J::Array(vec![post, t]))]),
         None => post,
     }
+}
+
+/// A normalizer (or decoder) that writes `to` for each `from`.
+fn replace(from: &str, to: &str) -> J {
+    obj(vec![("type", s("Replace")), ("pattern", obj(vec![("String", s(from))])), ("content", s(to))])
 }
 
 /// Byte-level BPE: the vocabulary and merges as they are, the pre-tokenizer the name says.
@@ -152,13 +164,21 @@ fn bpe(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64, merges: &[Value]) -
     // (Qwen's tokenizers normalize to NFC, as A.X-K2's does; llama.cpp's reading of the same vocabulary does not, and a text already in NFC is the same to
     // both. Qwen4's does not: its tokenizer.json has no normalizer, and its own encoding is tiktoken's, which normalizes nothing)
     let nfc = (pre.starts_with("qwen") && pre != "qwen4") || pre == "deepseek-r1-qwen" || pre == "axk2";
+    // (Nemotron 3.5 Embed's drops the zero-width non-joiner after a bracket that could start a special token)
+    let normalizer = match pre {
+        "nemotron-3.5-embed" => {
+            obj(vec![("type", s("Sequence")), ("normalizers", J::Array(["[", "<"].iter().map(|b| replace(&format!("{b}\u{200c}"), b)).collect()))])
+        }
+        _ if nfc => obj(vec![("type", s("NFC"))]),
+        _ => J::Null,
+    };
     let merges: Vec<J> = merges.iter().map(|m| s(m.as_str().unwrap_or(""))).collect();
     Ok(obj(vec![
         ("version", s("1.0")),
         ("truncation", J::Null),
         ("padding", J::Null),
         ("added_tokens", J::Array(added(pieces, ty, false))),
-        ("normalizer", if nfc { obj(vec![("type", s("NFC"))]) } else { J::Null }),
+        ("normalizer", normalizer),
         ("pre_tokenizer", obj(vec![("type", s("Sequence")), ("pretokenizers", J::Array(splits))])),
         ("post_processor", with_template(byte_level(false), template(g, pieces, *add_bos, false))),
         ("decoder", byte_level(false)),
@@ -242,27 +262,45 @@ fn listed_merge(i: usize, m: &Value) -> Done<(String, String)> {
     }
 }
 
+/// Where a SentencePiece vocabulary's merges are from.
+#[derive(Clone, Copy)]
+enum Pieces<'a> {
+    /// The pieces' scores (`llama`).
+    Scored,
+    /// The file's own list (Gemma 4's), in place of the scores its converter does not keep: no ▁ before the text, whatever the file says, and always a
+    /// beginning token.
+    Listed(&'a [Value]),
+    /// The file's own list, merged within each word (mmBERT's): a ▁ before the text, a word from each ▁ on.
+    Words(&'a [Value]),
+}
+
 /// SentencePiece (llama.cpp's `llama`): the pieces with merges derived from their scores, a space written as ▁ (and a ▁ put before the text where the file says `add_space_prefix`, which a
-/// Llama or Mistral does and a Gemma does not), the bytes no piece has as the byte pieces `<0xNN>`. `own`: the merges the file holds (Gemma 4's), in place
-/// of the scores' (which its converter does not keep); its kind has no ▁ before the text, whatever the file says, and always a beginning token.
-fn spm(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64, own: Option<&[Value]>) -> Done<J> {
-    let merged = match own {
-        Some(list) => list.iter().enumerate().map(|(i, m)| listed_merge(i, m)).collect::<Done<Vec<_>>>()?,
-        None => match g.get("tokenizer.ggml.scores").and_then(Value::as_array) {
+/// Llama or Mistral does and a Gemma does not), the bytes no piece has as the byte pieces `<0xNN>`. `kind`: where the merges are from, and what goes with it.
+fn spm(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64, kind: Pieces) -> Done<J> {
+    let merged = match kind {
+        Pieces::Listed(list) | Pieces::Words(list) => list.iter().enumerate().map(|(i, m)| listed_merge(i, m)).collect::<Done<Vec<_>>>()?,
+        Pieces::Scored => match g.get("tokenizer.ggml.scores").and_then(Value::as_array) {
             Some(a) if a.len() == pieces.len() => spm_merges(pieces, &a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect::<Vec<f64>>()),
             _ => return Err(Refusal::new("the GGUF's SentencePiece tokenizer has no scores for its pieces (tokenizer.ggml.scores)", "")),
         },
     };
-    let prefix = own.is_none() && g.get("tokenizer.ggml.add_space_prefix").and_then(Value::as_bool).unwrap_or(true);
+    let (scored, words) = (matches!(kind, Pieces::Scored), matches!(kind, Pieces::Words(_)));
+    let prefix = scored && g.get("tokenizer.ggml.add_space_prefix").and_then(Value::as_bool).unwrap_or(true);
     let unk = g.u64("tokenizer.ggml.unknown_token_id").and_then(|i| pieces.get(i as usize)).map(|p| s(p)).unwrap_or(J::Null);
     let vocab: Vec<(String, J)> = pieces.iter().enumerate().map(|(i, p)| (p.to_string(), n(i))).collect();
     // (pairs: a piece may hold a space, which the text form "left right" cannot)
     let merges: Vec<J> = merged.into_iter().map(|(l, r)| J::Array(vec![s(&l), s(&r)])).collect();
-    let replace = |from: &str, to: &str| obj(vec![("type", s("Replace")), ("pattern", obj(vec![("String", s(from))])), ("content", s(to))]);
     // (a ▁ before the text where the file says so, and none after a special token in it: Metaspace's "first", as Mistral's own tokenizer.json has it; llama.cpp puts one after each. Without the
     // prefix, the spaces alone)
+    let metaspace =
+        |scheme: &str, split: bool| obj(vec![("type", s("Metaspace")), ("replacement", s("▁")), ("prepend_scheme", s(scheme)), ("split", J::Bool(split))]);
     let (normalizer, pre) = if prefix {
-        (J::Null, obj(vec![("type", s("Metaspace")), ("replacement", s("▁")), ("prepend_scheme", s("first")), ("split", J::Bool(false))]))
+        (J::Null, metaspace("first", false))
+    } else if words {
+        // (each word on its own, a ▁ before the text and after each special token in it, as the releases' tokenizers have it. A file's
+        // `metaspace.prepend_scheme` is not read: llama.cpp takes no "always" in it for this kind, so a file says "first", and its splitting puts a ▁
+        // before every part all the same)
+        (replace(" ", "▁"), metaspace("always", true))
     } else {
         (replace(" ", "▁"), J::Null)
     };
@@ -273,7 +311,7 @@ fn spm(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64, own: Option<&[Value
     // (the pieces no merge of two pieces makes, of a character no piece is: matched whole, as the release's tokenizer holds them among its added tokens,
     // which a converter that writes them as normal pieces (Ergo's: two tabs, `<s>`, HTML tags) does not say; llama.cpp makes them of the characters)
     let mut added_tokens = added(pieces, ty, true);
-    let whole = if own.is_none() { unreachable(pieces, ty) } else { Vec::new() };
+    let whole = if scored { unreachable(pieces, ty) } else { Vec::new() };
     added_tokens.extend(whole.into_iter().map(|i| {
         obj(vec![
             ("id", n(i)),
@@ -285,6 +323,16 @@ fn spm(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64, own: Option<&[Value
             ("special", J::Bool(false)),
         ])
     }));
+    // (a masked token's mark takes the space before it, as its releases' tokenizers have it; the file does not say)
+    if words {
+        for t in added_tokens.iter_mut() {
+            if let J::Object(o) = t {
+                if o.iter().any(|(k, v)| k == "content" && *v == s("<mask>")) {
+                    o.iter_mut().filter(|(k, _)| k == "lstrip").for_each(|(_, v)| *v = J::Bool(true));
+                }
+            }
+        }
+    }
     Ok(obj(vec![
         ("version", s("1.0")),
         ("truncation", J::Null),
@@ -292,7 +340,7 @@ fn spm(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64, own: Option<&[Value
         ("added_tokens", J::Array(added_tokens)),
         ("normalizer", normalizer),
         ("pre_tokenizer", pre),
-        ("post_processor", template(g, pieces, true, own.is_some()).unwrap_or(J::Null)),
+        ("post_processor", template(g, pieces, true, matches!(kind, Pieces::Listed(_))).unwrap_or(J::Null)),
         ("decoder", obj(vec![("type", s("Sequence")), ("decoders", J::Array(decoders))])),
         (
             "model",
