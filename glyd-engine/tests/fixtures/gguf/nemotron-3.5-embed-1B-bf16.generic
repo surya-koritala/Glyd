@@ -1,0 +1,2 @@
+outcome: refused: config keys pooling, llama_4_scaling
+why: the config Ministral 3's GGUF row makes of the file's metadata: an embedding model, its pooling and its queries' scale by position

@@ -72,10 +72,13 @@ impl Config {
             None => return err(format!("{label}: no intermediate_size")),
         };
         let get = |k: &str| key(k).ok_or_else(|| Error(format!("{label}: no {k}")));
-        // (transformers 5 writes the base inside `rope_parameters`; of those, only the plain rotary is read here, as a top-level `rope_theta` is)
+        // (transformers 5 writes the base inside `rope_parameters`; of those, only the plain rotary is read here, as a top-level `rope_theta` is, and
+        // Ministral 3's yarn, which its description reads: its base alone is these sizes')
         let theta = match key("rope_parameters").filter(|r| !r.is_null()) {
             Some(r) if key("rope_theta").is_none() => match r.get("rope_type").and_then(|t| t.as_str()).unwrap_or("default") {
-                "default" => r.get("rope_theta").ok_or_else(|| Error(format!("{label}: rope_parameters without its rope_theta")))?,
+                t if t == "default" || (t == "yarn" && c.text_type == "ministral3") => {
+                    r.get("rope_theta").ok_or_else(|| Error(format!("{label}: rope_parameters without its rope_theta")))?
+                }
                 t => return err(format!("{label}: rope_parameters of type {t}: not supported yet")),
             },
             _ => get("rope_theta")?,
@@ -1169,6 +1172,12 @@ mod tests {
         let c = Config::parse(h["config"].as_str().unwrap(), "config.json", None).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((c.hidden, c.layers, c.heads, c.kv_heads, c.head_dim, c.inter, c.vocab), (2048, 16, 24, 8, 128, 6144, 131072));
         assert!(c.tie && c.eps == 1e-5 && c.rope_theta == 1e6 && c.max_pos == 262144, "{c:?}");
+        // (the text model's config alone, its base in its yarn parameters and nowhere else, as a GGUF of it gives it)
+        let mut alone = serde_json::from_str::<serde_json::Value>(h["config"].as_str().unwrap()).unwrap()["text_config"].clone();
+        alone.as_object_mut().unwrap().remove("rope_theta");
+        alone["rope_parameters"]["rope_theta"] = 1e6.into();
+        let c = Config::parse(&alone.to_string(), "config.json", None).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert!(c.rope_theta == 1e6 && (c.hidden, c.layers) == (2048, 16), "{c:?}");
     }
 
     #[test]

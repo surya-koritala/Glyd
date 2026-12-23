@@ -1,0 +1,2 @@
+outcome: refused: config keys local_attention, global_attn_every_n_layers, global_rope_theta, local_rope_theta, hidden_activation, classifier_pooling, classifier_activation
+why: the config ModernBERT's GGUF row makes of the file's metadata: an encoder of LayerNorms with two kinds of attention and a score head of its own
