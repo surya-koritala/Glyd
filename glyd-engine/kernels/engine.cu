@@ -1501,6 +1501,7 @@ __device__ __forceinline__ void next_pf(const NextPf& p, int b, int nb) {
 }
 
 #include "qwen35.cu"  // Qwen3.5's kernels
+#include "delta.cu"   // the gated delta rule of a prompt in two passes, every family's (after qwen35.cu)
 #include "moe.cu"     // the mixture-of-experts layer's (the router, the activations between the experts' products)
 #include "residual.cu"  // the residual rules' and the input-scaled norm's, every family's (after qwen35.cu: its helpers)
 #include "moe_rows.cu"  // the sparse experts' (the second product for the neurons that are not zero)

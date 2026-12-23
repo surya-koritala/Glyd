@@ -81,7 +81,7 @@ use crate::gpu_ops::{Gemm, GpuOps};
 use crate::kern::embed_plan;
 use crate::kern::{norm_threads, Kern};
 use crate::kern::{pf_kib, KernG4, NextPf};
-use crate::kern::{KernMamba2, KernShortConv, SsdWs};
+use crate::kern::{GdnWs, KernMamba2, KernShortConv, SsdWs};
 use crate::kern35::{Kern35, Mat};
 use crate::launch;
 use crate::runtime::config::ModelConfig;
@@ -2311,6 +2311,8 @@ pub struct Dyn {
     part: Buf,
     /// Nemotron-H's chunked scan's buffers (its loader's), and the mixture-of-experts layers' scratch.
     pub(crate) ssd: Option<SsdWs>,
+    /// The gated delta rule's scratch for a prompt's rows.
+    gdn: Option<GdnWs>,
     moe_sc: std::cell::OnceCell<crate::moe::MoeScratch>,
     /// The tokens before a prompt chunk's rows (a prompt attention's `start`).
     start: std::cell::Cell<usize>,
@@ -3620,6 +3622,16 @@ impl Dyn {
             .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
             .map(|(nh, ng)| SsdWs::sized(nh, ng, ch))
             .transpose()?;
+        // (the gated delta rule's two passes over a prompt, where this GPU takes them: their scratch, likewise)
+        let gdn = ops()
+            .filter_map(|op| if let Op::GdnDelta { nk, nv, .. } = *op { Some((nk, nv)) } else { None })
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            .filter(|_| match crate::tune!("GLYD_ENGINE_GDN").as_deref() {
+                Some(way) => way == "two-pass",
+                None => crate::kern::qwen35::two_passes(crate::fold::gpu_code(dev.cc_pair(), &dev.name)),
+            })
+            .map(|(nk, nv)| GdnWs::sized(nk, nv, ch))
+            .transpose()?;
         let mut e = Dyn {
             dev,
             lib,
@@ -3653,6 +3665,7 @@ impl Dyn {
             host_sampling: crate::tune!("GLYD_ENGINE_HOST_SAMPLING").is_some(),
             part,
             ssd,
+            gdn,
             moe_sc,
             start: std::cell::Cell::new(0),
             prepped: std::cell::Cell::new(false),
@@ -4366,23 +4379,16 @@ impl Dyn {
                 self.mark("linear attention: convolution")
             }
             Op::GdnDelta { a_log, dt_bias, state, cd, nk, nv } => {
+                let (xc, ba, core) =
+                    (p.slot(Slot::Xc) + self.rows_before(cd), p.slot(Slot::Ba) + self.rows_before(2 * nv), p.slot(Slot::Core) + self.rows_before(nv * 128));
+                let (sba, al, dtb, st) = (2 * nv as i32, p.small[a_log].ptr, p.small[dt_bias].ptr, self.state(state));
+                let (cd, ni, nk, nv) = (cd as i32, n as i32, nk as i32, nv as i32);
                 // (a verify pass's rows one after another, as steps)
-                let chunked = self.chunked && n > 1 && !self.verifying.get();
-                self.k35.delta(
-                    s,
-                    chunked,
-                    p.slot(Slot::Xc) + self.rows_before(cd),
-                    cd as i32,
-                    p.slot(Slot::Ba) + self.rows_before(2 * nv),
-                    2 * nv as i32,
-                    p.small[a_log].ptr,
-                    p.small[dt_bias].ptr,
-                    self.state(state),
-                    p.slot(Slot::Core) + self.rows_before(nv * 128),
-                    n as i32,
-                    nk as i32,
-                    nv as i32,
-                )?;
+                if self.chunked && n > 1 && !self.verifying.get() {
+                    self.k35.delta_prompt(s, self.gdn.as_ref(), xc, cd, ba, sba, al, dtb, st, core, ni, nk, nv)?;
+                } else {
+                    self.k35.delta(s, false, xc, cd, ba, sba, al, dtb, st, core, ni, nk, nv)?;
+                }
                 self.mark("linear attention: delta rule")
             }
             Op::GatedNorm { w, row, nv, z_off, sigmoid } => {
