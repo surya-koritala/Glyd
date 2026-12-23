@@ -9717,15 +9717,13 @@ pub(crate) mod tests {
     /// of two passes and a round of one step cut alike, and every reply is the reply alone.
     #[test]
     fn prompts_that_wait_together_share_a_pass_within_its_bound() {
-        let cases: [(&[usize], (usize, usize), &[&[usize]]); 7] = [
+        let cases: [(&[usize], (usize, usize), &[&[usize]]); 6] = [
             (&[100; 8], (64, 512), &[&[100; 5], &[100; 3]]),
             (&[100; 3], (64, 0), &[&[100], &[100], &[100]]),
             (&[30; 8], (64, 0), &[&[30; 8]]),
             (&[30, 30, 100, 30], (64, 100), &[&[30, 30], &[100], &[30]]),
             (&[300, 300, 30, 400], (64, 512), &[&[300], &[300, 30], &[400]]),
             (&[3000, 100, 100], (64, 0), &[&[2048], &[952], &[100], &[100]]),
-            // (a long prompt with short ones behind it: they have a part of the next pass, `beside_long`)
-            (&[3000, 100, 100], (64, 512), &[&[312, 100, 100], &[2048], &[640]]),
         ];
         for one_step in [false, true] {
             for (lens, together, passes) in cases {
@@ -9753,7 +9751,9 @@ pub(crate) mod tests {
         assert_eq!(beside_long(&[30_000, 900, 200, 200], 512, 8), Some(vec![(0, 256), (2, 200), (3, 56)]));
         assert_eq!(beside_long(&[30_000, 10, 10, 10], 512, 3), Some(vec![(0, 492), (1, 10), (2, 10)]));
         // (as they came: the oldest ends in the pass; nothing a quarter of it waits; prompts that share no pass, or a pass of one prompt; nothing else, nothing at all)
-        for (rests, total, most) in [(&[512, 10][..], 512, 8), (&[4000, 1001], 512, 8), (&[30_000, 100], 0, 8), (&[30_000, 100], 512, 1), (&[30_000], 512, 8), (&[], 512, 8)] {
+        for (rests, total, most) in
+            [(&[512, 10][..], 512, 8), (&[4000, 1001], 512, 8), (&[30_000, 100], 0, 8), (&[30_000, 100], 512, 1), (&[30_000], 512, 8), (&[], 512, 8)]
+        {
             assert_eq!(beside_long(rests, total, most), None, "{rests:?} in {total} of {most}");
         }
     }
@@ -9796,6 +9796,25 @@ pub(crate) mod tests {
             if let Some(rx) = first {
                 assert_eq!(collect(&rx), (reference(&prompt(1, 8), 400), Finish::Length));
             }
+        }
+    }
+
+    /// A long prompt with short ones behind it: they have a part of its next pass (`beside_long`), and it has whole passes again after them, less a token for each of their
+    /// replies where those decode in the same step.
+    #[test]
+    fn a_long_prompt_takes_whole_passes_again_after_the_short_ones() {
+        for (one_step, passes) in [(false, [vec![312, 100, 100], vec![2048], vec![640]]), (true, [vec![312, 100, 100], vec![2046], vec![642]])] {
+            let mut f = SlotFake::new(8, 4096, 2048);
+            (f.batch, f.together, f.one_step) = (8, Some((64, 512)), one_step);
+            let mut s = Sched::new(f, 8);
+            let reqs: Vec<Vec<u32>> = [3000, 100, 100].iter().enumerate().map(|(k, &n)| prompt(k as u32 + 1, n)).collect();
+            let rx: Vec<_> = reqs.iter().map(|p| add(&mut s, p.clone(), 4).0).collect();
+            run(&mut s);
+            for (p, rx) in reqs.iter().zip(&rx) {
+                assert_eq!(collect(rx), (reference(p, 4), Finish::Length), "one step {one_step}");
+            }
+            let ran: Vec<Vec<usize>> = s.be.chunks.iter().filter(|c| !c.is_empty()).cloned().collect();
+            assert_eq!(ran, passes, "one step {one_step}");
         }
     }
 
