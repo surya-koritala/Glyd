@@ -57,7 +57,10 @@ pub fn shared_pool(_total: u64, _at: Option<&str>) -> crate::shared::Pool {
 
 /// What the driver's refusal to start is said as.
 pub fn init_words(status: c_int) -> String {
-    format!("cuInit: CUDA error {status}")
+    match status {
+        100 => "the NVIDIA driver shows no GPU (cuInit: CUDA error 100)".to_string(),
+        s => format!("cuInit: CUDA error {s}"),
+    }
 }
 
 /// Whether the kernels are written for GPU `dev`, `name`; the reason they are not.

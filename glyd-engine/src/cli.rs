@@ -3030,7 +3030,7 @@ pub(crate) fn on_cpu(a: &Args) -> Done<bool> {
     })
 }
 
-/// No GPU here: no driver to ask (`Kind::NoDriver`), or one that shows none. A driver that answers with an error is a GPU's problem, said by the GPU's
+/// No GPU here: no driver to ask, or one that shows none (`Error::no_gpu`). A driver that answers with an error is a GPU's problem, said by the GPU's
 /// path. The contexts the look made are let go (the load makes its own).
 pub(crate) fn no_gpu_here() -> bool {
     match Dev::probe_all() {
@@ -3038,7 +3038,7 @@ pub(crate) fn no_gpu_here() -> bool {
             gpus.iter().for_each(|g| Dev::release(g.ordinal));
             gpus.is_empty()
         }
-        Err(e) => e.kind == crate::ffi::Kind::NoDriver,
+        Err(e) => e.no_gpu(),
     }
 }
 
@@ -3105,7 +3105,14 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let native = Some(Path::new(&base)).filter(|p| metal.is_some() && crate::quantized::native_held(p).is_some());
     let sh = if metal.is_some() { crate::plan::metal_shape(&sh, &c, native) } else { sh };
     let fit = crate::plan::cpu_fit_at(&sh, free, asked, most, packed, users).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
-    let why = if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) { "--device cpu" } else { "no GPU was found" };
+    let why = match crate::plan::device_asked(a)? {
+        Some(crate::plan::RunsOn::Cpu) => "--device cpu".to_string(),
+        // (a driver without a GPU may be a GPU that is lost: its words are said)
+        _ => match Dev::count() {
+            Err(e) if e.kind == crate::ffi::Kind::NoGpu => format!("no GPU was found: {}", e.msg),
+            _ => "no GPU was found".to_string(),
+        },
+    };
     match &metal {
         Some(g) => {
             ui.borrow_mut().line(&format!("{name} runs on the Metal backend of the {} (its own kernels, correct first: nothing on it is tuned yet).", g.name))

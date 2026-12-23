@@ -57,12 +57,9 @@ fn run(cmd: &str, args: &[&str]) -> String {
 
 const FILLER: &str = "The history of the printing press is a story of many hands. Workshops in several cities tried movable type, inks and presses, and each change spread along the rivers, carried by apprentices who set up shops of their own. ";
 
-/// This computer's CPU, as /proc/cpuinfo names it.
+/// This computer's CPU, as its system names it.
 pub fn cpu_name() -> String {
-    std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("model name").and_then(|r| r.split_once(':')).map(|x| x.1.trim().to_string())))
-        .unwrap_or("?".into())
+    crate::os::cpu_name().unwrap_or("?".into())
 }
 
 /// This computer's memory, in GiB.

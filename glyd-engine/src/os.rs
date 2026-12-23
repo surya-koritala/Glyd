@@ -122,6 +122,88 @@ pub fn meminfo() -> Option<String> {
     std::fs::read_to_string("/proc/meminfo").ok()
 }
 
+/// The processor's name: /proc/cpuinfo's on Linux (`cpu_of`), machdep.cpu.brand_string on macOS, the registry's ProcessorNameString on Windows. None where
+/// the system does not say.
+pub fn cpu_name() -> Option<String> {
+    #[cfg(windows)]
+    {
+        win::processor()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unix::text(c"machdep.cpu.brand_string")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    cpu_of(&std::fs::read_to_string("/proc/cpuinfo").ok()?)
+}
+
+/// The kernel's release: /proc/sys/kernel/osrelease on Linux, kern.osrelease on macOS, the version and build on Windows (10.0.26100). None where the system does not say.
+pub fn kernel_release() -> Option<String> {
+    #[cfg(windows)]
+    {
+        win::version()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unix::text(c"kern.osrelease")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// The processor of a /proc/cpuinfo's text: its first `model name`; on an Arm computer, whose kernel writes each core's maker and part number and no name, the
+/// names of those (`ARM_CORES`), with how many of each where they are not all one (a DGX Spark has ten of each of two).
+pub fn cpu_of(text: &str) -> Option<String> {
+    let field = |l: &str, key: &str| l.strip_prefix(key)?.trim_start().strip_prefix(':').map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if let Some(l) = text.lines().find(|l| l.starts_with("model name")) {
+        return field(l, "model name");
+    }
+    let hex = |v: String| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok();
+    let (mut maker, mut kinds) = (None, Vec::<((u32, u32), usize)>::new());
+    for l in text.lines() {
+        if let Some(m) = field(l, "CPU implementer").and_then(hex) {
+            maker = Some(m);
+        }
+        if let (Some(m), Some(p)) = (maker, field(l, "CPU part").and_then(hex)) {
+            match kinds.iter_mut().find(|k| k.0 == (m, p)) {
+                Some(k) => k.1 += 1,
+                None => kinds.push(((m, p), 1)),
+            }
+        }
+    }
+    let name = |(m, p): (u32, u32)| {
+        ARM_CORES.iter().find(|c| (c.0, c.1) == (m, p)).map_or_else(|| format!("Arm core {p:#05x} of maker {m:#04x}"), |c| c.2.to_string())
+    };
+    match &kinds[..] {
+        [] => None,
+        [(k, _)] => Some(name(*k)),
+        many => Some(many.iter().map(|(k, n)| format!("{n} {}", name(*k))).collect::<Vec<_>>().join(" and ")),
+    }
+}
+
+/// The names of Arm cores by their maker's and part's numbers (the MIDR's, as Linux's arch/arm64/include/asm/cputype.h lists them): the server parts, and those of
+/// NVIDIA's own computers (Grace is Neoverse V2, a DGX Spark Cortex-X925 and A725, Jetson Orin Cortex-A78AE, Jetson Thor Neoverse V3AE).
+const ARM_CORES: &[(u32, u32, &str)] = &[
+    (0x41, 0xd08, "Arm Cortex-A72"),
+    (0x41, 0xd0b, "Arm Cortex-A76"),
+    (0x41, 0xd0c, "Arm Neoverse N1"),
+    (0x41, 0xd40, "Arm Neoverse V1"),
+    (0x41, 0xd42, "Arm Cortex-A78AE"),
+    (0x41, 0xd49, "Arm Neoverse N2"),
+    (0x41, 0xd4f, "Arm Neoverse V2"),
+    (0x41, 0xd81, "Arm Cortex-A720"),
+    (0x41, 0xd83, "Arm Neoverse V3AE"),
+    (0x41, 0xd84, "Arm Neoverse V3"),
+    (0x41, 0xd85, "Arm Cortex-X925"),
+    (0x41, 0xd87, "Arm Cortex-A725"),
+    (0x41, 0xd8e, "Arm Neoverse N3"),
+    (0x4e, 0x004, "NVIDIA Carmel"),
+    (0x4e, 0x010, "NVIDIA Olympus"),
+    (0x6d, 0xd49, "Azure Cobalt 100"),
+    (0xc0, 0xac3, "AmpereOne"),
+    (0xc0, 0xac4, "AmpereOne A"),
+];
+
 // ---- memory locked in RAM, and the page cache (#577: --load-mode) --------------------------------------------------------------------------------------------------------------
 
 /// How much memory this process may lock in RAM, as the system says: `bytes` None where it sets no bound (an unlimited RLIMIT_MEMLOCK, CAP_IPC_LOCK on Linux;
@@ -320,6 +402,17 @@ mod unix {
         // SAFETY: the name is a NUL-terminated string; the call writes at most `n` bytes into `v`, which has them, and sets nothing (no new value).
         let ok = unsafe { sysctlbyname(name.as_ptr(), &mut v as *mut u64 as *mut c_void, &mut n, std::ptr::null(), 0) } == 0;
         (ok && (n == 4 || n == 8)).then_some(if n == 4 { v & 0xffff_ffff } else { v })
+    }
+
+    /// A sysctl's text, by name; None where the system does not say or says nothing.
+    #[cfg(target_os = "macos")]
+    pub fn text(name: &std::ffi::CStr) -> Option<String> {
+        let mut v = [0u8; 256];
+        let mut n = v.len();
+        // SAFETY: the name is a NUL-terminated string; the call writes at most `n` bytes into `v`, which has them, and sets nothing (no new value).
+        let ok = unsafe { sysctlbyname(name.as_ptr(), v.as_mut_ptr() as *mut c_void, &mut n, std::ptr::null(), 0) } == 0;
+        let s = std::ffi::CStr::from_bytes_until_nul(&v).ok()?.to_str().ok()?.trim().to_string();
+        (ok && !s.is_empty()).then_some(s)
     }
 
     /// The Mac's memory in all (hw.memsize) and what is available of it: the share kern.memorystatus_level gives (the percentage of memory the
@@ -559,6 +652,49 @@ pub mod win {
         unsafe { DeviceIoControl(f.as_raw_handle(), 0x0009_00C4, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, &mut got, std::ptr::null_mut()) };
     }
 
+    /// RTL_OSVERSIONINFOW.
+    #[repr(C)]
+    struct OsVersion {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        pack: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(info: *mut OsVersion) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, bytes: *mut u32) -> i32;
+    }
+
+    /// Windows' own version and build (RtlGetVersion, which tells a program without a manifest the truth, as GetVersionEx does not).
+    pub fn version() -> Option<String> {
+        let mut v = OsVersion { size: std::mem::size_of::<OsVersion>() as u32, major: 0, minor: 0, build: 0, platform: 0, pack: [0; 128] };
+        // SAFETY: a struct of the size its first field says, filled by the call.
+        (unsafe { RtlGetVersion(&mut v) } == 0).then(|| format!("{}.{}.{}", v.major, v.minor, v.build))
+    }
+
+    /// The processor's name as the registry has it (HKLM's `HARDWARE\DESCRIPTION\System\CentralProcessor\0`, ProcessorNameString).
+    pub fn processor() -> Option<String> {
+        const LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+        const TEXT_ONLY: u32 = 2; // (RRF_RT_REG_SZ)
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (sub, value) = (wide(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"), wide("ProcessorNameString"));
+        let mut text = [0u16; 128];
+        let mut bytes = std::mem::size_of_val(&text) as u32;
+        // SAFETY: two NUL-terminated names and a buffer of the bytes said; the call writes at most those, ended by a NUL.
+        let r =
+            unsafe { RegGetValueW(LOCAL_MACHINE, sub.as_ptr(), value.as_ptr(), TEXT_ONLY, std::ptr::null_mut(), text.as_mut_ptr() as *mut c_void, &mut bytes) };
+        let s = String::from_utf16_lossy(&text[..text.iter().position(|&c| c == 0)?]).trim().to_string();
+        (r == 0 && !s.is_empty()).then_some(s)
+    }
+
     /// Physical memory: the total and what is available, in bytes.
     pub fn memory() -> Option<(u64, u64)> {
         let mut s = MemoryStatusEx {
@@ -574,6 +710,37 @@ pub mod win {
         };
         // SAFETY: a struct of the size its length says.
         (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some((s.total_phys, s.avail_phys))
+    }
+}
+
+#[cfg(test)]
+mod system_tests {
+    use super::cpu_of;
+
+    /// An Arm computer's /proc/cpuinfo has numbers and no name (AWS's Graviton2 and Graviton4, a DGX Spark's two kinds of core): the core is named by them, and one
+    /// not in the table by its numbers. An x86 computer's is its `model name`, whatever else stands there.
+    #[test]
+    fn a_processor_is_named_on_arm_too() {
+        let core = |maker: &str, part: &str| {
+            format!("processor\t: 0\nBogoMIPS\t: 243.75\nCPU implementer\t: {maker}\nCPU architecture: 8\nCPU variant\t: 0x3\nCPU part\t: {part}\n\n")
+        };
+        assert_eq!(cpu_of(&core("0x41", "0xd0c").repeat(8)).as_deref(), Some("Arm Neoverse N1"));
+        assert_eq!(cpu_of(&core("0x41", "0xd4f")).as_deref(), Some("Arm Neoverse V2"));
+        assert_eq!(cpu_of(&core("0x6d", "0xd49")).as_deref(), Some("Azure Cobalt 100"));
+        let spark = core("0x41", "0xd85").repeat(10) + &core("0x41", "0xd87").repeat(10);
+        assert_eq!(cpu_of(&spark).as_deref(), Some("10 Arm Cortex-X925 and 10 Arm Cortex-A725"));
+        assert_eq!(cpu_of(&core("0x99", "0x123")).as_deref(), Some("Arm core 0x123 of maker 0x99"));
+        let amd = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel\t\t: 97\nmodel name\t: AMD Ryzen 7 7800X3D 8-Core Processor\nmodel name\t: other\n";
+        assert_eq!(cpu_of(amd).as_deref(), Some("AMD Ryzen 7 7800X3D 8-Core Processor"));
+        assert_eq!((cpu_of("processor\t: 0\nBogoMIPS\t: 2.00\n"), cpu_of("model name\t:\n")), (None, None));
+    }
+
+    /// This computer says its kernel and its processor on every system the engine is built for (Windows and an Arm Linux said neither, or not the second).
+    #[test]
+    fn this_computer_says_what_it_is() {
+        let (kernel, cpu) = (super::kernel_release().expect("a kernel's release"), super::cpu_name().expect("a processor's name"));
+        assert!(kernel.starts_with(|c: char| c.is_ascii_digit()) && kernel.contains('.'), "{kernel}");
+        assert!(!cpu.trim().is_empty() && cpu.trim() == cpu && !cpu.contains('\0'), "{cpu:?}");
     }
 }
 

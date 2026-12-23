@@ -5,7 +5,7 @@ versions, no separate model versions.
 
 | Where | What carries X.Y.Z |
 |---|---|
-| GitHub, surya-koritala/Glyd | tag `vX.Y.Z` and a release page with its 29 files |
+| GitHub, surya-koritala/Glyd | tag `vX.Y.Z` and a release page with its 76 files (36 of them packages of GPU kernels) |
 | PyPI | `glyd` X.Y.Z (a wheel of the glyd program for each platform) |
 | GitHub Container Registry | `ghcr.io/surya-koritala/glyd:X.Y.Z` (the engine) and `:X.Y.Z-cpu`, amd64 and arm64 |
 | Homebrew | surya-koritala/homebrew-glyd formula X.Y.Z |
@@ -25,13 +25,13 @@ in the same run (`gh run rerun RUN --failed`); nothing before it is done again.
 
 1. **plan**: the tag is on main or a `release-*` branch, spelled `vX.Y.Z` (an rc `vX.Y.ZrcN`), its version files say it, and CI's full
    run passed on its commit (`.github/scripts/ci-passed.sh`).
-2. **build**: the compression program, its libraries and the PyPI wheels (Linux x86_64 and aarch64 at glibc 2.28, macOS arm64), the
+2. **build**: the GPU kernels, one job for each generation of GPU, compiled once for every system; then the compression program, its libraries and the PyPI wheels (Linux x86_64 and aarch64 at glibc 2.28, macOS arm64), the
    engine (Linux x86_64 and aarch64, CUDA 13 and 12 kernels) and the Windows x86_64 zip; each checked where it was built, the zip
    installed, and the wheels by `cargo xtask wheel-check` (what PyPI takes, RECORD's digests, the program against the wheel's tag), with
    no Python.
 3. **sign**: provenance, an SBOM and Sigstore signatures; the compression program's by `release.yml`, the engine's by `release-gpu.yml`
    (a piece of the same run, kept under the name every released verifier checks; docs/verify-releases.md).
-4. **release**: the 29 files checked (names, sha256, signatures as the installers check them) and attached to the release page, which
+4. **release**: the 76 files checked (names, sha256, signatures as the installers check them) and attached to the release page, which
    is published once every file is there.
 5. **pypi**, **docker**: `glyd` to PyPI by trusted publishing; the images built from the release's own files, run, pushed and tagged.
 6. **release-files**: `Formula/glyd.rb` and the winget manifests regenerated from the release's files, as the run's artifact.
