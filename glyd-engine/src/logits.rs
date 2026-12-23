@@ -13225,6 +13225,9 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
 ///     computes experts on the host, a token apart only where the row's lead is a near tie: `keepcheck`'s rule.)
 ///   - before that, the second turn is asked twice with the copy back made to fail: each time its request ends with the error, and no block is found by a name whose
 ///     bytes did not come.
+///   - before all that, for a model with recurrent states, a conversation's blocks are copied back by hand so that the block its states end in comes into the place it left: its
+///     second turn is the one of a slot that never lost a block, its tokens and its rows of logits to the bit, the one from states made zeros on purpose is not, and
+///     the one copied back over those is again.
 pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
     use crate::conv::Gen;
     use crate::sched::{Ev, Finish, ModelStep, Reply, Row, Sched, Submit};
@@ -13317,6 +13320,114 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
         serde_json::from_str::<serde_json::Value>(&crate::sched::stats_json_of(sched.context())).map_or(serde_json::Value::Null, |v| v["kv_host"].clone())
     };
     let mut fails = 0;
+    let as_by_hand = |by_hand: &(Vec<u32>, Vec<f32>), r: &[u32]| -> bool {
+        by_hand.0.len() == r.len()
+            && by_hand.0.iter().zip(r).enumerate().all(|(j, (a, b))| a == b || (host && by_hand.1.get(j).is_some_and(|&l| l <= CLEAR_LEAD)))
+    };
+    if cuts {
+        println!("SKIPPED a conversation's states back from the host with the block they end in, into the place it left: this model's layers keep no states by block");
+    } else {
+        // The case put together by hand, for no conversation through the scheduler was seen to come to it: the block a conversation's states end in comes back into the
+        // very place it left, where the pool of states, kept by name and block, still lists what it held.
+        let q = toks(p.len(), 5);
+        let q2: Vec<u32> = [&q[..], &toks(32, 6)[..]].concat();
+        let names = crate::kv::block_names(crate::kv::block_root(9), &q);
+        let end = names.len() - 1;
+        // (the second turn in slot 0 from the end of the first, and twelve tokens of its own choice, with each row's lead and the hash of its logits' bits: a random
+        // model may choose the same tokens from states that are wrong, and its rows are other rows; the slot emptied)
+        type Turn = ((Vec<u32>, Vec<f32>), Vec<u64>);
+        let go = |s: &mut dyn ModelStep| -> Result<Turn> {
+            let (mut at, mut last, mut leads, mut rows) = (q.len(), None, Vec::new(), Vec::new());
+            for c in pieces(&q2, q.len(), chunk, every) {
+                room(s, 0, at + c.len() + 1)?;
+                last = s.prefill(&[0], at, c, at + c.len() == q2.len())?;
+                at += c.len();
+            }
+            let mut out = vec![last.ok_or_else(|| Error("no sample after a chunk".into()))?.token];
+            loop {
+                let row = s.logits(0)?;
+                leads.push(lead_of(&row));
+                rows.push(hash_of(&row));
+                if out.len() == 12 {
+                    break;
+                }
+                room(s, 0, at + out.len() + 1)?;
+                out.push(s.decode(&[Row::new(out[out.len() - 1], at + out.len() - 1, &[0])])?[0].token);
+            }
+            s.release(&[0])?;
+            Ok(((out, leads), rows))
+        };
+        // (the first turn, its blocks named and copied to the host, and the second in the slot that never lost them)
+        s.host_spill(true);
+        let mut at = 0;
+        for c in pieces(&q, 0, chunk, every) {
+            room(s, 0, at + c.len() + 1)?;
+            s.prefill(&[0], at, c, at + c.len() == q.len())?;
+            at += c.len();
+        }
+        s.name(0, 0, &names)?;
+        let was = s.block_named(names[end]);
+        s.host_save(&names)?;
+        let blocks: Vec<_> = s.host_spilled().into_iter().map(|(k, b)| (k, Arc::new(b))).collect();
+        let hand = go(s)?;
+        // (pushed out: one slot takes every block and gives them back; a second then holds those that would be given before the place left. Copied back, and gone on with)
+        let back = |s: &mut dyn ModelStep| -> Result<(bool, Turn)> {
+            room(s, 1, window)?;
+            let left = names.iter().all(|&n| s.block_named(n).is_none());
+            s.release(&[1])?;
+            drop(s.host_spilled());
+            let mut before = 0;
+            while s.block_next(end) != was && before + 16 < window {
+                before += 16;
+                room(s, 2, before)?;
+            }
+            let got = s.adopt_host(0, &names, &blocks);
+            s.release(&[2])?;
+            let same = left && was.is_some() && got? == Some(q.len()) && s.block_named(names[end]) == was;
+            Ok((same, go(s)?))
+        };
+        let plain = back(s);
+        // (then with states made zeros on purpose, which the comparison must see; and once more, over those zeros)
+        let rest = match &plain {
+            Ok(_) => {
+                crate::dynamic::fail_copy_back(crate::dynamic::Fault::SpoiledStates);
+                Some((back(s)?, back(s)?))
+            }
+            Err(_) => None,
+        };
+        s.host_spill(false);
+        let (ok, said) = match (&plain, &rest) {
+            (Ok(a), Some((zeros, over))) => {
+                // (experts computed on the host round a pass as they are shared out: held to its tokens alone there)
+                let as_hand = |t: &Turn| as_by_hand(&hand.0, &t.0 .0) && (host || hand.1 == t.1);
+                let (first, seen, then) = (as_hand(&a.1), !as_hand(&zeros.1), as_hand(&over.1));
+                let same = a.0 && zeros.0 && over.0;
+                let apart = |t: &Turn| hand.1.iter().zip(&t.1).filter(|(a, b)| a != b).count();
+                let word = |t: &Turn| {
+                    let tokens = if hand.0 .0 == t.0 .0 { "the same tokens" } else { "NOT the same tokens" };
+                    format!("{tokens}, {} of {} rows of logits not the same to the bit", apart(t), hand.1.len())
+                };
+                (
+                    first && seen && then && same,
+                    format!(
+                        "in the place it left all three times: {same}; the second turn against the same passes in a slot that never lost a block: {}; from states made zeros on purpose: {}{}; copied back again over those: {}",
+                        word(&a.1),
+                        word(&zeros.1),
+                        if seen { ", as it must be" } else { ": this comparison does not see wrong states" },
+                        word(&over.1)
+                    ),
+                )
+            }
+            (Err(e), _) => (false, format!("the copy back ended with an error: {}", e.msg)),
+            (Ok(_), None) => (false, "not run to its end".to_string()),
+        };
+        fails += !ok as usize;
+        println!(
+            "{} a conversation's states back from the host with the block they end in ({:?}), into the place it left: {said}",
+            if ok { "PASS" } else { "FAIL" },
+            was
+        );
+    }
     let (r1, r2, p2, found, stored, returned) = {
         let lent: &mut dyn ModelStep = &mut *s;
         let mut sched = Sched::new(lent, 2).host_tier(1 << 30);
@@ -13403,10 +13514,6 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             }
         }
         Ok((tokens, leads))
-    };
-    let as_by_hand = |by_hand: &(Vec<u32>, Vec<f32>), r: &[u32]| -> bool {
-        by_hand.0.len() == r.len()
-            && by_hand.0.iter().zip(r).enumerate().all(|(j, (a, b))| a == b || (host && by_hand.1.get(j).is_some_and(|&l| l <= CLEAR_LEAD)))
     };
     let first = replay(s, 0, &pieces(&p, 0, chunk, every), &r1, true)?;
     // (a turn that found nothing, or a slot that cannot be gone on in from there, runs from an empty slot)

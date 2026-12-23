@@ -535,11 +535,12 @@ impl Stage {
 }
 
 /// Where a development build's check makes a copy back from the host fail (`fail_copy_back`; `glyd-engine keepcheck CASE --kv-host`): the blocks taken and nothing
-/// copied into them, or the copy made and its end not waited for.
+/// copied into them, or the copy made and its end not waited for; or lets it end with a recurrent model's states made zeros, which the check's comparison must see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
     BeforeCopy = 1,
     AfterCopy = 2,
+    SpoiledStates = 3,
 }
 
 /// The place the next copy back fails at (0: none).
@@ -552,11 +553,21 @@ pub(crate) fn fail_copy_back(at: Fault) {
     FAULT.store(at as u8, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether a check asked for `at` at the next copy back that comes to it, which is this one.
+#[cfg(feature = "dev")]
+fn asked(at: Fault) -> bool {
+    FAULT.compare_exchange(at as u8, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_ok()
+}
+
+#[cfg(not(feature = "dev"))]
+fn asked(_at: Fault) -> bool {
+    false
+}
+
 /// Err where a check asked that the copy back fail here.
-fn fault(_at: Fault) -> Result<()> {
-    #[cfg(feature = "dev")]
-    if FAULT.compare_exchange(_at as u8, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_ok() {
-        return Err(Error(format!("a check's failure of a copy back from the host ({_at:?})")));
+fn fault(at: Fault) -> Result<()> {
+    if asked(at) {
+        return Err(Error(format!("a check's failure of a copy back from the host ({at:?})")));
     }
     Ok(())
 }
@@ -1384,7 +1395,12 @@ impl Dyn {
         };
         match self.host_fill(&shape, t, keys, n, &fresh, &read) {
             Ok(()) => Ok(Some(n * BLOCK)),
-            Err(e) => Err(self.host_undo(t, e)),
+            Err(e) => {
+                // (nor are the states that came with them anyone's: a copy that landed in part has the name of a block that holds no one's bytes)
+                let own = fresh.iter().find(|x| x.0 == 0 && x.2 == n - 1).and_then(|x| self.named.lru.find(keys[n - 1], x.1));
+                own.into_iter().for_each(|i| self.named.lru.let_go(i));
+                Err(self.host_undo(t, e))
+            }
         }
     }
 
@@ -1534,8 +1550,12 @@ impl Dyn {
                     // (the block of group 0 that ends there: one just copied back, which has its name once all of this has landed, or one the pools hold by name)
                     let own = fresh.iter().find(|x| x.0 == 0 && x.2 == n - 1).map(|x| x.1);
                     let blk0 = own.or_else(|| self.paged.as_ref().and_then(|pg| pg.pages.named(0, key))).ok_or_else(|| what("no block of group 0 is its"))?;
-                    self.keep_copy(key, blk0, |e, i| states.iter().enumerate().try_for_each(|(j, s)| e.named.bufs[i][j].write(0, s)))?
-                        .ok_or_else(|| what("no copy of the pool of states takes it"))?
+                    let i = self.named.lru.renew(key, blk0).ok_or_else(|| what("no copy of the pool of states takes it"))?;
+                    let spoiled = asked(Fault::SpoiledStates);
+                    self.fill_copy(i, |e, i| {
+                        states.iter().enumerate().try_for_each(|(j, s)| if spoiled { e.named.bufs[i][j].zero() } else { e.named.bufs[i][j].write(0, s) })
+                    })?;
+                    i
                 }
             };
             let to = self.part_of(t, 0, 0, 0)?.states;

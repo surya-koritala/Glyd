@@ -421,6 +421,16 @@ pub trait ModelStep {
     fn held_by_name(&self, _keys: &[u128]) -> usize {
         0
     }
+    /// The block of the first layer group that `key` names in the step's own pools: a check's look at where a conversation came back to.
+    #[cfg(feature = "dev")]
+    fn block_named(&self, _key: u128) -> Option<u32> {
+        None
+    }
+    /// The block of the first layer group the step's pools would give `n` blocks from now, with no sequence giving one up before: the check's look at where one will come back to.
+    #[cfg(feature = "dev")]
+    fn block_next(&self, _n: usize) -> Option<u32> {
+        None
+    }
     /// The sequence that takes `slot` holds `held` tokens of the start named `keys`: the tokens past them that the step's full-attention layers hold by name and that are
     /// run again, a sliding layer having lost the window a step there reads (0: none). Asked once as the sequence takes the slot, before its room is taken, so that the
     /// step keeps that window this time.
@@ -1039,6 +1049,14 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn held_by_name(&self, keys: &[u128]) -> usize {
         (**self).held_by_name(keys)
+    }
+    #[cfg(feature = "dev")]
+    fn block_named(&self, key: u128) -> Option<u32> {
+        (**self).block_named(key)
+    }
+    #[cfg(feature = "dev")]
+    fn block_next(&self, n: usize) -> Option<u32> {
+        (**self).block_next(n)
     }
     fn take_removed(&mut self) -> Vec<u128> {
         (**self).take_removed()

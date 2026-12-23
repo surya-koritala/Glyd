@@ -80,6 +80,16 @@ impl Lru {
         Some(i)
     }
 
+    /// The copy to write `key`'s states into as they come from the host with the bytes of `block`, which has no name until all of it is there: one kept for the
+    /// same name and block is of the time before the block was someone else's, or of a copy back that failed, and is written over. None: there is no copy.
+    pub(crate) fn renew(&mut self, key: u128, block: u32) -> Option<usize> {
+        if let Some(i) = self.find(key, block) {
+            self.touch(i);
+            return Some(i);
+        }
+        self.place(key, block)
+    }
+
     /// Copy `i` holds no one's states: what `place` gave it for did not all come (a copy that failed).
     pub(crate) fn let_go(&mut self, i: usize) {
         (self.keys[i], self.blocks[i], self.used[i]) = (0, 0, 0);
@@ -164,6 +174,19 @@ mod tests {
         let c = l.place(33, 8).unwrap();
         assert_eq!(c, b, "the least recently used is written over");
         assert_eq!((l.find(22, 7), l.find(11, 6), l.find(33, 8)), (None, Some(a), Some(c)));
+    }
+
+    /// A conversation that comes back from the host into the very block it left has its states written into the copy still kept for the two, whether it left
+    /// long ago or its last copy back failed; one that comes back into another block has the copy of its name.
+    #[test]
+    fn a_block_that_comes_back_to_its_place_has_its_states_written_again() {
+        let mut l = Lru::new(2);
+        let (a, b) = (l.place(11, 5).unwrap(), l.place(22, 7).unwrap());
+        assert_eq!(l.place(11, 5), None, "the step's own rule: the first copy of a run stays");
+        assert_eq!(l.renew(11, 5), Some(a));
+        assert_eq!(l.place(33, 8), Some(b), "the one written again is the newest");
+        assert_eq!((l.renew(11, 6), l.find(11, 5), l.find(11, 6)), (Some(a), None, Some(a)));
+        assert_eq!((l.renew(0, 5), Lru::new(0).renew(11, 5)), (None, None));
     }
 
     /// A copy that failed as it was filled is not found by the name it was for, and is the next to be written.

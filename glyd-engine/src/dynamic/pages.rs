@@ -901,6 +901,13 @@ impl Pages {
         self.pools.get(g).and_then(|p| p.index.get(&key).copied())
     }
 
+    /// The block group `g` gives after `n` others, in the order `Pool::take` takes them.
+    #[cfg(any(test, feature = "dev"))]
+    pub fn next(&self, g: usize, n: usize) -> Option<u32> {
+        let p = self.pools.get(g)?;
+        p.free.iter().rev().chain(p.cooling.iter().rev()).chain(p.idle.values()).nth(n).copied()
+    }
+
     /// The longest start of a sequence whose full blocks are named `keys` (in order) that the pools hold by name and a step can go on from, taken by sequence `to`, which
     /// must hold nothing: the tokens `to` then holds (a whole number of blocks), each block with one holder more. A step at n blocks reads every block before in a full group
     /// and the window behind in a sliding one (`slack` as `shrink`'s), so that is what must be there: the most n such that it is. 0, and nothing changes: none.
@@ -1513,7 +1520,9 @@ mod tests {
         let mut p = sliding(36);
         assert!(p.hold_named(0, &ask(2), 10, 32));
         let lacks = p.lacks(&ask(2), 10, 32);
+        let next: Vec<_> = (0..10).map(|n| p.next(0, n).unwrap()).collect();
         let fresh = p.take_blank(0, &ask(2), &lacks).unwrap();
+        assert_eq!(fresh.iter().filter(|f| f.0 == 0).map(|f| f.1).collect::<Vec<_>>(), next, "the blocks said to be next are the ones given");
         p.landed(&ask(2), &fresh);
         read(&mut p, 0, &ask(2), 160, 700, 32);
         p.release(0);
