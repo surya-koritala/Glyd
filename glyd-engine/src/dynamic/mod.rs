@@ -29,6 +29,8 @@ pub mod kindcheck;
 pub(crate) use heads::planned as planned_heads;
 pub mod kv12;
 mod kvhost;
+#[cfg(feature = "dev")]
+pub(crate) use kvhost::{fail_copy_back, Fault};
 mod kvpages;
 #[cfg(feature = "dev")]
 pub use kvpages::check as kvpages_check;

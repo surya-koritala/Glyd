@@ -80,6 +80,16 @@ impl Lru {
         Some(i)
     }
 
+    /// Copy `i` holds no one's states: what `place` gave it for did not all come (a copy that failed).
+    pub(crate) fn let_go(&mut self, i: usize) {
+        (self.keys[i], self.blocks[i], self.used[i]) = (0, 0, 0);
+    }
+
+    /// Every copy no one's.
+    pub(crate) fn let_go_all(&mut self) {
+        (0..self.keys.len()).for_each(|i| self.let_go(i));
+    }
+
     pub(crate) fn touch(&mut self, i: usize) {
         self.tick += 1;
         self.used[i] = self.tick;
@@ -154,6 +164,16 @@ mod tests {
         let c = l.place(33, 8).unwrap();
         assert_eq!(c, b, "the least recently used is written over");
         assert_eq!((l.find(22, 7), l.find(11, 6), l.find(33, 8)), (None, Some(a), Some(c)));
+    }
+
+    /// A copy that failed as it was filled is not found by the name it was for, and is the next to be written.
+    #[test]
+    fn a_copy_that_was_not_filled_is_no_ones() {
+        let mut l = Lru::new(2);
+        let (a, b) = (l.place(11, 5).unwrap(), l.place(22, 7).unwrap());
+        l.let_go(b);
+        assert_eq!((l.find(22, 7), l.find(11, 5)), (None, Some(a)));
+        assert_eq!(l.place(22, 7), Some(b), "asked again, it is filled again");
     }
 
     /// The newest boundary of the start whose states are kept and whose blocks are held; not one past what is held, nor one whose states are not kept.

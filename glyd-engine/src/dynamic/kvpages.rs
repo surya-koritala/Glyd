@@ -618,6 +618,15 @@ impl Dyn {
                 lost.void.push(slot as i32);
             }
         }
+        // (a step launched ahead names the blocks of the one before it before that one lands: one of them made void holds what no token gave, and would be found by its
+        // name. Where the ring overflowed any may be; and the states kept at a boundary may have been read from it.)
+        if !blocks.is_empty() || lost.overflow {
+            let bad: std::collections::HashSet<(usize, u32)> = blocks.into_iter().collect();
+            let any = lost.overflow;
+            if self.paged.as_mut().is_some_and(|pg| pg.pages.unname_lost(|g, b| any || bad.contains(&(g, b)))) {
+                self.named.lru.let_go_all();
+            }
+        }
         Ok(lost)
     }
 

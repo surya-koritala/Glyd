@@ -2569,13 +2569,26 @@ impl Dyn {
         if blk == 0 || pg.pages.named(0, key) != Some(blk) {
             return Ok(());
         }
-        let Some(i) = self.named.lru.place(key, blk) else { return Ok(()) };
         let from = self.part_of(t, 0, 0, 0)?.states;
-        for (j, &src) in from.iter().enumerate() {
-            // SAFETY: the sequence's state and its kept copy's buffer, of the state's bytes.
-            unsafe { copy_d2d_async(self.named.bufs[i][j].ptr, src, self.states[j].bytes, self.dev.stream)? };
+        self.keep_copy(key, blk, |e, i| {
+            for (j, &src) in from.iter().enumerate() {
+                // SAFETY: the sequence's state and its kept copy's buffer, of the state's bytes.
+                unsafe { copy_d2d_async(e.named.bufs[i][j].ptr, src, e.states[j].bytes, e.dev.stream)? };
+            }
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    /// A copy of the pool of states given to `key`, whose block of group 0 is `blk`, and filled by `fill`: which one, None where the pool keeps the name's already.
+    /// One that `fill` did not fill to its end is no one's again: the name would find the states of whoever had the copy before.
+    pub(super) fn keep_copy(&mut self, key: u128, blk: u32, fill: impl FnOnce(&Dyn, usize) -> Result<()>) -> Result<Option<usize>> {
+        let Some(i) = self.named.lru.place(key, blk) else { return Ok(None) };
+        if let Err(e) = fill(self, i) {
+            self.named.lru.let_go(i);
+            return Err(e);
         }
-        Ok(())
+        Ok(Some(i))
     }
 
     /// Whether the pool of states kept at boundaries is made (boundaries asked for, and copies to keep them in).

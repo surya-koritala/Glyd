@@ -30,8 +30,9 @@
 //! token on Granite Swash 3B (benchmarks/gpu/rtx4080s-long-prompts-2026-12-06).
 //!
 //! A prompt whose start the host holds past what the pools hold by name has those blocks copied back (`Dyn::adopt_host_of`): the sequence takes what the pools
-//! hold by name and blocks of its own for the rest, named as they were (`Pages::hold_named`, `take_named`), the bytes are copied in before anything reads them,
-//! a recurrent model's states into the pool of them and the sequence, and it goes on from there: the bytes are what they were, bit for bit.
+//! hold by name and blocks of its own for the rest (`Pages::hold_named`, `take_blank`), the bytes are copied in before anything reads them, a recurrent model's
+//! states into the pool of them and the sequence, and it goes on from there: the bytes are what they were, bit for bit. The blocks have their names again once
+//! the bytes are there and not before (`Pages::landed`): a copy that fails leaves nothing another prompt could find.
 //!
 //! A host block is this engine's bytes (`encode`): a mark, the engine's fingerprint (its description, its rings' groups and forms, its 12-bit tables and its
 //! states' sizes: `Shape`), the block's name, then each group's section, its rings in order. Before any is used it is read whole against this engine's shape
@@ -531,6 +532,33 @@ impl Stage {
             Stage::Unmade => &[],
         }
     }
+}
+
+/// Where a development build's check makes a copy back from the host fail (`fail_copy_back`; `glyd-engine keepcheck CASE --kv-host`): the blocks taken and nothing
+/// copied into them, or the copy made and its end not waited for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    BeforeCopy = 1,
+    AfterCopy = 2,
+}
+
+/// The place the next copy back fails at (0: none).
+#[cfg(feature = "dev")]
+static FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The next copy back from the host fails at `at`, once.
+#[cfg(feature = "dev")]
+pub(crate) fn fail_copy_back(at: Fault) {
+    FAULT.store(at as u8, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Err where a check asked that the copy back fail here.
+fn fault(_at: Fault) -> Result<()> {
+    #[cfg(feature = "dev")]
+    if FAULT.compare_exchange(_at as u8, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_ok() {
+        return Err(Error(format!("a check's failure of a copy back from the host ({_at:?})")));
+    }
+    Ok(())
 }
 
 /// What a block's bytes on the host are made of after its head, in order (`plan_blocks`): a group's word, or bytes of the staging memory (from, length).
@@ -1338,17 +1366,10 @@ impl Dyn {
         if !pg.pages.hold_named(t, keys, n, chunk) {
             return alone(self);
         }
-        // (12-bit pages: a slab for each raw page and a chunk for each a page holds, beside what the step's growths have promised, as a swap's copy back is
-        // let in: `pages::Ledger`; else not now)
-        let need = self.host_need(&shape, keys, &lacks, &read);
-        let room = match (need, self.lossless.as_mut()) {
-            (Some((slabs, chunks)), Some(lx)) => {
-                let mut ledger = std::mem::take(&mut lx.ledger);
-                let fits = ledger.copy_back(&mut super::kvpages::Gpu(self, None), t, &slabs, chunks);
-                self.lossless.as_mut().expect("12-bit pages").ledger = ledger;
-                fits?
-            }
-            _ => true,
+        // (from here the slot holds blocks: whatever fails, it is emptied before the error is said, and no block has a name it does not hold the bytes of)
+        let room = match self.host_fits(&shape, t, keys, &lacks, &read) {
+            Ok(fits) => fits,
+            Err(e) => return Err(self.host_undo(t, e)),
         };
         let pg = self.paged.as_mut().expect("paged");
         if !room || !pg.pages.can_take(&lacks) {
@@ -1356,37 +1377,57 @@ impl Dyn {
             self.upload_tables(t)?;
             return Ok(None);
         }
-        let Some(fresh) = pg.pages.take_named(t, keys, &lacks) else {
+        let Some(fresh) = pg.pages.take_blank(t, keys, &lacks) else {
             pg.pages.release(t);
             self.upload_tables(t)?;
             return alone(self);
         };
+        match self.host_fill(&shape, t, keys, n, &fresh, &read) {
+            Ok(()) => Ok(Some(n * BLOCK)),
+            Err(e) => Err(self.host_undo(t, e)),
+        }
+    }
+
+    /// Whether the 12-bit pages have a slab for each raw page of `lacks` and a chunk for each a page holds, beside what the step's growths have promised, as a
+    /// swap's copy back is let in (`pages::Ledger`); true where no ring is in 12-bit pages.
+    fn host_fits(&mut self, shape: &Shape, t: usize, keys: &[u128], lacks: &[Lack], read: &[(u128, Decoded)]) -> Result<bool> {
+        let need = self.host_need(shape, keys, lacks, read);
+        let (Some((slabs, chunks)), Some(lx)) = (need, self.lossless.as_mut()) else { return Ok(true) };
+        let mut ledger = std::mem::take(&mut lx.ledger);
+        let fits = ledger.copy_back(&mut super::kvpages::Gpu(self, None), t, &slabs, chunks);
+        self.lossless.as_mut().expect("12-bit pages").ledger = ledger;
+        fits
+    }
+
+    /// `adopt_host_of`'s blocks `fresh` filled (`host_load`) once what they held has gone to the host, slot `t` made as long as the start's `n` blocks, and, all of it
+    /// complete on the GPU, the blocks given their names. Err: some of it failed, no block has a name, and the slot is to be emptied (`host_undo`).
+    fn host_fill(&mut self, shape: &Shape, t: usize, keys: &[u128], n: usize, fresh: &[(usize, u32, usize)], read: &[(u128, Decoded)]) -> Result<()> {
         // (the blocks taken from names no one held go to the host before they are written: those owed among the blocks the copies take)
         let mut taken: Vec<(usize, u32)> = fresh.iter().map(|x| (x.0, x.1)).collect();
         taken.sort_unstable();
         self.host_note()?;
         self.host_copy(Which::Blocks(&taken))?;
+        fault(Fault::BeforeCopy)?;
         let began = std::time::Instant::now();
-        let loaded = match self.host_load(&shape, t, keys, n, &fresh, &read) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                // (copies that did not land: their names taken off, so nothing finds them, and the slot empty again)
-                let pg = self.paged.as_mut().expect("paged");
-                pg.pages.forget(&taken);
-                pg.pages.release(t);
-                return Err(e);
-            }
-        };
+        let loaded = self.host_load(shape, t, keys, n, fresh, read)?;
         self.set_seq_n(t, n * BLOCK);
+        fault(Fault::AfterCopy)?;
         self.dev.sync()?;
         let secs = began.elapsed().as_secs_f64();
-        let pg = self.paged.as_mut().expect("paged");
-        taken.iter().for_each(|&(g, b)| pg.pages.sent(g, b));
+        self.paged.as_mut().expect("paged").pages.landed(keys, fresh);
         if let Some(hx) = self.host_kv.as_mut() {
             hx.q.get_mut().rates.back(loaded, secs);
         }
-        self.upload_tables(t)?;
-        Ok(Some(n * BLOCK))
+        self.upload_tables(t)
+    }
+
+    /// Slot `t`, whose copy back from the host failed with `e`, emptied: the blocks it took are free again, without a name, once whatever of the copy was begun is
+    /// done with them. What fails here too is left to the scheduler, which empties every slot after a step's error.
+    fn host_undo(&mut self, t: usize, e: Error) -> Error {
+        let _ = self.kc.writes_done();
+        let _ = self.dev.sync();
+        let _ = ModelStep::release(self, &[t as i32]);
+        e
     }
 
     /// The slabs (of each raw pool) and the escape chunks the 12-bit pages of `lacks` take as they load, from their blocks' bytes: None where no ring is in 12-bit pages.
@@ -1462,7 +1503,7 @@ impl Dyn {
                 list.write(0, dst)?;
                 // SAFETY: the ring's pool and its escape and raw pools (its geometry's), and its group's status; `img` holds dst.len() images of the ring's form
                 // (checked above: kv_image_bytes each, a multiple of 16, on the allocation's 256-byte line), `list` as many int32 blocks within the pool (checked
-                // above), each taken for this slot (`take_named`), which no step reads or writes until the slot's tables are copied after this; both live until the
+                // above), each taken for this slot (`take_blank`), which no step reads or writes until the slot's tables are copied after this; both live until the
                 // stream is waited for below.
                 unsafe {
                     self.lib.kv_load(
@@ -1490,12 +1531,11 @@ impl Dyn {
                 None => {
                     let what = |w: &str| Error(format!("the host tier's block {key:032x}: {w}"));
                     let states = read.iter().find(|x| x.0 == key).and_then(|x| x.1.states.as_ref()).ok_or_else(|| what("no states at its end"))?;
-                    let blk0 = self.paged.as_ref().and_then(|pg| pg.pages.named(0, key)).ok_or_else(|| what("no block of group 0 holds its name"))?;
-                    let i = self.named.lru.place(key, blk0).ok_or_else(|| what("no copy of the pool of states takes it"))?;
-                    for (j, s) in states.iter().enumerate() {
-                        self.named.bufs[i][j].write(0, s)?;
-                    }
-                    i
+                    // (the block of group 0 that ends there: one just copied back, which has its name once all of this has landed, or one the pools hold by name)
+                    let own = fresh.iter().find(|x| x.0 == 0 && x.2 == n - 1).map(|x| x.1);
+                    let blk0 = own.or_else(|| self.paged.as_ref().and_then(|pg| pg.pages.named(0, key))).ok_or_else(|| what("no block of group 0 is its"))?;
+                    self.keep_copy(key, blk0, |e, i| states.iter().enumerate().try_for_each(|(j, s)| e.named.bufs[i][j].write(0, s)))?
+                        .ok_or_else(|| what("no copy of the pool of states takes it"))?
                 }
             };
             let to = self.part_of(t, 0, 0, 0)?.states;
@@ -1763,7 +1803,7 @@ mod tests {
     /// blocks' bytes, a block's bytes the tokens it holds. A conversation's blocks are named as it runs; other sequences then take the pools' blocks, and each named
     /// block taken is said to be leaving with its blocks in every group (`take_leaving`), whose bytes go to the host tier as `host_out` sends them (`encode`), and the
     /// store keeps them. The conversation's next turn finds on the GPU only what is left by name, and with the host's blocks copied back the whole of its start
-    /// (`fit_by`): it holds what the pools hold, takes blocks of its own for the rest (`hold_named`, `take_named`), their bytes copied in from the host (`decode`), and
+    /// (`fit_by`): it holds what the pools hold, takes blocks of its own for the rest (`hold_named`, `take_blank`), their bytes copied in from the host (`decode`), and
     /// every entry a step at its end reads holds the tokens of a sequence that ran them and never lost a block. Its blocks are found by name afterwards as any are.
     #[test]
     fn a_conversations_blocks_that_left_the_pools_come_back_from_the_host() {
@@ -1839,7 +1879,8 @@ mod tests {
         assert!(gpu_only < n && n == 10, "{gpu_only} blocks on the GPU, {n} with the host's");
         let lacks = p.lacks(&keys, n, slack);
         assert!(p.hold_named(0, &keys, n, slack) && p.can_take(&lacks));
-        let fresh = p.take_named(0, &keys, &lacks).unwrap();
+        let fresh = p.take_blank(0, &keys, &lacks).unwrap();
+        assert_eq!(p.fit(&keys, slack), gpu_only, "nothing finds a block before its bytes are there");
         // (the blocks taken for them were free or named and no one's: those named leave, and go to the host before the copies are written)
         out(&gpu, &mut p, &mut store);
         for &(g, blk, i) in &fresh {
@@ -1847,6 +1888,7 @@ mod tests {
             let d = decode(&s, keys[i], &b).unwrap();
             gpu[g].insert(blk, d.section(g).unwrap()[0].to_vec());
         }
+        p.landed(&keys, &fresh);
         // every entry a step at its end reads holds the tokens a sequence that never lost a block holds there
         for g in 0..2 {
             let from = if g == 0 { 0 } else { (n * BLOCK).saturating_sub(window) / BLOCK };
@@ -1859,13 +1901,12 @@ mod tests {
         // and the start is found by name on the GPU again, by another sequence after this one ends
         p.release(0);
         assert_eq!(p.adopt(1, &keys, slack), n * BLOCK);
-        // a copy that did not land: its names taken off before the slot gives its blocks up, so that nothing finds them
+        // a copy that did not land: the slot gives its blocks up, and nothing finds them
         let mut q = Pages::new(&[24, 24], &[None, Some(window + slack)], slots, ctx);
         assert!(q.hold_named(0, &keys, 2, slack));
         let lacks = q.lacks(&keys, 2, slack);
-        let got = q.take_named(0, &keys, &lacks).unwrap();
-        assert_eq!((got.len(), q.fit(&keys, slack)), (4, 2));
-        q.forget(&got.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>());
+        let got = q.take_blank(0, &keys, &lacks).unwrap();
+        assert_eq!((got.len(), q.fit(&keys, slack)), (4, 0));
         q.release(0);
         assert_eq!((q.fit(&keys, slack), q.take_gone(), q.free(0).0), (0, Vec::new(), 23));
     }

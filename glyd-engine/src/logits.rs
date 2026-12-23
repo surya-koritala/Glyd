@@ -13223,6 +13223,8 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
 ///   - both replies are, token for token, the same passes' by hand in a slot that never lost a block: the first turn's (its prompt's end marked, as the scheduler
 ///     marks it), the slot cut back to the start found, then the second turn's pieces. The blocks came back bit for bit, or a token would part. (Where the engine
 ///     computes experts on the host, a token apart only where the row's lead is a near tie: `keepcheck`'s rule.)
+///   - before that, the second turn is asked twice with the copy back made to fail: each time its request ends with the error, and no block is found by a name whose
+///     bytes did not come.
 pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
     use crate::conv::Gen;
     use crate::sched::{Ev, Finish, ModelStep, Reply, Row, Sched, Submit};
@@ -13329,6 +13331,29 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
         // (prompts priced at 1,000 tokens a second, as the scheduler's own test prices them: the copy back pays, whatever this GPU's rates)
         (sched.stats.pass_tokens, sched.stats.pass_ns) = (1000, 1_000_000_000);
         let p2: Vec<u32> = [&p[..], &r1[..], &toks(12, 9)[..]].concat();
+        // (first asked twice with the copy back made to fail, before the bytes are copied and after: the request ends with the error, as a server ends it, and no
+        // block the copy took is found by the name it was for, or the turn asked again would go on from another conversation's keys and values)
+        let names = crate::kv::block_names(crate::kv::block_root(7), &p2);
+        for at in [crate::dynamic::Fault::BeforeCopy, crate::dynamic::Fault::AfterCopy] {
+            let before = sched.held_by_name(&names);
+            crate::dynamic::fail_copy_back(at);
+            let failed = match ask(&mut sched, &p2, 12, 7) {
+                Ok(_) => false,
+                Err(e) => {
+                    let ours = e.msg.contains("a check's failure");
+                    sched.fail(&e);
+                    ours
+                }
+            };
+            let after = sched.held_by_name(&names);
+            let ok = failed && after == before && after < found_want;
+            fails += !ok as usize;
+            println!(
+                "{} a copy back that fails ({at:?}): {}, and the names find {after} tokens on the GPU, as before it ({before})",
+                if ok { "PASS" } else { "FAIL" },
+                if failed { "its request ended with the error" } else { "it did not fail" }
+            );
+        }
         let (r2, found) = ask(&mut sched, &p2, 12, 7)?;
         let h = kv_host(&sched);
         println!("  /stats kv_host after the second turn: {h}");

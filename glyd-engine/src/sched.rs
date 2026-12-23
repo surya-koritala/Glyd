@@ -2066,6 +2066,12 @@ impl<B: ModelStep> Sched<B> {
         self
     }
 
+    /// The tokens of the start named `keys` the step's own pools hold by name (`ModelStep::held_by_name`): a check's look at them.
+    #[cfg(feature = "dev")]
+    pub(crate) fn held_by_name(&self, keys: &[u128]) -> usize {
+        self.be.held_by_name(keys)
+    }
+
     /// Whether the host tier of KV pages is on, and why it is off where it was asked for and is not.
     pub fn host_tier_state(&self) -> (bool, Option<&str>) {
         (self.host.is_some(), self.rt.figures.kv_host.off.get().map(String::as_str))
