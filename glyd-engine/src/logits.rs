@@ -2716,8 +2716,8 @@ pub fn granite_speech_random(out: &Path) -> Result<()> {
 pub const GRANITE_SPEECH_SEED: u64 = 0x2026_1201_0000_0725;
 
 /// Granite Docling's small model, its text model alone (`granite_random`'s layout with each block's output times 0.263 and the logits over 4, the head the
-/// embedding) under the release's names (`model.text_model.`). Its config is the release's with a small vision encoder's and router's keys and three draft
-/// layers counted, whose tensors it has none of. The family's case, no release's.
+/// embedding) under the release's names (`model.text_model.`). Its config is the release's with no vision encoder or router (`docling_vl_random` has
+/// them) and three draft layers counted, whose tensors it has none of. The family's case, no release's.
 pub fn granite_docling_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/granite_docling_tiny_manifest.json"), out, GRANITE_DOCLING_SEED, true, "Granite Docling model")
 }
@@ -2792,7 +2792,8 @@ pub const LFM3_VL_SEED: u64 = 0x2026_1203_0000_0041;
 /// relu(x)^2 between them, 1536 wide; 4 query and 2 key-value heads of 128 with no q or k norm, the rotary M-RoPE of sections 24, 20 and 20 at base 1e8,
 /// which a text's tokens turn by as the plain rotary; the head its own matrix, a vocabulary of 4096), in the release's layout: its one shard in the folder
 /// `transformer/` and the root index naming it, under the release's names (`names::COSMOS`). Its config is the release's wrapper with a vision tower's
-/// keys (a small one's), whose tensors it has none of: the description leaves the tower, and the model reads no images. The family's case, no release's.
+/// keys (a small one's), whose tensors it has none of: the description leaves the tower, and the model reads no images (`cosmos_vl_random` has one that
+/// does). The family's case, no release's.
 pub fn cosmos_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/cosmos3_edge_tiny_manifest.json"), out, COSMOS_SEED, true, "Cosmos3-Edge model")
 }
@@ -3702,6 +3703,52 @@ pub fn mistral_vl_random(out: &Path) -> Result<()> {
     manifest_random(&m.to_string(), out, MISTRAL_SEED, true, "Mistral Large vision-language model")
 }
 
+/// Nemotron 3.5 Embed's small model (`logitsmodel retrieval-vl`, not a case of the logits checks): Mistral 3's wrapper saved as its base model
+/// (`Mistral3Model`: no name begins with `model.`) over a dense text model that reads both ways (four layers 512 wide, 4 query and 2 key-value heads of
+/// 128, the release's YaRN rotary, a vocabulary of 4096, the head the embedding), beside a small Pixtral tower by transformers' names (two layers 640 wide
+/// of ten heads of 64, wider than a patch's 588 values as the release's is, an MLP of 1,280, patches of 14 in blocks of 2 x 2) and the projector into the
+/// text's width.
+pub fn retrieval_vl_random(out: &Path) -> Result<()> {
+    let (d, inter, layers, vocab, heads, kv, head) = (512u64, 1024u64, 4, 4096u64, 4u64, 2u64, 128u64);
+    let text = json!({"architectures": ["Ministral3Model"], "model_type": "ministral3", "hidden_size": d, "intermediate_size": inter,
+        "num_hidden_layers": layers, "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": head, "hidden_act": "silu", "is_causal": false,
+        "pooling": "avg", "rms_norm_eps": 1e-5, "vocab_size": vocab, "max_position_embeddings": 262_144, "tie_word_embeddings": true,
+        "sliding_window": null, "attention_dropout": 0.0,
+        "rope_parameters": {"apply_yarn_scaling": false, "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "llama_4_scaling_beta": 0.1, "mscale": 1.0,
+            "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384, "rope_theta": 1_000_000.0, "rope_type": "yarn", "type": "yarn"}});
+    let vision = json!({"model_type": "pixtral", "hidden_size": 640, "intermediate_size": 1280, "num_hidden_layers": 2, "num_attention_heads": 10,
+        "head_dim": 64, "hidden_act": "silu", "patch_size": 14, "image_size": 1540, "num_channels": 3, "attention_dropout": 0.0,
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}});
+    let config = json!({"architectures": ["Mistral3Model"], "model_type": "mistral3", "dtype": "bfloat16", "image_token_index": 4090, "is_causal": false,
+        "pooling": "avg", "multimodal_projector_bias": false, "projector_hidden_act": "gelu", "spatial_merge_size": 2, "vision_feature_layer": -1,
+        "tie_word_embeddings": true, "rope_theta": 1_000_000.0, "text_config": text, "vision_config": vision});
+    let t = |n: String, shape: Vec<u64>| json!([n, "BF16", shape]);
+    let mut tensors = vec![t("language_model.embed_tokens.weight".into(), vec![vocab, d]), t("language_model.norm.weight".into(), vec![d])];
+    for l in 0..layers {
+        let p = format!("language_model.layers.{l}");
+        for n in ["input_layernorm", "post_attention_layernorm"] {
+            tensors.push(t(format!("{p}.{n}.weight"), vec![d]));
+        }
+        for (n, shape) in [
+            ("self_attn.q_proj", vec![heads * head, d]),
+            ("self_attn.k_proj", vec![kv * head, d]),
+            ("self_attn.v_proj", vec![kv * head, d]),
+            ("self_attn.o_proj", vec![d, heads * head]),
+            ("mlp.gate_proj", vec![inter, d]),
+            ("mlp.up_proj", vec![inter, d]),
+            ("mlp.down_proj", vec![d, inter]),
+        ] {
+            tensors.push(t(format!("{p}.{n}.weight"), shape));
+        }
+    }
+    let m = json!({"config": config.to_string(), "tensors": tensors});
+    manifest_random(&m.to_string(), out, RETRIEVAL_VL_SEED, true, "retrieval model")?;
+    with_tower(out, &config, RETRIEVAL_VL_SEED ^ 1)
+}
+
+/// The seed of `retrieval_vl_random`'s draw.
+pub const RETRIEVAL_VL_SEED: u64 = 0x2026_1007_0000_0035;
+
 /// Nemotron 3.5's small vision-language model (the `nemotron-vl` case): `kcheck_nh::random`'s text model (four layers "M*ME", 2,688 wide) under the
 /// omni wrapper beside a small RADIO tower of the release's layout and names (patches of 16 in blocks of 2 x 2, a table of 32 x 32 rows resized and cut
 /// to the image, ten rows before the patches, two layers 256 wide of four heads of 64 and an MLP of 512, the tower's final LayerNorm, the projector's RMS
@@ -4290,12 +4337,22 @@ fn with_tower(out: &Path, c: &Value, seed: u64) -> Result<()> {
             || name.ends_with("norm1.weight")
             || name.ends_with("norm2.weight")
             || name.ends_with("layernorm.weight")
+            || name.ends_with("layer_norm.weight")
+            || name.ends_with("layer_norm1.weight")
+            || name.ends_with("layer_norm2.weight")
+            || name.contains(".connector.ln_")
+            || (name.contains(".backbone.") && name.contains(".ln_") && name.ends_with(".weight"))
+            || (name.starts_with("vision_model.") && name.contains("ln_") && name.ends_with(".weight"))
+            || (name.starts_with("vision_encoder.") && (name.contains(".norm_") || name.contains(".ln_q.")) && name.ends_with(".weight"))
             || name.ends_with("q_norm.weight")
             || name.ends_with("k_norm.weight")
         {
             (0.9, 1.1)
-        } else if name.ends_with(".bias") {
+        } else if name.ends_with(".bias") || name.ends_with("in_proj_bias") || name.ends_with(".router_bias") {
             (-0.1, 0.1)
+        } else if name.ends_with(".gamma") {
+            // (a layer scale)
+            (0.2, 0.6)
         } else {
             let a = (3.0 / cols as f32).sqrt();
             (-a, a)
@@ -4366,6 +4423,103 @@ pub fn intern_vl_random(out: &Path) -> Result<()> {
 
 /// The seed of `intern_vl_random`'s tower.
 pub const INTERN_VL_SEED: u64 = 0x2026_1223_0000_0152;
+
+/// Granite Docling's small model for its pages (`logitsmodel docling-vl`, not a case of the logits checks): `granite_docling_random`'s text model with a
+/// small tower of the release's kind, its connector's two routes and its router: tiles of 64 pixels in patches of 16, four plain layers 128 wide, rows of
+/// a tile's 2 x 2 blocks by the coarse route and of its 4 x 4 patches by the fine one, a tap after each of the first three layers.
+pub fn docling_vl_random(out: &Path) -> Result<()> {
+    granite_docling_random(out)?;
+    let mut c = config_of(out)?;
+    let d = c["text_config"]["hidden_size"].as_u64().unwrap_or(512);
+    c["density_router_hidden_size"] = json!(16);
+    c["vision_config"] = json!({"model_type": "granite_docling_vision", "deepstack_visual_indexes": [0, 1, 2], "hidden_act": "gelu_pytorch_tanh",
+        "hidden_size": 128, "image_size": 64, "intermediate_size": 256, "layer_norm_eps": 1e-6, "num_attention_heads": 2, "num_channels": 3,
+        "num_hidden_layers": 4, "out_hidden_size": d, "patch_size": 16, "scale_factor": 2, "use_fine_route": true});
+    with_tower(out, &c, DOCLING_VL_SEED)
+}
+
+/// Cosmos3-Edge's small model for its images (`logitsmodel cosmos-vl`, not a case of the logits checks): `cosmos_random`'s text model with a small tower
+/// of the release's kind and its projector: patches of 16 pixels in blocks of 2 x 2, the learned table of 16 x 16 places, two layers 128 wide whose MLP's
+/// 304 neurons are no multiple of the products' step, as the release's 4,304 are none, and 256 neurons into the text's width. One file holds it.
+pub fn cosmos_vl_random(out: &Path) -> Result<()> {
+    cosmos_random(out)?;
+    let mut c = config_of(out)?;
+    let d = c["text_config"]["hidden_size"].as_u64().unwrap_or(512);
+    c["vision_config"] = json!({"model_type": "cosmos3_edge_vision", "hidden_act": "gelu_pytorch_tanh", "hidden_size": 128, "intermediate_size": 304,
+        "layer_norm_eps": 1e-6, "num_attention_heads": 2, "num_channels": 3, "num_hidden_layers": 2, "num_patches": 256, "patch_size": 16,
+        "spatial_merge_size": 2});
+    c["projector_hidden_size"] = json!(256);
+    // (the release's ids, 18 to 21, are among the tokens the small servable models' byte tokenizer has)
+    for (id, at) in [("image_token_id", 4000), ("video_token_id", 4001), ("vision_start_token_id", 4002), ("vision_end_token_id", 4003)] {
+        c[id] = json!(at);
+    }
+    c["projector_config"] = json!({"model_type": "cosmos3_edge_projector", "input_hidden_size": 128, "merger_intermediate_size": 256,
+        "out_hidden_size": d, "spatial_merge_size": 2, "use_postshuffle_norm": false});
+    with_tower(out, &c, COSMOS_VL_SEED)?;
+    // (the text model's own shard and the index that names it: every tensor is in the one file now)
+    let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", out.display())));
+    io(std::fs::remove_file(out.join("model.safetensors.index.json")))?;
+    io(std::fs::remove_dir_all(out.join("transformer")))
+}
+
+/// Inkling 2's small model for its images (`logitsmodel inkling2-vl`, not a case of the logits checks): `inkling2_mini_random`'s text model with a small
+/// tower of the release's kind: patches of 20 pixels in squares of 2 x 2, the learned table of 32 x 32 places, the class row, two layers 128 wide of
+/// heads of 64 with their layer scales, and 256 neurons with no bias into the text's width.
+pub fn inkling2_vl_random(out: &Path) -> Result<()> {
+    inkling2_mini_random(out)?;
+    let mut c = config_of(out)?;
+    let d = c["text_config"]["hidden_size"].as_u64().unwrap_or(256);
+    c["image_token_id"] = json!(4090);
+    c["vision_config"] = json!({"model_type": "inkling2_vision", "text_hidden_size": d, "temporal_patch_size": 2, "native_patch_size": 20,
+        "adapter_merge_size": 2, "projection_hidden_dim": 256, "projector_bias": false, "hidden_size": 128, "num_hidden_layers": 2,
+        "num_attention_heads": 2, "mlp_ratio": 2.0, "posemb_grid_size": 32, "layer_norm_eps": 1e-5});
+    with_tower(out, &c, INKLING2_VL_SEED)
+}
+
+/// Step 5's small model for its images (`logitsmodel step5-vl`, not a case of the logits checks): `step5_random`'s text model with a small tower of the
+/// release's kind: an overview of 224 pixels and crops of 112, patches of 14, two layers 128 wide of heads of 64 with their layer scales, and the two
+/// convolutions into 256 and 512 channels before the product into the text's width.
+pub fn step5_vl_random(out: &Path) -> Result<()> {
+    step5_random(out)?;
+    let mut c = config_of(out)?;
+    c["image_token_id"] = json!(4001);
+    (c["image_token_len"], c["patch_token_len"]) = (json!(16), json!(4));
+    c["vision_config"] = json!({"model_type": "perception_encoder", "image_size": 224, "patch_size": 14, "width": 128, "layers": 2, "heads": 2,
+        "mlp_ratio": 2.0, "pool_type": "none", "output_dim": null, "use_cls_token": false, "ls_init_value": 0.1, "use_ln_post": false,
+        "hidden_act": "quick_gelu"});
+    with_tower(out, &c, STEP5_VL_SEED)
+}
+
+/// dots3.note's small model for its images (`logitsmodel dots-vl`, not a case of the logits checks): `dots3_random`'s text model with a small tower of the
+/// release's kind: patches of 14, four layers 128 wide of two heads of 64, the first two with an MLP of 256, the others of 4 and 8 routed experts of 192
+/// neurons (no whole number of the products' steps, as the release's 2,112 is none), two a patch, and the adapter into the text's width.
+pub fn dots_vl_random(out: &Path) -> Result<()> {
+    dots3_random(out)?;
+    let mut c = config_of(out)?;
+    let d = c["hidden_size"].as_u64().unwrap_or(256);
+    c["image_token_id"] = json!(4090);
+    c["vision_config"] = json!({"embed_dim": 128, "hidden_size": d, "intermediate_size": 256, "moe_intermediate_size": 192, "num_hidden_layers": 4,
+        "num_attention_heads": 2, "num_channels": 3, "patch_size": 14, "spatial_merge_size": 2, "temporal_patch_size": 1, "rms_norm_eps": 1e-5,
+        "use_bias": false, "use_qk_norm": true, "is_causal": false, "post_norm": true, "pre_pixel_shuffle": true, "pyramid_num_routed": [-1, -1, 4, 8],
+        "capacity_factor": 2, "router_scoring_func": "sigmoid", "router_scale": 1.0, "adapter_type": "patch_merger", "adapter_in_dim": 128,
+        "adapter_out_dim": d, "adapter_merge_size": 2});
+    with_tower(out, &c, DOTS_VL_SEED)
+}
+
+/// The seed of `dots_vl_random`'s tower.
+pub const DOTS_VL_SEED: u64 = 0x2026_1223_0000_0355;
+
+/// The seed of `step5_vl_random`'s tower.
+pub const STEP5_VL_SEED: u64 = 0x2026_1223_0000_0005;
+
+/// The seed of `inkling2_vl_random`'s tower.
+pub const INKLING2_VL_SEED: u64 = 0x2026_1223_0000_0020;
+
+/// The seed of `cosmos_vl_random`'s tower.
+pub const COSMOS_VL_SEED: u64 = 0x2026_1223_0000_0071;
+
+/// The seed of `docling_vl_random`'s tower.
+pub const DOCLING_VL_SEED: u64 = 0x2026_1223_0000_0726;
 
 /// Intern-S2-Mobius's small model, its text model under its wrapper (`interns2_mobius`, the release's: its vision tower drawn in `intern_vl_random` alone):
 /// the Qwen3.5 layout with experts, 1,024 wide, three Gated DeltaNet layers (16 key heads and 32 value heads, as the release has them) and a gated full
@@ -6807,12 +6961,13 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "docling-vl" | "cosmos-vl" | "inkling2-vl" | "step5-vl" | "dots-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl"
+            | "retrieval-vl" => {
                 return write_seeing_files(dir, base)
             }
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, ling-vl, intern-vl, docling-vl, cosmos-vl, inkling2-vl, step5-vl, dots-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl, retrieval-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -6834,6 +6989,8 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
     let id = |k: &str| c.get(k).and_then(Value::as_u64).map(|x| x as usize).ok_or_else(|| Error(format!("{case}: config.json has no {k}")));
     let tower = |k: &str| c.get("vision_config").and_then(|v| v.get(k)).cloned().ok_or_else(|| Error(format!("{case}: vision_config has no {k}")));
     let halves = json!([0.5, 0.5, 0.5]);
+    // (Granite Docling's places of a page's tiles, 16 rows of 16)
+    let places: Vec<String> = (0..256).map(|i| format!("<row_{}_col_{}>", i / 16 + 1, i % 16 + 1)).collect();
     let whole = || -> Result<Value> {
         Ok(json!({"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true, "image_mean": halves, "image_std": halves,
             "merge_size": tower("spatial_merge_size")?, "patch_size": tower("patch_size")?, "temporal_patch_size": tower("temporal_patch_size")?,
@@ -6907,6 +7064,33 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
                 "image_processor_type": "PixtralImageProcessor", "patch_size": tower("patch_size")?, "resample": 3, "rescale_factor": 1.0 / 255.0,
                 "size": {"longest_edge": 224}}),
         ),
+        // (Nemotron 3.5 Embed's: the release's template, each image's `[IMG]` before the texts; Pixtral's processor in the release's form with a longest
+        // side of 224; sentence-transformers' files, the mean over the prompt too and the normalisation, and the release's two prompts)
+        "retrieval-vl" => {
+            let marks = vec![("[IMG]", id("image_token_index")?), ("[IMG_BREAK]", 4091), ("[IMG_END]", 4092)];
+            write_serving_files_at(dir, include_str!("../tests/fixtures/embed_nemotron.jinja"), &marks)?;
+            let text = |k: &str| c.get("text_config").and_then(|t| t.get(k)).cloned().ok_or_else(|| Error(format!("{case}: text_config has no {k}")));
+            let module =
+                |i: usize, path: &str, ty: &str| json!({"idx": i, "name": i.to_string(), "path": path, "type": format!("sentence_transformers.models.{ty}")});
+            io(std::fs::create_dir_all(dir.join("1_Pooling")))?;
+            for (name, v) in [
+                (
+                    "processor_config.json",
+                    json!({"image_break_token": "[IMG_BREAK]", "image_end_token": "[IMG_END]", "image_token": "[IMG]", "patch_size": tower("patch_size")?,
+                        "processor_class": "PixtralProcessor", "spatial_merge_size": c["spatial_merge_size"],
+                        "image_processor": {"data_format": "channels_first", "do_convert_rgb": true, "do_normalize": true, "do_rescale": true,
+                            "do_resize": true, "image_mean": [0.48145466, 0.4578275, 0.40821073], "image_std": [0.26862954, 0.26130258, 0.27577711],
+                            "image_processor_type": "PixtralImageProcessor", "patch_size": tower("patch_size")?, "resample": 3,
+                            "rescale_factor": 1.0 / 255.0, "size": {"longest_edge": 224}}}),
+                ),
+                ("modules.json", json!([module(0, "", "Transformer"), module(1, "1_Pooling", "Pooling"), module(2, "2_Normalize", "Normalize")])),
+                ("1_Pooling/config.json", json!({"embedding_dimension": text("hidden_size")?, "pooling_mode": "mean", "include_prompt": true})),
+                ("config_sentence_transformers.json", json!({"prompts": {"query": "query: ", "document": "passage: "}, "default_prompt_name": null})),
+            ] {
+                io(std::fs::write(dir.join(name), v.to_string()))?;
+            }
+            return Ok(());
+        }
         // (GLM-5.3's: the release's template, which writes an image part as its two marks around `<|image|>`; the release's processor settings)
         "glm-vl" => (
             include_str!("../tests/fixtures/chat_glm53_tools.jinja"),
@@ -6954,6 +7138,89 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
             ],
             whole()?,
         ),
+        // (Cosmos3-Edge's: the release's template and its processor's settings, which name no count of frames)
+        "cosmos-vl" => (
+            include_str!("../tests/fixtures/chat_cosmos3.jinja"),
+            vec![
+                ("<|image_pad|>", id("image_token_id")?),
+                ("<|video_pad|>", id("video_token_id")?),
+                ("<|vision_start|>", id("vision_start_token_id")?),
+                ("<|vision_end|>", id("vision_end_token_id")?),
+                ("<|im_start|>", 4010),
+                ("<|im_end|>", 4011),
+            ],
+            json!({"do_resize": true, "image_mean": halves, "image_std": halves, "image_processor_type": "Cosmos3EdgeImageProcessor",
+                "merge_size": tower("spatial_merge_size")?, "patch_size": tower("patch_size")?,
+                "size": {"longest_edge": 16_777_216, "shortest_edge": 65536}}),
+        ),
+        // (Inkling 2's: the release's template, which writes an image part as a turn of its own, and its processor's settings)
+        "inkling2-vl" => (
+            include_str!("../tests/fixtures/chat_inkling2.jinja"),
+            vec![
+                ("<|message_user|>", 4000),
+                ("<|message_model|>", 4001),
+                ("<|message_system|>", 4002),
+                ("<|message_tool|>", 4003),
+                ("<|content_text|>", 4004),
+                ("<|content_image|>", 4005),
+                ("<|content_model_end_sampling|>", 4006),
+                ("<|content_thinking|>", 4008),
+                ("<|end_message|>", 4010),
+                ("<|unused_200054|>", id("image_token_id")?),
+            ],
+            json!({"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "image_mean": halves, "image_std": halves,
+                "image_processor_type": "Inkling2ImageProcessor", "rescale_factor": 1.0 / 255.0, "size": {"height": 40, "width": 40}}),
+        ),
+        // (Step 5's: the release's template; its releases have no processor's settings of their own, the reader takes none)
+        "step5-vl" => (
+            include_str!("../tests/fixtures/chat_step5.jinja"),
+            vec![
+                ("<im_patch>", id("image_token_id")?),
+                ("<im_start>", 4002),
+                ("<im_end>", 4003),
+                ("<patch_start>", 4004),
+                ("<patch_end>", 4005),
+                ("<patch_newline>", 4006),
+                ("<|im_start|>", 4010),
+                ("<|im_end|>", 4011),
+            ],
+            json!({}),
+        ),
+        // (dots3.note's: the release's template and its processor's settings, which its file keeps under `vision_config`)
+        "dots-vl" => (
+            include_str!("../tests/fixtures/chat_dots3_note.jinja"),
+            vec![
+                ("<|imgpad|>", id("image_token_id")?),
+                ("<|img|>", 4091),
+                ("<|endofimg|>", 4092),
+                ("<|system|>", 4010),
+                ("<|endofsystem|>", 4011),
+                ("<|user|>", 4012),
+                ("<|endofuser|>", 4013),
+                ("<|assistant|>", 4014),
+                ("<|endofassistant|>", 4015),
+            ],
+            json!({"vision_config": {"min_pixels": 3136, "max_pixels": 1_016_064, "patch_size": tower("patch_size")?, "temporal_patch_size": 1,
+                "merge_size": tower("spatial_merge_size")?, "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                "image_std": [0.26862954, 0.26130258, 0.27577711], "image_processor_type": "Qwen2VLImageProcessor", "pre_pixel_shuffle": true}}),
+        ),
+        // (Granite Docling's: the release's template and its page processor's settings, a tile the small tower's; each place of a tile, the marks around
+        // it and two newlines a token each, as the release's tokenizer has them)
+        "docling-vl" => {
+            let side = tower("image_size")?;
+            let mut marks: Vec<(&str, usize)> = places.iter().enumerate().map(|(i, p)| (p.as_str(), 3800 + i)).collect();
+            marks.extend([("<fake_token_around_image>", 4060), ("<global-img>", 4061), ("\n\n", 4062), ("<|start_of_role|>", 4063)]);
+            marks.extend([("<|end_of_role|>", 4064), ("<|end_of_text|>", 4065), ("<image>", id("image_token_id")?)]);
+            (
+                include_str!("../tests/fixtures/chat_granite_docling.jinja"),
+                marks,
+                json!({"crop_to_patches": true, "dense_max_aspect": 2.5, "dense_max_patches": 54, "dense_max_scale": 0.75, "dense_min_aspect": 1.2,
+                    "do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true, "fine_route": false,
+                    "image_mean": [0.48145466, 0.4578275, 0.40821073], "image_std": [0.26862954, 0.26130258, 0.27577711],
+                    "image_processor_type": "GraniteDoclingImageProcessor", "max_patches": 32, "min_patches": 1, "resample": 3,
+                    "rescale_factor": 1.0 / 255.0, "size": {"height": side, "width": side}}),
+            )
+        }
         "lfm3-vl" => (
             include_str!("../tests/fixtures/chat_lfm3_vl.jinja"),
             vec![("<|vision_start|>", id("vision_start_token_id")?), ("<|vision_end|>", id("vision_end_token_id")?), ("<|image|>", id("image_token_id")?)],
@@ -7091,8 +7358,8 @@ pub fn write_serving_files_at(dir: &Path, template: &str, extra: &[(&str, usize)
     let vocab: serde_json::Map<String, Value> = tokens.iter().map(|(i, n, _)| (n.clone(), json!(i))).collect();
     let added: Vec<Value> = tokens
         .iter()
-        // (special tokens as `<|...|>`, and Mistral's as `[IMG]`)
-        .filter(|(i, n, _)| *i > 0 && (n.starts_with('<') || n.starts_with('[')) && n.len() > 1)
+        // (special tokens as `<|...|>`, and Mistral's as `[IMG]`; two newlines where a model's text has them as one token)
+        .filter(|(i, n, _)| *i > 0 && (n.starts_with('<') || n.starts_with('[') || n == "\n\n") && n.len() > 1)
         .map(|(i, n, special)| json!({"id": i, "content": n, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special}))
         .collect();
     let tok = json!({"version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": null,
@@ -10693,6 +10960,11 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "glm-vl" => glm_vl_random(dir),
         "ling-vl" => ling_vl_random(dir),
         "intern-vl" => intern_vl_random(dir),
+        "docling-vl" => docling_vl_random(dir),
+        "cosmos-vl" => cosmos_vl_random(dir),
+        "inkling2-vl" => inkling2_vl_random(dir),
+        "step5-vl" => step5_vl_random(dir),
+        "dots-vl" => dots_vl_random(dir),
         "qwen35moe" => qwen35moe_random(dir),
         "qwen35moe-st" => qwen35moe_stacked(dir, None),
         "dense" => dense_random(dir),
@@ -10741,6 +11013,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "hy4" => hy4_random(dir),
         "hy4-vl" => hy4_vl_random(dir),
         "nemotron-vl" => nemotron_vl_random(dir),
+        "retrieval-vl" => retrieval_vl_random(dir),
         "muse" => crate::muse_ref::random(dir),
         "kimi" => crate::kimi_ref::random(dir, 1, true, 8),
         "kimi-dsa" => crate::kimi_ref::random_dsa(dir),

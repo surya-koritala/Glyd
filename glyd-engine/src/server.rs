@@ -238,6 +238,8 @@ pub enum Job {
     Seq(Submit),
     /// An embedding request's inputs, run on the engine's thread between the scheduler's rounds (`Sched::embed`).
     Embed(crate::sched::Embed),
+    /// A page's route picked by the model's router on the engine's thread, between the scheduler's rounds (`Sched::look_page`), before its prompt is made.
+    Look { img: Arc<crate::vision::Image>, out: Sender<Result<()>> },
     /// A conversation's KV blocks saved for a file, or a file's put back (#594: `kvfile`), between the scheduler's rounds.
     Kv(kvfile::KvJob),
     /// A LoRA adapter loaded, or one's requests counted or a version let go (#179: `adapters`), between the scheduler's rounds.
@@ -1672,7 +1674,6 @@ const NOT_DONE: &[(&str, &str)] = &[
     ("repetition_detection", "null"),
     ("chat_template", "null"),
     ("media_io_kwargs", "null"),
-    ("mm_processor_kwargs", "null"),
     ("prompt_embeds", "null"),
     ("functions", "null"),
     ("function_call", "null"),
@@ -1704,6 +1705,9 @@ pub fn unsupported(v: &Value) -> Option<String> {
     if let Some((name, _)) = NOT_DONE.iter().find(|(n, d)| asked(v, n, d)) {
         return Some(format!("{name} {yet}"));
     }
+    if let Err(why) = route_of(v, crate::vision::PREP.get()) {
+        return Some(why);
+    }
     // (a cache scope: vLLM's field, a string; one that is not would be no scope without a word)
     if v.get("cache_salt").is_some_and(|x| *x != Value::Null && x.as_str().is_none_or(str::is_empty)) {
         return Some("cache_salt must be a string that is not empty".to_string());
@@ -1712,6 +1716,48 @@ pub fn unsupported(v: &Value) -> Option<String> {
         return Some(format!("best_of more than n {yet}"));
     }
     None
+}
+
+/// What a request says of how its images are read (`mm_processor_kwargs`, vLLM's field): `fine_route`, whether a page's tiles are 256 tokens each or 64, of a
+/// model that reads pages by two routes (`vision::PageCut`; Granite Docling's processor's own word). None: not said, the model's router picks it. Any other
+/// word, and this one asked of any other model, is refused.
+fn route_of(v: &Value, prep: Option<&crate::vision::Prep>) -> std::result::Result<Option<bool>, String> {
+    let yet = "is not supported by this engine yet";
+    let said = match v.get("mm_processor_kwargs") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err("mm_processor_kwargs must be an object".to_string()),
+    };
+    let mut route = None;
+    for (k, x) in said {
+        match (k.as_str(), x) {
+            (_, Value::Null) => {}
+            ("fine_route", Value::Bool(b)) => match prep.and_then(|p| p.pages.as_ref()).is_some_and(|c| c.fine.is_some() || !*b) {
+                true => route = Some(*b),
+                false => return Err("mm_processor_kwargs: fine_route is of a model that reads pages by two routes, which this one does not".to_string()),
+            },
+            ("fine_route", _) => return Err("mm_processor_kwargs: fine_route must be true or false".to_string()),
+            _ => return Err(format!("mm_processor_kwargs: {k} {yet}")),
+        }
+    }
+    Ok(route)
+}
+
+/// The route of each page among `images` before its place in the prompt is made as long as its tokens: `said` (`route_of`), else the model's router's,
+/// asked of the engine's thread (`Context::look`); pages longer than the context by their coarse route alone run through no tower: the prompt is refused
+/// for its length. An image that is no page is left.
+fn routed(sh: &Shared, images: &[Arc<crate::vision::Image>], said: Option<bool>) -> Result<()> {
+    let too_long = images.iter().filter_map(|i| i.page.as_ref()).map(|p| p.least_tokens()).sum::<usize>() >= sh.window;
+    for img in images {
+        let Some(page) = &img.page else { continue };
+        if let Some(fine) = said.or(too_long.then_some(false)) {
+            page.decide(fine)?;
+        }
+        if let (true, Some(look)) = (page.open(), sh.rt.look.get()) {
+            look(img)?;
+        }
+    }
+    Ok(())
 }
 
 /// The model as OpenAI's list has it, and as Anthropic's does (`type`, `display_name`, `created_at`): the one object serves the clients of both.
@@ -2483,6 +2529,7 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
                 }
                 _ => Vec::new(),
             };
+            routed(sh, &pictures, route_of(v, prep).map_err(|e| Error::of(crate::ffi::Kind::Request, e))?)?;
             let image_token = prep.map_or(u32::MAX, |p| p.image_token);
             (ids, images) = crate::vision::expand_media(&ids, image_token, hearing.map(|h| h.token), &pictures, &clips)?;
         }
@@ -2599,7 +2646,10 @@ fn messages_for_place(
     place: &str,
 ) -> std::result::Result<Vec<Value>, String> {
     // (an image part as typed parts: where the model reads images and the template writes one as the model's place for an image; a clip likewise)
-    let with_images = media.as_ref().is_some_and(|m| m.sees) && c.and_then(Chat::image_part).is_some_and(|p| p == place);
+    let with_images = media.as_ref().is_some_and(|m| m.sees) && c.is_some_and(|c| c.writes_image_as(place));
+    // (a template that writes every part as a turn of its own, Inkling 2's, writes a tool's message's images so too: a place inside its text would open
+    // a user's turn there)
+    let turns = with_images && c.is_some_and(|c| c.image_part().is_none());
     let with_audio = media.as_ref().is_some_and(|m| m.hears) && c.and_then(Chat::audio_part).is_some_and(|p| p == tools::audio_place());
     let mut messages = tools::template_messages_with(v, media)?;
     let typed = c.map_or([false; 3], Chat::typed_roles);
@@ -2616,6 +2666,7 @@ fn messages_for_place(
             Some("system" | "developer") => 0,
             Some("user") => 1,
             Some("assistant") => 2,
+            Some("tool") if turns => 1,
             _ => continue,
         };
         if !typed[role] || (keep_first && i == 0 && role == 0) || (keep_last && i + 1 == n) {
@@ -4373,6 +4424,7 @@ const NO_EFFECT: &[&str] = &[
     "verbosity",
     "modalities",
     "routed_experts_prompt_start",
+    "mm_processor_kwargs",
 ];
 
 /// A field of a request that the server does not know, said once.
@@ -6330,6 +6382,16 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
     sched.set_context(rt.clone());
     // (a reply ends at the tokenizer's end token and at the chat template's end of turn too, whatever the config's end tokens are)
     sched.end_also(&shared.tok.turn_ends(shared.chat.as_ref()));
+    // (what a request's thread asks of the engine's before its prompt is made; a failure answered with the status a sequence's would be)
+    rt.look.get_or_init(|| {
+        let tx = tx.clone();
+        Box::new(move |img| {
+            let (out, back) = std::sync::mpsc::channel();
+            let gone = || Error::of(crate::ffi::Kind::Refused(503), "the engine is not running");
+            tx.send(Job::Look { img: img.clone(), out }).map_err(|_| gone())?;
+            back.recv().map_err(|_| gone())?.map_err(|e| Error::of(crate::ffi::Kind::Refused(failure_status(&e)), e.msg))
+        })
+    });
     describe(&shared);
     // A thread of its own takes the jobs off the queue as they come: the requests' threads (which parse, tokenize and apply the chat template) start at once, and not at the end of the prompt pass or decode
     // step the scheduler is in (20 ms of every first token with eight requests at once), and the sequences they make are passed on; the scheduler takes them in at its next round.
@@ -6434,6 +6496,11 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                     Job::Seq(sub) => sched.submit(sub),
                     // (an embedding request's inputs wait in the scheduler for a pass with others' (`Sched::embed_round`, below))
                     Job::Embed(e) => sched.embed(e),
+                    // (a page's tiles through the tower, one round of the watchdog, bounded by the most tiles a page is cut into)
+                    Job::Look { img, out } => {
+                        let _timed = rt.watch.round();
+                        let _ = out.send(sched.look_page(&img));
+                    }
                     // (a save copies the blocks of one conversation, a restore puts a file's in the host tier: each one round of the watchdog, bounded by the
                     // context and the tier's bytes)
                     Job::Kv(k) => {
@@ -7086,6 +7153,30 @@ pub(crate) mod tests {
         let r = |t: &str| json_rule(&json::parse(t).unwrap());
         assert!(r(&format!(r#"{{"guided_json":{schema}}}"#)).unwrap().ends_with(schema));
         assert_eq!(r(r#"{"guided_regex":"a"}"#), None);
+    }
+
+    /// A request's word on its pages (`mm_processor_kwargs`): `fine_route` is read where the model reads pages by two routes; `false` asked of one with a
+    /// single route is what it does already; any other model, another key, another kind of value are refused in words.
+    #[test]
+    fn a_requests_route_of_its_pages() {
+        let two = crate::vision::Prep::of_pages(true);
+        let one = crate::vision::Prep::of_pages(false);
+        let of = |t: &str, p: Option<&crate::vision::Prep>| route_of(&json::parse(t).unwrap(), p);
+        for p in [None, Some(&two), Some(&one)] {
+            for t in ["{}", r#"{"mm_processor_kwargs":null}"#, r#"{"mm_processor_kwargs":{}}"#, r#"{"mm_processor_kwargs":{"fine_route":null}}"#] {
+                assert_eq!(of(t, p), Ok(None), "{t}");
+            }
+        }
+        let (yes, no) = (r#"{"mm_processor_kwargs":{"fine_route":true}}"#, r#"{"mm_processor_kwargs":{"fine_route":false}}"#);
+        assert_eq!((of(yes, Some(&two)), of(no, Some(&two)), of(no, Some(&one))), (Ok(Some(true)), Ok(Some(false)), Ok(Some(false))));
+        assert!([of(yes, Some(&one)), of(yes, None), of(no, None)].iter().all(|r| r.as_ref().is_err_and(|e| e.contains("two routes"))));
+        for (t, why) in [
+            (r#"{"mm_processor_kwargs":[]}"#, "must be an object"),
+            (r#"{"mm_processor_kwargs":{"fine_route":1}}"#, "must be true or false"),
+            (r#"{"mm_processor_kwargs":{"max_pixels":4}}"#, "max_pixels is not supported"),
+        ] {
+            assert!(of(t, Some(&two)).is_err_and(|e| e.contains(why)), "{t}");
+        }
     }
 
     #[test]

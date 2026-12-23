@@ -1,0 +1,6 @@
+docling/docling_technical_report_p1.png: 43 of 200 tokens the same; the engine from f32: mean 0.0633, largest 0.5660; the class in bf16 from f32: mean 0.0595, largest 0.2877 (220 and 220 scores)
+   there: engine [['<location value="146"/>', -0.634], ['<location value="145"/>', -0.759], ['<location value="147"/>', -7.509]] f32 [['<location value="145"/>', -0.67883], ['<location value="146"/>', -0.70969], ['<location value="147"/>', -7.62013]] bf16 [['<location value="145"/>', -0.69404], ['<location value="146"/>', -0.69404], ['<location value="147"/>', -7.69404]]
+dense2.png: 22 of 200 tokens the same; the engine from f32: mean 0.4335, largest 5.3866; the class in bf16 from f32: mean 0.3698, largest 3.9347 (115 and 115 scores)
+   there: engine [[' six', -0.869], [' south', -1.057], [' sou', -2.869]] f32 [[' south', -0.50113], [' six', -1.5384], [' sou', -3.02885]] bf16 [[' south', -0.67866], [' six', -1.30366], [' sou', -2.67866]]
+shapes.png: 105 of 105 tokens the same; the engine from f32: mean 0.0904, largest 1.0726; the class in bf16 from f32: mean 0.0933, largest 0.8002 (525 and 525 scores)
+photo.jpg: 111 of 111 tokens the same; the engine from f32: mean 0.0614, largest 0.2887; the class in bf16 from f32: mean 0.0713, largest 0.4742 (555 and 555 scores)

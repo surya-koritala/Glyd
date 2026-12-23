@@ -42,10 +42,11 @@ pub enum Family {
     /// in the expert cache as released (FP8 experts each packed on its own: src/tiering.rs). A.X-K2 (`axk2`) is in this row: the same layers by its
     /// description, each norm before a part an RMS norm times a low-rank gate of its value, the queries and a gate a channel of the attention's output
     /// one product of the normed and the raw query latent, the indexer's rotary in halves, and the experts of the groups not kept at a rank of 0.
-    /// dots3.note (`dots3_note`) is in this row, its text model alone: the latent attention of two sorts, over the whole context through the indexer or
+    /// dots3.note (`dots3_note`) is in this row: the latent attention of two sorts, over the whole context through the indexer or
     /// sliding over a window with latents of 1,024, each sort with its own rotary base, both latents scaled after their norms, the shared key part normed
     /// before its rotary and each head's output gated by a value of its own; a dense first layer, then sigmoid-routed experts beside a shared one; bf16 as
-    /// released. Its vision and audio encoders and its draft layer are left by name.
+    /// released. Its vision encoder, whose later layers hold routed experts, and its adapter are read (`describe::dots3_tower`): it reads images. Its audio
+    /// encoder and its draft layer are left by name.
     GlmDsa,
     /// Mistral Large (`mistral_large4_text`, the text model of `mistral_large4` or alone: the latent attention scaled by position with learned rotary
     /// frequencies and latents shared across layers, an indexer on the layer's input, softmax-routed experts beside a shared MLP; Mistral's consolidated
@@ -68,8 +69,8 @@ pub enum Family {
     /// dynamic convolutions, then experts of the soft-capped SwiGLU, every block on the normed depth mix (its block attention residuals); its loader the
     /// description's own (src/dynamic/inkling2.rs `stage`), at penguin, the row's one level. As released its experts are FP8 (E4M3) in stacks of
     /// interleaved rows with a byte's power-of-two scale a run of 32 of a row, which the loader decodes to bf16 an expert at a time as it reads them, each
-    /// weight the release's own value, then puts the halves back (`dynamic::experts::Stacked`). Its vision tower and its draft layers are left by name; its
-    /// Mini size (`inkling2_loop`) is the same layers with its middle ones looped (`kinds::Between::Messages`), run by the same loader from a bf16
+    /// weight the release's own value, then puts the halves back (`dynamic::experts::Stacked`). Its vision tower is read (`describe::inkling2_tower`): it
+    /// reads images. Its draft layers are left by name; its Mini size (`inkling2_loop`) is the same layers with its middle ones looped (`kinds::Between::Messages`), run by the same loader from a bf16
     /// copy; as released its experts are stored by modelopt, which its description refuses (`describe::INKLING2_MODELOPT_NOT_READ`) and which `run` and
     /// `serve` decode into that copy first (src/quantized.rs).
     Ling,
@@ -112,10 +113,10 @@ pub enum Family {
     /// embedding normed with no weight, its attention's output gated a channel by a product of its own; its vision tower is not read. Flint is one:
     /// Qwen3-style attention with a sink a head, windowed with the rotary or over the whole context with none, and experts by sigmoid scores with no choice
     /// bias beside a shared expert added in full.
-    /// Cosmos3-Edge is one, by its wrapper's model type (`cosmos3_edge`), its text model alone: an MLP of relu(x)^2 with no gate and the M-RoPE of a text,
-    /// the plain rotary at a token's one position (a prompt with an image is refused: no tower is described); its checkpoint is in the shards its root
-    /// index names in folders of the repo, which the reader follows and of which a download takes those holding a tensor the description reads. Its
-    /// SigLIP-2 vision encoder and its diffusion generator are left by name.
+    /// Cosmos3-Edge is one, by its wrapper's model type (`cosmos3_edge`): an MLP of relu(x)^2 with no gate and M-RoPE, the plain rotary at a text token's
+    /// one position and an image's tokens at three of the image's rows and columns; its checkpoint is in the shards its root index names in folders of the
+    /// repo, which the reader follows and of which a download takes those holding a tensor the description reads. Its SigLIP-2 vision encoder and its
+    /// projector are read (`kinds::TowerDesc`): it reads images. Its diffusion generator is left by name.
     /// Command A+ (Cohere2 MoE, `cohere2_moe`) is one: each layer a parallel block (attention and the feed-forward on one normed input, both added in one
     /// step), its rotary's pairs interleaved, on the sliding layers and the dense prefix, none on the other full ones; the experts weighed by the softmax
     /// of the chosen logits or by their sigmoids, a shared expert averaged with them or added.
@@ -152,12 +153,13 @@ pub enum Family {
     /// `Described::as_saved` names them).
     /// Alpamayo 2 is one, by its policy's model type (`alpamayo2_edge`, `alpamayo2_edge_robotics`, `alpamayo2_super`), the text model of its vision-language model alone: Edge's
     /// Cosmos3-Edge's (relu(x)^2 with no gate), Super's Qwen3-VL's (Qwen3's layers with their q and k norms), each M-RoPE the plain rotary at a text
-    /// token's one position. Its vision tower and its action expert are left by name: it reads no images and writes no trajectory but as tokens.
+    /// token's one position. Edge's vision tower is Cosmos3-Edge's, Super's Qwen3-VL's with its deepstack mergers: they read images. The action expert of each is
+    /// left by name: they write no trajectory but as tokens.
     /// Granite, dense, is one (`granite`: Granite 4.2): Llama's layers with Granite's four multipliers (the embedding's, each part's output's, the scores'
     /// and a divisor of the logits); and by their wrappers' model types the text models of Granite Speech (`granite_speech`), Granite Docling
-    /// (`granite_docling`) and Granite Vision (`granite4_vision`), that layout under their releases' names. The speech encoder, Docling's vision
-    /// encoder, their connectors and projectors, and Docling's draft layers, are left by name: those two read no audio and no images. Granite
-    /// Vision's tower of tiles and its window projectors are read (`kinds::TowerDesc`): it reads images.
+    /// (`granite_docling`) and Granite Vision (`granite4_vision`), that layout under their releases' names. The speech encoder, its projector and
+    /// Docling's draft layers are left by name: Granite Speech reads no audio. Granite Docling's tower of a page's tiles, its connector's two routes and its
+    /// router, and Granite Vision's tower of tiles and its window projectors are read (`kinds::TowerDesc`): they read images.
     /// Ergo is one (`ergo`): sliding and full attention of one stored q, k and v matrix (heads cut from its rows), each part between two norms and added by
     /// a gate a channel with no floor; a dense MLP of relu(x)^2 then relu(x)^2 experts, each one's output normed by its own weight, beside a shared expert
     /// normed so, which the lowering runs as its own operations. Its router, its shared expert and each expert's matrices are stored [in, out] and read
@@ -178,8 +180,8 @@ pub enum Family {
     /// attention: their indexer over closed regions keeps, a key-value head, the best regions by their summaries' scores and the query's own
     /// (`dynamic::picked::IdxRegions`), and the attention reads the masks of them. The release's routed experts, stacks in FP8 with an fp32 scale a block of each expert's matrix, are held as
     /// released at penguin (`dynamic::experts::F8`), and a block level of them is refused in words
-    /// (`dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY`). Its vision encoder, its projector and its draft layers are left by
-    /// name: it reads no images.
+    /// (`dynamic::lower::STACKED_F8_BLOCKS_PENGUIN_ONLY`). Its vision encoder and its projector are read (`describe::step5_tower`): it reads images. Its
+    /// draft layers are left by name.
     Layers,
     /// ERNIE 5.5 (`ernie5_5_moe`: compressed and latent attention layers on four residual streams, a dense MLP then experts in a latent of their own
     /// projections with a learned scale an expert; bf16 as released): penguin on the dynamic route (src/dynamic/ernie.rs `stage`), on one GPU or its

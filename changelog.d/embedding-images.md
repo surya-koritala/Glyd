@@ -1,0 +1,1 @@
+- Embeddings of images: an embedding release with a vision tower (Nemotron 3.5 Embed) gives vectors of images, and of images beside a text, on `/v2/embed` (`images`, and image parts of `inputs`) and in vLLM's chat form of `/v1/embeddings` and `/pooling` (`messages`). An image is read at the release's own size.

@@ -9,7 +9,8 @@
 //! is a stage, held on the engine's own rows of the layer it reads at a layer's bound; the whole tower is every projector's rows before they are
 //! packed for the text; the patches written are every tile's, the base tile first. A tower of slices (MiniCPM-V 4.7's): each crop's patches through
 //! the stages one crop after another, the window merge a layer of its own; the patches written are every crop's, the thumbnail first, and the
-//! grid's file names the crops and the image's tokens in the text. A model whose tower is the Qwen-VL kind (`runtime::kinds::VisionDesc`, North's)
+//! grid's file names the crops and the image's tokens in the text. A tower of pages (Granite Docling's): the last norm, each route's rows and each tap's
+//! are stages, and the route its router picks is held to the reference's; the grid's file names the page's tokens in the text by each route. A model whose tower is the Qwen-VL kind (`runtime::kinds::VisionDesc`, North's)
 //! is held by the vision check's case (`vision_check::tower_case`): the patch stage, each block, the merger and each deepstack merger, on the engine's
 //! own input at the same bounds. A model with an audio tower (`runtime::kinds::AudioDesc`, Muse Spark's) given WAV files: each step of the tower (each
 //! stage's patch stage and blocks, the projection) on the engine's own input against its CPU reference (`--samples=1 --out D`: each clip as a request's
@@ -55,7 +56,12 @@ fn grid_json(img: &crate::vision::Image) -> String {
         let crops: Vec<[usize; 2]> = g.crops.iter().map(|&(r, c)| [r, c]).collect();
         format!(",\"crops\":{crops:?},\"slices\":[{},{}],\"ids\":{:?}", g.grid.0, g.grid.1, g.ids(0))
     });
-    format!("{{\"grid_thw\":[1,{},{}],\"tokens\":{}{tiles}{slices}}}\n", img.gh, img.gw, img.tokens())
+    // (a page's tiles: their grid, and its place in the text by the coarse route and by the fine one)
+    let page = img.page.as_ref().map_or(String::new(), |p| {
+        let fine = p.fine.map_or(String::new(), |side| format!(",\"fine_ids\":{:?}", p.ids_by(0, side)));
+        format!(",\"page\":[{},{}],\"ids\":{:?}{fine}", p.rows, p.cols, p.ids_by(0, p.per))
+    });
+    format!("{{\"grid_thw\":[1,{},{}],\"tokens\":{}{tiles}{slices}{page}}}\n", img.gh, img.gw, img.tokens())
 }
 
 /// An audio tower (`runtime::kinds::AudioDesc`) on each clip (`files`, WAV at the tower's rate): every step on the engine's own input against its CPU
@@ -302,11 +308,15 @@ pub fn run(a: &Args) -> Result<()> {
             TowerMixer::Windowed { window: 0, .. } => "attention over the image",
             TowerMixer::Windowed { .. } => "attention over windows",
             TowerMixer::Clamped { .. } => "attention with clamped MLP",
+            TowerMixer::Scaled { .. } => "attention over the image with layer scales",
+            TowerMixer::Fused { experts: None, .. } => "attention of one product over the image",
+            TowerMixer::Fused { .. } => "attention of one product over the image with routed experts",
         })
         .collect();
     // (the layers the tower runs: all of them, or those up to the last one a window projector reads)
     let taps = t.projector.windows().map(|w| w.taps.clone()).unwrap_or_default();
     let ran = if taps.is_empty() { t.layers.len() } else { taps.iter().map(|tap| tap.after).max().unwrap_or(0) };
+    let routes = t.projector.routes();
     println!(
         "{label}: a tower of {} layers over {} ({}), rows of {}; {} steps",
         t.layers.len(),
@@ -321,6 +331,8 @@ pub fn run(a: &Args) -> Result<()> {
         let img = prep.image(&bytes)?;
         let mut stages: Vec<Vec<u16>> = Vec::new();
         let mut windows: Vec<Vec<u16>> = vec![Vec::new(); taps.len()];
+        // (a page's stages past its layers: the last norm's rows, each route's sets: `Stages::route_stage`)
+        let mut sets: std::collections::BTreeMap<usize, Vec<u16>> = Default::default();
         let t0 = std::time::Instant::now();
         let rows = tower.run_seen(
             &dev,
@@ -328,6 +340,7 @@ pub fn run(a: &Args) -> Result<()> {
             &img,
             Some(&mut |stage, r| {
                 match stage.checked_sub(Stages::WINDOW_STAGE) {
+                    Some(_) if routes.is_some() => drop(sets.insert(stage, r)),
                     Some(k) => windows[k] = r,
                     None => stages.push(r),
                 }
@@ -353,8 +366,13 @@ pub fn run(a: &Args) -> Result<()> {
             Some(c) => reference.layer_at_crops(l, x, c, r),
             None => reference.layer_at(l, x, img.gh, img.gw, r),
         };
-        let once = whole(Rounding::Once)?;
-        let f = whole(Rounding::F32)?;
+        let mut once = whole(Rounding::Once)?;
+        let mut f = whole(Rounding::F32)?;
+        // (a page's rows by the route the engine's router picked, whichever the reference's would)
+        if let (Some(_), Some(page)) = (routes, &img.page) {
+            once.out = reference.routed(&once.after, &once.embedded, Some(page.is_fine()), Rounding::Once)?;
+            f.out = reference.routed(&f.after, &f.embedded, Some(page.is_fine()), Rounding::F32)?;
+        }
         let ref_ms = t1.elapsed().as_secs_f64() * 1e3;
         // each stage on the engine's own input
         let mut worst = (0f32, String::new());
@@ -377,8 +395,31 @@ pub fn run(a: &Args) -> Result<()> {
             let noise = noise_of(&want, &exact);
             judge(format!("layer {l} ({}; the reference's own noise {noise:.1e})", kinds[l]), far(&stages[l + 1], &want), LAYER_BOUND.max(2.0 * noise));
         }
-        if taps.is_empty() {
-            judge("the projector".into(), far(&rows, &reference.project_grid(&f32s(&stages[ran]), img.gw, Rounding::Once)), PRODUCT_BOUND);
+        if let Some(g) = routes {
+            let last = f32s(&sets[&Stages::LAST_STAGE]);
+            judge("the last norm".into(), far(&sets[&Stages::LAST_STAGE], &reference.last_at(&f32s(&stages[ran]), Rounding::Once)?), PRODUCT_BOUND);
+            for fine in [false, true].into_iter().filter(|&x| !x || g.fine.is_some()) {
+                let by = if fine { "fine" } else { "coarse" };
+                let main = &sets[&Stages::route_stage(fine, None)];
+                judge(format!("the main rows by the {by} route"), far(main, &reference.main_at(&last, fine, Rounding::Once)?), LAYER_BOUND);
+                for (k, tap) in g.taps.iter().enumerate() {
+                    let want = reference.tap_at(k, &f32s(&stages[tap.after]), fine, Rounding::Once)?;
+                    let name = format!("tap {k}'s rows by the {by} route (after layer {}, for the text's layer {})", tap.after, tap.layer);
+                    judge(name, far(&sets[&Stages::route_stage(fine, Some(k))], &want), LAYER_BOUND);
+                }
+            }
+            let picked = img.page.as_ref().is_some_and(|p| p.is_fine());
+            if let (Some((score, fine)), Some((exact, _))) = (reference.route_at(&last, Rounding::Once)?, reference.route_at(&last, Rounding::F32)?) {
+                println!("  the router: {score} ({exact} in f32): the {} route", if fine { "fine" } else { "coarse" });
+                judge("the router's route against the reference's (0: the same)".into(), f32::from(u8::from(fine != picked)), 0.5);
+            }
+        } else if taps.is_empty() {
+            let x = f32s(&stages[ran]);
+            let want = match &crops {
+                Some(c) => reference.project_crops(&x, c, Rounding::Once)?,
+                None => reference.project_grid(&x, img.gw, Rounding::Once),
+            };
+            judge("the projector".into(), far(&rows, &want), PRODUCT_BOUND);
         }
         for (k, tap) in taps.iter().enumerate() {
             let want = reference.window_at(k, &f32s(&stages[tap.after]), Rounding::Once)?;

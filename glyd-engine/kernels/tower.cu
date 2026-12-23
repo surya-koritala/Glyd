@@ -125,6 +125,14 @@ extern "C" __global__ void tw_pick(const bf16* src, const int* idx, int k, const
     }
 }
 
+// sum[idx[i]] = bf16(sum[idx[i]] + bf16(out[i] * w[i])) for the m rows out [m, C] of one of a layer's routed experts (kinds::TowerExperts, dots3.note's): its patches' places idx
+// [m] in sum [n, C], each once, and their weights w [m] in fp32. An expert's launch after another's adds them in the experts' order. Block a row.
+extern "C" __global__ void tw_route_add(const bf16* out, const int* idx, const float* w, bf16* sum, int C) {
+    const int i = blockIdx.x;
+    bf16* at = sum + (size_t)idx[i] * C;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) at[c] = f2b(b2f(at[c]) + b2f(f2b(b2f(out[(size_t)i * C + c]) * w[i])));
+}
+
 // x [n, C] = bf16(bf16(e + b) + bf16(table[idx])): a tower of slices' patch stage, the patch product's sums e [n, C] in f32 as the f32 product leaves
 // them, its bias (b [C]) and the learned row of each patch's bucketed place (table [., C], idx [n]): a bf16 reader's product with its bias rounded once,
 // then the sum. Block a row.
@@ -143,6 +151,25 @@ extern "C" __global__ void tw_bias32(const float* y32, const bf16* b, bf16* y, b
         const float v = b2f(f2b(y32[i] + b2f(b[i % C])));
         if (plus) plus[i] = f2b(b2f(plus[i]) + v);
         else y[i] = f2b(vis_act(v, act));
+    }
+}
+
+// The rows a convolution of 3 x 3 reads (Step 5's downsamplers), gathered so that it is a product: y [m, 9 C], channel c of the k-th of place i's nine rows
+// at 9 c + k, the row idx [m, 9] of x [n, C], zeros where the index is under 0 (past the border). Block a place.
+extern "C" __global__ void tw_nine(const bf16* x, const int* idx, bf16* y, int C) {
+    const int i = blockIdx.x;
+    for (int j = threadIdx.x; j < 9 * C; j += blockDim.x) {
+        const int at = idx[(size_t)i * 9 + j % 9];
+        y[(size_t)i * 9 * C + j] = at < 0 ? f2b(0.f) : x[(size_t)at * C + j / 9];
+    }
+}
+
+// x [rows, C] = bf16(x + bf16(bf16(y32 + b) * g)) (g [C]): a product's f32 sums with its bias rounded once, times a learned number a channel, added (a layer scale,
+// kinds::TowerMixer::Scaled). total = rows C.
+extern "C" __global__ void tw_scale32(const float* y32, const bf16* b, const bf16* g, bf16* x, int C, long long total) {
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
+        const int c = (int)(i % C);
+        x[i] = f2b(b2f(x[i]) + b2f(f2b(b2f(f2b(y32[i] + b2f(b[c]))) * b2f(g[c]))));
     }
 }
 

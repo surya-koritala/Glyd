@@ -3488,8 +3488,10 @@ mod tests {
         }
         let (made, t16) = decoded(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap(), &t).unwrap();
         let have: std::collections::BTreeSet<String> = t16.into_keys().collect();
-        let d = crate::runtime::describe::describe(&made).unwrap_or_else(|e| panic!("{}", e.msg));
+        let d = crate::runtime::describe::describe_held(&made, &have).unwrap_or_else(|e| panic!("{}", e.msg));
         d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+        // (its tower's layers under diffusers' names, read as the release's are)
+        assert!(d.tower.is_some() && d.names().contains("model.visual.encoder.layers.26.self_attn.to_q.weight"));
     }
 
     /// A bitsandbytes NF4 checkpoint with double quantization in a directory (the codes stored flat, [N K / 2, 1], its quant_state's JSON beside them;

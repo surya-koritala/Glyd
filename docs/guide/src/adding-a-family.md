@@ -36,7 +36,7 @@ of a terabyte is read in seconds. `MODEL` can also be a directory, or a recorded
 
 - **what the model is**: its model type (and its text model's, in a wrapper), its architecture's name, how many tensors it has and their size;
 - **where it describes**: the layer kinds of its blocks; how many of the checkpoint's tensors the description reads, by which names'
-  convention, and each part it leaves by name with its count (a vision tower, a projector, draft layers); the row of the support table
+  convention, and each part it leaves by name with its count (a vision tower the engine does not run, an audio encoder, draft layers); the row of the support table
   (`src/support.rs`) that runs it and, at each level `glyd fit` tries, what `glyd fit` and `glyd run` say there, by the functions they use: it
   runs where a machine holds it (how much memory it takes, and on which machine, `glyd fit ORG/NAME --machine M` says), or it is refused in
   their words (a loader that does not lower it, a save the packer does not write); then every tensor of the checkpoint the description
@@ -93,8 +93,8 @@ text model's). A builder:
 
 - reads **every** key of the config through the getters of `Keys`. A key that nobody read and that could change what a step computes is
   refused by name: a release that adds a setting is stopped at its config, not found later as a wrong answer. Keys that cannot change the
-  math (ids, dtypes, training settings) are listed once, in `INERT`. A wrapper names the keys of its own that it leaves (`top_keys`: a
-  vision tower's, a projector's);
+  math (ids, dtypes, training settings) are listed once, in `INERT`. A wrapper names the keys of its own beside its
+  text model's (`top_keys`: those its vision tower's description reads, and those it leaves);
 - gives each key the **default the release's own code gives it** (its configuration class, or its modelling file), and refuses a value it
   does not support (`expect`) in words that say which key and which value;
 - returns the blocks as layer kinds (`runtime/kinds.rs`: the mixers Attention, Mla, Compressed, Linear, Mamba2 and ShortConv, the
@@ -106,6 +106,7 @@ it to check an understanding, not to copy it.
 
 A release that wraps a layout the engine has needs a wrapper and its names, nothing else: Granite Speech's, Granite Docling's and Granite
 Vision's text models are the dense Granite builder (`granite_dense`) under their releases' names, Alpamayo 2's is Cosmos3-Edge's or Qwen3's.
+A vision tower is described the same way, as data (`runtime/kinds.rs` `TowerDesc`): Alpamayo 2 Edge's is Cosmos3-Edge's under another prefix.
 A family whose layers are all kinds the engine has needs the builder and its names. A layer the engine has no kind for is a new kind: it is
 added to `runtime/kinds.rs` as data, with its function in the CPU reference first (that is the definition every backend is held to); on the
 GPU it starts in a plain form, built from the operations the executor has (the packed-matrix product, norms, activations, adds), so that the

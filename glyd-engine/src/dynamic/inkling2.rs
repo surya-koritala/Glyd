@@ -312,7 +312,12 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
                 gate.off
             ));
         }
-        let mut ops = Vec::new();
+        // (an image's rows, which the embedding's norm does not reach (`Splice::after_norm`): added at its tokens, whose rows are zero, before the first
+        // mix, which closes the first group with the embedding)
+        let mut ops = match d.tower.as_ref().is_some_and(|t| t.splice.after_norm) && l == 0 {
+            true => vec![Op::Deep { set: 0, last: true }],
+            false => Vec::new(),
+        };
         let m0 = mats.len();
         let s0 = states.len();
         if a.kv_in {
@@ -698,6 +703,9 @@ mod tests {
         let r = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap();
         let low = lower(&r, Vec::new(), 4096, &super::super::Stage::whole(48)).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((low.layers.len(), r.scales.len()), (48, 96));
+        // (it has its tower: an image's rows go in at the first layer, before its first mix keeps the embedding; the text model alone adds none)
+        assert!(matches!(low.layers[0][..2], [Op::Deep { set: 0, last: true }, Op::DepthMix(_)]), "{:?}", &low.layers[0][..2]);
+        assert!(low.layers[1..].iter().chain(&d.layers).flatten().all(|o| !matches!(o, Op::Deep { .. })));
     }
 
     /// Inkling 2 Mini's looped run lowers (its small model's config, tests/fixtures/inkling2_mini_tiny_manifest.json: eight layers in groups of two,

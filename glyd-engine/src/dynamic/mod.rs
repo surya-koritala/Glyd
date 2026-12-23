@@ -2677,7 +2677,8 @@ pub fn residual_alone(d: &ModelDesc) -> Option<Alone> {
     let begins = |f: &dyn Fn(&Op) -> bool| d.layers.iter().skip(1).all(|ops| ops.first().is_some_and(f));
     let rest_w = rest.iter().map(|x| x.1).sum();
     if let ([(y, w)], Some((_, of, _))) = (rest, d.final_norm) {
-        let adds = |op: &Op| matches!(op, Op::NormAdd { y: of, .. } if of == y);
+        // (a layer an image's rows are added before makes the add by itself: `Op::Add`, the rows', its norm)
+        let adds = |op: &Op| matches!(op, Op::NormAdd { y: of, .. } | Op::Add { x: of } if of == y);
         return (*w == hidden && of == *y && begins(&adds)).then_some(Alone { hidden, rest: rest_w, sum: true });
     }
     let norms = |op: &Op| matches!(op, Op::RmsNorm { x: Slot::X, y: Slot::H, .. });
@@ -3177,8 +3178,11 @@ impl Dyn {
     /// The images of the model in `dir`, where its description has a vision tower (src/dynamic/images.rs): its tower opened on the stage that stages the image
     /// rows (the first, or the model on this GPU whole; a stage after it turns its rows by the same positions), the images' bounds and token set for the
     /// requests' threads (`vision::PREP`), the step graph captured again to read the rows' positions. A tower this engine cannot run leaves the model served
-    /// for text, the reason said.
+    /// for text, the reason said. A reranker's tower is left closed: its pairs are texts here (src/server/rerank.rs).
     fn see_with(&mut self, dir: &Path, m: &ModelConfig) -> Result<()> {
+        if crate::runtime::context::Context::current().embedding.get().is_some_and(|s| s.rank.is_some()) {
+            return Ok(());
+        }
         match images::Images::open(dir, m, &self.big.d, self.chunk.max(VERIFY_ROWS), &self.dev, self.stage.first) {
             // (exact replies: a prompt's image and clip rows are not held to the bit beside other requests', so the towers are left off and the model is
             // served for text, exactly; a request with an image or a clip is refused 400 in words, `rows::media_off_note`)
@@ -3189,6 +3193,27 @@ impl Dyn {
             }
             Ok(Some(v)) => {
                 match (&v.prep.tiles, &v.prep.slices) {
+                    _ if v.prep.crops.is_some() => {
+                        let c = v.prep.crops.expect("matched");
+                        eprintln!(
+                            "images: as an overview of {} x {} pixels and crops of {} x {}, up to {} tokens an image",
+                            c.whole,
+                            c.whole,
+                            c.side,
+                            c.side,
+                            v.prep.most_tokens()
+                        )
+                    }
+                    _ if v.prep.pages.is_some() => {
+                        let cut = v.prep.pages.as_ref().expect("matched");
+                        eprintln!(
+                            "images: as pages of up to {} tiles of {} x {} pixels, up to {} tokens each",
+                            cut.most_tiles(),
+                            cut.side,
+                            cut.side,
+                            v.prep.most_tokens()
+                        )
+                    }
                     (Some((t, _)), _) => {
                         eprintln!("images: as tiles of {} x {} pixels, up to {} tokens each", t.side, t.side, v.prep.most_tokens())
                     }
@@ -3232,6 +3257,14 @@ impl Dyn {
     /// Whether the model reads images (its description's vision tower is open).
     pub fn sees(&self) -> bool {
         self.vis.is_some()
+    }
+
+    /// The route of the page `img` picked where its model has a router and nothing has said one (`Images::look`): before its place in a prompt is made.
+    pub fn look(&mut self, img: &crate::vision::Image) -> Result<()> {
+        match &self.vis {
+            Some(v) => v.look(&self.dev, &self.kern, img),
+            None => Ok(()),
+        }
     }
 
     /// The images of the next `reply`'s prompt (`prompt`, each image's place in it as many image tokens as its rows): read by the tower as the prompt runs. No
@@ -6099,6 +6132,10 @@ impl crate::conv::Gen for Dyn {
 
     fn take_plan(&mut self, users: usize, kv: u64) {
         Dyn::take_plan(self, users, kv);
+    }
+
+    fn look(&mut self, img: &crate::vision::Image) -> Result<()> {
+        Dyn::look(self, img)
     }
 
     fn see(&mut self, images: Vec<std::sync::Arc<crate::vision::Image>>) -> Result<()> {

@@ -561,10 +561,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         None if m.embed.scale == 1.0 => Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: nw, eps },
         None => Op::EmbedNorm { scale: bf16_round(m.embed.scale), norm },
     };
-    // (the text layers a tower's window projectors add their rows before, a set each: `kinds::Tap::layer`; or, the Qwen-VL tower's with deepstack
+    // (the text layers a tower adds its sets of rows before, a set each: `kinds::TowerDesc::set_layers`; or, the Qwen-VL tower's with deepstack
     // mergers (`kinds::VisionDesc::deep`), its merger's set before the first layer and merger k's before layer k)
-    let deep_sets: Vec<usize> = match (d.tower.as_ref().and_then(|t| t.projector.windows()), m.vision.as_ref().filter(|v| !v.deep.is_empty())) {
-        (Some(w), _) => w.taps.iter().map(|t| t.layer).collect(),
+    let deep_sets: Vec<usize> = match (d.tower.as_ref().and_then(|t| t.set_layers()), m.vision.as_ref().filter(|v| !v.deep.is_empty())) {
+        (Some(at), _) => at,
         (None, Some(v)) => (0..v.sets()).collect(),
         (None, None) => Vec::new(),
     };
@@ -1537,9 +1537,23 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             true => Some((name(&mut small, one(ar, "norm_out")?), name(&mut small, one(fr, "norm_out")?))),
             false => None,
         };
-        match l {
-            0 => first = Some(begin(norm_in, &mut layer)),
-            _ => layer.push(Op::NormAdd { y: Slot::D, w: norm_in, plus1: bplus1 }),
+        // (deepstack, the Qwen-VL tower's (`kinds::VisionDesc::deep`): set k's rows added to the residual at the image's tokens before layer k's norm of it:
+        // the first layer's set after the embedding's own operation, which normed it, then normed again; a later layer's after the add of the layer
+        // before's output, which its first operation else makes with the norm)
+        let deep = deep_sets.iter().position(|&at| at == l).map(|set| Op::Deep { set, last: deep_sets.iter().all(|&at| at <= l) });
+        lowered_sets += deep.is_some() as usize;
+        let norm = Op::RmsNorm { x: Slot::X, w: norm_in, y: Slot::H, weight: nw, eps };
+        match (l, deep) {
+            (0, None) => first = Some(begin(norm_in, &mut layer)),
+            (0, Some(op)) => {
+                first = Some(begin(norm_in, &mut layer));
+                if !layer.is_empty() || v_res {
+                    return err(format!("{what}: an image's rows added before the first layer of a model whose embedding is {:?}: not lowered", m.embed));
+                }
+                layer.extend([op, norm]);
+            }
+            (_, None) => layer.push(Op::NormAdd { y: Slot::D, w: norm_in, plus1: bplus1 }),
+            (_, Some(op)) => layer.extend([Op::Add { x: Slot::D }, op, norm]),
         }
         layer.extend(mixer);
         if let Some((post_attn, _)) = outs {
@@ -1559,7 +1573,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     };
     if lowered_sets != deep_sets.len() {
         return err(format!(
-            "{what}: an image's rows are added before layers {deep_sets:?} (deepstack), which this lowering takes in a model whose blocks' residual is a scaled add or whose layers are parallel blocks on LayerNorms: {lowered_sets} of {} lowered",
+            "{what}: an image's rows are added before layers {deep_sets:?} (deepstack), which this lowering takes in a model of plain pre-norm layers, of blocks whose residual is a scaled add, or of parallel blocks on LayerNorms: {lowered_sets} of {} lowered",
             deep_sets.len()
         ));
     }
@@ -1574,6 +1588,9 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     if let Some(lp) = &d.looped {
         use crate::runtime::kinds::{Between, Looped};
         lp.held_by(m.blocks.len()).map_err(|e| e.context(what))?;
+        if !deep_sets.is_empty() {
+            return err(format!("{what}: an image's rows added between the layers of a model of looped depth: not lowered"));
+        }
         if let Some(why) = lp.unbuilt() {
             return err(format!("{what}: {why}"));
         }
@@ -6486,8 +6503,9 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/cosmos3_edge_tiny_manifest.json")).unwrap()).unwrap();
         let text = manifest["config"].as_str().unwrap();
-        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
         let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        // (the small checkpoint is the text model alone: it holds no tower, whatever its config says of one)
+        let kinds = crate::runtime::describe::describe_held(&serde_json::from_str(text).unwrap(), &have).unwrap_or_else(|e| panic!("{}", e.msg));
         kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
         for t in manifest["tensors"].as_array().unwrap() {
             let shape: Vec<usize> = t[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
@@ -6768,6 +6786,39 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
+    /// A plain pre-norm model with Qwen3-VL's tower (Cosmos3-Nano's and Alpamayo 2 Super's text models, by their releases' headers): an image's four sets of
+    /// rows are added before layers 0 to 3 (`Op::Deep`). The first layer norms the residual again after its set; each of the next three adds the layer
+    /// before's output by itself, then its set, then its norm, where every other layer's one operation makes the add and the norm. The text model alone
+    /// lowers with none of them.
+    #[test]
+    fn an_images_sets_are_added_between_plain_layers() {
+        for name in ["Cosmos3-Nano", "Alpamayo2-Super"] {
+            let at = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{name}.json"));
+            let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(at).unwrap()).unwrap();
+            let kinds = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap())
+                .unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+            let d = dense(&kinds, vec![1], 4096).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+            let norm = |op: &Op| matches!(op, Op::RmsNorm { x: Slot::X, y: Slot::H, weight: NormW::Plain, .. });
+            assert!(norm(&d.first), "{name}: {:?}", d.first);
+            assert!(matches!(d.layers[0][0], Op::Deep { set: 0, last: false }) && norm(&d.layers[0][1]), "{name}: {:?}", d.layers[0]);
+            for (l, ops) in d.layers.iter().enumerate().skip(1) {
+                match l {
+                    1..=3 => assert!(
+                        matches!(ops[..2], [Op::Add { x: Slot::D }, Op::Deep { set, last }] if set == l && last == (l == 3)) && norm(&ops[2]),
+                        "{name}: layer {l}: {ops:?}"
+                    ),
+                    _ => assert!(matches!(ops[0], Op::NormAdd { y: Slot::D, .. }), "{name}: layer {l}: {ops:?}"),
+                }
+            }
+            // (a cut between two layers hands on the residual and the output the next adds, whichever operation adds it)
+            assert!(crate::dynamic::residual_alone(&d).is_some_and(|a| a.sum), "{name}");
+            let mut text = kinds.clone();
+            (text.vision, text.desc.vision) = (None, None);
+            let d = dense(&text, vec![1], 4096).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+            assert!(!d.layers.iter().flatten().any(|op| matches!(op, Op::Deep { .. })), "{name}");
+        }
+    }
+
     /// North's small model (the logits checks' random one, with its small tower): the description reads every tensor of its manifest at the manifest's
     /// shape, and the dense lowering names every one of them but the tower's, a matrix's member or a small tensor; the first operation the first layer's
     /// LayerNorm into H, each layer the attention into O and the gated MLP into D from it, both added in turn, then the next layer's LayerNorm, or the final
@@ -7013,8 +7064,9 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/step5_tiny_manifest.json")).unwrap()).unwrap();
         let text = manifest["config"].as_str().unwrap();
-        let kinds = crate::runtime::describe::describe(&serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
         let have: std::collections::BTreeSet<String> = manifest["tensors"].as_array().unwrap().iter().map(|t| t[0].as_str().unwrap().to_string()).collect();
+        // (the small checkpoint is the text model alone: it holds no tower, whatever its config says of one)
+        let kinds = crate::runtime::describe::describe_held(&serde_json::from_str(text).unwrap(), &have).unwrap_or_else(|e| panic!("{}", e.msg));
         kinds.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(kinds.names(), have);
         for t in manifest["tensors"].as_array().unwrap() {

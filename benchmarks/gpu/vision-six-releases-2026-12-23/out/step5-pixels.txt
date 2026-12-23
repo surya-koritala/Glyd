@@ -1,0 +1,7 @@
+torch 2.13.0+cu130, torchvision 0.28.0+cu130, PIL 12.3.0
+shapes: (500, 375), 0 crops, 169 tokens: 1589951 of 1589952 values the processor's rounded to bf16, largest difference from its f32 values 0.007756; the place in the text (171 ids) the same
+tall: (300, 900), 2 crops, 331 tokens: 3114048 of 3114048 values the processor's rounded to bf16, largest difference from its f32 values 0.007683; the place in the text (338 ids) the same
+photo: (1024, 683), 4 crops, 493 tokens: 4638133 of 4638144 values the processor's rounded to bf16, largest difference from its f32 values 0.007781; the place in the text (504 ids) the same
+shapes-photo: (1500, 1125), 9 crops, 898 tokens: 8448383 of 8448384 values the processor's rounded to bf16, largest difference from its f32 values 0.007727; the place in the text (920 ids) the same
+one: (500, 500), 0 crops, 169 tokens: 1589952 of 1589952 values the processor's rounded to bf16, largest difference from its f32 values 0.007807; the place in the text (171 ids) the same
+FAIL 3

@@ -2423,6 +2423,8 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
             .iter()
             .map(|p| prep.image(&std::fs::read(p).map_err(|e| crate::ffi::Error(format!("{p}: {e}")))?).map(std::sync::Arc::new))
             .collect::<crate::ffi::Result<_>>()?;
+        // (a page's route picked first, where the model has a router: its place is as long as its tokens)
+        read.iter().try_for_each(|i| talk.e.look(i))?;
         let ids = crate::vision::expand(&talk.prompt_ids(&messages, &request)?, prep.image_token, &read)?;
         talk.e.see(read)?;
         Ok(Some(ids))
@@ -3321,6 +3323,10 @@ fn embedding_of(model: &str, dir: &Path, served: &str) -> Done<()> {
         });
     }
     let _ = crate::runtime::context::Context::current().embedding.set(spec);
+    // (its images at the release's own size where `--image-pixels` says none: a vector is held against others made at that size)
+    if let Some(n) = crate::vision::longest_edge_pixels(&source) {
+        let _ = crate::dynamic::images::MAX_PIXELS.set(n);
+    }
     Ok(())
 }
 

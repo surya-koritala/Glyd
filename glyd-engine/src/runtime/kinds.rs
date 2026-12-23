@@ -234,6 +234,8 @@ pub enum Act {
     Silu,
     GeluTanh,
     Gelu,
+    /// x sigmoid(1.702 x), the GELU's first approximation (transformers' "quick_gelu": Step 5's vision tower's MLP).
+    QuickGelu,
     Relu2,
     /// Kimi-K3's situ, a gated pair's act(g, u) = beta tanh(g / beta) sigmoid(g) linear tanh(u / linear); as a single activation, its
     /// gate factor.
@@ -271,6 +273,7 @@ impl Act {
             Act::Silu => "silu",
             Act::GeluTanh => "gelu_pytorch_tanh",
             Act::Gelu => "gelu",
+            Act::QuickGelu => "quick_gelu",
             Act::Relu2 => "relu2",
             Act::Situ { .. } => "situ",
             Act::SwigluOai { .. } => "swigluoai",
@@ -2478,6 +2481,8 @@ pub struct TowerDesc {
     pub tiles: Option<Tiles>,
     /// The image read as a thumbnail and slices (None: as `tiles` says).
     pub slices: Option<Slices>,
+    /// The image read as crops and an overview (None: as `tiles` and `slices` say).
+    pub crops: Option<Crops>,
 }
 
 impl std::fmt::Debug for TowerDesc {
@@ -2495,7 +2500,30 @@ impl std::fmt::Debug for TowerDesc {
         if let Some(s) = &self.slices {
             d.field("slices", s);
         }
+        if let Some(c) = &self.crops {
+            d.field("crops", c);
+        }
         d.finish()
+    }
+}
+
+/// An image read as crops and an overview (Step 5's processor, vLLM's `Step3VLImageProcessor`; `vision::CropCut` has its arithmetic): the overview the
+/// whole image resized to a square of `whole` pixels with no regard for its shape; before it, where the image is large or long enough, its crops, windows
+/// of a grid laid over it, each resized to a square of `side` pixels. The tower reads each of them alone, its patches in the row order of
+/// `Patches::merge` x `Patches::merge` blocks, a block a token.
+///
+/// In the text an image is its crops in row order, each between the tokenizer's two marks of a crop, a mark of its own after each row of the grid but the
+/// last; then the overview's tokens between the two marks of an image. A square's tokens are its blocks, each `Splice::image_token`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crops {
+    pub whole: usize,
+    pub side: usize,
+}
+
+impl Crops {
+    /// The most patches the tower has on the GPU at once, of patches of `patch` pixels: two overviews' (an image of more is read some squares at a time).
+    pub fn at_once(&self, patch: usize) -> usize {
+        2 * (self.whole / patch.max(1)).pow(2)
     }
 }
 
@@ -2558,7 +2586,8 @@ impl Slices {
 /// How an image is cut for a tower: patches of `channels` x `frames` x `patch` x `patch` pixels (a still image's pixels `frames` times over), in blocks of
 /// `merge` x `merge` patches, a block after a block in the image's row order and a block's patches in theirs (the Qwen-VL processors' order). The image
 /// is resized so that each side is a whole number of blocks. A patch's pixels are each channel's frames in turn (the Qwen-VL processors'), or with
-/// `frame_major` each frame's channels in turn (Muse Glimmer's and Muse Spark's processor: `frames` x `channels` x `patch` x `patch`).
+/// `frame_major` each frame's channels in turn (Muse Glimmer's and Muse Spark's processor: `frames` x `channels` x `patch` x `patch`), or with
+/// `channel_last` each pixel's channels in turn (SigLIP 2's NaFlex cut, Cosmos3-Edge's processor: `patch` x `patch` x `channels`, one frame).
 #[derive(Clone, Copy, PartialEq)]
 pub struct Patches {
     pub channels: usize,
@@ -2566,9 +2595,10 @@ pub struct Patches {
     pub frames: usize,
     pub merge: usize,
     pub frame_major: bool,
+    pub channel_last: bool,
 }
 
-/// The derived form, with `frame_major` said only where it is set: the towers before the field read as they did (the digests of
+/// The derived form, with `frame_major` and `channel_last` said only where they are set: the towers before the fields read as they did (the digests of
 /// tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Patches {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2576,6 +2606,9 @@ impl std::fmt::Debug for Patches {
         d.field("channels", &self.channels).field("patch", &self.patch).field("frames", &self.frames).field("merge", &self.merge);
         if self.frame_major {
             d.field("frame_major", &self.frame_major);
+        }
+        if self.channel_last {
+            d.field("channel_last", &self.channel_last);
         }
         d.finish()
     }
@@ -2591,7 +2624,9 @@ impl Patches {
 /// An image read as square tiles of `side` pixels (the LLaVA-NeXT processors' "anyres"): the image resized whole to one tile, the base tile, with no
 /// regard for its shape; then, of `grids` (each a height and a width in pixels, whole tiles), the one that keeps the most of the image's pixels (and
 /// wastes the fewest of its own): the image resized into it keeping its shape, centred, the rest black, cut into its tiles in row order. The tower
-/// reads each tile alone, the base tile first.
+/// reads each tile alone, the base tile first. With no `grids`, a page of tiles (Granite Docling's processor, `Routes`' tower): the grid the image
+/// processor's settings choose for the image's shape, the image resized to it whole with no regard for its shape, its tiles in row order, then the
+/// image resized to one tile, where the grid is more than one (`vision::PageCut`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tiles {
     pub side: usize,
@@ -2628,6 +2663,20 @@ pub enum PatchEmbed {
     /// GLM-5.3's (transformers' `Glm5NextVisionPatchEmbed`): one product with a bias (roles `patch`, `patch_bias`: the convolution of a patch's stride
     /// over its frames), the f32 sums and the bias rounded once; no norm and no table (the layers' rotary is the patch's place).
     LinearBias,
+    /// SigLIP 2's NaFlex (Cosmos3-Edge's, transformers' `Cosmos3EdgeVisionEmbeddings`): one product with a bias (roles `patch`, `patch_bias`), the f32 sums
+    /// and the bias rounded once; plus the learned table of `side` x `side` rows (role `pos`) resized to the image's grid of patches, bilinear, corners
+    /// not aligned, with antialiasing (`smooth_taps`: a side of fewer patches than the table's averages the rows it passes over), the taps' weighted sum
+    /// in f32 rounded; the two summed and rounded. No norm after it.
+    BiasSmooth { side: usize },
+    /// Inkling 2's (transformers' `Inkling2VisionEmbeddings`) and Step 5's: one product with no bias (role `patch`), the product rounded; plus the learned
+    /// table of `side` x `side` rows (role `pos`) resized to the image's grid of patches, bilinear, corners not aligned, a tap past the table's edge the
+    /// edge's row (`edge_taps`), the four taps' weighted sum in f32 rounded; the sum of the two rounded. With `class`, one row before the patches': the
+    /// sum of two learned rows (roles `class`, `class_pos`), rounded, which the layers read with them and the last stage drops. Then a LayerNorm with a
+    /// bias of every row (roles `embed_norm`, `embed_norm_bias`, eps `eps`: the tower's `ln_pre`).
+    LinearEdgeTable { side: usize, eps: f32, class: bool },
+    /// dots3.note's (transformers' `Dots3NoteVisionPatchEmbed`): one product with a bias (roles `patch`, `patch_bias`: the convolution of a patch's
+    /// stride), the f32 sums and the bias rounded once, then `LinearRms`'s norm (role `embed_norm`, eps `eps`).
+    BiasRms { eps: f32 },
 }
 
 impl PatchEmbed {
@@ -2638,15 +2687,19 @@ impl PatchEmbed {
             | PatchEmbed::BiasBuckets { side }
             | PatchEmbed::LinearTable { side, .. }
             | PatchEmbed::BiasTable { side }
+            | PatchEmbed::BiasSmooth { side }
+            | PatchEmbed::LinearEdgeTable { side, .. }
             | PatchEmbed::LinearCropTable { side, .. } => Some(side),
-            PatchEmbed::LinearRms { .. } | PatchEmbed::LinearBias => None,
+            PatchEmbed::LinearRms { .. } | PatchEmbed::LinearBias | PatchEmbed::BiasRms { .. } => None,
         }
     }
 
-    /// The learned rows the stage puts before an image's patches (`LinearCropTable`'s), which the layers read and the last stage drops.
+    /// The learned rows the stage puts before an image's patches (`LinearCropTable`'s, `LinearEdgeTable`'s class row), which the layers read and the last
+    /// stage drops.
     pub fn prefix(&self) -> usize {
         match *self {
             PatchEmbed::LinearCropTable { prefix, .. } => prefix,
+            PatchEmbed::LinearEdgeTable { class, .. } => usize::from(class),
             _ => 0,
         }
     }
@@ -2719,6 +2772,43 @@ pub fn scaled_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) ->
     [0, 1, 2, 3].map(|k| (1 + rt[k / 2].0 * side + ct[k % 2].0, rt[k / 2].1 * ct[k % 2].1))
 }
 
+/// The four taps of `PatchEmbed::LinearEdgeTable`'s table (rows of a `side` x `side` table in row order) and their weights for the patch at `row`, `col`
+/// of an image of `gh` x `gw` patches, as transformers' Inkling 2 reads the table (`get_vision_interpolation_indices_and_weights`, bilinear, corners not
+/// aligned, the border's rows past the edge; Step 5's `nn.functional.interpolate` is the same resize): along each axis the source place (i + 0.5) side
+/// / size - 0.5 in f32, its floor and the next, each clamped into the table and weighted 1 - its distance; a tap's weight the product of its two.
+pub fn edge_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) -> [(usize, f32); 4] {
+    let axis = |i: usize, size: usize| -> [(usize, f32); 2] {
+        let src = (i as f32 + 0.5) * side as f32 / size as f32 - 0.5;
+        let floor = src.floor();
+        [0i64, 1].map(|o| ((floor as i64 + o).clamp(0, side as i64 - 1) as usize, (1.0 - (src - floor - o as f32).abs()).max(0.0)))
+    };
+    let (rt, ct) = (axis(row, gh), axis(col, gw));
+    [0, 1, 2, 3].map(|k| (rt[k / 2].0 * side + ct[k % 2].0, rt[k / 2].1 * ct[k % 2].1))
+}
+
+/// The taps of `PatchEmbed::BiasSmooth`'s table (rows of a `side` x `side` table in row order) and their weights for the patch at `row`, `col` of an image
+/// of `gh` x `gw` patches, as torch resizes the table (`nn.functional.interpolate` to the grid, bilinear, corners not aligned, antialiased): along each
+/// axis the scale s = side / the grid's side and the reach max(s, 1), the centre s (i + 0.5); a table's place j within the reach of it weighs 1 -
+/// |j + 0.5 - centre| / reach, the weights divided by their sum, all in f32; a tap's weight the product of its two axes'. Four taps where neither side
+/// of the grid is under the table's, more where one is; a grid of the table's own size is the table as it is.
+pub fn smooth_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) -> Vec<(usize, f32)> {
+    let axis = |i: usize, size: usize| -> Vec<(usize, f32)> {
+        let s = side as f32 / size as f32;
+        let reach = s.max(1.0);
+        let centre = s * (i as f32 + 0.5);
+        let from = (centre - reach + 0.5).floor().max(0.0) as usize;
+        let to = ((centre + reach + 0.5).floor().max(0.0) as usize).min(side);
+        let inv = 1.0 / reach;
+        let mut taps: Vec<(usize, f32)> = (from..to).map(|j| (j, (1.0 - ((j as f32 + 0.5 - centre) * inv).abs()).max(0.0))).collect();
+        let sum: f32 = taps.iter().map(|t| t.1).sum();
+        taps.iter_mut().for_each(|t| t.1 /= sum);
+        taps.retain(|t| t.1 > 0.0);
+        taps
+    };
+    let (rt, ct) = (axis(row, gh), axis(col, gw));
+    rt.iter().flat_map(|&(r, a)| ct.iter().map(move |&(c, b)| (r * side + c, a * b))).collect()
+}
+
 /// The bucket of `BiasBuckets` the place `i` of `n` takes in a table of `side` a side: the count of its boundaries at or below i / n (torch's
 /// bucketize with right=True over arange(1 / side, 1, 1 / side) on a GPU: each boundary 1 / side + k / side in one f32 rounding; i / n as a GPU
 /// divides a tensor by a number, i times the f32 inverse of n).
@@ -2738,6 +2828,31 @@ pub struct TowerLayer {
     pub mixer: TowerMixer,
     pub inter: usize,
     pub eps: f32,
+}
+
+/// The routed experts of a tower's layer (`TowerMixer::Fused`; dots3.note's `Dots3NoteVisionMoE`): each patch's normed row times the router's matrix in f32
+/// (role `router`, a row an expert), the sigmoid of each sum its score; the `picks` experts of the best score plus a number of its own (role
+/// `router_bias`, f32); their scores, without it, divided by their sum plus 1e-20 and times `scale` (`expert_picks`). Each picked expert's output times its
+/// weight, rounded, added in the experts' order, each sum rounded. No shared expert.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TowerExperts {
+    pub count: usize,
+    pub picks: usize,
+    pub scale: f32,
+}
+
+impl TowerExperts {
+    /// The experts a patch takes and each one's weight, in the experts' order, by the router's sums of it (`sums`, one an expert) and the experts' own
+    /// numbers (`bias`): of two of one score the earlier.
+    pub fn expert_picks(&self, sums: &[f32], bias: &[f32]) -> Vec<(usize, f32)> {
+        let score: Vec<f32> = sums.iter().map(|&x| 1.0 / (1.0 + (-x).exp())).collect();
+        let mut by: Vec<usize> = (0..score.len().min(bias.len())).collect();
+        by.sort_by(|&a, &b| (score[b] + bias[b]).total_cmp(&(score[a] + bias[a])).then(a.cmp(&b)));
+        by.truncate(self.picks);
+        by.sort_unstable();
+        let total = by.iter().map(|&e| score[e]).sum::<f32>() + 1e-20;
+        by.into_iter().map(|e| (e, score[e] / total * self.scale)).collect()
+    }
 }
 
 /// What a tower's layer mixes its rows with.
@@ -2786,6 +2901,42 @@ pub enum TowerMixer {
     /// products each with a bias (`gate`, `up`, `down` and their `_bias`), the gate's clamped above at `limit` and the up's to within +-`limit`, then
     /// bf16(silu(gate)) times up (the release's `swiglu_limit`). Every product's f32 sums and its bias rounded once.
     Clamped { heads: usize, theta: f64, limit: f32 },
+    /// dots3.note's layer, the whole of it (transformers' `Dots3NoteVisionBlock`): `Attention`'s with as many key heads as query heads, q, k and v one
+    /// product with no bias (role `qkv`), its norms, its rotary and its output's product as `Attention`'s; the feed-forward the gated MLP of `inter`
+    /// neurons (`gate`, `up`, `down`), or, with `experts`, that many of them of `inter` neurons each (expert e's roles `gate.{e}`, `up.{e}`, `down.{e}`),
+    /// picked a patch (`TowerExperts`).
+    Fused { heads: usize, theta: f64, experts: Option<TowerExperts> },
+    /// The plain vision transformer's layer with layer scales, turned by a 2-D rotary over pairs of channels, over the whole image (Inkling 2's,
+    /// transformers' `Inkling2VisionEncoderLayer`; Step 5's perception encoder): as `Plain` (both norms LayerNorms with a bias, every product with a
+    /// bias, roles as `Plain`'s, or `qkv` and `qkv_bias` the q, k and v products stacked by rows), but each part's output, rounded, times a learned
+    /// number a channel (roles `scale_in`, `scale_ffn`), rounded, before it is added; and the queries and keys, each head's, turned by the patch's place
+    /// in the pairs of channels 2i and 2i + 1: the pairs of the head's first half by its column + `first` and those of its second by its row + `first`, a
+    /// half's pair j at the frequency theta^(-4j / head), each angle's cos and sin as `angles` says, the turn in f32 rounded once. The rows before the
+    /// patches (`PatchEmbed::prefix`) are not turned.
+    Scaled { heads: usize, act: Act, theta: f64, first: usize, angles: Angles },
+}
+
+/// How a tower's rotary takes the cos and sin of an angle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Angles {
+    /// Both in f32 (Inkling 2's: its tables stay f32 beside bf16 rows).
+    Exact,
+    /// The angle rounded to bf16, then its cos and sin (Step 5's: its release makes the angles' table in the rows' type).
+    Rounded,
+}
+
+impl Angles {
+    /// The cos and sin of `angle`, rounded as said.
+    pub fn of(self, angle: f32) -> [f32; 2] {
+        match self {
+            Angles::Exact => [angle.cos(), angle.sin()],
+            Angles::Rounded => {
+                let round = |v: f32| f32::from_bits(((v.to_bits() + 0x7fff + ((v.to_bits() >> 16) & 1)) >> 16) << 16);
+                let a = round(angle);
+                [round(a.cos()), round(a.sin())]
+            }
+        }
+    }
 }
 
 /// The window (its number, in the windows' row order) of the patch at `row`, `col` of an image `gw` patches wide, for windows of `window` patches a
@@ -2809,6 +2960,10 @@ pub enum TowerOut {
     Shuffle(Shuffle),
     /// One row a block of patches through a 2 x 2 convolution and a gated merger (`Downsample`).
     Downsample(Downsample),
+    /// Rows for several of the text model's layers, a row a block of patches, of one of two sizes of block that a router picks (`Routes`).
+    Routes(Routes),
+    /// One row a block of 4 x 4 patches, through two convolutions of stride 2 and a product (`Convs`).
+    Convs(Convs),
 }
 
 impl std::fmt::Debug for TowerOut {
@@ -2820,6 +2975,8 @@ impl std::fmt::Debug for TowerOut {
             TowerOut::Merger(m) => m.fmt(f),
             TowerOut::Shuffle(m) => m.fmt(f),
             TowerOut::Downsample(m) => m.fmt(f),
+            TowerOut::Routes(m) => m.fmt(f),
+            TowerOut::Convs(m) => m.fmt(f),
         }
     }
 }
@@ -2834,6 +2991,8 @@ impl TowerOut {
             TowerOut::Merger(m) => m.out,
             TowerOut::Shuffle(m) => m.out,
             TowerOut::Downsample(m) => m.out,
+            TowerOut::Routes(m) => m.out,
+            TowerOut::Convs(m) => m.out,
         }
     }
 
@@ -2841,7 +3000,7 @@ impl TowerOut {
     pub fn mlp(&self) -> Option<&Projector> {
         match self {
             TowerOut::Mlp(p) => Some(p),
-            TowerOut::Windows(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => None,
+            _ => None,
         }
     }
 
@@ -2849,7 +3008,7 @@ impl TowerOut {
     pub fn windows(&self) -> Option<&Windows> {
         match self {
             TowerOut::Windows(w) => Some(w),
-            TowerOut::Mlp(_) | TowerOut::Adapter(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => None,
+            _ => None,
         }
     }
 
@@ -2857,7 +3016,7 @@ impl TowerOut {
     pub fn adapter(&self) -> Option<&Adapter> {
         match self {
             TowerOut::Adapter(a) => Some(a),
-            TowerOut::Mlp(_) | TowerOut::Windows(_) | TowerOut::Merger(_) | TowerOut::Shuffle(_) | TowerOut::Downsample(_) => None,
+            _ => None,
         }
     }
 
@@ -2884,6 +3043,107 @@ impl TowerOut {
             _ => None,
         }
     }
+
+    /// The two convolutions and their product, where it is those.
+    pub fn convs(&self) -> Option<&Convs> {
+        match self {
+            TowerOut::Convs(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The connector of two routes, where it is one.
+    pub fn routes(&self) -> Option<&Routes> {
+        match self {
+            TowerOut::Routes(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+/// Step 5's way into the text (the release's `vit_downsampler1`, `vit_downsampler2` and `vit_large_projector`; no norm before them and no activation
+/// between): the patches' rows of a square as a picture of `hidden` channels, a convolution of 3 x 3 with a bias, stride 2 and a border of one row of
+/// zeros on each side, into `mid` channels (roles `conv1`, `conv1_bias`); another into `wide` (`conv2`, `conv2_bias`); then each of its places, in row
+/// order, through a product with no bias into the text model's width `out` (`proj_down`). A convolution is read as a product: an output row the weight's
+/// [channels, 9] a filter over the nine rows about its place, channel c of the k-th at 9 c + k, a row past the border zero (`conv_taps`). Each
+/// convolution's sums and its bias are rounded once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Convs {
+    pub mid: usize,
+    pub wide: usize,
+    pub out: usize,
+}
+
+/// The rows a convolution of 3 x 3, stride 2 and a border of 1 (`Convs`) reads at each of its places over a picture of `gh` x `gw` rows: its places in row
+/// order, ceil(gh / 2) x ceil(gw / 2) of them, nine (row, column)s each in the kernel's row order, None past the border.
+pub fn conv_taps(gh: usize, gw: usize) -> Vec<[Option<(usize, usize)>; 9]> {
+    let (oh, ow) = (gh.div_ceil(2), gw.div_ceil(2));
+    (0..oh * ow)
+        .map(|i| {
+            std::array::from_fn(|k| {
+                let at = |o: usize, d: usize, most: usize| (2 * o + d).checked_sub(1).filter(|&x| x < most);
+                Some((at(i / ow, k / 3, gh)?, at(i % ow, k % 3, gw)?))
+            })
+        })
+        .collect()
+}
+
+/// Granite Docling's way into the text (transformers' `GraniteDoclingVisionModel`'s `post_layernorm`, `GraniteDoclingConnector` and
+/// `GraniteDoclingDensityRouter`): a page read as tiles (`Tiles` with no grids), a tile's patches brought down in blocks of `block` a side (the coarse
+/// route) or of `fine` (the fine one, four times the rows where it is half of `block`), the whole page by one route. The rows an image gives the text
+/// are sets: the main one, in the place of its tokens' embeddings, and one a tap of `taps`, added to the residual at its tokens before a layer of the
+/// text model.
+///  - the main set: a LayerNorm with a bias of each patch's row after the last layer (roles `proj_norm`, `proj_norm_bias`, eps `norm_eps`: the tower's
+///    last norm) and another of that (`route_in`, `route_in_bias`, eps `eps`); each block of patches as one row of its patches' rows side by side in
+///    the block's row order; the route's product with no bias into `out` (`coarse.up`, or `fine.up`); the fixed sine and cosine row of the block's
+///    place in its tile added (`sincos_rows`, in bf16); a LayerNorm (`route_mid`, `route_mid_bias`), the GELU (erf), a product with no bias
+///    (`route_down`), a LayerNorm (`route_out`, `route_out_bias`): the text model's width. The set times `scale` (the text's embedding multiplier,
+///    which the release's text model puts on every input's row), rounded, is what the text reads.
+///  - tap k's: the patches' rows after the tap's layer, as that layer leaves them; each block of them side by side; the route's own LayerNorm of that
+///    row (`coarse.{k}.norm`, `coarse.{k}.norm_bias`, or `fine.`), a product with a bias into `out` (`.up`, `.up_bias`), the GELU, and one of `out`
+///    to `out` (`.down`, `.down_bias`).
+///
+/// The route is the caller's, or the router's (`router`) where the release has one, or the coarse one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Routes {
+    pub norm_eps: f32,
+    pub eps: f32,
+    pub block: usize,
+    pub fine: Option<usize>,
+    pub router: Option<PageRouter>,
+    pub scale: f32,
+    pub out: usize,
+    pub taps: Vec<RouteTap>,
+}
+
+/// One of `Routes`' taps: the tower's rows after `after` of its layers, its set's rows added before the text model's layer `layer`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RouteTap {
+    pub after: usize,
+    pub layer: usize,
+}
+
+/// The router of `Routes`: of a page's rows after the tower's last norm, each tile's patches weighed by the softmax over them of a product to one number
+/// (roles `router.att`, `router.att_bias`) and summed, the tiles' mean, a LayerNorm (`router.norm`, `router.norm_bias`, `Routes::eps`), a product into
+/// `hidden` (`router.up`, `router.up_bias`), the GELU and a product to one number (`router.down`, `router.down_bias`): the page takes the fine route
+/// where its sigmoid is at least `threshold`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageRouter {
+    pub hidden: usize,
+    pub threshold: f64,
+}
+
+/// The fixed rows of the places of a grid of `side` x `side` blocks, `width` wide, in row order (`Routes`; transformers'
+/// `GraniteDoclingPositionEmbedding`): the first half of a row of the place's column c and the second of its row, each half the sines and then the
+/// cosines of c w^j over its quarter (w^j = 10000^(-j / quarter)), in f64, then f32.
+pub fn sincos_rows(side: usize, width: usize) -> Vec<f32> {
+    let quarter = width / 4;
+    let omega: Vec<f64> = (0..quarter).map(|j| 1.0 / 10_000f64.powf(j as f64 / quarter as f64)).collect();
+    let half = |at: usize| {
+        let turn = |f: fn(f64) -> f64| omega.iter().map(move |w| f(at as f64 * w) as f32).collect::<Vec<f32>>();
+        [turn(f64::sin), turn(f64::cos)].concat()
+    };
+    (0..side * side).flat_map(|i| [half(i % side), half(i / side)].concat()).collect()
 }
 
 /// GLM-5.3's way into the text (transformers' `Glm5NextVisionModel`'s `post_layernorm`, `downsample` and `merger`, `Glm5NextVisionPatchMerger`): an RMS
@@ -2963,6 +3223,15 @@ pub struct Projector {
     /// of its patch k at c merge^2 + k: torch's `unfold`) through a product with no bias into the tower's width (role `proj_merge`, the patch merger's
     /// `merging_layer`) before the first product.
     pub merging: bool,
+    /// The tower's own last norm before the projector's: a LayerNorm with a bias of each patch's row (roles `post_norm`, `post_norm_bias`, this eps;
+    /// Cosmos3-Edge's `post_layernorm`), its rows rounded. None: the projector's norm reads the last layer's rows.
+    pub post_norm: Option<f32>,
+    /// The tower's own last norm before the projector's, an RMS norm with a weight (role `post_norm`, this eps; dots3.note's `post_trunk_norm`), rounded
+    /// as a layer's norm is. None: as `post_norm` says.
+    pub post_rms: Option<f32>,
+    /// No norm of the patches' rows at all (`norm_eps` is then not read, and there is no role `proj_norm`): the block's row is the last layer's rows side
+    /// by side (Inkling 2's `Inkling2VisionMerger`).
+    pub bare: bool,
 }
 
 /// The derived form, with `merged_norm` said only where it is set: LFM3-VL's projector reads as it did before the field (the digests of
@@ -2976,6 +3245,15 @@ impl std::fmt::Debug for Projector {
         }
         if self.merging {
             d.field("merging", &true);
+        }
+        if let Some(e) = self.post_norm {
+            d.field("post_norm", &e);
+        }
+        if let Some(e) = self.post_rms {
+            d.field("post_rms", &e);
+        }
+        if self.bare {
+            d.field("bare", &true);
         }
         d.finish()
     }
@@ -3038,9 +3316,13 @@ pub struct Splice {
     pub place: &'static str,
     pub positions: ImagePositions,
     pub marks: Option<[&'static str; 2]>,
+    /// The rows go in after the text's norm of its embedding (`Embed::norm`), which they do not go through (Inkling 2's: transformers'
+    /// `Inkling2NormedEmbedding` norms the tokens' rows before the image's are put in). They are then a set added before the text's first layer
+    /// (`TowerDesc::set_layers`): an image's tokens' embeddings are zero, and a zero row's norm is zero.
+    pub after_norm: bool,
 }
 
-/// The derived form, with `marks` said only where they are set: the towers before the field read as they did (the digests of
+/// The derived form, with `marks` and `after_norm` said only where they are set: the towers before the fields read as they did (the digests of
 /// tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Splice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3048,6 +3330,9 @@ impl std::fmt::Debug for Splice {
         d.field("image_token", &self.image_token).field("place", &self.place).field("positions", &self.positions);
         if let Some(m) = &self.marks {
             d.field("marks", m);
+        }
+        if self.after_norm {
+            d.field("after_norm", &true);
         }
         d.finish()
     }
@@ -3066,6 +3351,9 @@ pub enum ImagePositions {
     /// (columns + 1) tokens at M-RoPE positions (p, p + its row, p + its column) from the image's first position p, the text after it from p + the
     /// larger of rows and columns + 1 (the Qwen-VL processors' reading of that grid); the text's rotary is M-RoPE (t, h, w).
     Rows,
+    /// Qwen2-VL's (transformers' `Qwen2VLModel.get_rope_index`, Cosmos3-Edge's): the image's rows x columns of blocks at M-RoPE positions (p, p + its row,
+    /// p + its column) from the image's first position p, the text after it from p + the larger of the two; the text's rotary is M-RoPE (t, h, w).
+    Grid,
     /// Pixtral's processor's (transformers' `PixtralProcessor`): each row of the image's blocks a run of the image token, ended by the splice's first mark
     /// (`[IMG_BREAK]`), the last row by its second (`[IMG_END]`); the rows written over the runs in order, each token at its place in the sequence (the
     /// text's own rotary), the marks the text's tokens.
@@ -3083,7 +3371,9 @@ impl TowerDesc {
                 | TowerMixer::WindowMerge { heads, .. }
                 | TowerMixer::Windowed { heads, .. }
                 | TowerMixer::Axial { heads, .. }
-                | TowerMixer::Clamped { heads, .. } => Some(self.hidden / heads),
+                | TowerMixer::Scaled { heads, .. }
+                | TowerMixer::Clamped { heads, .. }
+                | TowerMixer::Fused { heads, .. } => Some(self.hidden / heads),
                 TowerMixer::GatedConv { .. } => None,
             })
             .max()
@@ -3095,9 +3385,20 @@ impl TowerDesc {
         self.layers.iter().take(l + 1).map(|x| if let TowerMixer::WindowMerge { window, .. } = x.mixer { window } else { 1 }).product()
     }
 
-    /// The sets of rows an image gives the text: one, or one a window projector.
+    /// The sets of rows an image gives the text: one, or one a window projector, or the main one and one a tap of a connector of routes.
     pub fn sets(&self) -> usize {
-        self.projector.windows().map_or(1, |w| w.taps.len())
+        self.set_layers().map_or(1, |l| l.len())
+    }
+
+    /// The layers of the text model a tower's sets of rows are added before, a set each, in the sets' order: a window projector's (`Tap::layer`), or
+    /// a connector of routes' main set before the first layer and each tap's before its own, or the one set of rows that go in after the embedding's
+    /// norm before the first (`Splice::after_norm`); None where the image's rows are written over its tokens' embeddings.
+    pub fn set_layers(&self) -> Option<Vec<usize>> {
+        match &self.projector {
+            TowerOut::Windows(w) => Some(w.taps.iter().map(|t| t.layer).collect()),
+            TowerOut::Routes(r) => Some(std::iter::once(0).chain(r.taps.iter().map(|t| t.layer)).collect()),
+            _ => self.splice.after_norm.then(|| vec![0]),
+        }
     }
 
     /// The patches a side of a tile and the rows a side a tile gives each set (a tower of tiles with window projectors), else None.

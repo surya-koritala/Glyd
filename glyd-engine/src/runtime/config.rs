@@ -442,9 +442,10 @@ impl ModelConfig {
         typed(&self.text, what)
     }
 
-    /// Whether the release has a vision tower (`vision_config` at the top level).
+    /// Whether the release has a vision tower (`vision_config` at the top level, or in the vision-language model a policy wraps: Alpamayo 2's
+    /// `vlm_config`).
     pub fn has_vision(&self) -> bool {
-        self.top.get("vision_config").is_some()
+        self.top.get("vision_config").or_else(|| self.top.get("vlm_config")?.get("vision_config")).is_some()
     }
 
     /// A family's own keys of the top level (a multimodal release's beside its text model), typed as `own`'s.

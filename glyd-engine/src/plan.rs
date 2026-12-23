@@ -6866,7 +6866,7 @@ pub mod sizing {
     /// images.rs `Images::reserve`, src/dynamic/rows.rs) and takes for each image: the buffer of one step's weights, copied from the files mapped, and the
     /// image's rows (`vision::Tower::bytes`, `tower::Stages::bytes`). No GPU holds the tower's weights between images (Qwen4's tower is 0.83 GiB in its
     /// files; an image of 1,024 tokens took 148 MiB at its peak on an RTX 4080 SUPER). The most pixels are the processor's reading's (src/vision.rs
-    /// `Prep::load_stages`): a tower of slices' thumbnail and slices, a tower of tiles' largest grid and its base tile, else the run's bound (a processor
+    /// `Prep::load_stages`): a tower of slices' thumbnail and slices, a tower of tiles' largest grid and its base tile, the tiles of a page or the crops run at once, else the run's bound (a processor
     /// whose own is lower makes the room smaller). 0 where the description has no tower the executor runs (`Images::open`'s choice, `takes`).
     pub(crate) fn tower_room(d: &crate::runtime::describe::Described, m: &ModelConfig) -> u64 {
         if !m.has_vision() || d.vision.is_none() {
@@ -6879,7 +6879,11 @@ pub mod sizing {
             }
             let pixels = match (&t.slices, &t.tiles) {
                 _ if t.patches.frame_major => most,
+                // (crops and an overview, some of them on the GPU at once)
+                _ if t.crops.is_some() => t.crops.map_or(most, |c| c.at_once(t.patches.patch) * t.patches.patch * t.patches.patch),
                 (Some(s), _) => (s.most + 1) * 2 * s.scale * s.scale,
+                // (a page of tiles, some of them on the GPU at once: `tower::TILES`)
+                (None, Some(tiles)) if tiles.grids.is_empty() => crate::tower::TILES * tiles.side * tiles.side,
                 (None, Some(tiles)) => tiles.grids.iter().map(|g| g.0 * g.1).max().unwrap_or(0) + tiles.side * tiles.side,
                 (None, None) => most,
             };

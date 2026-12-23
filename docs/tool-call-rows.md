@@ -67,6 +67,7 @@ one. The table is made from the rows by a test and checked against them, so it c
 | DeepSeek-V4.1 (first) | derived | `<｜DSML｜ calls>` `<｜DSML｜ invoke name="` NAME`">` ... `</｜DSML｜ invoke>` `</｜DSML｜ calls>` | `<think>` ... `</think>` | serves it, the `dsml` row |
 | Ergo | `ergo` | `<ctrl3>` compact JSON of `name` and `arguments` `<ctrl4>` | `<ctrl1>` ... `<ctrl2>` | differs in reasoning |
 | Granite Vision | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | none | differs in gap |
+| Granite Docling | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | none | none |
 | MiniCPM-V | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
 | MiniCPM5 | derived | `<function name="` NAME`">` ... `</function>` (no block around it); a text between `<![CDATA[` and `]]>` | `<think>` ... `</think>` | serves it |
 | Inkling | `inkling` (turn markup) | `<\|message_model\|>` NAME `<\|content_invoke_tool_json\|>` compact JSON of `name` and `args` `<\|end_message\|>` (the name before the block and in it) | `<\|content_thinking\|>` ... `<\|end_message\|>` | its calls' markup (`raw`) |
@@ -86,6 +87,7 @@ one. The table is made from the rows by a test and checked against them, so it c
 | Cosmos3, Alpamayo 2 | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it |
 | Step | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
 | Mellum 2 | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | `<think>` ... `</think>` | differs in reasoning |
+| dots3.note | derived | `<dots_function_call>` `<invoke name="` NAME`">` ... `</invoke>` `</dots_function_call>` | `</dots_function_call><\|endofsystem\|><\|user\|>glyd_probe_question<\|endofuser\|><\|assistant\|><think>` ... `</think>` | serves it |
 <!-- end of the generated table -->
 
 ## Steps

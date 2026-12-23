@@ -126,9 +126,9 @@ pub const GRANITE_SPEECH: Convention =
 
 /// Mistral 3's (its wrapper `mistral3`) as its retrieval releases have it (Nemotron 3.5 Rerank's and Embed's, whose text model reads both ways): Hugging
 /// Face's, the text model under `model.language_model.` (under `language_model.` where the wrapper's base model is saved alone, `Mistral3Model`: Nemotron
-/// 3.5 Embed's), its head the embedding; the Pixtral vision tower and its projector into the text model's width, under either, which a text input does not
-/// run, and the score head the release's own class keeps beside them (`language_model.score.`), which the engine does not run: the reranker's scores are its
-/// sentence-transformers Dense module's (src/embed.rs), the same matrix.
+/// 3.5 Embed's), its head the embedding; the Pixtral vision tower and its projector into the text model's width, under either, read as a tower where the
+/// config describes one (`describe::pixtral_tower`), and the score head the release's own class keeps beside them (`language_model.score.`), which the
+/// engine does not run: the reranker's scores are its sentence-transformers Dense module's (src/embed.rs), the same matrix.
 pub const MISTRAL3_RETRIEVAL: Convention = Convention {
     name: "Mistral 3 (retrieval)",
     unread: &["model.vision_tower.", "model.multi_modal_projector.", "vision_tower.", "multi_modal_projector.", "language_model.score."],
@@ -260,7 +260,8 @@ pub const ERGO: Convention =
 
 /// Cosmos3-Edge's (its unified checkpoint, whose root index names shards in the folders `transformer/` and `vision_encoder/`): no prefix, the embedding,
 /// the final norm and the head under Hugging Face's own names; a layer's attention under diffusers' names and its MLP of two products
-/// (`part::COSMOS_ATTN`, `part::COSMOS_MLP`). Left unread: the SigLIP-2 vision encoder and its projector into the text model's width, and the diffusion
+/// (`part::COSMOS_ATTN`, `part::COSMOS_MLP`). Left unread: the SigLIP-2 vision encoder and its projector into the text model's width where the description
+/// reads no tower (`describe::cosmos_tower` reads them, `part::COSMOS_TOWER`), and the diffusion
 /// generator the text model's shards hold beside it: a layer's own norms and MLP (`*_moe_gen`), its attention's products and norms (`add_q_proj`,
 /// `add_k_proj`, `add_v_proj`, `to_add_out`, `norm_added_q`, `norm_added_k`) and its norm of the text's keys for its own attention
 /// (`k_norm_und_for_gen`, which the text model's attention does not run: `qk_norm_for_text` is false), and its projections in and out, time embedder and
@@ -295,8 +296,8 @@ pub const COSMOS: Convention = Convention {
 };
 
 /// Cosmos3-Nano's (its unified checkpoint, the layout of Cosmos3-Edge's): no prefix, a layer's attention under diffusers' names with its q and k norms
-/// (`part::COSMOS_QK_ATTN`) and Hugging Face's gated MLP. Left unread: the vision encoder, whose tensors are at the top of the names (`blocks.`,
-/// `patch_embed.`, `pos_embed.`, `merger.`, `deepstack_merger_list.`), and the diffusion generator the text model's shards hold beside it: a layer's own
+/// (`part::COSMOS_QK_ATTN`) and Hugging Face's gated MLP. Left unread: the vision encoder where the description reads none, whose tensors are at the top of
+/// the names (`part::VISION_PARTS`), and the diffusion generator the text model's shards hold beside it: a layer's own
 /// norms and MLP (`*_moe_gen`), its attention's products and norms, the final norm of its own, its projections in and out, its time embedder and its
 /// sound and action projections.
 pub const COSMOS_NANO: Convention = Convention {
@@ -442,7 +443,8 @@ pub const INKLING: Convention = Convention {
 
 /// Inkling 2's (`inkling2`, `inkling2_loop`): Inkling's names (the text model under `model.llm.`, its embedding normed by a weight of the model's, its head
 /// `unembed`), the final mix's query `attn_res.output_query` (the block attention residuals' queries are a layer's roles, under `model.llm.attn_res.`);
-/// the vision tower and the draft layers (`layers.`, `markov_head.`, `fuse_weight`, `mask_embed`, `norm.weight`, at the top) not read.
+/// the draft layers (`layers.`, `markov_head.`, `fuse_weight`, `mask_embed`, `norm.weight`, at the top) not read; the vision tower (`model.visual.`) read
+/// by its own tables (`part::INKLING2_TOWER`) where the config says one.
 pub const INKLING2: Convention = Convention {
     name: "Inkling 2",
     layers: "model.llm.layers.",
@@ -1161,6 +1163,8 @@ pub mod part {
     ];
     /// Where the tower's tensors are.
     pub const VISION_AT: &str = "model.visual";
+    /// The Qwen-VL tower's parts where a checkpoint has them at the top of its names (Cosmos3-Nano's).
+    pub const VISION_PARTS: [&str; 5] = ["blocks.", "patch_embed.", "pos_embed.", "merger.", "deepstack_merger_list."];
     /// Ling 3's projector (`linear_proj`, beside the tower: `kinds::VisionDesc::mid`): the merger's two products under its own names.
     pub const LING_PROJECTOR: Roles = &[("merge_up", "0.weight"), ("merge_up_bias", "0.bias"), ("merge_down", "2.weight"), ("merge_down_bias", "2.bias")];
     /// Where Ling 3's projector's tensors are.
@@ -1225,6 +1229,104 @@ pub mod part {
         ("down", "mlp.fc2.weight"),
         ("down_bias", "mlp.fc2.bias"),
     ];
+    // ---- Cosmos3-Edge's SigLIP 2 tower (`kinds::PatchEmbed::BiasSmooth`) and its projector, under `model` (Alpamayo 2 Edge's: `vlm.model`); its layers
+    // as `TILE_LAYER` under `visual.encoder.layers.{l}`, or, in a conversion that names every attention and MLP of the checkpoint as diffusers does,
+    // as `COSMOS_TOWER_LAYER`
+    pub const COSMOS_TOWER_LAYER: Roles = &[
+        ("norm_in", "layer_norm1.weight"),
+        ("norm_in_bias", "layer_norm1.bias"),
+        ("q", "self_attn.to_q.weight"),
+        ("q_bias", "self_attn.to_q.bias"),
+        ("k", "self_attn.to_k.weight"),
+        ("k_bias", "self_attn.to_k.bias"),
+        ("v", "self_attn.to_v.weight"),
+        ("v_bias", "self_attn.to_v.bias"),
+        ("o", "self_attn.out_proj.weight"),
+        ("o_bias", "self_attn.out_proj.bias"),
+        ("norm_ffn", "layer_norm2.weight"),
+        ("norm_ffn_bias", "layer_norm2.bias"),
+        ("up", "mlp.up_proj.weight"),
+        ("up_bias", "mlp.up_proj.bias"),
+        ("down", "mlp.down_proj.weight"),
+        ("down_bias", "mlp.down_proj.bias"),
+    ];
+    pub const COSMOS_TOWER: Roles = &[
+        ("patch", "visual.embeddings.patch_embedding.weight"),
+        ("patch_bias", "visual.embeddings.patch_embedding.bias"),
+        ("pos", "visual.embeddings.position_embedding.weight"),
+        ("post_norm", "visual.post_layernorm.weight"),
+        ("post_norm_bias", "visual.post_layernorm.bias"),
+        ("proj_norm", "projector.norm.weight"),
+        ("proj_norm_bias", "projector.norm.bias"),
+        ("proj_up", "projector.linear_fc1.weight"),
+        ("proj_up_bias", "projector.linear_fc1.bias"),
+        ("proj_down", "projector.linear_fc2.weight"),
+        ("proj_down_bias", "projector.linear_fc2.bias"),
+    ];
+    // ---- Inkling 2's tower (`kinds::PatchEmbed::LinearEdgeTable`, `kinds::TowerMixer::Scaled`) and its projector, under `model.visual`; its layers
+    // under `model.visual.backbone.layers.{l}`
+    pub const INKLING2_TOWER: Roles = &[
+        ("patch", "backbone.embeddings.patch_embedding.weight"),
+        ("pos", "backbone.embeddings.position_embedding"),
+        ("class", "backbone.embeddings.class_embedding"),
+        ("class_pos", "backbone.embeddings.cls_position_embedding"),
+        ("embed_norm", "backbone.ln_pre.weight"),
+        ("embed_norm_bias", "backbone.ln_pre.bias"),
+        ("proj_up", "proj_in.weight"),
+        ("proj_up_bias", "proj_in.bias"),
+        ("proj_down", "proj_out.weight"),
+        ("proj_down_bias", "proj_out.bias"),
+    ];
+    pub const INKLING2_TOWER_LAYER: Roles = &[
+        ("norm_in", "ln_1.weight"),
+        ("norm_in_bias", "ln_1.bias"),
+        ("q", "self_attn.q_proj.weight"),
+        ("q_bias", "self_attn.q_proj.bias"),
+        ("k", "self_attn.k_proj.weight"),
+        ("k_bias", "self_attn.k_proj.bias"),
+        ("v", "self_attn.v_proj.weight"),
+        ("v_bias", "self_attn.v_proj.bias"),
+        ("o", "self_attn.out_proj.weight"),
+        ("o_bias", "self_attn.out_proj.bias"),
+        ("scale_in", "ls_1.gamma"),
+        ("norm_ffn", "ln_2.weight"),
+        ("norm_ffn_bias", "ln_2.bias"),
+        ("up", "mlp.c_fc.weight"),
+        ("up_bias", "mlp.c_fc.bias"),
+        ("down", "mlp.c_proj.weight"),
+        ("down_bias", "mlp.c_proj.bias"),
+        ("scale_ffn", "ls_2.gamma"),
+    ];
+    // ---- Step 5's tower (`kinds::PatchEmbed::LinearEdgeTable` with no class row, `kinds::TowerMixer::Scaled`) under `vision_model`, its layers under
+    // `vision_model.transformer.resblocks.{l}`; its two convolutions there and the product after them at the top (`kinds::Convs`)
+    pub const STEP5_TOWER: Roles = &[
+        ("patch", "vision_model.conv1.weight"),
+        ("pos", "vision_model.positional_embedding"),
+        ("embed_norm", "vision_model.ln_pre.weight"),
+        ("embed_norm_bias", "vision_model.ln_pre.bias"),
+        ("conv1", "vision_model.vit_downsampler1.weight"),
+        ("conv1_bias", "vision_model.vit_downsampler1.bias"),
+        ("conv2", "vision_model.vit_downsampler2.weight"),
+        ("conv2_bias", "vision_model.vit_downsampler2.bias"),
+        ("proj_down", "vit_large_projector.weight"),
+        ("proj_down_bias", "vit_large_projector.bias"),
+    ];
+    pub const STEP5_TOWER_LAYER: Roles = &[
+        ("norm_in", "ln_1.weight"),
+        ("norm_in_bias", "ln_1.bias"),
+        ("qkv", "attn.in_proj_weight"),
+        ("qkv_bias", "attn.in_proj_bias"),
+        ("o", "attn.out_proj.weight"),
+        ("o_bias", "attn.out_proj.bias"),
+        ("scale_in", "ls_1.gamma"),
+        ("norm_ffn", "ln_2.weight"),
+        ("norm_ffn_bias", "ln_2.bias"),
+        ("up", "mlp.c_fc.weight"),
+        ("up_bias", "mlp.c_fc.bias"),
+        ("down", "mlp.c_proj.weight"),
+        ("down_bias", "mlp.c_proj.bias"),
+        ("scale_ffn", "ls_2.gamma"),
+    ];
     /// A window Q-Former projector.
     pub const WINDOW: Roles = &[
         ("norm", "norm.weight"),
@@ -1267,6 +1369,42 @@ pub mod part {
     pub const TILE_NEWLINE: &str = "model.image_newline";
     pub const WINDOW_MEAN_AT: &str = "model.layerwise_projectors";
     pub const WINDOW_CORNER_AT: &str = "model.spatial_projectors";
+
+    // ---- Granite Docling's tower of a page's tiles (`kinds::Routes`), under `model.vision_model`: its patch stage and plain layers as `TILE_TOWER` and
+    // `TILE_LAYER`; its last norm and its connector's, under `model.vision_model`; its router, under `model.density_router`
+    pub const ROUTE_TOWER_AT: &str = "model.vision_model";
+    pub const ROUTES: Roles = &[
+        ("proj_norm", "post_layernorm.weight"),
+        ("proj_norm_bias", "post_layernorm.bias"),
+        ("route_in", "connector.ln_in.weight"),
+        ("route_in_bias", "connector.ln_in.bias"),
+        ("route_mid", "connector.ln_mid.weight"),
+        ("route_mid_bias", "connector.ln_mid.bias"),
+        ("route_down", "connector.mlp_fc2.weight"),
+        ("route_out", "connector.ln_out.weight"),
+        ("route_out_bias", "connector.ln_out.bias"),
+    ];
+    /// A route's product, and one of its taps' mergers, under `model.vision_model.connector.{route}` and its `.deepstack_mergers.{k}`.
+    pub const ROUTE_PRODUCT: &str = "projection.weight";
+    pub const ROUTE_TAP: Roles = &[
+        ("norm", "layer_norm.weight"),
+        ("norm_bias", "layer_norm.bias"),
+        ("up", "linear_1.weight"),
+        ("up_bias", "linear_1.bias"),
+        ("down", "linear_2.weight"),
+        ("down_bias", "linear_2.bias"),
+    ];
+    pub const ROUTER_AT: &str = "model.density_router";
+    pub const ROUTER: Roles = &[
+        ("att", "att.weight"),
+        ("att_bias", "att.bias"),
+        ("norm", "norm.weight"),
+        ("norm_bias", "norm.bias"),
+        ("up", "fc1.weight"),
+        ("up_bias", "fc1.bias"),
+        ("down", "fc2.weight"),
+        ("down_bias", "fc2.bias"),
+    ];
 
     // ---- MiniCPM-V 4.7's SigLIP tower of slices (`kinds::TowerDesc` with `Slices`), under `model.vision_tower` (its patch stage as `TILE_TOWER`, its
     // plain layers as `TILE_LAYER` under `encoder.layers.{l}`), its window merge (`kinds::TowerMixer::WindowMerge`) and its merger into the text's width
@@ -1441,6 +1579,32 @@ pub mod part {
     ];
     pub const GLM_TOWER_AT: &str = "model.visual";
 
+    // ---- dots3.note's tower (`kinds::TowerMixer::Fused`): its own under `vision_encoder`, a layer's under `vision_encoder.blocks.{l}`, an expert's under
+    // that and `mlp.experts.{e}` (the expert's number after each role: `gate.0`)
+    pub const DOTS_TOWER: Roles = &[
+        ("patch", "patch_embed.proj.weight"),
+        ("patch_bias", "patch_embed.proj.bias"),
+        ("embed_norm", "patch_embed.norm.weight"),
+        ("post_norm", "post_trunk_norm.weight"),
+        ("proj_norm", "adapter.ln_q.weight"),
+        ("proj_norm_bias", "adapter.ln_q.bias"),
+        ("proj_up", "adapter.mlp.0.weight"),
+        ("proj_up_bias", "adapter.mlp.0.bias"),
+        ("proj_down", "adapter.mlp.2.weight"),
+        ("proj_down_bias", "adapter.mlp.2.bias"),
+    ];
+    pub const DOTS_TOWER_LAYER: Roles = &[
+        ("norm_in", "norm_1.weight"),
+        ("qkv", "attn.qkv.weight"),
+        ("q_norm", "attn.q_norm.weight"),
+        ("k_norm", "attn.k_norm.weight"),
+        ("o", "attn.proj.weight"),
+        ("norm_ffn", "norm_2.weight"),
+    ];
+    pub const DOTS_TOWER_MLP: Roles = &[("gate", "fc1.weight"), ("up", "fc3.weight"), ("down", "fc2.weight")];
+    pub const DOTS_TOWER_ROUTER: Roles = &[("router", "mlp.gate_weight"), ("router_bias", "mlp.router_bias")];
+    pub const DOTS_TOWER_AT: &str = "vision_encoder";
+
     // ---- Mistral Large's Pixtral tower (`kinds::TowerMixer::Axial`), as Mistral's consolidated checkpoint names it: its own under `vision_encoder`, a
     // layer's under `vision_encoder.transformer.layers.{l}`, and the projector's at the top (transformers' `multi_modal_projector`)
     pub const PIXTRAL_NATIVE: Roles = &[("patch", "patch_conv.weight"), ("embed_norm", "ln_pre.weight")];
@@ -1456,6 +1620,29 @@ pub mod part {
         ("down", "feed_forward.w2.weight"),
     ];
     pub const PIXTRAL_NATIVE_AT: &str = "vision_encoder";
+    /// The same tower and projector by transformers' names (`Mistral3Model`'s: under `vision_tower` and `multi_modal_projector`, `model.` before them in
+    /// a class with a head): the tower's own two tensors are `PIXTRAL_NATIVE`'s.
+    pub const PIXTRAL_LAYER: Roles = &[
+        ("norm_in", "attention_norm.weight"),
+        ("q", "attention.q_proj.weight"),
+        ("k", "attention.k_proj.weight"),
+        ("v", "attention.v_proj.weight"),
+        ("o", "attention.o_proj.weight"),
+        ("norm_ffn", "ffn_norm.weight"),
+        ("gate", "feed_forward.gate_proj.weight"),
+        ("up", "feed_forward.up_proj.weight"),
+        ("down", "feed_forward.down_proj.weight"),
+    ];
+    pub const PIXTRAL_AT: &str = "vision_tower";
+    pub const MISTRAL3_PROJECTOR: Roles = &[
+        ("proj_norm", "norm.weight"),
+        ("proj_merge", "patch_merger.merging_layer.weight"),
+        ("proj_up", "linear_1.weight"),
+        ("proj_up_bias", "linear_1.bias"),
+        ("proj_down", "linear_2.weight"),
+        ("proj_down_bias", "linear_2.bias"),
+    ];
+    pub const MISTRAL3_PROJECTOR_AT: &str = "multi_modal_projector";
     pub const MISTRAL_PROJECTOR: Roles = &[
         ("proj_norm", "pre_mm_projector_norm.weight"),
         ("proj_merge", "patch_merger.merging_layer.weight"),

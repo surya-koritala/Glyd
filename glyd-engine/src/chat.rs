@@ -24,6 +24,8 @@ pub struct Chat {
     typed: std::sync::OnceLock<[bool; 3]>,
     /// What the template writes for an image part of a user's message (`image_part`), found once.
     image: std::sync::OnceLock<Option<String>>,
+    /// `renders_of` an image part (`image_turn`).
+    image_renders: std::sync::OnceLock<Option<(String, String)>>,
     /// What the template writes for an audio part of a user's message (`audio_part`), found once.
     audio: std::sync::OnceLock<Option<String>>,
     /// The marks a reply with tools ends at (`reply_ends`), found once.
@@ -585,6 +587,7 @@ impl Chat {
             row: std::sync::OnceLock::new(),
             typed: std::sync::OnceLock::new(),
             image: std::sync::OnceLock::new(),
+            image_renders: std::sync::OnceLock::new(),
             audio: std::sync::OnceLock::new(),
             ends: std::sync::OnceLock::new(),
             efforts: std::sync::OnceLock::new(),
@@ -1147,6 +1150,24 @@ impl Chat {
         self.image.get_or_init(|| self.part_of("image")).clone()
     }
 
+    /// Whether the template writes an image part as `place`, the served model's place for one: `image_part` is it, or, in a template that writes every part
+    /// as a turn of its own (Inkling 2's), a message with an image part has `place` in it whole, and is with it taken out the message without the part.
+    pub fn writes_image_as(&self, place: &str) -> bool {
+        match self.image_part() {
+            Some(p) => p == place,
+            None => self.image_turn(place),
+        }
+    }
+
+    /// `writes_image_as`, of a template that writes every part as a turn of its own.
+    pub fn image_turn(&self, place: &str) -> bool {
+        let renders = self.image_renders.get_or_init(|| if self.typed_roles()[1] { self.renders_of("image") } else { None });
+        renders.as_ref().is_some_and(|(text, both)| {
+            both.len() == text.len() + place.len()
+                && both.match_indices(place).any(|(at, _)| text.get(..at) == Some(&both[..at]) && text.get(at..) == Some(&both[at + place.len()..]))
+        })
+    }
+
     /// What the template writes for an audio part (`{"type": "audio"}`) of a user's message given as typed parts, as `image_part` finds an image's
     /// (Muse Spark's writes `<|audio|>`). A message with a clip reaches such a template as its parts where that is the served model's own place for one.
     pub fn audio_part(&self) -> Option<String> {
@@ -1159,13 +1180,18 @@ impl Chat {
         if !self.typed_roles()[1] {
             return None;
         }
+        let (text, both) = self.renders_of(kind)?;
+        let (a, b) = (text.find("glyd_probe_parts")?, both.find("glyd_probe_parts")?);
+        (b > a && both[..a] == text[..a] && both[b..] == text[a..] && !both[a..b].contains("\"type\"")).then(|| both[a..b].to_string())
+    }
+
+    /// A user's message of a part of text alone as the template writes it, and with a part of type `kind` before the text.
+    fn renders_of(&self, kind: &str) -> Option<(String, String)> {
         let render = |parts: &str| {
             let m = json::parse(&format!(r#"[{{"role":"user","content":[{parts}{{"type":"text","text":"glyd_probe_parts"}}]}}]"#)).ok()?;
             self.render_json(&m, &Options::new(false)).ok()
         };
-        let (text, both) = (render("")?, render(&format!(r#"{{"type":"{kind}"}},"#))?);
-        let (a, b) = (text.find("glyd_probe_parts")?, both.find("glyd_probe_parts")?);
-        (b > a && both[..a] == text[..a] && both[b..] == text[a..] && !both[a..b].contains("\"type\"")).then(|| both[a..b].to_string())
+        Some((render("")?, render(&format!(r#"{{"type":"{kind}"}},"#))?))
     }
 
     /// What the template writes after an assistant's reply to end its turn (`<|im_end|>` and a new line; `<turn|>` and a new line): the probe
