@@ -634,20 +634,12 @@ pub enum Sums {
     /// Two blocks of eight, 24 bits kept: sm86's and sm89's (an A10: a probe of 2,560,000 random outputs, 2026-11-26; an L4: 2,560,000 sums by `mma_probe`,
     /// 2026-12-10; every one to the bit).
     Eights,
-    /// One block of all sixteen, 25 bits kept: sm120's (an RTX PRO 4500 Blackwell, 2026-12-23: fitted on 400 sums of `mma_probe`'s, 51,200 to the bit).
+    /// One block of all sixteen, 25 bits kept: sm120's (an RTX PRO 4500 Blackwell, 2026-12-23: fitted on 400 sums of `mma_probe`'s, then 2,560,000 of others to the bit).
     Sixteens,
 }
 
 impl Sums {
     pub const ALL: [Sums; 2] = [Sums::Eights, Sums::Sixteens];
-
-    /// The products of a block, and the bits kept below the largest exponent.
-    const fn rule(self) -> (usize, i32) {
-        match self {
-            Sums::Eights => (8, 24),
-            Sums::Sixteens => (16, 25),
-        }
-    }
 
     /// The rule in words, for the checks' lines.
     pub fn words(self) -> &'static str {

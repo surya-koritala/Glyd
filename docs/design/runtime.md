@@ -777,7 +777,7 @@ how long the sequences sent back waited for their next token).
     kept below it (truncated), added exactly, the sum rounded to fp32 toward zero. Probed on an A10 (sm_86, 2,560,000 sums,
     2026-11-26) and an L4 (sm_89, 2,560,000 sums, 2026-12-10, `mmacheck`; a chain of fused multiply-adds is apart at 1,464,534
     of them), every sum to the bit. On sm_120 a step's sixteen products are one block, with 25 bits kept: an RTX PRO 4500
-    Blackwell's sums (2026-12-23), 51,200 to the bit. `moecheck` probes 262,144 on CI's GPU. Before the host replays a GPU, it asks that GPU
+    Blackwell's sums (2026-12-23), 2,560,000 to the bit. `moecheck` probes 262,144 on CI's GPU. Before the host replays a GPU, it asks that GPU
     (`gpu_order`): 8,192 sums of random fragments through the step products' own `mma16816` (`fold_mma_probe`), once a process
     and GPU, at the first such layer's load. Where a sum is apart, or the probe fails, the host keeps its own order (`rows`, a pair
     within one bf16 last place of the GPU's) and says so in one line. The A100's (sm_80), Hopper's and AMD's (whose
