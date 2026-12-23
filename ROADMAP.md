@@ -9,7 +9,7 @@ Milestones in execution order. A milestone is not a version: releases are number
 | v0.35.0 | [M2 One runtime](https://github.com/surya-koritala/Glyd/milestone/3) | [#121](https://github.com/surya-koritala/Glyd/issues/121) | 16 (0) | Config-driven runtime, 64-user batching, paged and 12-bit KV, the CUDA device seam |
 | v0.36.0 to v0.41.0 | [M3 Core models, formats and desktop](https://github.com/surya-koritala/Glyd/milestone/4) | [#122](https://github.com/surya-koritala/Glyd/issues/122) | 107 (0) | **Consumer launch:** the families of the last six months, GGUF, FP8/FP4 releases as stored, long context, Ibis in `glyd run`, installers, coding-agent kit |
 | v0.37.0 to v0.42.0 | [M4 Many GPUs, many machines](https://github.com/surya-koritala/Glyd/milestone/6) | [#124](https://github.com/surya-koritala/Glyd/issues/124) | 28 (0) | **Datacenter proof (NVIDIA):** NCCL/TP/EP/PP, SLO-aware Planner v2, `glyd cluster`, 8× H100 server, compressed streaming load, sleep-to-RAM |
-| in progress (CPU and Metal backends, vision, embeddings, LoRA, the tray icon released) | [M5a Apple Silicon, CPU and desktop extras](https://github.com/surya-koritala/Glyd/milestone/5) | [#123](https://github.com/surya-koritala/Glyd/issues/123) | 23 (4) | macOS/`mlx-c`/Metal kernels, whole-model CPU, Vision, Embeddings, Batched LoRA, general Spec Decode |
+| v0.38.0 to v0.42.0; the last image towers and GGUF families in the next release | [M5a Apple Silicon, CPU and desktop extras](https://github.com/surya-koritala/Glyd/milestone/5) | [#123](https://github.com/surya-koritala/Glyd/issues/123) | 23 (0) | macOS/Metal kernels, whole-model CPU, Vision, Embeddings, Batched LoRA, general Spec Decode |
 | in progress (Turing and the packages of kernels released; AMD built from source, run in an emulator only) | [M5b AMD ROCm and older NVIDIA](https://github.com/surya-koritala/Glyd/milestone/9) | [#445](https://github.com/surya-koritala/Glyd/issues/445) | 8 (5) | HIP device layer (`R1b`), warp/fragment portability (`V0`), RDNA 3/4, Strix Halo, MI300X, AMD libs (`V8b`), Turing (`V5`), dynamic backend bundles |
 | in progress (Helm chart, TLS, watchdog, batch runner, SBOMs released) | [M6 Stable and operable](https://github.com/surya-koritala/Glyd/milestone/7) | [#125](https://github.com/surya-koritala/Glyd/issues/125) | 36 (3) | Stable CLI/API/packs, Helm/LWS, `llm-d`/GAIE/Dynamo/SMG, deterministic mode, SBOM, published vLLM/SGLang comparison |
 | after 1.0 | [Later: datacenter scale](https://github.com/surya-koritala/Glyd/milestone/8) | [#210](https://github.com/surya-koritala/Glyd/issues/210) | 21 (21) | P/D disaggregation, NIXL RDMA, wide EP/NVL72, custom compressed `tcgen05`, RL weight updates, Vulkan, MCP |
@@ -326,17 +326,21 @@ The same `glyd run` on Apple Silicon Macs (`mlx-c` + custom Glyd Metal kernels +
 
 - [x] P7d macOS arm64 build of glyd ([#162](https://github.com/surya-koritala/Glyd/issues/162))
 - [x] S5 macOS GPU CI runner for the Metal backend ([#130](https://github.com/surya-koritala/Glyd/issues/130))
-- [x] V3a Metal backend through mlx-c ([#186](https://github.com/surya-koritala/Glyd/issues/186))
+- [x] V3a Metal backend, on Metal directly and not mlx-c ([#186](https://github.com/surya-koritala/Glyd/issues/186))
 - [x] V3b Glyd formats as Metal kernels ([#187](https://github.com/surya-koritala/Glyd/issues/187))
-- [ ] V3c Unified-memory planning on every vendor ([#188](https://github.com/surya-koritala/Glyd/issues/188))
-- [ ] P18b aarch64 measured on GH200 and DGX Spark ([#459](https://github.com/surya-koritala/Glyd/issues/459))
+- [x] V3c Unified-memory planning on every vendor ([#188](https://github.com/surya-koritala/Glyd/issues/188)); measured on Apple's computers, the others in [#1236](https://github.com/surya-koritala/Glyd/issues/1236)
+- [x] P18b aarch64 with an NVIDIA GPU, run on Graviton2 with a T4G ([#459](https://github.com/surya-koritala/Glyd/issues/459)); GH200 and DGX Spark in [#1236](https://github.com/surya-koritala/Glyd/issues/1236)
 - [x] V4 CPU backend for whole models ([#189](https://github.com/surya-koritala/Glyd/issues/189))
 - [x] F2a Vision for every VLM family ([#174](https://github.com/surya-koritala/Glyd/issues/174))
 - [x] F2b Embedding and reranker models ([#175](https://github.com/surya-koritala/Glyd/issues/175))
 - [x] F4 LoRA adapters, batched ([#179](https://github.com/surya-koritala/Glyd/issues/179))
 - [x] R6 Speculative decoding for any model ([#145](https://github.com/surya-koritala/Glyd/issues/145))
 - [x] Read MLX affine-quantized checkpoints as released ([#584](https://github.com/surya-koritala/Glyd/issues/584))
-- [ ] Desktop tray app over glyd service ([#585](https://github.com/surya-koritala/Glyd/issues/585))
+- [x] Desktop tray app over glyd service ([#585](https://github.com/surya-koritala/Glyd/issues/585))
+- [x] Encoder-only models, EmbeddingGemma 2, batching and more routes ([#1089](https://github.com/surya-koritala/Glyd/issues/1089))
+- [x] Macs of unequal memory in one cluster ([#1441](https://github.com/surya-koritala/Glyd/issues/1441))
+- [x] The image towers of the recent families ([#1446](https://github.com/surya-koritala/Glyd/issues/1446))
+- [x] The GGUF files of the recent families ([#1447](https://github.com/surya-koritala/Glyd/issues/1447))
 
 Gate: Apple M1 and M4 (unified memory) and CPU x86_64/arm64 pass KL thresholds against CUDA on the fitting M3 model subset; macOS arm64 builds pass CI and install tests; Vision, Embeddings, Batched LoRA and Speculative Decoding pass logits and `glyd bench` gates on reference hardware.
 
