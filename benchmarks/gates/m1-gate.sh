@@ -43,7 +43,8 @@ field() { echo "$1" | awk -F'|' -v n="$2" '{gsub(/^[ \t]+|[ \t]+$/, "", $n); pri
 # the planner's answer for MODEL: "run<TAB>plan line" or "refuse<TAB>first line of why"
 plan_of() {
   local model="$1" out
-  if [ -n "$MACHINE" ]; then out="$("$GLYD" fit "$model" --machine "$MACHINE" 2>&1)"; else out="$("$GLYD" fit "$model" 2>&1)"; fi
+  # (for the server of one user that the gate then starts: a run of one chat is planned by itself)
+  if [ -n "$MACHINE" ]; then out="$("$GLYD" fit "$model" --users 1 --machine "$MACHINE" 2>&1)"; else out="$("$GLYD" fit "$model" --users 1 2>&1)"; fi
   local plan; plan="$(echo "$out" | grep -m1 '^Plan: ')"
   if [ -n "$plan" ] && ! echo "$plan" | grep -q 'none fits'; then printf 'run\t%s\n' "$plan"
   else printf 'refuse\t%s\n' "$(echo "$out" | grep -m1 -E '^glyd: |does not fit|none fits|does not run' | cut -c1-200)"; fi
@@ -113,7 +114,7 @@ while IFS= read -r line; do
     continue
   fi
   # (the plan's weights, read before the server holds the GPU: fit asked while it runs sees the GPU full and plans otherwise)
-  plan_gib="$("$GLYD" fit "$m" ${MACHINE:+--machine "$MACHINE"} 2>&1 | grep -oE '[0-9.]+ GiB of weights on the GPU' | head -1 | cut -d' ' -f1)"
+  plan_gib="$("$GLYD" fit "$m" --users 1 ${MACHINE:+--machine "$MACHINE"} 2>&1 | grep -oE '[0-9.]+ GiB of weights on the GPU' | head -1 | cut -d' ' -f1)"
   # first token: the server started, the model packed or downloaded where it is not here, and the first streamed token, all inside the limit
   t0=$SECONDS; "$GLYD" serve "$m" --host 127.0.0.1 --port "$PORT" --users 1 > "$OUT/serve-$(echo "$m" | tr '/:' '__').log" 2>&1 & SRV=$!
   SLOG="$OUT/serve-$(echo "$m" | tr '/:' '__').log"; t_dl=""
@@ -135,7 +136,8 @@ while IFS= read -r line; do
     else step FAIL "plan-is-load:$m" "weights $wb bytes against the plan's $plan_gib GiB"; fi
   else step FAIL "plan-is-load:$m" "level loaded '$lvl', planned '$plan_lvl'"; fi
   # JSON-schema output is valid
-  body="$(jq -nc --argjson s "$SCHEMA" '{messages:[{role:"user",content:"Give a city, its population and whether it is coastal."}],max_tokens:200,temperature:0,response_format:{type:"json_schema",json_schema:{name:"city",strict:true,schema:$s}}}')"
+  # (thinking off: a model that thinks by default spends the 200 tokens on it, and there is no JSON to check)
+  body="$(jq -nc --argjson s "$SCHEMA" '{messages:[{role:"user",content:"Give a city, its population and whether it is coastal."}],max_tokens:200,temperature:0,chat_template_kwargs:{enable_thinking:false},response_format:{type:"json_schema",json_schema:{name:"city",strict:true,schema:$s}}}')"
   txt="$(chat "$body" | jq -r '.choices[0].message.content // empty')"
   if [ -n "$txt" ] && echo "$txt" | jq -e 'type=="object" and (keys|sort)==["city","coastal","population"] and (.city|type=="string") and (.population|type=="number" and floor==.) and (.coastal|type=="boolean")' > /dev/null 2>&1; then
     step PASS "json-schema:$m" "$(echo "$txt" | tr -d '\n' | cut -c1-100)"; else step FAIL "json-schema:$m" "not valid against the schema: $(echo "$txt" | tr -d '\n' | cut -c1-100)"; fi

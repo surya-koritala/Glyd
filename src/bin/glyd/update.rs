@@ -1353,7 +1353,7 @@ mod online {
         let (exe, installed) = match var("GLYD_UPDATE_DIR") {
             Some(d) => {
                 let exe = Path::new(&d).join(if cfg!(windows) { "glyd.exe" } else { "glyd" });
-                let exe = exe.canonicalize().unwrap_or(exe);
+                let exe = exe.canonicalize().map(|p| as_typed(&p)).unwrap_or(exe);
                 match version_of(&exe) {
                     Some(v) => (exe, v),
                     None => {
@@ -1363,7 +1363,7 @@ mod online {
                 }
             }
             None => {
-                let exe = std::env::current_exe().ok().map(|p| p.canonicalize().unwrap_or(p)).unwrap_or_default();
+                let exe = std::env::current_exe().ok().map(|p| p.canonicalize().map_or(p, |p| as_typed(&p))).unwrap_or_default();
                 (exe, Version::parse(env!("CARGO_PKG_VERSION")).expect("this program's version"))
             }
         };
@@ -1389,6 +1389,15 @@ mod online {
     }
 }
 
+/// A canonical path as it is typed: Windows gives `\\?\C:\...`, which is what its own calls take and not what a person reads or gives another program.
+fn as_typed(p: &Path) -> PathBuf {
+    let text = p.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+        _ => p.to_path_buf(),
+    }
+}
+
 /// Where the install is not install.sh's or install.ps1's: what is said (a package manager's one command, or that this glyd is not an install's), and the exit
 /// status (0 for --check, 1 for an update not made). None: an install glyd update moves.
 pub fn not_ours(m: &Method, installed: &Version, to: Option<&Version>, check: bool) -> Option<i32> {
@@ -1411,7 +1420,7 @@ pub fn not_ours(m: &Method, installed: &Version, to: Option<&Version>, check: bo
 /// `glyd update` of a program built without the `update` feature: what a package manager's glyd is moved with, else that this build has no glyd update.
 #[cfg(not(feature = "update"))]
 pub fn main(_args: &[String]) -> i32 {
-    let exe = std::env::current_exe().ok().map(|p| p.canonicalize().unwrap_or(p)).unwrap_or_default();
+    let exe = std::env::current_exe().ok().map(|p| p.canonicalize().map_or(p, |p| as_typed(&p))).unwrap_or_default();
     let installed = Version::parse(env!("CARGO_PKG_VERSION")).expect("this program's version");
     let m = detect(&exe);
     if instead(&m, None).is_some() {
@@ -1427,6 +1436,18 @@ mod tests {
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap_or_else(|| panic!("{s}"))
+    }
+
+    /// The install's folder is said as a person types it, whatever form the system's canonical path has.
+    #[test]
+    fn a_canonical_windows_path_is_said_as_it_is_typed() {
+        for (canonical, typed) in [
+            (r"\\?\C:\Users\a b\AppData\Local\Glyd\glyd.exe", r"C:\Users\a b\AppData\Local\Glyd\glyd.exe"),
+            (r"\\?\UNC\there\x\glyd.exe", r"\\?\UNC\there\x\glyd.exe"),
+            ("/home/a/.local/share/glyd/cli/glyd", "/home/a/.local/share/glyd/cli/glyd"),
+        ] {
+            assert_eq!(as_typed(Path::new(canonical)), Path::new(typed));
+        }
     }
 
     #[test]

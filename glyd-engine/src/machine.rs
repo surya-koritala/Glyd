@@ -166,10 +166,17 @@ fn gpu_refusal_on(archs: &[&str], g: &Gpu, arch: &str) -> Option<Refusal> {
 
 /// What a GPU under Windows' WDDM needs saying: it can be given more memory than it has, as system memory the driver pages in without an error, and the run is then many times slower than
 /// the plan says. `free` and `total`: the GPU's memory now and in all, in bytes. Returns what is found and the fix: the driver's setting that makes an allocation that does not fit fail.
-pub fn wddm_note(name: &str, free: u64, total: u64) -> (String, String) {
+pub fn wddm_note(name: &str, free: u64, total: u64, held: Option<u64>) -> (String, String) {
+    // (from 1 GiB: less is the display's and this look's own)
+    let others = held.filter(|h| *h >= 1 << 30).map_or(String::new(), |h| {
+        format!(
+            ". The programs on it hold {} now, which that free memory does not leave out: Windows moves an idle program's to the computer's memory when a model needs the room, and programs that work at once share the GPU",
+            gb(h)
+        )
+    });
     (
         format!(
-            "{name} runs under Windows' WDDM: an allocation past its {} free (of {}) is given system memory without an error, and a run that does that is many times slower than the plan says",
+            "{name} runs under Windows' WDDM: an allocation past its {} free (of {}) is given system memory without an error, and a run that does that is many times slower than the plan says{others}",
             gb(free),
             gb(total)
         ),

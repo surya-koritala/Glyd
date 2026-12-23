@@ -5213,19 +5213,8 @@ fn stop_service(a: &Args) -> i32 {
         eprintln!("glyd service stop: no service of this account is running on port {port}");
         return 1;
     };
-    let auth = control_auth(&secret, port, "POST", "/v1/glyd/shutdown", "{}", now_secs());
-    match send_proved(
-        ("127.0.0.1", port),
-        &secret,
-        Role::Service,
-        "POST",
-        "/v1/glyd/shutdown",
-        Some("{}"),
-        service_key(a).as_deref(),
-        Some(&auth),
-        Duration::from_secs(10),
-    ) {
-        Ok((200, _)) => {
+    match shut_down(port, &secret, service_key(a).as_deref()) {
+        Some(200) => {
             println!("{}", if silent(port, Duration::from_secs(60)) { "The service is stopped" } else { "The service is stopping: it still answers" });
             0
         }
@@ -5337,7 +5326,7 @@ fn xml_text(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-/// The task as Task Scheduler's XML: a logon trigger for `user` (DOMAIN\\NAME) alone, run as `user` with the token of the logon (InteractiveToken) and no
+/// The task as Task Scheduler's XML: a logon trigger for `user` (its identifier, or DOMAIN\\NAME) alone, run as `user` with the token of the logon (InteractiveToken) and no
 /// elevation (LeastPrivilege). Not what `schtasks /SC ONLOGON` leaves as it is: no limit on its time (Task Scheduler ends a task after 72 hours by default), started
 /// and kept on batteries (by default a laptop on its battery neither starts it nor keeps it), and at a normal priority (7, below normal, by default).
 pub fn task_xml(user: &str, exe: &str, flags: &[String]) -> String {
@@ -5398,14 +5387,25 @@ pub fn run_key_args(name: &str, command: &str) -> Vec<String> {
     ["add", RUN_KEY, "/v", name, "/t", "REG_SZ", "/d", command, "/f"].iter().map(|s| s.to_string()).collect()
 }
 
-/// This account as Task Scheduler names it: DOMAIN\\NAME (the computer's name for a local account), from the environment, else `whoami`.
+/// This account as Task Scheduler is told it: its security identifier (S-1-5-21-...), which is the account whatever it is called (a name with letters of another
+/// alphabet, a company's or a Microsoft account). DOMAIN\\NAME from the environment where `whoami` does not say it: over SSH the environment's domain is the
+/// workgroup, a name Task Scheduler knows no account by.
 fn this_user() -> String {
+    let asked = crate::ops::beside("whoami").args(["/user", "/fo", "csv", "/nh"]).output().ok().filter(|o| o.status.success());
+    if let Some(sid) = asked.and_then(|o| sid_in(&String::from_utf8_lossy(&o.stdout))) {
+        return sid;
+    }
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     match (var("USERDOMAIN"), var("USERNAME")) {
         (Some(d), Some(u)) => format!("{d}\\{u}"),
-        (None, Some(u)) => u,
-        _ => std::process::Command::new("whoami").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default(),
+        (_, u) => u.unwrap_or_default(),
     }
+}
+
+/// The account's identifier in what `whoami /user /fo csv /nh` prints (`"pc\\name","S-1-5-21-..."`): the last field, where it is one.
+fn sid_in(csv: &str) -> Option<String> {
+    let sid = csv.trim().rsplit(',').next()?.trim_matches('"');
+    (sid.starts_with("S-1-") && sid[4..].split('-').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))).then(|| sid.to_string())
 }
 
 fn task_exists(name: &str) -> bool {
@@ -5463,6 +5463,55 @@ fn task_from(name: &str, xml: &str) -> Result<(), String> {
         Ok(o) => Err(String::from_utf8_lossy(if o.stderr.is_empty() { &o.stdout } else { &o.stderr }).trim().to_string()),
         Err(e) => Err(format!("schtasks: {e}")),
     }
+}
+
+/// What PowerShell is told, for the service's task to be started by this program: `exe` (this program, never a path read from the task) with the arguments of the
+/// task. Only where the task is the one `task_create` makes: in the scheduler's own folder (a name alone finds a task of any folder), one, this account's, and of
+/// this program. (Read by PowerShell, whose words are not in a code page: `task_text`.)
+fn task_run_script(exe: &str) -> String {
+    let exe = exe.replace('\'', "''");
+    [
+        "$ErrorActionPreference = 'Stop'".to_string(),
+        format!("$t = @(Get-ScheduledTask -TaskPath '\\' -TaskName '{TASK}'); if ($t.Count -ne 1) {{ exit 1 }}"),
+        "$u = $t[0].Principal.UserId".to_string(),
+        "if ($u -notlike 'S-1-*') { $u = (New-Object Security.Principal.NTAccount $u).Translate([Security.Principal.SecurityIdentifier]).Value }".to_string(),
+        "if ($u -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { exit 1 }".to_string(),
+        format!("$a = @($t[0].Actions); if ($a.Count -ne 1 -or $a[0].Execute.Trim('\"') -ne '{exe}') {{ exit 1 }}"),
+        format!("Start-Process -WindowStyle Hidden -FilePath '{exe}' -ArgumentList $a[0].Arguments"),
+    ]
+    .join("; ")
+}
+
+/// The service started by this program and not by Task Scheduler: with the flags `known` where this command has just made the task, else with the task's own. Never
+/// with an administrator's rights, which it would keep until it is stopped and which the task does not have: said, with the command that runs it here on purpose.
+fn run_from_here(known: Option<(&str, &[String])>) -> bool {
+    if elevated() {
+        eprintln!("Nobody is logged on at the desktop, so Task Scheduler starts nothing, and this window is an administrator's, whose rights the installed service does not get. It starts at the next logon; glyd service runs it in this window until then");
+        return false;
+    }
+    match known {
+        Some((exe, flags)) => start_detached(exe, flags),
+        None => std::env::current_exe().is_ok_and(|exe| powershell(&task_run_script(&exe.to_string_lossy()))),
+    }
+}
+
+/// Whether this program runs with an administrator's rights, or may (where `whoami` says nothing): its integrity level as `whoami /groups` lists it, high
+/// (S-1-16-12288) or the system's (S-1-16-16384).
+fn elevated() -> bool {
+    match crate::ops::beside("whoami").args(["/groups", "/fo", "csv", "/nh"]).output() {
+        Ok(o) if o.status.success() => high_integrity(&String::from_utf8_lossy(&o.stdout)),
+        _ => true,
+    }
+}
+
+fn high_integrity(groups: &str) -> bool {
+    groups.contains("S-1-16-12288") || groups.contains("S-1-16-16384")
+}
+
+/// The port in the arguments of an installed service (its task's XML, its Run key's value): the one it was installed on, where that is not the default.
+fn port_in(text: &str) -> Option<u16> {
+    let digits: String = text.split("--port ").nth(1)?.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 /// The task ended where it runs and removed.
@@ -5700,7 +5749,7 @@ fn install(a: &Args) -> i32 {
         );
         return 1;
     }
-    if came_up("install", port, from_run_key) {
+    if came_up("install", port, from_run_key, Some((&exe, &flags))) {
         println!(
             "The service is running: http://127.0.0.1:{port} (models load on request and unload when idle; glyd ps shows them). It starts at login{}.",
             if cfg!(target_os = "linux") { "; loginctl enable-linger $USER makes it start at boot" } else { "" }
@@ -5710,13 +5759,31 @@ fn install(a: &Args) -> i32 {
     1
 }
 
-/// Whether the service that was just started answers on `port`; where it does not within five seconds, why, as far as the system says.
-fn came_up(word: &str, port: u16, from_run_key: bool) -> bool {
-    for _ in 0..20 {
-        if verified(port) {
+/// Whether `is` comes true within `most`, looked at again every `pause`: by the clock and not by a count of looks, as Windows takes two seconds to say that
+/// nothing listens on a port, and twenty looks of a quarter second each took 47.
+fn within(most: Duration, pause: Duration, mut is: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + most;
+    loop {
+        if is() {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if std::time::Instant::now() + pause >= end {
+            return false;
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+/// Whether the service that was just started answers on `port`; where it does not within five seconds, why, as far as the system says.
+fn came_up(word: &str, port: u16, from_run_key: bool, known: Option<(&str, &[String])>) -> bool {
+    let answers = |secs: u64| within(Duration::from_secs(secs), Duration::from_millis(250), || verified(port));
+    if answers(5) {
+        return true;
+    }
+    // (Windows, where nobody is logged on at the desktop, a computer reached over SSH: Task Scheduler says it ran the task and starts nothing, as the task has the
+    // logon's own token. The service is started from here, and by the task from the next logon on. Just after a boot that has taken 13 s, and once more than 15)
+    if cfg!(windows) && !from_run_key && port_owner(port).is_none() && run_from_here(known) && answers(40) {
+        return true;
     }
     match port_owner(port) {
         Some(who) if !who.contains("glyd") => eprintln!("glyd service {word}: the service did not come up: port {port} is in use by {who}. Stop it, or install on another port: glyd service install --port N"),
@@ -5757,7 +5824,7 @@ fn start_service(a: &Args, again: bool) -> i32 {
         eprintln!("glyd service {word}: the system's service manager would not start it (no user session here?). glyd service runs it here");
         return 1;
     }
-    if came_up(word, port, from_run_key) {
+    if came_up(word, port, from_run_key, None) {
         println!("The service is running: http://127.0.0.1:{port}");
         return 0;
     }
@@ -5842,6 +5909,13 @@ fn powershell(script: &str) -> bool {
     sh("powershell", &["-NoProfile", "-NonInteractive", "-Command", script])
 }
 
+/// The service at `port` asked to end, with the proof that this account asks; what it answers, None where nothing does.
+fn shut_down(port: u16, secret: &str, key: Option<&str>) -> Option<u16> {
+    let auth = control_auth(secret, port, "POST", "/v1/glyd/shutdown", "{}", now_secs());
+    let sent = send_proved(("127.0.0.1", port), secret, Role::Service, "POST", "/v1/glyd/shutdown", Some("{}"), key, Some(&auth), Duration::from_secs(10));
+    sent.ok().map(|r| r.0)
+}
+
 fn uninstall(a: &Args) -> i32 {
     if cfg!(windows) {
         let (task, entry) = (task_exists(TASK), run_entry_exists(TASK));
@@ -5849,6 +5923,8 @@ fn uninstall(a: &Args) -> i32 {
             println!("The service is not installed");
             return 0;
         }
+        let value = || crate::ops::beside("reg").args(["query", RUN_KEY, "/v", TASK]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let on = a.flag("port").is_none().then(|| task_text(TASK).or_else(value).and_then(|t| port_in(&t))).flatten();
         if task && !task_delete(TASK) {
             eprintln!("glyd service uninstall: schtasks would not remove the task {TASK}");
             return 1;
@@ -5858,21 +5934,15 @@ fn uninstall(a: &Args) -> i32 {
                 eprintln!("glyd service uninstall: reg would not remove the value {TASK} of {RUN_KEY}");
                 return 1;
             }
-            // (nothing ends a service the Run key started but the service itself: it is asked, where it is this account's)
-            let port = port_of(a).unwrap_or(DEFAULT_PORT);
-            if let Some(secret) = read_secret().filter(|_| !task) {
-                let auth = control_auth(&secret, port, "POST", "/v1/glyd/shutdown", "{}", now_secs());
-                let _ = send_proved(
-                    ("127.0.0.1", port),
-                    &secret,
-                    Role::Service,
-                    "POST",
-                    "/v1/glyd/shutdown",
-                    Some("{}"),
-                    service_key(a).as_deref(),
-                    Some(&auth),
-                    Duration::from_secs(10),
-                );
+        }
+        // (nothing ends a service that Task Scheduler did not start but the service itself: the Run key's, and a task's that this program started where nobody is
+        // logged on, which `schtasks /End` leaves running. It is asked, where it is this account's)
+        let port = on.unwrap_or_else(|| port_of(a).unwrap_or(DEFAULT_PORT));
+        if let Some(secret) = read_secret() {
+            let asked = shut_down(port, &secret, service_key(a).as_deref()) == Some(200);
+            if !silent(port, Duration::from_secs(if asked { 60 } else { 5 })) {
+                eprintln!("glyd service uninstall: it starts at no logon any more, but port {port} still answers: end that glyd.exe in the Task Manager");
+                return 1;
             }
         }
         println!(
@@ -8955,6 +9025,20 @@ pub(crate) mod tests {
         sv.pool.shutdown();
     }
 
+    /// What `glyd service uninstall` and `stop` ask a service that its manager did not start: it ends for its own account's secret, and only then is it said to.
+    #[test]
+    fn a_service_ends_for_the_secret_of_its_account_and_for_no_other() {
+        let f = Fakes::new();
+        let (addr, sv) = live_service(&f, None, None, true);
+        assert_eq!(shut_down(addr.port(), "another-accounts-secret-another-accounts", None), None);
+        assert_eq!(http(addr, "GET", "/health", &[], "").0, 200, "it goes on");
+        assert_eq!(shut_down(addr.port(), SECRET, None), Some(200));
+        sv.pool.shutdown();
+        // (a port where nothing listens: no answer, and no error of its own)
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert_eq!(shut_down(free, SECRET, None), None);
+    }
+
     #[test]
     fn an_address_the_user_chose_takes_any_host() {
         let f = Fakes::new();
@@ -9028,6 +9112,26 @@ pub(crate) mod tests {
         assert_eq!(f.starts.load(Ordering::SeqCst), 2, "the models were loaded already");
         assert_eq!(unescape("a%2Fx%3Alinnet%zz%2"), "a/x:linnet%zz%2");
         sv.pool.shutdown();
+    }
+
+    /// The wait for a service that was just started ends by the clock, however long each look takes, and looks once at least.
+    #[test]
+    fn the_wait_for_the_service_is_by_the_clock() {
+        let ms = Duration::from_millis;
+        let (t, mut looks) = (std::time::Instant::now(), 0);
+        let slow = || {
+            looks += 1;
+            std::thread::sleep(ms(100));
+            false
+        };
+        assert!(!within(ms(300), ms(10), slow));
+        assert!((1..=3).contains(&looks) && t.elapsed() < ms(3000), "{looks} looks in {:?}", t.elapsed());
+        assert!(within(ms(0), ms(10), || true) && !within(ms(0), ms(10), || false));
+        let mut n = 0;
+        assert!(within(Duration::from_secs(20), ms(1), || {
+            n += 1;
+            n == 4
+        }));
     }
 
     #[test]
@@ -9380,6 +9484,22 @@ pub(crate) mod tests {
             !args.iter().any(|a| matches!(a.as_str(), "/SC" | "ONLOGON" | "/RU" | "/RL" | "HIGHEST")),
             "no trigger of every user's logon, no other account, no elevation"
         );
+        // (started from here where the scheduler starts nothing: this program and no path a task names, and only for this account's one task in the scheduler's own
+        // folder; a path's quote ends no string)
+        let script = task_run_script(r"C:\Users\O'Neil\glyd.exe");
+        assert!(script.contains(r"-FilePath 'C:\Users\O''Neil\glyd.exe'") && !script.contains("-FilePath $"), "{script}");
+        assert!(script.contains(r"-TaskPath '\' ") && script.contains("$t.Count -ne 1") && script.contains("GetCurrent().User.Value"), "{script}");
+        let xml = task_xml("S-1-5-21-1", "glyd.exe", &["--port".to_string(), "8123".to_string(), "--keep-alive".to_string(), "5m".to_string()]);
+        assert_eq!((port_in(&xml), port_in("REG_SZ  glyd.exe service --background"), port_in("--port x")), (Some(8123), None, None));
+        assert!(high_integrity("\"x\",\"Label\",\"S-1-16-12288\",\"\"") && !high_integrity("\"x\",\"Label\",\"S-1-16-8192\",\"\""));
+        // (the account by its identifier, whatever its name is and whatever `whoami` made of the name's letters)
+        assert_eq!(
+            sid_in("\"pc\\\\jos\u{fffd}, a\",\"S-1-5-21-1004336348-1177238915-682003330-500\"\r\n").as_deref(),
+            Some("S-1-5-21-1004336348-1177238915-682003330-500")
+        );
+        for no in ["", "\"pc\\\\a\"", "pc\\\\a", "\"pc\\\\a\",\"S-1-5-\"", "\"pc\\\\a\",\"S-1-<x>\""] {
+            assert_eq!(sid_in(no), None, "{no}");
+        }
         // (where Task Scheduler refuses it: this user's own Run key, which no administrator is needed for either)
         assert_eq!(
             run_key_args("GlydService", "glyd.exe service --background"),
@@ -9407,7 +9527,7 @@ pub(crate) mod tests {
         // integrity level, high S-1-16-12288 or system S-1-16-16384 where it is, medium for a standard user or an administrator's unelevated window)
         use std::io::Write;
         let groups = std::process::Command::new("whoami").arg("/groups").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let elevated = groups.contains("S-1-16-12288") || groups.contains("S-1-16-16384");
+        let elevated = high_integrity(&groups);
         let level =
             ["S-1-16-4096", "S-1-16-8192", "S-1-16-8448", "S-1-16-12288", "S-1-16-16384"].into_iter().find(|l| groups.contains(*l)).unwrap_or("unknown");
         let _ = writeln!(

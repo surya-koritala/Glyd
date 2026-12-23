@@ -47,6 +47,9 @@ mod sig {
         fn write(fd: i32, buf: *const u8, n: usize) -> isize;
     }
     extern "C" fn on_int(_: i32) {
+        // (Windows' C runtime takes a signal's handler away each time it calls it: set again first, or the chat's second Ctrl-C ends the program)
+        #[cfg(windows)]
+        install();
         if BUSY.load(Ordering::Relaxed) {
             INTERRUPT.store(true, Ordering::Relaxed);
         } else {
@@ -2654,7 +2657,7 @@ fn work_lossy(e: &mut dyn Gen, tok: &Tok, chat: Option<&Chat>, rx: &mpsc::Receiv
             Job::Term { messages, request, out, abort } => {
                 let mut talk = Talk { e: &mut *e, tok, chat };
                 let sink = out.clone();
-                let r = talk.reply(&messages, &request, &mut |t| sink.send(Piece::Text(t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
+                let r = talk.reply_marked(&messages, &request, &mut |t| sink.send(Piece::Text(t.to_string())).is_ok() && !abort.load(Ordering::Relaxed));
                 let _ = out.send(Piece::End(r.map_err(|e| e.to_string())));
             }
             Job::Stop => return,
@@ -2733,6 +2736,15 @@ fn weights_said(loaded: u64, planned: u64) -> String {
     }
 }
 
+/// What the Hub was asked for a pre-packed repo, or, where it cannot be reached and the release itself is on this computer (`here`), none and the line that says so:
+/// a model that is here ran with no network only where HF_HUB_OFFLINE said there was none, and ended with "Check the network connection" otherwise.
+fn or_the_release<T>(asked: Done<Option<T>>, here: bool) -> Done<(Option<T>, Option<String>)> {
+    match asked {
+        Err(r) if here => Ok((None, Some(format!("No pre-packed download was looked for: {}. The release on this computer is used.", r.what)))),
+        r => Ok((r?, None)),
+    }
+}
+
 /// The glyd-v7 directory of MODEL at `layout` that needs no packing here, or None (said in a line where the Hub has none and the release is not here either): the pack in the cache, else the pre-packed repo (`packed_repo`) in the Hub cache or downloaded.
 /// A local directory, and a pre-packed repo given by its own name, are not looked up.
 fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<PathBuf>> {
@@ -2754,7 +2766,11 @@ fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<Path
     if let Some(d) = held(&repo) {
         return Ok(Some(d));
     }
-    let Some((hub, remote, wanted)) = store::hub_plan_packed(&repo, level, ui)? else {
+    let (planned, unasked) = or_the_release(store::hub_plan_packed(&repo, level, ui), Source::find(model).is_ok())?;
+    if let Some(line) = unasked {
+        ui.borrow_mut().line(&line);
+    }
+    let Some((hub, remote, wanted)) = planned else {
         // (said where the release itself is still to be downloaded, which it explains; one that is here is packed or read next, and that line says so)
         if Source::find(model).is_err() {
             ui.borrow_mut().line(&no_pre_packed(&said_name(model), level));
@@ -5079,6 +5095,40 @@ mod tests {
         assert!(listen_after(&args(&["serve", "m", "--port", "0", "--ollama-port", "x"]), "m", 4096, tx, None).is_ok());
     }
 
+    /// A port another program holds is refused in words, with the next one to try, where `--port` names it, and passed over where no port is named, on every system
+    /// (Windows has other words for a taken port than Unix: `server::not_bound`).
+    #[test]
+    fn a_taken_port_is_refused_where_it_is_named_and_passed_over_where_it_is_not() {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = busy.local_addr().unwrap().port();
+        let (tx, _rx) = mpsc::channel();
+        let named = listen_after(&args(&["serve", "m", "--port", &p.to_string()]), "m", 4096, tx.clone(), None).map_err(|r| r.to_string()).unwrap_err();
+        assert!(named.contains(&format!("port {p} is in use by another program")), "{named}");
+        // (no port named: the one after another model's is where it begins, here the taken one)
+        let next = listen_after(&args(&["serve", "m"]), "m", 4096, tx, Some(p - 1)).map_err(|r| r.to_string()).unwrap();
+        assert!(next.port() > p && next.port() <= p + 20, "{next}");
+    }
+
+    /// Ctrl-C while a reply is written stops that reply, each time it is pressed: a handler that is called once and gone (Windows' C runtime takes it away at
+    /// every call) left the second one to end the chat.
+    #[test]
+    fn every_ctrl_c_in_a_reply_stops_the_reply() {
+        extern "C" {
+            fn raise(sig: i32) -> i32;
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        sig::install();
+        sig::BUSY.store(true, Ordering::Relaxed);
+        for n in 1..=3 {
+            // SAFETY: the handler `install` set takes SIGINT and only stores a flag while BUSY.
+            assert_eq!(unsafe { raise(2) }, 0);
+            assert!(sig::INTERRUPT.swap(false, Ordering::Relaxed), "Ctrl-C {n}");
+        }
+        sig::BUSY.store(false, Ordering::Relaxed);
+        // SAFETY: SIGINT's default put back (0, SIG_DFL).
+        unsafe { signal(2, 0) };
+    }
+
     /// The port each platform sets is the port the server listens on where no `--port` is given, and the platform's own probe and route answer there (#593): SageMaker's
     /// `SAGEMAKER_BIND_TO_PORT` (`/ping`, `/invocations`), Vertex's `AIP_HTTP_PORT` (its health and prediction routes), KServe's `PORT` (its v2 health and model routes). A
     /// flag goes over the platform, a platform's variable that is no port is refused, and a variable of another platform is not read.
@@ -5915,6 +5965,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The network lost, with a model on this computer: the pre-packed repo the Hub is asked for first cannot be looked for, and the release here runs; a model
+    /// that is not here is still refused. Found with a firewall's rule on Windows (error 10013), and the same for any address that does not answer.
+    #[test]
+    fn a_model_that_is_here_runs_where_the_hub_cannot_be_reached() {
+        let asked = || {
+            let dead = hub::Hub::new("http://127.0.0.1:1", None, std::env::temp_dir().join("glyd-no-hub"), 1024, 1);
+            store::packed_plan_on(dead, "glyd/LFM3-1.7B-penguin", "penguin")
+        };
+        let (planned, line) = or_the_release(asked(), true).unwrap_or_else(|r| panic!("{}", r.what));
+        let line = line.expect("said in a line");
+        assert!(planned.is_none() && line.contains("glyd/LFM3-1.7B-penguin") && line.ends_with("The release on this computer is used."), "{line}");
+        let refused = or_the_release(asked(), false).err().expect("refused where the model is not here");
+        assert!(refused.what.starts_with("cannot read glyd/LFM3-1.7B-penguin"), "{}", refused.what);
+        // (an answer is taken as it is, and nothing is said)
+        assert!(matches!(or_the_release(Ok(Some(7)), true), Ok((Some(7), None))) && matches!(or_the_release::<u8>(Ok(None), true), Ok((None, None))));
+    }
+
     /// A prompt given once is answered by a model that thinks by default (`glyd run MODEL --prompt TEXT`, the README's first command): its thinking takes at
     /// most half the reply's room, is closed for it there, and the answer follows. Without the bound such a model thought through all its room, and the
     /// command ended with "The model was still thinking when it ran out of room" and status 1 (Granite 4.2 3B's release, whose template opens the
@@ -6014,6 +6081,15 @@ mod tests {
         let mut m = model();
         assert_eq!(run(&mut m, None, Once { max_new: 64, thinking: Thought::Within(0) }), 0);
         assert_eq!((m.prompts.len(), m.prompts[0].len(), &m.asked), (1, first.len() + 1, &vec![63]));
+        // the chat's replies (`Job::Term`): the thinking that the template opened is thinking there too, and neither it nor its closing mark is the answer
+        let (tx, rx) = mpsc::channel();
+        let (otx, orx) = mpsc::channel();
+        let request = Request { max_new: 64, ..Request::default() };
+        tx.send(Job::Term { messages: messages.to_vec(), request, out: otx, abort: Arc::new(AtomicBool::new(false)) }).unwrap();
+        tx.send(Job::Stop).unwrap();
+        work_lossy(&mut Thinks { own: Some(7), ..model() }, &tok, Some(&chat), &rx);
+        let text: String = orx.iter().filter_map(|p| if let Piece::Text(t) = p { Some(t) } else { None }).collect();
+        assert_eq!(Splitter::split(&text, false), ("aaaaaaa".to_string(), "ok".to_string()), "{text}");
         // a model that closes its thinking itself is left alone, and so is one told not to think
         let mut m = Thinks { own: Some(7), ..model() };
         assert_eq!(run(&mut m, None, Once { max_new: 64, thinking: Thought::Half }), 0);
