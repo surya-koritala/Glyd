@@ -15,3 +15,4 @@ dots-studio/dots.scribe	2026-12-17	2026-12-18	refused
 dots-studio/dots.scribe-fp8	2026-12-17	2026-12-18	refused
 tencent/Qwen4-35B-A3B-DSpine2-b8	2026-12-17	2026-12-19	refused
 nvidia/Nemotron-Labs-Cascade-3-30B-A3B	2026-12-18	2026-12-19	builder
+dots-studio/dots.scribe-mini	2026-12-23	2026-12-23	gated
