@@ -148,7 +148,9 @@ impl RopeScaling {
 /// `dim` is the rotated span; `freqs` of its `dim / 2` angles have a frequency (the rest are 0, which leaves their pairs as they are:
 /// Gemma 4's proportional rope on global layers rotates the whole head with a quarter of the angles); the exponent's denominator is
 /// `freq_dim` (`dim` for plain and partial rope, the head dim for proportional rope).
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Its `Debug` text is part of a description's digest (`addfamily::digests`): `alternate` is said only where it is so.
+#[derive(Clone, PartialEq)]
 pub struct Rope {
     pub theta: f64,
     pub dim: usize,
@@ -160,14 +162,34 @@ pub struct Rope {
     /// interleave (`mrope_axis`): a config whose sections follow one another (no `mrope_interleaved`) is refused where its positions differ,
     /// with a vision tower.
     pub mrope: Option<[usize; 3]>,
+    /// The sections of `mrope` laid as Ling 3 lays them (its `apply_video_rope`): the first sections[1] + sections[2] angles turn by the row and the
+    /// column in turn (the row's first), the last sections[0] by the temporal position. False: interleaved in threes, as above.
+    pub alternate: bool,
+}
+
+impl std::fmt::Debug for Rope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Rope");
+        d.field("theta", &self.theta).field("dim", &self.dim).field("freqs", &self.freqs).field("freq_dim", &self.freq_dim);
+        d.field("style", &self.style).field("scaling", &self.scaling).field("mrope", &self.mrope);
+        if self.alternate {
+            d.field("alternate", &self.alternate);
+        }
+        d.finish()
+    }
 }
 
 impl Rope {
     /// The position an M-RoPE angle `i` turns by: 0 the temporal one, 1 the row's, 2 the column's. The sections interleave as transformers'
     /// `apply_interleaved_mrope` lays them (Qwen3-VL's, Qwen3.5's and Qwen 4's `mrope_interleaved`): angle i takes the row where i mod 3 is 1 and
-    /// i < 3 sections[1], the column where i mod 3 is 2 and i < 3 sections[2], else the temporal position. 0 for every angle of a rope with no sections.
+    /// i < 3 sections[1], the column where i mod 3 is 2 and i < 3 sections[2], else the temporal position; or as `alternate` says. 0 for every angle of
+    /// a rope with no sections.
     pub fn mrope_axis(&self, i: usize) -> usize {
         match self.mrope {
+            Some([_, h, w]) if self.alternate => match i < h + w {
+                true => 1 + i % 2,
+                false => 0,
+            },
             Some([_, h, _]) if i % 3 == 1 && i < 3 * h => 1,
             Some([_, _, w]) if i % 3 == 2 && i < 3 * w => 2,
             _ => 0,
@@ -188,7 +210,7 @@ impl Rope {
 
     /// Plain rope over `dim` dimensions of each head (partial when `dim` is less than the head dim).
     pub fn plain(theta: f64, dim: usize) -> Rope {
-        Rope { theta, dim, freqs: dim / 2, freq_dim: dim, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None }
+        Rope { theta, dim, freqs: dim / 2, freq_dim: dim, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None, alternate: false }
     }
     /// transformers' `proportional` rope: the whole head rotates; `fraction` of its angles have a frequency, with exponents over the head dim.
     pub fn proportional(theta: f64, head_dim: usize, fraction: f64) -> Rope {
@@ -200,6 +222,7 @@ impl Rope {
             style: RopeStyle::Half,
             scaling: RopeScaling::None,
             mrope: None,
+            alternate: false,
         }
     }
 }
@@ -2360,6 +2383,9 @@ impl std::fmt::Debug for DSpark {
 /// `deep{k}_norm`, `deep{k}_norm_bias`, `deep{k}_up`, `deep{k}_down` and their `_bias`). The image then gives the text 1 + `deep.len()` sets of rows,
 /// the merger's first: the image's tokens' embeddings are set 0's rows, and set k's rows (k >= 1) are added to the residual at the image's tokens
 /// after the text model's layer k - 1, before layer k reads it.
+///
+/// Ling 3's (`disable_merger_proj`) has a merger that is its LayerNorm alone and a projector beside the tower, the same two products with the GELU (erf)
+/// between, of another width there (`mid`, the text's): one merger here, its products the projector's tensors.
 #[derive(Clone, PartialEq)]
 pub struct VisionDesc {
     pub blocks: usize,
@@ -2380,12 +2406,18 @@ pub struct VisionDesc {
     pub deep: Vec<usize>,
     /// The text the chat's image part is written as before the template runs (`kinds::Splice::place`'s, for this tower).
     pub place: &'static str,
+    /// The rows between the merger's two products are this wide: a block of patches' row (`hidden` x `merge`^2), or the projector's own width (Ling 3's).
+    pub mid: usize,
+    /// An image's rows and columns take positions about the image's own (Ling 3's `get_rope_index`): from position p, a token at row r and column c of
+    /// rows x columns takes (p, p + r - (rows - 1) / 2, p + c - (columns - 1) / 2), below 0 near a prompt's start, and the text after it goes on from
+    /// p + 1. False: (p, p + r, p + c), and the text after it from p + the larger of the two.
+    pub centred: bool,
 }
 
 /// An image's place in the text as Qwen's chat templates write it (the Qwen-VL tower's place where a family says no other).
 pub const QWEN_IMAGE_PLACE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
-/// The derived form, with `deep` and `place` said only where they are not Qwen3.8-Flash-Next's (none, and Qwen's place): its description reads as
+/// The derived form, with `deep`, `place`, `mid` and `centred` said only where they are not Qwen3.8-Flash-Next's (none, and Qwen's place): its description reads as
 /// it did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for VisionDesc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2398,6 +2430,12 @@ impl std::fmt::Debug for VisionDesc {
         }
         if self.place != QWEN_IMAGE_PLACE {
             d.field("place", &self.place);
+        }
+        if self.mid != self.hidden * self.merge * self.merge {
+            d.field("mid", &self.mid);
+        }
+        if self.centred {
+            d.field("centred", &self.centred);
         }
         d.finish()
     }

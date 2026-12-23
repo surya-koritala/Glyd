@@ -4238,7 +4238,6 @@ pub const MINICPM_OCR_SEED: u64 = 0x2026_1218_0000_0174;
 /// (two heads of 64, an MLP of 256 clamped at 10), the 2 x 2 convolution into the text's 256 and the merger of 512; the image's marks and token at ids
 /// of the toy's vocabulary. The tower's weights U(+-sqrt(3 / columns)), its norms' 0.9 to 1.1 and its biases +-0.1, from a seed of its own.
 pub fn glm_vl_random(out: &Path) -> Result<()> {
-    let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", out.display())));
     crate::glm::random(out, false, None)?;
     let path = out.join("config.json");
     let mut c: Value = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| Error(e.to_string()))?).map_err(|e| Error(e.to_string()))?;
@@ -4257,9 +4256,16 @@ pub fn glm_vl_random(out: &Path) -> Result<()> {
     ] {
         c[k] = json!(v);
     }
-    let text = serde_json::to_string_pretty(&c).map_err(|e| Error(e.to_string()))?;
-    let d = crate::runtime::describe::describe(&c)?;
-    let roles = d.vision.as_ref().ok_or_else(|| Error("the small GLM-5.3 model's config describes no tower".into()))?;
+    with_tower(out, &c, GLM_VL_SEED)
+}
+
+/// The small model in `out` (a text model as its case draws it) given the config `c`, which describes a vision tower beside it: the tower's tensors (and
+/// its projector's) drawn after the text's from `seed`, weights U(+-sqrt(3 / columns)), norms' 0.9 to 1.1 and biases +-0.1, and the config written.
+fn with_tower(out: &Path, c: &Value, seed: u64) -> Result<()> {
+    let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", out.display())));
+    let text = serde_json::to_string_pretty(c).map_err(|e| Error(e.to_string()))?;
+    let d = crate::runtime::describe::describe(c)?;
+    let roles = d.vision.as_ref().ok_or_else(|| Error("the small model's config describes no tower".into()))?;
     let ck = glyd_gpu::safetensors::Checkpoint::open(out).map_err(|e| Error(e.to_string()))?;
     let mut tensors: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
     for n in ck.names().map(str::to_string).collect::<Vec<_>>() {
@@ -4268,7 +4274,7 @@ pub fn glm_vl_random(out: &Path) -> Result<()> {
         tensors.push((n.clone(), dtype, shape, ck.read(&n).map_err(|e| Error(e.to_string()))?));
     }
     drop(ck);
-    let mut r = GLM_VL_SEED;
+    let mut r = seed;
     let mut uni = |a: f32, b: f32| {
         r ^= r << 13;
         r ^= r >> 7;
@@ -4280,15 +4286,20 @@ pub fn glm_vl_random(out: &Path) -> Result<()> {
         let shape = d.shapes.get(name).ok_or_else(|| Error(format!("{name}: no shape")))?;
         let n: usize = shape.iter().product();
         let cols = shape.iter().skip(1).product::<usize>().max(1);
-        let (lo, hi) =
-            if name.ends_with("norm.weight") || name.ends_with("layernorm.weight") || name.ends_with("q_norm.weight") || name.ends_with("k_norm.weight") {
-                (0.9, 1.1)
-            } else if name.ends_with(".bias") {
-                (-0.1, 0.1)
-            } else {
-                let a = (3.0 / cols as f32).sqrt();
-                (-a, a)
-            };
+        let (lo, hi) = if name.ends_with("norm.weight")
+            || name.ends_with("norm1.weight")
+            || name.ends_with("norm2.weight")
+            || name.ends_with("layernorm.weight")
+            || name.ends_with("q_norm.weight")
+            || name.ends_with("k_norm.weight")
+        {
+            (0.9, 1.1)
+        } else if name.ends_with(".bias") {
+            (-0.1, 0.1)
+        } else {
+            let a = (3.0 / cols as f32).sqrt();
+            (-a, a)
+        };
         let w: Vec<u16> = (0..n)
             .map(|_| {
                 let b = uni(lo, hi).to_bits();
@@ -4299,13 +4310,64 @@ pub fn glm_vl_random(out: &Path) -> Result<()> {
     }
     let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, t, s, b)| (n.as_str(), t.as_str(), s.clone(), &b[..])).collect();
     crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?;
-    io(std::fs::write(&path, text))
+    io(std::fs::write(out.join("config.json"), text))
 }
 
 /// The seed of `glm_vl_random`'s tower.
 pub const GLM_VL_SEED: u64 = 0x2026_1218_0000_0175;
 
-/// Intern-S2-Mobius's small model, its text model under its wrapper (`interns2_mobius`, the release's: its vision tower left by name and drawn none of):
+/// The Qwen-VL tower of a small model whose text is `out` wide (`with_tower`): two blocks 128 wide (two heads of 64, an MLP of 256), patches of 16 pixels two
+/// frames deep in blocks of 2 x 2, a position table of 48 a side.
+fn small_vl_tower(kind: &str, out: usize) -> Value {
+    json!({"model_type": kind, "deepstack_visual_indexes": [], "depth": 2, "hidden_act": "gelu_pytorch_tanh", "hidden_size": 128, "in_channels": 3,
+        "initializer_range": 0.02, "intermediate_size": 256, "num_heads": 2, "num_position_embeddings": 2304, "out_hidden_size": out, "patch_size": 16,
+        "spatial_merge_size": 2, "temporal_patch_size": 2})
+}
+
+/// The config.json of the model in `dir`.
+fn config_of(dir: &Path) -> Result<Value> {
+    let p = dir.join("config.json");
+    let text = std::fs::read_to_string(&p).map_err(|e| Error(format!("{}: {e}", p.display())))?;
+    serde_json::from_str(&text).map_err(|e| Error(format!("{}: {e}", p.display())))
+}
+
+/// Ling 3's small model for its images (`logitsmodel ling-vl`, not a case of the logits checks): `ling_random`'s text model under the release's wrapper
+/// (`bailing_moe_v3_vl`) with its tower, the Qwen-VL one whose merger is a LayerNorm alone (`disable_merger_proj`), and the projector beside it
+/// (`linear_proj`, the text's 256 wide); the image's marks and token at ids of the vocabulary.
+pub fn ling_vl_random(out: &Path) -> Result<()> {
+    ling_random(out)?;
+    let mut text = config_of(out)?;
+    let d = text["hidden_size"].as_u64().unwrap_or(256);
+    if let Some(m) = text.as_object_mut() {
+        m.remove("architectures");
+    }
+    // (`out_hidden_size` is the merger's row in the release's config, which its code does not read)
+    let mut tower = small_vl_tower("qwen3_moe_vit", 4 * 128);
+    tower["disable_merger_proj"] = json!(true);
+    let c = json!({"architectures": ["BailingMoeV3VLForConditionalGeneration"], "model_type": "bailing_moe_v3_vl", "dtype": "bfloat16",
+        "tie_word_embeddings": false, "image_token_id": 4000, "video_token_id": 4001, "vision_start_token_id": 4002, "vision_end_token_id": 4003,
+        "video_start_token_id": 4004, "video_end_token_id": 4005, "text_config": text, "vision_config": tower});
+    debug_assert_eq!(d, 256);
+    with_tower(out, &c, LING_VL_SEED)
+}
+
+/// The seed of `ling_vl_random`'s tower.
+pub const LING_VL_SEED: u64 = 0x2026_1223_0000_0061;
+
+/// Intern-S2-Mobius's small model for its images (`logitsmodel intern-vl`, not a case of the logits checks): `intern_random`'s text model with the
+/// Qwen-VL tower the release has beside it, its merger into the text's 1,024.
+pub fn intern_vl_random(out: &Path) -> Result<()> {
+    intern_random(out)?;
+    let mut c = config_of(out)?;
+    let d = c["text_config"]["hidden_size"].as_u64().unwrap_or(1024) as usize;
+    c["vision_config"] = small_vl_tower("interns2_mobius", d);
+    with_tower(out, &c, INTERN_VL_SEED)
+}
+
+/// The seed of `intern_vl_random`'s tower.
+pub const INTERN_VL_SEED: u64 = 0x2026_1223_0000_0152;
+
+/// Intern-S2-Mobius's small model, its text model under its wrapper (`interns2_mobius`, the release's: its vision tower drawn in `intern_vl_random` alone):
 /// the Qwen3.5 layout with experts, 1,024 wide, three Gated DeltaNet layers (16 key heads and 32 value heads, as the release has them) and a gated full
 /// attention, each layer with its own gated shared expert of 128; its routers and routed experts two banks of 64 experts of 128 (`num_blocks` 2), 8 a
 /// token by the softmax over the experts, layer l reading bank l mod 2, so that each bank is read by two layers, the later one by its holder's block
@@ -6745,7 +6807,7 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
                 return write_seeing_files(dir, base)
             }
             id => {
@@ -6859,6 +6921,38 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
             json!({"do_rescale": true, "patch_expand_factor": 1, "merge_size": tower("spatial_merge_size")?, "image_mean": [0.48145466, 0.4578275, 0.40821073],
                 "image_std": [0.26862954, 0.26130258, 0.27577711], "temporal_patch_size": tower("temporal_patch_size")?, "patch_size": tower("patch_size")?,
                 "min_image_tokens": 16, "max_image_tokens": 8000, "image_processor_type": "Glm5NextImageProcessor"}),
+        ),
+        // (Ling 3's: the release's template and its processor's settings, which size an image by `min_pixels` and `max_pixels`)
+        "ling-vl" => (
+            include_str!("../tests/fixtures/chat_ling3.jinja"),
+            vec![
+                ("<|image_pad|>", id("image_token_id")?),
+                ("<|video_pad|>", id("video_token_id")?),
+                ("<|vision_start|>", id("vision_start_token_id")?),
+                ("<|vision_end|>", id("vision_end_token_id")?),
+                ("<|video_start|>", id("video_start_token_id")?),
+                ("<|video_end|>", id("video_end_token_id")?),
+                ("<role>", 4010),
+                ("</role>", 4011),
+                ("<|role_end|>", 4012),
+            ],
+            json!({"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true, "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                "image_std": [0.26862954, 0.26130258, 0.27577711], "image_processor_type": "BailingMM2ImageProcessor",
+                "merge_size": tower("spatial_merge_size")?, "patch_size": tower("patch_size")?, "temporal_patch_size": tower("temporal_patch_size")?,
+                "resample": 3, "rescale_factor": 1.0 / 255.0, "min_pixels": 4096, "max_pixels": 4_194_304}),
+        ),
+        // (Intern-S2-Mobius's: the release's template and its processor's settings)
+        "intern-vl" => (
+            include_str!("../tests/fixtures/chat_intern_s2_mobius.jinja"),
+            vec![
+                ("<|image_pad|>", id("image_token_id")?),
+                ("<|video_pad|>", id("video_token_id")?),
+                ("<|vision_start|>", id("vision_start_token_id")?),
+                ("<|vision_end|>", id("vision_end_token_id")?),
+                ("<|im_start|>", 4010),
+                ("<|im_end|>", 4011),
+            ],
+            whole()?,
         ),
         "lfm3-vl" => (
             include_str!("../tests/fixtures/chat_lfm3_vl.jinja"),
@@ -10597,6 +10691,8 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "minicpm-v" => minicpm_v_random(dir),
         "minicpm-ocr" => minicpm_ocr_random(dir),
         "glm-vl" => glm_vl_random(dir),
+        "ling-vl" => ling_vl_random(dir),
+        "intern-vl" => intern_vl_random(dir),
         "qwen35moe" => qwen35moe_random(dir),
         "qwen35moe-st" => qwen35moe_stacked(dir, None),
         "dense" => dense_random(dir),

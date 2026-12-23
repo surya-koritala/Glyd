@@ -126,6 +126,11 @@ pub struct Prep {
     pub grid: Option<GridCut>,
     /// The image sized by GLM-5.3's processor (`GlmCut`, a tower whose patch stage is `kinds::PatchEmbed::LinearBias`); None: as the fields above say.
     pub glm: Option<GlmCut>,
+    /// A mean and a deviation a channel, of an image sized by `min_pixels` and `max_pixels` (Ling 3's processor: the image resized as Pillow does, x / 255
+    /// as an f32, then (x - mean) / deviation in f32); None: torchvision's resize, 0.5 and 0.5.
+    pub norm: Option<([f32; 3], [f32; 3])>,
+    /// The tokens' positions are about the image's own (`kinds::VisionDesc::centred`).
+    pub centred: bool,
 }
 
 /// An image as GLM-5.3's processor reads it (transformers' `Glm5NextImageProcessor`): the canvas its `smart_resize` gives (`glm_canvas`: sides whole
@@ -578,7 +583,7 @@ impl Prep {
     /// lowers the top bound (the processor's 16.8 M pixels are 16,384 tokens an image).
     pub fn load(dir: &Path, v: &VisionDesc, max_pixels: Option<usize>) -> Result<Prep> {
         let cut = crate::runtime::kinds::Patches { channels: v.channels, patch: v.patch, frames: v.frames, merge: v.merge, frame_major: false };
-        Prep::load_cut(dir, &cut, v.image_token, v.place, max_pixels)
+        Ok(Prep { centred: v.centred, ..Prep::load_cut(dir, &cut, v.image_token, v.place, max_pixels)? })
     }
 
     /// `load` for a tower of stages: its patches' cut and its splice's token and place.
@@ -672,6 +677,8 @@ impl Prep {
             pixtral: Some(PixCut { longest, mean, std, marks }),
             grid: None,
             glm: None,
+            norm: None,
+            centred: false,
         })
     }
 
@@ -740,6 +747,8 @@ impl Prep {
             pixtral: None,
             grid: None,
             glm: Some(GlmCut { least, most, mean: mean.map(|m| m * 255.0), std: std.map(|d| d * 255.0) }),
+            norm: None,
+            centred: false,
         })
     }
 
@@ -842,6 +851,8 @@ impl Prep {
             pixtral: None,
             grid: Some(GridCut { least, most, mean, std, marks }),
             glm: None,
+            norm: None,
+            centred: false,
         })
     }
 
@@ -913,7 +924,8 @@ impl Prep {
 
     /// The image bounds of the model in `dir` whose tower cuts an image as `cut`: the image processor's settings (preprocessor_config.json, else
     /// processor_config.json's `image_processor`: LFM3-VL's release has the one file), which must be the Qwen-VL processors' (the patches the tower's,
-    /// the mean and deviation 0.5, bicubic); `max_pixels` lowers the top bound.
+    /// the mean and deviation 0.5, bicubic), or Ling 3's (`BailingMM2ImageProcessor`: the same resize between its own `min_pixels` and `max_pixels`, which
+    /// its constructor reads and its `size` not, then a mean and a deviation a channel: `Prep::norm`); `max_pixels` lowers the top bound.
     fn load_cut(dir: &Path, cut: &crate::runtime::kinds::Patches, image_token: u32, place: &'static str, max_pixels: Option<usize>) -> Result<Prep> {
         let (p, pc) = settings(dir)?;
         let num = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
@@ -933,23 +945,33 @@ impl Prep {
                 cut.frames
             ));
         }
-        let halves = |k: &str| {
-            pc.get(k)
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.len() == 3 && a.iter().all(|x| matches!(x, Value::Number(n) if n.parse::<f64>().ok() == Some(0.5))))
+        let class = pc.get("image_processor_type").and_then(Value::as_str);
+        let ling = class == Some("BailingMM2ImageProcessor");
+        let three = |k: &str| -> Option<[f64; 3]> {
+            let a = pc.get(k)?.as_array()?;
+            let v = a.iter().map(|x| if let Value::Number(n) = x { n.parse::<f64>().ok() } else { None }).collect::<Option<Vec<f64>>>()?;
+            <[f64; 3]>::try_from(v).ok()
         };
-        if !halves("image_mean") || !halves("image_std") {
-            return err(format!("{}: a mean or deviation other than 0.5: not supported", p.display()));
+        let norm = match (three("image_mean"), three("image_std")) {
+            (Some(m), Some(d)) if m == [0.5; 3] && d == [0.5; 3] && !ling => None,
+            (Some(m), Some(d)) if ling && d.iter().all(|&x| x > 0.0) => Some((m.map(|x| x as f32), d.map(|x| x as f32))),
+            _ => return err(format!("{}: a mean or deviation other than 0.5: not supported", p.display())),
+        };
+        if pc.get("rescale_factor").is_some_and(|x| !matches!(x, Value::Number(n) if n.parse::<f64>().is_ok_and(|x| (x - 1.0 / 255.0).abs() < 1e-12))) && ling {
+            return err(format!("{}: a rescale other than 1 / 255: not supported", p.display()));
         }
         // (the resize is bicubic, PIL's 3, where the file says one; a rescale other than 1 / 255 is not the normalization here. Hy4's processor resizes
         // bicubic whatever its file says, as its reference did)
-        let bicubic_always = pc.get("image_processor_type").and_then(Value::as_str) == Some("HYV4VLImageProcessor");
+        let bicubic_always = class == Some("HYV4VLImageProcessor");
         if num("resample").is_some_and(|r| r != 3 && !bicubic_always)
             || ["do_resize", "do_rescale", "do_normalize"].iter().any(|k| pc.get(k).and_then(Value::as_bool) == Some(false))
         {
             return err(format!("{}: a resize that is not bicubic, or a step of the processor turned off: not supported", p.display()));
         }
-        let (lo, hi) = (size("shortest_edge").unwrap_or(65536), size("longest_edge").unwrap_or(16_777_216));
+        let (lo, hi) = match ling {
+            true => (num("min_pixels").unwrap_or(4096), num("max_pixels").unwrap_or(1_310_720)),
+            false => (size("shortest_edge").unwrap_or(65536), size("longest_edge").unwrap_or(16_777_216)),
+        };
         let hi = max_pixels.map_or(hi, |m| m.min(hi)).max(lo);
         Ok(Prep {
             min_pixels: lo,
@@ -966,6 +988,8 @@ impl Prep {
             pixtral: None,
             grid: None,
             glm: None,
+            norm,
+            centred: false,
         })
     }
 
@@ -1026,6 +1050,8 @@ impl Prep {
             pixtral: None,
             grid: None,
             glm: None,
+            norm: None,
+            centred: false,
         })
     }
 
@@ -1095,6 +1121,8 @@ impl Prep {
             pixtral: None,
             grid: None,
             glm: None,
+            norm: None,
+            centred: false,
         })
     }
 
@@ -1157,6 +1185,8 @@ impl Prep {
             pixtral: None,
             grid: None,
             glm: None,
+            norm: None,
+            centred: false,
         })
     }
 
@@ -1391,10 +1421,16 @@ impl Prep {
         let (w, h, rgb) = crate::pixels::rgb(bytes).map_err(Error)?;
         let (p, m) = (self.patch, self.merge);
         let (nh, nw) = smart_resize(h, w, self.min_pixels, self.max_pixels, p * m)?;
-        let rgb = resize(&rgb, w, h, nw, nh);
+        let rgb = if self.norm.is_some() { resize_pillow(&rgb, w, h, nw, nh) } else { resize(&rgb, w, h, nw, nh) };
         let (gh, gw) = (nh / p, nw / p);
         let mut patches = Vec::with_capacity(gh * gw * 3 * self.frames * p * p);
-        let px = |c: usize, y: usize, x: usize| bf16((rgb[(y * nw + x) * 3 + c] as f32 - 127.5) / 127.5);
+        let px = |c: usize, y: usize, x: usize| {
+            let v = rgb[(y * nw + x) * 3 + c];
+            bf16(match &self.norm {
+                None => (v as f32 - 127.5) / 127.5,
+                Some((mean, std)) => ((v as f64 * (1.0 / 255.0)) as f32 - mean[c]) / std[c],
+            })
+        };
         for br in 0..gh / m {
             for bc in 0..gw / m {
                 for ir in 0..m {
@@ -1828,6 +1864,23 @@ pub(crate) enum Resample {
 /// sinc(x) = sin(pi x) / (pi x), PIL's; widened by the scale where it shrinks, as torchvision's antialiased resize has them): the first input pixel and
 /// the weights, in int16 at the precision (bits) the largest weight allows.
 fn taps_with(inp: usize, out: usize, f: Resample) -> (Vec<(usize, Vec<i16>)>, u32) {
+    let rows = taps_f64(inp, out, f);
+    let top = rows.iter().flat_map(|(_, w)| w).cloned().fold(0.0f64, f64::max);
+    let mut prec = 0u32;
+    while prec < 22 && ((0.5 + top * (1u64 << (prec + 1)) as f64) as i64) < (1 << 15) {
+        prec += 1;
+    }
+    (rows.into_iter().map(|(x0, w)| (x0, w.iter().map(|&v| fixed(v, prec) as i16).collect())).collect(), prec)
+}
+
+/// A weight in fixed point of `prec` bits, half away from zero.
+fn fixed(v: f64, prec: u32) -> i32 {
+    let v = v * (1u64 << prec) as f64;
+    (if v < 0.0 { -0.5 + v } else { 0.5 + v }) as i32
+}
+
+/// `taps_with` before the weights are rounded.
+fn taps_f64(inp: usize, out: usize, f: Resample) -> Vec<(usize, Vec<f64>)> {
     let cubic = |x: f64| -> f64 {
         let (a, x) = (-0.5, x.abs());
         if x < 1.0 {
@@ -1862,7 +1915,6 @@ fn taps_with(inp: usize, out: usize, f: Resample) -> (Vec<(usize, Vec<i16>)>, u3
     let most = (support as f32).ceil() as i64 * 2 + 1;
     let invscale = if scale >= 1.0 { 1.0 / scale } else { 1.0 };
     let mut rows = Vec::with_capacity(out);
-    let mut top = 0.0f64;
     for i in 0..out {
         let center = scale * (i as f64 + 0.5);
         let xmin = ((center - support + 0.5) as i64).max(0);
@@ -1872,28 +1924,9 @@ fn taps_with(inp: usize, out: usize, f: Resample) -> (Vec<(usize, Vec<i16>)>, u3
         if total != 0.0 {
             w.iter_mut().for_each(|x| *x /= total);
         }
-        top = w.iter().cloned().fold(top, f64::max);
         rows.push((xmin as usize, w));
     }
-    let mut prec = 0u32;
-    while prec < 22 && ((0.5 + top * (1u64 << (prec + 1)) as f64) as i64) < (1 << 15) {
-        prec += 1;
-    }
-    let q = rows
-        .into_iter()
-        .map(|(x0, w)| {
-            (
-                x0,
-                w.iter()
-                    .map(|&v| {
-                        let v = v * (1u64 << prec) as f64;
-                        (if v < 0.0 { -0.5 + v } else { 0.5 + v }) as i16
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-    (q, prec)
+    rows
 }
 
 /// RGB8 rows (w x h) resized to nw x nh: the width first, then the height, each a pass of `taps` rounded to 8 bits (a side that keeps its length is not resampled), as torchvision resizes
@@ -1965,14 +1998,34 @@ fn taps_f32(inp: usize, out: usize) -> Vec<(usize, Vec<f32>)> {
 
 /// `resize` with the filter `f`.
 fn resize_with(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize, f: Resample) -> Vec<u8> {
+    resize_taps(rgb, w, h, nw, nh, |inp, out| taps_with(inp, out, f))
+}
+
+/// `resize` as Pillow resizes an RGB image (bicubic): the same taps, their weights in fixed point of 22 bits whatever the largest is.
+fn resize_pillow(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
+    resize_taps(rgb, w, h, nw, nh, |inp, out| {
+        (taps_f64(inp, out, Resample::Bicubic).into_iter().map(|(x0, w)| (x0, w.iter().map(|&v| fixed(v, 22)).collect())).collect(), 22)
+    })
+}
+
+/// RGB8 rows (w x h) resized to nw x nh by the taps of each axis (`taps(input, output)`: each output pixel's first input pixel and weights in fixed point,
+/// and the point's bits): the width first, then the height, each pass's sum rounded to 8 bits; a side that keeps its length is not resampled.
+fn resize_taps<W: Copy + Into<i64>>(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    nw: usize,
+    nh: usize,
+    taps: impl Fn(usize, usize) -> (Vec<(usize, Vec<W>)>, u32),
+) -> Vec<u8> {
     // (a pass along an axis of `inp` pixels to `out`: `lines` lines, (the lines' stride, the pixels' step) in bytes in and out)
     let pass = |src: &[u8], inp: usize, out: usize, lines: usize, (si, ti): (usize, usize), (so, to): (usize, usize)| -> Vec<u8> {
-        let (taps, prec) = taps_with(inp, out, f);
+        let (taps, prec) = taps(inp, out);
         let mut dst = vec![0u8; lines * out * 3];
         for line in 0..lines {
             for (o, (x0, wt)) in taps.iter().enumerate() {
                 for c in 0..3 {
-                    let acc = wt.iter().enumerate().fold(1i64 << (prec - 1), |a, (j, &k)| a + src[line * si + (x0 + j) * ti + c] as i64 * k as i64);
+                    let acc = wt.iter().enumerate().fold(1i64 << (prec - 1), |a, (j, &k)| a + src[line * si + (x0 + j) * ti + c] as i64 * k.into());
                     dst[line * so + o * to + c] = (acc >> prec).clamp(0, 255) as u8;
                 }
             }
@@ -2053,10 +2106,11 @@ pub fn expand_media(ids: &[u32], image: u32, audio: Option<u32>, imgs: &[Arc<Ima
 
 /// The M-RoPE position (t, h, w) of each row of `ids` and the position after the last: a run of text from position p takes (p, p, p), (p + 1, ..) and so on; a run of `image` tokens (an image
 /// of `grids`, in order: its tokens' rows and columns) from p takes (p, p + row, p + col) in the image's row order, and the text after it starts at p + the larger of rows and columns (the
-/// reference's get_rope_index). Text alone: every row (p, p, p).
-pub fn positions(ids: &[u32], image: u32, grids: &[(usize, usize)]) -> Result<(Vec<[u32; 3]>, u32)> {
+/// reference's get_rope_index). Text alone: every row (p, p, p). `centred` (`kinds::VisionDesc::centred`, Ling 3's get_rope_index): an image's tokens from p take
+/// (p, p + row - (rows - 1) / 2, p + col - (columns - 1) / 2), below 0 where the image is near the prompt's start, and the text after it starts at p + 1.
+pub fn positions(ids: &[u32], image: u32, grids: &[(usize, usize)], centred: bool) -> Result<(Vec<[i32; 3]>, i32)> {
     let mut out = Vec::with_capacity(ids.len());
-    let (mut p, mut i, mut g) = (0u32, 0usize, 0usize);
+    let (mut p, mut i, mut g) = (0i32, 0usize, 0usize);
     while i < ids.len() {
         if ids[i] != image {
             out.push([p; 3]);
@@ -2069,12 +2123,13 @@ pub fn positions(ids: &[u32], image: u32, grids: &[(usize, usize)]) -> Result<(V
         if run != rows * cols {
             return err(format!("image {}'s place in the prompt is {run} tokens, where it has {}", g + 1, rows * cols));
         }
-        for r in 0..rows {
-            for c in 0..cols {
-                out.push([p, p + r as u32, p + c as u32]);
+        let (up, left) = if centred { ((rows as i32 - 1) / 2, (cols as i32 - 1) / 2) } else { (0, 0) };
+        for r in 0..rows as i32 {
+            for c in 0..cols as i32 {
+                out.push([p, p + r - up, p + c - left]);
             }
         }
-        p += rows.max(cols) as u32;
+        p += if centred { 1 } else { rows.max(cols) as i32 };
         i += run;
         g += 1;
     }
@@ -2276,7 +2331,7 @@ pub fn canvas_positions(ids: &[u32], image: u32, s: &crate::runtime::kinds::Slic
 
 /// The rotary's cos and sin (bf16, `half` of each a row) of M-RoPE positions: frequency i (theta^(-2i / (2 half))) turns by the position's t, h or w as i mod 3 is 0, 1 or 2 (the checkpoint's
 /// interleaved sections of 11, 11 and 10); a row (p, p, p) is the plain rotary's row p, bit for bit (`weights::rope_tables`).
-pub fn rope_rows(theta: f64, half: usize, rows: &[[u32; 3]]) -> (Vec<u16>, Vec<u16>) {
+pub fn rope_rows(theta: f64, half: usize, rows: &[[i32; 3]]) -> (Vec<u16>, Vec<u16>) {
     let inv: Vec<f32> = (0..half).map(|i| 1.0f32 / (theta as f32).powf((2 * i) as f32 / (2 * half) as f32)).collect();
     let (mut cos, mut sin) = (Vec::with_capacity(rows.len() * half), Vec::with_capacity(rows.len() * half));
     for r in rows {
@@ -2316,11 +2371,12 @@ pub struct Tower {
     k: KernVis,
 }
 
-/// The widths a tower's buffers hold: the MLP's neurons padded to the products' step, a merged block's row, the widest product's output a patch.
+/// The widths a tower's buffers hold: the MLP's neurons padded to the products' step, a merged block's row, the widest product's output a patch (a
+/// merger's rows between its products are a block of patches each: `VisionDesc::mid` over the block).
 fn widths(v: &VisionDesc) -> (usize, usize, usize) {
     let pad = v.inter.next_multiple_of(STEP);
     let m = v.hidden * v.merge * v.merge;
-    (pad, m, pad.max(v.patch_dim()).max(3 * v.hidden))
+    (pad, m, pad.max(v.patch_dim()).max(3 * v.hidden).max(v.mid.div_ceil(v.merge * v.merge)))
 }
 
 /// Elements of the weights' buffer for each set copied in at once: a block's matrices (the second MLP product's columns padded, its rows as read beside), the
@@ -2329,7 +2385,7 @@ fn weight_elems(v: &VisionDesc) -> (usize, usize, usize) {
     let (h, i) = (v.hidden, v.inter);
     let (pad, m, _) = widths(v);
     let block = 4 * h + 3 * h * h + 3 * h + h * h + h + 2 * pad * h + pad + h + h * i;
-    let merger = 2 * h + m * m + m + v.out * m + v.out;
+    let merger = 2 * h + v.mid * m + v.mid + v.out * v.mid + v.out;
     let embed = h * v.patch_dim() + h + v.table * v.table * h;
     (block, merger, embed)
 }
@@ -2355,7 +2411,7 @@ impl Tower {
     /// RGB patches; else why not, in words.
     pub fn takes(v: &VisionDesc) -> Result<()> {
         let (hd, (pad, m, _)) = (v.head_dim(), widths(v));
-        let products = [v.hidden, 3 * v.hidden, pad, v.patch_dim(), m, v.out];
+        let products = [v.hidden, 3 * v.hidden, pad, v.patch_dim(), m, v.mid, v.out];
         if hd > MAX_HEAD || hd % 8 != 0 || v.heads * hd != v.hidden {
             return err(format!("a vision tower of {} heads of {hd}: the kernels take heads of up to {MAX_HEAD} channels, a multiple of 8", v.heads));
         }
@@ -2374,7 +2430,7 @@ impl Tower {
         let ck = Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
         let mut maps = crate::mapped::Maps::new();
         let mut src = HashMap::new();
-        let (h, i, m) = (v.hidden as u64, v.inter as u64, (v.hidden * v.merge * v.merge) as u64);
+        let (h, i, m, mid) = (v.hidden as u64, v.inter as u64, (v.hidden * v.merge * v.merge) as u64, v.mid as u64);
         let p = v.patch as u64;
         let mut want: Vec<(String, String, Vec<u64>)> = [
             ("patch", vec![h, v.channels as u64, v.frames as u64, p, p]),
@@ -2382,9 +2438,9 @@ impl Tower {
             ("pos", vec![(v.table * v.table) as u64, h]),
             ("merge_norm", vec![h]),
             ("merge_norm_bias", vec![h]),
-            ("merge_up", vec![m, m]),
-            ("merge_up_bias", vec![m]),
-            ("merge_down", vec![v.out as u64, m]),
+            ("merge_up", vec![mid, m]),
+            ("merge_up_bias", vec![mid]),
+            ("merge_down", vec![v.out as u64, mid]),
             ("merge_down_bias", vec![v.out as u64]),
         ]
         .into_iter()
@@ -2622,7 +2678,7 @@ impl Tower {
                 at += (elems * 2).next_multiple_of(256) as u64;
                 p
             };
-            let (nw_, nb_, w1, b1, w2, b2) = (take(hid), take(hid), take(mw * mw), take(mw), take(v.out * mw), take(v.out));
+            let (nw_, nb_, w1, b1, w2, b2) = (take(hid), take(hid), take(v.mid * mw), take(v.mid), take(v.out * v.mid), take(v.out));
             if at as usize > wb.bytes {
                 return err("the vision weights' buffer is too small");
             }
@@ -2631,11 +2687,11 @@ impl Tower {
             {
                 self.put(dev, dst, t)?;
             }
-            let (mwi, oi) = (mw as i32, v.out as i32);
+            let (mwi, mi, oi) = (mw as i32, v.mid as i32, v.out as i32);
             launch!(self.k.ln, [n as u32, 1, 1], [256, 1, 1], s; x.ptr, nw_, nb_, h.ptr, ci, v.eps)?;
-            kern.gemm_fill(s, h.ptr, w1, big.ptr, m as i32, mwi, mwi)?;
-            launch!(self.k.bias, grid(elems(m, mw)), [256, 1, 1], s; big.ptr, b1, 0u64, mwi, 2i32, elems(m, mw))?;
-            kern.gemm_fill(s, big.ptr, w2, x.ptr, m as i32, oi, mwi)?;
+            kern.gemm_fill(s, h.ptr, w1, big.ptr, m as i32, mi, mwi)?;
+            launch!(self.k.bias, grid(elems(m, v.mid)), [256, 1, 1], s; big.ptr, b1, 0u64, mi, 2i32, elems(m, v.mid))?;
+            kern.gemm_fill(s, big.ptr, w2, x.ptr, m as i32, oi, mi)?;
             launch!(self.k.bias, grid(elems(m, v.out)), [256, 1, 1], s; x.ptr, b2, 0u64, oi, 0i32, elems(m, v.out))?;
         }
         dev.sync()?;
@@ -3107,6 +3163,8 @@ mod tests {
             pixtral: None,
             grid: None,
             glm: None,
+            norm: None,
+            centred: false,
         };
         assert_eq!(prep.most_tokens(), 1 + 2 * 2);
         let mut png = vec![0u8; 0];
@@ -3308,6 +3366,8 @@ mod tests {
             pixtral: None,
             grid: None,
             glm: None,
+            norm: None,
+            centred: false,
         };
         let tokens = Prep { min_pixels: 28 * 28, max_pixels: 16 * 28 * 28, patch: 14, tokens: Some(TokenCut { most: 16, marks: Some([5, 6]) }), ..plain(0, 0) };
         let pixtral = Prep {
@@ -3366,14 +3426,22 @@ mod tests {
     fn positions_of_text_and_an_image() {
         // text 0..3, an image of 2 x 3 tokens from position 3 (its rows and columns from there), then text from 3 + 3
         let ids = [1, 2, 3, 9, 9, 9, 9, 9, 9, 4, 5];
-        let (p, next) = positions(&ids, 9, &[(2, 3)]).unwrap();
+        let (p, next) = positions(&ids, 9, &[(2, 3)], false).unwrap();
         assert_eq!(&p[..3], &[[0; 3], [1; 3], [2; 3]]);
         assert_eq!(&p[3..9], &[[3, 3, 3], [3, 3, 4], [3, 3, 5], [3, 4, 3], [3, 4, 4], [3, 4, 5]]);
         assert_eq!(&p[9..], &[[6; 3], [7; 3]]);
         assert_eq!(next, 8);
-        assert!(positions(&ids, 9, &[(2, 2)]).is_err());
-        assert!(positions(&ids, 9, &[]).is_err());
-        assert_eq!(positions(&[5, 6], 9, &[]).unwrap(), (vec![[0; 3], [1; 3]], 2));
+        assert!(positions(&ids, 9, &[(2, 2)], false).is_err());
+        assert!(positions(&ids, 9, &[], false).is_err());
+        assert_eq!(positions(&[5, 6], 9, &[], false).unwrap(), (vec![[0; 3], [1; 3]], 2));
+        // Ling 3's positions, about the image's own: a row's offset is r - (rows - 1) / 2, a column's c - (columns - 1) / 2, and the text goes on from
+        // the image's position + 1 (4 rows of 3 at position 1: the first row at 0; at position 0 it would be below 0)
+        let ids = [1, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 4, 5];
+        let (p, next) = positions(&ids, 9, &[(4, 3)], true).unwrap();
+        assert_eq!(&p[..5], &[[0; 3], [1, 0, 0], [1, 0, 1], [1, 0, 2], [1, 1, 0]]);
+        assert_eq!((&p[12], &p[13..], next), (&[1, 3, 2], &[[2; 3], [3; 3]][..], 4));
+        let (p, next) = positions(&ids[1..], 9, &[(4, 3)], true).unwrap();
+        assert_eq!((p[0], p[11], p[12], next), ([0, -1, -1], [0, 2, 1], [1; 3], 3));
         // the template's one place an image, made as long as its tokens
         let img = |gh, gw| {
             Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None, slices: None, marks: None, clip: None, newline: false, lines: false })
@@ -3385,7 +3453,7 @@ mod tests {
     #[test]
     fn rope_rows_of_text_are_the_plain_tables() {
         let (c0, s0) = crate::weights::rope_tables(1e7, 64, 40);
-        let rows: Vec<[u32; 3]> = (0..40).map(|p| [p; 3]).collect();
+        let rows: Vec<[i32; 3]> = (0..40).map(|p| [p; 3]).collect();
         let (c, s) = rope_rows(1e7, 32, &rows);
         assert_eq!((c, s), (c0, s0));
     }
@@ -3399,7 +3467,7 @@ mod tests {
         let mut r = Rope::plain(1e7, 64);
         r.mrope = Some([11, 11, 10]);
         let ids: Vec<u32> = [1, 2].into_iter().chain(std::iter::repeat_n(9, 6)).chain([3]).chain(std::iter::repeat_n(9, 12)).chain([4, 5]).collect();
-        let (pos, next) = positions(&ids, 9, &[(2, 3), (4, 3)]).unwrap();
+        let (pos, next) = positions(&ids, 9, &[(2, 3), (4, 3)], false).unwrap();
         assert_eq!(next, 2 + 3 + 1 + 4 + 2);
         let (cos, sin) = rope_rows(1e7, 32, &pos);
         let (tc, ts) = crate::gemma4::rotary(1e7, 64, 32, 64);
@@ -3444,11 +3512,53 @@ mod tests {
             pixtral: None,
             grid: None,
             glm: None,
+            norm: None,
+            centred: false,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (26, 34, 2, 221, 26 * 34 * 1176));
         assert_eq!(digest(&img), "4c44489b9a9b7909a9c72172dde40cd915d4fee5ec04aae893aa12ba3d50d533");
         assert_eq!(expand(&[1, 7, 2], 7, &[Arc::new(img)]).unwrap(), [vec![1, 5], vec![7; 221], vec![6, 2]].concat());
+    }
+
+    /// Ling 3's and Intern-S2-Mobius's preprocessing on any machine, from the release's own preprocessor_config.json and its recorded config: the fixture's
+    /// picture as 24 x 32 patches (192 tokens), its values the ones transformers 5.18.0 makes at those settings, rounded to bf16 (the digests are of its
+    /// tensors, taken apart from this code). Ling 3's class is its repository's, whose arithmetic is transformers' `Qwen2VLImageProcessorPil`'s: Pillow's
+    /// resize, 1 / 255, CLIP's mean and deviation; Intern-S2-Mobius's is `Qwen2VLImageProcessor` (torchvision's resize, 0.5 and 0.5). A Ling 3 file with no
+    /// bounds has the class's own; one with a rescale of its own is refused.
+    #[test]
+    fn ling_and_intern_images_pixels_are_the_processors() {
+        let ling = r#"{"min_pixels": 4096, "max_pixels": 4194304, "patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073], "image_std": [0.26862954, 0.26130258, 0.27577711], "image_token": "<|image_pad|>",
+            "video_token": "<|video_pad|>", "use_interleaved_frame_timestamp": true, "image_processor_type": "BailingMM2ImageProcessor",
+            "processor_class": "BailingMM2Processor"}"#;
+        let intern = r#"{"size": {"longest_edge": 16777216, "shortest_edge": 65536}, "patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+            "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "processor_class": "Qwen3VLProcessor", "image_processor_type":
+            "Qwen2VLImageProcessorFast"}"#;
+        let dir = std::env::temp_dir().join(format!("glyd-ling-pixels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |text: &str, header: &str| {
+            let h: serde_json::Value = serde_json::from_str(header).unwrap();
+            let d = crate::runtime::describe::describe(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+            std::fs::write(dir.join("preprocessor_config.json"), text).unwrap();
+            Prep::load(&dir, d.desc.vision.as_ref().unwrap(), Some(1 << 20))
+        };
+        let (lh, ih) = (include_str!("../tests/fixtures/headers/Ling-3.2-air.json"), include_str!("../tests/fixtures/headers/Intern-S2-Mobius.json"));
+        for (what, text, header, bounds, centred, want) in [
+            ("Ling 3", ling, lh, (4096, 1 << 20), true, "f4353de96eddb506b4111bfaa6cc05afc8fcde1a5bcdae9cdd5ec9d5f21d1fb9"),
+            ("Intern-S2-Mobius", intern, ih, (65536, 1 << 20), false, "b9b175f6a8b307e83da776c1ce498fa2e01921354b2d506cd820d86bf5250b5c"),
+        ] {
+            let prep = load(text, header).unwrap_or_else(|e| panic!("{what}: {}", e.msg));
+            assert_eq!(((prep.min_pixels, prep.max_pixels), prep.centred, prep.norm.is_some()), (bounds, centred, centred), "{what}");
+            let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{what}: {}", e.msg));
+            assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 24 * 32 * 1536), "{what}");
+            assert_eq!(digest(&img), want, "{what}");
+        }
+        let bare = ling.replace("\"min_pixels\": 4096, \"max_pixels\": 4194304, ", "");
+        let prep = load(&bare, lh).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((prep.min_pixels, prep.max_pixels), (4096, 1 << 20));
+        assert!(load(&ling.replace("\"merge_size\": 2,", "\"merge_size\": 2, \"rescale_factor\": 0.5,"), lh).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Muse Spark's processor's grids of blocks (28 pixels, at most 4,096 or 256 tokens) are transformers 5.18.0's `smart_resize`'s
@@ -3510,6 +3620,8 @@ mod tests {
             pixtral: None,
             grid: None,
             glm: None,
+            norm: None,
+            centred: false,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 1_179_648));
@@ -3548,6 +3660,8 @@ mod tests {
             pixtral: None,
             grid: None,
             glm: None,
+            norm: None,
+            centred: false,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.patches.len()), (72, 24, 1, 1_327_104));
@@ -3576,6 +3690,8 @@ mod tests {
             pixtral: None,
             grid: None,
             glm: None,
+            norm: None,
+            centred: false,
         }
     }
 
@@ -3889,7 +4005,7 @@ mod tests {
     /// id config.json names, the release's chat template writes an image part as that place, and the fixture's picture is as many tokens as the
     /// family's arithmetic says for the small tower (LFM3-VL's: 512 x 384 pixels in blocks of 32; Granite Vision's: tiles of 64 pixels, two rows a
     /// side a tile, the base tile and the kept part of a grid of 1 x 2 tiles with a newline a row; MiniCPM-V 4.7's: the release's thumbnail of 28 x
-    /// 36 patches; MiniCPM-OCR's: the same thumbnail, a token a block of 2 x 2 patches; GLM-5.3's: the canvas of 392 x 504 pixels, a token a block of 28; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
+    /// 36 patches; MiniCPM-OCR's: the same thumbnail, a token a block of 2 x 2 patches; GLM-5.3's: the canvas of 392 x 504 pixels, a token a block of 28; Ling 3's and Intern-S2-Mobius's: blocks of 32; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
     #[cfg(feature = "dev")]
     #[test]
     fn the_small_models_that_read_images_are_servable() {
@@ -3899,6 +4015,8 @@ mod tests {
             ("minicpm-v", "<|image_pad|>\n", 63),
             ("minicpm-ocr", "<|image_pad|>\n", 252),
             ("glm-vl", "<|begin_of_image|><|image|><|end_of_image|>", 252),
+            ("ling-vl", "<|vision_start|><|image_pad|><|vision_end|>", 192),
+            ("intern-vl", "<|vision_start|><|image_pad|><|vision_end|>", 192),
             ("muse", "<|patch|>", 221),
         ] {
             let dir = std::env::temp_dir().join(format!("glyd-seeing-{}-{case}", std::process::id()));
@@ -3908,14 +4026,20 @@ mod tests {
                 "minicpm-v" => crate::logits::minicpm_v_random(&dir),
                 "minicpm-ocr" => crate::logits::minicpm_ocr_random(&dir),
                 "glm-vl" => crate::logits::glm_vl_random(&dir),
+                "ling-vl" => crate::logits::ling_vl_random(&dir),
+                "intern-vl" => crate::logits::intern_vl_random(&dir),
                 "muse" => crate::muse_ref::random(&dir),
                 _ => crate::logits::granite_vision_random(&dir),
             }
             .unwrap_or_else(|e| panic!("{case}: {}", e.msg));
             crate::logits::write_seeing_files(&dir, case).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
             let (d, _) = crate::runtime::describe::describe_dir(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
-            let t = d.tower.as_ref().unwrap_or_else(|| panic!("{case}: no tower of stages"));
-            let prep = Prep::load_stages(&dir, t, Some(1 << 20)).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let prep = match (&d.tower, &d.desc.vision) {
+                (Some(t), _) => Prep::load_stages(&dir, t, Some(1 << 20)),
+                (None, Some(v)) => Prep::load(&dir, v, Some(1 << 20)),
+                (None, None) => panic!("{case}: no tower"),
+            }
+            .unwrap_or_else(|e| panic!("{case}: {}", e.msg));
             assert_eq!(prep.place, place, "{case}");
             let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
             assert_eq!(img.tokens(), tokens, "{case}");

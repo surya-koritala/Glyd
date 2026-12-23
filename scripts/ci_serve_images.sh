@@ -13,7 +13,8 @@
 # turned by its 2-D rotary on heads of 128, gated SiLU MLPs, Mistral 3's projector; a row of an image's tokens ended by a mark, the last by another, beside
 # a latent attention), and Nemotron 3.5's (RADIO's tower: a learned table resized and cut to the image, ten learned rows before the patches, layers over
 # the whole image with no rotary, a pixel shuffle's projector with an RMS norm and relu2; the image's tokens between two marks, beside a Mamba-2 hybrid
-# text model). For each: `logitsmodel CASE DIR --servable` (the release's chat template, the image's tokens, the image processor's settings of the
+# text model), and Ling 3's and Intern-S2-Mobius's (the Qwen-VL tower with no deepstack merger, Ling 3's with a projector of its own; Ling 3's image
+# positions about the image's own, in the rotary of a latent attention). For each: `logitsmodel CASE DIR --servable` (the release's chat template, the image's tokens, the image processor's settings of the
 # small tower), `towercheck` on two pictures (every stage of the tower on this GPU against its CPU reference; MiniCPM-V's on a third, large
 # enough to be sliced), then `serve DIR:penguin` and tests/clients/image_check.py: an image's tokens in the prompt against its size and the
 # model's settings, the same request twice, a large image, two images, an image in a later turn, a stream, the Anthropic image block and
@@ -61,7 +62,7 @@ served() {
     fi
 }
 
-for c in lfm3-vl granite-vision minicpm-v minicpm-ocr glm-vl north muse muse-glimmer hy4-vl mistral-vl nemotron-vl; do
+for c in lfm3-vl granite-vision minicpm-v minicpm-ocr glm-vl north muse muse-glimmer hy4-vl mistral-vl nemotron-vl ling-vl intern-vl; do
     echo "== $c"
     "$E" logitsmodel "$c" "$tmp/$c" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
     pictures=("$tmp/img/wide.png" "$tmp/img/tall.png")
@@ -70,6 +71,8 @@ for c in lfm3-vl granite-vision minicpm-v minicpm-ocr glm-vl north muse muse-gli
     "$E" towercheck "$tmp/$c" "${pictures[@]}"
     # (Muse Spark's audio tower too: each step on a clip against its CPU reference, one clip at 16 kHz resampled to the tower's 24 kHz first)
     [ "$c" = muse ] && "$E" towercheck "$tmp/$c" "$tmp/img/tone.wav" "$tmp/img/low.wav"
+    # (a prompt's rows turned by an image's own positions, angle by angle: Ling 3's in a latent attention, Intern-S2-Mobius's in its full layers)
+    case $c in ling-vl | intern-vl) "$E" visioncheck rope "$tmp/$c" "$tmp/img/tall.png" ;; esac
     served "$c" see "$tmp/$c"
     # (the server said what it reads images as)
     grep -q "^images: " "$tmp/serve-$c.log" || { echo "$c: the server did not say it reads images"; tail -40 "$tmp/serve-$c.log"; exit 1; }

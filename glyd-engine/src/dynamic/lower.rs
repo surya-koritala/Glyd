@@ -3277,8 +3277,14 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
                 };
                 // (nor is a layout whose queries' product reads the raw latent or holds the gate's rows: A.X-K2's)
                 one_product |= (x.q_lora.is_none() && qd == 0) || x.q_raw || x.gate.is_some_and(|g| g.from == crate::runtime::kinds::GateFrom::InQuery);
+                // (beside the Qwen-VL tower the same table: an image's tokens turn on it by their three positions, `Dyn::rope3`; Ling 3's)
+                let seeing = |r: crate::runtime::kinds::Rope| match m.vision.is_some() {
+                    true => crate::runtime::kinds::Rope { mrope: None, alternate: false, ..r },
+                    false => r,
+                };
+                let kind = crate::runtime::kinds::Mla { rope: x.rope.clone().map(seeing), ..x.clone() };
                 // (an indexer's rotary in halves is taken: DeepSeek-V3.2's indexer, A.X-K2's)
-                let mut op = MlaOp::of_halves(x, input, q_b, o, n_small + 2, rings.len(), tail, table)?;
+                let mut op = MlaOp::of_halves(&kind, input, q_b, o, n_small + 2, rings.len(), tail, table)?;
                 // (a shared indexer's picks are the ones the latent attention before it made, of the same pick (its keys the lender's ring), in this stage)
                 if let (Some(p), Some((q, _))) = (op.lent.as_mut(), &lender) {
                     p.keys = q.keys;
@@ -8247,6 +8253,8 @@ mod tests {
             image_token: 19,
             deep: Vec::new(),
             place: crate::runtime::kinds::QWEN_IMAGE_PLACE,
+            mid: 256,
+            centred: false,
         });
         // (beside the Qwen-VL tower the same table: an image's tokens turn on it by their three positions, `Dyn::rope3`)
         let low_seen = dense(&seen, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));

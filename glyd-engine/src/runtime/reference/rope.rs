@@ -96,14 +96,15 @@ pub fn apply_bf16_table(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: u32)
 
 /// Rotates one head `x` to the three positions of M-RoPE (`pos`: the temporal one, the row's and the column's; `Rope::mrope`), each angle i by the one its
 /// section takes (`Rope::mrope_axis`), as transformers' `apply_interleaved_mrope` lays the angles out before their cos and sin (Qwen3-VL's rotary, which
-/// Cosmos3-Edge's text model keeps). A text token's three positions are one, and then this is `apply` at it.
-pub fn apply_mrope(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: [u32; 3]) {
-    turn(r, inv, af, x, |i| pos[r.mrope_axis(i)], |v| v)
+/// Cosmos3-Edge's text model keeps), or as Ling 3's do (`Rope::alternate`). A text token's three positions are one, and then this is `apply` at it. An
+/// image's may be below 0 (`kinds::VisionDesc::centred`).
+pub fn apply_mrope(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: [i32; 3]) {
+    turn_at(r, inv, af, x, |i| pos[r.mrope_axis(i)], |v| v)
 }
 
 /// `apply_mrope` in bf16 arithmetic, as `apply_bf16`.
-pub fn apply_mrope_bf16(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: [u32; 3]) {
-    turn(r, inv, af, x, |i| pos[r.mrope_axis(i)], super::bf16)
+pub fn apply_mrope_bf16(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: [i32; 3]) {
+    turn_at(r, inv, af, x, |i| pos[r.mrope_axis(i)], super::bf16)
 }
 
 /// The rotation of a head, angle i at the position `pos(i)`.
@@ -111,14 +112,24 @@ fn turn(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) -> u3
     turn_with(r, inv, af, x, pos, &rd, &rd)
 }
 
+/// `turn` at positions that may be below 0.
+fn turn_at(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) -> i32, rd: impl Fn(f32) -> f32) {
+    turned(r, inv, af, x, |i| pos(i) as f32, &rd, &rd)
+}
+
 /// `turn` with the cos and sin rounded by `rt` and each product and sum by `rd`.
 fn turn_with(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) -> u32, rt: impl Fn(f32) -> f32, rd: impl Fn(f32) -> f32) {
+    turned(r, inv, af, x, |i| pos(i) as f32, rt, rd)
+}
+
+/// `turn_with`, each position the f32 value the angle is made of.
+fn turned(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) -> f32, rt: impl Fn(f32) -> f32, rd: impl Fn(f32) -> f32) {
     let half = r.dim / 2;
     let cs: Vec<(f32, f32)> = inv
         .iter()
         .enumerate()
         .map(|(i, &f)| {
-            let a = pos(i) as f32 * f;
+            let a = pos(i) * f;
             (rt(((a as f64).lcos() as f32) * af), rt(((a as f64).lsin() as f32) * af))
         })
         .collect();
@@ -183,12 +194,39 @@ mod tests {
         for p in [0u32, 1, 2, 7, 100, 4095, 131_071] {
             let (mut plain, mut m) = (x.clone(), x.clone());
             apply(&r, &inv, af, &mut plain, p);
-            apply_mrope(&r, &inv, af, &mut m, [p; 3]);
+            apply_mrope(&r, &inv, af, &mut m, [p as i32; 3]);
             assert_eq!(plain.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), m.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "f32 at {p}");
             let (mut plain, mut m) = (x.clone(), x.clone());
             apply_bf16(&r, &inv, af, &mut plain, p);
-            apply_mrope_bf16(&r, &inv, af, &mut m, [p; 3]);
+            apply_mrope_bf16(&r, &inv, af, &mut m, [p as i32; 3]);
             assert_eq!(plain.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), m.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "bf16 at {p}");
+        }
+        // (Ling 3's sections, in interleaved pairs: angles 0, 2, ..., 22 turn by the row, 1, 3, ..., 23 by the column, 24 to 31 by the temporal position; a
+        // position below 0 turns the other way)
+        let ling = Rope { mrope: Some([8, 12, 12]), alternate: true, style: RopeStyle::Interleaved, ..Rope::plain(6e6, 64) };
+        let (li, la) = inv_freq(&ling);
+        let turned = |p: u32| {
+            let mut y = x[..64].to_vec();
+            apply(&ling, &li, la, &mut y, p);
+            y
+        };
+        let mut m = x[..64].to_vec();
+        apply_mrope(&ling, &li, la, &mut m, [5, 9, -2]);
+        let (t, h, w) = (turned(5), turned(9), turned(2));
+        for i in 0..32 {
+            let (a, b) = (2 * i, 2 * i + 1);
+            match i {
+                24.. => assert_eq!((m[a], m[b]), (t[a], t[b]), "angle {i}"),
+                _ if i % 2 == 0 => assert_eq!((m[a], m[b]), (h[a], h[b]), "angle {i}"),
+                // (the turn by -2 of a pair is the turn by 2 with its second value's sign changed before and after)
+                _ => {
+                    let mut y = x[..64].to_vec();
+                    y[b] = -y[b];
+                    apply(&ling, &li, la, &mut y, 2);
+                    assert_eq!((m[a], m[b]), (y[a], -y[b]), "angle {i}");
+                    assert_ne!((m[a], m[b]), (w[a], w[b]), "angle {i}");
+                }
+            }
         }
         // (an image's token: (5, 9, 2). Angles 1, 4, ..., 58 turn by the row, 2, 5, ..., 59 by the column, the rest by the temporal position)
         let (mut plain, mut m) = (x.clone(), x.clone());

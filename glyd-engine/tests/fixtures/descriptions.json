@@ -433,9 +433,9 @@
   },
   "headers/Intern-S2-Mobius.json": {
     "blocks": 80,
-    "tensors": 585,
-    "kinds": "c01a2efe000833d4",
-    "weights": "16a896a11f2b97e8",
+    "tensors": 918,
+    "kinds": "42ed2efacfb208df",
+    "weights": "22ace370a1eb436e",
     "plan": "8f8b5daa55e07888",
     "family": "Qwen35"
   },
@@ -497,17 +497,17 @@
   },
   "headers/Ling-3.2-air-yarn.json": {
     "blocks": 84,
-    "tensors": 127131,
-    "kinds": "8e1b488bcae01935",
-    "weights": "18dfad69171b7fdb",
+    "tensors": 127464,
+    "kinds": "7a084f756f087d8b",
+    "weights": "470494c092289928",
     "plan": "03d3237e670e8a1c",
     "family": "Ling"
   },
   "headers/Ling-3.2-air.json": {
     "blocks": 84,
-    "tensors": 127131,
-    "kinds": "8e1b488bcae01935",
-    "weights": "18dfad69171b7fdb",
+    "tensors": 127464,
+    "kinds": "7a084f756f087d8b",
+    "weights": "470494c092289928",
     "plan": "03d3237e670e8a1c",
     "family": "Ling"
   },

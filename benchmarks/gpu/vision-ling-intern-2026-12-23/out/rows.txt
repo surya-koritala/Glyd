@@ -1,0 +1,16 @@
+== ling shapes
+engine vs the release's class in f32: largest difference 1.299e-01 of the largest magnitude; cosine of the rows: smallest 0.980096, mean 0.998973
+engine vs the release's class in bf16: largest difference 6.269e-02 of the largest magnitude; cosine of the rows: smallest 0.970453, mean 0.999101
+the release's class: bf16 vs f32 (its noise floor): largest difference 1.435e-01 of the largest magnitude; cosine of the rows: smallest 0.977604, mean 0.999294
+== ling tall
+engine vs the release's class in f32: largest difference 1.332e-01 of the largest magnitude; cosine of the rows: smallest 0.900017, mean 0.996002
+engine vs the release's class in bf16: largest difference 1.682e-01 of the largest magnitude; cosine of the rows: smallest 0.877660, mean 0.996475
+the release's class: bf16 vs f32 (its noise floor): largest difference 2.174e-01 of the largest magnitude; cosine of the rows: smallest 0.785998, mean 0.994920
+== mobius shapes
+engine vs the release's class in f32: largest difference 5.581e-02 of the largest magnitude; cosine of the rows: smallest 0.992810, mean 0.999478
+engine vs the release's class in bf16: largest difference 7.165e-02 of the largest magnitude; cosine of the rows: smallest 0.985038, mean 0.999251
+the release's class: bf16 vs f32 (its noise floor): largest difference 1.077e-01 of the largest magnitude; cosine of the rows: smallest 0.991356, mean 0.999548
+== mobius tall
+engine vs the release's class in f32: largest difference 2.957e-01 of the largest magnitude; cosine of the rows: smallest 0.899838, mean 0.996402
+engine vs the release's class in bf16: largest difference 1.845e-01 of the largest magnitude; cosine of the rows: smallest 0.910653, mean 0.997667
+the release's class: bf16 vs f32 (its noise floor): largest difference 4.296e-01 of the largest magnitude; cosine of the rows: smallest 0.766051, mean 0.994378
