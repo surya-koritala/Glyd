@@ -31,7 +31,7 @@ glyd engine 0.36.1
   GPU library   none: the engine runs its own kernels
   cuBLAS        found (/usr/lib/libcublas.so.13): long prompts run through it
   backend CUDA  detected (driver CUDA 13.0), accepted
-  backend ROCm  not in this build (a development build with GLYD_HIP=1 runs AMD GPUs: ROADMAP V1)
+  backend ROCm  not in this build: the releases have kernels for NVIDIA's GPUs only so far (AMD's are built from source: docs/backends.md)
   backend Metal not detected (the Apple GPU's backend: a Mac's)
   backend CPU   built: a model of a described family runs whole on the CPU, the release's weights as stored, correct and slow (the default where no GPU is found; --device cpu where there is one)
   GPU budget    15.0 GiB free of 16.0 GiB (1.0 GiB used by other programs and the driver); the engine keeps 0.8 GiB and its work takes 1.2 GiB (3.0 GiB on the dynamic route): 13.0 GiB for the weights and the cache
@@ -194,7 +194,8 @@ model still loads.
 On Linux, the machine's links as a plan over several GPUs or machines goes by them: each GPU's PCIe link (its generation and lanes now), the
 memory node it hangs off where the machine has more than one, and the network cards with their rates and whether each carries RDMA. Read from the
 system's own listing, with no driver call. A note (not counted) when a GPU's link runs below what its slot and the card allow (`PCIe 3 x8 of
-PCIe 4 x16`): weights load and spill over that link, so reseat the card or move it to a full-width slot. The line is left out where the
+PCIe 4 x16`): weights load and spill over that link, so reseat the card or move it to a full-width slot; on a rented or virtual machine the link is its
+host's. The line is left out where the
 system lists none (a container without `/sys`, macOS, Windows); a card whose rate the driver does not say reads `rate not said`.
 
 With two GPUs or more it also says how each two of them meet: `directly` where the driver lets each use the other's memory, else
