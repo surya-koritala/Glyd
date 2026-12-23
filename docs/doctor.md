@@ -68,8 +68,8 @@ runs. With several GPUs it is the one with the most free memory.
 
 Where there is no GPU at all (no NVIDIA driver is loaded, or it shows no GPU: a machine without one) the line says
 `none found:` and that models run on the CPU backend here: a note, not counted, since `glyd run` and `glyd serve` work there
-(correct and slow; see `backend CPU`). On a Mac the line is a note too: it names the Apple GPU, says that models of dense
-attention and MLP blocks run on it (the Metal backend) and the other kinds on the CPU backend; there is nothing to install. A problem (counted) when the line says `none usable:` and the reason: a driver that is
+(correct and slow; see `backend CPU`). On a Mac the line is a note too: it names the Apple GPU, says that dense
+models and plain mixtures of experts run on it (the Metal backend) and the other kinds on the CPU backend; there is nothing to install. A problem (counted) when the line says `none usable:` and the reason: a driver that is
 there and fails to read the GPU. Fix: check `nvidia-smi`; install a current NVIDIA driver; in a container give it the GPU
 (`--gpus all`); an empty `CUDA_VISIBLE_DEVICES` hides every GPU.
 
@@ -133,8 +133,7 @@ NVIDIA GPU is here. A note, not counted.
 
 ## backend Metal (`backend-metal`)
 
-Apple GPUs, on which the engine runs models of dense attention and MLP blocks at the lossless level (correct first, not tuned
-yet). On a Mac the line says detected, with the GPU's name and its working-set limit (the
+Apple GPUs, on which the engine runs dense models and plain mixtures of experts at penguin, kestrel, linnet and wren. On a Mac the line says detected, with the GPU's name and its working-set limit (the
 memory Metal recommends a program keep on the GPU, `recommendedMaxWorkingSetSize`; `sudo sysctl iogpu.wired_limit_mb=N` raises it
 until the next restart), and what the backend runs; the GPU line names the GPU and its unified memory too. Elsewhere, not
 detected. A note, not counted.

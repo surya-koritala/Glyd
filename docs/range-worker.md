@@ -314,7 +314,7 @@ On macOS the worker runs its stage on the Apple GPU with the Metal backend (the 
 nothing on the command line changes. What differs from a stage on an NVIDIA GPU:
 
 - The models it takes are the ones the Metal backend runs whole (dense attention and SwiGLU MLP blocks, and blocks of
-  experts from a save's packs); another is refused at start, before a weight is read, in the backend's words.
+  experts, a release's own or a save's packs); another is refused at start, before a weight is read, in the backend's words.
 - The weights: a release's own tensors (bf16 as stored: the lossless level as `glyd run` holds it on Metal), or a save's
   packs at its level (a glyd-v7 directory: penguin, kestrel, linnet, wren). A release with a lossy level asked as it loads
   (`MODEL:kestrel` of a release) is refused: save it at that level first (`glyd-engine pack MODEL OUT --layout i6`).

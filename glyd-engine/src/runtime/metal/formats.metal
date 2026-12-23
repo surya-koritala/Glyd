@@ -184,6 +184,14 @@ inline void gq_twelve(GqPack p, ulong step, uint l, thread uint* out) {
     for (uint i = 0; i < 32; i++) out[i] = (high[i] << 8) | uint(low[(i / 16) * 512 + 16 * l + i % 16]);
 }
 
+// Lane l's weight i (its bf16 word) of step `step` of a pack in a block layout.
+inline uint gq_weight(uint fmt, GqPack p, ulong step, uint l, uint i) {
+    uint bits = fmt == GQ_INT6 ? 6 : (fmt == GQ_INT5 ? 5 : (fmt == GQ_INT3 ? 3 : 4));
+    uint sb = bits == 6 ? 768 : (bits == 5 ? 640 : (bits == 3 ? 384 : 512));
+    uint u = gq_code(bits, (device const uint*)(p.data + step * sb), l, i), s = gq_scale((device const ushort*)p.aux, step, l, i);
+    return gq_round(fmt == GQ_INT4H ? float(int(u) - 8) * gq_int4h_scale(s, p.w0) : float(int(u) - int(1u << (bits - 1))) * gq_bf(s));
+}
+
 // Lane l's 32 weights (bf16 words) of step `step` of a pack in format `fmt`.
 inline void gq_step(uint fmt, GqPack p, ulong step, uint l, thread uint* out) {
     if (fmt == GQ_TIERED || fmt == GQ_COMPACT) {
@@ -191,15 +199,7 @@ inline void gq_step(uint fmt, GqPack p, ulong step, uint l, thread uint* out) {
     } else if (fmt == GQ_TWELVE) {
         gq_twelve(p, step, l, out);
     } else {
-        uint bits = fmt == GQ_INT6 ? 6 : (fmt == GQ_INT5 ? 5 : (fmt == GQ_INT3 ? 3 : 4));
-        uint sb = bits == 6 ? 768 : (bits == 5 ? 640 : (bits == 3 ? 384 : 512));
-        device const uint* w = (device const uint*)(p.data + step * sb);
-        device const ushort* blocks = (device const ushort*)p.aux;
-        for (uint i = 0; i < 32; i++) {
-            uint u = gq_code(bits, w, l, i), s = gq_scale(blocks, step, l, i);
-            float v = fmt == GQ_INT4H ? float(int(u) - 8) * gq_int4h_scale(s, p.w0) : float(int(u) - int(1u << (bits - 1))) * gq_bf(s);
-            out[i] = gq_round(v);
-        }
+        for (uint i = 0; i < 32; i++) out[i] = gq_weight(fmt, p, step, l, i);
     }
 }
 
@@ -217,6 +217,20 @@ kernel void gq_unpack(device const uchar* data [[buffer(0)]], device const uchar
         uint2 at = gq_place(l, i);
         out[(ulong)(64 * rb + at.x) * K + 16 * k + at.y] = ushort(v[i]);
     }
+}
+
+// The embedding's rows of T tokens from a pack W [V, K] in a block layout (`fmt`): x[t, k] = W[token[t], k] times `scale` (a token past the last row
+// reads the last: the host refuses it first). Groups (K / 32, T): a group the 32 columns of two steps, each lane the weight at its column (`gq_place`'s
+// place read the other way).
+kernel void gq_embed(device const uint* token [[buffer(0)]], device const uchar* data [[buffer(1)]], device const uchar* aux [[buffer(2)]],
+                     device float* x [[buffer(3)]], constant uint& K [[buffer(4)]], constant uint& V [[buffer(5)]], constant uint& fmt [[buffer(6)]],
+                     constant uint& w0 [[buffer(7)]], constant float& scale [[buffer(8)]], uint3 g [[threadgroup_position_in_grid]],
+                     uint l [[thread_index_in_simdgroup]]) {
+    GqPack p = {data, aux, nullptr, 0, w0, 0, 0};
+    uint row = min(token[g.y], V - 1), r = row % 64, c = l % 16;
+    ulong step = (ulong)(row / 64) * (K / 16) + 2 * g.x + l / 16;
+    uint lane = 4 * (r % 8) + (c % 8) / 2, i = 4 * (r / 8) + 2 * (c / 8) + c % 2;
+    x[(ulong)g.y * K + 32 * g.x + l] = gq_bf(gq_weight(fmt, p, step, lane, i)) * scale;
 }
 
 // The tokens a group of gq_product takes at once.
@@ -397,6 +411,19 @@ inline void gq_affine_codes(device const uint* c, uint bits, thread float* q) {
         if (sh + bits > 32) v |= c[(b >> 5) + 1] << (32 - sh);
         q[i] = float(v & mask);
     }
+}
+
+// The embedding's rows of T tokens from a matrix W [V, K] in MLX's layout: x[t, k] = W[token[t], k] times `scale` (a token past the last row reads the
+// last). Groups (K / 32, T).
+kernel void gq_affine_embed(device const uint* token [[buffer(0)]], device const uint* codes [[buffer(1)]], device const uchar* scales [[buffer(2)]],
+                            device const uchar* biases [[buffer(3)]], device float* x [[buffer(4)]], constant uint& K [[buffer(5)]],
+                            constant uint& V [[buffer(6)]], constant uint& bits [[buffer(7)]], constant uint& group [[buffer(8)]],
+                            constant uint& dt [[buffer(9)]], constant float& scale [[buffer(10)]], uint3 g [[threadgroup_position_in_grid]],
+                            uint l [[thread_index_in_simdgroup]]) {
+    ulong row = min(token[g.y], V - 1), run = row * (K / group) + 32 * g.x / group;
+    float q[32];
+    gq_affine_codes(codes + (row * (K / 32) + g.x) * bits, bits, q);
+    x[(ulong)g.y * K + 32 * g.x + l] = (gq_float(scales, dt, run) * q[l] + gq_float(biases, dt, run)) * scale;
 }
 
 // y[t, o] = sum_k x[t, k] W[o, k] for a matrix W [O, K] in MLX's layout: x [T, K] f32, y [T, O] f32. Groups (O, ceil(T / 8)): a SIMD group a row for up

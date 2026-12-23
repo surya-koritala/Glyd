@@ -7,19 +7,19 @@
 //!
 //! Like the CPU backend it is a scheduler's step of a sequence a slot (`ModelStep` in slot mode) and the `Gen` of `run`'s one answer: each slot has its own
 //! keys and values for the whole context, made the first time the slot is used.
-use super::gpu::{AttnShape, Buf, Gpu, Pass};
-use super::quant::{AfMat, QMat};
+use super::gpu::{cache_rows, AttnShape, Buf, Gpu, HeadRule, Pass};
+use super::quant::AfMat;
 use super::saved::Lin;
 use super::seam::Mat;
 use crate::ffi::{err, Error, Result};
 use crate::runtime::config::{eos_ids, ModelConfig};
 use crate::runtime::describe::Described;
 use crate::runtime::kinds::{
-    Act, Attn, Body, Ffn, Mixer, Mlp, ModelDesc, Moe, Norm, NormKind, NormWeight, Residual, Rope, RopeScaling, RopeStyle, RouterScore,
+    Act, Attn, Body, Ffn, Mixer, Mlp, ModelDesc, Moe, Norm, NormKind, NormWeight, Residual, Rope, RopeScaling, RopeStyle, Rounding, RouterScore,
 };
 use crate::runtime::reference::model::{Logits, Tensors};
 use crate::runtime::reference::Params;
-use crate::sched::{Finish, ModelStep, Reply, Row, Sample};
+use crate::sched::{Finish, Launched, ModelStep, PrefillJob, Reply, Row, Sample, Samples};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -114,18 +114,18 @@ enum Layer {
     },
 }
 
-/// A layer's experts on the GPU, every expert of a matrix end to end: a save's packs (the gate's and up's rows in one), or an MLX checkpoint's three stacks
-/// as its file stores them.
+/// A layer's experts on the GPU, every expert of a matrix end to end: each expert's gate rows then its up's in one matrix (a save's packs joined, or a
+/// release's 16-bit tensors), or an MLX checkpoint's three stacks as its file stores them.
 enum Experts {
-    Packs { gate_up: Arc<QMat>, down: Arc<QMat> },
+    Joined { gate_up: Lin, down: Lin },
     Affine { gate: AfMat, up: AfMat, down: AfMat },
 }
 
 impl Experts {
     /// An expert's inner width, its matrices held to `e` experts on `d`; or why they are not.
     fn inter(&self, e: usize, d: usize) -> Result<usize> {
-        let (rows, cols, down, inter, whole) = match self {
-            Experts::Packs { gate_up, down } => (gate_up.rows, gate_up.cols, down, gate_up.rows / e / 2, 64),
+        let (gate_up, down) = match self {
+            Experts::Joined { gate_up, down } => (gate_up, down),
             Experts::Affine { gate, up, down } => {
                 let inter = gate.rows / e;
                 let ok = inter > 0 && [gate, up].iter().all(|m| m.rows == e * inter && m.cols == d) && down.rows == e * d && down.cols == inter;
@@ -138,10 +138,14 @@ impl Experts {
                 };
             }
         };
-        if cols != d || down.cols != inter || down.rows != e * d || inter == 0 || inter % whole != 0 {
+        let inter = gate_up.rows() / e / 2;
+        if inter == 0 || gate_up.rows() != 2 * e * inter || gate_up.cols() != d || down.rows() != e * d || down.cols() != inter {
             return err(format!(
-                "experts of [{rows}, {cols}] and [{}, {}] for {e} experts on {d}: each [2 inter, {d}] and [{d}, inter], inter whole row blocks of 64",
-                down.rows, down.cols
+                "experts of [{}, {}] and [{}, {}] for {e} experts on {d}: each [2 inter, {d}] and [{d}, inter]",
+                gate_up.rows(),
+                gate_up.cols(),
+                down.rows(),
+                down.cols()
             ));
         }
         Ok(inter)
@@ -150,14 +154,14 @@ impl Experts {
     /// The weights of every expert, and the bytes they hold.
     fn weights(&self) -> usize {
         match self {
-            Experts::Packs { gate_up, down } => gate_up.rows * gate_up.cols + down.rows * down.cols,
+            Experts::Joined { gate_up, down } => gate_up.weights() + down.weights(),
             Experts::Affine { gate, up, down } => [gate, up, down].iter().map(|m| m.rows * m.cols).sum(),
         }
     }
 
     fn bytes(&self) -> usize {
         match self {
-            Experts::Packs { gate_up, down } => gate_up.bytes() + down.bytes(),
+            Experts::Joined { gate_up, down } => gate_up.bytes() + down.bytes(),
             Experts::Affine { gate, up, down } => gate.bytes() + up.bytes() + down.bytes(),
         }
     }
@@ -166,7 +170,7 @@ impl Experts {
     #[allow(clippy::too_many_arguments)]
     fn gate_up(&self, p: &mut Pass, x: &Buf, ids: &Buf, y: &Buf, pairs: usize, topk: usize, e: usize, inter: usize) -> Result<()> {
         match self {
-            Experts::Packs { gate_up, .. } => gate_up.gather(p, x, ids, y, pairs, topk, e),
+            Experts::Joined { gate_up, .. } => gate_up.gather(p, x, ids, y, pairs, topk, e),
             Experts::Affine { gate, up, .. } => {
                 gate.gather(p, x, ids, y, pairs, topk, e, (2 * inter, 0))?;
                 up.gather(p, x, ids, y, pairs, topk, e, (2 * inter, inter))
@@ -178,63 +182,30 @@ impl Experts {
     #[allow(clippy::too_many_arguments)]
     fn down(&self, p: &mut Pass, x: &Buf, ids: &Buf, y: &Buf, pairs: usize, e: usize, d: usize) -> Result<()> {
         match self {
-            Experts::Packs { down, .. } => down.gather(p, x, ids, y, pairs, 1, e),
+            Experts::Joined { down, .. } => down.gather(p, x, ids, y, pairs, 1, e),
             Experts::Affine { down, .. } => down.gather(p, x, ids, y, pairs, 1, e, (d, 0)),
         }
     }
 }
 
-/// The name `MetalModel::affine_packs` gives every expert's `first`, the first expert's tensor of a matrix, in one stack.
+/// The name of the stack that holds every expert's rows of a matrix, `first` the first expert's tensor of it (`MetalModel::affine_packs`, `places`).
 fn every_expert(first: &str) -> String {
     format!("{first}[every expert]")
 }
 
-/// The embedding on the GPU, its rows read by the CPU from the memory both share: a dense matrix, or an MLX checkpoint's as its file stores it.
-enum Embed {
-    Dense(Mat),
-    Affine(AfMat),
-}
-
-impl Embed {
-    fn rows(&self) -> usize {
-        match self {
-            Embed::Dense(m) => m.rows,
-            Embed::Affine(m) => m.rows,
-        }
+/// Where a save's packs of an expert's matrix go (`saved::packs_of`): the stack of every expert's (`every_expert`), and the expert's place in it, by the
+/// name of the first tensor the pack holds.
+fn places(d: &Described) -> super::saved::Places {
+    let experts = d.blocks.iter().flatten().filter_map(|(_, s)| match s {
+        crate::runtime::describe::Source::Experts(v) => Some(v),
+        _ => None,
+    });
+    let mut out = super::saved::Places::new();
+    for v in experts {
+        let Some(stack) = v.first().and_then(|e| e.first()).map(|n| every_expert(n)) else { continue };
+        out.extend(v.iter().enumerate().filter_map(|(e, of)| Some((of.first()?.clone(), (stack.clone(), e)))));
     }
-
-    fn weights(&self) -> usize {
-        match self {
-            Embed::Dense(m) => m.rows * m.cols,
-            Embed::Affine(m) => m.rows * m.cols,
-        }
-    }
-
-    fn bytes(&self) -> usize {
-        match self {
-            Embed::Dense(m) => m.bytes(),
-            Embed::Affine(m) => m.bytes(),
-        }
-    }
-
-    /// Row `r`'s `d` values, each times `scale`, at the end of `x`.
-    fn row(&self, r: usize, d: usize, scale: f32, x: &mut Vec<f32>) -> Result<()> {
-        let at = r * d;
-        match self {
-            Embed::Dense(e) if e.bf16 => x.extend(e.buf.read::<u16>()[at..at + d].iter().map(|&h| f32::from_bits((h as u32) << 16) * scale)),
-            Embed::Dense(e) => x.extend(e.buf.read::<f32>()[at..at + d].iter().map(|&v| v * scale)),
-            Embed::Affine(m) => x.extend(m.row(r)?.iter().map(|&v| v * scale)),
-        }
-        Ok(())
-    }
-
-    /// The tied head's product (`Mat::product`).
-    fn product(&self, p: &mut Pass, x: &Buf, y: &Buf, tokens: usize) -> Result<()> {
-        match self {
-            Embed::Dense(m) => m.product(p, x, y, tokens),
-            Embed::Affine(m) => m.product(p, x, y, tokens),
-        }
-    }
+    out
 }
 
 /// The scratch buffers of a pass of up to `rows` tokens.
@@ -249,9 +220,8 @@ struct Scratch {
     o: Buf,
     g: Buf,
     u: Buf,
-    pos: Buf,
+    /// The final norm of the rows whose logits are asked.
     last: Buf,
-    logits: Buf,
     /// A mixture of experts': the router's logits [rows, E], the choice [rows, k] and its weights, the gathered rows' first products [rows k, 2 inter], their
     /// activation [rows k, inter], the experts' outputs [rows k, hidden], the shared expert's [rows, hidden].
     moe: Option<MoeScratch>,
@@ -267,11 +237,56 @@ struct MoeScratch {
     sh: Buf,
 }
 
-/// Whose tokens a pass runs: one sequence's (its slot, the position of the first), or a token each of several (each row's slot and position).
-#[derive(Clone, Copy)]
-enum Who<'a> {
-    One(usize, usize),
-    Each(&'a [(usize, usize)]),
+/// A run of a pass's batch: `len` tokens of the sequence in `slot`, the first at its position `start` (a decode row is a run of one token, a prompt's chunk
+/// one of its tokens). A pass's runs are of different slots.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    slot: usize,
+    start: usize,
+    len: usize,
+}
+
+/// What the host writes for a pass and reads after it. There are two (`FLIGHTS`), so that the host makes the next pass ready while the GPU runs one.
+struct Flight {
+    /// Each token of the batch, its position, and the head row of the pass before that chose it (`NOT_AFTER`: the host wrote it).
+    token: Buf,
+    pos: Buf,
+    after: Buf,
+    /// The head's products of the rows asked, and the largest logit of each as the GPU found it (`Pass::largest`): the token, the logit.
+    logits: Buf,
+    chosen: Buf,
+    largest: Buf,
+    /// The rows asked of the head.
+    heads: usize,
+    /// The pass while it is not waited for, and how long it is waited for at most.
+    pass: Option<(super::gpu::Flying, std::time::Duration)>,
+    /// What `finish` gives of a scheduler's step: its decode rows, and whether each of its prompt chunks is its prompt's last.
+    asked: (usize, Vec<bool>),
+}
+
+/// The most prompt tokens of a pass that also writes.
+const BESIDE: usize = 128;
+/// The passes in flight at once: one runs while the next is made ready.
+const FLIGHTS: usize = 2;
+/// `Flight::after` of a token the host wrote.
+const NOT_AFTER: u32 = u32::MAX;
+
+impl Flight {
+    /// Of passes of up to `rows` tokens, `heads` of them asked for logits of `width` entries.
+    fn new(gpu: &Gpu, rows: usize, heads: usize, width: usize) -> Result<Flight> {
+        let f = |n: usize| gpu.buffer(4 * n.max(1));
+        Ok(Flight {
+            token: f(rows)?,
+            pos: f(rows)?,
+            after: f(rows)?,
+            logits: f(heads * width)?,
+            chosen: f(heads)?,
+            largest: f(heads)?,
+            heads: 0,
+            pass: None,
+            asked: (0, Vec::new()),
+        })
+    }
 }
 
 /// A slot's sequence: its keys and values (one pair of buffers an attention block a time it runs, the whole context's rows), its next position.
@@ -357,7 +372,7 @@ pub struct MetalModel {
     /// The model's layer of each block held (a whole model's: the block's own number).
     layer_of: Vec<usize>,
     /// The embedding: the first stage's, or the last's where the head is tied to it; None on another stage.
-    embed: Option<Embed>,
+    embed: Option<Lin>,
     /// The final norm and the head's own scale, cap and correction: the last stage's.
     final_norm: Option<NormW>,
     head: Option<Lin>,
@@ -367,7 +382,10 @@ pub struct MetalModel {
     chunk: usize,
     seqs: Vec<Seq>,
     scratch: Scratch,
-    rows: Vec<Vec<f32>>,
+    /// The passes' own buffers (`Flight`), the one the next pass takes, and the last one waited for (`ModelStep::logits` reads its rows).
+    flights: Vec<Flight>,
+    next: usize,
+    landed: usize,
     /// A pass that failed or did not end by its deadline: its kernels may still write the scratch and the caches, which no later pass may then use.
     broken: Option<String>,
     /// What a pass costs: the chunk was sized from it, and each pass is waited for its deadline (`PassCost`).
@@ -532,17 +550,14 @@ fn attn_ok(a: &Attn) -> Result<()> {
     Ok(())
 }
 
-/// The stack whose rows `members` are, each `STACK[r0..r1]` in order from row 0 with no gap (a save's experts of a layer): its name, or None.
-fn stack_of<'a>(members: impl Iterator<Item = &'a String>) -> Option<String> {
-    let (mut stack, mut at) = (None::<&str>, 0usize);
-    for m in members {
-        let (s, r0, r1) = crate::weights::member_rows(m)?;
-        if stack.is_some_and(|x| x != s) || r0 != at || r1 <= r0 {
-            return None;
-        }
-        (stack, at) = (Some(s), r1);
+/// The names in `packed` of the stacks that hold every expert's matrices, `first` the first expert's tensors: one where a pack holds all of an expert's
+/// tensors (a save's), one a tensor where each matrix has a stack of its own (an MLX checkpoint's); None where they are held in none.
+fn stacks_of(packed: &std::collections::HashMap<String, Lin>, first: &[String]) -> Option<Vec<String>> {
+    let names: Vec<String> = first.iter().map(|n| every_expert(n)).collect();
+    match packed.get(names.first()?) {
+        Some(Lin::Packed { .. }) => Some(names[..1].to_vec()),
+        _ => names.iter().all(|n| packed.contains_key(n)).then_some(names),
     }
-    stack.map(str::to_string)
 }
 
 fn mode_of(n: &Norm) -> u32 {
@@ -588,7 +603,7 @@ impl MetalModel {
         let keep = keeps(&d, &cut).map_err(what)?;
         let (packed, layouts) = match held {
             Weights::Release => (std::collections::HashMap::new(), Vec::new()),
-            Weights::Saved => super::saved::packs_of(&gpu, dir, &ck, &|n| keep(n)).map_err(what)?,
+            Weights::Saved => super::saved::packs_of(&gpu, dir, &ck, &places(&d), &|n| keep(n)).map_err(what)?,
             Weights::Penguin => Self::penguin_packs(&gpu, &d, &src, &|n| keep(n)).map_err(|e| e.context(&label))?,
         };
         let mut m = Self::from_parts_cut(gpu, &d, &src, packed, ctx, cut).map_err(what)?;
@@ -597,9 +612,8 @@ impl MetalModel {
     }
 
     /// The save in `dir` (a glyd-v7 directory: a lossy level's, kestrel's, linnet's or wren's, or penguin's) on the Apple GPU, its packs kept as they are
-    /// saved and multiplied by the kernels of Glyd's formats (`quant`); the tensors saved as they are (norms) read as a release's. A packed embedding is
-    /// decoded once on the GPU (`QMat::unpack`, the CPU's bits) and its rows read as bf16 ones. Returns the model and the layouts of its packs, with
-    /// how many of each.
+    /// saved and multiplied by the kernels of Glyd's formats (`quant`); the tensors saved as they are (norms) read as a release's. Returns the model and
+    /// the layouts of its packs, with how many of each.
     pub fn load_saved(gpu: Arc<Gpu>, dir: &Path, c: &ModelConfig, ctx: usize) -> Result<(MetalModel, Vec<(String, usize)>)> {
         Self::load_cut(gpu, dir, c, ctx, Weights::Saved, None)
     }
@@ -765,22 +779,14 @@ impl MetalModel {
         let embed = match cut.first || (cut.last && d.head.is_none()) {
             false => None,
             true => Some(match take(&mut packed, &d.embed, None, dm)? {
-                Some(Lin::Affine(m)) if m.rows >= desc.vocab => Embed::Affine(m),
-                Some(Lin::Packed { m, row0: 0, rows }) if rows == m.rows && rows >= desc.vocab => {
-                    // (decoded once on the GPU, the CPU's bits, and held as a release's bf16 rows)
-                    let buf = gpu.buffer(2 * m.rows * m.cols)?;
-                    let mut p = gpu.pass()?;
-                    m.unpack(&mut p, &buf)?;
-                    p.wait()?;
-                    Embed::Dense(Mat { buf, rows: m.rows, cols: m.cols, bf16: true })
-                }
-                Some(_) => return err(format!("{}: a pack of the embedding that is not its own rows", d.embed)),
+                Some(l) if l.rows() < desc.vocab => return err(format!("{}: a pack of {} rows for a vocabulary of {}", d.embed, l.rows(), desc.vocab)),
+                Some(l) => l.as_embedding(&gpu).map_err(|e| e.context(&d.embed))?,
                 None => {
                     let (es, ev) = get(&d.embed)?;
                     if es.len() != 2 || es[1] != dm || es[0] < desc.vocab {
                         return err(format!("{}: {es:?}, not [{}, {dm}]", d.embed, desc.vocab));
                     }
-                    Embed::Dense(Mat::new(&gpu, es[0], dm, &ev)?)
+                    Lin::Dense(Mat::new(&gpu, es[0], dm, &ev)?)
                 }
             }),
         };
@@ -834,16 +840,9 @@ impl MetalModel {
                     crate::runtime::describe::Source::Tensor(n) if packed.contains_key(n) => {
                         lins.insert(role.as_str(), n.clone());
                     }
-                    // (a save's experts: each expert's rows of the stack a member `STACK[r0..r1]`, which `saved::packs` joined into one pack of the stack)
-                    crate::runtime::describe::Source::Experts(v) if stack_of(v.iter().flatten()).is_some_and(|n| packed.contains_key(&n)) => {
-                        lins.insert(role.as_str(), stack_of(v.iter().flatten()).unwrap_or_default());
-                    }
-                    crate::runtime::describe::Source::Rows(v) if stack_of(v.iter()).is_some_and(|n| packed.contains_key(&n)) => {
-                        lins.insert(role.as_str(), stack_of(v.iter()).unwrap_or_default());
-                    }
-                    // (an MLX checkpoint's experts, each matrix of theirs joined into one stack: `affine_packs`)
-                    crate::runtime::describe::Source::Experts(v)
-                        if v.first().is_some_and(|e| !e.is_empty() && e.iter().all(|n| packed.contains_key(&every_expert(n)))) => {}
+                    // (experts held as stacks: a save's packs, the gate's and up's rows in one (`places`), or an MLX checkpoint's, a stack a matrix
+                    // (`affine_packs`); taken below. Any others are read as tensors)
+                    crate::runtime::describe::Source::Experts(v) if v.first().is_some_and(|e| stacks_of(&packed, e).is_some()) => {}
                     crate::runtime::describe::Source::RowsOf(n, ranges) if packed.contains_key(n) => {
                         let (Some(Lin::Packed { m, row0, rows }), [(a, b)]) = (packed.get(n), &ranges[..]) else {
                             return err(format!("{n}: rows of a pack in one range"));
@@ -858,39 +857,36 @@ impl MetalModel {
                     }
                 }
             }
-            let inter = match lins.get("gate").and_then(|n| packed.get(n)) {
-                Some(l) => l.rows(),
-                None => p.get("gate").map_or(0, |(s, _): &(Vec<usize>, Vec<f32>)| s.iter().product::<usize>() / dm),
+            // (an MLP's inner width, its own or a shared expert's: its gate's rows, in whichever form it is held)
+            let width = |role: &str| -> usize {
+                let pack = parts.get(role).or_else(|| packed.get(lins.get(role)?)).map(Lin::rows);
+                pack.or_else(|| p.get(role).map(|(s, _)| s.iter().product::<usize>() / dm)).unwrap_or(0)
             };
-            // (a mixture of experts' experts from a save's packs, every expert of a matrix one pack on the GPU: `saved::packs`; its shared expert's width)
+            let (inter, si) = (width("gate"), width("shared_gate"));
             let mut experts_held = None;
             if let Body::Ffn(Ffn::Moe(m)) = &b.body {
-                let e = m.experts;
-                // (an MLX checkpoint's: the gate's, up's and down's stacks)
-                let mut stack = |role: &str, at: usize| -> Option<AfMat> {
-                    let v = roles.iter().find_map(|(r, s)| match s {
-                        crate::runtime::describe::Source::Experts(v) if r.as_str() == role => v.first()?.get(at),
+                let mut held = |role: &str, p: &mut std::collections::HashMap<&str, (Vec<usize>, Vec<f32>)>| -> Result<Vec<Lin>> {
+                    let first = roles.iter().find_map(|(r, s)| match s {
+                        crate::runtime::describe::Source::Experts(v) if r.as_str() == role => v.first(),
                         _ => None,
-                    })?;
-                    match packed.remove(&every_expert(v)) {
-                        Some(Lin::Affine(m)) => Some(m),
-                        _ => None,
+                    });
+                    if let Some(names) = first.and_then(|e| stacks_of(&packed, e)) {
+                        return Ok(names.iter().filter_map(|n| packed.remove(n)).collect());
+                    }
+                    // (as the release stores them, 16-bit: [experts, rows, columns])
+                    let (s, v) = p.remove(role).ok_or_else(|| Error(format!("no weight for role {role}")))?;
+                    match s[..] {
+                        [e, rows, cols] if e == m.experts => Ok(vec![Lin::Dense(Mat::new(&gpu, e * rows, cols, &v)?)]),
+                        _ => err(format!("{role}: {s:?}, where the matrices of {} experts are stacked", m.experts)),
                     }
                 };
-                let affine = (stack("experts_gate_up", 0), stack("experts_gate_up", 1), stack("experts_down", 0));
-                let mut whole = |role: &str| -> Result<Arc<QMat>> {
-                    match lins.get(role).and_then(|n| packed.remove(n)) {
-                        Some(Lin::Packed { m, row0: 0, rows }) if rows == m.rows && rows % e == 0 => Ok(m),
-                        Some(_) => err(format!("{role}: a pack that is not every expert's rows")),
-                        None => err(format!("{role}: the Metal backend runs experts from a save's packs (a lossy level), not as stored")),
-                    }
-                };
-                experts_held = Some(match affine {
-                    (Some(gate), Some(up), Some(down)) => Experts::Affine { gate, up, down },
-                    _ => Experts::Packs { gate_up: whole("experts_gate_up")?, down: whole("experts_down")? },
+                let (mut gate_up, mut down) = (held("experts_gate_up", &mut p)?, held("experts_down", &mut p)?);
+                experts_held = Some(match (gate_up.pop(), gate_up.pop(), down.pop()) {
+                    (Some(gate_up), None, Some(down)) => Experts::Joined { gate_up, down },
+                    (Some(Lin::Affine(up)), Some(Lin::Affine(gate)), Some(Lin::Affine(down))) => Experts::Affine { gate, up, down },
+                    _ => return err("experts whose gate, up and down are not held in one form"),
                 });
             }
-            let si = parts.get("shared_gate").map(Lin::rows).or_else(|| p.get("shared_gate").map(|(s, _)| s[0])).unwrap_or(0);
             let mut mat = |p: &mut std::collections::HashMap<&str, (Vec<usize>, Vec<f32>)>, role: &str, rows: usize, cols: usize| -> Result<Lin> {
                 if let Some(l) = parts.remove(role) {
                     if l.rows() != rows || l.cols() != cols {
@@ -972,9 +968,9 @@ impl MetalModel {
         // context whose one-token pass is too long)
         // (the head's weights where the stage is the last: its own, or the tied embedding's)
         let head_w = match (cut.last, &head, &embed) {
-            (false, _, _) => 0,
-            (true, Some(h), _) => h.rows() * h.cols(),
-            (true, None, e) => e.as_ref().map_or(0, Embed::weights),
+            (false, _, _) => 0.0,
+            (true, Some(h), _) => h.work(),
+            (true, None, e) => e.as_ref().map_or(0.0, Lin::work),
         };
         let run: Vec<Step> = match &d.looped {
             None => (0..layers.len()).map(|layer| Step { layer, renorm: false }).collect(),
@@ -985,14 +981,8 @@ impl MetalModel {
         };
         let cost = Self::cost_of(run.iter().map(|s| &layers[s.layer]), head_w);
         let chunk = cost.chunk(ctx.max(1), CHUNK.min(ctx.max(1)))?;
-        // (the logits' buffer holds every row the head's product writes: an own dense head is cut to the vocabulary's rows above; a packed head writes its
-        // pack's rows, a tied head the embedding's; only the vocabulary's are read. A stage that is not the last has no head)
-        let head_rows = match cut.last {
-            true => head.as_ref().map_or(embed.as_ref().map_or(0, Embed::rows), Lin::rows),
-            false => 0,
-        };
-        let scratch = Self::scratch(&gpu, &desc, &layers, chunk, head_rows, cut.last)?;
-        Ok(MetalModel {
+        let scratch = Self::scratch(&gpu, &desc, &layers, chunk, HEAD_ROWS)?;
+        let mut m = MetalModel {
             gpu,
             desc,
             cut,
@@ -1008,25 +998,42 @@ impl MetalModel {
             chunk,
             seqs: vec![Seq::default()],
             scratch,
-            rows: Vec::new(),
+            flights: Vec::new(),
+            next: 0,
+            landed: 0,
             broken: None,
             cost,
-        })
+        };
+        m.flights = m.flights_of(chunk, HEAD_ROWS)?;
+        Ok(m)
+    }
+
+    /// The entries of a row of the head's product: an own dense head is cut to the vocabulary's rows; a packed head writes its pack's rows and a tied one the
+    /// embedding's, of which only the vocabulary's are read. A stage that is not the last has no head.
+    fn head_width(&self) -> usize {
+        match self.cut.last {
+            true => self.head.as_ref().or(self.embed.as_ref()).map_or(0, Lin::rows),
+            false => 0,
+        }
+    }
+
+    fn flights_of(&self, rows: usize, heads: usize) -> Result<Vec<Flight>> {
+        (0..FLIGHTS).map(|_| Flight::new(&self.gpu, rows, heads, self.head_width())).collect()
     }
 
     /// What a pass of these layers (in the order they run) costs (`PassCost`): every matrix a token's products read (of experts, the chosen ones' share) and the head's
     /// `head` weights; each attention's query width and window.
-    fn cost_of<'a>(layers: impl Iterator<Item = &'a Layer>, head: usize) -> super::PassCost {
-        let lin = |l: &Lin| (l.rows() * l.cols()) as f64;
-        let mut c = super::PassCost { params: head as f64, attn: Vec::new() };
+    fn cost_of<'a>(layers: impl Iterator<Item = &'a Layer>, head: f64) -> super::PassCost {
+        let lin = Lin::work;
+        let mut c = super::PassCost { params: head, attn: Vec::new() };
         for l in layers {
             match l {
                 Layer::Attn { q, k, v, o, heads, hd, vd, window, .. } => {
                     c.params += lin(q) + lin(k) + lin(v) + lin(o);
-                    c.attn.push(((heads * hd.max(vd)) as f64, *window as usize));
+                    c.attn.push((super::PassCost::attn_width(*heads, *hd, *vd), *window as usize));
                 }
                 Layer::Moe { router, held, experts, topk, shared, .. } => {
-                    let all = held.weights() as f64;
+                    let all = super::PLAIN_PACK * held.weights() as f64;
                     c.params += lin(router) + all * *topk as f64 / (*experts).max(1) as f64;
                     if let Some((a, b, d)) = shared {
                         c.params += lin(a) + lin(b) + lin(d);
@@ -1049,8 +1056,8 @@ impl MetalModel {
         self.chunk = n.min(self.chunk).max(1);
     }
 
-    /// The scratch of passes of up to `rows` tokens; the logits' buffer holds the head's `head_rows` (a tied head's: the embedding's rows).
-    fn scratch(gpu: &Gpu, desc: &ModelDesc, layers: &[Layer], rows: usize, head_rows: usize, last: bool) -> Result<Scratch> {
+    /// The scratch of passes of up to `rows` tokens, `heads` of them asked for logits.
+    fn scratch(gpu: &Gpu, desc: &ModelDesc, layers: &[Layer], rows: usize, heads: usize) -> Result<Scratch> {
         let d = desc.hidden;
         let (mut qw, mut kw, mut aw, mut iw) = (0, 0, 0, 0);
         let (mut ew, mut pk, mut gw, mut moe) = (0, 0, 0, false);
@@ -1083,9 +1090,7 @@ impl MetalModel {
             o: f(d)?,
             g: f(iw)?,
             u: f(iw)?,
-            pos: f(1)?,
-            last: gpu.buffer(4 * d * if last { HEAD_ROWS } else { 1 })?,
-            logits: gpu.buffer(4 * if last { HEAD_ROWS * head_rows.max(desc.vocab) } else { 1 })?,
+            last: gpu.buffer(4 * d * heads)?,
             moe: match moe {
                 true => Some(MoeScratch { logits: f(ew)?, ids: f(pk)?, w: f(pk)?, gu: f(pk * 2 * gw)?, act: f(pk * gw)?, ey: f(pk * d)?, sh: f(d)? }),
                 false => None,
@@ -1106,7 +1111,7 @@ impl MetalModel {
                 }
             })
             .sum();
-        l + self.embed.as_ref().map_or(0, Embed::bytes) + self.head.as_ref().map_or(0, Lin::bytes)
+        l + self.embed.as_ref().map_or(0, Lin::bytes) + self.head.as_ref().map_or(0, Lin::bytes)
     }
 
     /// Each layer's weights' bytes and its keys' and values' bytes a token (f32; every pass's of a looped run), by the model's layer up to the last held (zero for a layer before the
@@ -1125,7 +1130,7 @@ impl MetalModel {
             out[at].0 += w;
             out[at].1 += kv * passes;
         }
-        (out, self.embed.as_ref().map_or(0, Embed::bytes), self.head.as_ref().map_or(0, Lin::bytes))
+        (out, self.embed.as_ref().map_or(0, Lin::bytes), self.head.as_ref().map_or(0, Lin::bytes))
     }
 
     /// The bytes every slot's keys and values hold.
@@ -1142,10 +1147,15 @@ impl MetalModel {
         self.seqs[0].held
     }
 
-    /// Room for `n` sequences at once (at least one), a slot each, every one empty.
-    pub fn set_users(&mut self, n: usize) {
+    /// Room for `n` sequences at once (at least one), a slot each, every one empty; and for a step of a token of each.
+    pub fn set_users(&mut self, n: usize) -> Result<()> {
         self.seqs = (0..n.max(1)).map(|_| Seq::default()).collect();
-        self.rows.clear();
+        if n > HEAD_ROWS || n > self.scratch.rows {
+            let (rows, heads) = (self.scratch.rows.max(n), HEAD_ROWS.max(n));
+            self.scratch = Self::scratch(&self.gpu, &self.desc, &self.layers, rows, heads)?;
+            self.flights = self.flights_of(rows, heads)?;
+        }
+        Ok(())
     }
 
     /// The tokens of the sequence in `slot` from position `start` (where it holds `start` tokens) run through every block, their keys and values kept; the
@@ -1206,7 +1216,8 @@ impl MetalModel {
             let mut kv = Vec::new();
             for l in self.in_order() {
                 if let Layer::Attn { kv: n, hd, vd, .. } = l {
-                    kv.push((self.gpu.buffer(4 * self.ctx * n * hd)?, self.gpu.buffer(4 * self.ctx * n * vd)?));
+                    let rows = cache_rows(self.ctx);
+                    kv.push((self.gpu.buffer(4 * rows * n * hd)?, self.gpu.buffer(4 * rows * n * vd)?));
                 }
             }
             self.seqs[slot].kv = kv;
@@ -1233,106 +1244,176 @@ impl MetalModel {
     pub fn kv_bytes_per_slot(&self) -> u64 {
         self.in_order()
             .map(|l| match l {
-                Layer::Attn { kv, hd, vd, .. } => (4 * self.ctx * kv * (hd + vd)) as u64,
+                Layer::Attn { kv, hd, vd, .. } => (4 * cache_rows(self.ctx) * kv * (hd + vd)) as u64,
                 _ => 0,
             })
             .sum()
     }
 
+    /// One sequence's pass, run to its end: `input` in `slot` from position `start`; the boundary, or the last stage's logits of the last `head_rows` tokens.
     fn pass(&mut self, slot: usize, input: StageIn, start: usize, head_rows: usize) -> Result<StageOut> {
-        self.pass_of(Who::One(slot, start), input, head_rows)
-    }
-
-    /// A step of several sequences, a token each, in one pass of the GPU (the whole model's): `rows` are each sequence's slot, its token and its
-    /// position, the slots different, at most `HEAD_ROWS` of them; each row's logits, in order. The products, the norms and the MLPs run over the
-    /// rows together; each row's keys and values are stored in, and its attention reads, its own slot's caches.
-    pub fn forward_rows(&mut self, rows: &[(usize, u32, usize)]) -> Result<Vec<Vec<f32>>> {
-        if !self.cut.whole() {
-            return err(format!("layers {}..{} of the model: a stage runs its pass through `stage`", self.cut.layers.0, self.cut.layers.1));
-        }
-        let who: Vec<(usize, usize)> = rows.iter().map(|r| (r.0, r.2)).collect();
-        for (i, &(slot, pos)) in who.iter().enumerate() {
-            if slot >= self.seqs.len() || who[..i].iter().any(|w| w.0 == slot) {
-                return err(format!(
-                    "a step's rows in slots {:?}: each a slot of its own of the {}",
-                    who.iter().map(|w| w.0).collect::<Vec<_>>(),
-                    self.seqs.len()
-                ));
-            }
-            if pos != self.seqs[slot].held || pos >= self.ctx {
-                return err(format!("a row at position {pos}, where the sequence holds {} tokens of a context of {}", self.seqs[slot].held, self.ctx));
-            }
-        }
-        let tokens: Vec<u32> = rows.iter().map(|r| r.1).collect();
-        match self.pass_of(Who::Each(&who), StageIn::Tokens(&tokens), rows.len())? {
-            StageOut::Logits(l) => Ok(l),
-            StageOut::Rows(_) => err("the whole model gave no logits"),
-        }
-    }
-
-    fn pass_of(&mut self, who: Who, input: StageIn, head_rows: usize) -> Result<StageOut> {
-        let d = self.desc.hidden;
-        let t = match &input {
+        let len = match &input {
             StageIn::Tokens(v) => v.len(),
-            StageIn::Rows(v) => v.len() / d.max(1),
+            StageIn::Rows(v) => v.len() / self.desc.hidden.max(1),
         };
+        if self.cut.last && (head_rows == 0 || head_rows > HEAD_ROWS.min(len.max(1))) {
+            return err(format!("the logits of {head_rows} tokens: 1 to {} (the pass's, and {HEAD_ROWS})", HEAD_ROWS.min(len.max(1))));
+        }
+        let heads: Vec<usize> = if self.cut.last { (len - head_rows.min(len)..len).collect() } else { Vec::new() };
+        let f = self.launch_pass(input, &[Run { slot, start, len }], &heads, &[])?;
+        self.land_pass(f)?;
+        if !self.cut.last {
+            // (the boundary: each value rounded to the nearest bf16, ties to even, as the reference rounds)
+            let x = &self.scratch.x.read::<f32>()[..len * self.desc.hidden];
+            return Ok(StageOut::Rows(x.iter().map(|&v| (crate::runtime::reference::bf16(v).to_bits() >> 16) as u16).collect()));
+        }
+        Ok(StageOut::Logits((0..heads.len()).map(|r| self.logits_of(f, r)).collect::<Result<_>>()?))
+    }
+
+    /// Head row `r` of the pass in flight buffers `f`, once it is waited for: each product through the head's rule.
+    fn logits_of(&self, f: usize, r: usize) -> Result<Vec<f32>> {
+        let (l, w) = (self.logits.as_ref().ok_or_else(|| Error("the last stage has no head".into()))?, self.head_width());
+        if r >= self.flights[f].heads {
+            return err(format!("no row {r} in the last step's {}", self.flights[f].heads));
+        }
+        let z = &self.flights[f].logits.read::<f32>()[r * w..][..self.desc.vocab];
+        Ok(z.iter().enumerate().map(|(i, &z)| l.one_at(i, z)).collect())
+    }
+
+    /// The head's rule where the GPU applies it (`Pass::largest`); None where a logit also takes a soft cap, a correction or a factor of its entry's own: the
+    /// host then finds each row's largest.
+    fn head_rule(&self) -> Option<HeadRule> {
+        let l = self.logits.as_ref()?;
+        let h = &l.head;
+        let rounds = match h.rounding {
+            Rounding::F32 => 0,
+            Rounding::Once => 1,
+            Rounding::Twice => 2,
+        };
+        (h.softcap.is_none() && l.fix.is_none() && l.chan.is_none()).then_some(HeadRule { rounds, scale: h.scale, masked: h.masked.unwrap_or((0, 0)) })
+    }
+
+    /// The largest logit of each head row of the pass in flight buffers `f`, once it is waited for.
+    fn samples(&self, f: usize) -> Result<Vec<Sample>> {
+        let t = &self.flights[f];
+        match self.head_rule() {
+            Some(_) => {
+                let (chosen, largest) = (&t.chosen.read::<u32>()[..t.heads], &t.largest.read::<f32>()[..t.heads]);
+                Ok(chosen.iter().zip(largest).map(|(&token, &logit)| Sample { token, logit, logprob: None }).collect())
+            }
+            None => (0..t.heads).map(|r| Ok(crate::runtime::cpu::largest(&self.logits_of(f, r)?))).collect(),
+        }
+    }
+
+    /// The pass in flight buffers `f` waited for (nothing where it was). One that failed, or did not end by its deadline, may still write the scratch and the
+    /// caches: the model refuses every later pass.
+    fn land_pass(&mut self, f: usize) -> Result<()> {
+        if let Some((pass, within)) = self.flights[f].pass.take() {
+            if let Err(e) = pass.wait(within) {
+                self.broken = Some(e.msg.clone());
+                return Err(e);
+            }
+        }
+        self.landed = f;
+        Ok(())
+    }
+
+    /// Every pass in flight waited for, its samples still to be asked: before the host reads or writes what a pass does.
+    fn settle(&mut self) -> Result<()> {
+        let last = self.landed;
+        (0..self.flights.len()).try_for_each(|f| self.land_pass(f))?;
+        self.landed = last;
+        Ok(())
+    }
+
+    /// A pass given to the GPU: the batch `input` (the tokens on the first stage, the boundary of the stage before on a later one), its rows those of `runs`
+    /// one after another, each run's keys and values stored in, and its attention reading, its own slot's caches; the products, the norms and the MLPs over
+    /// the whole batch. On the last stage the logits of the batch's rows `heads`. `after` are the batch's tokens the pass before this one chooses, each with
+    /// its head row there. Returns the flight buffers it uses (`land_pass`, then `logits_of` and `samples`); each run's sequence holds its tokens from here
+    /// on, and a pass that was refused changed nothing.
+    fn launch_pass(&mut self, input: StageIn, runs: &[Run], heads: &[usize], after: &[(usize, usize)]) -> Result<usize> {
+        let (d, ctx) = (self.desc.hidden, self.ctx);
+        let t: usize = runs.iter().map(|r| r.len).sum();
         if let Some(why) = &self.broken {
             return Err(super::gpu::lost(format!("the model is unusable after a pass that failed ({why}): load it again")));
-        }
-        if self.cut.last && (head_rows == 0 || head_rows > HEAD_ROWS.min(t.max(1))) {
-            return err(format!("the logits of {head_rows} tokens: 1 to {} (the pass's, and {HEAD_ROWS})", HEAD_ROWS.min(t.max(1))));
         }
         if t == 0 || t > self.scratch.rows {
             return err(format!("{t} tokens in a pass of at most {}", self.scratch.rows));
         }
-        let pos: Vec<u32> = match who {
-            Who::One(slot, start) => {
-                if start.checked_add(t).is_none_or(|e| e > self.ctx) {
-                    return err(format!("{t} tokens after {start}, where the context holds {}", self.ctx));
-                }
-                // (the slot's keys and values, made the first time it runs)
-                self.make_caches(slot)?;
-                (start..start + t).map(|p| p as u32).collect()
+        for (i, r) in runs.iter().enumerate() {
+            if r.slot >= self.seqs.len() || runs[..i].iter().any(|o| o.slot == r.slot) {
+                let slots: Vec<usize> = runs.iter().map(|r| r.slot).collect();
+                return err(format!("a pass of the slots {slots:?}: each a slot of its own of the {}", self.seqs.len()));
             }
-            Who::Each(rows) => {
-                if rows.len() != t || rows.iter().any(|r| r.1 >= self.ctx) {
-                    return err(format!("{t} tokens for {} rows of a context of {}", rows.len(), self.ctx));
-                }
-                rows.iter().try_for_each(|r| self.make_caches(r.0))?;
-                rows.iter().map(|r| r.1 as u32).collect()
+            if r.start.checked_add(r.len).is_none_or(|e| e > ctx) {
+                return err(format!("{} tokens after {}, where the context holds {ctx}", r.len, r.start));
             }
-        };
+        }
+        let room = self.scratch.last.bytes() / (4 * d.max(1));
+        if heads.len() > room || heads.iter().any(|&h| h >= t) {
+            return err(format!("the logits of the rows {heads:?} of a pass of {t} tokens, where the head holds {room}"));
+        }
+        let (now, before) = (self.next, (self.next + FLIGHTS - 1) % FLIGHTS);
+        if self.flights[now].pass.is_some() {
+            return err(format!("a pass launched over {FLIGHTS} that are not finished"));
+        }
+        if let Some(a) = after.iter().find(|a| a.0 >= t || a.1 >= self.flights[before].heads || self.head_rule().is_none()) {
+            return err(format!("token {} of a pass after row {} of a pass of {} rows", a.0, a.1, self.flights[before].heads));
+        }
+        // (each slot's keys and values, made the first time it runs)
+        runs.iter().try_for_each(|r| self.make_caches(r.slot))?;
+        let pos: Vec<u32> = runs.iter().flat_map(|r| r.start..r.start + r.len).map(|p| p as u32).collect();
         let most = pos.iter().map(|&p| p as usize + 1).max().unwrap_or(1);
         let s = &mut self.scratch;
-        let mut x = Vec::with_capacity(t * d);
-        match (input, self.cut.first, &self.embed) {
+        // (what the first launch embeds: None on a later stage, whose residual is the boundary it is given)
+        let embed = match (input, self.cut.first, &self.embed) {
             (StageIn::Tokens(tokens), true, Some(e)) => {
-                // (the embedding's rows on the CPU, from the GPU's copy in the memory both share: times the embedding's factor in bf16, as the reference)
-                let scale = crate::runtime::reference::bf16(self.desc.embed.scale);
-                for &tok in tokens {
-                    if tok as usize >= self.desc.vocab {
-                        return err(format!("token {tok} past the vocabulary of {}", self.desc.vocab));
-                    }
-                    e.row(tok as usize, d, scale, &mut x)?;
+                if tokens.len() != t {
+                    return err(format!("{} tokens for a batch of {t}", tokens.len()));
                 }
+                if let Some(tok) = tokens.iter().find(|&&tok| tok as usize >= self.desc.vocab) {
+                    return err(format!("token {tok} past the vocabulary of {}", self.desc.vocab));
+                }
+                self.flights[now].token.write(0, tokens);
+                Some(e)
             }
             (StageIn::Rows(rows), false, _) => {
                 if rows.len() != t * d {
                     return err(format!("a boundary of {} values, not whole rows of {d}", rows.len()));
                 }
-                x.extend(rows.iter().map(|&h| f32::from_bits((h as u32) << 16)));
+                s.x.write(0, &rows.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect::<Vec<f32>>());
+                None
             }
             (StageIn::Tokens(_), _, _) => {
                 return err(format!("layers {}..{}: a later stage takes the boundary of the stage before, not tokens", self.cut.layers.0, self.cut.layers.1))
             }
             (StageIn::Rows(_), _, _) => return err("the first stage takes tokens, not a boundary"),
+        };
+        self.flights[now].pos.write(0, &pos);
+        if !after.is_empty() {
+            let mut from = vec![NOT_AFTER; t];
+            after.iter().for_each(|&(i, row)| from[i] = row as u32);
+            self.flights[now].after.write(0, &from);
         }
-        s.x.write(0, &x);
-        s.pos.write(0, &pos);
+        let (f, s) = (&self.flights[now], &self.scratch);
         let g = self.gpu.clone();
         let mut p = g.pass()?;
-        let norm = |p: &mut super::gpu::Pass, n: &NormW, x: &Buf, y: &Buf, dim: usize, rows: usize| p.rms_norm(x, 0, &n.w, y, dim, rows, n.eps, n.mode);
-        let ctx = self.ctx;
+        if let Some(e) = embed {
+            if !after.is_empty() {
+                p.take_chosen(&f.token, &f.after, t, &self.flights[before].chosen, self.flights[before].heads)?;
+            }
+            // (times the embedding's factor in bf16, as the reference)
+            e.embed(&mut p, &f.token, &s.x, t, crate::runtime::reference::bf16(self.desc.embed.scale))?;
+        }
+        let norm = |p: &mut super::gpu::Pass, n: &NormW, x: &Buf, y: &Buf, dim: usize, rows: usize| p.rms_norm(x, 0, &n.w, y, 0, dim, rows, n.eps, n.mode);
+        // (each run's rows of the batch)
+        let parts: Vec<(usize, std::ops::Range<usize>)> = runs
+            .iter()
+            .scan(0, |at, r| {
+                *at += r.len;
+                Some((r.slot, *at - r.len..*at))
+            })
+            .collect();
         let mut block = 0;
         for step in &self.run {
             // (a looped run's next pass: the residual through the final norm, in place)
@@ -1346,40 +1427,35 @@ impl MetalModel {
                     let caches =
                         |slot: usize| self.seqs[slot].kv.get(at).ok_or_else(|| Error("a slot's keys and values for fewer blocks than the model's".into()));
                     norm(&mut p, nw, &s.x, &s.h, d, t)?;
-                    q.product(&mut p, &s.h, &s.q, t)?;
-                    k.product(&mut p, &s.h, &s.k, t)?;
-                    v.product(&mut p, &s.h, &s.v, t)?;
-                    if let Some(n) = q_norm {
-                        norm(&mut p, n, &s.q, &s.q, *hd, t * heads)?;
-                    }
-                    if let Some(n) = k_norm {
-                        norm(&mut p, n, &s.k, &s.k, *hd, t * kv)?;
-                    }
+                    p.beside(|p| {
+                        q.product(p, &s.h, &s.q, t)?;
+                        k.product(p, &s.h, &s.k, t)?;
+                        v.product(p, &s.h, &s.v, t)
+                    })?;
+                    p.beside(|p| {
+                        q_norm.as_ref().map_or(Ok(()), |n| norm(p, n, &s.q, &s.q, *hd, t * heads))?;
+                        k_norm.as_ref().map_or(Ok(()), |n| norm(p, n, &s.k, &s.k, *hd, t * kv))
+                    })?;
                     if let Some(r) = rope {
-                        p.rope(&s.q, &s.pos, &r.inv, *heads, *hd, r.dim as usize, r.style, r.af, t)?;
-                        p.rope(&s.k, &s.pos, &r.inv, *kv, *hd, r.dim as usize, r.style, r.af, t)?;
+                        p.beside(|p| {
+                            p.rope(&s.q, &f.pos, &r.inv, *heads, *hd, r.dim as usize, r.style, r.af, t)?;
+                            p.rope(&s.k, &f.pos, &r.inv, *kv, *hd, r.dim as usize, r.style, r.af, t)
+                        })?;
                     }
                     let shape = AttnShape { heads: *heads, kv: *kv, hd: *hd, vd: *vd, scale: *scale };
-                    match who {
-                        Who::One(slot, _) => {
-                            let (kc, vc) = caches(slot)?;
-                            p.kv_store(&s.k, kc, &s.pos, kv * hd, t, ctx)?;
-                            p.kv_store(&s.v, vc, &s.pos, kv * vd, t, ctx)?;
-                            match (*window, sinks) {
-                                (0, None) => p.attention(&s.q, kc, vc, &s.a, &s.pos, shape, t, ctx)?,
-                                (w, sk) => p.attention_ws(&s.q, kc, vc, &s.a, &s.pos, shape, t, ctx, w as usize, sk.as_ref())?,
-                            }
-                        }
-                        // (each row its own sequence: its key and value into its slot's caches, its queries over them)
-                        Who::Each(rows) => {
-                            for (r, &(slot, _)) in rows.iter().enumerate() {
-                                let (kc, vc) = caches(slot)?;
-                                p.kv_store_row(&s.k, kc, &s.pos, kv * hd, r, ctx)?;
-                                p.kv_store_row(&s.v, vc, &s.pos, kv * vd, r, ctx)?;
-                                p.attention_row(&s.q, kc, vc, &s.a, &s.pos, shape, r, ctx, *window as usize, sinks.as_ref())?;
-                            }
-                        }
-                    }
+                    p.beside(|p| {
+                        parts.iter().try_for_each(|(slot, rows)| {
+                            let (kc, vc) = caches(*slot)?;
+                            p.kv_store(&s.k, kc, &f.pos, kv * hd, rows.clone(), ctx)?;
+                            p.kv_store(&s.v, vc, &f.pos, kv * vd, rows.clone(), ctx)
+                        })
+                    })?;
+                    p.beside(|p| {
+                        parts.iter().try_for_each(|(slot, rows)| {
+                            let (kc, vc) = caches(*slot)?;
+                            p.attention(&s.q, kc, vc, &s.a, &f.pos, shape, rows.clone(), ctx, *window as usize, sinks.as_ref())
+                        })
+                    })?;
                     o.product(&mut p, &s.a, &s.o, t)?;
                     p.add_scaled(&s.x, &s.o, t * d, *res)?;
                 }
@@ -1394,55 +1470,46 @@ impl MetalModel {
                     p.silu_halves(&ms.gu, &ms.act, pairs, i)?;
                     held.down(&mut p, &ms.act, &ms.ids, &ms.ey, pairs, *experts, d)?;
                     if let Some((sg, su, sd)) = shared {
-                        let si = sg.rows();
-                        sg.product(&mut p, &s.h, &s.g, t)?;
-                        su.product(&mut p, &s.h, &s.u, t)?;
-                        p.silu_mul(&s.g, &s.u, &s.g, t * si)?;
-                        sd.product(&mut p, &s.g, &ms.sh, t)?;
+                        Self::gated(&mut p, (sg, su, sd), s, &ms.sh, t)?;
                     }
                     p.moe_sum(&ms.ey, &ms.w, shared.as_ref().map(|_| &ms.sh), &s.o, d, *topk, t)?;
                     p.add_scaled(&s.x, &s.o, t * d, *res)?;
                 }
                 Layer::Mlp { norm: nw, gate, up, down, res } => {
-                    let i = gate.rows();
                     norm(&mut p, nw, &s.x, &s.h, d, t)?;
-                    gate.product(&mut p, &s.h, &s.g, t)?;
-                    up.product(&mut p, &s.h, &s.u, t)?;
-                    p.silu_mul(&s.g, &s.u, &s.g, t * i)?;
-                    down.product(&mut p, &s.g, &s.o, t)?;
+                    Self::gated(&mut p, (gate, up, down), s, &s.o, t)?;
                     p.add_scaled(&s.x, &s.o, t * d, *res)?;
                 }
             }
         }
-        // (the last stage: the last tokens' rows, the final norm, the head's product)
-        let k = head_rows;
-        if let (true, Some(fw)) = (self.cut.last, &self.final_norm) {
-            p.rms_norm(&s.x, 4 * (t - k) * d, &fw.w, &s.last, d, k, fw.eps, fw.mode)?;
-            match (&self.head, &self.embed) {
-                (Some(h), _) => h.product(&mut p, &s.last, &s.logits, k)?,
-                (None, Some(e)) => e.product(&mut p, &s.last, &s.logits, k)?,
-                (None, None) => return err("the last stage has no head"),
+        // (the last stage: the rows asked, the final norm, the head's product, and each row's largest where the GPU applies the head's rule)
+        if let (true, false, Some(fw)) = (self.cut.last, heads.is_empty(), &self.final_norm) {
+            let k = heads.len();
+            p.beside(|p| heads.iter().enumerate().try_for_each(|(i, &row)| p.rms_norm(&s.x, 4 * row * d, &fw.w, &s.last, 4 * i * d, d, 1, fw.eps, fw.mode)))?;
+            let head = self.head.as_ref().or(self.embed.as_ref()).ok_or_else(|| Error("the last stage has no head".into()))?;
+            head.product(&mut p, &s.last, &f.logits, k)?;
+            if let Some(rule) = self.head_rule() {
+                p.largest(&f.logits, &f.chosen, &f.largest, k, self.head_width(), self.desc.vocab, rule)?;
             }
         }
-        if let Err(e) = p.wait_within(self.cost.deadline(t, most)) {
-            // (the pass may still run: its scratch and caches are not reused; the model refuses every later step)
-            self.broken = Some(e.msg.clone());
-            return Err(e);
-        }
-        match who {
-            Who::One(slot, start) => self.seqs[slot].held = start + t,
-            Who::Each(rows) => rows.iter().for_each(|&(slot, pos)| self.seqs[slot].held = pos + 1),
-        }
-        if !self.cut.last {
-            // (the boundary: each value rounded to the nearest bf16, ties to even, as the reference rounds)
-            return Ok(StageOut::Rows(s.x.read::<f32>()[..t * d].iter().map(|&v| (crate::runtime::reference::bf16(v).to_bits() >> 16) as u16).collect()));
-        }
-        let (l, v) = (self.logits.as_ref().ok_or_else(|| Error("the last stage has no head".into()))?, self.desc.vocab);
-        // (a row of the head's product is its rows wide: an own dense head's the vocabulary's, a packed or tied head's its pack's or the embedding's)
-        let width = s.logits.bytes() / 4 / HEAD_ROWS;
-        let w = self.head.as_ref().map_or(self.embed.as_ref().map_or(v, Embed::rows), Lin::rows).min(width);
-        let all = s.logits.read::<f32>();
-        Ok(StageOut::Logits((0..k).map(|r| all[r * w..r * w + v].iter().enumerate().map(|(i, &z)| l.one_at(i, z)).collect()).collect()))
+        // (a pass waits for those before it too: its deadline begins with what is left of theirs)
+        let waits = self.flights.iter().filter_map(|f| f.pass.as_ref()).map(|w| w.1).sum::<std::time::Duration>();
+        let pass = (p.commit(), waits + self.cost.deadline(t, most));
+        let f = &mut self.flights[now];
+        (f.pass, f.heads) = (Some(pass), heads.len());
+        self.next = (now + 1) % FLIGHTS;
+        runs.iter().for_each(|r| self.seqs[r.slot].held = r.start + r.len);
+        Ok(now)
+    }
+
+    /// A gated MLP of the normed residual (`Scratch::h`): out = down (silu(gate h) x (up h)).
+    fn gated(p: &mut super::gpu::Pass, (gate, up, down): (&Lin, &Lin, &Lin), s: &Scratch, out: &Buf, t: usize) -> Result<()> {
+        p.beside(|p| {
+            gate.product(p, &s.h, &s.g, t)?;
+            up.product(p, &s.h, &s.u, t)
+        })?;
+        p.silu_mul(&s.g, &s.u, &s.g, t * gate.rows())?;
+        down.product(p, &s.g, out, t)
     }
 
     /// The one slot of a step's `pages`, or the refusal of another.
@@ -1476,41 +1543,66 @@ impl ModelStep for MetalModel {
         self.eos.clone()
     }
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
-        let s = self.slot(pages)?;
-        if start != self.seqs[s].held {
-            return err(format!("a prompt chunk at position {start}, where the sequence holds {} tokens", self.seqs[s].held));
-        }
-        let row = self.forward_last(s, tokens, start)?;
-        let sample = crate::runtime::cpu::largest(&row);
-        self.rows = vec![row];
-        Ok(last.then_some(sample))
+        let step = self.launch(&[], &[PrefillJob { pages, start, tokens, last }])?;
+        Ok(self.finish(step)?.1.pop().flatten())
+    }
+    fn prefill_rows(&self) -> usize {
+        self.seqs.len()
+    }
+    /// A few prompt tokens beside rows that are decoding, so that a reply being written does not stop for a long prompt: as many as a group of the
+    /// products' kernel for the most tokens takes, which costs a token no more than a longer chunk's.
+    fn prompt_budget(&self, rows: usize) -> usize {
+        self.chunk.saturating_sub(rows).min(BESIDE)
     }
     fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
-        self.rows.clear();
-        let mut out = Vec::with_capacity(rows.len());
-        // (each row a sequence of its own slot: the step's rows in one pass of the GPU, `HEAD_ROWS` at a time and what the scratch holds)
-        let mut each = Vec::with_capacity(rows.len());
+        let step = self.launch(rows, &[])?;
+        Ok(self.finish(step)?.0)
+    }
+    /// The whole model's rounds are one pass: the rows that are decoding and the prompts' chunks beside them.
+    fn one_step(&self) -> bool {
+        self.cut.whole()
+    }
+    fn round(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<Samples> {
+        let step = self.launch(rows, jobs)?;
+        self.finish(step)
+    }
+    /// The next pass is launched while one runs, where the GPU itself finds each row's largest logit (`head_rule`) for the next pass to read.
+    fn overlaps(&self) -> bool {
+        self.cut.whole() && self.head_rule().is_some()
+    }
+    fn launch(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<Launched> {
+        let (mut tokens, mut runs, mut heads, mut after) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for r in rows {
-            let s = self.slot(r.pages)?;
-            if r.after.is_some() {
-                return err("the Metal backend's steps run to their end: a row's token is the host's");
-            }
-            if r.pos != self.seqs[s].held || r.pos >= self.ctx {
-                return err(format!("a decode row at position {}, where the sequence holds {} tokens of a context of {}", r.pos, self.seqs[s].held, self.ctx));
-            }
-            each.push((s, r.token, r.pos));
+            after.extend(r.after.map(|row| (tokens.len(), row)));
+            heads.push(tokens.len());
+            runs.push(Run { slot: self.slot(r.pages)?, start: r.pos, len: 1 });
+            tokens.push(if r.after.is_some() { 0 } else { r.token });
         }
-        for group in each.chunks(HEAD_ROWS.min(self.scratch.rows).max(1)) {
-            let logits = match group {
-                [(s, token, pos)] => vec![self.forward_last(*s, &[*token], *pos)?],
-                _ => self.forward_rows(group)?,
-            };
-            for l in logits {
-                out.push(crate::runtime::cpu::largest(&l));
-                self.rows.push(l);
-            }
+        for j in jobs {
+            runs.push(Run { slot: self.slot(j.pages)?, start: j.start, len: j.tokens.len() });
+            tokens.extend_from_slice(j.tokens);
+            heads.extend(j.last.then(|| tokens.len() - 1));
         }
-        Ok(out)
+        if let Some(r) = runs.iter().find(|r| r.start != self.seqs[r.slot].held) {
+            return err(format!("a row at position {}, where the sequence holds {} tokens", r.start, self.seqs[r.slot].held));
+        }
+        if !self.cut.whole() {
+            return err(format!("layers {}..{} of the model: a stage runs its pass through `stage`", self.cut.layers.0, self.cut.layers.1));
+        }
+        let tag = self.launch_pass(StageIn::Tokens(&tokens), &runs, &heads, &after)?;
+        self.flights[tag].asked = (rows.len(), jobs.iter().map(|j| j.last).collect());
+        Ok(Launched { done: None, tag })
+    }
+    fn finish(&mut self, l: Launched) -> Result<Samples> {
+        self.land_pass(l.tag)?;
+        let (rows, last) = std::mem::take(&mut self.flights[l.tag].asked);
+        let mut samples = self.samples(l.tag)?.into_iter();
+        let decoded = samples.by_ref().take(rows).collect();
+        Ok((decoded, last.into_iter().map(|l| if l { samples.next() } else { None }).collect()))
+    }
+    /// (what a pass given up writes is waited for, so that its buffers are free; one that fails leaves the model unusable, which the next pass says)
+    fn abandon(&mut self) {
+        let _ = self.settle();
     }
     /// A finished sequence stays in its slot for a request that begins with its tokens (the whole model's; a stage's sequences are its coordinator's):
     /// its keys and values are the slot's own buffers, in the memory the GPU and the computer share, which a kept sequence holds and an empty slot
@@ -1534,8 +1626,9 @@ impl ModelStep for MetalModel {
         if f == t || n == 0 || self.seqs[t].held != 0 || self.broken.is_some() {
             return Ok(0);
         }
+        self.settle()?;
         self.make_caches(t)?;
-        let ctx = self.ctx.max(1);
+        let ctx = cache_rows(self.ctx).max(1);
         let mut dst = std::mem::take(&mut self.seqs[t].kv);
         for ((sk, sv), (dk, dv)) in self.seqs[f].kv.iter().zip(dst.iter_mut()) {
             for (src, d) in [(sk, dk), (sv, dv)] {
@@ -1554,7 +1647,7 @@ impl ModelStep for MetalModel {
         }
     }
     fn logits(&mut self, row: usize) -> Result<Vec<f32>> {
-        self.rows.get(row).cloned().ok_or_else(|| Error(format!("no row {row} in the last step's {}", self.rows.len())))
+        self.logits_of(self.landed, row)
     }
     fn release(&mut self, pages: &[i32]) -> Result<()> {
         for &p in pages {
@@ -1597,7 +1690,10 @@ impl crate::conv::Gen for MetalModel {
             return err(format!("{} prompt tokens, where the context holds {}", prompt.len(), self.ctx));
         }
         self.seqs[0].held = 0;
+        // (a greedy reply's next step is launched before the one it goes on from is waited for: it reads that one's token on the GPU)
         let greedy = o.params.greedy();
+        let ahead = greedy && self.overlaps();
+        let mut next: Option<Launched> = None;
         let mut sampler = crate::sampler::Sampler::new(o.params.clone(), prompt);
         let mut s = None;
         for (i, part) in prompt.chunks(self.chunk).enumerate() {
@@ -1608,17 +1704,28 @@ impl crate::conv::Gen for MetalModel {
         let mut out = Vec::new();
         loop {
             let tok = if greedy { s.token } else { crate::sched::draw_row(&mut crate::sched::Step(self), 0, &mut sampler)?.0 };
-            if !o.ignore_eos && (self.eos.contains(&(tok as i64)) || o.stop_ids.contains(&tok)) {
-                return Ok((out, Finish::Stop));
+            let ended = if !o.ignore_eos && (self.eos.contains(&(tok as i64)) || o.stop_ids.contains(&tok)) {
+                Some(Finish::Stop)
+            } else {
+                out.push(tok);
+                match each(tok) {
+                    false => Some(Finish::Stopped),
+                    true => (out.len() >= o.max_new || prompt.len() + out.len() > self.ctx).then_some(Finish::Length),
+                }
+            };
+            if let Some(why) = ended {
+                self.settle()?;
+                return Ok((out, why));
             }
-            out.push(tok);
-            if !each(tok) {
-                return Ok((out, Finish::Stopped));
+            let at = prompt.len() + out.len() - 1;
+            let step = match next.take() {
+                Some(step) => step,
+                None => self.launch(&[Row::new(tok, at, &[0])], &[])?,
+            };
+            if ahead && out.len() + 1 < o.max_new && at + 2 <= self.ctx {
+                next = Some(self.launch(&[Row { token: 0, pos: at + 1, pages: &[0], after: Some(0) }], &[])?);
             }
-            if out.len() >= o.max_new || self.seqs[0].held + 1 > self.ctx {
-                return Ok((out, Finish::Length));
-            }
-            s = self.decode(&[Row::new(tok, self.seqs[0].held, &[0])])?[0];
+            s = self.finish(step)?.0[0];
         }
     }
 }
@@ -1739,8 +1846,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// #1274's step of several sequences: three sequences of different lengths, a token each in one pass of the GPU (`forward_rows`, and the
-    /// scheduler's `decode` of three rows), give each sequence the logits and the greedy token its own pass gives it (a second model, one sequence
+    /// A step of several sequences through the scheduler's `decode`: `rows` are each sequence's slot, its token and its position; each row's logits.
+    fn forward_rows(m: &mut MetalModel, rows: &[(usize, u32, usize)]) -> Result<Vec<Vec<f32>>> {
+        let pages: Vec<[i32; 1]> = rows.iter().map(|r| [r.0 as i32]).collect();
+        let step: Vec<Row> = rows.iter().zip(&pages).map(|(r, p)| Row::new(r.1, r.2, p)).collect();
+        let samples = ModelStep::decode(m, &step)?;
+        let logits = (0..rows.len()).map(|r| ModelStep::logits(m, r)).collect::<Result<Vec<_>>>()?;
+        for (s, l) in samples.iter().zip(&logits) {
+            let want = crate::runtime::cpu::largest(l);
+            assert_eq!((s.token, s.logit), (want.token, want.logit), "the largest logit as the GPU finds it");
+        }
+        Ok(logits)
+    }
+
+    /// #1274's step of several sequences: three sequences of different lengths, a token each in one pass of the GPU (the scheduler's `decode` of three rows), give each sequence the logits and the greedy token its own pass gives it (a second model, one sequence
     /// after another), at every one of six steps, in both layouts; each sequence holds a token more after each step. Rows of one slot, a row at a
     /// position its sequence is not at and more rows than a pass's head are refused, and the sequences are as they were.
     #[test]
@@ -1752,8 +1871,8 @@ pub(crate) mod tests {
             let src = |n: &str| t.get(n).cloned();
             let (mut one, mut alone) =
                 (MetalModel::from_described(gpu.clone(), &d, &src, 256).unwrap(), MetalModel::from_described(gpu.clone(), &d, &src, 256).unwrap());
-            one.set_users(3);
-            alone.set_users(3);
+            one.set_users(3).unwrap();
+            alone.set_users(3).unwrap();
             let prompts: Vec<Vec<u32>> =
                 [5usize, 16, 9].iter().enumerate().map(|(s, &n)| (0..n as u32).map(|i| (i * 37 + 11 * s as u32 + 3) % 512).collect()).collect();
             let mut next = Vec::new();
@@ -1764,22 +1883,13 @@ pub(crate) mod tests {
             }
             for step in 0..6 {
                 let rows: Vec<(usize, u32, usize)> = (0..3).map(|s| (s, next[s], prompts[s].len() + step)).collect();
-                // (the last three steps through the scheduler's step, the rows in another order)
-                let got: Vec<Vec<f32>> = match step < 3 {
-                    true => one.forward_rows(&rows).unwrap(),
-                    false => {
-                        let pages: Vec<[i32; 1]> = rows.iter().map(|r| [r.0 as i32]).collect();
-                        let order = [2usize, 0, 1];
-                        let step_rows: Vec<Row> = order.iter().map(|&i| Row { token: rows[i].1, pos: rows[i].2, pages: &pages[i], after: None }).collect();
-                        let samples = ModelStep::decode(&mut one, &step_rows).unwrap();
-                        let mut by_slot = vec![Vec::new(); 3];
-                        for (k, &i) in order.iter().enumerate() {
-                            by_slot[i] = ModelStep::logits(&mut one, k).unwrap();
-                            assert_eq!(samples[k].token, crate::runtime::cpu::largest(&by_slot[i]).token);
-                        }
-                        by_slot
-                    }
-                };
+                // (the last three steps with the rows in another order)
+                let order = if step < 3 { [0usize, 1, 2] } else { [2, 0, 1] };
+                let mut got = vec![Vec::new(); 3];
+                let step_rows: Vec<(usize, u32, usize)> = order.iter().map(|&i| rows[i]).collect();
+                for (l, &i) in forward_rows(&mut one, &step_rows).unwrap().into_iter().zip(&order) {
+                    got[i] = l;
+                }
                 for (s, r) in rows.iter().enumerate() {
                     let want = alone.forward_last(r.0, &[r.1], r.2).unwrap();
                     let off = rel(&got[s], &want);
@@ -1809,85 +1919,205 @@ pub(crate) mod tests {
             }
             // (what a step refuses, and nothing moved)
             let held: Vec<usize> = (0..3).map(|s| one.held_at(s)).collect();
-            assert!(one.forward_rows(&[(0, 1, held[0]), (0, 2, held[0])]).unwrap_err().msg.contains("each a slot of its own"));
-            assert!(one.forward_rows(&[(0, 1, held[0]), (1, 2, held[1] + 1)]).unwrap_err().msg.contains("where the sequence holds"));
-            assert!(one.forward_rows(&[(0, 1, held[0]), (3, 2, 0)]).unwrap_err().msg.contains("each a slot of its own"));
+            assert!(forward_rows(&mut one, &[(0, 1, held[0]), (0, 2, held[0])]).unwrap_err().msg.contains("each a slot of its own"));
+            assert!(forward_rows(&mut one, &[(0, 1, held[0]), (1, 2, held[1] + 1)]).unwrap_err().msg.contains("where the sequence holds"));
+            assert!(forward_rows(&mut one, &[(0, 1, held[0]), (3, 2, 0)]).unwrap_err().msg.contains("has 3 slots"));
             assert_eq!((0..3).map(|s| one.held_at(s)).collect::<Vec<_>>(), held);
         }
     }
 
-    /// #187's mixture of experts on a small model: Granite Swash's experts layout (a softmax over the chosen logits, 2 of 6 experts, a shared expert,
-    /// sliding windows of 8 positions and a learned sink a head, the family's multipliers), every expert of a layer one six-bit pack as a save holds them
-    /// joined, run whole on the Apple GPU against the reference on the pack's own weights (the CPU's decode): a prompt of 37 tokens in passes of 16, then
-    /// eight decode steps: 1e-4 of the largest logit against the reference in f32 arithmetic and its greedy token at every step. The reference as the
-    /// family rounds is printed and not bounded: a random model's router has near ties, which a rounding chooses otherwise (a release's run is held to it).
+    /// #1275: a step launched while the one before it runs, its rows reading that one's tokens on the GPU, gives each sequence the tokens it gets a pass at a
+    /// time; the first of them has a third prompt's chunk beside its two rows, whose first token the next step reads as well. A third step over two in flight,
+    /// and a row after a head row the pass before does not have, are refused; steps given up leave a model that runs on.
     #[test]
-    fn a_model_of_experts_on_metal_gives_the_references_logits_and_tokens() {
+    fn a_step_launched_over_the_one_before_it_goes_on_from_its_tokens() {
         let gpu = Arc::new(Gpu::open().unwrap());
-        let cfg = serde_json::json!({
-            "architectures": ["GraniteMoeSWAForCausalLM"], "model_type": "granitemoe_swa", "hidden_size": 256, "intermediate_size": 128,
-            "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2, "vocab_size": 512, "rms_norm_eps": 1e-5,
-            "max_position_embeddings": 4096, "attention_multiplier": 0.125, "embedding_multiplier": 4.0, "residual_multiplier": 0.5,
-            "logits_scaling": 2.0, "tie_word_embeddings": true, "attention_bias": false, "mlp_bias": false, "hidden_act": "silu",
-            "num_local_experts": 6, "num_experts_per_tok": 2, "shared_intermediate_size": 128, "sliding_window": 8,
-            "layer_types": ["full_attention", "sliding_attention", "sliding_attention", "full_attention"],
-            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}
-        });
-        let mut d = crate::runtime::describe::describe(&cfg).unwrap();
-        dense_only(&d.desc).unwrap();
-        // (every tensor drawn at its shape as bf16; each stack of experts packed whole in six bits and its values the pack's decode, for the reference)
-        let bf = |x: Vec<f32>| x.into_iter().map(crate::runtime::reference::bf16).collect::<Vec<f32>>();
-        let mut t: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
-        let mut packed = HashMap::new();
-        for (name, shape) in &d.shapes {
-            let n: usize = shape.iter().product();
-            let (lo, hi) = match shape.len() {
-                1 if name.ends_with("sinks") => (-1.0, 1.0),
-                1 => (0.5, 1.5),
-                _ => (-(3.0 / shape[shape.len() - 1] as f32).sqrt(), (3.0 / shape[shape.len() - 1] as f32).sqrt()),
-            };
-            let mut v = bf(fill(name, n, lo, hi));
-            if shape.len() == 3 {
-                let (rows, cols) = (shape[0] * shape[1], shape[2]);
-                let w: Vec<u16> = v.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
-                let pk = glyd_gpu::pack::pack_int6_checked(&w, rows, cols).unwrap();
-                let mut back = vec![0u16; rows * cols];
-                assert!(glyd_gpu::pack::unpack_int6(&pk, &mut back));
-                v = back.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
-                let m = Arc::new(super::super::quant::QMat::of_tiered(&gpu, &pk).unwrap());
-                packed.insert(name.clone(), Lin::Packed { m, row0: 0, rows });
+        for qk in [false, true] {
+            let d = crate::runtime::describe::describe(&config(qk)).unwrap();
+            let t = tensors(&d, 704);
+            let src = |n: &str| t.get(n).cloned();
+            let (mut one, mut alone) =
+                (MetalModel::from_described(gpu.clone(), &d, &src, 256).unwrap(), MetalModel::from_described(gpu.clone(), &d, &src, 256).unwrap());
+            one.set_users(3).unwrap();
+            assert!(one.one_step() && one.overlaps());
+            let prompts: Vec<Vec<u32>> =
+                [5usize, 16, 21].iter().enumerate().map(|(s, &n)| (0..n as u32).map(|i| (i * 41 + 13 * s as u32 + 7) % 512).collect()).collect();
+            let want: Vec<Vec<u32>> = prompts
+                .iter()
+                .map(|p| {
+                    ModelStep::release(&mut alone, &[0]).unwrap();
+                    let mut l = alone.forward_last(0, p, 0).unwrap();
+                    let mut out = vec![crate::runtime::cpu::largest(&l).token];
+                    for i in 0..6 {
+                        l = alone.forward_last(0, &[out[i]], p.len() + i).unwrap();
+                        out.push(crate::runtime::cpu::largest(&l).token);
+                    }
+                    out
+                })
+                .collect();
+            let slots = [[0i32], [1], [2]];
+            for s in 0..2 {
+                assert_eq!(one.prefill(&slots[s], 0, &prompts[s], true).unwrap().unwrap().token, want[s][0]);
             }
-            t.insert(name.clone(), (shape.clone(), v));
+            let rows: Vec<Row> = (0..2).map(|s| Row::new(want[s][0], prompts[s].len(), &slots[s])).collect();
+            let mut flying = one.launch(&rows, &[PrefillJob { pages: &slots[2], start: 0, tokens: &prompts[2], last: true }]).unwrap();
+            let mut got: Vec<Vec<u32>> = vec![vec![want[0][0]], vec![want[1][0]], Vec::new()];
+            for step in 0..5 {
+                let after: Vec<Row> = (0..3).map(|s| Row { token: 0, pos: one.held_at(s), pages: &slots[s], after: Some(s) }).collect();
+                let next = one.launch(&after, &[]).unwrap();
+                if step == 0 {
+                    let third: Vec<Row> = (0..3).map(|s| Row { token: 0, pos: one.held_at(s), pages: &slots[s], after: Some(s) }).collect();
+                    assert!(one.launch(&third, &[]).err().unwrap().msg.contains("not finished"));
+                }
+                let (decoded, prompted) = one.finish(std::mem::replace(&mut flying, next)).unwrap();
+                decoded.iter().chain(prompted.iter().flatten()).zip(&mut got).for_each(|(s, g)| g.push(s.token));
+            }
+            assert!(one.launch(&[Row { token: 0, pos: one.held_at(0), pages: &[0], after: Some(3) }], &[]).is_err());
+            one.abandon();
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g[..], w[..g.len()], "qk {qk}");
+            }
+            // (and the one answer of `run`, whose steps are launched so)
+            let o = Reply { max_new: 7, ignore_eos: true, ..Default::default() };
+            assert_eq!(crate::conv::Gen::reply(&mut one, &prompts[2], &o, &mut |_| true).unwrap().0, want[2], "qk {qk}");
         }
-        assert_eq!(packed.len(), 8, "two stacks of experts a layer");
-        let src = |n: &str| t.get(n).cloned();
-        let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
-        let mut m = MetalModel::from_parts(gpu.clone(), &d, &src, packed, 256).unwrap();
-        m.chunk = 16;
-        let mut want_rounded = RefModel::load(&d, &src).unwrap();
+    }
+
+    /// A small mixture of experts. `stacked`: Granite Swash's layout (every expert of a layer in one tensor a matrix, a softmax over the chosen logits, a
+    /// shared expert, the family's multipliers, a tied head); else Flint's (a tensor an expert, a sigmoid router renormed, a shared expert, a dense layer
+    /// first, queries' and keys' norms, a head of its own). Both choose 2 of 6 experts, with windows of 8 positions and a learned sink a head.
+    fn experts_config(stacked: bool) -> serde_json::Value {
+        match stacked {
+            true => serde_json::json!({
+                "architectures": ["GraniteMoeSWAForCausalLM"], "model_type": "granitemoe_swa", "hidden_size": 256, "intermediate_size": 128,
+                "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2, "vocab_size": 512, "rms_norm_eps": 1e-5,
+                "max_position_embeddings": 4096, "attention_multiplier": 0.125, "embedding_multiplier": 4.0, "residual_multiplier": 0.5,
+                "logits_scaling": 2.0, "tie_word_embeddings": true, "attention_bias": false, "mlp_bias": false, "hidden_act": "silu",
+                "num_local_experts": 6, "num_experts_per_tok": 2, "shared_intermediate_size": 128, "sliding_window": 8,
+                "layer_types": ["full_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}
+            }),
+            false => serde_json::json!({
+                "architectures": ["FlintForCausalLM"], "model_type": "flint", "hidden_size": 256, "intermediate_size": 704, "num_hidden_layers": 3,
+                "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 512, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+                "max_position_embeddings": 4096, "tie_word_embeddings": false, "attention_bias": false, "hidden_act": "silu", "decoder_sparse_step": 1,
+                "mlp_only_layers": [0], "moe_intermediate_size": 128, "norm_topk_prob": true, "num_experts": 6, "num_experts_per_tok": 2,
+                "router_score_function": "sigmoid", "shared_expert_intermediate_size": 192, "sliding_window": 8, "use_sliding_window": true,
+                "softmax_type": "learnable", "no_rope_layer_indices": [0, 2],
+                "layer_types": ["full_attention", "sliding_attention", "full_attention"]
+            }),
+        }
+    }
+
+    /// Every tensor of `d` at the shape its description gives, drawn from its name as `tensors` draws them; a head's learned sinks in [-1, 1].
+    fn drawn(d: &Described) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
+        let one = |(name, shape): (&String, &Vec<usize>)| {
+            let wide = (3.0 / shape[shape.len() - 1] as f32).sqrt();
+            let (lo, hi) = match shape.len() {
+                1 if name.ends_with("sinks") || name.ends_with("softmax_offset") => (-1.0, 1.0),
+                1 => (0.5, 1.5),
+                _ => (-wide, wide),
+            };
+            let v = fill(name, shape.iter().product(), lo, hi).into_iter().map(crate::runtime::reference::bf16).collect();
+            (name.clone(), (shape.clone(), v))
+        };
+        d.shapes.iter().map(one).collect()
+    }
+
+    /// A model of config `cfg` and tensors `t` written as a release (its config and a bf16 safetensors file) in a new directory of `name`'s.
+    fn release(name: &str, cfg: &serde_json::Value, t: &HashMap<String, (Vec<usize>, Vec<f32>)>) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("glyd-metal-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        let mut names: Vec<&String> = t.keys().collect();
+        names.sort();
+        let bytes: Vec<(&str, Vec<u64>, Vec<u8>)> = names
+            .iter()
+            .map(|n| {
+                let (shape, v) = &t[*n];
+                (n.as_str(), shape.iter().map(|&x| x as u64).collect(), v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect())
+            })
+            .collect();
+        let list: Vec<(&str, &str, Vec<u64>, &[u8])> = bytes.iter().map(|(n, s, b)| (*n, "BF16", s.clone(), &b[..])).collect();
+        crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &list).unwrap();
+        dir
+    }
+
+    /// The reference in f32 arithmetic on the weights the save in `dir` decodes to on the CPU.
+    fn f32_reference(dir: &Path, c: &ModelConfig) -> RefModel {
+        let (mut d, _) = crate::runtime::describe::describe_dir_of(dir, c).unwrap();
         d.desc.f32_arithmetic();
-        let mut want_f32 = RefModel::load(&d, &src).unwrap();
+        let mut held: HashMap<String, (Vec<usize>, glyd_gpu::save::Values)> = HashMap::new();
+        glyd_gpu::save::decoded_each(dir, 8, &glyd_gpu::save::Decoder::Cpu, &mut |n, s, v| {
+            held.insert(n, (s.iter().map(|&x| x as usize).collect(), v));
+        })
+        .unwrap();
+        let src = |n: &str| held.get(n).or_else(|| held.get(&format!("{n}.weight"))).map(|(s, v)| (s.clone(), v.f32s()));
+        RefModel::load(&d, &src).unwrap()
+    }
+
+    /// `m` against the reference `want` in f32 arithmetic: a prompt of 37 tokens in passes of 16, then eight decode steps; each step's logits within 1e-4
+    /// of the largest and the same greedy token. Returns the largest distance.
+    fn held_to(m: &mut MetalModel, want: &mut RefModel, what: &str) -> f32 {
+        let prompt: Vec<u32> = (0..37).map(|i| (i * 37 + 11) % 512).collect();
+        m.chunk = 16;
         let mut got = Vec::new();
         for (i, part) in prompt.chunks(16).enumerate() {
             got = m.forward_last(0, part, i * 16).unwrap();
         }
-        let (mut a, mut b) = (want_f32.forward_last(&prompt, 0).unwrap(), want_rounded.forward_last(&prompt, 0).unwrap());
-        let mut worst = (0.0f32, 0.0f32);
-        for step in 0..9 {
-            let (r32, r16) = (rel(&got, &a), rel(&got, &b));
-            worst = (worst.0.max(r32), worst.1.max(r16));
-            assert!(r32 <= 1e-4, "step {step}: off the f32 reference by {r32:.2e}");
-            let (tg, tw) = (crate::runtime::cpu::largest(&got).token, crate::runtime::cpu::largest(&a).token);
-            assert_eq!(tg, tw, "step {step}: the greedy token");
-            if step == 8 {
-                // (the reference as the family rounds is printed, not bounded: a random model's router has near ties, which its roundings choose otherwise)
-                println!("experts: the largest distance from the f32 reference {:.2e}, from the rounded one {:.2e}", worst.0, worst.1);
-                break;
+        let mut a = want.forward_last(&prompt, 0).unwrap();
+        let mut worst = 0.0f32;
+        for pos in prompt.len()..prompt.len() + 9 {
+            let off = rel(&got, &a);
+            worst = worst.max(off);
+            assert!(off <= 1e-4, "{what}, position {pos}: off the f32 reference by {off:.2e}");
+            let token = crate::runtime::cpu::largest(&got).token;
+            assert_eq!(token, crate::runtime::cpu::largest(&a).token, "{what}, position {pos}: the greedy token");
+            got = m.forward_last(0, &[token], pos).unwrap();
+            a = want.forward_last(&[token], pos as u32).unwrap();
+        }
+        println!("{what}: the largest distance from the f32 reference {worst:.2e}");
+        worst
+    }
+
+    /// #187's mixture of experts on a small model, its 16-bit experts multiplied as a release stores them, in one tensor a layer or a tensor each: the
+    /// reference's logits and greedy tokens (`held_to`). (The reference as the family rounds is no bound here: a random model's router has near ties,
+    /// which a rounding chooses otherwise; a release's run is held to it.)
+    #[test]
+    fn a_model_of_experts_on_metal_gives_the_references_logits_and_tokens() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        for stacked in [true, false] {
+            let mut d = crate::runtime::describe::describe(&experts_config(stacked)).unwrap();
+            dense_only(&d.desc).unwrap();
+            let t = drawn(&d);
+            let src = |n: &str| t.get(n).cloned();
+            let mut m = MetalModel::from_described(gpu.clone(), &d, &src, 256).unwrap();
+            d.desc.f32_arithmetic();
+            held_to(&mut m, &mut RefModel::load(&d, &src).unwrap(), &format!("experts as stored, stacked {stacked}"));
+        }
+    }
+
+    /// A small model saved at each lossy level (kestrel, linnet, wren) by the packer and run from its packs as `glyd run` loads them: a dense one, and
+    /// mixtures of experts whose release stacks a layer's experts or stores a tensor each. The logits and greedy tokens are the reference's on the weights
+    /// the CPU decodes from the same save (`held_to`), and the weights held on the GPU are the packs, smaller at each level.
+    #[test]
+    fn a_save_at_each_lossy_level_on_metal_is_its_own_weights() {
+        let gpu = Arc::new(Gpu::open().unwrap());
+        for (what, cfg) in [("dense", config(false)), ("stacked experts", experts_config(true)), ("experts a tensor each", experts_config(false))] {
+            let d = crate::runtime::describe::describe(&cfg).unwrap();
+            let t = if what == "dense" { tensors(&d, 704) } else { drawn(&d) };
+            let from = release(&what.replace(' ', "-"), &cfg, &t);
+            let mut held = 16 * t.values().map(|(_, v)| v.len()).sum::<usize>() / 8;
+            for level in [crate::weights::Layout::Int6, crate::weights::Layout::Int5, crate::weights::Layout::Int4] {
+                let save = from.join(level.name());
+                crate::pack::run_with(&from.to_string_lossy(), &save, 2, level, true).unwrap();
+                let c = ModelConfig::load(&save).unwrap();
+                let (mut m, layouts) = MetalModel::load_saved(gpu.clone(), &save, &c, 256).unwrap();
+                assert!(m.weights_bytes() < held, "{what} at {}: {} bytes held, {held} at the level before", level.name(), m.weights_bytes());
+                held = m.weights_bytes();
+                held_to(&mut m, &mut f32_reference(&save, &c), &format!("{what} at {} ({layouts:?})", level.name()));
             }
-            let pos = prompt.len() + step;
-            got = m.forward_last(0, &[tg], pos).unwrap();
-            a = want_f32.forward_last(&[tg], pos as u32).unwrap();
-            b = want_rounded.forward_last(&[tg], pos as u32).unwrap();
+            std::fs::remove_dir_all(&from).unwrap();
         }
     }
 
@@ -1986,17 +2216,7 @@ pub(crate) mod tests {
         // CPU backend, which rounds as the family's release does, is then reported, its distance and its greedy tokens counted: a mixture of experts'
         // router has near ties that a rounding chooses otherwise)
         let mut f32_ref = match (std::env::var("GLYD_METAL_F32").is_ok(), saved) {
-            (true, true) => {
-                let (mut d, _) = crate::runtime::describe::describe_dir_of(&dir, &c).unwrap();
-                d.desc.f32_arithmetic();
-                let mut held: HashMap<String, (Vec<usize>, glyd_gpu::save::Values)> = HashMap::new();
-                glyd_gpu::save::decoded_each(&dir, 8, &glyd_gpu::save::Decoder::Cpu, &mut |n, s, v| {
-                    held.insert(n, (s.iter().map(|&x| x as usize).collect(), v));
-                })
-                .unwrap();
-                let src = |n: &str| held.get(n).or_else(|| held.get(&format!("{n}.weight"))).map(|(s, v)| (s.clone(), v.f32s()));
-                Some(RefModel::load(&d, &src).unwrap())
-            }
+            (true, true) => Some(f32_reference(&dir, &c)),
             (true, false) => {
                 let (mut d, _) = crate::runtime::describe::describe_dir_of(&dir, &c).unwrap();
                 d.desc.f32_arithmetic();
@@ -2142,7 +2362,7 @@ pub(crate) mod tests {
         let launch = (t.elapsed().as_secs_f64() - pass) / 200.0;
         // (the host's share: the logits read back and put through the head's rule)
         let t = now();
-        let _: Vec<f32> = m.scratch.logits.read::<f32>()[..m.desc.vocab].iter().enumerate().map(|(v, &z)| m.logits.as_ref().unwrap().one_at(v, z)).collect();
+        let _: Vec<f32> = m.flights[0].logits.read::<f32>()[..m.desc.vocab].iter().enumerate().map(|(v, &z)| m.logits.as_ref().unwrap().one_at(v, z)).collect();
         let host = t.elapsed().as_secs_f64();
         let products: f64 = by.values().map(|v| v.1).sum::<f64>() + head;
         println!("a decode step: {:.1} ms ({:.2} tokens a second), {launches} launches in one pass", 1e3 * step, 1.0 / step);
@@ -2576,7 +2796,7 @@ pub(crate) mod tests {
             }
             d.desc.f32_arithmetic();
             for (cuts, st) in cases.iter().zip(staged.iter_mut()) {
-                whole.set_users(1);
+                whole.set_users(1).unwrap();
                 let at = cut_blocks(&d, cuts);
                 let mut r = RefModel::load(&d, &src).unwrap();
                 let seen = |n: &mut usize| {
@@ -2666,20 +2886,7 @@ pub(crate) mod tests {
         let cfg = config(false);
         let d = crate::runtime::describe::describe(&cfg).unwrap();
         let t = tensors(&d, 704);
-        let dir = std::env::temp_dir().join(format!("glyd-metal-stages-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
-        let mut names: Vec<&String> = t.keys().collect();
-        names.sort();
-        let bytes: Vec<(String, Vec<u64>, Vec<u8>)> = names
-            .iter()
-            .map(|n| {
-                let (shape, v) = &t[*n];
-                (n.to_string(), shape.iter().map(|&x| x as u64).collect(), v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect())
-            })
-            .collect();
-        let list: Vec<(&str, &str, Vec<u64>, &[u8])> = bytes.iter().map(|(n, s, b)| (n.as_str(), "BF16", s.clone(), &b[..])).collect();
-        crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &list).unwrap();
+        let dir = release("stages", &cfg, &t);
         let c = ModelConfig::load(&dir).unwrap();
         let (mut whole, lw) = MetalModel::load_cut(gpu.clone(), &dir, &c, 256, Weights::Penguin, None).unwrap();
         let (s0, l0) = MetalModel::load_cut(gpu.clone(), &dir, &c, 256, Weights::Penguin, Some((0, 2))).unwrap();

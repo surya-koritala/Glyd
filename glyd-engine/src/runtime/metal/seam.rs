@@ -68,6 +68,10 @@ impl Mat {
     pub fn bytes(&self) -> usize {
         self.buf.bytes()
     }
+
+    pub fn dense_ref(&self) -> super::gpu::DenseRef<'_> {
+        super::gpu::DenseRef { buf: &self.buf, bf16: self.bf16, rows: self.rows, cols: self.cols }
+    }
 }
 
 /// The dense MLP block on Metal: x + down(silu(gate(h)) up(h)), h the RMS norm of x.
@@ -96,7 +100,7 @@ impl LayerImpl<Metal> for MlpBlock {
         let g = &self.gpu;
         let (xb, h, gb, ub, o) = (g.upload(x)?, g.buffer(4 * t * d)?, g.buffer(4 * t * i)?, g.buffer(4 * t * i)?, g.buffer(4 * t * d)?);
         let mut p = g.pass()?;
-        p.rms_norm(&xb, 0, &self.norm, &h, d, t, self.eps, 0)?;
+        p.rms_norm(&xb, 0, &self.norm, &h, 0, d, t, self.eps, 0)?;
         self.gate.product(&mut p, &h, &gb, t)?;
         self.up.product(&mut p, &h, &ub, t)?;
         p.silu_mul(&gb, &ub, &gb, t * i)?;
@@ -208,11 +212,11 @@ mod tests {
         // (a buffer of positions each: what a pass reads is the buffer as it is when the pass runs)
         let at: Vec<Buf> = [7u32, 8, u32::MAX].iter().map(|&a| g.upload(&[a]).unwrap()).collect();
         for (pos, ok) in at.iter().zip([true, false, false]) {
-            assert_eq!(p.kv_store(&src, &cache, pos, 16, 1, 8).is_ok(), ok);
-            assert_eq!(p.attention(&src, &cache, &cache, &src, pos, shape, 1, 8).is_ok(), ok);
+            assert_eq!(p.kv_store(&src, &cache, pos, 16, 0..1, 8).is_ok(), ok);
+            assert_eq!(p.attention(&src, &cache, &cache, &src, pos, shape, 0..1, 8, 0, None).is_ok(), ok);
         }
         let none = AttnShape { kv: 0, ..shape };
-        assert!(p.attention(&src, &cache, &cache, &src, &at[0], none, 1, 8).is_err());
+        assert!(p.attention(&src, &cache, &cache, &src, &at[0], none, 0..1, 8, 0, None).is_err());
         p.wait().unwrap();
         // (a pass dropped after a refused launch, never committed: nothing waits on it; the next pass runs)
         let mut p = g.pass().unwrap();
@@ -221,6 +225,63 @@ mod tests {
         let mut p = g.pass().unwrap();
         mat.product(&mut p, &x, &y, 2).unwrap();
         p.wait().unwrap();
+    }
+
+    /// Attention of a run of a batch's tokens over their sequence's caches is the sum its definition gives (in f64), to 1e-5 of the largest value: heads of
+    /// 32 to 128 values and of 36 (no whole eights: the kernel of a few tokens alone), values of another width than the keys, one to eight query heads
+    /// a key head (at 1,003 positions too, where the parts are bounded by the threadgroup memory or by the largest group this GPU gives the kernel), a window and learned sinks; runs of 1 to 29 tokens that begin inside the batch, at positions whose blocks are not whole.
+    #[test]
+    fn attention_on_metal_is_the_softmax_of_its_scores() {
+        use crate::runtime::metal::gpu::{cache_rows, AttnShape};
+        let m = Metal::open().unwrap();
+        let g = &m.gpu;
+        for (heads, kv, hd, vd, window, sunk, ctx) in [
+            (16, 2, 32, 32, 0, false, 203),
+            (4, 4, 64, 64, 0, true, 203),
+            (7, 1, 128, 64, 50, false, 203),
+            (6, 2, 36, 36, 50, true, 203),
+            (2, 2, 64, 128, 7, true, 203),
+            (8, 2, 128, 128, 0, false, 1003),
+            (16, 2, 128, 128, 0, false, 1003),
+            (16, 2, 32, 32, 0, false, 1003),
+            (40, 8, 64, 64, 0, false, 1003),
+        ] {
+            let shape = AttnShape { heads, kv, hd, vd, scale: 0.125 };
+            let (k, v) = (fill("keys", ctx * kv * hd, -2.0, 2.0), fill("values", ctx * kv * vd, -2.0, 2.0));
+            let sinks = fill("sinks", heads, -1.0, 1.0);
+            let sb = g.upload(&sinks).unwrap();
+            let cache = |x: &[f32], width: usize| {
+                let mut b = g.buffer(4 * cache_rows(ctx) * width).unwrap();
+                b.write(0, x);
+                b
+            };
+            let (kb, vb) = (cache(&k, kv * hd), cache(&v, kv * vd));
+            for (tokens, last) in [(1usize, ctx - 1), (7, 60), (8, 7), (29, ctx - 1), (24, 131)] {
+                let q = fill("queries", (tokens + 3) * heads * hd, -2.0, 2.0);
+                let pos: Vec<u32> = [0u32; 3].into_iter().chain((last + 1 - tokens..=last).map(|p| p as u32)).collect();
+                let (qb, pb, ob) = (g.upload(&q).unwrap(), g.upload(&pos).unwrap(), g.buffer(4 * (tokens + 3) * heads * vd).unwrap());
+                let mut p = g.pass().unwrap();
+                p.attention(&qb, &kb, &vb, &ob, &pb, shape, 3..tokens + 3, ctx, window, sunk.then_some(&sb)).unwrap();
+                p.wait().unwrap();
+                let mut want = vec![0f32; 3 * heads * vd];
+                for t in 3..tokens + 3 {
+                    for h in 0..heads {
+                        let (at, head) = (pos[t] as usize, h / (heads / kv));
+                        let from = if window == 0 { 0 } else { (at + 1).saturating_sub(window) };
+                        let query = &q[(t * heads + h) * hd..][..hd];
+                        let score = |i: usize| query.iter().zip(&k[(i * kv + head) * hd..]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() * 0.125;
+                        let weights: Vec<f64> = (from..=at).map(|i| score(i).exp()).collect();
+                        let sum = weights.iter().sum::<f64>() + if sunk { (sinks[h] as f64).exp() } else { 0.0 };
+                        want.extend((0..vd).map(|d| {
+                            let x: f64 = weights.iter().zip(from..).map(|(w, i)| w * v[(i * kv + head) * vd + d] as f64).sum();
+                            (x / sum) as f32
+                        }));
+                    }
+                }
+                let off = rel(&ob.read::<f32>()[..want.len()], &want);
+                assert!(off <= 1e-5, "{heads} heads over {kv} of {hd} and {vd}, window {window}, {tokens} tokens to {last}: off by {off:.2e}");
+            }
+        }
     }
 
     /// The dense MLP block through the seam on Metal gives the reference's stream (five tokens of a 256-wide model, and three of 1,024), to 1e-5 of the

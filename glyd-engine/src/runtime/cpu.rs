@@ -101,7 +101,7 @@ impl CpuModel {
     /// of up to `ctx` tokens: every pack decoded on the CPU by glyd-gpu's reader (`save::decoded_each`, after `verify` has held each to its digest) into the
     /// values the level's kernels multiply by, each a bf16, and run by the reference as a release's bf16 weights are. So a level's replies are its weights'
     /// with the reference's arithmetic; its memory is not the level's: the weights are held decoded, as bf16, and while they load the decoded tensors and the
-    /// reference's copy are both held (`plan::cpu_fit`'s `lossy`).
+    /// reference's copy are both held (`plan::HostWeights::Decoded`).
     pub fn load_saved(dir: &Path, c: &ModelConfig, ctx: usize, threads: usize) -> Result<CpuModel> {
         use std::collections::HashMap;
         let (d, label) = crate::runtime::describe::describe_dir_of(dir, c)?;

@@ -7,7 +7,7 @@
 | Linux x86_64, NVIDIA Turing or newer (RTX 20 series, T4 and later), driver 535 or newer (570 for Blackwell; 580 for a build with CUDA 13 kernels alone) | The engine: `run`, `serve`, `fit`, `doctor`. |
 | Linux x86_64, NVIDIA older than Turing (Volta, Pascal and before) | Refused: "older than the engine runs on". |
 | Linux aarch64 (Grace, Jetson, DGX Spark) | The engine, planned as on x86_64 and built and unit-tested for aarch64 (CI, no GPU); it has not run a model on one yet. |
-| macOS, Apple silicon | The engine: `run`, `serve`, `fit`, `doctor`. Dense models at the lossless level run on the Mac's GPU (Metal, from v0.41.0); the other kinds of model, and kestrel, linnet and wren, on the CPU backend, correct and slow (below). |
+| macOS, Apple silicon | The engine: `run`, `serve`, `fit`, `doctor`. Dense models and plain mixtures of experts run on the Mac's GPU (Metal), at penguin, kestrel, linnet and wren; the other kinds of model on the CPU backend, correct and slow (below). |
 | Windows x86_64, NVIDIA Turing or newer, driver 535 or newer | From v0.34.0 a zip with `glyd.exe` (the engine linked in; its kernels are in the program, so no GPU library), and `install.ps1` (below). The release workflow builds it and installs it on a runner with no GPU; a first chat on a Windows GPU is still to be shown ([#159](https://github.com/surya-koritala/Glyd/issues/159)). [Ibis](ibis.md) has PowerShell scripts for its own model. |
 | AMD (RDNA 3 and 4) | A development build: `GLYD_HIP=1 cargo build --release -p glyd --features engine`. Not in releases. |
 | No GPU (Linux x86_64 or aarch64) | The engine on the CPU backend, as on a Mac (below): the engine's bundle, `--engine=cpu` with the release script. |
@@ -42,15 +42,19 @@ same GPU on its `GPU` line. (`GLYD_CPU_ENGINE=1`, from earlier releases, is `--e
 
 ## On a Mac
 
-From v0.41.0 `glyd run` and `glyd serve` run a dense model at the lossless level (penguin) on the Mac's own GPU, through Metal, with nothing
-more to install. So does a mixture of experts with one plain router and SwiGLU experts. `glyd fit MODEL` says before a download which of the
-two runs the model, the GPU or the CPU backend, and why where it is the CPU: a lossy level, or a kind of layer the Metal backend does not have
-yet. Images are not read on the Mac's GPU yet. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
+`glyd run` and `glyd serve` run a dense model on the Mac's own GPU, through Metal, with nothing more to install: at the lossless level (penguin)
+from the release's own weights, and at kestrel, linnet and wren from the model's packs at that level, which take a half to a third of the memory
+(`glyd run MODEL:kestrel`; the first run packs the model, once). So does a mixture of experts with one plain router and SwiGLU experts.
+`glyd fit MODEL` says before a download what each level needs and which of the two runs the model, the GPU or the CPU backend, and why where it
+is the CPU: a kind of layer the Metal backend does not have yet, or a save of the model at penguin (the release itself runs on the GPU).
+Images are not read on the Mac's GPU yet. `--device cpu` asks for the CPU backend, `--device metal` refuses to fall back to it.
 
 - The model and its keys and values are held in the memory the CPU and the GPU share, within the limit macOS gives the GPU; `glyd doctor` shows
   that limit and how to raise it.
-- Several requests at once share a pass, and a conversation's next turn goes on from what was already run.
-- The backend is checked for being right and is not tuned for speed yet, so it is a preview.
+- Several requests at once share a pass, a new prompt is read beside the replies being written, and a conversation's next turn goes on from what was
+  already run.
+- The dense layers' products and attention are made for speed at these four levels; a mixture of experts' products and an MLX checkpoint's are the plain
+  ones still. It has been timed on an Apple M4 alone, so it is a preview.
 
 ## No GPU: the CPU backend
 

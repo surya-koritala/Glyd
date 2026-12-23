@@ -60,7 +60,7 @@ impl MetalStage {
                 m.chunk_tokens()
             ));
         }
-        m.set_users(sessions);
+        m.set_users(sessions)?;
         // (each session's keys and values made at prepare, as the allocation says them: a session's share is `session_bytes`)
         m.make_all_caches()?;
         Ok(MetalStage { m, slot: 0, head: Vec::new() })
@@ -240,6 +240,7 @@ impl StageEngine for MetalStage {
 mod tests {
     use super::*;
     use crate::runtime::metal::model::tests::{config, tensors};
+    use crate::runtime::reference::testing::rel;
 
     /// The worker's limits are the Metal backend's (range.rs cannot name this module off a Mac).
     #[test]
@@ -276,7 +277,7 @@ mod tests {
         let refused = MetalStage::load(&dir, Some(Layout::Int6), st(0, 1), 256, 16, 1).err().map(|e| e.msg).unwrap_or_default();
         let too_long = MetalStage::load(&dir, None, st(0, 1), 256, 1024, 1).err().map(|e| e.msg).unwrap_or_default();
         // (a chunk longer than a pass of the stage runs as several passes, the last of at least the head's rows: the boundary and the head's logits are
-        // one pass's, to the bit)
+        // one pass's, but for the rounding of sums, which a product of eight tokens adds in another order than one of a few)
         let (mut a0, mut a1) = (MetalStage::load(&dir, None, st(0, 1), 256, 16, 1).unwrap(), MetalStage::load(&dir, None, st(1, 3), 256, 16, 1).unwrap());
         let (mut b0, mut b1) = (MetalStage::load(&dir, None, st(0, 1), 256, 16, 1).unwrap(), MetalStage::load(&dir, None, st(1, 3), 256, 16, 1).unwrap());
         b0.m.set_chunk(3);
@@ -285,11 +286,16 @@ mod tests {
         let (mut ia, mut ib) = (Vec::new(), Vec::new());
         a0.stage_rows(&toks, 0, &mut ia, 0).unwrap();
         b0.stage_rows(&toks, 0, &mut ib, 0).unwrap();
-        assert_eq!(ia, ib, "the boundary in passes of 3");
+        let near = |a: &[u16], b: &[u16]| {
+            let v = |x: &[u16]| x.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect::<Vec<f32>>();
+            rel(&v(a), &v(b))
+        };
+        assert!(near(&ib, &ia) <= 5e-3, "the boundary in passes of 3 is off by {:.2e}", near(&ib, &ia));
         a1.stage_rows(&[], 0, &mut ia, 3).unwrap();
         b1.stage_rows(&[], 0, &mut ib, 3).unwrap();
-        let bits = |e: &MetalStage| e.head.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!((b1.head.len(), bits(&a1)), (3, bits(&b1)), "the head in passes of 4, the last of 3 rows at least");
+        let all = |e: &MetalStage| e.head.iter().flatten().copied().collect::<Vec<f32>>();
+        assert_eq!(b1.head.len(), 3, "the last pass of 3 rows at least");
+        assert!(rel(&all(&b1), &all(&a1)) <= 1e-2, "the head in passes of 4 is off by {:.2e}", rel(&all(&b1), &all(&a1)));
         // (a later pass refused after the first ran, a token past the vocabulary in the second pass of 3: the slot is put back where the chunk began, so
         // the chunk at that position runs again, and gives what it gives on a stage that never saw the refused one (#1311))
         let (mut c0, mut d0) = (MetalStage::load(&dir, None, st(0, 1), 256, 16, 1).unwrap(), MetalStage::load(&dir, None, st(0, 1), 256, 16, 1).unwrap());
@@ -307,7 +313,7 @@ mod tests {
         b0.stage_rows(&[7], 11, &mut ib, 0).unwrap();
         a1.stage_rows(&[], 11, &mut ia, 1).unwrap();
         b1.stage_rows(&[], 11, &mut ib, 1).unwrap();
-        assert_eq!(bits(&a1), bits(&b1));
+        assert!(rel(&all(&b1), &all(&a1)) <= 1e-2);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(refused.contains("save it at that level first"), "{refused}");
         assert!(too_long.contains("--chunk 1024"), "{too_long}");

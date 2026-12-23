@@ -9242,7 +9242,7 @@ pub(crate) mod tests {
         let t = tests::tensors(&d, 704);
         let src = |n: &str| t.get(n).cloned();
         let mut m = MetalModel::from_described(gpu.clone(), &d, &src, 128).unwrap();
-        m.set_users(2);
+        m.set_users(2).unwrap();
         let rt = crate::runtime::context::Context::new();
         let words: Vec<String> = (1..=300).map(|i| format!(" w{i}")).collect();
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();

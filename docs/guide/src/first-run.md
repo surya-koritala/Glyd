@@ -8,7 +8,7 @@ glyd fit granite4.2:3b            # the plan for this GPU, before anything is do
 glyd run granite4.2:3b            # download, pack, then a chat in the terminal and at http://localhost:8000
 ```
 
-On a Mac the same commands run dense models on the Mac's GPU ([Install](install.md#on-a-mac)). On a machine with no GPU, and on a Mac for a model
+On a Mac the same commands run dense models and plain mixtures of experts on the Mac's GPU ([Install](install.md#on-a-mac)). On a machine with no GPU, and on a Mac for a model
 its GPU does not run yet, they run on the CPU backend ([Install](install.md#no-gpu-the-cpu-backend)): correct and slow, the release's weights as
 stored. Take a small model there, of 1B or 2B parameters:
 
@@ -246,7 +246,7 @@ As with a GGUF file:
 - The weights are the checkpoint's quantized ones: the model is as lossy as the checkpoint is, and no command calls it lossless. `run`,
   `serve` and `fit` say so when they read it; `fit`'s quality lines and `/v1/glyd/info` (`model.checkpoint_quantized`, `level.lossless`)
   say it again.
-- Memory and speed are a 16-bit model's at the level it runs at: nothing but an MLX checkpoint on a Mac's GPU runs from the packed integers yet. The
+- Memory and speed are a 16-bit model's at the level it runs at: nothing but an MLX checkpoint on a Mac's GPU runs from the checkpoint's own integers yet. The
   first run decodes the checkpoint into a directory of the cache (`$GLYD_CACHE/quantized/`, 2 bytes a weight).
 - Refused, by name: AWQ at other than 4 bits, in another layout than GEMM, or without zero points; GPTQ at 3 bits or in the Marlin
   layout; compressed-tensors' other forms (integers other than 8 bits unpacked, blocks that are not square), sparsity and transforms; MLX's other modes (`mxfp4`, `mxfp8`,
