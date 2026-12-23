@@ -89,16 +89,7 @@ jobs:
       - name: Build the engine (development build, kernels for sm_${{ inputs.archs }}) and the GPU library
         run: bash scripts/ci_gpu_build.sh
       - name: Wait for the GPU where another program holds its memory (a measurement by hand on a shared runner; up to 30 minutes, then go on and say so)
-        run: |
-          n=0
-          while [ "$n" -lt 180 ]; do
-            used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
-            [ "$used" -lt 2000 ] && break
-            [ "$n" -eq 0 ] && echo "the GPU has $used MiB in use: waiting for it"
-            sleep 10
-            n=$((n + 1))
-          done
-          echo "the GPU has $(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1) MiB in use after $((n * 10)) s of waiting"
+        run: bash .github/scripts/gpu-quiet.sh "$RUNNER_NAME"
       - name: Kernel checks (no model)
         if: matrix.part == 1 && inputs.scope == 'all'
         run: |
@@ -164,6 +155,8 @@ jobs:
       - name: MoE kernel checks (blocking; the peak GPU memory is printed and held under 12,000 MiB)
         if: matrix.part == 2 && inputs.scope == 'all'
         run: |
+          # (the peak is the whole card's: another program's memory would count as this check's)
+          bash .github/scripts/gpu-quiet.sh "$RUNNER_NAME"
           base=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
           ( while :; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1; sleep 0.2; done > /tmp/moecheck-mem.txt ) &
           sampler=$!
