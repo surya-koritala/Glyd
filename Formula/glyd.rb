@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.42.0"
+  version "0.43.0"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.42.0/glyd-v0.42.0-macos-arm64.tar.gz"
-      sha256 "28705bff956eda7b5f33e3ceb5db09e689eacb933ff2bdfb486346ab09553776"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.43.0/glyd-v0.43.0-macos-arm64.tar.gz"
+      sha256 "b3d7005a741a7fcdadf6e329db6e3ed88648f7dac1d55379a61d9ceb4c5f9e46"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.42.0.tar.gz"
-      sha256 "6b718cb96ecdeed5233558342a94a36b3bce951186482a5eb7795adf625f2c60"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.43.0.tar.gz"
+      sha256 "8c9d53d31a9bd9471184f7e3703fce44ca15d619f10c255d987f7915716ab321"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.42.0/glyd-v0.42.0-linux-x86_64.tar.gz"
-      sha256 "f3b121c75480e546f01983bc1a28559d983951126d3fd58fb93d91f51de0bafb"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.43.0/glyd-v0.43.0-linux-x86_64.tar.gz"
+      sha256 "8d5b9c6d5847d11448be53e42b05c23c2fad0c7b98d7fb2c4b8ad689b2d2a983"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.42.0/glyd-v0.42.0-linux-aarch64.tar.gz"
-      sha256 "843d60d67101e87e3704893c947eb7743273095dae676104350732da731ed1a7"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.43.0/glyd-v0.43.0-linux-aarch64.tar.gz"
+      sha256 "d3f4bf365896f3469d3af3f9f889f606cab06b18c8bcaf1f412732d7ab72b9cd"
     end
   end
 
