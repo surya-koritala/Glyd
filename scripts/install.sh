@@ -38,7 +38,7 @@
 #                     background service, the program's folder and the links to it it made. Models, the cache and the config file stay (it says where they are).
 set -eu
 
-GLYD_VERSION="${GLYD_VERSION:-0.41.0}"
+GLYD_VERSION="${GLYD_VERSION:-0.42.0}"
 DRIVER_MIN=580  # the NVIDIA driver the engine's CUDA 13 kernels need (install_engine lowers it, ENGINE_DRIVER_MIN, where the release carries CUDA 12's too)
 REPO=https://github.com/surya-koritala/Glyd
 SIGNED_FROM=0.34.0  # the first release whose tarballs are signed (.github/workflows/release.yml, release-gpu.yml; docs/verify-releases.md)
@@ -159,7 +159,7 @@ install_cli() {
   mkdir "$tmp/x"
   tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" "$name/glyd" "$name/glyd-store" "$name/LICENSE" \
     || die "the release's tarball is not laid out as this installer expects ($name/glyd, ...): run this again, or take the program from $REPO/releases."
-  tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" "$name/glyd-tray" 2>/dev/null || true  # (the menu bar's icon, glyd tray: in the Mac's tarball, from the release after 0.41.0)
+  tar -xzf "$tmp/$name.tar.gz" -C "$tmp/x" "$name/glyd-tray" 2>/dev/null || true  # (the menu bar's icon, glyd tray: in the Mac's tarball, from 0.42.0)
   mkdir -p "$cli.new" "$bin"  # (tried where it will live: a temporary folder can be noexec)
   cp "$tmp/x/$name"/* "$cli.new"/
   "$cli.new/glyd" --version >/dev/null 2>&1 \
@@ -275,7 +275,7 @@ install_engine() {
   else
     eurl=${GLYD_RELEASE_URL:-$REPO/releases/download/v$GLYD_VERSION}
     say "Installing Glyd's engine, $GLYD_VERSION for $eplat (the release's tarball, checked against its sha256)"
-    # From the release after 0.41.0 the engine without its GPU kernels, which come as a package for this computer's GPU (below; docs/backends.md); before it, all in one.
+    # From 0.42.0 the engine without its GPU kernels, which come as a package for this computer's GPU (below; docs/backends.md); before it, all in one.
     if fetch "$eurl/glyd-core-v$GLYD_VERSION-$eplat.tar.gz.sha256" "$tmp/core.sha256" 2>/dev/null; then ename=glyd-core-v$GLYD_VERSION-$eplat; fi
     fetch "$eurl/$ename.tar.gz" "$tmp/$ename.tar.gz" || die "could not download $eurl/$ename.tar.gz: check the network, and that release $GLYD_VERSION has it ($REPO/releases)."
     fetch "$eurl/$ename.tar.gz.sha256" "$tmp/$ename.sha256" || die "could not download the engine's checksum ($eurl/$ename.tar.gz.sha256)."
@@ -309,7 +309,7 @@ install_engine() {
   else
     cp "$tmp/e/$ename/glyd-engine" "$cli"/ || die "could not write to $cli."
   fi
-  # (the system tray's icon, glyd tray: from the release after 0.41.0)
+  # (the system tray's icon, glyd tray: from 0.42.0)
   rm -f "$cli/glyd-tray"
   if tar -xzf "$tmp/$ename.tar.gz" -C "$tmp/e" "$ename/glyd-tray" 2>/dev/null; then
     cp "$tmp/e/$ename/glyd-tray" "$cli"/ && chmod +x "$cli/glyd-tray" || die "could not write to $cli."

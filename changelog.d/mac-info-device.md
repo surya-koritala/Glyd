@@ -1,1 +1,0 @@
-- `/v1/glyd/info` on a Mac names the Apple GPU a model runs on (`device.kind` `metal`). It said "the CPU backend".
