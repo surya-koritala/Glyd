@@ -1,0 +1,8 @@
+== shapes
+engine vs the release's class in f32: largest difference 5.099e-02 of the largest magnitude; cosine of the rows: smallest 0.782965, mean 0.995547
+engine vs the release's class in bf16: largest difference 3.484e-02 of the largest magnitude; cosine of the rows: smallest 0.949346, mean 0.998229
+the release's class: bf16 vs f32 (its noise floor): largest difference 8.366e-02 of the largest magnitude; cosine of the rows: smallest 0.883104, mean 0.996418
+== one
+engine vs the release's class in f32: largest difference 9.588e-02 of the largest magnitude; cosine of the rows: smallest 0.552742, mean 0.995159
+engine vs the release's class in bf16: largest difference 8.296e-02 of the largest magnitude; cosine of the rows: smallest 0.628320, mean 0.996393
+the release's class: bf16 vs f32 (its noise floor): largest difference 1.342e-01 of the largest magnitude; cosine of the rows: smallest 0.491807, mean 0.993395

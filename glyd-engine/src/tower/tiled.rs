@@ -316,7 +316,9 @@ impl Stages {
     pub fn look(&self, dev: &Dev, kern: &Kern, img: &Image) -> Result<()> {
         match &img.page {
             Some(p) if p.open() => {
+                let t0 = std::time::Instant::now();
                 p.keep(self.run_page(dev, kern, img, None)?);
+                eprintln!("a page of {} tiles, {} tokens: the vision tower {:.0} ms", p.tiles(), img.tokens(), t0.elapsed().as_secs_f64() * 1e3);
                 Ok(())
             }
             _ => Ok(()),

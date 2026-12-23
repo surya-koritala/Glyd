@@ -1,0 +1,35 @@
+== Unlimited OCR, release 1: the engine's replies read back by the reference
+document parsing.|docling/docling_technical_report_p1.png: prompt 1517 tokens, reply 400: 397 the f32 reference's choice (its bf16's: 398); the five likeliest: the engine from f32 mean 0.1197, largest 2.2471; the reference's bf16 from f32 mean 0.1272, largest 2.2471
+   token 40: engine [[18736, -1.0171], [21835, -1.0171]], f32 [(21835, -0.98881), (18736, -1.09034)], bf16 [(18736, -1.01708), (21835, -1.01708)]
+   token 257: engine [[24206, -0.70433], [25401, -0.70433]], f32 [(25401, -0.59601), (24206, -0.82775)], bf16 [(25401, -0.48721), (24206, -0.98721)]
+   token 354: engine [[28922, -0.70814], [29666, -0.70814]], f32 [(29666, -0.58163), (28922, -0.85201)], bf16 [(28922, -0.70949), (29666, -0.70949)]
+document parsing.|letter.png: prompt 1517 tokens, reply 400: 397 the f32 reference's choice (its bf16's: 399); the five likeliest: the engine from f32 mean 0.1231, largest 5.3120; the reference's bf16 from f32 mean 0.1202, largest 1.5630
+   token 40: engine [[18736, -1.0189], [21835, -1.0189]], f32 [(21835, -1.07938), (18736, -1.09141)], bf16 [(21835, -1.01889), (18736, -1.01889)]
+   token 65: engine [[15525, -0.9661], [17622, -0.9661]], f32 [(17622, -0.75905), (15525, -1.25877)], bf16 [(17622, -0.96666), (15525, -0.96666)]
+   token 257: engine [[24206, -0.70589], [25401, -0.70589]], f32 [(25401, -0.62263), (24206, -0.79605)], bf16 [(25401, -0.48644), (24206, -0.98644)]
+document parsing.|shapes.png: prompt 277 tokens, reply 64: 61 the f32 reference's choice (its bf16's: 59); the five likeliest: the engine from f32 mean 0.2116, largest 1.2302; the reference's bf16 from f32 mean 0.1339, largest 0.9885
+   token 9: engine [[28807, -2.95529], [31780, -2.95529]], f32 [(31780, -2.90813), (28807, -2.92409)], bf16 [(28807, -2.93167), (31780, -2.93167)]
+   token 28: engine [[21336, -1.918], [23189, -1.918]], f32 [(25051, -2.01032), (23189, -2.09932)], bf16 [(21336, -2.0329), (25051, -2.0329)]
+   token 54: engine [[22580, -1.89348], [24357, -1.89348]], f32 [(24357, -1.73908), (25065, -2.03761)], bf16 [(24357, -1.50421), (22580, -2.00421)]
+Multi page parsing.|letter.png,docling/docling_technical_report_p1.png: prompt 551 tokens, reply 400: 397 the f32 reference's choice (its bf16's: 398); the five likeliest: the engine from f32 mean 0.1644, largest 4.4799; the reference's bf16 from f32 mean 0.1523, largest 3.7299
+   token 46: engine [[1457, -1.90015], [1977, -1.90015]], f32 [(1977, -1.77329), (3565, -1.79591)], bf16 [(3565, -1.5926), (1977, -1.5926)]
+   token 182: engine [[7593, -1.22705], [7965, -1.22705]], f32 [(7965, -1.19513), (7593, -1.2983)], bf16 [(7965, -1.27304), (7593, -1.27304)]
+   token 313: engine [[25401, -0.70533], [26461, -0.70533]], f32 [(26461, -0.62708), (25401, -0.79495)], bf16 [(26461, -0.59251), (25401, -0.84251)]
+== Unlimited OCR, release 2: the engine's replies read back by the reference
+document parsing.|docling/docling_technical_report_p1.png: prompt 1518 tokens, reply 400: 397 the f32 reference's choice (its bf16's: 397); the five likeliest: the engine from f32 mean 0.1175, largest 2.3820; the reference's bf16 from f32 mean 0.1148, largest 3.2126
+   token 69: engine [[16553, -0.78758], [17622, -0.78758]], f32 [(17622, -0.70384), (16553, -0.83279)], bf16 [(16553, -0.75907), (17622, -0.75907)]
+   token 101: engine [[8491, -1.4291], [8961, -1.4291]], f32 [(8961, -1.35727), (8491, -1.38861)], bf16 [(8961, -1.44609), (8491, -1.44609)]
+   token 215: engine [[23369, -0.58017], [24896, -1.08017]], f32 [(24896, -0.75679), (23369, -0.76307)], bf16 [(23369, -0.63965), (24896, -0.88965)]
+document parsing.|letter.png: prompt 1518 tokens, reply 400: 397 the f32 reference's choice (its bf16's: 397); the five likeliest: the engine from f32 mean 0.1934, largest 5.3233; the reference's bf16 from f32 mean 0.2122, largest 8.5077
+   token 8: engine [[17528, -1.34276], [13587, -1.46776]], f32 [(13587, -1.3797), (17528, -1.45274)], bf16 [(13587, -1.34868), (17528, -1.47368)]
+   token 28: engine [[3533, -1.07108], [5249, -1.69608]], f32 [(6547, -0.64497), (3533, -1.52042)], bf16 [(3533, -1.01464), (5249, -1.76464)]
+   token 99: engine [[13161, -1.36468], [17348, -1.36468]], f32 [(17348, -1.34184), (13161, -1.36305)], bf16 [(17348, -1.32779), (13161, -1.32779)]
+document parsing.|shapes.png: prompt 278 tokens, reply 16: 16 the f32 reference's choice (its bf16's: 16); the five likeliest: the engine from f32 mean 0.1035, largest 1.3896; the reference's bf16 from f32 mean 0.0489, largest 0.2511
+Multi page parsing.|letter.png,docling/docling_technical_report_p1.png: prompt 3033 tokens, reply 400: 399 the f32 reference's choice (its bf16's: 398); the five likeliest: the engine from f32 mean 0.1093, largest 2.5664; the reference's bf16 from f32 mean 0.1097, largest 4.9703
+   token 50: engine [[13476, -1.25859], [13489, -1.25859]], f32 [(13489, -1.24421), (13476, -1.28052)], bf16 [(13489, -1.17426), (13423, -1.42426)]
+Multi page parsing.|letter.png,dense2.png:own: prompt 3033 tokens, reply 400: 395 the f32 reference's choice (its bf16's: 398); the five likeliest: the engine from f32 mean 0.1136, largest 2.8337; the reference's bf16 from f32 mean 0.1079, largest 2.7712
+   token 69: engine [[16553, -0.79072], [17622, -0.79072]], f32 [(17622, -0.75139), (16553, -0.80025)], bf16 [(17622, -0.64976), (16553, -0.89976)]
+   token 110: engine [[24332, -0.78319], [24391, -0.78319]], f32 [(24391, -0.72183), (24332, -0.83679)], bf16 [(24332, -0.78501), (24391, -0.78501)]
+   token 212: engine [[15613, -0.86564], [19839, -0.86564]], f32 [(19839, -0.81233), (15613, -0.91724)], bf16 [(19839, -0.76078), (15613, -1.01078)]
+   token 266: engine [[25401, -0.59051], [26461, -0.84051]], f32 [(26461, -0.6633), (25401, -0.75743)], bf16 [(26461, -0.70944), (25401, -0.70944)]
+   token 366: engine [[23150, -0.50322], [29666, -1.00322]], f32 [(29666, -0.65588), (23150, -0.82157)], bf16 [(23150, -0.60798), (29666, -0.85798)]
