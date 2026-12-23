@@ -664,14 +664,25 @@ fn heads_width(t: &TowerDesc) -> usize {
     t.layers.iter().map(|l| if let TowerMixer::Slim { width, .. } = l.mixer { width } else { t.hidden }).fold(t.hidden, usize::max)
 }
 
-/// The width a head's values are padded to in the buffers of a tower of windowed layers: vis_attn96's 96, which holds vis_attn's 80 too, or
+/// The width the kernels pad a head of `hd` channels to where a layer's heads are turned over one picture (`Step::TurnedAttention`): vis_attn's 80, or
 /// vis_attn128's for a wider head.
-fn windowed_room(t: &TowerDesc) -> usize {
-    if t.head_dim() > MAX_HEAD96 {
+fn turned_room(hd: usize) -> usize {
+    if hd > MAX_HEAD {
         MAX_HEAD128
     } else {
-        MAX_HEAD96
+        MAX_HEAD
     }
+}
+
+/// The width a head's values are padded to in the buffers of a tower of windowed layers, the most any of its layers' kernels writes: vis_attn96's 96,
+/// which holds vis_attn's 80 too, or a turned layer's (`turned_room`).
+fn windowed_room(t: &TowerDesc) -> usize {
+    let layer = |m: TowerMixer| match m {
+        TowerMixer::Slim { heads, width, .. } => turned_room(width / heads.max(1)),
+        TowerMixer::Triaxial { heads, .. } => turned_room(t.hidden / heads.max(1)),
+        _ => MAX_HEAD96,
+    };
+    t.layers.iter().map(|l| layer(l.mixer)).fold(MAX_HEAD96, usize::max)
 }
 
 /// Whether the kernels run the tower of windowed layers `t` (`takes`'s): RGB patches in blocks, a patch stage of a resampled table, windowed layers
@@ -2355,11 +2366,11 @@ impl Stages {
                             Turn::InTurn => 2i32,
                             Turn::Thirds => 3,
                         };
-                        let to = if hd > MAX_HEAD { MAX_HEAD128 } else { MAX_HEAD };
+                        let to = turned_room(hd);
                         launch!(self.k.heads, [nn as u32, 1, 1], [64, 1, 1], s; big.ptr, 0u64, 0u64, pos_b.ptr, rot_b.ptr, qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, nn as i32, *heads as i32, *heads as i32, hd as i32, 0f32, to as i32, how)?;
                         let sl2 = (1.0 / (hd as f32).sqrt()) * std::f32::consts::LOG2_E;
                         let blocks = [(nn as u32).div_ceil(64), *heads as u32, 1];
-                        if hd > MAX_HEAD {
+                        if to == MAX_HEAD128 {
                             launch!(self.k.attn128, blocks, [128, 1, 1], smem self.k.smem128, s; qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, h.ptr, nn as i32, sl2, hd as i32)?;
                         } else {
                             launch!(self.k.attn, blocks, [128, 1, 1], smem ATTN_SMEM, s; qkv[0].ptr, qkv[1].ptr, qkv[2].ptr, h.ptr, nn as i32, sl2, hd as i32)?;
@@ -3103,6 +3114,30 @@ mod tests {
         assert!(matches!(t.layers[0].mixer, TowerMixer::Slim { heads: 2, width: 256, .. }) && t.hidden == 128, "{:?}", t.layers[0]);
         let (t, _) = of("minimax-vl");
         assert!(matches!(t.layers[0].mixer, TowerMixer::Triaxial { heads: 16, .. }) && t.hidden == 1280, "{:?}", t.layers[0]);
+    }
+
+    /// The buffers of a tower's queries, keys and values are as wide as the kernels pad a head to, whatever its channels: heads of 88 and 96 are padded to
+    /// 128 where a layer's are turned over one picture, and a windowed layer's of 96 to 96.
+    #[test]
+    fn the_heads_buffers_hold_what_the_kernels_pad_them_to() {
+        let c: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/headers/MiniMax-M3.1-Flash.json")).unwrap();
+        let c: serde_json::Value = serde_json::from_str(c["config"].as_str().unwrap()).unwrap();
+        let released = crate::runtime::describe::describe(&c).unwrap_or_else(|e| panic!("{}", e.msg)).tower.expect("its tower");
+        let (heads, act, theta) = (16, Act::Gelu, 1e4);
+        let room = |hidden: usize, mixer: TowerMixer| {
+            let mut t = released.clone();
+            t.hidden = hidden;
+            t.layers.iter_mut().for_each(|l| l.mixer = mixer);
+            windowed_room(&t)
+        };
+        for (hd, want) in [(64, 96), (80, 96), (88, 128), (96, 128), (104, 128), (128, 128)] {
+            assert!(want >= turned_room(hd), "{hd}");
+            assert_eq!(room(heads * hd, TowerMixer::Triaxial { heads, act, theta }), want, "{hd}");
+            // (a layer's own width beside a narrower tower's)
+            assert_eq!(room(1024, TowerMixer::Slim { heads, width: heads * hd, act, theta }), want, "{hd}");
+        }
+        assert_eq!(room(heads * 96, TowerMixer::Windowed { heads, act, theta, window: 0 }), 96);
+        assert_eq!(windowed_room(&released), 96);
     }
 
     /// Unlimited OCR's towers lower to the first's patch stage, its layers and its neck, the class's row and the table before the second's layers, each of
