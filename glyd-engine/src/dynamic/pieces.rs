@@ -13,8 +13,9 @@
 //! replays to the eager passes. Where cuBLAS takes a pass's products (`Dyn::pieces_take`) the pass runs eager. GLYD_ENGINE_PIECES=0 (a development build's) runs every
 //! pass eager, to compare; =1 takes pieces with cuBLAS too.
 
+use super::prof::Mark;
 use super::Op;
-use crate::dev::{Ev, Graph};
+use crate::dev::Graph;
 
 /// The sets of pieces kept at most (each a graph a piece, about two a layer): `pieces_sizes`' at most 18, and a check's, which captures every size it meets.
 pub(super) const MOST: usize = 24;
@@ -75,7 +76,7 @@ pub(super) struct Run {
 /// A piece: its graph, and with GLYD_PROF=1 the events captured in it (`Dyn::mark`'s, which each replay records).
 pub(super) struct Piece {
     pub(super) graph: Graph,
-    pub(super) marks: Vec<(&'static str, Ev)>,
+    pub(super) marks: Vec<Mark>,
 }
 
 /// A pass's pieces for its rows, and when they were last used.
@@ -276,7 +277,7 @@ impl super::Dyn {
         }
         if let (Some(p), Some(b)) = (&self.prof, before) {
             let left = std::mem::replace(&mut *p.borrow_mut(), b);
-            self.spare.borrow_mut().extend(left.into_iter().map(|x| x.1));
+            self.spare.borrow_mut().extend(left.into_iter().map(|m| m.ev));
         }
         let set = std::mem::take(&mut *self.pcap.borrow_mut());
         r?;
@@ -382,21 +383,15 @@ fn takes(blas: bool, n: usize, forced: bool) -> bool {
 }
 
 /// A replayed pass's events in the order the stream recorded them: the eager ones (`evs`), and before the eager event at `at` of each `(at, k)` of `put`, piece k's (`piece`).
-pub(super) fn splice<'a, T>(
-    evs: &'a [(&'static str, T)],
-    put: &[(usize, usize)],
-    piece: impl Fn(usize) -> &'a [(&'static str, T)],
-) -> Vec<(&'static str, &'a T)> {
+pub(super) fn splice<'a, T>(evs: &'a [T], put: &[(usize, usize)], piece: impl Fn(usize) -> &'a [T]) -> Vec<&'a T> {
     let mut out = Vec::with_capacity(evs.len() + 8 * put.len());
     let mut put = put.iter().peekable();
     for j in 0..=evs.len() {
         while let Some(&&(_, k)) = put.peek().filter(|x| x.0 == j) {
-            out.extend(piece(k).iter().map(|(l, e)| (*l, e)));
+            out.extend(piece(k));
             put.next();
         }
-        if let Some((l, e)) = evs.get(j) {
-            out.push((*l, e));
-        }
+        out.extend(evs.get(j));
     }
     out
 }
@@ -489,7 +484,7 @@ mod tests {
         let pieces = [vec![("a", 10u32), ("b", 11)], vec![("c", 12)], vec![("d", 13)]];
         let got: Vec<&str> = splice(&evs, &[(1, 0), (3, 1)], |k| &pieces[k]).into_iter().map(|x| x.0).collect();
         assert_eq!(got, ["e0", "a", "b", "e1", "e2", "c"]);
-        let got: Vec<u32> = splice(&evs, &[(0, 2), (1, 0)], |k| &pieces[k]).into_iter().map(|x| *x.1).collect();
+        let got: Vec<u32> = splice(&evs, &[(0, 2), (1, 0)], |k| &pieces[k]).into_iter().map(|x| x.1).collect();
         assert_eq!(got, [13, 0, 10, 11, 1, 2]);
     }
 }

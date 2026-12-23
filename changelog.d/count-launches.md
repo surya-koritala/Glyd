@@ -1,0 +1,1 @@
+- A development build set `GLYD_PROF=1` prints the kernels launched beside the times: a pass's, each operation's, and those of one layer of each kind the model has, with how many ran as the nodes of a replayed graph. `GET /v1/glyd/prof` and `bench --out` carry them (`launches`, `layers`).

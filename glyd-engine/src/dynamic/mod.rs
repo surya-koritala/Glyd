@@ -2347,9 +2347,12 @@ pub struct Dyn {
     pub bytes: usize,
     /// `--prof` (and GLYD_PROF=1, src/dynamic/prof.rs): an event after each stage of an eager pass (`prof_take`); the step graph's own (`gmarks`), captured with it
     /// where it was captured with these on, recorded by each replay. The events of eager passes taken are kept for the next (`spare`).
-    pub prof: Option<std::cell::RefCell<Vec<(&'static str, Ev)>>>,
-    gmarks: Vec<(&'static str, Ev)>,
+    pub prof: Option<std::cell::RefCell<Vec<prof::Mark>>>,
+    gmarks: Vec<prof::Mark>,
     spare: std::cell::RefCell<Vec<Ev>>,
+    /// With `prof` on: the layer whose operations are being run, with its kind (None: none's), and the kernels the last step launched before the graph it replayed.
+    layer: std::cell::Cell<Option<(usize, prof::Kind)>>,
+    loose: std::cell::Cell<u32>,
     /// A development build's GLYD_OP_DUMP=PATH: after each operation of a pass, every slot's rows of the pass hashed into PATH.N (N this engine's number in the
     /// process), a line each: the pass, the layer, the operation, its kind, the slot, the hash; two engines' files compared show the first operation they differ at.
     dump: Option<std::cell::RefCell<(std::fs::File, usize)>>,
@@ -2529,7 +2532,7 @@ struct Seq {
     pending: Option<(usize, usize)>,
     verify: Option<Verify>,
     graph: Option<Graph>,
-    gmarks: Vec<(&'static str, Ev)>,
+    gmarks: Vec<prof::Mark>,
 }
 
 /// Whether a description has an attention whose window keeps the prompt (`attn::AttnOp::prompt_kept`): a model whose passes read each row's sequence's
@@ -2728,7 +2731,7 @@ pub const VERIFY_ROWS: usize = 8;
 struct RowsGraph {
     rows: usize,
     graph: Graph,
-    marks: Vec<(&'static str, Ev)>,
+    marks: Vec<prof::Mark>,
     calls: usize,
     played: std::cell::Cell<u64>,
 }
@@ -2757,6 +2760,32 @@ fn decodes_by(m: usize, twelve: bool, from: Option<usize>, route: &dyn Fn(i64) -
         ROUTE_BIG => Ok(!twelve && m >= DECODE_FROM && route(1 << 40)? == ROUTE_BIG),
         _ => Ok(false),
     }
+}
+
+/// The kind of the layer `ops` make, for the profile's figures of a layer: its first mixer, and experts or an MLP after it.
+fn layer_kind(ops: &[Op]) -> prof::Kind {
+    let mixer = ops.iter().find_map(|op| match op {
+        Op::Attn(a) if a.window > 0 => Some("sliding attention"),
+        Op::Attn(_) => Some("attention"),
+        Op::Mla(_) => Some("latent attention"),
+        Op::CompAttn { .. } => Some("compressed attention"),
+        Op::GdnDelta { .. } => Some("linear attention"),
+        Op::KdaDelta { .. } => Some("delta attention"),
+        Op::MambaScan { .. } => Some("Mamba-2"),
+        Op::ShortConv { .. } => Some("short convolution"),
+        _ => None,
+    });
+    let mlp = |op: &Op| match op {
+        Op::GateUpSilu { .. } => true,
+        Op::Linear { name, .. } | Op::F8Lin { name, .. } | Op::LinearAt { name, .. } => name.starts_with("MLP"),
+        _ => false,
+    };
+    let body = match ops {
+        _ if ops.iter().any(|op| matches!(op, Op::Moe(_))) => "experts",
+        _ if ops.iter().any(mlp) => "an MLP",
+        _ => "",
+    };
+    prof::Kind { mixer: mixer.unwrap_or(""), body }
 }
 
 /// What `Dyn::rewind` needs of a verify pass: the per-sequence states as they were before it (`states`' sizes), each linear-attention layer's b, a rows then its
@@ -3652,6 +3681,8 @@ impl Dyn {
             prof: prof::on().then(Default::default),
             gmarks: Vec::new(),
             spare: Default::default(),
+            layer: std::cell::Cell::new(None),
+            loose: std::cell::Cell::new(0),
             dump: match crate::tune!("GLYD_OP_DUMP") {
                 Some(path) => {
                     static ENGINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3858,8 +3889,19 @@ impl Dyn {
             } else {
                 e.record(self.dev.stream)?;
             }
-            p.borrow_mut().push((what, e));
+            p.borrow_mut().push(prof::Mark { what, layer: self.layer.get(), launches: crate::launches::stage(), ev: e });
         }
+        Ok(())
+    }
+
+    /// The step graph `g` (the one-row step's, or the decode rows') queued in place of the pass's operations, the embedding queued before it: what was launched since the
+    /// pass's first event is counted here (`--prof`), since the graph's events begin after it.
+    unsafe fn replay(&self, g: &Graph) -> Result<()> {
+        if self.prof.is_some() {
+            self.loose.set(crate::launches::stage());
+        }
+        g.launch(self.dev.stream)?;
+        self.replayed.set(true);
         Ok(())
     }
 
@@ -3878,22 +3920,29 @@ impl Dyn {
     /// The stages' times since the last call (ms, summed by stage, in the order first seen), the eager passes' events cleared; where the last pass was the step
     /// graph's replay, its last replay's (the graph's events kept).
     pub fn prof_take(&self) -> Result<Vec<(&'static str, f64)>> {
+        Ok(self.stages_take()?.ops())
+    }
+
+    /// `prof_take`, each operation by itself with its layer and its kernel launches.
+    fn stages_take(&self) -> Result<prof::Stages> {
         let (replayed, rows) = (self.replayed.replace(false), self.rplayed.replace(None));
         let (set, splice) = (self.pplayed.replace(None), std::mem::take(&mut *self.psplice.borrow_mut()));
-        let Some(p) = &self.prof else { return Ok(Vec::new()) };
+        let (replays, loose) = (crate::launches::replays(), self.loose.replace(0));
+        let Some(p) = &self.prof else { return Ok(prof::Stages::default()) };
         self.dev.sync()?;
         let evs = std::mem::take(&mut *p.borrow_mut());
-        fn refs<'a>(v: &'a [(&'static str, Ev)]) -> Vec<(&'static str, &'a Ev)> {
-            v.iter().map(|(l, e)| (*l, e)).collect()
-        }
-        let out = match (replayed, rows, set.and_then(|i| self.pieces.sets.get(i))) {
-            (true, Some(i), _) => prof::between(&refs(&self.rgraphs[i].marks))?,
-            (true, None, _) => prof::between(&refs(&self.gmarks))?,
+        let marks: Vec<&prof::Mark> = match (replayed, rows, set.and_then(|i| self.pieces.sets.get(i))) {
+            (true, Some(i), _) => self.rgraphs[i].marks.iter().collect(),
+            (true, None, _) => self.gmarks.iter().collect(),
             // (a pass of pieces: each piece's events where its replay was queued among the eager ones)
-            (_, _, Some(set)) => prof::between(&pieces::splice(&evs, &splice, |k| &set.pieces[k].marks))?,
-            _ => prof::between(&refs(&evs))?,
+            (_, _, Some(set)) => pieces::splice(&evs, &splice, |k| &set.pieces[k].marks),
+            _ => evs.iter().collect(),
         };
-        self.spare.borrow_mut().extend(evs.into_iter().map(|x| x.1));
+        let mut out = prof::Stages::of(&marks, replays, Ev::ms_to)?;
+        if replayed {
+            out = out.of_graph(evs.first().map_or(0, |m| m.launches), loose);
+        }
+        self.spare.borrow_mut().extend(evs.into_iter().map(|m| m.ev));
         Ok(out)
     }
 
@@ -3904,8 +3953,8 @@ impl Dyn {
             return Ok(());
         }
         let (graph, pieces) = (self.replayed.get(), self.pcount.get());
-        let ops = self.prof_take()?;
-        prof::pass(rows, prompt, &ops, graph, (!graph).then(|| self.queued.get()), self.dcalls.get(), pieces);
+        let stages = self.stages_take()?;
+        prof::pass(rows, prompt, &stages, graph, (!graph).then(|| self.queued.get()), self.dcalls.get(), pieces);
         Ok(())
     }
 
@@ -4996,6 +5045,7 @@ impl Dyn {
         let capture = matches!(mode, pieces::Mode::Capture | pieces::Mode::Warm);
         let mut pc = pieces::Run { mode, k: 0, open: false };
         self.pcount.set(0);
+        self.layer.set(None);
         if !capture {
             self.dcalls.set(0);
             self.mark("embedding")?;
@@ -5020,6 +5070,9 @@ impl Dyn {
         let probe = crate::tune!("GLYD_OP_PROBE").is_some();
         let mut seen = false;
         for (l, ops) in p.d.layers.iter().enumerate().take(st.layers.1).skip(st.layers.0) {
+            if self.prof.is_some() {
+                self.layer.set(Some((l, layer_kind(ops))));
+            }
             // (a layer whose matrices are in the computer's memory: copied into the slot on this stream first, a node of the step's graph; no pass of pieces has such layers)
             if let Some(r) = &p.ram {
                 r.fetch(l, s)?;
@@ -5113,6 +5166,7 @@ impl Dyn {
             }
         }
         self.piece_close(&mut pc)?;
+        self.layer.set(None);
         if capture {
             // (the pieces end at the last layer: the head is eager, its rows the pass's own)
             return Ok(());
@@ -5223,7 +5277,7 @@ impl Dyn {
         // (--prof: the warm-up's events given back; the capture's, nodes of the graph, kept with it, the old graph's after it is gone)
         if let Some(p) = &self.prof {
             let evs = std::mem::take(&mut *p.borrow_mut());
-            self.spare.borrow_mut().extend(evs.into_iter().map(|x| x.1));
+            self.spare.borrow_mut().extend(evs.into_iter().map(|m| m.ev));
         }
         self.capturing.set(true);
         let g = self.dev.capture(|| {
@@ -5345,8 +5399,7 @@ impl Dyn {
             }
             match &self.graph {
                 Some(g) if one && !self.graphs_off.get() && !self.tracing() => {
-                    g.launch(self.dev.stream)?;
-                    self.replayed.set(true);
+                    self.replay(g)?;
                     self.one_replays.set(self.one_replays.get() + 1);
                     self.rplayed.set(None);
                     self.dcalls.set(self.gcalls);
@@ -5899,8 +5952,7 @@ impl Dyn {
             self.embed(&[token])?;
             match &self.graph {
                 Some(g) if !self.graphs_off.get() && !self.tracing() => {
-                    g.launch(self.dev.stream)?;
-                    self.replayed.set(true);
+                    self.replay(g)?;
                     self.one_replays.set(self.one_replays.get() + 1);
                     self.rplayed.set(None);
                     self.dcalls.set(self.gcalls);

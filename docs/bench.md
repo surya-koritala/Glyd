@@ -76,6 +76,17 @@ passes) and the time from one call's end to the next one's start (the scheduler,
 events cost a little (about 2 µs each in a graph on an RTX 4080 SUPER, measured 2026-10-22: docs/ceiling.md): read the speeds from a run without the variable. Operations an executor family runs with no event of their own are
 counted in the next operation that has one.
 
+Beside each time it prints the kernels launched: of the pass, of each operation, and of one layer of each kind the model has (`a layer of short convolution and an MLP (13 a pass)`),
+with that layer's operations and their times. A launch costs a few microseconds whatever it computes, so a layer of small operations is paid by the launch. A decode step that
+replays its graph launches the kernels captured in it as the graph's nodes: they are counted at the capture and again at each replay, and the pass's line says how many of its
+launches were such nodes. What a step launches before its graph (the embedding's rows) is counted and not timed; what is launched between one pass and the next (the sampler's
+candidates, the cache's copies out) is given apart. Every kernel of the engine's is counted, where it is launched (`glyd-engine/src/launches.rs`); the launches cuBLAS makes inside
+its own products (an A10's or an A100's prompt passes) are not seen, and a copy or a fill is no launch. With the variable off nothing is counted.
+
+The profile waits for each prompt pass to end before it reads the pass's events, so what the host otherwise does beside a pass runs with the GPU idle: the copies of the cache to
+the computer's memory (`--kv-host-memory`) show as 16 to 64 ms of host time and idle GPU a pass of 2,048 tokens on an RTX 4080 SUPER, where a 6,000-token prompt without the
+profile takes 0 to 9 ms longer for them. Read the operations' times from the profile, and the time between passes from a run without it.
+
 ## The ceiling
 
 `pct_of_ceiling` of a load is its decode tokens/s a user over the ceiling: the memory's bandwidth over the weights' bytes a token. The bandwidth is the spec sheet's for the GPU's name (`bench::spec_bandwidth`:
@@ -109,7 +120,8 @@ contention   busy_before, utilization_median_pct, before, after (memory, utiliza
 idle_mib, peak_mib
 cells[]      prompt, conc, prompt_tokens, errors, ceiling_tps_per_user, pct_of_ceiling,
              ttft_s, decode_tps_per_user, itl_ms, itl_p99_ms, agg_tps, prefill_tps: each {mean, sd, median, min, max, runs[]}
-             gpu_profile (GLYD_PROF=1 only): passes[] {kind, rows, prompt_tokens, passes, graphs, gpu_ms, queued_ms, ops[] {op, ms, share}},
+             gpu_profile (GLYD_PROF=1 only): passes[] {kind, rows, prompt_tokens, passes, graphs, gpu_ms, queued_ms, launches, launches_in_graphs, launches_between_passes,
+                                                       ops[] {op, ms, share, launches}, layers[] {kind, layers, ms, launches, ops[] {op, ms, launches}}},
                                              steps[] {kind, calls, wall_ms, gpu_ms, host_ms, between_ms}
 ```
 
