@@ -101,6 +101,12 @@ later turn, a stream and the three APIs' image parts. All passed.
 | `unlimited-vl` | 0.47, 0.47 |
 | `unlimited2-vl` | 0.48, 0.36 |
 
+### A nearly empty page
+
+`sparse-page.png` holds a title and three lines of text on a white page of 1200 x 1200. Asked `document parsing.`, the second release writes the title and then
+blocks with a place and no text, over and over: 199 of the reply's first 200 tokens are the f32 reference's own choice (its bf16's: 198), the other a tie, so this is the
+release's own reply. Asked `Multi page parsing.`, it reads the page whole: 77 of 78, the other a tie (`out/unlimited-ocr-2-sparse-page.txt`; run with v0.43.0's program).
+
 ## Not shown
 
 - Kimi-K3.1-Pro and MiniMax-M3.1-Flash whole with an image: neither fits this machine, so no replies on an image prompt from the releases' text models.

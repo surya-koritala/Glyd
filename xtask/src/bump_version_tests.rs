@@ -236,11 +236,12 @@ fn this_tree() {
         py::write(&root.join(FRAGMENTS).join(name), entry).unwrap();
     }
     let changed = bump(&root, &parse("9.9.9").unwrap(), day).unwrap(); // the release: the docs and the heading too, and changelog.d's two entries
-    assert_eq!(changed.len(), 12, "{changed:?}");
+    assert_eq!(changed.len(), 13, "{changed:?}");
     assert!(problems(&root, &parse("9.9.9").unwrap()).unwrap().is_empty());
     assert!(text(CHANGELOG).contains("## v9.9.9 — 2031-02-03\n\n- A thing.\n- Another thing.\n\n") && !text(CHANGELOG).contains("(Unreleased)"));
     assert_eq!(fragments(&root), Vec::<String>::new());
     assert!(root.join(FRAGMENTS).join("README.md").exists());
+    assert!(text("deploy/helm/glyd/Chart.yaml").contains("\nappVersion: \"9.9.9\"\n"));
     assert!(text("ROADMAP.md").contains("(v9.9.9, 2031-02-03)") && text("docs/index.html").contains("CLI; v9.9.9, February 2031."));
     assert_eq!(bump(&root, &parse("9.9.9").unwrap(), day).unwrap(), Vec::<String>::new()); // a second run changes nothing
     assert!(!problems(&root, &parse("9.9.10").unwrap()).unwrap().is_empty());
