@@ -1,0 +1,2 @@
+outcome: refused: config keys n_shared_experts, first_k_dense_replace
+why: the config Mistral Large 4's GGUF row makes of the file's metadata: the latent attention with an indexer, a mixer the class does not take (the release's header is refused too)

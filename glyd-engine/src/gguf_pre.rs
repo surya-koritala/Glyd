@@ -308,6 +308,15 @@ pub const PRE: &[(&[&str], &[&str], bool, bool)] = &[
         true,
     ),
     (
+        // (Mistral Large 4's: Tekken's splits, but a run of digits in threes from its right; `tok::digits_in_threes` cuts them in linear time)
+        &["tekken-num3"],
+        &[
+            r#"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"#,
+        ],
+        true,
+        true,
+    ),
+    (
         &["tiny_aya", "cohere2moe"],
         &[
             r#"\d{1,3}(?=(?:\d{3})*\b)"#,

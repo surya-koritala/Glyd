@@ -97,6 +97,10 @@ pub enum Get {
     /// `Scaling`'s, of a file whose converter writes YaRN's `mscale_all_dim` as it is (Ministral 3's), and whose `mscale`, which it does not write, is 1:
     /// every release of the family has it so, and llama.cpp's graph takes it so.
     ScalingAll,
+    /// `Scaling`'s, of a file whose converter writes YaRN's `mscale_all_dim` as 1 where the release scales no magnitude (Mistral's own layout's
+    /// `apply_scale` false, the only form the converter takes), and whose attention llama.cpp's graph then scales by nothing: 1 is read as no key of it,
+    /// with the `attention_factor` of 1 the release says; another number is refused.
+    ScalingOne,
     /// `Scaling`'s, of a file that may hold Llama 3's instead, which the converter writes as no key but as a table of what each frequency is divided by
     /// (this stored tensor): the parameters that make the table (`llama3_of`), else refused. Needs the table's values.
     ScalingOf(&'static str),
@@ -173,7 +177,7 @@ pub enum Op {
     VHeads { qk: bool, head: bool, cols: bool },
     /// One of the stored tensors a release's tensor of heads is cut into (the latent attention's kv_b product, which the converter stores as k_b and v_b):
     /// stored [heads, rows, cols], or `turned` [heads, cols, rows] (each head's turned), its rows a head the product of the config keys `rows` (as a
-    /// split's part's: numbers and keys). The release's tensor is each head's rows of every part in turn, the parts in the order the row lists them, each
+    /// split's part's: numbers and keys, and `!key` for a config's list of one a layer: 1 at the layers where it is 0, 0 at the others). The release's tensor is each head's rows of every part in turn, the parts in the order the row lists them, each
     /// under the one release name. A part stored [rows, cols] is one head (Qwen 4's indexer's one product of queries and keys, which the converter stores
     /// as two).
     Join { rows: &'static [&'static str], turned: bool },
@@ -191,6 +195,9 @@ pub enum Op {
     With(&'static str),
     /// Values stored as exp(x) (in f32): their logarithm, the release's within an ulp (as `LogNeg`'s).
     Log,
+    /// Values stored as exp(-x) (in f32: what a rotary's frequencies are divided by, where the release holds the logarithm of what they are multiplied by):
+    /// x again, the release's own where a bf16 x makes the stored value (within an ulp of its exponential), else the logarithm in f32.
+    LogInv,
     /// A causal convolution the converter stores [1, C, 1, K]: the release's [C, 1, K].
     Conv,
     /// Experts stacked [experts, 2·rows, cols] whose gate and up rows the release interleaves (gate row i at 2i, up row i at 2i + 1) and the converter
@@ -1337,6 +1344,75 @@ pub const ROWS: &[Row] = &[
         floats: &[],
         merged: "",
     },
+    // Mistral Large 4 (`mistral-large4`): the text model alone, read from Mistral's own checkpoint layout, whose names the release's files have too (the
+    // engine's description reads them): the latent attention with its queries scaled by position, its latents lent across layers, an indexer of its own
+    // names, the softmax-routed experts. The converter stores kv_b as GLM-5.3's, each head's key rows turned (as many as its width with no rotary, and
+    // at a layer that turns no positions the rotary's too), the learned factors of the rotary's frequencies as what the frequencies are divided by, a KV
+    // head count of 1 (the latent's) and YaRN's log multiplier as 1 where no magnitude is scaled. The release's FP8 matrices are the file's in bf16.
+    Row {
+        archs: &["mistral-large4"],
+        when: None,
+        family: "Mistral Large 4",
+        architecture: "MistralLarge4ForCausalLM",
+        model_type: "mistral_large4_text",
+        keys: &[&[
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count")),
+            ("head_dim", Get::U("rope.dimension_count")),
+            ("qk_rope_head_dim", Get::U("rope.dimension_count")),
+            ("qk_nope_head_dim", Get::Less("attention.key_length_mla", "rope.dimension_count")),
+            ("qk_head_dim", Get::U("attention.key_length_mla")),
+            ("v_head_dim", Get::U("attention.value_length_mla")),
+            ("rope_parameters.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.rope_theta", Get::F("rope.freq_base")),
+            ("rope_parameters", Get::ScalingOne),
+            ("no_rope_layers", Get::Ones("attention.rope_pattern")),
+            ("kv_source_layers", Get::Ints("attention.kv_source_map", &[])),
+            ("layer_types", Get::Each("\"indexed_attention\"")),
+            ("index_n_heads", Get::U("attention.indexer.head_count")),
+            ("index_head_dim", Get::U("attention.indexer.key_length")),
+            ("index_topk", Get::U("attention.indexer.top_k")),
+            ("indexer_types", Get::Kinds("attention.indexer.types", "full", "shared")),
+            ("n_routed_experts", Get::U("expert_count")),
+            ("final_logit_softcapping", Get::F("final_logit_softcapping")),
+            ("hidden_act", Get::Lit("\"silu\"")),
+            ("attention_bias", Get::Lit("false")),
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("rope_freqs.weight", "lerope.alpha", &[Op::LogInv]),
+            ("blk.{L}.attn_kv_a_mqa.weight", "layers.{L}.attention.wkv_a_with_mqa.weight", &[]),
+            ("blk.{L}.attn_kv_a_norm.weight", "layers.{L}.attention.kv_a_norm.weight", &[]),
+            (
+                "blk.{L}.attn_k_b.weight",
+                "layers.{L}.attention.wkv_b.weight",
+                &[Op::Join { rows: &["qk_nope_head_dim", "+", "qk_rope_head_dim", "!no_rope_layers"], turned: true }],
+            ),
+            ("blk.{L}.attn_v_b.weight", "layers.{L}.attention.wkv_b.weight", &[Op::Join { rows: &["v_head_dim"], turned: false }]),
+            ("blk.{L}.attn_ssmax.weight", "layers.{L}.attention.ssmax_scaling.s", &[]),
+            ("blk.{L}.attn_ssmax.bias", "layers.{L}.attention.ssmax_scaling.b", &[]),
+            ("blk.{L}.indexer.q_norm.weight", "layers.{L}.attention.indexer.q_input_norm.weight", &[]),
+            ("blk.{L}.indexer.q_norm.bias", "layers.{L}.attention.indexer.q_input_norm.bias", &[]),
+            ("blk.{L}.indexer.attn_q_b.weight", "layers.{L}.attention.indexer.wq_b.weight", &[]),
+            ("blk.{L}.indexer.ssmax.weight", "layers.{L}.attention.indexer.ssmax_scaling.s", &[]),
+            ("blk.{L}.indexer.ssmax.bias", "layers.{L}.attention.indexer.ssmax_scaling.b", &[]),
+            ("blk.{L}.indexer.attn_k.weight", "layers.{L}.attention.indexer.wk.weight", &[]),
+            ("blk.{L}.indexer.k_norm.weight", "layers.{L}.attention.indexer.k_norm.weight", &[]),
+            ("blk.{L}.indexer.k_norm.bias", "layers.{L}.attention.indexer.k_norm.bias", &[]),
+            ("blk.{L}.indexer.proj.weight", "layers.{L}.attention.indexer.weights_proj.weight", &[]),
+            ("blk.{L}.ffn_gate_inp.weight", "layers.{L}.gate.weight", &[]),
+            ("blk.{L}.ffn_gate_exps.weight", "layers.{L}.experts.{E}.w1.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_down_exps.weight", "layers.{L}.experts.{E}.w2.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_up_exps.weight", "layers.{L}.experts.{E}.w3.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_gate_shexp.weight", "layers.{L}.shared_experts.w1.weight", &[]),
+            ("blk.{L}.ffn_down_shexp.weight", "layers.{L}.shared_experts.w2.weight", &[]),
+            ("blk.{L}.ffn_up_shexp.weight", "layers.{L}.shared_experts.w3.weight", &[]),
+        ]],
+        refuse: &[],
+        ints: &[],
+        floats: &[],
+        merged: "",
+    },
     // Hy4 (`hy_v4`, llama.cpp's converter; `hyv4`, the name the maker's own converter gives the same form: the Hy4 preview's files hold the same tensors
     // and keys but the list of the layers with an indexer of their own, `attention.indexer.is_full` there): DeepSeek's latent attention with a sink a head
     // and an output gate, on hyper-connected streams, an indexer at the layers the file lists. The converter stores kv_b as GLM-5.3's row reads it, the
@@ -1933,11 +2009,6 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
         "the converter stores the residual gates as clamped sigmoids of the release's and the router times the output multiplier, which cannot be undone exactly",
     ),
     (
-        &["mistral-large4"],
-        "Mistral Large",
-        "the converter reads Mistral's own checkpoint layout, not the release's Hugging Face one, and stores the rotary's lerope alpha as exp(-alpha)",
-    ),
-    (
         &["nemotron_h"],
         "Nemotron-H",
         "the converter writes this architecture for Nemotron-H's dense form, whose MLP layers are not a layer the engine runs (it runs Nemotron 3's \
@@ -2071,7 +2142,7 @@ pub fn keys_of(row: &Row) -> Vec<(String, Get, bool)> {
 impl Get {
     /// Whether it reads a rope's scaling (`rope.scaling.*`).
     pub fn scales(&self) -> bool {
-        matches!(self, Get::Scaling | Get::ScalingMla | Get::ScalingAll | Get::ScalingOf(_))
+        matches!(self, Get::Scaling | Get::ScalingMla | Get::ScalingAll | Get::ScalingOne | Get::ScalingOf(_))
     }
 }
 
@@ -2496,7 +2567,7 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     Some(_) => return Err(Refusal::new(format!("{arch}.{k}: not a list"), "")),
                     None => None,
                 },
-                Get::Scaling | Get::ScalingMla | Get::ScalingAll | Get::ScalingOf(_) => {
+                Get::Scaling | Get::ScalingMla | Get::ScalingAll | Get::ScalingOne | Get::ScalingOf(_) => {
                     let ty = key("rope.scaling.type").and_then(M::as_str);
                     let table = if let Get::ScalingOf(t) = *get { g.tensor(t) } else { None };
                     match ty {
@@ -2554,6 +2625,15 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                                     let all = x.as_f64().ok_or_else(|| Refusal::new(format!("{arch}.rope.scaling.yarn_log_multiplier: not a number"), ""))?;
                                     m.insert("mscale".into(), number(1.0)?);
                                     m.insert("mscale_all_dim".into(), number(all)?);
+                                }
+                                (Some(x), Get::ScalingOne) => {
+                                    if x.as_f64() != Some(1.0) {
+                                        return Err(Refusal::unsupported(
+                                            format!("{arch}.rope.scaling.yarn_log_multiplier: {x:?}, where the converter writes 1 (no magnitude scaled)"),
+                                            "Run the model's Hugging Face checkpoint (safetensors) instead",
+                                        ));
+                                    }
+                                    m.entry("attention_factor").or_insert(number(1.0)?);
                                 }
                                 (Some(x), Get::ScalingMla) => {
                                     let all = x.as_f64().ok_or_else(|| Refusal::new(format!("{arch}.rope.scaling.yarn_log_multiplier: not a number"), ""))?;
@@ -2785,13 +2865,14 @@ impl Step {
     }
 }
 
-/// What a value is: as stored, or a stored value undone (`Op::LessOne`, `Op::LogNeg`, `Op::Log`).
+/// What a value is: as stored, or a stored value undone (`Op::LessOne`, `Op::LogNeg`, `Op::Log`, `Op::LogInv`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Values {
     Stored,
     LessOne,
     LogNeg,
     Log,
+    LogInv,
 }
 
 /// A stored tensor that is a part of a release's tensor of heads (`Op::Join`, `Op::Block`): its index in the file's table, its rows a head, whether each
@@ -2954,7 +3035,7 @@ fn cfg_path_u(cfg: &Value, path: &str) -> Done<u64> {
 }
 
 /// Rows as a part's: a product of config keys and numbers, sums of products by `+`.
-fn rows_of(cfg: &Value, dim: &[&str]) -> Done<u64> {
+fn rows_of(cfg: &Value, dim: &[&str], layer: Option<u64>) -> Done<u64> {
     let (mut sum, mut prod) = (0u64, 1u64);
     let too = || Refusal::new(format!("the rows {} overflow", dim.join(" ")), "");
     for t in dim {
@@ -2963,9 +3044,14 @@ fn rows_of(cfg: &Value, dim: &[&str]) -> Done<u64> {
             prod = 1;
             continue;
         }
-        let x = match t.parse::<u64>() {
-            Ok(n) => n,
-            Err(_) => cfg_u(cfg, t)?,
+        let x = match (t.parse::<u64>(), t.strip_prefix('!')) {
+            (Ok(n), _) => n,
+            (_, Some(list)) => {
+                let list_of = cfg.get(list).or_else(|| cfg.get("text_config")?.get(list)).and_then(Value::as_array);
+                let at = list_of.zip(layer).and_then(|(a, l)| a.get(usize::try_from(l).ok()?)?.as_u64());
+                u64::from(at.ok_or_else(|| Refusal::new(format!("the config's {list} says nothing of layer {layer:?}"), ""))? == 0)
+            }
+            _ => cfg_u(cfg, t)?,
         };
         prod = prod.checked_mul(x).ok_or_else(too)?;
     }
@@ -3048,7 +3134,7 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                     let r = if i + 1 == parts.len() {
                         rows.checked_sub(at)
                     } else {
-                        rows_of(cfg, dim).ok().filter(|r| at.checked_add(*r).is_some_and(|e| e < rows))
+                        rows_of(cfg, dim, layer).ok().filter(|r| at.checked_add(*r).is_some_and(|e| e < rows))
                     };
                     let r = r.filter(|r| *r > 0);
                     let Some(r) = r else {
@@ -3133,6 +3219,7 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                     Op::LessOne => values = Values::LessOne,
                     Op::LogNeg => values = Values::LogNeg,
                     Op::Log => values = Values::Log,
+                    Op::LogInv => values = Values::LogInv,
                     Op::With(_) | Op::Spread { .. } => {}
                     Op::Conv => conv = true,
                     Op::Turn { flip } => {
@@ -3159,10 +3246,10 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                         // (a part of a split is not joined: the join reads its stored tensor whole)
                         let (turned, place) = match *op {
                             Op::Join { turned, .. } => (turned, None),
-                            Op::Block { at: col, .. } => (false, Some(if col.is_empty() { 0 } else { rows_of(cfg, col)? })),
+                            Op::Block { at: col, .. } => (false, Some(if col.is_empty() { 0 } else { rows_of(cfg, col, v.layer)? })),
                             _ => (false, None),
                         };
-                        let want = rows_of(cfg, key)?;
+                        let want = rows_of(cfg, key, v.layer)?;
                         // (a part that fills its own columns is stored [heads · rows, columns], its heads the rows over the config's)
                         let (h, a, b) = match v.shape[..] {
                             [h, a, b] if steps.is_empty() => (h, a, b),
@@ -3644,7 +3731,7 @@ mod tests {
     /// The columns a part of a release's tensor of heads fills, of `width`: every one for a `Join` part; for a `Block` part, from its first to the first
     /// of the next part's that starts after it (`parts`: every part's name, rows and first column), else to the end.
     fn block_cols(cfg: &Value, parts: &[(&str, &[&str], Option<&[&str]>)], place: Option<&[&str]>, width: usize) -> (usize, usize) {
-        let col = |a: &[&str]| if a.is_empty() { 0 } else { rows_of(cfg, a).unwrap() as usize };
+        let col = |a: &[&str]| if a.is_empty() { 0 } else { rows_of(cfg, a, None).unwrap() as usize };
         match place {
             None => (0, width),
             Some(a) => {
@@ -3662,7 +3749,7 @@ mod tests {
         for hf in blocked {
             let parts: Vec<(&str, &[&str], Option<&[&str]>)> =
                 names.iter().filter(|(_, x, _)| *x == hf).filter_map(|(p, _, o)| part_of(o).map(|(r, _, a)| (*p, r, a))).collect();
-            let rows: Vec<usize> = parts.iter().map(|(_, k, _)| rows_of(cfg, k).unwrap() as usize).collect();
+            let rows: Vec<usize> = parts.iter().map(|(_, k, _)| rows_of(cfg, k, None).unwrap() as usize).collect();
             let per: usize = rows.iter().sum();
             for (n, t) in ts.iter_mut().filter(|(n, _)| crate::gguf_base::layered(n).is_some_and(|(_, l, _)| hf.replace("{L}", &l.to_string()) == **n)) {
                 let width = *t.shape.last().unwrap() as usize;
@@ -3951,7 +4038,7 @@ mod tests {
                         m.insert("attention.key_length".into(), Meta::U32(h as u32));
                         m.insert("attention.value_length".into(), Meta::U32(h as u32));
                     }
-                    (Get::Scaling | Get::ScalingMla | Get::ScalingAll | Get::ScalingOf(_), 0) => {
+                    (Get::Scaling | Get::ScalingMla | Get::ScalingAll | Get::ScalingOne | Get::ScalingOf(_), 0) => {
                         let o = v.and_then(Value::as_object);
                         // (DeepSeek's converter: YaRN's mscale_all_dim as 0.1 times it, mscale not written)
                         if let (Get::ScalingMla, Some(x)) = (*get, o.and_then(|o| o.get("mscale_all_dim")).and_then(Value::as_f64)) {
@@ -3961,6 +4048,11 @@ mod tests {
                             m.insert("rope.scaling.yarn_log_multiplier".into(), Meta::F32(x as f32));
                         }
                         let ty = o.and_then(|o| o.get("rope_type").or(o.get("type"))).and_then(Value::as_str).unwrap_or("default");
+                        // (Mistral's own layout's: the log multiplier 1 where no magnitude is scaled, and no attention factor)
+                        if matches!(get, Get::ScalingOne) && ty == "yarn" {
+                            assert_eq!(o.unwrap()["attention_factor"].as_f64(), Some(1.0), "{path}: a magnitude scaled, which the converter refuses");
+                            m.insert("rope.scaling.yarn_log_multiplier".into(), Meta::F32(1.0));
+                        }
                         if ty == "linear" || ty == "yarn" {
                             let o = o.unwrap();
                             m.insert("rope.scaling.type".into(), Meta::Str(ty.into()));
@@ -3975,7 +4067,7 @@ mod tests {
                                     ("beta_slow", "rope.scaling.yarn_beta_slow"),
                                     ("attention_factor", "rope.scaling.yarn_attn_factor"),
                                 ] {
-                                    if let Some(x) = o.get(ck).and_then(Value::as_f64) {
+                                    if let Some(x) = o.get(ck).and_then(Value::as_f64).filter(|_| ck != "attention_factor" || !matches!(get, Get::ScalingOne)) {
                                         m.insert(gk.into(), Meta::F32(x as f32));
                                     }
                                 }
@@ -4056,11 +4148,11 @@ mod tests {
             if let Some((key, turned, place)) = part_of(ops) {
                 let joined: Vec<(&str, &[&str], Option<&[&str]>)> =
                     names.iter().filter(|(_, x, _)| x == hf).filter_map(|(p, _, o)| part_of(o).map(|(r, _, a)| (*p, r, a))).collect();
-                let rows = |k: &[&str]| rows_of(cfg, k).unwrap() as usize;
-                let parts: Vec<usize> = joined.iter().map(|(_, k, _)| rows(k)).collect();
                 let mine = joined.iter().position(|(p, _, _)| p == gp).unwrap();
-                let (off, r, per) = (parts[..mine].iter().sum::<usize>(), rows(key), parts.iter().sum::<usize>());
                 for l in 0..if per_layer { span } else { 1 } {
+                    let rows = |k: &[&str]| rows_of(cfg, k, per_layer.then_some(l as u64)).unwrap() as usize;
+                    let parts: Vec<usize> = joined.iter().map(|(_, k, _)| rows(k)).collect();
+                    let (off, r, per) = (parts[..mine].iter().sum::<usize>(), rows(key), parts.iter().sum::<usize>());
                     let Some(t) = ts.get(&hf_of(hf, l, None)) else { continue };
                     let width = *t.shape.last().unwrap() as usize;
                     let heads = t.v.len() / width / per;
@@ -4129,6 +4221,7 @@ mod tests {
                         Op::LessOne => v.iter_mut().for_each(|x| *x += 1.0),
                         Op::LogNeg => v.iter_mut().for_each(|x| *x = -(x.exp())),
                         Op::Log => v.iter_mut().for_each(|x| *x = x.exp()),
+                        Op::LogInv => v.iter_mut().for_each(|x| *x = (-*x).exp()),
                         Op::Conv => shape = vec![1, shape[0], 1, *shape.last().unwrap()],
                         Op::Experts | Op::With(_) | Op::Join { .. } | Op::Block { .. } | Op::Shards { .. } | Op::Spread { .. } => {}
                         Op::Rope(k) => v = rope_forward(&v, rows, cols, cu(cfg, k)),
@@ -5613,7 +5706,8 @@ mod tests {
             assert_eq!(info.shape, t.shape, "{n}");
             let (_, got) = crate::formats::tensor(&ck, n).unwrap();
             // (the router, an indexer and the residual streams' mixes stay in f32: `stored_type`)
-            let kept = n.ends_with("mlp.gate.weight") || n.contains(".indexer.") || n.contains("hc_");
+            let router = n.ends_with("mlp.gate.weight") || (n.starts_with("layers.") && n.ends_with(".gate.weight"));
+            let kept = router || n.contains(".indexer.") || n.contains("hc_");
             if t.shape.len() >= 2 && !kept && t.shape.last().is_some_and(|c| c % 32 == 0) {
                 decoded += 1;
                 assert!(got.iter().zip(&t.v).all(|(g, x)| *g == f32::from(q8(*x)) / 256.0), "{n}: not the values its blocks decode to");
@@ -5662,6 +5756,39 @@ mod tests {
         drafted["norm_topk_prob"] = false.into();
         round_trip("glm-dsa", drafted, &["e_score_correction_bias"], &[], false);
         assert!(quantized_round_trip("glm-dsa", &cfg) > 0);
+    }
+
+    /// Mistral Large 4's GGUF (`mistral-large4`), in the names of Mistral's own layout: kv_b joined back, its key rows the wider at the layers that turn no
+    /// positions; the rotary's learned factors, which the file holds as what the frequencies are divided by, the release's to the bit; the layers' lists
+    /// (which turn positions, whose latents each reads, which have an indexer of their own); and quantized (the parts decoded, then joined).
+    #[test]
+    fn a_mistral_large_4_gguf_is_its_release() {
+        let cfg = manifest("mistral");
+        round_trip("mistral-large4", cfg.clone(), &[], &[], false);
+        assert!(quantized_round_trip("mistral-large4", &cfg) > 0);
+        // (a log multiplier that says a magnitude is scaled, which the converter never writes: refused, not dropped)
+        let ts = release(&cfg, &[], 11);
+        let (mut meta, tensors) = convert(row("mistral-large4").unwrap(), &cfg, &ts, &[], false);
+        let k = meta.iter_mut().find(|m| m.0.ends_with("rope.scaling.yarn_log_multiplier")).unwrap();
+        k.1 = Meta::F32(0.1);
+        let g = Gguf::parse(&gguf_bytes(&meta, &tensors)).unwrap();
+        let why = crate::gguf::read(&g, &|_| None).map(|_| ()).unwrap_err().what;
+        assert!(why.contains("yarn_log_multiplier"), "{why}");
+    }
+
+    /// Mistral Large 4's released GGUF (ggml-org's, BF16, its 43 parts recorded as one table), against the release's header: the release's text model, the
+    /// FP8 matrices in bf16 without their scales; the vision tower and the draft model are files of their own.
+    #[test]
+    fn the_released_mistral_large_4_gguf_is_its_release() {
+        let text = |cfg: &mut Value| {
+            *cfg = cfg["text_config"].clone();
+            cfg["architectures"] = serde_json::json!(["MistralLarge4ForCausalLM"]);
+        };
+        let left = |n: &str| {
+            n.ends_with(".qscale_weight")
+                || ["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter.", "mtp_dspark."].iter().any(|p| n.starts_with(p))
+        };
+        a_recorded_gguf_is_its_release_less("Mistral-Large-4-1T-A52B-BF16", "Mistral-Large-4-1T-A52B", "Mistral Large 4", &text, &left);
     }
 
     /// Hy4's GGUF, in llama.cpp's converter's name (`hy_v4`) and in the maker's own (`hyv4`, whose list of the layers with an indexer has another key):

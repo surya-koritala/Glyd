@@ -1080,6 +1080,9 @@ fn judge(src: &Source, rel: &Release, cfg: &Value, rows: u64, p: &mut Pair) {
             let ln: Vec<f32> = gv.iter().map(|x| (*x as f64).ln() as f32).collect();
             let (e, _) = near(&ln, r);
             tried.push((vec![Op::Log], if e < 1e-6 { Found::Same { rounded: false } } else { Found::Nothing }));
+            let inv: Vec<f32> = ln.iter().map(|x| -x).collect();
+            let (e, _) = near(&inv, r);
+            tried.push((vec![Op::LogInv], if e < 1e-6 { Found::Same { rounded: false } } else { Found::Nothing }));
             let lnn: Vec<f32> = gv.iter().map(|x| (-(*x as f64)).ln() as f32).collect();
             let (e, _) = near(&lnn, r);
             tried.push((vec![Op::LogNeg], if e < 1e-6 { Found::Same { rounded: false } } else { Found::Nothing }));

@@ -591,6 +591,7 @@ fn parse(bytes: &[u8]) -> std::result::Result<Tokenizer, String> {
         Ok(Ok(mut t)) => {
             t.with_truncation(None).map_err(|e| e.to_string())?;
             t.with_padding(None);
+            digits_in_threes(&mut t).map_err(|e| e.to_string())?;
             Ok(t)
         }
         Ok(Err(e)) => Err(e.to_string()),
@@ -599,6 +600,71 @@ fn parse(bytes: &[u8]) -> std::result::Result<Tokenizer, String> {
             p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("the reader panicked")
         )),
     }
+}
+
+/// A split that cuts a run of digits into threes from its right looks, at every three, to the run's end: a text that is one long number took time that grows with
+/// the square of its length. Such a split (`threes`) is put here as splits that take the same pieces in time that grows with the length.
+fn digits_in_threes(t: &mut Tokenizer) -> tokenizers::Result<()> {
+    use tokenizers::pre_tokenizers::{sequence::Sequence, split::Split};
+    use tokenizers::{PreTokenizerWrapper, SplitDelimiterBehavior};
+    let list: &[PreTokenizerWrapper] = match t.get_pre_tokenizer() {
+        Some(PreTokenizerWrapper::Sequence(l)) => l.as_ref(),
+        Some(one) => std::slice::from_ref(one),
+        None => return Ok(()),
+    };
+    if !list.iter().any(|p| threes(p).is_some()) {
+        return Ok(());
+    }
+    let mut out = Vec::new();
+    for p in list {
+        match threes(p) {
+            Some(regexes) => {
+                for r in regexes {
+                    out.push(Split::new(tokenizers::pre_tokenizers::split::SplitPattern::Regex(r), SplitDelimiterBehavior::Isolated, false)?.into());
+                }
+            }
+            None => out.push(p.clone()),
+        }
+    }
+    t.with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(Sequence::new(out))));
+    Ok(())
+}
+
+/// The splits `digits_in_threes` puts for `p`, in order; None for any other. Of a run that is a piece of its own: the one or two digits before a whole number of
+/// threes, looked for once (`head`), then threes.
+fn threes(p: &tokenizers::PreTokenizerWrapper) -> Option<Vec<String>> {
+    use tokenizers::{pre_tokenizers::split::SplitPattern, PreTokenizerWrapper, SplitDelimiterBehavior};
+    // (Mistral Large 4's, its release's and its GGUF's: the digits are one of the pattern's alternatives, and the others take none, so that the splits after
+    // it find digits in the runs alone; a pattern with other words is left as it is)
+    const WORDS: [&str; 2] = [
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
+        r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*",
+    ];
+    const REST: &str = r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    let PreTokenizerWrapper::Split(s) = p else { return None };
+    let SplitPattern::Regex(r) = &s.pattern else { return None };
+    if s.invert || s.behavior != SplitDelimiterBehavior::Isolated {
+        return None;
+    }
+    let head = |d: &str| format!(r"\A{d}{{1,2}}(?=(?:{d}{{3}})+\z)");
+    Some(match r.as_str() {
+        // (ERNIE 5.5's GGUF's: every run of decimal digits)
+        r"\p{Nd}{1,3}(?=(?:\p{Nd}{3})*(?!\p{Nd}))" => vec![r"\p{Nd}+".into(), head(r"\p{Nd}"), r"\p{Nd}{1,3}".into()],
+        // (Cohere's: a run that ends where a word does; one a letter follows is left in its piece, and so is every piece that is not digits alone)
+        r"\d{1,3}(?=(?:\d{3})*\b)" => vec![r"(?<!\d)\d+\b".into(), head(r"\d"), r"\A\d*\D[\s\S]*|\d{1,3}".into()],
+        // (SuperBPE's, of no width: a cut before each three, none at a run's start or end, where another kind of number may stand. The run's threes but the
+        // last are a piece, cut; what is left has runs of five digits at most, and the rule itself cuts them)
+        r"(?=(\d{3})+(?!\d))" => {
+            vec![r"(?<!\d)\d{0,2}\K(?:\d{3})+(?=\d{3}(?!\d))".into(), r"\A(?:\d{0,5}|\d*\D[\s\S]*)\z|\d{3}".into(), r.clone()]
+        }
+        r => {
+            let (words, rest) = r.split_once(r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}|")?;
+            if !WORDS.contains(&words) || rest != REST {
+                return None;
+            }
+            vec![format!(r"{words}|\p{{N}}+|{rest}"), head(r"\p{N}"), r"\p{N}{1,3}".into()]
+        }
+    })
 }
 
 /// The tokenizer as it tokenizes a piece of text that is not the start of one: no space put before it (SentencePiece's `Prepend` normalizer and `Metaspace` prefix), as toktrie_hf_tokenizers has it.
@@ -905,6 +971,64 @@ pub(crate) mod tests {
         assert_eq!(t.encode_pair(&a, &b, Some(7)).unwrap(), [0, 2, 2, 1, 3, 3, 1]);
         assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The splits put for a rule that cuts a run of digits into threes from its right take the pieces the rule takes (Mistral Large 4's release's and GGUF's,
+    /// ERNIE 5.5's, Cohere's and SuperBPE's), and a number as long as the longest text the server tokenizes is cut in time that grows with its length: by the rule itself it is
+    /// a hundred thousand looks to the run's end.
+    #[test]
+    fn digits_are_cut_in_threes_in_linear_time() {
+        use tokenizers::{pre_tokenizers::split::Split, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, SplitDelimiterBehavior::Isolated};
+        let release = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+        let of = |name: &str| -> Vec<String> {
+            crate::gguf_pre::PRE.iter().find(|(names, _, _, _)| names.contains(&name)).unwrap().1.iter().map(|r| r.to_string()).collect()
+        };
+        for rules in [vec![release.to_string()], of("tekken-num3"), of("ernie5"), of("tiny_aya"), of("superbpe")] {
+            let splits: Vec<serde_json::Value> =
+                rules.iter().map(|r| serde_json::json!({"type": "Split", "pattern": {"Regex": r}, "behavior": "Isolated", "invert": false})).collect();
+            let json = serde_json::json!({"version": "1.0", "truncation": null, "padding": null, "added_tokens": [], "normalizer": null,
+                "pre_tokenizer": {"type": "Sequence", "pretokenizers": splits}, "post_processor": null, "decoder": null,
+                "model": {"type": "WordLevel", "vocab": {"u": 0}, "unk_token": "u"}});
+            let t = parse(json.to_string().as_bytes()).unwrap();
+            let pieces = |s: &PreTokenizedString| -> Vec<(usize, usize)> {
+                s.get_splits(OffsetReferential::Original, OffsetType::Byte).into_iter().map(|(_, at, _)| at).collect()
+            };
+            let ours = |text: &str| {
+                let mut s = PreTokenizedString::from(text);
+                t.get_pre_tokenizer().unwrap().pre_tokenize(&mut s).unwrap();
+                s
+            };
+            let theirs = |text: &str| {
+                let mut s = PreTokenizedString::from(text);
+                for r in &rules {
+                    let r = tokenizers::pre_tokenizers::split::SplitPattern::Regex(r.clone());
+                    Split::new(r, Isolated, false).unwrap().pre_tokenize(&mut s).unwrap();
+                }
+                s
+            };
+            for (text, want) in [("1234567", &["1", "234", "567"][..]), ("12345", &["12", "345"]), ("123456789", &["123", "456", "789"]), ("7", &["7"])] {
+                let got = ours(text);
+                let got: Vec<&str> = got.get_splits(OffsetReferential::Original, OffsetType::Byte).into_iter().map(|(p, _, _)| p).collect();
+                assert_eq!(got, want);
+            }
+            // (texts of digits, other numbers, letters, marks and spaces drawn by a fixed rule)
+            let (letters, mut x) = (['1', '2', '3', '4', '5', '6', '7', '٣', '½', 'a', 'B', 'é', '漢', ' ', ' ', '\n', '.', '/', '-', '\u{301}'], 7u64);
+            for n in 0..400 {
+                let digits = if n % 2 == 0 { 7 } else { letters.len() as u64 };
+                let text: String = (0..1 + n % 40)
+                    .map(|i| {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        letters[((x >> 33) % if i % 9 == 8 { letters.len() as u64 } else { digits }) as usize]
+                    })
+                    .collect();
+                assert_eq!(pieces(&ours(&text)), pieces(&theirs(&text)), "{text:?} by {rules:?}");
+            }
+            // (a letter after the run, too: Cohere's rule leaves such a run to its next split)
+            let (n, at) = (slice_cap(131_072), std::time::Instant::now());
+            assert_eq!(pieces(&ours(&"7".repeat(n))).len(), n.div_ceil(3));
+            assert_eq!(pieces(&ours(&format!("{}a", "7".repeat(n)))).len(), n.div_ceil(3) + 1);
+            assert!(at.elapsed() < std::time::Duration::from_secs(20), "{:?}", at.elapsed());
+        }
     }
 
     /// Engram's compressed vocabulary: tokens that normalise alike share an id, numbered by their first token (case, a leading space, accents, NFKC's

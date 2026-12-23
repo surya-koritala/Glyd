@@ -1,0 +1,1 @@
+- GGUF files of Mistral Large 4 are read (`mistral-large4`): the text model, its latent attention's projections joined back into the release's own tensors and its learned rotary factors read back exactly. The release's FP8 matrices are what the file holds of them: bf16 in a BF16 file, or the file's quantized type.

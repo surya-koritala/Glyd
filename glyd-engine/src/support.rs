@@ -732,7 +732,7 @@ pub static GGUF: [GgufForms; 40] = [
     gguf("Gemma", &["gemma4", "gemma-embedding2"], &[]),
     gguf("Qwen", &["qwen3", "qwen35", "qwen35moe", "qwen4exp"], &[]),
     gguf("Llama", &["llama"], &[]),
-    gguf("Mistral", &["llama"], &["mistral-large4"]),
+    gguf("Mistral", &["llama", "mistral-large4"], &[]),
     gguf("Nemotron", &["nemotron_h_moe", "mistral3"], &["nemotron_h"]),
     gguf("Kimi", &[], &["kimi-k3", "kimi-k31"]),
     gguf("GLM", &["glm-dsa", "glm5-next"], &[]),
