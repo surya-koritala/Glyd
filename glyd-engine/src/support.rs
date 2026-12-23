@@ -112,10 +112,10 @@ pub enum Family {
     /// embedding normed with no weight, its attention's output gated a channel by a product of its own; its vision tower is not read. Flint is one:
     /// Qwen3-style attention with a sink a head, windowed with the rotary or over the whole context with none, and experts by sigmoid scores with no choice
     /// bias beside a shared expert added in full.
-    /// Cosmos3-Edge is one, by its wrapper's model type (`cosmos3_edge`), its text model alone: an MLP of relu(x)^2 with no gate and the M-RoPE of a text,
-    /// the plain rotary at a token's one position (a prompt with an image is refused: no tower is described); its checkpoint is in the shards its root
-    /// index names in folders of the repo, which the reader follows and of which a download takes those holding a tensor the description reads. Its
-    /// SigLIP-2 vision encoder and its diffusion generator are left by name.
+    /// Cosmos3-Edge is one, by its wrapper's model type (`cosmos3_edge`): an MLP of relu(x)^2 with no gate and M-RoPE, the plain rotary at a text token's
+    /// one position and an image's tokens at three of the image's rows and columns; its checkpoint is in the shards its root index names in folders of the
+    /// repo, which the reader follows and of which a download takes those holding a tensor the description reads. Its SigLIP-2 vision encoder and its
+    /// projector are read (`kinds::TowerDesc`): it reads images. Its diffusion generator is left by name.
     /// Command A+ (Cohere2 MoE, `cohere2_moe`) is one: each layer a parallel block (attention and the feed-forward on one normed input, both added in one
     /// step), its rotary's pairs interleaved, on the sliding layers and the dense prefix, none on the other full ones; the experts weighed by the softmax
     /// of the chosen logits or by their sigmoids, a shared expert averaged with them or added.
@@ -152,7 +152,8 @@ pub enum Family {
     /// `Described::as_saved` names them).
     /// Alpamayo 2 is one, by its policy's model type (`alpamayo2_edge`, `alpamayo2_edge_robotics`, `alpamayo2_super`), the text model of its vision-language model alone: Edge's
     /// Cosmos3-Edge's (relu(x)^2 with no gate), Super's Qwen3-VL's (Qwen3's layers with their q and k norms), each M-RoPE the plain rotary at a text
-    /// token's one position. Its vision tower and its action expert are left by name: it reads no images and writes no trajectory but as tokens.
+    /// token's one position. Edge's vision tower is Cosmos3-Edge's, Super's Qwen3-VL's with its deepstack mergers: they read images. The action expert of each is
+    /// left by name: they write no trajectory but as tokens.
     /// Granite, dense, is one (`granite`: Granite 4.2): Llama's layers with Granite's four multipliers (the embedding's, each part's output's, the scores'
     /// and a divisor of the logits); and by their wrappers' model types the text models of Granite Speech (`granite_speech`), Granite Docling
     /// (`granite_docling`) and Granite Vision (`granite4_vision`), that layout under their releases' names. The speech encoder, its projector and

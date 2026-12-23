@@ -961,9 +961,13 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         // (Hy4's first release, alone or under its vision-language wrapper: Flash's builder without Flash's parts, its indexer a key a token)
         "hy_v4" | "hy_v4_vl" => return hy4_flash(c),
         // (Cosmos3-Edge by its wrapper's type, its checkpoint the release's unified one: the text model's names have no prefix)
-        "cosmos3_edge" => return cosmos3_edge(c),
+        "cosmos3_edge" => return cosmos3_edge(c).and_then(|d| cosmos_tower(d, &c.top, "model", have)),
         // (Cosmos3-Nano by its wrapper's type, its text model Qwen3-VL's in the release's unified checkpoint)
-        "cosmos3_omni" => return cosmos3_omni(c),
+        // (Cosmos3-Nano's images by Qwen3-VL's tower, its tensors at the top of the names)
+        "cosmos3_omni" => {
+            let deep = VlForm::Deep(crate::runtime::kinds::QWEN_IMAGE_PLACE);
+            return cosmos3_omni(c).and_then(|d| if held_at(have, "") { vl_tower_at(d, &c.top, &c.text, "", deep) } else { Ok(d) });
+        }
         // (North by its wrapper's type, its text model Cohere2's: `cohere_compass_text`)
         "cohere_compass" => return cohere_compass(c),
         // (Apertus 1.5 by its wrapper's type, its text model's alone too)
@@ -973,7 +977,16 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         // (MiniCPM-V by its wrapper's type, its text model the Qwen3.5 layout's)
         m if MINICPM_V.contains(&m) => return minicpm_v(c, have),
         // (Alpamayo 2 by its policy's type, its text model its vision-language model's)
-        m if ALPAMAYO2.contains(&m) => return alpamayo2(c),
+        // (Alpamayo 2's images by the tower of the vision-language model it wraps: Edge's Cosmos3-Edge's, Super's Qwen3-VL's)
+        m if ALPAMAYO2.contains(&m) => {
+            return alpamayo2(c).and_then(|d| match c.top.get("vlm_config").and_then(Value::as_object) {
+                Some(vlm) if vlm.get("model_type").and_then(Value::as_str) == Some("cosmos3_edge") => cosmos_tower(d, vlm, "vlm.model", have),
+                Some(vlm) if held_at(have, "vlm.model.visual") => {
+                    vl_tower_at(d, vlm, &c.text, "vlm.model.visual", VlForm::Deep(crate::runtime::kinds::QWEN_IMAGE_PLACE))
+                }
+                _ => Ok(d),
+            })
+        }
         // (Granite Speech and Granite Docling by their wrappers' types, each text model the dense Granite layout's)
         "granite_speech" => return granite_speech(c),
         "granite_docling" => return granite_docling(c),
@@ -4428,7 +4441,7 @@ fn docling_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     let blocks = plain_layers(&mut shapes, at, n, hidden, inter);
     d.shapes = shapes;
     d.tower = Some(TowerDesc {
-        patches: Patches { channels, patch, frames: 1, merge: 1, frame_major: false },
+        patches: Patches { channels, patch, frames: 1, merge: 1, frame_major: false, channel_last: false },
         hidden,
         embed: PatchEmbed::BiasPositions { side: grid },
         layers: vec![TowerLayer { mixer: TowerMixer::Plain { heads, act: tower_act }, inter, eps }; n],
@@ -4672,7 +4685,7 @@ fn granite_vision_tower(mut d: Described, c: &ModelConfig) -> Result<Described> 
     let roles = plain_layers(&mut shapes, at, n, hidden, inter);
     d.shapes = shapes;
     d.tower = Some(TowerDesc {
-        patches: Patches { channels, patch, frames: 1, merge: 1, frame_major: false },
+        patches: Patches { channels, patch, frames: 1, merge: 1, frame_major: false, channel_last: false },
         hidden,
         embed: PatchEmbed::BiasPositions { side: grid },
         layers: vec![TowerLayer { mixer: TowerMixer::Plain { heads, act: tower_act }, inter, eps }; n],
@@ -6578,6 +6591,7 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         frames: k.opt_usize("temporal_patch_size")?.unwrap_or(2),
         merge: k.opt_usize("spatial_merge_size")?.unwrap_or(2),
         frame_major: false,
+        channel_last: false,
     };
     let kernel = k.opt_usize("conv_kernel_size")?.unwrap_or(3);
     let eps = k.opt_f64("norm_eps")?.unwrap_or(1e-5) as f32;
@@ -6709,7 +6723,7 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         hidden,
         embed: PatchEmbed::LinearRms { eps },
         layers,
-        projector: TowerOut::Mlp(Projector { norm_eps, hidden: proj_hidden, act, out, bias, merged_norm: None, merging: false }),
+        projector: TowerOut::Mlp(Projector { norm_eps, hidden: proj_hidden, act, out, bias, merged_norm: None, merging: false, post_norm: None }),
         splice: Splice { image_token, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence, marks: None },
         tiles: None,
         slices: None,
@@ -7168,14 +7182,14 @@ fn minimax_quant(q: &Value, mt: &str) -> Result<MinimaxQuant> {
 ///    by 1 / sqrt(head_dim); every layer over the whole context;
 ///  - the rotary: Qwen3-VL's M-RoPE over the whole head (`rope_parameters`: `rope_type` "default" alone, base `rope_theta`, `mrope_section` [t, h, w]
 ///    summing to head_dim / 2, the sections interleaved as `Rope::mrope_axis` lays them). A text token's three positions are one, and then M-RoPE is the
-///    plain rotary (`reference::rope::apply_mrope`): the dense lowering takes it so, the model reading no images (its tower is left). Unsaid, the
+///    plain rotary (`reference::rope::apply_mrope`): the dense lowering takes it so, and turns an image's tokens by the three positions of their places. Unsaid, the
 ///    class's default: base 1e8, sections [24, 20, 20];
 ///  - the MLP: two products and no gate, `hidden_act` between them (relu(x)^2 as released: `fc1`, relu2, `fc2`, transformers' `CLIPMLP` without biases;
 ///    `mlp_bias` must be false);
 ///  - RMS norms of eps `rms_norm_eps` (unsaid: 1e-5), times their weight; the head its own (`tie_word_embeddings` false as released).
-/// The checkpoint is the release's unified one (`names::COSMOS`): no prefix, the attention's products under diffusers' names. Left unread, by name: the
-/// SigLIP-2 vision encoder and its projector (`vision_config`, `projector_config`, `projector_hidden_size`), and the diffusion generator whose
-/// tensors its text model's shards hold beside it (its config is the repo's `transformer/config.json`, which this reads none of).
+/// The checkpoint is the release's unified one (`names::COSMOS`): no prefix, the attention's products under diffusers' names. The SigLIP-2 vision encoder
+/// and its projector (`vision_config`, `projector_config`, `projector_hidden_size`) are `cosmos_tower`'s. Left unread, by name: the diffusion generator
+/// whose tensors its text model's shards hold beside it (its config is the repo's `transformer/config.json`, which this reads none of).
 /// `allow_patterns_overrides` says which files of the repo its serving code downloads, nothing of the model.
 fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
     let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
@@ -7187,13 +7201,130 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
     cosmos3_edge_text(&c.text, mt, tied_top, &names::COSMOS, "", (part::COSMOS_ATTN, part::COSMOS_MLP))
 }
 
-/// Cosmos3-Nano (the wrapper `cosmos3_omni`, the release's Cosmos3ForConditionalGeneration, over a `qwen3_vl_text` model), its text model alone:
+/// Cosmos3-Edge's vision tower and its projector (`kinds::TowerDesc`; transformers' `Cosmos3EdgeVisionModel` and `Cosmos3EdgePatchMerger`) added to its text
+/// model's description `d`, read from the wrapper's keys `top` (Alpamayo 2 Edge's: its `vlm_config`'s), its tensors under `at`: an image resized whole to
+/// blocks of `spatial_merge_size` x `spatial_merge_size` patches of `patch_size` pixels, a patch's pixels each its channels in turn
+/// (`Patches::channel_last`); the patch stage a product with a bias plus the learned table of `num_patches` rows resized to the image's grid with
+/// antialiasing (`PatchEmbed::BiasSmooth`); `num_hidden_layers` plain layers over the whole image, no rotary (LayerNorms at `layer_norm_eps` and products
+/// with biases, an MLP of `intermediate_size` with `hidden_act`; `TowerMixer::Windowed` at theta 0); the tower's last LayerNorm (`Projector::post_norm`)
+/// and the projector's (eps 1e-6, the class's own), a block's rows side by side through `projector_hidden_size` neurons and an exact GELU into the text's
+/// width. The image's tokens (`image_token_id`) between the vision marks at M-RoPE positions of its blocks (`ImagePositions::Grid`). `d` as it is where the
+/// config says no tower, or the checkpoint of the tensors `have` holds none. Video is not read.
+fn cosmos_tower(mut d: Described, top: &Map<String, Value>, at: &str, have: Option<&BTreeSet<String>>) -> Result<Described> {
+    use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
+    let said = |key: &str| top.get(key).filter(|x| !x.is_null());
+    let Some(v) = said("vision_config") else { return Ok(d) };
+    if have.is_some_and(|h| !h.contains(&format!("{at}.{}", part::COSMOS_TOWER[0].1))) {
+        return Ok(d);
+    }
+    let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
+    let k = Keys::new(v, "vision_config");
+    let num = |key: &str, default: usize| -> Result<usize> { Ok(k.opt_usize(key)?.unwrap_or(default)) };
+    let (hidden, inter, n, heads) =
+        (num("hidden_size", 1152)?, num("intermediate_size", 4304)?, num("num_hidden_layers", 27)?, num("num_attention_heads", 16)?);
+    let (patch, merge, channels, places) = (num("patch_size", 16)?, num("spatial_merge_size", 2)?, num("num_channels", 3)?, num("num_patches", 256)?);
+    let eps = k.opt_f64("layer_norm_eps")?.unwrap_or(1e-6) as f32;
+    let tower_act = act(k.str("hidden_act")?.unwrap_or("gelu_pytorch_tanh"))?;
+    k.expect("model_type", &Value::from("cosmos3_edge_vision"))?;
+    k.finish()?;
+    let side = (places as f64).sqrt() as usize;
+    if [hidden, inter, n, heads, patch, merge, side].contains(&0) || hidden % heads != 0 || side * side != places || channels != 3 {
+        return err(format!(
+            "vision_config: a tower of {n} layers of {heads} heads over {hidden}, patches of {patch} pixels of {channels} channels in blocks of {merge}, a table of {places} places: not a tower of this kind"
+        ));
+    }
+    if !matches!(tower_act, Act::Gelu | Act::GeluTanh) {
+        return err(format!("vision_config: hidden_act {tower_act:?}, where the tower's MLP takes a GELU"));
+    }
+    let neurons = match said("projector_hidden_size") {
+        None => 11_520,
+        Some(x) => x.as_u64().filter(|&x| x > 0).ok_or_else(|| Error(format!("projector_hidden_size {x}: not a count of neurons")))? as usize,
+    };
+    // (the release says the projector's shape a second time, beside the class's one key: it must say the same)
+    if let Some(p) = said("projector_config") {
+        let Value::Object(p) = p else { return err(format!("projector_config {p}: not an object")) };
+        let k = Keys::new(p, "projector_config");
+        k.raw("model_type");
+        for (key, want) in
+            [("input_hidden_size", hidden), ("merger_intermediate_size", neurons), ("out_hidden_size", d.desc.hidden), ("spatial_merge_size", merge)]
+        {
+            k.expect(key, &Value::from(want))?;
+        }
+        k.expect("use_postshuffle_norm", &Value::Bool(false))?;
+        k.finish()?;
+    }
+    let image_token = match said("image_token_id").map_or(Some(19), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("image_token_id {t:?}: an image's token must be one of the vocabulary's {}", d.desc.vocab)),
+    };
+    let out = d.desc.hidden;
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let own = names::roles(part::COSMOS_TOWER, at, 0, all);
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, channels * patch * patch]),
+            ("patch_bias", vec![hidden]),
+            ("pos", vec![places, hidden]),
+            ("post_norm", vec![hidden]),
+            ("post_norm_bias", vec![hidden]),
+            ("proj_norm", vec![hidden]),
+            ("proj_norm_bias", vec![hidden]),
+            ("proj_up", vec![neurons, merge * merge * hidden]),
+            ("proj_up_bias", vec![neurons]),
+            ("proj_down", vec![out, neurons]),
+            ("proj_down_bias", vec![out]),
+        ],
+    );
+    let roles: Vec<Vec<(String, Source)>> = (0..n)
+        .map(|l| {
+            let r = names::roles(part::TILE_LAYER, &format!("{at}.visual.encoder.layers.{l}"), 0, all);
+            let mut want: Vec<(&str, Vec<usize>)> = vec![("up", vec![inter, hidden]), ("up_bias", vec![inter]), ("down", vec![hidden, inter])];
+            for (role, _) in part::TILE_LAYER {
+                if !want.iter().any(|(w, _)| w == role) {
+                    want.push((role, if ["q", "k", "v", "o"].contains(role) { vec![hidden, hidden] } else { vec![hidden] }));
+                }
+            }
+            shape_roles(&mut shapes, &r, &want);
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    let layer = TowerLayer { mixer: TowerMixer::Windowed { heads, act: tower_act, theta: 0.0, window: 0 }, inter, eps };
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels, patch, frames: 1, merge, frame_major: false, channel_last: true },
+        hidden,
+        embed: PatchEmbed::BiasSmooth { side },
+        layers: vec![layer; n],
+        projector: TowerOut::Mlp(Projector {
+            norm_eps: 1e-6,
+            hidden: neurons,
+            act: Act::Gelu,
+            out,
+            bias: true,
+            merged_norm: None,
+            merging: false,
+            post_norm: Some(eps),
+        }),
+        splice: Splice { image_token, place: "<|vision_start|><|image_pad|><|vision_end|>", positions: ImagePositions::Grid, marks: None },
+        tiles: None,
+        slices: None,
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    let left = [format!("{at}.visual."), format!("{at}.projector.")];
+    d.unread.retain(|u| !left.iter().any(|x| x == u));
+    Ok(d)
+}
+
+/// Cosmos3-Nano (the wrapper `cosmos3_omni`, the release's Cosmos3ForConditionalGeneration, over a `qwen3_vl_text` model): its text model is
 /// Qwen3-VL's, which is Qwen3's layers as `llama` reads them (an attention with its queries and keys normed a head, the gated SiLU MLP, RMS norms, the
 /// rotary M-RoPE in interleaved sections, which a text's tokens turn by as the plain rotary) in the release's unified checkpoint (`names::COSMOS_NANO`:
 /// no prefix, the attention's products and its two norms under diffusers' names, `part::COSMOS_QK_ATTN`). That is how the family's two readers take it:
 /// each serves the release as Qwen3-VL after renaming `to_q`, `to_k`, `to_v`, `to_out`, `norm_q` and `norm_k` and dropping the generator's tensors
-/// (vLLM's models/cosmos3.py `hf_to_vllm_mapper`, SGLang's models/cosmos3.py). Left unread, by name: the vision encoder, its merger and its deepstack
-/// mergers (`vision_config`), and the diffusion generator the text model's shards hold beside it, with its sound and action projections. `model` is
+/// (vLLM's models/cosmos3.py `hf_to_vllm_mapper`, SGLang's models/cosmos3.py). The vision encoder, its merger and its deepstack mergers
+/// (`vision_config`) are `vl_tower_at`'s, Qwen3-VL's. Left unread, by name: the diffusion generator the text model's shards hold beside it, with its
+/// sound and action projections. `model` is
 /// the generator's training config and `allow_patterns_overrides` says which files of the repo a serving engine downloads: neither says anything of
 /// the text model.
 fn cosmos3_omni(c: &ModelConfig) -> Result<Described> {
@@ -7344,9 +7475,10 @@ pub const ALPAMAYO2: &[&str] = &["alpamayo2_edge", "alpamayo2_edge_robotics", "a
 ///    as `cosmos3_edge` reads Cosmos3-Edge's (an MLP of relu(x)^2 with no gate, its M-RoPE the plain rotary at a text token's one position), under
 ///    transformers' names (`q_proj`, `k_proj`, `v_proj`, `o_proj`; `mlp.fc1`, `mlp.fc2`: `names::part::FC_MLP`);
 ///  - Alpamayo 2 Super's is Qwen3-VL's (`vlm_config` a `qwen3_vl` model over a `qwen3_vl_text` one): Qwen3's layers as `llama` reads them, with their q and
-///    k norms, its M-RoPE (interleaved sections) the plain rotary at a text token's one position. Its vision tower's deepstack features, added to the
-///    text's hidden states at an image's tokens, have no place in a prompt of text.
-/// Left unread, by name: the vision tower and its projector, and the action expert (`expert_config`: a flow-matching trajectory decoder of its own
+///    k norms, its M-RoPE (interleaved sections) the plain rotary at a text token's one position. Its vision tower's deepstack rows are added to the
+///    text's hidden states at an image's tokens after the first layers.
+/// Edge's vision tower and its projector are Cosmos3-Edge's (`cosmos_tower`, under `vlm.model`), Super's vision tower Qwen3-VL's (`vl_tower_at`, under
+/// `vlm.model.visual`). Left unread, by name: the action expert (`expert_config`: a flow-matching trajectory decoder of its own
 /// layers, `enable_expert`, `cotrain_*`), with the trajectory tokens' tokenizers and ids (`traj_ids`, `*_traj_tokenizer_cfg`, `*_vocab_size`,
 /// `tokens_per_*`), the processor's frames and pixels and training's loss weights. Super's trajectory tokens (`traj_vocab_size` ids from the lower of
 /// `traj_ids`'s `history_id0` and `future_id0`) are a prompt's alone: vLLM's reader masks their logits so that a reply never samples one, and so does
@@ -8416,11 +8548,20 @@ fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     }
     d.shapes = shapes;
     d.tower = Some(TowerDesc {
-        patches: Patches { channels, patch, frames: 1, merge: 2, frame_major: false },
+        patches: Patches { channels, patch, frames: 1, merge: 2, frame_major: false, channel_last: false },
         hidden,
         embed: PatchEmbed::BiasBuckets { side },
         layers,
-        projector: TowerOut::Mlp(Projector { norm_eps: eps, hidden: merged, act: Act::Gelu, out, bias: true, merged_norm: Some(1e-6), merging: false }),
+        projector: TowerOut::Mlp(Projector {
+            norm_eps: eps,
+            hidden: merged,
+            act: Act::Gelu,
+            out,
+            bias: true,
+            merged_norm: Some(1e-6),
+            merging: false,
+            post_norm: None,
+        }),
         splice: Splice { image_token, place: "<|image_pad|>\n", positions, marks: None },
         tiles: None,
         slices: Some(Slices { scale, most: 9, block: patch * if window { 4 } else { 2 }, marks: slice_marks }),
@@ -8464,6 +8605,7 @@ fn glm_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         frames: k.opt_usize("temporal_patch_size")?.unwrap_or(2),
         merge: k.opt_usize("spatial_merge_size")?.unwrap_or(2),
         frame_major: false,
+        channel_last: false,
     };
     let (out_hidden, proj_inter) = (k.opt_usize("out_hidden_size")?.unwrap_or(1536), k.opt_usize("projection_intermediate_size")?.unwrap_or(10240));
     let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-5) as f32;
@@ -9241,7 +9383,13 @@ fn with_tower(d: Described, c: &ModelConfig) -> Result<Described> {
 /// Whether a checkpoint of the tensors `have` holds the Qwen-VL tower (`names::part::VISION_AT`): so where no checkpoint is said, and not where it is a
 /// conversion of the text model alone, which then reads text.
 fn tower_held(have: Option<&BTreeSet<String>>) -> bool {
-    have.is_none_or(|h| h.contains(&format!("{}.patch_embed.proj.weight", part::VISION_AT)))
+    held_at(have, part::VISION_AT)
+}
+
+/// `tower_held` of a tower under `at`.
+fn held_at(have: Option<&BTreeSet<String>>, at: &str) -> bool {
+    let patch = names::roles(part::VISION, at, 0, |r| r == "patch");
+    have.is_none_or(|h| patch.iter().flat_map(|(_, s)| s.names()).all(|n| h.contains(&n)))
 }
 
 /// A release's form of the Qwen-VL tower (`vl_tower`).
@@ -9259,11 +9407,16 @@ enum VlForm {
 }
 
 /// `with_tower`, of a family whose tower has the form `form`.
-fn vl_tower(mut d: Described, c: &ModelConfig, form: VlForm) -> Result<Described> {
+fn vl_tower(d: Described, c: &ModelConfig, form: VlForm) -> Result<Described> {
+    vl_tower_at(d, &c.top, &c.text, part::VISION_AT, form)
+}
+
+/// `vl_tower` of a wrapper's keys `top` over a text model's `text`, the tower's tensors under `at` (nothing: at the top of the names, Cosmos3-Nano's).
+fn vl_tower_at(mut d: Described, top: &Map<String, Value>, text: &Map<String, Value>, at: &str, form: VlForm) -> Result<Described> {
     let (deep_ok, ling) = (matches!(form, VlForm::Deep(_)), form == VlForm::Ling);
     let place = if let VlForm::Deep(p) = form { p } else { crate::runtime::kinds::QWEN_IMAGE_PLACE };
-    let Some(v) = c.top.get("vision_config").filter(|v| !v.is_null()) else { return Ok(d) };
-    if c.top.get("language_model_only").and_then(Value::as_bool) == Some(true) {
+    let Some(v) = top.get("vision_config").filter(|v| !v.is_null()) else { return Ok(d) };
+    if top.get("language_model_only").and_then(Value::as_bool) == Some(true) {
         return Ok(d);
     }
     let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
@@ -9305,6 +9458,8 @@ fn vl_tower(mut d: Described, c: &ModelConfig, form: VlForm) -> Result<Described
     if ling && !k.bool("disable_merger_proj", false)? {
         return err("vision_config: disable_merger_proj is not true: a merger with products of its own before the projector is not supported");
     }
+    // (a config saved with every key of transformers' base class, Alpamayo 2 Super's: a tower has no head to tie)
+    k.raw("tie_word_embeddings");
     k.finish()?;
     // (Ling 3's rows leave the projector at the text's width; `out_hidden_size` is then the merger's row, which its code does not read)
     let row = hidden * merge * merge;
@@ -9322,21 +9477,21 @@ fn vl_tower(mut d: Described, c: &ModelConfig, form: VlForm) -> Result<Described
     if out != d.desc.hidden {
         return err(format!("vision_config: out_hidden_size {out}, where the text model's rows are {}", d.desc.hidden));
     }
-    let image_token = match c.top.get("image_token_id").and_then(Value::as_u64) {
+    let image_token = match top.get("image_token_id").and_then(Value::as_u64) {
         Some(t) if (t as usize) < d.desc.vocab => t as u32,
         t => return err(format!("image_token_id {t:?}: the image token must be one of the vocabulary's {}", d.desc.vocab)),
     };
     if ling {
-        ling_sections(&mut d, c)?;
+        ling_sections(&mut d, text)?;
     }
     // (the image's tokens take M-RoPE positions: the text's rotary has sections, interleaved; or Ling 3's, laid as its own code lays them)
     let rope = d.desc.blocks.iter().find_map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { a.rope.clone() } else { None }).or(d.desc.rope.clone());
     // (the flag at the rotary's top, or, where the rotary is a layer type's (North's `rope_parameters` keyed by type), in every type's entry that turns)
     let said = |o: &Value| o.get("mrope_interleaved").and_then(Value::as_bool);
     let interleaved = ling
-        || match ["rope_parameters", "rope_scaling"].iter().find_map(|r| c.text.get(*r).and_then(said)) {
+        || match ["rope_parameters", "rope_scaling"].iter().find_map(|r| text.get(*r).and_then(said)) {
             Some(x) => x,
-            None => match c.text.get("rope_parameters").and_then(Value::as_object) {
+            None => match text.get("rope_parameters").and_then(Value::as_object) {
                 Some(by_type) if deep_ok => {
                     let turning: Vec<&Value> = by_type.values().filter(|e| e.is_object()).collect();
                     !turning.is_empty() && turning.iter().all(|e| said(e) == Some(true))
@@ -9347,7 +9502,7 @@ fn vl_tower(mut d: Described, c: &ModelConfig, form: VlForm) -> Result<Described
     if !rope.as_ref().is_some_and(|r| r.mrope.is_some()) || !interleaved {
         return err(format!("vision_config: a tower whose tokens' positions the text's rotary ({rope:?}) does not turn as interleaved M-RoPE sections"));
     }
-    let at = names::part::VISION_AT;
+    let under = |x: String| if at.is_empty() { x } else { format!("{at}.{x}") };
     let mut own = names::roles(part::VISION, at, 0, |r| !(ling && (r.starts_with("merge_up") || r.starts_with("merge_down"))));
     if ling {
         own.extend(names::roles(part::LING_PROJECTOR, part::LING_PROJECTOR_AT, 0, all));
@@ -9371,7 +9526,7 @@ fn vl_tower(mut d: Described, c: &ModelConfig, form: VlForm) -> Result<Described
     );
     let roles: Vec<Vec<(String, Source)>> = (0..blocks)
         .map(|l| {
-            let r = names::roles(part::VISION_BLOCK, &format!("{at}.blocks.{l}"), 0, all);
+            let r = names::roles(part::VISION_BLOCK, &under(format!("blocks.{l}")), 0, all);
             shape_roles(
                 &mut shapes,
                 &r,
@@ -9395,7 +9550,7 @@ fn vl_tower(mut d: Described, c: &ModelConfig, form: VlForm) -> Result<Described
         .collect();
     // (each deepstack merger's roles, the tower's own: `deep{k}_` and the merger's role)
     for k in 0..deep.len() {
-        let r: Vec<(String, Source)> = names::roles(part::VISION_DEEP, &format!("{at}.deepstack_merger_list.{k}"), 0, all)
+        let r: Vec<(String, Source)> = names::roles(part::VISION_DEEP, &under(format!("deepstack_merger_list.{k}")), 0, all)
             .into_iter()
             .map(|(role, s)| (format!("deep{k}_{role}"), s))
             .collect();
@@ -9434,15 +9589,19 @@ fn vl_tower(mut d: Described, c: &ModelConfig, form: VlForm) -> Result<Described
         centred: ling,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
-    d.unread.retain(|p| p != &format!("{at}.") && !(ling && p == &format!("{}.", part::LING_PROJECTOR_AT)));
+    let read = |p: &str| match at.is_empty() {
+        true => part::VISION_PARTS.contains(&p),
+        false => p.strip_suffix('.') == Some(at),
+    };
+    d.unread.retain(|p| !read(p) && !(ling && p == &format!("{}.", part::LING_PROJECTOR_AT)));
     Ok(d)
 }
 
 /// Ling 3's text model described with its images' positions: every latent attention's rotary, and the model's own, given the config's `mrope_section`
 /// ([t, h, w], checked by `ling`), laid as the release's `apply_video_rope` lays them (`Rope::alternate`). A text's rows turn as before: their three
 /// positions are one. No sections in the config is refused: the release's code would take [12, 10, 10], whatever the rotary's width.
-fn ling_sections(d: &mut Described, c: &ModelConfig) -> Result<()> {
-    let said = c.text.get("mrope_section").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect::<Vec<_>>());
+fn ling_sections(d: &mut Described, text: &Map<String, Value>) -> Result<()> {
+    let said = text.get("mrope_section").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect::<Vec<_>>());
     let Some(&[t, h, w]) = said.as_deref() else { return err("vision_config: a tower and no mrope_section, the sections its tokens' positions turn by") };
     let with = |r: &mut Rope| (r.mrope, r.alternate) = (Some([t, h, w]), true);
     d.desc.rope.iter_mut().for_each(with);
@@ -12699,11 +12858,11 @@ fn pixtral_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     d.shapes = shapes;
     let layer = TowerLayer { mixer: TowerMixer::Axial { heads, theta, interleaved: true }, inter, eps: 1e-5 };
     d.tower = Some(TowerDesc {
-        patches: Patches { channels, patch, frames: 1, merge, frame_major: false },
+        patches: Patches { channels, patch, frames: 1, merge, frame_major: false, channel_last: false },
         hidden,
         embed: PatchEmbed::LinearRms { eps: 1e-5 },
         layers: vec![layer; n],
-        projector: TowerOut::Mlp(Projector { norm_eps: eps_text, hidden: out, act: proj_act, out, bias, merged_norm: None, merging: true }),
+        projector: TowerOut::Mlp(Projector { norm_eps: eps_text, hidden: out, act: proj_act, out, bias, merged_norm: None, merging: true, post_norm: None }),
         splice: Splice { image_token, place: "[IMG]", positions: ImagePositions::Lines, marks: Some(["[IMG_BREAK]", "[IMG_END]"]) },
         tiles: None,
         slices: None,
@@ -13081,7 +13240,7 @@ fn muse_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         .collect();
     d.shapes = shapes;
     d.tower = Some(TowerDesc {
-        patches: Patches { channels: 3, patch, frames, merge, frame_major: true },
+        patches: Patches { channels: 3, patch, frames, merge, frame_major: true, channel_last: false },
         hidden,
         embed: PatchEmbed::LinearTable { side, eps },
         layers,
@@ -15447,7 +15606,7 @@ fn hy4_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     d.shapes = shapes;
     let layer = TowerLayer { mixer: TowerMixer::Windowed { heads, act: tower_act, theta: 0.0, window: 0 }, inter, eps };
     d.tower = Some(TowerDesc {
-        patches: Patches { channels, patch, frames, merge, frame_major: false },
+        patches: Patches { channels, patch, frames, merge, frame_major: false, channel_last: false },
         hidden,
         embed: PatchEmbed::BiasTable { side },
         layers: vec![layer; n],
@@ -15614,7 +15773,7 @@ fn radio_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     d.shapes = shapes;
     let layer = TowerLayer { mixer: TowerMixer::Windowed { heads, act: tower_act, theta: 0.0, window: 0 }, inter, eps };
     d.tower = Some(TowerDesc {
-        patches: Patches { channels, patch, frames: 1, merge, frame_major: false },
+        patches: Patches { channels, patch, frames: 1, merge, frame_major: false, channel_last: false },
         hidden,
         embed: PatchEmbed::LinearCropTable { side, prefix },
         layers: vec![layer; n],

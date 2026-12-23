@@ -260,7 +260,8 @@ pub const ERGO: Convention =
 
 /// Cosmos3-Edge's (its unified checkpoint, whose root index names shards in the folders `transformer/` and `vision_encoder/`): no prefix, the embedding,
 /// the final norm and the head under Hugging Face's own names; a layer's attention under diffusers' names and its MLP of two products
-/// (`part::COSMOS_ATTN`, `part::COSMOS_MLP`). Left unread: the SigLIP-2 vision encoder and its projector into the text model's width, and the diffusion
+/// (`part::COSMOS_ATTN`, `part::COSMOS_MLP`). Left unread: the SigLIP-2 vision encoder and its projector into the text model's width where the description
+/// reads no tower (`describe::cosmos_tower` reads them, `part::COSMOS_TOWER`), and the diffusion
 /// generator the text model's shards hold beside it: a layer's own norms and MLP (`*_moe_gen`), its attention's products and norms (`add_q_proj`,
 /// `add_k_proj`, `add_v_proj`, `to_add_out`, `norm_added_q`, `norm_added_k`) and its norm of the text's keys for its own attention
 /// (`k_norm_und_for_gen`, which the text model's attention does not run: `qk_norm_for_text` is false), and its projections in and out, time embedder and
@@ -295,8 +296,8 @@ pub const COSMOS: Convention = Convention {
 };
 
 /// Cosmos3-Nano's (its unified checkpoint, the layout of Cosmos3-Edge's): no prefix, a layer's attention under diffusers' names with its q and k norms
-/// (`part::COSMOS_QK_ATTN`) and Hugging Face's gated MLP. Left unread: the vision encoder, whose tensors are at the top of the names (`blocks.`,
-/// `patch_embed.`, `pos_embed.`, `merger.`, `deepstack_merger_list.`), and the diffusion generator the text model's shards hold beside it: a layer's own
+/// (`part::COSMOS_QK_ATTN`) and Hugging Face's gated MLP. Left unread: the vision encoder where the description reads none, whose tensors are at the top of
+/// the names (`part::VISION_PARTS`), and the diffusion generator the text model's shards hold beside it: a layer's own
 /// norms and MLP (`*_moe_gen`), its attention's products and norms, the final norm of its own, its projections in and out, its time embedder and its
 /// sound and action projections.
 pub const COSMOS_NANO: Convention = Convention {
@@ -1161,6 +1162,8 @@ pub mod part {
     ];
     /// Where the tower's tensors are.
     pub const VISION_AT: &str = "model.visual";
+    /// The Qwen-VL tower's parts where a checkpoint has them at the top of its names (Cosmos3-Nano's).
+    pub const VISION_PARTS: [&str; 5] = ["blocks.", "patch_embed.", "pos_embed.", "merger.", "deepstack_merger_list."];
     /// Ling 3's projector (`linear_proj`, beside the tower: `kinds::VisionDesc::mid`): the merger's two products under its own names.
     pub const LING_PROJECTOR: Roles = &[("merge_up", "0.weight"), ("merge_up_bias", "0.bias"), ("merge_down", "2.weight"), ("merge_down_bias", "2.bias")];
     /// Where Ling 3's projector's tensors are.
@@ -1224,6 +1227,21 @@ pub mod part {
         ("up_bias", "mlp.fc1.bias"),
         ("down", "mlp.fc2.weight"),
         ("down_bias", "mlp.fc2.bias"),
+    ];
+    // ---- Cosmos3-Edge's SigLIP 2 tower (`kinds::PatchEmbed::BiasSmooth`) and its projector, under `model` (Alpamayo 2 Edge's: `vlm.model`); its layers
+    // as `TILE_LAYER` under `visual.encoder.layers.{l}`
+    pub const COSMOS_TOWER: Roles = &[
+        ("patch", "visual.embeddings.patch_embedding.weight"),
+        ("patch_bias", "visual.embeddings.patch_embedding.bias"),
+        ("pos", "visual.embeddings.position_embedding.weight"),
+        ("post_norm", "visual.post_layernorm.weight"),
+        ("post_norm_bias", "visual.post_layernorm.bias"),
+        ("proj_norm", "projector.norm.weight"),
+        ("proj_norm_bias", "projector.norm.bias"),
+        ("proj_up", "projector.linear_fc1.weight"),
+        ("proj_up_bias", "projector.linear_fc1.bias"),
+        ("proj_down", "projector.linear_fc2.weight"),
+        ("proj_down_bias", "projector.linear_fc2.bias"),
     ];
     /// A window Q-Former projector.
     pub const WINDOW: Roles = &[

@@ -3102,7 +3102,7 @@ fn hy4s_vision_tower_is_described_from_its_config() {
     let t = d.tower.as_ref().expect("its tower");
     assert_eq!(
         (t.hidden, t.patches, t.embed),
-        (1536, Patches { channels: 3, patch: 16, frames: 1, merge: 2, frame_major: false }, PatchEmbed::BiasTable { side: 128 })
+        (1536, Patches { channels: 3, patch: 16, frames: 1, merge: 2, frame_major: false, channel_last: false }, PatchEmbed::BiasTable { side: 128 })
     );
     let layer = TowerLayer { mixer: TowerMixer::Windowed { heads: 16, act: Act::Gelu, theta: 0.0, window: 0 }, inter: 6144, eps: 1e-5 };
     assert_eq!(t.layers, vec![layer; 40]);
@@ -3360,7 +3360,7 @@ fn granite_docling_describes_its_text_model_its_tower_and_its_routes() {
         use super::kinds::{Act, ImagePositions, PageRouter, PatchEmbed, Patches, RouteTap, Routes, Splice, TowerLayer, TowerMixer, TowerOut};
         let t = d.tower.as_ref().expect("its tower");
         let (hidden, heads, inter, layers, out, taps) = if router { (768, 12, 3072, 12, 1024, [4, 8, 11]) } else { (1152, 16, 4304, 27, 2048, [9, 17, 25]) };
-        assert_eq!((t.hidden, t.patches), (hidden, Patches { channels: 3, patch: 16, frames: 1, merge: 1, frame_major: false }), "{name}");
+        assert_eq!((t.hidden, t.patches), (hidden, Patches { channels: 3, patch: 16, frames: 1, merge: 1, frame_major: false, channel_last: false }), "{name}");
         assert_eq!(t.embed, PatchEmbed::BiasPositions { side: 32 }, "{name}");
         assert_eq!(t.layers, vec![TowerLayer { mixer: TowerMixer::Plain { heads, act: Act::GeluTanh }, inter, eps: 1e-6 }; layers], "{name}");
         let taps: Vec<RouteTap> = taps.iter().enumerate().map(|(i, &after)| RouteTap { after, layer: i + 1 }).collect();
@@ -3411,7 +3411,7 @@ fn granite_vision_describes_its_text_model_its_tower_and_its_projectors() {
     let t = d.tower.as_ref().expect("its tower");
     assert_eq!(
         (t.hidden, t.patches, t.embed),
-        (1152, Patches { channels: 3, patch: 16, frames: 1, merge: 1, frame_major: false }, PatchEmbed::BiasPositions { side: 24 })
+        (1152, Patches { channels: 3, patch: 16, frames: 1, merge: 1, frame_major: false, channel_last: false }, PatchEmbed::BiasPositions { side: 24 })
     );
     assert_eq!(t.layers, vec![TowerLayer { mixer: TowerMixer::Plain { heads: 16, act: Act::GeluTanh }, inter: 4304, eps: 1e-6 }; 27]);
     let tiles = t.tiles.as_ref().expect("its tiles");
@@ -4186,7 +4186,7 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
     let t = d.tower.as_ref().expect("its tower");
     assert_eq!(
         (t.hidden, t.patches, t.embed),
-        (1024, Patches { channels: 3, patch: 16, frames: 2, merge: 2, frame_major: false }, PatchEmbed::LinearRms { eps: 1e-5 })
+        (1024, Patches { channels: 3, patch: 16, frames: 2, merge: 2, frame_major: false, channel_last: false }, PatchEmbed::LinearRms { eps: 1e-5 })
     );
     let sorts: String = t.layers.iter().map(|l| if matches!(l.mixer, TowerMixer::GatedConv { kernel: 3 }) { 'c' } else { 'a' }).collect();
     assert_eq!(sorts, "ccacacacacacac");
@@ -4194,7 +4194,16 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
     assert!(t.layers.iter().any(|l| l.mixer == TowerMixer::Attention { heads: 16, kv_heads: 8, theta: 1e6 }));
     assert_eq!(
         t.projector,
-        super::kinds::TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4096, act: Act::Gelu, out: 2048, bias: true, merged_norm: None, merging: false })
+        super::kinds::TowerOut::Mlp(Projector {
+            norm_eps: 1e-6,
+            hidden: 4096,
+            act: Act::Gelu,
+            out: 2048,
+            bias: true,
+            merged_norm: None,
+            merging: false,
+            post_norm: None
+        })
     );
     assert!(t.tiles.is_none());
     assert_eq!(t.splice, Splice { image_token: 125_030, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence, marks: None });
@@ -5567,11 +5576,11 @@ fn mistral_larges_vision_tower_is_described_from_its_config() {
     let t = d.tower.as_ref().expect("its tower");
     assert_eq!(
         (t.hidden, t.patches, t.embed),
-        (2048, Patches { channels: 3, patch: 14, frames: 1, merge: 2, frame_major: false }, PatchEmbed::LinearRms { eps: 1e-5 })
+        (2048, Patches { channels: 3, patch: 14, frames: 1, merge: 2, frame_major: false, channel_last: false }, PatchEmbed::LinearRms { eps: 1e-5 })
     );
     let layer = TowerLayer { mixer: TowerMixer::Axial { heads: 16, theta: 10_000.0, interleaved: true }, inter: 6144, eps: 1e-5 };
     assert_eq!(t.layers, vec![layer; 30]);
-    let proj = Projector { norm_eps: 1e-5, hidden: 6144, act: Act::Gelu, out: 6144, bias: false, merged_norm: None, merging: true };
+    let proj = Projector { norm_eps: 1e-5, hidden: 6144, act: Act::Gelu, out: 6144, bias: false, merged_norm: None, merging: true, post_norm: None };
     assert_eq!(t.projector, TowerOut::Mlp(proj));
     assert_eq!(
         (t.splice.image_token, t.splice.place, t.splice.positions, t.splice.marks),
@@ -7217,15 +7226,73 @@ fn released_headers_scales_are_of_the_shapes_the_reader_takes() {
     assert_eq!(seen, [(27_668, 0, 0, 0, 0, 0), (63, 51, 9, 47 * 256 * 3, 0, 0), (0, 0, 0, 0, 540, 57 * 128 * 3)]);
 }
 
+/// What Qwen3-VL's tower is in a release whose text model is `out` wide, its tensors' names after `at`: 27 blocks of 16 heads over 1,152 and 4,304
+/// neurons, patches of 16 pixels two frames deep in blocks of 2 x 2, a table of 48 a side, the merger, and three deepstack mergers after blocks 8, 16 and
+/// 24, whose rows are added after the text's first three layers; the image's token 151,655 between the vision marks. The kernels run it.
+fn qwen3_vl_tower_is(d: &super::describe::Described, at: &str, out: usize) {
+    use super::kinds::{Act, VisionDesc, QWEN_IMAGE_PLACE};
+    let want = VisionDesc {
+        blocks: 27,
+        hidden: 1152,
+        heads: 16,
+        inter: 4304,
+        act: Act::GeluTanh,
+        channels: 3,
+        patch: 16,
+        frames: 2,
+        merge: 2,
+        out,
+        table: 48,
+        theta: 1e4,
+        eps: 1e-6,
+        image_token: 151_655,
+        deep: vec![8, 16, 24],
+        place: QWEN_IMAGE_PLACE,
+        mid: 4608,
+        centred: false,
+    };
+    let v = d.desc.vision.as_ref().unwrap_or_else(|| panic!("{at}: no tower"));
+    assert!(d.tower.is_none() && *v == want, "{at}: {v:?}");
+    crate::vision::Tower::takes(v).unwrap_or_else(|e| panic!("{at}: {}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    assert_eq!((roles.own.len(), roles.blocks.len(), roles.blocks[26].len()), (9 + 3 * 6, 27, 12), "{at}");
+    assert_eq!(roles.tensor(None, "deep2_down").unwrap(), format!("{at}deepstack_merger_list.2.linear_fc2.weight"));
+    assert_eq!(roles.tensor(Some(26), "qkv").unwrap(), format!("{at}blocks.26.attn.qkv.weight"));
+}
+
+/// What Cosmos3-Edge's tower and its projector are in a release whose text model is 2,048 wide (`cosmos_tower`): 27 plain layers over the whole image with
+/// no rotary, 1,152 wide, 16 heads and 4,304 neurons, patches of 16 pixels, their channels last, in blocks of 2 x 2, a table of 16 x 16 places resized with
+/// antialiasing, the tower's last norm and the projector's, 11,520 neurons, and the image's token 19 between the vision marks, at its block's three
+/// positions. The kernels run it.
+fn cosmos_tower_is(d: &super::describe::Described, at: &str) {
+    use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerLayer, TowerMixer, TowerOut};
+    let t = d.tower.as_ref().unwrap_or_else(|| panic!("{at}: no tower"));
+    assert_eq!((t.hidden, t.patches), (1152, Patches { channels: 3, patch: 16, frames: 1, merge: 2, frame_major: false, channel_last: true }), "{at}");
+    assert_eq!(t.embed, PatchEmbed::BiasSmooth { side: 16 }, "{at}");
+    let mixer = TowerMixer::Windowed { heads: 16, act: Act::GeluTanh, theta: 0.0, window: 0 };
+    assert_eq!(t.layers, vec![TowerLayer { mixer, inter: 4304, eps: 1e-6 }; 27], "{at}");
+    let p = Projector { norm_eps: 1e-6, hidden: 11_520, act: Act::Gelu, out: 2048, bias: true, merged_norm: None, merging: false, post_norm: Some(1e-6) };
+    assert_eq!(t.projector, TowerOut::Mlp(p), "{at}");
+    let place = "<|vision_start|><|image_pad|><|vision_end|>";
+    assert_eq!(t.splice, Splice { image_token: 19, place, positions: ImagePositions::Grid, marks: None }, "{at}");
+    assert!(t.tiles.is_none() && t.slices.is_none() && d.desc.vision.is_none(), "{at}");
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{at}: {}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    assert_eq!((roles.own.len(), roles.blocks.len(), roles.blocks[26].len()), (11, 27, 16), "{at}");
+    assert_eq!(roles.tensor(None, "post_norm").unwrap(), format!("{at}.visual.post_layernorm.weight"));
+    assert_eq!(roles.tensor(Some(26), "o").unwrap(), format!("{at}.visual.encoder.layers.26.self_attn.out_proj.weight"));
+}
+
 /// Cosmos3-Edge: the release (its recorded header: the 992 tensors of the shards its root index names in `transformer/` and `vision_encoder/`) describes
-/// its text model alone, 28 layers of an attention then an MLP: 16 query heads over 8 of 128, no biases, no q or k norm, the scores times 1 / sqrt(128),
+/// its text model, 28 layers of an attention then an MLP: 16 query heads over 8 of 128, no biases, no q or k norm, the scores times 1 / sqrt(128),
 /// every layer over the whole context, the rotary M-RoPE of sections 24, 20 and 20 over the whole head at base 1e8; the MLP two products and no gate,
 /// relu(x)^2 between them, 9,216 wide; RMS norms at 1e-5; the head its own. Its 227 tensors are under the release's names (`names::COSMOS`) at the
-/// checkpoint's shapes, and the checkpoint is read whole but the parts left by name: the vision encoder and its projector (443 tensors) and the diffusion
-/// generator (322: the 294 its shards hold beside the text model, which the root index does not name, and the 28 norms of the text's keys for its own
-/// attention, which it does). No vision tower is described: the model reads no images. Its family is one of described layers.
+/// checkpoint's shapes, with the 443 of its vision encoder and projector (`cosmos_tower_is`), and the checkpoint is read whole but the part left by name,
+/// the diffusion generator (322: the 294 its shards hold beside the text model, which the root index does not name, and the 28 norms of the text's keys
+/// for its own attention, which it does). A checkpoint with no tower's tensors describes the text model alone, its tower's names among the unread. Its
+/// family is one of described layers.
 #[test]
-fn cosmos3_edge_describes_its_text_model_and_leaves_its_tower_and_generator() {
+fn cosmos3_edge_describes_its_text_model_and_its_tower_and_leaves_its_generator() {
     use super::kinds::{Act, Body, Ffn, Mixer, Mlp, Rope};
     let h = fixture("headers/Cosmos3-Edge.json");
     let text = h["config"].as_str().unwrap();
@@ -7233,7 +7300,8 @@ fn cosmos3_edge_describes_its_text_model_and_leaves_its_tower_and_generator() {
     let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!((d.desc.blocks.len(), d.desc.head.tied, d.desc.hidden, d.desc.vocab, d.convention), (56, false, 2048, 131_072, "Cosmos3-Edge"));
     assert_eq!((d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()), ("embed_tokens.weight", "norm.weight", Some("lm_head.weight")));
-    assert!(d.desc.vision.is_none() && d.vision.is_none() && d.desc.mtp.is_empty() && d.scales.is_empty());
+    assert!(d.desc.mtp.is_empty() && d.scales.is_empty());
+    cosmos_tower_is(&d, "model");
     let rope = Rope { mrope: Some([24, 20, 20]), ..Rope::plain(1e8, 128) };
     for (i, b) in d.desc.blocks.iter().enumerate() {
         assert!(b.norm_out.is_none() && b.norm_in == super::kinds::Norm::rms(1e-5), "block {i}");
@@ -7254,7 +7322,7 @@ fn cosmos3_edge_describes_its_text_model_and_leaves_its_tower_and_generator() {
     assert_eq!(d.blocks[1].iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["norm_in", "up", "down"]);
     let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
     let have = header_names(&h);
-    assert_eq!((d.names().len(), have.len()), (227, 992));
+    assert_eq!((d.names().len(), have.len()), (227 + 443, 992));
     for n in d.names() {
         let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
         assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
@@ -7265,20 +7333,25 @@ fn cosmos3_edge_describes_its_text_model_and_leaves_its_tower_and_generator() {
         assert_eq!(d.shapes.get(&format!("layers.27.{n}.weight")), Some(&s), "{n}");
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
-    // (what is left, by part: the tower and its projector, the generator)
+    // (what is left, by part: the generator)
     let names = d.names();
     let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
-    let tower = left.iter().filter(|n| n.starts_with("model.visual.") || n.starts_with("model.projector.")).count();
+    let tower = |n: &str| n.starts_with("model.visual.") || n.starts_with("model.projector.");
     let und = left.iter().filter(|n| n.ends_with(".self_attn.k_norm_und_for_gen.weight")).count();
-    assert_eq!((left.len(), tower, und), (443 + 294 + 28, 443, 28));
+    assert_eq!((left.len(), left.iter().filter(|n| tower(n)).count(), und), (294 + 28, 0, 28));
+    // (a conversion of the text model alone)
+    let c = crate::runtime::config::ModelConfig::parse(text).unwrap();
+    let blind: std::collections::BTreeSet<String> = have.iter().filter(|n| !tower(n)).cloned().collect();
+    let b = super::describe::describe_config_in(&c, Some(&blind)).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(b.tower.is_none() && b.vision.is_none() && b.names().len() == 227);
+    b.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
 }
 
 /// Cosmos3-Nano: the release (its recorded header: the tensors of the shards its root index names in `transformer/` and `vision_encoder/`) describes
-/// as its text model alone, Qwen3-VL's: 36 layers of 4096, each an attention of 32 heads over 8 of 128 with its queries and keys normed a head and
+/// as Qwen3-VL's text model and its tower (`qwen3_vl_tower_is`, at the top of the names): 36 layers of 4096, each an attention of 32 heads over 8 of 128 with its queries and keys normed a head and
 /// the gated SiLU MLP of 12288, the rotary M-RoPE of sections 24, 20 and 20 at base 5e6 over the whole head, a head of its own. The tensors are the
-/// unified checkpoint's (no prefix, diffusers' names for the attention), each at the header's shape; the vision encoder and the generator's tensors
-/// are left by name, and the checkpoint is read whole. A text model of another type is refused, and a wrapper's key nobody knows is named.
+/// unified checkpoint's (no prefix, diffusers' names for the attention), each at the header's shape; the generator's tensors are left by name, and the checkpoint is read whole. A text model of another type is refused, and a wrapper's key nobody knows is named.
 #[test]
 fn cosmos3_nano_describes_its_text_model_in_the_unified_checkpoint() {
     use super::kinds::{Act, Body, Ffn, Mixer};
@@ -7299,7 +7372,13 @@ fn cosmos3_nano_describes_its_text_model_in_the_unified_checkpoint() {
             _ => panic!("block {i} is no kind of the layout"),
         }
     }
-    assert!(d.desc.vision.is_none(), "it reads no image");
+    qwen3_vl_tower_is(&d, "", 4096);
+    // (a conversion of the text model alone: its tower's names among the unread)
+    let c = crate::runtime::config::ModelConfig::parse(h["config"].as_str().unwrap()).unwrap();
+    let blind: std::collections::BTreeSet<String> =
+        d.names().into_iter().filter(|n| n.starts_with("layers.") || !n.contains("bias")).filter(|n| n != "patch_embed.proj.weight").collect();
+    let b = super::describe::describe_config_in(&c, Some(&blind)).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(b.desc.vision.is_none() && b.vision.is_none() && b.unread.iter().any(|u| u == "deepstack_merger_list."));
     assert_eq!((d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()), ("embed_tokens.weight", "norm.weight", Some("lm_head.weight")));
     let (have, held, named) = (header_names(&h), header_tensors(&h), d.names());
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
@@ -7379,6 +7458,20 @@ fn cosmos3_edge_reads_its_config_as_the_releases_code_does() {
     let mut other = cosmos_tiny(serde_json::json!({}));
     other["text_config"]["model_type"] = "qwen3".into();
     refused(other, "where its text_config is a cosmos3_edge_text model");
+    // (its tower's config: a key nobody reads, a table that is no square, another activation, and a projector said a second time in another shape)
+    let of = |part: &str, key: &str, x: serde_json::Value| {
+        let mut c = cosmos_tiny(serde_json::json!({}));
+        c[part][key] = x;
+        c
+    };
+    refused(of("vision_config", "zz_tower", 1.into()), "config key zz_tower is not understood");
+    refused(of("vision_config", "num_patches", 200.into()), "a table of 200 places: not a tower of this kind");
+    refused(of("vision_config", "hidden_act", "relu".into()), "where the tower's MLP takes a GELU");
+    refused(of("projector_config", "out_hidden_size", 256.into()), "projector_config");
+    refused(of("projector_config", "use_postshuffle_norm", true.into()), "use_postshuffle_norm = true is not supported");
+    let mut far = cosmos_tiny(serde_json::json!({}));
+    far["image_token_id"] = 64.into();
+    refused(far, "an image's token must be one of the vocabulary's 64");
 }
 
 /// Command A+ (Cohere2 MoE): North-Mini-Code-1.0 as released (its recorded header: 18,730 tensors) describes as 49 parallel blocks, each the attention's block
@@ -9268,7 +9361,7 @@ fn minicpm_v_describes_its_tower_of_slices() {
     let t = d.tower.as_ref().expect("its tower");
     assert_eq!(
         (t.hidden, t.patches, t.embed),
-        (1152, Patches { channels: 3, patch: 14, frames: 1, merge: 2, frame_major: false }, PatchEmbed::BiasBuckets { side: 70 })
+        (1152, Patches { channels: 3, patch: 14, frames: 1, merge: 2, frame_major: false, channel_last: false }, PatchEmbed::BiasBuckets { side: 70 })
     );
     let plain = TowerLayer { mixer: TowerMixer::Plain { heads: 16, act: Act::GeluTanh }, inter: 4304, eps: 1e-6 };
     let mut layers = vec![plain; 28];
@@ -9276,7 +9369,16 @@ fn minicpm_v_describes_its_tower_of_slices() {
     assert_eq!(t.layers, layers);
     assert_eq!(
         t.projector,
-        TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4608, act: Act::Gelu, out: 1024, bias: true, merged_norm: Some(1e-6), merging: false })
+        TowerOut::Mlp(Projector {
+            norm_eps: 1e-6,
+            hidden: 4608,
+            act: Act::Gelu,
+            out: 1024,
+            bias: true,
+            merged_norm: Some(1e-6),
+            merging: false,
+            post_norm: None
+        })
     );
     assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Canvas, marks: None });
     assert_eq!(
@@ -9338,12 +9440,21 @@ fn minicpm_ocr_describes_its_tower_of_slices_without_the_window_merge() {
     let t = d.tower.as_ref().expect("its tower");
     assert_eq!(
         (t.hidden, t.patches, t.embed),
-        (1152, Patches { channels: 3, patch: 14, frames: 1, merge: 2, frame_major: false }, PatchEmbed::BiasBuckets { side: 70 })
+        (1152, Patches { channels: 3, patch: 14, frames: 1, merge: 2, frame_major: false, channel_last: false }, PatchEmbed::BiasBuckets { side: 70 })
     );
     assert_eq!(t.layers, vec![TowerLayer { mixer: TowerMixer::Plain { heads: 16, act: Act::GeluTanh }, inter: 4304, eps: 1e-6 }; 27]);
     assert_eq!(
         t.projector,
-        TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4608, act: Act::Gelu, out: 1024, bias: true, merged_norm: Some(1e-6), merging: false })
+        TowerOut::Mlp(Projector {
+            norm_eps: 1e-6,
+            hidden: 4608,
+            act: Act::Gelu,
+            out: 1024,
+            bias: true,
+            merged_norm: Some(1e-6),
+            merging: false,
+            post_norm: None
+        })
     );
     assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Sequence, marks: None });
     let s = t.slices.as_ref().expect("its slices");
@@ -10171,15 +10282,16 @@ fn step5s_settings_are_its_readers() {
 ///  - Edge for Robotics' (`alpamayo2_edge_robotics`, 2026-11-30), the same text model under the same names, beside an action expert of its own (#549);
 ///  - Super's, Qwen3-VL's: 64 layers of 5,120, 64 query heads over 8 of 128 with their q and k norms, its M-RoPE of the same sections at base 5e6, a gated
 ///    SiLU MLP of 25,600.
-/// Each tensor it reads is at the checkpoint's shape, and the checkpoint is read whole but the parts left by name: the vision tower and its projector, and the
-/// action expert. Its family is one of described layers.
+/// The two Edge releases' vision tower and its projector are Cosmos3-Edge's (`cosmos_tower_is`, 443 tensors under `vlm.model`), Super's vision tower
+/// Qwen3-VL's (`qwen3_vl_tower_is`, 351 under `vlm.model.visual`). Each tensor it reads is at the checkpoint's shape, and the checkpoint is read whole but
+/// the part left by name, the action expert. Its family is one of described layers.
 #[test]
-fn alpamayo2_describes_its_text_model_and_leaves_its_tower_and_expert() {
+fn alpamayo2_describes_its_text_model_and_its_tower_and_leaves_its_expert() {
     use super::kinds::{Act, Body, Ffn, Mixer, Rope};
     for (name, layers, hidden, heads, theta, read, total) in [
-        ("Alpamayo2-Edge", 28, 2048, 16, 1e8, 227, 907),
-        ("Alpamayo2-Edge-Robotics", 28, 2048, 16, 1e8, 227, 916),
-        ("Alpamayo2-Super", 64, 5120, 64, 5e6, 707, 1775),
+        ("Alpamayo2-Edge", 28, 2048, 16, 1e8, 227 + 443, 907),
+        ("Alpamayo2-Edge-Robotics", 28, 2048, 16, 1e8, 227 + 443, 916),
+        ("Alpamayo2-Super", 64, 5120, 64, 5e6, 707 + 351, 1775),
     ] {
         let h = fixture(&format!("headers/{name}.json"));
         let text = h["config"].as_str().unwrap();
@@ -10191,9 +10303,14 @@ fn alpamayo2_describes_its_text_model_and_leaves_its_tower_and_expert() {
             ("vlm.model.language_model.embed_tokens.weight", "vlm.model.language_model.norm.weight", Some("vlm.lm_head.weight")),
             "{name}"
         );
-        assert!(d.desc.vision.is_none() && d.vision.is_none() && d.desc.mtp.is_empty() && d.scales.is_empty(), "{name}");
+        assert!(d.desc.mtp.is_empty() && d.scales.is_empty(), "{name}");
         let rope = Rope { mrope: Some([24, 20, 20]), ..Rope::plain(theta, 128) };
         let edge = name.contains("Edge");
+        match edge {
+            true => cosmos_tower_is(&d, "vlm.model"),
+            false => qwen3_vl_tower_is(&d, "vlm.model.visual.", 5120),
+        }
+        assert!(crate::runtime::config::ModelConfig::parse(text).unwrap().has_vision(), "{name}: the wrapped model's vision_config");
         for (i, b) in d.desc.blocks.iter().enumerate() {
             match &b.body {
                 Body::Mixer(Mixer::Attention(a)) => {
@@ -10214,8 +10331,7 @@ fn alpamayo2_describes_its_text_model_and_leaves_its_tower_and_expert() {
         d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
         let names = d.names();
         let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
-        let parts = ["vlm.model.visual.", "vlm.model.projector.", "expert."];
-        assert!(left.len() == total - read && left.iter().all(|n| parts.iter().any(|p| n.starts_with(p))), "{name}");
+        assert!(left.len() == total - read && left.iter().all(|n| n.starts_with("expert.")), "{name}");
         assert!(left.iter().any(|n| n.starts_with("expert.expert.layers.")), "{name}: the action expert's layers");
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers), "{name}");
     }
@@ -11020,7 +11136,11 @@ fn muse_spark_describes_its_tower_of_windows() {
     let t = d.tower.as_ref().expect("its tower");
     assert_eq!(
         (t.hidden, t.patches, t.embed),
-        (1536, Patches { channels: 3, patch: 14, frames: 2, merge: 2, frame_major: true }, PatchEmbed::LinearTable { side: 32, eps: 1e-5 })
+        (
+            1536,
+            Patches { channels: 3, patch: 14, frames: 2, merge: 2, frame_major: true, channel_last: false },
+            PatchEmbed::LinearTable { side: 32, eps: 1e-5 }
+        )
     );
     let layer = |window| TowerLayer { mixer: TowerMixer::Windowed { heads: 16, act: Act::Gelu, theta: 10_000.0, window }, inter: 8960, eps: 1e-5 };
     let want: Vec<TowerLayer> = (0..50).map(|i| layer(if (i + 1) % 4 == 0 || i == 49 { 0 } else { 32 })).collect();
@@ -11123,7 +11243,11 @@ fn muse_glimmer_describes_its_tower_of_windows() {
     let t = d.tower.as_ref().expect("its tower");
     assert_eq!(
         (t.hidden, t.patches, t.embed),
-        (1536, Patches { channels: 3, patch: 14, frames: 2, merge: 2, frame_major: true }, PatchEmbed::LinearTable { side: 32, eps: 1e-5 })
+        (
+            1536,
+            Patches { channels: 3, patch: 14, frames: 2, merge: 2, frame_major: true, channel_last: false },
+            PatchEmbed::LinearTable { side: 32, eps: 1e-5 }
+        )
     );
     let layer = |window| TowerLayer { mixer: TowerMixer::Windowed { heads: 16, act: Act::Gelu, theta: 10_000.0, window }, inter: 8960, eps: 1e-5 };
     let want: Vec<TowerLayer> = (0..50).map(|i| layer(if (i + 1) % 4 == 0 || i == 49 { 0 } else { 32 })).collect();
@@ -11492,7 +11616,10 @@ fn glm5_next_describes_its_vision_tower() {
     let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
     let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
     let t = d.tower.as_ref().expect("its tower");
-    assert_eq!((t.hidden, t.patches, t.embed), (1024, Patches { channels: 3, patch: 14, frames: 2, merge: 2, frame_major: false }, PatchEmbed::LinearBias));
+    assert_eq!(
+        (t.hidden, t.patches, t.embed),
+        (1024, Patches { channels: 3, patch: 14, frames: 2, merge: 2, frame_major: false, channel_last: false }, PatchEmbed::LinearBias)
+    );
     assert_eq!(t.layers, vec![TowerLayer { mixer: TowerMixer::Clamped { heads: 16, theta: 10_000.0, limit: 10.0 }, inter: 4096, eps: 1e-5 }; 24]);
     assert_eq!(t.projector, TowerOut::Downsample(Downsample { rms_eps: 1e-5, ln_eps: 1e-5, inter: 10_240, limit: 10.0, out: 4096 }));
     assert_eq!(

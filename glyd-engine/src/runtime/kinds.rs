@@ -2558,7 +2558,8 @@ impl Slices {
 /// How an image is cut for a tower: patches of `channels` x `frames` x `patch` x `patch` pixels (a still image's pixels `frames` times over), in blocks of
 /// `merge` x `merge` patches, a block after a block in the image's row order and a block's patches in theirs (the Qwen-VL processors' order). The image
 /// is resized so that each side is a whole number of blocks. A patch's pixels are each channel's frames in turn (the Qwen-VL processors'), or with
-/// `frame_major` each frame's channels in turn (Muse Glimmer's and Muse Spark's processor: `frames` x `channels` x `patch` x `patch`).
+/// `frame_major` each frame's channels in turn (Muse Glimmer's and Muse Spark's processor: `frames` x `channels` x `patch` x `patch`), or with
+/// `channel_last` each pixel's channels in turn (SigLIP 2's NaFlex cut, Cosmos3-Edge's processor: `patch` x `patch` x `channels`, one frame).
 #[derive(Clone, Copy, PartialEq)]
 pub struct Patches {
     pub channels: usize,
@@ -2566,9 +2567,10 @@ pub struct Patches {
     pub frames: usize,
     pub merge: usize,
     pub frame_major: bool,
+    pub channel_last: bool,
 }
 
-/// The derived form, with `frame_major` said only where it is set: the towers before the field read as they did (the digests of
+/// The derived form, with `frame_major` and `channel_last` said only where they are set: the towers before the fields read as they did (the digests of
 /// tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Patches {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2576,6 +2578,9 @@ impl std::fmt::Debug for Patches {
         d.field("channels", &self.channels).field("patch", &self.patch).field("frames", &self.frames).field("merge", &self.merge);
         if self.frame_major {
             d.field("frame_major", &self.frame_major);
+        }
+        if self.channel_last {
+            d.field("channel_last", &self.channel_last);
         }
         d.finish()
     }
@@ -2630,6 +2635,11 @@ pub enum PatchEmbed {
     /// GLM-5.3's (transformers' `Glm5NextVisionPatchEmbed`): one product with a bias (roles `patch`, `patch_bias`: the convolution of a patch's stride
     /// over its frames), the f32 sums and the bias rounded once; no norm and no table (the layers' rotary is the patch's place).
     LinearBias,
+    /// SigLIP 2's NaFlex (Cosmos3-Edge's, transformers' `Cosmos3EdgeVisionEmbeddings`): one product with a bias (roles `patch`, `patch_bias`), the f32 sums
+    /// and the bias rounded once; plus the learned table of `side` x `side` rows (role `pos`) resized to the image's grid of patches, bilinear, corners
+    /// not aligned, with antialiasing (`smooth_taps`: a side of fewer patches than the table's averages the rows it passes over), the taps' weighted sum
+    /// in f32 rounded; the two summed and rounded. No norm after it.
+    BiasSmooth { side: usize },
 }
 
 impl PatchEmbed {
@@ -2640,6 +2650,7 @@ impl PatchEmbed {
             | PatchEmbed::BiasBuckets { side }
             | PatchEmbed::LinearTable { side, .. }
             | PatchEmbed::BiasTable { side }
+            | PatchEmbed::BiasSmooth { side }
             | PatchEmbed::LinearCropTable { side, .. } => Some(side),
             PatchEmbed::LinearRms { .. } | PatchEmbed::LinearBias => None,
         }
@@ -2719,6 +2730,29 @@ pub fn scaled_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) ->
     };
     let (rt, ct) = (axis(row, gh), axis(col, gw));
     [0, 1, 2, 3].map(|k| (1 + rt[k / 2].0 * side + ct[k % 2].0, rt[k / 2].1 * ct[k % 2].1))
+}
+
+/// The taps of `PatchEmbed::BiasSmooth`'s table (rows of a `side` x `side` table in row order) and their weights for the patch at `row`, `col` of an image
+/// of `gh` x `gw` patches, as torch resizes the table (`nn.functional.interpolate` to the grid, bilinear, corners not aligned, antialiased): along each
+/// axis the scale s = side / the grid's side and the reach max(s, 1), the centre s (i + 0.5); a table's place j within the reach of it weighs 1 -
+/// |j + 0.5 - centre| / reach, the weights divided by their sum, all in f32; a tap's weight the product of its two axes'. Four taps where neither side
+/// of the grid is under the table's, more where one is; a grid of the table's own size is the table as it is.
+pub fn smooth_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) -> Vec<(usize, f32)> {
+    let axis = |i: usize, size: usize| -> Vec<(usize, f32)> {
+        let s = side as f32 / size as f32;
+        let reach = s.max(1.0);
+        let centre = s * (i as f32 + 0.5);
+        let from = (centre - reach + 0.5).floor().max(0.0) as usize;
+        let to = ((centre + reach + 0.5).floor().max(0.0) as usize).min(side);
+        let inv = 1.0 / reach;
+        let mut taps: Vec<(usize, f32)> = (from..to).map(|j| (j, (1.0 - ((j as f32 + 0.5 - centre) * inv).abs()).max(0.0))).collect();
+        let sum: f32 = taps.iter().map(|t| t.1).sum();
+        taps.iter_mut().for_each(|t| t.1 /= sum);
+        taps.retain(|t| t.1 > 0.0);
+        taps
+    };
+    let (rt, ct) = (axis(row, gh), axis(col, gw));
+    rt.iter().flat_map(|&(r, a)| ct.iter().map(move |&(c, b)| (r * side + c, a * b))).collect()
 }
 
 /// The bucket of `BiasBuckets` the place `i` of `n` takes in a table of `side` a side: the count of its boundaries at or below i / n (torch's
@@ -3035,6 +3069,9 @@ pub struct Projector {
     /// of its patch k at c merge^2 + k: torch's `unfold`) through a product with no bias into the tower's width (role `proj_merge`, the patch merger's
     /// `merging_layer`) before the first product.
     pub merging: bool,
+    /// The tower's own last norm before the projector's: a LayerNorm with a bias of each patch's row (roles `post_norm`, `post_norm_bias`, this eps;
+    /// Cosmos3-Edge's `post_layernorm`), its rows rounded. None: the projector's norm reads the last layer's rows.
+    pub post_norm: Option<f32>,
 }
 
 /// The derived form, with `merged_norm` said only where it is set: LFM3-VL's projector reads as it did before the field (the digests of
@@ -3048,6 +3085,9 @@ impl std::fmt::Debug for Projector {
         }
         if self.merging {
             d.field("merging", &true);
+        }
+        if let Some(e) = self.post_norm {
+            d.field("post_norm", &e);
         }
         d.finish()
     }
@@ -3138,6 +3178,9 @@ pub enum ImagePositions {
     /// (columns + 1) tokens at M-RoPE positions (p, p + its row, p + its column) from the image's first position p, the text after it from p + the
     /// larger of rows and columns + 1 (the Qwen-VL processors' reading of that grid); the text's rotary is M-RoPE (t, h, w).
     Rows,
+    /// Qwen2-VL's (transformers' `Qwen2VLModel.get_rope_index`, Cosmos3-Edge's): the image's rows x columns of blocks at M-RoPE positions (p, p + its row,
+    /// p + its column) from the image's first position p, the text after it from p + the larger of the two; the text's rotary is M-RoPE (t, h, w).
+    Grid,
     /// Pixtral's processor's (transformers' `PixtralProcessor`): each row of the image's blocks a run of the image token, ended by the splice's first mark
     /// (`[IMG_BREAK]`), the last row by its second (`[IMG_END]`); the rows written over the runs in order, each token at its place in the sequence (the
     /// text's own rotary), the marks the text's tokens.

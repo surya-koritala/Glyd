@@ -118,6 +118,8 @@ pub struct RefTower {
     proj_norm: (Vec<f32>, Vec<f32>),
     /// The norm of a block's row before the projector's first product (`Projector::merged_norm`).
     proj_merged: Option<Wb>,
+    /// The tower's own last norm before the projector's (`Projector::post_norm`).
+    post_norm: Option<Wb>,
     proj_up: (Vec<f32>, Option<Vec<f32>>),
     /// The adapter's second product (`TowerOut::Adapter`: `proj_up` its first and `proj_down` the projection), or the merger's newline row
     /// (`TowerOut::Merger`); else empty.
@@ -267,7 +269,7 @@ impl RefTower {
             PatchEmbed::LinearRms { .. } => (get(None, "embed_norm", h)?, Vec::new(), Vec::new()),
             // (GLM-5.3's: the product's bias alone)
             PatchEmbed::LinearBias => (get(None, "patch_bias", h)?, Vec::new(), Vec::new()),
-            PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } => {
+            PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } | PatchEmbed::BiasSmooth { side } => {
                 (get(None, "patch_bias", h)?, get(None, "pos", side * side * h)?, Vec::new())
             }
             PatchEmbed::LinearTable { side, .. } => (get(None, "embed_norm", h)?, get(None, "pos", side * side * h)?, get(None, "embed_norm_bias", h)?),
@@ -297,6 +299,7 @@ impl RefTower {
                     layers,
                     proj_norm: (get(None, "proj_norm", h)?, Vec::new()),
                     proj_merged: None,
+                    post_norm: None,
                     proj_up: (Vec::new(), None),
                     proj_mid: Vec::new(),
                     proj_down: (Vec::new(), None),
@@ -316,6 +319,7 @@ impl RefTower {
                     layers,
                     proj_norm: (Vec::new(), Vec::new()),
                     proj_merged: None,
+                    post_norm: None,
                     proj_up: (Vec::new(), None),
                     proj_mid: Vec::new(),
                     proj_down: (Vec::new(), None),
@@ -340,6 +344,7 @@ impl RefTower {
                         None => (Vec::new(), Vec::new()),
                     },
                     proj_merged: Some((get(None, "proj_merged_norm", m)?, Vec::new())),
+                    post_norm: None,
                     proj_up: (get(None, "proj_up", g.hidden * m)?, None),
                     proj_mid: Vec::new(),
                     proj_down: (get(None, "proj_down", g.out * g.hidden)?, None),
@@ -360,6 +365,7 @@ impl RefTower {
                     layers,
                     proj_norm: (get(None, "proj_norm", h)?, Vec::new()),
                     proj_merged: None,
+                    post_norm: None,
                     proj_up: (get(None, "proj_up", g.hidden * m)?, Some(get(None, "proj_up_bias", g.hidden)?)),
                     proj_mid: get(None, "newline", g.out)?,
                     proj_down: (get(None, "proj_down", g.out * g.hidden)?, Some(get(None, "proj_down_bias", g.out)?)),
@@ -380,6 +386,7 @@ impl RefTower {
                     layers,
                     proj_norm: (get(None, "proj_norm", h)?, get(None, "proj_norm_bias", h)?),
                     proj_merged: None,
+                    post_norm: None,
                     proj_up: (get(None, "proj_up", a.hidden * m)?, None),
                     proj_mid: get(None, "proj_mid", a.hidden * a.hidden)?,
                     proj_down: (get(None, "proj_down", a.out * a.hidden)?, None),
@@ -428,6 +435,7 @@ impl RefTower {
                     layers,
                     proj_norm: (Vec::new(), Vec::new()),
                     proj_merged: None,
+                    post_norm: None,
                     proj_up: none(),
                     proj_mid: Vec::new(),
                     proj_down: none(),
@@ -461,6 +469,7 @@ impl RefTower {
                 layers,
                 proj_norm: (get(None, "proj_norm", h)?, Vec::new()),
                 proj_merged: None,
+                post_norm: None,
                 proj_up: (get(None, "proj_up", p.hidden * h)?, bias("proj_up_bias", p.hidden)?),
                 proj_mid: get(None, "proj_merge", h * m)?,
                 proj_down: (get(None, "proj_down", p.out * p.hidden)?, bias("proj_down_bias", p.out)?),
@@ -479,6 +488,10 @@ impl RefTower {
             layers,
             proj_norm: (get(None, "proj_norm", h)?, get(None, "proj_norm_bias", h)?),
             proj_merged,
+            post_norm: match p.post_norm {
+                Some(_) => Some((get(None, "post_norm", h)?, get(None, "post_norm_bias", h)?)),
+                None => None,
+            },
             proj_up: (get(None, "proj_up", p.hidden * m)?, bias("proj_up_bias", p.hidden)?),
             proj_mid: Vec::new(),
             proj_down: (get(None, "proj_down", p.out * p.hidden)?, bias("proj_down_bias", p.out)?),
@@ -507,7 +520,7 @@ impl RefTower {
                 return Ok(rows(n, |i| rms(&product(&self.patch, None, &patches[i * pd..(i + 1) * pd], r), &self.embed_norm, eps, r)).concat())
             }
             PatchEmbed::LinearBias => return Ok(rows(n, |i| product(&self.patch, Some(&self.embed_norm), &patches[i * pd..(i + 1) * pd], r)).concat()),
-            PatchEmbed::LinearTable { .. } | PatchEmbed::BiasTable { .. } | PatchEmbed::LinearCropTable { .. } => {
+            PatchEmbed::LinearTable { .. } | PatchEmbed::BiasTable { .. } | PatchEmbed::BiasSmooth { .. } | PatchEmbed::LinearCropTable { .. } => {
                 return err("a patch stage of a resampled table: its image's grid is wanted (`embed_grid`)")
             }
             PatchEmbed::BiasPositions { side } => (0..n).map(|i| i % (side * side)).collect(),
@@ -536,7 +549,8 @@ impl RefTower {
     /// patch's product (no bias, rounded), plus the table's four taps of its place (`kinds::table_taps`: their weighted sum in f32, rounded), the sum
     /// rounded, then the LayerNorm with its bias; rounded at `r`'s points.
     /// Hy4's (`PatchEmbed::BiasTable`): each patch's product with its bias (rounded), plus the resized table's four taps (`kinds::scaled_taps`: their
-    /// weighted sum in f32, rounded), the sum rounded; no norm.
+    /// weighted sum in f32, rounded), the sum rounded; no norm. SigLIP 2's (`PatchEmbed::BiasSmooth`): the same with the smoothed resize's taps
+    /// (`kinds::smooth_taps`).
     /// RADIO's (`PatchEmbed::LinearCropTable`): each patch's product (no bias, rounded), plus the table resized and cut (`kinds::crop_taps`: the four
     /// taps' weighted sum in f32, rounded), the sum rounded; the prefix's learned rows before the patches' rows.
     pub fn embed_grid(&self, patches: &[f32], gh: usize, gw: usize, r: Rounding) -> Result<Vec<f32>> {
@@ -556,7 +570,8 @@ impl RefTower {
             });
             return Ok(self.prefix.iter().copied().chain(rows_of.concat()).collect());
         }
-        if let PatchEmbed::BiasTable { side } = self.t.embed {
+        if let PatchEmbed::BiasTable { side } | PatchEmbed::BiasSmooth { side } = self.t.embed {
+            let smooth = matches!(self.t.embed, PatchEmbed::BiasSmooth { .. });
             let n = gh * gw;
             if patches.len() != n * pd {
                 return err(format!("{} values of patches of {pd} for {gh} x {gw} patches", patches.len()));
@@ -565,7 +580,10 @@ impl RefTower {
             let rc = places(gh, gw, self.t.patches.merge);
             return Ok(rows(n, |i| {
                 let (row, col) = rc[i];
-                let taps = crate::runtime::kinds::scaled_taps(row, col, gh, gw, side);
+                let taps = match smooth {
+                    true => crate::runtime::kinds::smooth_taps(row, col, gh, gw, side),
+                    false => crate::runtime::kinds::scaled_taps(row, col, gh, gw, side).to_vec(),
+                };
                 let e = product(&self.patch, Some(&self.embed_norm), &patches[i * pd..(i + 1) * pd], r);
                 (0..h).map(|c| rd(e[c] + rd(taps.iter().fold(0f32, |a, &(at, w)| a + self.pos[at * h + c] * w)))).collect()
             })
@@ -661,7 +679,9 @@ impl RefTower {
             return err(format!("an image of {gh} x {gw} patches and {} values, where the tower takes whole blocks of {mg} x {mg}", patches.len()));
         }
         let mut x: Vec<f32> = match t.embed {
-            PatchEmbed::LinearTable { .. } | PatchEmbed::BiasTable { .. } | PatchEmbed::LinearCropTable { .. } => self.embed_grid(patches, gh, gw, r)?,
+            PatchEmbed::LinearTable { .. } | PatchEmbed::BiasTable { .. } | PatchEmbed::BiasSmooth { .. } | PatchEmbed::LinearCropTable { .. } => {
+                self.embed_grid(patches, gh, gw, r)?
+            }
             _ => self.embed_at(patches, r),
         };
         let embedded = x.clone();
@@ -1156,7 +1176,14 @@ impl RefTower {
             })
             .concat();
         }
-        let normed: Vec<f32> = x.chunks(h).flat_map(|row| layer_norm(row, &self.proj_norm, p.norm_eps, r)).collect();
+        let normed: Vec<f32> = x
+            .chunks(h)
+            .flat_map(|row| match (&self.post_norm, p.post_norm) {
+                // (the tower's own last norm first, where it has one)
+                (Some(wb), Some(eps)) => layer_norm(&layer_norm(row, wb, eps, r), &self.proj_norm, p.norm_eps, r),
+                _ => layer_norm(row, &self.proj_norm, p.norm_eps, r),
+            })
+            .collect();
         rows(x.len() / h / m, |i| {
             let block = &normed[i * m * h..(i + 1) * m * h];
             // (the block's row through its own norm, where the projector has one)
@@ -1296,11 +1323,20 @@ pub(crate) mod tests {
         let conv = TowerLayer { mixer: TowerMixer::GatedConv { kernel: 3 }, inter: 40, eps: 1e-5 };
         let attn = TowerLayer { mixer: TowerMixer::Attention { heads: 4, kv_heads: 2, theta: 1e6 }, inter: 40, eps: 1e-5 };
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 2, frames: 2, merge: 2, frame_major: false },
+            patches: Patches { channels: 3, patch: 2, frames: 2, merge: 2, frame_major: false, channel_last: false },
             hidden: 32,
             embed: PatchEmbed::LinearRms { eps: 1e-5 },
             layers: vec![conv, attn, conv],
-            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 48, act: Act::Gelu, out: 24, bias: true, merged_norm: None, merging: false }),
+            projector: TowerOut::Mlp(Projector {
+                norm_eps: 1e-6,
+                hidden: 48,
+                act: Act::Gelu,
+                out: 24,
+                bias: true,
+                merged_norm: None,
+                merging: false,
+                post_norm: None,
+            }),
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence, marks: None },
             tiles: None,
             slices: None,
@@ -1378,11 +1414,20 @@ pub(crate) mod tests {
         let (h, i, heads, out) = (32usize, 40usize, 2usize, 24usize);
         let layer = TowerLayer { mixer: TowerMixer::Axial { heads, theta: 10_000.0, interleaved }, inter: i, eps: 1e-5 };
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 2, frame_major: false },
+            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 2, frame_major: false, channel_last: false },
             hidden: h,
             embed: PatchEmbed::LinearRms { eps: 1e-5 },
             layers: vec![layer; 2],
-            projector: TowerOut::Mlp(Projector { norm_eps: 1e-5, hidden: out, act: Act::Gelu, out, bias: false, merged_norm: None, merging: true }),
+            projector: TowerOut::Mlp(Projector {
+                norm_eps: 1e-5,
+                hidden: out,
+                act: Act::Gelu,
+                out,
+                bias: false,
+                merged_norm: None,
+                merging: true,
+                post_norm: None,
+            }),
             splice: Splice { image_token: 9, place: "[IMG]", positions: ImagePositions::Lines, marks: Some(["[B]", "[E]"]) },
             tiles: None,
             slices: None,
@@ -1515,7 +1560,7 @@ pub(crate) mod tests {
             Tap { after: 2, pick: Pick::Corner(3), layer: 2 },
         ];
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 1, frame_major: false },
+            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 1, frame_major: false, channel_last: false },
             hidden: 32,
             embed: PatchEmbed::BiasPositions { side: 4 },
             layers: vec![plain; 2],
@@ -1629,11 +1674,20 @@ pub(crate) mod tests {
         let plain = TowerLayer { mixer: TowerMixer::Plain { heads: 2, act: Act::GeluTanh }, inter: 40, eps: 1e-6 };
         let merge = TowerLayer { mixer: TowerMixer::WindowMerge { heads: 2, window: 2, act: Act::GeluTanh }, inter: 64, eps: 1e-6 };
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 2, frame_major: false },
+            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 2, frame_major: false, channel_last: false },
             hidden: 32,
             embed: PatchEmbed::BiasBuckets { side: 4 },
             layers: vec![plain, merge, plain],
-            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 48, act: Act::Gelu, out: 24, bias: true, merged_norm: Some(1e-6), merging: false }),
+            projector: TowerOut::Mlp(Projector {
+                norm_eps: 1e-6,
+                hidden: 48,
+                act: Act::Gelu,
+                out: 24,
+                bias: true,
+                merged_norm: Some(1e-6),
+                merging: false,
+                post_norm: None,
+            }),
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Canvas, marks: None },
             tiles: None,
             slices: Some(Slices { scale: 8, most: 4, block: 8, marks: Some(SliceMarks { image: [1, 2], slice: [3, 4], newline: 5 }) }),
@@ -1770,7 +1824,7 @@ pub(crate) mod tests {
         use crate::runtime::names::{part, roles};
         let layer = |window: usize| TowerLayer { mixer: TowerMixer::Windowed { heads: 2, act: Act::Gelu, theta: 10_000.0, window }, inter: 40, eps: 1e-5 };
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 2, frames: 2, merge: 2, frame_major: true },
+            patches: Patches { channels: 3, patch: 2, frames: 2, merge: 2, frame_major: true, channel_last: false },
             hidden: 32,
             embed: PatchEmbed::LinearTable { side: 2, eps: 1e-5 },
             layers: vec![layer(2), layer(0), layer(2)],
@@ -1885,6 +1939,43 @@ pub(crate) mod tests {
         }
         for i in 0..16 {
             assert_eq!(table_taps(i / 4, i % 4, 4, 4, 4)[0], (i, 1.0), "patch {i}");
+        }
+    }
+
+    /// SigLIP 2's table resized with antialiasing (`kinds::smooth_taps`) against torch 2.13's own weights, read off its `interpolate` of a 16 x 16 table of
+    /// unit rows (bilinear, corners not aligned, antialias on): a grid of 10 x 24 patches, whose rows are under the table's (six taps) and whose columns
+    /// are past them; one of 4 x 40 (sixteen); the table's own size, each patch its own row. The same places, each weight within 1e-6, their sum 1.
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn siglip_2s_table_is_resized_as_torch_does_it() {
+        use crate::runtime::kinds::smooth_taps;
+        type Case = ((usize, usize), (usize, usize), Vec<(usize, f32)>);
+        let want: Vec<Case> = vec![
+            ((10, 24), (0, 0), vec![(0, 0.590909064), (16, 0.409090906)]),
+            (
+                (10, 24),
+                (5, 8),
+                vec![(117, 0.0999999046), (118, 0.0200000256), (133, 0.433333158), (134, 0.0866668299), (149, 0.299999982), (150, 0.0600001328)],
+            ),
+            ((10, 24), (9, 23), vec![(239, 0.409090996), (255, 0.590909004)]),
+            ((16, 16), (8, 5), vec![(133, 1.0)]),
+            ((4, 40), (0, 0), vec![(0, 0.178571433), (16, 0.25), (32, 0.25), (48, 0.178571433), (64, 0.107142858), (80, 0.0357142873)]),
+            ((4, 40), (3, 39), vec![(175, 0.0357142873), (191, 0.107142858), (207, 0.178571433), (223, 0.25), (239, 0.25), (255, 0.178571433)]),
+            ((18, 30), (9, 10), vec![(117, 0.0499997884), (118, 0.00555555569), (133, 0.849999845), (134, 0.0944448262)]),
+        ];
+        for ((gh, gw), (row, col), taps) in want {
+            let got = smooth_taps(row, col, gh, gw, 16);
+            assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), taps.iter().map(|x| x.0).collect::<Vec<_>>(), "{gh} x {gw}, ({row}, {col})");
+            for (a, b) in got.iter().zip(&taps) {
+                assert!((a.1 - b.1).abs() < 1e-6, "{gh} x {gw}, ({row}, {col}): {a:?} for {b:?}");
+            }
+        }
+        assert_eq!(smooth_taps(2, 13, 4, 40, 16).len(), 16);
+        for (gh, gw) in [(3, 5), (16, 16), (7, 90)] {
+            for i in 0..gh * gw {
+                let s: f32 = smooth_taps(i / gw, i % gw, gh, gw, 16).iter().map(|x| x.1).sum();
+                assert!((s - 1.0).abs() < 1e-6, "{gh} x {gw}, patch {i}: {s}");
+            }
         }
     }
 

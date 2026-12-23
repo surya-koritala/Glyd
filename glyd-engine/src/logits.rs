@@ -2792,7 +2792,8 @@ pub const LFM3_VL_SEED: u64 = 0x2026_1203_0000_0041;
 /// relu(x)^2 between them, 1536 wide; 4 query and 2 key-value heads of 128 with no q or k norm, the rotary M-RoPE of sections 24, 20 and 20 at base 1e8,
 /// which a text's tokens turn by as the plain rotary; the head its own matrix, a vocabulary of 4096), in the release's layout: its one shard in the folder
 /// `transformer/` and the root index naming it, under the release's names (`names::COSMOS`). Its config is the release's wrapper with a vision tower's
-/// keys (a small one's), whose tensors it has none of: the description leaves the tower, and the model reads no images. The family's case, no release's.
+/// keys (a small one's), whose tensors it has none of: the description leaves the tower, and the model reads no images (`cosmos_vl_random` has one that
+/// does). The family's case, no release's.
 pub fn cosmos_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/cosmos3_edge_tiny_manifest.json"), out, COSMOS_SEED, true, "Cosmos3-Edge model")
 }
@@ -4384,6 +4385,33 @@ pub fn docling_vl_random(out: &Path) -> Result<()> {
         "num_hidden_layers": 4, "out_hidden_size": d, "patch_size": 16, "scale_factor": 2, "use_fine_route": true});
     with_tower(out, &c, DOCLING_VL_SEED)
 }
+
+/// Cosmos3-Edge's small model for its images (`logitsmodel cosmos-vl`, not a case of the logits checks): `cosmos_random`'s text model with a small tower
+/// of the release's kind and its projector: patches of 16 pixels in blocks of 2 x 2, the learned table of 16 x 16 places, two layers 128 wide whose MLP's
+/// 304 neurons are no multiple of the products' step, as the release's 4,304 are none, and 256 neurons into the text's width. One file holds it.
+pub fn cosmos_vl_random(out: &Path) -> Result<()> {
+    cosmos_random(out)?;
+    let mut c = config_of(out)?;
+    let d = c["text_config"]["hidden_size"].as_u64().unwrap_or(512);
+    c["vision_config"] = json!({"model_type": "cosmos3_edge_vision", "hidden_act": "gelu_pytorch_tanh", "hidden_size": 128, "intermediate_size": 304,
+        "layer_norm_eps": 1e-6, "num_attention_heads": 2, "num_channels": 3, "num_hidden_layers": 2, "num_patches": 256, "patch_size": 16,
+        "spatial_merge_size": 2});
+    c["projector_hidden_size"] = json!(256);
+    // (the release's ids, 18 to 21, are among the tokens the small servable models' byte tokenizer has)
+    for (id, at) in [("image_token_id", 4000), ("video_token_id", 4001), ("vision_start_token_id", 4002), ("vision_end_token_id", 4003)] {
+        c[id] = json!(at);
+    }
+    c["projector_config"] = json!({"model_type": "cosmos3_edge_projector", "input_hidden_size": 128, "merger_intermediate_size": 256,
+        "out_hidden_size": d, "spatial_merge_size": 2, "use_postshuffle_norm": false});
+    with_tower(out, &c, COSMOS_VL_SEED)?;
+    // (the text model's own shard and the index that names it: every tensor is in the one file now)
+    let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", out.display())));
+    io(std::fs::remove_file(out.join("model.safetensors.index.json")))?;
+    io(std::fs::remove_dir_all(out.join("transformer")))
+}
+
+/// The seed of `cosmos_vl_random`'s tower.
+pub const COSMOS_VL_SEED: u64 = 0x2026_1223_0000_0071;
 
 /// The seed of `docling_vl_random`'s tower.
 pub const DOCLING_VL_SEED: u64 = 0x2026_1223_0000_0726;
@@ -6828,12 +6856,12 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "docling-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "docling-vl" | "cosmos-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
                 return write_seeing_files(dir, base)
             }
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, ling-vl, intern-vl, docling-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, ling-vl, intern-vl, docling-vl, cosmos-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -6976,6 +7004,21 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
                 ("<|im_end|>", 4011),
             ],
             whole()?,
+        ),
+        // (Cosmos3-Edge's: the release's template and its processor's settings, which name no count of frames)
+        "cosmos-vl" => (
+            include_str!("../tests/fixtures/chat_cosmos3.jinja"),
+            vec![
+                ("<|image_pad|>", id("image_token_id")?),
+                ("<|video_pad|>", id("video_token_id")?),
+                ("<|vision_start|>", id("vision_start_token_id")?),
+                ("<|vision_end|>", id("vision_end_token_id")?),
+                ("<|im_start|>", 4010),
+                ("<|im_end|>", 4011),
+            ],
+            json!({"do_resize": true, "image_mean": halves, "image_std": halves, "image_processor_type": "Cosmos3EdgeImageProcessor",
+                "merge_size": tower("spatial_merge_size")?, "patch_size": tower("patch_size")?,
+                "size": {"longest_edge": 16_777_216, "shortest_edge": 65536}}),
         ),
         // (Granite Docling's: the release's template and its page processor's settings, a tile the small tower's; each place of a tile, the marks around
         // it and two newlines a token each, as the release's tokenizer has them)
@@ -10734,6 +10777,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "ling-vl" => ling_vl_random(dir),
         "intern-vl" => intern_vl_random(dir),
         "docling-vl" => docling_vl_random(dir),
+        "cosmos-vl" => cosmos_vl_random(dir),
         "qwen35moe" => qwen35moe_random(dir),
         "qwen35moe-st" => qwen35moe_stacked(dir, None),
         "dense" => dense_random(dir),

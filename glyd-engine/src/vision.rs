@@ -136,6 +136,9 @@ pub struct Prep {
     pub centred: bool,
     /// The image read as a page of tiles (`PageCut`, a tower whose way into the text is `kinds::Routes`); None: as the fields above say.
     pub pages: Option<PageCut>,
+    /// Cosmos3-Edge's processor's (`kinds::Patches::channel_last`), of an image sized by `min_pixels` and `max_pixels`: one with a side under a block is
+    /// first taken as grown to it (`grown`), and a patch's pixels are each its channels in turn.
+    pub channel_last: bool,
 }
 
 /// An image as GLM-5.3's processor reads it (transformers' `Glm5NextImageProcessor`): the canvas its `smart_resize` gives (`glm_canvas`: sides whole
@@ -603,7 +606,8 @@ impl Prep {
     /// The image bounds of the model in `dir` whose tower is `v` (preprocessor_config.json: its patches the tower's, its mean and deviation 0.5); `max_pixels`
     /// lowers the top bound (the processor's 16.8 M pixels are 16,384 tokens an image).
     pub fn load(dir: &Path, v: &VisionDesc, max_pixels: Option<usize>) -> Result<Prep> {
-        let cut = crate::runtime::kinds::Patches { channels: v.channels, patch: v.patch, frames: v.frames, merge: v.merge, frame_major: false };
+        let cut =
+            crate::runtime::kinds::Patches { channels: v.channels, patch: v.patch, frames: v.frames, merge: v.merge, frame_major: false, channel_last: false };
         Ok(Prep { centred: v.centred, ..Prep::load_cut(dir, &cut, v.image_token, v.place, max_pixels)? })
     }
 
@@ -635,6 +639,7 @@ impl Prep {
         }
         let mut p = Prep::load_cut(dir, &t.patches, t.splice.image_token, t.splice.place, max_pixels)?;
         p.newline = t.projector.merger().is_some();
+        p.channel_last = t.patches.channel_last;
         Ok(p)
     }
 
@@ -704,6 +709,7 @@ impl Prep {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         })
     }
 
@@ -775,6 +781,7 @@ impl Prep {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         })
     }
 
@@ -880,6 +887,7 @@ impl Prep {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         })
     }
 
@@ -977,7 +985,7 @@ impl Prep {
 
     /// The image bounds of the model in `dir` whose tower cuts an image as `cut`: the image processor's settings (preprocessor_config.json, else
     /// processor_config.json's `image_processor`: LFM3-VL's release has the one file), which must be the Qwen-VL processors' (the patches the tower's,
-    /// the mean and deviation 0.5, bicubic), or Ling 3's (`BailingMM2ImageProcessor`: the same resize between its own `min_pixels` and `max_pixels`, which
+    /// the mean and deviation 0.5, bicubic; Cosmos3-Edge's file says the same), or Ling 3's (`BailingMM2ImageProcessor`: the same resize between its own `min_pixels` and `max_pixels`, which
     /// its constructor reads and its `size` not, then a mean and a deviation a channel: `Prep::norm`); `max_pixels` lowers the top bound.
     fn load_cut(dir: &Path, cut: &crate::runtime::kinds::Patches, image_token: u32, place: &'static str, max_pixels: Option<usize>) -> Result<Prep> {
         let (p, pc) = settings(dir)?;
@@ -1044,6 +1052,7 @@ impl Prep {
             norm,
             centred: false,
             pages: None,
+            channel_last: false,
         })
     }
 
@@ -1107,6 +1116,7 @@ impl Prep {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         })
     }
 
@@ -1179,6 +1189,7 @@ impl Prep {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         })
     }
 
@@ -1244,6 +1255,7 @@ impl Prep {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         })
     }
 
@@ -1501,7 +1513,9 @@ impl Prep {
         }
         let (w, h, rgb) = crate::pixels::rgb(bytes).map_err(Error)?;
         let (p, m) = (self.patch, self.merge);
-        let (nh, nw) = smart_resize(h, w, self.min_pixels, self.max_pixels, p * m)?;
+        shaped(w, h)?;
+        let (lh, lw) = if self.channel_last { grown(h, w, p * m) } else { (h, w) };
+        let (nh, nw) = smart_resize(lh, lw, self.min_pixels, self.max_pixels, p * m)?;
         let rgb = if self.norm.is_some() { resize_pillow(&rgb, w, h, nw, nh) } else { resize(&rgb, w, h, nw, nh) };
         let (gh, gw) = (nh / p, nw / p);
         let mut patches = Vec::with_capacity(gh * gw * 3 * self.frames * p * p);
@@ -1517,6 +1531,10 @@ impl Prep {
                 for ir in 0..m {
                     for ic in 0..m {
                         let (r, c) = ((br * m + ir) * p, (bc * m + ic) * p);
+                        if self.channel_last {
+                            patches.extend((0..p * p * 3).map(|i| px(i % 3, r + i / 3 / p, c + i / 3 % p)));
+                            continue;
+                        }
                         for ch in 0..3 {
                             for _ in 0..self.frames {
                                 for y in 0..p {
@@ -1848,6 +1866,16 @@ fn shaped(w: usize, h: usize) -> Result<()> {
         return err(format!("an image of {w} x {h}: its sides may differ 200 times at most"));
     }
     Ok(())
+}
+
+/// The size Cosmos3-Edge's processor sizes an image of `h` x `w` by (GLM-4V's smart_resize's first step): the image's own, or where a side is under
+/// `factor` both sides scaled by the larger of the two that bring a side to it, each cut to whole pixels.
+fn grown(h: usize, w: usize, factor: usize) -> (usize, usize) {
+    if h == 0 || w == 0 || (h >= factor && w >= factor) {
+        return (h, w);
+    }
+    let scale = (factor as f64 / h as f64).max(factor as f64 / w as f64);
+    ((h as f64 * scale) as usize, (w as f64 * scale) as usize)
 }
 
 /// The processor's smart_resize: each side rounded (half to even) to a multiple of `factor` (a block of patches: 32), then scaled down or up, keeping the aspect,
@@ -2703,7 +2731,7 @@ impl Tower {
             self.put(dev, pb, "patch_bias")?;
             self.put(dev, table, "pos")?;
             kern.gemm_fill(s, big.ptr, pw, h.ptr, ni, ci, v.patch_dim() as i32)?;
-            launch!(self.k.embed, [n as u32, 1, 1], [256, 1, 1], s; h.ptr, pb, table, idx_b.ptr, wt_b.ptr, x.ptr, ci)?;
+            launch!(self.k.embed, [n as u32, 1, 1], [256, 1, 1], s; h.ptr, pb, table, idx_b.ptr, wt_b.ptr, x.ptr, ci, 4i32)?;
             look(0)?;
             // the blocks: a block's weights at fixed places in the buffer (the MLP's padding rows and columns zero), copied in turn
             memset_async(wb.ptr, 0, 2 * be, s)?;
@@ -3182,11 +3210,20 @@ mod tests {
     fn a_tower_of_stages_reads_the_processors_settings() {
         use crate::runtime::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc, TowerOut};
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 16, frames: 2, merge: 2, frame_major: false },
+            patches: Patches { channels: 3, patch: 16, frames: 2, merge: 2, frame_major: false, channel_last: false },
             hidden: 128,
             embed: PatchEmbed::LinearRms { eps: 1e-5 },
             layers: Vec::new(),
-            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 256, act: Act::Gelu, out: 512, bias: true, merged_norm: None, merging: false }),
+            projector: TowerOut::Mlp(Projector {
+                norm_eps: 1e-6,
+                hidden: 256,
+                act: Act::Gelu,
+                out: 512,
+                bias: true,
+                merged_norm: None,
+                merging: false,
+                post_norm: None,
+            }),
             splice: Splice { image_token: 7, place: "<s><i><e>", positions: ImagePositions::Sequence, marks: None },
             tiles: None,
             slices: None,
@@ -3273,6 +3310,7 @@ mod tests {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         };
         assert_eq!(prep.most_tokens(), 1 + 2 * 2);
         let mut png = vec![0u8; 0];
@@ -3333,7 +3371,7 @@ mod tests {
         use crate::runtime::kinds::{Act, ImagePositions, PatchEmbed, Patches, Pick, Splice, Tap, Tiles, TowerDesc, TowerOut, Windows};
         let taps = vec![Tap { after: 1, pick: Pick::Mean, layer: 0 }];
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 16, frames: 1, merge: 1, frame_major: false },
+            patches: Patches { channels: 3, patch: 16, frames: 1, merge: 1, frame_major: false, channel_last: false },
             hidden: 128,
             embed: PatchEmbed::BiasPositions { side: 4 },
             layers: Vec::new(),
@@ -3477,6 +3515,7 @@ mod tests {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         };
         let tokens = Prep { min_pixels: 28 * 28, max_pixels: 16 * 28 * 28, patch: 14, tokens: Some(TokenCut { most: 16, marks: Some([5, 6]) }), ..plain(0, 0) };
         let pixtral = Prep {
@@ -3637,6 +3676,7 @@ mod tests {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (26, 34, 2, 221, 26 * 34 * 1176));
@@ -3746,6 +3786,7 @@ mod tests {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 1_179_648));
@@ -3787,6 +3828,7 @@ mod tests {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.patches.len()), (72, 24, 1, 1_327_104));
@@ -3818,6 +3860,7 @@ mod tests {
             norm: None,
             centred: false,
             pages: None,
+            channel_last: false,
         }
     }
 
@@ -4126,12 +4169,47 @@ mod tests {
         assert!(canvas_positions(&ids, 248_056, &s, &[(28, 32); 5]).is_err());
     }
 
+    /// Cosmos3-Edge's processor's sizes and its patches: a side under a block of 32 pixels is first scaled up to it with the other, each cut to whole
+    /// pixels (transformers 5.23.0's `Cosmos3EdgeImageProcessor`: 20 x 300 pixels as 32 x 480), and a patch's pixels are each its three channels in
+    /// turn: the same picture's patches by the same settings of channels first hold the same values, channel by channel.
+    #[test]
+    fn a_patch_of_channels_last_is_the_same_pixels_in_turn() {
+        assert_eq!((grown(20, 300, 32), grown(300, 20, 32), grown(32, 33, 32), grown(7, 9, 32)), ((32, 480), (480, 32), (32, 33), (32, 41)));
+        let first = Prep {
+            min_pixels: 65536,
+            max_pixels: 1 << 20,
+            image_token: 19,
+            patch: 16,
+            merge: 2,
+            frames: 1,
+            place: "<|vision_start|><|image_pad|><|vision_end|>",
+            tiles: None,
+            slices: None,
+            tokens: None,
+            newline: false,
+            pixtral: None,
+            grid: None,
+            glm: None,
+            norm: None,
+            centred: false,
+            pages: None,
+            channel_last: false,
+        };
+        let last = Prep { channel_last: true, ..first.clone() };
+        let (a, b) = (first.image(SHAPES).unwrap(), last.image(SHAPES).unwrap());
+        assert_eq!((a.gh, a.gw, a.patches.len()), (b.gh, b.gw, b.patches.len()));
+        assert!(a.patches != b.patches);
+        for (x, y) in a.patches.chunks(768).zip(b.patches.chunks(768)) {
+            assert!((0..768).all(|i| y[i] == x[i % 3 * 256 + i / 3]));
+        }
+    }
+
     /// The small random models that read images, as `logitsmodel CASE DIR --servable` makes them for the GPU job's image checks: the description
     /// has the tower, the image processor's settings written beside it are read, the tokenizer has the image's place with the image token at the
     /// id config.json names, the release's chat template writes an image part as that place, and the fixture's picture is as many tokens as the
     /// family's arithmetic says for the small tower (LFM3-VL's: 512 x 384 pixels in blocks of 32; Granite Vision's: tiles of 64 pixels, two rows a
     /// side a tile, the base tile and the kept part of a grid of 1 x 2 tiles with a newline a row; MiniCPM-V 4.7's: the release's thumbnail of 28 x
-    /// 36 patches; MiniCPM-OCR's: the same thumbnail, a token a block of 2 x 2 patches; GLM-5.3's: the canvas of 392 x 504 pixels, a token a block of 28; Ling 3's and Intern-S2-Mobius's: blocks of 32; Granite Docling's: a page of 6 x 8 tiles
+    /// 36 patches; MiniCPM-OCR's: the same thumbnail, a token a block of 2 x 2 patches; GLM-5.3's: the canvas of 392 x 504 pixels, a token a block of 28; Ling 3's, Intern-S2-Mobius's and Cosmos3-Edge's: blocks of 32; Granite Docling's: a page of 6 x 8 tiles
     /// of 64 pixels and the whole page as one more, four tokens each by the coarse route; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
     #[cfg(feature = "dev")]
     #[test]
@@ -4145,6 +4223,7 @@ mod tests {
             ("ling-vl", "<|vision_start|><|image_pad|><|vision_end|>", 192),
             ("intern-vl", "<|vision_start|><|image_pad|><|vision_end|>", 192),
             ("docling-vl", "<image>", (6 * 8 + 1) * 4),
+            ("cosmos-vl", "<|vision_start|><|image_pad|><|vision_end|>", 192),
             ("muse", "<|patch|>", 221),
         ] {
             let dir = std::env::temp_dir().join(format!("glyd-seeing-{}-{case}", std::process::id()));
@@ -4157,6 +4236,7 @@ mod tests {
                 "ling-vl" => crate::logits::ling_vl_random(&dir),
                 "intern-vl" => crate::logits::intern_vl_random(&dir),
                 "docling-vl" => crate::logits::docling_vl_random(&dir),
+                "cosmos-vl" => crate::logits::cosmos_vl_random(&dir),
                 "muse" => crate::muse_ref::random(&dir),
                 _ => crate::logits::granite_vision_random(&dir),
             }

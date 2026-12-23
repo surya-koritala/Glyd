@@ -186,7 +186,7 @@ impl<'a> Flat<'a> {
                 let (pw, pb, table) = (self.put(patch)?, self.put(bias)?, self.put(pos)?);
                 copy_h2d_async(big, patches.as_ptr() as *const _, patches.len() * 2, s)?;
                 self.kern.gemm_fill(s, big, pw, h, n as i32, hid as i32, pd as i32)?;
-                launch!(k.embed, [n as u32, 1, 1], [256, 1, 1], s; h, pb, table, self.idx.ptr, self.wt.ptr, x, hid as i32)?;
+                launch!(k.embed, [n as u32, 1, 1], [256, 1, 1], s; h, pb, table, self.idx.ptr, self.wt.ptr, x, hid as i32, 4i32)?;
             }
             Step::Ln { norm, eps } => self.ln(x, h, norm, n, hid, *eps)?,
             Step::PlainAttention { qkv: names, biases, o, heads } => {

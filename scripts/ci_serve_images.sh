@@ -63,7 +63,7 @@ served() {
     fi
 }
 
-for c in lfm3-vl granite-vision docling-vl minicpm-v minicpm-ocr glm-vl north muse muse-glimmer hy4-vl mistral-vl nemotron-vl ling-vl intern-vl; do
+for c in lfm3-vl granite-vision docling-vl cosmos-vl minicpm-v minicpm-ocr glm-vl north muse muse-glimmer hy4-vl mistral-vl nemotron-vl ling-vl intern-vl; do
     echo "== $c"
     "$E" logitsmodel "$c" "$tmp/$c" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
     pictures=("$tmp/img/wide.png" "$tmp/img/tall.png")
@@ -72,8 +72,9 @@ for c in lfm3-vl granite-vision docling-vl minicpm-v minicpm-ocr glm-vl north mu
     "$E" towercheck "$tmp/$c" "${pictures[@]}"
     # (Muse Spark's audio tower too: each step on a clip against its CPU reference, one clip at 16 kHz resampled to the tower's 24 kHz first)
     [ "$c" = muse ] && "$E" towercheck "$tmp/$c" "$tmp/img/tone.wav" "$tmp/img/low.wav"
-    # (a prompt's rows turned by an image's own positions, angle by angle: Ling 3's in a latent attention, Intern-S2-Mobius's in its full layers)
-    case $c in ling-vl | intern-vl) "$E" visioncheck rope "$tmp/$c" "$tmp/img/tall.png" ;; esac
+    # (a prompt's rows turned by an image's own positions, angle by angle: Ling 3's in a latent attention, Intern-S2-Mobius's in its full layers,
+    # Cosmos3-Edge's in every layer)
+    case $c in ling-vl | intern-vl | cosmos-vl) "$E" visioncheck rope "$tmp/$c" "$tmp/img/tall.png" ;; esac
     served "$c" see "$tmp/$c"
     # (the server said what it reads images as)
     grep -q "^images: " "$tmp/serve-$c.log" || { echo "$c: the server did not say it reads images"; tail -40 "$tmp/serve-$c.log"; exit 1; }

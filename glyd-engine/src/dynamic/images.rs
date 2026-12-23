@@ -243,7 +243,9 @@ impl Images {
         if let (Some(t), Some(roles)) = (k.tower.as_ref(), k.vision.as_ref()) {
             let (mrope, axes) = match t.splice.positions {
                 crate::runtime::kinds::ImagePositions::Sequence | crate::runtime::kinds::ImagePositions::Lines => (false, 0),
-                crate::runtime::kinds::ImagePositions::Canvas | crate::runtime::kinds::ImagePositions::Rows => (true, mrope_axes(k, d, &label)?),
+                crate::runtime::kinds::ImagePositions::Canvas | crate::runtime::kinds::ImagePositions::Rows | crate::runtime::kinds::ImagePositions::Grid => {
+                    (true, mrope_axes(k, d, &label)?)
+                }
             };
             if t.projector.out() != d.hidden {
                 return err(format!("{label}: a vision tower whose rows are {} wide, where the text's are {}", t.projector.out(), d.hidden));

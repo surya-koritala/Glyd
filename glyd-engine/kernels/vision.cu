@@ -37,14 +37,13 @@ extern "C" __global__ void vis_bias(bf16* y, const bf16* b, bf16* x, int C, int 
     }
 }
 
-// x [n, C] = bf16(bf16(e + b) + bf16(pos)): the patch embedding's bias and the learned position table [side^2, C] resampled bilinearly to the patch's place (4 taps a patch: idx, wt [n, 4],
+// x [n, C] = bf16(bf16(e + b) + bf16(pos)): the patch embedding's bias and the learned position table [side^2, C] resampled bilinearly to the patch's place (`taps` taps a patch: idx, wt [n, taps],
 // the weighted sum in fp32).
-extern "C" __global__ void vis_embed(const bf16* e, const bf16* b, const bf16* table, const int* idx, const float* wt, bf16* x, int C) {
+extern "C" __global__ void vis_embed(const bf16* e, const bf16* b, const bf16* table, const int* idx, const float* wt, bf16* x, int C, int taps) {
     const int t = blockIdx.x;
     for (int c = threadIdx.x; c < C; c += blockDim.x) {
         float p = 0.f;
-#pragma unroll
-        for (int k = 0; k < 4; k++) p += b2f(table[(size_t)idx[t * 4 + k] * C + c]) * wt[t * 4 + k];
+        for (int k = 0; k < taps; k++) p += b2f(table[(size_t)idx[(size_t)t * taps + k] * C + c]) * wt[(size_t)t * taps + k];
         const size_t i = (size_t)t * C + c;
         x[i] = f2b(b2f(f2b(b2f(e[i]) + b2f(b[c]))) + b2f(f2b(p)));
     }
