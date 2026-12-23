@@ -39,7 +39,8 @@ the service is stopped and started again, the icon finds it by itself.
   setting is written into [the config file](config.md)'s `[global]` as `glyd config set` writes it, the file's other lines left as they are. The service reads the file when it
   starts: with no model loaded it is started again at once, else the menu offers it.
 - **Look for an update**: what `glyd update --check` says. Once a day the icon looks by itself, unless `update_check = false` (or `GLYD_NO_UPDATE_CHECK=1`). Where there is a
-  later release, the menu offers `glyd update`.
+  later release, the menu offers `glyd update`. An update replaces the icon's program too, but the icon that is shown stays the old one until it is quit and shown again
+  (`glyd tray`): the menu says so, and so does `glyd update` in a terminal.
 
 What went wrong (a model that did not load, a download that failed) is said at the top of the menu until it is dismissed.
 

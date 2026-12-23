@@ -48,6 +48,16 @@ pub fn run(glyd: &Path, words: &[&str]) -> Result<String, String> {
     Err(if why.is_empty() { format!("glyd {} failed", words.join(" ")) } else { why })
 }
 
+/// What the icon says when `glyd update` has ended with the words `said`: the last of them, and that the icon itself is the old one where the program that is
+/// installed now (`now`: what its `--version` prints) is of another version than the icon's `own`.
+pub fn updated(said: &str, now: Option<&str>, own: &str) -> String {
+    let last = said.lines().last().unwrap_or("Glyd is updated").trim_start_matches("==> ").trim_end_matches('.');
+    match now.and_then(|t| t.lines().next()?.strip_prefix("glyd ")?.split_whitespace().next()) {
+        Some(v) if v != own => format!("{last}. This icon is the old one until it is quit and shown again (glyd tray)"),
+        _ => last.to_string(),
+    }
+}
+
 pub fn json(glyd: &Path, words: &[&str]) -> Option<serde_json::Value> {
     serde_json::from_str(&run(glyd, words).ok()?).ok()
 }
@@ -118,6 +128,18 @@ pub fn percent(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The icon says that it is the old one after an update that put another version in place, and not where nothing was newer.
+    #[test]
+    fn the_icon_is_said_to_be_the_old_one_only_after_another_version_came() {
+        let said = "==> glyd 0.44.0 is installed in /x (it was 0.43.0)\n==> To go back: glyd update 0.43.0";
+        assert_eq!(
+            updated(said, Some("glyd 0.44.0\nengine 0.44.0"), "0.43.0"),
+            "To go back: glyd update 0.43.0. This icon is the old one until it is quit and shown again (glyd tray)"
+        );
+        assert_eq!(updated("==> glyd 0.43.0 is the latest release.", Some("glyd 0.43.0"), "0.43.0"), "glyd 0.43.0 is the latest release");
+        assert_eq!(updated("", None, "0.43.0"), "Glyd is updated");
+    }
 
     #[test]
     fn a_canonical_path_of_windows_is_written_as_it_is_typed() {
