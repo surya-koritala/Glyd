@@ -144,7 +144,7 @@ impl Dev {
         // (a driver that stalls: Windows' first cuInit while the antivirus scans nvcuda.dll or the GPU wakes from a power state: the caller says so instead of hanging)
         within(secs, Dev::probe_all_now).unwrap_or_else(|| {
             err(format!(
-                "the NVIDIA driver did not answer in {secs} s (the first call into it, cuInit, or reading the GPU): wait for the antivirus or the GPU to settle and run this again, or GLYD_PROBE_TIMEOUT=0 waits as long as it takes"
+                "the GPU's driver did not answer in {secs} s (the first call into it, or reading the GPU): wait for the antivirus or the GPU to settle and run this again, or GLYD_PROBE_TIMEOUT=0 waits as long as it takes"
             ))
         })
     }

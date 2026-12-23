@@ -1387,7 +1387,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   experts' products differ in the last bits at several rows), and a request sent back to wait (for room, or for the KV cache made smaller while another
   program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
   some misses in its own order (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's release-format experts beside a GPU whose tensor
-  cores do not add as an A10's and an L4's do, compute capability 8.6 and 8.9, which a probe at load finds and the server says in
+  cores do not add as an A10's, an L4's or a Blackwell's do, compute capability 8.6, 8.9 and 12.0, which a probe at load finds and the server says in
   a line). There, which pairs the host computes follows the copy link's timing. Such a reply holds within the kind's bound from one
   run to the next, not to the bit (docs/design/runtime.md, the expert cache's "Run to run").
 - How many likeliest tokens a place's log-probabilities may list (`top_logprobs`, a plain completion's `logprobs`, `prompt_logprobs`): 20 unless the server
@@ -2056,8 +2056,8 @@ What it is refused for, at the start and in words (`exact replies (--exact-repli
 - a draft model (`--no-draft` serves it without): its rounds verify several tokens in one pass, and a request sent back would run again
   a step each;
 - a model whose expert cache has the computer compute some experts' products (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's
-  release-format experts beside a GPU whose tensor cores do not add as an A10's and an L4's do, compute capability 8.6 and 8.9, which a
-  probe at load finds): the host sums a pair in another order than the GPU, and which pairs it takes turns on when copies land
+  release-format experts beside a GPU whose tensor cores do not add as an A10's, an L4's or a Blackwell's do, compute capability 8.6, 8.9
+  and 12.0, which a probe at load finds): the host sums a pair in another order than the GPU, and which pairs it takes turns on when copies land
   (docs/design/runtime.md, the expert cache's "Run to run");
 - layers kept in the computer's memory;
 - keys and values in 12-bit pages (`GLYD_KV=lossless`): a step they cannot store is taken back and run again another way, by what else
