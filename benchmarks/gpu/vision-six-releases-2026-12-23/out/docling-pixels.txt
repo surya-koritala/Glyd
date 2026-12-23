@@ -1,0 +1,9 @@
+transformers 5.23.0, GraniteDoclingProcessor, GraniteDoclingImageProcessor
+one: 500 x 500, tiles [1, 1] (1 with the page's own): 786432 of 786432 pixels the processor's rounded to bf16; largest difference 0.007543; the page's tokens: ids 67 the same, fine_ids 259 the same
+tall: 300 x 900, tiles [3, 1] (4 with the page's own): 3145728 of 3145728 pixels the processor's rounded to bf16; largest difference 0.007543; the page's tokens: ids 268 the same, fine_ids 1036 the same
+dense2: 1700 x 2200, tiles [4, 3] (13 with the page's own): 10223616 of 10223616 pixels the processor's rounded to bf16; largest difference 0.007543; the page's tokens: ids 863 the same, fine_ids 3359 the same
+letter: 1700 x 2200, tiles [4, 3] (13 with the page's own): 10223616 of 10223616 pixels the processor's rounded to bf16; largest difference 0.007543; the page's tokens: ids 863 the same, fine_ids 3359 the same
+strip: 1224 x 528, tiles [3, 7] (22 with the page's own): 17301504 of 17301504 pixels the processor's rounded to bf16; largest difference 0.007543; the page's tokens: ids 1456 the same, fine_ids 5680 the same
+photo: 1024 x 683, tiles [2, 3] (7 with the page's own): 5505024 of 5505024 pixels the processor's rounded to bf16; largest difference 0.007543; the page's tokens: ids 465 the same, fine_ids 1809 the same
+dense: 2480 x 3508, tiles [6, 4] (25 with the page's own): 19660800 of 19660800 pixels the processor's rounded to bf16; largest difference 0.007543; the page's tokens: ids 1657 the same, fine_ids 6457 the same
+docling_technical_report_p1: 1224 x 1584, tiles [4, 3] (13 with the page's own): 10223616 of 10223616 pixels the processor's rounded to bf16; largest difference 0.007543; the page's tokens: ids 863 the same, fine_ids 3359 the same

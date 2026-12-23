@@ -1,0 +1,160 @@
+== CUDA ==
+== docling-vl
+img/wide.png: 52 x 4 patches, 208 tokens; each stage on the engine's own input within its bound, the nearest 0.46 of it (layer 0 (plain; the reference's own noise 4.8e-3) 9.217e-3 (bound 2e-2)); the whole tower 9.091e-3 from the reference (127649 of 425984 values the same bits) and 7.039e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.306e-3; the tower 4 ms, the reference 58 ms
+img/tall.png: 100 x 4 patches, 400 tokens; each stage on the engine's own input within its bound, the nearest 0.42 of it (layer 0 (plain; the reference's own noise 5.3e-3) 8.403e-3 (bound 2e-2)); the whole tower 9.009e-3 from the reference (246496 of 819200 values the same bits) and 6.858e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.188e-3; the tower 4 ms, the reference 85 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 52, 'tall': 100, 'other': 52, 'large': 184}
+PASS the_routes_of_a_page: wide: [52, 208] tokens by its routes, 208 by the router's
+PASS the_routes_of_a_page: tall: [100, 400] tokens by its routes, 400 by the router's
+PASS the_routes_of_a_page: other: [52, 208] tokens by its routes, 208 by the router's
+PASS the_routes_of_a_page: large: [184, 736] tokens by its routes, 736 by the router's
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS a_pages_route_is_the_requests_where_it_says_one
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   docling-vl with --exact-replies: text served exactly, images and clips refused in words
+== cosmos-vl
+img/wide.png: 14 x 20 patches, 70 tokens; each stage on the engine's own input within its bound, the nearest 0.34 of it (layer 0 (attention over the image; the reference's own noise 5.8e-3) 6.803e-3 (bound 2e-2)); the whole tower 5.653e-3 from the reference (9930 of 35840 values the same bits) and 6.809e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 6.287e-3; the tower 1 ms, the reference 23 ms
+img/tall.png: 26 x 10 patches, 65 tokens; each stage on the engine's own input within its bound, the nearest 0.34 of it (layer 0 (attention over the image; the reference's own noise 5.8e-3) 6.757e-3 (bound 2e-2)); the whole tower 5.481e-3 from the reference (9416 of 33280 values the same bits) and 6.405e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 6.219e-3; the tower 1 ms, the reference 20 ms
+PASS towercheck
+an image of 26 x 10 patches, 65 tokens: the vision tower 1 ms
+an image of 26 x 10 patches, 65 tokens: the vision tower 1 ms
+PASS layer 0's attention keys: 138 rows; turned by the M-RoPE angles' difference 4.237e-3 from the plain run's keys (bound 2e-2); by none 1.374e0, by the temporal position alone 1.047e0 (both must be past it); the rows before the image are the same bits
+ok   layer 1's attention keys: 138 rows; not compared: its keys differ before any turn (their pairs' lengths by 1.894e-1, past 2e-2), the layers before it having turned; the rows before the image are the same bits
+ok   layer 2's attention keys: 138 rows; not compared: its keys differ before any turn (their pairs' lengths by 1.748e-1, past 2e-2), the layers before it having turned; the rows before the image are the same bits
+ok   layer 3's attention keys: 138 rows; not compared: its keys differ before any turn (their pairs' lengths by 2.113e-1, past 2e-2), the layers before it having turned; the rows before the image are the same bits
+PASS visioncheck rope
+an image's tokens by its size and the model's settings: {'wide': 70, 'tall': 65, 'other': 70, 'large': 264}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS a_pages_route_is_the_requests_where_it_says_one
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   cosmos-vl with --exact-replies: text served exactly, images and clips refused in words
+== inkling2-vl
+img/wide.png: 12 x 16 patches, 48 tokens; each stage on the engine's own input within its bound, the nearest 0.29 of it (layer 0 (attention over the image with layer scales; the reference's own noise 4.0e-3) 5.725e-3 (bound 2e-2)); the whole tower 4.717e-3 from the reference (4495 of 12288 values the same bits) and 4.927e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 5.252e-3; the tower 1 ms, the reference 18 ms
+img/tall.png: 22 x 8 patches, 44 tokens; each stage on the engine's own input within its bound, the nearest 0.20 of it (layer 0 (attention over the image with layer scales; the reference's own noise 4.5e-3) 3.953e-3 (bound 2e-2)); the whole tower 5.988e-3 from the reference (4247 of 11264 values the same bits) and 8.046e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 6.543e-3; the tower 1 ms, the reference 17 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 48, 'tall': 44, 'other': 48, 'large': 180}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS a_pages_route_is_the_requests_where_it_says_one
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   inkling2-vl with --exact-replies: text served exactly, images and clips refused in words
+== dots-vl
+img/wide.png: 16 x 22 patches, 88 tokens; each stage on the engine's own input within its bound, the nearest 0.71 of it (the projector 7.143e-3 (bound 1e-2)); the whole tower 1.223e-1 from the reference (4428 of 22528 values the same bits) and 1.272e-1 from the reference in f32, the reference's own noise floor (its rounding points against f32) 1.333e-1; the tower 2 ms, the reference 53 ms
+img/tall.png: 30 x 10 patches, 75 tokens; each stage on the engine's own input within its bound, the nearest 0.70 of it (the projector 7.042e-3 (bound 1e-2)); the whole tower 1.391e-1 from the reference (3575 of 19200 values the same bits) and 1.411e-1 from the reference in f32, the reference's own noise floor (its rounding points against f32) 1.385e-1; the tower 2 ms, the reference 46 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 88, 'tall': 75, 'other': 88, 'large': 364}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS a_pages_route_is_the_requests_where_it_says_one
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   dots-vl with --exact-replies: text served exactly, images and clips refused in words
+== granite (text alone)
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   images through towercheck and serve on the small models
+
+== step5-vl
+img/wide.png: 640 x 1 patches, 40 tokens; each stage on the engine's own input within its bound, the nearest 0.37 of it (the projector 3.731e-3 (bound 1e-2)); the whole tower 4.664e-3 from the reference (8816 of 20480 values the same bits) and 5.540e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 5.860e-3; the tower 2 ms, the reference 117 ms
+img/tall.png: 768 x 1 patches, 48 tokens; each stage on the engine's own input within its bound, the nearest 0.35 of it (the projector 3.472e-3 (bound 1e-2)); the whole tower 3.689e-3 from the reference (10260 of 24576 values the same bits) and 5.400e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 5.575e-3; the tower 2 ms, the reference 146 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 40, 'tall': 48, 'other': 40, 'large': 128}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS a_pages_route_is_the_requests_where_it_says_one
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+PASS the_refusal_says_exact_replies_read_text_alone
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_input_audio_part_is_refused_in_words
+PASS an_anthropic_image_block_is_refused_in_words
+PASS the_server_goes_on_answering
+all passed
+ok   step5-vl with --exact-replies: text served exactly, images and clips refused in words
+
+== retrieval-vl (scripts/ci_serve_embed.sh)
+img/wide.png: 12 x 16 patches, 48 tokens; each stage on the engine's own input within its bound, the nearest 0.66 of it (the projector 6.623e-3 (bound 1e-2)); the whole tower 8.333e-3 from the reference (5978 of 24576 values the same bits) and 9.522e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.955e-3; the tower 3 ms, the reference 258 ms
+img/tall.png: 16 x 6 patches, 24 tokens; each stage on the engine's own input within its bound, the nearest 0.29 of it (the projector 2.941e-3 (bound 1e-2)); the whole tower 8.824e-3 from the reference (3031 of 12288 values the same bits) and 9.036e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.748e-3; the tower 2 ms, the reference 137 ms
+PASS towercheck
+ok   images: 3 pictures alone, in a batch, beside a text and as a chat, 512 dimensions
+embeddings: ok
+rerankers: ok

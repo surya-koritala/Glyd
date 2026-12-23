@@ -1,0 +1,18 @@
+shapes.png: 28 x 36 patches, 252 tokens; each stage on the engine's own input within its bound, the nearest 0.36 of it (layer 1 (attention over the image; the reference's own noise 7.1e-3) 7.143e-3 (bound 2e-2)); the whole tower 2.232e-2 from the reference (103516 of 516096 values the same bits) and
+tall.png: 66 x 22 patches, 363 tokens; each stage on the engine's own input within its bound, the nearest 0.39 of it (layer 1 (attention over the image; the reference's own noise 6.6e-3) 7.843e-3 (bound 2e-2)); the whole tower 8.293e-2 from the reference (114586 of 743424 values the same bits) and 6
+nemo.png: 40 x 70 patches, 700 tokens; each stage on the engine's own input within its bound, the nearest 0.38 of it (the projector 3.817e-3 (bound 1e-2)); the whole tower 4.545e-2 from the reference (289537 of 1433600 values the same bits) and 1.375e-1 from the reference in f32, the reference's own
+query: 11 tokens (0 an image's), the reference 11; cosine to f32 0.999951, to bf16 0.999922; the class's bf16 to f32 0.999976
+text: 20 tokens (0 an image's), the reference 20; cosine to f32 0.999990, to bf16 0.999946; the class's bf16 to f32 0.999952
+biology: 20 tokens (0 an image's), the reference 20; cosine to f32 0.999987, to bf16 0.999969; the class's bf16 to f32 0.999978
+image:nemo.png: 724 tokens (700 an image's), the reference 724; cosine to f32 0.999905, to bf16 0.999926; the class's bf16 to f32 0.999907
+both:nemo.png: 741 tokens (700 an image's), the reference 741; cosine to f32 0.999909, to bf16 0.999938; the class's bf16 to f32 0.999917
+image:shapes.png: 270 tokens (252 an image's), the reference 270; cosine to f32 0.999982, to bf16 0.999976; the class's bf16 to f32 0.999980
+both:shapes.png: 287 tokens (252 an image's), the reference 287; cosine to f32 0.999973, to bf16 0.999972; the class's bf16 to f32 0.999973
+image:tall.png: 400 tokens (363 an image's), the reference 400; cosine to f32 0.999970, to bf16 0.999977; the class's bf16 to f32 0.999967
+both:tall.png: 417 tokens (363 an image's), the reference 417; cosine to f32 0.999961, to bf16 0.999959; the class's bf16 to f32 0.999960
+two: 1008 tokens (952 an image's), the reference 1008; cosine to f32 0.999940, to bf16 0.999945; the class's bf16 to f32 0.999919
+VS ok lowest cosine to f32 0.999905
+VS rc 0
+Plan: penguin level, 8192 tokens of context for each of 4 users: 1.6 GiB of weights on the GPU, 2.0 GiB of cache (keys and values in bf16), 1.0 GiB for the engine's work, 0.8 GiB kept free; 5.3 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.6 GiB free.
+Ready in 2s: n35 on the NVIDIA GeForce RTX 4080 SUPER, 1.4 GiB of weights loaded (the plan counted 1.6 GiB), 8192 tokens of context.
+An embedding model: its vectors pooled by mean and normalised, its tokens read both ways, up to 8191 tokens an input: POST /v1/embeddings, or Ollama's /api/embed.
