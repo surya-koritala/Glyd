@@ -770,10 +770,15 @@ fn pass(
     let mut got: Got = Vec::new();
     let mut put = |at: String, kind: String, class: Class, v: f32, near: Vec<String>, apart: Vec<String>| got.push((at, kind, class, v, near, apart));
     // (the blocks whose normed input a later block reads, and each block's input on the GPU: H, or `lower::SHORTCUT` where its normed input is kept for a
-    // later block of its layer and for the block that reads it there)
+    // later block of its layer and for the block that reads it there; an encoder's first block reads the normed embedding itself, in X)
     let sources: Vec<usize> = m.layers.iter().filter_map(crate::runtime::reference::RefLayer::input_of).collect();
-    let in_slot: Vec<Slot> =
-        (0..m.layers.len()).map(|b| if sources.contains(&b) || m.layers[b].input_of().is_some() { super::lower::SHORTCUT } else { Slot::H }).collect();
+    let in_slot: Vec<Slot> = (0..m.layers.len())
+        .map(|b| match () {
+            _ if sources.contains(&b) || m.layers[b].input_of().is_some() => super::lower::SHORTCUT,
+            _ if dy.big.d.family == super::encoder::FAMILY && m.layers[b].block.norm_in.kind == NormKind::Identity => Slot::X,
+            _ => Slot::H,
+        })
+        .collect();
     // the reference's input to block b (or the final norm's, b = None), from each row's residual: H as the reference makes it (after a parallel block, the
     // normed input that block's norm made of the residual before its add, which the reference's model hands on: `RefModel::forward_seen`; for a block that
     // reads an earlier block's normed input, that input as the row's pass held it)
@@ -1390,6 +1395,7 @@ pub const CASES: &[&str] = &[
     "beam",
     "nanbeige",
     "dory",
+    "modernbert",
     "inkling",
     "mimo",
     "mimo-released",

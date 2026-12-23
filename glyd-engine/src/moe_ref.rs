@@ -102,6 +102,7 @@ fn gated(a: &Act, g: f32, u: f32) -> f32 {
             silu(g.min(l)) * u.min(l).max(-l)
         }
         Act::GeGlu => gelu_tanh(g) * u,
+        Act::GeGluErf => crate::runtime::reference::act(crate::runtime::kinds::Act::Gelu, g) * u,
         Act::Relu2 => unreachable!("relu squared has no gate"),
         Act::Situ { beta, linear } => beta * (g / beta).tanh() / (1.0 + (-g).exp()) * linear * (u / linear).tanh(),
         // (the limit on the activated gate)

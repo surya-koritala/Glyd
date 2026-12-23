@@ -809,6 +809,7 @@ fn ministral3_rope(k: &Keys, o: &Map<String, Value>) -> Result<Map<String, Value
 pub const LAYERS: &[&str] = &[
     "domynedge",
     "embedding_gemma2",
+    "modernbert",
     "granite",
     "granite_speech",
     "granite_docling",
@@ -1007,6 +1008,8 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
             let prefix = if c.arch == "EmbeddingGemma2Model" { "language_model." } else { prefix };
             gemma4_as(tc, prefix, mt, tied_top, G4Form::EmbeddingGemma2)
         }
+        // (ModernBERT's encoder: alone, `ModernBertModel`, its names with no prefix, or under a head's class, `model.`)
+        "modernbert" => modernbert(tc, if c.arch == "ModernBertModel" { "" } else { "model." }, mt),
         "domynedge" => domyn_edge(tc, prefix, mt, tied_top),
         "granite" => granite(tc, prefix, mt, tied_top),
         "granite_swa" => granite_swa(tc, prefix, mt, tied_top),
@@ -9219,6 +9222,189 @@ fn qwen_vl_tower(mut d: Described, c: &ModelConfig, deep_ok: bool, place: &'stat
 /// The refusal of a Gemma 4 config whose `layer_types` does not end in a full attention (the description's and the family reader's, `gemma4::ConfigG4`).
 pub const LAST_LAYER_NOT_FULL: &str =
     "the last of layer_types is not full_attention: transformers runs the last layer as a full attention whatever the list says, with tensors of that shape";
+
+/// The bases of ModernBERT's two rotary tables where its config says none: the full layers' and the sliding ones' (transformers'
+/// `ModernBertConfig.default_theta`).
+const MODERNBERT_THETA: [(&str, &str, f64); 2] = [("full_attention", "global_rope_theta", 160_000.0), ("sliding_attention", "local_rope_theta", 10_000.0)];
+
+/// ModernBERT's encoder (transformers' `ModernBertModel`): the token's row through a LayerNorm of its own; each layer an attention and a gated MLP on a plain
+/// residual, each after a LayerNorm, the first layer's attention on the residual as it is (the embedding's norm stands for its own); a LayerNorm after the
+/// last. The attention is plain heads of hidden / heads, its q, k and v rows of one matrix (`attn.Wqkv`), every layer of `layer_types` (or, where the
+/// config lists none, every layer but each `global_attn_every_n_layers`th) over a window reaching `local_attention` / 2 to either side
+/// (`Attn::two_sided`), the others over the whole input; a rotary of its own for each of the two. The MLP's gate and up are rows of one matrix (`mlp.Wi`), the gate
+/// activated. No product and no norm has a bias (the config's `attention_bias`, `mlp_bias` and `norm_bias` refused where they say otherwise: no release
+/// read has one). It reads every token from every other (an encoder's: src/embed.rs `ENCODERS`) and writes no text; the head of a classifier or a masked
+/// token's model is not the description's.
+fn modernbert(tc: &Map<String, Value>, prefix: &str, mt: &str) -> Result<Described> {
+    let k = Keys::new(tc, mt);
+    let (d, layers, vocab) = (k.usize("hidden_size")?, k.usize("num_hidden_layers")?, k.usize("vocab_size")?);
+    let (heads, inter) = (k.usize("num_attention_heads")?, k.usize("intermediate_size")?);
+    if heads == 0 || !d.is_multiple_of(heads) {
+        return err(format!("{mt}: a hidden width of {d} for {heads} heads"));
+    }
+    let hd = d / heads;
+    let eps = k.opt_f64("norm_eps")?.unwrap_or(1e-5) as f32;
+    let act = act(k.str("hidden_activation")?.unwrap_or("gelu"))?;
+    for x in ["attention_bias", "mlp_bias", "norm_bias"] {
+        k.expect(x, &Value::Bool(false))?;
+    }
+    k.expect("tie_word_embeddings", &Value::Bool(true))?;
+    // (an encoder whether its config says so or not; the heads' settings, the embedding path's; the training's; `layer_norm_eps` and
+    // `position_embedding_type`, which no reader of the class reads)
+    for x in ["is_causal", "causal_mask"] {
+        k.expect(x, &Value::Bool(false))?;
+    }
+    for x in [
+        "classifier_activation",
+        "classifier_bias",
+        "classifier_dropout",
+        "classifier_pooling",
+        "decoder_bias",
+        "deterministic_flash_attn",
+        "embedding_dropout",
+        "gradient_checkpointing",
+        "initializer_cutoff_factor",
+        "layer_norm_eps",
+        "mlp_dropout",
+        "position_embedding_type",
+        "reference_compile",
+        "repad_logits_with_grad",
+        "sparse_pred_ignore_index",
+        "sparse_prediction",
+    ] {
+        k.raw(x);
+    }
+    let max_pos = k.opt_usize("max_position_embeddings")?;
+    let radius = k.opt_usize("local_attention")?.unwrap_or(128) / 2;
+    let every = k.opt_usize("global_attn_every_n_layers")?.unwrap_or(3);
+    let sliding: Vec<bool> = match k.raw("layer_types") {
+        None if every == 0 => return err(format!("{mt}: global_attn_every_n_layers 0")),
+        None => (0..layers).map(|l| !l.is_multiple_of(every)).collect(),
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| Error(format!("{mt}: layer_types is not a list")))?
+            .iter()
+            .map(|t| match t.as_str() {
+                Some("sliding_attention") => Ok(true),
+                Some("full_attention") => Ok(false),
+                _ => err(format!("{mt}: layer type {t}")),
+            })
+            .collect::<Result<_>>()?,
+    };
+    if sliding.len() != layers {
+        return err(format!("{mt}: {} layer_types for {layers} layers", sliding.len()));
+    }
+    // (each kind of layer's rotary: `rope_parameters` of its kind, its base there, else the config's older key, else the class's own)
+    k.expect("rope_scaling", &Value::Null)?;
+    let params = match k.raw("rope_parameters") {
+        None => None,
+        Some(Value::Object(o)) => Some(o),
+        Some(v) => return err(format!("{mt}: rope_parameters {v}")),
+    };
+    let mut ropes = Vec::with_capacity(2);
+    for (kind, older, theta) in MODERNBERT_THETA {
+        let older = k.opt_f64(older)?.unwrap_or(theta);
+        let mut p = match params.and_then(|o| o.get(kind)).filter(|v| !v.is_null()) {
+            None => Map::new(),
+            Some(Value::Object(o)) => o.clone(),
+            Some(v) => return err(format!("{mt}: rope_parameters.{kind} {v}")),
+        };
+        p.entry("rope_theta").or_insert_with(|| older.into());
+        ropes.push(rope(&p, hd, max_pos, &format!("{mt} rope_parameters.{kind}"))?);
+    }
+    let n = Norm { kind: NormKind::Layer, ..Norm::rms(eps) };
+    let (mut blocks, mut roles, mut shapes) = (Vec::with_capacity(2 * layers), Vec::with_capacity(2 * layers), std::collections::BTreeMap::new());
+    for (l, &sliding) in sliding.iter().enumerate() {
+        let p = names::MODERNBERT.layer(prefix, l);
+        let t = |x: &str| Source::Tensor(format!("{p}.{x}.weight"));
+        let cut = |x: &str, i: usize, w: usize| Source::RowsOf(format!("{p}.{x}.weight"), vec![(i * w, (i + 1) * w)]);
+        let a = Attn {
+            heads,
+            kv_heads: heads,
+            head_dim: hd,
+            v_head_dim: hd,
+            // (the keys within the radius on either side, the query's own among them)
+            window: sliding.then_some(radius + 1),
+            sinks: false,
+            rope: Some(ropes[sliding as usize].clone()),
+            q_norm: None,
+            k_norm: None,
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: false,
+            scale: (hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::FlashTable,
+            kv_from: None,
+            v_scale: 1.0,
+            q_pos_scale: None,
+            v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
+            prompt_kept: false,
+            two_sided: sliding,
+        };
+        let (first, norm) = (l == 0, |x: &str| ("norm_in".to_string(), t(x)));
+        let norm_in = if first { Norm::identity() } else { n };
+        let mut r: Vec<(String, Source)> = (!first).then(|| norm("attn_norm")).into_iter().collect();
+        r.extend(["q", "k", "v"].iter().enumerate().map(|(i, x)| (x.to_string(), cut("attn.Wqkv", i, d))));
+        r.push(("o".into(), t("attn.Wo")));
+        blocks.push(Block { norm_in, body: Body::Mixer(Mixer::Attention(a)), norm_out: None, residual: Residual::Add });
+        roles.push(r);
+        let f = vec![
+            norm("mlp_norm"),
+            ("gate".to_string(), cut("mlp.Wi", 0, inter)),
+            ("up".to_string(), cut("mlp.Wi", 1, inter)),
+            ("down".to_string(), t("mlp.Wo")),
+        ];
+        blocks.push(Block { norm_in: n, body: Body::Ffn(Ffn::Mlp(gated(act))), norm_out: None, residual: Residual::Add });
+        roles.push(f);
+        if !first {
+            shapes.insert(format!("{p}.attn_norm.weight"), vec![d]);
+        }
+        for (x, s) in
+            [("attn.Wqkv", vec![3 * d, d]), ("attn.Wo", vec![d, d]), ("mlp_norm", vec![d]), ("mlp.Wi", vec![2 * inter, d]), ("mlp.Wo", vec![d, inter])]
+        {
+            shapes.insert(format!("{p}.{x}.weight"), s);
+        }
+    }
+    let desc = ModelDesc {
+        hidden: d,
+        vocab,
+        embed: Embed { scale: 1.0, norm: Some(n), streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
+        blocks,
+        final_norm: n,
+        head: Head {
+            tied: true,
+            softcap: None,
+            scale: 1.0,
+            collapse: Collapse::None,
+            rounding: Rounding::F32,
+            correction: false,
+            vocab_scale: None,
+            masked: None,
+        },
+        mtp: Vec::new(),
+        vision: None,
+        rope: None,
+    };
+    let mut out = finish(&k, desc, &names::MODERNBERT, prefix, roles, 0)?;
+    shapes.insert(out.embed.clone(), vec![vocab, d]);
+    shapes.insert(out.final_norm.clone(), vec![d]);
+    shape_roles(&mut shapes, &out.extra, &[("embed_norm", vec![d])]);
+    out.shapes = shapes;
+    Ok(out)
+}
 
 /// The models a Gemma 4 description reads: Gemma 4's text model, or EmbeddingGemma 2's text encoder (`gemma4_as`).
 #[derive(Clone, Copy, PartialEq, Eq)]

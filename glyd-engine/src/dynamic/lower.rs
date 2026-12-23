@@ -388,6 +388,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     if super::ngpt::is_normalized(d) {
         return super::ngpt::lower(d, eos, max_pos);
     }
+    // (a text encoder of LayerNorms, ModernBERT's: its own too, `dynamic::encoder`)
+    if super::encoder::is_encoder(d) {
+        return super::encoder::lower(d, eos, max_pos);
+    }
     super::split::runs_with(d, super::split::DENSE_RUNS)?;
     let m = &d.desc;
     let what = super::dense::FAMILY;

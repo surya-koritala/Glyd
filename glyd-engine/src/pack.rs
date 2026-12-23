@@ -2166,6 +2166,7 @@ mod tests {
             "beam",
             "nanbeige",
             "dory",
+            "modernbert",
             "inkling",
             "ergo",
             "unlimited-ocr",

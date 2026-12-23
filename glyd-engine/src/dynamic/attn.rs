@@ -1226,6 +1226,10 @@ impl Dyn {
         }
         let mut x = a.args(k, p.d.eps);
         (x.qo, x.out, x.kpos) = (p.slot(Slot::Qo), p.slot(Slot::Att), pos.1);
+        // (a two-sided window: centred on each row's own position, as `attn_read`'s)
+        if a.two_sided {
+            x.qpos = pos.0;
+        }
         if let Some(g) = a.gate {
             x.gate = p.slot(a.src) + (g.off * 2) as u64;
         }

@@ -2015,12 +2015,16 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         spec.set_most(if spec.both_ways { chunk.unwrap_or(window).min(window.saturating_sub(1)) } else { window.saturating_sub(1) });
         let line = match &spec.rank {
             // (a reranker lays out its query and document by its chat template: one with none is refused here, before a request finds it out)
-            Some(_) if chat.is_none() => {
+            Some(r) if chat.is_none() && r.pairs == crate::embed::PairForm::Messages => {
                 return fail(ui, &cannot(format!("{name}, a reranker: its release has no chat template to lay out a query and a document")))
             }
             Some(r) => format!(
-                "A reranker: a query and a document laid out by its chat template, their tokens read {}, pooled by {} and scored by its head ({} label{}, \
+                "A reranker: a query and a document laid out by its {}, their tokens read {}, pooled by {} and scored by its head ({} label{}, \
                  {}), up to {} tokens a pair: POST /v1/rerank, /score or /classify.",
+                match r.pairs {
+                    crate::embed::PairForm::Messages => "chat template",
+                    crate::embed::PairForm::Texts => "tokenizer's pair template",
+                },
                 if spec.both_ways { "both ways" } else { "in order" },
                 spec.pooling.name(),
                 r.labels.len(),
@@ -2030,6 +2034,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
                     crate::embed::Act::Sigmoid => "scores through a sigmoid",
                     crate::embed::Act::Softmax => "scores through a softmax",
                     crate::embed::Act::Tanh => "scores through tanh",
+                    crate::embed::Act::Gelu | crate::embed::Act::GeluTanh => "scores through a GELU",
                 },
                 spec.most()
             ),
@@ -2665,6 +2670,26 @@ fn as_stored(name: &str) -> String {
     format!("{name} at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.")
 }
 
+/// The words of the floats wider than bf16, or of another shape, that a directory's matrices are stored in ("float32", "float16"), where more of their
+/// values are in one than in bf16: what the loader rounds as it reads them.
+fn rounded_from(dir: &Path) -> Option<&'static str> {
+    let ck = glyd_gpu::safetensors::Checkpoint::open(dir).ok()?;
+    let mut n = [0u64; 3];
+    for (_, t) in ck.files.iter().flat_map(|f| f.tensors.iter()).filter(|(_, t)| t.shape.len() > 1) {
+        let at = match t.dtype.as_str() {
+            "F32" => 0,
+            "F16" => 1,
+            _ => 2,
+        };
+        n[at] += t.shape.iter().product::<u64>();
+    }
+    match n {
+        [a, b, c] if a > b && a > c => Some("float32"),
+        [_, b, c] if b > c => Some("float16"),
+        _ => None,
+    }
+}
+
 /// What `run` says of a lossy level read from the release as stored (`level_dir`: a row the packer saves no level of).
 fn packed_as_it_loads(name: &str, layout: Layout) -> String {
     format!(
@@ -2793,6 +2818,8 @@ fn load_lossy(
     // (the directory made ready, as `glyd prepare` makes it: downloaded, packed once)
     let (dir, packed, layout) = level_dir(a, &model, layout_for(&model, layout), &gpu, &gpus, ui)?;
     let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
+    // (an embedding model or a reranker: known before the load, which then readies nothing for a reply, neither drafting nor its first reply timed)
+    embedding_of(&model, &dir, served)?;
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
     // (the directory's config.json parsed once: the plan's, and the report's after the load; with its files' tensors where no builder takes it)
     let c = dir_config(&dir, &name)?;
@@ -2818,10 +2845,13 @@ fn load_lossy(
         (Some(m), None) => Some(format!("every weight is the GGUF file's; {}", crate::gguf::merged_words(m))),
         (None, l) => l,
     };
+    // (a release in 32-bit floats or float16: each matrix is rounded to bf16 as it is read, and what is packed is that)
+    let rounded = rounded_from(&dir).map(|f| format!("every weight is the original's {f} rounded to bf16"));
     let exact = match layout {
         Layout::Tiered if lossy.is_some() => lossy.as_deref().unwrap_or_default(),
         // (a model recognised from its files: its weights are the release's, and nothing more is claimed of what is computed with them)
         Layout::Tiered if c.recognised() => RECOGNISED_WEIGHTS,
+        Layout::Tiered if rounded.is_some() => rounded.as_deref().unwrap_or_default(),
         Layout::Tiered => "lossless: every weight is the original's",
         Layout::Int4H => "the QAT checkpoint's weights bit for bit",
         _ => "not lossless",
@@ -2886,7 +2916,6 @@ fn load_lossy(
     crate::plan::first_use(&mut *e, vocab);
     let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
     let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
-    embedding_of(&model, &dir, served)?;
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
@@ -3405,8 +3434,8 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     if draft.is_none() {
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
         // (no draft model: prompt lookup drafts a reply that runs alone, where the model's state can be gone back in; --no-draft runs without it)
-        // (a draft model of any family where one is named (src/dynamic/draft_model.rs), else prompt lookup)
-        if !a.has("no-draft") {
+        // (a draft model of any family where one is named (src/dynamic/draft_model.rs), else prompt lookup; an embedding model or a reranker writes no reply)
+        if !a.has("no-draft") && crate::runtime::context::Context::current().embedding.get().is_none() {
             let top = crate::dynamic::VERIFY_ROWS - 1;
             let (on, by, k): (Box<dyn crate::draft::Drafter>, String, usize) = match &other {
                 Some(d) => {
@@ -3821,6 +3850,8 @@ fn load_dynamic(
     let adapters = lora_asked(a, served)?;
     let dir = dynamic_dir(a, model, &name, family, hb, ui)?;
     let _ = crate::runtime::context::Context::current().rest.dir.set(dir.clone());
+    // (an embedding model or a reranker: known before the load, as `load`'s is)
+    embedding_of(model, &dir, served)?;
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
     let nl = c.layers().unwrap_or(0);
     let sp = plan.spread.clone().expect("the dynamic route's plan spreads the model");
@@ -3926,7 +3957,6 @@ fn load_dynamic(
         _ => None,
     };
     let chat = Chat::serving(&dir, own, template_file(a)).map_err(cannot)?;
-    embedding_of(model, &dir, served)?;
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();

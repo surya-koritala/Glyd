@@ -814,8 +814,10 @@ and `model.safetensors`: `in_features`, `out_features`, `bias`, `activation_func
 f64 sums; the vector's width is the last one's outputs. Releases read: the plain dense kind (Llama, Mistral, Qwen layouts, and Ministral 3 alone or inside
 Mistral 3's wrapper, its text model alone, where it reads both ways), and EmbeddingGemma 2 (an encoder by its type: every token read
 from every other, its sliding layers' window on both sides of a token, its per-layer inputs, and its projection after the final norm made after the mean
-pooling, before the Normalize module; its text alone). A Pooling module that says `include_prompt: false` leaves an input's first tokens out of the pooling, as many as sentence-transformers leaves out (its prompt's tokens alone, less a special token the tokenizer adds after a text, where it adds one: sentence-transformers' count); a prompt a chat template renders (`/v2/embed`'s `inputs`) is then refused in words. Not read yet: several modes side by side,
-encoders (BERT-style models).
+pooling, before the Normalize module; its text alone). A Pooling module that says `include_prompt: false` leaves an input's first tokens out of the pooling, as many as sentence-transformers leaves out (its prompt's tokens alone, less a special token the tokenizer adds after a text, where it adds one: sentence-transformers' count); a prompt a chat template renders (`/v2/embed`'s `inputs`) is then refused in words. ModernBERT's class is read too (an encoder by its
+type: every token read from every other, its sliding layers' window on both sides of a token, no position past the rotary's), stored in bf16, float16 or
+32-bit floats (the last two rounded to bf16 as they are read); its text is tokenized whole up to the model's own length, whatever truncation its
+tokenizer.json was saved with. Not read yet: several modes side by side, and encoders of the older BERT class (learned positions, a norm after each block).
 
 - `/v1/embeddings`: `input` a string, a list of strings, a list of token ids or a list of such lists; `encoding_format` `float` (the default) or `base64`
   (each vector's little-endian f32 bytes); `dimensions` where the release says its vector may be cut (`matryoshka_dimensions` or `is_matryoshka` in
@@ -853,9 +855,13 @@ softmax for more, as sentence-transformers and vLLM take them) unless a request 
 where its Transformer module takes messages (`sentence_bert_config.json`'s `message` modality), a `query` message and a `document` message are rendered by
 the release's chat template and tokenized with no special tokens added, as its transformers recipe does; the pair is one input, read in one pass where the
 model reads both ways, pooled, and scored on the host in f32. Releases read: the layouts of Embeddings above, Ministral 3 inside Mistral 3's wrapper among
-them (its vision tower, its projector and the class's own copy of the score head are left unread: the head is the Dense module's). Not read yet: a
-CrossEncoder whose pairs are its tokenizer's two texts (BERT-style), one whose head is the checkpoint's own (a sequence-classification Transformer module
-alone), images in a query or a document.
+them (its vision tower, its projector and the class's own copy of the score head are left unread: the head is the Dense module's). A
+release with no `message` modality takes its tokenizer's two texts: the query and the document in the tokenizer's own template for a pair, special tokens
+and all; cut (`truncate`), the longer of the two loses its last tokens first. A score head that is the checkpoint's own is read where the config's class is a
+`*ForSequenceClassification` and no module says a pooling: ModernBERT's (`head.dense`, its activation, `head.norm` and `classifier`, after the pooling
+`classifier_pooling` says), and any other's one matrix (`score.weight`) on the last token, as transformers scores it. Its activation is the one the
+release's sentence-transformers files say, else config.json's `sentence_transformers.activation_fn`, else a sigmoid for one label and a softmax for more. Not
+read yet: images in a query or a document.
 
 - Reranking (`/v1/rerank`, `/rerank`, `/v2/rerank`, `/reranking`, `/v1/reranking`; the shape by the key that carries the documents, as llama.cpp's server
   reads it): Jina's and Cohere's (`query`, `documents`; a text is a string or `{"text": ...}`) answered `{"id", "object": "list", "model", "usage":

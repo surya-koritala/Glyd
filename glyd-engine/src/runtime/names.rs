@@ -53,6 +53,18 @@ impl Convention {
 
 const TOWERS: &[&str] = &["model.visual.", "mtp."];
 
+/// ModernBERT's: its embedding under `embeddings.` with a norm of its own, its final norm `final_norm`; its heads (a classifier's, a masked token's), which
+/// the embedding path reads (src/embed.rs `Spec::read`), not the description.
+pub const MODERNBERT: Convention = Convention {
+    name: "ModernBERT",
+    layers: "{p}layers.",
+    embed: "{p}embeddings.tok_embeddings.weight",
+    final_norm: "{p}final_norm.weight",
+    head: "",
+    extra: &[("embed_norm", "embeddings.norm.weight")],
+    unread: &["head.", "classifier.", "decoder."],
+};
+
 /// Hugging Face's Llama-style names (the plain dense decoders', and the base of Qwen3.5's, Gemma 4's, GLM's and Muse's).
 pub const HF: Convention = Convention {
     name: "Hugging Face (Llama-style)",
