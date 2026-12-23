@@ -327,6 +327,57 @@ const GRANITE_SINKS: Names = &[("blk.{L}.attn_sinks.weight", "model.layers.{L}.s
 /// The experts' gating functions by llama.cpp's numbers of them.
 pub(crate) const GATING: &[(u64, &str)] = &[(1, "softmax"), (2, "sigmoid")];
 
+/// Hy4's keys: DeepSeek's latent attention's (as GLM-5.3's row reads them), the routed experts' clamp and the residual streams'.
+const HY4_KEYS: Keys = &[
+    ("num_attention_heads", Get::U("attention.head_count")),
+    ("num_key_value_heads", Get::U("attention.head_count")),
+    ("qk_rope_head_dim", Get::U("rope.dimension_count")),
+    ("qk_nope_head_dim", Get::Less("attention.key_length_mla", "rope.dimension_count")),
+    ("qk_head_dim", Get::U("attention.key_length_mla")),
+    ("v_head_dim", Get::U("attention.value_length_mla")),
+    ("rope_parameters.rope_type", Get::Lit("\"default\"")),
+    ("rope_parameters.rope_theta", Get::F("rope.freq_base")),
+    // (the vision-language release's files say the sections of its images' positions; a text token's rotary is the plain one)
+    ("rope_parameters.mrope_section", Get::Three("rope.dimension_sections")),
+    ("index_n_heads", Get::U("attention.indexer.head_count")),
+    ("index_head_dim", Get::U("attention.indexer.key_length")),
+    ("index_topk", Get::U("attention.indexer.top_k")),
+    ("layer_types", Get::Each("\"deepseek_sparse_attention\"")),
+    ("n_routed_experts", Get::U("expert_count")),
+    ("norm_topk_prob", Get::Flag("expert_weights_norm")),
+    ("swiglu_limit", Get::FirstF("swiglu_clamp_exp")),
+    ("hc_mult", Get::U("hyper_connection.count")),
+    ("hc_eps", Get::F("hyper_connection.epsilon")),
+    ("hc_magnitude", Get::F("hyper_connection.magnitude")),
+    ("enable_ihc", Get::Lit("true")),
+    ("learnable_sink", Get::Lit("true")),
+    ("gated_mla", Get::Lit("true")),
+    ("use_mla", Get::Lit("true")),
+    ("use_dsa", Get::Lit("true")),
+    ("hidden_act", Get::Lit("\"silu\"")),
+];
+
+/// Hy4's tensors: kv_b in its two parts, the experts' one stack of gate and up in its two, and the names of its sinks, output gate and residual
+/// streams' mixes.
+const HY4_TENSORS: Names = &[
+    ("blk.{L}.attn_k_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: &["qk_nope_head_dim"], turned: true }]),
+    ("blk.{L}.attn_v_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: &["v_head_dim"], turned: false }]),
+    ("blk.{L}.attn_sinks.weight", "model.layers.{L}.self_attn.learnable_sink_param", &[]),
+    ("blk.{L}.attn_gate.weight", "model.layers.{L}.self_attn.linear_gate.weight", &[]),
+    ("blk.{L}.hc_attn_fn.weight", "model.layers.{L}.hc_attn_layer.hc_pre.hc_fn", &[]),
+    ("blk.{L}.hc_attn_base.weight", "model.layers.{L}.hc_attn_layer.hc_pre.hc_base", &[]),
+    ("blk.{L}.hc_attn_scale.weight", "model.layers.{L}.hc_attn_layer.hc_pre.hc_scale", &[]),
+    ("blk.{L}.hc_ffn_fn.weight", "model.layers.{L}.hc_mlp_layer.hc_pre.hc_fn", &[]),
+    ("blk.{L}.hc_ffn_base.weight", "model.layers.{L}.hc_mlp_layer.hc_pre.hc_base", &[]),
+    ("blk.{L}.hc_ffn_scale.weight", "model.layers.{L}.hc_mlp_layer.hc_pre.hc_scale", &[]),
+    ("output_hc_fn.weight", "model.hc_head.hc_head_fn", &[]),
+    ("output_hc_base.weight", "model.hc_head.hc_head_base", &[]),
+    ("output_hc_scale.weight", "model.hc_head.hc_head_scale", &[]),
+    ("blk.{L}.ffn_gate_exps.weight", "model.layers.{L}.mlp.experts.gate_up_proj", &[Op::Join { rows: &["moe_intermediate_size"], turned: false }]),
+    ("blk.{L}.ffn_up_exps.weight", "model.layers.{L}.mlp.experts.gate_up_proj", &[Op::Join { rows: &["moe_intermediate_size"], turned: false }]),
+    ("blk.{L}.ffn_down_exps.weight", "model.layers.{L}.mlp.experts.down_proj", &[]),
+];
+
 /// The families whose GGUF form the engine reads.
 /// AliceAI's keys: the Kimi delta attention's heads (`ssm.*`, `kda.head_dim`), the gated attention's, the experts', the depth mix's groups
 /// (`attn_res.block_size`); its draft layer, which the converter counts with the layers, counted apart.
@@ -1083,6 +1134,38 @@ pub const ROWS: &[Row] = &[
         floats: &[],
         merged: "",
     },
+    // Hy4 (`hy_v4`, llama.cpp's converter; `hyv4`, the name the maker's own converter gives the same form: the Hy4 preview's files hold the same tensors
+    // and keys but the list of the layers with an indexer of their own, `attention.indexer.is_full` there): DeepSeek's latent attention with a sink a head
+    // and an output gate, on hyper-connected streams, an indexer at the layers the file lists. The converter stores kv_b as GLM-5.3's row reads it, the
+    // experts' gate and up products apart (the release's one stack, the gate's rows first), and writes nothing of the draft layers, which it drops.
+    Row {
+        archs: &["hy_v4"],
+        when: None,
+        family: "Hy4",
+        architecture: "HYV4ForCausalLM",
+        model_type: "hy_v4",
+        keys: &[HY4_KEYS, &[("indexer_types", Get::Kinds("attention.indexer.types", "full", "shared"))]],
+        splits: &[],
+        tensors: &[HY4_TENSORS],
+        refuse: &[],
+        ints: &[],
+        floats: &[],
+        merged: "",
+    },
+    Row {
+        archs: &["hyv4"],
+        when: None,
+        family: "Hy4",
+        architecture: "HYV4ForCausalLM",
+        model_type: "hy_v4",
+        keys: &[HY4_KEYS, &[("indexer_types", Get::Kinds("attention.indexer.is_full", "full", "shared"))]],
+        splits: &[],
+        tensors: &[HY4_TENSORS],
+        refuse: &[],
+        ints: &[],
+        floats: &[],
+        merged: "",
+    },
     // Ergo (`ergo`, llama.cpp's converter; the Hub's files of the family are of this form): the release's names but for the parts the converter folds.
     // It folds each residual gate into its block: the norm after the block stored as its weight times sigmoid(s), and the residual's factor
     // sqrt(1 - sigmoid(s)^2) stored beside it (`attn_resid_scale`, `ffn_resid_scale`), from which the release's gate s and norm cannot be had back
@@ -1668,15 +1751,10 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
         "MiMo",
         "the converter writes neither the routed experts' scaling factor nor whether their weights are renormalized, which its description reads",
     ),
-    // (families the engine runs whose GGUF form the table does not map yet: each said by name, not as an architecture of no family)
     (
-        &["hy_v4", "hyv4", "hy_v4_flash"],
-        "Hy4",
-        "its GGUF form is not mapped yet: the latent attention's kv_b stored as two products, the residual streams' mixing (hc fn, base and scale), the \
-         indexer and its compressor at the layers the file lists, the experts' gate and up stored apart, and Hy4 Flash's n-gram memory (its tables, \
-         token map and hash constants as metadata); the Hub's hyv4 files are written by the maker's own converter, and hy_v4_flash is not an \
-         architecture of the llama.cpp converter this reading follows, so what either changes is said by no source at hand; the Hub's hy_v4 \
-         files are of Hy4's vision-language release (`hy_v4_vl`), whose text model's config the engine does not describe yet",
+        &["hy_v4_flash"],
+        "Hy4 Flash",
+        "the converter stores each n-gram layer's query and key norms as their product, one tensor for two, which cannot be split back",
     ),
     // (a recent family the engine does not run, whose GGUF form is on the Hub: said by name)
     (
@@ -3244,7 +3322,7 @@ mod tests {
             || name.contains("ffn_gate_inp")
             || name.contains("ssm_conv1d")
             || name.contains(".indexer.")
-            || name.contains(".hc_")
+            || name.contains("hc_")
             || name.contains(".attn_vha")
             // (Inkling 2's: the converter keeps its convolutions, clips, depth mix's and loop's tensors in f32)
             || name.ends_with("_conv.weight")
@@ -4510,6 +4588,12 @@ mod tests {
     /// `a_recorded_gguf_is_its_release`, the release's config first changed by `change` where the file says another value of a key (and the run follows
     /// the file).
     fn a_recorded_gguf_is_its_release_but(gguf: &str, release: &str, family: &str, change: &dyn Fn(&mut Value)) {
+        a_recorded_gguf_is_its_release_less(gguf, release, family, change, &|_| false);
+    }
+
+    /// `a_recorded_gguf_is_its_release_but`, the release's tensors that `left` names not in the file (its draft layers, its vision tower), as the
+    /// converter leaves them.
+    fn a_recorded_gguf_is_its_release_less(gguf: &str, release: &str, family: &str, change: &dyn Fn(&mut Value), left: &dyn Fn(&str) -> bool) {
         let (g, record) = recorded_gguf_with(gguf);
         let (row, mine, outs) = crate::gguf::read(&g, &|t| Gguf::recorded_values(&record, &t.name)).unwrap_or_else(|e| panic!("{gguf}: {}", e.what));
         assert_eq!(row.family, family, "{gguf}");
@@ -4527,7 +4611,9 @@ mod tests {
         );
         let release = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
         let of = |t: &crate::sizes::Table| t.rows.iter().map(|r| (r.name.clone(), r.shape.clone())).collect::<BTreeMap<_, _>>();
-        assert_eq!(of(&crate::sizes::Table::from_gguf(&outs)), of(&release), "{gguf}: the tensors");
+        let mut want = of(&release);
+        want.retain(|n, _| !left(n));
+        assert_eq!(of(&crate::sizes::Table::from_gguf(&outs)), want, "{gguf}: the tensors");
     }
 
     /// A released GGUF in a converter's merged form (`Row::merged`), its recorded header read by its family's row, against the recorded header of the
@@ -4772,13 +4858,12 @@ mod tests {
         assert_eq!(got, want, "the tensors");
     }
 
-    /// The real GGUF headers of recent families the engine does not read from GGUF (tests/fixtures/gguf/refused: Hy4 Flash's and the Hy4 preview's,
-    /// MiniCPM5's mixture of experts'): each parses and is described, and is refused with its family named and what is missing.
+    /// The real GGUF headers of recent families the engine does not read from GGUF (tests/fixtures/gguf/refused: Hy4 Flash's, MiniCPM5's
+    /// mixture of experts'): each parses and is described, and is refused with its family named and what is missing.
     #[test]
     fn released_ggufs_of_families_not_read_are_refused_by_name() {
         for (name, arch, family, what) in [
-            ("Hy4-flash-Q4_K_M", "hy_v4_flash", "Hy4", "n-gram memory"),
-            ("Hy4-preview-Q4_K_M", "hyv4", "Hy4", "kv_b stored as two products"),
+            ("Hy4-flash-Q4_K_M", "hy_v4_flash", "Hy4 Flash", "query and key norms as their product"),
             ("MiniCPM5-15B-A2.5B-Q4_K_M", "minicpm5_moe", "MiniCPM5's mixture of experts", "does not run this family"),
         ] {
             let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/gguf/refused/{name}.json"));
@@ -5015,7 +5100,9 @@ mod tests {
             let (_, info) = ck.get(n).unwrap();
             assert_eq!(info.shape, t.shape, "{n}");
             let (_, got) = crate::formats::tensor(&ck, n).unwrap();
-            if t.shape.len() >= 2 && !n.ends_with("mlp.gate.weight") && !n.contains(".indexer.") && t.shape.last().is_some_and(|c| c % 32 == 0) {
+            // (the router, an indexer and the residual streams' mixes stay in f32: `stored_type`)
+            let kept = n.ends_with("mlp.gate.weight") || n.contains(".indexer.") || n.contains("hc_");
+            if t.shape.len() >= 2 && !kept && t.shape.last().is_some_and(|c| c % 32 == 0) {
                 decoded += 1;
                 assert!(got.iter().zip(&t.v).all(|(g, x)| *g == f32::from(q8(*x)) / 256.0), "{n}: not the values its blocks decode to");
             } else {
@@ -5063,6 +5150,37 @@ mod tests {
         drafted["norm_topk_prob"] = false.into();
         round_trip("glm-dsa", drafted, &["e_score_correction_bias"], &[], false);
         assert!(quantized_round_trip("glm-dsa", &cfg) > 0);
+    }
+
+    /// Hy4's GGUF, in llama.cpp's converter's name (`hy_v4`) and in the maker's own (`hyv4`, whose list of the layers with an indexer has another key):
+    /// kv_b and the experts' stack of gate and up joined back, the sinks, the output gate and the residual streams' mixes under the release's names, to
+    /// the bit; and quantized (the parts decoded, then joined).
+    #[test]
+    fn a_hy4_gguf_is_its_release() {
+        let m: Value = serde_json::from_str(include_str!("../tests/fixtures/hy4_tiny_manifest.json")).unwrap();
+        let mut cfg: Value = serde_json::from_str(m["config"].as_str().unwrap()).unwrap();
+        // (the converter drops the draft layers and says none)
+        cfg["num_nextn_predict_layers"] = 0.into();
+        let wide = ["e_score_correction_bias", "learnable_sink_param", "hc_fn", "hc_base", "hc_scale", "hc_head_fn", "hc_head_base", "hc_head_scale"];
+        for arch in ["hy_v4", "hyv4"] {
+            round_trip(arch, cfg.clone(), &wide, &[], false);
+            assert!(quantized_round_trip(arch, &cfg) > 0);
+        }
+    }
+
+    /// Hy4's released GGUFs (the maker's: AngelSlim/Hy4-preview-GGUF, Q4_K_M, `hyv4`, and AngelSlim/Hy4-GGUF, STQ1_0, `hy_v4`), against their releases'
+    /// headers: each the release's text model without its draft layers, which neither file holds; the second release's vision tower is a file of its own,
+    /// and its text model's config the one its wrapper holds.
+    #[test]
+    fn the_released_hy4_ggufs_are_their_releases() {
+        let left = |n: &str| ["model.mtp_layers.", "model.dfly_layers.", "vit."].iter().any(|p| n.starts_with(p));
+        a_recorded_gguf_is_its_release_less("Hy4-preview-Q4_K_M", "Hy4-preview", "Hy4", &|_| {}, &left);
+        let text = |cfg: &mut Value| {
+            *cfg = cfg["text_config"].clone();
+            cfg["architectures"] = serde_json::json!(["HYV4ForCausalLM"]);
+            cfg["model_type"] = "hy_v4".into();
+        };
+        a_recorded_gguf_is_its_release_less("Hy4-STQ1_0", "Hy4", "Hy4", &text, &left);
     }
 
     /// A.X-K2's GGUF (`axk2`): the one product of the queries and their output gate, which the release holds by blocks (a head's query rows read the

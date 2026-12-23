@@ -746,7 +746,7 @@ pub static GGUF: [GgufForms; 38] = [
     gguf("MiMo", &[], &["mimo2"]),
     gguf("MiniMax", &["minimax-m3"], &[]),
     gguf("ERNIE", &["ernie5_5"], &[]),
-    gguf("Hunyuan", &[], &["hy_v4", "hyv4", "hy_v4_flash"]),
+    gguf("Hunyuan", &["hy_v4", "hyv4"], &["hy_v4_flash"]),
     gguf("Ling", &["bailingmoe3"], &[]),
     gguf("Flint", &["flint"], &[]),
     gguf("Cosmos", &[], &[]),
