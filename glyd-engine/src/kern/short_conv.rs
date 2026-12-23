@@ -4,6 +4,7 @@
 
 use crate::dev::Dev;
 use crate::ffi::{Result, Stream};
+use crate::kern::causal_conv::conv_runs;
 use crate::launch;
 
 /// The kernels' limit (kernels/short_conv.cu compiles it in, SC_TAPS): the most taps a channel.
@@ -110,14 +111,15 @@ impl KernShortConv {
         launch!(self.clip, [n, heads, 1], [dim.div_ceil(32) * 32, 1, 1], s; x, xs, w, heads as i32, dim as i32, t)
     }
 
-    /// The gated convolution of `n` rows of one sequence, one after another: x [n, xs] the input product's rows (B, C and x, `c` columns each), w bf16 [c, taps],
+    /// The gated convolution of `n` rows of one sequence, cut into runs (`conv_runs`): x [n, xs] the input product's rows (B, C and x, `c` columns each), w bf16 [c, taps],
     /// the fp32 state [c, taps - 1] read and left holding the last `taps` - 1 values of u = B x; y [n, c] = C conv(u).
     ///
     /// # Safety
     /// Live device buffers of the sizes the kernels read and write (their comments in kernels/short_conv.cu).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn conv(&self, s: Stream, x: u64, xs: i32, w: u64, st: u64, y: u64, n: i32, c: i32, taps: i32) -> Result<()> {
-        launch!(self.conv, [(c as u32).div_ceil(256), 1, 1], [256, 1, 1], s; x, xs, w, st, y, n, c, taps)
+        let (runs, cut) = conv_runs(n, taps);
+        launch!(self.conv, [(c as u32).div_ceil(256), runs, 1], [256, 1, 1], s; x, xs, w, st, y, n, c, taps, cut)
     }
 
     /// `conv` of `rows` sequences' rows, a token each: row r's state at the address `sts` holds at entry r ss (0: a padding row, its output zeroed).

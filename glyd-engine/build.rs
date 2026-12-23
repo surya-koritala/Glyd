@@ -177,6 +177,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/steps.h");
     println!("cargo:rerun-if-changed=kernels/tp.cu");
     println!("cargo:rerun-if-changed=kernels/gemm_idx.h");
+    println!("cargo:rerun-if-changed=kernels/causal_conv.h");
     println!("cargo:rerun-if-changed=../gpu/hip.h");
     println!("cargo:rerun-if-changed=../gpu/warp_emu.h");
     println!("cargo:rerun-if-changed=../gpu/glyd_gpu_kernels.h");

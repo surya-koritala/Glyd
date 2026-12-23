@@ -1001,43 +1001,6 @@ extern "C" __global__ void __launch_bounds__(256) qx_ds_pick(const float* iq, co
     }
 }
 
-// conv_silu (qwen35.cu) for a prompt chunk with a thread a channel and QX_CT of the rows (grid (ceil(C / 256), ceil(n / QX_CT))), the same arithmetic for each output: conv_silu's single pass over the rows with a
-// thread a channel had 40 blocks for Qwen's 10,240 channels. The state st [3, C] (the inputs before the chunk, the oldest first) is only read here; qx_conv_state moves it on after.
-#define QX_CT 16
-extern "C" __global__ void qx_conv_tok(const bf16* x, int xs, const bf16* w, const bf16* st, bf16* y, int n, int C) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x, t0 = blockIdx.y * QX_CT;
-    if (c >= C) return;
-    const float w0 = b2f(w[c * 4]), w1 = b2f(w[c * 4 + 1]), w2 = b2f(w[c * 4 + 2]), w3 = b2f(w[c * 4 + 3]);
-    auto in = [&](int t) { return t >= 0 ? b2f(x[(size_t)t * xs + c]) : b2f(st[(3 + t) * C + c]); };
-    float s0 = in(t0 - 3), s1 = in(t0 - 2), s2 = in(t0 - 1);
-    const int t1 = min(n, t0 + QX_CT);
-    for (int t = t0; t < t1; t++) {
-        const float xv = b2f(x[(size_t)t * xs + c]);
-        float acc = __fmul_rn(w0, s0);
-        acc = __fadd_rn(acc, __fmul_rn(w1, s1));
-        acc = __fadd_rn(acc, __fmul_rn(w2, s2));
-        acc = __fadd_rn(acc, __fmul_rn(w3, xv));
-        y[(size_t)t * C + c] = f2b(acc / (1.f + expf(-acc)));
-        s0 = s1;
-        s1 = s2;
-        s2 = xv;
-    }
-}
-
-// The convolution's state after n rows: their last three inputs (the state's own before them where n < 3), a thread a channel.
-extern "C" __global__ void qx_conv_state(const bf16* x, int xs, bf16* st, int n, int C) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    bf16 v[3];
-#pragma unroll
-    for (int i = 0; i < 3; i++) {
-        const int t = n - 3 + i;
-        v[i] = t >= 0 ? x[(size_t)t * xs + c] : st[(3 + t) * C + c];
-    }
-#pragma unroll
-    for (int i = 0; i < 3; i++) st[i * C + c] = v[i];
-}
-
 // The indexer's scores of a prompt chunk on the tensor cores: scores [n, pmax] fp32, s[i][p] = the sum over the 4 heads h of relu(scale iq[i][h] . pk[p]) (the heads' weights are 1) for each pool p < P_i = (pos[i] + 1) / 4,
 // iq [n, 4, 128] and pk [pools, 128] bf16; nothing for the rows with P_i <= ksel (they attend to every token: glm_select reads no scores of theirs). glm_idx_score's arithmetic, the products summed in another order
 // (fp32). A block 16 rows (64 rows of A: a row's 4 heads in turn) by 128 pools, both whole in shared memory (K = 128); 4 warps, each the 16 A-rows of 4 rows by the 128 pools; a row's heads are the accumulators' rows
