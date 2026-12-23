@@ -85,7 +85,7 @@ same completion, chat and streamed requests answered 200 by both with the older'
 
 ## Release day
 
-1. The version: `cargo xtask bump-version X.Y.Z` (the four Cargo.toml and their Cargo.lock entries, both installers' pins, CHANGELOG's
+1. The version: `cargo xtask bump-version X.Y.Z` (the four Cargo.toml and their Cargo.lock entries, both installers' pins, the Helm chart's `appVersion`, CHANGELOG's
    heading with the `changelog.d/` entries under it). Pull request to main, CI green, merged.
 2. CI's full run on the merge commit, which no later push stops: `gh workflow run ci.yml --ref main -f commit=<the merge commit>`.
 3. When it has passed: `scripts/release.sh tag X.Y.Z notes.md` (`scripts/release_ready.sh X.Y.Z <the merge commit>` must say READY;
