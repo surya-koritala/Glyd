@@ -14195,8 +14195,8 @@ fn replies_digest(tokens: &[Vec<u32>], logits: &[Vec<u32>]) -> String {
 /// bits: `roundcheck` measures the logits); their tokens and sample logits are printed as one digest, which runs held to the same bits compare (GLYD_TABLES=gpu against
 /// host). The round is one step of the rows that decode and the prompts' chunks unless GLYD_ENGINE_ONE_STEP=0, and some step must then have held both.
 /// Then the prompts at once twice more, with no graph at all (every pass eager) and with every graph on and every pass that is no whole graph's in pieces
-/// (src/dynamic/pieces.rs): the replies the same token for token and each sample's logit to the bit, and where pieces can run, some pass replayed them. With
-/// GLYD_ENGINE_OVERLAP=1, where steps are launched ahead, the prompts at once launched ahead and not: the same tokens and logits. With `--places` every run (each reference, alone,
+/// (src/dynamic/pieces.rs): the replies the same token for token and each sample's logit to the bit, and where pieces can run, some pass replayed them. Where
+/// steps are launched ahead (not with GLYD_ENGINE_OVERLAP=0), the prompts at once launched ahead and not: the same tokens and logits. With `--places` every run (each reference, alone,
 /// at once, each side of each comparison) begins from the expert cache's cold state with its planner's times held (`ExpertStore::cold`, `hold_costs`), so two runs of the
 /// same calls find the same experts in places and plan alike, in every mode. Where the engine computes experts on the host (`host_experts`: a cache whose mode gives the
 /// host pairs, the codebook cache), at once is not alone's calls (the host's share of a call turns on what shares it and on the places' state, and the host sums a pair in
@@ -14884,12 +14884,11 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     // sequence a step. A step of one row replays its sequence's own graph)
     let (replays, late, eager, top, ones) =
         (e.rows_replays.get(), e.rows_late.get(), e.rows_eager.get(), e.rows_graph_top(), e.one_replays.get() - ones_before);
-    // (steps launched ahead, GLYD_ENGINE_OVERLAP=1, run as passes of parts: no graph of rows and no pieces there yet)
     let ahead = crate::sched::ModelStep::overlaps(&e);
     if crate::sched::overlap_asked() {
-        println!("steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): {}", if ahead { "yes" } else { "no, this model's steps land first" });
+        println!("steps launched before the step before lands: {}", if ahead { "yes" } else { "no, this model's steps land first" });
     }
-    let graphs = e.rows_graphs() && !(one_a_pass && !e.rows_exact()) && !ahead;
+    let graphs = e.rows_graphs() && !(one_a_pass && !e.rows_exact());
     // (where the engine computes experts on the host the runs above recorded every row's logits and traced the routers' choices, for the kind's bound (`recording_rows`), and a
     // traced pass runs eager (`Dyn::tracing`): no step of theirs replays a graph, so the run of graphs on below is the one counted)
     let traced = host;
@@ -14921,7 +14920,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         println!("FAIL {} graphs of decode steps of several rows could not be captured (such steps then ran eager)", e.rows_lost.get());
         fails += 1;
     }
-    if !traced && e.graphs_taken() && !ahead && steps[1] > 0 && ones == 0 {
+    if !traced && e.graphs_taken() && steps[1] > 0 && ones == 0 {
         println!("FAIL no decode step of one row replayed its sequence's graph");
         fails += 1;
     }
@@ -14960,7 +14959,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (pieces are of a full pass's rows, a step's chunk's: prompts that fit one chunk together make one pass of prompt tokens at most, which need take none (one-token
         // prompts are rows that decode: their pass is the decode steps' graph))
         let no_full = prompts.iter().map(Vec::len).sum::<usize>() <= chunk;
-        let ok = same_t == prompts.len() && same_l == prompts.len() && (played > 0 || !pieces_on || ahead || no_full);
+        let ok = same_t == prompts.len() && same_l == prompts.len() && (played > 0 || !pieces_on || no_full);
         println!(
             "{} graphs on against off: {same_t} of {} replies at once the eager passes', token for token, {same_l} logit for logit; {played} passes replayed their pieces, \
              {rows_played} decode steps their graph{}",
@@ -14991,13 +14990,13 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                 println!("FAIL {eager_on} decode steps of several rows ran eager in the run of graphs on, where the graphs of up to {top} rows hold them");
                 fails += 1;
             }
-            if e.graphs_taken() && !ahead && one_steps_on > 0 && ones_on == 0 {
+            if e.graphs_taken() && one_steps_on > 0 && ones_on == 0 {
                 println!("FAIL no decode step of one row replayed its sequence's graph in the run of graphs on");
                 fails += 1;
             }
         }
     }
-    // (launched ahead against not, GLYD_ENGINE_OVERLAP=1: the same steps, each landed before the next is launched in the second run)
+    // (launched ahead against not: the same steps, each landed before the next is launched in the second run)
     if ahead && !squeezed {
         let (on, off) = (run(&mut e, true)?, run(&mut e, false)?);
         let (same_t, same_l) = same(&on, &off);

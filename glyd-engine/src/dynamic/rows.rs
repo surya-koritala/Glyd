@@ -81,6 +81,24 @@ impl RowTabs {
     pub(super) fn write(&self, pos: &[i32], slots: &[i32], states: &[u64]) -> Result<()> {
         self.meta.write(0, &meta_bytes(self.pcap, self.rows, pos, slots, states))
     }
+
+    /// The bytes `meta` holds, and so a lane's room for them.
+    fn meta_room(&self) -> usize {
+        meta_states(self.pcap, self.rows) + 8 * self.rows * self.nst
+    }
+
+    /// `write`, queued on `s` from the pinned `room` (`meta_room` bytes of it): after the steps launched before, which read what is there.
+    ///
+    /// # Safety
+    /// Nothing queued reads `room`, and it is not written again until the copy has run.
+    unsafe fn write_queued(&self, room: &crate::dev::Pinned, pos: &[i32], slots: &[i32], states: &[u64], s: crate::ffi::Stream) -> Result<()> {
+        let b = meta_bytes(self.pcap, self.rows, pos, slots, states);
+        if b.len() > room.bytes || b.len() > self.meta.bytes {
+            return err(format!("a step's metadata of {} bytes, where the lane holds {} and the GPU {}", b.len(), room.bytes, self.meta.bytes));
+        }
+        std::ptr::copy_nonoverlapping(b.as_ptr(), room.ptr as *mut u8, b.len());
+        crate::dev::copy_h2d_async(self.meta.ptr, room.ptr as *const _, b.len(), s)
+    }
 }
 
 /// The byte where `RowTabs::meta`'s state table begins: after `pcap` positions and `rows` slots, at 8 bytes.
@@ -265,6 +283,10 @@ pub(super) struct Lanes {
 struct Lane {
     /// Positions (int32 a row), then the ids' sources (int32 a row: a token, or -1 - the head row of the step before), a chunk's rows of each.
     ins: crate::dev::Pinned,
+    /// The step's positions, slots and state table where its rows are read through the tables (`RowTabs::meta`).
+    meta: crate::dev::Pinned,
+    /// The graph of rows the step replayed (`Dyn::rgraphs`), where it did.
+    rgraph: Option<usize>,
     /// The head rows' tokens (int32) and largest logits (f32).
     outs: crate::dev::Pinned,
     /// The block tables as this step's inputs have them ([slot][group][entry], int32), from which the entries a step changed are copied.
@@ -293,12 +315,15 @@ struct Lane {
 }
 
 impl Lanes {
-    /// Room for steps of up to `chunk` rows and `head` sampled rows, with tables of `tab_words` entries in all and `status_words` of the 12-bit pages' status.
-    fn new(chunk: usize, head: usize, tab_words: usize, status_words: usize) -> Result<Lanes> {
+    /// Room for steps of up to `chunk` rows and `head` sampled rows, with tables of `tab_words` entries in all, `meta` bytes of the rows' metadata (`RowTabs::meta_room`) and
+    /// `status_words` of the 12-bit pages' status.
+    fn new(chunk: usize, head: usize, tab_words: usize, meta: usize, status_words: usize) -> Result<Lanes> {
         let lane = (0..LANES)
             .map(|_| {
                 Ok(Lane {
                     ins: crate::dev::Pinned::new(8 * chunk)?,
+                    meta: crate::dev::Pinned::new(meta)?,
+                    rgraph: None,
                     outs: crate::dev::Pinned::new(8 * head)?,
                     tabs: crate::dev::Pinned::new(4 * tab_words)?,
                     done: crate::dev::Ev::untimed()?,
@@ -2780,7 +2805,10 @@ impl Dyn {
         // (not a model whose attention's window keeps the prompt: its masks are made of what the host holds of each row's sequence when a step is launched,
         // one step after another)
         // (nor a model served with adapters: a pass's rows' adapters are written as it begins, `lora_rows`, which a launched step's own lookup does not do)
-        if !crate::sched::overlap_forced()
+        // (nor, unless asked for outright, beside a profile of each operation: a graph's replay writes the times of the replay before it over; nor a model with a draft model,
+        // each of whose steps is a round of its own)
+        if !crate::sched::overlap_asked()
+            || (!crate::sched::overlap_forced() && (super::prof::on() || self.draft.is_some()))
             || self.lora.is_some()
             || exact()
             || super::keeps_prompt(&self.big.d)
@@ -2797,7 +2825,8 @@ impl Dyn {
         }
         let tab_words = self.paged.as_ref().map_or(0, |pg| self.seqs.len() * pg.pages.groups() * self.ctx.div_ceil(BLOCK));
         let status_words = self.lossless.as_ref().map_or(0, |lx| lx.status.len() * super::kvpages::VOID_WORDS);
-        let lanes = Lanes::new(self.chunk, self.head_room(), tab_words, status_words)?;
+        let meta = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, RowTabs::meta_room);
+        let lanes = Lanes::new(self.chunk, self.head_room(), tab_words, meta, status_words)?;
         lanes.ids.write(0, &[0i64])?;
         // SAFETY: the embedding's pack; ids holds one id (0, a row of it), the scratch room a chunk's rows of the hidden width.
         let ok = unsafe { self.lib.rows(&e, lanes.ids.ptr, 1, self.big.slot(super::Slot::X), self.dev.stream) }.is_ok() && self.dev.sync().is_ok();
@@ -2889,6 +2918,20 @@ impl Dyn {
             self.select(rows[0].pages[0] as usize)?;
         }
         let graph = one && self.graph.is_some() && !self.verifying.get();
+        // (the pass's rows as `pass` has them: the leading rows of one token a sequence, which take one launch a layer through the rows' tables, and a step of nothing else
+        // the graph of its padded rows)
+        let room = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
+        let lead = if graph { 0 } else { (rows.len() + jobs.iter().take_while(|j| j.tokens.len() == 1).count()).min(room) };
+        let decode = !graph && lead == rows.len() + jobs.len() && asked == lead;
+        let bucket = if decode { self.rows_bucket(n) } else { None };
+        if decode && n > 1 && bucket.is_none() {
+            self.rows_eager.set(self.rows_eager.get() + 1);
+        }
+        // (a graph's padding rows: position -1, no key read or written, any token)
+        let wide = bucket.unwrap_or(n);
+        pos.resize(wide, -1);
+        src.resize(wide, 0);
+        ropes.resize(wide, (0, -1));
         let (s, chunk) = (self.dev.stream, self.chunk);
         let lanes = self.lanes.as_mut().expect("lanes");
         if lanes.out >= LANES - 1 {
@@ -2896,22 +2939,28 @@ impl Dyn {
         }
         let k = lanes.next;
         let (ids, src_dev, ins) = (lanes.ids.ptr, lanes.src.ptr, lanes.lane[k].ins.ptr as *mut i32);
-        // SAFETY: the lane's pinned room holds a chunk's positions, then a chunk's sources (n <= chunk); it was last read by copies three steps ago, finished since.
+        if wide > chunk {
+            return err(format!("a step of {n} rows padded to {wide}, where a pass holds {chunk}"));
+        }
+        // SAFETY: the lane's pinned room holds a chunk's positions, then a chunk's sources (wide <= chunk); it was last read by copies three steps ago, finished since.
         unsafe {
-            std::ptr::copy_nonoverlapping(pos.as_ptr(), ins, n);
-            std::ptr::copy_nonoverlapping(src.as_ptr(), ins.add(chunk), n);
+            std::ptr::copy_nonoverlapping(pos.as_ptr(), ins, wide);
+            std::ptr::copy_nonoverlapping(src.as_ptr(), ins.add(chunk), wide);
         }
         let gap = self.gap_begin()?;
         let e = self.big.mats[self.big.d.embed].packed_opt().map(|p| p.pack).ok_or_else(|| crate::ffi::Error("the embedding is not packed".into()))?;
-        let pp = if graph { self.st.ptr } else { self.pos.ptr };
+        let tabs = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).filter(|_| !graph).map(RowTabs::pos_at);
+        let pp = tabs.unwrap_or(if graph { self.st.ptr } else { self.pos.ptr });
         // SAFETY: the engine's live buffers: pos (or st) and the ids' room hold a chunk's rows, the head's tok its rows (each source below the head's rows, checked
         // above); the copies are ordered on the stream before the work that reads them and after the steps before (whose head this step's ids read).
         unsafe {
-            crate::dev::copy_h2d_async(pp, ins as *const _, 4 * n, s)?;
-            crate::dev::copy_h2d_async(src_dev, ins.add(chunk) as *const _, 4 * n, s)?;
+            if tabs.is_none() {
+                crate::dev::copy_h2d_async(pp, ins as *const _, 4 * wide, s)?;
+            }
+            crate::dev::copy_h2d_async(src_dev, ins.add(chunk) as *const _, 4 * wide, s)?;
             Dyn::mark(self, "start")?;
-            self.kern.step_ids(s, src_dev, self.big.tok.ptr, ids, self.tok.as_ref().map_or(0, |b| b.ptr), n)?;
-            self.lib.rows(&e, ids, n as i64, self.big.slot(super::Slot::X), s)?;
+            self.kern.step_ids(s, src_dev, self.big.tok.ptr, ids, self.tok.as_ref().map_or(0, |b| b.ptr), wide)?;
+            self.lib.rows(&e, ids, wide as i64, self.big.slot(super::Slot::X), s)?;
         }
         self.rope_write(&ropes)?;
         self.stage_images(&spans)?;
@@ -2937,9 +2986,37 @@ impl Dyn {
                 }
                 lasts.push(j.last);
             }
+            if let Some(rt) = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()) {
+                let height = if bucket.is_some() { wide } else { lead };
+                let mut slots: Vec<i32> = rows.iter().map(|r| r.pages[0]).chain(jobs.iter().map(|j| j.pages[0])).take(lead).collect();
+                slots.resize(height, -1);
+                let lead_states: Vec<&[u64]> = parts[..lead].iter().map(|p| &p.states[..]).collect();
+                let states = if rt.nst > 0 && height > 0 { state_table(&lead_states, height, rt.nst) } else { Vec::new() };
+                let lane = &self.lanes.as_ref().expect("lanes").lane[k];
+                // SAFETY: the lane's room, last read by the copy of three steps ago; the copy is after the steps before on the stream, and before this one's work.
+                unsafe { rt.write_queued(&lane.meta, &pos, &slots, &states, s)? };
+            }
+            if bucket.is_some() {
+                head_rows = (0..wide).collect();
+            }
+            // (as `pass`: a pass that is no whole graph's in pieces)
+            let whole = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).is_some_and(|rt| rt.graphs);
+            let pieces = !whole || !decode;
             (self.parts, self.head_rows) = (parts, head_rows);
-            // SAFETY: live buffers of the engine and of each sequence, the pass's rows within a chunk's (checked above).
-            let r = unsafe { self.forward(&self.big, n, (pp, pp), asked) };
+            self.lead.set(if bucket.is_some() { wide } else { lead });
+            self.step_rows(decode);
+            self.dec.set(if bucket.is_some() { usize::MAX } else { rows.len() });
+            // SAFETY: live buffers of the engine and of each sequence, the pass's rows within a chunk's (checked above), a graph's padded rows within the head's.
+            let r = unsafe {
+                match bucket {
+                    Some(b) => self.rows_replay(b, false),
+                    None if pieces => self.pieces_pass(n, (pp, pp), asked),
+                    None => self.forward(&self.big, n, (pp, pp), asked),
+                }
+            };
+            self.step_rows(false);
+            self.dec.set(usize::MAX);
+            self.lead.set(0);
             self.parts.clear();
             self.head_rows.clear();
             r?;
@@ -2958,6 +3035,7 @@ impl Dyn {
         let head = self.head_room();
         let evs = self.prof.as_ref().map(|p| std::mem::take(&mut *p.borrow_mut())).unwrap_or_default();
         let (replays, loose) = (crate::launches::replays(), self.loose.replace(0));
+        let rgraph = self.rplayed.replace(None);
         let lanes = self.lanes.as_mut().expect("lanes");
         let lane = &mut lanes.lane[k];
         // SAFETY: the head's tok and val hold `asked` rows (written by this step's head); the lane's pinned room holds `head` of each, read after its event.
@@ -3005,6 +3083,7 @@ impl Dyn {
         lane.drawn = drawn;
         (lane.procd, lane.raw_rows) = if drawn { (self.cands.procd.clone(), self.cands.raw_rows) } else { (Vec::new(), 0) };
         (lane.rows, lane.lasts, lane.prompt, lane.graph, lane.evs) = (rows.len(), lasts, n - rows.len(), graph, evs);
+        lane.rgraph = rgraph;
         (lane.replays, lane.loose) = (replays, loose);
         lane.queue_ms = called.elapsed().as_secs_f64() * 1e3;
         lanes.gap[k] = gap;
@@ -3039,7 +3118,7 @@ impl Dyn {
         let prompted: Vec<Option<Sample>> = lane.lasts.iter().map(|&l| if l { it.next() } else { None }).collect();
         let (rows, prompt, graph, queue_ms) = (lane.rows, lane.prompt, lane.graph, lane.queue_ms);
         let evs = std::mem::take(&mut lane.evs);
-        let (replays, loose) = (lane.replays, lane.loose);
+        let (replays, loose, rgraph) = (lane.replays, lane.loose, lane.rgraph.take());
         if graph && !later {
             self.replayed.set(false);
         }
@@ -3068,11 +3147,13 @@ impl Dyn {
         }
         // (GLYD_PROF=1: the pass's operations, by its own events; a graph's replay only where no later replay has recorded its events again)
         if super::prof::on() && self.prof.is_some() {
-            let marks: &[super::prof::Mark] = match graph {
-                true if !later => &self.gmarks,
-                true => &[],
-                false => &evs,
+            let marks: &[super::prof::Mark] = match (graph, rgraph) {
+                (true, _) if !later => &self.gmarks,
+                (false, Some(i)) if !later => &self.rgraphs[i].marks,
+                (false, None) => &evs,
+                _ => &[],
             };
+            let graph = graph || rgraph.is_some();
             let mut stages = super::prof::Stages::of(&marks.iter().collect::<Vec<_>>(), replays, crate::dev::Ev::ms_to)?;
             let gpu = stages.gpu();
             if !stages.spans.is_empty() {
@@ -3680,14 +3761,15 @@ impl ModelStep for Dyn {
     }
     /// A served model whose description runs the round as one step on one GPU, bf16 pages, no expert cache and no layer in the computer's memory (their host work is in the
     /// pass): `Lanes`, made by `serve_rows`. A recurrent model's states are copied at a mark or a boundary as the next step is launched (the scheduler asks then: `launch`),
-    /// and the operations that read the tokens (an n-gram embedding, routing by token) read the ids `step_ids` makes. Only with GLYD_ENGINE_OVERLAP=1 (`make_lanes`).
+    /// and the operations that read the tokens (an n-gram embedding, routing by token) read the ids `step_ids` makes. Off with GLYD_ENGINE_OVERLAP=0 (`make_lanes`).
     fn overlaps(&self) -> bool {
         self.lanes.is_some()
     }
     /// The step queued (`queue_step`), its rows' tokens read on the GPU by the embedding's lookup: a row's token the step before chose (`Row::after`) is read where that
     /// step's head left it. A step that does not overlap runs `round` to its end.
     fn launch(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<crate::sched::Launched> {
-        if self.lanes.is_none() {
+        // (rows that carry drafts are run to their end: the scheduler has no step in flight then, and plans the next when it knows which were kept)
+        if self.lanes.is_none() || rows.iter().any(|r| !r.drafts.is_empty()) {
             if rows.iter().any(|r| r.after.is_some()) {
                 return err("a row whose token the step before chose, on a step that is not launched before it is read");
             }
@@ -3704,6 +3786,10 @@ impl ModelStep for Dyn {
             Some(d) => Ok(d),
             None => self.land_step(l.tag),
         }
+    }
+    /// (its own event where it has one: a step that ran to its end at its launch has none)
+    fn landed(&self, l: &crate::sched::Launched) -> bool {
+        l.done.is_some() || self.lanes.as_ref().is_none_or(|lanes| lanes.lane[l.tag].done.done().unwrap_or(true))
     }
     /// The steps out waited for (where the stream still runs; an error is the scheduler's already) and their lanes free.
     fn abandon(&mut self) {
@@ -3948,6 +4034,14 @@ impl ModelStep for Dyn {
         self.end_expert_step()?;
         super::prof::end(timed, 1, 0);
         Ok(Some(toks))
+    }
+    /// By the lookup's own look at the tokens (`draft::Lookup`): the token in flight is most likely the first one it guesses, so a guess of more than it.
+    fn would_draft(&mut self, ctx: &[u32]) -> bool {
+        match &mut self.lookup {
+            Some(l) if l.looks_up().is_some() => l.propose(ctx, 2).is_ok_and(|t| t.len() > 1),
+            Some(_) => true,
+            None => false,
+        }
     }
     /// Full blocks are found by name where the keys and values are paged (`Pages::name`, `Pages::adopt`): where nothing of a sequence is a state, a start of any whole
     /// number of blocks; a model with recurrent states and the pool of them (`named`), a start that ends at a boundary whose states are kept.

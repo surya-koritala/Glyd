@@ -82,6 +82,7 @@ pub(crate) mod kt {
 // (`addfamily`: its records are read by every build's tests, `fixture_descriptions_are_unchanged`; the command and its checks are a development build's)
 #[cfg(any(test, feature = "dev"))]
 pub mod addfamily;
+pub mod ahead;
 pub mod device;
 pub mod disk;
 pub mod doctor;

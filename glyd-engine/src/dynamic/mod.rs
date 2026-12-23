@@ -6030,7 +6030,7 @@ impl Dyn {
     /// Whether the drafter's drafts ride in the scheduler's steps, for as many replies as run at once (`sched::Row::drafts`); else one is drafted while it runs alone.
     /// Where a step's rows are one pass and the description's caches are attentions' rings alone (`rides`), of drafts looked up in the sequence's own tokens.
     pub fn drafts_several(&self) -> bool {
-        self.lookup.as_ref().is_some_and(|l| l.looks_up().is_some()) && self.lanes.is_none() && crate::sched::ModelStep::one_step(self) && rides(&self.big.d)
+        self.lookup.as_ref().is_some_and(|l| l.looks_up().is_some()) && crate::sched::ModelStep::one_step(self) && rides(&self.big.d)
     }
 
     /// Why this engine's sequences are not drafted by prompt lookup, in words; None where they can be: the drafted tokens are checked in a verify pass

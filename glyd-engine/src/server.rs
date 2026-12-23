@@ -6501,8 +6501,10 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return sleep::Left::Stopped,
                     }
-                } else {
+                } else if sched.embeds_waiting() {
                     next = wrx.try_recv().ok();
+                } else {
+                    next = sched.next_job(&wrx);
                 }
             }
             while let Some(job) = next.take() {
@@ -6565,6 +6567,10 @@ pub fn work_until<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &
             if !sched.idle() || sched.embeds_waiting() {
                 quiet.stirred();
             } else if resting.is_some() {
+                continue;
+            }
+            // (a request that came while a long step runs is in: the next step need not be planned yet, and others may come)
+            if !sched.embeds_waiting() && sched.spare().is_some() {
                 continue;
             }
             // (one pass of the embedding inputs that wait, where it is due, its own round of the watchdog: a pass of at most a chunk's tokens or one input,
