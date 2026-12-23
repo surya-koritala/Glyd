@@ -1827,6 +1827,15 @@ mod tests {
     /// every entry a step at its end reads holds the tokens of a sequence that ran them and never lost a block. Its blocks are found by name afterwards as any are.
     #[test]
     fn a_conversations_blocks_that_left_the_pools_come_back_from_the_host() {
+        // (the whole of its start, ten blocks; and a request that shares its first six alone, whose window is of blocks the sliding group passed in the middle of the
+        // conversation: those on the host are its to read, by the same names, and hold the same tokens)
+        for start in [10, 6] {
+            come_back(start);
+        }
+    }
+
+    /// `a_conversations_blocks_that_left_the_pools_come_back_from_the_host` for a next request that shares the conversation's first `start` blocks.
+    fn come_back(start: usize) {
         let (slots, ctx, slack, window) = (3, 1024, 32, 48);
         let mut p = Pages::new(&[24, 24], &[None, Some(window + slack)], slots, ctx);
         p.host_keep(true);
@@ -1888,19 +1897,20 @@ mod tests {
         assert!(left > 0 && kept == left && store.contains(keys[9]) && !store.contains(keys[0]), "{left} blocks left, {kept} kept");
         p.release(1);
         p.release(2);
-        let gpu_only = p.fit(&keys, slack);
-        // the next turn: the start found with the host's blocks, all ten of them
+        let keys = &keys[..start];
+        let gpu_only = p.fit(keys, slack);
+        // the next turn: the start found with the host's blocks, all of them
         let reach = |p: &Pages, store: &HostPages| {
-            p.fit_by(&keys, slack, |g, i| {
+            p.fit_by(keys, slack, |g, i| {
                 p.named(g, keys[i]).is_some() || store.peek(keys[i]).is_some_and(|b| decode(&s, keys[i], b).is_ok_and(|d| d.section(g).is_some()))
             })
         };
         let n = reach(&p, &store);
-        assert!(gpu_only < n && n == 10, "{gpu_only} blocks on the GPU, {n} with the host's");
-        let lacks = p.lacks(&keys, n, slack);
-        assert!(p.hold_named(0, &keys, n, slack) && p.can_take(&lacks));
-        let fresh = p.take_blank(0, &keys, &lacks).unwrap();
-        assert_eq!(p.fit(&keys, slack), gpu_only, "nothing finds a block before its bytes are there");
+        assert!(gpu_only < n && n == start, "{gpu_only} blocks on the GPU, {n} with the host's");
+        let lacks = p.lacks(keys, n, slack);
+        assert!(p.hold_named(0, keys, n, slack) && p.can_take(&lacks));
+        let fresh = p.take_blank(0, keys, &lacks).unwrap();
+        assert_eq!(p.fit(keys, slack), gpu_only, "nothing finds a block before its bytes are there");
         // (the blocks taken for them were free or named and no one's: those named leave, and go to the host before the copies are written)
         out(&gpu, &mut p, &mut store);
         for &(g, blk, i) in &fresh {
@@ -1908,7 +1918,7 @@ mod tests {
             let d = decode(&s, keys[i], &b).unwrap();
             gpu[g].insert(blk, d.section(g).unwrap()[0].to_vec());
         }
-        p.landed(&keys, &fresh);
+        p.landed(keys, &fresh);
         // every entry a step at its end reads holds the tokens a sequence that never lost a block holds there
         for g in 0..2 {
             let from = if g == 0 { 0 } else { (n * BLOCK).saturating_sub(window) / BLOCK };
@@ -1920,15 +1930,15 @@ mod tests {
         }
         // and the start is found by name on the GPU again, by another sequence after this one ends
         p.release(0);
-        assert_eq!(p.adopt(1, &keys, slack), n * BLOCK);
+        assert_eq!(p.adopt(1, keys, slack), n * BLOCK);
         // a copy that did not land: the slot gives its blocks up, and nothing finds them
         let mut q = Pages::new(&[24, 24], &[None, Some(window + slack)], slots, ctx);
-        assert!(q.hold_named(0, &keys, 2, slack));
-        let lacks = q.lacks(&keys, 2, slack);
-        let got = q.take_blank(0, &keys, &lacks).unwrap();
-        assert_eq!((got.len(), q.fit(&keys, slack)), (4, 0));
+        assert!(q.hold_named(0, keys, 2, slack));
+        let lacks = q.lacks(keys, 2, slack);
+        let got = q.take_blank(0, keys, &lacks).unwrap();
+        assert_eq!((got.len(), q.fit(keys, slack)), (4, 0));
         q.release(0);
-        assert_eq!((q.fit(&keys, slack), q.take_gone(), q.free(0).0), (0, Vec::new(), 23));
+        assert_eq!((q.fit(keys, slack), q.take_gone(), q.free(0).0), (0, Vec::new(), 23));
     }
     /// The executor's order of copies with the kernels absent (#569: a block taken is owed to the host and copied before the step that writes it, not as it is
     /// taken): a made-up GPU's pools and bytes as above, and the executor's own queue and choice of what a step writes (`Queue::take`, `step_blocks`). A
