@@ -1,0 +1,152 @@
+file: 1602 tensors, types [0, 30]
+ok  token_embd.weight = tok_embeddings.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  output_norm.weight = norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+ok  output.weight = output.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  ln(1 / rope_freqs), rounded to the release's bf16 = lerope.alpha: 32 values, equal 32, equal rounded to bf16 32, largest gap 0
+   first of each: [1.0213428  0.99894005 0.98859096 0.9795815 ] [-0.02111816  0.00106049  0.01147461  0.02062988] largest 5.4634653134932876e-08
+heads 64 rotary 64 key 128 value 128 pattern [True, True, True, False, True, True, True, False] kv source [36, 37, 38, 35, 40, 41, 42, 35, 44, 45, 46, 35] indexer [True, True, True, True, True, True, True, True, True, True, True, True]
+ok  blk.0.attn_norm.weight = layers.0.attention_norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+ok  blk.0.ffn_norm.weight = layers.0.ffn_norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+   scales of layers.0.attention.wq.weight [8192, 6144] [64, 48]
+ok  blk.0.attn_q.weight = layers.0.attention.wq.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.0.attention.wo.weight [6144, 8192] [48, 64]
+ok  blk.0.attn_output.weight = layers.0.attention.wo.weight: 16384 values, equal 16384, equal rounded to bf16 16384, largest gap 0
+ok  blk.0.attn_kv_a_mqa.weight = layers.0.attention.wkv_a_with_mqa.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.0.attn_kv_a_norm.weight = layers.0.attention.kv_a_norm.weight: 512 values, equal 512, equal rounded to bf16 512, largest gap 0
+ok  blk.0.attn_ssmax.weight = layers.0.attention.ssmax_scaling.s: 64 values, equal 64, equal rounded to bf16 64, largest gap 0
+ok  blk.0.attn_ssmax.bias = layers.0.attention.ssmax_scaling.b: 64 values, equal 64, equal rounded to bf16 64, largest gap 0
+ok  blk.0.indexer.q_norm.weight = layers.0.attention.indexer.q_input_norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+ok  blk.0.indexer.q_norm.bias = layers.0.attention.indexer.q_input_norm.bias: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+   scales of layers.0.attention.indexer.wq_b.weight [4096, 6144] [32, 48]
+ok  blk.0.indexer.attn_q_b.weight = layers.0.attention.indexer.wq_b.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.0.indexer.ssmax.weight = layers.0.attention.indexer.ssmax_scaling.s: 32 values, equal 32, equal rounded to bf16 32, largest gap 0
+ok  blk.0.indexer.ssmax.bias = layers.0.attention.indexer.ssmax_scaling.b: 32 values, equal 32, equal rounded to bf16 32, largest gap 0
+ok  blk.0.indexer.attn_k.weight = layers.0.attention.indexer.wk.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.0.indexer.k_norm.weight = layers.0.attention.indexer.k_norm.weight: 128 values, equal 128, equal rounded to bf16 128, largest gap 0
+ok  blk.0.indexer.k_norm.bias = layers.0.attention.indexer.k_norm.bias: 128 values, equal 128, equal rounded to bf16 128, largest gap 0
+ok  blk.0.indexer.proj.weight = layers.0.attention.indexer.weights_proj.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.0.feed_forward.w1.weight [24576, 6144] [192, 48]
+ok  blk.0.ffn_gate.weight = layers.0.feed_forward.w1.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.0.feed_forward.w2.weight [6144, 24576] [48, 192]
+ok  blk.0.ffn_down.weight = layers.0.feed_forward.w2.weight: 49152 values, equal 49152, equal rounded to bf16 49152, largest gap 0
+   scales of layers.0.feed_forward.w3.weight [24576, 6144] [192, 48]
+ok  blk.0.ffn_up.weight = layers.0.feed_forward.w3.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   layer 0: kv_b 12288 x 512, a head 192; stored k (64, 512, 64), v (512, 128, 64); rope pattern True
+ok  blk.0.attn_k_b.weight, head 63: 32768 values, equal 32768, equal rounded to bf16 32768, largest gap 0
+ok  blk.0.attn_v_b.weight, head 63: 65536 values, equal 65536, equal rounded to bf16 65536, largest gap 0
+ok  blk.3.attn_norm.weight = layers.3.attention_norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+ok  blk.3.ffn_norm.weight = layers.3.ffn_norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+   scales of layers.3.attention.wq.weight [8192, 6144] [64, 48]
+ok  blk.3.attn_q.weight = layers.3.attention.wq.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.3.attention.wo.weight [6144, 8192] [48, 64]
+ok  blk.3.attn_output.weight = layers.3.attention.wo.weight: 16384 values, equal 16384, equal rounded to bf16 16384, largest gap 0
+ok  blk.3.attn_kv_a_mqa.weight = layers.3.attention.wkv_a_with_mqa.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.3.attn_kv_a_norm.weight = layers.3.attention.kv_a_norm.weight: 512 values, equal 512, equal rounded to bf16 512, largest gap 0
+ok  blk.3.attn_ssmax.weight = layers.3.attention.ssmax_scaling.s: 64 values, equal 64, equal rounded to bf16 64, largest gap 0
+ok  blk.3.attn_ssmax.bias = layers.3.attention.ssmax_scaling.b: 64 values, equal 64, equal rounded to bf16 64, largest gap 0
+ok  blk.3.indexer.q_norm.weight = layers.3.attention.indexer.q_input_norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+ok  blk.3.indexer.q_norm.bias = layers.3.attention.indexer.q_input_norm.bias: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+   scales of layers.3.attention.indexer.wq_b.weight [4096, 6144] [32, 48]
+ok  blk.3.indexer.attn_q_b.weight = layers.3.attention.indexer.wq_b.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.3.indexer.ssmax.weight = layers.3.attention.indexer.ssmax_scaling.s: 32 values, equal 32, equal rounded to bf16 32, largest gap 0
+ok  blk.3.indexer.ssmax.bias = layers.3.attention.indexer.ssmax_scaling.b: 32 values, equal 32, equal rounded to bf16 32, largest gap 0
+ok  blk.3.indexer.attn_k.weight = layers.3.attention.indexer.wk.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.3.indexer.k_norm.weight = layers.3.attention.indexer.k_norm.weight: 128 values, equal 128, equal rounded to bf16 128, largest gap 0
+ok  blk.3.indexer.k_norm.bias = layers.3.attention.indexer.k_norm.bias: 128 values, equal 128, equal rounded to bf16 128, largest gap 0
+ok  blk.3.indexer.proj.weight = layers.3.attention.indexer.weights_proj.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.3.ffn_gate_inp.weight = layers.3.gate.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.3.shared_experts.w1.weight [6144, 6144] [48, 48]
+ok  blk.3.ffn_gate_shexp.weight = layers.3.shared_experts.w1.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.3.shared_experts.w2.weight [6144, 6144] [48, 48]
+ok  blk.3.ffn_down_shexp.weight = layers.3.shared_experts.w2.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.3.shared_experts.w3.weight [6144, 6144] [48, 48]
+ok  blk.3.ffn_up_shexp.weight = layers.3.shared_experts.w3.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   layer 3: kv_b 16384 x 512, a head 256; stored k (128, 512, 64), v (512, 128, 64); rope pattern False
+ok  blk.3.attn_k_b.weight, head 63: 65536 values, equal 65536, equal rounded to bf16 65536, largest gap 0
+ok  blk.3.attn_v_b.weight, head 63: 65536 values, equal 65536, equal rounded to bf16 65536, largest gap 0
+   scales of layers.3.experts.0.w1.weight [6144, 6144] [48, 48]
+ok  blk.3.ffn_gate_exps.weight, expert 0 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.3.experts.127.w1.weight [6144, 6144] [48, 48]
+ok  blk.3.ffn_gate_exps.weight, expert 127 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.3.experts.0.w2.weight [6144, 6144] [48, 48]
+ok  blk.3.ffn_down_exps.weight, expert 0 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.3.experts.127.w2.weight [6144, 6144] [48, 48]
+ok  blk.3.ffn_down_exps.weight, expert 127 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.3.experts.0.w3.weight [6144, 6144] [48, 48]
+ok  blk.3.ffn_up_exps.weight, expert 0 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.3.experts.127.w3.weight [6144, 6144] [48, 48]
+ok  blk.3.ffn_up_exps.weight, expert 127 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.38.attn_norm.weight = layers.38.attention_norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+ok  blk.38.ffn_norm.weight = layers.38.ffn_norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+   scales of layers.38.attention.wq.weight [8192, 6144] [64, 48]
+ok  blk.38.attn_q.weight = layers.38.attention.wq.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.38.attention.wo.weight [6144, 8192] [48, 64]
+ok  blk.38.attn_output.weight = layers.38.attention.wo.weight: 16384 values, equal 16384, equal rounded to bf16 16384, largest gap 0
+ok  blk.38.attn_kv_a_mqa.weight = layers.38.attention.wkv_a_with_mqa.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.38.attn_kv_a_norm.weight = layers.38.attention.kv_a_norm.weight: 512 values, equal 512, equal rounded to bf16 512, largest gap 0
+ok  blk.38.attn_ssmax.weight = layers.38.attention.ssmax_scaling.s: 64 values, equal 64, equal rounded to bf16 64, largest gap 0
+ok  blk.38.attn_ssmax.bias = layers.38.attention.ssmax_scaling.b: 64 values, equal 64, equal rounded to bf16 64, largest gap 0
+ok  blk.38.ffn_gate_inp.weight = layers.38.gate.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.38.shared_experts.w1.weight [6144, 6144] [48, 48]
+ok  blk.38.ffn_gate_shexp.weight = layers.38.shared_experts.w1.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.38.shared_experts.w2.weight [6144, 6144] [48, 48]
+ok  blk.38.ffn_down_shexp.weight = layers.38.shared_experts.w2.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.38.shared_experts.w3.weight [6144, 6144] [48, 48]
+ok  blk.38.ffn_up_shexp.weight = layers.38.shared_experts.w3.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   layer 38: kv_b 12288 x 512, a head 192; stored k (64, 512, 64), v (512, 128, 64); rope pattern True
+ok  blk.38.attn_k_b.weight, head 63: 32768 values, equal 32768, equal rounded to bf16 32768, largest gap 0
+ok  blk.38.attn_v_b.weight, head 63: 65536 values, equal 65536, equal rounded to bf16 65536, largest gap 0
+   scales of layers.38.experts.0.w1.weight [6144, 6144] [48, 48]
+ok  blk.38.ffn_gate_exps.weight, expert 0 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.38.experts.127.w1.weight [6144, 6144] [48, 48]
+ok  blk.38.ffn_gate_exps.weight, expert 127 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.38.experts.0.w2.weight [6144, 6144] [48, 48]
+ok  blk.38.ffn_down_exps.weight, expert 0 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.38.experts.127.w2.weight [6144, 6144] [48, 48]
+ok  blk.38.ffn_down_exps.weight, expert 127 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.38.experts.0.w3.weight [6144, 6144] [48, 48]
+ok  blk.38.ffn_up_exps.weight, expert 0 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.38.experts.127.w3.weight [6144, 6144] [48, 48]
+ok  blk.38.ffn_up_exps.weight, expert 127 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.71.attn_norm.weight = layers.71.attention_norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+ok  blk.71.ffn_norm.weight = layers.71.ffn_norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+   scales of layers.71.attention.wq.weight [8192, 6144] [64, 48]
+ok  blk.71.attn_q.weight = layers.71.attention.wq.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.71.attention.wo.weight [6144, 8192] [48, 64]
+ok  blk.71.attn_output.weight = layers.71.attention.wo.weight: 16384 values, equal 16384, equal rounded to bf16 16384, largest gap 0
+ok  blk.71.attn_ssmax.weight = layers.71.attention.ssmax_scaling.s: 64 values, equal 64, equal rounded to bf16 64, largest gap 0
+ok  blk.71.attn_ssmax.bias = layers.71.attention.ssmax_scaling.b: 64 values, equal 64, equal rounded to bf16 64, largest gap 0
+ok  blk.71.indexer.q_norm.weight = layers.71.attention.indexer.q_input_norm.weight: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+ok  blk.71.indexer.q_norm.bias = layers.71.attention.indexer.q_input_norm.bias: 6144 values, equal 6144, equal rounded to bf16 6144, largest gap 0
+   scales of layers.71.attention.indexer.wq_b.weight [4096, 6144] [32, 48]
+ok  blk.71.indexer.attn_q_b.weight = layers.71.attention.indexer.wq_b.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.71.indexer.ssmax.weight = layers.71.attention.indexer.ssmax_scaling.s: 32 values, equal 32, equal rounded to bf16 32, largest gap 0
+ok  blk.71.indexer.ssmax.bias = layers.71.attention.indexer.ssmax_scaling.b: 32 values, equal 32, equal rounded to bf16 32, largest gap 0
+ok  blk.71.indexer.attn_k.weight = layers.71.attention.indexer.wk.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.71.indexer.k_norm.weight = layers.71.attention.indexer.k_norm.weight: 128 values, equal 128, equal rounded to bf16 128, largest gap 0
+ok  blk.71.indexer.k_norm.bias = layers.71.attention.indexer.k_norm.bias: 128 values, equal 128, equal rounded to bf16 128, largest gap 0
+ok  blk.71.indexer.proj.weight = layers.71.attention.indexer.weights_proj.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+ok  blk.71.ffn_gate_inp.weight = layers.71.gate.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.71.shared_experts.w1.weight [6144, 6144] [48, 48]
+ok  blk.71.ffn_gate_shexp.weight = layers.71.shared_experts.w1.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.71.shared_experts.w2.weight [6144, 6144] [48, 48]
+ok  blk.71.ffn_down_shexp.weight = layers.71.shared_experts.w2.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.71.shared_experts.w3.weight [6144, 6144] [48, 48]
+ok  blk.71.ffn_up_shexp.weight = layers.71.shared_experts.w3.weight: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   layer 71: kv_b 16384 x 512, a head 256; stored k (128, 512, 64), v (512, 128, 64); rope pattern False
+ok  blk.71.attn_k_b.weight, head 63: 65536 values, equal 65536, equal rounded to bf16 65536, largest gap 0
+ok  blk.71.attn_v_b.weight, head 63: 65536 values, equal 65536, equal rounded to bf16 65536, largest gap 0
+   scales of layers.71.experts.0.w1.weight [6144, 6144] [48, 48]
+ok  blk.71.ffn_gate_exps.weight, expert 0 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.71.experts.127.w1.weight [6144, 6144] [48, 48]
+ok  blk.71.ffn_gate_exps.weight, expert 127 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.71.experts.0.w2.weight [6144, 6144] [48, 48]
+ok  blk.71.ffn_down_exps.weight, expert 0 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.71.experts.127.w2.weight [6144, 6144] [48, 48]
+ok  blk.71.ffn_down_exps.weight, expert 127 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.71.experts.0.w3.weight [6144, 6144] [48, 48]
+ok  blk.71.ffn_up_exps.weight, expert 0 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+   scales of layers.71.experts.127.w3.weight [6144, 6144] [48, 48]
+ok  blk.71.ffn_up_exps.weight, expert 127 of 128: 12288 values, equal 12288, equal rounded to bf16 12288, largest gap 0
+kinds seen 24 not seen []
+RESULT 102 equal, [] not; 53 MB read
