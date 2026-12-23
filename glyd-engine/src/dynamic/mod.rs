@@ -2586,6 +2586,18 @@ fn unverifiable_op(d: &ModelDesc) -> Option<&Op> {
     })
 }
 
+/// Whether a sequence's drafts can ride in a step beside other sequences' rows (`sched::Row::drafts`): each drafted row one of the pass's rows that decode, its keys
+/// and values written with every other's before any row attends, each row reading those up to its own position alone, so that it is computed as the step that
+/// would have fed it; and the rows not kept written over by the next. So where every operation acts on each row alone or is the attention kind's over its ring
+/// (every key of its window: no picks, no masks of a pass's rows). The rest, recurrent states among them, are drafted one sequence at a time (`Dyn::verify_rows`).
+pub(super) fn rides(d: &ModelDesc) -> bool {
+    unverifiable_op(d).is_none()
+        && std::iter::once(&d.first).chain(d.layers.iter().flatten()).all(|op| match op {
+            Op::Attn(a) => !a.picked && a.kept.is_none() && a.dash.is_none() && a.prompt_kept.is_none(),
+            _ => rows::row_wise(op) && op.rings().is_empty() && op.states().is_empty(),
+        })
+}
+
 /// A Kimi delta attention layer's (`ops`) convolution input's row width and heads, where it has one: what a verify pass keeps of each row for `rewind`.
 fn kda_room(ops: &[Op]) -> Option<(usize, usize)> {
     let row = ops.iter().find_map(|op| if let Op::KdaConv { row, .. } = *op { Some(row) } else { None })?;
@@ -5975,7 +5987,7 @@ impl Dyn {
     /// cannot be, why (`lookup_refusal`), and it stays off.
     pub fn set_lookup(&mut self, on: Option<crate::draft::PromptLookup>) -> std::result::Result<(), String> {
         match on {
-            Some(l) => self.set_drafter(Some(Box::new(l))),
+            Some(l) => self.set_drafter(Some(Box::new(crate::draft::Lookup::new(l)))),
             None => self.set_drafter(None),
         }
     }
@@ -6005,6 +6017,12 @@ impl Dyn {
     /// Prompt lookup's rounds so far, the tokens they drafted, and those the model kept.
     pub fn lookup_stats(&self) -> (u64, u64, u64) {
         (self.lookup_n[0], self.lookup_n[1], self.lookup_n[2])
+    }
+
+    /// Whether the drafter's drafts ride in the scheduler's steps, for as many replies as run at once (`sched::Row::drafts`); else one is drafted while it runs alone.
+    /// Where a step's rows are one pass and the description's caches are attentions' rings alone (`rides`), of drafts looked up in the sequence's own tokens.
+    pub fn drafts_several(&self) -> bool {
+        self.lookup.as_ref().is_some_and(|l| l.looks_up().is_some()) && self.lanes.is_none() && crate::sched::ModelStep::one_step(self) && rides(&self.big.d)
     }
 
     /// Why this engine's sequences are not drafted by prompt lookup, in words; None where they can be: the drafted tokens are checked in a verify pass

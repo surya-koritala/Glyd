@@ -330,6 +330,8 @@ pub struct Figures {
     pub capacity: Capacity,
     /// Sequences sent back to wait, by why (`SENT_BACK`): set by the scheduler each round.
     pub sent_back: [AtomicU64; 4],
+    /// Speculative decoding: the rounds of drafts (a sequence's, in a step), the tokens they drafted, and those kept. Set by the scheduler each round.
+    pub drafts: [AtomicU64; 3],
     /// Tokens written to replies, sequences ended by how they ended (stop, length, stopped by the client or a cancel, error).
     tokens_out: AtomicU64,
     ended: [AtomicU64; 4],
@@ -374,6 +376,7 @@ impl Figures {
             steps: Steps::new(),
             capacity: Capacity::new(),
             sent_back: [const { AtomicU64::new(0) }; 4],
+            drafts: [const { AtomicU64::new(0) }; 3],
             tokens_out: AtomicU64::new(0),
             ended: [const { AtomicU64::new(0) }; 4],
             requests: [const { AtomicU64::new(0) }; 6],
@@ -1442,6 +1445,16 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         "Sequences sent back to wait, by why: room (the KV cache), priority (a request of a higher one), memory (another program took the GPU's, or the cache was made smaller for it), taken_back (12-bit pages not stored exactly).",
         &why,
     );
+    for ((name, help), c) in [
+        ("glyd_draft_rounds_total", "Rounds of drafted tokens checked by the model: a sequence's in a step."),
+        ("glyd_draft_tokens_total", "Tokens drafted and checked by the model."),
+        ("glyd_draft_tokens_kept_total", "Of the tokens drafted, those kept: each a token the model would have written itself."),
+    ]
+    .iter()
+    .zip(&f.drafts)
+    {
+        family(&mut o, name, "counter", help, &one(c.load(Relaxed)));
+    }
     // (by a request's class, where the scheduler has let one in: its priority and its key's label, each a bounded set; and the tokens the fairness among keys
     // charged each key)
     let classes = f.classes.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1789,6 +1802,9 @@ mod tests {
             "glyd_step_decode_rows_total",
             "glyd_step_decode_kv_tokens_total",
             "glyd_sequences_sent_back_total",
+            "glyd_draft_rounds_total",
+            "glyd_draft_tokens_total",
+            "glyd_draft_tokens_kept_total",
         ] {
             assert!(text.contains(&format!("# TYPE {name} ")) && text.contains(&format!("# HELP {name} ")), "{name} in {text}");
         }

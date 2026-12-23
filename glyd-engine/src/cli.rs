@@ -3465,7 +3465,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
     if draft.is_none() {
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;
-        // (no draft model: prompt lookup drafts a reply that runs alone, where the model's state can be gone back in; --no-draft runs without it)
+        // (no draft model: prompt lookup drafts the replies, or one that runs alone, where the model's state can be gone back in; --no-draft runs without it)
         // (a draft model of any family where one is named (src/dynamic/draft_model.rs), else prompt lookup; an embedding model or a reranker writes no reply)
         if !a.has("no-draft") && crate::runtime::context::Context::current().embedding.get().is_none() {
             let top = crate::dynamic::VERIFY_ROWS - 1;
@@ -3476,11 +3476,12 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
                     let by = format!("with the draft model {}", dm.said());
                     (Box::new(dm), by, most.clamp(1, top))
                 }
-                None => (Box::new(crate::draft::PromptLookup::default()), "by prompt lookup".to_string(), top),
+                None => (Box::new(crate::draft::Lookup::default()), "by prompt lookup".to_string(), top),
             };
             let line = match e.set_drafter(Some(on)) {
                 Ok(()) => {
-                    format!("Drafting {by} while one reply runs alone (up to {k} tokens a round, each checked by the model; --no-draft runs without it).")
+                    let when = if e.drafts_several() { "for every reply" } else { "while one reply runs alone" };
+                    format!("Drafting {by} {when} (up to {k} tokens a round, each checked by the model; --no-draft runs without it).")
                 }
                 Err(why) => format!("Not drafted: {why}."),
             };

@@ -92,7 +92,7 @@ profile takes 0 to 9 ms longer for them. Read the operations' times from the pro
 `pct_of_ceiling` of a load is its decode tokens/s a user over the ceiling: the memory's bandwidth over the weights' bytes a token. The bandwidth is the spec sheet's for the GPU's name (`bench::spec_bandwidth`:
 736 GB/s for an RTX 4080 SUPER, 3,352 for an H100 SXM; `--bandwidth-gbs` for any other) and the bytes are what the server says it holds (`/v1/glyd/info`, `memory.weights_bytes`) or `--weights-gib` (the gate's model, Granite 4.2 3B at the wren
 level in the engine: 1.93 GiB, 2,072,623,678 bytes by `glyd-engine fit --json` in the record of 2026-12-07 under `benchmarks/gpu/rtx4080s-ci-models-2026-12-07`, a ceiling of 355 tokens/s on the RTX 4080 SUPER). KV reads are not counted, so a long prompt's share is lower than its ceiling would make it. The engine drafts for
-Gemma 4 (speculative decoding, 8 tokens a round) and, by prompt lookup, for a reply that runs alone on any model whose state it can go back in, which can pass the ceiling:
+Gemma 4 (speculative decoding, 8 tokens a round) and, by prompt lookup, on any model whose state it can go back in, which can pass the ceiling:
 `--no-draft` starts the server without it, and the gate's results are taken that way.
 
 ## Speculative decoding: `--draft-compare`
@@ -104,7 +104,8 @@ glyd-engine bench MODEL --suite draft --draft-compare --runs 3 --out draft.json
 measures every load twice: on a server that drafts (a draft model where the model has one, else prompt lookup), then on one started with `--no-draft`.
 The result is the first measurement's, with `without_draft` (the second's cells) and `draft_speedup`: each load's median decode tokens/s a user both
 ways and their ratio. The `draft` suite is `short` (a reply that writes its own text) and `edit` (a program written out again with one change, most of
-the reply the prompt's own tokens, which prompt lookup drafts), each alone: drafting runs while one reply runs alone.
+the reply the prompt's own tokens, which prompt lookup drafts), each alone. Several replies at once are drafted too on most models (docs/serve-api.md, `draft`), with fewer drafts each:
+a step of rows that decode has 16 for them and their drafts, so 16 replies that all decode leave none for a draft.
 
 ## The format: `glyd-bench/1`
 

@@ -1401,7 +1401,8 @@ impl Dyn {
         }
         let tlen = self.ctx.div_ceil(BLOCK);
         let tabs = (0..windows.len()).map(|_| Buf::zeroed(users * tlen * 4)).collect::<Result<Vec<_>>>()?;
-        let rows = self.row_tabs_for(&group, windows.len(), users, tlen)?;
+        // (a row a sample of the head: with drafts, more than a sequence each)
+        let rows = self.row_tabs_for(&group, windows.len(), users.max(self.head_room().min(64)), tlen)?;
         let counts: Vec<u32> = blocks.iter().map(|&b| (b + 1) as u32).collect();
         self.paged = Some(Paged { pages: Pages::covering(&counts, &keep, &covers, users, self.ctx), group, tabs, tlen, rows });
         self.rgraphs.clear();
@@ -1531,7 +1532,7 @@ impl Dyn {
 
     /// The tables of a pass's decode rows (`RowTabs`) for `users` sequences, the `groups` groups `group` makes of the rings, tables of `tlen` entries: None where no
     /// operation reads a ring.
-    fn row_tabs_for(&self, group: &[usize], groups: usize, users: usize, tlen: usize) -> Result<Option<RowTabs>> {
+    fn row_tabs_for(&self, group: &[usize], groups: usize, most: usize, tlen: usize) -> Result<Option<RowTabs>> {
         let d = &self.big.d;
         let ops = || std::iter::once(&d.first).chain(d.layers.iter().flatten());
         // (every ring an operation reads or writes for a pass's rows that decode, its group, the sequences a row its calls take and the window it reads: an attention
@@ -1561,15 +1562,15 @@ impl Dyn {
             });
         }
         let win: Vec<usize> = win.into_iter().map(|w| w.unwrap_or(0)).collect();
-        let tab = dup.iter().map(|&k| Buf::zeroed((users * k * tlen * 4).max(4))).collect::<Result<Vec<_>>>()?;
+        let tab = dup.iter().map(|&k| Buf::zeroed((most * k * tlen * 4).max(4))).collect::<Result<Vec<_>>>()?;
         // (a step of such rows alone in a graph: every operation capturable (`capturable`), each row's recurrent states through the table of their addresses; not where a
         // latent attention's ring is in 12-bit pages, whose rows read their sequence's pages unpacked into the one staging ring one sequence after another, up to the
         // sequence's length eager and to the context in a graph, which a step of many rows cannot afford: such steps run in pieces)
         let latent12 = ops().any(|op| matches!(op, Op::Mla(a) if self.lossless.as_ref().is_some_and(|lx| lx.rings.get(a.ring).is_some_and(Option::is_some))));
         let graphs = self.rgraph_on && graphable_all(ops()) && !latent12;
         let (nst, pcap) = (self.states.len(), self.chunk);
-        let meta = Buf::zeroed(meta_states(pcap, users) + 8 * users * nst.max(1))?;
-        Ok(Some(RowTabs { tab, dup, win, meta, pcap, nst, rows: users, graphs }))
+        let meta = Buf::zeroed(meta_states(pcap, most) + 8 * most * nst.max(1))?;
+        Ok(Some(RowTabs { tab, dup, win, meta, pcap, nst, rows: most, graphs }))
     }
 
     /// Ring `ring`'s room in the pools, and the tables of the pass's rows that decode in its group (`RowTabs`): the first row's, and the entries from one row's to the
@@ -2217,7 +2218,7 @@ impl Dyn {
 
     /// One pass over the rows of several sequences: each `(slot, tokens, last)` at the sequence's place; a sample after the last row of each that is `last`, in order.
     ///
-    /// `decoding`: the leading jobs that are rows that decode (a token each, sampled), the rest prompts' chunks. Exact replies take each row by it (`Dyn::dec`): a
+    /// `decoding`: the leading jobs that are rows that decode (a token each, sampled; a sequence's drafts after its own row: `sched::Row::drafts`), the rest prompts' chunks. Exact replies take each row by it (`Dyn::dec`): a
     /// prompt's chunk of one token is a prompt's row, not a step's.
     fn pass(&mut self, jobs: &[(usize, &[u32], bool)], decoding: usize) -> Result<Vec<Option<Sample>>> {
         let n: usize = jobs.iter().map(|j| j.1.len()).sum();
@@ -2227,9 +2228,17 @@ impl Dyn {
         }
         let (mut parts, mut pos, mut tokens, mut head_rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut spans, mut ropes) = (Vec::new(), Vec::new());
+        // (the sequence of the job before and where it ended: a row's drafts are jobs of a token each after it, at the positions that follow)
+        let mut before: Option<(usize, usize)> = None;
         for &(slot, t, last) in jobs {
-            self.settle_slot(slot)?;
-            let start = self.seq_n(slot);
+            let start = match before {
+                Some((s, end)) if s == slot => end,
+                _ => {
+                    self.settle_slot(slot)?;
+                    self.seq_n(slot)
+                }
+            };
+            before = Some((slot, start + t.len()));
             if t.is_empty() || start + t.len() + 1 > self.ctx {
                 return err(format!("{} tokens after {start}, where the cache holds {}", t.len(), self.ctx));
             }
@@ -2482,8 +2491,14 @@ impl Dyn {
         self.reset()?;
         // (no more than the plan's sequences, where a plan sized this engine: `take_plan`)
         let users = self.planned.map_or(users, |p| users.min(p.0)).clamp(1, self.chunk.min(64));
-        // (prompt lookup's verify pass reads a head row for each of its rows: room for VERIFY_ROWS, `lookup_round`)
-        let head = if self.lookup.is_some() { users.max(super::VERIFY_ROWS).min(self.chunk.min(64)) } else { users };
+        // (prompt lookup's verify pass reads a head row for each of its rows: room for VERIFY_ROWS, `lookup_round`; where the drafts of several sequences ride in a
+        // step, the rows a step gives the bits of their own passes, `ModelStep::draft_rows`)
+        let head = match &self.lookup {
+            Some(d) if d.looks_up().is_some() && super::rides(&self.big.d) => users.max(drafted_rows()),
+            Some(_) => users.max(super::VERIFY_ROWS),
+            None => users,
+        }
+        .min(self.chunk.min(64));
         if head > 1 {
             self.set_head_rows(head)?;
         }
@@ -2628,6 +2643,14 @@ pub(super) fn prompt_budget(chunk: usize, rows: usize) -> usize {
 
 /// The most rows of a pass whose products give every row the bits of its own pass (the kernels change past it: `glyd-engine roundcheck` measures it on every family).
 pub(crate) const EXACT_ROWS: usize = 16;
+
+/// The most rows a step of `EXACT_ROWS` sequences or fewer has with their drafts: as many as leave each row the bits of its own pass, so a reply is the same with drafts
+/// as without. A development build takes GLYD_ENGINE_DRAFT_ROWS (to 64) to measure what larger steps would give: with 64, Gemma 4 12B wrote files out again with one
+/// change 1.1 times as fast at 4 users and 1.4 times at 8 and 16 (RTX 4080 SUPER), for 540 MiB more, and 2 of 48 such replies parted from those without drafts.
+fn drafted_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| crate::tune!("GLYD_ENGINE_DRAFT_ROWS").and_then(|v| v.parse().ok()).unwrap_or(EXACT_ROWS))
+}
 
 /// `GLYD_ENGINE_STEP_PROF=1` (a development build's): where a step's time goes, every 256 steps on stderr. The host's time in the step's call (`decode`, `round`; a launched
 /// step's `launch` and `finish`) and between one step's call and the next one's (the scheduler, the sampler, the server); the GPU's from the step's first work to its last, and
@@ -3343,11 +3366,11 @@ impl Dyn {
                 return err(format!("tokens at {at} of sequence {slot}, which holds {}", self.seq_n(slot)));
             }
         }
-        let ones: Vec<(usize, [u32; 1])> = rows.iter().map(|r| (r.pages[0] as usize, [r.token])).collect();
+        let ones = heads_of(rows);
         let parts: Vec<(usize, &[u32], bool)> =
             ones.iter().map(|(s, t)| (*s, &t[..], true)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.tokens, j.last))).collect();
-        let mut out = self.pass(&parts, rows.len())?.into_iter();
-        let decoded: Vec<Sample> = out.by_ref().take(rows.len()).map(|s| s.expect("every row samples")).collect();
+        let mut out = self.pass(&parts, ones.len())?.into_iter();
+        let decoded: Vec<Sample> = out.by_ref().take(ones.len()).map(|s| s.expect("every row samples")).collect();
         Ok((decoded, out.collect()))
     }
     /// The head's first `n` rows (each one's logits, token and largest logit: `logits_pass`'s) moved to rows `at` .. `at` + n, `at` at least n (a pass of fewer rows run before
@@ -3372,10 +3395,15 @@ impl Dyn {
                 return err(format!("a token at {} of sequence {slot}, which holds {}", r.pos, self.seq_n(slot)));
             }
         }
-        if rows.len() > self.head_room() {
-            return err(format!("a step of {} rows, where the head holds {}", rows.len(), self.head_room()));
+        let jobs = heads_of(rows);
+        let n = jobs.len();
+        if n > self.head_room() {
+            return err(format!("a step of {n} rows, where the head holds {}", self.head_room()));
         }
-        if rows.len() == 1 || self.rows_apart().is_some() {
+        if n > rows.len() && ModelStep::rides(self).is_none() {
+            return err("rows with drafts, on a step whose rows carry none");
+        }
+        if n == 1 || self.rows_apart().is_some() {
             // (one sequence's step as a reply alone takes it, its graph where it has one, on the blocks the scheduler's growth took; several one after another, the last
             // first, each one's head row (logits, token, largest) moved to its place in the head's rows before the next step writes its own over the first)
             let mut out = vec![None; rows.len()];
@@ -3388,7 +3416,6 @@ impl Dyn {
             }
             return Ok(out.into_iter().map(|s| s.expect("every row stepped")).collect());
         }
-        let jobs: Vec<(usize, [u32; 1])> = rows.iter().map(|r| (r.pages[0] as usize, [r.token])).collect();
         let jobs: Vec<(usize, &[u32], bool)> = jobs.iter().map(|(s, t)| (*s, &t[..], true)).collect();
         if !self.prompts_together() && rows.len() > EXACT_ROWS {
             // (GLYD_ENGINE_BATCH_PREFILL=0, where every reply is to be the reply alone bit for bit: passes of at most EXACT_ROWS rows, the last first, each one's logits rows moved to
@@ -3407,6 +3434,11 @@ impl Dyn {
         }
         Ok(self.pass(&jobs, jobs.len())?.into_iter().map(|s| s.expect("every row samples")).collect())
     }
+}
+
+/// The rows of a step's head that `rows` take, each its sequence's slot and its token: a row's drafts after its own.
+fn heads_of(rows: &[Row]) -> Vec<(usize, [u32; 1])> {
+    rows.iter().flat_map(|r| r.tokens().map(|t| (r.pages[0] as usize, [t]))).collect()
 }
 
 impl ModelStep for Dyn {
@@ -3583,29 +3615,60 @@ impl ModelStep for Dyn {
             return Ok((ModelStep::decode(self, rows)?, Vec::new()));
         }
         let (p, timed) = (StepProf::begin(), super::prof::begin());
-        let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
+        let n: usize = rows.iter().map(Row::heads).sum();
+        let writes = rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())));
         self.host_before(&writes.collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
         let r = self.round_rows(rows, jobs);
         self.host_window()?;
         self.kv12_stepped();
         let prompt = jobs.iter().map(|j| j.tokens.len()).sum();
-        self.step_times(p, rows.len(), prompt, None);
-        self.cands.fresh(rows.len() + jobs.iter().filter(|j| j.last).count());
+        self.step_times(p, n, prompt, None);
+        self.cands.fresh(n + jobs.iter().filter(|j| j.last).count());
         self.end_expert_step()?;
-        super::prof::end(timed, rows.len(), prompt);
+        super::prof::end(timed, n, prompt);
         r
     }
     fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
         let (p, timed) = (StepProf::begin(), super::prof::begin());
-        self.host_before(&rows.iter().map(|r| (r.pages[0] as usize, r.pos, 1)).collect::<Vec<_>>(), false)?;
+        let n: usize = rows.iter().map(Row::heads).sum();
+        self.host_before(&rows.iter().map(|r| (r.pages[0] as usize, r.pos, r.heads())).collect::<Vec<_>>(), false)?;
         let r = self.decode_rows(rows);
         self.host_window()?;
         self.kv12_stepped();
-        self.step_times(p, rows.len(), 0, None);
-        self.cands.fresh(rows.len());
+        self.step_times(p, n, 0, None);
+        self.cands.fresh(n);
         self.end_expert_step()?;
-        super::prof::end(timed, rows.len(), 0);
+        super::prof::end(timed, n, 0);
         r
+    }
+    /// Prompt lookup's drafts (`Dyn::drafts_several`), each row through its own sequence's tables (`RowTabs`).
+    fn rides(&self) -> Option<crate::draft::PromptLookup> {
+        let tables = self.paged.as_ref().is_some_and(|pg| pg.rows.is_some());
+        self.lookup.as_ref()?.looks_up().filter(|_| tables && self.drafts_several())
+    }
+    /// A step of `EXACT_ROWS` rows gives each the bits of its own pass and one of more does not (the module's note), so a step that would be of that many or fewer is
+    /// kept to them, and its replies are those with no drafts, bit for bit. A step of more, or one with a prompt's chunk beside, has the head's rows: its rows are not
+    /// their own passes' to the last bit with drafts or without. One row alone of a description with experts carries none: its products take a pass's rows
+    /// together (`rows_exact`), and `draft` runs its drafts a row at a time.
+    fn draft_rows(&self, rows: usize, prompt: bool) -> usize {
+        let head = self.head_room().min(self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows));
+        match (prompt, rows) {
+            (false, 1) if !self.rows_exact() => 0,
+            (false, 0..=EXACT_ROWS) => head.min(drafted_rows()),
+            _ => head,
+        }
+    }
+    /// The rows past the first `n` tokens are written over by the sequence's next before any row reads them: every attention's keys end at its row's position.
+    fn keep_first(&mut self, pages: &[i32], n: usize) -> Result<()> {
+        let slot = pages[0] as usize;
+        if n == 0 || n > self.seq_n(slot) {
+            return err(format!("sequence {slot} cut back to {n} tokens, where it holds {}", self.seq_n(slot)));
+        }
+        self.set_seq_n(slot, n);
+        Ok(())
+    }
+    fn drafted(&self) -> [u64; 3] {
+        self.lookup_n
     }
     /// A served model whose description runs the round as one step on one GPU, bf16 pages, no expert cache and no layer in the computer's memory (their host work is in the
     /// pass): `Lanes`, made by `serve_rows`. A recurrent model's states are copied at a mark or a boundary as the next step is launched (the scheduler asks then: `launch`),
