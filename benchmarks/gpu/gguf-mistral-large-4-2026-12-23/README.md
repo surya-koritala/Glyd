@@ -9,9 +9,10 @@ the layer has; the last head's rows of `kv_b`, which the file stores apart as ke
 of each stack at the three layers with experts; and the rotary's learned factors, which the file stores as what the frequencies are divided by (equal once rounded to
 the release's bf16). The release's FP8 matrices, with a scale a block of 128, are the file's bf16.
 
-The engine's own tool for this, `glyd-engine ggufmap`, needs no row to be told the names: it aligned 1,031 of the 1,602 tensors by name or shape, and none it compared
-differs (`ggufmap.txt`; of each kind three layers' rows are read, and the others of the kind are counted with them). It does not split `kv_b` or unstack the experts by itself. A first
-run compared nothing: the storage's addresses had expired before it came to the weights.
+The engine's own tool for this, `glyd-engine ggufmap`, is not told the row's names. It placed 1,244 of the 1,602 tensors by name or shape, and **all 1,244 are the release's bit
+for bit** (`ggufmap.txt`, its lines cut at 400 characters; of each kind three layers' rows are read, and the others of the kind are counted with them). The other 357 are the two parts of
+`kv_b` and the stacked experts, which it does not split by itself and `compare.py` covers, and the last is the table of the rotary. A first run compared nothing: the storage's
+addresses had expired before it came to the weights. It asks for new ones now, reads Mistral's names of the FP8 scales, and took 11 minutes in place of six hours.
 
 ## Not shown
 
