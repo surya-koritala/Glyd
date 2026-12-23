@@ -640,7 +640,7 @@ mod tests {
             packed: true,
             act,
             experts,
-            order: Some(crate::cpu_fp4::GpuOrder { experts, slots: 58 }),
+            order: Some(crate::cpu_fp4::GpuOrder { experts, slots: 58, sums: crate::cpu_fp4::Sums::Eights }),
         };
         let z: Vec<u16> = (0..tokens * latent).map(|i| (crate::cpu_fp4::bf16(((i * 13 % 29) as f32 - 14.0) / 64.0).to_bits() >> 16) as u16).collect();
         // (expert, pair, weight), two choices a token: the tokens 0, 1, 2, 2, 0

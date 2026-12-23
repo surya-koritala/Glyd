@@ -769,17 +769,18 @@ how long the sequences sent back waited for their next token).
   process's work on the GPU changes it. A reply's bits change with it only where the host's product of an expert is not the GPU's
   bits.
   - Kimi-K3's and DeepSeek-V4's release-format (MXFP4) experts: the host adds each product's terms in the GPU's order and with
-    its tensor cores' arithmetic (`cpu_fp4.rs`: `GpuOrder`, `rows_gpu`, `mma8`), so a pair is the GPU's to the bit. The order is
+    its tensor cores' arithmetic (`cpu_fp4.rs`: `GpuOrder`, `rows_gpu`, `Sums`), so a pair is the GPU's to the bit. The order is
     the step products' (`mma_moe_body`, which every call of the resident layer and of the cache's places takes): K split over
     blocks by the layer's shape and the GPU's multiprocessors (`moe_splits`), each block's steps in eight warps' runs, the runs
     added as `warp_sums` adds them, the blocks in order. The arithmetic is mma.sync m16n8k16's on sm_86 and sm_89: a step's
     sixteen products as two blocks of eight, each block's terms and the accumulator aligned to the largest exponent with 24 bits
     kept below it (truncated), added exactly, the sum rounded to fp32 toward zero. Probed on an A10 (sm_86, 2,560,000 sums,
     2026-11-26) and an L4 (sm_89, 2,560,000 sums, 2026-12-10, `mmacheck`; a chain of fused multiply-adds is apart at 1,464,534
-    of them), every sum to the bit; `moecheck` probes 262,144 on CI's GPU. Before the host replays a GPU, it asks that GPU
+    of them), every sum to the bit. On sm_120 a step's sixteen products are one block, with 25 bits kept: an RTX PRO 4500
+    Blackwell's sums (2026-12-23), 2,560,000 to the bit. `moecheck` probes 262,144 on CI's GPU. Before the host replays a GPU, it asks that GPU
     (`gpu_order`): 8,192 sums of random fragments through the step products' own `mma16816` (`fold_mma_probe`), once a process
     and GPU, at the first such layer's load. Where a sum is apart, or the probe fails, the host keeps its own order (`rows`, a pair
-    within one bf16 last place of the GPU's) and says so in one line. The A100's (sm_80), Hopper's, Blackwell's and AMD's (whose
+    within one bf16 last place of the GPU's) and says so in one line. The A100's (sm_80), Hopper's and AMD's (whose
     mma is fused multiply-adds, `gpu/warp_emu.h`) are not measured: each is probed where it runs (#841). Kimi-K3 across GPUs
     (`tp_cache.rs`) keeps the host's own order: a pair's sums there are each GPU's slice's, added as the GPUs add them.
     The GPU's order costs the host time: a Kimi-K3 expert (6,144 x 3,584 and 3,584 x 3,072) on 8 threads of an L4 machine (AWS
