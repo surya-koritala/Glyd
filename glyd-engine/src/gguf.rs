@@ -705,7 +705,7 @@ pub fn read(g: &Gguf, data: gguf_arch::Data) -> Done<(&'static gguf_arch::Row, s
     let arch = g.str("general.architecture").ok_or_else(|| Refusal::new("the GGUF's metadata has no general.architecture", ""))?;
     let row = gguf_arch::row_for(g)?;
     if let Some(s) = g.str(&format!("{arch}.rope.scaling.type")).filter(|s| *s != "none") {
-        if !gguf_arch::keys_of(row).iter().any(|(_, k, _)| matches!(k, gguf_arch::Get::Scaling | gguf_arch::Get::ScalingMla)) {
+        if !gguf_arch::keys_of(row).iter().any(|(_, k, _)| k.scales()) {
             return Err(Refusal::unsupported(format!("rope scaling ({s}): not supported yet for GGUF architecture {arch}"), ""));
         }
     }
@@ -812,10 +812,14 @@ pub fn sampling_said(g: &Gguf) -> Vec<String> {
     out
 }
 
-/// generation_config.json: the end-of-sequence ids the metadata gives (`eos`, and `eot` where it has one), and the file's sampling defaults (`sampling`).
+/// generation_config.json: the end-of-sequence ids the metadata gives (`eos`, and `eot` and `eom`, the ends of a turn and of a message that calls a tool,
+/// where it has them; each once), and the file's sampling defaults (`sampling`).
 pub fn generation_json(g: &Gguf) -> String {
-    let ids: Vec<J> =
-        ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"].iter().filter_map(|k| g.u64(k)).map(|i| J::Number(i.to_string())).collect();
+    let mut ends: Vec<u64> = Vec::new();
+    for k in ["eos_token_id", "eot_token_id", "eom_token_id"] {
+        ends.extend(g.u64(&format!("tokenizer.ggml.{k}")).filter(|i| !ends.contains(i)));
+    }
+    let ids: Vec<J> = ends.into_iter().map(|i| J::Number(i.to_string())).collect();
     let mut o = vec![("eos_token_id".to_string(), J::Array(ids))];
     o.extend(sampling(g).0);
     json::to_python(&J::Object(o), 2)
@@ -1299,6 +1303,8 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     let lossy = quantized(g);
     let (_, cfg, outs) = read(g, &|t| floats(t.ty, f.data(t).ok()?))?;
     let config = pretty(&cfg);
+    // (a model the engine does not run is refused here, not once its weights are decoded, which is minutes and tens of gigabytes)
+    crate::support::family(&config, &file)?;
     sampling_said(g).iter().for_each(|l| log(l));
     let (tokenizer, tokenizer_config) = crate::gguf_tok::files(g)?;
     let mut h = Sha256::new();

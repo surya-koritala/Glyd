@@ -832,6 +832,7 @@ pub const LAYERS: &[&str] = &[
     "kolibri1",
     "bienenelfe1",
     "apertus1p5",
+    "apertus1p5_text",
     "ricursive",
     "beam",
     "nanbeige",

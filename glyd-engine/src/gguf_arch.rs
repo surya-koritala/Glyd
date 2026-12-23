@@ -94,6 +94,9 @@ pub enum Get {
     /// graph for these files turns the rotary at the magnitude `rope.scaling.yarn_attn_factor` says (1 where it says none), which is the release's
     /// `mscale` over its `mscale_all_dim` where the two are equal: `mscale` is written as `mscale_all_dim`.
     ScalingMla,
+    /// `Scaling`'s, of a file that may hold Llama 3's instead, which the converter writes as no key but as a table of what each frequency is divided by
+    /// (this stored tensor): the parameters that make the table (`llama3_of`), else refused. Needs the table's values.
+    ScalingOf(&'static str),
     /// A name for a number where the file gives it (the experts' gating function, which llama.cpp writes as a number); a number with no name here is
     /// refused.
     Named(&'static str, &'static [(u64, &'static str)]),
@@ -226,7 +229,9 @@ pub struct Row {
     /// exactly): the metadata key (the architecture's), the release's name, and the config's one-based list of layers whose one layer is `{L}` in it.
     pub ints: &'static [(&'static str, &'static str, &'static str)],
     /// The release's float tensors the converter writes as a list of the metadata (ERNIE 5.5's logits correction, two tensors of four in one list of
-    /// eight): the metadata key (the architecture's), the release's name, and the run of the list it is (the first value's place and the count).
+    /// eight; the numbers of Apertus's activation, a list of one a layer for each): the metadata key (the architecture's, or a whole key where the file has
+    /// no such), the release's name, and the run of the list it is (the first value's place and the count); with `{L}` in the name, a run a layer, one
+    /// after another.
     pub floats: &'static [(&'static str, &'static str, usize, usize)],
     /// Where the converter merged some of the release's tensors past undoing, what it merged, in words (empty: the file holds the release's tensors). The
     /// row then reads the file as the converter wrote it: its description is of that form, not the release's, and every command that reads the file says
@@ -298,6 +303,13 @@ const QWEN35_SPLITS: &[(&str, &[(&str, &[&str])])] = &[
 
 /// The keys of the plain dense decoders llama.cpp writes in the base converter's keys (Qwen3, Llama): one attention and one gated MLP a layer.
 const DENSE_KEYS: Keys = &[("hidden_act", Get::Lit("\"silu\""))];
+
+/// A rotary over the whole head, scaled as the file says, Llama 3's scaling among the kinds (which is in the file as the table it makes).
+const LLAMA3_ROPE: Keys = &[
+    ("rope_parameters.rope_type", Get::Lit("\"default\"")),
+    ("rope_parameters.rope_theta", Get::F("rope.freq_base")),
+    ("rope_parameters", Get::ScalingOf("rope_freqs.weight")),
+];
 
 /// The queries' and keys' products (and biases) of a Llama-style layer, their rows turned for llama.cpp's rotary.
 const LLAMA_QK: Names = &[
@@ -543,14 +555,14 @@ pub const ROWS: &[Row] = &[
         merged: "",
     },
     // Llama and Mistral's dense decoders (`llama`: llama.cpp writes both so): the queries' and keys' rows turned for its rotary, the rest as released. A
-    // Mistral release's sliding window is not in the file (the converter does not write it), nor the parameters of Llama 3's rope scaling.
+    // Mistral release's sliding window is not in the file (the converter does not write it); Llama 3's rope scaling is, as the table it makes.
     Row {
         archs: &["llama"],
         when: None,
         family: "Llama",
         architecture: "LlamaForCausalLM",
         model_type: "llama",
-        keys: &[DENSE_KEYS, &[("attention_bias", Get::Has("attn_q.bias")), ("mlp_bias", Get::Lit("false"))]],
+        keys: &[DENSE_KEYS, LLAMA3_ROPE, &[("attention_bias", Get::Has("attn_q.bias")), ("mlp_bias", Get::Lit("false"))]],
         splits: &[(
             "blk.{L}.attn_qkv.weight",
             &[
@@ -559,13 +571,45 @@ pub const ROWS: &[Row] = &[
                 ("blk.{L}.attn_v.weight", &[]),
             ],
         )],
-        tensors: &[LLAMA_QK],
-        refuse: &[
-            ("rope_freqs.weight", "a rope scaled as Llama 3's is (rope_freqs.weight), whose parameters the file does not hold"),
-            ("blk.{L}.ffn_gate_exps.weight", "a mixture of experts of the Mixtral kind, which is not a family of the engine"),
-        ],
+        tensors: &[LLAMA_QK, &[("rope_freqs.weight", "", &[])]],
+        refuse: &[("blk.{L}.ffn_gate_exps.weight", "a mixture of experts of the Mixtral kind, which is not a family of the engine")],
         ints: &[],
         floats: &[],
+        merged: "",
+    },
+    // Apertus 1.5's text model: the release's tensors, nothing changed (its queries and keys not turned), the four numbers of each layer's activation as
+    // lists of the metadata, a value a layer; its head the text's rows of the vocabulary. The image and audio tokenizers are not in the file.
+    Row {
+        archs: &["apertus"],
+        when: None,
+        family: "Apertus 1.5",
+        architecture: "Apertus1p5TextForCausalLM",
+        model_type: "apertus1p5_text",
+        keys: &[
+            LLAMA3_ROPE,
+            &[
+                ("output_vocab_size", Get::U("vocab_size_out")),
+                ("hidden_act", Get::Lit("\"xielu\"")),
+                ("attention_bias", Get::Lit("false")),
+                ("mlp_bias", Get::Lit("false")),
+                ("qk_norm", Get::Lit("true")),
+                ("post_norm", Get::Lit("false")),
+            ],
+        ],
+        splits: &[],
+        tensors: &[&[
+            ("rope_freqs.weight", "", &[]),
+            ("blk.{L}.attn_norm.weight", "model.layers.{L}.attention_layernorm.weight", &[]),
+            ("blk.{L}.ffn_norm.weight", "model.layers.{L}.feedforward_layernorm.weight", &[]),
+        ]],
+        refuse: &[],
+        ints: &[],
+        floats: &[
+            ("xielu.alpha_p", "model.layers.{L}.mlp.act_fn.alpha_p", 0, 1),
+            ("xielu.alpha_n", "model.layers.{L}.mlp.act_fn.alpha_n", 0, 1),
+            ("xielu.beta", "model.layers.{L}.mlp.act_fn.beta", 0, 1),
+            ("xielu.eps", "model.layers.{L}.mlp.act_fn.eps", 0, 1),
+        ],
         merged: "",
     },
     // Gemma 4 (dense): the release's tensors, nothing changed (Gemma 4's norms are not stored as 1 + w); the converter makes the full layers' table of
@@ -1898,7 +1942,7 @@ pub fn values_read(row: &Row) -> Vec<&'static str> {
     crate::gguf_base::keys_with(row.keys)
         .into_iter()
         .filter_map(|(_, get, _)| match get {
-            Get::Rotated(t, _) | Get::Fill(t) => Some(t),
+            Get::Rotated(t, _) | Get::Fill(t) | Get::ScalingOf(t) => Some(t),
             _ => None,
         })
         .collect()
@@ -1910,6 +1954,49 @@ pub fn keys_of(row: &Row) -> Vec<(String, Get, bool)> {
 }
 
 // ---- the config ----------------------------------------------------------------------------------------------------------------------------------
+
+impl Get {
+    /// Whether it reads a rope's scaling (`rope.scaling.*`).
+    pub fn scales(&self) -> bool {
+        matches!(self, Get::Scaling | Get::ScalingMla | Get::ScalingOf(_))
+    }
+}
+
+/// Llama 3's rope scaling's low and high cuts, as every release that has it writes them. (The table fixes them and the original context only up to one
+/// factor, which changes no frequency: the context is what is looked for.)
+const LLAMA3_CUTS: (f64, f64) = (1.0, 4.0);
+
+/// What Llama 3's rope scaling divides each frequency of a rotary by, at the base `base`: 1 where the wavelength is under the high cut, `factor` over the
+/// low one, a blend between them. As the converter computes the table it writes (in f32).
+fn llama3_table(base: f64, pairs: usize, factor: f64, old: u64) -> Vec<f32> {
+    let ((low, high), old) = (LLAMA3_CUTS, old as f64);
+    (0..pairs)
+        .map(|i| {
+            let wave = 2.0 * std::f64::consts::PI * base.powf(i as f64 / pairs as f64);
+            if wave < old / high {
+                1.0
+            } else if wave > old / low {
+                factor as f32
+            } else {
+                let smooth = (old / wave - low) / (high - low);
+                (1.0 / ((1.0 - smooth) / factor + smooth)) as f32
+            }
+        })
+        .collect()
+}
+
+/// The factor and the original context of the Llama 3 rope scaling a file's table of divisors was made with, which the file says nowhere else: the factor
+/// is the last divisor (the slowest pair's), the context the power of two from 1,024 to 2^20 whose table is the file's (8,192, the releases', first).
+/// None where no context makes the table. Two contexts that make one table give one rotary, so whichever is taken is the file's.
+fn llama3_of(base: f64, table: &[f32]) -> Option<(f64, u64)> {
+    let factor = *table.last()? as f64;
+    if !(base > 1.0 && base.is_finite() && (1.0..=1e6).contains(&factor)) || table.len() > 1 << 12 {
+        return None;
+    }
+    // (the converter's f32 arithmetic is a few units off the last place of this)
+    let same = |old: u64| llama3_table(base, table.len(), factor, old).iter().zip(table).all(|(a, b)| (a - b).abs() <= 1e-5 * a.abs());
+    std::iter::once(8192).chain((10..=20).map(|p| 1u64 << p)).find(|&old| same(old)).map(|old| (factor, old))
+}
 
 /// A tensor's values as f32, where they can be had (the file's data; a header alone has none).
 pub type Data<'a> = &'a dyn Fn(&Tensor) -> Option<Vec<f32>>;
@@ -2288,10 +2375,31 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     Some(_) => return Err(Refusal::new(format!("{arch}.{k}: not a list"), "")),
                     None => None,
                 },
-                Get::Scaling | Get::ScalingMla => {
+                Get::Scaling | Get::ScalingMla | Get::ScalingOf(_) => {
                     let ty = key("rope.scaling.type").and_then(M::as_str);
+                    let table = if let Get::ScalingOf(t) = *get { g.tensor(t) } else { None };
                     match ty {
-                        None | Some("none") => None,
+                        None | Some("none") => match table {
+                            None => None,
+                            Some(table) => {
+                                let values = data(table).ok_or_else(|| {
+                                    let what = format!("{}: its values are not at hand (the rope's scaling is read from them)", table.name);
+                                    Refusal::new(what, "Download the GGUF file")
+                                })?;
+                                let base = key("rope.freq_base").and_then(M::as_f64).ok_or_else(|| no(arch, "rope.freq_base"))?;
+                                let (factor, old) = llama3_of(base, &values).ok_or_else(|| {
+                                    let what = format!("{}: not a table Llama 3's rope scaling makes at a base of {base}", table.name);
+                                    Refusal::unsupported(what, "Run the model's Hugging Face checkpoint (safetensors) instead")
+                                })?;
+                                let mut m = Map::new();
+                                m.insert("rope_type".into(), Value::from("llama3"));
+                                m.insert("factor".into(), number(factor)?);
+                                m.insert("original_max_position_embeddings".into(), Value::from(old));
+                                m.insert("low_freq_factor".into(), number(LLAMA3_CUTS.0)?);
+                                m.insert("high_freq_factor".into(), number(LLAMA3_CUTS.1)?);
+                                Some(Value::Object(m))
+                            }
+                        },
                         Some("linear") => {
                             let mut m = Map::new();
                             m.insert("rope_type".into(), Value::from("linear"));
@@ -2351,7 +2459,7 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
         if let Some(v) = v {
             put(&mut cfg, path, v);
             // (a rope's scaling is never taken out: a family that does not understand it refuses the file, not reads it unscaled)
-            if base && !matches!(get, Get::Scaling | Get::ScalingMla) {
+            if base && !get.scales() {
                 from_base.push(path.to_string());
             }
         }
@@ -3091,18 +3199,28 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
     }
     // the release's float tensors the file holds as runs of a list of its metadata
     for &(key, hf, from, len) in row.floats {
-        let list = g.get(&format!("{arch}.{key}")).ok_or_else(|| no(arch, key))?;
+        let own = format!("{arch}.{key}");
+        let list = g.get(&own).or_else(|| g.get(key)).ok_or_else(|| no(arch, key))?;
         let vals: Vec<f32> = list
             .as_array()
             .filter(|a| a.len() <= 1 << 16)
             .and_then(|a| a.iter().map(|x| x.as_f64().map(|f| f as f32)).collect())
-            .ok_or_else(|| Refusal::new(format!("{arch}.{key}: not a list of numbers"), ""))?;
-        let run = from.checked_add(len).and_then(|end| vals.get(from..end)).filter(|r| !r.is_empty());
-        let Some(run) = run else {
-            return Err(Refusal::new(format!("{arch}.{key}: {} values, where {hf} is its {len} from the {from}th", vals.len()), ""));
-        };
-        let n = len as u64;
-        out.push(Out { floats: Some(run.to_vec()), ..Out::of(hf.to_string(), vec![n], 0, n, 1) });
+            .ok_or_else(|| Refusal::new(format!("{key}: not a list of numbers"), ""))?;
+        // (a run a layer: as many as the layers, no more)
+        let runs = if hf.contains("{L}") { cfg_u(cfg, "num_hidden_layers")? } else { 1 };
+        if hf.contains("{L}") && len as u64 * runs + from as u64 != vals.len() as u64 {
+            return Err(Refusal::new(format!("{key}: {} values, where each of the {runs} layers has {len}", vals.len()), ""));
+        }
+        for l in 0..runs as usize {
+            let (name, at) = (hf.replace("{L}", &l.to_string()), from + l * len);
+            let run = at.checked_add(len).and_then(|end| vals.get(at..end)).filter(|r| !r.is_empty());
+            let Some(run) = run else {
+                return Err(Refusal::new(format!("{key}: {} values, where {name} is its {len} from the {at}th", vals.len()), ""));
+            };
+            // (one number as the release holds it: a tensor of one value, or a scalar)
+            let shape = d.shapes.get(&name).map(|s| s.iter().map(|&x| x as u64).collect::<Vec<u64>>()).filter(|s| s.iter().product::<u64>() == len as u64);
+            out.push(Out { floats: Some(run.to_vec()), ..Out::of(name, shape.unwrap_or(vec![len as u64]), 0, len as u64, 1) });
+        }
     }
     // the stored tensors no name aligned: each to the one tensor of the description at its layer (of no layer: of none) that nothing gave and that has its
     // shape, where there is one
@@ -3472,13 +3590,12 @@ mod tests {
         }
         // (the release's float tensors the converter writes as runs of one list of the metadata: `Row::floats`)
         for &(key, hf, from, len) in row.floats {
-            if let Some(t) = ts.get(hf) {
-                let list = match m.entry(key.to_string()).or_insert_with(|| Meta::F32s(Vec::new())) {
-                    Meta::F32s(l) => l,
-                    _ => unreachable!(),
-                };
-                list.resize(list.len().max(from + len), 0.0);
-                list[from..from + len].copy_from_slice(&t.v);
+            for l in 0..if hf.contains("{L}") { cu(cfg, "num_hidden_layers") } else { 1 } {
+                let Some(t) = ts.get(&hf.replace("{L}", &l.to_string())) else { continue };
+                let (list, at) = (m.entry(key.to_string()).or_insert_with(|| Meta::F32s(Vec::new())), from + l * len);
+                let Meta::F32s(list) = list else { unreachable!() };
+                list.resize(list.len().max(at + len), 0.0);
+                list[at..at + len].copy_from_slice(&t.v);
             }
         }
         // (two passes: a value at the layers of a kind needs the kinds)
@@ -3648,7 +3765,7 @@ mod tests {
                     (Get::Lit(text), 0) => {
                         let want: Value = serde_json::from_str(text).unwrap();
                         // (a rope's kind where the file's scaling says another)
-                        let scaled = keys.iter().any(|(p, g)| matches!(g, Get::Scaling | Get::ScalingMla) && path.starts_with(&format!("{p}.")));
+                        let scaled = keys.iter().any(|(p, g)| g.scales() && path.starts_with(&format!("{p}.")));
                         assert!(scaled || v.is_none_or(|v| *v == want), "{path}: {v:?}, where the row says every release has {want}");
                     }
                     // (after every count: the one taken off, a draft layer's count, may be any key's)
@@ -3703,7 +3820,7 @@ mod tests {
                         m.insert("attention.key_length".into(), Meta::U32(h as u32));
                         m.insert("attention.value_length".into(), Meta::U32(h as u32));
                     }
-                    (Get::Scaling | Get::ScalingMla, 0) => {
+                    (Get::Scaling | Get::ScalingMla | Get::ScalingOf(_), 0) => {
                         let o = v.and_then(Value::as_object);
                         // (DeepSeek's converter: YaRN's mscale_all_dim as 0.1 times it, mscale not written)
                         if let (Get::ScalingMla, Some(x)) = (*get, o.and_then(|o| o.get("mscale_all_dim")).and_then(Value::as_f64)) {
@@ -4007,6 +4124,18 @@ mod tests {
                 out.insert(t.to_string(), (vec![head as u64 / 2], (0..head / 2).map(|i| if i < rot { 1.0 } else { 1e30 }).collect()));
             }
         }
+        // the tensors the converter makes: Llama 3's rope scaling as what it divides each frequency by
+        for (path, get) in &keys {
+            if let (Get::ScalingOf(t), Some(o)) = (get, at(cfg, path)) {
+                if o["rope_type"] == "llama3" {
+                    let head =
+                        at(cfg, "head_dim").and_then(Value::as_u64).map_or_else(|| cu(cfg, "hidden_size") / cu(cfg, "num_attention_heads"), |h| h as usize);
+                    let base = at(cfg, "rope_parameters.rope_theta").and_then(Value::as_f64).unwrap();
+                    let (factor, old) = (o["factor"].as_f64().unwrap(), o["original_max_position_embeddings"].as_u64().unwrap());
+                    out.insert(t.to_string(), (vec![head as u64 / 2], llama3_table(base, head / 2, factor, old)));
+                }
+            }
+        }
         // the tensors the converter makes: a scale as a norm's weight, a layer (the queries' filled with it, the keys' with ones)
         for (path, get) in &keys {
             if let Get::Fill(t) = get {
@@ -4145,6 +4274,11 @@ mod tests {
         crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".into())], &refs).unwrap();
     }
 
+    /// The row of the support table a config runs under: a family the engine refuses fails here (two configs refused alike are not a file that runs).
+    fn runs_as(cfg: &Value) -> crate::support::Family {
+        crate::support::family(&cfg.to_string(), "m").unwrap_or_else(|r| panic!("not a model the engine runs: {}", r.what))
+    }
+
     /// A description as text: its kinds, its draft layers and its weight map with the shapes; each number in it with a fraction as the f32 it is (the
     /// converter writes a config's numbers as f32: a release's YaRN attention factor of seventeen digits is read back as its f32, the value the engine
     /// computes with).
@@ -4256,11 +4390,7 @@ mod tests {
                 &ta[at.saturating_sub(200)..(at + 200).min(ta.len())]
             );
         }
-        assert_eq!(
-            crate::support::family(&mine.to_string(), "m").map_err(|r| r.what),
-            crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what),
-            "{arch}"
-        );
+        assert_eq!(runs_as(&mine), runs_as(&cfg), "{arch}");
         // the tensors
         let ck = glyd_gpu::safetensors::Checkpoint::open(&out).unwrap();
         let names: std::collections::BTreeSet<&str> = ck.names().collect();
@@ -4326,11 +4456,7 @@ mod tests {
             (crate::runtime::describe::describe(&mcfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{arch}: {}", e.msg)));
         assert_eq!(text(&b), text(&a), "{arch}: the GGUF's description is not the merged form's");
         assert_ne!(text(&b), text(&crate::runtime::describe::describe(&cfg).unwrap()), "{arch}: the merged form is described as the release");
-        assert_eq!(
-            crate::support::family(&mine.to_string(), "m").map_err(|r| r.what),
-            crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what),
-            "{arch}"
-        );
+        assert_eq!(runs_as(&mine), runs_as(&cfg), "{arch}");
         // the tensors: the merged ones, bit for bit
         let ck = glyd_gpu::safetensors::Checkpoint::open(&out).unwrap();
         let names: std::collections::BTreeSet<&str> = ck.names().collect();
@@ -4532,7 +4658,75 @@ mod tests {
         cfg["architectures"] = serde_json::json!(["LlamaForCausalLM"]);
         round_trip("llama", cfg.clone(), &[], &[], false);
         // with the queries, keys and values as one product, as the converter makes them when asked
-        round_trip("llama", cfg, &[], &["blk.{L}.attn_qkv.weight"], false);
+        round_trip("llama", cfg.clone(), &[], &["blk.{L}.attn_qkv.weight"], false);
+        // with a rope scaled as Llama 3's is, whose parameters the file holds only as the table they make, and linearly, which it says in words
+        for scaling in [
+            serde_json::json!({"rope_type": "llama3", "rope_theta": 500000.0, "factor": 32.0, "original_max_position_embeddings": 8192, "low_freq_factor": 1.0,
+                "high_freq_factor": 4.0}),
+            serde_json::json!({"rope_type": "linear", "rope_theta": 500000.0, "factor": 4.0}),
+        ] {
+            cfg["rope_parameters"] = scaling;
+            round_trip("llama", cfg.clone(), &[], &[], false);
+        }
+    }
+
+    /// Llama 3's rope scaling comes back from the table of divisors a file holds, and only from one: the releases' parameters at a head of 128 (the table
+    /// of `faruk-zahiragic/Apertus-v1.5-8B-GGUF` recorded, and Llama 3.1's by the same formula), another original context, a head too short for a pair
+    /// between the cuts (any context that makes its table is its rotary); a table no context makes, or of numbers that are not divisors, is refused.
+    #[test]
+    fn llama_3s_rope_comes_back_from_its_table() {
+        for (base, pairs, factor, old) in [(500_000.0, 64, 8.0, 8192), (4e6, 64, 32.0, 8192), (1e6, 48, 4.0, 32_768), (10_000.0, 32, 2.0, 2048)] {
+            assert_eq!(llama3_of(base, &llama3_table(base, pairs, factor, old)), Some((factor, old)), "{base} {pairs}");
+        }
+        let short = llama3_table(4e6, 4, 32.0, 65_536);
+        let (factor, old) = llama3_of(4e6, &short).unwrap();
+        assert_eq!(llama3_table(4e6, 4, factor, old), short);
+        let mut off = llama3_table(500_000.0, 64, 8.0, 8192);
+        let at = off.iter().position(|x| *x > 1.0 && *x < 8.0).unwrap();
+        off[at] *= 1.001;
+        for bad in [off, vec![], vec![0.5; 8], vec![1.0, 1.0, 1e30, 1e30], vec![f32::NAN; 4], vec![f32::INFINITY; 4]] {
+            assert_eq!(llama3_of(500_000.0, &bad), None, "{bad:?}");
+        }
+        assert_eq!((llama3_of(0.0, &[1.0]), llama3_of(f64::NAN, &[1.0])), (None, None));
+    }
+
+    #[test]
+    fn an_apertus_gguf_is_its_release() {
+        // (the text model's config alone, as the file holds that model alone)
+        let mut cfg = manifest("apertus")["text_config"].clone();
+        cfg["architectures"] = serde_json::json!(["Apertus1p5TextForCausalLM"]);
+        round_trip("apertus", cfg, &[], &[], false);
+    }
+
+    /// Apertus 1.5 8B's GGUF (`faruk-zahiragic/Apertus-v1.5-8B-GGUF`), its header recorded: the release's text model as its 8B config describes it, the
+    /// rope's scaling from the table and the head's rows from the file, every tensor the description reads there at its shape. A list of the activation's
+    /// numbers that is not one a layer is refused.
+    #[test]
+    fn the_released_apertus_gguf_is_its_release() {
+        let (g, record) = recorded_gguf_with("apertus-v1.5-8b-Q4_K_M");
+        let read = |g: &Gguf| crate::gguf::read(g, &|t| Gguf::recorded_values(&record, &t.name));
+        let (row, mine, outs) = read(&g).unwrap_or_else(|e| panic!("{}", e.what));
+        assert_eq!((row.family, row.merged), ("Apertus 1.5", ""));
+        // (the release's three ends: the text's, a turn's and a message's that calls a tool)
+        let ends: Value = serde_json::from_str(&crate::gguf::generation_json(&g)).unwrap();
+        assert_eq!(ends["eos_token_id"], serde_json::json!([2, 68, 72]));
+        let release: Value = serde_json::from_str(include_str!("../tests/fixtures/apertus1p5_config.json")).unwrap();
+        let of = |c: &Value| text(&crate::runtime::describe::describe(c).unwrap_or_else(|e| panic!("{}", e.msg)));
+        assert_eq!(of(&mine), of(&release["text_config"]));
+        let d = crate::runtime::describe::describe(&mine).unwrap();
+        let table = crate::sizes::Table::from_gguf(&outs);
+        let have: BTreeMap<&str, Vec<u64>> = table.rows.iter().map(|r| (r.name.as_str(), r.shape.clone())).collect();
+        let names = d.names();
+        let want: BTreeMap<&str, Vec<u64>> = names.iter().map(|n| (n.as_str(), d.shapes[n].iter().map(|&x| x as u64).collect())).collect();
+        assert_eq!(have, want);
+        let mut short = g;
+        for (_, v) in short.meta.iter_mut().filter(|(k, _)| k == "xielu.beta") {
+            if let M::Array(a) = v {
+                a.pop();
+            }
+        }
+        let e = read(&short).err().unwrap();
+        assert!(e.what.contains("xielu.beta: 31 values"), "{}", e.what);
     }
 
     #[test]
@@ -4703,11 +4897,7 @@ mod tests {
         let (a, b) =
             (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{gguf}: {}", e.msg)));
         assert!(text(&b) == text(&a), "{gguf}: the GGUF's description is not the release's:\n{mine:#}");
-        assert_eq!(
-            crate::support::family(&mine.to_string(), "m").map_err(|r| r.what),
-            crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what),
-            "{gguf}"
-        );
+        assert_eq!(runs_as(&mine), runs_as(&cfg), "{gguf}");
         let release = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
         let of = |t: &crate::sizes::Table| t.rows.iter().map(|r| (r.name.clone(), r.shape.clone())).collect::<BTreeMap<_, _>>();
         let mut want = of(&release);
@@ -4738,11 +4928,7 @@ mod tests {
         let (a, b) =
             (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{gguf}: {}", e.msg)));
         assert!(text(&b) == text(&a), "{gguf}: the GGUF's description is not the release's merged form's:\n{mine:#}");
-        assert_eq!(
-            crate::support::family(&mine.to_string(), "m").map_err(|r| r.what),
-            crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what),
-            "{gguf}"
-        );
+        assert_eq!(runs_as(&mine), runs_as(&cfg), "{gguf}");
         let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
         let of = |t: &crate::sizes::Table| t.rows.iter().map(|r| (r.name.clone(), r.shape.clone())).collect::<BTreeMap<_, _>>();
         assert_eq!(of(&crate::sizes::Table::from_gguf(&outs)), rename(of(&table)), "{gguf}: the tensors");
@@ -4835,11 +5021,7 @@ mod tests {
         let (a, b) =
             (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{gguf}: {}", e.msg)));
         assert!(text(&b) == text(&a), "{gguf}: the GGUF's description is not the release's:\n{mine:#}");
-        assert_eq!(
-            crate::support::family(&mine.to_string(), "m").map_err(|r| r.what),
-            crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what),
-            "{gguf}"
-        );
+        assert_eq!(runs_as(&mine), runs_as(&cfg), "{gguf}");
         let want: BTreeMap<String, Vec<u64>> = release.into_iter().filter(|(n, _)| !n.starts_with("mtp.") && !n.starts_with("model.visual.")).collect();
         let got: BTreeMap<String, Vec<u64>> = outs.iter().map(|o| (o.name.clone(), o.shape.clone())).collect();
         assert_eq!(got.len(), want.len(), "{gguf}: the tensors");
@@ -4892,7 +5074,7 @@ mod tests {
         let cfg: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
         let (a, b) = (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{}", e.msg)));
         assert!(text(&b) == text(&a), "the GGUF's description is not the release's:\n{mine:#}");
-        assert_eq!(crate::support::family(&mine.to_string(), "m").map_err(|r| r.what), crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what));
+        assert_eq!(runs_as(&mine), runs_as(&cfg));
         let release = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
         let want: BTreeMap<String, Vec<u64>> = release.rows.iter().filter(|r| !r.name.starts_with("mtp.")).map(|r| (r.name.clone(), r.shape.clone())).collect();
         let got: BTreeMap<String, Vec<u64>> = outs.iter().map(|o| (o.name.clone(), o.shape.clone())).collect();
@@ -4937,7 +5119,7 @@ mod tests {
         }
         let (a, b) = (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{}", e.msg)));
         assert!(text(&b) == text(&a), "the GGUF's description is not the release's:\n{mine:#}");
-        assert_eq!(crate::support::family(&mine.to_string(), "m").map_err(|r| r.what), crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what));
+        assert_eq!(runs_as(&mine), runs_as(&cfg));
         let release = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
         let stored = ["_scale", "_amax", "_outer_scale_denominator"];
         let want: BTreeMap<String, Vec<u64>> = release
@@ -5327,7 +5509,7 @@ mod tests {
         cfg.as_object_mut().unwrap().remove("quantization_config");
         let (a, b) = (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{}", e.msg)));
         assert!(text(&b) == text(&a), "the GGUF's description is not the release's:\n{mine:#}");
-        assert_eq!(crate::support::family(&mine.to_string(), "m").map_err(|r| r.what), crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what));
+        assert_eq!(runs_as(&mine), runs_as(&cfg));
         let release = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
         let want: BTreeMap<String, Vec<u64>> =
             release.rows.iter().filter(|r| !r.name.ends_with("_scale_inv")).map(|r| (r.name.clone(), r.shape.clone())).collect();
@@ -5487,7 +5669,7 @@ mod tests {
         assert!(read(&tensors).unwrap().contains("blk.0.attn_mystery.weight: a tensor of the GGUF that the engine's reading of Llama has no name for"));
         tensors.pop();
         tensors.push(("rope_freqs.weight".into(), vec![8], F32, vec![1.0; 8]));
-        assert!(read(&tensors).unwrap().contains("rope scaled as Llama 3's"));
+        assert!(read(&tensors).unwrap().contains("rope_freqs.weight: not a table Llama 3's rope scaling makes"));
         tensors.pop();
         // (a tensor the description reads, missing)
         tensors.retain(|t| t.0 != "blk.1.ffn_up.weight");
