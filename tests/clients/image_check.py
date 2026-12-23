@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|docling-vl|cosmos-vl|inkling2-vl|step5-vl|minicpm-v|minicpm-ocr|glm-vl|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|docling-vl|cosmos-vl|inkling2-vl|step5-vl|dots-vl|minicpm-v|minicpm-ocr|glm-vl|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
 refusal of an image by a model that reads text alone; clips of audio on the one whose family reads them too (Muse Spark's). The models' words are random
 characters: what is checked is what a client can rely on whatever the weights write. Each picture and clip is made here and sent as base64 or a data:
 URL, so nothing is fetched.
@@ -141,6 +141,8 @@ class Settings:
             self.row_marks = self.marks
             return
         ip = json.load(open(f"{directory}/processor_config.json"))["image_processor"]
+        # (dots3.note's processor keeps its image settings a level down)
+        ip = ip.get("vision_config", ip)
         if tower.get("model_type") == "inkling2_vision":
             # (Inkling 2's processor: the picture as it is, padded to whole squares, a token each; the template writes an image part as a turn of its own,
             # three marks beside its tokens. None of the pictures here is past the server's 1,048,576 pixels, where it is shrunk)

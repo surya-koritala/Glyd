@@ -125,6 +125,14 @@ extern "C" __global__ void tw_pick(const bf16* src, const int* idx, int k, const
     }
 }
 
+// sum[idx[i]] = bf16(sum[idx[i]] + bf16(out[i] * w[i])) for the m rows out [m, C] of one of a layer's routed experts (kinds::TowerExperts, dots3.note's): its patches' places idx
+// [m] in sum [n, C], each once, and their weights w [m] in fp32. An expert's launch after another's adds them in the experts' order. Block a row.
+extern "C" __global__ void tw_route_add(const bf16* out, const int* idx, const float* w, bf16* sum, int C) {
+    const int i = blockIdx.x;
+    bf16* at = sum + (size_t)idx[i] * C;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) at[c] = f2b(b2f(at[c]) + b2f(f2b(b2f(out[(size_t)i * C + c]) * w[i])));
+}
+
 // x [n, C] = bf16(bf16(e + b) + bf16(table[idx])): a tower of slices' patch stage, the patch product's sums e [n, C] in f32 as the f32 product leaves
 // them, its bias (b [C]) and the learned row of each patch's bucketed place (table [., C], idx [n]): a bf16 reader's product with its bias rounded once,
 // then the sum. Block a row.

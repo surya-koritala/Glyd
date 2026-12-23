@@ -3051,6 +3051,43 @@ fn dots3_note_describes_its_two_sorts_of_latent_attention() {
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     assert!(d.unread.iter().any(|u| u == "model.layers.46.") && d.unread.iter().any(|u| u == "audio_encoder."));
+    // its vision encoder (transformers' `Dots3NoteVisionModel`): 42 layers of 24 heads over 1,536, the last 17 with 4 to 64 experts of 2,112, two a patch
+    let t = d.tower.as_ref().expect("its tower");
+    let fused = |experts: Option<usize>| super::kinds::TowerLayer {
+        mixer: super::kinds::TowerMixer::Fused {
+            heads: 24,
+            theta: 10_000.0,
+            experts: experts.map(|count| super::kinds::TowerExperts { count, picks: 2, scale: 1.0 }),
+        },
+        inter: if experts.is_some() { 2112 } else { 4224 },
+        eps: 1e-5,
+    };
+    let counts = (1..=16).map(|i| Some(4 * i)).chain([Some(64)]);
+    assert_eq!(t.layers, vec![None; 25].into_iter().chain(counts).map(fused).collect::<Vec<_>>());
+    assert_eq!((t.hidden, t.patches.patch, t.patches.frames, t.patches.merge, t.embed), (1536, 14, 1, 2, super::kinds::PatchEmbed::BiasRms { eps: 1e-5 }));
+    let super::kinds::TowerOut::Mlp(p) = &t.projector else { panic!("{:?}", t.projector) };
+    assert_eq!((p.norm_eps, p.post_rms, p.hidden, p.out, p.bias, p.act), (1e-6, Some(1e-5), 6144, 5120, true, super::kinds::Act::Gelu));
+    assert_eq!((t.splice.image_token, t.splice.place), (151_660, "<|img|><|imgpad|><|endofimg|>"));
+    let encoder: Vec<&String> = have.iter().filter(|n| n.starts_with("vision_encoder.")).collect();
+    assert_eq!(encoder.len(), 10 + 25 * 9 + 17 * 8 + 3 * 608);
+    assert!(encoder.iter().all(|n| read.contains(n.as_str())), "every tensor of the encoder is read");
+    // (what the encoder's class always does, said otherwise, is refused by name; a config with no encoder, or files without it, is the text model alone)
+    for (key, value) in [
+        ("router_scoring_func", serde_json::json!("softmax")),
+        ("adapter_type", serde_json::json!("linear")),
+        ("use_bias", serde_json::json!(true)),
+        ("temporal_patch_size", serde_json::json!(2)),
+        ("pyramid_num_routed", serde_json::json!([4])),
+        ("another_key", serde_json::json!(1)),
+    ] {
+        let mut c = cfg.clone();
+        c["vision_config"][key] = value;
+        assert!(describe(&c).unwrap_err().msg.contains(key), "{key}");
+    }
+    let mut c = cfg.clone();
+    c["vision_config"] = serde_json::Value::Null;
+    let text = describe(&c).unwrap();
+    assert!(text.tower.is_none() && text.unread.iter().any(|u| u == "vision_encoder."));
     // (what the class always does, said otherwise, is refused by name)
     for (key, value) in [("attention_gate_type", serde_json::json!("elementwise")), ("apply_mla_qkv_lora_rescale", serde_json::json!(false))] {
         let mut c = cfg.clone();
@@ -4203,6 +4240,7 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
             merged_norm: None,
             merging: false,
             post_norm: None,
+            post_rms: None,
             bare: false
         })
     );
@@ -5584,8 +5622,18 @@ fn mistral_larges_vision_tower_is_described_from_its_config() {
     );
     let layer = TowerLayer { mixer: TowerMixer::Axial { heads: 16, theta: 10_000.0, interleaved: true }, inter: 6144, eps: 1e-5 };
     assert_eq!(t.layers, vec![layer; 30]);
-    let proj =
-        Projector { norm_eps: 1e-5, hidden: 6144, act: Act::Gelu, out: 6144, bias: false, merged_norm: None, merging: true, post_norm: None, bare: false };
+    let proj = Projector {
+        norm_eps: 1e-5,
+        hidden: 6144,
+        act: Act::Gelu,
+        out: 6144,
+        bias: false,
+        merged_norm: None,
+        merging: true,
+        post_norm: None,
+        post_rms: None,
+        bare: false,
+    };
     assert_eq!(t.projector, TowerOut::Mlp(proj));
     assert_eq!(
         (t.splice.image_token, t.splice.place, t.splice.positions, t.splice.marks),
@@ -7334,6 +7382,7 @@ fn cosmos_tower_is(d: &super::describe::Described, at: &str) {
         merged_norm: None,
         merging: false,
         post_norm: Some(1e-6),
+        post_rms: None,
         bare: false,
     };
     assert_eq!(t.projector, TowerOut::Mlp(p), "{at}");
@@ -8236,7 +8285,18 @@ fn inkling2_tower_is(d: &super::describe::Described, out: usize) {
     assert_eq!(t.embed, PatchEmbed::LinearEdgeTable { side: 32, eps: 1e-5, class: true });
     let mixer = TowerMixer::Scaled { heads: 16, act: Act::Gelu, theta: 10_000.0, first: 1, angles: Angles::Exact };
     assert_eq!(t.layers, vec![TowerLayer { mixer, inter: 4096, eps: 1e-5 }; 23]);
-    let p = Projector { norm_eps: 0.0, hidden: 4096, act: Act::Gelu, out, bias: false, merged_norm: None, merging: false, post_norm: None, bare: true };
+    let p = Projector {
+        norm_eps: 0.0,
+        hidden: 4096,
+        act: Act::Gelu,
+        out,
+        bias: false,
+        merged_norm: None,
+        merging: false,
+        post_norm: None,
+        post_rms: None,
+        bare: true,
+    };
     assert_eq!(t.projector, TowerOut::Mlp(p));
     let place = super::describe::INKLING2_IMAGE_PLACE;
     assert_eq!(t.splice, Splice { image_token: 200_054, place, positions: ImagePositions::Sequence, marks: None, after_norm: true });
@@ -9508,6 +9568,7 @@ fn minicpm_v_describes_its_tower_of_slices() {
             merged_norm: Some(1e-6),
             merging: false,
             post_norm: None,
+            post_rms: None,
             bare: false
         })
     );
@@ -9585,6 +9646,7 @@ fn minicpm_ocr_describes_its_tower_of_slices_without_the_window_merge() {
             merged_norm: Some(1e-6),
             merging: false,
             post_norm: None,
+            post_rms: None,
             bare: false
         })
     );

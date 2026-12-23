@@ -1560,6 +1560,32 @@ pub mod part {
     ];
     pub const GLM_TOWER_AT: &str = "model.visual";
 
+    // ---- dots3.note's tower (`kinds::TowerMixer::Fused`): its own under `vision_encoder`, a layer's under `vision_encoder.blocks.{l}`, an expert's under
+    // that and `mlp.experts.{e}` (the expert's number after each role: `gate.0`)
+    pub const DOTS_TOWER: Roles = &[
+        ("patch", "patch_embed.proj.weight"),
+        ("patch_bias", "patch_embed.proj.bias"),
+        ("embed_norm", "patch_embed.norm.weight"),
+        ("post_norm", "post_trunk_norm.weight"),
+        ("proj_norm", "adapter.ln_q.weight"),
+        ("proj_norm_bias", "adapter.ln_q.bias"),
+        ("proj_up", "adapter.mlp.0.weight"),
+        ("proj_up_bias", "adapter.mlp.0.bias"),
+        ("proj_down", "adapter.mlp.2.weight"),
+        ("proj_down_bias", "adapter.mlp.2.bias"),
+    ];
+    pub const DOTS_TOWER_LAYER: Roles = &[
+        ("norm_in", "norm_1.weight"),
+        ("qkv", "attn.qkv.weight"),
+        ("q_norm", "attn.q_norm.weight"),
+        ("k_norm", "attn.k_norm.weight"),
+        ("o", "attn.proj.weight"),
+        ("norm_ffn", "norm_2.weight"),
+    ];
+    pub const DOTS_TOWER_MLP: Roles = &[("gate", "fc1.weight"), ("up", "fc3.weight"), ("down", "fc2.weight")];
+    pub const DOTS_TOWER_ROUTER: Roles = &[("router", "mlp.gate_weight"), ("router_bias", "mlp.router_bias")];
+    pub const DOTS_TOWER_AT: &str = "vision_encoder";
+
     // ---- Mistral Large's Pixtral tower (`kinds::TowerMixer::Axial`), as Mistral's consolidated checkpoint names it: its own under `vision_encoder`, a
     // layer's under `vision_encoder.transformer.layers.{l}`, and the projector's at the top (transformers' `multi_modal_projector`)
     pub const PIXTRAL_NATIVE: Roles = &[("patch", "patch_conv.weight"), ("embed_norm", "ln_pre.weight")];

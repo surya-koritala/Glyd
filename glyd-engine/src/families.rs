@@ -1120,6 +1120,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         ("Cosmos3, Alpamayo 2", "chat_cosmos3.jinja", file("chat_cosmos3.jinja"), Only, tr, Some(("<function>", "</function>"))),
         ("Step", "chat_step5.jinja", file("chat_step5.jinja"), Same(Row::xml), tr, tools),
         ("Mellum 2", "chat_mellum2.jinja", file("chat_mellum2.jinja"), Differs(&["reasoning"]), tr, tools),
+        ("dots3.note", "chat_dots3_note.jinja", file("chat_dots3_note.jinja"), Only, Some(("<dots_function_response>", "</dots_function_response>")), tools),
     ];
     // (every template fixture has its line)
     for f in std::fs::read_dir(&dir).unwrap() {

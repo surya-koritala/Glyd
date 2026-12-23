@@ -92,7 +92,17 @@ struct Layer {
     /// The MLP's biases (`TowerMixer::Clamped`'s: the gate's, the up's, the down's; else none) and its limit.
     mlp_bias: Option<[Vec<f32>; 3]>,
     limit: Option<f32>,
+    /// The routed experts in the MLP's place (`TowerMixer::Fused`'s; then the three products above are empty).
+    routed: Option<Box<Routed>>,
     mix: Mix,
+}
+
+/// A layer's routed experts (`kinds::TowerExperts`): the router's matrix, each expert's own number, each expert's gate, up and down products.
+struct Routed {
+    kind: crate::runtime::kinds::TowerExperts,
+    router: Vec<f32>,
+    bias: Vec<f32>,
+    experts: Vec<[Vec<f32>; 3]>,
 }
 
 /// GLM-5.3's convolution and merger (`kinds::Downsample`): the 2 x 2 convolution read as a product and its bias, the merger's first product, its
@@ -112,7 +122,7 @@ pub struct RefTower {
     patch: Vec<f32>,
     /// The patch stage's second tensor: the RMS norm's weight, or the patch product's bias (`PatchEmbed::LinearTable`: its LayerNorm's weight).
     embed_norm: Vec<f32>,
-    /// `PatchEmbed::LinearTable`'s LayerNorm's bias (else empty).
+    /// `PatchEmbed::LinearTable`'s LayerNorm's bias, or `PatchEmbed::BiasRms`'s product's (else empty).
     embed_bias: Vec<f32>,
     /// The learned rows of a tile's places (`PatchEmbed::BiasPositions`; else empty).
     pos: Vec<f32>,
@@ -194,6 +204,20 @@ impl RefTower {
                             o_bias: get(at, "o_bias", h)?,
                         }
                     }
+                    // (dots3.note's: q, k and v one product a third each, no bias)
+                    TowerMixer::Fused { heads, .. } => {
+                        let qkv = get(at, "qkv", 3 * h * h)?;
+                        Mix::Attention {
+                            q: qkv[..h * h].to_vec(),
+                            k: qkv[h * h..2 * h * h].to_vec(),
+                            v: qkv[2 * h * h..].to_vec(),
+                            o: get(at, "o", h * h)?,
+                            q_norm: get(at, "q_norm", h / heads)?,
+                            k_norm: get(at, "k_norm", h / heads)?,
+                            qkv_bias: Vec::new(),
+                            o_bias: Vec::new(),
+                        }
+                    }
                     // (Pixtral's: no norm of a head, as many key heads as query heads)
                     TowerMixer::Axial { .. } => Mix::Attention {
                         q: get(at, "q", h * h)?,
@@ -246,6 +270,7 @@ impl RefTower {
                             down: Vec::new(),
                             mlp_bias: None,
                             limit: None,
+                            routed: None,
                             mix: match layer.mixer {
                                 TowerMixer::WindowMerge { .. } => Mix::Merge(plain),
                                 TowerMixer::Windowed { .. } | TowerMixer::Scaled { .. } => Mix::Windowed(plain),
@@ -260,21 +285,28 @@ impl RefTower {
                     }
                     _ => (None, None),
                 };
-                Ok(Layer {
-                    norm_in: get(at, "norm_in", h)?,
-                    norm_ffn: get(at, "norm_ffn", h)?,
-                    gate: get(at, "gate", layer.inter * h)?,
-                    up: get(at, "up", layer.inter * h)?,
-                    down: get(at, "down", h * layer.inter)?,
-                    mlp_bias,
-                    limit,
-                    mix,
-                })
+                let mlp = |tail: &str| -> Result<[Vec<f32>; 3]> {
+                    let of = |r: &str| get(at, &format!("{r}{tail}"), layer.inter * h);
+                    Ok([of("gate")?, of("up")?, of("down")?])
+                };
+                let routed = match layer.mixer {
+                    TowerMixer::Fused { experts: Some(kind), .. } => Some(Box::new(Routed {
+                        kind,
+                        router: get(at, "router", kind.count * h)?,
+                        bias: get(at, "router_bias", kind.count)?,
+                        experts: (0..kind.count).map(|e| mlp(&format!(".{e}"))).collect::<Result<_>>()?,
+                    })),
+                    _ => None,
+                };
+                let [gate, up, down] = if routed.is_some() { [Vec::new(), Vec::new(), Vec::new()] } else { mlp("")? };
+                Ok(Layer { norm_in: get(at, "norm_in", h)?, norm_ffn: get(at, "norm_ffn", h)?, gate, up, down, mlp_bias, limit, routed, mix })
             })
             .collect::<Result<_>>()?;
         let patch = get(None, "patch", h * t.patches.dim())?;
         let (embed_norm, pos, embed_bias) = match t.embed {
             PatchEmbed::LinearRms { .. } => (get(None, "embed_norm", h)?, Vec::new(), Vec::new()),
+            // (dots3.note's: the norm's weight, and the product's bias)
+            PatchEmbed::BiasRms { .. } => (get(None, "embed_norm", h)?, Vec::new(), get(None, "patch_bias", h)?),
             // (GLM-5.3's: the product's bias alone)
             PatchEmbed::LinearBias => (get(None, "patch_bias", h)?, Vec::new(), Vec::new()),
             PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } | PatchEmbed::BiasSmooth { side } => {
@@ -529,6 +561,8 @@ impl RefTower {
             proj_merged,
             post_norm: match p.post_norm {
                 Some(_) => Some((get(None, "post_norm", h)?, get(None, "post_norm_bias", h)?)),
+                // (dots3.note's: an RMS norm's weight alone)
+                None if p.post_rms.is_some() => Some((get(None, "post_norm", h)?, Vec::new())),
                 None => None,
             },
             proj_up: (get(None, "proj_up", p.hidden * m)?, bias("proj_up_bias", p.hidden)?),
@@ -566,6 +600,10 @@ impl RefTower {
         let table: Vec<usize> = match self.t.embed {
             PatchEmbed::LinearRms { eps } => {
                 return Ok(rows(n, |i| rms(&product(&self.patch, None, &patches[i * pd..(i + 1) * pd], r), &self.embed_norm, eps, r)).concat())
+            }
+            PatchEmbed::BiasRms { eps } => {
+                let bias = Some(&self.embed_bias[..]);
+                return Ok(rows(n, |i| rms(&product(&self.patch, bias, &patches[i * pd..(i + 1) * pd], r), &self.embed_norm, eps, r)).concat());
             }
             PatchEmbed::LinearBias => return Ok(rows(n, |i| product(&self.patch, Some(&self.embed_norm), &patches[i * pd..(i + 1) * pd], r)).concat()),
             PatchEmbed::LinearTable { .. }
@@ -976,11 +1014,11 @@ impl RefTower {
         let mixed: Vec<Vec<f32>> = match (&layer.mix, kind.mixer) {
             (
                 Mix::Attention { q, k, v, o, q_norm, k_norm, qkv_bias, o_bias },
-                TowerMixer::Attention { .. } | TowerMixer::Axial { .. } | TowerMixer::Clamped { .. },
+                TowerMixer::Attention { .. } | TowerMixer::Axial { .. } | TowerMixer::Clamped { .. } | TowerMixer::Fused { .. },
             ) => {
                 let (heads, kv_heads, theta, axial, pairs) = match kind.mixer {
                     TowerMixer::Attention { heads, kv_heads, theta } => (heads, kv_heads, theta, false, false),
-                    TowerMixer::Clamped { heads, theta, .. } => (heads, heads, theta, false, false),
+                    TowerMixer::Clamped { heads, theta, .. } | TowerMixer::Fused { heads, theta, .. } => (heads, heads, theta, false, false),
                     TowerMixer::Axial { heads, theta, interleaved } => (heads, heads, theta, true, interleaved),
                     _ => unreachable!("matched above"),
                 };
@@ -1090,6 +1128,19 @@ impl RefTower {
         let x1: Vec<Vec<f32>> = (0..n).map(|i| mixed[i].iter().zip(&x[i * h..(i + 1) * h]).map(|(&m, &x)| rd(x + m)).collect()).collect();
         Ok(rows(n, |i| {
             let xn = rms(&x1[i], &layer.norm_ffn, kind.eps, r);
+            if let Some(m) = &layer.routed {
+                // (the picked experts' outputs times their weights, each rounded, added in the experts' order)
+                let mut sum = vec![0f32; h];
+                for (e, w) in m.kind.expert_picks(&matvec(&m.router, h, &xn), &m.bias) {
+                    let [gate, up, down] = &m.experts[e];
+                    let mid: Vec<f32> =
+                        product(gate, None, &xn, r).iter().zip(&product(up, None, &xn, r)).map(|(&g, &u)| clamped_silu(g, u, None, r)).collect();
+                    for (s, d) in sum.iter_mut().zip(product(down, None, &mid, r)) {
+                        *s = rd(*s + rd(d * w));
+                    }
+                }
+                return sum.iter().zip(&x1[i]).map(|(&d, &x)| rd(x + d)).collect();
+            }
             let b = |k: usize| layer.mlp_bias.as_ref().map(|b| &b[k][..]);
             let (g, u) = (product(&layer.gate, b(0), &xn, r), product(&layer.up, b(1), &xn, r));
             let m: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| clamped_silu(g, u, layer.limit, r)).collect();
@@ -1297,6 +1348,7 @@ impl RefTower {
                 _ if p.bare => row.to_vec(),
                 // (the tower's own last norm first, where it has one)
                 (Some(wb), Some(eps)) => layer_norm(&layer_norm(row, wb, eps, r), &self.proj_norm, p.norm_eps, r),
+                (Some(wb), None) => layer_norm(&rms(row, &wb.0, p.post_rms.unwrap_or(0.0), r), &self.proj_norm, p.norm_eps, r),
                 _ => layer_norm(row, &self.proj_norm, p.norm_eps, r),
             })
             .collect();
@@ -1475,6 +1527,7 @@ pub(crate) mod tests {
                 merged_norm: None,
                 merging: false,
                 post_norm: None,
+                post_rms: None,
                 bare: false,
             }),
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
@@ -1568,6 +1621,7 @@ pub(crate) mod tests {
                 merged_norm: None,
                 merging: true,
                 post_norm: None,
+                post_rms: None,
                 bare: false,
             }),
             splice: Splice { image_token: 9, place: "[IMG]", positions: ImagePositions::Lines, marks: Some(["[B]", "[E]"]), after_norm: false },
@@ -1831,6 +1885,7 @@ pub(crate) mod tests {
                 merged_norm: Some(1e-6),
                 merging: false,
                 post_norm: None,
+                post_rms: None,
                 bare: false,
             }),
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Canvas, marks: None, after_norm: false },

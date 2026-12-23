@@ -58,13 +58,17 @@ const MAX_KERNEL: usize = 7;
 pub enum Step {
     /// The patches' pixels through the patch product, then the RMS norm: X.
     Embed { patch: String, norm: String, eps: f32 },
+    /// dots3.note's patch stage (`PatchEmbed::BiasRms`): the patches' pixels (padded to the products' step) through the patch product, its f32 sums and
+    /// its bias rounded once, then the RMS norm: X.
+    EmbedBiasRms { patch: String, bias: String, norm: String, eps: f32 },
     /// H = rms(X) by the layer's norm.
     Norm { norm: String, eps: f32 },
     /// X += o(attention(heads of the q, k, v products of H)): each query and key head normed by its own weight where the layer has one; turned by the
     /// 2-D rotary of `kinds::TowerMixer::Attention` or, `axial`, Pixtral's (`kinds::TowerMixer::Axial`: the columns on the odd frequencies, the cos and
-    /// sin rounded to bf16); `pairs`, each head's q and k channels in the interleaved pairs of `kinds::TowerMixer::Axial::interleaved`.
+    /// sin rounded to bf16); `pairs`, each head's q and k channels in the interleaved pairs of `kinds::TowerMixer::Axial::interleaved`. `qkv` is the
+    /// three products' tensors stacked by rows, or the one that holds the three (`kinds::TowerMixer::Fused`).
     Attention {
-        qkv: [String; 3],
+        qkv: Vec<String>,
         o: String,
         q_norm: Option<String>,
         k_norm: Option<String>,
@@ -79,10 +83,14 @@ pub enum Step {
     Conv { inp: String, taps: String, out: String, kernel: usize },
     /// X += down(silu(gate H) * (up H)).
     Mlp { gate_up: [String; 2], down: String, inter: usize },
+    /// X += the routed experts of H (`kinds::TowerExperts`): the router's f32 sums read back and each patch's experts and weights chosen on the CPU; then
+    /// an expert at a time its patches' rows gathered through its gated MLP (`experts`: its gate, up and down products), each times its weight, added.
+    Experts { router: String, bias: String, experts: Vec<[String; 3]>, kind: crate::runtime::kinds::TowerExperts, inter: usize },
     /// The patches' rows after a layer are whole: a check may read them (stage `after`).
     Seen { after: usize },
-    /// The projector: a LayerNorm of X, a block's rows as one, two products with the activation between: the image's rows.
-    Project { norm: [String; 2], up: [String; 2], down: [String; 2], hidden: usize, act: Act, eps: f32 },
+    /// The projector: a LayerNorm of X (of X through the tower's own last RMS norm first, `post`: its weight and eps, where it has one), a block's rows
+    /// as one, two products with the activation between: the image's rows.
+    Project { post: Option<(String, f32)>, norm: [String; 2], up: [String; 2], down: [String; 2], hidden: usize, act: Act, eps: f32 },
     /// Mistral 3's projector (`kinds::Projector::merging`): an RMS norm of X by its weight, a block's rows' channels interleaved as one row, the merging
     /// product (no bias) into the tower's width, then two products (each with its bias where it has one) with the activation between: the image's rows.
     ProjectMerging { norm: String, merge: String, up: (String, Option<String>), down: (String, Option<String>), hidden: usize, act: Act, eps: f32 },
@@ -229,7 +237,7 @@ pub fn lower(t: &TowerDesc, roles: &VisionRoles) -> Result<Vec<Step>> {
     takes(t)?;
     let own = |r: &str| roles.tensor(None, r).map(str::to_string);
     let eps = match (t.embed, &t.projector) {
-        (PatchEmbed::LinearRms { eps }, TowerOut::Mlp(_)) => eps,
+        (PatchEmbed::LinearRms { eps } | PatchEmbed::BiasRms { eps }, TowerOut::Mlp(_)) => eps,
         (PatchEmbed::LinearBias, TowerOut::Downsample(g)) => return lower_glm(t, roles, g),
         (PatchEmbed::BiasPositions { side }, TowerOut::Windows(w)) => return lower_tiles(t, roles, side, w),
         (PatchEmbed::BiasPositions { side }, TowerOut::Routes(g)) => return tiled::lower_page(t, roles, side, g),
@@ -241,7 +249,10 @@ pub fn lower(t: &TowerDesc, roles: &VisionRoles) -> Result<Vec<Step>> {
         | (PatchEmbed::LinearCropTable { .. }, TowerOut::Shuffle(_)) => return lower_windowed(t, roles),
         (e, _) => return err(format!("a vision tower whose patch stage is {e:?} beside its projector: not lowered")),
     };
-    let mut steps = vec![Step::Embed { patch: own("patch")?, norm: own("embed_norm")?, eps }];
+    let mut steps = vec![match t.embed {
+        PatchEmbed::BiasRms { .. } => Step::EmbedBiasRms { patch: own("patch")?, bias: own("patch_bias")?, norm: own("embed_norm")?, eps },
+        _ => Step::Embed { patch: own("patch")?, norm: own("embed_norm")?, eps },
+    }];
     for (l, layer) in t.layers.iter().enumerate() {
         let of = |r: &str| roles.tensor(Some(l), r).map(str::to_string);
         steps.push(Step::Norm { norm: of("norm_in")?, eps: layer.eps });
@@ -256,7 +267,7 @@ pub fn lower(t: &TowerDesc, roles: &VisionRoles) -> Result<Vec<Step>> {
                 ))
             }
             TowerMixer::Attention { heads, kv_heads, theta } => Step::Attention {
-                qkv: [of("q")?, of("k")?, of("v")?],
+                qkv: vec![of("q")?, of("k")?, of("v")?],
                 o: of("o")?,
                 q_norm: Some(of("q_norm")?),
                 k_norm: Some(of("k_norm")?),
@@ -268,7 +279,7 @@ pub fn lower(t: &TowerDesc, roles: &VisionRoles) -> Result<Vec<Step>> {
                 pairs: false,
             },
             TowerMixer::Axial { heads, theta, interleaved } => Step::Attention {
-                qkv: [of("q")?, of("k")?, of("v")?],
+                qkv: vec![of("q")?, of("k")?, of("v")?],
                 o: of("o")?,
                 q_norm: None,
                 k_norm: None,
@@ -279,10 +290,31 @@ pub fn lower(t: &TowerDesc, roles: &VisionRoles) -> Result<Vec<Step>> {
                 axial: true,
                 pairs: interleaved,
             },
+            TowerMixer::Fused { heads, theta, .. } => Step::Attention {
+                qkv: vec![of("qkv")?],
+                o: of("o")?,
+                q_norm: Some(of("q_norm")?),
+                k_norm: Some(of("k_norm")?),
+                heads,
+                kv_heads: heads,
+                theta,
+                eps: layer.eps,
+                axial: false,
+                pairs: false,
+            },
             TowerMixer::GatedConv { kernel } => Step::Conv { inp: of("conv_in")?, taps: of("conv")?, out: of("conv_out")?, kernel },
         });
         steps.push(Step::Norm { norm: of("norm_ffn")?, eps: layer.eps });
-        steps.push(Step::Mlp { gate_up: [of("gate")?, of("up")?], down: of("down")?, inter: layer.inter });
+        steps.push(match layer.mixer {
+            TowerMixer::Fused { experts: Some(kind), .. } => Step::Experts {
+                router: of("router")?,
+                bias: of("router_bias")?,
+                experts: (0..kind.count).map(|e| Ok([of(&format!("gate.{e}"))?, of(&format!("up.{e}"))?, of(&format!("down.{e}"))?])).collect::<Result<_>>()?,
+                kind,
+                inter: layer.inter,
+            },
+            _ => Step::Mlp { gate_up: [of("gate")?, of("up")?], down: of("down")?, inter: layer.inter },
+        });
         steps.push(Step::Seen { after: l + 1 });
     }
     let Some(p) = t.projector.mlp() else { unreachable!("matched above") };
@@ -306,6 +338,7 @@ pub fn lower(t: &TowerDesc, roles: &VisionRoles) -> Result<Vec<Step>> {
         return Ok(steps);
     }
     steps.push(Step::Project {
+        post: p.post_rms.map(|eps| Ok::<_, Error>((own("post_norm")?, eps))).transpose()?,
         norm: [own("proj_norm")?, own("proj_norm_bias")?],
         up: [own("proj_up")?, own("proj_up_bias")?],
         down: [own("proj_down")?, own("proj_down_bias")?],
@@ -803,7 +836,11 @@ pub fn takes(t: &TowerDesc) -> Result<()> {
     }
     let mut widths = vec![h, h * t.patches.merge * t.patches.merge, proj.hidden, proj.out];
     for (l, layer) in t.layers.iter().enumerate() {
-        widths.extend([layer.inter, 2 * layer.inter]);
+        match layer.mixer {
+            // (an expert's neurons are padded to the products' step where the down product reads them)
+            TowerMixer::Fused { experts: Some(_), .. } => widths.push(2 * layer.inter),
+            _ => widths.extend([layer.inter, 2 * layer.inter]),
+        }
         match layer.mixer {
             TowerMixer::Plain { .. }
             | TowerMixer::WindowMerge { .. }
@@ -822,6 +859,18 @@ pub fn takes(t: &TowerDesc) -> Result<()> {
                     ));
                 }
                 widths.push((heads + 2 * kv_heads) * hd);
+            }
+            TowerMixer::Fused { heads, experts, .. } => {
+                let hd = if heads > 0 { h / heads } else { 0 };
+                if heads == 0 || heads * hd != h || hd > MAX_HEAD || hd % 4 != 0 {
+                    return err(format!(
+                        "a vision tower whose layer {l} has {heads} heads over {h}: the kernels take heads of up to {MAX_HEAD} channels, a multiple of 4"
+                    ));
+                }
+                if experts.is_some_and(|x| x.count == 0 || x.picks == 0 || x.picks > x.count) {
+                    return err(format!("a vision tower whose layer {l} picks {experts:?}: not this engine's"));
+                }
+                widths.push(3 * h);
             }
             TowerMixer::Axial { heads, .. } => {
                 let hd = if heads > 0 { h / heads } else { 0 };
@@ -891,6 +940,8 @@ struct Kerns {
     attn128: crate::kt::vis_attn128,
     // (GLM-5.3's MLPs: the gate and the up clamped)
     gate_clamp: crate::kt::tw_gate_clamp,
+    // (dots3.note's routed experts: an expert's rows times their weights, added)
+    route_add: crate::kt::tw_route_add,
 }
 
 /// A lowered tower on the GPU: its steps, its tensors (by name: the file mapped, the offset, the bytes), its kernels.
@@ -927,6 +978,8 @@ fn wide(t: &TowerDesc) -> usize {
         TowerMixer::Windowed { .. } | TowerMixer::Scaled { .. } => (3 * h).max(l.inter.next_multiple_of(STEP)),
         // (the gate's and the up's products side by side)
         TowerMixer::Clamped { .. } => (3 * h).max(2 * l.inter),
+        // (and an expert's neurons padded to the products' step)
+        TowerMixer::Fused { .. } => (3 * h).max(2 * l.inter).max(l.inter.next_multiple_of(STEP)),
     });
     let block = t.patches.merge * t.patches.merge;
     let last = match &t.projector {
@@ -966,6 +1019,16 @@ fn sums(t: &TowerDesc) -> usize {
         .fold(t.hidden.max(projector), usize::max)
 }
 
+/// The f32 sums a tower of a whole image reads back or adds a bias to, a patch: its patch product's (`PatchEmbed::BiasRms`), its routers' (their experts
+/// padded to the products' step).
+fn read_sums(t: &TowerDesc) -> usize {
+    let embed = if matches!(t.embed, PatchEmbed::BiasRms { .. }) { t.hidden } else { 0 };
+    t.layers
+        .iter()
+        .filter_map(|l| if let TowerMixer::Fused { experts: Some(x), .. } = l.mixer { Some(x.count.next_multiple_of(STEP)) } else { None })
+        .fold(embed, usize::max)
+}
+
 /// A row of H of a tower of slices, in elements: a patch's row as read or the tower's, or the projector's row for the text of a block of 2 x 2 rows
 /// at the least.
 fn slice_row(t: &TowerDesc) -> usize {
@@ -992,6 +1055,9 @@ fn weight_elems(t: &TowerDesc) -> usize {
         // (Mistral 3's: the patch product as read and padded, and its norm; the projector's norm, its merging product and two products with their biases)
         (TowerOut::Mlp(p), _) if p.merging => (h * t.patches.dim().next_multiple_of(STEP) + h * t.patches.dim() + h)
             .max(h + h * m + p.hidden * h + p.hidden + p.out * p.hidden + p.out + (4 << 10)),
+        // (dots3.note's: the patch product as read and padded, its bias and norm; the tower's last norm and the projector's, its two products with biases)
+        (TowerOut::Mlp(p), PatchEmbed::BiasRms { .. }) => (h * t.patches.dim().next_multiple_of(STEP) + h * t.patches.dim() + 2 * h + (4 << 10))
+            .max(3 * h + p.hidden * m + p.hidden + p.out * p.hidden + p.out + (4 << 10)),
         (TowerOut::Mlp(p), _) => (h * t.patches.dim() + h).max(2 * h + p.hidden * m + p.hidden + p.out * p.hidden + p.out),
         // (a window projector's: its norms, places and queries, eight products of the tower's width with their biases, its MLP and its last product)
         (TowerOut::Windows(w), PatchEmbed::BiasPositions { side }) => (h * t.patches.dim() + h + side * side * h)
@@ -1051,6 +1117,15 @@ fn weight_elems(t: &TowerDesc) -> usize {
                     return (4 * h * h + 4 * h).max(2 * pad * h + pad + h + raw) + 3 * h + (4 << 10);
                 }
                 // (GLM-5.3's: the attention's two products with their biases and the heads' norms; or the MLP's three with theirs)
+                // (dots3.note's: the attention's two products and the heads' norms; or the MLP's three; or the router as read into the products' step of
+                // rows; or an expert's three, the last as read and padded)
+                TowerMixer::Fused { heads, experts, .. } => {
+                    let ffn = match experts {
+                        Some(x) => (x.count.next_multiple_of(STEP) * h).max((3 * l.inter + pad) * h),
+                        None => 3 * l.inter * h,
+                    };
+                    return (4 * h * h + 2 * (h / heads)).max(ffn) + h + (8 << 10);
+                }
                 TowerMixer::Clamped { heads, .. } => return (4 * h * h + 4 * h + 2 * (h / heads)).max(3 * l.inter * h + 2 * l.inter + h) + h + (8 << 10),
             };
             mix.max(3 * l.inter * h) + h
@@ -1066,12 +1141,14 @@ impl Stages {
         let ck = Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
         let mut maps = crate::mapped::Maps::new();
         let mut src = HashMap::new();
-        for (_, s) in roles.own.iter().chain(roles.blocks.iter().flatten()) {
+        for (role, s) in roles.own.iter().chain(roles.blocks.iter().flatten()) {
             let crate::runtime::describe::Source::Tensor(name) = s else { return err(format!("the vision tower's tensor {s:?}: not one tensor")) };
             let (f, x) = ck.get(name).ok_or_else(|| Error(format!("{}: no tensor {name} (the vision tower's)", dir.display())))?;
             let want = shapes.get(name).ok_or_else(|| Error(format!("the vision tower's {name}: the description says no shape")))?;
             let (have, wanted) = (x.shape.iter().product::<u64>(), want.iter().product::<usize>() as u64);
-            if x.dtype != "BF16" || have != wanted || x.bytes != 2 * wanted {
+            // (a router's own number an expert is f32, and read on the CPU)
+            let single = role == "router_bias" && x.dtype == "F32" && x.bytes == 4 * wanted;
+            if have != wanted || !(single || x.dtype == "BF16" && x.bytes == 2 * wanted) {
                 return err(format!("{name}: {} {:?}, where BF16 {want:?} is wanted", x.dtype, x.shape));
             }
             src.insert(name.clone(), Mapping::tensor(&mut maps, f, x).map_err(|e| Error(format!("{name}: {}", e.msg)))?);
@@ -1110,6 +1187,7 @@ impl Stages {
             attn128,
             smem128,
             gate_clamp: dev.typed()?,
+            route_add: dev.typed()?,
         };
         let newline =
             if t.projector.windows().is_some() || t.projector.merger().is_some() { roles.tensor(None, "newline")?.to_string() } else { String::new() };
@@ -1151,7 +1229,10 @@ impl Stages {
         let heads = t
             .layers
             .iter()
-            .filter_map(|l| if let TowerMixer::Attention { heads, .. } | TowerMixer::Axial { heads, .. } = l.mixer { Some(heads) } else { None })
+            .filter_map(|l| match l.mixer {
+                TowerMixer::Attention { heads, .. } | TowerMixer::Axial { heads, .. } | TowerMixer::Fused { heads, .. } => Some(heads),
+                _ => None,
+            })
             .max()
             .unwrap_or(0);
         if t.slices.is_some() {
@@ -1177,7 +1258,13 @@ impl Stages {
                 + 3 * plain * side * side * MAX_HEAD * 2
                 + (1 << 20);
         }
-        2 * weight_elems(t) + (64 << 10) + patches * (2 * (h.max(t.projector.out()) + h + wide(t) + inter.max(h) + 3 * heads * head_room(t)) + 8) + (1 << 20)
+        // (routed experts: each patch's experts and weights beside it)
+        let picks =
+            t.layers.iter().filter_map(|l| if let TowerMixer::Fused { experts: Some(x), .. } = l.mixer { Some(x.picks) } else { None }).max().unwrap_or(0);
+        2 * weight_elems(t)
+            + (64 << 10)
+            + patches * (2 * (h.max(t.projector.out()) + h + wide(t) + inter.max(h) + 3 * heads * head_room(t)) + 8 + 4 * read_sums(t) + 8 * picks)
+            + (1 << 20)
     }
 
     /// The image's rows for the text: bf16 [tokens, out], its blocks in order; of a tower with several sets of rows (`TowerDesc::sets`), each set's
@@ -1721,6 +1808,17 @@ impl Stages {
         Ok(rows_out)
     }
 
+    /// The tensor `name` of `n` numbers, f32 or bf16, read on the CPU as f32.
+    fn numbers(&self, name: &str, n: usize) -> Result<Vec<f32>> {
+        let (map, off, bytes) = self.src.get(name).ok_or_else(|| Error(format!("no tensor {name}")))?;
+        if *bytes != 4 * n {
+            return Ok(self.values(name, n)?.into_iter().map(|x| f32::from_bits((x as u32) << 16)).collect());
+        }
+        // SAFETY: the mapped tensor's bytes, within its file (checked at `open`), f32 values.
+        let raw = unsafe { std::slice::from_raw_parts((map.ptr as *const u8).add(*off), *bytes) };
+        Ok(raw.chunks(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+    }
+
     /// The tensor `name` of `n` bf16 values, read on the CPU.
     fn values(&self, name: &str, n: usize) -> Result<Vec<u16>> {
         let (map, off, bytes) = self.src.get(name).ok_or_else(|| Error(format!("no tensor {name}")))?;
@@ -2254,7 +2352,10 @@ impl Stages {
         let heads_most = t
             .layers
             .iter()
-            .filter_map(|l| if let TowerMixer::Attention { heads, .. } | TowerMixer::Axial { heads, .. } = l.mixer { Some(heads) } else { None })
+            .filter_map(|l| match l.mixer {
+                TowerMixer::Attention { heads, .. } | TowerMixer::Axial { heads, .. } | TowerMixer::Fused { heads, .. } => Some(heads),
+                _ => None,
+            })
             .max()
             .unwrap_or(0);
         let room = head_room(t);
@@ -2262,6 +2363,7 @@ impl Stages {
         let (x, h) = (Buf::new(n * hid.max(proj.out) * 2)?, Buf::new(n * hid * 2)?);
         let (big, mid) = (Buf::new(n * wide(t) * 2)?, Buf::new(n * inter.max(hid) * 2)?);
         let qkv: Vec<Buf> = (0..3).map(|_| Buf::new((heads_most * n * room * 2).max(2))).collect::<Result<_>>()?;
+        let sums = Buf::new((n * read_sums(t) * 4).max(4))?;
         // (a projector of no biases adds this row of zeros: its product's rows as they are)
         let zeros = Buf::new(2 * proj.hidden.max(proj.out))?;
         // SAFETY: the buffer just made, its whole length.
@@ -2324,6 +2426,24 @@ impl Stages {
                         copy_h2d_async(h.ptr, img.patches.as_ptr() as *const _, img.patches.len() * 2, s)?;
                         launch!(self.k.pad, grid(n * pdp), [256, 1, 1], s; h.ptr, big.ptr, pd as i32, pdp as i32, (n * pdp) as i64)?;
                         kern.gemm_fill(s, big.ptr, pw, h.ptr, ni, ci, pdp as i32)?;
+                        launch!(self.k.rms, rows, [256, 1, 1], s; h.ptr, nw, x.ptr, ci, *eps)?;
+                        look(0)?;
+                    }
+                    Step::EmbedBiasRms { patch, bias, norm, eps } => {
+                        // (the patch product's columns and the pixels padded with zeros to the products' step)
+                        let pdp = pd.next_multiple_of(STEP);
+                        let (raw, pb, nw) = (put(patch)?, put(bias)?, put(norm)?);
+                        let pw = at.get();
+                        if pw + hid * pdp * 2 > wb.bytes {
+                            return err("the vision weights' buffer is too small");
+                        }
+                        let pw = wb.ptr + pw as u64;
+                        launch!(self.k.pad, grid(hid * pdp), [256, 1, 1], s; raw, pw, pd as i32, pdp as i32, (hid * pdp) as i64)?;
+                        // (the pixels in the middle buffer: a patch's are no more than the wider of the tower and its MLP, checked by `takes`)
+                        copy_h2d_async(mid.ptr, img.patches.as_ptr() as *const _, img.patches.len() * 2, s)?;
+                        launch!(self.k.pad, grid(n * pdp), [256, 1, 1], s; mid.ptr, big.ptr, pd as i32, pdp as i32, (n * pdp) as i64)?;
+                        kern.gemm_f32(s, big.ptr, pw, sums.ptr, ni, ci, pdp as i32)?;
+                        launch!(self.k.bias32, grid(n * hid), [256, 1, 1], s; sums.ptr, pb, h.ptr, 0u64, ci, 0i32, (n * hid) as i64)?;
                         launch!(self.k.rms, rows, [256, 1, 1], s; h.ptr, nw, x.ptr, ci, *eps)?;
                         look(0)?;
                     }
@@ -2397,12 +2517,75 @@ impl Stages {
                         kern.gemm_fill(s, mid.ptr, dw, h.ptr, ni, ci, *inter as i32)?;
                         launch!(self.k.add, grid(n * hid), [256, 1, 1], s; x.ptr, h.ptr, (n * hid) as i64)?;
                     }
+                    Step::Experts { router, bias, experts, kind, inter } => {
+                        // (the router as the first rows of a matrix of the products' step of rows, zeros after them; its sums read back)
+                        let (wide, own) = (kind.count.next_multiple_of(STEP), self.numbers(bias, kind.count)?);
+                        crate::dev::memset_async(wb.ptr, 0, wide * hid * 2, s)?;
+                        let rw = put(router)?;
+                        kern.gemm_f32(s, h.ptr, rw, sums.ptr, ni, wide as i32, ci)?;
+                        dev.sync()?;
+                        let mut scores = vec![0f32; n * wide];
+                        sums.read(0, &mut scores)?;
+                        let mut of: Vec<(Vec<i32>, Vec<f32>)> = vec![(Vec::new(), Vec::new()); kind.count];
+                        for (i, row) in scores.chunks(wide).enumerate() {
+                            for (e, w) in kind.expert_picks(&row[..kind.count], &own) {
+                                of[e].0.push(i as i32);
+                                of[e].1.push(w);
+                            }
+                        }
+                        // (every expert's patches and their weights side by side; the heads' buffers hold an expert's rows and the sum, n rows each at least)
+                        let places: Vec<i32> = of.iter().flat_map(|(p, _)| p.iter().copied()).collect();
+                        let weights: Vec<f32> = of.iter().flat_map(|(_, w)| w.iter().copied()).collect();
+                        let (places_b, weights_b) = (Buf::new(places.len() * 4)?, Buf::new(weights.len() * 4)?);
+                        copy_h2d_async(places_b.ptr, places.as_ptr() as *const _, places.len() * 4, s)?;
+                        copy_h2d_async(weights_b.ptr, weights.as_ptr() as *const _, weights.len() * 4, s)?;
+                        let (own_rows, sum) = (qkv[0].ptr, qkv[1].ptr);
+                        crate::dev::memset_async(sum, 0, n * hid * 2, s)?;
+                        let (mut from, padded) = (0usize, inter.next_multiple_of(STEP));
+                        for ([gate, up, down], (rows_of, _)) in experts.iter().zip(&of) {
+                            let m = rows_of.len();
+                            if m == 0 {
+                                continue;
+                            }
+                            at.set(0);
+                            let (gw, raw) = (stack(&[gate.clone(), up.clone()])?, put(down)?);
+                            let dw = wb.ptr + at.get() as u64;
+                            if at.get() + hid * padded * 2 > wb.bytes {
+                                return err("the vision weights' buffer is too small");
+                            }
+                            let (idx, mi) = (places_b.ptr + 4 * from as u64, m as i32);
+                            launch!(self.k.pick, [m as u32, 1, 1], [256, 1, 1], s; h.ptr, idx, 1i32, 0u64, 0u64, own_rows, ci)?;
+                            kern.gemm_fill(s, own_rows, gw, big.ptr, mi, 2 * *inter as i32, ci)?;
+                            launch!(self.k.gate, grid(m * inter), [256, 1, 1], s; big.ptr, mid.ptr, *inter as i32, (m * inter) as i64)?;
+                            let (values, dw) = if padded == *inter {
+                                (mid.ptr, raw)
+                            } else {
+                                launch!(self.k.pad, grid(hid * padded), [256, 1, 1], s; raw, dw, *inter as i32, padded as i32, (hid * padded) as i64)?;
+                                launch!(self.k.pad, grid(m * padded), [256, 1, 1], s; mid.ptr, big.ptr, *inter as i32, padded as i32, (m * padded) as i64)?;
+                                (big.ptr, dw)
+                            };
+                            kern.gemm_fill(s, values, dw, own_rows, mi, ci, padded as i32)?;
+                            launch!(self.k.route_add, [m as u32, 1, 1], [256, 1, 1], s; own_rows, idx, weights_b.ptr + 4 * from as u64, sum, ci)?;
+                            from += m;
+                        }
+                        launch!(self.k.add, grid(n * hid), [256, 1, 1], s; x.ptr, sum, (n * hid) as i64)?;
+                        // (the stream's work done before the patches' places and weights are let go)
+                        dev.sync()?;
+                    }
                     Step::Seen { after } => look(*after)?,
-                    Step::Project { norm, up, down, hidden, act, eps } => {
+                    Step::Project { post, norm, up, down, hidden, act, eps } => {
                         let (m, mw, out) = (n / (mg * mg), hid * mg * mg, proj.out);
                         let (nw, nb, uw, ub, dw, db) = (put(&norm[0])?, put(&norm[1])?, put(&up[0])?, put(&up[1])?, put(&down[0])?, put(&down[1])?);
                         let code = if *act == Act::GeluTanh { 1i32 } else { 2i32 };
-                        launch!(self.k.ln, rows, [256, 1, 1], s; x.ptr, nw, nb, h.ptr, ci, *eps)?;
+                        let last = match post {
+                            Some((w, e)) => {
+                                let pw = put(w)?;
+                                launch!(self.k.rms, rows, [256, 1, 1], s; x.ptr, pw, big.ptr, ci, *e)?;
+                                big.ptr
+                            }
+                            None => x.ptr,
+                        };
+                        launch!(self.k.ln, rows, [256, 1, 1], s; last, nw, nb, h.ptr, ci, *eps)?;
                         kern.gemm_fill(s, h.ptr, uw, big.ptr, m as i32, *hidden as i32, mw as i32)?;
                         launch!(self.k.bias, grid(m * hidden), [256, 1, 1], s; big.ptr, ub, 0u64, *hidden as i32, code, (m * hidden) as i64)?;
                         kern.gemm_fill(s, big.ptr, dw, x.ptr, m as i32, out as i32, *hidden as i32)?;
@@ -2464,6 +2647,7 @@ mod tests {
                 merged_norm: None,
                 merging: false,
                 post_norm: None,
+                post_rms: None,
                 bare: false,
             }),
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence, marks: None, after_norm: false },

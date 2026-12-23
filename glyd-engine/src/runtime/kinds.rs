@@ -2674,6 +2674,9 @@ pub enum PatchEmbed {
     /// sum of two learned rows (roles `class`, `class_pos`), rounded, which the layers read with them and the last stage drops. Then a LayerNorm with a
     /// bias of every row (roles `embed_norm`, `embed_norm_bias`, eps `eps`: the tower's `ln_pre`).
     LinearEdgeTable { side: usize, eps: f32, class: bool },
+    /// dots3.note's (transformers' `Dots3NoteVisionPatchEmbed`): one product with a bias (roles `patch`, `patch_bias`: the convolution of a patch's
+    /// stride), the f32 sums and the bias rounded once, then `LinearRms`'s norm (role `embed_norm`, eps `eps`).
+    BiasRms { eps: f32 },
 }
 
 impl PatchEmbed {
@@ -2687,7 +2690,7 @@ impl PatchEmbed {
             | PatchEmbed::BiasSmooth { side }
             | PatchEmbed::LinearEdgeTable { side, .. }
             | PatchEmbed::LinearCropTable { side, .. } => Some(side),
-            PatchEmbed::LinearRms { .. } | PatchEmbed::LinearBias => None,
+            PatchEmbed::LinearRms { .. } | PatchEmbed::LinearBias | PatchEmbed::BiasRms { .. } => None,
         }
     }
 
@@ -2827,6 +2830,31 @@ pub struct TowerLayer {
     pub eps: f32,
 }
 
+/// The routed experts of a tower's layer (`TowerMixer::Fused`; dots3.note's `Dots3NoteVisionMoE`): each patch's normed row times the router's matrix in f32
+/// (role `router`, a row an expert), the sigmoid of each sum its score; the `picks` experts of the best score plus a number of its own (role
+/// `router_bias`, f32); their scores, without it, divided by their sum plus 1e-20 and times `scale` (`expert_picks`). Each picked expert's output times its
+/// weight, rounded, added in the experts' order, each sum rounded. No shared expert.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TowerExperts {
+    pub count: usize,
+    pub picks: usize,
+    pub scale: f32,
+}
+
+impl TowerExperts {
+    /// The experts a patch takes and each one's weight, in the experts' order, by the router's sums of it (`sums`, one an expert) and the experts' own
+    /// numbers (`bias`): of two of one score the earlier.
+    pub fn expert_picks(&self, sums: &[f32], bias: &[f32]) -> Vec<(usize, f32)> {
+        let score: Vec<f32> = sums.iter().map(|&x| 1.0 / (1.0 + (-x).exp())).collect();
+        let mut by: Vec<usize> = (0..score.len().min(bias.len())).collect();
+        by.sort_by(|&a, &b| (score[b] + bias[b]).total_cmp(&(score[a] + bias[a])).then(a.cmp(&b)));
+        by.truncate(self.picks);
+        by.sort_unstable();
+        let total = by.iter().map(|&e| score[e]).sum::<f32>() + 1e-20;
+        by.into_iter().map(|e| (e, score[e] / total * self.scale)).collect()
+    }
+}
+
 /// What a tower's layer mixes its rows with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TowerMixer {
@@ -2873,6 +2901,11 @@ pub enum TowerMixer {
     /// products each with a bias (`gate`, `up`, `down` and their `_bias`), the gate's clamped above at `limit` and the up's to within +-`limit`, then
     /// bf16(silu(gate)) times up (the release's `swiglu_limit`). Every product's f32 sums and its bias rounded once.
     Clamped { heads: usize, theta: f64, limit: f32 },
+    /// dots3.note's layer, the whole of it (transformers' `Dots3NoteVisionBlock`): `Attention`'s with as many key heads as query heads, q, k and v one
+    /// product with no bias (role `qkv`), its norms, its rotary and its output's product as `Attention`'s; the feed-forward the gated MLP of `inter`
+    /// neurons (`gate`, `up`, `down`), or, with `experts`, that many of them of `inter` neurons each (expert e's roles `gate.{e}`, `up.{e}`, `down.{e}`),
+    /// picked a patch (`TowerExperts`).
+    Fused { heads: usize, theta: f64, experts: Option<TowerExperts> },
     /// The plain vision transformer's layer with layer scales, turned by a 2-D rotary over pairs of channels, over the whole image (Inkling 2's,
     /// transformers' `Inkling2VisionEncoderLayer`; Step 5's perception encoder): as `Plain` (both norms LayerNorms with a bias, every product with a
     /// bias, roles as `Plain`'s, or `qkv` and `qkv_bias` the q, k and v products stacked by rows), but each part's output, rounded, times a learned
@@ -3193,6 +3226,9 @@ pub struct Projector {
     /// The tower's own last norm before the projector's: a LayerNorm with a bias of each patch's row (roles `post_norm`, `post_norm_bias`, this eps;
     /// Cosmos3-Edge's `post_layernorm`), its rows rounded. None: the projector's norm reads the last layer's rows.
     pub post_norm: Option<f32>,
+    /// The tower's own last norm before the projector's, an RMS norm with a weight (role `post_norm`, this eps; dots3.note's `post_trunk_norm`), rounded
+    /// as a layer's norm is. None: as `post_norm` says.
+    pub post_rms: Option<f32>,
     /// No norm of the patches' rows at all (`norm_eps` is then not read, and there is no role `proj_norm`): the block's row is the last layer's rows side
     /// by side (Inkling 2's `Inkling2VisionMerger`).
     pub bare: bool,
@@ -3212,6 +3248,9 @@ impl std::fmt::Debug for Projector {
         }
         if let Some(e) = self.post_norm {
             d.field("post_norm", &e);
+        }
+        if let Some(e) = self.post_rms {
+            d.field("post_rms", &e);
         }
         if self.bare {
             d.field("bare", &true);
@@ -3333,7 +3372,8 @@ impl TowerDesc {
                 | TowerMixer::Windowed { heads, .. }
                 | TowerMixer::Axial { heads, .. }
                 | TowerMixer::Scaled { heads, .. }
-                | TowerMixer::Clamped { heads, .. } => Some(self.hidden / heads),
+                | TowerMixer::Clamped { heads, .. }
+                | TowerMixer::Fused { heads, .. } => Some(self.hidden / heads),
                 TowerMixer::GatedConv { .. } => None,
             })
             .max()

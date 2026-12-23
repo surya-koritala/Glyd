@@ -131,7 +131,7 @@ pub struct Prep {
     pub grid: Option<GridCut>,
     /// The image sized by GLM-5.3's processor (`GlmCut`, a tower whose patch stage is `kinds::PatchEmbed::LinearBias`); None: as the fields above say.
     pub glm: Option<GlmCut>,
-    /// A mean and a deviation a channel, of an image sized by `min_pixels` and `max_pixels` (Ling 3's processor: the image resized as Pillow does, x / 255
+    /// A mean and a deviation a channel, of an image sized by `min_pixels` and `max_pixels` (Ling 3's processor and dots3.note's: the image resized as Pillow does, x / 255
     /// as an f32, then (x - mean) / deviation in f32); None: torchvision's resize, 0.5 and 0.5.
     pub norm: Option<([f32; 3], [f32; 3])>,
     /// The tokens' positions are about the image's own (`kinds::VisionDesc::centred`).
@@ -1111,9 +1111,17 @@ impl Prep {
     /// The image bounds of the model in `dir` whose tower cuts an image as `cut`: the image processor's settings (preprocessor_config.json, else
     /// processor_config.json's `image_processor`: LFM3-VL's release has the one file), which must be the Qwen-VL processors' (the patches the tower's,
     /// the mean and deviation 0.5, bicubic; Cosmos3-Edge's file says the same), or Ling 3's (`BailingMM2ImageProcessor`: the same resize between its own `min_pixels` and `max_pixels`, which
-    /// its constructor reads and its `size` not, then a mean and a deviation a channel: `Prep::norm`); `max_pixels` lowers the top bound.
+    /// its constructor reads and its `size` not, then a mean and a deviation a channel: `Prep::norm`) or dots3.note's (the same, by its own keys);
+    /// `max_pixels` lowers the top bound.
     fn load_cut(dir: &Path, cut: &crate::runtime::kinds::Patches, image_token: u32, place: &'static str, max_pixels: Option<usize>) -> Result<Prep> {
-        let (p, pc) = settings(dir)?;
+        let (p, mut pc) = settings(dir)?;
+        // (dots3.note's file keeps its image processor's settings under `vision_config`, beside its audio's; its processor is Ling 3's kind, one resize
+        // between `min_pixels` and `max_pixels` as Pillow does it, then a mean and a deviation a channel)
+        let nested = pc.get("vision_config").filter(|v| v.is_object()).cloned();
+        let dots = nested.is_some();
+        if let Some(v) = nested {
+            pc = v;
+        }
         let num = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
         let size = |k: &str| pc.get("size").and_then(|s| s.get(k)).and_then(Value::as_u64).map(|x| x as usize);
         if num("patch_size") != Some(cut.patch)
@@ -1132,7 +1140,10 @@ impl Prep {
             ));
         }
         let class = pc.get("image_processor_type").and_then(Value::as_str);
-        let ling = class == Some("BailingMM2ImageProcessor");
+        let ling = dots || class == Some("BailingMM2ImageProcessor");
+        if dots && (class.is_some_and(|c| c != "Qwen2VLImageProcessor") || pc.get("pre_pixel_shuffle").and_then(Value::as_bool) == Some(false)) {
+            return err(format!("{}: vision_config: a processor other than Qwen2-VL's with a block's patches one after another: not supported", p.display()));
+        }
         let three = |k: &str| -> Option<[f64; 3]> {
             let a = pc.get(k)?.as_array()?;
             let v = a.iter().map(|x| if let Value::Number(n) = x { n.parse::<f64>().ok() } else { None }).collect::<Option<Vec<f64>>>()?;
@@ -1155,6 +1166,11 @@ impl Prep {
             return err(format!("{}: a resize that is not bicubic, or a step of the processor turned off: not supported", p.display()));
         }
         let (lo, hi) = match ling {
+            // (its processor has no bounds of its own)
+            true if dots => match (num("min_pixels"), num("max_pixels")) {
+                (Some(lo), Some(hi)) => (lo, hi),
+                _ => return err(format!("{}: vision_config: no min_pixels and max_pixels", p.display())),
+            },
             true => (num("min_pixels").unwrap_or(4096), num("max_pixels").unwrap_or(1_310_720)),
             false => (size("shortest_edge").unwrap_or(65536), size("longest_edge").unwrap_or(16_777_216)),
         };
@@ -3415,6 +3431,7 @@ mod tests {
                 merged_norm: None,
                 merging: false,
                 post_norm: None,
+                post_rms: None,
                 bare: false,
             }),
             splice: Splice { image_token: 7, place: "<s><i><e>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
@@ -4450,7 +4467,7 @@ mod tests {
     /// side a tile, the base tile and the kept part of a grid of 1 x 2 tiles with a newline a row; MiniCPM-V 4.7's: the release's thumbnail of 28 x
     /// 36 patches; MiniCPM-OCR's: the same thumbnail, a token a block of 2 x 2 patches; GLM-5.3's: the canvas of 392 x 504 pixels, a token a block of 28; Ling 3's, Intern-S2-Mobius's and Cosmos3-Edge's: blocks of 32; Granite Docling's: a page of 6 x 8 tiles
     /// of 64 pixels and the whole page as one more, four tokens each by the coarse route; Step 5's: 5 x 4 crops of 112 pixels, four tokens each, and the
-    /// overview's 16; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
+    /// overview's 16; dots3.note's: blocks of 28; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
     #[cfg(feature = "dev")]
     #[test]
     fn the_small_models_that_read_images_are_servable() {
@@ -4466,6 +4483,7 @@ mod tests {
             ("cosmos-vl", "<|vision_start|><|image_pad|><|vision_end|>", 192),
             ("inkling2-vl", "<|message_user|><|content_image|><|unused_200054|><|end_message|>", 130),
             ("step5-vl", "<im_patch>", 5 * 4 * 4 + 16),
+            ("dots-vl", "<|img|><|imgpad|><|endofimg|>", 252),
             ("retrieval-vl", "[IMG]", 8 * 6),
             ("muse", "<|patch|>", 221),
         ] {
@@ -4482,6 +4500,7 @@ mod tests {
                 "cosmos-vl" => crate::logits::cosmos_vl_random(&dir),
                 "inkling2-vl" => crate::logits::inkling2_vl_random(&dir),
                 "step5-vl" => crate::logits::step5_vl_random(&dir),
+                "dots-vl" => crate::logits::dots_vl_random(&dir),
                 "retrieval-vl" => crate::logits::retrieval_vl_random(&dir),
                 "muse" => crate::muse_ref::random(&dir),
                 _ => crate::logits::granite_vision_random(&dir),
