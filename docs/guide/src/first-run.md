@@ -45,20 +45,21 @@ A GGUF file runs where it holds 16-bit weights (BF16, or F16 and F32 where every
 The model can be the file, any part of a split file, a directory of GGUF files or a Hub repo of them. Of several files the BF16 one is taken,
 else F32, F16, then the quantized one nearest the release (Q8_0, Q6_K, Q5_K_M, Q4_K_M ...); `MODEL:Q4_K_M` names one by its quantization, as
 llama.cpp and Ollama do. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
-layout, dense and with experts), Llama and Mistral's dense decoders, Gemma 4, EmbeddingGemma 2, Apertus 1.5, Granite, Domyn Edge, Mellum, Aion, Dory, Nanbeige, Ricursive, Beam,
+layout, dense and with experts), Llama and Mistral's dense decoders, Gemma 4, EmbeddingGemma 2, Nemotron 3.5 Embed, ModernBERT's encoders and rerankers, Apertus 1.5, Granite, Domyn Edge, Mellum, Aion, Dory, Nanbeige, Ricursive, Beam,
 Flint, Bienenelfe, LFM, Cohere (its mixture of experts), MiniMax, Muse Glimmer, GLM-5.3, GLM-5.3-Flash, Ling, Nemotron 3 (its mixture of experts),
 Qwen 4 (Qwen3.8-Flash-Next and Qwen4), Inkling 2 (both sizes, Inkling 2 Loop's looped layers included) and AliceAI. The
 file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's converter changed undone
 (a latent attention's product it stores as two tensors is joined back), so the engine describes and runs the file as it does the release. Where
 the converter stored a decay as -exp(A_log) or exp(A_log) (the Qwen3.5 layout, GLM-5.3-Flash, Ling, Nemotron 3), that tensor is read back within an
 ulp of the release's, and the run says so. The file's tokenizer must be one the engine
-reads from GGUF: byte-level BPE with a pre-tokenizer it knows, SentencePiece, or Gemma 4's. Another kind is refused, naming it.
+reads from GGUF: byte-level BPE with a pre-tokenizer it knows, SentencePiece, or Gemma 4's and mmBERT's. Another kind is refused, naming it.
 
 A rope scaled as Llama 3's is has no parameters in a GGUF, only the table they make; they are read back from it, and a table they do not make is
 refused.
 
-An EmbeddingGemma 2 GGUF does not hold the release's task prompts: type the prompt before the text (`task: search result | query: `), as an
-`input_type` of a request is refused for such a file.
+A GGUF of an embedding model does not hold the release's task prompts: type the prompt before the text (EmbeddingGemma 2's `task: search result |
+query: `, Nemotron 3.5 Embed's `query: ` and `passage: `), as an `input_type` of a request is refused for such a file. An architecture `mistral3`
+file is read where it is an embedding model (`attention.causal` false); Ministral 3 as a model that writes text is refused, as its release is.
 
 Dory's GGUF runs its recurrent loops as many times as the file says (its maker's file says 4, the release's config 2), as llama.cpp does.
 
@@ -79,7 +80,7 @@ server's `/v1/glyd/info`), with where the release's own weights are. Its outputs
 in f32 by the converter), and as lossy as the file's quantized types.
 
 A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark and Mistral Large's GGUFs hold values the converter changed past
-undoing; the GGUF form of Hy4 is refused by name as not read yet, saying what is missing, and AliceAI's
+undoing, as Hy4 Flash's do, and AliceAI's
 files written under the name `aliceai` (another converter's) as not holding the release's tensors.
 MiniCPM5's mixture of experts is refused by name: the engine does not run that family. Run their Hugging Face checkpoints instead.
 
@@ -92,7 +93,7 @@ form mapped (such a file is refused as an architecture of no family).
 | Qwen | read: `qwen3`, `qwen35`, `qwen35moe`, `qwen4exp` |
 | Llama | read: `llama` |
 | Mistral | read: `llama`; refused: `mistral-large4` |
-| Nemotron | read: `nemotron_h_moe`; refused: `nemotron_h` |
+| Nemotron | read: `nemotron_h_moe`, `mistral3`; refused: `nemotron_h` |
 | Kimi | refused: `kimi-k3`, `kimi-k31` |
 | GLM | read: `glm-dsa`, `glm5-next` |
 | DeepSeek | refused: `deepseek4`, `deepseek41` |
@@ -127,6 +128,7 @@ form mapped (such a file is refused as an architecture of no family).
 | Unlimited OCR | no GGUF form mapped |
 | Step | no GGUF form mapped |
 | Apertus | read: `apertus` |
+| ModernBERT | read: `modern-bert` |
 
 ### Quantized GGUF files
 
@@ -237,6 +239,7 @@ read from their recorded headers to what the family's description reads (not run
 | Unlimited OCR | no MLX release checked |
 | Step | no MLX release checked |
 | Apertus | no MLX release checked |
+| ModernBERT | no MLX release checked |
 
 As with a GGUF file:
 

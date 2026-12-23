@@ -943,6 +943,14 @@
     "plan": "cf74b2c0c7386098",
     "family": "Layers"
   },
+  "headers/multilingual-reranker-small.json": {
+    "blocks": 44,
+    "tensors": 134,
+    "kinds": "3f0ad08aac1d1684",
+    "weights": "d0330ed740d6b4af",
+    "plan": "1adc0badd36d9595",
+    "family": "Layers"
+  },
   "runtime/dsv4_model.json": {
     "blocks": 6,
     "tensors": 155,

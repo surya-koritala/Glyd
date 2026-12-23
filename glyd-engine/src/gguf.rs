@@ -3111,6 +3111,35 @@ mod tests {
         }
     }
 
+    /// mmBERT's tokenizer from its GGUF (`gpt2` by its kind, `mmbert` by its pre-tokenizer): SentencePiece's pieces merged by the file's own list within each
+    /// word, a ▁ before the text and after a special token in it whatever the file's `prepend_scheme` says, a pair of texts with one beginning token and an
+    /// end token after each, and the masked token's mark taking the space before it.
+    #[test]
+    fn an_mmbert_gguf_becomes_a_tokenizer() {
+        let mut pieces: Vec<String> = ["<pad>", "<eos>", "<bos>", "<unk>", "<mask>", "▁", "a", "b", "ab", "▁ab", "\n", "▁a"].map(String::from).to_vec();
+        let first = pieces.len();
+        pieces.extend((0..=255).map(|b| format!("<0x{b:02X}>")));
+        let v: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let mut types = vec![3i32, 3, 3, 3, 3, 1, 1, 1, 1, 1, 4, 1];
+        types.extend(std::iter::repeat_n(6, 256));
+        let mut b = Build::new();
+        b.s("general.architecture", "modern-bert").s("tokenizer.ggml.model", "gpt2").s("tokenizer.ggml.pre", "mmbert");
+        b.strings("tokenizer.ggml.tokens", &v).ints("tokenizer.ggml.token_type", &types);
+        b.strings("tokenizer.ggml.merges", &["a b", "▁ ab", "▁ a"]).s("tokenizer.ggml.metaspace.prepend_scheme", "first");
+        b.u32("tokenizer.ggml.bos_token_id", 2).u32("tokenizer.ggml.eos_token_id", 1).u32("tokenizer.ggml.unknown_token_id", 3);
+        b.kv("tokenizer.ggml.add_bos_token", 7, vec![1]).kv("tokenizer.ggml.add_eos_token", 7, vec![1]);
+        let (tok, dir) = tokenizer_of(&b);
+        assert_eq!(tok.encode("ab ab").unwrap(), vec![2, 9, 9, 1]);
+        assert_eq!(tok.encode_with("ab\nab", false).unwrap(), vec![9, 10, 9]);
+        assert_eq!(tok.encode_with("a <mask>a", false).unwrap(), vec![11, 4, 11]);
+        assert_eq!(tok.encode_with("a\u{e9}", false).unwrap(), vec![11, first as u32 + 0xC3, first as u32 + 0xA9]);
+        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("tokenizer.json")).unwrap()).unwrap();
+        let pair: Vec<&str> =
+            j["post_processor"]["pair"].as_array().unwrap().iter().map(|x| x.as_object().unwrap().values().next().unwrap()["id"].as_str().unwrap()).collect();
+        assert_eq!(pair, ["<bos>", "A", "<eos>", "B", "<eos>"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A byte-level BPE vocabulary whose control tokens come first, as Dory's GGUF has it (its recorded header: `pixtral`, its first 1,000 tokens control ones,
     /// `<|im_start|>` 10 and `<|im_end|>` 11), keeps its control tokens' ids: its chat template's marks are read as 10 and 11, as the release's tokenizer reads
     /// them. Before, they came out as 130082 and 130083 from the file (the added tokens given ids after the vocabulary, which left them out), and the model's
