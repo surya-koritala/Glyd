@@ -148,6 +148,7 @@ pub mod kv_zmq;
 pub mod kvcal;
 #[cfg(feature = "dev")]
 pub mod kvshapes;
+pub mod launches;
 pub mod levels;
 /// The engine as a library (#249): open a model, generate with callbacks, tokenize; the C library's functions are over it.
 pub mod library;

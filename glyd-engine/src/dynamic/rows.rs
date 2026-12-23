@@ -271,13 +271,15 @@ struct Lane {
     tabs: crate::dev::Pinned,
     done: crate::dev::Ev,
     /// The step: its decode rows, whether each prompt chunk ends its prompt, its prompt tokens, whether it was the step graph's replay, the host's time to queue it (ms),
-    /// and GLYD_PROF's events of its operations (an eager pass's).
+    /// and GLYD_PROF's events of its operations (an eager pass's; a replay's first alone), with the graphs it replayed and the kernels it launched before its graph.
     rows: usize,
     lasts: Vec<bool>,
     prompt: usize,
     graph: bool,
     queue_ms: f64,
-    evs: Vec<(&'static str, crate::dev::Ev)>,
+    evs: Vec<super::prof::Mark>,
+    replays: crate::launches::Replays,
+    loose: u32,
     /// Whether the step's candidates were queued with it (`ModelStep::draws`), and which of them are of the rows the draws see (`Cands::procd`, with the rows whose own were
     /// kept, `Cands::raw_rows`).
     drawn: bool,
@@ -306,6 +308,8 @@ impl Lanes {
                     graph: false,
                     queue_ms: 0.0,
                     evs: Vec::new(),
+                    replays: Default::default(),
+                    loose: 0,
                     drawn: false,
                     procd: Vec::new(),
                     raw_rows: 0,
@@ -2332,9 +2336,8 @@ impl Dyn {
     /// `start`: the capture is `capture_rows`' (else one in a request's step, counted: `rows_late`).
     unsafe fn rows_replay(&mut self, k: usize, start: bool) -> Result<()> {
         if let Some(i) = self.rgraphs.iter().position(|g| g.rows == k) {
-            self.rgraphs[i].graph.launch(self.dev.stream)?;
+            self.replay(&self.rgraphs[i].graph)?;
             self.rgraphs[i].played.set(self.rgraphs[i].played.get() + 1);
-            self.replayed.set(true);
             self.rplayed.set(Some(i));
             self.dcalls.set(self.rgraphs[i].calls);
             self.rows_replays.set(self.rows_replays.get() + 1);
@@ -2802,8 +2805,7 @@ impl Dyn {
         let mut lasts = Vec::with_capacity(jobs.len());
         if graph {
             // SAFETY: the graph was captured on these buffers (the selected sequence's).
-            unsafe { self.graph.as_ref().expect("a graph").launch(s)? };
-            self.replayed.set(true);
+            unsafe { self.replay(self.graph.as_ref().expect("a graph"))? };
             self.one_replays.set(self.one_replays.get() + 1);
             let slot = rows[0].pages[0] as usize;
             self.set_seq_n(slot, rows[0].pos + 1);
@@ -2842,6 +2844,7 @@ impl Dyn {
         self.kv12_stepped();
         let head = self.head_room();
         let evs = self.prof.as_ref().map(|p| std::mem::take(&mut *p.borrow_mut())).unwrap_or_default();
+        let (replays, loose) = (crate::launches::replays(), self.loose.replace(0));
         let lanes = self.lanes.as_mut().expect("lanes");
         let lane = &mut lanes.lane[k];
         // SAFETY: the head's tok and val hold `asked` rows (written by this step's head); the lane's pinned room holds `head` of each, read after its event.
@@ -2889,6 +2892,7 @@ impl Dyn {
         lane.drawn = drawn;
         (lane.procd, lane.raw_rows) = if drawn { (self.cands.procd.clone(), self.cands.raw_rows) } else { (Vec::new(), 0) };
         (lane.rows, lane.lasts, lane.prompt, lane.graph, lane.evs) = (rows.len(), lasts, n - rows.len(), graph, evs);
+        (lane.replays, lane.loose) = (replays, loose);
         lane.queue_ms = called.elapsed().as_secs_f64() * 1e3;
         lanes.gap[k] = gap;
         lanes.next = (k + 1) % LANES;
@@ -2922,6 +2926,7 @@ impl Dyn {
         let prompted: Vec<Option<Sample>> = lane.lasts.iter().map(|&l| if l { it.next() } else { None }).collect();
         let (rows, prompt, graph, queue_ms) = (lane.rows, lane.prompt, lane.graph, lane.queue_ms);
         let evs = std::mem::take(&mut lane.evs);
+        let (replays, loose) = (lane.replays, lane.loose);
         if graph && !later {
             self.replayed.set(false);
         }
@@ -2950,21 +2955,22 @@ impl Dyn {
         }
         // (GLYD_PROF=1: the pass's operations, by its own events; a graph's replay only where no later replay has recorded its events again)
         if super::prof::on() && self.prof.is_some() {
-            fn refs<'a>(v: &'a [(&'static str, crate::dev::Ev)]) -> Vec<(&'static str, &'a crate::dev::Ev)> {
-                v.iter().map(|(l, e)| (*l, e)).collect()
-            }
-            let ops = match graph {
-                true if !later => super::prof::between(&refs(&self.gmarks))?,
-                true => Vec::new(),
-                false => super::prof::between(&refs(&evs))?,
+            let marks: &[super::prof::Mark] = match graph {
+                true if !later => &self.gmarks,
+                true => &[],
+                false => &evs,
             };
-            let gpu = ops.iter().map(|x| x.1).sum();
-            if !ops.is_empty() {
-                super::prof::pass(rows, prompt, &ops, graph, (!graph).then_some(queue_ms), self.dcalls.get(), 0);
+            let mut stages = super::prof::Stages::of(&marks.iter().collect::<Vec<_>>(), replays, crate::dev::Ev::ms_to)?;
+            let gpu = stages.gpu();
+            if !stages.spans.is_empty() {
+                if graph {
+                    stages = stages.of_graph(evs.first().map_or(0, |m| m.launches), loose);
+                }
+                super::prof::pass(rows, prompt, &stages, graph, (!graph).then_some(queue_ms), self.dcalls.get(), 0);
             }
             super::prof::launched(rows, prompt, queue_ms + called.elapsed().as_secs_f64() * 1e3, gpu);
         }
-        self.spare.borrow_mut().extend(evs.into_iter().map(|x| x.1));
+        self.spare.borrow_mut().extend(evs.into_iter().map(|m| m.ev));
         let at = called - std::time::Duration::from_secs_f64(queue_ms / 1e3);
         let p = StepProf::on().then_some(StepProf { at });
         self.step_times_of(p, rows, prompt, Some(queue_ms + called.elapsed().as_secs_f64() * 1e3), gap);
