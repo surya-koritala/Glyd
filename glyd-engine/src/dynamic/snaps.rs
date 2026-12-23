@@ -101,9 +101,14 @@ impl Snaps {
 
     /// `n` copies of states of the sizes `bytes`, at boundaries every `every` tokens.
     pub(crate) fn new(n: usize, bytes: &[usize], every: usize) -> Result<Snaps> {
-        let bufs = (0..n).map(|_| bytes.iter().map(|&b| Buf::zeroed(b)).collect::<Result<Vec<_>>>()).collect::<Result<_>>()?;
-        Ok(Snaps { every, lru: Lru::new(n), bufs })
+        Ok(Snaps { every, lru: Lru::new(n), bufs: copies(n, bytes)? })
     }
+}
+
+/// `n` copies of a sequence's states, of the sizes `bytes`, all in one allocation (`Buf::zeroed_parts`).
+pub(crate) fn copies(n: usize, bytes: &[usize]) -> Result<Vec<Vec<Buf>>> {
+    let mut parts = Buf::zeroed_parts(&bytes.repeat(n))?.into_iter();
+    Ok((0..n).map(|_| parts.by_ref().take(bytes.len()).collect()).collect())
 }
 
 /// The longest start of a prompt whose full blocks are named `keys` (in order) that a step can go on from with kept states: the most tokens j * `block`, a multiple of

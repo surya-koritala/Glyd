@@ -769,7 +769,22 @@ pub struct Buf {
     ctx: usize,
     /// Another process's memory (src/kept.rs), which is not freed here.
     lent: bool,
+    /// The allocation it is a part of (`Buf::zeroed_parts`), freed with the last of its parts and counted as one; none: its own.
+    whole: Option<std::sync::Arc<Buf>>,
 }
+
+/// Where the parts of one allocation begin (`Buf::zeroed_parts`), and its bytes: each at a multiple of `PART_ALIGN`.
+fn part_places(bytes: &[usize]) -> (Vec<usize>, usize) {
+    let (mut at, mut end) = (Vec::with_capacity(bytes.len()), 0);
+    for b in bytes {
+        at.push(end);
+        end += b.next_multiple_of(PART_ALIGN);
+    }
+    (at, end)
+}
+
+/// A part's alignment within its allocation: what the driver gives an allocation of its own at the least.
+const PART_ALIGN: usize = 256;
 
 /// The context current on this thread (0: none).
 fn current_ctx() -> Result<usize> {
@@ -905,7 +920,7 @@ impl Buf {
         // (at least one byte is taken)
         let p = D::alloc(bytes)?;
         held_add(ctx, bytes as u64, false);
-        Ok(Buf { ptr: p, bytes, at: p, len: bytes, ctx, lent: false })
+        Ok(Buf { ptr: p, bytes, at: p, len: bytes, ctx, lent: false, whole: None })
     }
 
     /// `bytes` bytes at `at` in the context current on this thread, memory another process holds and shares (src/kept.rs): read and written as this one's own, and
@@ -917,7 +932,7 @@ impl Buf {
         crate::load_watch::gpu_alloc(bytes as u64)?;
         let ctx = current_ctx()?;
         held_add(ctx, bytes as u64, false);
-        Ok(Buf { ptr: at, bytes, at, len: bytes, ctx, lent: true })
+        Ok(Buf { ptr: at, bytes, at, len: bytes, ctx, lent: true, whole: None })
     }
 
     /// The context it is in.
@@ -927,13 +942,29 @@ impl Buf {
 
     /// A buffer of no bytes that holds nothing (a stand-in where a kernel's argument is not read).
     pub fn none() -> Buf {
-        Buf { ptr: 0, bytes: 0, at: 0, len: 0, ctx: 0, lent: false }
+        Buf { ptr: 0, bytes: 0, at: 0, len: 0, ctx: 0, lent: false, whole: None }
     }
 
     pub fn zeroed(bytes: usize) -> Result<Buf> {
         let b = Buf::new(bytes)?;
         b.zero()?;
         Ok(b)
+    }
+
+    /// Zeroed buffers of `bytes` each, all in one allocation, which is freed when the last of them goes. The driver gives an allocation of megabytes whole pages of 2 MiB, and
+    /// what it does not fill of the last one nothing else gets: 48 buffers of 3 MiB (a hybrid model's recurrent states) took 228 MiB of a GPU made one by one, and
+    /// take 144 so. For buffers made and freed together, many a user or a layer.
+    pub fn zeroed_parts(bytes: &[usize]) -> Result<Vec<Buf>> {
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (places, all) = part_places(bytes);
+        let whole = std::sync::Arc::new(Buf::zeroed(all)?);
+        let part = |(&off, &len): (&usize, &usize)| {
+            let at = whole.at + off as u64;
+            Buf { ptr: at, bytes: len, at, len, ctx: whole.ctx, lent: false, whole: Some(whole.clone()) }
+        };
+        Ok(places.iter().zip(bytes).map(part).collect())
     }
 
     /// `data` copied to the buffer at byte `offset`, complete when this returns.
@@ -1021,7 +1052,8 @@ fn settle() -> Result<()> {
 
 impl Drop for Buf {
     fn drop(&mut self) {
-        if self.at == 0 {
+        // (a part's allocation goes with the last of them, as the buffer it is)
+        if self.at == 0 || self.whole.is_some() {
             return;
         }
         // (weights another machine may be reading: src/held.rs)
@@ -1625,6 +1657,16 @@ pub fn sync_stream(s: Stream) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// The parts of one allocation lie one after another, each at a multiple of what the driver aligns an allocation to, and none reaches into the next.
+    #[test]
+    fn parts_of_one_allocation_do_not_overlap() {
+        let bytes = [3 << 20, 60_000, 4, 256, 1];
+        let (at, all) = super::part_places(&bytes);
+        assert!(at.iter().all(|a| a % super::PART_ALIGN == 0));
+        assert!(at.iter().zip(&bytes).zip(at.iter().skip(1).chain([&all])).all(|((a, b), next)| a + b <= *next && next - (a + b) < super::PART_ALIGN));
+        assert_eq!(super::part_places(&[]), (vec![], 0));
+    }
+
     /// `--devices` holds a command to the GPUs it names (#257: each replica of a model on its own GPU): the others are let go, a model that one GPU
     /// holds is planned on a named one, and a number the driver does not show is refused in words.
     #[test]
