@@ -37,7 +37,7 @@ impl DraftModel {
         if e.draft.is_some() {
             return Err(format!("the draft model {name} has a draft model of its own"));
         }
-        let snap = e.states.iter().map(|b| Buf::new(b.bytes)).collect::<Result<Vec<_>>>().map_err(|x| format!("the draft model {name}: {}", x.msg))?;
+        let snap = Buf::zeroed_parts(&e.states.iter().map(|b| b.bytes).collect::<Vec<_>>()).map_err(|x| format!("the draft model {name}: {}", x.msg))?;
         Ok(DraftModel { e: Box::new(e), held: Vec::new(), snap, vocab, most: most.max(1), name: name.to_string(), read: 0, steps: 0 })
     }
 
