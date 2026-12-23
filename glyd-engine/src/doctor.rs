@@ -530,7 +530,13 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             }
             let (l, why) = crate::weights::best_layout(g.cc, g.total, 0, 0);
             let other = if l == crate::weights::Layout::Tiered { "mma12" } else { "mma" };
-            v.push(check("layout", "layout", Status::Ok, format!("{} (the default here: {why}); --layout {other} for the other", l.name()), None));
+            v.push(check(
+                "layout",
+                "layout",
+                Status::Ok,
+                format!("{} for dense models at penguin (the default here: {why}); --layout {other} for the other", l.name()),
+                None,
+            ));
         }
         // (no GPU at all: the CPU backend runs the models here, said as a note with what a GPU needs)
         (Ok(all), None) if all.is_empty() => {

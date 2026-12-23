@@ -816,6 +816,16 @@ pub fn now_chosen() -> Option<String> {
     by_record.or_else(|| ranked.first().map(|(m, _)| m.name.to_string()))
 }
 
+/// The package `GLYD_BACKEND` names, held to a GPU before a model is planned or downloaded for it: refused in words where this program has no such package or
+/// the GPU does not run it.
+pub fn named_runs(ordinal: i32) -> Result<()> {
+    if std::env::var("GLYD_BACKEND").map_or(true, |n| n.trim().is_empty()) {
+        return Ok(());
+    }
+    let on = crate::dev::Dev::seen(ordinal)?;
+    ranked(MADE, on.vendor, on.cc, on.driver, &|k| std::env::var(k).ok()).map(|_| ())
+}
+
 /// Before the service starts a model's server, which downloads nothing: the kernels of the GPUs here fetched where a core program has not got them.
 pub fn ready() -> Result<()> {
     if !CORE {

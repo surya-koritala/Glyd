@@ -9,7 +9,6 @@ readme = "README.md"
 keywords = ["compression", "storage", "s3", "deduplication", "backup"]
 categories = ["compression", "filesystem"]
 license = "Apache-2.0"
-license-file = "../LICENSE"
 
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
