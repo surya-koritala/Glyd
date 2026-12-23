@@ -255,6 +255,8 @@ impl Images {
             // (deepstack: every set's operation is among this stage's, so the model is whole on this GPU; its rows' room)
             let deep = match t.set_layers() {
                 None => None,
+                // (rows that go in before the text's first layer alone, after its embedding's norm: a later stage has none to add)
+                Some(at) if !tower && at.iter().all(|&l| l == 0) => None,
                 Some(at) => {
                     let ops = d.layers.iter().flatten().filter(|op| matches!(op, Op::Deep { .. })).count();
                     if ops != at.len() || !tower {

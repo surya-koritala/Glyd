@@ -1063,7 +1063,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         // (Inkling by its text model's type where the config is its text model's alone; its release's names no text type, below)
         "inkling_text" => inkling(c),
         // (Inkling 2, by its wrapper's type or its text model's; its Mini size's looped layers with it)
-        t if INKLING2.contains(&t) || INKLING2.contains(&c.model_type.as_str()) => inkling2(c),
+        t if INKLING2.contains(&t) || INKLING2.contains(&c.model_type.as_str()) => inkling2(c).and_then(|d| inkling2_tower(d, c, have)),
         "" if c.nested && INKLING.contains(&c.model_type.as_str()) => inkling(c),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
         "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c, have),
@@ -3452,8 +3452,8 @@ fn inkling(c: &ModelConfig) -> Result<Described> {
 /// Required as transformers builds the part whatever the key says: `attn_res_normalize_values`, `use_value_norm_no_gamma`, `use_gate_bias` true;
 /// `n_shared_experts` 0; `q_bias`, `o_bias`, `pre_norm_pre_affine`, `final_norm_pre_affine` false. The head's rows past `unpadded_vocab_size` are padding the readers drop on load: never written (`Head::masked`). Stored
 /// formats (`quantization_config`): the release's `fp8` of a scale a run of 32 columns of a row (`weight_block_size` [1, 32], `scale_fmt` ue8m0) on the
-/// experts alone (`modules_to_not_convert` the attention and the head), each stack's scales beside it (`X_scale`). Left unread, by name: the vision tower
-/// (`model.visual.`) and the draft layers (`mtp_config`: `layers.`, `markov_head.` and their own tensors at the top).
+/// experts alone (`modules_to_not_convert` the attention and the head), each stack's scales beside it (`X_scale`). Left unread, by name: the draft
+/// layers (`mtp_config`: `layers.`, `markov_head.` and their own tensors at the top). The vision tower (`model.visual.`) is `inkling2_tower`'s.
 ///
 /// The Mini size (`inkling2_loop`, transformers' `Inkling2LoopTextConfig`: 24 heads, a floor of 8,192, 128 experts of 1,152 where a key is not given)
 /// loops its middle layers (`loop_config`'s `core_start` to `core_end`, 6 to 18, in `num_passes`, 3; transformers' `loop_layer_index_start`,
@@ -3469,7 +3469,7 @@ fn inkling2(c: &ModelConfig) -> Result<Described> {
     // (the Mini size: its classes' own defaults, and its looped layers)
     let mini = c.model_type.starts_with("inkling2_loop") || c.text_type.starts_with("inkling2_loop");
     if c.nested {
-        top_keys(&c.top, mt, &["text_config", "vision_config", "mtp_config", "quantization_config", "tie_word_embeddings"])?;
+        top_keys(&c.top, mt, &["text_config", "vision_config", "image_token_id", "mtp_config", "quantization_config", "tie_word_embeddings"])?;
     }
     let k = Keys::new(tc, mt);
     let (d, n, vocab, eps, tied) = common(&k, c.top.get("tie_word_embeddings").and_then(Value::as_bool))?;
@@ -4455,7 +4455,7 @@ fn docling_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             out,
             taps: after.iter().enumerate().map(|(i, &after)| RouteTap { after, layer: i + 1 }).collect(),
         }),
-        splice: Splice { image_token, place: "<image>", positions: ImagePositions::Sequence, marks: None },
+        splice: Splice { image_token, place: "<image>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
         tiles: Some(Tiles { side, grids: Vec::new() }),
         slices: None,
     });
@@ -4690,7 +4690,7 @@ fn granite_vision_tower(mut d: Described, c: &ModelConfig) -> Result<Described> 
         embed: PatchEmbed::BiasPositions { side: grid },
         layers: vec![TowerLayer { mixer: TowerMixer::Plain { heads, act: tower_act }, inter, eps }; n],
         projector: TowerOut::Windows(Windows { norm_eps: 1e-6, window, queries, heads: hidden / 64, inter: q_inter, act: q_act, eps: q_eps, out, taps }),
-        splice: Splice { image_token, place: "<image>\n", positions: ImagePositions::Sequence, marks: None },
+        splice: Splice { image_token, place: "<image>\n", positions: ImagePositions::Sequence, marks: None, after_norm: false },
         tiles: Some(Tiles { side, grids }),
         slices: None,
     });
@@ -6690,6 +6690,7 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
                 | TowerMixer::WindowMerge { .. }
                 | TowerMixer::Windowed { .. }
                 | TowerMixer::Axial { .. }
+                | TowerMixer::Scaled { .. }
                 | TowerMixer::Clamped { .. } => {
                     unreachable!("the layers above are convolutions and attention")
                 }
@@ -6723,8 +6724,8 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         hidden,
         embed: PatchEmbed::LinearRms { eps },
         layers,
-        projector: TowerOut::Mlp(Projector { norm_eps, hidden: proj_hidden, act, out, bias, merged_norm: None, merging: false, post_norm: None }),
-        splice: Splice { image_token, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence, marks: None },
+        projector: TowerOut::Mlp(Projector { norm_eps, hidden: proj_hidden, act, out, bias, merged_norm: None, merging: false, post_norm: None, bare: false }),
+        splice: Splice { image_token, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
         tiles: None,
         slices: None,
     });
@@ -7201,6 +7202,134 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
     cosmos3_edge_text(&c.text, mt, tied_top, &names::COSMOS, "", (part::COSMOS_ATTN, part::COSMOS_MLP))
 }
 
+/// What Inkling 2's chat template writes for an image part: a turn of its own, the user's.
+pub(crate) const INKLING2_IMAGE_PLACE: &str = "<|message_user|><|content_image|><|unused_200054|><|end_message|>";
+
+/// Inkling 2's vision tower and its projector (`kinds::TowerDesc`; transformers' `Inkling2VisionModel` and `Inkling2VisionMerger`) added to its text
+/// model's description `d`: an image as it is, padded to whole squares of `adapter_merge_size` x `adapter_merge_size` patches of `native_patch_size`
+/// pixels, a patch's pixels each its channels in turn (`Patches::channel_last`; `temporal_patch_size` is read by nothing: a patch is one frame's); the
+/// patch product with no bias plus the learned table of `posemb_grid_size` rows a side resized to the image's grid, a class row before the patches', a
+/// LayerNorm (`PatchEmbed::LinearEdgeTable`); `num_hidden_layers` plain layers with layer scales over the whole image, turned by a 2-D rotary at the
+/// patches' places from 1 (`TowerMixer::Scaled`; `rope_parameters`, axial, theta 10,000 where not said); no norm after them, the class row dropped; a
+/// square's rows side by side through `projection_hidden_dim` neurons and the tower's GELU into the text's width, with biases where `projector_bias`.
+/// The rows at their places in the sequence, one a square, after the norm of the text's embedding (`Splice::after_norm`), as `image_token_id`
+/// (transformers' 200,054 where the config does not say it) in a turn of their own. `d` as it is where the config says no tower, or the checkpoint of
+/// the tensors `have` holds none.
+fn inkling2_tower(mut d: Described, c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
+    use crate::runtime::kinds::{Angles, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
+    let said = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let at = part::VISION_AT;
+    let Some(v) = said("vision_config") else { return Ok(d) };
+    if !c.nested || have.is_some_and(|h| !h.contains(&format!("{at}.{}", part::INKLING2_TOWER[0].1))) {
+        return Ok(d);
+    }
+    let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
+    let k = Keys::new(v, "vision_config");
+    // (a key by either of its two names: the release's, transformers' own)
+    let num = |keys: [&str; 2], default: usize| -> Result<usize> {
+        match (k.opt_usize(keys[0])?, k.opt_usize(keys[1])?) {
+            (Some(a), Some(b)) if a != b => err(format!("vision_config: {} = {a} beside {} = {b}, two names of one value", keys[0], keys[1])),
+            (a, b) => Ok(a.or(b).unwrap_or(default)),
+        }
+    };
+    let one = |key: &str, default: usize| -> Result<usize> { Ok(k.opt_usize(key)?.unwrap_or(default)) };
+    let (hidden, n, heads) = (one("hidden_size", 1024)?, one("num_hidden_layers", 23)?, one("num_attention_heads", 16)?);
+    let (patch, merge) = (num(["native_patch_size", "patch_size"], 20)?, num(["adapter_merge_size", "spatial_merge_size"], 2)?);
+    let (channels, side, neurons) = (one("num_channels", 3)?, one("posemb_grid_size", 32)?, one("projection_hidden_dim", 4096)?);
+    let ratio = k.opt_f64("mlp_ratio")?.unwrap_or(4.0);
+    let inter = one("intermediate_size", (hidden as f64 * ratio) as usize)?;
+    let eps = k.opt_f64("layer_norm_eps")?.unwrap_or(1e-5) as f32;
+    let tower_act = act(k.str("hidden_act")?.unwrap_or("gelu"))?;
+    let bias = k.bool("projector_bias", false)?;
+    let out = d.desc.hidden;
+    k.expect("model_type", &Value::from("inkling2_vision"))?;
+    k.expect("text_hidden_size", &Value::from(out))?;
+    // (the frames a video's patch would be deep: no reader of the tower has them; a scale's first value, before it is learned)
+    k.opt_usize("temporal_patch_size")?;
+    k.opt_f64("layer_scale_init_value")?;
+    let theta = match k.raw("rope_parameters") {
+        None => 10_000.0,
+        Some(Value::Object(r)) => {
+            let rk = Keys::new(r, "vision_config rope_parameters");
+            rk.expect("rope_type", &Value::from("axial"))?;
+            let theta = rk.opt_f64("rope_theta")?.unwrap_or(10_000.0);
+            rk.finish()?;
+            theta
+        }
+        Some(r) => return err(format!("vision_config: rope_parameters {r}: not an object")),
+    };
+    k.finish()?;
+    if [hidden, inter, n, heads, patch, merge, side, neurons].contains(&0) || hidden % heads != 0 || (hidden / heads) % 4 != 0 || channels != 3 || theta <= 0.0
+    {
+        return err(format!(
+            "vision_config: a tower of {n} layers of {heads} heads over {hidden}, patches of {patch} pixels of {channels} channels in blocks of {merge}, a table of {side} rows a side, a rotary at {theta}: not a tower of this kind"
+        ));
+    }
+    if !matches!(tower_act, Act::Gelu | Act::GeluTanh) {
+        return err(format!("vision_config: hidden_act {tower_act:?}, where the tower's MLP takes a GELU"));
+    }
+    let image_token = match said("image_token_id").map_or(Some(200_054), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("image_token_id {t:?}: an image's token must be one of the vocabulary's {}", d.desc.vocab)),
+    };
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let own = names::roles(part::INKLING2_TOWER, at, 0, |r| bias || !["proj_up_bias", "proj_down_bias"].contains(&r));
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, channels * patch * patch]),
+            ("pos", vec![side * side, hidden]),
+            ("class", vec![hidden]),
+            ("class_pos", vec![hidden]),
+            ("embed_norm", vec![hidden]),
+            ("embed_norm_bias", vec![hidden]),
+            ("proj_up", vec![neurons, merge * merge * hidden]),
+            ("proj_up_bias", vec![neurons]),
+            ("proj_down", vec![out, neurons]),
+            ("proj_down_bias", vec![out]),
+        ],
+    );
+    let roles: Vec<Vec<(String, Source)>> = (0..n)
+        .map(|l| {
+            let r = names::roles(part::INKLING2_TOWER_LAYER, &format!("{at}.backbone.layers.{l}"), 0, all);
+            let mut want: Vec<(&str, Vec<usize>)> = vec![("up", vec![inter, hidden]), ("up_bias", vec![inter]), ("down", vec![hidden, inter])];
+            for (role, _) in part::INKLING2_TOWER_LAYER {
+                if !want.iter().any(|(w, _)| w == role) {
+                    want.push((role, if ["q", "k", "v", "o"].contains(role) { vec![hidden, hidden] } else { vec![hidden] }));
+                }
+            }
+            shape_roles(&mut shapes, &r, &want);
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    let layer = TowerLayer { mixer: TowerMixer::Scaled { heads, act: tower_act, theta, first: 1, angles: Angles::Exact }, inter, eps };
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels, patch, frames: 1, merge, frame_major: false, channel_last: true },
+        hidden,
+        embed: PatchEmbed::LinearEdgeTable { side, eps, class: true },
+        layers: vec![layer; n],
+        projector: TowerOut::Mlp(Projector {
+            norm_eps: 0.0,
+            hidden: neurons,
+            act: tower_act,
+            out,
+            bias,
+            merged_norm: None,
+            merging: false,
+            post_norm: None,
+            bare: true,
+        }),
+        splice: Splice { image_token, place: INKLING2_IMAGE_PLACE, positions: ImagePositions::Sequence, marks: None, after_norm: true },
+        tiles: None,
+        slices: None,
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    d.unread.retain(|u| u != "model.visual.");
+    Ok(d)
+}
+
 /// Cosmos3-Edge's vision tower and its projector (`kinds::TowerDesc`; transformers' `Cosmos3EdgeVisionModel` and `Cosmos3EdgePatchMerger`) added to its text
 /// model's description `d`, read from the wrapper's keys `top` (Alpamayo 2 Edge's: its `vlm_config`'s), its tensors under `at`: an image resized whole to
 /// blocks of `spatial_merge_size` x `spatial_merge_size` patches of `patch_size` pixels, a patch's pixels each its channels in turn
@@ -7306,8 +7435,9 @@ fn cosmos_tower(mut d: Described, top: &Map<String, Value>, at: &str, have: Opti
             merged_norm: None,
             merging: false,
             post_norm: Some(eps),
+            bare: false,
         }),
-        splice: Splice { image_token, place: "<|vision_start|><|image_pad|><|vision_end|>", positions: ImagePositions::Grid, marks: None },
+        splice: Splice { image_token, place: "<|vision_start|><|image_pad|><|vision_end|>", positions: ImagePositions::Grid, marks: None, after_norm: false },
         tiles: None,
         slices: None,
     });
@@ -8561,8 +8691,9 @@ fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             merged_norm: Some(1e-6),
             merging: false,
             post_norm: None,
+            bare: false,
         }),
-        splice: Splice { image_token, place: "<|image_pad|>\n", positions, marks: None },
+        splice: Splice { image_token, place: "<|image_pad|>\n", positions, marks: None, after_norm: false },
         tiles: None,
         slices: Some(Slices { scale, most: 9, block: patch * if window { 4 } else { 2 }, marks: slice_marks }),
     });
@@ -8702,7 +8833,13 @@ fn glm_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         embed: PatchEmbed::LinearBias,
         layers: vec![TowerLayer { mixer: TowerMixer::Clamped { heads, theta, limit }, inter, eps }; n],
         projector: TowerOut::Downsample(Downsample { rms_eps: eps, ln_eps: 1e-5, inter: proj_inter, limit, out }),
-        splice: Splice { image_token, place: "<|begin_of_image|><|image|><|end_of_image|>", positions: ImagePositions::Sequence, marks: None },
+        splice: Splice {
+            image_token,
+            place: "<|begin_of_image|><|image|><|end_of_image|>",
+            positions: ImagePositions::Sequence,
+            marks: None,
+            after_norm: false,
+        },
         tiles: None,
         slices: None,
     });
@@ -12862,8 +12999,18 @@ fn pixtral_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         hidden,
         embed: PatchEmbed::LinearRms { eps: 1e-5 },
         layers: vec![layer; n],
-        projector: TowerOut::Mlp(Projector { norm_eps: eps_text, hidden: out, act: proj_act, out, bias, merged_norm: None, merging: true, post_norm: None }),
-        splice: Splice { image_token, place: "[IMG]", positions: ImagePositions::Lines, marks: Some(["[IMG_BREAK]", "[IMG_END]"]) },
+        projector: TowerOut::Mlp(Projector {
+            norm_eps: eps_text,
+            hidden: out,
+            act: proj_act,
+            out,
+            bias,
+            merged_norm: None,
+            merging: true,
+            post_norm: None,
+            bare: false,
+        }),
+        splice: Splice { image_token, place: "[IMG]", positions: ImagePositions::Lines, marks: Some(["[IMG_BREAK]", "[IMG_END]"]), after_norm: false },
         tiles: None,
         slices: None,
     });
@@ -13245,7 +13392,13 @@ fn muse_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         embed: PatchEmbed::LinearTable { side, eps },
         layers,
         projector: TowerOut::Adapter(Adapter { norm_eps: eps, hidden: proj_hidden, act: proj_act, out }),
-        splice: Splice { image_token, place: "<|patch|>", positions: ImagePositions::Sequence, marks: Some(["<|image_start|>", "<|image_end|>"]) },
+        splice: Splice {
+            image_token,
+            place: "<|patch|>",
+            positions: ImagePositions::Sequence,
+            marks: Some(["<|image_start|>", "<|image_end|>"]),
+            after_norm: false,
+        },
         tiles: None,
         slices: None,
     });
@@ -15616,6 +15769,7 @@ fn hy4_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             place: "<\u{ff5c}hy_image\u{2581}start:opensource\u{ff5c}><\u{ff5c}hy_image\u{2581}pad:opensource\u{ff5c}><\u{ff5c}hy_image\u{2581}end:opensource\u{ff5c}>",
             positions: ImagePositions::Rows,
             marks: None,
+            after_norm: false,
         },
         tiles: None,
         slices: None,
@@ -15778,7 +15932,7 @@ fn radio_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         embed: PatchEmbed::LinearCropTable { side, prefix },
         layers: vec![layer; n],
         projector: TowerOut::Shuffle(Shuffle { norm_eps: final_norm.then_some(eps), rms_eps: 1e-5, hidden: proj_hidden, act: Act::Relu2, out }),
-        splice: Splice { image_token, place: "<image>", positions: ImagePositions::Sequence, marks: Some(["<img>", "</img>"]) },
+        splice: Splice { image_token, place: "<image>", positions: ImagePositions::Sequence, marks: Some(["<img>", "</img>"]), after_norm: false },
         tiles: None,
         slices: None,
     });

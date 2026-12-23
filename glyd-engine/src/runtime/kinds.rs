@@ -2640,6 +2640,12 @@ pub enum PatchEmbed {
     /// not aligned, with antialiasing (`smooth_taps`: a side of fewer patches than the table's averages the rows it passes over), the taps' weighted sum
     /// in f32 rounded; the two summed and rounded. No norm after it.
     BiasSmooth { side: usize },
+    /// Inkling 2's (transformers' `Inkling2VisionEmbeddings`) and Step 5's: one product with no bias (role `patch`), the product rounded; plus the learned
+    /// table of `side` x `side` rows (role `pos`) resized to the image's grid of patches, bilinear, corners not aligned, a tap past the table's edge the
+    /// edge's row (`edge_taps`), the four taps' weighted sum in f32 rounded; the sum of the two rounded. With `class`, one row before the patches': the
+    /// sum of two learned rows (roles `class`, `class_pos`), rounded, which the layers read with them and the last stage drops. Then a LayerNorm with a
+    /// bias of every row (roles `embed_norm`, `embed_norm_bias`, eps `eps`: the tower's `ln_pre`).
+    LinearEdgeTable { side: usize, eps: f32, class: bool },
 }
 
 impl PatchEmbed {
@@ -2651,15 +2657,18 @@ impl PatchEmbed {
             | PatchEmbed::LinearTable { side, .. }
             | PatchEmbed::BiasTable { side }
             | PatchEmbed::BiasSmooth { side }
+            | PatchEmbed::LinearEdgeTable { side, .. }
             | PatchEmbed::LinearCropTable { side, .. } => Some(side),
             PatchEmbed::LinearRms { .. } | PatchEmbed::LinearBias => None,
         }
     }
 
-    /// The learned rows the stage puts before an image's patches (`LinearCropTable`'s), which the layers read and the last stage drops.
+    /// The learned rows the stage puts before an image's patches (`LinearCropTable`'s, `LinearEdgeTable`'s class row), which the layers read and the last
+    /// stage drops.
     pub fn prefix(&self) -> usize {
         match *self {
             PatchEmbed::LinearCropTable { prefix, .. } => prefix,
+            PatchEmbed::LinearEdgeTable { class, .. } => usize::from(class),
             _ => 0,
         }
     }
@@ -2730,6 +2739,20 @@ pub fn scaled_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) ->
     };
     let (rt, ct) = (axis(row, gh), axis(col, gw));
     [0, 1, 2, 3].map(|k| (1 + rt[k / 2].0 * side + ct[k % 2].0, rt[k / 2].1 * ct[k % 2].1))
+}
+
+/// The four taps of `PatchEmbed::LinearEdgeTable`'s table (rows of a `side` x `side` table in row order) and their weights for the patch at `row`, `col`
+/// of an image of `gh` x `gw` patches, as transformers' Inkling 2 reads the table (`get_vision_interpolation_indices_and_weights`, bilinear, corners not
+/// aligned, the border's rows past the edge; Step 5's `nn.functional.interpolate` is the same resize): along each axis the source place (i + 0.5) side
+/// / size - 0.5 in f32, its floor and the next, each clamped into the table and weighted 1 - its distance; a tap's weight the product of its two.
+pub fn edge_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) -> [(usize, f32); 4] {
+    let axis = |i: usize, size: usize| -> [(usize, f32); 2] {
+        let src = (i as f32 + 0.5) * side as f32 / size as f32 - 0.5;
+        let floor = src.floor();
+        [0i64, 1].map(|o| ((floor as i64 + o).clamp(0, side as i64 - 1) as usize, (1.0 - (src - floor - o as f32).abs()).max(0.0)))
+    };
+    let (rt, ct) = (axis(row, gh), axis(col, gw));
+    [0, 1, 2, 3].map(|k| (rt[k / 2].0 * side + ct[k % 2].0, rt[k / 2].1 * ct[k % 2].1))
 }
 
 /// The taps of `PatchEmbed::BiasSmooth`'s table (rows of a `side` x `side` table in row order) and their weights for the patch at `row`, `col` of an image
@@ -2822,6 +2845,37 @@ pub enum TowerMixer {
     /// products each with a bias (`gate`, `up`, `down` and their `_bias`), the gate's clamped above at `limit` and the up's to within +-`limit`, then
     /// bf16(silu(gate)) times up (the release's `swiglu_limit`). Every product's f32 sums and its bias rounded once.
     Clamped { heads: usize, theta: f64, limit: f32 },
+    /// The plain vision transformer's layer with layer scales, turned by a 2-D rotary over pairs of channels, over the whole image (Inkling 2's,
+    /// transformers' `Inkling2VisionEncoderLayer`; Step 5's perception encoder): as `Plain` (both norms LayerNorms with a bias, every product with a
+    /// bias, roles as `Plain`'s, or `qkv` and `qkv_bias` the q, k and v products stacked by rows), but each part's output, rounded, times a learned
+    /// number a channel (roles `scale_in`, `scale_ffn`), rounded, before it is added; and the queries and keys, each head's, turned by the patch's place
+    /// in the pairs of channels 2i and 2i + 1: the pairs of the head's first half by its column + `first` and those of its second by its row + `first`, a
+    /// half's pair j at the frequency theta^(-4j / head), each angle's cos and sin as `angles` says, the turn in f32 rounded once. The rows before the
+    /// patches (`PatchEmbed::prefix`) are not turned.
+    Scaled { heads: usize, act: Act, theta: f64, first: usize, angles: Angles },
+}
+
+/// How a tower's rotary takes the cos and sin of an angle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Angles {
+    /// Both in f32 (Inkling 2's: its tables stay f32 beside bf16 rows).
+    Exact,
+    /// The angle rounded to bf16, then its cos and sin (Step 5's: its release makes the angles' table in the rows' type).
+    Rounded,
+}
+
+impl Angles {
+    /// The cos and sin of `angle`, rounded as said.
+    pub fn of(self, angle: f32) -> [f32; 2] {
+        match self {
+            Angles::Exact => [angle.cos(), angle.sin()],
+            Angles::Rounded => {
+                let round = |v: f32| f32::from_bits(((v.to_bits() + 0x7fff + ((v.to_bits() >> 16) & 1)) >> 16) << 16);
+                let a = round(angle);
+                [round(a.cos()), round(a.sin())]
+            }
+        }
+    }
 }
 
 /// The window (its number, in the windows' row order) of the patch at `row`, `col` of an image `gw` patches wide, for windows of `window` patches a
@@ -3072,6 +3126,9 @@ pub struct Projector {
     /// The tower's own last norm before the projector's: a LayerNorm with a bias of each patch's row (roles `post_norm`, `post_norm_bias`, this eps;
     /// Cosmos3-Edge's `post_layernorm`), its rows rounded. None: the projector's norm reads the last layer's rows.
     pub post_norm: Option<f32>,
+    /// No norm of the patches' rows at all (`norm_eps` is then not read, and there is no role `proj_norm`): the block's row is the last layer's rows side
+    /// by side (Inkling 2's `Inkling2VisionMerger`).
+    pub bare: bool,
 }
 
 /// The derived form, with `merged_norm` said only where it is set: LFM3-VL's projector reads as it did before the field (the digests of
@@ -3088,6 +3145,9 @@ impl std::fmt::Debug for Projector {
         }
         if let Some(e) = self.post_norm {
             d.field("post_norm", &e);
+        }
+        if self.bare {
+            d.field("bare", &true);
         }
         d.finish()
     }
@@ -3150,9 +3210,13 @@ pub struct Splice {
     pub place: &'static str,
     pub positions: ImagePositions,
     pub marks: Option<[&'static str; 2]>,
+    /// The rows go in after the text's norm of its embedding (`Embed::norm`), which they do not go through (Inkling 2's: transformers'
+    /// `Inkling2NormedEmbedding` norms the tokens' rows before the image's are put in). They are then a set added before the text's first layer
+    /// (`TowerDesc::set_layers`): an image's tokens' embeddings are zero, and a zero row's norm is zero.
+    pub after_norm: bool,
 }
 
-/// The derived form, with `marks` said only where they are set: the towers before the field read as they did (the digests of
+/// The derived form, with `marks` and `after_norm` said only where they are set: the towers before the fields read as they did (the digests of
 /// tests/fixtures/descriptions.json are of this text).
 impl std::fmt::Debug for Splice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3160,6 +3224,9 @@ impl std::fmt::Debug for Splice {
         d.field("image_token", &self.image_token).field("place", &self.place).field("positions", &self.positions);
         if let Some(m) = &self.marks {
             d.field("marks", m);
+        }
+        if self.after_norm {
+            d.field("after_norm", &true);
         }
         d.finish()
     }
@@ -3198,6 +3265,7 @@ impl TowerDesc {
                 | TowerMixer::WindowMerge { heads, .. }
                 | TowerMixer::Windowed { heads, .. }
                 | TowerMixer::Axial { heads, .. }
+                | TowerMixer::Scaled { heads, .. }
                 | TowerMixer::Clamped { heads, .. } => Some(self.hidden / heads),
                 TowerMixer::GatedConv { .. } => None,
             })
@@ -3216,13 +3284,13 @@ impl TowerDesc {
     }
 
     /// The layers of the text model a tower's sets of rows are added before, a set each, in the sets' order: a window projector's (`Tap::layer`), or
-    /// a connector of routes' main set before the first layer and each tap's before its own; None where the image's rows are written over its
-    /// tokens' embeddings.
+    /// a connector of routes' main set before the first layer and each tap's before its own, or the one set of rows that go in after the embedding's
+    /// norm before the first (`Splice::after_norm`); None where the image's rows are written over its tokens' embeddings.
     pub fn set_layers(&self) -> Option<Vec<usize>> {
         match &self.projector {
             TowerOut::Windows(w) => Some(w.taps.iter().map(|t| t.layer).collect()),
             TowerOut::Routes(r) => Some(std::iter::once(0).chain(r.taps.iter().map(|t| t.layer)).collect()),
-            _ => None,
+            _ => self.splice.after_norm.then(|| vec![0]),
         }
     }
 

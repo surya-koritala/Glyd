@@ -2646,7 +2646,10 @@ fn messages_for_place(
     place: &str,
 ) -> std::result::Result<Vec<Value>, String> {
     // (an image part as typed parts: where the model reads images and the template writes one as the model's place for an image; a clip likewise)
-    let with_images = media.as_ref().is_some_and(|m| m.sees) && c.and_then(Chat::image_part).is_some_and(|p| p == place);
+    let with_images = media.as_ref().is_some_and(|m| m.sees) && c.is_some_and(|c| c.writes_image_as(place));
+    // (a template that writes every part as a turn of its own, Inkling 2's, writes a tool's message's images so too: a place inside its text would open
+    // a user's turn there)
+    let turns = with_images && c.is_some_and(|c| c.image_part().is_none());
     let with_audio = media.as_ref().is_some_and(|m| m.hears) && c.and_then(Chat::audio_part).is_some_and(|p| p == tools::audio_place());
     let mut messages = tools::template_messages_with(v, media)?;
     let typed = c.map_or([false; 3], Chat::typed_roles);
@@ -2663,6 +2666,7 @@ fn messages_for_place(
             Some("system" | "developer") => 0,
             Some("user") => 1,
             Some("assistant") => 2,
+            Some("tool") if turns => 1,
             _ => continue,
         };
         if !typed[role] || (keep_first && i == 0 && role == 0) || (keep_last && i + 1 == n) {

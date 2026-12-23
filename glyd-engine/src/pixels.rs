@@ -1,6 +1,7 @@
 //! The pixels of a PNG or a JPEG as RGB8, the engine's own decoding (no image library): PNG's filtered scanlines of any bit depth and color type, interlaced or not, inflated by flate2;
 //! baseline and progressive JPEG (8-bit samples, one or three components, whole sampling factors) decoded the way libjpeg-turbo does by default (the integer inverse DCT, the smooth
-//! chroma upsampling, the fixed-point YCbCr conversion), so that an image gives the pixels PIL gives the reference's processor. Alpha is dropped and gray repeated (PIL's convert("RGB")).
+//! chroma upsampling, the fixed-point YCbCr conversion), so that an image gives the pixels PIL gives the reference's processor. Alpha is dropped and gray repeated (PIL's convert("RGB")),
+//! or read beside the pixels where a processor asks for it (`rgb_alpha`).
 
 use std::io::Read;
 
@@ -10,11 +11,23 @@ pub const MAX_PIXELS: usize = 50_000_000;
 /// (width, height, RGB8 rows) of a PNG or a JPEG.
 pub fn rgb(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        png(bytes)
+        png(bytes, false).map(|(w, h, rgb, _)| (w, h, rgb))
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         jpeg(bytes)
     } else {
         Err("an image that is neither PNG nor JPEG".into())
+    }
+}
+
+/// (width, height, RGB8 rows, alpha) of a PNG or a JPEG.
+pub type Clear = (usize, usize, Vec<u8>, Option<Vec<u8>>);
+
+/// `rgb`, and the alpha a pixel (8 bits) of a PNG that has one: its alpha channel, its palette's, or the one color its tRNS chunk says is clear (PIL's
+/// `convert("RGBA")` of an image with transparency data); None of any other.
+pub fn rgb_alpha(bytes: &[u8]) -> Result<Clear, String> {
+    match bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        true => png(bytes, true),
+        false => rgb(bytes).map(|(w, h, rgb)| (w, h, rgb, None)),
     }
 }
 
@@ -165,10 +178,12 @@ fn png_want(w: usize, h: usize, bits: usize, interlace: u8) -> usize {
         .sum()
 }
 
-fn png(b: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+/// A PNG's pixels, and with `clear` its alpha where it has one (`rgb_alpha`).
+fn png(b: &[u8], clear: bool) -> Result<Clear, String> {
     let bad = || "a PNG that could not be read".to_string();
     let be = |p: &[u8]| u32::from_be_bytes([p[0], p[1], p[2], p[3]]) as usize;
     let (mut head, mut palette, mut z): (Option<&[u8]>, &[u8], Vec<u8>) = (None, &[], Vec::new());
+    let mut trns: Option<&[u8]> = None;
     let mut at = 8;
     while at + 12 <= b.len() {
         let len = be(&b[at..]);
@@ -176,6 +191,7 @@ fn png(b: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
         match &b[at + 4..at + 8] {
             b"IHDR" if len >= 13 => head = Some(data),
             b"PLTE" => palette = data,
+            b"tRNS" => trns = Some(data),
             b"IDAT" => z.extend_from_slice(data),
             b"IEND" => break,
             _ => {}
@@ -222,6 +238,12 @@ fn png(b: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     };
     let gray = |v: u8| if depth < 8 { (v as usize * 255 / ((1 << depth) - 1)) as u8 } else { v };
     let mut out = vec![0u8; w * h * 3];
+    let mut alpha = (clear && (matches!(color, 4 | 6) || trns.is_some())).then(|| vec![255u8; w * h]);
+    // (a sample's whole value, and whether a pixel is the one color the tRNS chunk says is clear: a gray, or a red, a green and a blue)
+    let whole = |line: &[u8], i: usize| if depth == 16 { u16::from_be_bytes([line[2 * i], line[2 * i + 1]]) } else { u16::from(sample(line, i)) };
+    let keyed = |line: &[u8], px: usize, t: &[u8]| {
+        (0..chans).all(|c| t.get(2 * c..2 * c + 2).is_some_and(|k| u16::from_be_bytes([k[0], k[1]]) == whole(line, px * chans + c)))
+    };
     let mut pos = 0;
     for &(x0, y0, dx, dy) in passes {
         let (pw, ph) = (w.saturating_sub(x0).div_ceil(dx), h.saturating_sub(y0).div_ceil(dy));
@@ -268,13 +290,21 @@ fn png(b: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
                     }
                     _ => [sample(&line, px * chans), sample(&line, px * chans + 1), sample(&line, px * chans + 2)],
                 };
-                let o = ((y0 + py * dy) * w + x0 + px * dx) * 3;
-                out[o..o + 3].copy_from_slice(&p);
+                let o = (y0 + py * dy) * w + x0 + px * dx;
+                out[3 * o..3 * o + 3].copy_from_slice(&p);
+                if let Some(a) = &mut alpha {
+                    a[o] = match (color, trns) {
+                        (4 | 6, _) => sample(&line, px * chans + chans - 1),
+                        (3, Some(t)) => t.get(sample(&line, px) as usize).copied().unwrap_or(255),
+                        (_, Some(t)) if keyed(&line, px, t) => 0,
+                        _ => 255,
+                    };
+                }
             }
             prev = line;
         }
     }
-    Ok((w, h, out))
+    Ok((w, h, out, alpha))
 }
 
 // ---- JPEG ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -941,6 +971,33 @@ mod tests {
             &chunk(b"IEND", &[]),
         ]
         .concat()
+    }
+
+    /// A PNG's alpha (`rgb_alpha`): its fourth channel in color type 6 and its second in type 4 (at 16 bits the high byte), its palette's or its one clear
+    /// color's by a tRNS chunk, and none of a PNG without either; the colors are `rgb`'s.
+    #[test]
+    fn a_pngs_alpha_is_read_where_it_has_one() {
+        let with_trns = |b: &[u8], t: &[u8]| {
+            let at = b.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+            [&b[..at], &(t.len() as u32).to_be_bytes(), b"tRNS", t, &[0; 4], &b[at..]].concat()
+        };
+        let both = |b: &[u8]| {
+            let (w, h, c, a) = rgb_alpha(b).unwrap();
+            assert_eq!((w, h, c.clone()), rgb(b).unwrap());
+            (c, a)
+        };
+        let rgba = png_of(2, 2, 8, 6, 0, &[vec![1, 2, 3, 0, 4, 5, 6, 255], vec![7, 8, 9, 128, 10, 11, 12, 1]], 4);
+        assert_eq!(both(&rgba), ((1..=12).collect(), Some(vec![0, 255, 128, 1])));
+        let gray = png_of(2, 1, 8, 4, 0, &[vec![9, 40, 200, 255]], 2);
+        assert_eq!(both(&gray), (vec![9, 9, 9, 200, 200, 200], Some(vec![40, 255])));
+        let deep = png_of(1, 1, 16, 6, 0, &[vec![1, 99, 2, 99, 3, 99, 77, 99]], 8);
+        assert_eq!(both(&deep).1, Some(vec![77]));
+        let plain = png_of(2, 1, 8, 2, 0, &[vec![1, 2, 3, 4, 5, 6]], 3);
+        assert_eq!(both(&plain).1, None);
+        assert_eq!(both(&with_trns(&plain, &[0, 4, 0, 5, 0, 6])).1, Some(vec![255, 0]));
+        // (a palette's entries past the chunk's are opaque)
+        let named = png_of(4, 1, 8, 3, 0, &[vec![0, 1, 2, 3]], 1);
+        assert_eq!(both(&with_trns(&named, &[0, 50])).1, Some(vec![0, 50, 255, 255]));
     }
 
     #[test]

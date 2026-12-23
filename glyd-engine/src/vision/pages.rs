@@ -332,6 +332,7 @@ impl Prep {
             centred: false,
             pages: Some(cut),
             channel_last: false,
+            padded: false,
         })
     }
 
@@ -444,6 +445,7 @@ impl Prep {
             centred: false,
             pages: Some(cut),
             channel_last: false,
+            padded: false,
         }
     }
 }

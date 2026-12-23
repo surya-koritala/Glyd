@@ -3367,7 +3367,7 @@ fn granite_docling_describes_its_text_model_its_tower_and_its_routes() {
         let (block, fine, picks) = if router { (4, Some(2), Some(PageRouter { hidden: 128, threshold: 0.4 })) } else { (2, None, None) };
         let want = Routes { norm_eps: 1e-6, eps: 1e-5, block, fine, router: picks, scale: 12.0, out, taps };
         assert_eq!(t.projector, TowerOut::Routes(want), "{name}");
-        assert_eq!(t.splice, Splice { image_token: 100_337, place: "<image>", positions: ImagePositions::Sequence, marks: None }, "{name}");
+        assert_eq!(t.splice, Splice { image_token: 100_337, place: "<image>", positions: ImagePositions::Sequence, marks: None, after_norm: false }, "{name}");
         assert_eq!((t.sets(), t.set_layers(), t.tiles.as_ref().map(|x| x.side)), (4, Some(vec![0, 1, 2, 3]), Some(512)), "{name}");
         crate::tower::takes(t).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
         let roles = d.vision.as_ref().expect("its roles");
@@ -3423,7 +3423,7 @@ fn granite_vision_describes_its_text_model_its_tower_and_its_projectors() {
         t.projector,
         TowerOut::Windows(Windows { norm_eps: 1e-6, window: 8, queries: 4, heads: 18, inter: 3072, act: Act::Gelu, eps: 1e-12, out: 2560, taps })
     );
-    assert_eq!(t.splice, Splice { image_token: 100_266, place: "<image>\n", positions: ImagePositions::Sequence, marks: None });
+    assert_eq!(t.splice, Splice { image_token: 100_266, place: "<image>\n", positions: ImagePositions::Sequence, marks: None, after_norm: false });
     assert_eq!((t.sets(), t.tile_rows()), (8, Some((24, 12))));
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
     // (its tower's tensors at the shapes the checkpoint holds them)
@@ -4202,11 +4202,15 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
             bias: true,
             merged_norm: None,
             merging: false,
-            post_norm: None
+            post_norm: None,
+            bare: false
         })
     );
     assert!(t.tiles.is_none());
-    assert_eq!(t.splice, Splice { image_token: 125_030, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence, marks: None });
+    assert_eq!(
+        t.splice,
+        Splice { image_token: 125_030, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence, marks: None, after_norm: false }
+    );
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(crate::tower::lower(t, d.vision.as_ref().unwrap()).unwrap().len(), 1 + 5 * 14 + 1);
     // (with no vision_config: the text model alone, the tower and its projector left by name)
@@ -5580,7 +5584,8 @@ fn mistral_larges_vision_tower_is_described_from_its_config() {
     );
     let layer = TowerLayer { mixer: TowerMixer::Axial { heads: 16, theta: 10_000.0, interleaved: true }, inter: 6144, eps: 1e-5 };
     assert_eq!(t.layers, vec![layer; 30]);
-    let proj = Projector { norm_eps: 1e-5, hidden: 6144, act: Act::Gelu, out: 6144, bias: false, merged_norm: None, merging: true, post_norm: None };
+    let proj =
+        Projector { norm_eps: 1e-5, hidden: 6144, act: Act::Gelu, out: 6144, bias: false, merged_norm: None, merging: true, post_norm: None, bare: false };
     assert_eq!(t.projector, TowerOut::Mlp(proj));
     assert_eq!(
         (t.splice.image_token, t.splice.place, t.splice.positions, t.splice.marks),
@@ -7271,10 +7276,20 @@ fn cosmos_tower_is(d: &super::describe::Described, at: &str) {
     assert_eq!(t.embed, PatchEmbed::BiasSmooth { side: 16 }, "{at}");
     let mixer = TowerMixer::Windowed { heads: 16, act: Act::GeluTanh, theta: 0.0, window: 0 };
     assert_eq!(t.layers, vec![TowerLayer { mixer, inter: 4304, eps: 1e-6 }; 27], "{at}");
-    let p = Projector { norm_eps: 1e-6, hidden: 11_520, act: Act::Gelu, out: 2048, bias: true, merged_norm: None, merging: false, post_norm: Some(1e-6) };
+    let p = Projector {
+        norm_eps: 1e-6,
+        hidden: 11_520,
+        act: Act::Gelu,
+        out: 2048,
+        bias: true,
+        merged_norm: None,
+        merging: false,
+        post_norm: Some(1e-6),
+        bare: false,
+    };
     assert_eq!(t.projector, TowerOut::Mlp(p), "{at}");
     let place = "<|vision_start|><|image_pad|><|vision_end|>";
-    assert_eq!(t.splice, Splice { image_token: 19, place, positions: ImagePositions::Grid, marks: None }, "{at}");
+    assert_eq!(t.splice, Splice { image_token: 19, place, positions: ImagePositions::Grid, marks: None, after_norm: false }, "{at}");
     assert!(t.tiles.is_none() && t.slices.is_none() && d.desc.vision.is_none(), "{at}");
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{at}: {}", e.msg));
     let roles = d.vision.as_ref().expect("its roles");
@@ -8157,8 +8172,74 @@ fn inkling2_describes_its_release() {
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     let left: Vec<&String> = have.iter().filter(|n| !d.names().contains(*n)).collect();
-    assert!(left.iter().all(|n| n.starts_with("model.visual.") || !n.starts_with("model.")), "{left:?}");
-    assert_eq!(d.names().len(), 1694 - left.len());
+    assert!(left.iter().all(|n| !n.starts_with("model.")), "{left:?}");
+    inkling2_tower_is(&d, 4608);
+}
+
+/// What Inkling 2's image tower is in a release whose text model is `out` wide (`describe::inkling2_tower`): 23 layers 1,024 wide of 16 heads and 4,096
+/// neurons, each half's output times its scale, patches of 20 pixels in squares of 2 x 2, a table of 32 x 32 places read bilinearly, a class row before
+/// them, a LayerNorm before the layers and none after, the pairwise rotary from place 1, and a projector of 4,096 neurons with no norm and no bias; the
+/// image's rows after the embedding's norm, at the template's own turn. The kernels run it.
+fn inkling2_tower_is(d: &super::describe::Described, out: usize) {
+    use super::kinds::{Act, Angles, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerLayer, TowerMixer, TowerOut};
+    let t = d.tower.as_ref().expect("no tower");
+    assert_eq!((t.hidden, t.patches), (1024, Patches { channels: 3, patch: 20, frames: 1, merge: 2, frame_major: false, channel_last: true }));
+    assert_eq!(t.embed, PatchEmbed::LinearEdgeTable { side: 32, eps: 1e-5, class: true });
+    let mixer = TowerMixer::Scaled { heads: 16, act: Act::Gelu, theta: 10_000.0, first: 1, angles: Angles::Exact };
+    assert_eq!(t.layers, vec![TowerLayer { mixer, inter: 4096, eps: 1e-5 }; 23]);
+    let p = Projector { norm_eps: 0.0, hidden: 4096, act: Act::Gelu, out, bias: false, merged_norm: None, merging: false, post_norm: None, bare: true };
+    assert_eq!(t.projector, TowerOut::Mlp(p));
+    let place = super::describe::INKLING2_IMAGE_PLACE;
+    assert_eq!(t.splice, Splice { image_token: 200_054, place, positions: ImagePositions::Sequence, marks: None, after_norm: true });
+    assert_eq!((t.set_layers(), t.embed.prefix(), t.tiles.is_none() && t.slices.is_none()), (Some(vec![0]), 1, true));
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    assert_eq!((roles.own.len(), roles.blocks.len()), (8, 23));
+    assert_eq!(roles.tensor(None, "class_pos").unwrap(), "model.visual.backbone.embeddings.cls_position_embedding");
+    assert_eq!(roles.tensor(Some(22), "scale_in").unwrap(), "model.visual.backbone.layers.22.ls_1.gamma");
+}
+
+/// Inkling 2 Mini's recorded header (`thinkingmachines/Inkling-2-Mini`, decoded as the engine reads it) describes the same tower into its text model's
+/// 2,304, every one of its tensors read at its shape; a config that says no tower, or a checkpoint that holds none of its tensors, is the text model
+/// alone; a tower of another kind is refused in words.
+#[test]
+fn inkling2s_two_sizes_have_one_tower() {
+    let h = fixture("headers/Inkling-2-Mini.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let stored: crate::quantized::Tensors =
+        header_tensors(&h).into_iter().map(|(n, (t, shape, _))| (n, (t, shape.iter().map(|x| *x as u64).collect()))).collect();
+    let (made, t) = crate::quantized::decoded_record(&h, &stored).unwrap_or((cfg, stored));
+    let d = describe(&made).unwrap_or_else(|e| panic!("{}", e.msg));
+    inkling2_tower_is(&d, 2304);
+    let tower: Vec<&String> = t.keys().filter(|n| n.starts_with("model.visual.")).collect();
+    let read = d.names();
+    assert_eq!(tower.len(), 422);
+    for n in tower {
+        assert!(read.contains(n), "{n}: not read");
+        assert_eq!(d.shapes.get(n), Some(&t[n].1.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
+    }
+    let text: std::collections::BTreeSet<String> = t.keys().filter(|n| !n.starts_with("model.visual.")).cloned().collect();
+    assert!(super::describe::describe_held(&made, &text).unwrap().tower.is_none());
+    let with = |key: &str, v: serde_json::Value| {
+        let mut c = made.clone();
+        c["vision_config"][key] = v;
+        c
+    };
+    let mut none = made.clone();
+    none.as_object_mut().unwrap().remove("vision_config");
+    assert!(describe(&none).unwrap().tower.is_none());
+    let refused = |c: serde_json::Value, words: &str| {
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(with("num_attention_heads", 15.into()), "not a tower of this kind");
+    refused(with("hidden_act", "silu".into()), "takes a GELU");
+    refused(with("text_hidden_size", 99.into()), "text_hidden_size");
+    refused(with("patch_size", 16.into()), "two names of one value");
+    refused(with("zz", 1.into()), "zz");
+    let mut far = made.clone();
+    far["image_token_id"] = 9_999_999.into();
+    refused(far, "one of the vocabulary's");
 }
 
 /// The Inkling 2 builder reads a config as transformers' reader does (its small model's, tests/fixtures/inkling2_tiny_manifest.json): the sliding layers by
@@ -9377,10 +9458,11 @@ fn minicpm_v_describes_its_tower_of_slices() {
             bias: true,
             merged_norm: Some(1e-6),
             merging: false,
-            post_norm: None
+            post_norm: None,
+            bare: false
         })
     );
-    assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Canvas, marks: None });
+    assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Canvas, marks: None, after_norm: false });
     assert_eq!(
         t.slices,
         Some(Slices { scale: 448, most: 9, block: 56, marks: Some(SliceMarks { image: [248_078, 248_079], slice: [248_088, 248_089], newline: 198 }) })
@@ -9453,10 +9535,11 @@ fn minicpm_ocr_describes_its_tower_of_slices_without_the_window_merge() {
             bias: true,
             merged_norm: Some(1e-6),
             merging: false,
-            post_norm: None
+            post_norm: None,
+            bare: false
         })
     );
-    assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Sequence, marks: None });
+    assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Sequence, marks: None, after_norm: false });
     let s = t.slices.as_ref().expect("its slices");
     assert_eq!((s, s.cell(14), t.shrunk_after(26)), (&Slices { scale: 448, most: 9, block: 28, marks: None }, 2, 1));
     assert!(s.marks().is_err());
@@ -11148,7 +11231,13 @@ fn muse_spark_describes_its_tower_of_windows() {
     assert_eq!(t.projector, TowerOut::Adapter(Adapter { norm_eps: 1e-5, hidden: 4096, act: Act::Gelu, out: 8192 }));
     assert_eq!(
         t.splice,
-        Splice { image_token: 200_092, place: "<|patch|>", positions: ImagePositions::Sequence, marks: Some(["<|image_start|>", "<|image_end|>"]) }
+        Splice {
+            image_token: 200_092,
+            place: "<|patch|>",
+            positions: ImagePositions::Sequence,
+            marks: Some(["<|image_start|>", "<|image_end|>"]),
+            after_norm: false
+        }
     );
     assert!(t.tiles.is_none() && t.slices.is_none() && t.head_dim() == 96);
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
@@ -11255,7 +11344,13 @@ fn muse_glimmer_describes_its_tower_of_windows() {
     assert_eq!(t.projector, TowerOut::Adapter(Adapter { norm_eps: 1e-5, hidden: 4096, act: Act::Gelu, out: 6656 }));
     assert_eq!(
         t.splice,
-        Splice { image_token: 200_092, place: "<|patch|>", positions: ImagePositions::Sequence, marks: Some(["<|image_start|>", "<|image_end|>"]) }
+        Splice {
+            image_token: 200_092,
+            place: "<|patch|>",
+            positions: ImagePositions::Sequence,
+            marks: Some(["<|image_start|>", "<|image_end|>"]),
+            after_norm: false
+        }
     );
     assert!(t.tiles.is_none() && t.slices.is_none() && t.head_dim() == 96);
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
@@ -11624,7 +11719,13 @@ fn glm5_next_describes_its_vision_tower() {
     assert_eq!(t.projector, TowerOut::Downsample(Downsample { rms_eps: 1e-5, ln_eps: 1e-5, inter: 10_240, limit: 10.0, out: 4096 }));
     assert_eq!(
         t.splice,
-        Splice { image_token: 154_854, place: "<|begin_of_image|><|image|><|end_of_image|>", positions: ImagePositions::Sequence, marks: None }
+        Splice {
+            image_token: 154_854,
+            place: "<|begin_of_image|><|image|><|end_of_image|>",
+            positions: ImagePositions::Sequence,
+            marks: None,
+            after_norm: false
+        }
     );
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
     let roles = d.vision.as_ref().expect("its roles");

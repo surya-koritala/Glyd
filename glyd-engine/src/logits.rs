@@ -4295,12 +4295,16 @@ fn with_tower(out: &Path, c: &Value, seed: u64) -> Result<()> {
             || name.ends_with("layer_norm1.weight")
             || name.ends_with("layer_norm2.weight")
             || name.contains(".connector.ln_")
+            || (name.contains(".backbone.") && name.contains(".ln_") && name.ends_with(".weight"))
             || name.ends_with("q_norm.weight")
             || name.ends_with("k_norm.weight")
         {
             (0.9, 1.1)
         } else if name.ends_with(".bias") {
             (-0.1, 0.1)
+        } else if name.ends_with(".gamma") {
+            // (a layer scale)
+            (0.2, 0.6)
         } else {
             let a = (3.0 / cols as f32).sqrt();
             (-a, a)
@@ -4409,6 +4413,23 @@ pub fn cosmos_vl_random(out: &Path) -> Result<()> {
     io(std::fs::remove_file(out.join("model.safetensors.index.json")))?;
     io(std::fs::remove_dir_all(out.join("transformer")))
 }
+
+/// Inkling 2's small model for its images (`logitsmodel inkling2-vl`, not a case of the logits checks): `inkling2_mini_random`'s text model with a small
+/// tower of the release's kind: patches of 20 pixels in squares of 2 x 2, the learned table of 32 x 32 places, the class row, two layers 128 wide of
+/// heads of 64 with their layer scales, and 256 neurons with no bias into the text's width.
+pub fn inkling2_vl_random(out: &Path) -> Result<()> {
+    inkling2_mini_random(out)?;
+    let mut c = config_of(out)?;
+    let d = c["text_config"]["hidden_size"].as_u64().unwrap_or(256);
+    c["image_token_id"] = json!(4090);
+    c["vision_config"] = json!({"model_type": "inkling2_vision", "text_hidden_size": d, "temporal_patch_size": 2, "native_patch_size": 20,
+        "adapter_merge_size": 2, "projection_hidden_dim": 256, "projector_bias": false, "hidden_size": 128, "num_hidden_layers": 2,
+        "num_attention_heads": 2, "mlp_ratio": 2.0, "posemb_grid_size": 32, "layer_norm_eps": 1e-5});
+    with_tower(out, &c, INKLING2_VL_SEED)
+}
+
+/// The seed of `inkling2_vl_random`'s tower.
+pub const INKLING2_VL_SEED: u64 = 0x2026_1223_0000_0020;
 
 /// The seed of `cosmos_vl_random`'s tower.
 pub const COSMOS_VL_SEED: u64 = 0x2026_1223_0000_0071;
@@ -6856,12 +6877,12 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "docling-vl" | "cosmos-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "docling-vl" | "cosmos-vl" | "inkling2-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl" => {
                 return write_seeing_files(dir, base)
             }
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, ling-vl, intern-vl, docling-vl, cosmos-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, ling-vl, intern-vl, docling-vl, cosmos-vl, inkling2-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -7019,6 +7040,24 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
             json!({"do_resize": true, "image_mean": halves, "image_std": halves, "image_processor_type": "Cosmos3EdgeImageProcessor",
                 "merge_size": tower("spatial_merge_size")?, "patch_size": tower("patch_size")?,
                 "size": {"longest_edge": 16_777_216, "shortest_edge": 65536}}),
+        ),
+        // (Inkling 2's: the release's template, which writes an image part as a turn of its own, and its processor's settings)
+        "inkling2-vl" => (
+            include_str!("../tests/fixtures/chat_inkling2.jinja"),
+            vec![
+                ("<|message_user|>", 4000),
+                ("<|message_model|>", 4001),
+                ("<|message_system|>", 4002),
+                ("<|message_tool|>", 4003),
+                ("<|content_text|>", 4004),
+                ("<|content_image|>", 4005),
+                ("<|content_model_end_sampling|>", 4006),
+                ("<|content_thinking|>", 4008),
+                ("<|end_message|>", 4010),
+                ("<|unused_200054|>", id("image_token_id")?),
+            ],
+            json!({"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "image_mean": halves, "image_std": halves,
+                "image_processor_type": "Inkling2ImageProcessor", "rescale_factor": 1.0 / 255.0, "size": {"height": 40, "width": 40}}),
         ),
         // (Granite Docling's: the release's template and its page processor's settings, a tile the small tower's; each place of a tile, the marks around
         // it and two newlines a token each, as the release's tokenizer has them)
@@ -10778,6 +10817,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "intern-vl" => intern_vl_random(dir),
         "docling-vl" => docling_vl_random(dir),
         "cosmos-vl" => cosmos_vl_random(dir),
+        "inkling2-vl" => inkling2_vl_random(dir),
         "qwen35moe" => qwen35moe_random(dir),
         "qwen35moe-st" => qwen35moe_stacked(dir, None),
         "dense" => dense_random(dir),

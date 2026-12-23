@@ -202,7 +202,7 @@ impl<'a> Flat<'a> {
                 }
                 self.lin(h, ow, ob, big, n, hid, hid, 0, x)?;
             }
-            Step::PlainMlp { up, down, inter, act } => {
+            Step::PlainMlp { up, down, inter, act, .. } => {
                 let pad = inter.next_multiple_of(STEP);
                 let (uw, ub, dw, db, raw) = (self.room(pad * hid)?, self.room(pad)?, self.room(hid * pad)?, self.room(hid)?, self.room(hid * inter)?);
                 // (the first product's rows past the MLP's neurons and their biases: zero; the second's columns padded with zeros)

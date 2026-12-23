@@ -243,6 +243,12 @@ pub(crate) fn image_cost(prep: &Prep, b: &[u8]) -> Result<usize> {
     if let Some(cut) = &prep.pages {
         return Ok(peak.saturating_add(6usize.saturating_mul(w).saturating_mul(h)).saturating_add(cut.room(h, w)));
     }
+    // (an image that is not resized, but padded: its alpha beside its rows, and its own blocks at most)
+    if prep.padded {
+        let side = prep.patch * prep.merge;
+        let blocks = w.div_ceil(side).saturating_mul(h.div_ceil(side)).saturating_mul(side * side).min(prep.max_pixels);
+        return Ok(peak.saturating_add(7usize.saturating_mul(w).saturating_mul(h)).saturating_add(6 * blocks));
+    }
     Ok(peak + 6 * w * h + prep.max_pixels * 3 * prep.frames.max(1) * 2)
 }
 

@@ -443,7 +443,8 @@ pub const INKLING: Convention = Convention {
 
 /// Inkling 2's (`inkling2`, `inkling2_loop`): Inkling's names (the text model under `model.llm.`, its embedding normed by a weight of the model's, its head
 /// `unembed`), the final mix's query `attn_res.output_query` (the block attention residuals' queries are a layer's roles, under `model.llm.attn_res.`);
-/// the vision tower and the draft layers (`layers.`, `markov_head.`, `fuse_weight`, `mask_embed`, `norm.weight`, at the top) not read.
+/// the draft layers (`layers.`, `markov_head.`, `fuse_weight`, `mask_embed`, `norm.weight`, at the top) not read; the vision tower (`model.visual.`) read
+/// by its own tables (`part::INKLING2_TOWER`) where the config says one.
 pub const INKLING2: Convention = Convention {
     name: "Inkling 2",
     layers: "model.llm.layers.",
@@ -1242,6 +1243,40 @@ pub mod part {
         ("proj_up_bias", "projector.linear_fc1.bias"),
         ("proj_down", "projector.linear_fc2.weight"),
         ("proj_down_bias", "projector.linear_fc2.bias"),
+    ];
+    // ---- Inkling 2's tower (`kinds::PatchEmbed::LinearEdgeTable`, `kinds::TowerMixer::Scaled`) and its projector, under `model.visual`; its layers
+    // under `model.visual.backbone.layers.{l}`
+    pub const INKLING2_TOWER: Roles = &[
+        ("patch", "backbone.embeddings.patch_embedding.weight"),
+        ("pos", "backbone.embeddings.position_embedding"),
+        ("class", "backbone.embeddings.class_embedding"),
+        ("class_pos", "backbone.embeddings.cls_position_embedding"),
+        ("embed_norm", "backbone.ln_pre.weight"),
+        ("embed_norm_bias", "backbone.ln_pre.bias"),
+        ("proj_up", "proj_in.weight"),
+        ("proj_up_bias", "proj_in.bias"),
+        ("proj_down", "proj_out.weight"),
+        ("proj_down_bias", "proj_out.bias"),
+    ];
+    pub const INKLING2_TOWER_LAYER: Roles = &[
+        ("norm_in", "ln_1.weight"),
+        ("norm_in_bias", "ln_1.bias"),
+        ("q", "self_attn.q_proj.weight"),
+        ("q_bias", "self_attn.q_proj.bias"),
+        ("k", "self_attn.k_proj.weight"),
+        ("k_bias", "self_attn.k_proj.bias"),
+        ("v", "self_attn.v_proj.weight"),
+        ("v_bias", "self_attn.v_proj.bias"),
+        ("o", "self_attn.out_proj.weight"),
+        ("o_bias", "self_attn.out_proj.bias"),
+        ("scale_in", "ls_1.gamma"),
+        ("norm_ffn", "ln_2.weight"),
+        ("norm_ffn_bias", "ln_2.bias"),
+        ("up", "mlp.c_fc.weight"),
+        ("up_bias", "mlp.c_fc.bias"),
+        ("down", "mlp.c_proj.weight"),
+        ("down_bias", "mlp.c_proj.bias"),
+        ("scale_ffn", "ls_2.gamma"),
     ];
     /// A window Q-Former projector.
     pub const WINDOW: Roles = &[

@@ -63,7 +63,7 @@ served() {
     fi
 }
 
-for c in lfm3-vl granite-vision docling-vl cosmos-vl minicpm-v minicpm-ocr glm-vl north muse muse-glimmer hy4-vl mistral-vl nemotron-vl ling-vl intern-vl; do
+for c in lfm3-vl granite-vision docling-vl cosmos-vl inkling2-vl minicpm-v minicpm-ocr glm-vl north muse muse-glimmer hy4-vl mistral-vl nemotron-vl ling-vl intern-vl; do
     echo "== $c"
     "$E" logitsmodel "$c" "$tmp/$c" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
     pictures=("$tmp/img/wide.png" "$tmp/img/tall.png")

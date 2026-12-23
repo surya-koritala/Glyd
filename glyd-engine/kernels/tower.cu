@@ -146,6 +146,15 @@ extern "C" __global__ void tw_bias32(const float* y32, const bf16* b, bf16* y, b
     }
 }
 
+// x [rows, C] = bf16(x + bf16(bf16(y32 + b) * g)) (g [C]): a product's f32 sums with its bias rounded once, times a learned number a channel, added (a layer scale,
+// kinds::TowerMixer::Scaled). total = rows C.
+extern "C" __global__ void tw_scale32(const float* y32, const bf16* b, const bf16* g, bf16* x, int C, long long total) {
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
+        const int c = (int)(i % C);
+        x[i] = f2b(b2f(x[i]) + b2f(f2b(b2f(f2b(y32[i] + b2f(b[c]))) * b2f(g[c]))));
+    }
+}
+
 #define TWK 256  // the most keys a window's attention takes
 
 // Attention within windows: query row i (q, rows qs values apart: its H heads of D) over the nk key rows of its window i / nq (k and v, rows ks values apart), no mask;

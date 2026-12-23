@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|docling-vl|cosmos-vl|minicpm-v|minicpm-ocr|glm-vl|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|docling-vl|cosmos-vl|inkling2-vl|minicpm-v|minicpm-ocr|glm-vl|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
 refusal of an image by a model that reads text alone; clips of audio on the one whose family reads them too (Muse Spark's). The models' words are random
 characters: what is checked is what a client can rely on whatever the weights write. Each picture and clip is made here and sent as base64 or a data:
 URL, so nothing is fetched.
@@ -114,7 +114,7 @@ class Settings:
     def __init__(self, directory):
         config = json.load(open(f"{directory}/config.json"))
         tower = config["vision_config"]
-        self.patch = tower["patch_size"]
+        self.patch = tower["native_patch_size"] if tower.get("model_type") == "inkling2_vision" else tower["patch_size"]
         self.marks = lambda w, h: 0
         # (the marks a picture's own grid adds to the prompt, beside its tokens: Pixtral's, a row's end each)
         self.row_marks = lambda w, h: 0
@@ -132,6 +132,14 @@ class Settings:
             self.marks = lambda w, h: 5 + 2 * (len(self.crops(w, h)) - 1) + max(0, self.grid(w, h)[0] - 1)
             return
         ip = json.load(open(f"{directory}/processor_config.json"))["image_processor"]
+        if tower.get("model_type") == "inkling2_vision":
+            # (Inkling 2's processor: the picture as it is, padded to whole squares, a token each; the template writes an image part as a turn of its own,
+            # three marks beside its tokens. None of the pictures here is past the server's 1,048,576 pixels, where it is shrunk)
+            self.image_token = config["image_token_id"]
+            self.block = self.patch * tower["adapter_merge_size"]
+            self.tokens = lambda w, h: math.ceil(w / self.block) * math.ceil(h / self.block)
+            self.marks = lambda w, h: 3
+            return
         if config.get("model_type") == "granite_docling":
             # (Granite Docling's processor: the grid of tiles nearest the page's shape, and the whole page as a tile where the grid is more than one; a
             # tile is its two marks and its tokens, a block of patches each by the coarse route, a quarter of one by the fine; a newline a row of tiles

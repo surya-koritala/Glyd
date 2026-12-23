@@ -52,8 +52,10 @@ extern "C" __global__ void vis_embed(const bf16* e, const bf16* b, const bf16* t
 // The heads of qkv [n, 3, H, D] (bias added) into q, k, v [H, n, VW] (zeros past D): q and k turned by the 2D rotary of the patch's (row, column) (pos [n, 2]), the row on the first D / 4
 // frequencies of each half and the column on the last D / 4 (rot [positions, D / 4, 2]: the cos and sin of a position on a frequency, fp32), q cos + rotate_half(q) sin in fp32, rounded once.
 // Block a patch. VW: a head's D values padded with zeros to the attention kernel's steps of 16 (80: up to 72 for Qwen3.8-Flash-Next's tower; 96: Muse Spark's).
+// pairs: a head's q and k channels are in interleaved pairs, 2i and 2i + 1 the pair of angle i (Inkling 2's, Step 5's): read as the halves are, the pair's first
+// channel from 2i and its second from 2i + 1 (q and k put in the halves' order alike, which leaves their products as they are).
 template <int VW>
-__device__ __forceinline__ void vis_rope_t(const bf16* qkv, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int D) {
+__device__ __forceinline__ void vis_rope_t(const bf16* qkv, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int D, int pairs) {
     const int t = blockIdx.x, half = D / 2, q4 = D / 4;
     for (int i = threadIdx.x; i < 3 * H * VW; i += blockDim.x) {
         const int which = i / (H * VW), h = (i / VW) % H, d = i % VW;
@@ -69,18 +71,19 @@ __device__ __forceinline__ void vis_rope_t(const bf16* qkv, const int* pos, cons
         }
         const int j = d % half;
         const float* cs = rot + ((size_t)pos[2 * t + (j < q4 ? 0 : 1)] * q4 + j % q4) * 2;
-        const float x = b2f(src[d]), r = d < half ? -b2f(src[d + half]) : b2f(src[d - half]);
+        const float a = b2f(src[pairs ? 2 * j : j]), b = b2f(src[pairs ? 2 * j + 1 : j + half]);  // (the pair's two channels)
+        const float x = d < half ? a : b, r = d < half ? -b : a;
         *out = f2b(__fadd_rn(__fmul_rn(x, cs[0]), __fmul_rn(r, cs[1])));
     }
 }
 
 extern "C" __global__ void vis_rope(const bf16* qkv, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int D) {
-    vis_rope_t<80>(qkv, pos, rot, q, k, v, n, H, D);
+    vis_rope_t<80>(qkv, pos, rot, q, k, v, n, H, D, 0);
 }
 
-// vis_rope for heads of up to 96 channels (q, k, v [H, n, 96]).
-extern "C" __global__ void vis_rope96(const bf16* qkv, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int D) {
-    vis_rope_t<96>(qkv, pos, rot, q, k, v, n, H, D);
+// vis_rope for heads of up to 96 channels (q, k, v [H, n, 96]), its channels in halves or, pairs, in interleaved pairs.
+extern "C" __global__ void vis_rope96(const bf16* qkv, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int D, int pairs) {
+    vis_rope_t<96>(qkv, pos, rot, q, k, v, n, H, D, pairs);
 }
 
 // The attention of each patch over every patch of its segment (no mask): q, k, v [H, N, VW], out [N, H D] (H the grid's y). fp32 softmax and sums, the probabilities rounded to bf16 for

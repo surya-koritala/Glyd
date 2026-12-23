@@ -68,8 +68,8 @@ pub enum Family {
     /// dynamic convolutions, then experts of the soft-capped SwiGLU, every block on the normed depth mix (its block attention residuals); its loader the
     /// description's own (src/dynamic/inkling2.rs `stage`), at penguin, the row's one level. As released its experts are FP8 (E4M3) in stacks of
     /// interleaved rows with a byte's power-of-two scale a run of 32 of a row, which the loader decodes to bf16 an expert at a time as it reads them, each
-    /// weight the release's own value, then puts the halves back (`dynamic::experts::Stacked`). Its vision tower and its draft layers are left by name; its
-    /// Mini size (`inkling2_loop`) is the same layers with its middle ones looped (`kinds::Between::Messages`), run by the same loader from a bf16
+    /// weight the release's own value, then puts the halves back (`dynamic::experts::Stacked`). Its vision tower is read (`describe::inkling2_tower`): it
+    /// reads images. Its draft layers are left by name; its Mini size (`inkling2_loop`) is the same layers with its middle ones looped (`kinds::Between::Messages`), run by the same loader from a bf16
     /// copy; as released its experts are stored by modelopt, which its description refuses (`describe::INKLING2_MODELOPT_NOT_READ`) and which `run` and
     /// `serve` decode into that copy first (src/quantized.rs).
     Ling,
