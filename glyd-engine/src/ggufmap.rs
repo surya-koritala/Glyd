@@ -201,7 +201,7 @@ impl Release {
     }
 
     /// Rows `r0 .. r0 + n` of the release's tensor `name` as f32 (seen as rows of its last dimension): BF16, F16, F32, and FP8 with its block scales
-    /// (`NAME_scale_inv`, blocks of 128). Err with the dtype where it is another stored form.
+    /// (`NAME_scale_inv` or `X.qscale_weight`, blocks of 128). Err with the dtype where it is another stored form.
     fn rows(&self, name: &str, r0: u64, n: u64) -> std::result::Result<Vec<f32>, String> {
         let (i, dt, shape, at) = self.tensors.get(name).ok_or_else(|| format!("{name}: not in the release"))?;
         let cols = shape.last().copied().unwrap_or(1).max(1);
@@ -218,8 +218,10 @@ impl Release {
             "F16" => b.chunks_exact(2).map(|x| gguf::f16_to_f32(u16::from_le_bytes([x[0], x[1]]))).collect(),
             "F32" => b.chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect(),
             _ => {
-                let s = format!("{name}_scale_inv");
-                let (_, _, sshape, _) = self.tensors.get(&s).ok_or_else(|| "F8_E4M3 with no block scales".to_string())?;
+                // (Mistral's releases name them `X.qscale_weight`, the same blocks)
+                let names = [format!("{name}_scale_inv"), format!("{}qscale_weight", name.strip_suffix("weight").unwrap_or(name))];
+                let s = names.into_iter().find(|s| self.tensors.contains_key(s)).ok_or_else(|| "F8_E4M3 with no block scales".to_string())?;
+                let sshape = &self.tensors[&s].2;
                 let sc = sshape.last().copied().unwrap_or(1);
                 let (b0, b1) = (r0 / 128, (r0 + n.max(1) - 1) / 128);
                 let scales = self.rows(&s, b0, b1 - b0 + 1)?;
