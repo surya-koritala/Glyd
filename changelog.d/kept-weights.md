@@ -1,1 +1,0 @@
-- A restarted server can find its weights where the last one left them. `glyd serve --keep-weights MINUTES` leaves the packed weights on the GPU with a small process of its own when the server ends, and a server started again with the same model and level attaches to them. `glyd keeper` shows what is kept and `glyd keeper stop` lets it go. Linux and NVIDIA GPUs.

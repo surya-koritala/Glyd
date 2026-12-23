@@ -1081,7 +1081,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "glyd"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "glyd-engine",
  "glyd-preflate",
@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "glyd-engine"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "glyd-gpu"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "sha2",
 ]
@@ -1174,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "glyd-store"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "glyd",
  "glyd-net",

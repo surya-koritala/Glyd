@@ -6,6 +6,100 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.42.0 — 2026-12-22
+
+- A model whose release-format (MXFP4) experts are partly kept in the computer's memory gives the same reply whichever experts the processor computes on a
+  Blackwell GPU too (compute capability 12.0), as on the 30 and 40 series, and `--exact-replies` is no longer refused for it there.
+- `glyd doctor` says that a slow link on a rented or virtual machine is its host's, and what an AMD GPU needs; a driver that does not answer is named as the
+  GPU's, whoever made it; a token held back from a plain http address says which address.
+- Fixed: on a computer with NVIDIA's driver and no GPU, or with `CUDA_VISIBLE_DEVICES` empty, `glyd run`, `serve` and `batch` stopped with "CUDA error 100" where `glyd fit` planned
+  the model on the CPU. They run it on the CPU backend and say why; `--device gpu` still refuses.
+- `glyd doctor` names the processor on Arm computers and on Windows, and the kernel's version on Windows and macOS: it said "unknown" for them.
+- One `glyd` program can hold the kernels of both NVIDIA and AMD GPUs, or fetch the one package this computer's GPU takes: it finds at the start which
+  vendor's GPUs are here. The releases have NVIDIA's packages only; AMD's are made from source (`GLYD_HIP=1`, or `GLYD_HIP=also` for both). (#160, #184)
+- A GPU that uses the computer's memory (DGX Spark, Jetson, AMD processors with a GPU in them) is planned by what the system can give, with a margin
+  kept for it. The driver's own count left out the files the system holds in memory, so a model that fits could be refused. `glyd doctor` says whose
+  memory it is and how to raise the limit. Written from the vendors' and other engines' documentation; not run on such a computer yet. (#188)
+- `glyd` for AMD GPUs can be built with its container image by the release pipeline (`-f task=rocm`, Linux x86_64). It is not in a release yet: it has not
+  run on an AMD card. (#184, #258)
+- The development build for AMD GPUs (`GLYD_HIP=1`) runs on the engine's own kernels alone, with no GPU library beside it, and is built
+  for the Instinct MI300 series as well as the Radeon RX 7000 and 9000. It has run in an emulator and on no AMD card yet. (#183)
+- Glyd's GPU code now comes in packages, one for each kind of GPU. The installers and `glyd update` install a small program and
+  fetch the one package this computer's GPU takes; a computer with no network installs it from a file. `glyd backend list` shows
+  what each is worth here, asked in processes of their own, so one that crashes takes nothing with it, and `glyd doctor` says which
+  is used (docs/backends.md). (#160)
+- A model that no longer loads goes on with the package of kernels that loaded it before, and where none of a new version's kernels
+  run on the GPU, the service starts its models with the program the update replaced, and says so. (#160)
+- Glyd's engine runs on NVIDIA Turing cards with tensor cores: the T4 and the RTX 20 series (checked on a T4). The products run in fp16 on the
+  tensor cores; a row or a column with a value fp16 does not hold is computed without them, whatever runs beside it. The kernels that take
+  more than a Turing block's 64 KiB of shared memory have smaller shapes. The installers, `glyd doctor` and `glyd fit` take such a card; Volta
+  and Pascal are still refused in words. (#190)
+- On Windows the background service no longer opens an empty terminal window on the desktop for each model it loads (closing that window ended the model).
+- Fixed (Windows): a downloaded model is found wherever `glyd` is started. Glyd stored models under the user's folder (`%USERPROFILE%`) and looked for them under `HOME`, which Windows seldom sets: a command found them only when it was run in the user's own folder, and the background service, which starts elsewhere, not at all ("no such directory, and not a model on the Hugging Face Hub"). In earlier versions, set `HF_HOME` to the full path of `.cache\huggingface` in the user's folder.
+- Glyd has an icon: `glyd tray` puts it in a Mac's menu bar, or in the system tray of Windows and of a Linux desktop. Its menu shows what the background service is doing and
+  opens the chat page, loads, unloads, keeps loaded, downloads and deletes models, sets how long an idle model stays and which model a request that names none gets, and
+  starts or stops the service. It is a small program of its own beside `glyd`, with none of the engine in it, and asks the service over this computer's own address with this
+  account's proof (docs/tray.md). (#585)
+- The background service has the chat page too: `http://127.0.0.1:11434/chat`, with every downloaded model to choose from. (#585)
+- `default_model` in the config file names the model of a request that names none; `glyd config set KEY VALUE` and `glyd config unset KEY` change one key of the file and leave
+  its other lines as they are; `glyd service start`, `restart` and `login on | off` start the installed service, start it again, and say whether it starts at login. (#585)
+- gRPC for routers: `glyd serve MODEL --grpc-port N` also serves the gRPC services routers speak to their engines, on vLLM's published messages
+  (`vllm.Inference`, `vllm.Control`: NVIDIA Dynamo's sidecar is a client of them) and Shepherd Model Gateway's (`vllm.grpc.engine.VllmEngine`), with gRPC's own
+  health service. Requests take their place in the same queue as the HTTP API's, under the same key, bounds and certificate; a router reads the
+  server's load, its tokenizer and its cache's events there too. What changes the server is refused there.
+- `bad_words_token_ids` (words a reply may not write, as token ids) and `reasoning_ended` (what a prompt whose chat template was applied elsewhere left open of
+  the thinking) on chat and completions; with `return_token_ids`, each choice's `stop_reason`, and with `logprobs` its `token_ranks`.
+- Fixed: `/inference/v1/generate`: a stream carries the log-probabilities its request asks for, and `stop_reason` says the stop string or token that ended a reply
+  (it was always null).
+- Fixed: `--kv-events-zmq` and `--kv-events-replay`: a batch carries the data-parallel rank (0) after its events, as vLLM's does. Dynamo reads no batch without it.
+- Fixed: JSON given as text inside a request's strings (a schema, a tool call's arguments) is counted in the memory held for requests before it is parsed.
+- Fixed: `prompt_logprobs`: a token that is not among the likeliest listed has its rank among the 64 the GPU gives of a place, and past those the least it can be (65).
+- Fixed: `glyd serve` and `glyd service` take a request whose body comes in chunks (`Transfer-Encoding: chunked`), which was refused 400. Envoy sends a body so where something in front of the server reads or rewrites it, so every request through llm-d's router, or another gateway built on Envoy that does, was refused. The chunks are read strictly: a body whose end another reader could take elsewhere is refused, and its connection closed.
+- **The Helm chart makes pods for llm-d's router** (`llmd.enabled`): the label its endpoint picker knows them by, the cache's events and their replay, and a NetworkPolicy that lets only the router's pods read those. `deploy/llm-d/router.values.yaml` is the router's half.
+- `glyd serve --metrics-no-auth` answers `/metrics` without the API key, for a router or a scraper that sends none; the key guards the rest as before.
+- Fixed: The Helm chart's default image was 0.40.0's; it is this release's, and a check holds the two together.
+- Fixed: `glyd_cache_config_info` said the number of slots as the cache's blocks where a model's sequences are slots (4, for a cache of 2,048 blocks), so a router that sizes its index of a server's cache by it kept 4 blocks of each: it says the blocks.
+- **A server renders requests of every API for a router**: `/v1/messages/render` and `/v1/responses/render` beside the chat's and the completion's, with tools, as llm-d's router asks for them. A form of the reply goes along as `structured_outputs`, which `/inference/v1/generate` now takes; what token ids cannot say is named in `not_carried`, and refused there.
+- `glyd serve --kv-events-replay ENDPOINT` serves vLLM's replay socket beside `--kv-events-zmq`: a router that started after the server, or missed some of the cache's events, asks for them from a number on. Where they are no longer all kept, the first batch sent holds everything the cache held, so asking from 0 gives a router the whole cache. `GET /v1/glyd/kv/events?after=0` answers the same way.
+- `glyd serve` refuses `--kv-events-zmq` and `--kv-events-replay` before the model loads where the events are off or the endpoint does not read, not after.
+- Fixed: a server that slept without its engine (`--sleep-level 2`, and `POST /v1/glyd/sleep` at that level) left the blocks its GPU had held in the cache's events, so a router went on sending it the prompts that begin with them. The events now say what the sleep leaves: the blocks kept in the computer's memory, or none.
+- New: on a Mac, an MLX checkpoint (affine, 1 to 6 or 8 bits, groups of 32 codes or a multiple) runs on the GPU from its own codes, scales and biases. It takes the memory its files take, where it took a 16-bit model's before, and no decoded copy is written to disk. `glyd fit` counts the same bytes. A layer's experts (mlx-lm's switch layers) run this way too; they did not run on a Mac's GPU before. The CPU backend, NVIDIA GPUs and clusters still decode such a checkpoint to 16 bits.
+- Fixed: on a Mac's GPU, the start line of a quantized checkpoint or GGUF file called its weights lossless. It now says they are as lossy as the file.
+- Fixed: a model whose layers run more than once over the same weights (Nanbeige 4.2 and 4.3) ran them once on a Mac's GPU, and answered wrongly without a word. It now runs every pass; a looped form the Metal backend does not run is refused by name, and goes to the CPU backend.
+- Fixed: `glyd batch` stopped by SIGTERM could write a request as failed that its closing server had only refused (503) at that moment, and the next run then left it out. Such a request is now in neither file, and the next run sends it.
+- A restarted server can find its weights where the last one left them. `glyd serve --keep-weights MINUTES` leaves the packed weights on the GPU with a small process of its own when the server ends, and a server started again with the same model and level attaches to them. `glyd keeper` shows what is kept and `glyd keeper stop` lets it go. Linux and NVIDIA GPUs.
+- A server can give its model to the next one. `glyd serve --share-weights` answers ranges of the model's files out of its GPU's memory, `glyd broker` keeps which servers have which model (and no weights), and `--load-mode stream --weights-broker URL` reads a model from those servers first, every piece held to the SHA-256 in the model's own list of its pieces. The servers, the broker and the readers share a key, `GLYD_WEIGHTS_KEY`.
+- `glyd cluster`: Macs and NVIDIA machines can hold one model between them. The plan counts each machine's layers as its own GPU holds them (the Apple GPU's as the release stores them, the NVIDIA GPU's packed), at penguin, the lossless level, for the models both run. Such machines hand each other one tensor, the residual in bf16, and the two kinds of GPU round their sums otherwise, so an answer can differ from one GPU's in its last bits; the plan says so. `rangeworker --boundary residual` is that form on an NVIDIA GPU.
+- `--exact-replies` holds a model on more than one GPU, its layers cut over them or every matrix sliced across them, where it was refused: a request's reply is
+  the same bits as on one GPU of the same model. Matrices held as released in FP8 are refused where they are sliced (cut the layers with `--split`). (#195)
+- A model with every layer across several GPUs splits its attention by heads where the heads share out among them: each GPU computes its own heads and holds
+  their keys and values alone, so the KV cache is shared out as the weights are, and more users or a longer context fit. The replies are what they were. (#195)
+- `glyd run`, `serve`, `batch` and `fit` take `--collectives nccl`: a model no one GPU holds has every layer across the GPUs of the computer, and NVIDIA's NCCL
+  gathers their slices, whether or not the GPUs reach each other directly. NCCL is opened from the computer when asked for (Glyd ships none), and the start says what
+  to install where it is not there. Glyd's own gathers stay the default. (#193)
+- A pack can carry a list of its pieces and their SHA-256 (`glyd.chunks.json`, which `glyd-engine pack` and `ship` write). A model streamed with `--load-mode stream` is held to it piece by piece before a byte is used, `glyd verify` holds the weight files to it, and a download takes the pieces that the same owner's packs on this computer hold already from them, and only the rest from the network.
+- A chat template that stores a namespace inside itself (`{% set ns.x = [ns] %}`), or nests one without end, is refused with an error. It took the whole stack of the thread that rendered it, and the server stopped. A request cannot bring a template; a model's own file, or one given with `--chat-template-file`, could.
+- `glyd run MODEL:linnet` finds the pre-packed downloads that were made under the level's earlier name. It took them for another level's, downloaded the whole release and packed it on the machine.
+- `--load-mode stream` (`glyd run`, `serve` and `batch`): a model that is not on this computer is loaded without a copy of it on the disk. Its tensors are read by ranges, several at a time, from the Hugging Face Hub, a bucket (`s3://BUCKET/DIR`, or another service that speaks S3) or a directory of a web server, straight into the memory they are packed or uploaded from; only the config, the tokenizer and the weight files' headers are written, some megabytes. A level's pre-packed repo is streamed where the Hub has one. What needs the files after the load (tables read by rows, experts kept on the disk) is refused in words.
+- `glyd cluster` runs a mixture of experts whose experts do not fit the machines' GPUs: each machine keeps the experts of its own layers in its own memory, with places for the ones in use on its GPU. The plan counts each machine's memory apart, so the experts need not fit in any one machine's; `glyd fit --machine` plans the same for a described cluster. It was refused before.
+- A model over several GPUs, or the machines of `glyd cluster`, gives the faster ones more of its layers: each GPU's memory rate is measured on its first use, and where they differ by more than 15% the layers are cut for the least time a token takes through all of them. `glyd fit` and the cluster's plan say the rates. GPUs about equally fast are cut by their free memory, as before.
+- `glyd fit --devices LIST` plans over the GPUs it names, as `run` and `serve` load over them; before, `fit` took it for a cut with no layers to cut at and stopped with an error, or planned over all of the machine's GPUs. `run` and `serve` cut a model that no one GPU holds over the GPUs `--devices` names, without `--split`. (#194)
+- The commands `glyd fit` ends with name the GPU of a plan on one of several GPUs, and the Kubernetes one numbers the GPUs as the pod sees them. (#194)
+- `glyd doctor` and `glyd fit` say how the GPUs of a machine meet: directly or through the computer's memory; over NVLink, a PCIe switch, the PCIe root or across memory nodes; and the rate of a copy between them, measured once and kept in the cache. `glyd fit --json` has it as `pairs`. (#194)
+- `glyd cluster up` says the links of every machine before it plans: each GPU's PCIe link, the memory nodes, the network cards and whether they carry RDMA, and the rate and the round trip between that machine and the first, measured by it over the cluster's encrypted connection as it joins. (#194)
+- `glyd cluster join --from-first`: a machine that has none of the model's files takes them from the first machine, so one machine of a cluster downloads a model and the others copy it over the local network. The first machine gives them only to a machine its operator approved, and the one that takes them holds every file to the SHA-256 its join code vouches for. A copy that was cut off goes on from where it stopped, and what was taken is kept for the next start. A Mac needs `--model` for now.
+- `/v1/glyd/info` on a Mac names the Apple GPU a model runs on (`device.kind` `metal`). It said "the CPU backend".
+- `glyd cluster` with `--standby`: an answer in flight at a machine that does not coordinate goes on where the coordinator is lost. The client's connection stays open, and the answer goes on after the tokens it has, at the machine that coordinates next. An answer to a client connected to the lost machine itself ends with it.
+- A server that nobody asks can give its GPU memory back and stay up. `glyd serve MODEL --sleep-idle-seconds 600` sleeps after ten idle minutes, and the next request finds
+  the model there again: level 2 (the default) takes the whole model off the GPU and holds its compressed files in the computer's memory, level 1 (`--sleep-level 1`) gives
+  the KV cache back alone. Conversations that were kept go on after the wake. `POST /v1/glyd/sleep` and `/v1/glyd/wake` do it on demand, and so do vLLM's (`/sleep`, `/wake_up`,
+  `/is_sleeping`) and SGLang's (`/release_memory_occupation`, `/resume_memory_occupation`) paths, each request with the proof of the server's secret that its other management
+  requests take. (#451)
+- `glyd cluster`: every machine of a cluster answers the API at its own 127.0.0.1:9750 with the cluster's token, not only the first one. A machine that does not coordinate passes the request to the one that does, over the cluster's authenticated channel, and the answer back as it is made, so a client asks its own machine and changes nothing where a standby goes on in the first machine's place. The first machine (and a standby) accepts one more port for it: TCP 9742 (9775-9776 on machine 2 as the standby); `up` and `join` print the ports.
+- `glyd cluster up --standby K`: machine K coordinates the cluster where the first machine is lost. It holds a copy of the coordinator, goes on once more than half of the machines no longer hear the first one, plans the cluster again over those left, and serves the same API with the same token on its own computer. The first machine, started again, follows it and stands by; a coordinator that most machines do not ask places no work, so two never do. `glyd cluster ls` says which machine coordinates and which stands by. Answers the first machine was sending when it was lost are asked again by their clients.
+- `glyd cluster`: an answer that had begun when a machine, a stage or its engine was lost no longer ends with an error. The client's connection is kept (a stream says `: waiting`), and once every stage serves again, with the same plan or one without the lost machine, the answer goes on after the tokens already sent. It waits 5 minutes at most.
+- `glyd cluster`: a machine that is lost while the cluster serves no longer leaves it down until it is back. After 30 seconds the machines left are planned again without it, each loads its new layers, and requests are served again with the API, its tokens and the web UI as they were (503 with Retry-After meanwhile); where the machines left do not hold the model, `up` says so and waits. A machine that is back is planned with again. A coordinator that ends on its own is started again.
+
 ## v0.41.0 — 2026-12-21
 
 - The installer, the README and the guide say what a Mac gets now: dense models on its own GPU, the others on the CPU backend. They still said that there was no Metal backend.

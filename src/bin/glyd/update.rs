@@ -237,7 +237,7 @@ pub fn assets(v: &Version, os: &str, arch: &str, engine: bool) -> Result<Vec<Ass
     })
 }
 
-/// The engine's bundle `a` without its GPU kernels (`glyd-core-*` for `glyd-engine-*`), which a release after 0.41.0 has beside it; None for another file.
+/// The engine's bundle `a` without its GPU kernels (`glyd-core-*` for `glyd-engine-*`), which a release from 0.42.0 on has beside it; None for another file.
 pub fn core_of(a: &Asset) -> Option<Asset> {
     a.name.strip_prefix("glyd-engine-").map(|rest| Asset { name: format!("glyd-core-{rest}"), ..a.clone() })
 }
@@ -1173,7 +1173,7 @@ mod online {
                     copy(&need(f)?, &stage.join(f))?;
                 }
             }
-            // (the icon's program, glyd tray: in the Mac's tarball and the engine's, from the release after 0.41.0)
+            // (the icon's program, glyd tray: in the Mac's tarball and the engine's, from 0.42.0)
             let tray = if exe == "glyd.exe" { "glyd-tray.exe" } else { "glyd-tray" };
             if top.join(tray).is_file() {
                 copy(&top.join(tray), &stage.join(tray))?;

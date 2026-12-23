@@ -1,2 +1,0 @@
-- `glyd fit --devices LIST` plans over the GPUs it names, as `run` and `serve` load over them; before, `fit` took it for a cut with no layers to cut at and stopped with an error, or planned over all of the machine's GPUs. `run` and `serve` cut a model that no one GPU holds over the GPUs `--devices` names, without `--split`. (#194)
-- The commands `glyd fit` ends with name the GPU of a plan on one of several GPUs, and the Kubernetes one numbers the GPUs as the pod sees them. (#194)
