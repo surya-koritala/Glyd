@@ -1387,6 +1387,9 @@ jobs:
         run: |
           apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates git > /dev/null
           nvidia-smi
+          # (the PC's runner keeps a container's home from one job to the next: with the last release's install and its package of kernels there, this is
+          # an install over an old one, and two packages are counted below, as v0.43.0's first run did)
+          rm -rf "$HOME/.cache/glyd" "$HOME/.local/share/glyd" "$HOME/.local/bin"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.sha }}
