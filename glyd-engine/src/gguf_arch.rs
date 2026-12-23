@@ -19,7 +19,7 @@ use crate::ui::{Done, Refusal};
 use serde_json::{Map, Value};
 
 /// The reading's version: a directory made of a GGUF by an earlier one is made again (`gguf::materialize`'s key).
-pub const VERSION: &str = "gguf-arch 2";
+pub const VERSION: &str = "gguf-arch 3";
 
 /// A config key's value, read from the file (`{arch}.KEY`: the file's architecture's own keys).
 #[derive(Clone, Copy, Debug)]
@@ -1372,6 +1372,8 @@ pub const ROWS: &[Row] = &[
             ("index_n_heads", Get::U("attention.indexer.head_count")),
             ("index_head_dim", Get::U("attention.indexer.key_length")),
             ("index_topk", Get::U("attention.indexer.top_k")),
+            // (the eps of the indexer's LayerNorms alone: every other norm of the model is an RMS norm, whose eps is a key of its own)
+            ("indexer_norm_eps", Get::Fo("attention.layer_norm_epsilon")),
             ("indexer_types", Get::Kinds("attention.indexer.types", "full", "shared")),
             ("n_routed_experts", Get::U("expert_count")),
             ("final_logit_softcapping", Get::F("final_logit_softcapping")),
@@ -5760,9 +5762,11 @@ mod tests {
 
     /// Mistral Large 4's GGUF (`mistral-large4`), in the names of Mistral's own layout: kv_b joined back, its key rows the wider at the layers that turn no
     /// positions; the rotary's learned factors, which the file holds as what the frequencies are divided by, the release's to the bit; the layers' lists
-    /// (which turn positions, whose latents each reads, which have an indexer of their own); and quantized (the parts decoded, then joined).
+    /// (which turn positions, whose latents each reads, which have an indexer of their own); and quantized (the parts decoded, then joined). The eps of its
+    /// indexer's LayerNorms is the file's.
     #[test]
     fn a_mistral_large_4_gguf_is_its_release() {
+        use crate::runtime::kinds::{Body, IndexForm, Mixer};
         let cfg = manifest("mistral");
         round_trip("mistral-large4", cfg.clone(), &[], &[], false);
         assert!(quantized_round_trip("mistral-large4", &cfg) > 0);
@@ -5774,6 +5778,26 @@ mod tests {
         let g = Gguf::parse(&gguf_bytes(&meta, &tensors)).unwrap();
         let why = crate::gguf::read(&g, &|_| None).map(|_| ()).unwrap_err().what;
         assert!(why.contains("yarn_log_multiplier"), "{why}");
+        // (the eps of the indexer's LayerNorms, its queries' and its keys': the file's, whatever it says; 1e-6 where it says none)
+        for (said, want) in [(Some(1e-5f32), 1e-5f32), (Some(1e-6), 1e-6), (None, 1e-6)] {
+            let (mut meta, tensors) = convert(row("mistral-large4").unwrap(), &cfg, &ts, &[], false);
+            meta.retain(|m| !m.0.ends_with("attention.layer_norm_epsilon"));
+            meta.extend(said.map(|e| ("mistral-large4.attention.layer_norm_epsilon".to_string(), Meta::F32(e))));
+            let g = Gguf::parse(&gguf_bytes(&meta, &tensors)).unwrap();
+            let (_, made, _) = crate::gguf::read(&g, &|_| None).unwrap_or_else(|e| panic!("{said:?}: {}", e.what));
+            let d = crate::runtime::describe::describe(&made).unwrap();
+            let eps: Vec<(f32, f32)> = d
+                .desc
+                .blocks
+                .iter()
+                .filter_map(|b| if let Body::Mixer(Mixer::Mla(m)) = &b.body { m.indexer.as_ref() } else { None })
+                .map(|ix| match ix.form {
+                    IndexForm::Gated { key } => (ix.q_in.unwrap().eps, key.eps),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert!(!eps.is_empty() && eps.iter().all(|&e| e == (want, want)), "{said:?}: {eps:?}");
+        }
     }
 
     /// Mistral Large 4's released GGUF (ggml-org's, BF16, its 43 parts recorded as one table), against the release's header: the release's text model, the
