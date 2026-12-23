@@ -1612,6 +1612,33 @@ impl Together {
     }
 }
 
+/// The parts of a pass where a long prompt is being read and shorter ones wait behind it: each a prompt (its place in `rests`) and its tokens in the pass, the oldest first.
+///
+/// `rests` are the tokens each prompt has yet to run, the oldest first; `total` the most prompt tokens of a pass that prompts share (`ModelStep::prefill_shared`), `most` the most
+/// prompts. The shorter ones (at most a quarter of what the oldest has yet to run) take up to half of the pass, the least rest first, and the oldest has all the others: at least
+/// half of every pass whatever comes, so that no stream of short prompts holds it up for good, and a short prompt never waits for the whole of a long one. None where the oldest
+/// ends in the pass, or nothing that much shorter waits, or prompts share no pass: the pass is filled as they came.
+fn beside_long(rests: &[usize], total: usize, most: usize) -> Option<Vec<(usize, usize)>> {
+    let oldest = *rests.first()?;
+    if oldest <= total {
+        return None;
+    }
+    let mut shorter: Vec<usize> = (1..rests.len()).filter(|&k| rests[k] > 0 && rests[k] <= oldest / 4).collect();
+    shorter.sort_by_key(|&k| rests[k]); // (a stable sort: the older of two alike goes first)
+    let mut parts = vec![(0, total)];
+    let mut room = total / 2;
+    for k in shorter.into_iter().take(most.saturating_sub(1)) {
+        let n = rests[k].min(room);
+        if n == 0 {
+            break;
+        }
+        parts.push((k, n));
+        parts[0].1 -= n;
+        room -= n;
+    }
+    (parts.len() > 1).then_some(parts)
+}
+
 /// The most tokens a prompt pass has for the round's decode step to wait on the prompts that are coming in, and the most rounds in a row it does.
 const SHORT_PASS: usize = 256;
 
@@ -4833,25 +4860,34 @@ impl<B: ModelStep> Sched<B> {
         ends.then_some(Finish::Length)
     }
 
-    /// One chunk of the oldest sequence that is still on its prompt, and with it the prompts of the next ones that are still on theirs, as many as the backend runs in one pass and a chunk's tokens hold (each of those
-    /// a whole rest of its prompt, so that no sequence is cut differently for it); at a prompt's end, its first token.
-    fn prefill_step(&mut self) -> Result<()> {
-        if self.prompts_wait() {
-            return Ok(());
-        }
+    /// The prompts' chunks of a pass of at most `budget` prompt tokens, with room for each: of `cands`, the sequences that are on their prompts, the oldest first, each with its tokens
+    /// that have run (or are in the step in flight). The oldest first, as many as the pass takes together (`Together`); where the oldest is a long one that shorter ones wait behind,
+    /// those have a part of the pass beside it (`beside_long`), unless the operator set how much of a pass a long prompt has (`Knobs::long_prefill`).
+    fn fill(&mut self, cands: &[(u64, usize)], budget: usize) -> Result<Vec<(u64, usize)>> {
         let at = |a: &Vec<Seq>, id: u64| a.iter().position(|s| s.id == id);
-        // (with a bound of the long prompts in a pass, a long one past it is passed over for the ones after it: every prompt is a candidate, as many taken as a pass has)
         let most = self.be.prefill_rows().max(1);
-        let looked = if self.knobs.max_long.is_some() { usize::MAX } else { most };
-        let cands: Vec<u64> = self.active.iter().filter(|s| s.prefilling).take(looked).map(|s| s.id).collect();
-        let budget = self.be.chunk();
-        let cap = self.prompt_cap(budget);
         let together = Together::of(&self.be);
         let mut picks: Vec<(u64, usize)> = Vec::new();
+        if self.knobs.long_prefill.is_none() {
+            let rests: Vec<usize> = cands.iter().map(|&(id, done)| at(&self.active, id).map_or(0, |i| self.active[i].tokens.len() - done)).collect();
+            if let Some(parts) = beside_long(&rests, budget.min(together.shared), most) {
+                for (k, n) in parts {
+                    let (id, done) = cands[k];
+                    let n = self.snap_cut(done, n);
+                    // (one that went back to wait, its pages given to an older one, has no part)
+                    if at(&self.active, id).is_some() && self.ensure_pages(id, done + n)? {
+                        picks.push((id, n));
+                    }
+                }
+                return Ok(picks);
+            }
+        }
+        let cap = self.prompt_cap(budget);
         let mut used = 0;
-        // (vLLM's bound of the long prompts in a pass: one past it waits, and a shorter one after it goes)
+        // (vLLM's bound of the long prompts in a pass: one past it waits, and a shorter one after it goes, so every prompt is looked at)
+        let looked = if self.knobs.max_long.is_some() { usize::MAX } else { most };
         let mut longs = 0;
-        for id in cands {
+        for &(id, done) in cands.iter().take(looked) {
             if picks.len() >= most {
                 break;
             }
@@ -4862,18 +4898,29 @@ impl<B: ModelStep> Sched<B> {
                 }
                 longs += 1;
             }
-            let left = self.active[i].tokens.len() - self.active[i].done;
-            let n = self.snap_cut(self.active[i].done, if picks.is_empty() { left.min(budget) } else { left }.min(cap));
+            let left = self.active[i].tokens.len() - done;
+            let n = self.snap_cut(done, if picks.is_empty() { left.min(budget) } else { left }.min(cap));
             if n == 0 || used + n > budget || !together.joins(&picks, used, n) {
                 break;
             }
-            let upto = self.active[i].done + n;
-            if !self.ensure_pages(id, upto)? {
+            if !self.ensure_pages(id, done + n)? {
                 continue;
             }
             picks.push((id, n));
             used += n;
         }
+        Ok(picks)
+    }
+
+    /// One chunk of the oldest sequence that is still on its prompt, and with it the prompts of the next ones that are still on theirs, as many as the backend runs in one pass and a chunk's tokens hold (each of those
+    /// a whole rest of its prompt, so that no sequence is cut differently for it); at a prompt's end, its first token.
+    fn prefill_step(&mut self) -> Result<()> {
+        if self.prompts_wait() {
+            return Ok(());
+        }
+        let at = |a: &Vec<Seq>, id: u64| a.iter().position(|s| s.id == id);
+        let cands: Vec<(u64, usize)> = self.active.iter().filter(|s| s.prefilling).map(|s| (s.id, s.done)).collect();
+        let mut picks = self.fill(&cands, self.be.chunk())?;
         // (the pages of a later one may have been taken from an earlier one, which went back to wait)
         let slots = self.free.is_some();
         picks.retain(|&(id, n)| {
@@ -4882,6 +4929,7 @@ impl<B: ModelStep> Sched<B> {
         if picks.is_empty() {
             return Ok(());
         }
+        let used: usize = picks.iter().map(|p| p.1).sum();
         // (what the draws of the sequences whose prompt ends in this pass put on their rows, in the order of their samples)
         let ending: Vec<usize> =
             picks.iter().filter_map(|&(id, n)| at(&self.active, id).filter(|&i| self.active[i].done + n == self.active[i].tokens.len())).collect();
@@ -5014,39 +5062,12 @@ impl<B: ModelStep> Sched<B> {
         let rows: Vec<(u64, Option<usize>)> = self.active.iter().filter(|s| decoding(&self.flight, s)).map(|s| (s.id, ahead(&self.flight, s.id).1)).collect();
         let n_rows = rows.len();
         let budget = if n_rows == 0 { self.be.chunk() } else { self.be.prompt_budget(n_rows).min(self.be.chunk().saturating_sub(n_rows)) };
-        let together = Together::of(&self.be);
         // (as many prompts as a pass of prompts takes: with the rows that are decoding they are no more than the sequences the scheduler runs at once, which the step's head holds)
-        let most = self.be.prefill_rows().max(1);
-        let looked = if self.knobs.max_long.is_some() { usize::MAX } else { most };
-        let cands: Vec<u64> =
-            if self.prompts_wait() { Vec::new() } else { self.active.iter().filter(|s| prompting(&self.flight, s)).take(looked).map(|s| s.id).collect() };
-        let cap = self.prompt_cap(budget);
-        let mut picks: Vec<(u64, usize)> = Vec::new();
-        let mut used = 0;
-        let mut longs = 0;
-        for id in cands {
-            if picks.len() >= most {
-                break;
-            }
-            let Some(i) = at(&self.active, id) else { continue };
-            if self.long(&self.active[i]) {
-                if self.knobs.max_long.is_some_and(|m| longs >= m) {
-                    continue;
-                }
-                longs += 1;
-            }
-            let done = self.active[i].done + ahead(&self.flight, id).0;
-            let left = self.active[i].tokens.len() - done;
-            let n = self.snap_cut(done, if picks.is_empty() { left.min(budget) } else { left }.min(cap));
-            if n == 0 || used + n > budget || !together.joins(&picks, used, n) {
-                break;
-            }
-            if !self.ensure_pages(id, done + n)? {
-                continue;
-            }
-            picks.push((id, n));
-            used += n;
-        }
+        let cands: Vec<(u64, usize)> = match self.prompts_wait() {
+            true => Vec::new(),
+            false => self.active.iter().filter(|s| prompting(&self.flight, s)).map(|s| (s.id, s.done + ahead(&self.flight, s.id).0)).collect(),
+        };
+        let mut picks = self.fill(&cands, budget)?;
         // (the room of a later one may have been taken from an earlier one, or from one that was decoding: those went back to wait)
         let slots = self.free.is_some();
         picks.retain(|&(id, n)| {
@@ -5061,6 +5082,7 @@ impl<B: ModelStep> Sched<B> {
             // (the step in flight landed on the way: its tokens are the host's now, and what ended in it has gone; the room taken stays taken)
             return self.plan();
         }
+        let used = picks.iter().map(|p| p.1).sum();
         Ok((!rows.is_empty() || !picks.is_empty()).then_some(Plan { rows, picks, used }))
     }
 
@@ -9695,13 +9717,15 @@ pub(crate) mod tests {
     /// of two passes and a round of one step cut alike, and every reply is the reply alone.
     #[test]
     fn prompts_that_wait_together_share_a_pass_within_its_bound() {
-        let cases: [(&[usize], (usize, usize), &[&[usize]]); 6] = [
+        let cases: [(&[usize], (usize, usize), &[&[usize]]); 7] = [
             (&[100; 8], (64, 512), &[&[100; 5], &[100; 3]]),
             (&[100; 3], (64, 0), &[&[100], &[100], &[100]]),
             (&[30; 8], (64, 0), &[&[30; 8]]),
             (&[30, 30, 100, 30], (64, 100), &[&[30, 30], &[100], &[30]]),
             (&[300, 300, 30, 400], (64, 512), &[&[300], &[300, 30], &[400]]),
-            (&[3000, 100, 100], (64, 512), &[&[2048], &[952], &[100, 100]]),
+            (&[3000, 100, 100], (64, 0), &[&[2048], &[952], &[100], &[100]]),
+            // (a long prompt with short ones behind it: they have a part of the next pass, `beside_long`)
+            (&[3000, 100, 100], (64, 512), &[&[312, 100, 100], &[2048], &[640]]),
         ];
         for one_step in [false, true] {
             for (lens, together, passes) in cases {
@@ -9717,6 +9741,60 @@ pub(crate) mod tests {
                 let ran: Vec<Vec<usize>> = s.be.chunks.iter().filter(|c| !c.is_empty()).cloned().collect();
                 let want: Vec<Vec<usize>> = passes.iter().map(|p| p.to_vec()).collect();
                 assert_eq!(ran, want, "{lens:?} with {together:?}, one step {one_step}");
+            }
+        }
+    }
+
+    /// A pass's parts where a long prompt is being read and shorter ones wait (`beside_long`): half of it for them at most, the least rest first, and the oldest has the others.
+    #[test]
+    fn a_long_prompt_has_at_least_half_of_every_pass_and_shorter_ones_the_rest() {
+        assert_eq!(beside_long(&[30_000, 100, 60], 512, 8), Some(vec![(0, 352), (2, 60), (1, 100)]));
+        // (more than half: cut, and the next waits; two alike in the order they came)
+        assert_eq!(beside_long(&[30_000, 900, 200, 200], 512, 8), Some(vec![(0, 256), (2, 200), (3, 56)]));
+        assert_eq!(beside_long(&[30_000, 10, 10, 10], 512, 3), Some(vec![(0, 492), (1, 10), (2, 10)]));
+        // (as they came: the oldest ends in the pass; nothing a quarter of it waits; prompts that share no pass, or a pass of one prompt; nothing else, nothing at all)
+        for (rests, total, most) in [(&[512, 10][..], 512, 8), (&[4000, 1001], 512, 8), (&[30_000, 100], 0, 8), (&[30_000, 100], 512, 1), (&[30_000], 512, 8), (&[], 512, 8)] {
+            assert_eq!(beside_long(rests, total, most), None, "{rests:?} in {total} of {most}");
+        }
+    }
+
+    /// Short prompts that keep coming while a long one is read: each has its first token within a few passes of its coming, the long one goes on in every pass and ends, and every
+    /// reply is the reply alone, in rounds of two passes and of one step, with a reply decoding beside them and without.
+    #[test]
+    fn short_prompts_do_not_wait_for_a_long_one_nor_hold_it_up() {
+        for (one_step, beside) in [(false, false), (true, false), (true, true)] {
+            let mut f = SlotFake::new(8, 40_000, 2048);
+            (f.batch, f.together, f.one_step) = (8, Some((64, 512)), one_step);
+            let mut s = Sched::new(f, 8);
+            let first = beside.then(|| add(&mut s, prompt(1, 8), 400).0);
+            if beside {
+                (0..3).for_each(|_| s.tick().map(|_| ()).unwrap());
+            }
+            let long = add(&mut s, prompt(2, 30_000), 4).0;
+            s.tick().unwrap();
+            let mut shorts = Vec::new();
+            let reads = |s: &Sched<SlotFake>| s.active.iter().any(|q| q.prefilling && q.tokens.len() >= 30_000);
+            while reads(&s) {
+                let req = prompt(100 + shorts.len() as u32, 100);
+                let rx = add(&mut s, req.clone(), 4).0;
+                let before = s.active.iter().find(|q| q.tokens.len() >= 30_000).expect("the long prompt").done;
+                let mut rounds = 0;
+                while s.waiting.iter().chain(&s.active).any(|q| q.tokens[..] == req[..]) {
+                    s.tick().unwrap();
+                    rounds += 1;
+                    assert!(rounds <= 4, "a prompt of 100 tokens has waited {rounds} rounds");
+                }
+                assert!(!reads(&s) || s.active.iter().any(|q| q.tokens.len() >= 30_000 && q.done >= before + 256), "the long prompt goes on");
+                shorts.push((req, rx));
+            }
+            assert!(shorts.len() > 5, "{} short prompts beside the long one", shorts.len());
+            run(&mut s);
+            assert_eq!(collect(&long), (reference(&prompt(2, 30_000), 4), Finish::Length));
+            for (p, rx) in &shorts {
+                assert_eq!(collect(rx), (reference(p, 4), Finish::Length));
+            }
+            if let Some(rx) = first {
+                assert_eq!(collect(&rx), (reference(&prompt(1, 8), 400), Finish::Length));
             }
         }
     }
