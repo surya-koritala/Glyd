@@ -46,10 +46,13 @@ extern "C" __global__ void tw_gate_clamp(const bf16* gu, bf16* m, int I, float L
 // value head given to each of the H / KV query heads it serves: each query and key head through an RMS norm of its own weight (qn, kn [D]; rounded as tw_rms; none where qn
 // is null), then turned by the 2D rotary of the patch's (row, column) (pos [n, 2]), the row on the first D / 4 angles of each half and the column on the last D / 4 (rot
 // [positions, D / 2, 2]: the cos and sin of a position on each of a half's angles, its first D / 4 the row's frequencies and its last the column's, fp32), q cos +
-// rotate_half(q) sin in fp32, rounded once (pairs: each head's channels in interleaved pairs, 2j and 2j + 1 turned by angle j). Block a patch, a thread a
-// head of q, k or v.
+// rotate_half(q) sin in fp32, rounded once (pairs 1: each head's channels in interleaved pairs, 2j and 2j + 1 turned by angle j; 2: such pairs, the even j by
+// the first of the patch's two places and the odd by the second, kinds::TowerMixer::Slim; 3: halves of 3 (D / 6) channels, their last third by the first place
+// and the others by the second, the channels past the halves as they are, kinds::TowerMixer::Triaxial: rot's first third is then the frame's, the same at every
+// place; rot [positions, a half, 2]). Block a patch, a thread a head of q, k or v.
 extern "C" __global__ void tw_heads(const bf16* qkv, const bf16* qn, const bf16* kn, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int KV, int D, float eps, int W, int pairs) {
-    const int t = blockIdx.x, half = D / 2, q4 = D / 4, group = H / KV;
+    const int t = blockIdx.x, half = pairs == 3 ? 3 * (D / 6) : D / 2, q4 = D / 4, group = H / KV;
+    const bool beside = pairs == 1 || pairs == 2;
     const bf16* row = qkv + (size_t)t * (H + 2 * KV) * D;
     for (int i = threadIdx.x; i < 3 * H; i += blockDim.x) {
         const int which = i / H, h = i % H;
@@ -74,10 +77,15 @@ extern "C" __global__ void tw_heads(const bf16* qkv, const bf16* qn, const bf16*
             for (int d = 0; d < D; d++) y[d] = b2f(src[d]);
         }
         for (int d = 0; d < D; d++) {
-            // (rotate_half's halves; or, pairs, the interleaved pairs: channel 2j + p the half p's channel of angle j)
-            const int j = pairs ? d / 2 : d % half;
-            const float* cs = rot + ((size_t)pos[2 * t + (j < q4 ? 0 : 1)] * half + j) * 2;
-            const float r = pairs ? ((d & 1) ? y[d - 1] : -y[d + 1]) : (d < half ? -y[d + half] : y[d - half]);
+            if (d >= 2 * half) {
+                out[d] = f2b(y[d]);
+                continue;
+            }
+            // (rotate_half's halves; or, beside, the interleaved pairs: channel 2j + p the half p's channel of angle j)
+            const int j = beside ? d / 2 : d % half;
+            const int axis = pairs == 2 ? j & 1 : pairs == 3 ? (j < 2 * (D / 6) ? 1 : 0) : (j < q4 ? 0 : 1);
+            const float* cs = rot + ((size_t)pos[2 * t + axis] * half + j) * 2;
+            const float r = beside ? ((d & 1) ? y[d - 1] : -y[d + 1]) : (d < half ? -y[d + half] : y[d - half]);
             out[d] = f2b(__fadd_rn(__fmul_rn(y[d], cs[0]), __fmul_rn(r, cs[1])));
         }
     }
@@ -108,14 +116,14 @@ extern "C" __global__ void tw_conv(const bf16* z, const bf16* w, bf16* y, int C,
     }
 }
 
-// Rows picked from src [., C] into dst [m, C] (idx [m, k]: the rows each is made of): the row itself where k is 1, else bf16(the mean of its k rows), fp32; then, with tab
+// Rows picked from src [., C] into dst [m, C] (idx [m, k]: the rows each is made of): the row itself where k is 1 (zeros where its index is under 0), else bf16(the mean of its k rows), fp32; then, with tab
 // ([., C], tidx [m]: the row of it each takes), bf16(that + tab's row). A window's keys with their places, its queries with their rows brought down. Block a row.
 extern "C" __global__ void tw_pick(const bf16* src, const int* idx, int k, const bf16* tab, const int* tidx, bf16* dst, int C) {
     const int i = blockIdx.x;
     for (int c = threadIdx.x; c < C; c += blockDim.x) {
         float d;
         if (k == 1) {
-            d = b2f(src[(size_t)idx[i] * C + c]);
+            d = idx[i] < 0 ? 0.f : b2f(src[(size_t)idx[i] * C + c]);
         } else {
             float a = 0.f;
             for (int j = 0; j < k; j++) a += b2f(src[(size_t)idx[i * k + j] * C + c]);
@@ -229,6 +237,75 @@ extern "C" __global__ void tw_wattn_f(const bf16* q, int qs, const bf16* k, cons
 }
 
 #undef TWK
+
+#define TW_REL 64  // the most rows a side of a square tw_rel attends over
+
+// Attention over squares of S x S rows with learned rows of relative places (kinds::DeepStem, Unlimited OCR's first tower): qkv [squares S^2, 3 H D] a square's
+// rows after another's in row order (each row's H heads of q, then of k, then of v), out [n, H D] (H the grid's y) the output of the rows place [n] (null: every
+// row). The score of query (r, c) and key (r', c') is q . k * scale + q . rh[r - r' + S - 1] + q . rw[c - c' + S - 1] (rh, rw [2 S - 1, D]), the last two dots
+// each rounded, their sum too where `once`; all else fp32. The probabilities unnormalized against the row's largest score and each rounded for the values, the
+// sum of the values in fp32 divided by the probabilities' fp32 sum and rounded once (as tw_wattn_f). Block a query row and a head; S at most 64, D at most 256.
+extern "C" __global__ void tw_rel(const bf16* qkv, const int* place, const bf16* rh, const bf16* rw, bf16* out, int S, int D, float scale, int once) {
+    __shared__ float p[TW_REL * TW_REL];
+    __shared__ float near[2 * TW_REL];
+    __shared__ float part[256];
+    const int i = blockIdx.x, h = blockIdx.y, H = gridDim.y, tid = threadIdx.x, T = blockDim.x, A = S * S;
+    const int at = place ? place[i] : i, u = at % A;
+    const size_t W = (size_t)3 * H * D, first = (size_t)(at - u) * W;
+    const bf16* q = qkv + (size_t)at * W + h * D;
+    const bf16* k = qkv + first + (size_t)(H + h) * D;
+    const bf16* v = qkv + first + (size_t)(2 * H + h) * D;
+    for (int j = tid; j < 2 * S; j += T) {
+        const bf16* r = (j < S ? rh : rw) + (size_t)((j < S ? u / S : u % S) - j % S + S - 1) * D;
+        float a = 0.f;
+        for (int d = 0; d < D; d++) a += b2f(q[d]) * b2f(r[d]);
+        near[j] = b2f(f2b(a));
+    }
+    __syncthreads();
+    float mx = -INFINITY;
+    for (int j = tid; j < A; j += T) {
+        const bf16* kr = k + (size_t)j * W;
+        float a = 0.f;
+        for (int d = 0; d < D; d++) a += b2f(q[d]) * b2f(kr[d]);
+        const float y = near[j / S], x = near[S + j % S];
+        const float e = once ? a * scale + b2f(f2b(y + x)) : a * scale + y + x;
+        p[j] = e;
+        mx = fmaxf(mx, e);
+    }
+    part[tid] = mx;
+    __syncthreads();
+    for (int j = 0; j < T; j++) mx = fmaxf(mx, part[j]);
+    __syncthreads();
+    float mine = 0.f;
+    for (int j = tid; j < A; j += T) {
+        const float e = expf(p[j] - mx);
+        mine += e;
+        p[j] = b2f(f2b(e));
+    }
+    const float total = block_sum(mine);
+    // (each channel's sum over the keys by as many threads as the block has a channel)
+    const int lanes = T / D, d = tid % D, lane = tid / D;
+    float acc = 0.f;
+    if (lane < lanes)
+        for (int j = lane; j < A; j += lanes) acc += p[j] * b2f(v[(size_t)j * W + d]);
+    part[tid] = acc;
+    __syncthreads();
+    if (tid < D) {
+        for (int l = 1; l < lanes; l++) acc += part[l * D + tid];
+        out[((size_t)i * H + h) * D + tid] = f2b(acc / total);
+    }
+}
+
+#undef TW_REL
+
+// y [m, 2 C] = the row a [idx[i]] and the row b [i] side by side (a [., C], b [m, C]). Block a row.
+extern "C" __global__ void tw_beside(const bf16* a, const int* idx, const bf16* b, bf16* y, int C) {
+    const size_t i = blockIdx.x;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        y[i * 2 * C + c] = a[(size_t)idx[i] * C + c];
+        y[(i * 2 + 1) * C + c] = b[i * C + c];
+    }
+}
 
 // The deepstack add of a set of an image's rows (kinds::Windows; src/dynamic/images.rs): each row of a pass whose flag is set (flags [rows]) takes x = bf16(x + d) (x, d
 // [rows, C]: d the set's row for it); with last (the pass's last set), its flag is cleared. A row with no flag is left as it is. Block a row.

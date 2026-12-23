@@ -35,6 +35,7 @@ pub enum Family {
     NemotronH,
     /// Gemma 4 dense (12B, 31B); the 26B-A4B mixture of experts and the E models are refused.
     Gemma4,
+    /// Kimi-K3 and K3.1 (`kimi_k3`, `kimi_k31`): the vision encoder and its projector are read (`describe::kimi_tower`): they read images.
     Kimi,
     Glm,
     /// GLM-5.3 (`glm_moe_dsa`: the latent attention on every layer, its indexer its own or shared, plain residuals; FP8 as released): penguin on the dynamic
@@ -108,9 +109,10 @@ pub enum Family {
     /// (`weights::item_words_as`), and then packs at the plan's level; its draft layers are not read. MiniMax M3 is one, by its wrapper's model type
     /// (`minimax_m3_vl`, whose text model names none): as released its products are FP8 with a byte's power-of-two scale a run of 32, its routed experts
     /// NVFP4 and its routers fp32, which the dense loader dequantises to bf16 as it reads them (each router rounded to bf16, as the release's serving
-    /// code holds it by default: `experts::router_bf16`); its vision tower and its draft model (a checkpoint of its own beside the release's) are not read.
+    /// code holds it by default: `experts::router_bf16`); its vision tower and its projector are read (`describe::minimax_tower`): it reads images. Its draft model (a checkpoint
+    /// of its own beside the release's) is not read.
     /// Muse Glimmer is one, by its wrapper's model type (`muse_glimmer`): Gemma's four norms times (1 + w), those after a part at an eps of their own, its
-    /// embedding normed with no weight, its attention's output gated a channel by a product of its own; its vision tower is not read. Flint is one:
+    /// embedding normed with no weight, its attention's output gated a channel by a product of its own; its vision tower and projection are Muse Spark's and are read. Flint is one:
     /// Qwen3-style attention with a sink a head, windowed with the rotary or over the whole context with none, and experts by sigmoid scores with no choice
     /// bias beside a shared expert added in full.
     /// Cosmos3-Edge is one, by its wrapper's model type (`cosmos3_edge`): an MLP of relu(x)^2 with no gate and M-RoPE, the plain rotary at a text token's
@@ -173,10 +175,11 @@ pub enum Family {
     /// token the model writes attends to the whole prompt and to its last positions: the attention over the whole context reading a mask a row, written
     /// from the row's position and its sequence's prompt length, which the scheduler tells the step), a dense MLP in the first layer and softmax-routed
     /// experts beside shared ones in the others. Such a model's passes run eager (no graph holds a prompt's length), its keys and values in bf16 rings,
-    /// on one GPU with no draft model. Its SAM and CLIP vision encoders and its projector are left by name: it reads no images. Its second release
-    /// (`unlimited-ocr`) runs the same way with DASH sparse attention in every layer: a router that reads, beside the last positions, the best blocks
+    /// on one GPU with no draft model. Its two vision encoders, one after the other, and its projector are read (`describe::unlimited_ocr_tower`): it reads
+    /// images, each as crops and an overview laid out as lines. Its second release (`unlimited-ocr`) runs the same way with DASH sparse attention in every layer: a router that reads, beside the last positions, the best blocks
     /// of the prompt's keys by the 1.5-entmax of their summaries' scores, each with a bias of its log prior (`dynamic::picked::IdxDash`, and the
-    /// attention over the pick's masks and biases); a prompt of text alone. Step5 (`step5_vl`, or its text model `step5` alone) runs with its full layers' sparse
+    /// attention over the pick's masks and biases); its images are pages, each behind a marker of its own, by which its tokens turn and its router picks
+    /// (`vision::walk`). Step5 (`step5_vl`, or its text model `step5` alone) runs with its full layers' sparse
     /// attention: their indexer over closed regions keeps, a key-value head, the best regions by their summaries' scores and the query's own
     /// (`dynamic::picked::IdxRegions`), and the attention reads the masks of them. The release's routed experts, stacks in FP8 with an fp32 scale a block of each expert's matrix, are held as
     /// released at penguin (`dynamic::experts::F8`), and a block level of them is refused in words

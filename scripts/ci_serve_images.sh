@@ -38,11 +38,13 @@ python3 "$here/tests/clients/image_check.py" make "$tmp/img"
 
 # serve DIR, then the check's mode against it
 served() {
-    local c=$1 mode=$2 log="$tmp/serve-$1.log" server up=0 status=0
+    local c=$1 mode=$2 log="$tmp/serve-$1.log" server up=0 status=0 ctx=2048
     shift 2
+    # (Unlimited OCR's crops: up to 3,793 tokens a picture)
+    case $c in unlimited-vl | unlimited2-vl) ctx=8192 ;; esac
     # (SERVE_FLAGS: more flags of serve, --exact-replies)
     # shellcheck disable=SC2086
-    "$E" serve "$tmp/$c:penguin" --port "$PORT" --ctx 2048 --users 2 ${SERVE_FLAGS:-} > "$log" 2>&1 &
+    "$E" serve "$tmp/$c:penguin" --port "$PORT" --ctx "$ctx" --users 2 ${SERVE_FLAGS:-} > "$log" 2>&1 &
     server=$!
     for _ in $(seq 1 150); do
         if curl -sf "http://127.0.0.1:$PORT/v1/models" > /dev/null; then up=1; break; fi
@@ -63,7 +65,7 @@ served() {
     fi
 }
 
-for c in lfm3-vl granite-vision docling-vl cosmos-vl inkling2-vl step5-vl dots-vl minicpm-v minicpm-ocr glm-vl north muse muse-glimmer hy4-vl mistral-vl nemotron-vl ling-vl intern-vl; do
+for c in lfm3-vl granite-vision docling-vl cosmos-vl inkling2-vl step5-vl dots-vl kimi-vl minimax-vl unlimited-vl unlimited2-vl minicpm-v minicpm-ocr glm-vl north muse muse-glimmer hy4-vl mistral-vl nemotron-vl ling-vl intern-vl; do
     echo "== $c"
     "$E" logitsmodel "$c" "$tmp/$c" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
     pictures=("$tmp/img/wide.png" "$tmp/img/tall.png")

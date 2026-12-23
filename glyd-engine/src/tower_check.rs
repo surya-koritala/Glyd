@@ -10,7 +10,8 @@
 //! packed for the text; the patches written are every tile's, the base tile first. A tower of slices (MiniCPM-V 4.7's): each crop's patches through
 //! the stages one crop after another, the window merge a layer of its own; the patches written are every crop's, the thumbnail first, and the
 //! grid's file names the crops and the image's tokens in the text. A tower of pages (Granite Docling's): the last norm, each route's rows and each tap's
-//! are stages, and the route its router picks is held to the reference's; the grid's file names the page's tokens in the text by each route. A model whose tower is the Qwen-VL kind (`runtime::kinds::VisionDesc`, North's)
+//! are stages, and the route its router picks is held to the reference's; the grid's file names the page's tokens in the text by each route. A tower after a
+//! tower of its own (Unlimited OCR's): the first one's patch stage, layers and neck are stages before the others, every square of an image through each. A model whose tower is the Qwen-VL kind (`runtime::kinds::VisionDesc`, North's)
 //! is held by the vision check's case (`vision_check::tower_case`): the patch stage, each block, the merger and each deepstack merger, on the engine's
 //! own input at the same bounds. A model with an audio tower (`runtime::kinds::AudioDesc`, Muse Spark's) given WAV files: each step of the tower (each
 //! stage's patch stage and blocks, the projection) on the engine's own input against its CPU reference (`--samples=1 --out D`: each clip as a request's
@@ -309,6 +310,8 @@ pub fn run(a: &Args) -> Result<()> {
             TowerMixer::Windowed { .. } => "attention over windows",
             TowerMixer::Clamped { .. } => "attention with clamped MLP",
             TowerMixer::Scaled { .. } => "attention over the image with layer scales",
+            TowerMixer::Slim { .. } => "attention over the image, RMS norms and no biases",
+            TowerMixer::Triaxial { .. } => "attention over the image turned by three axes",
             TowerMixer::Fused { experts: None, .. } => "attention of one product over the image",
             TowerMixer::Fused { .. } => "attention of one product over the image with routed experts",
         })
@@ -331,6 +334,8 @@ pub fn run(a: &Args) -> Result<()> {
         let img = prep.image(&bytes)?;
         let mut stages: Vec<Vec<u16>> = Vec::new();
         let mut windows: Vec<Vec<u16>> = vec![Vec::new(); taps.len()];
+        // (the stages of a tower before the layers: `Stages::STEM_STAGE`)
+        let mut stem: Vec<Vec<u16>> = Vec::new();
         // (a page's stages past its layers: the last norm's rows, each route's sets: `Stages::route_stage`)
         let mut sets: std::collections::BTreeMap<usize, Vec<u16>> = Default::default();
         let t0 = std::time::Instant::now();
@@ -339,6 +344,10 @@ pub fn run(a: &Args) -> Result<()> {
             &kern,
             &img,
             Some(&mut |stage, r| {
+                if stage >= Stages::STEM_STAGE {
+                    stem.push(r);
+                    return Ok(());
+                }
                 match stage.checked_sub(Stages::WINDOW_STAGE) {
                     Some(_) if routes.is_some() => drop(sets.insert(stage, r)),
                     Some(k) => windows[k] = r,
@@ -348,8 +357,8 @@ pub fn run(a: &Args) -> Result<()> {
             }),
         )?;
         let gpu_ms = t0.elapsed().as_secs_f64() * 1e3;
-        if stages.len() != ran + 1 {
-            return err(format!("the tower showed {} stages of its {}", stages.len(), ran + 1));
+        if (stages.len(), stem.len()) != (ran + 1, reference.stem_stages()) {
+            return err(format!("the tower showed {} and {} stages of its {} and {}", stem.len(), stages.len(), reference.stem_stages(), ran + 1));
         }
         // (a tower of window projectors: the whole tower is the projectors' rows one after another, before an image's are packed)
         let packed = rows.len();
@@ -373,6 +382,16 @@ pub fn run(a: &Args) -> Result<()> {
             once.out = reference.routed(&once.after, &once.embedded, Some(page.is_fine()), Rounding::Once)?;
             f.out = reference.routed(&f.after, &f.embedded, Some(page.is_fine()), Rounding::F32)?;
         }
+        // (an image of lines of squares: the reference's rows laid out as the engine's are)
+        let laid = |rows: Vec<f32>| -> Result<Vec<f32>> {
+            let Some(g) = img.slices.as_ref().filter(|g| g.lined) else { return Ok(rows) };
+            let one = |role: &str| -> Result<Vec<f32>> {
+                let name = roles.tensor(None, role)?;
+                Ok(crate::runtime::reference::model::checkpoint_tensor(&ck, name).ok_or_else(|| Error(format!("no tensor {name}")))?.1)
+            };
+            g.lay(&rows, &one("newline")?, &one("closing")?)
+        };
+        (once.out, f.out) = (laid(once.out)?, laid(f.out)?);
         let ref_ms = t1.elapsed().as_secs_f64() * 1e3;
         // each stage on the engine's own input
         let mut worst = (0f32, String::new());
@@ -386,7 +405,25 @@ pub fn run(a: &Args) -> Result<()> {
                 worst = (x / bound, format!("{name} {x:.3e} (bound {bound:.0e})"));
             }
         };
-        judge("the patch stage".into(), far(&stages[0], &once.embedded), PRODUCT_BOUND);
+        let first = |k: usize, r: Rounding| -> Result<Vec<f32>> {
+            let before = k.checked_sub(1).map(|b| f32s(&stem[b]));
+            reference.stem_at(k, before.as_deref().unwrap_or(&px), crops.as_deref().unwrap_or(&[]), r)
+        };
+        for (k, got) in stem.iter().enumerate() {
+            let want = first(k, Rounding::Once)?;
+            if k == 0 {
+                judge("the first tower's patch stage".into(), far(got, &want), PRODUCT_BOUND);
+                continue;
+            }
+            let noise = noise_of(&want, &first(k, Rounding::F32)?);
+            let name = if k + 1 == stem.len() { "the first tower's neck".into() } else { format!("the first tower's layer {}", k - 1) };
+            judge(format!("{name} (the reference's own noise {noise:.1e})"), far(got, &want), LAYER_BOUND.max(2.0 * noise));
+        }
+        let embedded = match stem.last() {
+            Some(x) => reference.deep_embed(&f32s(x), crops.as_deref().unwrap_or(&[]), Rounding::Once)?,
+            None => std::mem::take(&mut once.embedded),
+        };
+        judge("the patch stage".into(), far(&stages[0], &embedded), PRODUCT_BOUND);
         for l in 0..ran {
             // (a stage is held to its kind's bound, or to twice the reference's own noise on the same input (its rounding points against f32) where that
             // is the larger: no engine in bf16 comes nearer the reference than the reference's own roundings leave it)
@@ -416,6 +453,7 @@ pub fn run(a: &Args) -> Result<()> {
         } else if taps.is_empty() {
             let x = f32s(&stages[ran]);
             let want = match &crops {
+                Some(c) if !stem.is_empty() => laid(reference.deep_project(&x, &f32s(&stem[stem.len() - 1]), c, Rounding::Once)?)?,
                 Some(c) => reference.project_crops(&x, c, Rounding::Once)?,
                 None => reference.project_grid(&x, img.gw, Rounding::Once),
             };

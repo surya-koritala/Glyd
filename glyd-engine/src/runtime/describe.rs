@@ -928,7 +928,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
     }
     // (the Kimi-K3 layout by its text model's, not the wrapper's release name: Kimi-K3's wrapper is `kimi_k3`, Kimi-K3.1's `kimi_k31`)
     if c.nested && c.text_type == "kimi_linear" {
-        return kimi(c);
+        return kimi(c).and_then(|d| kimi_tower(d, c, have));
     }
     // (Ling by its text model's type, in the vision-language wrapper `bailing_moe_v3_vl` or alone)
     if c.text_type == "bailing_hybrid" {
@@ -997,10 +997,10 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "granite_docling" => return granite_docling(c),
         // (Granite Vision by its wrapper's type, its text model the dense Granite layout's)
         "granite4_vision" => return granite4_vision(c),
-        // (Unlimited OCR by its wrapper's type, its text model alone)
-        "unlimited_ocr" => return unlimited_ocr(c),
+        // (Unlimited OCR by its wrapper's type)
+        "unlimited_ocr" => return unlimited_ocr(c).and_then(|d| unlimited_ocr_tower(d, c, have)),
         // (its second release's type: the same text layers, their attention DASH sparse attention)
-        "unlimited-ocr" => return unlimited_ocr(c),
+        "unlimited-ocr" => return unlimited_ocr(c).and_then(|d| unlimited_ocr_tower(d, c, have)),
         // (LFM3-VL by its wrapper's type, its text model the LFM layout's)
         "lfm3_vl" => return lfm3_vl(c),
         // (Step5 by its wrapper's type or its text model's alone)
@@ -1071,7 +1071,7 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         t if INKLING2.contains(&t) || INKLING2.contains(&c.model_type.as_str()) => inkling2(c).and_then(|d| inkling2_tower(d, c, have)),
         "" if c.nested && INKLING.contains(&c.model_type.as_str()) => inkling(c),
         // (a wrapper whose text model has no type of its own: the family is the wrapper's. MiniMax M3's is one)
-        "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c, have),
+        "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c, have).and_then(|d| minimax_tower(d, c, have)),
         // (LongCat-Flash's configs name no model type: its architecture tells the family apart)
         "" if LONGCAT.contains(&c.arch.as_str()) => longcat_flash(c),
         "" if c.nested && !c.model_type.is_empty() => from_files(c, format!("model_type {} has no description builder yet", c.model_type)),
@@ -2034,8 +2034,8 @@ pub const DFLASH_DRAFTER_NOT_DESCRIBED: &str = "a DFlash draft model released ap
 ///    frequency (page 0, a prompt of text alone).
 /// Read by neither reader, left by name: `sparse_rope_theta`, `sparse_topk_blocks` and `sparse_init_block` (an earlier indexer's), the training's
 /// (`kl_chunk_size`, `kl_log_interval`, `kl_loss_weight`, `use_kl_loss`), the implementations' (`dash_query_chunk`, `dash_use_triton`,
-/// `use_flex_attention`, `use_xformers`) and the image tokens a page (`per_page_image_tokens`, with the image's and the marker's token ids: the
-/// pages', which a prompt of text alone has none of).
+/// `use_flex_attention`, `use_xformers`) and the image tokens a page (`per_page_image_tokens`). The image's and the marker's token ids are the images'
+/// (`unlimited_ocr_tower`).
 fn unlimited_ocr_dash(o: &Map<String, Value>, mt: &str, layers: usize, hd: usize, eps: f32) -> Result<(Rope, Vec<Indexer>, usize)> {
     let s = Keys::new(o, &format!("{mt}: sparse_attention_config"));
     for key in [
@@ -2200,8 +2200,8 @@ fn unlimited_ocr_dash(o: &Map<String, Value>, mt: &str, layers: usize, hd: usize
 ///    `moe_intermediate_size` x `n_shared_experts`, added in full. `routed_scaling_factor` must be 1 (vLLM scales the experts' sum by it and SGLang's
 ///    reader does not: at 1 the two agree);
 ///  - the embedding as it is, the final norm, the head a matrix of its own (`lm_head` true, `rm_head` false; `tie_word_embeddings` false).
-/// Left unread, by name: the SAM and CLIP vision encoders, the projector into the text model's width and the two vectors a page's rows and views end with
-/// (`vision_config`, `projector_config`, `tile_tag`, `global_view_pos`, `candidate_resolutions`): it reads no images.
+/// Left to `unlimited_ocr_tower`: the SAM and CLIP vision encoders, the projector into the text model's width and the two vectors a page's lines and an
+/// image end with (`vision_config`, `projector_config`, `tile_tag`, `global_view_pos`, `candidate_resolutions`).
 ///
 /// The second release (`unlimited-ocr`, baidu/Unlimited-OCR-2; told by its `sparse_attention_config`, as vLLM's reader tells it) has the same layers,
 /// their attention DASH sparse attention (`unlimited_ocr_dash`, `kinds::Dash`): a router a layer, the rotary DASH's own (the config's `rope_theta` and
@@ -2637,13 +2637,191 @@ fn step5_tower(mut d: Described, c: &ModelConfig, have: Option<&BTreeSet<String>
     d.tower = Some(TowerDesc {
         patches: Patches { channels, patch, frames: 1, merge, frame_major: false, channel_last: false },
         hidden,
-        embed: PatchEmbed::LinearEdgeTable { side: grid, eps, class: false },
+        embed: PatchEmbed::LinearEdgeTable { side: grid, eps: Some(eps), class: false },
         layers: vec![layer; n],
         projector: TowerOut::Convs(convs),
         splice: Splice { image_token, place: "<im_patch>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
         tiles: None,
         slices: None,
         crops: Some(Crops { whole, side }),
+        views: None,
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    Ok(d)
+}
+
+/// Unlimited OCR's images (vLLM's `UnlimitedOCRForConditionalGeneration` and `DeepseekOCRProcessor`): `d`, its text model, with the two towers in a row of
+/// `vision_config` and the projector of `projector_config`. SAM's image encoder (`kinds::DeepStem`: `width.sam_vit_b`, an MLP of 4 times the width, windows
+/// of 14 patches of 16 pixels, a neck of 256 channels, its `global_attn_indexes` every k-th layer, the reader's numbers where the config says none), whose
+/// rows CLIP's layers (`width.clip-l-14-224`, an MLP of 4 times the width, the quick GELU) read as their patches; the two towers' rows side by side
+/// through one product (`projector_type` "linear", `kinds::Beside`); an image an overview of `image_size` pixels and crops of 640 (`kinds::Views`): up to
+/// 32 and only of an image alone in its prompt in the first release, up to 16 of every image in the second, whose images are each a page behind a marker
+/// (`page_token_id` of `sparse_attention_config`, `<PAGE>`: `ImagePositions::Pages`). `mlp_ratio`, `candidate_resolutions` and
+/// CLIP's own patch product are read by no reader. A copy whose checkpoint holds no tower under the release's names is the text model alone.
+fn unlimited_ocr_tower(mut d: Described, c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
+    use crate::runtime::kinds::{Beside, DeepStem, ImagePositions, PatchEmbed, Patches, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut, Views};
+    let said = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let Some(v) = said("vision_config") else { return Ok(d) };
+    if c.nested || have.is_some_and(|h| !h.contains(part::UNLIMITED_TOWER[0].1)) {
+        return Ok(d);
+    }
+    let sparse = said("sparse_attention_config").and_then(Value::as_object);
+    let token = said("image_token_id").or_else(|| sparse.and_then(|s| s.get("image_token_id")));
+    // (a vocabulary with no place for the releases' image token, and no other named: the text model alone)
+    if token.is_none() && d.desc.vocab <= 128_815 {
+        return Ok(d);
+    }
+    let object = |v: &Value, what: &str| v.as_object().cloned().ok_or_else(|| Error(format!("{what} {v}: not an object")));
+    let v = object(v, "vision_config")?;
+    let k = Keys::new(&v, "vision_config");
+    k.expect("model_type", &Value::from("vision"))?;
+    k.expect("model_name", &Value::from("deeplip_b_l"))?;
+    k.raw("mlp_ratio");
+    let whole = k.opt_usize("image_size")?.unwrap_or(1024);
+    let widths = object(k.raw("width").unwrap_or(&Value::Null), "vision_config: width")?;
+    k.finish()?;
+    let both = Keys::new(&widths, "vision_config: width");
+    let of = |key: &str| object(both.raw(key).unwrap_or(&Value::Null), &format!("vision_config: width: {key}"));
+    let (sam, clip) = (of("sam_vit_b")?, of("clip-l-14-224")?);
+    both.finish()?;
+    let one = |k: &Keys, key: &str| k.opt_usize(key)?.ok_or_else(|| Error(format!("{}: no {key}", k.what)));
+    let s = Keys::new(&sam, "vision_config: width: sam_vit_b");
+    let (stem, blocks, stem_heads) = (one(&s, "width")?, one(&s, "layers")?, one(&s, "heads")?);
+    let list = |key: &str| -> Result<Vec<usize>> {
+        let v = s.raw(key).and_then(Value::as_array).and_then(|a| a.iter().map(|x| x.as_u64().map(|x| x as usize)).collect::<Option<Vec<_>>>());
+        v.ok_or_else(|| Error(format!("{}: {key}: not a list of numbers", s.what)))
+    };
+    let (channels, wholes) = (list("downsample_channels")?, list("global_attn_indexes")?);
+    s.finish()?;
+    let l = Keys::new(&clip, "vision_config: width: clip-l-14-224");
+    let (hidden, n, heads) = (one(&l, "width")?, one(&l, "layers")?, one(&l, "heads")?);
+    let (clip_image, clip_patch) = (one(&l, "image_size")?, one(&l, "patch_size")?);
+    l.finish()?;
+    let out = d.desc.hidden;
+    if let Some(p) = said("projector_config") {
+        let p = object(p, "projector_config")?;
+        let p = Keys::new(&p, "projector_config");
+        p.expect("model_type", &Value::from("mlp_projector"))?;
+        p.expect("projector_type", &Value::from("linear"))?;
+        p.expect("input_dim", &Value::from(2 * hidden))?;
+        p.expect("n_embed", &Value::from(out))?;
+        p.finish()?;
+    }
+    let top = Keys::new(&c.top, "unlimited_ocr");
+    top.expect("tile_tag", &Value::from("2D"))?;
+    top.expect("global_view_pos", &Value::from("head"))?;
+    let every = wholes.first().map_or(0, |x| x + 1);
+    let steady = every > 0 && wholes == (0..blocks).filter(|i| (i + 1) % every == 0).collect::<Vec<_>>();
+    // (the reader's own numbers: patches of 16 pixels, windows of 14, a neck of 256, crops of 640)
+    let (patch, window, neck, side) = (16, 14, 256, 640);
+    let whole_heads = |w: usize, h: usize| w > 0 && h > 0 && w % h == 0;
+    let [mid, last] = channels[..] else { return err(format!("vision_config: downsample_channels {channels:?}: two convolutions' channels")) };
+    let table = clip_image / clip_patch.max(1);
+    if !whole_heads(stem, stem_heads) || !whole_heads(hidden, heads) || blocks == 0 || n == 0 || mid == 0 || last != hidden || !steady || table == 0 {
+        return err(format!(
+            "vision_config: a tower of {blocks} layers of {stem_heads} heads over {stem} (whole at {wholes:?}, brought down to {channels:?}) before one of {n} of {heads} heads over {hidden} with {table} x {table} places: not the family's towers"
+        ));
+    }
+    if whole < side || !whole.is_multiple_of(4 * patch) {
+        return err(format!(
+            "vision_config: image_size {whole}, where an overview is whole blocks of {} pixels and no smaller than a crop's {side}",
+            4 * patch
+        ));
+    }
+    let image_token = match token.map_or(Some(128_815), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("image_token_id {t:?}: an image's token must be one of the vocabulary's {}", d.desc.vocab)),
+    };
+    // (the second release: each image a page behind a marker of its own, which its sparse attention's coordinates follow)
+    let (place, positions) = match sparse {
+        None => ("<image>", ImagePositions::Sequence),
+        Some(s) => match s.get("page_token_id").and_then(Value::as_u64) {
+            Some(t) if (t as usize) < d.desc.vocab && t != image_token as u64 => ("<PAGE><image>", ImagePositions::Pages { marker: t as u32 }),
+            t => {
+                return err(format!(
+                    "sparse_attention_config: page_token_id {t:?}: a page's marker is a token of the vocabulary's {} that is not the image's",
+                    d.desc.vocab
+                ))
+            }
+        },
+    };
+    let (grid, (stem_inter, inter)) = (whole / patch, (4 * stem, 4 * hidden));
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let mut own = names::roles(part::UNLIMITED_TOWER, "", 0, all);
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![stem, 3, patch, patch]),
+            ("patch_bias", vec![stem]),
+            ("pos", vec![1, grid, grid, stem]),
+            ("neck", vec![neck, stem, 1, 1]),
+            ("neck_norm", vec![neck]),
+            ("neck_norm_bias", vec![neck]),
+            ("neck_mix", vec![neck, neck, 3, 3]),
+            ("neck_mix_norm", vec![neck]),
+            ("neck_mix_norm_bias", vec![neck]),
+            ("half", vec![mid, neck, 3, 3]),
+            ("quarter", vec![hidden, mid, 3, 3]),
+            ("class", vec![hidden]),
+            ("class_pos", vec![table * table + 1, hidden]),
+            ("embed_norm", vec![hidden]),
+            ("embed_norm_bias", vec![hidden]),
+            ("proj_down", vec![out, 2 * hidden]),
+            ("proj_down_bias", vec![out]),
+            ("newline", vec![out]),
+            ("closing", vec![out]),
+        ],
+    );
+    // (a layer's products and its norms, `rest` the roles of its own)
+    let layer = |w: usize, inter: usize, rest: &[(&'static str, Vec<usize>)]| -> Vec<(&'static str, Vec<usize>)> {
+        let mut want = vec![
+            ("norm_in", vec![w]),
+            ("norm_in_bias", vec![w]),
+            ("qkv", vec![3 * w, w]),
+            ("qkv_bias", vec![3 * w]),
+            ("o", vec![w, w]),
+            ("o_bias", vec![w]),
+            ("norm_ffn", vec![w]),
+            ("norm_ffn_bias", vec![w]),
+            ("up", vec![inter, w]),
+            ("up_bias", vec![inter]),
+            ("down", vec![w, inter]),
+            ("down_bias", vec![w]),
+        ];
+        want.extend_from_slice(rest);
+        want
+    };
+    for i in 0..blocks {
+        let r = names::roles(part::UNLIMITED_STEM_LAYER, &format!("model.sam_model.blocks.{i}"), 0, all);
+        let span = vec![2 * if (i + 1) % every == 0 { grid } else { window } - 1, stem / stem_heads];
+        shape_roles(&mut shapes, &r, &layer(stem, stem_inter, &[("rel_h", span.clone()), ("rel_w", span)]));
+        own.extend(r.into_iter().map(|(role, s)| (format!("stem.{i}.{role}"), s)));
+    }
+    let roles: Vec<Vec<(String, Source)>> = (0..n)
+        .map(|l| {
+            let r = names::roles(part::UNLIMITED_TOWER_LAYER, &format!("model.vision_model.transformer.layers.{l}"), 0, all);
+            shape_roles(&mut shapes, &r, &layer(hidden, inter, &[]));
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    let read = ["model.sam_model.", "model.vision_model.", "model.projector.", "model.image_newline", "model.view_seperator"];
+    d.unread.retain(|u| !read.contains(&u.as_str()));
+    d.unread.extend(["patch_embedding.weight", "position_ids"].map(|x| format!("model.vision_model.embeddings.{x}")));
+    let stem =
+        DeepStem { hidden: stem, layers: blocks, heads: stem_heads, inter: stem_inter, window, every, neck, mid, side: grid, eps: 1e-6, table, pre_eps: 1e-5 };
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels: 3, patch, frames: 1, merge: 1, frame_major: false, channel_last: false },
+        hidden,
+        embed: PatchEmbed::Deep(stem),
+        layers: vec![TowerLayer { mixer: TowerMixer::Plain { heads, act: Act::QuickGelu }, inter, eps: 1e-5 }; n],
+        projector: TowerOut::Beside(Beside { out }),
+        splice: Splice { image_token, place, positions, marks: None, after_norm: false },
+        tiles: None,
+        slices: None,
+        crops: None,
+        views: Some(Views { whole, side, most: if sparse.is_some() { 16 } else { 32 }, each: sparse.is_some() }),
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     Ok(d)
@@ -4591,6 +4769,7 @@ fn docling_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         tiles: Some(Tiles { side, grids: Vec::new() }),
         slices: None,
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks });
     // (read from here on: the encoder and its connector, and the router where the config has one)
@@ -4827,6 +5006,7 @@ fn granite_vision_tower(mut d: Described, c: &ModelConfig) -> Result<Described> 
         tiles: Some(Tiles { side, grids }),
         slices: None,
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread = vec![format!("{at}.head."), format!("{at}.post_layernorm.")];
@@ -6826,7 +7006,9 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
                 | TowerMixer::Axial { .. }
                 | TowerMixer::Scaled { .. }
                 | TowerMixer::Fused { .. }
-                | TowerMixer::Clamped { .. } => {
+                | TowerMixer::Clamped { .. }
+                | TowerMixer::Slim { .. }
+                | TowerMixer::Triaxial { .. } => {
                     unreachable!("the layers above are convolutions and attention")
                 }
             }
@@ -6870,11 +7052,13 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             post_norm: None,
             post_rms: None,
             bare: false,
+            out_rms: None,
         }),
         splice: Splice { image_token, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
         tiles: None,
         slices: None,
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|p| p != &format!("{at}.") && p != &format!("{pat}."));
@@ -7352,6 +7536,132 @@ fn cosmos3_edge(c: &ModelConfig) -> Result<Described> {
 /// What Inkling 2's chat template writes for an image part: a turn of its own, the user's.
 pub(crate) const INKLING2_IMAGE_PLACE: &str = "<|message_user|><|content_image|><|unused_200054|><|end_message|>";
 
+/// MiniMax-M3.1's vision tower and its two MLPs (`kinds::TowerDesc`; transformers' `MiniMaxM3VLVisionModel` and `MiniMaxM3VLMultiModalProjector`) added
+/// to its text model's description `d`: an image resized whole to blocks of `spatial_merge_size` x `spatial_merge_size` patches of `patch_size` pixels,
+/// the picture taken as `temporal_patch_size` like frames; the patch product with no bias, then a LayerNorm (`PatchEmbed::LinearNorm`; its matrix the
+/// tower's one tensor stored in f32); `num_hidden_layers` CLIP layers over the whole image, the heads turned by a rotary of three axes
+/// (`TowerMixer::Triaxial`: `rope_mode` "3d"); no norm after them; each patch's row through one MLP into the text's width, then a block's rows side by side
+/// through a second (`Twofold`: `projector_hidden_size` neurons, biases). The rows at the text's positions, at `image_token_index` between two marks.
+/// `d` as it is where the config says no tower, or the checkpoint of the tensors `have` holds none. Refused in words: another layer's rows than the
+/// last's, a class row, another rotary.
+fn minimax_tower(mut d: Described, c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
+    use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut, Twofold};
+    let said = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let Some(v) = said("vision_config") else { return Ok(d) };
+    if have.is_some_and(|h| !h.contains(part::MINIMAX_TOWER[0].1)) {
+        return Ok(d);
+    }
+    let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
+    let k = Keys::new(v, "vision_config");
+    let one = |key: &str, default: usize| -> Result<usize> { Ok(k.opt_usize(key)?.unwrap_or(default)) };
+    let (hidden, n, heads) = (one("hidden_size", 1280)?, one("num_hidden_layers", 32)?, one("num_attention_heads", 16)?);
+    let (inter, patch, channels) = (one("intermediate_size", 5120)?, one("patch_size", 14)?, one("num_channels", 3)?);
+    let eps = k.opt_f64("layer_norm_eps")?.unwrap_or(1e-5) as f32;
+    let theta = k.opt_f64("rope_theta")?.unwrap_or(10_000.0);
+    let tower_act = act(k.str("hidden_act")?.unwrap_or("gelu"))?;
+    k.expect("position_embedding_type", &Value::from("rope"))?;
+    k.expect("rope_mode", &Value::from("3d"))?;
+    k.expect("model_type", &Value::from("clip_vision_model"))?;
+    k.expect("attention_dropout", &Value::from(0.0))?;
+    // (the side of a picture the class was first built for, CLIP's text side, how weights were first drawn, a video's frames, and the width of a
+    // projector of CLIP's own, which the checkpoint does not hold)
+    let _ = ["image_size", "projection_dim", "vocab_size", "initializer_factor", "initializer_range", "vision_segment_max_frames"].map(|x| k.raw(x));
+    // (the block and the frames a patch, said in the tower's config and the wrapper's: the two the same)
+    let (mut merge, mut frames) = (2, 2);
+    for (what, said) in [("vision_config", k.raw("img_token_compression_config")), ("the config", said("img_token_compression_config"))] {
+        let Some(x) = said.filter(|x| !x.is_null()) else { continue };
+        let Value::Object(o) = x else { return err(format!("{what}: img_token_compression_config {x}: not an object")) };
+        let ck = Keys::new(o, &format!("{what}: img_token_compression_config"));
+        ck.expect("image_token_compression_method", &Value::from("patch_merge"))?;
+        let now = (ck.opt_usize("spatial_merge_size")?.unwrap_or(2), ck.opt_usize("temporal_patch_size")?.unwrap_or(2));
+        if what == "the config" && k.raw("img_token_compression_config").is_some() && now != (merge, frames) {
+            return err(format!("img_token_compression_config: blocks of {} and {} frames, where vision_config says {merge} and {frames}", now.0, now.1));
+        }
+        (merge, frames) = now;
+        ck.finish()?;
+    }
+    k.finish()?;
+    for (key, want) in [
+        ("vision_feature_layer", Value::from(-1)),
+        ("vision_feature_select_strategy", Value::from("full")),
+        ("multimodal_projector_bias", Value::Bool(true)),
+        ("process_image_mode", Value::from("dynamic_res")),
+    ] {
+        if let Some(x) = said(key).filter(|&x| *x != want) {
+            return err(format!("{key} = {x} is not supported (only {want})"));
+        }
+    }
+    let proj_act = act(said("projector_hidden_act").and_then(Value::as_str).unwrap_or("gelu"))?;
+    let out = d.desc.hidden;
+    let neurons = said("projector_hidden_size").map_or(Some(out as u64), Value::as_u64).unwrap_or(0) as usize;
+    if [hidden, n, heads, inter, patch, merge, frames, neurons].contains(&0) || channels != 3 || hidden % heads != 0 || hidden / heads < 6 || theta <= 0.0 {
+        return err(format!(
+            "vision_config: a tower of {n} layers of {heads} heads over {hidden}, an MLP of {inter}, patches of {patch} pixels of {channels} channels and {frames} frames in blocks of {merge}, a projector of {neurons} neurons: not a tower of this kind"
+        ));
+    }
+    if !matches!(tower_act, Act::Gelu | Act::GeluTanh) || !matches!(proj_act, Act::Gelu | Act::GeluTanh) {
+        return err(format!("hidden_act {tower_act:?} and projector_hidden_act {proj_act:?}, where the tower and its projector take GELUs"));
+    }
+    let image_token = match said("image_token_index").map_or(Some(200_025), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("image_token_index {t:?}: an image's token must be one of the vocabulary's {}", d.desc.vocab)),
+    };
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let own = names::roles(part::MINIMAX_TOWER, "", 0, all);
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, channels, frames, patch, patch]),
+            ("embed_norm", vec![hidden]),
+            ("embed_norm_bias", vec![hidden]),
+            ("each_up", vec![neurons, hidden]),
+            ("each_up_bias", vec![neurons]),
+            ("each_down", vec![out, neurons]),
+            ("each_down_bias", vec![out]),
+            ("proj_up", vec![neurons, merge * merge * out]),
+            ("proj_up_bias", vec![neurons]),
+            ("proj_down", vec![out, neurons]),
+            ("proj_down_bias", vec![out]),
+        ],
+    );
+    let roles: Vec<Vec<(String, Source)>> = (0..n)
+        .map(|l| {
+            let r = names::roles(part::MINIMAX_TOWER_LAYER, &format!("vision_tower.vision_model.encoder.layers.{l}"), 0, all);
+            let mut want: Vec<(&str, Vec<usize>)> = vec![("up", vec![inter, hidden]), ("up_bias", vec![inter]), ("down", vec![hidden, inter])];
+            for (role, _) in part::MINIMAX_TOWER_LAYER {
+                if !want.iter().any(|(w, _)| w == role) {
+                    want.push((role, if ["q", "k", "v", "o"].contains(role) { vec![hidden, hidden] } else { vec![hidden] }));
+                }
+            }
+            shape_roles(&mut shapes, &r, &want);
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels, patch, frames, merge, frame_major: false, channel_last: false },
+        hidden,
+        embed: PatchEmbed::LinearNorm { eps },
+        layers: vec![TowerLayer { mixer: TowerMixer::Triaxial { heads, act: tower_act, theta }, inter, eps }; n],
+        projector: TowerOut::Twofold(Twofold { hidden: neurons, act: proj_act, out }),
+        splice: Splice {
+            image_token,
+            place: "]<]start of image[>[]<]image[>[]<]end of image[>[",
+            positions: ImagePositions::Sequence,
+            marks: None,
+            after_norm: false,
+        },
+        tiles: None,
+        slices: None,
+        crops: None,
+        views: None,
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    d.unread.retain(|u| !["vision_tower.", "multi_modal_projector.", "patch_merge_mlp."].contains(&u.as_str()));
+    Ok(d)
+}
+
 /// Inkling 2's vision tower and its projector (`kinds::TowerDesc`; transformers' `Inkling2VisionModel` and `Inkling2VisionMerger`) added to its text
 /// model's description `d`: an image as it is, padded to whole squares of `adapter_merge_size` x `adapter_merge_size` patches of `native_patch_size`
 /// pixels, a patch's pixels each its channels in turn (`Patches::channel_last`; `temporal_patch_size` is read by nothing: a patch is one frame's); the
@@ -7455,7 +7765,7 @@ fn inkling2_tower(mut d: Described, c: &ModelConfig, have: Option<&BTreeSet<Stri
     d.tower = Some(TowerDesc {
         patches: Patches { channels, patch, frames: 1, merge, frame_major: false, channel_last: true },
         hidden,
-        embed: PatchEmbed::LinearEdgeTable { side, eps, class: true },
+        embed: PatchEmbed::LinearEdgeTable { side, eps: Some(eps), class: true },
         layers: vec![layer; n],
         projector: TowerOut::Mlp(Projector {
             norm_eps: 0.0,
@@ -7468,11 +7778,13 @@ fn inkling2_tower(mut d: Described, c: &ModelConfig, have: Option<&BTreeSet<Stri
             post_norm: None,
             post_rms: None,
             bare: true,
+            out_rms: None,
         }),
         splice: Splice { image_token, place: INKLING2_IMAGE_PLACE, positions: ImagePositions::Sequence, marks: None, after_norm: true },
         tiles: None,
         slices: None,
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| u != "model.visual.");
@@ -7589,11 +7901,13 @@ fn cosmos_tower(mut d: Described, top: &Map<String, Value>, at: &str, have: Opti
             post_norm: Some(eps),
             post_rms: None,
             bare: false,
+            out_rms: None,
         }),
         splice: Splice { image_token, place: "<|vision_start|><|image_pad|><|vision_end|>", positions: ImagePositions::Grid, marks: None, after_norm: false },
         tiles: None,
         slices: None,
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     let left = [format!("{at}.visual."), format!("{at}.projector.")];
@@ -8047,8 +8361,8 @@ pub const NORTH_IMAGE_PLACE: &str = "<|VISION_START|><|IMAGE_PAD|><|VISION_END|>
 /// lowering hands them to its loader (`ModelDesc::stored`), which dequantises each to bf16 as it reads it, and the block of experts takes the release's
 /// fp32 routers rounded to bf16 (`experts::router_bf16`, as the release's serving code holds them by default). No GPU has run a release. The blocks
 /// are not square, so `fp8_block` says none.
-/// Left unread, by name: the vision tower, its projector and the patch merger (`vision_config` and the wrapper's keys of the image's path;
-/// `names::MINIMAX`), and the release's draft model, which is a checkpoint of its own beside this one (`dspark/`).
+/// The vision tower, its projector and the patch merger (`vision_config` and the wrapper's keys of the image's path) are `minimax_tower`'s. Left unread:
+/// the release's draft model, which is a checkpoint of its own beside this one (`dspark/`).
 fn minimax_m3(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
     let (mt, tc) = (c.model_type.as_str(), &c.text);
     const IMAGE: [&str; 11] = [
@@ -8847,11 +9161,13 @@ fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             post_norm: None,
             post_rms: None,
             bare: false,
+            out_rms: None,
         }),
         splice: Splice { image_token, place: "<|image_pad|>\n", positions, marks: None, after_norm: false },
         tiles: None,
         slices: Some(Slices { scale, most: 9, block: patch * if window { 4 } else { 2 }, marks: slice_marks }),
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| u != "model.vision_tower." && u != "model.merger.");
@@ -8999,6 +9315,7 @@ fn glm_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         tiles: None,
         slices: None,
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| u != "model.visual.");
@@ -11370,11 +11687,13 @@ fn dots3_tower(mut d: Described, c: &ModelConfig, have: Option<&BTreeSet<String>
             post_norm: None,
             post_rms: Some(eps),
             bare: false,
+            out_rms: None,
         }),
         splice: Splice { image_token, place: "<|img|><|imgpad|><|endofimg|>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
         tiles: None,
         slices: None,
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| u != "vision_encoder.");
@@ -12274,6 +12593,135 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
     shapes.extend(std::iter::once(&out.embed).chain(&out.head).map(|n| (n.clone(), vec![vocab, d])));
     (out.scales, out.shapes) = (scales, shapes);
     Ok(out)
+}
+
+/// Kimi-K3's vision tower and its projector (`kinds::TowerDesc`; the release's `MoonViT3dPretrainedModel` and `PatchMergerMLPV2`, as SGLang's
+/// `kimi_k3_vl` runs them) added to its text model's description `d`: an image at its own size where the processor's bounds hold it, padded with black to
+/// whole blocks of `merge_kernel_size` patches of `patch_size` pixels; the patch product with no bias plus the learned table of `init_pos_emb_height` x
+/// `init_pos_emb_width` rows resized to the image's grid (`PatchEmbed::LinearEdgeTable` with no norm; the class's fixed table of times is of a video's
+/// frames, and zero for a picture's one); `vt_num_hidden_layers` layers over the whole image (`TowerMixer::Slim`: RMS norms, `vt_num_attention_heads`
+/// heads over `qkv_hidden_size`, turned by the patches' columns and rows at theta 10,000, no bias anywhere); the tower's last RMS norm, a block's rows
+/// side by side through as many neurons and the projector's GELU into the text's width, and an RMS norm of that (`projector_ln_eps`). The tower's own
+/// norms name no eps: torch's own then, f32's. The rows at the text's positions, at `media_placeholder_token_id`: one place an image in the prompt, which
+/// the processor writes the image's size before (`vision::NavitCut`). `d` as it is where the config says no tower, or the checkpoint of the tensors
+/// `have` holds none. Refused in words: any other form of the class's parts (its LayerNorms, biases, other mergers).
+fn kimi_tower(mut d: Described, c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
+    use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
+    let Some(v) = c.top.get("vision_config").filter(|v| !v.is_null()) else { return Ok(d) };
+    if have.is_some_and(|h| !h.contains(part::KIMI_TOWER[0].1)) {
+        return Ok(d);
+    }
+    let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
+    let k = Keys::new(v, "vision_config");
+    let one = |key: &str, default: usize| -> Result<usize> { Ok(k.opt_usize(key)?.unwrap_or(default)) };
+    let (hidden, n, heads) = (one("vt_hidden_size", 1024)?, one("vt_num_hidden_layers", 27)?, one("vt_num_attention_heads", 12)?);
+    let (width, inter) = (one("qkv_hidden_size", 1536)?, one("vt_intermediate_size", 4096)?);
+    let (patch, side) = (one("patch_size", 14)?, one("init_pos_emb_height", 64)?);
+    let tower_act = act(k.str("activation_func")?.unwrap_or("gelu_pytorch_tanh"))?;
+    let proj_act = act(k.str("projector_hidden_act")?.unwrap_or("gelu"))?;
+    let out_eps = k.opt_f64("projector_ln_eps")?.unwrap_or(1e-5) as f32;
+    let merge = match k.raw("merge_kernel_size") {
+        None => 2,
+        Some(Value::Array(a)) if a.len() == 2 && a[0] == a[1] && a[0].as_u64().is_some_and(|m| m > 0) => a[0].as_u64().unwrap_or(0) as usize,
+        Some(x) => return err(format!("vision_config: merge_kernel_size {x}: not a square of patches")),
+    };
+    let out = d.desc.hidden;
+    // (the class's parts this tower is made of: whatever a config says otherwise is another tower)
+    for (key, want) in [
+        ("init_pos_emb_width", Value::from(side)),
+        ("pos_emb_type", Value::from("divided_fixed")),
+        ("pos_emb_interpolation_mode", Value::from("bilinear")),
+        ("patch_embed_proj_bias", Value::Bool(false)),
+        ("attn_bias", Value::Bool(false)),
+        ("linear_bias", Value::Bool(false)),
+        ("norm_type", Value::from("rmsnorm")),
+        ("mlp_type", Value::from("mlp2")),
+        ("merge_type", Value::from("sd2_tpool")),
+        ("mm_projector_type", Value::from("patchmergerv2")),
+        ("mm_hidden_size", Value::from(hidden)),
+        ("text_hidden_size", Value::from(out)),
+    ] {
+        k.expect(key, &want)?;
+    }
+    // (a video's frames, and how a server runs the attention)
+    let _ = (k.raw("init_pos_emb_time"), k.raw("_attn_implementation"));
+    k.finish()?;
+    if [hidden, n, heads, width, inter, patch, side].contains(&0) || width % heads != 0 || (width / heads) % 4 != 0 {
+        return err(format!(
+            "vision_config: a tower of {n} layers of {heads} heads over {width} of {hidden}, an MLP of {inter}, patches of {patch} pixels in blocks of {merge}, a table of {side} rows a side: not a tower of this kind"
+        ));
+    }
+    if !matches!(tower_act, Act::Gelu | Act::GeluTanh) || !matches!(proj_act, Act::Gelu | Act::GeluTanh) {
+        return err(format!(
+            "vision_config: activation_func {tower_act:?} and projector_hidden_act {proj_act:?}, where the tower and its projector take GELUs"
+        ));
+    }
+    let image_token = match c.top.get("media_placeholder_token_id").filter(|x| !x.is_null()).map_or(Some(163_605), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("media_placeholder_token_id {t:?}: an image's token must be one of the vocabulary's {}", d.desc.vocab)),
+    };
+    let block = merge * merge * hidden;
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let own = names::roles(part::KIMI_TOWER, "", 0, all);
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, 3, patch, patch]),
+            ("pos", vec![side, side, hidden]),
+            ("post_norm", vec![hidden]),
+            ("proj_up", vec![block, block]),
+            ("proj_down", vec![out, block]),
+            ("out_norm", vec![out]),
+        ],
+    );
+    let roles: Vec<Vec<(String, Source)>> = (0..n)
+        .map(|l| {
+            let r = names::roles(part::KIMI_TOWER_LAYER, &format!("vision_tower.encoder.blocks.{l}"), 0, all);
+            shape_roles(
+                &mut shapes,
+                &r,
+                &[
+                    ("norm_in", vec![hidden]),
+                    ("qkv", vec![3 * width, hidden]),
+                    ("o", vec![hidden, width]),
+                    ("norm_ffn", vec![hidden]),
+                    ("up", vec![inter, hidden]),
+                    ("down", vec![hidden, inter]),
+                ],
+            );
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    let layer = TowerLayer { mixer: TowerMixer::Slim { heads, width, act: tower_act, theta: 10_000.0 }, inter, eps: f32::EPSILON };
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels: 3, patch, frames: 1, merge, frame_major: false, channel_last: false },
+        hidden,
+        embed: PatchEmbed::LinearEdgeTable { side, eps: None, class: false },
+        layers: vec![layer; n],
+        projector: TowerOut::Mlp(Projector {
+            norm_eps: 0.0,
+            hidden: block,
+            act: proj_act,
+            out,
+            bias: false,
+            merged_norm: None,
+            merging: false,
+            post_norm: None,
+            post_rms: Some(f32::EPSILON),
+            bare: true,
+            out_rms: Some(out_eps),
+        }),
+        splice: Splice { image_token, place: "<|media_pad|>", positions: ImagePositions::Sequence, marks: None, after_norm: false },
+        tiles: None,
+        slices: None,
+        crops: None,
+        views: None,
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    d.unread.retain(|u| !["vision_tower.", "mm_projector."].contains(&u.as_str()));
+    Ok(d)
 }
 
 /// Kimi-K3's `quantization_config` as released: compressed-tensors' `mxfp4-pack-quantized`, 4-bit floats in symmetric groups of 32, the attention, the shared experts, the
@@ -13355,11 +13803,13 @@ fn pixtral_tower(mut d: Described, c: &ModelConfig, form: PixtralNames) -> Resul
             post_norm: None,
             post_rms: None,
             bare: false,
+            out_rms: None,
         }),
         splice: Splice { image_token, place: "[IMG]", positions: ImagePositions::Lines, marks: Some(["[IMG_BREAK]", "[IMG_END]"]), after_norm: false },
         tiles: None,
         slices: None,
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     // (what the text model's names leave of the tower and its projector is read now)
@@ -13752,6 +14202,7 @@ fn muse_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         tiles: None,
         slices: None,
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| !["model.vision_tower.", "model.vision_adapter.", "model.vision_projection."].contains(&u.as_str()));
@@ -16125,6 +16576,7 @@ fn hy4_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         tiles: None,
         slices: None,
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| u != "vit.");
@@ -16288,6 +16740,7 @@ fn radio_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         tiles: None,
         slices: None,
         crops: None,
+        views: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|u| !["vision_model.", "vision_projector.", "mlp1."].contains(&u.as_str()));

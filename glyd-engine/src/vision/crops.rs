@@ -162,7 +162,10 @@ impl Prep {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: Some(crops),
+            views: None,
         })
     }
 
@@ -229,12 +232,13 @@ impl Prep {
             merge: m,
             key: k.finish(),
             tiles: None,
-            slices: Some(SliceGrid { crops: grids, grid: (rows, cols), text, numbered: None, cell: m }),
+            slices: Some(SliceGrid { crops: grids, grid: (rows, cols), text, numbered: None, cell: m, lined: false }),
             marks: None,
             clip: None,
             newline: false,
             lines: false,
             page: None,
+            named: None,
         })
     }
 }
@@ -289,7 +293,10 @@ mod tests {
             pages: None,
             channel_last: false,
             padded: false,
+            navit: None,
+            fused: None,
             crops: Some(CUT),
+            views: None,
         };
         let png = |w: usize, h: usize| crate::pixels::tests::png_rgb(w, h, &vec![200u8; w * h * 3]);
         // (120 x 25: a square of 120, no crops: the overview's 169 tokens between its marks)

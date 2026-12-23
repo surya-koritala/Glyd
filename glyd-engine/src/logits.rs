@@ -4328,12 +4328,16 @@ fn with_tower(out: &Path, c: &Value, seed: u64) -> Result<()> {
         r ^= r << 17;
         a + (b - a) * ((r >> 40) as f32 / (1u64 << 24) as f32)
     };
-    for (_, src) in roles.own.iter().chain(roles.blocks.iter().flatten()) {
+    // (the one matrix a release stores wider than bf16: MiniMax-M3.1's patches')
+    let wide = d.tower.as_ref().is_some_and(|t| matches!(t.embed, crate::runtime::kinds::PatchEmbed::LinearNorm { .. }));
+    for (role, src) in roles.own.iter().chain(roles.blocks.iter().flatten()) {
         let crate::runtime::describe::Source::Tensor(name) = src else { return err(format!("{src:?}: not one tensor")) };
         let shape = d.shapes.get(name).ok_or_else(|| Error(format!("{name}: no shape")))?;
         let n: usize = shape.iter().product();
         let cols = shape.iter().skip(1).product::<usize>().max(1);
         let (lo, hi) = if name.ends_with("norm.weight")
+            || name.ends_with("layrnorm.weight")
+            || name.ends_with("norm0.weight")
             || name.ends_with("norm1.weight")
             || name.ends_with("norm2.weight")
             || name.ends_with("layernorm.weight")
@@ -4341,6 +4345,8 @@ fn with_tower(out: &Path, c: &Value, seed: u64) -> Result<()> {
             || name.ends_with("layer_norm1.weight")
             || name.ends_with("layer_norm2.weight")
             || name.contains(".connector.ln_")
+            || name.ends_with(".neck.1.weight")
+            || name.ends_with(".neck.3.weight")
             || (name.contains(".backbone.") && name.contains(".ln_") && name.ends_with(".weight"))
             || (name.starts_with("vision_model.") && name.contains("ln_") && name.ends_with(".weight"))
             || (name.starts_with("vision_encoder.") && (name.contains(".norm_") || name.contains(".ln_q.")) && name.ends_with(".weight"))
@@ -4357,13 +4363,19 @@ fn with_tower(out: &Path, c: &Value, seed: u64) -> Result<()> {
             let a = (3.0 / cols as f32).sqrt();
             (-a, a)
         };
+        let shape: Vec<u64> = shape.iter().map(|&x| x as u64).collect();
+        if wide && role == "patch" {
+            let w: Vec<u8> = (0..n).flat_map(|_| uni(lo, hi).to_le_bytes()).collect();
+            tensors.push((name.clone(), "F32".into(), shape, w));
+            continue;
+        }
         let w: Vec<u16> = (0..n)
             .map(|_| {
                 let b = uni(lo, hi).to_bits();
                 ((b + 0x7fff + ((b >> 16) & 1)) >> 16) as u16
             })
             .collect();
-        tensors.push((name.clone(), "BF16".into(), shape.iter().map(|&x| x as u64).collect(), crate::weights::as_bytes(&w).to_vec()));
+        tensors.push((name.clone(), "BF16".into(), shape, crate::weights::as_bytes(&w).to_vec()));
     }
     let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, t, s, b)| (n.as_str(), t.as_str(), s.clone(), &b[..])).collect();
     crate::pack::write_safetensors(&out.join("model.safetensors"), &[("format", "pt".to_string())], &refs)?;
@@ -4505,6 +4517,87 @@ pub fn dots_vl_random(out: &Path) -> Result<()> {
         "adapter_out_dim": d, "adapter_merge_size": 2});
     with_tower(out, &c, DOTS_VL_SEED)
 }
+
+/// Kimi-K3's small model for its images (`logitsmodel kimi-vl`, not a case of the logits checks): `kimi_ref::random`'s text model with a small tower of the
+/// release's kind: patches of 14 in blocks of 2 x 2, a learned table of 16 x 16 places, two layers 128 wide of two heads of 128 (their products 256 wide,
+/// not the tower's 128, as the release's 1,536 beside 1,024), no bias, and the projector's 512 neurons into the text's width with a norm after it.
+pub fn kimi_vl_random(out: &Path) -> Result<()> {
+    crate::kimi_ref::random(out, 1, true, 8)?;
+    let mut c = config_of(out)?;
+    let d = c["text_config"]["hidden_size"].as_u64().unwrap_or(256);
+    c["media_placeholder_token_id"] = json!(4090);
+    c["vision_config"] = json!({"activation_func": "gelu_pytorch_tanh", "attn_bias": false, "init_pos_emb_height": 16, "init_pos_emb_time": 4,
+        "init_pos_emb_width": 16, "linear_bias": false, "merge_kernel_size": [2, 2], "merge_type": "sd2_tpool", "mlp_type": "mlp2",
+        "mm_hidden_size": 128, "mm_projector_type": "patchmergerv2", "norm_type": "rmsnorm", "patch_embed_proj_bias": false, "patch_size": 14,
+        "pos_emb_interpolation_mode": "bilinear", "pos_emb_type": "divided_fixed", "projector_hidden_act": "gelu", "projector_ln_eps": 1e-5,
+        "qkv_hidden_size": 256, "text_hidden_size": d, "vt_hidden_size": 128, "vt_intermediate_size": 256, "vt_num_attention_heads": 2,
+        "vt_num_hidden_layers": 2});
+    with_tower(out, &c, KIMI_VL_SEED)
+}
+
+/// MiniMax-M3.1's small model for its images (`logitsmodel minimax-vl`, not a case of the logits checks): `minimax_random`'s text model with a small tower of
+/// the release's kind: patches of 14 two frames deep in blocks of 2 x 2, their matrix stored in f32 as the release's is, two layers 1,280 wide of 16
+/// heads of 80 (the release's: wider than a patch's 1,176 values, 13 frequencies an axis and two channels of a head not turned) with an MLP of 1,280, and
+/// the two MLPs of 256 neurons into the text's width.
+pub fn minimax_vl_random(out: &Path) -> Result<()> {
+    minimax_random(out)?;
+    let mut c = config_of(out)?;
+    let frames = json!({"image_token_compression_method": "patch_merge", "spatial_merge_size": 2, "temporal_patch_size": 2});
+    c["image_token_index"] = json!(4090);
+    (c["projector_hidden_size"], c["projector_hidden_act"], c["multimodal_projector_bias"]) = (json!(256), json!("gelu"), json!(true));
+    (c["process_image_mode"], c["vision_feature_layer"], c["vision_feature_select_strategy"]) = (json!("dynamic_res"), json!(-1), json!("full"));
+    c["img_token_compression_config"] = frames.clone();
+    c["vision_config"] = json!({"hidden_size": 1280, "num_attention_heads": 16, "num_hidden_layers": 2, "intermediate_size": 1280, "patch_size": 14,
+        "position_embedding_type": "rope", "rope_mode": "3d", "rope_theta": 10000.0, "attention_dropout": 0.0, "hidden_act": "gelu",
+        "layer_norm_eps": 1e-5, "model_type": "clip_vision_model", "num_channels": 3, "img_token_compression_config": frames});
+    with_tower(out, &c, MINIMAX_VL_SEED)
+}
+
+/// The config of Unlimited OCR's small model for its images (`unlimited_vl_random`): the small text model's of the first release, or of the second (`second`),
+/// with the releases' towers in small: one of two layers 128 wide of two heads, the first over windows and the second over the whole square, brought down to
+/// 128 channels; and one of two layers 128 wide of two heads after it. The squares are the releases', 1,024 pixels and 640.
+pub fn unlimited_vl_config(second: bool) -> Value {
+    let manifest = match second {
+        true => include_str!("../tests/fixtures/unlimited_ocr_2_tiny_manifest.json"),
+        false => include_str!("../tests/fixtures/unlimited_ocr_tiny_manifest.json"),
+    };
+    let text = |v: &Value| v.as_str().map(str::to_string).unwrap_or_default();
+    let mut c: Value = serde_json::from_str::<Value>(manifest).and_then(|m| serde_json::from_str(&text(&m["config"]))).unwrap_or(Value::Null);
+    if !second {
+        c["image_token_id"] = json!(4000);
+    }
+    c["projector_config"]["input_dim"] = json!(256);
+    c["vision_config"]["width"] = json!({
+        "clip-l-14-224": {"heads": 2, "image_size": 224, "layers": 2, "patch_size": 14, "width": 128},
+        "sam_vit_b": {"downsample_channels": [128, 128], "global_attn_indexes": [1], "heads": 2, "layers": 2, "width": 128}});
+    c
+}
+
+/// Unlimited OCR's small model for its images (`logitsmodel unlimited-vl`, not a case of the logits checks): `unlimited_ocr_random`'s text model with the
+/// small towers of `unlimited_vl_config`.
+pub fn unlimited_vl_random(out: &Path) -> Result<()> {
+    unlimited_ocr_random(out)?;
+    with_tower(out, &unlimited_vl_config(false), UNLIMITED_VL_SEED)
+}
+
+/// Unlimited OCR's second release's small model for its images (`logitsmodel unlimited2-vl`, not a case of the logits checks): `unlimited_ocr_2_random`'s text
+/// model with the small towers of `unlimited_vl_config`, each image of a prompt a page behind its marker.
+pub fn unlimited2_vl_random(out: &Path) -> Result<()> {
+    unlimited_ocr_2_random(out)?;
+    with_tower(out, &unlimited_vl_config(true), UNLIMITED2_VL_SEED)
+}
+
+/// The seed of `unlimited2_vl_random`'s tower.
+pub const UNLIMITED2_VL_SEED: u64 = 0x2026_1223_0000_1026;
+
+/// The seed of `unlimited_vl_random`'s tower.
+pub const UNLIMITED_VL_SEED: u64 = 0x2026_1223_0000_0640;
+
+/// The seed of `kimi_vl_random`'s tower.
+pub const KIMI_VL_SEED: u64 = 0x2026_1223_0000_0163;
+
+/// The seed of `minimax_vl_random`'s tower.
+pub const MINIMAX_VL_SEED: u64 = 0x2026_1223_0000_0200;
 
 /// The seed of `dots_vl_random`'s tower.
 pub const DOTS_VL_SEED: u64 = 0x2026_1223_0000_0355;
@@ -6961,13 +7054,13 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "docling-vl" | "cosmos-vl" | "inkling2-vl" | "step5-vl" | "dots-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl"
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "minicpm-ocr" | "glm-vl" | "ling-vl" | "intern-vl" | "docling-vl" | "cosmos-vl" | "inkling2-vl" | "step5-vl" | "dots-vl" | "kimi-vl" | "minimax-vl" | "unlimited-vl" | "unlimited2-vl" | "north" | "muse" | "muse-glimmer" | "hy4-vl" | "mistral-vl" | "nemotron-vl"
             | "retrieval-vl" => {
                 return write_seeing_files(dir, base)
             }
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, ling-vl, intern-vl, docling-vl, cosmos-vl, inkling2-vl, step5-vl, dots-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl, retrieval-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, minicpm-ocr, glm-vl, ling-vl, intern-vl, docling-vl, cosmos-vl, inkling2-vl, step5-vl, dots-vl, kimi-vl, minimax-vl, unlimited-vl, unlimited2-vl, north, muse, muse-glimmer, hy4-vl, mistral-vl, nemotron-vl, retrieval-vl), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -7204,6 +7297,51 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
                 "merge_size": tower("spatial_merge_size")?, "image_mean": [0.48145466, 0.4578275, 0.40821073],
                 "image_std": [0.26862954, 0.26130258, 0.27577711], "image_processor_type": "Qwen2VLImageProcessor", "pre_pixel_shuffle": true}}),
         ),
+        // (Kimi-K3's: the engine's own template of the release's encoder, its marks tokens as the release's tokenizer has them, and the settings of the
+        // release's processor whole but the patch's)
+        "kimi-vl" => (
+            crate::chat::KIMI_CHAT,
+            vec![
+                ("<|open|>", 4010),
+                ("<|close|>", 4011),
+                ("<|sep|>", 4012),
+                ("<|end_of_msg|>", 4013),
+                ("<|media_begin|>", 4014),
+                ("<|media_content|>", 4015),
+                ("<|media_end|>", 4016),
+                ("<|media_pad|>", id("media_placeholder_token_id")?),
+            ],
+            json!({"media_proc_cfg": {"in_patch_limit": 65536, "patch_size": tower("patch_size")?, "image_mean": halves, "image_std": halves,
+                "merge_kernel_size": 2, "fixed_output_tokens": null, "patch_limit_on_one_side": 512,
+                "transparent_bg_config": {"pattern": "chessboard", "chessboard_square_size": 8, "chessboard_square_on_top_left": true,
+                    "chessboard_white_value": 255, "chessboard_gray_value": 180},
+                "transparent_bg_fill_stage": "after_resize"}}),
+        ),
+        // (Unlimited OCR's: the messages' texts alone, as its readers write them; its processor's settings are no file's)
+        "unlimited-vl" => (crate::chat::OCR_CHAT, vec![("<image>", id("image_token_id")?)], json!({})),
+        // (the second release's too, its image's token and the marker of a page its sparse attention's config names)
+        "unlimited2-vl" => {
+            let sparse = |k: &str| {
+                let t = c["sparse_attention_config"][k].as_u64().ok_or_else(|| Error(format!("{}: no {k} in its sparse_attention_config", dir.display())))?;
+                Ok::<usize, Error>(t as usize)
+            };
+            (crate::chat::OCR_CHAT, vec![("<image>", sparse("image_token_id")?), ("<PAGE>", sparse("page_token_id")?)], json!({}))
+        }
+        // (MiniMax-M3.1's: its turns' form, and the release's processor's settings, which name no class of processor)
+        "minimax-vl" => (
+            MINIMAX_TURNS,
+            vec![
+                ("]~!b[", 4010),
+                ("]~b]", 4011),
+                ("[e~[", 4012),
+                ("]<]start of image[>[", 4013),
+                ("]<]end of image[>[", 4014),
+                ("]<]image[>[", id("image_token_index")?),
+            ],
+            json!({"process_image_mode": "dynamic_res", "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                "image_std": [0.26862954, 0.26130258, 0.27577711], "size": [672, 672], "patch_size": tower("patch_size")?,
+                "img_token_compression_config": c["img_token_compression_config"], "add_start_end_special_tokens": true}),
+        ),
         // (Granite Docling's: the release's template and its page processor's settings, a tile the small tower's; each place of a tile, the marks around
         // it and two newlines a token each, as the release's tokenizer has them)
         "docling-vl" => {
@@ -7287,6 +7425,9 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
     io(std::fs::write(dir.join("processor_config.json"), pc.to_string()))
 }
 
+/// MiniMax-M3.1's turns as its release's template writes them, without its system prompt's text, its thinking and its tools: what a small model's chat needs.
+const MINIMAX_TURNS: &str = "]~!b[{% for m in messages %}]~b]{{ 'ai' if m['role'] == 'assistant' else m['role'] }}\n{{ m['content'] }}[e~[\n{% endfor %}{% if add_generation_prompt %}]~b]ai\n{% endif %}";
+
 /// The chat template `logitsmodel --servable` writes for a case whose family's own is not made: each message's text on a line.
 const SERVED_PLAIN: &str = "{% for message in messages %}{{ message['content'] }}\n{% endfor %}";
 
@@ -7358,8 +7499,8 @@ pub fn write_serving_files_at(dir: &Path, template: &str, extra: &[(&str, usize)
     let vocab: serde_json::Map<String, Value> = tokens.iter().map(|(i, n, _)| (n.clone(), json!(i))).collect();
     let added: Vec<Value> = tokens
         .iter()
-        // (special tokens as `<|...|>`, and Mistral's as `[IMG]`; two newlines where a model's text has them as one token)
-        .filter(|(i, n, _)| *i > 0 && (n.starts_with('<') || n.starts_with('[') || n == "\n\n") && n.len() > 1)
+        // (special tokens as `<|...|>`, Mistral's as `[IMG]` and MiniMax's as `]~b]`; two newlines where a model's text has them as one token)
+        .filter(|(i, n, _)| *i > 0 && (n.starts_with(['<', '[', ']']) || n == "\n\n") && n.len() > 1)
         .map(|(i, n, special)| json!({"id": i, "content": n, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special}))
         .collect();
     let tok = json!({"version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": null,
@@ -10965,6 +11106,10 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "inkling2-vl" => inkling2_vl_random(dir),
         "step5-vl" => step5_vl_random(dir),
         "dots-vl" => dots_vl_random(dir),
+        "kimi-vl" => kimi_vl_random(dir),
+        "minimax-vl" => minimax_vl_random(dir),
+        "unlimited-vl" => unlimited_vl_random(dir),
+        "unlimited2-vl" => unlimited2_vl_random(dir),
         "qwen35moe" => qwen35moe_random(dir),
         "qwen35moe-st" => qwen35moe_stacked(dir, None),
         "dense" => dense_random(dir),

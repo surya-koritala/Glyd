@@ -220,12 +220,15 @@ fn granite_dense_releases_are_sized_as_their_text_models() {
     }
 }
 
+/// The beginnings of the names of Unlimited OCR's encoders', projector's and laid-out lines' tensors.
+const UNLIMITED_TOWERS: [&str; 5] = ["model.sam_model.", "model.vision_model.", "model.projector.", "model.image_newline", "model.view_seperator"];
+
 /// Unlimited OCR as released, by its recorded header: a family of described layers sized as its text model from its description, 6.67 GB of files
 /// (the release's second copy of its one shard is not in the header's table) of which 5.87 GB are its text model (the SAM and CLIP encoders, the
-/// projector and the two vectors held at no level); its weights at penguin, kestrel, linnet and wren 3.96, 2.40, 2.03 and 1.66 GB; no state; a
+/// projector and the two vectors, 0.80 GB, are read for each image and held at no level); its weights at penguin, kestrel, linnet and wren 3.96, 2.40, 2.03 and 1.66 GB; no state; a
 /// token's keys and values 12 layers of 10 heads of 128 in bf16 (61,440 bytes), every layer's ring the whole context's (its window keeps the
-/// prompt), and no 12-bit pages (its attention reads a mask a row, on the warp kernels); `fit` plans it at penguin over its 32,768 positions on
-/// every preset GPU.
+/// prompt), and no 12-bit pages (its attention reads a mask a row, on the warp kernels); `fit` plans it at penguin on every preset GPU, over its
+/// 32,768 positions, 31,249 on the 8 GB laptop card, which keeps room for an image's crops through the encoders.
 #[test]
 fn unlimited_ocr_is_sized_as_its_text_model() {
     use crate::weights::Layout;
@@ -233,8 +236,12 @@ fn unlimited_ocr_is_sized_as_its_text_model() {
     let (text, table) = recorded_release(name);
     assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
     let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+    // (the text model's, which a level sizes; the encoders' and the projector's are read for each image and held on no GPU)
     let names = d.names();
-    let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
+    let seen = |n: &str| UNLIMITED_TOWERS.iter().any(|t| n.starts_with(t));
+    let of = |tower: bool| -> u64 { table.rows.iter().filter(|r| names.contains(&r.name) && seen(&r.name) == tower).map(|r| r.bytes).sum() };
+    let read = of(false);
+    assert_eq!(of(true), 801_540_096);
     let mut weights = Vec::new();
     for l in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
         let lv = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
@@ -259,15 +266,16 @@ fn unlimited_ocr_is_sized_as_its_text_model() {
         .collect();
     let penguin = 3_962_497_536;
     assert_eq!((table.total_bytes(), read, weights), (6_672_212_480, 5_869_468_160, vec![penguin, 2_396_580_278, 2_029_855_158, 1_663_130_038]));
-    assert_eq!(fits, vec![("penguin".to_string(), 32_768, penguin); 5]);
+    let most = |m: &str| if m == "rtx4060-laptop" { 31_249 } else { 32_768 };
+    assert_eq!(fits, machines.iter().map(|m| ("penguin".to_string(), most(m), penguin)).collect::<Vec<_>>());
 }
 
 /// Unlimited OCR's second release, by its recorded header: a family of described layers sized as its text model from its description (the
-/// encoders, the projector, the two vectors and the earlier indexer's tensors held at no level); no state; a token's keys and values 12 layers of
+/// encoders, the projector and the two vectors are read for each image, and with the earlier indexer's tensors held at no level); no state; a token's keys and values 12 layers of
 /// 10 heads of 128 in bf16 and, a layer, its router's key in fp32 and its share of a block's summary (128 fp32 over the block's last 16 positions:
 /// 5,664 bytes a layer, 67,968 in all), every ring the whole context's, and no 12-bit pages (its attention reads a mask a row and a bias a block,
 /// on the warp kernels); 6.69 GB of files of which 5.88 GB are its text model, its weights at penguin, kestrel, linnet and wren 3.97, 2.40, 2.04
-/// and 1.67 GB; `fit` plans it at penguin on every preset GPU, over 32,768 positions, 30,052 on the 8 GB laptop card.
+/// and 1.67 GB; `fit` plans it at penguin on every preset GPU, over 32,768 positions, 28,132 on the 8 GB laptop card.
 #[test]
 fn unlimited_ocr_2_is_sized_with_its_dash_router() {
     use crate::weights::Layout;
@@ -275,8 +283,12 @@ fn unlimited_ocr_2_is_sized_with_its_dash_router() {
     let (text, table) = recorded_release(name);
     assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
     let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+    // (the text model's, which a level sizes; the encoders' and the projector's are read for each image and held on no GPU)
     let names = d.names();
-    let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
+    let seen = |n: &str| UNLIMITED_TOWERS.iter().any(|t| n.starts_with(t));
+    let of = |tower: bool| -> u64 { table.rows.iter().filter(|r| names.contains(&r.name) && seen(&r.name) == tower).map(|r| r.bytes).sum() };
+    let read = of(false);
+    assert_eq!(of(true), 801_540_096);
     let mut weights = Vec::new();
     for l in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4] {
         let lv = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap_or_else(|e| panic!("{l:?}: {e:?}"));
@@ -304,8 +316,8 @@ fn unlimited_ocr_2_is_sized_with_its_dash_router() {
         .collect();
     let penguin = 3_970_371_072;
     assert_eq!((table.total_bytes(), read, weights), (6_687_958_536, 5_877_341_696, vec![penguin, 2_404_453_814, 2_037_728_694, 1_671_003_574]));
-    // (an 8 GB card holds 30,052 positions of it beside the weights; the others the planner's 32,768)
-    let most = |m: &str| if m == "rtx4060-laptop" { 30_052 } else { 32_768 };
+    // (an 8 GB card holds 28,132 positions of it beside the weights and the room an image's crops take; the others the planner's 32,768)
+    let most = |m: &str| if m == "rtx4060-laptop" { 28_132 } else { 32_768 };
     assert_eq!(fits, machines.iter().map(|m| ("penguin".to_string(), most(m), penguin)).collect::<Vec<_>>());
 }
 
@@ -647,7 +659,7 @@ fn a_described_family_is_sized_from_its_description() {
         }
         let penguin = plan.options.iter().find(|o| o.level == "penguin").unwrap();
         assert!(
-            want == Some("penguin") || penguin.load.is_none() && penguin.why.as_deref().is_some_and(|w| w.contains("takes about 538.6 GiB of GPU memory")),
+            want == Some("penguin") || penguin.load.is_none() && penguin.why.as_deref().is_some_and(|w| w.contains("takes about 539.3 GiB of GPU memory")),
             "{penguin:?}"
         );
         assert!(plan.options.iter().all(|o| o.why.as_deref().is_none_or(|w| !w.contains("stored") && !w.contains("F32"))), "{machine}: {plan:?}");

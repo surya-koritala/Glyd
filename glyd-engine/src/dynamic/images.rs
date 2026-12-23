@@ -17,6 +17,7 @@
 use super::{Dyn, ModelDesc, Op, Part, Slot};
 use crate::dev::{copy_h2d_async, Buf};
 use crate::ffi::{err, Error, Result};
+use crate::vision::walk::Walk;
 use crate::vision::{Image, Prep, Tower};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -33,6 +34,9 @@ pub struct Images {
     mrope: bool,
     /// The sections of the rotary for the kernels (`mrope_axes`): the position (0 t, 1 h, 2 w) each angle turns by.
     axes: u64,
+    /// The images are pages (`kinds::ImagePositions::Pages`): the token before each and the number a rotary folds the page by; a row's positions are then
+    /// its sequence's walk's (`vision::walk`).
+    paged: Option<(u32, usize)>,
     /// The mean-pooled indexer's pools' tokens (1: no such indexer): a pool's key turns by its first token's position.
     block: usize,
     /// The pass's rows' positions and their pools' first tokens' ([rows, 6] i32), and the rows it holds.
@@ -75,6 +79,8 @@ pub(super) struct Deep {
 struct SeqImages {
     pos: Vec<[i32; 3]>,
     next: i32,
+    /// The walk of a sequence of pages (`Images::paged`).
+    walk: Option<Walk>,
     images: Vec<Seen>,
 }
 
@@ -113,6 +119,10 @@ impl AnyTower {
 /// set before a model is loaded.
 pub static MAX_PIXELS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
+/// The map's bit under its top one: two runs, a row's place within its page for the angles below the low 16 bits and its page for those from there on
+/// (kernels/attn.cu `mrope_ax`; `vision::walk`).
+const PAGED: u64 = 1 << 62;
+
 /// The map's top bit: the sections alternate (`kinds::Rope::alternate`, Ling 3's), its low 16 bits then the angles that turn by a row or a column.
 const ALTERNATE: u64 = 1 << 63;
 
@@ -144,6 +154,27 @@ fn mrope_axes(k: &crate::runtime::describe::Described, d: &ModelDesc, label: &st
     let map = sections_map(rope);
     debug_assert!((0..pairs).all(|i| rope.mrope_axis(i) == mrope_ax(map, i)));
     Ok(map)
+}
+
+/// The map of a rotary of a place within a page and a page (`kinds::PageAxis`), and the number the page is folded by, for a model whose images are pages:
+/// every attention DASH's, of one rotary and one page axis; else refused in words.
+fn page_axes(k: &crate::runtime::describe::Described, d: &ModelDesc, label: &str) -> Result<(u64, usize)> {
+    use crate::runtime::kinds::{Body, IndexForm, Mixer};
+    let attns = k.desc.blocks.iter().filter_map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { Some(a) } else { None });
+    let axes: Vec<_> = attns
+        .map(|a| match (&a.rope, a.indexer.as_ref().map(|ix| &ix.form)) {
+            (Some(r), Some(IndexForm::Dash(x))) => Some((r.freqs, r.dim / 2, x.pages)),
+            _ => None,
+        })
+        .collect();
+    match axes.first().copied().flatten() {
+        Some(one @ (turned, pairs, pages))
+            if axes.iter().all(|x| *x == Some(one)) && pairs <= 0xffff && d.ropes.iter().all(|r| r.pairs == pairs) && turned + pages.pairs == pairs =>
+        {
+            Ok((PAGED | turned as u64, pages.modulo))
+        }
+        _ => err(format!("{label}: images that are pages beside attentions that are not all DASH's of one rotary with a page's axis")),
+    }
 }
 
 /// The map of `rope`'s sections (`mrope_axes`): the limits that give each angle's position as `kinds::Rope::mrope_axis` does.
@@ -241,7 +272,12 @@ impl Images {
         // (a tower of stages: its rows at their places in the sequence, no row turned otherwise than the text's; or at canvas positions of the text's
         // M-RoPE, MiniCPM-V 4.7's)
         if let (Some(t), Some(roles)) = (k.tower.as_ref(), k.vision.as_ref()) {
+            let paged = match t.splice.positions {
+                crate::runtime::kinds::ImagePositions::Pages { marker } => Some((marker, page_axes(k, d, &label)?)),
+                _ => None,
+            };
             let (mrope, axes) = match t.splice.positions {
+                crate::runtime::kinds::ImagePositions::Pages { .. } => (true, paged.map_or(0, |(_, (axes, _))| axes)),
                 crate::runtime::kinds::ImagePositions::Sequence | crate::runtime::kinds::ImagePositions::Lines => (false, 0),
                 crate::runtime::kinds::ImagePositions::Canvas | crate::runtime::kinds::ImagePositions::Rows | crate::runtime::kinds::ImagePositions::Grid => {
                     (true, mrope_axes(k, d, &label)?)
@@ -280,6 +316,7 @@ impl Images {
                 prep,
                 mrope,
                 axes,
+                paged: paged.map(|(marker, (_, modulo))| (marker, modulo)),
                 block: 1,
                 rpos: Buf::zeroed(rows * 24)?,
                 rows,
@@ -318,6 +355,7 @@ impl Images {
             prep,
             mrope: true,
             axes,
+            paged: None,
             block: blocks.first().copied().unwrap_or(1),
             rpos: Buf::zeroed(rows.max(1) * 24)?,
             rows: rows.max(1),
@@ -344,14 +382,10 @@ impl Images {
             return err("this model reads no audio (its description has no audio tower this engine runs)");
         }
         let grids: Vec<(usize, usize)> = images.iter().filter(|i| i.clip.is_none()).map(|i| i.grid()).collect();
-        // (each run of the image token: an image's place, or a crop's of an image of slices; of the audio token: a clip's; each as long as its rows)
-        let media = |x: u32| x == t || Some(x) == heard;
-        let found: Vec<(usize, usize, u32)> = (0..prompt.len())
-            .filter(|&i| media(prompt[i]) && (i == 0 || prompt[i - 1] != prompt[i]))
-            .map(|at| (at, prompt[at..].iter().take_while(|&&x| x == prompt[at]).count(), prompt[at]))
-            .collect();
+        // (the image token's places, an image's or a crop's of an image of slices, and the audio token's, a clip's; each as long as its rows)
         let wanted: Vec<(usize, u32)> =
             images.iter().flat_map(|i| i.runs().into_iter().map(|n| (n, if i.clip.is_some() { heard.unwrap_or(t) } else { t }))).collect();
+        let found = crate::vision::places_of(prompt, |x| x == t || Some(x) == heard, &wanted);
         if found.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>() != wanted {
             return err(format!(
                 "{} images and clips of {:?} tokens and places of {:?} tokens for them in the prompt",
@@ -361,7 +395,8 @@ impl Images {
             ));
         }
         let found: Vec<(usize, usize)> = found.into_iter().map(|r| (r.0, r.1)).collect();
-        let (pos, next) = match (self.mrope, &self.prep.slices) {
+        let walk = self.paged.map(|(marker, modulo)| Walk::new(prompt, t, marker, modulo)).transpose()?;
+        let (pos, next) = match (self.mrope && walk.is_none(), &self.prep.slices) {
             (true, Some((s, _))) => {
                 let crops: Vec<(usize, usize)> = images.iter().flat_map(|i| i.slices.as_ref().map(|g| g.crops.clone()).unwrap_or_default()).collect();
                 let (pos, next) = crate::vision::canvas_positions(prompt, t, s, &crops)?;
@@ -372,8 +407,21 @@ impl Images {
         };
         let mut runs = found.into_iter();
         let images = images.iter().map(|img| Seen { runs: runs.by_ref().take(img.runs().len()).collect(), img: img.clone(), rows: None }).collect();
-        self.seqs.insert(slot, SeqImages { pos, next, images });
+        self.seqs.insert(slot, SeqImages { pos, next, walk, images });
         Ok(())
+    }
+
+    /// `tokens` of the sequence in `slot` about to run from position `at` on: a sequence of pages reads them, each marker the reply writes turning its page.
+    pub(super) fn told(&mut self, slot: usize, at: usize, tokens: &[u32]) -> Result<()> {
+        match self.seqs.get_mut(&slot).and_then(|s| s.walk.as_mut()) {
+            Some(w) => w.told(at, tokens),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the images are pages: a row's positions then follow from its token, which is told before the pass that runs it (`Images::told`).
+    pub(super) fn reads_pages(&self) -> bool {
+        self.paged.is_some()
     }
 
     /// The route of a page whose rows a router picks the tokens of (`tower::Stages::look`), before its place in the prompt is made; any other image is
@@ -439,12 +487,25 @@ impl Dyn {
                 continue;
             }
             let p = p as usize;
+            if v.paged.is_some() {
+                let row = match v.seqs.get(&slot).and_then(|s| s.walk.as_ref()) {
+                    Some(k) => k.row(p).ok_or_else(|| Error(format!("a row at {p} of a sequence of pages whose token was not told")))?,
+                    None => Walk::text(p),
+                };
+                w.extend(row);
+                continue;
+            }
             let (own, first) = (v.at(slot, p), v.at(slot, p - p % v.block));
             w.extend(own.iter().chain(&first));
         }
         // SAFETY: the buffer holds `v.rows` rows of 6 (checked above); the pageable vector is copied before the call returns, and the copy is ordered before the
         // pass's work on the stream (and after the passes before it, which read the buffer).
         unsafe { copy_h2d_async(v.rpos.ptr, w.as_ptr() as *const _, w.len() * 4, self.dev.stream) }
+    }
+
+    /// `tokens` of the sequence in `slot` about to run from position `at` on (`Images::told`).
+    pub(super) fn pages_told(&mut self, slot: usize, at: usize, tokens: &[u32]) -> Result<()> {
+        self.vis.as_mut().map_or(Ok(()), |v| v.told(slot, at, tokens))
     }
 
     /// The rotary positions the kernels of part `p` read for the operation running now (the rows of the sequence it runs on in a pass of several), and the angles'
