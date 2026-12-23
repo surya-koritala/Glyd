@@ -729,7 +729,7 @@ const fn gguf(family: &'static str, reads: &'static [&'static str], refused: &'s
 
 /// The GGUF column, in README.md's order.
 pub static GGUF: [GgufForms; 38] = [
-    gguf("Gemma", &["gemma4"], &[]),
+    gguf("Gemma", &["gemma4", "gemma-embedding2"], &[]),
     gguf("Qwen", &["qwen3", "qwen35", "qwen35moe", "qwen4exp"], &[]),
     gguf("Llama", &["llama"], &[]),
     gguf("Mistral", &["llama"], &["mistral-large4"]),

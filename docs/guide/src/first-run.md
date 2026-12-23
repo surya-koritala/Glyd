@@ -82,7 +82,7 @@ form mapped (such a file is refused as an architecture of no family).
 
 | Family | GGUF architectures |
 | :--- | :--- |
-| Gemma | read: `gemma4` |
+| Gemma | read: `gemma4`, `gemma-embedding2` |
 | Qwen | read: `qwen3`, `qwen35`, `qwen35moe`, `qwen4exp` |
 | Llama | read: `llama` |
 | Mistral | read: `llama`; refused: `mistral-large4` |

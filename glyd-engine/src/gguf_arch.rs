@@ -38,6 +38,8 @@ pub enum Get {
     Less(&'static str, &'static str),
     /// `a` over `b`, two counts (a value head's width from the heads' total).
     Div(&'static str, &'static str),
+    /// Half of a count (a window the release says as its reach on either side of a token and the converter writes whole); an odd one is refused.
+    Half(&'static str),
     /// `a` over `b` as a fraction (the rotated share of a head: `rope.dimension_count` over `attention.key_length`).
     Ratio(&'static str, &'static str),
     /// A count, or a list of one a layer: its first (the feed-forward width of a family that writes a list where some layers are wider).
@@ -324,6 +326,9 @@ const GRANITE_SCALES: Keys = &[
 /// Granite Swash's attention sinks, one a head.
 const GRANITE_SINKS: Names = &[("blk.{L}.attn_sinks.weight", "model.layers.{L}.self_attn.sinks", &[])];
 
+/// The poolings of an embedding model by llama.cpp's numbers of them (0, no pooling, and 4, a reranker's head, have no name here: refused).
+pub(crate) const POOLING: &[(u64, &str)] = &[(1, "mean"), (2, "cls"), (3, "lasttoken")];
+
 /// The experts' gating functions by llama.cpp's numbers of them.
 pub(crate) const GATING: &[(u64, &str)] = &[(1, "softmax"), (2, "sigmoid")];
 
@@ -596,6 +601,47 @@ pub const ROWS: &[Row] = &[
         splits: &[],
         tensors: &[&[("rope_freqs.weight", "", &[])]],
         refuse: &[("blk.{L}.ffn_gate_inp.weight", "Gemma 4's mixture of experts (26B-A4B), which the engine does not run")],
+        ints: &[],
+        floats: &[],
+        merged: "",
+    },
+    // EmbeddingGemma 2's text encoder: the release's tensors, nothing changed, its projection after the final norm under the name of a head; its sliding
+    // window written whole, where the release says its reach on either side. The file says the pooling and holds no prompts of the release's.
+    Row {
+        archs: &["gemma-embedding2"],
+        when: None,
+        family: "EmbeddingGemma 2",
+        architecture: "EmbeddingGemma2Model",
+        model_type: "embedding_gemma2_text",
+        keys: &[&[
+            ("num_key_value_heads", Get::At("attention.head_count_kv", "attention.sliding_window_pattern", true)),
+            ("num_global_key_value_heads", Get::At("attention.head_count_kv", "attention.sliding_window_pattern", false)),
+            ("head_dim", Get::U("attention.key_length_swa")),
+            ("global_head_dim", Get::U("attention.key_length")),
+            ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+            ("sliding_window", Get::Half("attention.sliding_window")),
+            ("num_kv_shared_layers", Get::Uo("attention.shared_kv_layers")),
+            ("hidden_size_per_layer_input", Get::U("embedding_length_per_layer_input")),
+            ("embedding_dim", Get::U("embedding_length_out")),
+            ("pooling", Get::Named("pooling_type", POOLING)),
+            ("tie_word_embeddings", Get::Lit("true")),
+            ("hidden_activation", Get::Lit("\"gelu_pytorch_tanh\"")),
+            ("attention_bias", Get::Lit("false")),
+            ("rope_parameters.sliding_attention.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.sliding_attention.rope_theta", Get::F("rope.freq_base_swa")),
+            ("rope_parameters.full_attention.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.full_attention.rope_theta", Get::F("rope.freq_base")),
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("output.weight", "language_model.embedding_projection.weight", &[]),
+            ("per_layer_model_proj.weight", "language_model.ple.per_layer_model_projection.weight", &[]),
+            ("per_layer_proj_norm.weight", "language_model.ple.per_layer_projection_norm.weight", &[]),
+            ("blk.{L}.inp_gate.weight", "language_model.layers.{L}.ple_block.per_layer_input_gate.weight", &[]),
+            ("blk.{L}.proj.weight", "language_model.layers.{L}.ple_block.per_layer_projection.weight", &[]),
+            ("blk.{L}.post_norm.weight", "language_model.layers.{L}.ple_block.post_per_layer_input_norm.weight", &[]),
+        ]],
+        refuse: &[],
         ints: &[],
         floats: &[],
         merged: "",
@@ -1957,6 +2003,10 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     }
                     Some(Value::from(x / y))
                 }
+                Get::Half(k) => match need(k)? {
+                    x if x % 2 == 0 => Some(Value::from(x / 2)),
+                    x => return Err(Refusal::new(format!("{arch}.{k} {x} is not twice a whole number"), "")),
+                },
                 Get::Ratio(a, b) => match (u(a)?, u(b)?) {
                     (Some(x), Some(y)) if y > 0 => Some(number(x as f64 / y as f64)?),
                     _ => None,
@@ -3524,6 +3574,9 @@ mod tests {
                             m.insert(k.into(), Meta::Str(a.iter().map(of).collect()));
                         }
                     }
+                    (Get::Half(k), 0) => {
+                        m.insert(k.into(), Meta::U32(v.and_then(Value::as_u64).unwrap() as u32 * 2));
+                    }
                     (Get::OneBased(k), 0) => {
                         if let Some(a) = v.and_then(Value::as_array) {
                             m.insert(k.into(), Meta::Ints(a.iter().map(|x| x.as_i64().unwrap() as i32 - 1).collect()));
@@ -4493,6 +4546,52 @@ mod tests {
         let was = runtime_config("gemma4_model");
         assert_eq!(text(&crate::runtime::describe::describe(&cfg).unwrap()), text(&crate::runtime::describe::describe(&was).unwrap()));
         round_trip("gemma4", cfg, &[], &[], false);
+    }
+
+    /// EmbeddingGemma 2's text encoder, a small random one: the config the file's metadata makes describes as the release's wrapper does, and its tensors
+    /// are the release's, the projection after the final norm among them (which the description leaves to the embedding path).
+    #[test]
+    fn an_embeddinggemma2_gguf_is_its_release() {
+        let text_config = serde_json::json!({"model_type": "embedding_gemma2_text", "hidden_size": 64, "num_hidden_layers": 3, "num_attention_heads": 2,
+            "num_key_value_heads": 2, "head_dim": 32, "per_layer_config": {"2": {"head_dim": 64, "num_key_value_heads": 1}}, "intermediate_size": 64,
+            "vocab_size": 256, "rms_norm_eps": 1e-6, "sliding_window": 512, "layer_types": ["sliding_attention", "sliding_attention", "full_attention"],
+            "hidden_size_per_layer_input": 16, "embedding_dim": 48, "max_position_embeddings": 4096, "hidden_activation": "gelu_pytorch_tanh",
+            "attention_bias": false, "rope_parameters": {"sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+            "full_attention": {"rope_theta": 1000000.0, "rope_type": "default"}}});
+        let release = serde_json::json!({"architectures": ["EmbeddingGemma2Model"], "model_type": "embedding_gemma2", "text_config": text_config});
+        // (the text model's config alone, with the global layers' heads under the keys the file gives and the pooling, which the release says in a file of its own)
+        let mut cfg = text_config.clone();
+        let per = cfg.as_object_mut().unwrap().remove("per_layer_config").unwrap();
+        cfg["global_head_dim"] = per["2"]["head_dim"].clone();
+        cfg["num_global_key_value_heads"] = per["2"]["num_key_value_heads"].clone();
+        cfg["architectures"] = serde_json::json!(["EmbeddingGemma2Model"]);
+        cfg["pooling"] = "mean".into();
+        assert_eq!(text(&crate::runtime::describe::describe(&cfg).unwrap()), text(&crate::runtime::describe::describe(&release).unwrap()));
+        round_trip("gemma-embedding2", cfg, &[], &[], false);
+    }
+
+    /// ggml-org's EmbeddingGemma 2 GGUF, its header recorded: the release's text encoder as `google/embeddinggemma-2`'s config describes it, its pooling
+    /// and its projection's width from the file, and its projection under the release's name at the release's shape.
+    #[test]
+    fn the_released_embeddinggemma2_gguf_is_its_release() {
+        let (g, record) = recorded_gguf_with("embeddinggemma-2-BF16");
+        let (row, mine, outs) = crate::gguf::read(&g, &|t| Gguf::recorded_values(&record, &t.name)).unwrap_or_else(|e| panic!("{}", e.what));
+        assert_eq!((row.family, row.merged), ("EmbeddingGemma 2", ""));
+        for (k, v) in [("sliding_window", 512), ("embedding_dim", 768), ("hidden_size_per_layer_input", 512), ("num_kv_shared_layers", 0)] {
+            assert_eq!(mine[k], v, "{k}");
+        }
+        assert_eq!((&mine["pooling"], &mine["model_type"]), (&Value::from("mean"), &Value::from("embedding_gemma2_text")));
+        let d = crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{}", e.msg));
+        let table = crate::sizes::Table::from_gguf(&outs);
+        let shapes: BTreeMap<&str, &Vec<u64>> = table.rows.iter().map(|r| (r.name.as_str(), &r.shape)).collect();
+        assert_eq!(shapes.get("language_model.embedding_projection.weight"), Some(&&vec![768, 512]));
+        // (every tensor the description reads is in the file at its shape, and nothing else but the projection)
+        let read: std::collections::BTreeSet<String> = d.names().into_iter().collect();
+        for n in &read {
+            let want: Vec<u64> = d.shapes[n].iter().map(|&x| x as u64).collect();
+            assert_eq!(shapes.get(n.as_str()), Some(&&want), "{n}");
+        }
+        assert_eq!(shapes.len(), read.len() + 1);
     }
 
     /// The Qwen3.5 layout's configs as the release's text models have them: the M-RoPE sections, which the converter writes whether a config gives them or
