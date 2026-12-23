@@ -1,0 +1,15 @@
+one: the coarse route, 64 rows of 1024 in 4 sets
+  the main rows: engine vs class in f32: largest difference 2.77e-02 of the largest, cosine smallest 0.996754 mean 0.999767; class bf16 vs f32: largest difference 1.99e-02 of the largest, cosine smallest 0.998435 mean 0.999883
+  tap 0: engine vs class in f32: largest difference 0.00e+00 of the largest, cosine smallest 1.000000 mean 1.000000; class bf16 vs f32: largest difference 0.00e+00 of the largest, cosine smallest 1.000000 mean 1.000000
+  tap 1: engine vs class in f32: largest difference 0.00e+00 of the largest, cosine smallest 1.000000 mean 1.000000; class bf16 vs f32: largest difference 0.00e+00 of the largest, cosine smallest 1.000000 mean 1.000000
+  tap 2: engine vs class in f32: largest difference 6.49e-02 of the largest, cosine smallest 0.923677 mean 0.997733; class bf16 vs f32: largest difference 4.04e-02 of the largest, cosine smallest 0.993412 mean 0.999373
+tall: the coarse route, 256 rows of 1024 in 4 sets
+  the main rows: engine vs class in f32: largest difference 1.97e-02 of the largest, cosine smallest 0.996563 mean 0.999790; class bf16 vs f32: largest difference 2.24e-02 of the largest, cosine smallest 0.997250 mean 0.999808
+  tap 0: engine vs class in f32: largest difference 8.73e-07 of the largest, cosine smallest 1.000000 mean 1.000000; class bf16 vs f32: largest difference 8.73e-07 of the largest, cosine smallest 1.000000 mean 1.000000
+  tap 1: engine vs class in f32: largest difference 1.15e-01 of the largest, cosine smallest 0.795168 mean 0.998399; class bf16 vs f32: largest difference 1.17e-01 of the largest, cosine smallest 0.788080 mean 0.998344
+  tap 2: engine vs class in f32: largest difference 7.11e-03 of the largest, cosine smallest 0.748208 mean 0.998334; class bf16 vs f32: largest difference 9.39e-03 of the largest, cosine smallest 0.836339 mean 0.998598
+dense2: the fine route, 3328 rows of 1024 in 4 sets
+  the main rows: engine vs class in f32: largest difference 1.37e-01 of the largest, cosine smallest 0.747208 mean 0.998900; class bf16 vs f32: largest difference 1.10e-01 of the largest, cosine smallest 0.805137 mean 0.998996
+  tap 0: engine vs class in f32: largest difference 1.06e-02 of the largest, cosine smallest 0.994909 mean 0.999978; class bf16 vs f32: largest difference 3.87e-03 of the largest, cosine smallest 0.997549 mean 0.999985
+  tap 1: engine vs class in f32: largest difference 1.02e-01 of the largest, cosine smallest 0.769857 mean 0.999799; class bf16 vs f32: largest difference 3.89e-02 of the largest, cosine smallest 0.922706 mean 0.999838
+  tap 2: engine vs class in f32: largest difference 3.70e-03 of the largest, cosine smallest 0.636228 mean 0.999835; class bf16 vs f32: largest difference 2.24e-03 of the largest, cosine smallest 0.932511 mean 0.999937

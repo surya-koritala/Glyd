@@ -9,7 +9,7 @@
 //! places in the sequence (`kinds::ImagePositions::Sequence`, LFM3-VL's) is staged the same way and turns no row otherwise than the text's own; one whose
 //! rows take canvas positions (`kinds::ImagePositions::Canvas`, MiniCPM-V 4.7's) turns its rows by them (`vision::canvas_positions`), each image's rows
 //! written over the runs of its crops' tokens in order, the marks between them the text's. A Qwen-VL tower with deepstack mergers (`VisionDesc::deep`,
-//! North's) gives its rows in sets, as Granite Vision's window projectors do (`Deep`): the image's tokens' embeddings zero, the merger's set added before
+//! North's) gives its rows in sets, as Granite Vision's window projectors and Granite Docling's connector do (`Deep`): the image's tokens' embeddings zero, the merger's set added before
 //! the first layer and each merger's before the layer its set says (`Op::Deep`). A model with an audio tower beside its vision tower (`kinds::AudioDesc`,
 //! Muse Spark's: src/audio.rs) reads clips the same way: a clip is a media item of the sequence (`vision::Image::clip`), its place a run of the audio
 //! token, its rows the audio tower's, at their places in the sequence.
@@ -47,7 +47,7 @@ pub struct Images {
     pub next: Vec<Arc<Image>>,
     /// A check's: every row turned at its own position, the M-RoPE positions off (`Dyn::plain_positions`).
     plain: std::cell::Cell<bool>,
-    /// The rows a tower of window projectors adds before layers of the text model (`kinds::Windows`, `Op::Deep`): None where an image's rows are
+    /// The rows a tower adds before layers of the text model (`kinds::TowerDesc::set_layers`, `Op::Deep`): None where an image's rows are
     /// written over its tokens' embeddings.
     pub(super) deep: Option<Deep>,
     /// The audio tower of a model that reads clips too, where this engine runs it: None where the model reads images alone.
@@ -243,7 +243,9 @@ impl Images {
         if let (Some(t), Some(roles)) = (k.tower.as_ref(), k.vision.as_ref()) {
             let (mrope, axes) = match t.splice.positions {
                 crate::runtime::kinds::ImagePositions::Sequence | crate::runtime::kinds::ImagePositions::Lines => (false, 0),
-                crate::runtime::kinds::ImagePositions::Canvas | crate::runtime::kinds::ImagePositions::Rows => (true, mrope_axes(k, d, &label)?),
+                crate::runtime::kinds::ImagePositions::Canvas | crate::runtime::kinds::ImagePositions::Rows | crate::runtime::kinds::ImagePositions::Grid => {
+                    (true, mrope_axes(k, d, &label)?)
+                }
             };
             if t.projector.out() != d.hidden {
                 return err(format!("{label}: a vision tower whose rows are {} wide, where the text's are {}", t.projector.out(), d.hidden));
@@ -251,18 +253,20 @@ impl Images {
             crate::tower::takes(t).map_err(|e| e.context(&label))?;
             let prep = Prep::load_stages(dir, t, most)?;
             // (deepstack: every set's operation is among this stage's, so the model is whole on this GPU; its rows' room)
-            let deep = match t.projector.windows() {
+            let deep = match t.set_layers() {
                 None => None,
-                Some(w) => {
+                // (rows that go in before the text's first layer alone, after its embedding's norm: a later stage has none to add)
+                Some(at) if !tower && at.iter().all(|&l| l == 0) => None,
+                Some(at) => {
                     let ops = d.layers.iter().flatten().filter(|op| matches!(op, Op::Deep { .. })).count();
-                    if ops != w.taps.len() || !tower {
+                    if ops != at.len() || !tower {
                         return err(format!(
                             "{label}: its images' rows are added before {} layers of the text model, of which this GPU's part of the model has {ops}: images are read where the model is whole on one GPU",
-                            w.taps.len()
+                            at.len()
                         ));
                     }
                     let cap = rows.max(1);
-                    Some(Deep { sets: w.taps.len(), cap, rows: Buf::zeroed(w.taps.len() * cap * d.hidden * 2)?, flags: Buf::zeroed(cap * 4)?, k: dev.typed()? })
+                    Some(Deep { sets: at.len(), cap, rows: Buf::zeroed(at.len() * cap * d.hidden * 2)?, flags: Buf::zeroed(cap * 4)?, k: dev.typed()? })
                 }
             };
             let tower =
@@ -370,6 +374,20 @@ impl Images {
         let images = images.iter().map(|img| Seen { runs: runs.by_ref().take(img.runs().len()).collect(), img: img.clone(), rows: None }).collect();
         self.seqs.insert(slot, SeqImages { pos, next, images });
         Ok(())
+    }
+
+    /// The route of a page whose rows a router picks the tokens of (`tower::Stages::look`), before its place in the prompt is made; any other image is
+    /// left as it is.
+    pub(super) fn look(&self, dev: &crate::dev::Dev, kern: &crate::kern::Kern, img: &Image) -> Result<()> {
+        match &self.tower {
+            Some(AnyTower::Stages(t)) => t.look(dev, kern, img),
+            _ => Ok(()),
+        }
+    }
+
+    /// The images' rows are written over their tokens' embedding rows alone: no position of their own turns a row, and none goes in after a later layer.
+    pub(super) fn in_place(&self) -> bool {
+        !self.mrope && self.deep.is_none()
     }
 
     /// The sequence in `slot` gone: its images forgotten.
@@ -524,7 +542,11 @@ impl Dyn {
                 }
                 if rows.is_none() {
                     let t0 = std::time::Instant::now();
-                    let r = v.tower.as_ref().ok_or_else(|| Error("an image's rows on a stage with no vision tower".into()))?.run(dev, kern, img)?;
+                    // (a page's, made as its route was picked: `Images::look`)
+                    let r = match img.page.as_ref().and_then(|p| p.kept()) {
+                        Some(r) => r,
+                        None => v.tower.as_ref().ok_or_else(|| Error("an image's rows on a stage with no vision tower".into()))?.run(dev, kern, img)?,
+                    };
                     if r.len() != sets * img.tokens() * hid {
                         return err(format!("the vision tower made {} rows of {hid} for an image of {} tokens in {sets} sets", r.len() / hid, img.tokens()));
                     }

@@ -1,0 +1,24 @@
+== dcserve
+NVIDIA GeForce RTX 4080 SUPER, 672 MiB
+Plan: penguin level, 32768 tokens of context for each of 4 users: 0.6 GiB of weights on the GPU, 3.5 GiB of cache (keys and values in bf16), 1.5 GiB for the engine's work, 0.8 GiB kept free; 6.3 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.7 GiB free.
+Drafting by prompt lookup while one reply runs alone (up to 7 tokens a round, each checked by the model; --no-draft runs without it).
+Ready in 1s: docling on the NVIDIA GeForce RTX 4080 SUPER, 0.5 GiB of weights loaded (the plan counted 0.6 GiB), 32768 tokens of context.
+docling/docling_technical_report_p1.png: prompt 872 tokens (the same); reply 200 tokens, 1404 characters: the first 381 are transformers' f32 reply's (1404), the first 381 its bf16 reply's (1404); bf16 and f32 agree for 1404
+   engine: '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location val'
+   f32:    '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location val'
+dense2.png: prompt 3368 tokens (the same); reply 200 tokens, 1287 characters: the first 204 are transformers' f32 reply's (1309), the first 204 its bf16 reply's (1313); bf16 and f32 agree for 279
+   engine: '<doclang><text><location value="12"/><location value="10"/><location value="89"/><location value="501"/>north energy column price report value token price token column north demand token layer figure of six annual south model page figure of six annual south model page figure of six annual south repo'
+   f32:    '<doclang><text><location value="12"/><location value="10"/><location value="89"/><location value="501"/>north energy column price report value token price token column north demand token layer figure of south annual south model page column north south annual report supply model the model total colum'
+VS rc 0
+== cosserve
+NVIDIA GeForce RTX 4080 SUPER, 672 MiB
+Plan: penguin level, 23056 tokens of context for each of 4 users: 2.5 GiB of weights on the GPU, 9.9 GiB of cache (keys and values in bf16), 1.6 GiB for the engine's work, 0.8 GiB kept free; 14.7 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.7 GiB free.
+Drafting by prompt lookup while one reply runs alone (up to 7 tokens a round, each checked by the model; --no-draft runs without it).
+Ready in 4s: m on the NVIDIA GeForce RTX 4080 SUPER, 2.5 GiB of weights, 23056 tokens of context.
+shapes.png: prompt 219 tokens (the same); reply 105 tokens, 473 characters: the first 324 are transformers' f32 reply's (493), the first 324 its bf16 reply's (493); bf16 and f32 agree for 493
+   engine: "Got it, let's look at the image. There are three shapes: a red circle on the left, a blue square in the middle, and a green triangle on the right. The background is a light color, maybe off-white, and there's a gradient bar at the bottom with gray and white. So the description should mention the sha"
+   f32:    "Got it, let's look at the image. There are three shapes: a red circle on the left, a blue square in the middle, and a green triangle on the right. The background is a light color, maybe off-white, and there's a gradient bar at the bottom with gray and white. So the description should mention the sha"
+photo.jpg: prompt 699 tokens (the same); reply 111 tokens, 511 characters: the first 359 are transformers' f32 reply's (531), the first 359 its bf16 reply's (531); bf16 and f32 agree for 531
+   engine: "Got it, let's look at the image. It shows a landscape with mountains, a body of water reflecting the sky and mountains, green grass in the foreground, and a bright sun in a blue sky with some clouds. So the description should capture the key elements: mountains, water reflection, grass, sky with sun"
+   f32:    "Got it, let's look at the image. It shows a landscape with mountains, a body of water reflecting the sky and mountains, green grass in the foreground, and a bright sun in a blue sky with some clouds. So the description should capture the key elements: mountains, water reflection, grass, sky with sun"
+VS rc 0

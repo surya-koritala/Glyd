@@ -1,0 +1,5 @@
+transformers 5.23.0 Qwen2VLImageProcessorPil, SizeDict(height=None, width=None, longest_edge=1016064, shortest_edge=3136, max_height=None, max_width=None, min_pixels=None, max_pixels=None)
+shapes: RGB (500, 375), grid [[1, 26, 36]], 234 tokens: 550368 of 550368 values the processor's rounded to bf16; largest difference from its f32 values 0.007543
+tall: RGB (300, 900), grid [[1, 64, 22]], 352 tokens: 827904 of 827904 values the processor's rounded to bf16; largest difference from its f32 values 0.007543
+photo: RGB (1024, 683), grid [[1, 48, 74]], 888 tokens: 2088576 of 2088576 values the processor's rounded to bf16; largest difference from its f32 values 0.007543
+one: RGB (500, 500), grid [[1, 36, 36]], 324 tokens: 762048 of 762048 values the processor's rounded to bf16; largest difference from its f32 values 0.007543

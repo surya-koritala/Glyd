@@ -16,7 +16,7 @@ use super::*;
 /// text model it runs: 3,892,547,584 bytes of bf16, its 227 tensors' and no more, the tower and the generator held at no level. Its weights at
 /// penguin, kestrel, linnet and wren: 2.63, 1.59, 1.35 and 1.10 GB; no state; a token's keys and values 28 layers of 8 heads of 128, 114,688 bytes
 /// in bf16 (87,780 in the 12-bit pages). `fit` plans it at penguin, one user over 32,768 tokens (its keys and values 3.76 GB), on the 16 and 24 GB
-/// cards, an L4 and an H100 alike; on a laptop's RTX 4060 of 8 GB at penguin too, over 29,518 tokens.
+/// cards, an L4 and an H100 alike; on a laptop's RTX 4060 of 8 GB at penguin too, over 26,169 tokens (its tower's working memory held beside them).
 /// MiniCPM-V as released, by its recorded headers, is the Qwen3.5 layout's row by its wrapper's model type, sized as the text model it runs: its vision
 /// tower and merger (1.10 GB in the 1B's files, 1.11 GB in the 35B-A3B's) at no level. MiniCPM-V 4.7 1B: 3.11 GB of files, 2.01 GB of bf16 in its text
 /// model; `fit` plans its penguin on the dynamic route, one GPU, over 32,768 tokens on the 16 and 24 GB cards, an L4 and a laptop's RTX 4060 (its
@@ -78,7 +78,8 @@ fn minicpm_v_is_planned_as_its_text_model() {
 /// the computer's memory (wren whole takes about 18.4 GiB; #636). Granite Speech 5.0 2B:
 /// 5.04 GB of files, 3.67 GB of them its text model (the speech encoder, its projector and the encoder's projection onto the vocabulary held at no
 /// level), penguin over its 16,384 positions on every preset GPU. Granite Docling v2 500M and 2B: 1.15 and 5.37 GB of files, 0.77 and 3.47 GB their text
-/// models (the vision encoder, the router, the draft layers and the 2B's copy of its tied head held at no level), penguin over 32,768 tokens everywhere.
+/// models (the vision tower with its connector and router is a tower of stages', read from the save for each page and held on no GPU between pages; the
+/// draft layers and the 2B's copy of its tied head are held at no level), penguin over 32,768 tokens everywhere.
 /// Granite Vision 5.0 4B: 7.99 GB of files, 6.81 GB of them its text model (the SigLIP tower, the newline row and the window projectors are a
 /// tower of stages', read from the save for each image and held on no GPU between images; penguin 4.59 GB, wren 1.93), penguin on every preset
 /// GPU, over 14,068 tokens on the laptop's RTX 4060 (17,321 before the room its tower takes for an image of the most pixels was planned, #996).
@@ -197,7 +198,13 @@ fn granite_dense_releases_are_sized_as_their_text_models() {
         // (a tower of stages' tensors are read for each image and held on no GPU: the text model's are what a level sizes)
         let tower: std::collections::BTreeSet<String> =
             d.vision.iter().flat_map(|v| v.own.iter().chain(v.blocks.iter().flatten())).flat_map(|(_, s)| s.names()).collect();
-        assert_eq!(tower.len(), if name == "granite-vision-5.0-4b" { 708 } else { 0 }, "{name}");
+        let of_tower = match name {
+            "granite-vision-5.0-4b" => 708,
+            "granite-docling-v2-500m" => 250,
+            "granite-docling-v2-2b" => 463,
+            _ => 0,
+        };
+        assert_eq!(tower.len(), of_tower, "{name}");
         let names = d.names();
         let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name) && !tower.contains(&r.name)).map(|r| r.bytes).sum();
         assert_eq!((table.total_bytes(), read), (files, bf16), "{name}");
@@ -352,7 +359,7 @@ fn step5_is_sized_at_its_own_context_with_its_stacks_as_stored() {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
         assert!(plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none(), "{machine}: {plan:?}");
         let why = |level: &str| plan.options.iter().find(|o| o.level == level).and_then(|o| o.why.clone()).unwrap_or_default();
-        assert!(why("penguin").contains("at the penguin level takes about 519.2 GiB of GPU memory at 4096 tokens"), "{machine}: {}", why("penguin"));
+        assert!(why("penguin").contains("at the penguin level takes about 519.9 GiB of GPU memory at 4096 tokens"), "{machine}: {}", why("penguin"));
         assert!(["kestrel", "linnet", "wren"].iter().all(|l| why(l).contains(words)), "{machine}: {plan:?}");
         assert!(!plan.notes.iter().any(|n| n.contains("tokens of context in this release")), "{machine}: {:?}", plan.notes);
     }
@@ -373,9 +380,9 @@ fn step5_is_sized_at_its_own_context_with_its_stacks_as_stored() {
 /// Alpamayo 2 as released, by its recorded headers, is a family of described layers sized as the text model of its vision-language model, its vision tower
 /// and its action expert held at no level. Edge: 5.30 GB of files (0.40 GB of them the action expert), 3.93 GB of bf16 in its text model; its weights at
 /// penguin, kestrel, linnet and wren 2.65, 1.60, 1.36 and 1.11 GB, no state, a token's keys and values 28 layers of 8 heads of 128 (114,688 bytes in bf16,
-/// 87,780 in the 12-bit pages); `fit` plans it at penguin over 32,768 tokens on the 16 and 24 GB cards, an L4 and an H100, over 29,320 on a laptop's RTX
-/// 4060. Super: 71.6 GB of files (4.83 GB the action expert), 65.6 GB of bf16; penguin over 32,768 tokens on an H100, wren on an RTX 4090 (over 15,158
-/// tokens) and an L4 (11,062); an RTX 4080 SUPER and a laptop's RTX 4060 hold no level of it whole (wren takes about 20.3 GiB), and run it at wren with
+/// 87,780 in the 12-bit pages); `fit` plans it at penguin over 32,768 tokens on the 16 and 24 GB cards, an L4 and an H100, over 25,971 on a laptop's RTX
+/// 4060 (its tower's working memory held beside them). Super: 71.6 GB of files (4.83 GB the action expert), 65.6 GB of bf16; penguin over 32,768 tokens on an H100, wren on an RTX 4090 (over 13,773
+/// tokens) and an L4 (9,677); an RTX 4080 SUPER and a laptop's RTX 4060 hold no level of it whole (wren takes about 20.3 GiB), and run it at wren with
 /// its last layers' matrices in the computer's memory (#636).
 #[test]
 fn alpamayo2_is_planned_as_its_text_model() {
@@ -385,7 +392,13 @@ fn alpamayo2_is_planned_as_its_text_model() {
         assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers);
         let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
         let names = d.names();
-        let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
+        // (the text model's; the tower's are read beside, and sized apart)
+        let of = |tower: bool| -> u64 {
+            let seen = |n: &str| n.contains(".visual.") || n.contains(".projector.");
+            table.rows.iter().filter(|r| names.contains(&r.name) && seen(&r.name) == tower).map(|r| r.bytes).sum()
+        };
+        let read = of(false);
+        assert_eq!(of(true), if name == "Alpamayo2-Edge" { 978_685_408 } else { 1_190_533_600 }, "{name}: the tower");
         let expert: u64 = table.rows.iter().filter(|r| r.name.starts_with("expert.")).map(|r| r.bytes).sum();
         (text, table.total_bytes(), read, expert)
     };
@@ -416,13 +429,13 @@ fn alpamayo2_is_planned_as_its_text_model() {
         by_level,
         [(2_650_194_660, read, 0, per, 28), (1_602_478_496, read, 0, per, 28), (1_357_111_712, read, 0, per, 28), (1_111_744_928, read, 0, per, 28)]
     );
-    for (machine, context) in [("rtx4080s", 32_768), ("rtx4090", 32_768), ("l4", 32_768), ("h100", 32_768), ("rtx4060-laptop", 29_320)] {
+    for (machine, context) in [("rtx4080s", 32_768), ("rtx4090", 32_768), ("l4", 32_768), ("h100", 32_768), ("rtx4060-laptop", 25_971)] {
         assert_eq!(fit("Alpamayo2-Edge", &text, machine), Ok(("penguin", context, 2_650_194_660)), "{machine}");
     }
     let (text, files, read, expert) = sized("Alpamayo2-Super");
     assert_eq!((files, read, expert), (71_627_868_644, 65_602_889_728, 4_834_445_316));
     let got: Vec<_> = ["h100", "rtx4090", "l4", "rtx4080s", "rtx4060-laptop"].iter().map(|m| fit("Alpamayo2-Super", &text, m)).collect();
-    assert_eq!(got[..3], [Ok(("penguin", 32_768, 44_282_390_528)), Ok(("wren", 15_158, 18_574_788_582)), Ok(("wren", 11_062, 18_574_788_582))]);
+    assert_eq!(got[..3], [Ok(("penguin", 32_768, 44_282_390_528)), Ok(("wren", 13_773, 18_574_788_582)), Ok(("wren", 9_677, 18_574_788_582))]);
     assert!(got[3..].iter().all(|r| matches!(r, Ok(("wren", _, 18_574_788_582)))), "{got:?}");
     let dir = model_dir("described", "Alpamayo2-Super", &text);
     let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().plan;
@@ -438,8 +451,12 @@ fn cosmos3_edge_is_planned_from_its_description_not_its_files() {
     assert_eq!(crate::support::family(&text, "Cosmos3-Edge").unwrap(), crate::support::Family::Layers);
     let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
     let names = d.names();
-    let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
-    let tower: u64 = table.rows.iter().filter(|r| r.name.starts_with("model.visual.") || r.name.starts_with("model.projector.")).map(|r| r.bytes).sum();
+    // (the text model's and, read beside it, the tower's)
+    let of = |tower: bool| -> u64 {
+        let seen = |n: &str| n.starts_with("model.visual.") || n.starts_with("model.projector.");
+        table.rows.iter().filter(|r| names.contains(&r.name) && seen(&r.name) == tower).map(|r| r.bytes).sum()
+    };
+    let (read, tower) = (of(false), of(true));
     assert_eq!((table.total_bytes(), read, tower), (7_717_999_456, 3_892_547_584, 978_685_408));
     let by_level: Vec<(u64, u64, u64, [u64; 2])> = [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4]
         .into_iter()
@@ -456,7 +473,7 @@ fn cosmos3_edge_is_planned_from_its_description_not_its_files() {
     let per = [28 * 2 * 8 * 128 * 2, 87_780];
     assert_eq!(by_level, [(2_627_545_418, read, 0, per), (1_588_784_092, read, 0, per), (1_345_514_460, read, 0, per), (1_102_244_828, read, 0, per)]);
     let dir = model_dir("described", "Cosmos3-Edge", &text);
-    for (machine, context) in [("rtx4080s", 32_768), ("rtx4090", 32_768), ("l4", 32_768), ("h100", 32_768), ("rtx4060-laptop", 29_518)] {
+    for (machine, context) in [("rtx4080s", 32_768), ("rtx4090", 32_768), ("l4", 32_768), ("h100", 32_768), ("rtx4060-laptop", 26_169)] {
         let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap_or_else(|e| panic!("{machine}: {e:?}"));
         let lp = p.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{machine}: no plan"));
         assert_eq!(

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|minicpm-ocr|glm-vl|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|docling-vl|cosmos-vl|inkling2-vl|step5-vl|dots-vl|minicpm-v|minicpm-ocr|glm-vl|north|muse|muse-glimmer|hy4-vl|mistral-vl|nemotron-vl DIR --servable`), and the
 refusal of an image by a model that reads text alone; clips of audio on the one whose family reads them too (Muse Spark's). The models' words are random
 characters: what is checked is what a client can rely on whatever the weights write. Each picture and clip is made here and sent as base64 or a data:
 URL, so nothing is fetched.
@@ -114,10 +114,12 @@ class Settings:
     def __init__(self, directory):
         config = json.load(open(f"{directory}/config.json"))
         tower = config["vision_config"]
-        self.patch = tower["patch_size"]
+        self.patch = tower["native_patch_size"] if tower.get("model_type") == "inkling2_vision" else tower["patch_size"]
         self.marks = lambda w, h: 0
         # (the marks a picture's own grid adds to the prompt, beside its tokens: Pixtral's, a row's end each)
         self.row_marks = lambda w, h: 0
+        # (a page read by two routes: its tokens by the coarse one and by the fine one)
+        self.routes = None
         if config.get("model_type") in ("minicpmv4_7", "minicpm_ocr"):
             # (a thumbnail and slices, MiniCPM-V's processor's arithmetic: its settings in preprocessor_config.json, the class's 448 a side; a token a
             # block of 4 x 4 patches in the "16x" mode (MiniCPM-V's), of 2 x 2 in the "4x" mode (MiniCPM-OCR's))
@@ -129,7 +131,40 @@ class Settings:
             # (the marks beside its tokens: its number in the prompt, the thumbnail's two, a slice's two, a newline between rows of slices)
             self.marks = lambda w, h: 5 + 2 * (len(self.crops(w, h)) - 1) + max(0, self.grid(w, h)[0] - 1)
             return
+        if config.get("model_type") == "step5_vl":
+            # (Step 5's processor: crops of one window each where the picture is large or long enough, then the whole picture; a square of pixels is a
+            # token a block of 4 x 4 patches; each square between two marks, one more after each row of crops but the last)
+            self.image_token = config["image_token_id"]
+            self.whole, self.side = tower["image_size"], math.isqrt(config["patch_token_len"]) * 4 * self.patch
+            self.tokens = lambda w, h: (lambda r, c: r * c * config["patch_token_len"])(*self.windows(w, h)) + config["image_token_len"]
+            self.marks = lambda w, h: (lambda r, c: 2 * r * c + 2 + max(0, r - 1))(*self.windows(w, h))
+            self.row_marks = self.marks
+            return
         ip = json.load(open(f"{directory}/processor_config.json"))["image_processor"]
+        # (dots3.note's processor keeps its image settings a level down)
+        ip = ip.get("vision_config", ip)
+        if tower.get("model_type") == "inkling2_vision":
+            # (Inkling 2's processor: the picture as it is, padded to whole squares, a token each; the template writes an image part as a turn of its own,
+            # three marks beside its tokens. None of the pictures here is past the server's 1,048,576 pixels, where it is shrunk)
+            self.image_token = config["image_token_id"]
+            self.block = self.patch * tower["adapter_merge_size"]
+            self.tokens = lambda w, h: math.ceil(w / self.block) * math.ceil(h / self.block)
+            self.marks = lambda w, h: 3
+            return
+        if config.get("model_type") == "granite_docling":
+            # (Granite Docling's processor: the grid of tiles nearest the page's shape, and the whole page as a tile where the grid is more than one; a
+            # tile is its two marks and its tokens, a block of patches each by the coarse route, a quarter of one by the fine; a newline a row of tiles
+            # and a mark after the last tile)
+            self.image_token = config["image_token_id"]
+            self.side, self.most = ip["size"]["height"], ip["max_patches"]
+            self.dense = [ip[k] for k in ("dense_max_patches", "dense_max_scale", "dense_min_aspect", "dense_max_aspect")]
+            per = self.side // self.patch // tower["scale_factor"]
+            tiles = lambda w, h: (lambda r, c: r * c + (r * c > 1))(*self.page(w, h))
+            self.routes = lambda w, h: [tiles(w, h) * per * per, tiles(w, h) * 4 * per * per]
+            self.tokens = lambda w, h: self.routes(w, h)[0]
+            self.marks = lambda w, h: 2 * tiles(w, h) + self.page(w, h)[0] + (tiles(w, h) > 1)
+            self.row_marks = self.marks
+            return
         if config.get("model_type") == "mistral_large4":
             # (Pixtral's processor: the longest side at most its longest edge, lowered to the side of the server's 1,048,576 pixels, each side up to whole
             # blocks; a row of blocks' tokens then a mark, the break's or the last row's end)
@@ -187,6 +222,37 @@ class Settings:
             if config.get("model_type") == "hy_v4_vl":
                 # (Hy4's: each row of blocks ends with a token of its own, the merger's line end)
                 self.tokens = self.lines
+
+    def page(self, w, h):
+        """Granite Docling's processor's grid of a page (rows, columns): more tiles for a wide page whose plain grid is narrower than a share of its width."""
+        def nearest(most):
+            grids = sorted({(c, r) for c in range(1, 17) for r in range(1, 17) if c * r <= most}, key=lambda g: g[0] * g[1])
+            best, off = (1, 1), math.inf
+            for c, r in grids:
+                d = abs(w / h - c / r)
+                if d < off or (d == off and w * h > 0.5 * self.side * self.side * c * r):
+                    best, off = (r, c), d
+            return best
+        more, scale, low, high = self.dense
+        plain = nearest(self.most)
+        return nearest(more) if low < w / h <= high and plain[1] * self.side / w < scale else plain
+
+    def windows(self, w, h):
+        """Step 5's processor's grid of crops (rows, columns): none for a picture under the overview's side and not long."""
+        if min(w, h) < 32 and (w / h > 4 or w / h < 0.25):
+            w = h = max(w, h)
+        if max(w, h) > 3024:
+            by = 3024 / max(w, h)
+            w, h = int(w * by), int(h * by)
+        long, short = max(w, h), min(w, h)
+        if long < self.whole:
+            size = short if long / short > 1.5 else 0
+        else:
+            size = min(short, self.side) if long / short > 4 else self.side
+        if not size:
+            return 0, 0
+        count = lambda v: 1 if v < size else v // size + (v / size - v // size > 0.2)
+        return count(h), count(w)
 
     def glm_canvas(self, w, h):
         """GLM-5.3's processor's canvas (its smart_resize: num_frames and temporal_factor the patch's frames, factor a block's side)."""
@@ -379,6 +445,18 @@ def see(url, directory):
     def places(messages):
         return prompt_of(messages).count(s.image_token)
 
+    if s.routes:
+        # (each picture's tokens by each route as a request asks for it, against the arithmetic; then the route the model's router picks, which is what the
+        # checks below count by: a random router's word is its own)
+        for name, size in SIZES.items():
+            page = [{"role": "user", "content": [image_part(name), text_part("What is in the picture?")]}]
+            by = [prompt_of(page, mm_processor_kwargs={"fine_route": fine}).count(s.image_token) for fine in (False, True)]
+            count[name] = places(page)
+            ok = by == s.routes(*size) and count[name] in by
+            print(f"{'PASS' if ok else 'FAIL'} the_routes_of_a_page: {name}: {by} tokens by its routes, {count[name]} by the router's")
+            if not ok:
+                failures.append(f"the_routes_of_a_page {name}")
+
     def ask(messages, **more):
         status, d = post(url, "/v1/chat/completions", chat(messages, **more))
         assert status == 200, (status, d)
@@ -414,7 +492,7 @@ def see(url, directory):
         assert said[0][:3] == said[1][:3], said
         # (a picture of the same size and other colours is the same count of tokens and another prompt to the model: its rows reach the text)
         other = said_of("other")
-        assert other[2] == said[0][2] and (other[0], other[3]) != (said[0][0], said[0][3]), (other, said[0])
+        assert other[2] - said[0][2] == count["other"] - count["wide"] and (other[0], other[3]) != (said[0][0], said[0][3]), (other, said[0])
         # (and another picture in its place is another prompt)
         other = ask([{"role": "user", "content": [image_part("tall"), text_part("What is in the picture?")]}], ignore_eos=True)
         rows = s.row_marks(*SIZES["tall"]) - s.row_marks(*SIZES["wide"])
@@ -498,6 +576,17 @@ def see(url, directory):
         assert status == 200 and d["done"] and d["eval_count"] >= 1, (status, d)
         both = [{"role": "user", "content": [text_part("What is in the picture?"), image_part("wide"), image_part("tall")]}]
         assert d["prompt_eval_count"] == len(prompt_of(both)), (d["prompt_eval_count"], len(prompt_of(both)))
+
+    @check
+    def a_pages_route_is_the_requests_where_it_says_one():
+        # (a reply by each route, its prompt as long as that route's tokens; another model than one of pages refuses the word)
+        for fine in (False, True):
+            status, d = post(url, "/v1/chat/completions", chat(one, mm_processor_kwargs={"fine_route": fine}))
+            if s.routes:
+                want = len(prompt_of(one, mm_processor_kwargs={"fine_route": fine}))
+                assert status == 200 and d["usage"]["prompt_tokens"] == want and d["usage"]["completion_tokens"] >= 1, (status, d, want)
+            else:
+                assert status == 400 and "two routes" in d["error"]["message"], (status, d)
 
     @check
     def bytes_that_are_no_image_are_refused_in_words():

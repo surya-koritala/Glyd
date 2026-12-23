@@ -106,6 +106,12 @@ embedding cls cls 0 0
 served cls in-order
 embedding both cls 0 1
 served both both-ways
+# (Nemotron 3.5 Embed's small model: its Pixtral tower stage by stage against the CPU reference, then images on the embedding routes)
+"$E" logitsmodel retrieval-vl "$tmp/seeing" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
+mkdir "$tmp/img"
+"$PY" "$here/tests/clients/image_check.py" make "$tmp/img"
+"$E" towercheck "$tmp/seeing" "$tmp/img/wide.png" "$tmp/img/tall.png"
+served seeing images
 echo "embeddings: ok"
 reranker rerank
 served rerank rerank rerank

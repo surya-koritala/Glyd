@@ -1,0 +1,6 @@
+transformers 5.23.0 Inkling2ImageProcessor
+shapes: RGB (500, 375), grid [[1, 10, 13]], 130 tokens: 624000 of 624000 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+tall: RGB (300, 900), grid [[1, 23, 8]], 184 tokens: 883200 of 883200 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+photo: RGB (1024, 683), grid [[1, 18, 26]], 468 tokens: 2246400 of 2246400 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+one: RGB (500, 500), grid [[1, 13, 13]], 169 tokens: 811200 of 811200 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+clear: RGBA (431, 287), grid [[1, 8, 11]], 88 tokens: 422400 of 422400 values the processor's rounded to bf16; largest difference from its f32 values 0.001685

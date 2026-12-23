@@ -359,18 +359,22 @@ fn tower(a: &Args) -> Result<()> {
 }
 
 /// The executor on the model in `dir` as its server loads it (src/dynamic/qwen4x.rs `load_cached`): the matrices lossless, its experts from its pack with a place for
-/// each (none computed by the host), up to `users` sequences. A model with no pack beside it (`logitsmodel CASE DIR --servable`'s) by its description's loader,
-/// whole on the GPU.
+/// each (none computed by the host), up to `users` sequences. A model with no pack beside it (`logitsmodel CASE DIR --servable`'s) by its description's loader
+/// (the dense lowering's layers, Cosmos3-Edge's, by theirs), whole on the GPU.
 fn engine(dir: &Path, users: usize) -> Result<crate::dynamic::Dyn> {
     use crate::dynamic::qwen4x::{load_cached, Caching, PackMode};
     let o = crate::dynamic::Opts { ctx: 4096, chunk: 128, graph: true, device: 0, layout: None };
     let e = if dir.join("pack").is_dir() {
         load_cached(dir, &o, &Caching::new(&dir.join("pack"), PackMode::Best, users))?
     } else {
-        let l = crate::dynamic::split::loader(&crate::runtime::describe::describe_dir(dir)?.0)?;
         let m = crate::runtime::config::ModelConfig::load(dir)?;
-        let layers = (l.ends)(dir, &m)?.0;
-        (l.stage)(dir, &m, &o, crate::dynamic::Stage::whole(layers), None)?
+        if crate::dynamic::split::dense_layers(&m) {
+            crate::dynamic::dense::load_of(dir, &m, &o)?
+        } else {
+            let l = crate::dynamic::split::loader(&crate::runtime::describe::describe_dir(dir)?.0)?;
+            let layers = (l.ends)(dir, &m)?.0;
+            (l.stage)(dir, &m, &o, crate::dynamic::Stage::whole(layers), None)?
+        }
     };
     if !e.sees() {
         return err(format!("{}: the executor opened no vision tower", dir.display()));

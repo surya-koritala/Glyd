@@ -1,0 +1,6 @@
+transformers 5.18.0 Cosmos3EdgeImageProcessor
+shapes: (500, 375), grid [[1, 24, 32]], 192 tokens: 589824 of 589824 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+tall: (300, 900), grid [[1, 56, 18]], 252 tokens: 774144 of 774144 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+photo: (1024, 683), grid [[1, 42, 64]], 672 tokens: 2064384 of 2064384 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+shapes-photo: (1500, 1125), grid [[1, 54, 72]], 972 tokens: 2985984 of 2985984 values the processor's rounded to bf16; largest difference from its f32 values 0.001930
+one: (500, 500), grid [[1, 32, 32]], 256 tokens: 786432 of 786432 values the processor's rounded to bf16; largest difference from its f32 values 0.001930

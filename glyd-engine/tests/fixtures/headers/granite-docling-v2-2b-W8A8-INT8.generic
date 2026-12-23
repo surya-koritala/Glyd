@@ -1,2 +1,2 @@
-outcome: equal
-why: the INT8 release decoded at load, read as the bf16 release is, with families/granite_docling.toml (draft layers, tower and router unread, the head the embedding)
+outcome: differs: the vision tower
+why: the INT8 release decoded at load, read as the bf16 release is, with families/granite_docling.toml (draft layers, tower and router unread, the head the embedding); the builder reads the tower, its connector and the router too, which no policy of the generic reading names

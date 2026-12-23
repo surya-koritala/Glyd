@@ -244,8 +244,8 @@ fn an_alice_ai_release_is_planned_from_its_header() {
 /// config lowers by its own lowering, the planner's: 4 layers, a ring each, its 14 states (a sliding layer's keys and values side by side, a full
 /// layer's apart, each output's and each feed-forward's convolution). The release's experts are FP8 in stacks of interleaved gate and up rows with a
 /// byte's scale a run of 32, which the loader decodes to bf16 an expert at a time: sized as bf16 stacks are, their scales on no GPU. `fit` plans its
-/// penguin on a machine of H100s, its 48 layers cut over eight of them, 259 places of its 384 experts a layer on the GPUs (seven and 214 before the
-/// route's work was the executor's measured one, #1081); one H100 and an RTX 4080
+/// penguin on a machine of H100s, its 48 layers cut over eight of them, 258 places of its 384 experts a layer on the GPUs beside its tower's room (seven
+/// and 214 before the route's work was the executor's measured one, #1081); one H100 and an RTX 4080
 /// SUPER hold too few of the experts in the computer's memory.
 #[test]
 fn an_inkling2_release_is_planned_from_its_header() {
@@ -269,7 +269,7 @@ fn an_inkling2_release_is_planned_from_its_header() {
             "8xh100" => {
                 let l = p.load.as_ref().unwrap_or_else(|| panic!("{m}: {:?}", p.why));
                 let (sp, x) = (l.spread.as_ref().unwrap(), l.experts.unwrap());
-                assert_eq!((l.weights, &sp.cuts[..], sp.devices.len(), x.slots, x.experts), (1_574_317_977_327, &[6, 12, 18, 24, 30, 36, 42][..], 8, 259, 384));
+                assert_eq!((l.weights, &sp.cuts[..], sp.devices.len(), x.slots, x.experts), (1_571_933_012_223, &[6, 12, 18, 24, 30, 36, 42][..], 8, 258, 384));
             }
             _ => {
                 let held = if m == "h100" { "they take 852.9 GiB, and 200.0 GiB is free" } else { "they take 787.3 GiB, and 56.0 GiB is free" };
@@ -301,7 +301,8 @@ fn an_axk2_release_is_planned_from_its_header() {
 }
 
 /// dots3.note as released (dots3-note-prev, its recorded header: bf16, its choice biases fp32), by its text model: the files hold 576.9 GB, of which its
-/// encoders and its draft layer (`model.layers.46.`, `model.mtp.`), 17.8 GB, are left by name, and its text model is 559.1 GB of bf16. Its keys and
+/// audio encoder and its draft layer (`model.layers.46.`, `model.mtp.`), 4.0 GB, are left by name, its vision encoder is 13.7 GB, and its text model is
+/// 559.1 GB of bf16. Its keys and
 /// values a token are its description's: 13 indexed layers' latents of 512 + 64 and their indexers' keys of 128 (with their gates' room), 33 sliding
 /// layers' latents of 1,024 + 64. `fit` plans its penguin (the row's one level) on the dynamic route: on a machine of eight H100s its 46 layers cut
 /// over the eight GPUs, every expert on them; one H100 or A100 of 80 GB and an RTX 4090 hold none of it: the experts the GPU does not hold take more of
@@ -313,9 +314,9 @@ fn a_dots3_note_release_is_planned_from_its_header() {
     assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::GlmDsa);
     let c = mc(&text);
     let d = crate::runtime::describe::describe_config(&c).unwrap();
-    let left = |n: &str| ["vision_encoder.", "audio_encoder.", "model.layers.46.", "model.mtp."].iter().any(|p| n.starts_with(p));
-    let unread: u64 = table.rows.iter().filter(|r| left(&r.name)).map(|r| r.bytes).sum();
-    assert_eq!((table.total_bytes(), unread, text_bf16(&d)), (576_886_825_984, 17_783_343_872, 559_103_459_072));
+    let of = |at: &[&str]| -> u64 { table.rows.iter().filter(|r| at.iter().any(|p| r.name.starts_with(p))).map(|r| r.bytes).sum() };
+    let (unread, tower) = (of(&["audio_encoder.", "model.layers.46.", "model.mtp."]), of(&["vision_encoder."]));
+    assert_eq!((table.total_bytes(), unread, tower, text_bf16(&d)), (576_886_825_984, 4_040_786_816, 13_742_557_056, 559_103_459_072));
     let low = crate::dynamic::split::lowered_of(&c, 8192).unwrap();
     let widths: Vec<usize> = low.rings.iter().map(|r| r.token_bytes() / 2).collect();
     assert_eq!((low.layers.len(), widths.iter().filter(|&&w| w == 576).count(), widths.iter().filter(|&&w| w == 1088).count()), (46, 13, 33), "{widths:?}");
