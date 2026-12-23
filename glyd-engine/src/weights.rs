@@ -310,12 +310,13 @@ pub(crate) fn turn_words(w: &[u16], rows: usize, cols: usize) -> Vec<u16> {
     (0..cols).flat_map(|j| (0..rows).map(move |i| w[i * cols + j])).collect()
 }
 
-/// A bf16 or fp32 tensor's bytes as bf16 words: bf16 as stored, fp32 each value rounded to the nearest bf16 once (an fp32 matrix the executor holds as
-/// bf16: Ergo's embedding, whose rows the executor's bf16 residual would round alike).
+/// A bf16, fp32 or fp16 tensor's bytes as bf16 words: bf16 as stored, fp32 and fp16 each value rounded to the nearest bf16 once (an fp32 matrix the
+/// executor holds as bf16: Ergo's embedding, whose rows the executor's bf16 residual would round alike; an encoder's matrices, released in fp32 or fp16).
 pub(crate) fn bf16_words_of(dtype: &str, b: &[u8]) -> Option<Vec<u16>> {
     match dtype {
         "BF16" => Some(b.as_chunks::<2>().0.iter().map(|x| u16::from_le_bytes(*x)).collect()),
         "F32" => Some(b.as_chunks::<4>().0.iter().map(|x| bf16_bits(f32::from_le_bytes(*x))).collect()),
+        "F16" => Some(b.as_chunks::<2>().0.iter().map(|x| bf16_bits(crate::gguf::f16_to_f32(u16::from_le_bytes(*x)))).collect()),
         _ => None,
     }
 }
@@ -455,10 +456,10 @@ pub(crate) fn item_words_as(ck: &Checkpoint, it: &Item, stored: &crate::formats:
             continue;
         }
         let (_, t) = ck.get(m).ok_or_else(|| Error(format!("{}: no tensor {m}", ck.dir.display())))?;
-        // (an fp32 matrix: each value rounded to bf16 once, `bf16_words_of`)
-        if t.dtype == "F32" && t.shape.len() == 2 && t.shape[1] as usize == it.cols {
+        // (an fp32 or fp16 matrix: each value rounded to bf16 once, `bf16_words_of`)
+        if matches!(t.dtype.as_str(), "F32" | "F16") && t.shape.len() == 2 && t.shape[1] as usize == it.cols {
             let n = t.shape[0] as usize * it.cols;
-            let v = bf16_words_of("F32", &io(ck.read(m))?).filter(|v| v.len() == n && at + n <= w.len());
+            let v = bf16_words_of(&t.dtype, &io(ck.read(m))?).filter(|v| v.len() == n && at + n <= w.len());
             let Some(v) = v else { return err(format!("{m}: {:?}, where {} x {} holds {at} before it", t.shape, it.rows, it.cols)) };
             w[at..at + n].copy_from_slice(&v);
             at += n;

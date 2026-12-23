@@ -22,6 +22,7 @@
 #define MOE_SILU_R 4   // silu(gate) rounded to bf16, then times up (transformers' act_fn on a bf16 tensor, then the product: Muse Spark's), no clamp
 #define MOE_SILU_A 5   // min(silu(gate), lim) clamp(up, -lim, lim): the limit holds the activated gate, not the gate before it (Ling's)
 #define MOE_SILU_OAI 6 // the gpt-oss SwiGLU: g sigmoid(lin g) (u + 1) with g = min(gate, lim) and u = clamp(up, -lim, lim), lin the sigmoid's factor (MiniMax's: 1.702 and 7)
+#define MOE_GELU_ERF 7 // gelu(gate) up with the GELU's own form, x (1 + erf(x / sqrt(2))) / 2 (torch's nn.GELU(): ModernBERT's)
 
 // 8 bf16 of a 16-byte load as floats (exact).
 __device__ __forceinline__ void moe_bf8(const uint4 q, float* f) {
@@ -374,7 +375,9 @@ extern "C" __global__ void moe_act(const bf16* gu, bf16* out, int I, int mode, f
                 continue;
             }
             const float g = fminf(b2f(gp[k]), lim), u = fminf(fmaxf(b2f(up[k]), -lim), lim);
-            const float a = mode == MOE_GELU ? 0.5f * g * (1.f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g))) : g / (1.f + expf(-g));
+            const float a = mode == MOE_GELU       ? 0.5f * g * (1.f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g)))
+                            : mode == MOE_GELU_ERF ? 0.5f * g * (1.f + erff(g * 0.7071067811865476f))
+                                                   : g / (1.f + expf(-g));
             op[k] = f2b(a * u);
         }
     }

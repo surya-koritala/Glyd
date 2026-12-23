@@ -3580,6 +3580,10 @@ fn watch_of(root: &std::path::Path, model: &str, plan: &LoadPlan, sh: Shape, m: 
 /// On a model's first load on a GPU (no reply kept with its plan yet: `watch_in`'s), one reply timed right after the load and kept as its first run: a prompt of
 /// up to 512 tokens and 33 made. From then on `fit`, `run` and `serve` predict this model on this GPU from what it measured, not from its class's figures.
 pub fn first_use(e: &mut dyn crate::conv::Gen, vocab: usize) {
+    // (an embedding model or a reranker writes no reply)
+    if crate::runtime::context::Context::current().embedding.get().is_some() {
+        return;
+    }
     // (not for a plan whose missed experts are copied in: a made-up prompt's speed is not its text's, `Watch::copied`)
     let file = match WATCH.lock().ok().as_ref().and_then(|g| g.as_ref().filter(|w| !w.copied).map(|w| w.file.clone())) {
         Some(f) => f,

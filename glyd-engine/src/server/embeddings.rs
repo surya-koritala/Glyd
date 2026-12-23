@@ -153,13 +153,23 @@ const POOL_FAILED: &str = "pooling: ";
 /// The operator's bounds of one request's inputs (`ops::Admission::max_inputs`, `max_input_tokens`): 413 in words past either. Each input is its own pass
 /// (and its own round of the step watchdog), bounded by the context; these bound how long one request holds the engine.
 pub(super) fn held_to(a: &crate::ops::Admission, inputs: &[Vec<u32>]) -> std::result::Result<(), (u16, String)> {
-    if inputs.len() > a.max_inputs {
+    held_count(a, inputs.len())?;
+    held_tokens(a, inputs.iter().map(Vec::len).sum())
+}
+
+/// `held_to`'s bound of the inputs' count, checked alone before a route tokenizes them.
+pub(super) fn held_count(a: &crate::ops::Admission, inputs: usize) -> std::result::Result<(), (u16, String)> {
+    if inputs > a.max_inputs {
         return Err((
             413,
-            format!("{} inputs in one request, where the server takes {} (--max-client-batch-size): send them in several requests", inputs.len(), a.max_inputs),
+            format!("{inputs} inputs in one request, where the server takes {} (--max-client-batch-size): send them in several requests", a.max_inputs),
         ));
     }
-    let tokens: usize = inputs.iter().map(Vec::len).sum();
+    Ok(())
+}
+
+/// `held_to`'s bound of the inputs' tokens together.
+pub(super) fn held_tokens(a: &crate::ops::Admission, tokens: usize) -> std::result::Result<(), (u16, String)> {
     if tokens > a.max_input_tokens {
         return Err((
             413,

@@ -48,6 +48,7 @@ const ACT_SITU: i32 = 3;
 const ACT_SILU_R: i32 = 4;
 const ACT_SILU_A: i32 = 5;
 const ACT_SILU_OAI: i32 = 6;
+const ACT_GELU_ERF: i32 = 7;
 
 /// How a router scores the experts of a token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +162,8 @@ pub enum Act {
     SwiGlu { limit: Option<f32> },
     /// gelu_tanh(gate) up (Gemma 4)
     GeGlu,
+    /// gelu(gate) up, the GELU by erf (ModernBERT's dense MLP; no layer of experts has it)
+    GeGluErf,
     /// relu(x) squared, the first matrix without a gate (Nemotron 3)
     Relu2,
     /// situ: beta tanh(gate / beta) sigmoid(gate) x linear tanh(up / linear) (Kimi-K3: 4 and 25)
@@ -184,6 +187,7 @@ impl Act {
         match *self {
             Act::SwiGlu { limit } => (ACT_SILU, limit.unwrap_or(f32::INFINITY), 0.0),
             Act::GeGlu => (ACT_GELU, f32::INFINITY, 0.0),
+            Act::GeGluErf => (ACT_GELU_ERF, f32::INFINITY, 0.0),
             Act::Relu2 => (ACT_RELU2, f32::INFINITY, 0.0),
             Act::Situ { beta, linear } => (ACT_SITU, beta, linear),
             Act::SwiGluAfter { limit } => (ACT_SILU_A, limit, 0.0),
@@ -3539,6 +3543,7 @@ mod tests {
             ("MOE_SILU_R", ACT_SILU_R),
             ("MOE_SILU_A", ACT_SILU_A),
             ("MOE_SILU_OAI", ACT_SILU_OAI),
+            ("MOE_GELU_ERF", ACT_GELU_ERF),
             ("MOE_SQRTSP", FLAG_SQRTSP),
             ("MOE_TWO", FLAG_TWO),
             ("MOE_CHOSEN", FLAG_CHOSEN),
@@ -3717,6 +3722,7 @@ mod tests {
         assert_eq!(Act::SwiGlu { limit: Some(10.0) }.kernel(), (ACT_SILU, 10.0, 0.0));
         assert_eq!(Act::Situ { beta: 4.0, linear: 25.0 }.kernel(), (ACT_SITU, 4.0, 25.0));
         assert_eq!(Act::GeGlu.kernel().0, ACT_GELU);
+        assert_eq!((Act::GeGluErf.kernel(), Act::GeGluErf.gated()), ((ACT_GELU_ERF, f32::INFINITY, 0.0), true));
         assert_eq!(Act::Relu2.kernel().0, ACT_RELU2);
         assert_eq!(Act::SwiGluAfter { limit: 4.0 }.kernel(), (ACT_SILU_A, 4.0, 0.0));
         assert!(Act::SwiGluAfter { limit: 4.0 }.gated());

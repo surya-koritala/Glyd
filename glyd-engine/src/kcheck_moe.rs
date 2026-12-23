@@ -704,6 +704,7 @@ fn dump_case(root: &Path, c: &Case, f: &Fmt, h: &Host, t: usize, xr: &[f32], xe:
     let (act, limit) = match g.act {
         Act::SwiGlu { limit } => ("swiglu", limit),
         Act::GeGlu => ("geglu", None),
+        Act::GeGluErf => ("geglu_erf", None),
         Act::Relu2 => ("relu2", None),
         Act::Situ { .. } => ("situ", None),
         Act::SwiGluAfter { limit } => ("swiglu_after", Some(limit)),

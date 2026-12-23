@@ -21,6 +21,9 @@ pub fn slice_cap(most: usize) -> usize {
 #[cfg(test)]
 pub(crate) static LONGEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// One text of a pair, tokenized (`Tok::pair_side`).
+pub struct Side(tokenizers::Encoding);
+
 pub struct Tok {
     t: Tokenizer,
     /// The most tokens one text is tokenized to whole (`set_most`; 0: no bound): a longer text is refused after a count in pieces (`within_most`), so that
@@ -374,6 +377,55 @@ impl Tok {
         Ok(self.t.encode(text, special).map_err(|e| Error(e.to_string()))?.get_ids().to_vec())
     }
 
+    /// The ids of the pair `a`, `b` as the tokenizer's own template puts two texts together (its special tokens added; two texts with nothing between them
+    /// where it has no template). `keep`: cut to that many, the longer of the two losing its last tokens first, as transformers' `longest_first`
+    /// truncation cuts a pair (a text past the bound is first cut to the bytes tokenized at most, `slice_cap`); None: a text past the bound is refused.
+    pub fn encode_pair(&self, a: &str, b: &str, keep: Option<usize>) -> Result<Vec<u32>> {
+        self.join_pair(&self.pair_side(a, keep)?, b, keep)
+    }
+
+    /// One text of a pair, tokenized alone with no special token: a query's, which `join_pair` puts before each of its documents without reading it again.
+    pub fn pair_side(&self, text: &str, keep: Option<usize>) -> Result<Side> {
+        let said = |e: tokenizers::Error| Error(e.to_string());
+        let Some(keep) = keep else {
+            self.within_most(text)?;
+            return Ok(Side(self.t.encode(text, false).map_err(said)?));
+        };
+        // (no more of a text tokenized than holds the kept tokens and a margin, as `encode_kept` slices one)
+        let most = self.most.load(std::sync::atomic::Ordering::Relaxed);
+        let cap = if most == 0 { usize::MAX } else { slice_cap(most) };
+        let mut bytes = keep.saturating_add(MARGIN).saturating_mul(8).max(PIECE).min(cap);
+        loop {
+            let mut end = bytes.min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let e = self.t.encode(&text[..end], false).map_err(said)?;
+            if end == text.len() || e.len() >= keep + MARGIN || bytes >= cap {
+                return Ok(Side(e));
+            }
+            bytes = bytes.saturating_mul(2).min(cap);
+        }
+    }
+
+    /// `encode_pair` with its first text tokenized before (`pair_side`, of the same `keep`).
+    pub fn join_pair(&self, a: &Side, b: &str, keep: Option<usize>) -> Result<Vec<u32>> {
+        use tokenizers::utils::truncation::{truncate_encodings, TruncationDirection, TruncationParams, TruncationStrategy};
+        let said = |e: tokenizers::Error| Error(e.to_string());
+        let (mut a, mut b) = (a.0.clone(), Some(self.pair_side(b, keep)?.0));
+        if let Some(keep) = keep {
+            let room = keep.saturating_sub(self.t.get_post_processor().map_or(0, |p| tokenizers::PostProcessor::added_tokens(p, true)));
+            let cut = TruncationParams { max_length: room, strategy: TruncationStrategy::LongestFirst, stride: 0, direction: TruncationDirection::Right };
+            (a, b) = truncate_encodings(a, b, &cut).map_err(said)?;
+            // (what was cut off, which the crate keeps in pieces and the template would pair, each of one text's with each of the other's)
+            a.take_overflowing();
+            if let Some(b) = b.as_mut() {
+                b.take_overflowing();
+            }
+        }
+        Ok(self.t.post_process(a, b, true).map_err(said)?.get_ids().to_vec())
+    }
+
     /// `text`'s ids, with the tokenizer's special tokens added (a chat template's text takes none: its own are in it). A text past the bound is refused
     /// (`within_most`).
     pub fn encode_with(&self, text: &str, special: bool) -> Result<Vec<u32>> {
@@ -534,7 +586,14 @@ fn alpamayo2_super_tokens(t: &mut Tokenizer, c: &ModelConfig) -> Result<()> {
 fn parse(bytes: &[u8]) -> std::result::Result<Tokenizer, String> {
     // (a panic here is an error in words, not a crash of the program: it is not written down)
     match std::panic::catch_unwind(|| crate::crash::expected(|| Tokenizer::from_bytes(bytes))) {
-        Ok(r) => r.map_err(|e| e.to_string()),
+        // (a truncation and a padding saved in the file are left out, as transformers leaves them out unless a call asks: left in, a text past the length
+        // someone once saved, 512 tokens of a model that reads 8,192, would be cut with nothing said)
+        Ok(Ok(mut t)) => {
+            t.with_truncation(None).map_err(|e| e.to_string())?;
+            t.with_padding(None);
+            Ok(t)
+        }
+        Ok(Err(e)) => Err(e.to_string()),
         Err(p) => Err(format!(
             "not a tokenizer.json ({})",
             p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("the reader panicked")
@@ -808,6 +867,45 @@ pub(crate) mod tests {
         "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},
         "post_processor":{"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<begin>","type_id":0}},{"Sequence":{"id":"A","type_id":0}}],"pair":[{"Sequence":{"id":"A","type_id":0}}],"special_tokens":{"<begin>":{"id":"<begin>","ids":[0],"tokens":["<begin>"]}}},
         "decoder":null,"model":{"type":"WordLevel","vocab":{"<begin>":0,"hello":1,"world":2,"<unk>":3},"unk_token":"<unk>"}}"#;
+
+    /// A truncation and a padding saved in tokenizer.json are left out (hs-embed-1's file cuts at 512 tokens a model that reads 8,192), and a pair of texts is
+    /// the tokenizer's own template's; cut, the longer text loses its last tokens first and the template's own stay (transformers' `longest_first`).
+    #[test]
+    fn a_pair_is_the_tokenizers_and_no_saved_truncation_cuts_a_text() {
+        let json = r#"{"version":"1.0","truncation":{"direction":"Right","max_length":3,"strategy":"LongestFirst","stride":0},
+            "padding":{"strategy":{"Fixed":9},"direction":"Right","pad_to_multiple_of":null,"pad_id":0,"pad_type_id":0,"pad_token":"<b>"},
+            "added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},
+            "post_processor":{"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<b>","type_id":0}},{"Sequence":{"id":"A","type_id":0}},
+                {"SpecialToken":{"id":"<e>","type_id":0}}],"pair":[{"SpecialToken":{"id":"<b>","type_id":0}},{"Sequence":{"id":"A","type_id":0}},
+                {"SpecialToken":{"id":"<e>","type_id":0}},{"Sequence":{"id":"B","type_id":0}},{"SpecialToken":{"id":"<e>","type_id":0}}],
+                "special_tokens":{"<b>":{"id":"<b>","ids":[0],"tokens":["<b>"]},"<e>":{"id":"<e>","ids":[1],"tokens":["<e>"]}}},
+            "decoder":null,"model":{"type":"WordLevel","vocab":{"<b>":0,"<e>":1,"a":2,"b":3,"c":4,"d":5},"unk_token":"<b>"}}"#;
+        let dir = std::env::temp_dir().join(format!("glyd-tok-pair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), json).unwrap();
+        let t = Tok::load(&dir).unwrap();
+        assert_eq!(t.encode("a b c d a b c d").unwrap(), [0, 2, 3, 4, 5, 2, 3, 4, 5, 1]);
+        assert_eq!(t.encode_pair("a b", "c d a b", None).unwrap(), [0, 2, 3, 1, 4, 5, 2, 3, 1]);
+        assert_eq!(t.encode_pair("a b", "c d a b", Some(20)).unwrap(), [0, 2, 3, 1, 4, 5, 2, 3, 1]);
+        assert_eq!(t.encode_pair("a b", "c d a b", Some(7)).unwrap(), [0, 2, 3, 1, 4, 5, 1]);
+        // (a query read once, before each of its documents)
+        let q = t.pair_side("a b", Some(7)).unwrap();
+        for d in ["c", "c d a b", "d d d d d d d d"] {
+            assert_eq!(t.join_pair(&q, d, Some(7)).unwrap(), t.encode_pair("a b", d, Some(7)).unwrap(), "{d}");
+        }
+        // (a text past what is tokenized whole: refused, or cut)
+        t.set_most(16);
+        let long = "c ".repeat(400);
+        assert!(t.encode_pair("a b", &long, None).unwrap_err().msg.contains("maximum context length"));
+        assert_eq!(t.encode_pair("a b", &long, Some(8)).unwrap(), [0, 2, 3, 1, 4, 4, 4, 1]);
+        // (two long texts cut to a few tokens: what is cut off is not paired up, which took a second and gigabytes at these lengths)
+        t.set_most(0);
+        let (a, b) = ("a ".repeat(60_000), "b ".repeat(60_000));
+        let began = std::time::Instant::now();
+        assert_eq!(t.encode_pair(&a, &b, Some(7)).unwrap(), [0, 2, 2, 1, 3, 3, 1]);
+        assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Engram's compressed vocabulary: tokens that normalise alike share an id, numbered by their first token (case, a leading space, accents, NFKC's
     /// compatibility forms, runs of whitespace; a token of one space or of whitespace alone keeps a key of one space); a token whose decode alone is not

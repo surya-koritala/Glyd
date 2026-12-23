@@ -183,6 +183,8 @@ pub fn activate(a: &Act, gu: &[u16], out: &mut [u16]) {
                         let g = g.min(l);
                         g / (1.0 + (-alpha * g).exp()) * (u.max(-l).min(l) + 1.0)
                     }
+                    // (the GELU by erf: moe_act's MOE_GELU_ERF)
+                    Act::GeGluErf => crate::runtime::reference::act(crate::runtime::kinds::Act::Gelu, g) * u,
                     _ => {
                         let (g, u) = (g.min(lim), u.max(-lim).min(lim));
                         let act =

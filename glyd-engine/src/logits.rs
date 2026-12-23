@@ -1714,9 +1714,18 @@ pub const EMBEDDINGGEMMA2_POOLED_COSINE: f64 = 0.9999;
 /// chunks, `Dyn::hidden_long`): each row's cosine and the mean-pooled rows' (`EMBEDDINGGEMMA2_ROW_COSINE`,
 /// `EMBEDDINGGEMMA2_POOLED_COSINE`), and the first row moved by a later token (read both ways, not in order).
 fn embeddinggemma2_also(dir: &Path, fx: &Fixture, lb: &LevelBound) -> Result<bool> {
-    use crate::sched::ModelStep;
     let m = crate::runtime::config::ModelConfig::load(dir)?;
-    let mut e = crate::dynamic::gemma4::load_of(dir, &m, None, &dyn_opts(level_layout(&lb.level)?))?;
+    read_both_ways(crate::dynamic::gemma4::load_of(dir, &m, None, &dyn_opts(level_layout(&lb.level)?))?, dir, fx)
+}
+
+/// ModernBERT's case's second part: its embedding pass, held as EmbeddingGemma 2's is (`embeddinggemma2_also`).
+fn modernbert_also(dir: &Path, fx: &Fixture, lb: &LevelBound) -> Result<bool> {
+    read_both_ways(crate::dynamic::dense::load(dir, &dyn_opts(level_layout(&lb.level)?))?, dir, fx)
+}
+
+/// `embeddinggemma2_also` of the engine `e` of the model in `dir`.
+fn read_both_ways(mut e: Dyn, dir: &Path, fx: &Fixture) -> Result<bool> {
+    use crate::sched::ModelStep;
     let d = crate::runtime::describe::describe_dir(dir)?.0;
     let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
     let mut r = crate::runtime::reference::model::RefModel::load(&d, &|n: &str| crate::runtime::reference::model::checkpoint_tensor(&ck, n))?;
@@ -1789,7 +1798,10 @@ fn embeddinggemma2_also(dir: &Path, fx: &Fixture, lb: &LevelBound) -> Result<boo
         if moved && kept { "ok  " } else { "FAIL" },
         !kept
     );
-    Ok(ok && moved && kept)
+    // (the step a server of several users makes at its start, which runs rows of several sequences that decode, though an encoder is asked for none)
+    let step = crate::conv::Gen::as_step(&mut e, 4)?.map(|(k, _)| k);
+    println!("     {} a server's step made for {step:?} users", if step.is_some() { "ok  " } else { "FAIL" });
+    Ok(ok && moved && kept && step.is_some())
 }
 
 /// Gemma 4 on the description executor, as `serve` runs it (no draft model).
@@ -2975,6 +2987,14 @@ pub fn ergo_draw(out: &Path, seed: u64) -> Result<()> {
 /// entry's norm, keys and values a pass; a head of its own, its logits scaled a vocabulary entry; a vocabulary of 4096): the family's case, no release's.
 pub fn dory_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/dory_tiny_manifest.json"), out, 0x2026_1201_0000_0d01, true, "Dory model")
+}
+
+/// ModernBERT's small encoder (four layers 256 wide, a vocabulary of 4096: the embedding through a LayerNorm of its own; each layer an attention of 4 heads
+/// of 64, its q, k and v rows of one matrix, and an MLP of 512 gated by the GELU's erf form, its gate and up rows of another, each after a LayerNorm but
+/// the first attention; the middle two layers' windows 8 positions to either side at the rotary's base 10,000, the others' the whole input at 160,000):
+/// the family's case, no release's. Its logits are the tied embedding's on a pass read in order; what it gives is `modernbert_also`'s.
+pub fn modernbert_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/modernbert_tiny_manifest.json"), out, 0x2026_1222_0000_1089, true, "ModernBERT encoder")
 }
 
 /// Inkling's small model (four layers 256 wide, a vocabulary of 4096, its head its own (`unembed`, drawn at twice a head's size), the final state divided by 4 before it; layers 0 and 2
@@ -5610,6 +5630,17 @@ pub fn cases() -> Vec<Case> {
             vocab: 4096,
             on_choices: None,
             also: Some(embeddinggemma2_also),
+        },
+        Case {
+            id: "modernbert",
+            family: "ModernBERT (an encoder: LayerNorms, a two-sided sliding window, q, k and v rows of one matrix, a GELU gate by erf)",
+            weights: Weights::Random(modernbert_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            // (no router and no indexer: no choice to keep from a tie)
+            on_choices: None,
+            also: Some(modernbert_also),
         },
         Case {
             id: "gemma4-kv",
@@ -10468,7 +10499,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         "embeddinggemma2" => crate::dynamic::gemma4::load_of(dir, &crate::runtime::config::ModelConfig::load(dir)?, None, o)?,
         "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen38moe" | "minicpm" | "intern" => crate::dynamic::qwen35::load(dir, o)?,
-        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "lfm3-vl" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
+        "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "lfm3-vl" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "modernbert" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" | "cosmos-nano" | "alpamayo-edge" | "alpamayo-super" => {
             crate::dynamic::dense::load(dir, o)?
@@ -10606,6 +10637,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "beam" => beam_random(dir),
         "nanbeige" => nanbeige_random(dir),
         "dory" => dory_random(dir),
+        "modernbert" => modernbert_random(dir),
         "inkling" => inkling_random(dir),
         "inkling2" => inkling2_random(dir),
         "inkling2-mini" => inkling2_mini_random(dir),
