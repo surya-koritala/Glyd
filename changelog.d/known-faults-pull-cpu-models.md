@@ -1,0 +1,1 @@
+- `glyd pull` downloads a model that only the CPU backend runs, and says so with the command that runs it (`glyd run MODEL --device cpu`). It refused such a model.

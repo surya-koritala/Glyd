@@ -2399,7 +2399,10 @@ fn pull_in(repo: &str, log: &dyn Fn(&str), cache: &Path, hub: &dyn Fn() -> Hub) 
     // (the model the decoded directory is, held to what the engine runs before a byte of the weights comes down)
     let check = |text: &str, name: &str| -> Done<()> {
         let config = json::parse(text).map_err(|e| Refusal::new(format!("{name}: config.json: {e}"), ""))?;
-        crate::cli::supported(name, &config_made(&config))
+        if let Some(line) = crate::cli::worth_fetching(repo, name, &*crate::cli::model_config_of(&config_made(&config), name)?)? {
+            log(&format!("glyd: {line}"));
+        }
+        Ok(())
     };
     let native = on_metal(&Args { pos: Vec::new(), flags: Vec::new() }, split_level(repo).1);
     let Some(dir) = resolve_in(repo, log, false, native, &check, cache, hub)? else { return Ok(None) };
