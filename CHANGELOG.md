@@ -6,6 +6,43 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.43.0 — 2026-12-23
+
+- Kimi-K3, Kimi-K3.1 and MiniMax-M3.1 read images: their vision towers and projectors are read from the release, an image is resized, padded and normalized as each release's own processor does (Kimi's own size kept and its size in pixels written before its tokens, as the release's processor writes it), and an image part of a chat on the OpenAI, Anthropic or Ollama API is answered. A conversion that holds the text model alone still reads text.
+- Unlimited OCR reads images, both releases: a page is read as the family's processor reads it (up to 32 crops of 640 pixels, 16 in the second release, and a 1,024-pixel overview), through the release's two vision encoders. The second release reads a prompt of several images as pages, each behind its `<PAGE>` marker, which an image part of a chat on the OpenAI, Anthropic or Ollama API writes for you; its sparse attention then reads the page the reply is on.
+- A prompt that is one very long number is tokenized in time that grows with its length for the models whose tokenizer groups digits in threes from the right (Mistral Large 4, Cohere's, and GGUF files of ERNIE 5.5 and SuperBPE models). It took time that grew with the square of the length.
+- GGUF files of Mistral Large 4 are read (`mistral-large4`): the text model, its latent attention's projections joined back into the release's own tensors and its learned rotary factors read back exactly. The release's FP8 matrices are what the file holds of them: bf16 in a BF16 file, or the file's quantized type.
+- dots3.note reads images: the family's vision encoder, whose last layers route each patch to two of their experts, with its processor and its marks in the prompt. Audio and video are not read.
+- Embeddings of images: an embedding release with a vision tower (Nemotron 3.5 Embed) gives vectors of images, and of images beside a text, on `/v2/embed` (`images`, and image parts of `inputs`) and in vLLM's chat form of `/v1/embeddings` and `/pooling` (`messages`). An image is read at the release's own size.
+- Inkling 2 (both sizes) reads images: a picture is read at its own size, up to the server's image bound (`--image-pixels`, 1,048,576 pixels by default), and a transparent one is laid on gray squares, as the release's processor does.
+- Step 5 reads images: a picture is read as a 728-pixel overview and, where it is large or long enough, crops of 504 pixels in rows, each with its marks in the prompt, as the family's processor does. A picture that would be read as more than 96 crops (a strip a few pixels high) is refused in words.
+- Cosmos3 and Alpamayo 2 read images: Cosmos3-Edge and the two Alpamayo 2 Edge releases by their SigLIP 2 tower and its projector, Cosmos3-Nano and Alpamayo 2 Super by Qwen3-VL's tower with its deepstack mergers, each read from the release. An image is resized as the release's processor does, and its tokens take the three positions of the release's rotary. A conversion that holds the text model alone still reads text. An image part of a chat on the OpenAI, Anthropic or Ollama API is answered.
+- Granite Docling reads pages: its vision tower, its connector and its density router are read from the release. A page is cut into the tiles its processor cuts it into and the whole page beside them, 64 tokens a tile or 256 for a dense page, as the release's router picks from the page itself; `"mm_processor_kwargs": {"fine_route": true}` (or `false`) sets the route of a request's pages, as with vLLM. A page part of a chat on the OpenAI, Anthropic or Ollama API is answered.
+- An image whose sides differ more than 200 times is refused in words by every model that cuts an image into tiles, as it was by the others: resized to a tile's width it could take many times its own size in memory.
+- Ling 3 and Intern-S2-Mobius read images: their vision towers (the Qwen-VL one; Ling 3's with the projector its release keeps apart) are read from the release, an image is resized and normalized as each release's own processor does, and its tokens take the release's positions, which Ling 3 lays about the image's own. A conversion that holds the text model alone, such as a GGUF, still reads text. An image part of a chat on the OpenAI, Anthropic or Ollama API is answered.
+- GGUF files of Nemotron 3.5 Embed (architecture `mistral3`, `attention.causal` false) are read and served on the embedding routes. The file holds none of
+  the release's prompts: put `query: ` or `passage: ` before the text yourself.
+- GGUF files of ModernBERT models (`modern-bert`) are read, embedding models and rerankers, with mmBERT's tokenizer (`mmbert`).
+- GGUF files of Apertus 1.5 run (`apertus`).
+- GGUF files whose rope is scaled as Llama 3's is run: the scaling is read back from the table of frequencies the file holds. They were refused before.
+- A GGUF that names a token ending a message with a tool call (`eom_token_id`) stops there too, as its release does.
+- GGUF files of EmbeddingGemma 2 (architecture `gemma-embedding2`) are read: the text encoder, its pooling and its projection from the file, served on the
+  embedding routes. A GGUF holds none of the release's prompts: put a task's prompt before the text yourself.
+- GGUF files of Gemma 4 run: their tokenizer kind (`gemma4`) is read, which every such file has and which was refused before.
+- Encoder models of ModernBERT's class are served: embeddings on `/v1/embeddings`, `/api/embed` and the other embedding routes, and rerankers on `/v1/rerank`
+  and `/v1/score`. Every token reads every other, within a window on both sides in the sliding layers.
+- A reranker whose score head is in its checkpoint (`*ForSequenceClassification`, with no sentence-transformers modules) is read, and one whose pairs are its
+  tokenizer's two texts.
+- An embedding model or a reranker published in float16 or 32-bit floats is run: its matrices are rounded to bf16 as they are read, and the start says so.
+- A truncation saved in a release's `tokenizer.json` no longer cuts an input without saying so: a text is read whole up to the model's own length, and a longer
+  one is refused or, where the request asks for it, cut.
+- An embedding model's or a reranker's start no longer times a text reply or readies drafting for one.
+- Bienenelfe's releases under its newer model type (`bienenelfe1`, as Bienenelfe-Mini is published) are run, and their GGUF files read (architecture
+  `bienenelfe1`): the layers of `kolibri1`, which its maker renamed.
+- GGUF files of Hy4 are read: its maker's own (`hyv4`) and those of llama.cpp's converter (`hy_v4`), their projections and experts split back into the release's own tensors. Files of Hy4 Flash are still refused by name: their converter stores two norms' weights as one product.
+- `GLYD_BACKEND=NAME` with a package of kernels that does not run on this computer's GPU is refused before a model is planned or downloaded; it was refused once the plan was printed.
+- `glyd run` says that there is no pre-packed download only where the model is still to be downloaded; it said so of one already on the computer too. `glyd doctor` says which models its layout line is about.
+
 ## v0.42.0 — 2026-12-22
 
 - A model whose release-format (MXFP4) experts are partly kept in the computer's memory gives the same reply whichever experts the processor computes on a
