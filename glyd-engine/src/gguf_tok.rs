@@ -1,7 +1,7 @@
 //! A GGUF's tokenizer as the files transformers would have (tokenizer.json, tokenizer_config.json), from its vocabulary, merges or scores, token types, special-token ids and chat template, so that
-//! `Tok::load` and `Chat::load` read it as they read any model's. Two kinds are read: byte-level BPE (`tokenizer.ggml.model` "gpt2", with the pre-tokenizer `tokenizer.ggml.pre` names:
-//! src/gguf_pre.rs) and SentencePiece (`llama`: Llama 2, Mistral, Gemma), whose merges are derived from the pieces' scores as transformers' SentencePiece converter derives them. Any other kind
-//! is refused, naming it.
+//! `Tok::load` and `Chat::load` read it as they read any model's. Three kinds are read: byte-level BPE (`tokenizer.ggml.model` "gpt2", with the pre-tokenizer `tokenizer.ggml.pre` names:
+//! src/gguf_pre.rs), SentencePiece (`llama`: Llama 2, Mistral, Gemma), whose merges are derived from the pieces' scores as transformers' SentencePiece converter derives them, and Gemma 4's
+//! (`gemma4`: Gemma 4, EmbeddingGemma 2), SentencePiece's pieces with the release's own merges in the file. Any other kind is refused, naming it.
 
 use crate::gguf::{Gguf, Value};
 use crate::gguf_pre::PRE;
@@ -47,10 +47,12 @@ pub fn files(g: &Gguf) -> Done<(String, String)> {
     let ty = |i: usize| types.and_then(|t| t.get(i)).and_then(Value::as_u64).unwrap_or(1);
     let tokenizer = match model {
         "gpt2" => bpe(g, &pieces, &ty, list("tokenizer.ggml.merges")?)?,
-        "llama" => spm(g, &pieces, &ty)?,
+        "llama" => spm(g, &pieces, &ty, None)?,
+        // (the converter writes a few of the release's special tokens as user-defined ones, for llama.cpp's chat parser to see their text: special again)
+        "gemma4" => spm(g, &pieces, &|i| if ty(i) == USER { CONTROL } else { ty(i) }, Some(list("tokenizer.ggml.merges")?))?,
         other => {
             return Err(refuse(format!(
-                "the GGUF's tokenizer is {other:?}: the engine reads byte-level BPE (\"gpt2\") and SentencePiece (\"llama\") tokenizers from GGUF so far"
+                "the GGUF's tokenizer is {other:?}: the engine reads byte-level BPE (\"gpt2\"), SentencePiece (\"llama\") and Gemma 4's (\"gemma4\") tokenizers from GGUF so far"
             )))
         }
     };
@@ -91,11 +93,12 @@ fn added(pieces: &[&str], ty: &dyn Fn(usize) -> u64, in_vocab: bool) -> Vec<J> {
     v
 }
 
-/// A post-processor that puts the beginning-of-sequence (and the end-of-sequence) token round a text, as the metadata says (`add_bos_token`, `add_eos_token`), or None.
-fn template(g: &Gguf, pieces: &[&str], default_bos: bool) -> Option<J> {
+/// A post-processor that puts the beginning-of-sequence (and the end-of-sequence) token round a text, as the metadata says (`add_bos_token`, `add_eos_token`), or None. `always`: a
+/// beginning token whatever the file says (Gemma 4's, some of whose files say false by mistake: llama.cpp reads them so too).
+fn template(g: &Gguf, pieces: &[&str], default_bos: bool, always: bool) -> Option<J> {
     let flag = |k: &str, d: bool| g.get(k).and_then(Value::as_bool).unwrap_or(d);
     let tok = |k: &str, on: bool| on.then(|| g.u64(k)).flatten().and_then(|i| pieces.get(i as usize).map(|p| (i, p.to_string())));
-    let bos = tok("tokenizer.ggml.bos_token_id", flag("tokenizer.ggml.add_bos_token", default_bos));
+    let bos = tok("tokenizer.ggml.bos_token_id", always || flag("tokenizer.ggml.add_bos_token", default_bos));
     let eos = tok("tokenizer.ggml.eos_token_id", flag("tokenizer.ggml.add_eos_token", false));
     if bos.is_none() && eos.is_none() {
         return None;
@@ -157,7 +160,7 @@ fn bpe(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64, merges: &[Value]) -
         ("added_tokens", J::Array(added(pieces, ty, false))),
         ("normalizer", if nfc { obj(vec![("type", s("NFC"))]) } else { J::Null }),
         ("pre_tokenizer", obj(vec![("type", s("Sequence")), ("pretokenizers", J::Array(splits))])),
-        ("post_processor", with_template(byte_level(false), template(g, pieces, *add_bos))),
+        ("post_processor", with_template(byte_level(false), template(g, pieces, *add_bos, false))),
         ("decoder", byte_level(false)),
         (
             "model",
@@ -228,18 +231,33 @@ fn unreachable(pieces: &[&str], ty: &dyn Fn(usize) -> u64) -> Vec<usize> {
     out
 }
 
+/// A merge as a file lists it, its two pieces with a space between them (a space within a piece written as the character 256 past it, as gguf-py writes one).
+fn listed_merge(i: usize, m: &Value) -> Done<(String, String)> {
+    let text = m.as_str().unwrap_or("");
+    // (from the second character on: the first piece is not empty)
+    let cut = text.char_indices().skip(1).find(|(_, c)| *c == ' ').map(|(at, _)| at);
+    match cut.map(|at| (&text[..at], &text[at + 1..])).filter(|(_, r)| !r.is_empty()) {
+        Some((l, r)) => Ok((l.replace('\u{120}', " "), r.replace('\u{120}', " "))),
+        None => Err(Refusal::new(format!("tokenizer.ggml.merges[{i}] is not two pieces with a space between them"), "")),
+    }
+}
+
 /// SentencePiece (llama.cpp's `llama`): the pieces with merges derived from their scores, a space written as ▁ (and a ▁ put before the text where the file says `add_space_prefix`, which a
-/// Llama or Mistral does and a Gemma does not), the bytes no piece has as the byte pieces `<0xNN>`.
-fn spm(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64) -> Done<J> {
-    let scores: Vec<f64> = match g.get("tokenizer.ggml.scores").and_then(Value::as_array) {
-        Some(a) if a.len() == pieces.len() => a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect(),
-        _ => return Err(Refusal::new("the GGUF's SentencePiece tokenizer has no scores for its pieces (tokenizer.ggml.scores)", "")),
+/// Llama or Mistral does and a Gemma does not), the bytes no piece has as the byte pieces `<0xNN>`. `own`: the merges the file holds (Gemma 4's), in place
+/// of the scores' (which its converter does not keep); its kind has no ▁ before the text, whatever the file says, and always a beginning token.
+fn spm(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64, own: Option<&[Value]>) -> Done<J> {
+    let merged = match own {
+        Some(list) => list.iter().enumerate().map(|(i, m)| listed_merge(i, m)).collect::<Done<Vec<_>>>()?,
+        None => match g.get("tokenizer.ggml.scores").and_then(Value::as_array) {
+            Some(a) if a.len() == pieces.len() => spm_merges(pieces, &a.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect::<Vec<f64>>()),
+            _ => return Err(Refusal::new("the GGUF's SentencePiece tokenizer has no scores for its pieces (tokenizer.ggml.scores)", "")),
+        },
     };
-    let prefix = g.get("tokenizer.ggml.add_space_prefix").and_then(Value::as_bool).unwrap_or(true);
+    let prefix = own.is_none() && g.get("tokenizer.ggml.add_space_prefix").and_then(Value::as_bool).unwrap_or(true);
     let unk = g.u64("tokenizer.ggml.unknown_token_id").and_then(|i| pieces.get(i as usize)).map(|p| s(p)).unwrap_or(J::Null);
     let vocab: Vec<(String, J)> = pieces.iter().enumerate().map(|(i, p)| (p.to_string(), n(i))).collect();
     // (pairs: a piece may hold a space, which the text form "left right" cannot)
-    let merges: Vec<J> = spm_merges(pieces, &scores).into_iter().map(|(l, r)| J::Array(vec![s(&l), s(&r)])).collect();
+    let merges: Vec<J> = merged.into_iter().map(|(l, r)| J::Array(vec![s(&l), s(&r)])).collect();
     let replace = |from: &str, to: &str| obj(vec![("type", s("Replace")), ("pattern", obj(vec![("String", s(from))])), ("content", s(to))]);
     // (a ▁ before the text where the file says so, and none after a special token in it: Metaspace's "first", as Mistral's own tokenizer.json has it; llama.cpp puts one after each. Without the
     // prefix, the spaces alone)
@@ -255,7 +273,8 @@ fn spm(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64) -> Done<J> {
     // (the pieces no merge of two pieces makes, of a character no piece is: matched whole, as the release's tokenizer holds them among its added tokens,
     // which a converter that writes them as normal pieces (Ergo's: two tabs, `<s>`, HTML tags) does not say; llama.cpp makes them of the characters)
     let mut added_tokens = added(pieces, ty, true);
-    added_tokens.extend(unreachable(pieces, ty).into_iter().map(|i| {
+    let whole = if own.is_none() { unreachable(pieces, ty) } else { Vec::new() };
+    added_tokens.extend(whole.into_iter().map(|i| {
         obj(vec![
             ("id", n(i)),
             ("content", s(pieces[i])),
@@ -273,7 +292,7 @@ fn spm(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64) -> Done<J> {
         ("added_tokens", J::Array(added_tokens)),
         ("normalizer", normalizer),
         ("pre_tokenizer", pre),
-        ("post_processor", template(g, pieces, true).unwrap_or(J::Null)),
+        ("post_processor", template(g, pieces, true, own.is_some()).unwrap_or(J::Null)),
         ("decoder", obj(vec![("type", s("Sequence")), ("decoders", J::Array(decoders))])),
         (
             "model",

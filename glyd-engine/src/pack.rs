@@ -2123,8 +2123,71 @@ mod tests {
         config.model_type
     }
 
+    /// The dense loader's cases (`a_dense_loaders_save_loads_as_its_source`): the logits checks' random model of each, and its config's model type.
+    #[cfg(feature = "dev")]
+    const DENSE_CASES: &[(&str, &str)] = &[
+        ("dense", "qwen3"),
+        ("domynedge", "domynedge"),
+        ("granite-swa", "granite_swa"),
+        ("granite-moe", "granitemoe_swa"),
+        ("granite", "granite"),
+        ("granite-speech", "granite_speech"),
+        ("granite-docling", "granite_docling"),
+        ("granite-vision", "granite4_vision"),
+        ("mellum", "mellum"),
+        ("lfm3", "lfm3"),
+        ("lfm3-vl", "lfm3_vl"),
+        ("muse-glimmer", "muse_glimmer"),
+        ("flint", "flint"),
+        ("mimo", "mimo_v2"),
+        ("minimax", "minimax_m3_vl"),
+        ("cosmos", "cosmos3_edge"),
+        ("cosmos-nano", "cosmos3_omni"),
+        ("alpamayo-edge", "alpamayo2_edge"),
+        ("alpamayo-super", "alpamayo2_super"),
+        ("cohere2-moe", "cohere2_moe"),
+        ("north", "cohere_compass"),
+        ("kolibri", "kolibri1"),
+        ("apertus", "apertus1p5"),
+        ("ricursive", "ricursive"),
+        ("beam", "beam"),
+        ("nanbeige", "nanbeige"),
+        ("dory", "dory"),
+        ("modernbert", "modernbert"),
+        ("inkling", "inkling_mm_model"),
+        ("ergo", "ergo"),
+        ("unlimited-ocr", "unlimited_ocr"),
+        ("step5", "step5_vl"),
+    ];
+
+    /// The model types of the described layers' row with no case of their own in `DENSE_CASES`, and why.
+    #[cfg(feature = "dev")]
+    const NO_DENSE_CASE: &[(&str, &str)] = &[
+        ("embedding_gemma2", "an encoder no lowering of the dense loader takes: there is no loader's save of it to hold"),
+        ("embedding_gemma2_text", "EmbeddingGemma 2's text model alone, as its GGUF gives it"),
+        ("aion_instruct", "no random model of it, and its builder is Mellum's without experts"),
+        ("bienenelfe1", "Kolibri-1 under its maker's newer name: the same builder, whose case is `kolibri`"),
+        ("apertus1p5_text", "Apertus 1.5's text model alone, as its GGUF gives it: the case is its wrapper's"),
+        ("alpamayo2_edge_robotics", "its text model is Alpamayo 2 Edge's, whose case it is"),
+        ("unlimited-ocr", "Unlimited OCR's second release's type"),
+        ("step5", "Step 5's text model alone: the case is its wrapper's"),
+    ];
+
+    /// Every model type of the described layers' row (`runtime::describe::LAYERS`) has a case in `DENSE_CASES` or a reason in `NO_DENSE_CASE`, one of the
+    /// two, and neither names another. (The cases themselves take minutes and run after a merge: a type added with neither was found only then.)
+    #[cfg(feature = "dev")]
+    #[test]
+    fn every_type_of_the_described_row_has_a_save_case_or_a_reason() {
+        let layers = crate::runtime::describe::LAYERS;
+        let (with, without) = (|t: &str| DENSE_CASES.iter().any(|(_, m)| *m == t), |t: &str| NO_DENSE_CASE.iter().any(|(m, _)| *m == t));
+        let bad: Vec<&str> = layers.iter().copied().filter(|t| with(t) == without(t)).collect();
+        assert!(bad.is_empty(), "model types with neither a case in DENSE_CASES nor a reason in NO_DENSE_CASE, or with both: {bad:?}");
+        let stray: Vec<&str> = NO_DENSE_CASE.iter().map(|x| x.0).filter(|t| !layers.contains(t)).collect();
+        assert!(stray.is_empty(), "NO_DENSE_CASE names types the row has not: {stray:?}");
+    }
+
     /// Every family the dense loader runs (the plain dense kind and the described layers' row, `runtime::describe::LAYERS`: each by its random model of the
-    /// logits checks; Aion has none, and its builder is Mellum's without experts), saved by `pack` at each level its row runs, loads as its source does at
+    /// logits checks: `DENSE_CASES`), saved by `pack` at each level its row runs, loads as its source does at
     /// that level, or is refused before anything is written: the save's lowered description the source's, every matrix of it as the loader reads it on the
     /// host (`dynamic::host_pack`: the save's packs as saved, a matrix the save keeps in bf16 packed there; one held in bf16 as it is) the bytes the source's
     /// gives, each block of experts' too (`experts::host_mats`), every tensor of the source in the save (as it is, an F32 one rounded to bf16 where the plan
@@ -2138,42 +2201,8 @@ mod tests {
     fn a_dense_loaders_save_loads_as_its_source() {
         let root = std::env::temp_dir().join(format!("glyd-pack-loads-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let cases = [
-            "dense",
-            "domynedge",
-            "granite-swa",
-            "granite-moe",
-            "granite",
-            "granite-speech",
-            "granite-docling",
-            "granite-vision",
-            "mellum",
-            "lfm3",
-            "lfm3-vl",
-            "muse-glimmer",
-            "flint",
-            "mimo",
-            "minimax",
-            "cosmos",
-            "cosmos-nano",
-            "alpamayo-edge",
-            "alpamayo-super",
-            "cohere2-moe",
-            "north",
-            "kolibri",
-            "apertus",
-            "ricursive",
-            "beam",
-            "nanbeige",
-            "dory",
-            "modernbert",
-            "inkling",
-            "ergo",
-            "unlimited-ocr",
-            "step5",
-        ];
         let (mut differ, mut types, mut refused, mut joined) = (Vec::new(), Vec::new(), Vec::new(), 0);
-        for case in cases {
+        for (case, of) in DENSE_CASES {
             let model_type = save_loads_as_source(
                 &root,
                 case,
@@ -2181,18 +2210,12 @@ mod tests {
                 &crate::dynamic::dense::lowered,
                 (&mut differ, &mut refused, &mut joined),
             );
-            types.push(model_type);
+            if model_type != *of {
+                types.push(format!("{case}: {model_type}, not {of}"));
+            }
         }
         let _ = std::fs::remove_dir_all(&root);
-        // (every family of the row has its case here but Aion's, and Unlimited OCR's second release's type and EmbeddingGemma 2's, whose models no
-        // lowering takes yet (EmbeddingGemma 2 runs on the CPU backend): there is no loader's save of them to hold; Step5's case is its wrapper's type, its
-        // text model's alone has none; Alpamayo 2 Edge for Robotics' text model is Edge's, whose case it is)
-        let unseen: Vec<&str> = crate::runtime::describe::LAYERS.iter().copied().filter(|t| !types.iter().any(|x| x == t)).collect();
-        assert_eq!(
-            unseen,
-            ["embedding_gemma2", "aion_instruct", "alpamayo2_edge_robotics", "unlimited-ocr", "step5"],
-            "a family of the described layers' row with no case here"
-        );
+        assert!(types.is_empty(), "DENSE_CASES says another model type than the case's config: {types:?}");
         assert!(differ.is_empty(), "saves that do not load as their sources:\n{}", differ.join("\n"));
         // (LFM's two attention layers at each block level, and LFM3-VL's, the same layers under the wrapper's names: q, k and v as saved, the gate and the
         // zero rows joined to them; and at penguin, whose save in the tiered layout is made from the description too (`plain_plan`), LFM's, LFM3-VL's and

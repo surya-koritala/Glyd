@@ -293,7 +293,11 @@ impl Spec {
                     let p = p.as_str().ok_or_else(|| Error("config.json: pooling is not a string".into()))?;
                     let mode =
                         Pooling::named(p).ok_or_else(|| Error(format!("config.json: pooling {p:?} is none of the modes read (cls, mean, max, lasttoken)")))?;
-                    let width = hidden.ok_or_else(|| Error("config.json: a pooling and no hidden_size".into()))?;
+                    // (EmbeddingGemma 2's text model, as a GGUF of it gives its config: what is pooled is its projection's width)
+                    let width = match key("embedding_dim").and_then(Value::as_u64).filter(|_| text_type == "embedding_gemma2_text") {
+                        Some(n) => n as usize,
+                        None => hidden.ok_or_else(|| Error("config.json: a pooling and no hidden_size".into()))?,
+                    };
                     // (vLLM's pooler normalises an embedding model's vector unless told otherwise; the config says no more)
                     Some(Modules { pooling: mode, include_prompt: true, width, dense: Vec::new(), normalize: true, from: "config.json".to_string() })
                 }
@@ -1131,6 +1135,11 @@ pub(crate) mod tests {
         let mut want = [3.0, 4.0, 7.0];
         normalize(&mut want);
         close(&s.pool(&ROWS).unwrap(), &want);
+        // (the text model's config alone with the pooling in it, as a GGUF of the model gives it: the same module of the projection's width)
+        let alone = r#"{"architectures":["EmbeddingGemma2Model"],"model_type":"embedding_gemma2_text","hidden_size":2,"embedding_dim":3,"pooling":"mean"}"#;
+        let g = Spec::read(&release_with(&[("config.json", alone)], &[("model.safetensors", st.clone())])).unwrap().unwrap();
+        assert_eq!((g.both_ways, g.width, g.dims(), g.dense.len(), g.normalize), (true, 2, 3, 1, true));
+        close(&g.pool(&ROWS).unwrap(), &want);
         let max = pool("max");
         let maxed = [files[0], files[1], ("1_Pooling/config.json", max.as_str())];
         assert!(Spec::read(&release_with(&maxed, &[("model.safetensors", st)])).unwrap_err().msg.contains("a pooling that sums the rows"));

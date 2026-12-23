@@ -809,6 +809,7 @@ fn ministral3_rope(k: &Keys, o: &Map<String, Value>) -> Result<Map<String, Value
 pub const LAYERS: &[&str] = &[
     "domynedge",
     "embedding_gemma2",
+    "embedding_gemma2_text",
     "modernbert",
     "granite",
     "granite_speech",
@@ -831,6 +832,7 @@ pub const LAYERS: &[&str] = &[
     "kolibri1",
     "bienenelfe1",
     "apertus1p5",
+    "apertus1p5_text",
     "ricursive",
     "beam",
     "nanbeige",
@@ -9453,6 +9455,10 @@ fn gemma4_as(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<b
     let ple = k.opt_usize("hidden_size_per_layer_input")?.unwrap_or(0);
     let ple_vocab = k.opt_usize("vocab_size_per_layer_input")?;
     // (EmbeddingGemma 2: the width its embedding path projects the pooled vector to, and its projection-only per-layer inputs)
+    // (and the pooling, where a GGUF of it gives the config: the embedding path's)
+    if eg2 {
+        k.raw("pooling");
+    }
     if eg2 && (k.usize("embedding_dim")? == 0 || ple == 0 || ple_vocab.is_some()) {
         return err(format!("{mt}: an encoder of no embedding width, or per-layer inputs of {ple} values from a table ({ple_vocab:?} rows)"));
     }

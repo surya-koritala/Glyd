@@ -1,0 +1,2 @@
+outcome: refused: config keys output_vocab_size, qk_norm, post_norm
+why: the config Apertus 1.5's GGUF row makes of the file's metadata: the xIELU activation and a head of the vocabulary's first rows, the family's own keys

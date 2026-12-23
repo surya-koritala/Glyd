@@ -728,8 +728,8 @@ const fn gguf(family: &'static str, reads: &'static [&'static str], refused: &'s
 }
 
 /// The GGUF column, in README.md's order.
-pub static GGUF: [GgufForms; 38] = [
-    gguf("Gemma", &["gemma4"], &[]),
+pub static GGUF: [GgufForms; 39] = [
+    gguf("Gemma", &["gemma4", "gemma-embedding2"], &[]),
     gguf("Qwen", &["qwen3", "qwen35", "qwen35moe", "qwen4exp"], &[]),
     gguf("Llama", &["llama"], &[]),
     gguf("Mistral", &["llama"], &["mistral-large4"]),
@@ -767,6 +767,7 @@ pub static GGUF: [GgufForms; 38] = [
     gguf("Intern", &[], &[]),
     gguf("Unlimited OCR", &[], &[]),
     gguf("Step", &[], &[]),
+    gguf("Apertus", &["apertus"], &[]),
 ];
 
 impl GgufForms {
@@ -827,7 +828,7 @@ const fn mlx(family: &'static str, state: MlxState) -> MlxForms {
 }
 
 /// The MLX column, in README.md's order.
-pub static MLX: [MlxForms; 38] = {
+pub static MLX: [MlxForms; 39] = {
     use MlxState::*;
     [
         mlx("Gemma", NotChecked),
@@ -868,6 +869,7 @@ pub static MLX: [MlxForms; 38] = {
         mlx("Intern", NotChecked),
         mlx("Unlimited OCR", NotChecked),
         mlx("Step", NotChecked),
+        mlx("Apertus", NotChecked),
     ]
 };
 
