@@ -2201,6 +2201,9 @@ three frames, the topic, the batch's number as eight bytes (big-endian) and vLLM
 `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium`, `lora_name`; `BlockRemoved`; `AllBlocksCleared`). A router or
 indexer that reads vLLM's KV events (llm-d's, Dynamo's) subscribes to it as to a vLLM pod. The topic is `kv@POD@MODEL` (the pod's `POD_IP`, `POD_NAME` or
 `HOSTNAME`, and the model's name) unless `--kv-events-topic` says another. A block's hash is the low 64 bits of its name; `medium` is `GPU` or `CPU`.
+vLLM's `extra_keys` is not written, and `lora_id` and `lora_name` are always null: a block of a request with images, a `cache_salt` or an adapter is told by its
+hash alone, which only a request with the same ones has. A router that computes hashes from tokens alone finds nothing of such a request, and one that
+matches by `token_ids` must not take its blocks for a plain request's.
 The socket has no authentication (ZeroMQ's NULL mechanism, as vLLM's): bind it to an address only the router reaches. At most 64 subscribers, 8 of one address; one
 that does not read (1,000 messages or 64 MiB waiting), or that subscribes to no prefix of the topic within ten seconds, is dropped. Checked against libzmq 4.3.5
 with a msgspec decoder of vLLM's shapes.
@@ -2559,6 +2562,8 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   refused 400 in words.
 - Unlimited OCR's second release reads several images of a prompt as pages, each behind its `<PAGE>` marker: an image part writes the marker and the image's
   place. A message whose text has the places itself (`<PAGE><image>`, as many as its image parts) keeps them where they are.
+  Neither release's `no_repeat_ngram_size` (the rule of its own readers that no run of so many tokens is written twice) has a setting here: where a page's text
+  goes round in circles, `repetition_penalty` or a `max_tokens` is what a request can set.
 - The clips of a model that reads audio: at most 60 seconds and 25 MB a clip, 16 a prompt unless `--limit-mm-per-prompt` says another (Audio in a chat, above).
 - Decoding media. An image is at most 50 M pixels (a phone's 48 M; PIL warns past 89 M and refuses past twice that; llama.cpp's reader bounds each side
   at 16,777,216 and not the whole), a clip at most 60 s by the samples it has and at most 512 M multiplications of resampling (a minute at the usual
