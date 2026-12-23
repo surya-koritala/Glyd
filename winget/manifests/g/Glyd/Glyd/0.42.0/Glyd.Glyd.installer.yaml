@@ -1,0 +1,19 @@
+# Made by scripts/winget_manifest.sh from release v0.42.0 of https://github.com/surya-koritala/Glyd.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+
+PackageIdentifier: Glyd.Glyd
+PackageVersion: 0.42.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: glyd-engine-v0.42.0-windows-x86_64\glyd.exe
+    PortableCommandAlias: glyd
+Commands:
+  - glyd
+MinimumOSVersion: 10.0.17763.0
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/surya-koritala/Glyd/releases/download/v0.42.0/glyd-engine-v0.42.0-windows-x86_64.zip
+    InstallerSha256: 8DD88E84EEE2050606D6E5AA5CEB7C86833433AFEB15167ACAA803D671D0DC7D
+ManifestType: installer
+ManifestVersion: 1.10.0
